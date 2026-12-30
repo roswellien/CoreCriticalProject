@@ -501,5 +501,322 @@ void check_thor_socket() {
             "Pack Thor socket must remain active after restoring live transform");
   }
 
-  std::puts("Thor socket: parser, LOD0/LOD1 identity, layout, ancestry and transform checks passed");
+  // 5. Step 4 ThorShotObserver integration: moving shooter, taper segments,
+  //    two shooters, LOD change, arm loss, stale handles, disabled path, and
+  //    camera render_node integration.
+  {
+    auto make_fire_ctx = [](const ThorTree &tree, const std::array<float, 3> &native_muzzle,
+                            const char *weapon = "LB10XAC", const char *fp = "firepoint03") {
+      mech3::shot_presentation::FireContext ctx{};
+      ctx.weapon_key = weapon;
+      ctx.weapon_name = weapon;
+      ctx.firepoint_name = fp;
+      ctx.mount_node = tree.lhand;
+      ctx.owner_node = tree.root.get();
+      ctx.native_muzzle[0] = native_muzzle[0];
+      ctx.native_muzzle[1] = native_muzzle[1];
+      ctx.native_muzzle[2] = native_muzzle[2];
+      ctx.direction[2] = 1.0f;
+      ctx.has_attached_fire = true;
+      return ctx;
+    };
+
+    auto set_node_world_pos = [](zcls::Node *node, float x, float y, float z) {
+      zcls::object3d_set_translation(node, x, y, z);
+    };
+
+    // 5a. Disabled path: no thor_socket configured -> observer stays inert.
+    {
+      sdlfe::CoreCriticalAssets disabled_assets{};
+      disabled_assets.models.push_back({"thor", "0", close_mesh_path, close_tex_path, {}});
+      disabled_assets.models.push_back({"thor", "1", far_mesh_path, far_tex_path, {}});
+      cc_mw3_re::PreparedModels disabled_prepared(disabled_assets);
+      cc_mw3_re::ThorShotObserver observer(disabled_prepared);
+
+      ThorTree tree("mech_thor.flt");
+      std::unique_ptr<zcls::Node, int (*)(zcls::Node *)> proj{zcls::object3d_create(),
+                                                              zcls::tree_destroy};
+      set_node_world_pos(proj.get(), 1.f, 2.f, 3.f);
+      {
+        mech3::shot_presentation::ScopedFire fire_scope(make_fire_ctx(tree, {1.f, 2.f, 3.f}));
+        mech3::shot_presentation::ProjectileSpawnEvent spawn{};
+        spawn.projectile = 0x1001u;
+        spawn.projectile_node = proj.get();
+        spawn.native_start[0] = 1.f;
+        spawn.native_start[1] = 2.f;
+        spawn.native_start[2] = 3.f;
+        mech3::shot_presentation::observe_projectile_spawn(spawn);
+      }
+      require(observer.active_tracer_count() == 0 && observer.active_flash_count() == 0,
+              "Disabled thor_socket must not record tracers or flashes");
+      float offset[3]{};
+      require(!mech3::shot_presentation::resolve_render_offset(proj.get(), proj->fixture_life,
+                                                               offset),
+              "Disabled thor_socket must not resolve any render offset");
+    }
+
+    // 5b. Active ThorShotObserver: moving shooter, taper segments, burst child,
+    //     two shooters, LOD change, arm loss, stale handles, and camera draw.
+    sdlfe::CoreCriticalAssets assets{};
+    assets.lighting = "off";
+    assets.mech_headlights = false;
+    assets.models.push_back({"thor", "0", close_mesh_path, close_tex_path, {}});
+    assets.models.push_back({"thor", "1", far_mesh_path, far_tex_path, {}});
+    assets.thor_socket = ts::Config{close_sha, far_sha, local_offset};
+    cc_mw3_re::PreparedModels prepared(assets);
+    cc_mw3_re::ThorShotObserver observer(prepared);
+
+    ThorTree shooter_a("mech_thor.flt");
+    set_node_world_pos(shooter_a.root.get(), 10.f, 20.f, 30.f);
+    std::unique_ptr<zcls::Node, int (*)(zcls::Node *)> proj_a{zcls::object3d_create(),
+                                                              zcls::tree_destroy};
+    std::unique_ptr<zcls::Node, int (*)(zcls::Node *)> flash_a{zcls::object3d_create(),
+                                                               zcls::tree_destroy};
+    zcls::node_set_name(proj_a.get(), "Projectile_163");
+    zcls::node_set_name(flash_a.get(), "lbx_muz_dummy.flt");
+
+    const std::array<float, 3> native_start_a{10.f, 20.f, 30.f};
+    const std::array<float, 3> expected_muzzle_a{
+        10.f + local_offset[0] + close_placement[0],
+        20.f + local_offset[1] + close_placement[1],
+        30.f + local_offset[2] + close_placement[2]};
+    const std::array<float, 3> expected_delta_a{
+        expected_muzzle_a[0] - native_start_a[0],
+        expected_muzzle_a[1] - native_start_a[1],
+        expected_muzzle_a[2] - native_start_a[2]};
+    set_node_world_pos(proj_a.get(), native_start_a[0], native_start_a[1], native_start_a[2]);
+    set_node_world_pos(flash_a.get(), native_start_a[0], native_start_a[1], native_start_a[2]);
+
+    const mech3::shot_presentation::OpaqueHandle anim_a = 0x2001u;
+    const mech3::shot_presentation::OpaqueHandle proj_handle_a = 0x3001u;
+    {
+      mech3::shot_presentation::ScopedFire fire_scope(make_fire_ctx(shooter_a, native_start_a));
+      mech3::shot_presentation::AttachedAnimEvent anim_ev{};
+      anim_ev.anim_instance = anim_a;
+      anim_ev.anim_name = "lbx_fire_3";
+      anim_ev.attach_node = shooter_a.lhand;
+      mech3::shot_presentation::observe_attached_anim(anim_ev);
+
+      mech3::shot_presentation::ProjectileSpawnEvent spawn{};
+      spawn.projectile = proj_handle_a;
+      spawn.projectile_node = proj_a.get();
+      spawn.owner_node = shooter_a.root.get();
+      spawn.weapon_key = "LB10XAC";
+      spawn.fire_anim_instance = anim_a;
+      spawn.attach_node = shooter_a.lhand;
+      spawn.native_start[0] = native_start_a[0];
+      spawn.native_start[1] = native_start_a[1];
+      spawn.native_start[2] = native_start_a[2];
+      mech3::shot_presentation::observe_projectile_spawn(spawn);
+    }
+    require(observer.active_tracer_count() == 1 && observer.active_flash_count() == 1,
+            "Eligible Thor LB10X fire must register one tracer and one flash");
+
+    // Bind flash target via ev_object_translate observation.
+    mech3::shot_presentation::AnimTranslateEvent tr_a{};
+    tr_a.anim_instance = anim_a;
+    tr_a.ref_id = -200;
+    tr_a.attach_node = shooter_a.lhand;
+    tr_a.attach_node_life = shooter_a.lhand->fixture_life;
+    tr_a.target_node = flash_a.get();
+    tr_a.target_node_life = flash_a->fixture_life;
+    tr_a.target_node_name = "lbx_muz_dummy.flt";
+    mech3::shot_presentation::observe_anim_translate(tr_a);
+
+    // Before first step: tracer remains at firing barrel, flash at live barrel.
+    float out_off[3]{};
+    require(mech3::shot_presentation::resolve_render_offset(proj_a.get(), proj_a->fixture_life,
+                                                            out_off) &&
+                std::abs(out_off[0] - expected_delta_a[0]) < 1e-4f &&
+                std::abs(out_off[1] - expected_delta_a[1]) < 1e-4f &&
+                std::abs(out_off[2] - expected_delta_a[2]) < 1e-4f,
+            "Pre-step tracer must start at firing barrel");
+
+    // Move shooter A: flash MUST track live barrel, tracer MUST NOT steer!
+    set_node_world_pos(shooter_a.root.get(), 15.f, 22.f, 34.f);
+    const std::array<float, 3> moved_muzzle_a{
+        15.f + local_offset[0] + close_placement[0],
+        22.f + local_offset[1] + close_placement[1],
+        34.f + local_offset[2] + close_placement[2]};
+    require(mech3::shot_presentation::resolve_render_offset(flash_a.get(), flash_a->fixture_life,
+                                                            out_off) &&
+                std::abs((native_start_a[0] + out_off[0]) - moved_muzzle_a[0]) < 1e-4f &&
+                std::abs((native_start_a[1] + out_off[1]) - moved_muzzle_a[1]) < 1e-4f &&
+                std::abs((native_start_a[2] + out_off[2]) - moved_muzzle_a[2]) < 1e-4f,
+            "Moving shooter flash must track live barrel");
+    require(mech3::shot_presentation::resolve_render_offset(proj_a.get(), proj_a->fixture_life,
+                                                            out_off) &&
+                std::abs(out_off[0] - expected_delta_a[0]) < 1e-4f &&
+                std::abs(out_off[1] - expected_delta_a[1]) < 1e-4f &&
+                std::abs(out_off[2] - expected_delta_a[2]) < 1e-4f,
+            "Existing tracer must not steer with subsequent arm motion");
+
+    // Commit first travel segment P0 -> P1 (10m along +Z): verify linear taper,
+    // interpolated midpoint, clipped behind/past ends, and rejoin at P1.
+    mech3::shot_presentation::ProjectileCommitEvent commit1{};
+    commit1.projectile = proj_handle_a;
+    commit1.projectile_node = proj_a.get();
+    commit1.segment_start[0] = 10.f;
+    commit1.segment_start[1] = 20.f;
+    commit1.segment_start[2] = 30.f;
+    commit1.segment_end[0] = 10.f;
+    commit1.segment_end[1] = 20.f;
+    commit1.segment_end[2] = 40.f;
+    mech3::shot_presentation::observe_projectile_commit(commit1);
+
+    // Midpoint (interpolated alpha = 0.5): offset = 0.5 * delta.
+    set_node_world_pos(proj_a.get(), 10.f, 20.f, 35.f);
+    require(mech3::shot_presentation::resolve_render_offset(proj_a.get(), proj_a->fixture_life,
+                                                            out_off) &&
+                std::abs(out_off[0] - 0.5f * expected_delta_a[0]) < 1e-4f &&
+                std::abs(out_off[1] - 0.5f * expected_delta_a[1]) < 1e-4f &&
+                std::abs(out_off[2] - 0.5f * expected_delta_a[2]) < 1e-4f,
+            "Interpolated tracer midpoint must taper linearly to half offset");
+
+    // Clipped behind P0: clamped to full offset.
+    set_node_world_pos(proj_a.get(), 10.f, 20.f, 28.f);
+    require(mech3::shot_presentation::resolve_render_offset(proj_a.get(), proj_a->fixture_life,
+                                                            out_off) &&
+                std::abs(out_off[0] - expected_delta_a[0]) < 1e-4f,
+            "Clipped position before segment start must clamp to full offset");
+
+    // At P1 (end of first segment): rejoins native path (returns false / zero offset).
+    set_node_world_pos(proj_a.get(), 10.f, 20.f, 40.f);
+    require(!mech3::shot_presentation::resolve_render_offset(proj_a.get(), proj_a->fixture_life,
+                                                             out_off),
+            "Tracer at end of first segment must rejoin native path");
+
+    // Commit 2 keeps record for interpolated draws; commit 3 expires it.
+    mech3::shot_presentation::observe_projectile_commit(commit1);
+    require(observer.active_tracer_count() == 1, "Tracer must stay active through commit 2");
+    mech3::shot_presentation::observe_projectile_commit(commit1);
+    require(observer.active_tracer_count() == 0, "Tracer must expire at commit 3");
+
+    // Short segment (0.05m) and zero-length segment (P1 == P0).
+    for (const float seg_len : {0.05f, 0.0f}) {
+      set_node_world_pos(proj_a.get(), 15.f, 22.f, 34.f);
+      {
+        mech3::shot_presentation::ScopedFire fire_scope(make_fire_ctx(shooter_a, {15.f, 22.f, 34.f}));
+        mech3::shot_presentation::ProjectileSpawnEvent spawn{};
+        spawn.projectile = proj_handle_a;
+        spawn.projectile_node = proj_a.get();
+        spawn.native_start[0] = 15.f;
+        spawn.native_start[1] = 22.f;
+        spawn.native_start[2] = 34.f;
+        mech3::shot_presentation::observe_projectile_spawn(spawn);
+      }
+      mech3::shot_presentation::ProjectileCommitEvent c{};
+      c.projectile = proj_handle_a;
+      c.projectile_node = proj_a.get();
+      c.segment_start[0] = 15.f;
+      c.segment_start[1] = 22.f;
+      c.segment_start[2] = 34.f;
+      c.segment_end[0] = 15.f;
+      c.segment_end[1] = 22.f;
+      c.segment_end[2] = 34.f + seg_len;
+      mech3::shot_presentation::observe_projectile_commit(c);
+      if (seg_len > 0.0f) {
+        set_node_world_pos(proj_a.get(), 15.f, 22.f, 34.f + 0.5f * seg_len);
+        require(mech3::shot_presentation::resolve_render_offset(proj_a.get(), proj_a->fixture_life,
+                                                                out_off) &&
+                    std::abs(out_off[0] - 0.5f * (local_offset[0] + close_placement[0])) < 1e-4f,
+                "Short segment midpoint taper mismatch");
+      } else {
+        require(!mech3::shot_presentation::resolve_render_offset(proj_a.get(), proj_a->fixture_life,
+                                                                 out_off),
+                "Zero-length segment must return no offset without NaN");
+      }
+      mech3::shot_presentation::observe_projectile_retire({proj_handle_a, proj_a.get()});
+      require(observer.active_tracer_count() == 0, "Retire must clear tracer immediately");
+    }
+
+    // Burst child spawned outside ScopedFire must not get a Thor offset.
+    {
+      mech3::shot_presentation::ProjectileSpawnEvent burst_spawn{};
+      burst_spawn.projectile = 0x3999u;
+      burst_spawn.projectile_node = proj_a.get();
+      burst_spawn.native_start[0] = 15.f;
+      burst_spawn.native_start[1] = 22.f;
+      burst_spawn.native_start[2] = 34.f;
+      mech3::shot_presentation::observe_projectile_spawn(burst_spawn);
+      require(observer.active_tracer_count() == 0,
+              "Burst child spawned outside Weapon::fire must not be tracked");
+    }
+
+    // Two shooters + LOD 1 shooter simultaneously.
+    ThorTree shooter_b("mech_thor_1.flt");
+    set_node_world_pos(shooter_b.root.get(), -20.f, 5.f, 12.f);
+    std::unique_ptr<zcls::Node, int (*)(zcls::Node *)> flash_b{zcls::object3d_create(),
+                                                               zcls::tree_destroy};
+    zcls::node_set_name(flash_b.get(), "lbx_muz_dummy.flt");
+    set_node_world_pos(flash_b.get(), -20.f, 5.f, 12.f);
+    const mech3::shot_presentation::OpaqueHandle anim_b = 0x2002u;
+    {
+      mech3::shot_presentation::ScopedFire fire_scope(
+          make_fire_ctx(shooter_b, {-20.f, 5.f, 12.f}));
+      mech3::shot_presentation::AttachedAnimEvent anim_ev{};
+      anim_ev.anim_instance = anim_b;
+      anim_ev.anim_name = "lbx_fire_3";
+      anim_ev.attach_node = shooter_b.lhand;
+      mech3::shot_presentation::observe_attached_anim(anim_ev);
+    }
+    mech3::shot_presentation::AnimTranslateEvent tr_b{};
+    tr_b.anim_instance = anim_b;
+    tr_b.ref_id = -200;
+    tr_b.attach_node = shooter_b.lhand;
+    tr_b.attach_node_life = shooter_b.lhand->fixture_life;
+    tr_b.target_node = flash_b.get();
+    tr_b.target_node_life = flash_b->fixture_life;
+    tr_b.target_node_name = "lbx_muz_dummy.flt";
+    mech3::shot_presentation::observe_anim_translate(tr_b);
+
+    const std::array<float, 3> expected_muzzle_b{
+        -20.f + local_offset[0] + far_placement[0],
+        5.f + local_offset[1] + far_placement[1],
+        12.f + local_offset[2] + far_placement[2]};
+    require(mech3::shot_presentation::resolve_render_offset(flash_b.get(), flash_b->fixture_life,
+                                                            out_off) &&
+                std::abs((-20.f + out_off[0]) - expected_muzzle_b[0]) < 1e-4f &&
+                std::abs((5.f + out_off[1]) - expected_muzzle_b[1]) < 1e-4f &&
+                std::abs((12.f + out_off[2]) - expected_muzzle_b[2]) < 1e-4f,
+            "Second shooter (LOD 1) flash must track its own barrel independently");
+    require(mech3::shot_presentation::resolve_render_offset(flash_a.get(), flash_a->fixture_life,
+                                                            out_off) &&
+                std::abs((native_start_a[0] + out_off[0]) - moved_muzzle_a[0]) < 1e-4f,
+            "First shooter flash must remain independent while second shooter is active");
+
+    // LOD change on shooter A's active flash: switching asset to mech_thor_1.flt
+    // switches placement to far_placement immediately.
+    shooter_a.asset->name = "mech_thor_1.flt";
+    const std::array<float, 3> lod1_muzzle_a{
+        15.f + local_offset[0] + far_placement[0],
+        22.f + local_offset[1] + far_placement[1],
+        34.f + local_offset[2] + far_placement[2]};
+    require(mech3::shot_presentation::resolve_render_offset(flash_a.get(), flash_a->fixture_life,
+                                                            out_off) &&
+                std::abs((native_start_a[0] + out_off[0]) - lod1_muzzle_a[0]) < 1e-4f &&
+                std::abs((native_start_a[1] + out_off[1]) - lod1_muzzle_a[1]) < 1e-4f &&
+                std::abs((native_start_a[2] + out_off[2]) - lod1_muzzle_a[2]) < 1e-4f,
+            "LOD change must update active flash to far LOD barrel");
+
+    // Arm loss on shooter A: detaching lhand rejects and expires flash_a.
+    require(zcls::object3d_remove_child(shooter_a.larm, shooter_a.lhand) == 0,
+            "Failed to detach shooter_a lhand for arm-loss check");
+    require(!mech3::shot_presentation::resolve_render_offset(flash_a.get(), flash_a->fixture_life,
+                                                             out_off),
+            "Arm loss must disable and expire flash offset");
+    require(zcls::object3d_add_child(shooter_a.larm, shooter_a.lhand) == 0,
+            "Failed to reattach shooter_a lhand");
+
+    // Stale handle on shooter B: retiring lhand's fixture proof must reject
+    // without dereferencing stale memory.
+    zcls::fixture_source_retire(shooter_b.lhand);
+    require(!mech3::shot_presentation::resolve_render_offset(flash_b.get(), flash_b->fixture_life,
+                                                             out_off),
+            "Retired/stale mount handle must be rejected safely");
+    require(observer.active_flash_count() == 0,
+            "Expired flash records must be cleared from bounded table");
+  }
+
+  std::puts("Thor socket: parser, LOD0/LOD1 identity, layout, ancestry, transform and shot presentation checks passed");
 }

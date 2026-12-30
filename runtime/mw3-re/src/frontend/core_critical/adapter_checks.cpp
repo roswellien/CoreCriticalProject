@@ -1,5 +1,6 @@
 #include "frame_renderer.hpp"
 #include "prepared_models.hpp"
+#include "thor_shot.hpp"
 #include "scenery_placeholder.hpp"
 #include "renderer/device_diagnostics.hpp"
 
