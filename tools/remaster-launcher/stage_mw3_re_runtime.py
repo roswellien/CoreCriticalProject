@@ -658,6 +658,21 @@ def _source_capabilities(source, *, executable=None, generated_files=()):
             and _file_contains_bytes(platform_source,
                                      b"platform::load_menu_background(options.menu_background)")):
         caps.append(("ui-artwork", (1,)))
+    thor_shot_source = source / "runtime/mw3-re/src/frontend/core_critical/thor_shot.hpp"
+    camera_source = source / "runtime/mw3-re/src/gamez/zclass/camera.cpp"
+    weapon_source = source / "runtime/mw3-re/src/mech3/weapon.cpp"
+    if (_file_contains_bytes(main_source, b'"--cc-thor-socket"')
+            and _file_contains_bytes(main_source, b"cc_mw3_re::thor_socket::parse_cli_option(")
+            and _file_contains_bytes(renderer_source, b'#include "thor_shot.hpp"')
+            and _file_contains_bytes(renderer_source, b"thor_shot_observer_.emplace(prepared_);")
+            and _file_contains_bytes(thor_shot_source,
+                                     b"class ThorShotObserver final : public mech3::shot_presentation::Observer")
+            and _file_contains_bytes(binding, b"PreparedModels::thor_muzzle(")
+            and _file_contains_bytes(binding, b"validate_thor_lod_layout(")
+            and _file_contains_bytes(camera_source,
+                                     b"mech3::shot_presentation::resolve_render_offset(")
+            and _file_contains_bytes(weapon_source, b"shot_presentation::ScopedFire")):
+        caps.append(("thor-visual-muzzle", (1,)))
     # Declare enhanced-explosions v1 only when the complete explosion bundle is
     # staged and both the selected source and built executable carry the opt-in
     # --cc-enhanced-explosions and --cc-blast-sheets support.
