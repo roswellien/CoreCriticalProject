@@ -377,6 +377,8 @@ def test_real_cycles(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: P
                 id2 = parse_joined(p2.read_line())
                 assert id1 != id2 and srv.read_line() == "Players 2/2"
                 assert_full(peer_bin, port, "Charlie", work_dir)
+                # No start timer, so no smallest number of players: READY is of no use here.
+                wait_answer(p1, "lobby", lambda lobby: lobby == [0, 0, 0, id1, 0, id2, 0])
                 # Reject surplus loads in one read and across the byte budget.
                 for count in (8, 200):
                     srv.send("bad\n" * count + "load")

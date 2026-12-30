@@ -5,7 +5,7 @@ Run by hand, not by CTest: it needs the player's own game files, a GPU and a
 build with MW3_DEDICATED_WORLD_DEV=ON. The clients are hidden and are driven
 through their real menus by mw3's scripting options.
 
-    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJKLMN]
+    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJKLMNO]
         [--default-client MW3_EXE]   (run F: a build without the option)
 
 A two rounds              B a client dies while loading   C a client dies while active
@@ -15,6 +15,7 @@ I a killed client is started again                        J the server crashes
 K the two shoot at each other
 L two matches to a kill limit, against a scripted pilot  M a match of five minutes, with several lives
 N three rounds that the start timer begins, without an operator
+O a round that both pilots start early with READY
 """
 
 from __future__ import annotations
@@ -60,6 +61,7 @@ FRAMES_LIMIT = 12000  # about 400 seconds: a client never outlives a broken run 
 # Where the menus' buttons are, in their 640x480 screen.
 MULTIPLAYER, ACCEPT, NET_NAME = "132,285", "470,320", "110,56"
 FIRST_GAME, JOIN = "100,143", "240,406"
+READY = "514,446"
 THROTTLE_UP = "0xc8"  # the arrow key, by its DirectInput number
 TURN_LEFT, TURN_RIGHT, FIRE = "0xcb", "0xcd", "0x39"
 WHOLE_MECH = 19 * 255  # its sections' armour and structure
@@ -260,11 +262,11 @@ class Setup:
         binary = self.build / f"mw3server{EXE}"
         return Program("server", binary, [*world_args(self.port, self.game), *rules], self.work)
 
-    def server_with_timer(self) -> Program:
+    def server_with_timer(self, timer_s: int = 8) -> Program:
         settings = self.work / "server.toml"
         settings.write_text(
             f'[server]\naddress = "127.0.0.1"\nport = {self.port}\nmax_players = 2\n'
-            "[start]\ntimer_seconds = 8\n",
+            f"[start]\ntimer_seconds = {timer_s}\n",
             encoding="utf-8",
         )
         args = ["--config", str(settings), "--world-check", str(self.game)]
@@ -353,6 +355,25 @@ def run_two_rounds(setup: Setup) -> str:
           setup.joining_client("best") as two):  # fmt: skip
         server.expect(r"^Players 2/2$", JOIN_S)
         return "; ".join(play_round(server, [one, two]) for _ in range(2))
+
+
+def run_round_by_ready(setup: Setup) -> str:
+    timer_s = 60
+    # A second after both are in the lobby.
+    press = ("--click-players", f"{READY}@30/2")
+    with (
+        setup.server_with_timer(timer_s) as server,
+        setup.joining_client("test", *press) as one,
+        setup.joining_client("best", *press) as two,
+    ):
+        server.expect(rf"^Lobby Timer {timer_s}$", JOIN_S)
+        began = time.monotonic()
+        server.expect(r"^Lobby Timer [1-5]$", 15)
+        played = play_round(server, [one, two], by_timer=True)
+        assert time.monotonic() - began < timer_s, "READY did not shorten the timer"
+        # Each round takes READY back, so the next one has the whole time again.
+        server.expect(rf"^Lobby Timer {timer_s}$", 15)
+        return played
 
 
 def run_rounds_by_timer(setup: Setup) -> str:
@@ -694,7 +715,7 @@ def main() -> int:
     parser.add_argument("build", type=Path)
     parser.add_argument("game", type=Path)
     parser.add_argument("work", type=Path)
-    parser.add_argument("--runs", default="ABCDEGHIJKLMN")
+    parser.add_argument("--runs", default="ABCDEGHIJKLMNO")
     parser.add_argument("--default-client", type=Path)
     options = parser.parse_args()
     if "F" in options.runs and not options.default_client:
@@ -715,6 +736,7 @@ def main() -> int:
         "L": run_matches_to_kill_limit,
         "M": run_match_on_time,
         "N": run_rounds_by_timer,
+        "O": run_round_by_ready,
     }
     failed = False
     # Three at a time: each run has its own port and folders, and the load

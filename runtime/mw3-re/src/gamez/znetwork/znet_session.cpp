@@ -224,6 +224,18 @@ bool send_dedicated_load_result(uint64_t generation, DedicatedLoadOutcome outcom
   return s.transport->send_load_result(generation, outcome);
 }
 
+DedicatedLobbyState dedicated_lobby_state() {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return {};
+  return s.transport->lobby_state();
+}
+
+bool set_dedicated_ready(bool is_ready) {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return false;
+  return s.transport->set_ready(is_ready);
+}
+
 uint32_t send_dedicated_controls(const DedicatedControls& controls) {
   const Session& s = session();
   if (!is_dedicated_session() || !s.transport) return 0;

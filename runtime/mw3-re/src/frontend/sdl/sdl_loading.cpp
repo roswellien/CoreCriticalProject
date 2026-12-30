@@ -7,6 +7,7 @@
 #include <cstdio>
 
 #include "gamez/znetwork/znet_session.h"
+#include "mech3/dedicated_lobby_view.h"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -160,6 +161,10 @@ void LoadingDisplay::update(const platform::loading::Progress& progress) {
   // Clip long original load messages to the available text area.
   const std::string label = status.substr(0, 39);
   SDL_RenderDebugText(renderer_, 104, 39, label.c_str());
+  // While a dedicated server's round loads: how far the other pilots are.
+  const std::string pilots =
+      mech3::dedicated_load_line(znet::dedicated_round_status().pilot_loads);
+  if (!pilots.empty()) SDL_RenderDebugText(renderer_, 104, 88, pilots.c_str());
   if (progress.percent >= 0) {
     SDL_SetRenderDrawColor(renderer_, 87, 63, 34, 255);
     SDL_FRect bar{104, 72, 312, 3};
