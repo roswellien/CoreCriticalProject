@@ -60,6 +60,9 @@
         <CheckBox x:Name="ChkMissileExhaust" Content="Missile exhaust" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
                   ToolTip="Adds flames and sun-shaded smoke trails to flying missiles. The orange glow they cast on the ground needs Dynamic Lighting." />
         <TextBlock Text="Adds flames and sun-shaded smoke trails to flying missiles. The orange glow they cast on the ground needs Dynamic Lighting. Off keeps the original missile look. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+        <CheckBox x:Name="ChkDaytimeLighting" Content="Daytime Lighting" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
+        <TextBlock Text="Plays every outdoor campaign and Training mission in clear daylight instead of its own time of day, and brightens indoor missions to near daylight. Weather and gameplay stay the same. Needs Dynamic Lighting. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,6" />
+        <TextBlock x:Name="TxtDaytimeLightingStatus" Visibility="Collapsed" FontSize="11" Foreground="#EFA348" TextWrapping="Wrap" Margin="0,0,0,12" />
         <TextBlock Text="Night Visibility:" FontWeight="SemiBold" Margin="0,4,0,6" />
         <ComboBox x:Name="ComboNightVisibility" Margin="0,0,0,6" SelectionChanged="ControlChanged"
                   AutomationProperties.Name="Night Visibility">

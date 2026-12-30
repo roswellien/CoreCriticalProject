@@ -69,14 +69,14 @@ internal static class BenchmarkRunnerChecks
         {
             var settings = new LauncherSettings { FogDistance = fog, DrawDistance = 1600,
                 PomQuality = "high", MechNormalMaps = "ultra", RenderThread = false, Vsync = true,
-                PerformanceMonitor = true, NightVisibility = "high" };
+                PerformanceMonitor = true, NightVisibility = "high", DynamicLighting = true, DaytimeLighting = true };
             var play = NativeGameRunner.PlanningOptionsForSettings(settings, contract, 1600,
                 Array.Empty<string>(), Array.Empty<string>(),
                 Path.Combine(root, "mw3-re/profiles/native-preview/mw3-headlights.txt"), packs);
             var benchmark = BenchmarkRunner.PlanningOptions(settings, contract, packs, root);
             var expected = Mw3ReLaunchRequest.Create(contract,
                 play with { RenderThread = true, Vsync = false, DiskCache = false,
-                    Preview = play.Preview! with { PerformanceMonitor = false, NightVisibility = "off" } },
+                    Preview = play.Preview! with { PerformanceMonitor = false, NightVisibility = "off", DaytimeLighting = false } },
                 root, root, "native-preview");
             var actual = Mw3ReLaunchRequest.Create(contract, benchmark, root, root, "native-preview");
             Check(JsonNode.DeepEquals(JsonNode.Parse(expected), JsonNode.Parse(actual)), "Current request differs from Play");
@@ -89,6 +89,7 @@ internal static class BenchmarkRunnerChecks
             // The request leaves the level out when it is Off and the runtime lacks the feature.
             var nightVisibility = preview["night_visibility"]?.GetValue<string>() ?? "off";
             Check(nightVisibility == "off", "The benchmark would measure the Night Visibility pass");
+            Check(preview["daytime_lighting"]?.GetValue<bool>() != true, "The benchmark would run in Daytime Lighting");
         }
     }
 

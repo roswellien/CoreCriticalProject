@@ -437,7 +437,9 @@ public sealed class NativeGameRunner
                 PerformanceMonitor = settings.PerformanceMonitor,
                 SupportsPerformanceMonitor = contract.SupportsPerformanceMonitor,
                 NightVisibility = settings.NightVisibility,
-                SupportsNightVisibility = contract.SupportsNightVisibility
+                SupportsNightVisibility = contract.SupportsNightVisibility,
+                DaytimeLighting = settings.DaytimeLighting && settings.DynamicLighting,
+                SupportsDaytimeLighting = contract.SupportsDaytimeLighting
             }
         };
     }

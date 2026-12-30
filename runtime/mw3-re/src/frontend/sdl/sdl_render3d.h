@@ -128,6 +128,9 @@ struct CoreCriticalAssets {
   // Ours (#1283): brightens the 3D world for players who struggle with dark
   // scenes: "off", "low", "medium" or "high" (--cc-night-visibility).
   std::string night_visibility = "off";
+  // Ours (#1287): lights every outdoor campaign and Training mission as daytime
+  // and raises interiors to near daylight (--cc-daytime-lighting 1). Needs dynamic lighting; visual only.
+  bool daytime_lighting = false;
   // Ours (#1049): opt-in catalog for enhanced explosions (--cc-enhanced-explosions);
   // nonempty is the sole opt-in, independent of dynamic lighting.
   std::string enhanced_explosions_catalog;
@@ -159,7 +162,7 @@ struct CoreCriticalAssets {
            hemisphere_sky_gain == 1.f && hemisphere_ground_gain == 1.f &&
            !sun_shadows_explicit && !dynamic_lighting_explicit && !water_detail_explicit &&
            !cloud_detail_explicit && !missile_exhaust_explicit && !world_rain_explicit &&
-           !performance_monitor_explicit && night_visibility == "off" &&
+           !performance_monitor_explicit && night_visibility == "off" && !daytime_lighting &&
            enhanced_explosions_catalog.empty() && blast_sheets.empty() && !effect_lights && !fixture_lights &&
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&

@@ -90,10 +90,10 @@ public sealed class BenchmarkRunner
             Path.Combine(dataRoot, "mw3-re/profiles/native-preview/mw3-headlights.txt"),
             NativeGameRunner.SelectUiPacks(activePacks), NativeGameRunner.SelectSkinPacks(activePacks), scenery);
         // The benchmark measures the game itself, so the monitor stays off whatever Play uses (#1262).
-        // Night Visibility stays off too: its extra full-screen pass would make results from
-        // different players impossible to compare (#1283).
+        // Night Visibility and Daytime Lighting stay off too: an extra full-screen pass or different
+        // lighting would make results from different players impossible to compare (#1283, #1287).
         return play with { RenderThread = true, Vsync = false, DiskCache = false,
-            Preview = play.Preview! with { PerformanceMonitor = false, NightVisibility = "off" } };
+            Preview = play.Preview! with { PerformanceMonitor = false, NightVisibility = "off", DaytimeLighting = false } };
     }
 
     public async Task<BenchmarkEvent> RunAsync(string mode, LauncherSettings settings,

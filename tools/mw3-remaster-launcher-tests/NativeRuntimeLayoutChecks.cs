@@ -284,6 +284,7 @@ static class NativeRuntimeLayoutChecks
             CheckMissileExhaustProjection(root, descriptor);
             CheckPerformanceMonitorProjection(root, descriptor);
             CheckNightVisibilityProjection(root, descriptor);
+            CheckDaytimeLightingProjection(root, descriptor);
             CheckOptionalEffectsContractAndProjection(root, descriptor);
             foreach (var hdMovieVersions in new[] { null, new[] { 2 }, new[] { 1 } })
             {
@@ -1321,6 +1322,46 @@ static class NativeRuntimeLayoutChecks
                     if (reported != (enabled && !supported))
                         throw new Exception("A missing performance monitor was not reported to the player.");
                 }
+            }
+        }
+        finally { File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(descriptor)); }
+    }
+
+    /// <summary>
+    /// #1287: Daytime Lighting reaches a runtime that declares it, only with Dynamic Lighting on.
+    /// An older runtime never gets the unknown option, and the launch says why it is missing.
+    /// </summary>
+    private static void CheckDaytimeLightingProjection(string root, JsonObject descriptor)
+    {
+        var descriptorPath = Path.Combine(root, "runtime.json");
+        try
+        {
+            foreach (var supported in new[] { false, true })
+            foreach (var dynamicLighting in new[] { false, true })
+            foreach (var daytime in new[] { false, true })
+            {
+                var candidate = descriptor.DeepClone().AsObject();
+                candidate["capabilities"]!.AsObject().Remove("daytime-lighting");
+                if (supported) candidate["capabilities"]!["daytime-lighting"] = new JsonArray(1);
+                File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(candidate));
+                var contract = Mw3ReRuntimeContract.ReadStructure(root);
+                if (contract.SupportsDaytimeLighting != supported)
+                    throw new Exception("Daytime Lighting capability was not respected.");
+                var settings = new LauncherSettings { DaytimeLighting = daytime, DynamicLighting = dynamicLighting };
+                var options = NativeGameRunner.PlanningOptionsForSettings(settings, contract, 800,
+                    Array.Empty<string>(), Array.Empty<string>(), null);
+                var json = Mw3ReLaunchRequest.Create(contract, options, "D:/Original MW3",
+                    Path.GetFullPath(Path.Combine(root, "..", "daytime-lighting-data")), "daytime-lighting-test");
+                var plan = RunMw3RePlanner(json);
+                var argv = plan["argv"]!.AsArray().Select(value => value!.GetValue<string>()).ToList();
+                var flag = argv.IndexOf("--cc-daytime-lighting");
+                var wanted = daytime && dynamicLighting;
+                if ((flag >= 0) != supported || (supported && argv[flag + 1] != (wanted ? "1" : "0")))
+                    throw new Exception("Daytime Lighting argv did not follow the settings and runtime.");
+                var reported = plan["skipped_features"]!.AsArray()
+                    .Any(item => item!["feature"]!.GetValue<string>() == "daytime_lighting");
+                if (reported != (wanted && !supported))
+                    throw new Exception("A missing Daytime Lighting setting was not reported to the player.");
             }
         }
         finally { File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(descriptor)); }

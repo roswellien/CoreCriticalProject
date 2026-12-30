@@ -8,14 +8,14 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
     bool LoadCache = true, bool Vsync = false, string PomQuality = "off",
     bool UpscaledCutscenes = true, string MechNormalMaps = "light", bool MissileExhaust = true,
     bool EnhancedExplosions = false, bool WorldRain = false, bool CanopyDrops = false,
-    string NightVisibility = "off")
+    string NightVisibility = "off", bool DaytimeLighting = false)
 {
     public static GraphicsPreferences From(LauncherSettings s) => new(s.Width, s.Height,
         s.WindowMode, s.AntiAliasing, s.AnisotropicFiltering, s.DrawDistance,
         s.DynamicLighting, s.Shadows, s.Headlights, s.WaterDetail, s.CloudDetail,
         s.LoadCache, s.Vsync, s.PomQuality, s.UpscaledCutscenes, s.MechNormalMaps,
         s.MissileExhaust, s.EnhancedExplosions, s.WorldRain, s.CanopyDrops,
-        s.NightVisibility);
+        s.NightVisibility, s.DaytimeLighting);
 
     public void Validate()
     {
@@ -52,7 +52,7 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
         s.EnhancedExplosions=EnhancedExplosions;
         s.WorldRain=WorldRain;
         s.CanopyDrops=CanopyDrops;
-        s.NightVisibility=NightVisibility;
+        s.NightVisibility=NightVisibility; s.DaytimeLighting=DaytimeLighting;
         s.LoadCache=LoadCache;
         s.Vsync=Vsync;
         s.UpscaledCutscenes=UpscaledCutscenes;

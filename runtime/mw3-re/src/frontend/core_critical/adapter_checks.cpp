@@ -16,6 +16,7 @@
 #include "gamez/zclass/light.h"
 #include "gamez/zclass/list.h"
 #include "gamez/zclass/object3d.h"
+#include "mech3/arena_setup.h"
 #include "mech3/mech.h"
 #include "gamez/zmodel/gmod_init.h"
 #include "gamez/zmodel/gmod_matl.h"
@@ -5570,6 +5571,35 @@ void check_campaign_lighting_and_policy() {
   const auto daytime = mission_sun_settings(base, resolve_mission_lighting("c3m1"), true, false);
   require(mw34::sun::display_ambient(daytime, true, false).ambient == daytime.ambient * 1.2f,
           "Extra SDR ambient reached a daytime mission");
+  // Daytime Lighting (#1287): outdoor missions borrow the daytime profile, the same
+  // one an arena match's "day" uses. Interiors and maps without a profile do not.
+  for (const auto &time : mech3::arena::kTimesOfDay)
+    if (std::string_view(time.name) == "day")
+      require(time.lighting_mission == mw34::campaign::daytime_lighting_mission,
+              "Arena day and Daytime Lighting use different profiles");
+  for (const std::string id : {"c1m1", "c1m2", "c1m3", "c3m5", "c3m6", "c4m1", "c4m2", "t1m4"}) {
+    require(mw34::campaign::lighting_mission_id(id, "", true) == "c3m1",
+            "Daytime Lighting did not reach an outdoor mission");
+    require(mw34::campaign::lighting_mission_id(id, "", false) == id,
+            "A mission changed lighting with Daytime Lighting off");
+  }
+  for (const std::string id : {"c2m2", "c2m4", ""})
+    require(mw34::campaign::lighting_mission_id(id, "", true) == id,
+            "Daytime Lighting gave an interior or a map without a profile the outdoor daylight");
+  for (const std::string id : {"c2m2", "c2m4"}) {
+    const auto interior = mission_sun_settings(base, resolve_mission_lighting(id), true, false);
+    auto daytime_interior = interior;
+    mw34::campaign::apply_daytime_interior(daytime_interior);
+    const auto own_sdr = mw34::sun::display_ambient(interior, true, false);
+    const auto daytime_sdr = mw34::sun::display_ambient(daytime_interior, true, false);
+    require(daytime_interior.ambient == 1.f && std::abs(daytime_sdr.ambient - 1.2f) < 1e-6f &&
+                daytime_sdr.ambient > own_sdr.ambient,
+            "Daytime Lighting did not raise an interior's fill to near daylight");
+    require(daytime_interior.strength == 0.f && daytime_interior.suppress_sky,
+            "Daytime Lighting let the sun or sky into an interior");
+  }
+  require(mw34::campaign::lighting_mission_id("c1m2", "t1m1", true) == "t1m1",
+          "Daytime Lighting replaced an arena match's own time of day");
   platform::prepared::EnvironmentSelection low_light_pack{};
   low_light_pack.mission_ambient.emplace(
       "c2m4", platform::prepared::MissionAmbientOverride{{.2f, .3f, .4f}, .25f});

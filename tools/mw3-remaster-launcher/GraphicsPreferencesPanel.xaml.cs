@@ -17,6 +17,7 @@ public partial class GraphicsPreferencesPanel : UserControl
     private bool _supportsWorldRain;
     private bool _supportsCanopyDrops;
     private bool _supportsNightVisibility;
+    private bool _supportsDaytimeLighting;
     private bool _hasExplicitRuntimeSupport;
     private string? _runtimeBasePath;
     private string? _runtimeDataRoot;
@@ -30,6 +31,7 @@ public partial class GraphicsPreferencesPanel : UserControl
     public bool SupportsWorldRain => _supportsWorldRain;
     public bool SupportsCanopyDrops => _supportsCanopyDrops;
     public bool SupportsNightVisibility => _supportsNightVisibility;
+    public bool SupportsDaytimeLighting => _supportsDaytimeLighting;
 
     public GraphicsPreferencesPanel()
     {
@@ -157,6 +159,7 @@ public partial class GraphicsPreferencesPanel : UserControl
             ChkEnhancedExplosions.IsChecked = settings.EnhancedExplosions;
             ChkWorldRain.IsChecked = settings.WorldRain;
             ChkCanopyDrops.IsChecked = settings.CanopyDrops;
+            ChkDaytimeLighting.IsChecked = settings.DaytimeLighting;
             Select(ComboNightVisibility,
                 settings.NightVisibility is "low" or "medium" or "high" ? settings.NightVisibility : "off");
             ChkShadows.IsChecked = settings.Shadows;
@@ -191,7 +194,8 @@ public partial class GraphicsPreferencesPanel : UserControl
             ChkVsync.IsChecked == true, Value(ComboPomQuality), ChkUpscaledCutscenes.IsChecked == true,
             Value(ComboMechNormalMaps), ChkMissileExhaust.IsChecked == true,
             ChkEnhancedExplosions.IsChecked == true, ChkWorldRain.IsChecked == true,
-            ChkCanopyDrops.IsChecked == true, Value(ComboNightVisibility));
+            ChkCanopyDrops.IsChecked == true, Value(ComboNightVisibility),
+            ChkDaytimeLighting.IsChecked == true);
         result.Validate();
         return result;
     }
@@ -202,13 +206,15 @@ public partial class GraphicsPreferencesPanel : UserControl
         var rain = runtime?.SupportsWorldRain == true;
         var canopy = runtime?.SupportsCanopyDrops == true;
         var nightVisibility = runtime?.SupportsNightVisibility == true;
+        var daytimeLighting = runtime?.SupportsDaytimeLighting == true;
         var changed = explosions != _supportsEnhancedExplosions ||
             rain != _supportsWorldRain || canopy != _supportsCanopyDrops ||
-            nightVisibility != _supportsNightVisibility;
+            nightVisibility != _supportsNightVisibility || daytimeLighting != _supportsDaytimeLighting;
         _supportsEnhancedExplosions = explosions;
         _supportsWorldRain = rain;
         _supportsCanopyDrops = canopy;
         _supportsNightVisibility = nightVisibility;
+        _supportsDaytimeLighting = daytimeLighting;
         UpdateOptionalEffectsUi();
         if (changed) RuntimeSupportChanged?.Invoke(this, EventArgs.Empty);
     }
@@ -217,7 +223,8 @@ public partial class GraphicsPreferencesPanel : UserControl
     {
         if (ChkEnhancedExplosions == null || ChkWorldRain == null || ChkCanopyDrops == null ||
             TxtEnhancedExplosionsStatus == null || TxtWorldRainStatus == null || TxtCanopyDropsStatus == null ||
-            ComboNightVisibility == null || TxtNightVisibilityStatus == null)
+            ComboNightVisibility == null || TxtNightVisibilityStatus == null ||
+            ChkDaytimeLighting == null || TxtDaytimeLightingStatus == null)
             return;
 
         const string unavailableInRuntime =
@@ -225,6 +232,18 @@ public partial class GraphicsPreferencesPanel : UserControl
         ChkEnhancedExplosions.IsEnabled = _supportsEnhancedExplosions;
         TxtEnhancedExplosionsStatus.Visibility = _supportsEnhancedExplosions ? Visibility.Collapsed : Visibility.Visible;
         TxtEnhancedExplosionsStatus.Text = _supportsEnhancedExplosions ? "" : unavailableInRuntime;
+
+        var dynamicLightingOn = ChkDynamicLighting.IsChecked == true;
+        var daytimeAvailable = _supportsDaytimeLighting && dynamicLightingOn;
+        ChkDaytimeLighting.IsEnabled = daytimeAvailable;
+        TxtDaytimeLightingStatus.Visibility = daytimeAvailable ? Visibility.Collapsed : Visibility.Visible;
+        if (!_supportsDaytimeLighting)
+            TxtDaytimeLightingStatus.Text = unavailableInRuntime;
+        else if (!dynamicLightingOn)
+            TxtDaytimeLightingStatus.Text =
+                "Needs Dynamic Lighting. Your choice is kept. Night Visibility works without it.";
+        else
+            TxtDaytimeLightingStatus.Text = "";
 
         ComboNightVisibility.IsEnabled = _supportsNightVisibility;
         TxtNightVisibilityStatus.Visibility = _supportsNightVisibility ? Visibility.Collapsed : Visibility.Visible;
