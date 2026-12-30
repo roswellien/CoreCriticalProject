@@ -11,6 +11,7 @@
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zutil/zfix.h"
 #include "gamez/zweapon/zweapon.h"
+#include "gamez/zweapon/zwep_presentation.h"
 #include "mech3/shot_presentation.h"
 
 #pragma STDC FP_CONTRACT OFF
@@ -165,12 +166,7 @@ Projectile* pool_take(WeaponDef* def) {
 // Mech3.exe 1.2 @ 0x00584e60: back on the free list, once stopped.
 void pool_release(WeaponDef* def, Projectile* p) {
   if (p->speed > 0.0f) return;
-  if (mech3::shot_presentation::has_observer()) {
-    mech3::shot_presentation::ProjectileRetireEvent ev{};
-    ev.projectile = reinterpret_cast<mech3::shot_presentation::OpaqueHandle>(p);
-    ev.projectile_node = p->node;
-    mech3::shot_presentation::observe_projectile_retire(ev);
-  }
+  observe_projectile_retire(p);
   while (parents(p->node)) remove_child(g_rh.first_parent(p->node), p->node);
   if (Handle m = def->flyout.model) {
     if (!p->model) {
@@ -191,12 +187,6 @@ void pool_release(WeaponDef* def, Projectile* p) {
 
 // Mech3.exe 1.2 @ 0x00584f40
 void kill(WeaponDef* def, Projectile* p) {
-  if (mech3::shot_presentation::has_observer()) {
-    mech3::shot_presentation::ProjectileRetireEvent ev{};
-    ev.projectile = reinterpret_cast<mech3::shot_presentation::OpaqueHandle>(p);
-    ev.projectile_node = p->node;
-    mech3::shot_presentation::observe_projectile_retire(ev);
-  }
   p->speed = 0;
   stop_anim(&p->flyout_anim);
   stop_anim(&p->flyout_attached);
@@ -420,23 +410,7 @@ Projectile* spawn(WeaponDef* def, Handle owner, const uint32_t* zone, const Vec3
   fire.sound_choice = 0;
   fire.animation_choice = 0;
   def->flyout.animation_choice = 0;
-  if (mech3::shot_presentation::has_observer()) {
-    mech3::shot_presentation::ProjectileSpawnEvent ev{};
-    ev.projectile = reinterpret_cast<mech3::shot_presentation::OpaqueHandle>(p);
-    ev.projectile_node = p->node;
-    ev.owner_node = p->owner;
-    ev.weapon_key = def->key;
-    ev.fire_anim_instance = reinterpret_cast<mech3::shot_presentation::OpaqueHandle>(fire_anim);
-    ev.attach_node = used_attach_node;
-    ev.native_start[0] = p->position.x;
-    ev.native_start[1] = p->position.y;
-    ev.native_start[2] = p->position.z;
-    ev.direction[0] = p->direction.x;
-    ev.direction[1] = p->direction.y;
-    ev.direction[2] = p->direction.z;
-    ev.is_instant = (flags & kInstant) != 0;
-    mech3::shot_presentation::observe_projectile_spawn(ev);
-  }
+  observe_projectile_spawn(def, p, fire_anim, used_attach_node);
   return p;
 }
 
@@ -531,37 +505,24 @@ void commit_one(WeaponDef* def, Projectile* p) {
   }
   p->age = hit_state().dt + p->age;
   set_translation(p->node, p->position);
-  if (mech3::shot_presentation::has_observer()) {
-    mech3::shot_presentation::ProjectileCommitEvent ev{};
-    ev.projectile = reinterpret_cast<mech3::shot_presentation::OpaqueHandle>(p);
-    ev.projectile_node = p->node;
-    ev.segment_start[0] = p->position.x;
-    ev.segment_start[1] = p->position.y;
-    ev.segment_start[2] = p->position.z;
-    ev.segment_end[0] = p->next_position.x;
-    ev.segment_end[1] = p->next_position.y;
-    ev.segment_end[2] = p->next_position.z;
-    mech3::shot_presentation::observe_projectile_commit(ev);
-  }
+  observe_projectile_commit(p);
   p->position = p->next_position;
 }
 
 // Mech3.exe 1.2 @ 0x00586600: a dead shot back to the pool. A TETHER_GUIDED
 // shot is not returned: its slot is lost for the mission (docs/weapons.md).
 void retire(WeaponDef* def, Projectile* p) {
-  if (mech3::shot_presentation::has_observer()) {
-    mech3::shot_presentation::ProjectileRetireEvent ev{};
-    ev.projectile = reinterpret_cast<mech3::shot_presentation::OpaqueHandle>(p);
-    ev.projectile_node = p->node;
-    mech3::shot_presentation::observe_projectile_retire(ev);
-  }
   p->speed = 0;
   p->state = 1;
   stop_anim(&p->flyout_anim);
   stop_anim(&p->flyout_attached);
   remove_child(state().world, p->node);
-  if (!(def->flags & kTetherGuided)) pool_release(def, p);
-  else p->owner = nullptr;
+  if (!(def->flags & kTetherGuided)) {
+    pool_release(def, p);
+  } else {
+    p->owner = nullptr;
+    observe_projectile_retire(p);
+  }
 }
 
 // Mech3.exe 1.2 @ 0x00585900: a locked shot turns toward its target, at most

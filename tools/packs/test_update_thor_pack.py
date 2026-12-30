@@ -21,6 +21,7 @@ for _dir in (str(SCRIPT_DIR), str(LAUNCHER_DIR)):
 
 import prepared_mech_packs as pmp  # noqa: E402
 import surface_materials as sm  # noqa: E402
+import thor_pack_files as tpf  # noqa: E402
 import update_thor_pack as utp  # noqa: E402
 
 _DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
@@ -773,7 +774,7 @@ class UpdateThorPackTests(unittest.TestCase):
             fixture = _SyntheticFixture(Path(tmp))
             with fixture.baseline_patches():
                 with mock.patch.object(
-                    utp.shutil,
+                    tpf.shutil,
                     "disk_usage",
                     return_value=_DiskUsage(total=1024, used=1000, free=24),
                 ):
@@ -792,7 +793,7 @@ class UpdateThorPackTests(unittest.TestCase):
                 return path.absolute() == flagged
 
             with fixture.baseline_patches():
-                with mock.patch.object(utp, "_is_reparse_point", side_effect=fake_reparse):
+                with mock.patch.object(tpf, "_is_reparse_point", side_effect=fake_reparse):
                     with self.assertRaisesRegex(ValueError, "Links and reparse points"):
                         utp.update_thor_pack(
                             fixture.source_dir, fixture.fit_dir, fixture.output_dir

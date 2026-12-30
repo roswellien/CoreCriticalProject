@@ -150,6 +150,7 @@ class RecordingObserver final : public mech3::shot_presentation::Observer {
   int resets = 0;
   mech3::shot_presentation::ProjectileSpawnEvent last_spawn{};
   mech3::shot_presentation::ProjectileCommitEvent last_commit{};
+  mech3::shot_presentation::ProjectileRetireEvent last_retire{};
   mech3::shot_presentation::AnimTranslateEvent last_translate{};
 
   void on_fire_begin(const mech3::shot_presentation::FireContext&) noexcept override { ++fire_begins; }
@@ -163,7 +164,10 @@ class RecordingObserver final : public mech3::shot_presentation::Observer {
     ++commits;
     last_commit = ev;
   }
-  void on_projectile_retire(const mech3::shot_presentation::ProjectileRetireEvent&) noexcept override { ++retires; }
+  void on_projectile_retire(const mech3::shot_presentation::ProjectileRetireEvent& ev) noexcept override {
+    ++retires;
+    last_retire = ev;
+  }
   void on_anim_translate(const mech3::shot_presentation::AnimTranslateEvent& ev) noexcept override {
     ++translates;
     last_translate = ev;
@@ -400,7 +404,70 @@ TEST(thor_shot_projectile_lifecycle_and_step_equivalence) {
   EXPECT(recorder.spawns == 1);
   EXPECT(recorder.last_spawn.fire_anim_instance != 0);
   EXPECT(recorder.commits == 2);
-  EXPECT(recorder.retires >= 1);
+  EXPECT(recorder.retires == 1);
+}
+
+TEST(thor_shot_retire_paths_emit_once) {
+  const auto saved_hooks = zwep::run_hooks();
+  auto* const saved_free_list = zwep::state().free_list;
+  zwep::run_hooks() = zwep::RunHooks{};
+
+  NodePtr proj_node(zcls::object3d_create());
+  EXPECT(proj_node != nullptr);
+  zcls::node_set_name(proj_node.get(), "Projectile_164");
+
+  RecordingObserver recorder;
+  mech3::shot_presentation::ScopedObserver guard(&recorder);
+
+  zwep::WeaponDef def{};
+  zwep::Projectile slot{};
+  slot.node = proj_node.get();
+  const auto expected_handle = reinterpret_cast<mech3::shot_presentation::OpaqueHandle>(&slot);
+
+  // Moving projectile is not released by pool_release and must not emit retire.
+  slot.speed = 50.0f;
+  zwep::pool_release(&def, &slot);
+  EXPECT(recorder.retires == 0);
+  EXPECT(zwep::state().free_list == saved_free_list);
+
+  // Stopped projectile released directly emits exactly one retire.
+  slot.speed = 0.0f;
+  zwep::pool_release(&def, &slot);
+  EXPECT(recorder.retires == 1);
+  EXPECT(recorder.last_retire.projectile == expected_handle);
+  EXPECT(recorder.last_retire.projectile_node == proj_node.get());
+  EXPECT(zwep::state().free_list == &slot);
+
+  // Direct kill() sets speed to 0 and delegates to pool_release: still exactly one retire.
+  zwep::state().free_list = saved_free_list;
+  recorder.retires = 0;
+  recorder.last_retire = {};
+  slot.speed = 120.0f;
+  zwep::kill(&def, &slot);
+  EXPECT(recorder.retires == 1);
+  EXPECT(recorder.last_retire.projectile == expected_handle);
+  EXPECT(recorder.last_retire.projectile_node == proj_node.get());
+  EXPECT(slot.speed == 0.0f);
+  EXPECT(zwep::state().free_list == &slot);
+
+  // Tether-guided retire() does not release to pool, but emits one retire on the tether path.
+  zwep::state().free_list = saved_free_list;
+  recorder.retires = 0;
+  recorder.last_retire = {};
+  int fake_owner = 0;
+  def.flags = zwep::kTetherGuided;
+  slot.owner = &fake_owner;
+  slot.speed = 80.0f;
+  zwep::retire(&def, &slot);
+  EXPECT(recorder.retires == 1);
+  EXPECT(recorder.last_retire.projectile == expected_handle);
+  EXPECT(recorder.last_retire.projectile_node == proj_node.get());
+  EXPECT(slot.speed == 0.0f);
+  EXPECT(slot.owner == nullptr);
+  EXPECT(zwep::state().free_list == saved_free_list);
+
+  zwep::state().free_list = saved_free_list;
+  zwep::run_hooks() = saved_hooks;
 }
 
 TEST(thor_shot_ev_object_translate_observation) {

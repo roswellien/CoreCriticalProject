@@ -660,7 +660,9 @@ def _model_pack_arguments(root, taken=None, replacement_profiles=None, *, host_c
     )
     if requires_thor_socket or has_thor_socket_decl or needs_replacement_pin:
         pins = manifest.get("files")
-        pin = pins.get(registry_name, {}) if isinstance(pins, dict) else {}
+        pin = pins.get(registry_name) if isinstance(pins, dict) else None
+        if type(pin) is not dict:
+            raise ValueError(f"Pack registry fails integrity check: {registry_path}")
         registry = _read_pack_json(registry_path, pin)
     thor_validator = None
     thor_pack_root = None

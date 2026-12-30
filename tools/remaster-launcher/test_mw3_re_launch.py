@@ -2162,6 +2162,15 @@ class NativePreviewPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "integrity"):
             plan_pack(bad_pin)
 
+        # Null registry pin must not bypass integrity verification.
+        null_pin, _, _ = self._thor_socket_pack("thor-null-pin")
+        null_manifest_path = Path(null_pin) / "pack.json"
+        null_manifest = json.loads(null_manifest_path.read_text(encoding="utf-8"))
+        null_manifest["files"]["models/models.json"] = None
+        null_manifest_path.write_text(json.dumps(null_manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "integrity"):
+            plan_pack(null_pin)
+
         # Missing LOD1.
         missing_lod1, _, _ = self._thor_socket_pack("thor-no-lod1", omit_lod1=True)
         with self.assertRaisesRegex(ValueError, "LOD"):
