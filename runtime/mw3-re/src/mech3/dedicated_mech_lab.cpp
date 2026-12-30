@@ -121,6 +121,7 @@ bool can_open_dedicated_lab() {
 }
 
 void begin_dedicated_lab(MultiplayerGame& game, const DedicatedMechRules& rules) {
+  g_lab.reset();  // first, because there may be only one LabWeaponData at a time
   g_lab = std::make_unique<Lab>();
   g_lab->rules = rules;
   g_lab->slot = &game.slot;

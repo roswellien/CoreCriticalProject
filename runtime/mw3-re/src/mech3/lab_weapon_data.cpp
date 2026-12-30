@@ -37,16 +37,20 @@ WeaponLabs read_weapon_labs() {
   // A list's first item is its size, itself included. Then a name and a body in turn.
   const int32_t size = weapons != nullptr && weapons->type == zrdr::List ? weapons->list[0].i : 0;
   for (int32_t i = 1; i + 1 < size; i += 2) {
+    const char* name = weapons->list[i].s;
+    // Found by name as zwep::init does it, so that a repeated name means the same here.
+    zrdr::Node* body = zrdr::find(weapons, name);
+    if (body == nullptr) continue;
     zwep::WeaponDef definition;
-    definition.name = weapons->list[i].s;
-    const WeaponType type(&weapons->list[i + 1], &definition);
+    definition.name = name;
+    const WeaponType type(body, &definition);
     WeaponLab lab{};
     for (int32_t tech = 0; tech < 2; ++tech) {
       lab.weight[tech] = type.lab[tech].tons;
       lab.slots[tech] = type.lab[tech].slots;
     }
     lab.ammo_weight = type.tons_per_round;
-    labs[weapons->list[i].s] = lab;
+    labs[name] = lab;
   }
   zrdr::free_node(tree);
   return labs;

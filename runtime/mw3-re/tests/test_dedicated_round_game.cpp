@@ -402,6 +402,7 @@ TEST(dedicated_round_game_lab_saves_a_variant) {
     lab.open();
   });
   game.then("lab", lab.is_open(), [&] {
+    EXPECT(mech3::weapon_weight(0, mech3::kInnerSphere) > 0.0f);  // before any map was loaded
     change_and_save();
     server.begin(1);  // while the copy still waits for its name
   });
