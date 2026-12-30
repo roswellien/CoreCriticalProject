@@ -1380,6 +1380,31 @@ void check_terrain_surface_normals(SDL_Window *window,
           "authenticated update accepted");
   require(pixels == normal_pixels, "pixels equal normal_pixels");
 
+  // #1277: the terrain texture and its normal map are no longer kept as full
+  // copies in RAM. When the card frees them (#496) they must still come back
+  // the same: first from the normal map's page, then from the copy kept once
+  // the card has lost it. They are compared with the first picture: a fresh image
+  // is stored at 16 bits again, as it was then, and some cards draw 16-bit and
+  // 32-bit storage one level apart.
+  for (unsigned loss = 0; loss < 2; ++loss) {
+    std::vector<uint32_t> ignored;
+    for (unsigned blank_frame = 0; blank_frame < 2; ++blank_frame) {
+      renderer->clear(true, 0, 0, 0);
+      quad(*renderer, 0, 64, .5f, 0xffffffff);
+      require(renderer->read_back(&ignored, &width, &height),
+              "Could not read back a frame without the terrain texture");
+    }
+    cc_mw3_re::testing::free_unused_textures(*renderer, 0);
+    require(!cc_mw3_re::testing::is_texture_gpu_resident(*renderer, tex),
+            "The unused terrain texture was not freed from the card");
+    const auto draws_before_loss = renderer->asset_statistics().normal_draws;
+    renderer->clear(true, 0, 0, 0);
+    quad(*renderer, 0, 64, .5f, 0xffffffff, state);
+    require(renderer->read_back(&pixels, &width, &height) && pixels == normal_pixels &&
+                renderer->asset_statistics().normal_draws > draws_before_loss,
+            "A terrain texture and normal map the card freed did not come back the same");
+  }
+
   stats = renderer->asset_statistics();
 
   // Verify reset_scene_resources invalidates epoch and stale texture slot
@@ -3042,6 +3067,11 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
                 mixed_resources.textures.size() == 1 &&
                 mixed_resources.normals.size() == 1,
             "Mixed-bone geometry warmup changed authored image selection");
+    // #1277: models that name the same files share one decoded copy, as a mech's
+    // near and distant models do.
+    require(mixed_resources.textures == authored_exact.textures &&
+                mixed_resources.normals == authored_exact.normals,
+            "Two models naming the same files decoded their own copies");
 
     const auto other_fallback =
         selection_models.resources_for_assets({"mech_other.flt"});
