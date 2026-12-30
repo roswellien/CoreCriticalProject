@@ -21,6 +21,7 @@ import release_retention as policy
 import retention_listings as listings
 import retention_storage as storage
 import reconcile_playtest as driver
+import validate_asset_promotion as promotion
 
 NOW = dt.datetime(2026, 12, 30, tzinfo=dt.timezone.utc)
 SHA = "a" * 64
@@ -45,7 +46,7 @@ def cat(name, artifacts, days=1):
 
 
 class RetentionPolicyTests(unittest.TestCase):
-    def test_newest_asset_and_two_distinct_runtime_versions(self):
+    def test_newest_asset_and_runtime_with_valid_older_references(self):
         latest = pack((1, 10, 0), "packs/new/texture.mw3pack", 3)
         previous = pack((1, 9, 0), "packs/old/texture.mw3pack", 2)
         archived = pack((1, 9, 0), "packs/old-store/texture.mw3pack", 2)
@@ -58,16 +59,17 @@ class RetentionPolicyTests(unittest.TestCase):
         history = [cat("valid", [previous, release_old]), cat("expired", [archived, release_previous], -1)]
         decision = policy.classify(inventory, live, history, [], [], NOW, True)
         self.assertEqual(decision.visible, {latest.key, release_now.key})
-        self.assertIn(release_previous.key, decision.keep)
+        self.assertNotIn(release_previous.key, decision.keep)
         self.assertIn(release_old.key, decision.keep)
         self.assertIn(previous.key, decision.keep)
         self.assertIn("setup/README.html", decision.keep)
-        self.assertEqual({x.key for x in decision.archive}, {previous.key, archived.key})
-        self.assertEqual({x.key for x in decision.retire}, {archived.key})
+        self.assertEqual({x.key for x in decision.archive},
+                         {previous.key, archived.key, release_previous.key, release_old.key})
+        self.assertEqual({x.key for x in decision.retire}, {archived.key, release_previous.key})
         unpinned = policy.classify(inventory, live, [cat("expired", [previous, archived,
                                     release_old, release_previous], -1)], [], [], NOW, True)
         self.assertEqual({x.key for x in unpinned.retire}, {previous.key, archived.key,
-                                                           release_old.key})
+                                                           release_old.key, release_previous.key})
 
     def test_missing_evidence_never_retires_anything(self):
         previous = pack((1, 0, 0), "packs/old/texture.mw3pack")
@@ -87,14 +89,28 @@ class RetentionPolicyTests(unittest.TestCase):
             policy.classify([obj(a.key), obj(b.key)], [cat("live", [a])],
                             [cat("history", [b], -1)], [], [], NOW, True)
 
-    def test_runtime_missing_second_version_retains_available_previous(self):
+    def test_runtime_missing_previous_version_does_not_keep_older_unpinned_release(self):
         current = runtime((1, 0, 76), "online-updates/launcher/1.0.76/1.0.76.zip")
         missing = runtime((1, 0, 75), "online-updates/launcher/1.0.75/1.0.75.zip")
         previous = runtime((1, 0, 74), "online-updates/launcher/1.0.74/1.0.74.zip")
         result = policy.classify([obj(current.key), obj(previous.key)], [cat("live", [current])],
                                  [cat("expired", [missing, previous], -1)],
                                  [], [], NOW, True)
-        self.assertIn(previous.key, result.keep)
+        self.assertIn(previous.key, {item.key for item in result.retire})
+        self.assertIn(previous.key, {item.key for item in result.archive})
+
+    def test_legacy_current_family_and_current_manual_roles_retained(self):
+        active = runtime((1,0,76), "online-updates/current/1.0.76.zip")
+        companion = runtime((1,0,76), "installers/current/setup.exe", "installer")
+        legacy = dataclasses.replace(runtime((1,0,48), "online-updates/legacy/1.0.48.zip"),
+                                     family=("release", "mw3", "windows", "x64"))
+        old = runtime((1,0,75), "installers/old/setup.exe", "installer")
+        result = policy.classify([obj(x.key) for x in (active, companion, legacy, old)],
+                                 [cat("current", [active, legacy])], [],
+                                 [companion, old], [], NOW, True)
+        self.assertEqual(result.keep, {active.key, companion.key, legacy.key})
+        self.assertEqual({x.key for x in result.retire}, {old.key})
+        self.assertEqual({x.key for x in result.archive}, {old.key})
 
     def test_unknown_and_ambiguous_pack_encodings_are_not_deleted(self):
         a = pack((1, 0, 0), "packs/a/x.mw3pack")
@@ -298,13 +314,19 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(client.data[storage.LOCK_KEY], b"new owner")
 
     def test_retirement_requires_verified_archive_and_fresh_reference(self):
+        for family, key, role in ((("pack", "x"), "packs/old/x.mw3pack", "pack"),
+                                  (("release", "corecritical", "windows", "x64"),
+                                   "online-updates/old/1.0.74.zip", "payload")):
+            with self.subTest(family=family):
+                self.check_retirement_requires_archive(family, key, role)
+
+    def check_retirement_requires_archive(self, family, key, role):
         client = FakeStorage()
-        key = "packs/old/x.mw3pack"
         data = b"0123456789"
         client.data[key] = data
         original = storage.head(client, key)
         item = policy.Artifact(key, len(data), hashlib.sha256(data).hexdigest(),
-                               ("pack","x"), (1,0,0), "pack", 1)
+                               family, (1,0,0), role, 1)
         decision = policy.Decision(frozenset(), frozenset({key}), frozenset(),
                                    (original,), (original,), 0, len(data), "fixture")
         class Archive:
@@ -313,7 +335,7 @@ class StorageTests(unittest.TestCase):
 
         with self.assertRaises(policy.RetentionError):
             storage.retire_objects(client, decision, {key:item}, Archive(),
-                                   lambda:decision, lambda:None, [])
+                                   lambda:decision, lambda:None)
         self.assertIn(key,client.data)
 
         class Verified:
@@ -323,10 +345,10 @@ class StorageTests(unittest.TestCase):
         retained = dataclasses.replace(decision, retire=(), keep=frozenset({key}))
         snapshots = iter((decision, retained))
         self.assertEqual(storage.retire_objects(client, decision, {key:item}, Verified(),
-                                               lambda:next(snapshots), lambda:None, []), ())
+                                               lambda:next(snapshots), lambda:None), ())
         self.assertIn(key,client.data)
         self.assertEqual(storage.retire_objects(client, decision, {key:item}, Verified(),
-                                               lambda:decision, lambda:None, []),(key,))
+                                               lambda:decision, lambda:None),(key,))
         self.assertNotIn(key,client.data)
 
     def test_archive_path_and_receipt_validation(self):
@@ -371,12 +393,68 @@ class StorageTests(unittest.TestCase):
         self.assertFalse(any("mv -n" in command for command in commands))
         self.assertIn(item.key, client.data)
 
+    def test_family_archive_routes_and_checks_exact_artifact(self):
+        assets, releases = mock.Mock(), mock.Mock()
+        archive = storage.FamilyArchive(assets, releases)
+        a = pack((1,0,0), "packs/old/x.mw3pack")
+        r = runtime((1,0,74), "online-updates/old/1.0.74.zip")
+        for item, adapter in ((a, assets), (r, releases)):
+            original = obj(item.key)
+            archive.ensure(None, original, item)
+            archive.verify(original, item)
+            adapter.ensure.assert_called_once_with(None, original, item)
+            adapter.verify.assert_called_once_with(original, item)
+
+
+class AssetPromotionTests(unittest.TestCase):
+    @staticmethod
+    def document(sequence, issued, days):
+        filename = "texture.mw3pack"
+        return {"schema_version":1, "type":"corecritical-asset-pack-catalog-v1",
+                "channel":"playtest", "sequence":sequence,
+                "issued_utc":issued.isoformat(),
+                "expires_utc":(issued + dt.timedelta(days=days)).isoformat(),
+                "packs":[{"id":"texture", "version":"1.2.3", "archive":{
+                    "url":f"https://{policy.ASSET_HOST}/packs/new/{filename}",
+                    "filename":filename, "bytes":10, "sha256":SHA}}]}
+
+    def check(self, new, old, same=False):
+        candidate, live = b"new", b"old"
+        if same:
+            candidate = live
+        with mock.patch.object(policy, "verified_payload", side_effect=[old, new]):
+            promotion.validate_candidate(candidate, live, NOW)
+
+    def test_new_candidate_lifetime_and_sequence(self):
+        old = self.document(1, NOW-dt.timedelta(days=3), 30)
+        self.check(old, old, same=True)
+        self.check(self.document(2, NOW, 7), old)
+        for candidate in (self.document(2, NOW, 8), self.document(1, NOW, 7),
+                          self.document(2, NOW-dt.timedelta(days=2), 7),
+                          self.document(2, NOW+dt.timedelta(hours=1), 7)):
+            with self.subTest(candidate=candidate), self.assertRaises(policy.RetentionError):
+                self.check(candidate, old)
+
+    def test_refresh_expired_catalog_with_identical_archive_hash(self):
+        old = self.document(1, NOW-dt.timedelta(days=8), 7)
+        fresh = self.document(2, NOW, 7)
+        with self.assertRaises(policy.RetentionError):
+            self.check(old, old, same=True)
+        self.check(fresh, old)
+        self.assertEqual(fresh["packs"][0]["archive"], old["packs"][0]["archive"])
+
+    def test_signature_failure_blocks_before_candidate_validation(self):
+        with mock.patch.object(policy, "verified_payload", side_effect=policy.RetentionError("bad signature")):
+            with self.assertRaises(policy.RetentionError):
+                promotion.validate_candidate(b"new", b"old", NOW)
+
+
 class DriverTests(unittest.TestCase):
     def test_dry_run_by_default_and_uncoordinated_apply_refused(self):
         configuration = {"schema_version":1,
                          "endpoint":"https://"+"a"*32+".r2.cloudflarestorage.com",
                          "routes":{}, "artifacts":[], "archive_host":"hel",
-                         "archive_root":"/archive", "all_publishers_coordinated":False}
+                         "asset_archive_root":"/assets", "release_archive_root":"/releases", "all_publishers_coordinated":False}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/"private.json"
             path.write_text(json.dumps(configuration))
@@ -410,7 +488,7 @@ class PublicationWrapperTests(unittest.TestCase):
         config = {"schema_version":1,
                   "endpoint":"https://"+"a"*32+".r2.cloudflarestorage.com",
                   "routes":{}, "artifacts":[], "archive_host":"hel",
-                  "archive_root":"/archive", "all_publishers_coordinated":True}
+                  "asset_archive_root":"/assets", "release_archive_root":"/releases", "all_publishers_coordinated":True}
         events = []
 
         class FakeLock:
@@ -430,11 +508,11 @@ class PublicationWrapperTests(unittest.TestCase):
             path.write_text(json.dumps(config))
             def publish(command, check):
                 events.append("publish")
-                new_config = dict(config, recoverable_runtime_keys=["online-updates/old/old.zip"])
+                new_config = dict(config, rollback_keys=["online-updates/old/old.zip"])
                 path.write_text(json.dumps(new_config))
             def reconcile(client, updated, lock):
                 lock()
-                self.assertEqual(updated["recoverable_runtime_keys"],
+                self.assertEqual(updated["rollback_keys"],
                                  ["online-updates/old/old.zip"])
                 events.append("reconcile")
 

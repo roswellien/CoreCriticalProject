@@ -234,8 +234,11 @@ def reconcile(client: Any, config: dict, assert_lock: Any) -> None:
     listings.publish_listings(client, planned, assert_lock)
     current = reader.read()
     verify_visible(current)
-    archive = storage.SshArchive(config["archive_host"], config["archive_root"],
-                                 config.get("archive_indexes", []))
+    archive = storage.FamilyArchive(
+        storage.SshArchive(config["archive_host"], config["asset_archive_root"],
+                           config.get("asset_archive_indexes", [])),
+        storage.SshArchive(config["archive_host"], config["release_archive_root"],
+                           config.get("release_archive_indexes", [])))
     for item in current.decision.archive:
         assert_lock()
         archive.ensure(client, item, current.artifacts[item.key])
@@ -251,8 +254,7 @@ def reconcile(client: Any, config: dict, assert_lock: Any) -> None:
 
     current = reader.read()
     removed = storage.retire_objects(client, current.decision, current.artifacts, archive,
-                                     refresh, assert_lock,
-                                     config.get("recoverable_runtime_keys", []))
+                                     refresh, assert_lock)
     after = reader.read()
     print(json.dumps({"mode":"applied", "removed":list(removed),
                       "before_bytes":before.decision.total_bytes,
@@ -265,8 +267,8 @@ def load_configuration(path: Path) -> dict:
     configuration = policy.strict_json(path.read_bytes())
     policy.require(isinstance(configuration, dict), "Configuration is not an object")
     required = {"schema_version", "endpoint", "routes", "artifacts",
-                "archive_host", "archive_root", "all_publishers_coordinated"}
-    optional = {"rollback_keys", "recoverable_runtime_keys", "bundled_native_receipt", "archive_indexes", "canonical_pack_keys"}
+                "archive_host", "asset_archive_root", "release_archive_root", "all_publishers_coordinated"}
+    optional = {"rollback_keys", "bundled_native_receipt", "asset_archive_indexes", "release_archive_indexes", "canonical_pack_keys"}
     policy.require(required <= set(configuration) <= required | optional and
                    configuration["schema_version"] == 1, "Unknown configuration schema")
     policy.require(bool(re.fullmatch(r"https://[a-f0-9]{32}\.r2\.cloudflarestorage\.com",
@@ -275,6 +277,11 @@ def load_configuration(path: Path) -> dict:
                    isinstance(configuration["artifacts"], list) and
                    type(configuration["all_publishers_coordinated"]) is bool,
                    "Invalid retention configuration fields")
+    roots = (configuration["asset_archive_root"], configuration["release_archive_root"])
+    policy.require(all(isinstance(root, str) for root in roots)
+                   and roots[0] != roots[1]
+                   and not any(a.startswith(b + "/") for a, b in (roots, roots[::-1])),
+                   "Asset and release archive roots must be distinct, non-overlapping directories")
     return configuration
 
 
@@ -305,8 +312,8 @@ def main(argv: list[str] | None = None) -> int:
                 # Maintainer chose the command explicitly; never evaluate catalog text.
                 subprocess.run(args.publish_command, check=True)
                 updated = load_configuration(args.config)
-                for field in ("endpoint", "archive_host", "archive_root",
-                              "all_publishers_coordinated"):
+                for field in ("endpoint", "archive_host", "asset_archive_root",
+                              "release_archive_root", "all_publishers_coordinated"):
                     policy.require(updated[field] == configuration[field],
                                    "Publication changed retention authority")
                 configuration = updated

@@ -241,7 +241,7 @@ For an MW3-RE runtime-only update with no new launcher or installer:
    Then extend the existing Worker's `PUBLIC_OBJECTS` allowlist with the new
    update metadata/package paths and exact byte counts from `publication.json`,
    retaining every existing entry. In the Cloudflare dashboard, open Workers &
-   Pages → `core-critical-updates` → Settings → Variables and Secrets. Copy the
+   Pages â†’ `core-critical-updates` â†’ Settings â†’ Variables and Secrets. Copy the
    current `PUBLIC_OBJECTS` JSON object, add one entry for each new object
    listed in `publication.json` using `public_path` as the property name and
    `key` and `bytes` as the value, then save and deploy. Keep the `UPDATES` R2
@@ -304,10 +304,11 @@ For an MW3-RE runtime-only update with no new launcher or installer:
 
 Owner policy (#1278): the protected playtest page lists the newest promoted
 release per supported product/platform and newest approved pack per pack ID.
-R2 keeps the newest and one previous launcher/runtime release and only the
-newest asset pack per ID, except artifacts still required by current or
+R2 keeps only the newest launcher/runtime release per shipping product/platform
+and newest asset pack per ID, except artifacts still required by current or
 unexpired signed catalogs, rollback/dependency references or listings. Keep
-superseded asset packs on the private maintainer-configured HEL archive with
+superseded asset packs and launcher/runtime artifacts in separate private
+maintainer-configured HEL archives with
 their original object keys and independently verified SHA-256 receipts. The
 10 GB budget is a target; never break signed downloads to meet it.
 
@@ -343,8 +344,11 @@ the publish steps are in
 [`tools/asset-catalog-service/README.md`](../tools/asset-catalog-service/README.md).
 Upload each new archive to a new `packs/<release>/` folder in
 `core-critical-playtests`, point the catalog entry's `archive.url` at the
-Worker, then re-sign and promote the catalog. Never promote a catalog whose
-entries need a newer runtime before that runtime update is live.
+Worker, then re-sign and promote the catalog. Newly issued asset catalogs must expire within seven days of issuance; refresh
+an unchanged catalog with a higher sequence before expiration using the existing
+approved signing process. Existing signed catalogs retain their original expiry.
+Never promote a catalog whose entries need a newer runtime before that runtime
+update is live.
 
 ## Website deployment
 

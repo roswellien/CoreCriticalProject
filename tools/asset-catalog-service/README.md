@@ -106,7 +106,11 @@ maintainer's authenticated Wrangler session and a private staging folder
 outside Git.
 
 1. **Stage.** Make a folder outside Git with `worker.mjs`,
-   `approved-packs.json`, `mech_release.py`, this `wrangler.json` (add the
+   `approved-packs.json`, `mech_release.py`, `validate_asset_promotion.py`,
+   `release_retention.py`, `reconcile_playtest.py`, `retention_listings.py`,
+   `retention_storage.py`, exact repository `tools/github/verify_discord_release_catalog.ps1`
+   and `tools/mw3-remaster-launcher/update-trust.json` copied beside the scripts,
+   and this `wrangler.json` (add the
    account's `account_id`, keeping `routes`, `run_worker_first: true`, and the
    `build.command` hook intact), and `assets/` holding the current live
    `assets/_headers` and `assets/channels/playtest/catalog.json`. Check that the
@@ -143,7 +147,7 @@ outside Git.
    is except `archive.url`, which changes host to
    `core-critical-asset-catalog.jcblackwell84.workers.dev`. Keep the same path,
    so the filename, byte count and SHA-256 stay the same. Use a new, higher
-   `sequence`, a fresh `issued_utc` and an `expires_utc` no more than 31 days
+   `sequence`, a fresh `issued_utc` and an `expires_utc` no more than seven days
    later, and sign with the installed trusted key. Verify the signature against
    the shipped `update-trust.json`. Run the launcher acceptance probe against
    the released launcher, the same way the 1.3.0 environment pack staging did:
@@ -151,7 +155,17 @@ outside Git.
 
 5. **Promote the catalog.** Put the signed file at
    `assets/channels/playtest/catalog.json` in the staging folder, run the dry
-   run again, then deploy. Read the live catalog back and compare its SHA-256.
+   run again, then deploy. The build command verifies both signatures against
+   the shipped trust, compares the actual live sequence and enforces seven days
+   for a newly issued catalog. A byte-identical still-valid legacy envelope is
+   allowed until its original expiry. Read the live catalog back and compare
+   its SHA-256. Before any quiet week crosses the expiry, the maintainer must
+   refresh the unchanged entries using the existing approved signing and
+   deployment workflow (start at least 48 hours before expiry). Use the next
+   higher sequence and identical archive hashes/URLs. An hourly retention
+   warning at 48 hours is a backstop, not automatic signing. Downloads started
+   near expiry may need a fresh catalog before installation; do not revoke an
+   already signed catalog or remove its referenced archives early.
 
 6. **Roll back** with `npx wrangler@4.151.0 rollback <previous-version-id>` if
    any check fails. Archives are immutable: never overwrite an existing R2 key
@@ -170,7 +184,8 @@ must contain schema_version 1, the exact authorized R2 S3 HTTPS account endpoint
 routes (verified public URL to exact R2 object-key mapping from publication
 receipts/Worker configuration), artifacts (verified publication receipts for
 manual installer/update and optional pack rows), archive_host (existing SSH
-alias), archive_root (existing absolute private mode-0700 directory), and
+alias), asset_archive_root and release_archive_root (distinct existing absolute
+private mode-0700 directories), and
 all_publishers_coordinated (false until every writer participates in the
 shared lock). No credential belongs in this file. Each artifact receipt is
 an object with key, bytes, sha256, etag (unquoted), modified (timestamp),
@@ -178,9 +193,8 @@ family (["pack", canonical_pack_id] or ["release", product, os, architecture]),
 version (numeric three-part version, optionally -preview), role (pack,
 metadata, payload, installer, manual, instructions, checksums), and sequence
 (positive verified promotion sequence). Optional rollback_keys are explicit
-additional exact keys; recoverable_runtime_keys identify older runtime/launcher
-artifacts backed by maintainer-verified recovery evidence. archive_indexes is
-a list of root-relative historical HEL archive receipt files; exact original
+additional exact keys. asset_archive_indexes and release_archive_indexes are
+lists of root-relative historical HEL archive receipt files; exact original
 key, size, ETag, expected SHA and verified destination readback are required
 before adopting an existing archive copy. canonical_pack_keys selects the
 exact reviewed current encoding for a manually promoted pack when more than
@@ -215,7 +229,7 @@ The driver automatically reconciles after the command succeeds. It performs a
 scoped conditional create/write/delete scratch probe, acquires the shared
 publication lock, runs the selected publisher without shell evaluation, then
 re-reads evidence, reconciles the six protected listing objects with IfMatch
-and exact readback, archives superseded pack bytes to HEL, verifies served
+and exact readback, archives all superseded asset and release bytes to their separate HEL roots, verifies served
 listings and exact still-eligible objects under the lock, and conditionally
 deletes only those objects. A separate invocation with --apply and no publish
 command retries a deferred cleanup. Never pass --apply when the publisher

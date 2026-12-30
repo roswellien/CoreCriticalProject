@@ -227,7 +227,7 @@ class SshArchive:
                     "destination": target}
         require(data == expected, "Archive receipt does not match immutable source")
         require(self.file_identity(target) == (original.size, item.sha256),
-                "Archived pack checksum/size mismatch")
+                "Archived artifact checksum/size mismatch")
         return ArchiveReceipt(original, item.sha256, target)
 
     def import_verified_index(self, client: Any, original: ObjectIdentity,
@@ -245,7 +245,7 @@ class SshArchive:
             records = strict_json(raw)
             require(isinstance(records, list), "Invalid historical archive index")
             matches.extend(record for record in records if record.get("key") == original.key)
-        require(len(matches) == 1, "Existing pack lacks unique verified historical receipt")
+        require(len(matches) == 1, "Existing artifact lacks unique verified historical receipt")
         record = matches[0]
         require(record.get("bytes") == original.size and record.get("etag") == original.etag
                 and record.get("sha256") == item.sha256 and record.get("path") == target,
@@ -265,8 +265,8 @@ class SshArchive:
         finally:
             self.run(f"rm -f -- {quote(temporary)}")
     def ensure(self, client: Any, original: ObjectIdentity, item: Artifact) -> ArchiveReceipt:
-        require(item.family[0] == "pack" and item.key == original.key
-                and item.size == original.size, "Archive requires an exact known asset pack")
+        require(item.key == original.key and item.size == original.size,
+                "Archive requires an exact known artifact")
         target = self.ensure_directory(original.key)
         target, receipt = self.paths(original.key)
         quote = shlex.quote
@@ -332,12 +332,27 @@ class SshArchive:
             self.run(f"rm -f -- {quote(partial)} {quote(receipt_partial)}")
 
 
+class FamilyArchive:
+    """Route both artifact families to separately configured private roots."""
+
+    def __init__(self, assets: SshArchive, releases: SshArchive):
+        self.assets = assets
+        self.releases = releases
+
+    def _archive(self, item: Artifact) -> SshArchive:
+        return self.assets if item.family[0] == "pack" else self.releases
+
+    def ensure(self, client: Any, original: ObjectIdentity, item: Artifact) -> ArchiveReceipt:
+        return self._archive(item).ensure(client, original, item)
+
+    def verify(self, original: ObjectIdentity, item: Artifact) -> ArchiveReceipt:
+        return self._archive(item).verify(original, item)
+
+
 def retire_objects(client: Any, initial: Decision,
                    artifacts: Mapping[str, Artifact], archive: Any,
-                   refresh: Callable[[], Decision], assert_lock: Callable[[], None],
-                   recoverable_runtime_keys: Iterable[str]) -> tuple[str, ...]:
+                   refresh: Callable[[], Decision], assert_lock: Callable[[], None]) -> tuple[str, ...]:
     """Re-evaluate under the lock before each conditional deletion."""
-    recoverable = set(recoverable_runtime_keys)
     removed = []
     for requested in initial.retire:
         assert_lock()
@@ -347,10 +362,7 @@ def retire_objects(client: Any, initial: Decision,
             continue
         item = artifacts.get(requested.key)
         require(item is not None, "Retirement lacks exact known artifact")
-        if item.family[0] == "pack":
-            archive.verify(requested, item)
-        elif requested.key not in recoverable:
-            continue
+        archive.verify(requested, item)
         assert_lock()
         # Archive hashing can take long enough for a feed to change. Recheck.
         final = refresh()

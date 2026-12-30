@@ -155,7 +155,7 @@ class Catalog:
     artifacts: tuple[Artifact, ...]
 
 
-def verified_payload(envelope: bytes, trust: Path = TRUST) -> dict[str, Any]:
+def verified_payload(envelope: bytes, trust: Path = TRUST, verifier: Path = VERIFIER) -> dict[str, Any]:
     parsed = strict_json(envelope)
     require(isinstance(parsed, dict) and set(parsed) == {"key_id", "payload", "signature"},
             "Malformed catalog envelope")
@@ -166,7 +166,7 @@ def verified_payload(envelope: bytes, trust: Path = TRUST) -> dict[str, Any]:
         base64.b64decode(parsed["signature"], validate=True)
         require(len(payload) <= 1048576, "Catalog payload too large")
         result = subprocess.run(
-            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(VERIFIER),
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(verifier),
              "-Trust", str(trust)], input=envelope, capture_output=True,
             check=True, timeout=30,
         )
@@ -330,21 +330,19 @@ def classify(inventory: Iterable[ObjectIdentity], live: Iterable[Catalog],
                 require(len(chosen) == 1, "Ambiguous manually promoted pack encoding")
                 current = chosen
         require(all(item.key in objects for item in current), "Selected artifact missing")
-        versions = sorted({item.version for item in items if item.key in objects}, reverse=True)
         if family[0] == "pack":
             require(len(current) == 1, "Ambiguous canonical pack encoding")
             visible.add(current[0].key)
             hide.update(item.key for item in items if item.key != current[0].key)
             keep.add(current[0].key)
         else:
-            # Keep every artifact role for the newest and previous version, including
-            # the signed payload and its manual/setup companions.
+            # Keep every artifact role for the newest promoted version, including
+            # its manual/setup companions. Valid older references are protected separately.
             visible.update(item.key for item in items if item.version == selected_version)
             hide.update(item.key for item in items if item.version != selected_version)
-            retained_versions = set(versions[:2])
-            keep.update(item.key for item in items if item.version in retained_versions)
+            keep.update(item.key for item in items if item.version == selected_version)
     archive = tuple(objects[key] for key, item in sorted(records.items())
-                    if key in objects and item.family[0] == "pack" and key in hide)
+                    if key in objects and key in hide)
     retire = tuple(objects[key] for key in sorted(set(objects) - keep))
     return Decision(frozenset(visible), frozenset(hide), frozenset(keep), archive, retire,
                     sum(item.size for key, item in objects.items() if key in keep),
