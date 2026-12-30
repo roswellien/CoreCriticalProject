@@ -1117,9 +1117,10 @@ TEST(mouse_pointer_place_keeps_the_carried_fraction) {
   EXPECT(close_to(s.mouse.fx * 320.0f, static_cast<float>(s.mouse.x - 320)));
 }
 
-// #1265: a shut-down mech's step does not read the pointer, so its motion is not drawn ahead of the step either.
-TEST(pointer_preview_stops_while_the_mech_is_shut_down) {
+// #1265: a shut-down or dead mech's step does not read the pointer, so its motion is not drawn ahead of the step.
+TEST(pointer_preview_stops_while_the_mech_is_shut_down_or_dead) {
   constexpr int kMouseX = 9, kMouseY = 10, kPointerView = 2;
+  constexpr int kDead = 10, kFallenFront = 13;
   ScopedInput input;
   input.pending_x = 5.0f;
   static mech3::Mech m;
@@ -1139,6 +1140,10 @@ TEST(pointer_preview_stops_while_the_mech_is_shut_down) {
   m.power_down_pending = false, m.powered_down = true;
   EXPECT(!c.preview_pointer(&x, &y));
   m.powered_down = false;
+  EXPECT(c.preview_pointer(&x, &y));
+  m.anim_state = kDead;
+  EXPECT(!c.preview_pointer(&x, &y));
+  m.anim_state = kFallenFront;  // the step still reads the pointer
   EXPECT(c.preview_pointer(&x, &y));
   table = saved_table;
 }

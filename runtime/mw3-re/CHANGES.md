@@ -65,8 +65,8 @@ it is clear what the designers meant.
   picture still moves smoothly on a fast screen (it is drawn between the
   game's steps). The mouse aim is drawn every frame, not just at each step:
   the reticle follows the mouse at once, and with PRECISE MOUSE so do the
-  torso and the cockpit view (not while the mech is shut down or down,
-  when it cannot turn). To turn the clock off, put `fixedclock=0` in
+  torso and the cockpit view (not while the mech is shut down or has
+  fallen, when the mouse does not turn it). To turn the clock off, put `fixedclock=0` in
   mw3.cfg, or start with `--no-fixed-clock` for one run.
 - **Linked fire steps past a switched-off weapon.** In linked fire a press that could not fire, because the current weapon was off (an arm weapon turned out of view, a weapon that cannot fire under water), dropped the trigger and the release never stepped the cycle, so it stuck on that weapon until Next Weapon (issue #24). The release now steps on to the next weapon and the HUD follows, as Pirate's Moon 1.0 does. Under SMALL FIXES.
 - **A MOUSE VECTOR option.** The aim eases toward the mouse on each axis on its own, so a small diagonal stroke snapped one axis while the other still eased and the aim leaned toward the long axis (issue #24). With MOUSE VECTOR on, the two axes ease as one and keep the stroke's direction. The Upgrades page's row, off by default (`mousevector=1` in mw3.cfg, `--mouse-vector`).
