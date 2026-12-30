@@ -104,7 +104,8 @@ mw34::texture_staging::Pack16Choice choose_storage(mw34::texture_staging::Pack16
 
 // Whether a draw shades with a normal map at all. Water and cloud detail use
 // theirs even at zero normal strength.
-bool normal_map_active(const Draw &draw, const mw34::detail::Settings &detail_settings) const {
+static bool normal_map_active(const Draw &draw, const mw34::sun::Settings &environment,
+                              const mw34::detail::Settings &detail_settings) {
   const float strength = uses_mech_normals(draw) ? environment.normal_strength
                                                  : environment.ground_normal_strength;
   return strength > 0 || mw34::detail::enabled(draw.detail_role, detail_settings);
@@ -114,13 +115,14 @@ bool normal_map_active(const Draw &draw, const mw34::detail::Settings &detail_se
 // switched off, or still waiting for its pixels, where white would shade wrong
 // (#496). The per-draw settings and the descriptor must agree on it, since the
 // settings tell the shader how the image is stored.
-Tex *bound_normal_map(const Draw &draw, const std::vector<Tex *> &bound,
-                      const std::vector<bool> &stand_in_slots,
-                      const mw34::detail::Settings &detail_settings) const {
+static Tex *bound_normal_map(const Draw &draw, const std::vector<Tex *> &bound,
+                             const std::vector<bool> &stand_in_slots,
+                             const mw34::sun::Settings &environment,
+                             const mw34::detail::Settings &detail_settings) {
   if (draw.normal_texture < 0 || std::size_t(draw.normal_texture) >= bound.size())
     return nullptr;
   const auto slot = std::size_t(draw.normal_texture);
-  const bool usable = normal_map_active(draw, detail_settings) && !stand_in_slots[slot];
+  const bool usable = normal_map_active(draw, environment, detail_settings) && !stand_in_slots[slot];
   return usable ? bound[slot] : nullptr;
 }
 

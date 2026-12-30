@@ -3333,7 +3333,8 @@ private:
           u.detail_motion[3] =
               draw.key.blend ? -1.f : environment.night_world_gain;
           // Tells the shader to work out the normal's blue, which this image lacks (#1008).
-          const Tex *normal_map = bound_normal_map(draw, bound, stand_in_slots, s.detail_settings);
+          const Tex *normal_map =
+              bound_normal_map(draw, bound, stand_in_slots, environment, s.detail_settings);
           u.detail_motion[1] =
               normal_map && normal_map->pack == mw34::texture_staging::Pack16::r8g8_normal ? 1.f
                                                                                           : 0.f;
@@ -3434,13 +3435,14 @@ private:
     if (lighting_settings.enabled) {
       for (size_t i = 0; i < s.draws.size(); ++i) {
         const auto &d = s.draws[i];
-        if (normal_map_active(d, s.detail_settings) && d.normal_texture >= 0 &&
+        if (normal_map_active(d, environment, s.detail_settings) && d.normal_texture >= 0 &&
             size_t(d.normal_texture) >= bound.size())
           throw std::runtime_error(
               "Scene normal texture slot out of range: draw=" +
               std::to_string(i) + " slot=" + std::to_string(d.normal_texture) +
               " textures=" + std::to_string(bound.size()));
-        Tex *normal_map = bound_normal_map(d, bound, stand_in_slots, s.detail_settings);
+        Tex *normal_map =
+            bound_normal_map(d, bound, stand_in_slots, environment, s.detail_settings);
         Tex *t = normal_map ? normal_map : &flatNormal;
         const unsigned normal_sampler =
             d.detail_role > 0 && d.detail_role < 3 ? 0x10113U : d.sampler;
