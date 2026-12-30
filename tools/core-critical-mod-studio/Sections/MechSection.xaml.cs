@@ -235,6 +235,7 @@ public partial class MechSection : UserControl
         if (Project is null || IsBusy) return;
         if (changeSource) ClearCheckedExport();
         var current = Project;
+        bool StillCurrent() => !IsClosed && ReferenceEquals(Project, current);
         // Check Blender before calling the bridge so the message names Set Blender…
         // instead of the bridge's CLI wording; the bridge keeps its own message.
         if (BlendImport.RequiresBlender(source, studioSettings.Blender))
@@ -282,23 +283,30 @@ public partial class MechSection : UserControl
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
             // Only the section's own token means the user cancelled the import.
+            // A stale inspection must not report into the project that replaced it.
+            if (!StillCurrent()) return;
             Status.Text = ImportCancellation.Describe(true, BridgeClient.InspectTimeout);
         }
         catch (OperationCanceledException)
         {
             // The section's token was not cancelled, so the bridge's own deadline expired.
+            // A stale inspection must not report into the project that replaced it.
+            if (!StillCurrent()) return;
             Status.Text = ImportCancellation.Describe(false, BridgeClient.InspectTimeout);
         }
         catch (Exception error)
         {
+            // A stale inspection must not report into the project that replaced it.
+            if (!StillCurrent()) return;
             ShowConversionError(error);
         }
         finally
         {
             scratch?.Dispose();
-            if (scratch is not null && !scratch.CleanupSucceeded)
+            if (StillCurrent() && scratch is not null && !scratch.CleanupSucceeded)
                 Status.Text += " Temporary import files could not be removed.";
-            EndOperation();
+            // A newer operation owns the busy state otherwise.
+            if (ReferenceEquals(operationCancellation, cancellation)) EndOperation();
         }
     }
 
