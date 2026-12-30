@@ -158,10 +158,15 @@ TEST(dedicated_loadout_takes_all_of_the_games_own) {
   EXPECT(all.size() == 57);
   size_t most_bytes = 0;
   int custom_ones_with_a_fault = 0;
+  int32_t expected_variant = 0;
   for (const DedicatedLoadout& stock : all) {
     EXPECT(find_loadout_fault(stock).empty());
     const int32_t variant = mech3::find_stock_variant(stock);
-    EXPECT(variant >= 0 && mech3::stock_loadout(stock.roster, variant) == stock);
+    // The server's list of allowed variants needs them to differ from each other.
+    const bool is_same_chassis = &stock != &all.front() && (&stock)[-1].roster == stock.roster;
+    expected_variant = is_same_chassis ? expected_variant + 1 : 0;
+    EXPECT(variant == expected_variant);
+    EXPECT(mech3::stock_loadout(stock.roster, variant) == stock);
     std::unique_ptr<mech3::Config> made;
     const mech3::Config* config = mech3::config_for(stock, &made);
     EXPECT(config != nullptr && !config->player_made && made == nullptr);
@@ -229,6 +234,20 @@ TEST(dedicated_loadout_finds_every_fault) {
   EXPECT(is_refused("TAG as a weapon", [&](auto* l) { weapon(l)->id = 32; }));
   EXPECT(is_refused("weapon of no tech", [&](auto* l) { weapon(l)->tech = 0; }));
   EXPECT(is_refused("weapon of tech 200", [&](auto* l) { weapon(l)->tech = 200; }));
+  EXPECT(is_refused("weapon of both techs", [&](auto* l) { weapon(l)->tech = 3; }));
+  // Every weapon of the game with every number for its tech. The weight of an unknown
+  // tech would be 0, and with it the largest guns would fit on the smallest mech.
+  int unknown_techs_taken = 0;
+  for (uint8_t id = 0; id < mech3::kBuiltinWeapons; ++id) {
+    for (int tech = 0; tech < 256; ++tech) {
+      if (tech == kClan || tech == kInnerSphere) continue;
+      DedicatedLoadout loadout = stock;
+      weapon(&loadout)->id = id;
+      weapon(&loadout)->tech = static_cast<uint8_t>(tech);
+      if (find_loadout_fault(loadout).empty()) ++unknown_techs_taken;
+    }
+  }
+  EXPECT(unknown_techs_taken == 0);
   EXPECT(is_refused("two in one", [&](auto* l) { weapon(l)->count = 2; }));
   EXPECT(is_refused("no weapon at all in one", [&](auto* l) { weapon(l)->count = 0; }));
   EXPECT(is_refused("group 5", [&](auto* l) { weapon(l)->group = 5; }));
@@ -414,6 +433,10 @@ TEST(dedicated_loadout_survives_a_million_wrong_ones) {
     if (config == nullptr) continue;
     ++taken;
     EXPECT(config->validate(false) && config->weapon_count() <= 16);
+    for (const DedicatedLoadoutItem& item : loadout.items) {
+      const bool is_ammo = item.kind == Kind::kAmmo;
+      EXPECT(is_ammo ? item.tech == 0 : item.tech == kClan || item.tech == kInnerSphere);
+    }
     EXPECT(config->items.size() <= DedicatedLoadout::kMostItems + 1);
   }
   std::printf("  %ld tries: %ld taken, %ld not even read\n", tries, taken, not_even_read);

@@ -1068,6 +1068,57 @@ def test_mech_choice(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: P
                 assert srv.read_line() == "World Idle"
 
 
+def test_new_pilots_without_respawns(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    """Who comes before the start plays at once, who comes later watches until the next round."""
+    port, env = free_port(), isolated_env(work_dir / "one_life_tmp")
+
+    def join(name: str, *mech: str) -> ManagedProcess:
+        return ManagedProcess(peer_bin, [str(port), name, *mech], work_dir)
+
+    with ManagedProcess(dev_srv, [*world_args(port, game_root), "--no-respawn"], work_dir, env) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
+        with join("Bravo") as p2:
+            id2 = parse_joined(p2.read_line())
+            with join("Alpha") as p1:
+                id1 = parse_joined(p1.read_line())
+                srv.wait_prefix("Players 2/2")
+                gen, pilots = start_round(srv, {id1: p1, id2: p2})
+                own_mech = Loadout(wait_for_mechs(p2, pilots)[id1][1]).without_last_weapon()
+                p1.send("leave")
+                assert p1.wait_exit() == 0
+            # The round waits for p2, who has not loaded the map yet.
+            with join("Charlie", own_mech) as p3:
+                id3 = parse_joined(p3.read_line())
+                pilots = tuple(id3 if pilot == id1 else pilot for pilot in pilots)
+                assert wait_for_mechs(p2, pilots)[id3] == (True, own_mech)
+                assert p3.read_line().startswith(f"Round Load {gen} ")
+                for peer in (p2, p3):
+                    peer.send("loaded")
+                    peer.send("drive 0 0")
+                for peer in (p2, p3):
+                    assert peer.read_line() == f"Round Active {gen}"
+                time.sleep(1.0)
+                score = read_score(p3)
+                assert not score[id3].is_destroyed and score[id3].respawns == 0
+                p3.send("leave")
+                assert p3.wait_exit() == 0
+            with join("Dora", own_mech) as p4:
+                id4 = parse_joined(p4.read_line())
+                assert p4.read_line().startswith(f"Round Load {gen} ")
+                p4.send("loaded")
+                assert p4.read_line() == f"Round Active {gen}"
+                p4.send("drive 0 0")
+                wait_for_score(p4, lambda score: id4 in score and score[id4].is_destroyed, SHORT_S)
+                time.sleep(RESPAWN_S + 5.0)
+                score = read_score(p4)
+                assert score[id4].is_destroyed and score[id4].respawns == 0
+                assert score[id2].kills == 0 and not score[id2].is_destroyed
+                assert not any(line.startswith("World Ended ") for line in srv.stdout_lines)
+                srv.send("unload")
+                assert srv.wait_prefix("World Ended ") == f"World Ended {gen} operator"
+                srv.wait_prefix("World Idle")
+
+
 def wait_answer(peer: ManagedProcess, question: str, is_expected) -> list[int]:
     """Asks the peer again and again until its answer's numbers are as expected."""
     deadline = time.monotonic() + SHORT_S
@@ -1478,6 +1529,7 @@ def main(argv: list[str]) -> int:
         test_match_by_kills(dev_srv, peer_bin, game_root, work_dir)
         test_mechs_come_back(dev_srv, peer_bin, game_root, work_dir)
         test_mech_choice(dev_srv, peer_bin, game_root, work_dir)
+        test_new_pilots_without_respawns(dev_srv, peer_bin, game_root, work_dir)
         test_lobby_start(dev_srv, peer_bin, game_root, work_dir)
         test_round_starts_without_pilots(dev_srv, peer_bin, game_root, work_dir)
         test_silent_peers(dev_srv, peer_bin, game_root, work_dir)

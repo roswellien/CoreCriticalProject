@@ -637,7 +637,14 @@ DedicatedSession::Place* DedicatedSession::find_place_by_peer(const void* peer) 
 
 void DedicatedSession::add_place_change(znet::DedicatedPlaceEvent event, const Place& place,
                                         uint32_t previous_pilot_id) {
-  place_changes_.push_back({event, running_round_.generation, place.pilot_id, previous_pilot_id});
+  znet::DedicatedPlaceChange change;
+  change.event = event;
+  change.generation = running_round_.generation;
+  change.pilot_id = place.pilot_id;
+  change.previous_pilot_id = previous_pilot_id;
+  const bool is_new_pilot = event == znet::DedicatedPlaceEvent::kPlaceTaken;
+  if (is_new_pilot) change.mech_choice = mech_choice(place.pilot_id);
+  place_changes_.push_back(change);
 }
 
 }  // namespace sdlfe

@@ -189,7 +189,10 @@ struct DedicatedPlaceChange {
   DedicatedPlaceEvent event = DedicatedPlaceEvent::kPilotAway;
   uint64_t generation = 0;
   uint32_t pilot_id = 0;
-  uint32_t previous_pilot_id = 0;  // kPlaceTaken only
+  // kPlaceTaken only. The choice is kept here because the new pilot's connection may be
+  // gone again before the server asks for it.
+  uint32_t previous_pilot_id = 0;
+  DedicatedLoadoutChoice mech_choice;
 };
 
 // Why a round ended (wire values 1..8; 0 = it has not).

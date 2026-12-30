@@ -1911,6 +1911,46 @@ TEST(net_enet_dedicated_rounds_carry_choices_rules_and_mechs) {
   EXPECT(server.t->mech_choice(id_a) == a_loadout(17));  // it holds for every round
 }
 
+// The server can be busy when a new pilot comes and goes. The pilot may still return to the
+// place, and then has to find the own mech in it.
+TEST(net_enet_dedicated_new_pilots_choice_outlives_the_connection) {
+  Machine server(round_host_options());
+  EXPECT(server.t->host_dedicated(round_desc()));
+  Machine a(round_client_options(&server)), b(round_client_options(&server));
+  EXPECT(a.t->join(at(*server.t)) && b.t->join(at(*server.t)));
+  const uint32_t id_a = a.t->create_player("Alpha", "Alpha");
+  const uint32_t id_b = b.t->create_player("Beta", "Beta");
+  EXPECT(pump({&server, &a, &b}, [&] {
+    return a.t->match_availability().answered && b.t->match_availability().answered;
+  }));
+  EXPECT(server.t->send_round_load({5, kRoundMapKey, {id_a, id_b}}));
+  a.t->close();  // for good
+  znet::DedicatedPlaceChange change;
+  EXPECT(pump({&server, &b}, [&] {
+    return server.t->receive_place_change(&change) &&
+           change.event == znet::DedicatedPlaceEvent::kPlaceOpen;
+  }));
+  EXPECT(!change.mech_choice);
+
+  znet::DedicatedLoadout own_mech;
+  own_mech.roster = 17;
+  uint32_t id_c = 0;
+  {
+    Machine c(round_client_options(&server));
+    c.t->set_mech_choice(own_mech);
+    EXPECT(c.t->join(at(*server.t)));
+    id_c = c.t->create_player("Gamma", "Gamma");
+    EXPECT(pump({&server, &b, &c}, [&] {
+      return c.t->round_status().phase == RoundPhase::kLoading;
+    }));
+    c.t->close();
+  }
+  EXPECT(pump({&server, &b}, [&] { return !server.t->mech_choice(id_c); }));
+  EXPECT(server.t->receive_place_change(&change));
+  EXPECT(change.event == znet::DedicatedPlaceEvent::kPlaceTaken && change.pilot_id == id_c);
+  EXPECT(change.previous_pilot_id == id_a && change.mech_choice == own_mech);
+}
+
 TEST(net_enet_dedicated_rounds_host_ignores_bad_results) {
   const uint64_t generation = 9;
   const uint8_t loaded = 1;

@@ -375,8 +375,7 @@ void WorldCheckSupervisor::take_place_changes(sdlfe::EnetTransport& transport,
         result = round_host_.pilot_replaced(change.generation, change.previous_pilot_id,
                                             change.pilot_id, RoundHost::Clock::now());
         if (result == HostResult::kOk) {
-          give_place_to(change.previous_pilot_id, change.pilot_id,
-                        transport.mech_choice(change.pilot_id));
+          give_place_to(change.previous_pilot_id, change.pilot_id, change.mech_choice);
         }
         line = "Place Taken " + std::to_string(change.generation) + " " +
                std::to_string(change.previous_pilot_id) + " " + pilot;

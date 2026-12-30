@@ -100,7 +100,11 @@ std::optional<DedicatedLoadoutItem> read_item(const ConfigItem& from) {
 }
 
 std::string find_weapon_fault(const DedicatedLoadoutItem& item, const MechDfn& chassis) {
-  const bool exists = item.id < kBuiltinWeapons && weapon_has_tech(item.id, item.tech) &&
+  // weapon_has_tech() tests single bits, so that it also finds Clan in tech 3, whose
+  // weight the game's tables do not know.
+  const bool has_known_tech = item.tech == kClan || item.tech == kInnerSphere;
+  const bool exists = item.id < kBuiltinWeapons && has_known_tech &&
+                      weapon_has_tech(item.id, item.tech) &&
                       weapon_type(weapon_name(item.id)) != nullptr;
   if (!exists || item.count != 1) return "it has a weapon that does not exist";
   if (item.group >= kWeaponGroups) return "it has a weapon group that does not exist";
