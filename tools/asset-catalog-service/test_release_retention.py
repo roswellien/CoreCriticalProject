@@ -1,12 +1,15 @@
 """Synthetic storage-retention fixtures. No Cloudflare or archive service calls."""
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import hashlib
 import io
 import json
 import sys
+import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SERVICE_DIR = str(Path(__file__).resolve().parent)
@@ -15,6 +18,8 @@ if SERVICE_DIR not in sys.path:
 
 import release_retention as policy
 import retention_listings as listings
+import retention_storage as storage
+import reconcile_playtest as driver
 
 NOW = dt.datetime(2026, 12, 30, tzinfo=dt.timezone.utc)
 SHA = "a" * 64
@@ -189,6 +194,159 @@ class ListingTests(unittest.TestCase):
         with self.assertRaises(policy.RetentionError):
             listings.publish_listings(client, plan, lambda: None)
         self.assertEqual(client.writes, 0)
+
+
+class FakeError(RuntimeError):
+    def __init__(self, status):
+        super().__init__(str(status))
+        self.response = {"ResponseMetadata":{"HTTPStatusCode":status}}
+
+
+class FakeStorage:
+    def __init__(self):
+        self.data = {}
+        self.ignore_conditions = False
+        self.deleted = []
+
+    def put_object(self, Bucket, Key, Body, IfMatch=None, IfNoneMatch=None, **kwargs):
+        if not self.ignore_conditions:
+            if IfNoneMatch == "*" and Key in self.data:
+                raise FakeError(412)
+            if IfMatch and (Key not in self.data or self.head_object(Bucket, Key)["ETag"] != IfMatch):
+                raise FakeError(412)
+        self.data[Key] = Body
+
+    def head_object(self, Bucket, Key):
+        if Key not in self.data:
+            raise FakeError(404)
+        body = self.data[Key]
+        return {"ETag":'"'+hashlib.md5(body).hexdigest()+'"',
+                "ContentLength":len(body),"LastModified":NOW}
+
+    def get_object(self, Bucket, Key, IfMatch=None):
+        result = self.head_object(Bucket, Key)
+        if IfMatch and result["ETag"] != IfMatch:
+            raise FakeError(412)
+        return {**result, "Body":io.BytesIO(self.data[Key])}
+
+    def delete_object(self, Bucket, Key, IfMatch=None):
+        if not self.ignore_conditions and IfMatch != self.head_object(Bucket, Key)["ETag"]:
+            raise FakeError(412)
+        self.data.pop(Key, None)
+        self.deleted.append(Key)
+
+
+class StorageTests(unittest.TestCase):
+    def test_conditional_capability_probe_and_lock(self):
+        client = FakeStorage()
+        client.data["setup/README.html"] = b"unrelated"
+        storage.probe_capability(client)
+        self.assertEqual(client.data, {"setup/README.html":b"unrelated"})
+        lock = storage.PublisherLock(client)
+        with lock.held() as assert_lock:
+            assert_lock()
+            with self.assertRaises(FakeError):
+                storage.PublisherLock(client).acquire()
+            assert_lock()
+        self.assertNotIn(storage.LOCK_KEY, client.data)
+        client.ignore_conditions = True
+        with self.assertRaises(policy.RetentionError):
+            storage.probe_capability(client)
+
+    def test_held_lock_refuses_other_owner(self):
+        client = FakeStorage()
+        lock = storage.PublisherLock(client)
+        lock.acquire()
+        client.data[storage.LOCK_KEY] = b"new owner"
+        with self.assertRaises(policy.RetentionError):
+            lock.release()
+        self.assertEqual(client.data[storage.LOCK_KEY], b"new owner")
+
+    def test_retirement_requires_verified_archive_and_fresh_reference(self):
+        client = FakeStorage()
+        key = "packs/old/x.mw3pack"
+        data = b"0123456789"
+        client.data[key] = data
+        original = storage.head(client, key)
+        item = policy.Artifact(key, len(data), hashlib.sha256(data).hexdigest(),
+                               ("pack","x"), (1,0,0), "pack", 1)
+        decision = policy.Decision(frozenset(), frozenset({key}), frozenset(),
+                                   (original,), (original,), 0, len(data), "fixture")
+        class Archive:
+            def verify(self, source, artifact):
+                raise policy.RetentionError("HEL missing")
+
+        with self.assertRaises(policy.RetentionError):
+            storage.retire_objects(client, decision, {key:item}, Archive(),
+                                   lambda:decision, lambda:None, [])
+        self.assertIn(key,client.data)
+
+        class Verified:
+            def verify(self, source, artifact):
+                return storage.ArchiveReceipt(source, artifact.sha256, "/archive/"+key)
+
+        retained = dataclasses.replace(decision, retire=(), keep=frozenset({key}))
+        snapshots = iter((decision, retained))
+        self.assertEqual(storage.retire_objects(client, decision, {key:item}, Verified(),
+                                               lambda:next(snapshots), lambda:None, []), ())
+        self.assertIn(key,client.data)
+        self.assertEqual(storage.retire_objects(client, decision, {key:item}, Verified(),
+                                               lambda:decision, lambda:None, []),(key,))
+        self.assertNotIn(key,client.data)
+
+    def test_archive_path_and_receipt_validation(self):
+        for host, root in (("-bad","/archive"),("hel","/archive/../bad")):
+            with self.subTest(host=host,root=root), self.assertRaises(policy.RetentionError):
+                storage.SshArchive(host, root)
+        archive = storage.SshArchive("hel", "/archive")
+        with self.assertRaises(policy.RetentionError):
+            archive.paths("packs/../bad")
+        item = pack((1,0,0),"packs/old/x.mw3pack")
+        original = obj(item.key)
+        archive.ensure_directory = lambda key: "/archive/"+key
+        record = {"source":dataclasses.asdict(original),"sha256":item.sha256,
+                  "destination":"/archive/"+item.key}
+        archive.run = lambda command: json.dumps(record).encode()
+        archive.file_identity = lambda path: (original.size,item.sha256)
+        self.assertEqual(archive.verify(original,item).sha256,item.sha256)
+        archive.file_identity = lambda path: (original.size,"b"*64)
+        with self.assertRaises(policy.RetentionError):
+            archive.verify(original,item)
+
+
+class DriverTests(unittest.TestCase):
+    def test_dry_run_by_default_and_uncoordinated_apply_refused(self):
+        configuration = {"schema_version":1,
+                         "endpoint":"https://"+"a"*32+".r2.cloudflarestorage.com",
+                         "routes":{}, "artifacts":[], "archive_host":"hel",
+                         "archive_root":"/archive", "all_publishers_coordinated":False}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"private.json"
+            path.write_text(json.dumps(configuration))
+            fake_boto = mock.Mock()
+            reader = mock.Mock()
+            result = policy.Decision(frozenset(),frozenset(),frozenset(),(),(),0,0,"fixture")
+            reader.read.return_value = driver.Evidence(result,{}, {})
+            with mock.patch.dict(sys.modules, {"boto3":fake_boto}), \
+                    mock.patch.object(driver,"EvidenceReader", return_value=reader), \
+                    mock.patch.object(storage,"probe_capability") as probe, \
+                    mock.patch.object(driver,"reconcile") as reconcile:
+                self.assertEqual(driver.main(["--config",str(path)]),0)
+                reader.read.assert_called_once()
+                probe.assert_not_called()
+                reconcile.assert_not_called()
+                self.assertEqual(driver.main(["--config",str(path),"--apply"]),2)
+                probe.assert_not_called()
+                self.assertEqual(driver.main(["--config",str(path),"--publish-command","echo"]),2)
+
+    def test_unverified_live_route_does_not_produce_deletion_plan(self):
+        client = mock.Mock()
+        client.list_objects_v2.return_value = {"Contents":[],"IsTruncated":False}
+        reader = driver.EvidenceReader(client,{"routes":{}})
+        with mock.patch.object(driver,"bounded_https",side_effect=policy.RetentionError("offline")):
+            with self.assertRaises(policy.RetentionError):
+                reader.read()
+        client.delete_object.assert_not_called()
 
 
 if __name__ == "__main__":
