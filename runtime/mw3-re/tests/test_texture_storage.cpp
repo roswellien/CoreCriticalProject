@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "frontend/core_critical/renderer/kept_pixels.hpp"
 #include "frontend/core_critical/renderer/resource_timing.hpp"
 #include "frontend/core_critical/renderer/texture_memory_report.hpp"
 #include "frontend/core_critical/renderer/texture_staging.hpp"
@@ -277,6 +278,66 @@ void check_sources_and_rule() {
         "Play kept a 16-bit format the device no longer allows");
 }
 
+// Every 16-bit value in every format, widened both ways, must be kept at 16 bits
+// and come back exactly; texels that never were 16-bit must be kept whole (#1277).
+void check_kept_pixels() {
+  using namespace mw34::texture_staging;
+  constexpr std::size_t kValues = 65536;
+  const auto widen_all = [](auto unpack) {
+    std::vector<std::uint32_t> texels(kValues);
+    for (std::size_t value = 0; value < kValues; ++value)
+      texels[value] = unpack(std::uint16_t(value));
+    return texels;
+  };
+  const auto comes_back = [](const std::vector<std::uint32_t> &texels, Pack16 format,
+                             bool expect_packed) {
+    KeptPixels copied, moved;
+    copied.store(texels.data(), texels.size(), format);
+    moved.store(std::vector<std::uint32_t>(texels), format);
+    return copied.is_packed() == expect_packed && moved.is_packed() == expect_packed &&
+           copied.size() == texels.size() && copied.expand() == texels &&
+           moved.expand() == texels && copied.bytes() == texels.size() * (expect_packed ? 2 : 4);
+  };
+  const auto repeated565 = widen_all(unpack16_texel<Pack16::r5g6b5, Widening::repeat_bits>);
+  const auto scaled565 = widen_all(unpack16_texel<Pack16::r5g6b5, Widening::scale>);
+  check(repeated565 != scaled565, "The two widenings are the same, so nothing tells them apart");
+  // The scaled table must be the shared rounding itself, not a second version of it.
+  bool matches_shared_rounding = true;
+  for (std::size_t value = 0; value < kValues; ++value)
+    matches_shared_rounding &=
+        scaled565[value] == ::platform::rgb565::to_rgba8(std::uint16_t(value));
+  check(matches_shared_rounding, "Scaled RGB565 differs from platform/rgb565.hpp");
+  check(comes_back(repeated565, Pack16::r5g6b5, true), "Game RGB565 texels changed");
+  check(comes_back(scaled565, Pack16::r5g6b5, true), "Pack RGB565 texels changed");
+  check(comes_back(widen_all(unpack16_texel<Pack16::a1r5g5b5, Widening::repeat_bits>),
+                   Pack16::a1r5g5b5, true),
+        "Game ARGB1555 texels changed");
+  check(comes_back(widen_all(unpack16_texel<Pack16::a1r5g5b5, Widening::scale>),
+                   Pack16::a1r5g5b5, true),
+        "Scaled ARGB1555 texels changed");
+  check(comes_back(widen_all(unpack16_texel<Pack16::b4g4r4a4, Widening::repeat_bits>),
+                   Pack16::b4g4r4a4, true),
+        "Game ARGB4444 texels changed");
+  // One texel off in the last place, wrongly named formats and unnamed ones stay whole.
+  auto one_off = repeated565;
+  one_off.back() ^= 1;
+  check(comes_back(one_off, Pack16::r5g6b5, false), "A texel that is not 16-bit was altered");
+  check(comes_back(repeated565, Pack16::b4g4r4a4, false), "A wrongly named format altered texels");
+  check(comes_back(repeated565, Pack16::none, false), "Texels of unknown origin were altered");
+  // Replacing the content either way leaves only the new texels.
+  KeptPixels replaced;
+  check(replaced.empty() && replaced.expand().empty(), "New kept pixels are not empty");
+  replaced.store(scaled565.data(), scaled565.size(), Pack16::r5g6b5);
+  replaced.store(one_off.data(), one_off.size(), Pack16::r5g6b5);
+  check(!replaced.is_packed() && replaced.expand() == one_off, "Old 16-bit texels were kept");
+  replaced.store(repeated565.data(), repeated565.size(), Pack16::r5g6b5);
+  check(replaced.is_packed() && replaced.expand() == repeated565 &&
+            replaced.bytes() == kValues * 2,
+        "Old RGBA8 texels were kept");
+  check(replaced.take() == repeated565 && replaced.empty() && replaced.bytes() == 0,
+        "Taking the texels did not hand them over");
+}
+
 } // namespace
 
 int main() {
@@ -286,6 +347,7 @@ int main() {
   check_pack_formats();
   check_staging_sizes();
   check_sources_and_rule();
+  check_kept_pixels();
   if (g_failures) {
     std::fprintf(stderr, "mw3texture_checks: %d failure(s)\n", g_failures);
     return 1;

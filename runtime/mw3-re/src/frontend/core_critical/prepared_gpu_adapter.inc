@@ -152,7 +152,7 @@ std::int32_t cockpit_library_texture(const std::string &texture_name) {
                  [](unsigned char c) { return char(std::tolower(c)); });
   const auto alive = [&](const CockpitLibraryTexture &copy) {
     return copy.handle >= 0 && std::size_t(copy.handle) < textures_.size() &&
-           !textures_[copy.handle].pixels.empty() &&
+           textures_[copy.handle].has_content() &&
            textures_[copy.handle].version == copy.version;
   };
   const auto known = cockpit_library_textures_.find(name);
@@ -230,20 +230,20 @@ void prepare_cockpit_decal_textures(const ::platform::CockpitLiveState &live) {
     for (const auto &[texture, quarter] :
          {std::pair{live.crack_textures[slot], true}, std::pair{live.ding_textures[slot], false}})
       if (texture.handle >= 0 && std::size_t(texture.handle) < textures_.size() &&
-          !textures_[texture.handle].pixels.empty())
+          textures_[texture.handle].has_content())
         cockpit_decal_texture(texture.handle, quarter);
 }
 
 std::int32_t cockpit_decal_texture(std::int32_t source_handle, bool quarter) {
   const auto &source = textures_.at(source_handle);
-  if (source.pixels.empty())
+  if (!source.has_content())
     throw std::runtime_error("mw3-re draw references a released texture");
   auto &cached = cockpit_decal_textures_[{source_handle, quarter}];
   // The copy is still ours only while its slot keeps the version we gave it;
   // a slot released and reused by another texture is never written to.
   const bool copy_alive = cached.handle >= 0 &&
                           std::size_t(cached.handle) < textures_.size() &&
-                          !textures_[cached.handle].pixels.empty() &&
+                          textures_[cached.handle].has_content() &&
                           textures_[cached.handle].version == cached.version;
   if (copy_alive && cached.source_version == source.version)
     return cached.handle;
@@ -269,7 +269,7 @@ std::int32_t cockpit_decal_texture(std::int32_t source_handle, bool quarter) {
   try {
     auto image = from_library ? make_decal_image(library_pixels, unsigned(library_width),
                                                  unsigned(library_height), layout)
-                              : make_decal_image(uploaded.pixels, uploaded.width,
+                              : make_decal_image(upload_pixels(source_handle), uploaded.width,
                                                  uploaded.height, layout);
     MW3_LOG(I, "Prepared cockpit decal picture %s: %s %dx%d, drawn %ux%u%s\n",
             name.empty() ? "(unnamed)" : name.c_str(),

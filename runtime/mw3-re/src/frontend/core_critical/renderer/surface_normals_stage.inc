@@ -978,7 +978,7 @@ std::shared_ptr<const CapturedNativeRigid> capture_original_rigid(
         auto img = std::make_shared<CapturedRgbaImage>();
         img->width = slot.width;
         img->height = slot.height;
-        img->pixels32 = slot.pixels;
+        img->pixels32 = slot.pixels.expand();
         albedo_it = local_albedo_images.emplace(material.texture, std::move(img)).first;
       }
       out_range.albedo_image = albedo_it->second;
@@ -1046,7 +1046,8 @@ std::shared_ptr<const CapturedNativeRigid> capture_original_rigid(
       if (slot.version != r.texture_version || slot.group_load_epoch != sampled_group_epoch ||
           slot.surface_key < r.albedo_key || r.albedo_key < slot.surface_key ||
           !r.albedo_image || slot.width != r.albedo_image->width ||
-          slot.height != r.albedo_image->height || slot.pixels != r.albedo_image->pixels32)
+          slot.height != r.albedo_image->height ||
+          slot.pixels.expand() != r.albedo_image->pixels32)
         throw std::runtime_error("Owned rigid capture texture slot mutated before seal");
     }
     if (r.normal_index >= 0) {
@@ -1104,7 +1105,7 @@ bool validate_captured_original_rigid(const CapturedNativeRigid &captured) {
         slot.width != r.albedo_image->width || slot.height != r.albedo_image->height ||
         r.albedo_image->pixels32.size() !=
             std::uint64_t(r.albedo_image->width) * r.albedo_image->height ||
-        slot.pixels != r.albedo_image->pixels32)
+        slot.pixels.expand() != r.albedo_image->pixels32)
       return false;
     if (r.normal_index >= 0) {
       if (std::size_t(r.normal_index) >= surface_normals_.cache.textures.size() ||

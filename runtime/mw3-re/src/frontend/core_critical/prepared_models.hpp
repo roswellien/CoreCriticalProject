@@ -248,8 +248,11 @@ class PreparedModels {
         std::map<int32_t, std::string> skin_normals;
         mutable std::set<int32_t> failed_skins;
         ::platform::prepared::Mesh mesh;
-        ::platform::prepared::Textures textures;
-        ::platform::prepared::Normals normals;
+        // Shared by every model that names the same file, such as a mech's near
+        // and distant models (#1277). Never null; normals can be empty.
+        std::shared_ptr<const ::platform::prepared::Textures> textures;
+        std::shared_ptr<const ::platform::prepared::Normals> normals =
+            std::make_shared<const ::platform::prepared::Normals>();
         std::map<size_t, ::mw34::emission::Record> emissions;
         mutable std::map<int32_t, SkinEmission> skin_emissions;
         std::shared_ptr<::mw34::materials::SurfaceMaterialPack> surface_materials;
