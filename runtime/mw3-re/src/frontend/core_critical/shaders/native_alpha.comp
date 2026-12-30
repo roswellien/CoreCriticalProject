@@ -1,0 +1,608 @@
+#version 450
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 32);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 64);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 32);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 64);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 64);
+#ifdef MW34_ALPHA_PARALLEL
+layout(local_size_x=32) in;
+#else
+layout(local_size_x=1) in;
+#endif
+layout(set=0,binding=0,std430) buffer Words { uint w[]; } data;
+#ifdef MW34_ALPHA_PARALLEL
+// A second view of the same arena keeps work-table overhead from reducing the
+// existing packet storage-range limit. The slot fence protects set updates.
+layout(set=0,binding=1,std430) readonly buffer WorkWords { uint w[]; } workTable;
+#endif
+// Packet offsets are words relative to one immutable scene-slot generation.
+// The standalone arithmetic/state oracle supplies zero.
+#ifdef MW34_ALPHA_PARALLEL
+layout(push_constant) uniform Batch { uint table_word; uint work_count; } batch;
+struct Packet { uint base_word; };
+Packet packet;
+#else
+layout(push_constant) uniform Packet { uint base_word; } packet;
+#endif
+#ifndef MW34_ALPHA_CLIP_CAPACITY
+#define MW34_ALPHA_CLIP_CAPACITY 128
+#endif
+bool bad = false;
+#include "native_alpha_math.glsl"
+float f(uint p) { return uintBitsToFloat(data.w[packet.base_word + p]); }
+void put(uint p, float v) {
+    if (isnan(v) || isinf(v)) bad = true;
+    data.w[packet.base_word + p] = floatBitsToUint(v);
+}
+vec3 v3(uint p) { return vec3(f(p),f(p+1),f(p+2)); }
+void put3(uint p, vec3 v) { put(p,v.x); put(p+1,v.y); put(p+2,v.z); }
+float dot3(vec3 a, vec3 b) { precise float p=a.x*b.x, q=a.y*b.y, r=a.z*b.z; precise float s=p+q; precise float result=s+r; return result; }
+vec3 transform(vec3 v, bool rotation) {
+    precise vec3 a=v.x*v3(32), b=v.y*v3(35), c=v.z*v3(38);
+    precise vec3 outv=(a+b)+c;
+    if (!rotation) outv=outv+v3(41);
+    return outv;
+}
+vec3 unit(vec3 v) {
+    precise float a=v.x*v.x, b=v.z*v.z, c=v.y*v.y;
+    precise float sum=(a+b)+c;
+    float len=exactSqrt32(sum);
+    if (len==0.0) return v;
+    float inv=exactDivide(1.0,len);
+    precise vec3 result=v*inv;
+    return result;
+}
+vec3 cross3(vec3 a, vec3 b) {
+    precise vec3 p=a.yzx*b.zxy, q=a.zxy*b.yzx;
+    precise vec3 result=p-q; return result;
+}
+float approximateRoot(float x) { return intBitsToFloat((floatBitsToInt(x)>>1)+0x1fc00000); }
+double height(vec3 v) {
+    precise double a=double(f(46))*double(v.z), b=double(v.y)*double(f(45));
+    precise double c=double(v.x)*double(f(44));
+    precise double result=((a+b)+c)+double(f(47));
+    return result;
+}
+float horizontal(vec3 v) {
+    precise double a=double(v.x)*double(v.x), b=double(v.z)*double(v.z);
+    precise double result=a+b;
+    return float(result);
+}
+float bound(double x) { return x>1.0 ? 1.0 : !(x>=0.0) ? 0.0 : float(x); }
+float scopedFog(float distance, float y) {
+    precise float mission=0.0;
+    if (data.w[packet.base_word + 48]!=0u) {
+        precise float density=(distance-f(49))*f(51);
+        precise float altitude=1.0-(y-f(54))*f(56);
+        mission=clamp(density,0.0,1.0)*clamp(altitude,0.0,1.0);
+    }
+    precise float cover=(distance-f(57))*f(58);
+    precise float a=1.0-mission, b=1.0-clamp(cover,0.0,1.0);
+    precise float result=1.0-a*b; return result;
+}
+// The unscoped native fog function currently faults the local driver at
+// pipeline creation. Refuse that domain explicitly; do not approximate it.
+float sphere(vec3 p) {
+    if (!(f(58)>0.0)) {bad=true;return 0.0;}
+    precise float farthest=nativeHypot(p.x,p.z)+f(65);
+    precise double lowest=height(p)-double(f(65));
+    return scopedFog(farthest,float(lowest));
+}
+float fog(vec3 p) {
+    if (!(f(58)>0.0)) {bad=true;return 0.0;}
+    return scopedFog(nativeHypot(p.x,p.z),float(height(p)));
+}
+struct V { vec3 p; vec3 light; vec3 colour; vec2 uv; };
+V a[MW34_ALPHA_CLIP_CAPACITY], b[MW34_ALPHA_CLIP_CAPACITY];
+#ifdef MW34_ALPHA_PARALLEL
+vec3 privateLight[MW34_ALPHA_CLIP_CAPACITY];
+int privateLightCount;
+#endif
+vec3 loadWorkLight(int i) {
+#ifdef MW34_ALPHA_PARALLEL
+    return i < privateLightCount ? privateLight[i] : vec3(0.0);
+#else
+    return v3(data.w[packet.base_word + 72]+8u*uint(i));
+#endif
+}
+// The native work array is shared with the next producer, even for rejected
+// polygons. Preserve untouched slots; in particular fog-only work keeps point.
+void storeWork(int count, bool light, bool colour) {
+    [[dont_unroll]] for (int i=0;i<count;++i) {
+#ifdef MW34_ALPHA_PARALLEL
+        if (light) privateLight[i]=a[i].light;
+#else
+        uint at=data.w[packet.base_word + 72]+8u*uint(i);
+        if (light) put3(at,a[i].light);
+        if (colour && data.w[packet.base_word + 82]!=0u) put3(at+3u,a[i].colour);
+#endif
+    }
+#ifdef MW34_ALPHA_PARALLEL
+    if (light) privateLightCount=max(privateLightCount,count);
+#endif
+}
+float cloudTable(uint i) {
+    const uint quarter[33]=uint[33](
+        0x00000000u,0x3d48fb30u,0x3dc8bd36u,0x3e164083u,0x3e47c5c2u,0x3e78cfccu,
+        0x3e94a031u,0x3eac7cd4u,0x3ec3ef15u,0x3edae880u,0x3ef15aeau,0x3f039c3du,
+        0x3f0e39dau,0x3f187fc0u,0x3f226799u,0x3f2beb4au,0x3f3504f3u,0x3f3daef9u,
+        0x3f45e403u,0x3f4d9f02u,0x3f54db31u,0x3f5b941au,0x3f61c598u,0x3f676bd8u,
+        0x3f6c835eu,0x3f710908u,0x3f74fa0bu,0x3f7853f8u,0x3f7b14beu,0x3f7d3aacu,
+        0x3f7ec46du,0x3f7fb10fu,0x3f800000u);
+    i &= 127u;
+    uint q=i&63u, bits=quarter[q<=32u ? q:64u-q];
+    if(i>=64u && bits!=0u) bits^=0x80000000u;
+    return uintBitsToFloat(bits);
+}
+uint cloudIndex(float phase) {
+    precise float scaled=phase*20.371832;
+    // The qualified fpu53 domain is bounded before conversion. The low index
+    // bits wrap exactly as the native int64 -> uint32 conversion does.
+    if (!(abs(scaled)<2147483648.0)) {bad=true;return 0u;}
+    return uint(int(roundEven(scaled)));
+}
+float cloudAt(vec3 p) {
+    if(data.w[packet.base_word + 83]==0u) return 1.0;
+    precise float wx=((f(84)*p.x+f(90)*p.z)+f(87)*p.y)+f(93);
+    precise float wz=((f(86)*p.x+f(92)*p.z)+f(89)*p.y)+f(95);
+    precise float u=(wx-f(96))*f(99)+f(100), v=(wz-f(98))*f(99)+f(101);
+    precise float product=cloudTable(cloudIndex(v))*cloudTable(cloudIndex(u));
+    precise float amount=product*f(102), result=amount+f(103);
+    return result;
+}
+// Fresh static bake uses the maintained fpu53 poly_normal equation, whose
+// differences/cross/root/reciprocal are binary64 except its explicit px store.
+vec3 bakeNormal(vec3 a, vec3 b, vec3 c) {
+    precise float px=float(double(c.x)-double(a.x));
+    precise double py=double(c.y)-double(a.y), pz=double(c.z)-double(a.z);
+    precise double qx=double(b.x)-double(a.x), qy=double(b.y)-double(a.y), qz=double(b.z)-double(a.z);
+    precise double x=qy*pz-py*qz, y=qz*double(px)-pz*qx, z=qx*py-qy*double(px);
+    precise double xx=x*x, yy=y*y, zz=z*z, sum=(xx+yy)+zz;
+    double root=exactSqrt64(sum);
+    if(float(root)==0.0) return vec3(float(y),float(z),float(x));
+    double inverse=exactDivide64(1.0LF,root);
+    precise double nx=x*inverse, ny=y*inverse, nz=z*inverse;
+    return vec3(float(nx),float(ny),float(nz));
+}
+float directedTerm(vec3 normal) {
+    float nl=dot3(normal,v3(25));
+    float result=f(24);
+    if(nl>0.0) {precise float term=f(23)*nl+f(24);result=min(1.0,term);}
+    return result;
+}
+void refreshBakePolygon(uint poly,uint cam,uint rotated) {
+        uint p=data.w[packet.base_word + 68]+16u*poly, flags=data.w[packet.base_word + p], count=flags&255u;
+        if((flags&256u)!=0u) return;
+        bool vn=data.w[packet.base_word + 31]==0u && (flags&512u)!=0u;
+#ifndef MW34_ALPHA_PARALLEL
+        data.w[packet.base_word + 105]=uint(vn);
+#endif
+        [[dont_unroll]] for(uint i=0u;i<count;++i) put(data.w[packet.base_word + p+5]+i,1.0);
+        if((data.w[packet.base_word + 28]&256u)==0u) return;
+        float uniformValue=min(1.0,f(24));
+        if(data.w[packet.base_word + 31]==0u && !vn) {
+            vec3 a=v3(cam+3u*data.w[packet.base_word + data.w[packet.base_word + p+1]+1u]);
+            vec3 b=v3(cam+3u*data.w[packet.base_word + data.w[packet.base_word + p+1]+2u]);
+            vec3 c=v3(cam+3u*data.w[packet.base_word + data.w[packet.base_word + p+1]]);
+            uniformValue=directedTerm(bakeNormal(a,b,c));
+        }
+        [[dont_unroll]] for(int i=int(count)-1;i>=0;--i) {
+            float lit=uniformValue;
+            if(vn) lit=directedTerm(v3(rotated+3u*data.w[packet.base_word + data.w[packet.base_word + p+2]+uint(i)]));
+            // Keep both stores: 1+lit then -1 is not interchangeable with lit.
+            precise float added=lit+f(data.w[packet.base_word + p+5]+uint(i));
+            put(data.w[packet.base_word + p+5]+uint(i),added);
+        }
+        [[dont_unroll]] for(int i=int(count)-1;i>=0;--i) {
+            precise float result=f(data.w[packet.base_word + p+5]+uint(i))-1.0;
+            put(data.w[packet.base_word + p+5]+uint(i),result);
+        }
+}
+void refreshBake(uint cam,uint rotated) {
+    [[dont_unroll]] for(uint poly=0u;poly<data.w[packet.base_word + 4];++poly)
+        refreshBakePolygon(poly,cam,rotated);
+}
+float lerp(float cur,float prev,float t) { precise float d=(cur-prev)*t; precise float result=d+prev; return result; }
+V cutNear(V cur,V prev,float z,bool lit) {
+    precise float n=z-prev.p.z, d=cur.p.z-prev.p.z;
+    float t=exactDivide(n,d);
+    V outv=prev;
+    outv.p=vec3(lerp(cur.p.x,prev.p.x,t),lerp(cur.p.y,prev.p.y,t),z);
+    [[dont_unroll]] for (int k=0;k<3;++k) outv.colour[k]=lerp(cur.colour[k],prev.colour[k],t);
+    [[dont_unroll]] for (int k=0;k<2;++k) outv.uv[k]=lerp(cur.uv[k],prev.uv[k],t);
+    if (lit) {
+        outv.light.x=lerp(cur.light.x,prev.light.x,t);
+        outv.light.z=lerp(cur.light.z,prev.light.z,t);
+    }
+    return outv;
+}
+V cutScreen(V cur,V prev,int axis,float edge,bool lit) {
+    precise float n=edge-prev.p[axis], d=cur.p[axis]-prev.p[axis];
+    float t=exactDivide(n,d);
+    V outv=prev;
+    outv.p[axis]=edge;
+    int other=1-axis;
+    outv.p[other]=lerp(cur.p[other],prev.p[other],t);
+    outv.p.z=lerp(cur.p.z,prev.p.z,t);
+    float inv=exactDivide(1.0,outv.p.z);
+    precise float tw=t*inv, x=tw*cur.p.z, y=(inv-tw)*prev.p.z;
+    precise vec3 pc=prev.colour*y, cc=cur.colour*x;
+    precise vec3 colour=pc+cc; outv.colour=colour;
+    precise vec2 pu=prev.uv*y, cu=cur.uv*x;
+    precise vec2 uv=pu+cu; outv.uv=uv;
+    if (lit) {
+        precise vec3 pl=prev.light*y, cl=cur.light*x;
+        precise vec3 light=pl+cl; outv.light=light;
+    }
+    return outv;
+}
+int appendVertex(int count,V v) {
+    if (count>=MW34_ALPHA_CLIP_CAPACITY) { bad=true; return count; }
+    b[count]=v;
+    return count+1;
+}
+int nearClip(int count,bool lit) {
+    int outn=0;
+    V prev=a[count-1];
+    [[dont_unroll]] for (int i=0;i<count;++i) {
+        V cur=a[i];
+        bool inside=cur.p.z>=f(7), previous=prev.p.z>=f(7);
+        if (inside!=previous) outn=appendVertex(outn,cutNear(cur,prev,f(7),lit));
+        if (inside) outn=appendVertex(outn,cur);
+        prev=cur;
+    }
+    [[dont_unroll]] for (int i=0;i<outn;++i) a[i]=b[i];
+    return outn;
+}
+int screenClip(int count,bool lit) {
+    uint code=0u;
+    [[dont_unroll]] for (int i=count-1;i>=0;--i) {
+        if (a[i].p.x<f(13)) code|=1u; else if (!(a[i].p.x<f(15))) code|=2u;
+        if (a[i].p.y<f(14)) code|=4u; else if (!(a[i].p.y<f(16))) code|=8u;
+    }
+    bool inTmp=false;
+    [[dont_unroll]] for (uint side=0u;side<4u;++side) {
+        if ((code & (1u<<side))==0u) continue;
+        int axis=int(side/2u);
+        float edge=side==0u ? f(13):side==1u ? f(15):side==2u ? f(14):f(16);
+        bool below=(side&1u)!=0u;
+        int outn=0;
+        V prev=a[count-1];
+        [[dont_unroll]] for (int i=0;i<count;++i) {
+            V cur=a[i];
+            bool inside=(cur.p[axis]<edge)==below, previous=(prev.p[axis]<edge)==below;
+            if (inside!=previous) outn=appendVertex(outn,cutScreen(cur,prev,axis,edge,lit));
+            if (inside) outn=appendVertex(outn,cur);
+            prev=cur;
+        }
+        count=outn;
+        [[dont_unroll]] for (int i=0;i<count;++i) a[i]=b[i];
+        // Native screen clipping alternates primary and temporary work. A
+        // failed even pass has already written primary slots before returning.
+        if (inTmp) storeWork(count,lit,true);
+        if (count<3) return 0;
+        inTmp=!inTmp;
+    }
+    if(inTmp) storeWork(count,lit,true);
+    return count;
+}
+uint byteValue(float value) {
+    // Admitted colours and work are finite; check before conversion, never
+    // silently substitute GLSL's undefined out-of-range integer conversion.
+    if (!(value>=-2147483648.0 && value<2147483648.0)) { bad=true; return 0u; }
+    return uint(int(value));
+}
+void shadePolygon(uint poly,uint needs,uint cam,uint rotated,uint factors) {
+#ifdef MW34_ALPHA_PARALLEL
+    privateLightCount=0;
+#endif
+        uint p=data.w[packet.base_word + 68]+16u*poly, flags=data.w[packet.base_word + p];
+        data.w[packet.base_word + p+7]=data.w[packet.base_word + p+8]=data.w[packet.base_word + p+9]=data.w[packet.base_word + p+10]=0u;
+        // The native omission control skips polygon work after model prelude/bake.
+        if(data.w[packet.base_word + p+12]!=0u) return;
+        int count=int(flags&255u);
+        bool vn=data.w[packet.base_word + 18]!=0u && data.w[packet.base_word + 3]!=0u && (flags&512u)!=0u;
+        [[dont_unroll]] for (int i=0;i<count;++i) {
+            uint file=uint(count-1-i), index=data.w[packet.base_word + data.w[packet.base_word + p+1]+file];
+            a[i].p=v3(cam+3u*index);
+            a[i].colour=v3(data.w[packet.base_word + p+3]+3u*file);
+            a[i].uv=vec2(f(data.w[packet.base_word + p+4]+2u*file),f(data.w[packet.base_word + p+4]+2u*file+1u));
+            a[i].light=data.w[packet.base_word + 82]!=0u ? loadWorkLight(i):vec3(0.0);
+            if ((needs&1u)!=0u) a[i].light.z=f(factors+index);
+        }
+        precise vec3 e0=a[0].p-a[1].p,e2=a[2].p-a[1].p;
+        vec3 normal=cross3(e0,e2);
+        float dist=dot3(normal,a[0].p);
+        if (!(-f(17)>dist)) {
+            if ((flags&256u)==0u || !(dist>f(17))) return;
+            normal=-normal;
+        }
+        data.w[packet.base_word + p+10]=1u;
+#ifndef MW34_ALPHA_PARALLEL
+        data.w[packet.base_word + 76]=uint(vn);
+        if(data.w[packet.base_word + 82]!=0u) {
+            data.w[packet.base_word + 104]=poly+1u;
+            data.w[packet.base_word + 106]=uint(vn);
+            if((needs&2u)!=0u) data.w[packet.base_word + 105]=uint(vn);
+        }
+#endif
+        uint fogged=0u,vary=0u;
+        if ((needs&1u)!=0u) {
+            [[dont_unroll]] for (int i=0;i<count;++i) if (double(a[i].light.z)>0.003921569LF) fogged=1u;
+            if (fogged!=0u)
+                [[dont_unroll]] for (int i=1;i<count;++i) {
+                    precise float d=a[i].light.z-a[0].light.z;
+                    if (double(abs(d))>0.003921569LF) { vary=2u; break; }
+                }
+        }
+        if ((needs&2u)!=0u) {
+            [[dont_unroll]] for (int i=0;i<count;++i) {
+                a[i].light.xy=vec2(0.0);
+                if(fogged==0u) a[i].light.z=0.0;
+            }
+            precise float sum=0.0;
+            bool baked=data.w[packet.base_word + 29]!=0u && (flags&256u)==0u;
+            if (baked) {
+                [[dont_unroll]] for (int j=0;j<count;++j) {
+                    int i=count-1-j;
+                    precise float intensity=data.w[packet.base_word + 31]!=0u ? f(data.w[packet.base_word + p+5]+uint(j)) : cloudAt(a[i].p)*f(data.w[packet.base_word + p+5]+uint(j));
+                    precise float t=1.0-intensity;
+                    a[i].light.x=t+a[i].light.x;
+                    sum=sum+t;
+                }
+            }
+            bool directed=baked && double(sum)>0.003921569LF;
+            bool lightActive=directed;
+            if (!(baked && (data.w[packet.base_word + 28]&256u)!=0u)) {
+                normal=unit(normal);
+                float uniformValue=f(24);
+                if (data.w[packet.base_word + 31]!=0u) uniformValue=min(uniformValue,1.0);
+                else if (!vn) {
+                    float nl=dot3(normal,v3(25));
+                    if (nl>0.0) { precise float term=f(23)*nl+f(24); uniformValue=min(term,1.0); }
+                }
+                sum=0.0;
+                [[dont_unroll]] for (int i=count-1;i>=0;--i) {
+                    float lit=uniformValue;
+                    if (vn && data.w[packet.base_word + 31]==0u) {
+                        uint file=uint(count-1-i), index=data.w[packet.base_word + data.w[packet.base_word + p+2]+file];
+                        float nl=dot3(v3(rotated+3u*index),v3(25));
+                        lit=f(24);
+                        if (nl>0.0) { precise float term=f(23)*nl+f(24); lit=min(term,1.0); }
+                    }
+                    precise float intensity=(data.w[packet.base_word + 31]!=0u ? 1.0:cloudAt(a[i].p))*lit, t=1.0-intensity;
+                    a[i].light.x=t+a[i].light.x;
+                    sum=sum+t;
+                }
+                directed=directed || double(sum)>0.003921569LF;
+                lightActive=true;
+            }
+            if (lightActive && directed) {
+                bool result=false;
+                [[dont_unroll]] for (int i=count-1;i>=0;--i) {
+                    a[i].light.x=clamp(a[i].light.x,0.0,1.0);
+                    if (double(a[i].light.x)>0.003921569LF) result=true;
+                }
+                if (result) { vary|=1u; fogged|=2u; }
+            }
+        } else if(fogged!=0u) {
+            a[0].light.x=0.0;
+            if(vary!=0u) {
+                [[dont_unroll]] for(int i=1;i<count;++i) a[i].light.x=0.0;
+#ifndef MW34_ALPHA_PARALLEL
+                if(data.w[packet.base_word + 82]!=0u && count<128) put(data.w[packet.base_word + 72]+8u*uint(count),0.0);
+#endif
+            }
+        }
+        // Retain owned light slots for the uniform-light clip index contract.
+        storeWork(count,true,true);
+        uint mask=data.w[packet.base_word + 5];
+        if (data.w[packet.base_word + 19]!=0u && (mask&16u)==0u)
+            [[dont_unroll]] for (int i=0;i<count;++i) if (!(a[i].p.z>=f(7))) { mask|=31u; break; }
+        if ((mask&48u)!=0u) {
+#ifdef MW34_ALPHA_PARALLEL
+            atomicOr(data.w[packet.base_word + 112],1u);
+#else
+            data.w[packet.base_word + 112]=1u;
+#endif
+        }
+        if ((mask&32u)!=0u) {
+            bool allFar=true;
+            [[dont_unroll]] for (int i=0;i<count;++i) if (!(a[i].p.z>=f(8))) allFar=false;
+            if (allFar) return;
+        }
+        int beforeNear=count;
+        if ((mask&16u)!=0u) count=nearClip(count,vary!=0u);
+        if (count<3) return;
+        // Uniform-light clippers carry RGB/UV only. Their light slots keep
+        // their original indices; only newly added tail slots copy work[0].
+        if (vary==0u) {
+            [[dont_unroll]] for (int i=0;i<count;++i) {
+                a[i].light=loadWorkLight(i);
+                if (fogged!=0u && i>=beforeNear) a[i].light.yz=loadWorkLight(0).yz;
+            }
+        }
+        storeWork(count,true,true);
+        if (data.w[packet.base_word + 81]==0u) {
+        [[dont_unroll]] for (int i=0;i<count;++i) {
+            float z=exactDivide(f(6),a[i].p.z);
+            precise float x=(f(9)*a[i].p.x)*z+f(11), y=(a[i].p.y*f(10))*z+f(12);
+            a[i].p=vec3(x,y,z);
+        }
+        }
+        int beforeScreen=count;
+        if ((mask&15u)!=0u) count=screenClip(count,vary!=0u);
+        if (count<3) return;
+        if (vary==0u) {
+            [[dont_unroll]] for (int i=0;i<count;++i) {
+                a[i].light=loadWorkLight(i);
+                if (fogged!=0u && i>=beforeScreen) a[i].light.yz=loadWorkLight(0).yz;
+            }
+        }
+        storeWork(count,true,true);
+        data.w[packet.base_word + p+7]=uint(count);
+        data.w[packet.base_word + p+8]=fogged;
+        data.w[packet.base_word + p+9]=vary;
+        if(data.w[packet.base_word + 82]!=0u) {
+            [[dont_unroll]] for(int i=0;i<count-2;++i) {
+                uint at=data.w[packet.base_word + p+11]+3u*uint(i);
+                data.w[packet.base_word + at]=0u; data.w[packet.base_word + at+1]=uint(i+1); data.w[packet.base_word + at+2]=uint(i+2);
+            }
+        }
+        [[dont_unroll]] for (int i=0;i<count;++i) {
+            uint outp=data.w[packet.base_word + p+6]+8u*uint(i);
+            put3(outp,a[i].p); put(outp+3,a[i].p.z);
+            float dark=1.0;
+            if (fogged!=0u) dark=1.0-a[vary!=0u ? i:0].light.x;
+            uint rgb=0u;
+            [[dont_unroll]] for (int k=0;k<3;++k) {
+                precise float c=dark*a[i].colour[k], rounded=c+0.5;
+                rgb=(rgb<<8)|byteValue(rounded);
+            }
+            data.w[packet.base_word + outp+4]=0xff000000u|rgb;
+            precise float amount=a[i].light.z*255.0, visibility=255.5-amount;
+            data.w[packet.base_word + outp+5]=(fogged&1u)!=0u ? byteValue(visibility)<<24:0xff000000u;
+            put(outp+6,a[i].uv.x); put(outp+7,a[i].uv.y);
+        }
+}
+
+#ifndef MW34_ALPHA_PARALLEL
+void main() {
+    data.w[packet.base_word + 104]=0u;
+    if (data.w[packet.base_word + 0]!=5984u) { data.w[packet.base_word + 73]=1u; return; }
+    data.w[packet.base_word + 75]=0u;
+    data.w[packet.base_word + 110]=0u;
+    data.w[packet.base_word + 112]=0u;
+    uint positions=data.w[packet.base_word + 66], cam=data.w[packet.base_word + 69], rotated=data.w[packet.base_word + 70], factors=data.w[packet.base_word + 71];
+    uint needs=data.w[packet.base_word + 74];
+    if(data.w[packet.base_word + 113]==0u) {
+    [[dont_unroll]] for (uint i=0u;i<data.w[packet.base_word + 2];++i) {
+        vec3 p=v3(positions+3u*i);
+        if (data.w[packet.base_word + 21]==0u) p=transform(p,false);
+        put3(cam+3u*i,p);
+    }
+    needs=0u;
+    if ((data.w[packet.base_word + 1]&2u)!=0u && (data.w[packet.base_word + 48]!=0u || f(58)>0.0)) {
+        vec3 c=transform(v3(62),false);
+        if (double(sphere(c))>0.003921569LF) needs|=1u;
+    }
+    if (data.w[packet.base_word + 22]!=0u) {
+        needs|=2u;
+        data.w[packet.base_word + 77]=data.w[packet.base_word + 78]=1u;
+        precise float cap=f(23)+f(24);
+        put(79,clamp(min(1.0,cap),0.0,1.0));
+        if(data.w[packet.base_word + 82]!=0u) put(data.w[packet.base_word + 72],f(79));
+    }
+    if ((needs&1u)!=0u) {
+        data.w[packet.base_word + 110]=1u;
+        bool any=false;
+        [[dont_unroll]] for (int i=int(data.w[packet.base_word + 2])-1;i>=0;--i) {
+            float value=fog(v3(cam+3u*uint(i)));
+            put(factors+uint(i),value);
+            if (double(value)>0.003921569LF) any=true;
+        }
+        if (!any) needs&=~1u;
+        data.w[packet.base_word + 75]=uint(any);
+    }
+    if (data.w[packet.base_word + 18]!=0u && data.w[packet.base_word + 3]!=0u)
+        [[dont_unroll]] for (uint i=0u;i<data.w[packet.base_word + 3];++i)
+            put3(rotated+3u*i,unit(transform(v3(data.w[packet.base_word + 67]+3u*i),true)));
+    }
+    if(data.w[packet.base_word + 30]!=0u) refreshBake(cam,rotated);
+    [[dont_unroll]] for (uint poly=0u;poly<data.w[packet.base_word + 4];++poly)
+        shadePolygon(poly,needs,cam,rotated,factors);
+    data.w[packet.base_word + 74]=needs;
+    if(data.w[packet.base_word + 82]!=0u && data.w[packet.base_word + 75]!=0u) {
+        precise vec3 colour=v3(59)*255.0;
+        put3(107u,colour);
+    }
+    data.w[packet.base_word + 73]=uint(bad);
+}
+
+#else
+// Every entry is {absolute packet base in words, element index}. Normal
+// entries use the high bit; tables are dense across model boundaries.
+void initialiseModel() {
+    data.w[packet.base_word + 73]=0u;
+    data.w[packet.base_word + 75]=0u;
+    data.w[packet.base_word + 104]=0u;
+    data.w[packet.base_word + 110]=0u;
+    data.w[packet.base_word + 112]=0u;
+    if(data.w[packet.base_word + 113]!=0u) return;
+    uint needs=0u;
+    if ((data.w[packet.base_word + 1]&2u)!=0u && (data.w[packet.base_word + 48]!=0u || f(58)>0.0)) {
+        vec3 centre=transform(v3(62),false);
+        if (double(sphere(centre))>0.003921569LF) needs|=1u;
+    }
+    if (data.w[packet.base_word + 22]!=0u) {
+        needs|=2u;
+        data.w[packet.base_word + 77]=data.w[packet.base_word + 78]=1u;
+        precise float cap=f(23)+f(24);
+        put(79,clamp(min(1.0,cap),0.0,1.0));
+    }
+    data.w[packet.base_word + 74]=needs;
+    data.w[packet.base_word + 110]=needs&1u;
+}
+void prepareElement(uint element) {
+    if(data.w[packet.base_word + 113]!=0u) return;
+    if((element&0x80000000u)!=0u) {
+        uint i=element&0x7fffffffu;
+        put3(data.w[packet.base_word + 70]+3u*i,
+             unit(transform(v3(data.w[packet.base_word + 67]+3u*i),true)));
+        return;
+    }
+    uint cam=data.w[packet.base_word + 69]+3u*element;
+    vec3 position=v3(data.w[packet.base_word + 66]+3u*element);
+    if(data.w[packet.base_word + 21]==0u) position=transform(position,false);
+    put3(cam,position);
+    if((data.w[packet.base_word + 74]&1u)!=0u) {
+        float value=fog(position);
+        put(data.w[packet.base_word + 71]+element,value);
+        if(double(value)>0.003921569LF) atomicOr(data.w[packet.base_word + 75],1u);
+    }
+}
+void main() {
+    uint lane=gl_GlobalInvocationID.x + gl_GlobalInvocationID.y*gl_NumWorkGroups.x*32u;
+    if(lane>=batch.work_count) return;
+    uint at=batch.table_word+2u*lane;
+    packet.base_word=workTable.w[at];
+    uint element=workTable.w[at+1u];
+    if(packet.base_word>uint(data.w.length())-128u) return;
+    if(data.w[packet.base_word]!=5984u) {
+        atomicOr(data.w[packet.base_word + 73],1u);
+        return;
+    }
+#if MW34_ALPHA_PASS == 0
+    initialiseModel();
+#elif MW34_ALPHA_PASS == 1
+    uint index=element&0x7fffffffu;
+    uint limit=data.w[packet.base_word + ((element&0x80000000u)!=0u ? 3u : 2u)];
+    if(index>=limit) { atomicOr(data.w[packet.base_word + 73],1u); return; }
+    prepareElement(element);
+#else
+    if(element>=data.w[packet.base_word + 4]) {
+        atomicOr(data.w[packet.base_word + 73],1u);
+        return;
+    }
+#if MW34_ALPHA_CLIP_CAPACITY == 32
+    uint flags=data.w[packet.base_word + data.w[packet.base_word + 68]+16u*element];
+    if((flags&255u)>4u) { atomicOr(data.w[packet.base_word + 73],1u); return; }
+#endif
+    uint needs=atomicOr(data.w[packet.base_word + 74],0u);
+    if(data.w[packet.base_word + 113]==0u && data.w[packet.base_word + 75]==0u) {
+        needs&=~1u;
+        atomicAnd(data.w[packet.base_word + 74],~1u);
+    }
+    uint cam=data.w[packet.base_word + 69],rotated=data.w[packet.base_word + 70];
+    if(data.w[packet.base_word + 30]!=0u) refreshBakePolygon(element,cam,rotated);
+    shadePolygon(element,needs,cam,rotated,data.w[packet.base_word + 71]);
+#endif
+    if(bad) atomicOr(data.w[packet.base_word + 73],1u);
+}
+#endif

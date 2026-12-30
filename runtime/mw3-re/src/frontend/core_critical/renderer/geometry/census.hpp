@@ -42,6 +42,15 @@ enum class CpuReason : std::uint8_t {
     texture_alpha_type,
     invalid_texture_handle,
     unsupported_texture_addressing,
+    transparent_queue_capacity,
+    transparent_clip_capacity,
+    transparent_native_lighting,
+    transparent_native_fog,
+    transparent_native_colour_clip,
+    transparent_native_cache,
+    transparent_native_state,
+    transparent_native_arithmetic,
+    transparent_vertex_colour,
     far_plane,
     prepared_binding_deferred,
     backend_invalid_context,
@@ -128,6 +137,24 @@ inline constexpr const char *cpu_reason_name(CpuReason reason) noexcept {
         return "invalid-texture-handle";
     case CpuReason::unsupported_texture_addressing:
         return "unsupported-texture-addressing";
+    case CpuReason::transparent_queue_capacity:
+        return "transparent-queue-capacity";
+    case CpuReason::transparent_clip_capacity:
+        return "transparent-clip-capacity";
+    case CpuReason::transparent_native_lighting:
+        return "transparent-native-lighting";
+    case CpuReason::transparent_native_fog:
+        return "transparent-native-fog";
+    case CpuReason::transparent_native_colour_clip:
+        return "transparent-native-colour-clip";
+    case CpuReason::transparent_native_cache:
+        return "transparent-native-cache";
+    case CpuReason::transparent_native_state:
+        return "transparent-native-state";
+    case CpuReason::transparent_native_arithmetic:
+        return "transparent-native-arithmetic";
+    case CpuReason::transparent_vertex_colour:
+        return "transparent-vertex-colour";
     case CpuReason::far_plane:
         return "far-plane";
     case CpuReason::prepared_binding_deferred:

@@ -40,6 +40,9 @@
 #include "draw_emissions.hpp"
 #include "effect_lighting_settings.hpp"
 
+#include "canopy_film_comp.h"
+#include "canopy_render_comp.h"
+#include "canopy_sim_comp.h"
 #include "effect_scene_frag.h"
 #include "exact_uniform_runs.hpp"
 #include "fixture_shadow.hpp"
@@ -48,50 +51,57 @@
 #include "frontend_canvas.hpp"
 #include "fxaa_frag.h"
 #include "fxaa_vert.h"
+#include "geometry/native_alpha.hpp"
+#include "geometry/resource.hpp"
+#include "geometry/terrain_detail.hpp"
+#include "launcher_display.hpp"
 #include "lens_flare.hpp"
 #include "lens_flare_frag.h"
 #include "lens_flare_vert.h"
 #include "lens_flare_visibility_comp.h"
-#include "geometry/resource.hpp"
-#include "geometry/terrain_detail.hpp"
-#include "launcher_display.hpp"
 #include "light_cull_tiled_comp.h"
-#include "canopy_film_comp.h"
-#include "canopy_sim_comp.h"
-#include "canopy_render_comp.h"
-#include "test_gpu_hang_comp.h"
-#include "prepared_skinning_check_comp.h"
 #include "menu_ripple_frag.h"
 #include "model_scene_vert.h"
+#include "native_alpha_comp.h"
+#include "native_alpha_init_comp.h"
+#include "native_alpha_elements_comp.h"
+#include "native_alpha_small_comp.h"
+#include "native_alpha_large_comp.h"
+#include "native_alpha_math_check_comp.h"
+#include "native_alpha_vert.h"
 #include "native_geometry_vert.h"
 #include "native_texture_identity.hpp"
+#include "native_transparent_vert.h"
 #include "platform/rgb565.hpp"
 #include "platform/vk_loader.hpp"
 #include "platform/wsi_surface.hpp"
 #include "platform/wsi_win32_dxgi.hpp"
 #include "preload_budget.hpp"
 #include "prepared_skinning.hpp"
-#include "soft_sprite_edges.hpp"
+#include "prepared_skinning_check_comp.h"
 #include "renderer_bridge_config.hpp"
 #include "resource_timing.hpp"
 #include "shadow_anchor.hpp"
+#include "soft_sprite_edges.hpp"
 #include "status_model_fit.hpp"
 #include "sun_lighting.hpp"
-#include "world_rain.hpp"
 #include "sun_model_vert.h"
+#include "sun_native_alpha_vert.h"
 #include "sun_shadow_vert.h"
 #include "sun_tl_vert.h"
 #include "sun_world_vert.h"
 #include "surface_detail.hpp"
 #include "surface_materials.hpp"
+#include "test_gpu_hang_comp.h"
 #include "texture_memory_report.hpp"
 #include "texture_source.hpp"
 #include "texture_staging.hpp"
 #include "tiled_light_stage.inc"
+#include "vk_frame_trace.hpp"
 #include "world_binding.hpp"
 #include "world_fast_binding.hpp"
+#include "world_rain.hpp"
 #include "world_scene_vert.h"
-#include "vk_frame_trace.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -132,6 +142,63 @@
 #endif
 
 namespace mw34::vkscene {
+struct NativeAlphaRetirement {
+    std::function<void()> free;
+    std::shared_ptr<NativeAlphaRetirement> next;
+};
+struct NativeAlphaRetirementQueue {
+    std::mutex mutex;
+    std::shared_ptr<NativeAlphaRetirement> head;
+    bool closed{};
+    void enqueue(std::shared_ptr<NativeAlphaRetirement> item) noexcept {
+        std::lock_guard lock(mutex);
+        if (closed)
+            return;
+        item->next = std::move(head);
+        head = std::move(item);
+    }
+};
+// A slot keeps a generation for reuse. Deferred packets hold that generation
+// too: even after its fence, a retained packet must never see overwritten data.
+// Only a generation's final release enqueues serialized Vulkan reclamation.
+struct NativeAlphaArena {
+    VkBuffer upload{}, buffer{};
+    void *mapped{};
+    VkDeviceSize capacity{};
+    VkDescriptorSet compute_set{};
+    std::function<void()> release;
+    ~NativeAlphaArena() {
+        if (release)
+            release();
+    }
+};
+struct NativeAlphaOutput {
+    NativeAlphaOutput() = default;
+    NativeAlphaOutput(const NativeAlphaOutput &) = delete;
+    NativeAlphaOutput &operator=(const NativeAlphaOutput &) = delete;
+    VkBuffer buffer{};
+    VkDeviceSize size{};
+    VkDeviceSize buffer_offset{};
+    std::shared_ptr<const NativeAlphaArena> arena;
+    bool device_local{};
+    // Producer-owned immutable input; Vulkan resources are made only by the
+    // renderer when the containing scene is recorded.
+    std::vector<std::uint32_t> input;
+    VkDescriptorSet compute_set{};
+    VkBuffer upload{};
+    bool recorded{};
+    std::function<void()> release;
+    void reset() noexcept {
+        buffer = {};
+        arena.reset();
+        if (release) {
+            auto owned = std::move(release);
+            release = {};
+            owned();
+        }
+    }
+    ~NativeAlphaOutput() { reset(); }
+};
 struct MenuRipplePass {
     float center_u{}, center_v{}, scale_u{}, scale_v{};
     float inner{}, outer{}, amplitude{}, wavelength{}, phase{};
@@ -275,74 +342,77 @@ struct DrawStableKey {
   bool operator==(const DrawStableKey &) const = default;
 };
 struct Draw {
-  unsigned first, count;
-  int texture;
-  int normal_texture{-1};
-  unsigned sampler;
-  PipelineKey key;
-  Push push;
-  VkRect2D scissor;
-  std::shared_ptr<const ModelInstance> model{};
-  std::shared_ptr<const mw34::sun::Tl> sun_tl{};
-  // Camera-space smooth normals for CPU-clipped/deformed TL geometry.
-  // Owned until submission; never retained as immutable model cache entries.
-  std::shared_ptr<const std::vector<std::array<float, 3>>> lit_normals{};
-  // Parallel TL fog stream: xyz are unclamped factors when w == 1;
-  // x is unquantised legacy visibility when w == 2. Zero w uses packed alpha.
-  std::shared_ptr<const std::vector<std::array<float, 4>>> raw_fog{};
-  unsigned char sky{};
-  std::shared_ptr<const mw34::sun::Tl> sky_view{};
-  // Reuse the retired camera-snapshot slot for dump-only attribution. Leaving
-  // it null otherwise preserves Draw/Scene sizes and off-path staging boundaries.
-  std::shared_ptr<mw34::temporal::TemporalDrawDiag> temporal_diag{};
-  unsigned detail_role{};
-  bool native_sky{};
-  std::uint64_t shadow_source{};
-  std::function<bool()> shadow_valid;
-  bool condition_schematic{};
-  bool depth_only{};
-  std::uint32_t emission_index{mw34::submission::DrawEmissions::none};
-  // Sun material surface parameters (roughness, reflectivity, metallic, active)
-  // and eye (world xyz, valid); owned values, zero preserves the legacy path.
-  std::array<float, 4> surface_parameters{};
-  std::array<float, 4> surface_eye{};
-  std::shared_ptr<const mw34::materials::HeightBinding> height_binding;
-  bool geometry_debug_normals{};
-  ::platform::ProducerView producer_view{};
-  // #771: a prepared (replacement) mech draw. Legacy and cpu-reference geometry
-  // emit these as TL draws with no model, so this flag is what tells them apart
-  // from world draws when choosing the mech or the ground normal strength.
-  bool prepared_model{};
-  DrawProducer producer{};
-  DrawStableKey stable_key{};
-  // Ours (#997): the world rain's cockpit glass. The scene's colour is copied
-  // just before this draw, so its shader can show the world bent through the
-  // water on the glass.
-  bool scene_color{};
-  // Ours (#1148): bind the GPU-simulated canopy water field texture at set 0
-  // binding 0 instead of a CPU-uploaded texture slot.
-  bool canopy_glass{};
-  // Ours (#997): the wet screen pass (d3d_scene.frag), with the main view's
-  // camera (rows 0..2 of the world-to-view rotation, then the eye) and the
-  // wetness, puddles and rain clock it draws with.
-  bool wet_pass{};
-  // Ours (#1074): what this world TL sprite contributes to the isolated wet
-  // effects reflection source mask (None, Light, or Fire).
-  mw34::world_rain::EffectsReflectionSource effects_reflection_source{
-      mw34::world_rain::EffectsReflectionSource::None};
-  // The effects reflection pass: replays eligible effects into effectsColor
-  // and adds their reflections over the wet surfaces.
-  bool effects_color{};
-  // Ours (#107): positively identified static native terrain/scenery.
-  bool static_scenery{};
-  // Ours (#598): GPU-expanded screen-2D primitive batch. When screen_2d is true,
-  // first/count index Scene::screen_2d_records (instances), not Scene::vertices.
-  bool screen_2d{};
-  cc::geometry::Screen2DKind screen_2d_kind{cc::geometry::Screen2DKind::rect};
-  std::uint32_t screen_2d_vertex_count{};
-  std::array<float, 4> screen_2d_clip{}, screen_2d_viewport{};
-  std::array<float, 12> wet_camera{};
-  std::array<float, 4> wet_state{};
+    std::shared_ptr<const NativeAlphaOutput> native_alpha;
+    VkDeviceSize native_alpha_vertex_offset{}, native_alpha_index_offset{};
+    std::array<float, 4> native_alpha_canvas{};
+    unsigned first, count;
+    int texture;
+    int normal_texture{-1};
+    unsigned sampler;
+    PipelineKey key;
+    Push push;
+    VkRect2D scissor;
+    std::shared_ptr<const ModelInstance> model{};
+    std::shared_ptr<const mw34::sun::Tl> sun_tl{};
+    // Camera-space smooth normals for CPU-clipped/deformed TL geometry.
+    // Owned until submission; never retained as immutable model cache entries.
+    std::shared_ptr<const std::vector<std::array<float, 3>>> lit_normals{};
+    // Parallel TL fog stream: xyz are unclamped factors when w == 1;
+    // x is unquantised legacy visibility when w == 2. Zero w uses packed alpha.
+    std::shared_ptr<const std::vector<std::array<float, 4>>> raw_fog{};
+    unsigned char sky{};
+    std::shared_ptr<const mw34::sun::Tl> sky_view{};
+    // Reuse the retired camera-snapshot slot for dump-only attribution. Leaving
+    // it null otherwise preserves Draw/Scene sizes and off-path staging boundaries.
+    std::shared_ptr<mw34::temporal::TemporalDrawDiag> temporal_diag{};
+    unsigned detail_role{};
+    bool native_sky{};
+    std::uint64_t shadow_source{};
+    std::function<bool()> shadow_valid;
+    bool condition_schematic{};
+    bool depth_only{};
+    std::uint32_t emission_index{mw34::submission::DrawEmissions::none};
+    // Sun material surface parameters (roughness, reflectivity, metallic, active)
+    // and eye (world xyz, valid); owned values, zero preserves the legacy path.
+    std::array<float, 4> surface_parameters{};
+    std::array<float, 4> surface_eye{};
+    std::shared_ptr<const mw34::materials::HeightBinding> height_binding;
+    bool geometry_debug_normals{};
+    ::platform::ProducerView producer_view{};
+    // #771: a prepared (replacement) mech draw. Legacy and cpu-reference geometry
+    // emit these as TL draws with no model, so this flag is what tells them apart
+    // from world draws when choosing the mech or the ground normal strength.
+    bool prepared_model{};
+    DrawProducer producer{};
+    DrawStableKey stable_key{};
+    // Ours (#997): the world rain's cockpit glass. The scene's colour is copied
+    // just before this draw, so its shader can show the world bent through the
+    // water on the glass.
+    bool scene_color{};
+    // Ours (#1148): bind the GPU-simulated canopy water field texture at set 0
+    // binding 0 instead of a CPU-uploaded texture slot.
+    bool canopy_glass{};
+    // Ours (#997): the wet screen pass (d3d_scene.frag), with the main view's
+    // camera (rows 0..2 of the world-to-view rotation, then the eye) and the
+    // wetness, puddles and rain clock it draws with.
+    bool wet_pass{};
+    // Ours (#1074): what this world TL sprite contributes to the isolated wet
+    // effects reflection source mask (None, Light, or Fire).
+    mw34::world_rain::EffectsReflectionSource effects_reflection_source{
+        mw34::world_rain::EffectsReflectionSource::None};
+    // The effects reflection pass: replays eligible effects into effectsColor
+    // and adds their reflections over the wet surfaces.
+    bool effects_color{};
+    // Ours (#107): positively identified static native terrain/scenery.
+    bool static_scenery{};
+    // Ours (#598): GPU-expanded screen-2D primitive batch. When screen_2d is true,
+    // first/count index Scene::screen_2d_records (instances), not Scene::vertices.
+    bool screen_2d{};
+    cc::geometry::Screen2DKind screen_2d_kind{cc::geometry::Screen2DKind::rect};
+    std::uint32_t screen_2d_vertex_count{};
+    std::array<float, 4> screen_2d_clip{}, screen_2d_viewport{};
+    std::array<float, 12> wet_camera{};
+    std::array<float, 4> wet_state{};
 };
 // True when a draw's normal map uses the mech normal strength rather than the
 // ground strength: prepared mech draws on any geometry path, and non-world
@@ -2394,16 +2464,25 @@ public:
     ++profile_gpu_submissions;
     profile_queries_pending = false;
   }
+  std::atomic<std::uint64_t> native_alpha_fence_waits_{}, native_alpha_host_readbacks_{};
+  std::atomic<std::uint64_t> native_alpha_models_{}, native_alpha_batches_{},
+      native_alpha_scenes_{};
+  bool native_alpha_recording_{};
   void settle() {
     wait_spare_slots();
-    if (!scene_pending)
-      return;
+    if (!scene_pending) {
+        native_alpha_inflight_.clear();
+        drain_native_alpha_retirements();
+        return;
+    }
     sdlfe::CpuInterval interval(profile_cpu ? &profile_wait_ticks : nullptr);
     {
       mw34::timing::ScopedDuration wait_timer(
           preload_batch_inflight_ && gpu_resource_timing_.enabled
               ? &preload_wait_nanoseconds_
               : nullptr);
+      if (native_alpha_recording_)
+          ++native_alpha_fence_waits_;
       check(vk_trace_.wait_fence(
                 trace::Stream::Scene, trace::WaitKind::SceneFenceSettle, [&] {
                   return f.vkWaitForFences(device, 1, &fence, VK_TRUE,
@@ -2412,8 +2491,14 @@ public:
             "wait previous scene");
     }
     collect_profile_queries();
+    collect_native_alpha_queries();
+    if (cc::geometry::alpha::profile::enabled() && native_alpha_scenes_ % 600 == 0 &&
+        native_alpha_scenes_ != native_alpha_last_profile_scene_)
+        report_native_alpha_profile();
     vk_trace_.collect_completed(trace::Stream::Scene);
     scene_pending = false;
+    native_alpha_inflight_.clear();
+    drain_native_alpha_retirements();
     if (preload_batch_inflight_)
       complete_preload_batch();
   }
@@ -2683,6 +2768,7 @@ public:
       advance_scene_slot();
     else
       settle();
+    drain_native_alpha_retirements();
     retire_height_images();
     ++render_frame_;
     // Reset first so a frame that returns before the palette upload reports none.
@@ -3515,6 +3601,9 @@ private:
         f.vkUpdateDescriptorSets(device, unsigned(w.size()), w.data(), 0, nullptr);
       }
     }
+    ++native_alpha_scenes_;
+    prepare_native_alpha_batch(s);
+    prepare_native_alpha_queries(s);
     trace::VkFrameTrace::ScopedRecord scene_trace(
         vk_trace_, trace::Stream::Scene, trace::SubmissionKind::Scene);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
@@ -3524,6 +3613,9 @@ private:
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin");
     scene_trace.on_cmd_began(cmd);
     record_wait_for_earlier_scenes();
+    begin_native_alpha_queries();
+    record_native_alpha_batch(s);
+    stamp_native_alpha_query();
     record_height_uploads(pending_heights);
     record_tiled(tiledFrameViews);
     record_canopy(s, canopy_prep);
@@ -3960,13 +4052,11 @@ private:
     auto same_tl = [&](unsigned a, unsigned b) {
       const auto &left = s.draws[a];
       const auto &right = s.draws[b];
-      if (left.model || right.model || left.screen_2d || right.screen_2d ||
-          left.key.points || right.key.points ||
-          !left.count || !right.count || left.count % 3 || right.count % 3 ||
-          left.key.packed() != right.key.packed() ||
+      if (left.model || right.model || left.native_alpha || right.native_alpha || left.screen_2d ||
+          right.screen_2d || left.key.points || right.key.points || !left.count || !right.count ||
+          left.count % 3 || right.count % 3 || left.key.packed() != right.key.packed() ||
           left.native_sky != right.native_sky || left.sky != right.sky ||
-          left.depth_only != right.depth_only ||
-          left.canopy_glass != right.canopy_glass ||
+          left.depth_only != right.depth_only || left.canopy_glass != right.canopy_glass ||
           left.scene_color != right.scene_color ||
           (bridge_config.temporal_inputs && left.static_scenery != right.static_scenery) ||
           left.effects_reflection_source != right.effects_reflection_source ||
@@ -3975,7 +4065,7 @@ private:
           !mw34::materials::same_height_binding(left.height_binding, right.height_binding) ||
           std::memcmp(&left.push, &right.push, sizeof(Push)) != 0 ||
           std::memcmp(&left.scissor, &right.scissor, sizeof(VkRect2D)) != 0)
-        return false;
+          return false;
       const bool lit = !s.hud && sun_lit(left);
       if (lit != (!s.hud && sun_lit(right)))
         return false;
@@ -4018,21 +4108,25 @@ private:
         continue;
       if (model_skipped_this_frame(d))
         continue;
+      cc::geometry::alpha::profile::Scope draw_record_timer(
+          d.native_alpha ? cc::geometry::alpha::profile::draw_record_alpha
+                         : cc::geometry::alpha::profile::draw_record_other);
       unsigned vertexCount = d.count, logicalDraws = 1;
-      if (combine && !d.model && !d.screen_2d && !d.key.points && d.count % 3 == 0) {
-        while (orderAt + 1 < s.order.size()) {
-          const auto &next = s.order[orderAt + 1];
-          if (next.clear)
-            break;
-          const auto &candidate = s.draws[next.index];
-          if (std::uint64_t(d.first) + vertexCount != candidate.first ||
-              std::uint64_t(vertexCount) + candidate.count > 0xffffffffULL ||
-              !same_tl(o.index, next.index))
-            break;
-          vertexCount += candidate.count;
-          ++logicalDraws;
-          ++orderAt;
-        }
+      if (combine && !d.model && !d.native_alpha && !d.screen_2d && !d.key.points &&
+          d.count % 3 == 0) {
+          while (orderAt + 1 < s.order.size()) {
+              const auto &next = s.order[orderAt + 1];
+              if (next.clear)
+                  break;
+              const auto &candidate = s.draws[next.index];
+              if (std::uint64_t(d.first) + vertexCount != candidate.first ||
+                  std::uint64_t(vertexCount) + candidate.count > 0xffffffffULL ||
+                  !same_tl(o.index, next.index))
+                  break;
+              vertexCount += candidate.count;
+              ++logicalDraws;
+              ++orderAt;
+          }
       }
       if (producer_view_observer && !recording_backdrop) {
         cc_mw3_re::testing::ProducerViewObservation observation{};
@@ -4100,10 +4194,11 @@ private:
 
       const VkPipelineLayout layout =
           (model || lit) ? modelLayout : pipelineLayout;
-      const auto draw_pipeline = pipeline(d.key, model, d.model && d.model->world, lit,
-                                         d.model && d.model->gpu_vertices,
-                                         (d.push.mode[3] & 0x80000000U) != 0,
-                                         d.screen_2d);
+      const auto draw_pipeline =
+          pipeline(d.key, model, d.model && d.model->world, lit, d.model && d.model->gpu_vertices,
+                   (d.push.mode[3] & 0x80000000U) != 0, d.screen_2d,
+                   bool(d.native_alpha) || (d.model && d.model->gpu_vertices && !lit &&
+                                            (d.push.mode[3] & 0x40000000U)));
       f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline);
       f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
                                 1, &drawSets[o.index], 0, nullptr);
@@ -4214,6 +4309,8 @@ private:
         }
         TlPush tl{d.push, {}, {}, {}, {}};
         tl.soft_edge[2] = mw34::soft_edges::kFireballBrightness;
+        if (d.native_alpha)
+            tl.wet_camera1 = d.native_alpha_canvas;
         if (soft_edge && view.projection.near_z > 0 && std::isfinite(view.projection.near_z)) {
           tl.soft_edge[0] = view.projection.near_z;
           tl.soft_edge[1] = mw34::soft_edges::kFadeDistance;
@@ -4273,10 +4370,31 @@ private:
           flare_sky_draws.push_back({tl, draw_pipeline, o.index, vertexCount, lit});
         }
       }
-      if (d.screen_2d) {
-        // Screen-2D instanced draw already emitted above.
+      if (d.native_alpha) {
+          if (d.native_alpha->arena &&
+              (d.native_alpha->buffer_offset > d.native_alpha->arena->capacity ||
+               d.native_alpha->size > d.native_alpha->arena->capacity - d.native_alpha->buffer_offset))
+              throw std::runtime_error("Native alpha packet escapes its arena generation");
+          if (!d.native_alpha->buffer || d.native_alpha_index_offset > d.native_alpha->size ||
+              VkDeviceSize(d.count) * 4 > d.native_alpha->size - d.native_alpha_index_offset ||
+              d.native_alpha_vertex_offset > d.native_alpha->size ||
+              cc::geometry::alpha::capacity * 32 >
+                  d.native_alpha->size - d.native_alpha_vertex_offset)
+              throw std::runtime_error("Native alpha output lease/range is no longer valid");
+          native_alpha_inflight_.push_back(d.native_alpha);
+          const auto vertex_offset = d.native_alpha->buffer_offset + d.native_alpha_vertex_offset;
+          const auto index_offset = d.native_alpha->buffer_offset + d.native_alpha_index_offset;
+          f.vkCmdBindVertexBuffers(cmd, 0, 1, &d.native_alpha->buffer, &vertex_offset);
+          boundVertices = d.native_alpha->buffer;
+          f.vkCmdBindIndexBuffer(cmd, d.native_alpha->buffer, index_offset,
+                                 VK_INDEX_TYPE_UINT32);
+          stamp_native_alpha_query();
+          f.vkCmdDrawIndexed(cmd, d.count, 1, 0, 0, 0);
+          stamp_native_alpha_query();
+      } else if (d.screen_2d) {
+          // Screen-2D instanced draw already emitted above.
       } else if (d.model && !d.model->geometry->indices.empty())
-        f.vkCmdDrawIndexed(cmd, vertexCount, 1, d.first, 0, 0);
+          f.vkCmdDrawIndexed(cmd, vertexCount, 1, d.first, 0, 0);
       else
         f.vkCmdDraw(cmd, vertexCount, 1,
                     d.model && d.model->world ? 0 : d.first, 0);
@@ -4307,6 +4425,16 @@ private:
         draws += logicalDraws;
         ++submitted_draws;
         combined_draws += logicalDraws - 1;
+        if (d.native_alpha) {
+          ++native_alpha_draw_commands_;
+          native_alpha_draw_indices_ += vertexCount;
+          if (orderAt > 0 && !s.order[orderAt - 1].clear &&
+              !s.draws[s.order[orderAt - 1].index].native_alpha)
+            ++native_alpha_neighbor_edges_;
+          if (orderAt + 1 < s.order.size() && !s.order[orderAt + 1].clear &&
+              !s.draws[s.order[orderAt + 1].index].native_alpha)
+            ++native_alpha_neighbor_edges_;
+        }
       }
     }
     f.vkCmdEndRenderPass(cmd);
@@ -4416,6 +4544,7 @@ public:
             properties.limits.minStorageBufferOffsetAlignment};
   }
 #include "prepared_skinning_probe.inc"
+#include "native_alpha_stage.inc"
   [[nodiscard]] bool tiled_lists_device_local() const { return tiledLists.device_local; }
   // For checks: how many memory heaps a working buffer can be placed in (#1214).
   [[nodiscard]] std::size_t cpu_reachable_heaps() const {
@@ -4770,8 +4899,8 @@ private:
       effectBuffer;
   VkDeviceSize sunStride{}, skinRange{};
   VkDescriptorSetLayout sunSetLayout{}, normalSetLayout{};
-  VkShaderModule sunWorldVert{}, sunModelVert{}, sunTlVert{}, sunFrag{},
-      nativeGeometryVert{};
+  VkShaderModule sunWorldVert{}, sunModelVert{}, sunTlVert{}, sunFrag{}, nativeGeometryVert{},
+      nativeTransparentVert{}, nativeAlphaVert{}, sunNativeAlphaVert{};
   // Optional sun shadow map. Casters are GPU replacement models only.
   struct ShadowCaster {
     VkBuffer buffer{};
@@ -5198,7 +5327,7 @@ private:
       // Status previews use original fog colour/factors for per-part damage
       // tint.
       if (d.condition_schematic)
-        continue;
+          continue;
       // Unlit fogged world draws (not sky) keep their colours but take the
       // directional haze.
       if (d.sky_view)
@@ -5336,8 +5465,8 @@ private:
   }
   std::map<std::uint64_t, std::uint64_t> sunChecked;
   bool sun_lit(const Draw &d) const {
-    return lighting_settings.enabled &&
-           (d.sky || d.sun_tl || (d.model && d.model->sun_eligible));
+      return lighting_settings.enabled && (!d.native_alpha || d.sky == 3) &&
+             (d.sky || d.sun_tl || (d.model && d.model->sun_eligible));
   }
 
 public:
@@ -7364,6 +7493,8 @@ private:
       if (!supported.shaderClipDistance)
         throw std::runtime_error("GPU geometry requires shaderClipDistance");
       enabled.shaderClipDistance = VK_TRUE;
+      enabled.shaderInt64 = supported.shaderInt64;
+      enabled.shaderFloat64 = supported.shaderFloat64;
     }
     if (bridge_config.temporal_inputs) {
       // The temporal compute shader declares StorageImageExtendedFormats for
@@ -7816,6 +7947,12 @@ private:
       return m;
     };
     vert = module(d3d_scene_vert_spv, sizeof(d3d_scene_vert_spv));
+    if (native_alpha_available()) {
+        nativeAlphaVert = module(native_alpha_vert_spv, sizeof(native_alpha_vert_spv));
+        if (lighting_settings.enabled)
+            sunNativeAlphaVert =
+                module(sun_native_alpha_vert_spv, sizeof(sun_native_alpha_vert_spv));
+    }
     if (screen_2d_rounding_supported(screen_2d_float_controls_))
       screen2dVert = module(screen_2d_vert_spv, sizeof(screen_2d_vert_spv));
     frag = module(d3d_scene_frag_spv, sizeof(d3d_scene_frag_spv));
@@ -7824,6 +7961,9 @@ private:
       modelVert = module(model_scene_vert_spv, sizeof(model_scene_vert_spv));
       worldVert = module(world_scene_vert_spv, sizeof(world_scene_vert_spv));
     }
+    if (use_native_geometry)
+        nativeTransparentVert =
+            module(native_transparent_vert_spv, sizeof(native_transparent_vert_spv));
     if (lighting_settings.enabled) {
       if (!gpu_models())
         throw std::runtime_error("Sun prototype requires GPU geometry");
@@ -7996,6 +8136,7 @@ private:
     }
     white.valid = true;
     flatNormal.valid = true;
+    native_alpha_ready_.store(native_alpha_available());
   }
   unsigned type(VkMemoryRequirements r, VkMemoryPropertyFlags flags) {
     for (unsigned i = 0; i < memory.memoryTypeCount; ++i)
@@ -8577,211 +8718,213 @@ private:
     }
     return s;
   }
-  VkPipeline pipeline(const PipelineKey &k, bool model = false,
-                      bool world = false, bool lit = false,
-                      bool native_geometry = false,
-                      bool clockwise_front = false,
-                      bool screen_2d = false) {
-    // points uses bit56 (0/1); bit57 distinguishes this private model pipeline;
-    // bit60 selects the instanced screen-2D vertex expansion pipeline.
-    const std::uint64_t key =
-        k.packed() | (model ? (1ULL << 57) : 0ULL) |
-        (world ? (1ULL << 58) : 0ULL) | (lit ? (1ULL << 59) : 0ULL) |
-        (screen_2d ? (1ULL << 60) : 0ULL) |
-        (native_geometry ? (1ULL << 61) : 0ULL) |
-        (clockwise_front ? (1ULL << 62) : 0ULL);
-    auto it = pipelines.find(key);
-    if (it != pipelines.end())
-      return it->second;
-    mw34::timing::ScopedDuration pipeline_miss_timer(
-        gpu_resource_timing_.pipeline_target());
-    std::array<VkPipelineShaderStageCreateInfo, 2> st{};
-    for (int i = 0; i < 2; ++i) {
-      st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-      st[i].stage =
-          i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
-      if (screen_2d) {
-        st[i].module = i ? softFrag : screen2dVert;
-      } else if (lit) {
-        if (i)
-          st[i].module = sunFrag;
-        else if (world)
-          st[i].module = sunWorldVert;
-        else if (model)
-          st[i].module = sunModelVert;
-        else
-          st[i].module = sunTlVert;
-      } else {
-        if (i)
-          st[i].module = model ? frag : softFrag;
-        else if (world)
-          st[i].module = worldVert;
-        else if (model)
-          st[i].module = modelVert;
-        else
-          st[i].module = vert;
+  VkPipeline pipeline(const PipelineKey &k, bool model = false, bool world = false,
+                      bool lit = false, bool native_geometry = false, bool clockwise_front = false,
+                      bool screen_2d = false, bool native_transparent = false) {
+      // points uses bit56 (0/1); bit57 distinguishes this private model pipeline;
+      // bit60 selects the instanced screen-2D vertex expansion pipeline.
+      const std::uint64_t key =
+          k.packed() | (model ? (1ULL << 57) : 0ULL) | (world ? (1ULL << 58) : 0ULL) |
+          (lit ? (1ULL << 59) : 0ULL) | (screen_2d ? (1ULL << 60) : 0ULL) |
+          (native_geometry ? (1ULL << 61) : 0ULL) | (clockwise_front ? (1ULL << 62) : 0ULL) |
+          (native_transparent ? (1ULL << 63) : 0ULL);
+      auto it = pipelines.find(key);
+      if (it != pipelines.end())
+          return it->second;
+      mw34::timing::ScopedDuration pipeline_miss_timer(gpu_resource_timing_.pipeline_target());
+      std::array<VkPipelineShaderStageCreateInfo, 2> st{};
+      for (int i = 0; i < 2; ++i) {
+          st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+          st[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+          if (screen_2d) {
+              st[i].module = i ? softFrag : screen2dVert;
+          } else if (lit) {
+              if (i)
+                  st[i].module = sunFrag;
+              else if (world)
+                  st[i].module = sunWorldVert;
+              else if (model)
+                  st[i].module = sunModelVert;
+              else
+                  st[i].module = sunTlVert;
+          } else {
+              if (i)
+                  st[i].module = model ? frag : softFrag;
+              else if (world)
+                  st[i].module = worldVert;
+              else if (model)
+                  st[i].module = modelVert;
+              else
+                  st[i].module = vert;
+          }
+          if (!i && native_geometry)
+              st[i].module = native_transparent ? nativeTransparentVert : nativeGeometryVert;
+          if (!i && native_transparent && !native_geometry)
+              st[i].module = lit ? sunNativeAlphaVert : nativeAlphaVert;
+          st[i].pName = "main";
       }
-      if (!i && native_geometry)
-        st[i].module = nativeGeometryVert;
-      st[i].pName = "main";
-    }
-    VkVertexInputBindingDescription vb{0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
-    const VkVertexInputBindingDescription screen2d_binding{
-        0, sizeof(cc::geometry::Screen2DRecord), VK_VERTEX_INPUT_RATE_INSTANCE};
-    const std::array<VkVertexInputAttributeDescription, 4> screen2d_attributes{
-        {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
-         {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16},
-         {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 32},
-         {3, 0, VK_FORMAT_R32G32B32A32_UINT, 48}}};
-    const std::array<VkVertexInputAttributeDescription, 4> va{
-        {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
-         {1, 0, VK_FORMAT_R32_UINT, 16},
-         {2, 0, VK_FORMAT_R32_UINT, 20},
-         {3, 0, VK_FORMAT_R32G32_SFLOAT, 24}}};
-    const std::array<VkVertexInputBindingDescription, 2> fog_bindings{
-        {vb, {2, 16, VK_VERTEX_INPUT_RATE_VERTEX}}};
-    const std::array<VkVertexInputAttributeDescription, 5> fog_attributes{
-        {va[0], va[1], va[2], va[3], {5, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 0}}};
-    VkPipelineVertexInputStateCreateInfo vi{};
-    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    const std::array<VkVertexInputAttributeDescription, 3> ma{
-        {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
-         {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12},
-         {2, 0, VK_FORMAT_R32G32_SFLOAT, 24}}};
-    const std::array<VkVertexInputBindingDescription, 2> wb{
-        {{0, 32, VK_VERTEX_INPUT_RATE_VERTEX},
-         {1, 32, VK_VERTEX_INPUT_RATE_VERTEX}}};
-    const std::array<VkVertexInputAttributeDescription, 5> wa{
-        {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
-         {1, 1, VK_FORMAT_R32_UINT, 16},
-         {2, 1, VK_FORMAT_R32_UINT, 20},
-         {3, 1, VK_FORMAT_R32G32_SFLOAT, 24},
-         {4, 0, VK_FORMAT_R32G32B32_SFLOAT, 12}}};
-    const std::array<VkVertexInputBindingDescription, 3> tb{
-        {{0, 32, VK_VERTEX_INPUT_RATE_VERTEX},
-         {1, 12, VK_VERTEX_INPUT_RATE_VERTEX},
-         {2, 16, VK_VERTEX_INPUT_RATE_VERTEX}}};
-    const std::array<VkVertexInputAttributeDescription, 6> ta{
-        {va[0], va[1], va[2], va[3], {4, 1, VK_FORMAT_R32G32B32_SFLOAT, 0},
-         {5, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 0}}};
-    const bool lit_tl = lit && !model;
-    // The count must follow the SAME order as the pointer below, and come from the chosen array:
-    // a world draw can also be lit_tl, and its two-element array must not be read as three.
-    if (screen_2d) {
-      vi.vertexBindingDescriptionCount = 1u;
-      vi.pVertexBindingDescriptions = &screen2d_binding;
-      vi.vertexAttributeDescriptionCount = uint32_t(screen2d_attributes.size());
-      vi.pVertexAttributeDescriptions = screen2d_attributes.data();
-    } else if (world) {
-      vi.vertexBindingDescriptionCount = uint32_t(wb.size());
-      vi.pVertexBindingDescriptions = wb.data();
-      vi.vertexAttributeDescriptionCount = lit ? 5u : 4u;
-      vi.pVertexAttributeDescriptions = wa.data();
-    } else if (model) {
-      vi.vertexBindingDescriptionCount = 1u;
-      vi.pVertexBindingDescriptions = &vb;
-      vi.vertexAttributeDescriptionCount = 3u;
-      vi.pVertexAttributeDescriptions = ma.data();
-    } else if (lit_tl) {
-      vi.vertexBindingDescriptionCount = uint32_t(tb.size());
-      vi.pVertexBindingDescriptions = tb.data();
-      vi.vertexAttributeDescriptionCount = uint32_t(ta.size());
-      vi.pVertexAttributeDescriptions = ta.data();
-    } else {
-      vi.vertexBindingDescriptionCount = uint32_t(fog_bindings.size());
-      vi.pVertexBindingDescriptions = fog_bindings.data();
-      vi.vertexAttributeDescriptionCount = uint32_t(fog_attributes.size());
-      vi.pVertexAttributeDescriptions = fog_attributes.data();
-    }
-    VkPipelineInputAssemblyStateCreateInfo ia{};
-    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    ia.topology = k.points ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
-                           : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkPipelineViewportStateCreateInfo vps{};
-    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-    vps.viewportCount = 1;
-    vps.scissorCount = 1;
-    VkPipelineRasterizationStateCreateInfo rs{};
-    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-    rs.polygonMode = VK_POLYGON_MODE_FILL;
-    rs.lineWidth = 1;
-    // D3DCULL_CW culls clockwise screen-space triangles, D3DCULL_CCW
-    // counter-clockwise ones (y down in both APIs).
-    rs.cullMode = k.cull == 1 ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
-    rs.frontFace = clockwise_front || k.cull == 3
-                       ? VK_FRONT_FACE_CLOCKWISE
-                       : VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    VkPipelineMultisampleStateCreateInfo ms{};
-    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-    VkPipelineDepthStencilStateCreateInfo ds{};
-    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    ds.depthTestEnable = k.zenable;
-    ds.depthWriteEnable = k.zenable && k.zwrite;
-    ds.depthCompareOp = VkCompareOp(k.zfunc - 1);
-    auto factor = [](unsigned b) {
-      static const VkBlendFactor t[] = {VK_BLEND_FACTOR_ZERO,
-                                        VK_BLEND_FACTOR_ZERO,
-                                        VK_BLEND_FACTOR_ONE,
-                                        VK_BLEND_FACTOR_SRC_COLOR,
-                                        VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
-                                        VK_BLEND_FACTOR_SRC_ALPHA,
-                                        VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-                                        VK_BLEND_FACTOR_DST_ALPHA,
-                                        VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
-                                        VK_BLEND_FACTOR_DST_COLOR,
-                                        VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
-                                        VK_BLEND_FACTOR_SRC_ALPHA_SATURATE};
-      return t[b];
-    };
-    VkPipelineColorBlendAttachmentState cb{};
-    cb.colorWriteMask = 15;
-    cb.blendEnable = k.blend;
-    unsigned src = k.src, dst = k.dst;
-    if (src == kReverseSubtractBlend) {
-      src = dst = 2;
-      cb.colorBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
-    } else if (src == 12) {
-      src = 5;
-      dst = 6;
-    } else if (src == 13) {
-      src = 6;
-      dst = 5;
-    } // D3DBLEND_BOTHSRCALPHA / BOTHINVSRCALPHA
-    cb.srcColorBlendFactor = factor(src);
-    cb.dstColorBlendFactor = factor(dst);
-    // Match the stock SDL blend modes, including the saved frame alpha.
-    cb.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    cb.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    VkPipelineColorBlendStateCreateInfo bs{};
-    bs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    bs.attachmentCount = 1;
-    bs.pAttachments = &cb;
-    const std::array<VkDynamicState, 2> dyn{VK_DYNAMIC_STATE_VIEWPORT,
-                                            VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dy{};
-    dy.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dy.dynamicStateCount = 2;
-    dy.pDynamicStates = dyn.data();
-    VkGraphicsPipelineCreateInfo pi{};
-    pi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pi.stageCount = 2;
-    pi.pStages = st.data();
-    pi.pVertexInputState = &vi;
-    pi.pInputAssemblyState = &ia;
-    pi.pViewportState = &vps;
-    pi.pRasterizationState = &rs;
-    pi.pMultisampleState = &ms;
-    pi.pDepthStencilState = &ds;
-    pi.pColorBlendState = &bs;
-    pi.pDynamicState = &dy;
-    pi.layout = (model || lit) ? modelLayout : pipelineLayout;
-    pi.renderPass = renderPass;
-    VkPipeline p{};
-    check(f.vkCreateGraphicsPipelines(device, pipelineCache, 1, &pi, nullptr,
-                                      &p),
-          "graphics pipeline");
-    return pipelines[key] = p;
+      VkVertexInputBindingDescription vb{0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
+      const VkVertexInputBindingDescription screen2d_binding{
+          0, sizeof(cc::geometry::Screen2DRecord), VK_VERTEX_INPUT_RATE_INSTANCE};
+      const std::array<VkVertexInputAttributeDescription, 4> screen2d_attributes{
+          {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+           {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16},
+           {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 32},
+           {3, 0, VK_FORMAT_R32G32B32A32_UINT, 48}}};
+      const std::array<VkVertexInputAttributeDescription, 4> va{
+          {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+           {1, 0, VK_FORMAT_R32_UINT, 16},
+           {2, 0, VK_FORMAT_R32_UINT, 20},
+           {3, 0, VK_FORMAT_R32G32_SFLOAT, 24}}};
+      const std::array<VkVertexInputBindingDescription, 2> fog_bindings{
+          {vb, {2, 16, VK_VERTEX_INPUT_RATE_VERTEX}}};
+      const std::array<VkVertexInputAttributeDescription, 5> fog_attributes{
+          {va[0], va[1], va[2], va[3], {5, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 0}}};
+      VkPipelineVertexInputStateCreateInfo vi{};
+      vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+      const std::array<VkVertexInputAttributeDescription, 3> ma{
+          {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+           {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12},
+           {2, 0, VK_FORMAT_R32G32_SFLOAT, 24}}};
+      const std::array<VkVertexInputBindingDescription, 2> wb{
+          {{0, 32, VK_VERTEX_INPUT_RATE_VERTEX}, {1, 32, VK_VERTEX_INPUT_RATE_VERTEX}}};
+      const std::array<VkVertexInputAttributeDescription, 5> wa{
+          {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+           {1, 1, VK_FORMAT_R32_UINT, 16},
+           {2, 1, VK_FORMAT_R32_UINT, 20},
+           {3, 1, VK_FORMAT_R32G32_SFLOAT, 24},
+           {4, 0, VK_FORMAT_R32G32B32_SFLOAT, 12}}};
+      const std::array<VkVertexInputBindingDescription, 3> tb{
+          {{0, 32, VK_VERTEX_INPUT_RATE_VERTEX},
+           {1, 12, VK_VERTEX_INPUT_RATE_VERTEX},
+           {2, 16, VK_VERTEX_INPUT_RATE_VERTEX}}};
+      const std::array<VkVertexInputAttributeDescription, 6> ta{
+          {va[0],
+           va[1],
+           va[2],
+           va[3],
+           {4, 1, VK_FORMAT_R32G32B32_SFLOAT, 0},
+           {5, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 0}}};
+      const bool lit_tl = lit && !model;
+      // The count must follow the SAME order as the pointer below, and come from the chosen array:
+      // a world draw can also be lit_tl, and its two-element array must not be read as three.
+      if (native_transparent && !native_geometry) {
+          vi.vertexBindingDescriptionCount = 1u;
+          vi.pVertexBindingDescriptions = &vb;
+          vi.vertexAttributeDescriptionCount = uint32_t(va.size());
+          vi.pVertexAttributeDescriptions = va.data();
+      } else if (screen_2d) {
+          vi.vertexBindingDescriptionCount = 1u;
+          vi.pVertexBindingDescriptions = &screen2d_binding;
+          vi.vertexAttributeDescriptionCount = uint32_t(screen2d_attributes.size());
+          vi.pVertexAttributeDescriptions = screen2d_attributes.data();
+      } else if (world) {
+          vi.vertexBindingDescriptionCount = uint32_t(wb.size());
+          vi.pVertexBindingDescriptions = wb.data();
+          vi.vertexAttributeDescriptionCount = lit ? 5u : 4u;
+          vi.pVertexAttributeDescriptions = wa.data();
+      } else if (model) {
+          vi.vertexBindingDescriptionCount = 1u;
+          vi.pVertexBindingDescriptions = &vb;
+          vi.vertexAttributeDescriptionCount = 3u;
+          vi.pVertexAttributeDescriptions = ma.data();
+      } else if (lit_tl) {
+          vi.vertexBindingDescriptionCount = uint32_t(tb.size());
+          vi.pVertexBindingDescriptions = tb.data();
+          vi.vertexAttributeDescriptionCount = uint32_t(ta.size());
+          vi.pVertexAttributeDescriptions = ta.data();
+      } else {
+          vi.vertexBindingDescriptionCount = uint32_t(fog_bindings.size());
+          vi.pVertexBindingDescriptions = fog_bindings.data();
+          vi.vertexAttributeDescriptionCount = uint32_t(fog_attributes.size());
+          vi.pVertexAttributeDescriptions = fog_attributes.data();
+      }
+      VkPipelineInputAssemblyStateCreateInfo ia{};
+      ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+      ia.topology =
+          k.points ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      VkPipelineViewportStateCreateInfo vps{};
+      vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+      vps.viewportCount = 1;
+      vps.scissorCount = 1;
+      VkPipelineRasterizationStateCreateInfo rs{};
+      rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+      rs.polygonMode = VK_POLYGON_MODE_FILL;
+      rs.lineWidth = 1;
+      // D3DCULL_CW culls clockwise screen-space triangles, D3DCULL_CCW
+      // counter-clockwise ones (y down in both APIs).
+      rs.cullMode = k.cull == 1 ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+      rs.frontFace = clockwise_front || k.cull == 3 ? VK_FRONT_FACE_CLOCKWISE
+                                                    : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+      VkPipelineMultisampleStateCreateInfo ms{};
+      ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+      ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+      VkPipelineDepthStencilStateCreateInfo ds{};
+      ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+      ds.depthTestEnable = k.zenable;
+      ds.depthWriteEnable = k.zenable && k.zwrite;
+      ds.depthCompareOp = VkCompareOp(k.zfunc - 1);
+      auto factor = [](unsigned b) {
+          static const VkBlendFactor t[] = {VK_BLEND_FACTOR_ZERO,
+                                            VK_BLEND_FACTOR_ZERO,
+                                            VK_BLEND_FACTOR_ONE,
+                                            VK_BLEND_FACTOR_SRC_COLOR,
+                                            VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+                                            VK_BLEND_FACTOR_SRC_ALPHA,
+                                            VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                                            VK_BLEND_FACTOR_DST_ALPHA,
+                                            VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
+                                            VK_BLEND_FACTOR_DST_COLOR,
+                                            VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
+                                            VK_BLEND_FACTOR_SRC_ALPHA_SATURATE};
+          return t[b];
+      };
+      VkPipelineColorBlendAttachmentState cb{};
+      cb.colorWriteMask = 15;
+      cb.blendEnable = k.blend;
+      unsigned src = k.src, dst = k.dst;
+      if (src == kReverseSubtractBlend) {
+          src = dst = 2;
+          cb.colorBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
+      } else if (src == 12) {
+          src = 5;
+          dst = 6;
+      } else if (src == 13) {
+          src = 6;
+          dst = 5;
+      } // D3DBLEND_BOTHSRCALPHA / BOTHINVSRCALPHA
+      cb.srcColorBlendFactor = factor(src);
+      cb.dstColorBlendFactor = factor(dst);
+      // Match the stock SDL blend modes, including the saved frame alpha.
+      cb.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+      cb.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+      VkPipelineColorBlendStateCreateInfo bs{};
+      bs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+      bs.attachmentCount = 1;
+      bs.pAttachments = &cb;
+      const std::array<VkDynamicState, 2> dyn{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+      VkPipelineDynamicStateCreateInfo dy{};
+      dy.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+      dy.dynamicStateCount = 2;
+      dy.pDynamicStates = dyn.data();
+      VkGraphicsPipelineCreateInfo pi{};
+      pi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+      pi.stageCount = 2;
+      pi.pStages = st.data();
+      pi.pVertexInputState = &vi;
+      pi.pInputAssemblyState = &ia;
+      pi.pViewportState = &vps;
+      pi.pRasterizationState = &rs;
+      pi.pMultisampleState = &ms;
+      pi.pDepthStencilState = &ds;
+      pi.pColorBlendState = &bs;
+      pi.pDynamicState = &dy;
+      pi.layout = (model || lit) ? modelLayout : pipelineLayout;
+      pi.renderPass = renderPass;
+      VkPipeline p{};
+      check(f.vkCreateGraphicsPipelines(device, pipelineCache, 1, &pi, nullptr, &p),
+            "graphics pipeline");
+      return pipelines[key] = p;
   }
   void barrier(VkImage img, VkImageLayout from, VkImageLayout to,
                VkAccessFlags src, VkAccessFlags dst, VkPipelineStageFlags ss,
@@ -9179,6 +9322,7 @@ private:
         [&] { return f.vkDeviceWaitIdle(device); });
     (void)shutdown_idle_result;
     destroy_spare_slots();
+    destroy_native_alpha_outputs();
     collect_profile_queries();
     if (profile_queries) {
       MW3_LOG(I,
@@ -9347,6 +9491,12 @@ private:
       f.vkDestroyShaderModule(device, sunWorldVert, nullptr);
     if (nativeGeometryVert)
       f.vkDestroyShaderModule(device, nativeGeometryVert, nullptr);
+    if (nativeTransparentVert)
+        f.vkDestroyShaderModule(device, nativeTransparentVert, nullptr);
+    if (nativeAlphaVert)
+        f.vkDestroyShaderModule(device, nativeAlphaVert, nullptr);
+    if (sunNativeAlphaVert)
+        f.vkDestroyShaderModule(device, sunNativeAlphaVert, nullptr);
     if (sunModelVert)
       f.vkDestroyShaderModule(device, sunModelVert, nullptr);
     if (sunTlVert)

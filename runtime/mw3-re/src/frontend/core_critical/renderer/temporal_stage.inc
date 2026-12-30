@@ -695,157 +695,167 @@ void ensure_temporal_targets(unsigned w, unsigned h) {
 }
 
 VkPipeline temporal_mask_pipeline(const PipelineKey &k, bool model, bool world, bool lit,
-                                  bool native_geometry, bool clockwise_front,
-                                  unsigned owner_mode) {
-  const bool object_motion = owner_mode == 3u || owner_mode == 4u;
-  // Unlit gpu_vertices draws have no valid sunSet at set 1, so route them
-  // through temporal_model_vert_ with a zeroed rigid TemporalObjectUniform
-  // instead of nativeGeometryVert.
-  const bool use_temporal_model_vert =
-      object_motion || (native_geometry && !lit && !world && temporal_model_vert_ != VK_NULL_HANDLE);
-  const std::uint64_t key =
-      (std::uint64_t(k.zenable) << 0) | (std::uint64_t(k.zfunc) << 8) |
-      (std::uint64_t(k.zwrite) << 16) | (std::uint64_t(k.cull) << 24) |
-      (std::uint64_t(k.points) << 32) | (model ? (1ULL << 40) : 0ULL) |
-      (world ? (1ULL << 41) : 0ULL) | (lit ? (1ULL << 42) : 0ULL) |
-      (native_geometry ? (1ULL << 43) : 0ULL) | (clockwise_front ? (1ULL << 44) : 0ULL) |
-      (std::uint64_t(owner_mode & 7U) << 45);
-  auto it = temporal_mask_pipelines_.find(key);
-  if (it != temporal_mask_pipelines_.end())
-    return it->second;
+                                  bool native_geometry, bool clockwise_front, unsigned owner_mode,
+                                  bool native_alpha = false) {
+    const bool object_motion = owner_mode == 3u || owner_mode == 4u;
+    // Unlit gpu_vertices draws have no valid sunSet at set 1, so route them
+    // through temporal_model_vert_ with a zeroed rigid TemporalObjectUniform
+    // instead of nativeGeometryVert.
+    const bool use_temporal_model_vert = object_motion || (native_geometry && !lit && !world &&
+                                                           temporal_model_vert_ != VK_NULL_HANDLE);
+    const std::uint64_t key =
+        (std::uint64_t(k.zenable) << 0) | (std::uint64_t(k.zfunc) << 8) |
+        (std::uint64_t(k.zwrite) << 16) | (std::uint64_t(k.cull) << 24) |
+        (std::uint64_t(k.points) << 32) | (model ? (1ULL << 40) : 0ULL) |
+        (world ? (1ULL << 41) : 0ULL) | (lit ? (1ULL << 42) : 0ULL) |
+        (native_geometry ? (1ULL << 43) : 0ULL) | (clockwise_front ? (1ULL << 44) : 0ULL) |
+        (std::uint64_t(owner_mode & 7U) << 45) | (native_alpha ? (1ULL << 48) : 0ULL);
+    auto it = temporal_mask_pipelines_.find(key);
+    if (it != temporal_mask_pipelines_.end())
+        return it->second;
 
-  const float owner_val = owner_mode == 1u   ? (128.0f / 255.0f)
-                          : owner_mode == 2u ? 1.0f
-                          : owner_mode == 3u ? (64.0f / 255.0f)
-                          : owner_mode == 4u ? (192.0f / 255.0f)
-                                             : 0.0f;
-  VkSpecializationMapEntry spec_entry{0, 0, sizeof(float)};
-  VkSpecializationInfo spec_info{1, &spec_entry, sizeof(float), &owner_val};
+    const float owner_val = owner_mode == 1u   ? (128.0f / 255.0f)
+                            : owner_mode == 2u ? 1.0f
+                            : owner_mode == 3u ? (64.0f / 255.0f)
+                            : owner_mode == 4u ? (192.0f / 255.0f)
+                                               : 0.0f;
+    VkSpecializationMapEntry spec_entry{0, 0, sizeof(float)};
+    VkSpecializationInfo spec_info{1, &spec_entry, sizeof(float), &owner_val};
 
-  std::array<VkPipelineShaderStageCreateInfo, 2> st{};
-  st[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-  st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-  st[0].module = lit ? (world ? sunWorldVert : (model ? sunModelVert : sunTlVert))
-                     : (world ? worldVert : (model ? modelVert : vert));
-  if (native_geometry)
-    st[0].module = nativeGeometryVert;
-  if (use_temporal_model_vert)
-    st[0].module = temporal_model_vert_;
-  st[0].pName = "main";
-  st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-  st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-  st[1].module = object_motion ? temporal_object_mask_frag_ : temporal_mask_frag_;
-  st[1].pName = "main";
-  st[1].pSpecializationInfo = &spec_info;
+    std::array<VkPipelineShaderStageCreateInfo, 2> st{};
+    st[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    st[0].module = lit ? (world ? sunWorldVert : (model ? sunModelVert : sunTlVert))
+                       : (world ? worldVert : (model ? modelVert : vert));
+    if (native_geometry)
+        st[0].module = nativeGeometryVert;
+    if (use_temporal_model_vert)
+        st[0].module = temporal_model_vert_;
+    if (native_alpha)
+        st[0].module = nativeAlphaVert;
+    st[0].pName = "main";
+    st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    st[1].module = object_motion ? temporal_object_mask_frag_ : temporal_mask_frag_;
+    st[1].pName = "main";
+    st[1].pSpecializationInfo = &spec_info;
 
-  VkVertexInputBindingDescription vb{0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
-  const std::array<VkVertexInputAttributeDescription, 4> va{
-      {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
-       {1, 0, VK_FORMAT_R32_UINT, 16},
-       {2, 0, VK_FORMAT_R32_UINT, 20},
-       {3, 0, VK_FORMAT_R32G32_SFLOAT, 24}}};
-  const std::array<VkVertexInputBindingDescription, 2> fog_bindings{
-      {vb, {2, 16, VK_VERTEX_INPUT_RATE_VERTEX}}};
-  const std::array<VkVertexInputAttributeDescription, 5> fog_attributes{
-      {va[0], va[1], va[2], va[3], {5, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 0}}};
-  const std::array<VkVertexInputAttributeDescription, 3> ma{
-      {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
-       {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12},
-       {2, 0, VK_FORMAT_R32G32_SFLOAT, 24}}};
-  const std::array<VkVertexInputBindingDescription, 2> wb{
-      {{0, 32, VK_VERTEX_INPUT_RATE_VERTEX}, {1, 32, VK_VERTEX_INPUT_RATE_VERTEX}}};
-  const std::array<VkVertexInputAttributeDescription, 5> wa{
-      {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
-       {1, 1, VK_FORMAT_R32_UINT, 16},
-       {2, 1, VK_FORMAT_R32_UINT, 20},
-       {3, 1, VK_FORMAT_R32G32_SFLOAT, 24},
-       {4, 0, VK_FORMAT_R32G32B32_SFLOAT, 12}}};
-  const std::array<VkVertexInputBindingDescription, 3> tb{
-      {{0, 32, VK_VERTEX_INPUT_RATE_VERTEX},
-       {1, 12, VK_VERTEX_INPUT_RATE_VERTEX},
-       {2, 16, VK_VERTEX_INPUT_RATE_VERTEX}}};
-  const std::array<VkVertexInputAttributeDescription, 6> ta{
-      {va[0], va[1], va[2], va[3], {4, 1, VK_FORMAT_R32G32B32_SFLOAT, 0},
-       {5, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 0}}};
-  const bool lit_tl = lit && !model;
-  VkPipelineVertexInputStateCreateInfo vi{
-      VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-  vi.vertexBindingDescriptionCount = world    ? uint32_t(wb.size())
-                                     : lit_tl ? uint32_t(tb.size())
-                                     : model  ? 1u
-                                              : uint32_t(fog_bindings.size());
-  vi.pVertexBindingDescriptions = world    ? wb.data()
-                                  : lit_tl ? tb.data()
-                                  : model  ? &vb
-                                           : fog_bindings.data();
-  vi.vertexAttributeDescriptionCount = world    ? (lit ? 5u : 4u)
-                                       : model  ? 3u
-                                       : lit_tl ? uint32_t(ta.size())
-                                                : uint32_t(fog_attributes.size());
-  vi.pVertexAttributeDescriptions = world    ? wa.data()
-                                    : model  ? ma.data()
-                                    : lit_tl ? ta.data()
-                                             : fog_attributes.data();
+    VkVertexInputBindingDescription vb{0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
+    const std::array<VkVertexInputAttributeDescription, 4> va{
+        {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+         {1, 0, VK_FORMAT_R32_UINT, 16},
+         {2, 0, VK_FORMAT_R32_UINT, 20},
+         {3, 0, VK_FORMAT_R32G32_SFLOAT, 24}}};
+    const std::array<VkVertexInputBindingDescription, 2> fog_bindings{
+        {vb, {2, 16, VK_VERTEX_INPUT_RATE_VERTEX}}};
+    const std::array<VkVertexInputAttributeDescription, 5> fog_attributes{
+        {va[0], va[1], va[2], va[3], {5, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 0}}};
+    const std::array<VkVertexInputAttributeDescription, 3> ma{
+        {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+         {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12},
+         {2, 0, VK_FORMAT_R32G32_SFLOAT, 24}}};
+    const std::array<VkVertexInputBindingDescription, 2> wb{
+        {{0, 32, VK_VERTEX_INPUT_RATE_VERTEX}, {1, 32, VK_VERTEX_INPUT_RATE_VERTEX}}};
+    const std::array<VkVertexInputAttributeDescription, 5> wa{
+        {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+         {1, 1, VK_FORMAT_R32_UINT, 16},
+         {2, 1, VK_FORMAT_R32_UINT, 20},
+         {3, 1, VK_FORMAT_R32G32_SFLOAT, 24},
+         {4, 0, VK_FORMAT_R32G32B32_SFLOAT, 12}}};
+    const std::array<VkVertexInputBindingDescription, 3> tb{{{0, 32, VK_VERTEX_INPUT_RATE_VERTEX},
+                                                             {1, 12, VK_VERTEX_INPUT_RATE_VERTEX},
+                                                             {2, 16, VK_VERTEX_INPUT_RATE_VERTEX}}};
+    const std::array<VkVertexInputAttributeDescription, 6> ta{
+        {va[0],
+         va[1],
+         va[2],
+         va[3],
+         {4, 1, VK_FORMAT_R32G32B32_SFLOAT, 0},
+         {5, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 0}}};
+    const bool lit_tl = lit && !model;
+    VkPipelineVertexInputStateCreateInfo vi{
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vi.vertexBindingDescriptionCount = world    ? uint32_t(wb.size())
+                                       : lit_tl ? uint32_t(tb.size())
+                                       : model  ? 1u
+                                                : uint32_t(fog_bindings.size());
+    vi.pVertexBindingDescriptions = world    ? wb.data()
+                                    : lit_tl ? tb.data()
+                                    : model  ? &vb
+                                             : fog_bindings.data();
+    vi.vertexAttributeDescriptionCount = world    ? (lit ? 5u : 4u)
+                                         : model  ? 3u
+                                         : lit_tl ? uint32_t(ta.size())
+                                                  : uint32_t(fog_attributes.size());
+    vi.pVertexAttributeDescriptions = world    ? wa.data()
+                                      : model  ? ma.data()
+                                      : lit_tl ? ta.data()
+                                               : fog_attributes.data();
 
-  VkPipelineInputAssemblyStateCreateInfo ia{
-      VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-  ia.topology = k.points ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
-                         : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-  VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-  vps.viewportCount = 1;
-  vps.scissorCount = 1;
-  VkPipelineRasterizationStateCreateInfo rs{
-      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-  rs.polygonMode = VK_POLYGON_MODE_FILL;
-  rs.lineWidth = 1;
-  rs.cullMode = k.cull == 1 ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
-  rs.frontFace = clockwise_front || k.cull == 3 ? VK_FRONT_FACE_CLOCKWISE
-                                                : VK_FRONT_FACE_COUNTER_CLOCKWISE;
-  VkPipelineMultisampleStateCreateInfo ms{
-      VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-  ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-  VkPipelineDepthStencilStateCreateInfo ds{
-      VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-  ds.depthTestEnable = k.zenable;
-  ds.depthWriteEnable = k.zenable && k.zwrite;
-  ds.depthCompareOp =
-      (k.zfunc >= 1 && k.zfunc <= 8) ? VkCompareOp(k.zfunc - 1) : VK_COMPARE_OP_ALWAYS;
-  // All attachment blend states must match because independentBlend is not
-  // enabled on the baseline Vulkan device (RGBA is harmless for R8_UNORM).
-  std::array<VkPipelineColorBlendAttachmentState, 2> cb{};
-  for (auto &attachment : cb) {
-    attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    attachment.blendEnable = VK_FALSE;
-  }
-  VkPipelineColorBlendStateCreateInfo bs{
-      VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-  bs.attachmentCount = unsigned(cb.size());
-  bs.pAttachments = cb.data();
-  const std::array<VkDynamicState, 2> dyn{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-  VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-  dy.dynamicStateCount = 2;
-  dy.pDynamicStates = dyn.data();
+    if (native_alpha) {
+        vi.vertexBindingDescriptionCount = 1;
+        vi.pVertexBindingDescriptions = &vb;
+        vi.vertexAttributeDescriptionCount = unsigned(va.size());
+        vi.pVertexAttributeDescriptions = va.data();
+    }
 
-  VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-  pi.stageCount = 2;
-  pi.pStages = st.data();
-  pi.pVertexInputState = &vi;
-  pi.pInputAssemblyState = &ia;
-  pi.pViewportState = &vps;
-  pi.pRasterizationState = &rs;
-  pi.pMultisampleState = &ms;
-  pi.pDepthStencilState = &ds;
-  pi.pColorBlendState = &bs;
-  pi.pDynamicState = &dy;
-  pi.layout = use_temporal_model_vert
-                  ? temporal_object_layout_
-                  : ((model || lit) ? modelLayout : pipelineLayout);
-  pi.renderPass = temporal_mask_render_pass_;
-  VkPipeline p{};
-  check(f.vkCreateGraphicsPipelines(device, pipelineCache, 1, &pi, nullptr, &p),
-        "temporal mask pipeline");
-  return temporal_mask_pipelines_[key] = p;
+    VkPipelineInputAssemblyStateCreateInfo ia{
+        VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = k.points ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vps.viewportCount = 1;
+    vps.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.lineWidth = 1;
+    rs.cullMode = k.cull == 1 ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
+    rs.frontFace =
+        clockwise_front || k.cull == 3 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    VkPipelineMultisampleStateCreateInfo ms{
+        VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{
+        VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    ds.depthTestEnable = k.zenable;
+    ds.depthWriteEnable = k.zenable && k.zwrite;
+    ds.depthCompareOp =
+        (k.zfunc >= 1 && k.zfunc <= 8) ? VkCompareOp(k.zfunc - 1) : VK_COMPARE_OP_ALWAYS;
+    // All attachment blend states must match because independentBlend is not
+    // enabled on the baseline Vulkan device (RGBA is harmless for R8_UNORM).
+    std::array<VkPipelineColorBlendAttachmentState, 2> cb{};
+    for (auto &attachment : cb) {
+        attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                    VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        attachment.blendEnable = VK_FALSE;
+    }
+    VkPipelineColorBlendStateCreateInfo bs{
+        VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    bs.attachmentCount = unsigned(cb.size());
+    bs.pAttachments = cb.data();
+    const std::array<VkDynamicState, 2> dyn{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dy.dynamicStateCount = 2;
+    dy.pDynamicStates = dyn.data();
+
+    VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pi.stageCount = 2;
+    pi.pStages = st.data();
+    pi.pVertexInputState = &vi;
+    pi.pInputAssemblyState = &ia;
+    pi.pViewportState = &vps;
+    pi.pRasterizationState = &rs;
+    pi.pMultisampleState = &ms;
+    pi.pDepthStencilState = &ds;
+    pi.pColorBlendState = &bs;
+    pi.pDynamicState = &dy;
+    pi.layout = use_temporal_model_vert ? temporal_object_layout_
+                                        : ((model || lit) ? modelLayout : pipelineLayout);
+    pi.renderPass = temporal_mask_render_pass_;
+    VkPipeline p{};
+    check(f.vkCreateGraphicsPipelines(device, pipelineCache, 1, &pi, nullptr, &p),
+          "temporal mask pipeline");
+    return temporal_mask_pipelines_[key] = p;
 }
 
 unsigned temporal_owner_mode_for_draw(const Draw &d) const noexcept {
@@ -1345,9 +1355,9 @@ void record_temporal_mask_pass(const Scene &s,
     // occluded POM fails depth test and leaves foreground ownership intact.
     // Final exact D32 depth equality in temporal_motion.comp still guards
     // against any future fragment-depth displacement.
-    const VkPipeline mask_pipe = temporal_mask_pipeline(
-        d.key, model, world, lit, native_geometry,
-        (d.push.mode[3] & 0x80000000U) != 0, owner_mode);
+    const VkPipeline mask_pipe = temporal_mask_pipeline(d.key, model, world, lit, native_geometry,
+                                                        (d.push.mode[3] & 0x80000000U) != 0,
+                                                        owner_mode, bool(d.native_alpha));
     f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_pipe);
     f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
                               &drawSets[o.index], 0, nullptr);
@@ -1420,6 +1430,8 @@ void record_temporal_mask_pass(const Scene &s,
         boundVertices = vertexBuffer.buffer;
       }
       TlPush tl{d.push, {}, {}, {}, {}};
+      if (d.native_alpha)
+          tl.wet_camera1 = d.native_alpha_canvas;
       tl.base.mode[0] |= visibility_flags[o.index];
       tl.base.target[3] = 0;
       const auto &view = d.producer_view;
@@ -1440,7 +1452,19 @@ void record_temporal_mask_pass(const Scene &s,
       f.vkCmdPushConstants(cmd, layout,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(tl), &tl);
-      f.vkCmdDraw(cmd, d.count, 1, d.first, 0);
+      if (d.native_alpha) {
+          // Replay the same device-local TL lease and fan indices as colour.
+          // Blended packets retain owner_mode=0 and do not write owner depth.
+          const auto vertex_offset = d.native_alpha->buffer_offset + d.native_alpha_vertex_offset;
+          const auto index_offset = d.native_alpha->buffer_offset + d.native_alpha_index_offset;
+          f.vkCmdBindVertexBuffers(cmd, 0, 1, &d.native_alpha->buffer, &vertex_offset);
+          boundVertices = d.native_alpha->buffer;
+          f.vkCmdBindIndexBuffer(cmd, d.native_alpha->buffer, index_offset,
+                                 VK_INDEX_TYPE_UINT32);
+          f.vkCmdDrawIndexed(cmd, d.count, 1, 0, 0, 0);
+      } else {
+          f.vkCmdDraw(cmd, d.count, 1, d.first, 0);
+      }
     }
   }
   f.vkCmdEndRenderPass(cmd);

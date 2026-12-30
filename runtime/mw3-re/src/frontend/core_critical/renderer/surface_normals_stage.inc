@@ -784,6 +784,9 @@ std::vector<NativeGroundRangeAdmission> native_geometry_admissions(
       [&](std::size_t index, std::uint32_t polygon) {
         const auto &range = resource->ranges[index];
         const auto &material = materials[index];
+        // Native blended TL entries never take opaque normal/POM/material adapters.
+        if (material.transparent)
+            return NativeGroundRangeAdmission{};
         native_context_.height_eligible = native_ground_eligible(context) && !geometry_debug_ &&
                                           (material.color >> 24) == 255;
         native_context_.material = {};

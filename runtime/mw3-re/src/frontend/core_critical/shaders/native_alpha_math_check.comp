@@ -1,0 +1,51 @@
+#version 450
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 32);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 64);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 32);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 64);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 64);
+layout(local_size_x=1) in;
+layout(set=0,binding=0,std430) buffer Words { uint w[]; } data;
+bool bad = false;
+#include "native_alpha_math.glsl"
+float f(uint p) { return uintBitsToFloat(data.w[p]); }
+void put(uint p, float v) {
+    if (isnan(v) || isinf(v)) bad = true;
+    data.w[p] = floatBitsToUint(v);
+}
+void main() {
+    if(data.w[0]==5986u) {
+        uint i=gl_GlobalInvocationID.x;
+        if(i>=data.w[1]) return;
+        uint p=4u+i*8u;
+        double a=packDouble2x32(uvec2(data.w[p],data.w[p+1u]));
+        double b=packDouble2x32(uvec2(data.w[p+2u],data.w[p+3u]));
+        uvec2 result=unpackDouble2x32(exactDivide64(a,b));
+        data.w[p+4u]=result.x;data.w[p+5u]=result.y;
+        if(bad) atomicOr(data.w[2],1u);
+        return;
+    }
+    // Arithmetic qualification uses independent rows without model/state work.
+    if (data.w[0]==5985u) {
+        uint i=gl_GlobalInvocationID.x;
+        if (i>=data.w[1]) return;
+        uint p=4u+i*8u;
+        put(p+2u,exactDivide(f(p),f(p+1u)));
+        put(p+3u,exactSqrt32(abs(f(p))));
+        put(p+4u,nativeHypot(f(p),f(p+1u)));
+        precise double xx=double(f(p))*double(f(p));
+        precise double zz=double(f(p+1u))*double(f(p+1u));
+        precise double sum=xx+zz;
+        uvec2 rootBits=unpackDouble2x32(exactSqrt64(sum));
+        data.w[p+5u]=rootBits.x;
+        data.w[p+6u]=rootBits.y;
+        if (bad) atomicOr(data.w[2],1u);
+        return;
+    }
+}

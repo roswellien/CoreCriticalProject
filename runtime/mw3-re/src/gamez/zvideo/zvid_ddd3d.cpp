@@ -35,6 +35,9 @@ static_assert(sizeof(zmod::TLVertex) == sizeof(TLVertex), "both are D3DTLVERTEX"
 
 namespace {
 TransparentQueue g_queue;
+std::shared_ptr<const platform::DeferredModelGeometry>
+    g_transparent_models[TransparentQueue::kMaxPolys];
+std::int32_t g_transparent_model_keys[TransparentQueue::kMaxPolys];
 OverlayList g_overlay;
 bool g_transparent_sky[TransparentQueue::kMaxPolys];
 bool g_overlay_sky[OverlayList::kMax];
@@ -74,6 +77,7 @@ void clear_producer_transport(bool failed) noexcept {
   for (uint32_t i = 0; i < TransparentQueue::kMaxPolys; ++i) {
     g_transparent_views[i] = {};
     g_transparent_materials[i].reset();
+    g_transparent_models[i].reset();
     g_transparent_sky[i] = false;
     g_transparent_labels[i] = {};
     g_transparent_has_screen_2d[i] = false;
@@ -168,6 +172,8 @@ constexpr float kInv255 = 0.003921569f;  // 0x005ceb78
 // order backwards among themselves; sz is never negative in play).
 int32_t key(int32_t index) {
   int32_t k;
+  if (g_transparent_models[index])
+      return g_transparent_model_keys[index];
   std::memcpy(&k, &g_queue.polys[index].verts[0].sz, 4);
   return k;
 }
@@ -636,6 +642,43 @@ void producer_mission_changed(const platform::MissionIdentity& identity) noexcep
 
 TransparentQueue& transparent_queue() { return g_queue; }
 
+bool can_queue_model_geometry(const std::vector<platform::QueuedModelGeometry> &packets) noexcept {
+    if (packets.size() > TransparentQueue::kMaxPolys - g_queue.count)
+        return false;
+    std::uint32_t remaining = TransparentQueue::kMaxVerts - g_queue.vertex_count;
+    for (const auto &packet : packets) {
+        if (packet.vertices < 3 || packet.vertices > remaining)
+            return false;
+        remaining -= packet.vertices;
+    }
+    return true;
+}
+
+bool queue_model_geometry(const std::vector<platform::QueuedModelGeometry> &packets) {
+    if (packets.empty())
+        return true;
+    if (!can_queue_model_geometry(packets))
+        return false;
+    for (const auto &packet : packets)
+        if (!packet.packet)
+            throw std::runtime_error("Missing owned transparent model packet");
+    const auto view = capture_producer_view();
+    // No callbacks or allocations after this point: commit the complete batch.
+    for (const auto &packet : packets) {
+        const auto slot = g_queue.count++;
+        g_transparent_models[slot] = packet.packet;
+        g_transparent_model_keys[slot] = packet.key;
+        g_transparent_views[slot] = view;
+        g_transparent_sky[slot] = false;
+        g_transparent_labels[slot] = {};
+        g_transparent_has_screen_2d[slot] = false;
+        g_transparent_materials[slot].reset();
+        g_queue.polys[slot] = {6, static_cast<int32_t>(packet.vertices), nullptr, nullptr};
+        g_queue.vertex_count += packet.vertices;
+    }
+    return true;
+}
+
 FlareDiagnosticScope::FlareDiagnosticScope(int32_t slot, float half_size_pixels)
     : previous_(g_draw.flare_diagnostic) {
   g_draw.flare_diagnostic = {slot, half_size_pixels};
@@ -723,6 +766,7 @@ TLVertex* queue_transparent(int32_t primitive, int32_t count, const D3DTexture* 
   g_transparent_sky[q.count] = sky;
   g_transparent_labels[q.count] = {g_draw.flare_diagnostic, g_draw.effect_sprite,
                                    g_draw.cpu_diagnostic};
+  g_transparent_models[q.count].reset();
   g_transparent_has_screen_2d[q.count] = false;
   g_transparent_materials[q.count] = std::move(material);
   TransparentPoly& p = q.polys[q.count++];
@@ -910,6 +954,11 @@ void draw_lit(uint32_t, const float rgb[3], uint32_t flags, int32_t alpha, int32
 // Mech3.exe 1.2 @ 0x0057ce20. Textured, unlit: the vertex colours, rounded,
 // with the node opacity as alpha. Transparent when the texture is type 4 or
 // the opacity is below 1. FIX (A): the device calls go to Render3D.
+uint32_t unlit_textured_diffuse(const float color[3], float opacity) {
+    return rgb_bits(round_byte(color[0]), round_byte(color[1]), round_byte(color[2])) |
+           opacity_alpha(opacity);
+}
+
 void draw_textured(int32_t count, const D3DTexture* texture, float opacity, int32_t overlay) {
   TLVertex* tl = g_buffers.tl;
   const WorkRecord* w = g_buffers.work;
@@ -1137,6 +1186,13 @@ void flush_transparent() {
     DeferredMaterialScope material_scope(receiver,
         std::move(g_transparent_materials[q.order[n]]));
     const NativeSkyScope sky_scope(g_transparent_sky[q.order[n]]);
+    const auto slot = static_cast<uint32_t>(q.order[n]);
+    if (g_transparent_models[slot]) {
+        if (!receiver)
+            throw std::runtime_error("Transparent model receiver detached");
+        receiver->draw_deferred_model_geometry(g_transparent_models[slot]);
+        continue;
+    }
     const TransparentPoly& p = q.polys[q.order[n]];
     if (p.texture) {
       // Compares a texture type with the cached ALPHAOP: anything but 2
@@ -1174,6 +1230,7 @@ void flush_transparent() {
   if (s.z_write != 1) set_render_state(14, 1), s.z_write = 1;
   for (uint32_t i = 0; i < q.count; ++i) {
     g_transparent_views[i] = {};
+    g_transparent_models[i].reset();
     g_transparent_sky[i] = false;
     g_transparent_labels[i] = {};
     g_transparent_has_screen_2d[i] = false;

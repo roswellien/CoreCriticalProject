@@ -173,6 +173,9 @@ struct TransparentQueue {
   TLVertex verts[kMaxVerts] = {};    // 0x0082449c
 };
 TransparentQueue& transparent_queue();
+// Atomic host-only batch; shares native slot and vertex budgets and flushes.
+bool can_queue_model_geometry(const std::vector<platform::QueuedModelGeometry> &packets) noexcept;
+bool queue_model_geometry(const std::vector<platform::QueuedModelGeometry> &packets);
 
 // Node flag 0x800000 polygons, drawn last with no depth test (0x0057e4c0).
 struct OverlayPoly {               // 0x008dfc9c, 0x80c bytes each
@@ -285,6 +288,8 @@ void draw_vertex_colors(const float* xyz, const uint32_t* colors, int32_t alpha,
 void draw_lit(uint32_t color, const float rgb[3], uint32_t flags, int32_t alpha, int32_t count,
               int32_t priority, int32_t overlay);                                       // 0x0057c700
 void draw_textured(int32_t count, const D3DTexture* texture, float opacity, int32_t overlay);  // 0x0057ce20
+// Native unlit colour packing, including guest _ftol and unclamped channel ORs.
+uint32_t unlit_textured_diffuse(const float color[3], float opacity);
 // Textured with white vertices (puffers without colours, weather); priority unused.
 void draw_textured_white(int32_t count, const D3DTexture* texture, int32_t priority, float opacity,
                          int32_t overlay);                                              // 0x0057caa0

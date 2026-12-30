@@ -1,11 +1,16 @@
 #include "gamez/zmodel/gmod_geometry.h"
 
+#include "frontend/core_critical/renderer/geometry/native_alpha.hpp"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/interp.h"
+#include "gamez/zimage/zimg_library.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zmodel/gmod_fog.h"
+#include "gamez/zmodel/gmod_fogcalc.h"
+#include "gamez/zrender/zrndr_fog.h"
+#include "gamez/zutil/zfix.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
 #include "platform/float_state.hpp"
 #include "platform/render3d.h"
@@ -15,13 +20,24 @@
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 
+#if defined(_WIN32) && defined(_M_X64)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef DrawState
+#include "platform/sha256.hpp"
+#endif
+
 namespace zmod {
 namespace {
 using PreserveFloat = ::platform::FloatStateScope;
+std::uint32_t float_bits(float value) noexcept;
 
 cc::geometry::CpuReason classify_raw_model_header(
     const Model &model, const RigidGeometryEligibility &eligibility) noexcept {
@@ -59,7 +75,7 @@ bool raw_model_header_supported(const Model &model,
     return classify_raw_model_header(model, eligibility) == cc::geometry::CpuReason::none;
 }
 
-cc::geometry::CpuReason classify_raw_polygon(const Polygon &polygon) noexcept {
+cc::geometry::CpuReason classify_raw_polygon(const Polygon &polygon, bool sorted = false) noexcept {
     const auto *material = polygon.material;
     if (!material)
         return cc::geometry::CpuReason::missing_material;
@@ -78,7 +94,9 @@ cc::geometry::CpuReason classify_raw_polygon(const Polygon &polygon) noexcept {
         if (!polygon.uvs)
             return cc::geometry::CpuReason::missing_uvs;
         const auto *texture = static_cast<const zvid::D3DTexture *>(material->texture->surface);
-        if (texture->type != 1)
+        if (texture->type != 1 &&
+            !(sorted && texture->type == 4 && material->texture->image &&
+              (static_cast<const zimg::Texture *>(material->texture->image)->flags & 2)))
             return cc::geometry::CpuReason::texture_alpha_type;
         if (texture->handle < 0)
             return cc::geometry::CpuReason::invalid_texture_handle;
@@ -91,6 +109,302 @@ cc::geometry::CpuReason classify_raw_polygon(const Polygon &polygon) noexcept {
 
 bool raw_polygon_supported(const Polygon &polygon) noexcept {
     return classify_raw_polygon(polygon) == cc::geometry::CpuReason::none;
+}
+
+// The early GPU boundary precedes model_needs, native light baking and shading.
+// Do not replace their guest-FP/point-light/fog-byte contract with the opaque
+// modern sun equation. Even uniform colours must be rounded AFTER native
+// clipping; position measurement below refuses cuts until that path is exact.
+cc::geometry::CpuReason transparent_colour_reason(const Model &model) {
+    for (uint32_t index = 0; index < model.count(0x10); ++index) {
+        const auto &polygon = model.polygons[index];
+        const auto &material = *polygon.material;
+        if (!(material.flags & 1) ||
+            static_cast<const zvid::D3DTexture *>(material.texture->surface)->type != 4)
+            continue;
+        const auto &light = lighting();
+        if (light.tint_on || ((model.count(8) & 1) && (*light.mask & 1) && light_list().any))
+            return cc::geometry::CpuReason::transparent_native_lighting;
+        if ((model.count(8) & 2) && render_fog_active())
+            return cc::geometry::CpuReason::transparent_native_fog;
+        if (!polygon.colors)
+            return cc::geometry::CpuReason::transparent_vertex_colour;
+        for (uint32_t corner = 0; corner < (polygon.flags & 255); ++corner)
+            for (uint32_t channel = 0; channel < 3; ++channel) {
+                const float value = polygon.colors[3 * corner + channel];
+                if (!std::isfinite(value) || value < 0 || value > 255 ||
+                    value != polygon.colors[channel])
+                    return cc::geometry::CpuReason::transparent_vertex_colour;
+            }
+    }
+    return cc::geometry::CpuReason::none;
+}
+
+// One full directional light has no point/spot stale-vector or colour-mix
+// writes. A current CPU cache is an input. Fresh nonconstant directional
+// caches cannot be continued without GPU colour data and remain counted native
+// work; only stamp-only or constant-one refreshes need no lighting equation.
+// Refuse the whole model before dispatch when another producer is involved.
+cc::geometry::CpuReason native_alpha_words(zcls::Node &node, uint32_t mask,
+                                           std::vector<uint32_t> &words) {
+    cc::geometry::alpha::profile::Scope timer(cc::geometry::alpha::profile::packing);
+    namespace abi = cc::geometry::alpha;
+    using Reason = cc::geometry::CpuReason;
+    const Model &model = *node.model;
+    const auto &state = draw_state();
+    const auto &light = lighting();
+    const auto &list = light_list();
+    if (std::fegetround() != FE_TONEAREST || !zfix::options().fpu53 || !zfix::options().fixed ||
+        !model.count(0x14) || model.count(0x14) > kModelVerts || model.count(0x18) > kModelVerts ||
+        model.count(0x10) > 6000)
+        return Reason::transparent_native_state;
+    const auto &projection = zmth::projection();
+    if (!(projection.near_z >= 1e-6f && projection.near_z <= 1e6f && state.clip.near_z >= 1e-6f &&
+          state.clip.far_z <= 1e6f))
+        return Reason::transparent_native_arithmetic;
+#if defined(_MSC_VER) && defined(_M_X64)
+    if (_mm_getcsr() & ((1u << 15) | (1u << 6)))
+        return Reason::transparent_native_state;
+    static const bool bound_hypot = [] {
+        // The finite _hypotf operation sequence was qualified against this
+        // loaded UCRT edition. An OS/runtime update needs new qualification;
+        // a version label or a few matching samples is insufficient evidence.
+        const auto module = GetModuleHandleW(L"ucrtbase.dll");
+        wchar_t path[32768]{};
+        const auto length = module ? GetModuleFileNameW(module, path, 32768) : 0;
+        if (!length || length >= 32768 || !GetProcAddress(module, "_hypotf"))
+            return false;
+        try {
+            return platform::integrity::sha256_file(std::filesystem::path(path)) ==
+                   "451c810612d344d6727d165bf859ac11b5519cd0b771d6adbad38abea30d06a2";
+        } catch (const std::exception &) {
+            return false;
+        }
+    }();
+    if (!bound_hypot)
+        return Reason::transparent_native_state;
+#else
+    // The exact hypot binding and native floating environment are qualified on
+    // Windows x64. Other hosts retain the counted native path.
+    return Reason::transparent_native_state;
+#endif
+    if (light.tint_on)
+        return Reason::transparent_native_lighting;
+    if (zrndr::device_fog().send && zrndr::device_fog().send != zvid::send_fog_color)
+        return Reason::transparent_native_state;
+    const bool enabled = (model.count(8) & 1) && (*light.mask & 1) && list.any;
+    zcls::Light *sun = nullptr;
+    if (enabled) {
+        if (list.count != 1 || !list.list[0].data)
+            return Reason::transparent_native_lighting;
+        sun = list.list[0].data;
+        const auto flags = sun->get<uint32_t>(0xb0);
+        if (!(flags & 8) || (flags & 0x50) == 0x50 || ((flags & 2) && !zrndr::device_fog().active))
+            return Reason::transparent_native_lighting;
+    }
+    bool cache = false, refresh = false;
+    if (enabled && state.static_lights && model.count(0xc) < 2) {
+        cache = node.get<uint32_t>(0xc0) >= zcls::frames().update_frame;
+        if (!cache && node.get<uint32_t>(0xc4) <= zcls::frames().step) {
+            if (draw_hooks().refresh_static)
+                return Reason::transparent_native_cache;
+            cache = refresh = true;
+        }
+    }
+    if ((model.count(8) & 2) && render_fog_active() && !(render_fog_edge().inverse_range > 0))
+        return Reason::transparent_native_fog;
+    for (unsigned i = 0; i < model.count(0x10); ++i) {
+        const auto &p = model.polygons[i];
+        if ((p.flags & 1024) || !(p.material->flags & 1) || !p.colors ||
+            (cache && !(p.flags & 256) && !p.scratch) ||
+            static_cast<const zvid::D3DTexture *>(p.material->texture->surface)->type != 4)
+            return Reason::transparent_native_state;
+        for (unsigned j = 0; j < (p.flags & 255) * 3; ++j)
+            if (!std::isfinite(p.colors[j]))
+                return Reason::transparent_vertex_colour;
+    }
+    unsigned cache_commit = 0;
+    if (refresh) {
+        const bool all_two_sided =
+            std::all_of(model.polygons, model.polygons + model.count(0x10),
+                        [](const auto &polygon) { return (polygon.flags & 256) != 0; });
+        if (all_two_sided)
+            cache_commit = 1;
+        else if (!(sun->get<uint32_t>(0xb0) & 256))
+            cache_commit = 2;
+        else
+            return Reason::transparent_native_cache;
+    }
+    words.assign(abi::header_words, 0);
+    const auto f = [&](unsigned at, float value) { words[at] = float_bits(value); };
+    const auto append = [&](const void *data, unsigned count) {
+        const auto at = unsigned(words.size());
+        words.resize(at + count);
+        if (data && count)
+            std::memcpy(words.data() + at, data, count * 4);
+        return at;
+    };
+    words[abi::version] = 5984;
+    words[abi::stateful] = 1;
+    words[abi::model_flags] = model.count(8);
+    words[abi::vertices] = model.count(0x14);
+    words[abi::normals] = model.count(0x18);
+    words[abi::polygons] = model.count(0x10);
+    words[abi::clip_mask] = mask;
+    words[abi::vertex_shading] = state.vertex_shading;
+    words[abi::fixed] = zfix::options().fixed;
+    words[abi::precision53] = 1;
+    words[abi::identity] = zmth::matrix_stack().is_identity();
+    words[abi::light_enabled] = enabled;
+    words[abi::cache] = cache;
+    words[abi::refresh_cache] = 0;
+    words[abi::cache_commit] = cache_commit;
+    words[abi::cache_stamp] = zcls::frames().update_frame;
+    words[abi::no_sun] = !!(model.count(8) & 32);
+    words[abi::light_vertex_normals] = light.vertex_normals;
+    words[abi::poly_vertex_normals] = draw_buffers().poly_normals;
+    f(abi::near_z, projection.near_z);
+    f(abi::clip_near, state.clip.near_z);
+    f(abi::far_z, state.clip.far_z);
+    f(abi::fx, projection.fx_near);
+    f(abi::fy, projection.fy_near);
+    f(abi::cx, projection.cx);
+    f(abi::cy, projection.cy);
+    const auto &rect = reinterpret_cast<const ScreenClip &>(state.clip);
+    f(abi::left, rect.left);
+    f(abi::top, rect.top);
+    f(abi::right, rect.right);
+    f(abi::bottom, rect.bottom);
+    f(abi::backface, state.backface);
+    std::memcpy(words.data() + abi::matrix, zmth::matrix_stack().matrix().m, 48);
+    for (unsigned i = 0; i < 4; ++i)
+        f(abi::fog_y + i, fog_calc().camera_to_world[i][1]);
+    std::memcpy(words.data() + abi::centre, model.header + 0x48, 16);
+    if (sun) {
+        f(abi::diffuse, sun->get<float>(0x9c));
+        f(abi::ambient, sun->get<float>(0xa0));
+        std::memcpy(words.data() + abi::direction, sun->floats(0x90), 12);
+        words[abi::light_flags] = sun->get<uint32_t>(0xb0);
+    }
+    const auto &cloud = clouds();
+    words[abi::cloud_enabled] = enabled && cloud.on;
+    std::memcpy(words.data() + abi::cloud_camera, zmth::view().camera.m, 48);
+    std::memcpy(words.data() + abi::cloud_offset, light.camera_offset, 12);
+    f(abi::cloud_scale, cloud.scale);
+    f(abi::cloud_u, cloud.u);
+    f(abi::cloud_v, cloud.v);
+    f(abi::cloud_amplitude, cloud.amplitude);
+    f(abi::cloud_base, cloud.base);
+    const auto &fog = render_fog();
+    words[abi::fog_enabled] = fog.on;
+    f(abi::fog_near, fog.near_range);
+    f(abi::fog_far, fog.far_range);
+    f(abi::fog_inv, fog.inv_range);
+    f(abi::fog_near_sq, fog.near_sq);
+    f(abi::fog_far_sq, fog.far_sq);
+    f(abi::fog_low, fog.alt_low);
+    f(abi::fog_high, fog.alt_high);
+    f(abi::fog_inv_alt, fog.inv_alt);
+    f(abi::edge_start, render_fog_edge().start);
+    f(abi::edge_inv, render_fog_edge().inverse_range);
+    std::memcpy(words.data() + abi::fog_colour, render_fog_color(), 12);
+    words[abi::position_offset] = append(model.vertices, model.count(0x14) * 3);
+    words[abi::normal_offset] = append(model.normals, model.count(0x18) * 3);
+    words[abi::polygon_offset] = append(nullptr, model.count(0x10) * abi::polygon_words);
+    words[abi::camera_offset] = append(draw_buffers().cam, model.count(0x14) * 3);
+    words[abi::rotated_offset] = append(draw_buffers().normals, model.count(0x18) * 3);
+    words[abi::factor_offset] = append(fog_calc().factor, model.count(0x14));
+    words[abi::record_offset] = append(nullptr, abi::capacity * 8);
+    // Only point slots survive into a later model's multi-source fog mix.
+    // Darkness/fog/colour scratch is dead and is never continued or seeded.
+    for (unsigned i = 0; i < 64; ++i)
+        words[words[abi::record_offset] + 8 * i + 1] = float_bits(clip2d().work[i].light[1]);
+    for (unsigned i = 0; i < model.count(0x10); ++i) {
+        const auto &poly = model.polygons[i];
+        const auto p = words[abi::polygon_offset] + i * abi::polygon_words;
+        const auto n = poly.flags & 255;
+        words[p + abi::flags] = poly.flags;
+        words[p + abi::skip_native] = alpha_polygon_hidden(poly);
+        words[p + abi::indices] = append(poly.vertex_indices, n);
+        words[p + abi::normal_indices] =
+            append(poly.normal_indices ? poly.normal_indices : poly.vertex_indices, n);
+        words[p + abi::colours] = append(poly.colors, n * 3);
+        words[p + abi::uv] = append(poly.uvs, n * 2);
+        words[p + abi::baked] =
+            append(cache && !cache_commit && !(poly.flags & 256) ? poly.scratch : nullptr, n);
+        if (cache_commit == 2 && !(poly.flags & 256))
+            std::fill_n(words.data() + words[p + abi::baked], n, 0x3f800000u);
+        words[p + abi::output] = append(nullptr, abi::capacity * 8);
+        words[p + abi::output_indices] = append(nullptr, (abi::capacity - 2) * 3);
+    }
+    // Measurement and the native prelude consume indices before renderer
+    // publication. Keep this check and the final trust-boundary check until
+    // packet metadata has an enforced immutable ownership type.
+    abi::validate_words(words);
+    // Without a synchronous status read, the finite arithmetic domain must be
+    // established before publication. These bounds exclude overflow, invalid
+    // byte conversion and out-of-range cloud indices; they calculate no colour.
+    const auto number = [&](unsigned at) {
+        float value;
+        std::memcpy(&value, &words[at], sizeof value);
+        return value;
+    };
+    const auto bounded = [](float value, float maximum) {
+        return std::isfinite(value) && std::abs(value) <= maximum;
+    };
+    for (unsigned i = 0; i < model.count(0x14) * 3; ++i)
+        if (!bounded(model.vertices[i], 1e6f))
+            return Reason::transparent_native_arithmetic;
+    for (unsigned i = 0; i < model.count(0x18) * 3; ++i)
+        if (!model.normals || !bounded(model.normals[i], 1e4f))
+            return Reason::transparent_native_arithmetic;
+    for (unsigned i = abi::near_z; i <= abi::backface; ++i)
+        if (!bounded(number(i), 1e6f))
+            return Reason::transparent_native_arithmetic;
+    for (unsigned i = abi::matrix; i < abi::fog_y; ++i)
+        if (!bounded(number(i), 1e6f))
+            return Reason::transparent_native_arithmetic;
+    for (unsigned i = abi::fog_y; i < abi::position_offset; ++i) {
+        if (i == abi::fog_enabled)
+            continue;
+        if (!bounded(number(i), 1e30f))
+            return Reason::transparent_native_arithmetic;
+    }
+    if (sun && (!bounded(sun->get<float>(0x9c), 1) || !bounded(sun->get<float>(0xa0), 1)))
+        return Reason::transparent_native_arithmetic;
+    if (sun)
+        for (unsigned i = 0; i < 3; ++i)
+            if (!bounded(sun->floats(0x90)[i], 2))
+                return Reason::transparent_native_arithmetic;
+    for (unsigned i = 0; i < 12; ++i)
+        if (!bounded(zmth::view().camera.m[i], i < 9 ? 2.f : 1e6f))
+            return Reason::transparent_native_arithmetic;
+    for (float value : {cloud.scale, cloud.amplitude, cloud.base})
+        if (!bounded(value, 1))
+            return Reason::transparent_native_arithmetic;
+    for (float value : {cloud.u, cloud.v, light.camera_offset[0], light.camera_offset[2]})
+        if (!bounded(value, 1e6f))
+            return Reason::transparent_native_arithmetic;
+    for (const auto &work : clip2d().work)
+        if (!bounded(work.light[1], 1e6f))
+            return Reason::transparent_native_arithmetic;
+    for (unsigned i = 0; i < model.count(0x10); ++i) {
+        const auto &p = model.polygons[i];
+        for (unsigned j = 0; j < (p.flags & 255) * 3; ++j)
+            if (!(p.colors[j] >= 0 && p.colors[j] <= 255))
+                return Reason::transparent_native_arithmetic;
+        for (unsigned j = 0; j < (p.flags & 255) * 2; ++j)
+            if (!bounded(p.uvs[j], 1e6f))
+                return Reason::transparent_native_arithmetic;
+        if (cache && !refresh && !(p.flags & 256))
+            for (unsigned j = 0; j < (p.flags & 255); ++j)
+                if (!bounded(number(words[words[abi::polygon_offset] + i * abi::polygon_words +
+                                          abi::baked] +
+                                    j),
+                             1e6f))
+                    return Reason::transparent_native_arithmetic;
+    }
+    return Reason::none;
 }
 
 // Temporal-only conservative whole-model check: animated/cycling materials
@@ -109,7 +423,7 @@ bool model_has_cycling_material(const Model &model) noexcept {
     return false;
 }
 
-cc::geometry::CpuReason source_supported_reason(Model &model) {
+cc::geometry::CpuReason source_supported_reason(Model &model, bool sorted) {
     const RigidGeometryEligibility eligibility{
         draw_state().overlay != 0, draw_state().second_pass != 0, draw_state().opacity};
     if (const auto reason = classify_raw_model_header(model, eligibility);
@@ -121,7 +435,7 @@ cc::geometry::CpuReason source_supported_reason(Model &model) {
         if (model.render_geometry && (model.render_materials.size() != model.count(0x10) ||
                                       model.render_materials[index] != material))
             model.invalidate_render_geometry();
-        if (const auto reason = classify_raw_polygon(polygon);
+        if (const auto reason = classify_raw_polygon(polygon, sorted);
             reason != cc::geometry::CpuReason::none)
             return reason;
     }
@@ -402,8 +716,8 @@ RegisteredRigidSource register_rigid_source(const Model &model) {
     return {std::move(resource), std::move(material_sources)};
 }
 
-std::vector<cc::geometry::Material> copy_rigid_materials(
-    const Model &model, const cc::geometry::Resource &resource) {
+std::vector<cc::geometry::Material>
+copy_rigid_materials(const Model &model, const cc::geometry::Resource &resource, bool raw_alpha) {
     PreserveFloat preserve;
     if (!model.polygons)
         throw std::runtime_error("Geometry model polygons missing");
@@ -428,6 +742,10 @@ std::vector<cc::geometry::Material> copy_rigid_materials(
                 throw std::runtime_error("Textured geometry material missing surface");
             const auto &texture = *static_cast<const zvid::D3DTexture *>(source.texture->surface);
             material.texture = texture.handle;
+            material.transparent = texture.type == 4;
+            if (material.transparent && !raw_alpha)
+                material.color =
+                    zvid::unlit_textured_diffuse(model.polygons[range.polygon].colors, 1.f);
             material.address_u = std::uint8_t(texture.address_u);
             material.address_v = std::uint8_t(texture.address_v);
         }
@@ -552,7 +870,7 @@ cc::geometry::Fog current_geometry_fog() {
     return fog_state;
 }
 
-bool submit_geometry(zcls::Node &node, platform::CpuDrawDiagnostic *cpu_diagnostic) {
+bool submit_geometry(zcls::Node &node, platform::CpuDrawDiagnostic *cpu_diagnostic, uint32_t mask) {
     if (cpu_diagnostic)
         *cpu_diagnostic = {};
     auto *renderer = zvid::render3d();
@@ -597,9 +915,32 @@ bool submit_geometry(zcls::Node &node, platform::CpuDrawDiagnostic *cpu_diagnost
             throw std::runtime_error("Legacy model draw buffer capacity exceeded");
         return unsupported(cc::geometry::CpuReason::native_sky);
     }
-    if (const auto reason = source_supported_reason(model);
+    if (const auto reason = source_supported_reason(
+            model, renderer->supports_sorted_model_geometry() &&
+                       renderer->geometry_mode() != cc::geometry::Mode::cpu_reference);
         reason != cc::geometry::CpuReason::none)
         return unsupported(reason);
+    const bool raw_alpha =
+        renderer->supports_native_alpha() &&
+        std::any_of(model.polygons, model.polygons + model.count(0x10), [](const auto &polygon) {
+            return (polygon.material->flags & 1) &&
+                   static_cast<const zvid::D3DTexture *>(polygon.material->texture->surface)
+                           ->type == 4;
+        });
+    std::vector<uint32_t> raw_words;
+    if (raw_alpha) {
+        if (const auto reason = native_alpha_words(node, mask, raw_words);
+            reason != cc::geometry::CpuReason::none)
+            return unsupported(reason);
+        // Nonzero retained point state still requires the uncut contract.
+        // The all-positive-zero subdomain also needs the position-only
+        // perspective check below, before the original native prelude.
+        if (!alpha_model_wait_free(model, mask))
+            return unsupported(cc::geometry::CpuReason::transparent_native_state);
+    } else if (const auto reason = transparent_colour_reason(model);
+               reason != cc::geometry::CpuReason::none) {
+        return unsupported(reason);
+    }
     if (!model.render_geometry) {
         auto registered = register_rigid_source(model);
         model.render_geometry = std::move(registered.resource);
@@ -612,7 +953,46 @@ bool submit_geometry(zcls::Node &node, platform::CpuDrawDiagnostic *cpu_diagnost
             throw std::runtime_error("Legacy model draw buffer capacity exceeded");
         return unsupported(cc::geometry::CpuReason::far_plane);
     }
-    const auto materials = copy_rigid_materials(model, *model.render_geometry);
+    const auto materials = copy_rigid_materials(model, *model.render_geometry, raw_alpha);
+    std::vector<cc::geometry::TransparentPiece> pieces;
+    if (std::any_of(materials.begin(), materials.end(),
+                    [](const auto &m) { return m.transparent; })) {
+        static const bool cross_check = [] {
+            const char *value = std::getenv("MW34_DEBUG_ALPHA_KEYS");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        try {
+            pieces = measure_transparent_geometry(model, *model.render_geometry, mask, cross_check,
+                                                  raw_alpha);
+        } catch (const std::length_error &) {
+            return unsupported(cc::geometry::CpuReason::transparent_clip_capacity);
+        } catch (const std::domain_error &) {
+            return unsupported(cc::geometry::CpuReason::transparent_native_arithmetic);
+        }
+        if (!raw_alpha && std::any_of(pieces.begin(), pieces.end(),
+                                      [](const auto &piece) { return piece.native_colour_clip; }))
+            return unsupported(cc::geometry::CpuReason::transparent_native_colour_clip);
+        context.transparent_pieces = &pieces;
+    }
+    if (raw_alpha) {
+        // Every source, capacity and perspective refusal precedes the
+        // original colour-free native prelude and renderer publication.
+        namespace abi = cc::geometry::alpha;
+        raw_words[abi::native_inputs] = 1;
+        raw_words[abi::needs] = prepare_alpha_model(model);
+        std::memcpy(raw_words.data() + raw_words[abi::camera_offset], draw_buffers().cam,
+                    model.count(0x14) * 12);
+        std::memcpy(raw_words.data() + raw_words[abi::rotated_offset], draw_buffers().normals,
+                    model.count(0x18) * 12);
+        std::memcpy(raw_words.data() + raw_words[abi::factor_offset], fog_calc().factor,
+                    model.count(0x14) * 4);
+        context.native_alpha_words = &raw_words;
+    }
+    // A submitted raw packet transfers its vector to the renderer. Retain only
+    // the scalar continuation contract before crossing that ownership boundary.
+    const auto alpha_needs = raw_alpha ? raw_words[cc::geometry::alpha::needs] : 0u;
+    const auto alpha_commit = raw_alpha ? raw_words[cc::geometry::alpha::cache_commit] : 0u;
+    const auto alpha_stamp = raw_alpha ? raw_words[cc::geometry::alpha::cache_stamp] : 0u;
     if (zvid::submit_model_geometry_for_current_view(
             renderer, model.render_geometry, context, materials, fog_state) !=
         cc::geometry::Submission::submitted) {
@@ -620,6 +1000,19 @@ bool submit_geometry(zcls::Node &node, platform::CpuDrawDiagnostic *cpu_diagnost
         if (reason == cc::geometry::CpuReason::none)
             reason = cc::geometry::CpuReason::backend_refusal;
         return unsupported(reason);
+    }
+    if (raw_alpha) {
+        draw_state().clip.mask = mask;
+        if (alpha_commit) {
+            if (alpha_commit == 2)
+                for (unsigned i = 0; i < model.count(0x10); ++i) {
+                    const auto &polygon = model.polygons[i];
+                    if (!(polygon.flags & 256))
+                        std::fill_n(polygon.scratch, polygon.flags & 255, 0x3f800000u);
+                }
+            node.put<uint32_t>(0xc0, alpha_stamp);
+        }
+        finish_alpha_model(model, alpha_needs, alpha_commit != 0);
     }
     return true;
 }

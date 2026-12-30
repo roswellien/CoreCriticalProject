@@ -423,6 +423,9 @@ struct Texture {
   const ::platform::prepared::Image *replacement{};
   unsigned source_width{}, source_height{};
   std::vector<std::uint32_t> pixels;
+  // Retain one immutable version across frames. Updates replace this cache;
+  // queued packets keep the old version until their own lifetime ends.
+  std::shared_ptr<const vk::TextureRef> sorted_model_pixels;
   std::string name;
   mw34::materials::SurfaceKey surface_key{};
   std::optional<mw34::materials::SurfaceKey> fixture_visual_key;
@@ -2559,6 +2562,12 @@ public:
           (unsigned long long)geometry_statistics_.skipped_polygons,
           (unsigned long long)geometry_statistics_.unsupported_models,
           (unsigned long long)geometry_statistics_.cpu_draw_calls);
+      MW3_LOG(I, "[GPU_TRANSPARENT] pieces=%llu\n",
+              (unsigned long long)geometry_statistics_.transparent_gpu_pieces);
+      const auto alpha = renderer_->native_alpha_counters();
+      MW3_LOG(I, "[GPU_ALPHA] fence_waits=%llu host_readbacks=%llu models=%llu batches=%llu\n",
+              (unsigned long long)alpha[0], (unsigned long long)alpha[1],
+              (unsigned long long)alpha[2], (unsigned long long)alpha[3]);
       ::sdlfe::log::line(
           ::sdlfe::log::Level::info,
           "Geometry screen-2D GPU: batches=%llu primitives=%llu "
@@ -4329,56 +4338,51 @@ private:
     }
     if (!scene_.order.empty() && !scene_.order.back().clear) {
       auto &previous = scene_.draws.back();
-      if (!previous.model && !previous.screen_2d && previous.depth_only == draw.depth_only &&
-          previous.native_sky == draw.native_sky &&
+      if (!previous.model && !previous.native_alpha && !previous.screen_2d &&
+          previous.depth_only == draw.depth_only && previous.native_sky == draw.native_sky &&
           ::platform::same_producer_view_bits(previous.producer_view, draw.producer_view) &&
-          previous.texture == draw.texture &&
-          previous.normal_texture == draw.normal_texture &&
+          previous.texture == draw.texture && previous.normal_texture == draw.normal_texture &&
           bool(previous.sun_tl) == bool(draw.sun_tl) &&
-          (!draw.sun_tl ||
-           (previous.sun_tl->camera_world == draw.sun_tl->camera_world &&
-            previous.sun_tl->projection == draw.sun_tl->projection)) &&
+          (!draw.sun_tl || (previous.sun_tl->camera_world == draw.sun_tl->camera_world &&
+                            previous.sun_tl->projection == draw.sun_tl->projection)) &&
           bool(previous.sky_view) == bool(draw.sky_view) &&
-          (!draw.sky_view ||
-           (previous.sky_view->camera_world == draw.sky_view->camera_world &&
-            previous.sky_view->projection == draw.sky_view->projection)) &&
+          (!draw.sky_view || (previous.sky_view->camera_world == draw.sky_view->camera_world &&
+                              previous.sky_view->projection == draw.sky_view->projection)) &&
           bool(previous.lit_normals) == bool(draw.lit_normals) &&
           bool(previous.raw_fog) == bool(draw.raw_fog) &&
           previous.surface_parameters == draw.surface_parameters &&
           previous.surface_eye == draw.surface_eye &&
           previous.emission_index == draw.emission_index &&
           mw34::materials::same_height_binding(previous.height_binding, draw.height_binding) &&
-          previous.sampler == draw.sampler &&
-          previous.prepared_model == draw.prepared_model &&
+          previous.sampler == draw.sampler && previous.prepared_model == draw.prepared_model &&
           previous.producer == draw.producer && previous.stable_key == draw.stable_key &&
           previous.key.packed() == draw.key.packed() && !previous.wet_pass &&
           !previous.canopy_glass && !draw.canopy_glass &&
           (!bridge_config_.temporal_inputs || previous.static_scenery == draw.static_scenery) &&
           previous.effects_reflection_source == draw.effects_reflection_source &&
           std::memcmp(&previous.push, &draw.push, sizeof(draw.push)) == 0) {
-        if (previous.lit_normals && draw.lit_normals) {
-          auto merged_normals =
-              std::make_shared<std::vector<std::array<float, 3>>>(
-                  *previous.lit_normals);
-          merged_normals->insert(merged_normals->end(),
-                                 draw.lit_normals->begin(),
-                                 draw.lit_normals->end());
-          previous.lit_normals = std::move(merged_normals);
-        }
-        // Raw fog is attached only to CPU-clipped prepared draws, which are pushed directly and
-        // never built here, so today this branch cannot see two raw-fog draws. Merge it exactly
-        // like the normals anyway: a merged draw whose raw_fog stayed short would throw
-        // "Clipped raw-fog range mismatch" at submit.
-        if (previous.raw_fog && draw.raw_fog) {
-          auto merged_fog = std::make_shared<std::vector<std::array<float, 4>>>(*previous.raw_fog);
-          merged_fog->insert(merged_fog->end(), draw.raw_fog->begin(), draw.raw_fog->end());
-          previous.raw_fog = std::move(merged_fog);
-        }
-        previous.count += drawn;
-        if (temporal_dump_diagnostics_enabled() && previous.temporal_diag)
-          ++previous.temporal_diag->logical_draws;
-        observe_producer_draw(previous);
-        return;
+          if (previous.lit_normals && draw.lit_normals) {
+              auto merged_normals =
+                  std::make_shared<std::vector<std::array<float, 3>>>(*previous.lit_normals);
+              merged_normals->insert(merged_normals->end(), draw.lit_normals->begin(),
+                                     draw.lit_normals->end());
+              previous.lit_normals = std::move(merged_normals);
+          }
+          // Raw fog is attached only to CPU-clipped prepared draws, which are pushed directly and
+          // never built here, so today this branch cannot see two raw-fog draws. Merge it exactly
+          // like the normals anyway: a merged draw whose raw_fog stayed short would throw
+          // "Clipped raw-fog range mismatch" at submit.
+          if (previous.raw_fog && draw.raw_fog) {
+              auto merged_fog =
+                  std::make_shared<std::vector<std::array<float, 4>>>(*previous.raw_fog);
+              merged_fog->insert(merged_fog->end(), draw.raw_fog->begin(), draw.raw_fog->end());
+              previous.raw_fog = std::move(merged_fog);
+          }
+          previous.count += drawn;
+          if (temporal_dump_diagnostics_enabled() && previous.temporal_diag)
+              ++previous.temporal_diag->logical_draws;
+          observe_producer_draw(previous);
+          return;
       }
     }
     const std::size_t draw_index = scene_.draws.size();
@@ -4560,6 +4564,7 @@ private:
 
   void publish_texture_update(int32_t handle, const mw34::materials::SurfaceKey &source_key) {
     auto &entry = textures_.at(handle);
+    entry.sorted_model_pixels.reset();
     entry.surface_key = source_key;
     entry.group_load_epoch = group_load_epoch_;
     entry.version = ++texture_version_;

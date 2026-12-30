@@ -4136,6 +4136,7 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
       MenuPause menu_pause;
       rekit::sdl::GameMenu game_menu(menu_hooks(a, app, engine, window, input, sound.get(), pump, menu_pause),
                                      menu_theme());
+      sdlfe::FrontendMenuInputLifetime menu_input_lifetime(input.menu_up);
       menu_pause.menu = &game_menu;
       // Core Critical: the menu draws only through the SDL GPU renderer's layer (SdlRender3D::set_layer and
       // before_present). Core Critical's Vulkan renderer has no such layer yet, so there the menu would pause the
