@@ -12,6 +12,7 @@
 #include "prepared_draw_cache.hpp"
 #include "prepared_models.hpp"
 #include "frame_renderer.hpp"
+#include "platform/float_state.hpp"
 #include "platform/prepared_skins.h"
 #include "gamez/zreader/zreader.h"
 #include "mech3/mech_names.h"
@@ -28,6 +29,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -38,6 +40,7 @@
 #include <limits>
 #include <sstream>
 #include <type_traits>
+#include <utility>
 #if defined(_WIN32)
 #include <process.h>
 #else
@@ -2290,6 +2293,7 @@ void check_streamed_height_cache() {
             "Corrupt streamed image was published or leaked its reservation");
 }
 
+#include "live_hierarchy_checks.inc"
 #include "pack_visual_checks.inc"
 
 int main() {
@@ -2297,7 +2301,10 @@ int main() {
         if (const char *name = std::getenv("MW3_TEST"); name && *name) {
             const std::string selected(name);
             if (selected == "pack_visuals") check_pack_visuals();
-            else if (selected == "pack_visuals_explicit") check_pack_visuals("explicit");
+            else if (selected == "live_hierarchy") {
+                check_float_state_scope();
+                check_live_hierarchy_cache();
+            } else if (selected == "pack_visuals_explicit") check_pack_visuals("explicit");
             else if (selected == "pack_visuals_contract") check_pack_visuals("contract");
             else if (selected == "pack_visuals_logs") check_pack_visuals("logs");
             else if (selected == "pack_visuals_limits") check_pack_visuals("limits");
@@ -2308,6 +2315,8 @@ int main() {
             else require(false, "Unknown prepared staging MW3_TEST name");
             return 0;
         }
+        check_float_state_scope();
+        check_live_hierarchy_cache();
         check_pack_visuals();
         checks();
         check_prepared_models_surface_materials();

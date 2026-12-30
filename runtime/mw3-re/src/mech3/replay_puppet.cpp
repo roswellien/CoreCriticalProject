@@ -99,30 +99,7 @@ void Puppet::free_mech() {
   mech_ = nullptr;
 }
 
-// Every effect a part or the torso still runs (blow_off, explode), stopped
-// and forgotten while the nodes it rides are alive.
-void Puppet::stop_effects() {
-  const FreeCalls& f = free_calls();
-  const auto stop = [&](Handle& effect) {
-    if (effect && f.stop_effect) f.stop_effect(effect);
-    effect = nullptr;
-  };
-  // The end callback is cleared first: a stopped effect can stay held, and a
-  // later stop (the mission's end) would call back into the freed part.
-  const auto forget = [&](Handle& effect) {
-    if (effect) zeff::anim_set_callback(static_cast<zeff::AnimDef*>(effect), nullptr, nullptr);
-    stop(effect);
-  };
-  for (MechPart* part : mech_->parts) {
-    if (!part) continue;
-    forget(part->debris_effect);
-    forget(part->trail_effect);
-  }
-  if (mech_->torso) {
-    forget(mech_->torso->death_effect);
-    forget(mech_->torso->death_effect2);
-  }
-}
+void Puppet::stop_effects() { mech_stop_effects(*mech_); }
 
 bool Puppet::make(const MechPose& start, std::string* error) {
   // The record the AI mech path reads: where it stands, its team (side A 1,

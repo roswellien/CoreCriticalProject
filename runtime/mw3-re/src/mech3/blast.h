@@ -156,4 +156,8 @@ void draw_blasts();
 // nodes and scripts they point at are about to be freed.
 void clear_blasts();
 
+// The blasts that move with this node (a zcls::Node*) stay where they are from now on.
+// For a node that is freed while the mission goes on.
+void blasts_let_go_of(const void* node);
+
 }  // namespace mech3

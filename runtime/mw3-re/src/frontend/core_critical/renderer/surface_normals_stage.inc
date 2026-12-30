@@ -453,6 +453,15 @@ native_surface_parameters(const mw34::materials::SurfaceKey &key, int texture) {
   return {record.roughness, record.reflectivity, record.metallic, 1.f};
 }
 
+// The region of the mission being played. Every surface asks, so the answer is kept.
+const std::string &mission_region() {
+  if (region_mission_id_ != current_mission_id_) {
+    mission_region_ = ::platform::prepared::environment_region(current_mission_id_);
+    region_mission_id_ = current_mission_id_;
+  }
+  return mission_region_;
+}
+
 std::shared_ptr<const mw34::materials::HeightBinding>
 native_height_binding(const mw34::materials::SurfaceKey &key, int texture) {
   VisualFloatScope preserve;
@@ -467,7 +476,7 @@ native_height_binding(const mw34::materials::SurfaceKey &key, int texture) {
       return {};
   }
   if (environment_ && !current_mission_id_.empty()) {
-    const auto region = ::platform::prepared::environment_region(current_mission_id_);
+    const auto &region = mission_region();
     const auto selected = environment_->material_targets.find(region);
     if (selected != environment_->material_targets.end()) {
       const auto *target = select_native_ground_target(
@@ -593,6 +602,10 @@ int surface_normal_index(const mw34::materials::SurfaceKey &input_key,
   const auto authored = cache.bindings.find(key);
   if (authored != cache.bindings.end() && authored->second < 0)
     return -1;
+  const bool checks_source =
+      bridge_config_.trace_native_bindings || !bridge_config_.native_material_sidecar.empty();
+  if (!checks_source && authored != cache.bindings.end())
+    return authored->second; // Already loaded: this is every surface on nearly every draw.
   const bool candidate =
       cache.bindings.count(key) || cache.world_bindings.count(key);
   if (bridge_config_.trace_native_bindings && !candidate &&
@@ -756,7 +769,7 @@ std::vector<NativeGroundRangeAdmission> native_geometry_admissions(
   const ::platform::prepared::MaterialTarget *target{};
   if (bridge_config_.parallax_materials && lighting_.normals &&
       native_context_.height_eligible && environment_ && !current_mission_id_.empty()) {
-    const auto region = ::platform::prepared::environment_region(current_mission_id_);
+    const auto &region = mission_region();
     const auto selected = environment_->material_targets.find(region);
     if (selected != environment_->material_targets.end())
       target = select_native_ground_target(selected->second, native_context_.node, model);
@@ -902,7 +915,7 @@ std::shared_ptr<const CapturedNativeRigid> capture_original_rigid(
   const ::platform::prepared::MaterialTarget *target{};
   if (bridge_config_.parallax_materials && lighting_.normals &&
       native_context_.height_eligible && environment_ && !current_mission_id_.empty()) {
-    const auto region = ::platform::prepared::environment_region(current_mission_id_);
+    const auto &region = mission_region();
     const auto selected = environment_->material_targets.find(region);
     if (selected != environment_->material_targets.end())
       target = select_native_ground_target(selected->second, &node, &model);

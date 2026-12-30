@@ -103,10 +103,20 @@ class DedicatedSession {
   // both sides agreed on (0: none).
   bool on_match_query(void* peer, uint8_t agreed_protocol);
 
+  // Takes a pilot's READY. Ignored while a round runs.
+  void set_ready(void* peer, bool is_ready);
+  void clear_ready();
+  // The admitted pilots in id order, and whether each is ready.
+  std::vector<znet::DedicatedLobbyPlayer> lobby_players() const;
+  // The connected peers that agreed to round messages.
+  std::vector<void*> peers_with_rounds() const;
+  // Whether this peer still has to answer exactly this generation's load.
+  bool owes_load_result(void* peer, uint64_t generation) const;
   // Whether every admitted pilot agreed to round messages (true when empty).
   bool all_members_support_rounds() const;
   // Whether any connected pilot still has to answer the last load it was sent.
   bool load_result_owed() const;
+  std::vector<void*> peers_owing_load_results() const;
   // Opens the round's two places for the named pilots and marks both as owing
   // a result for this load. Changes nothing and returns false unless both can
   // take it.
@@ -116,6 +126,16 @@ class DedicatedSession {
   // Whether this peer has a place in the running round of this generation and
   // has loaded it, so that it may steer its mech.
   bool may_steer(const void* peer, uint64_t generation) const;
+  // Counts what this pilot has been sent of the running round's craters: returns
+  // how many it had until now, and takes it that it gets all `count` of them.
+  size_t note_craters_sent(void* peer, size_t count);
+  // What this pilot said it wants to have in the next round it gets a place in.
+  void set_mech_choice(void* peer, const znet::DedicatedLoadout& choice);
+  znet::DedicatedLoadoutChoice mech_choice(uint32_t pilot_id) const;
+  // Whether this peer must still be told of the mech that this pilot has in this
+  // place, because it has not been since its load. From now on it counts as told.
+  // Never for a pilot that does not have the place any more.
+  bool note_mech_sent(void* peer, size_t place, uint32_t pilot_id);
   // The connected peers that were sent this generation's load.
   std::vector<void*> round_peers(uint64_t generation) const;
   // Puts an admitted pilot that supports rounds into the running one: into its
@@ -153,9 +173,13 @@ class DedicatedSession {
     uint32_t player_id = 0;
     bool match_query_answered = false;
     uint8_t match_protocol = 0;
+    bool is_ready = false;          // for the next round
     uint64_t round_generation = 0;  // the last load sent to this peer
     bool load_result_owed = false;
     bool has_loaded_round = false;  // its answer to that load
+    size_t craters_sent = 0;        // since that load
+    std::array<uint32_t, 2> mechs_sent = {};  // since then: the pilots, by place
+    znet::DedicatedLoadoutChoice mech_choice;
     znet::DedicatedReturnKey return_key = {};  // as claimed; may be worthless
   };
 

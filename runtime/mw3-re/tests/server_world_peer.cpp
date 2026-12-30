@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -34,10 +35,10 @@ namespace {
 
 constexpr uint32_t kServiceTimeoutMs = 10;
 constexpr int kMaxPacketsPerTick = 64;
-constexpr std::chrono::seconds kMaxPeerLifetime{180};
+constexpr std::chrono::seconds kMaxPeerLifetime{400};
 constexpr std::chrono::seconds kMaxAnswerWait{5};
 constexpr std::chrono::seconds kMaxStallLifetime{90};
-constexpr size_t kMaxCommandLineBytes = 64;
+constexpr size_t kMaxCommandLineBytes = 1024;  // the largest mech takes 932
 constexpr size_t kMaxCommandReadBytesPerTick = 256;
 
 volatile std::sig_atomic_t g_stop_requested = 0;
@@ -244,14 +245,40 @@ class ScriptedPilot {
     controls_.is_crouched = crouch != 0;
     is_driving_ = true;
   }
+  // The first weapon of the mech, again and again, from now on. All of them at once
+  // would make it so hot that it shuts itself down.
+  void fire() {
+    controls_.is_trigger_down = true;
+    controls_.fire_mode = znet::FireMode::kGroup;
+    controls_.selected_weapons = 1;
+    is_driving_ = true;
+  }
+  // The power key, once
+  void toggle_power() {
+    ++controls_.presses[static_cast<size_t>(znet::PilotCommand::kTogglePower)];
+    is_driving_ = true;
+  }
+  // Walks to the other mech, however far away it is, and shoots at it until told
+  // otherwise. With the walls of the map in between it may never arrive.
+  void hunt() { is_hunting_ = is_driving_ = true; }
+  // Fires everything on and on, and overrides each shutdown until the heat destroys
+  // the mech.
+  void overheat() { is_overheating_ = is_driving_ = true; }
   // A cheater's game: this many steps in the time of one.
   void hurry(int factor) { steps_at_once_ = std::clamp(factor, 1, 1000); }
   // Sends nothing more, on a connection that still works.
   void let_go() { is_driving_ = false; }
 
-  void update(sdlfe::EnetTransport* client) {
+  void update(sdlfe::EnetTransport* client, const znet::DedicatedWorldState& newest_state) {
     const Clock::time_point now = Clock::now();
     if (!is_driving_ || now < next_step_) return;
+    if (is_overheating_) {
+      controls_.is_trigger_down = true;
+      controls_.fire_mode = znet::FireMode::kGroup;
+      controls_.selected_weapons = 0xffff;
+      ++controls_.presses[static_cast<size_t>(znet::PilotCommand::kOverrideShutdown)];
+    }
+    if (is_hunting_) steer_to_other_mech(newest_state, client->local_player_id());
     for (int i = 0; i < steps_at_once_; ++i) client->send_controls(controls_);
     constexpr Clock::duration kStepTime =
         std::chrono::duration_cast<Clock::duration>(std::chrono::seconds(1)) /
@@ -261,8 +288,41 @@ class ScriptedPilot {
   }
 
  private:
+  void steer_to_other_mech(const znet::DedicatedWorldState& state, uint32_t own_id) {
+    const bool is_first = state.mechs[0].pilot_id == own_id;
+    const znet::DedicatedMechState& own = state.mechs[is_first ? 0 : 1];
+    const znet::DedicatedMechState& other = state.mechs[is_first ? 1 : 0];
+    if (own.pilot_id != own_id || state.step == 0) return;  // nothing heard yet
+
+    const float to_x = other.position[0] - own.position[0];
+    const float to_z = other.position[2] - own.position[2];
+    const float distance = std::hypot(to_x, to_z);
+    // At yaw 0 a mech looks along -z, and it turns left as the yaw grows.
+    const float yaw = 2.0f * std::atan2(own.facing_y, own.facing_w);
+    const float wanted_yaw = std::atan2(-to_x, -to_z);
+    const float to_turn = std::remainder(wanted_yaw - yaw, 6.2831853f);
+
+    constexpr float kFightingDistance = 60.0f;   // metres
+    constexpr float kShootingDistance = 250.0f;  // the reach of a medium laser
+    constexpr float kTorsoHeight = 7.0f;
+    const bool is_other_alive = other.destroyed_by == znet::kNoPlace;
+    controls_.throttle = znet::DedicatedControls::axis_from(
+        distance > kFightingDistance && std::fabs(to_turn) < 1.0f ? 1.0f : 0.0f);
+    controls_.turn =
+        znet::DedicatedControls::axis_from(std::clamp(2.0f * to_turn, -1.0f, 1.0f));
+    controls_.has_aim = true;
+    controls_.aim = {other.position[0], other.position[1] + kTorsoHeight, other.position[2]};
+    controls_.fire_mode = znet::FireMode::kGroup;
+    controls_.selected_weapons = 0xffff;
+    // All weapons at once, so it has to cool down in between or it blows itself up.
+    const bool is_cool = state.cockpits[is_first ? 0 : 1].heat < 0.4f;
+    controls_.is_trigger_down = is_other_alive && is_cool && distance < kShootingDistance;
+  }
+
   znet::DedicatedControls controls_;
   bool is_driving_ = false;
+  bool is_hunting_ = false;
+  bool is_overheating_ = false;
   int steps_at_once_ = 1;
   Clock::time_point next_step_{};
 };
@@ -284,9 +344,78 @@ void print_state(const znet::DedicatedWorldState& state) {
   std::fflush(stdout);
 }
 
-std::string to_hex(const znet::DedicatedReturnKey& key) {
+// "Combat", then for each mech: pilot, shots of all weapons, shut down, rounds and
+// charges left in all its weapons. Those are known only of the pilot's own mech.
+void print_combat(const znet::DedicatedWorldState& state) {
+  std::printf("Combat");
+  for (size_t i = 0; i < state.mechs.size(); ++i) {
+    const znet::DedicatedMechState& mech = state.mechs[i];
+    int shots = 0;
+    for (const uint8_t count : mech.shots) shots += count;
+    int ammunition = 0;
+    for (const int16_t left : state.cockpits[i].ammo) ammunition += left;
+    std::printf(" %u %d %d %d", static_cast<unsigned>(mech.pilot_id), shots,
+                mech.is_powered_down ? 1 : 0, ammunition);
+  }
+  std::printf("\n");
+  std::fflush(stdout);
+}
+
+// "Score LIMIT STEPS_LEFT", then for each mech: pilot, kills, suicides, how often it
+// has come back, destroyed.
+void print_score(const znet::DedicatedWorldState& state) {
+  const znet::DedicatedScoreboard& board = state.board;
+  std::printf("Score %u %u", static_cast<unsigned>(board.limit_reached),
+              static_cast<unsigned>(board.steps_left));
+  for (size_t i = 0; i < state.mechs.size(); ++i) {
+    const znet::DedicatedMechState& mech = state.mechs[i];
+    std::printf(" %u %u %u %u %d", static_cast<unsigned>(mech.pilot_id),
+                static_cast<unsigned>(board.scores[i].kills),
+                static_cast<unsigned>(board.scores[i].suicides),
+                static_cast<unsigned>(mech.respawns), mech.destroyed_by != znet::kNoPlace ? 1 : 0);
+  }
+  std::printf("\n");
+  std::fflush(stdout);
+}
+
+// "Final", then pilot, kills and suicides of each place
+void print_final_scores(const znet::DedicatedFinalScores& scores) {
+  std::printf("Final");
+  for (const znet::DedicatedFinalScore& line : scores) {
+    std::printf(" %u %u %u", static_cast<unsigned>(line.pilot_id),
+                static_cast<unsigned>(line.score.kills),
+                static_cast<unsigned>(line.score.suicides));
+  }
+  std::printf("\n");
+  std::fflush(stdout);
+}
+
+// "Lobby MIN_PLAYERS TIMER_RUNS MS_LEFT", then pilot and ready of each player
+void print_lobby(const znet::DedicatedLobbyState& lobby) {
+  std::printf("Lobby %u %d %u", static_cast<unsigned>(lobby.min_players),
+              lobby.is_timer_running ? 1 : 0, static_cast<unsigned>(lobby.ms_left));
+  for (const znet::DedicatedLobbyPlayer& player : lobby.players) {
+    std::printf(" %u %d", static_cast<unsigned>(player.pilot_id), player.is_ready ? 1 : 0);
+  }
+  std::printf("\n");
+  std::fflush(stdout);
+}
+
+// "Loads", then pilot, stage and percent of each pilot's load
+void print_pilot_loads(const std::vector<znet::DedicatedPilotLoad>& loads) {
+  std::printf("Loads");
+  for (const znet::DedicatedPilotLoad& load : loads) {
+    std::printf(" %u %u %u", static_cast<unsigned>(load.pilot_id),
+                static_cast<unsigned>(load.stage), static_cast<unsigned>(load.percent));
+  }
+  std::printf("\n");
+  std::fflush(stdout);
+}
+
+template <typename Bytes>
+std::string to_hex(const Bytes& bytes) {
   std::string text;
-  for (const uint8_t byte : key) {
+  for (const uint8_t byte : bytes) {
     char digits[3] = {};
     std::snprintf(digits, sizeof(digits), "%02x", static_cast<unsigned>(byte));
     text += digits;
@@ -294,14 +423,37 @@ std::string to_hex(const znet::DedicatedReturnKey& key) {
   return text;
 }
 
-bool parse_return_key(std::string_view text, znet::DedicatedReturnKey* out) {
-  if (text.size() != out->size() * 2) return false;
-  for (size_t i = 0; i < out->size(); ++i) {
+bool parse_hex(std::string_view text, uint8_t* out, size_t size) {
+  if (text.size() != size * 2) return false;
+  for (size_t i = 0; i < size; ++i) {
     const char* begin = text.data() + i * 2;
-    const auto [end, error] = std::from_chars(begin, begin + 2, (*out)[i], 16);
+    const auto [end, error] = std::from_chars(begin, begin + 2, out[i], 16);
     if (error != std::errc() || end != begin + 2) return false;
   }
   return true;
+}
+
+bool parse_loadout(std::string_view text, znet::DedicatedLoadout* out) {
+  std::vector<uint8_t> bytes(text.size() / 2);
+  if (!parse_hex(text, bytes.data(), bytes.size())) return false;
+  znet::WireReader reader(bytes.data(), bytes.size());
+  return znet::read_loadout(&reader, out) && reader.remaining() == 0;
+}
+
+// For each place its pilot, whether the mech is the pilot's own choice, and the mech.
+void print_mechs(const sdlfe::EnetTransport& client) {
+  std::cout << "Mechs";
+  for (uint8_t place = 0; place < znet::kDedicatedPlaces; ++place) {
+    const auto mech = client.place_mech(place);
+    if (!mech) {
+      std::cout << " 0 0 -";
+      continue;
+    }
+    znet::WireWriter bytes;
+    znet::write_loadout(&bytes, mech->loadout);
+    std::cout << " " << mech->pilot_id << " " << mech->is_own_choice << " " << to_hex(bytes.b);
+  }
+  std::cout << "\n" << std::flush;
 }
 
 // Runs one scripted command; false to leave. "loaded" and "failed" are only
@@ -315,8 +467,37 @@ bool run_command(const std::string& command, sdlfe::EnetTransport* client,
     std::_Exit(3);
   } else if (command == "key") {
     std::cout << "Key " << to_hex(client->round_status().load.return_key) << "\n" << std::flush;
+  } else if (command == "mechs") {
+    print_mechs(*client);
+  } else if (command.rfind("choose ", 0) == 0) {
+    znet::DedicatedLoadout loadout;
+    if (!parse_loadout(command.substr(7), &loadout)) {
+      std::cout << "Bad mech\n" << std::flush;
+      return true;
+    }
+    client->set_mech_choice(loadout);
   } else if (command == "state") {
     print_state(newest_state);
+  } else if (command == "combat") {
+    print_combat(newest_state);
+  } else if (command == "score") {
+    print_score(newest_state);
+  } else if (command == "final") {
+    print_final_scores(client->round_status().final_scores);
+  } else if (command == "ready" || command == "not ready") {
+    client->set_ready(command == "ready");
+  } else if (command == "lobby") {
+    print_lobby(client->lobby_state());
+  } else if (command == "loads") {
+    print_pilot_loads(client->round_status().pilot_loads);
+  } else if (command == "hunt") {
+    pilot->hunt();
+  } else if (command == "overheat") {
+    pilot->overheat();
+  } else if (command == "fire") {
+    pilot->fire();
+  } else if (command == "toggle power") {
+    pilot->toggle_power();
   } else if (command.rfind("drive ", 0) == 0) {
     pilot->drive(command.substr(6));
   } else if (command.rfind("hurry ", 0) == 0) {
@@ -336,7 +517,7 @@ bool run_command(const std::string& command, sdlfe::EnetTransport* client,
     const int seconds = std::clamp(std::atoi(command.c_str() + 8), 1, 60);
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     while (std::chrono::steady_clock::now() < end) {
-      client->answer_while_loading_round();
+      client->answer_while_loading_round(50);
       std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
   }
@@ -346,18 +527,21 @@ bool run_command(const std::string& command, sdlfe::EnetTransport* client,
 }  // namespace
 
 int main(int argc, char* argv[]) {
-  if (argc == 2 && argv[1] != nullptr && std::string_view(argv[1]) == "--pipe-v2") {
+  if (argc == 2 && argv[1] != nullptr && std::string_view(argv[1]) == "--pipe-v6") {
     return run_stall_fixture();
   }
 
   // "v1" makes this a released client, which knows no round messages.
-  // A return key instead puts the pilot back into the running round.
+  // A return key instead puts the pilot back into the running round, and a mech is the
+  // one that the pilot brings.
   const bool is_old_client = argc == 4 && std::string_view(argv[3]) == "v1";
   znet::DedicatedReturnKey return_key = {};
-  const bool is_returning = argc == 4 && parse_return_key(argv[3], &return_key);
-  const bool has_good_arguments = argc == 3 || is_old_client || is_returning;
+  const bool is_returning = argc == 4 && parse_hex(argv[3], return_key.data(), return_key.size());
+  znet::DedicatedLoadout own_mech;
+  const bool has_own_mech = argc == 4 && !is_returning && parse_loadout(argv[3], &own_mech);
+  const bool has_good_arguments = argc == 3 || is_old_client || is_returning || has_own_mech;
   if (!has_good_arguments || argv[1] == nullptr || argv[2] == nullptr) {
-    std::cerr << "Usage: server_world_peer PORT NAME [v1 | RETURN_KEY]\n";
+    std::cerr << "Usage: server_world_peer PORT NAME [v1 | RETURN_KEY | MECH]\n";
     return 1;
   }
 
@@ -387,6 +571,8 @@ int main(int argc, char* argv[]) {
     std::cerr << "Failed to initialize loopback client transport\n";
     return 1;
   }
+
+  if (has_own_mech) client.set_mech_choice(own_mech);
 
   const std::string address = "127.0.0.1:" + std::to_string(port);
   const bool has_joined = is_returning ? client.rejoin(address, return_key) : client.join(address);
@@ -449,7 +635,7 @@ int main(int argc, char* argv[]) {
       }
     }
     round_reporter.report(client.round_status());
-    pilot.update(&client);
+    pilot.update(&client, newest_state);
     client.receive_world_state(&newest_state);
     leaving = !command_reader.read_commands(&commands);
     while (!leaving && !commands.empty()) {

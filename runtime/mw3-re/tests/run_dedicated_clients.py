@@ -5,13 +5,17 @@ Run by hand, not by CTest: it needs the player's own game files, a GPU and a
 build with MW3_DEDICATED_WORLD_DEV=ON. The clients are hidden and are driven
 through their real menus by mw3's scripting options.
 
-    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJ]
+    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJKLMNO]
         [--default-client MW3_EXE]   (run F: a build without the option)
 
 A two rounds              B a client dies while loading   C a client dies while active
 D the server restarts     E a player-hosted match         F a default client in the lobby
 G one connection is cut   H both connections are cut
 I a killed client is started again                        J the server crashes
+K the two shoot at each other
+L two matches to a kill limit, against a scripted pilot  M a match of five minutes, with several lives
+N three rounds that the start timer begins, without an operator
+O a round that both pilots start early with READY
 """
 
 from __future__ import annotations
@@ -48,6 +52,7 @@ DEAD_CLIENT_S = 20.0
 SHORT_CUT_S = 7.0  # nobody may notice this one
 # One attempt of five seconds may just have begun; then two seconds of pause.
 RETURN_S = 15.0
+HUNT_S = 120.0  # until the hunting pilot has destroyed the other mech
 ARENA_S = 10  # from the loaded map to the first look at the arena
 LARGEST_CORRECTION_M = 2.0  # the first seconds of a walk over open ground
 COAST_S = 10  # a mech without its pilot's controls slows down over several seconds
@@ -56,7 +61,10 @@ FRAMES_LIMIT = 12000  # about 400 seconds: a client never outlives a broken run 
 # Where the menus' buttons are, in their 640x480 screen.
 MULTIPLAYER, ACCEPT, NET_NAME = "132,285", "470,320", "110,56"
 FIRST_GAME, JOIN = "100,143", "240,406"
+READY = "514,446"
 THROTTLE_UP = "0xc8"  # the arrow key, by its DirectInput number
+TURN_LEFT, TURN_RIGHT, FIRE = "0xcb", "0xcd", "0x39"
+WHOLE_MECH = 19 * 255  # its sections' armour and structure
 LETTER_KEYS = {"b": "0x30", "e": "0x12", "s": "0x1f", "t": "0x14"}
 
 
@@ -250,9 +258,19 @@ class Setup:
         self.client_binary = client or build / f"mw3{EXE}"
         work.mkdir(parents=True, exist_ok=True)
 
-    def server(self) -> Program:
+    def server(self, *rules: str) -> Program:
         binary = self.build / f"mw3server{EXE}"
-        return Program("server", binary, world_args(self.port, self.game), self.work)
+        return Program("server", binary, [*world_args(self.port, self.game), *rules], self.work)
+
+    def server_with_timer(self, timer_s: int = 8) -> Program:
+        settings = self.work / "server.toml"
+        settings.write_text(
+            f'[server]\naddress = "127.0.0.1"\nport = {self.port}\nmax_players = 2\n'
+            f"[start]\ntimer_seconds = {timer_s}\n",
+            encoding="utf-8",
+        )
+        args = ["--config", str(settings), "--world-check", str(self.game)]
+        return Program("server", self.build / f"mw3server{EXE}", args, self.work)
 
     def client(self, name: str, *extra: str, binary: Path | None = None) -> Client:
         """A client that names its pilot and opens the connection screen."""
@@ -270,19 +288,24 @@ class Setup:
         return Client(name, binary or self.client_binary, args, self.work)
 
     def joining_client(
-        self, name: str, *extra: str, binary: Path | None = None, port: int | None = None
-    ) -> Client:
+        self, name: str, *extra: str, binary: Path | None = None, port: int | None = None,
+        walks: bool = True,
+    ) -> Client:  # fmt: skip
+        # From a second into each round until the round is over.
+        walk = ["--tap-ingame", f"{THROTTLE_UP}@30:{FRAMES_LIMIT}"] if walks else []
         return self.client(
             name, "--net-port", "0", "--net-lan", f"127.0.0.1:{port or self.port}",
             "--click-sessions", f"{FIRST_GAME}@10/1", "--click-sessions", f"{JOIN}@40/1",
-            # Walks from a second into each round until the round is over.
-            "--tap-ingame", f"{THROTTLE_UP}@30:{FRAMES_LIMIT}",
-            *extra, binary=binary)  # fmt: skip
+            *walk, *extra, binary=binary)  # fmt: skip
 
 
 def begin_load(server: Program) -> int:
     server.send("load")
-    return int(server.expect(r"^World Loading (\d+)").group(1))
+    return expect_load(server)
+
+
+def expect_load(server: Program) -> int:
+    return int(server.expect(r"^World Loading (\d+)", 20).group(1))
 
 
 def finish_load(server: Program, clients: list[Client], generation: int) -> list[str]:
@@ -316,8 +339,8 @@ def expect_small_corrections(client: Client) -> None:
         assert is_small, f"{client.name}'s mech was {largest} m off, with {jumps} jumps"
 
 
-def play_round(server: Program, clients: list[Client]) -> str:
-    generation = begin_load(server)
+def play_round(server: Program, clients: list[Client], by_timer: bool = False) -> str:
+    generation = expect_load(server) if by_timer else begin_load(server)
     times = finish_load(server, clients, generation)
     expect_walking(clients)
     expect_seeing_each_other(*clients)
@@ -332,6 +355,132 @@ def run_two_rounds(setup: Setup) -> str:
           setup.joining_client("best") as two):  # fmt: skip
         server.expect(r"^Players 2/2$", JOIN_S)
         return "; ".join(play_round(server, [one, two]) for _ in range(2))
+
+
+def run_round_by_ready(setup: Setup) -> str:
+    timer_s = 60
+    # A second after both are in the lobby.
+    press = ("--click-players", f"{READY}@30/2")
+    with (
+        setup.server_with_timer(timer_s) as server,
+        setup.joining_client("test", *press) as one,
+        setup.joining_client("best", *press) as two,
+    ):
+        server.expect(rf"^Lobby Timer {timer_s}$", JOIN_S)
+        began = time.monotonic()
+        server.expect(r"^Lobby Timer [1-5]$", 15)
+        played = play_round(server, [one, two], by_timer=True)
+        assert time.monotonic() - began < timer_s, "READY did not shorten the timer"
+        # Each round takes READY back, so the next one has the whole time again.
+        server.expect(rf"^Lobby Timer {timer_s}$", 15)
+        return played
+
+
+def run_rounds_by_timer(setup: Setup) -> str:
+    with (setup.server_with_timer() as server, setup.joining_client("test") as one,
+          setup.joining_client("best") as two):  # fmt: skip
+        server.expect(r"^Players 2/2$", JOIN_S)
+        return "; ".join(play_round(server, [one, two], by_timer=True) for _ in range(3))
+
+
+def turn_and_fire(turn: str, last_frame: int = 1400) -> list[str]:
+    """Turn towards the other mech, which starts beside this one, and fire for 40 s."""
+    keys = ["--tap-ingame", f"{turn}@90:156"]
+    for first_frame in range(200, last_frame, 40):
+        keys += ["--tap-ingame", f"{FIRE}@{first_frame}:{first_frame + 15}"]
+    return keys
+
+
+def damage_shown(client: Client) -> tuple[int, int]:
+    """What the client showed of its own mech and of the other one as the round ended."""
+    line = re.findall(r"left of this mech (\d+), of the other one (\d+)", client.whole_log())
+    assert line, f"{client.name} said nothing of the damage"
+    return int(line[-1][0]), int(line[-1][1])
+
+
+def run_fight(setup: Setup) -> str:
+    with setup.server() as server, setup.joining_client("test", *turn_and_fire(TURN_RIGHT)) as one:
+        # The first one to join gets the first place, which decides who turns where.
+        server.expect(r"^Players 1/2$", JOIN_S)
+        with setup.joining_client("best", *turn_and_fire(TURN_LEFT)) as two:
+            server.expect(r"^Players 2/2$", JOIN_S)
+            generation = begin_load(server)
+            finish_load(server, [one, two], generation)
+            time.sleep(1400 / 30 + 5)  # until the last shot has landed
+            unload(server, [one, two], generation)
+            ones, twos_in_one = damage_shown(one)
+            twos, ones_in_two = damage_shown(two)
+    assert ones == ones_in_two, f"the first mech has {ones} left, or {ones_in_two}"
+    assert twos == twos_in_one, f"the second mech has {twos} left, or {twos_in_one}"
+    assert min(ones, twos) < WHOLE_MECH, "nobody was hit"
+    return f"left of the mechs {ones} and {twos}, of {WHOLE_MECH}"
+
+
+def expect_result(server: Program, clients: list[Client], generation: int, reason: str,
+                  timeout_s: float) -> str:  # fmt: skip
+    """The round ends by itself, and both clients have counted what the server has."""
+    server.expect(rf"^Round Result {generation} (.*)$", timeout_s)
+    server.expect(rf"^World Ended {generation} {reason}$")
+    expect_back_in_lobby(clients, generation)
+    outcome, *score = re.findall(
+        rf"^Round Result {generation} (draw|winner \d+) (.*)$", "\n".join(server.log), re.M
+    )[-1]
+    for client in clients:
+        shown = re.findall(r"dedicated round: score (.*)", client.whole_log())
+        assert shown and shown[-1].strip() == score[0], (
+            f"{client.name} shows the score {shown[-1:]}, the server has {score[0]}"
+        )
+    return f"{outcome}, score {score[0]}"
+
+
+def lives_shown(client: Client) -> int:
+    return client.whole_log().count("this pilot's mech has come back")
+
+
+def run_matches_to_kill_limit(setup: Setup) -> str:
+    results = []
+    # Scripted keys cannot aim well enough to destroy a mech. The other pilot is the tests'
+    # own, which hunts the client's mech. That stands still, in the open.
+    hunter_binary = setup.build / f"server_world_peer{EXE}"
+    hunter_args = [str(setup.port), "Hunter"]
+    with (setup.server("--kill-limit", "1") as server, setup.joining_client("test", walks=False) as client,
+          Program("hunter", hunter_binary, hunter_args, setup.work) as hunter):  # fmt: skip
+        server.expect(r"^Players 2/2$", JOIN_S)
+        hunter_id = hunter.expect(r"^Joined (\d+)$").group(1)
+        for _ in range(2):
+            generation = begin_load(server)
+            hunter.expect(rf"^Round Load {generation} ")
+            hunter.send("loaded")
+            finish_load(server, [client], generation)
+            hunter.expect(rf"^Round Active {generation}$")
+            hunter.send("hunt")
+            result = expect_result(server, [client], generation, "kill_limit", HUNT_S)
+            assert result.startswith(f"winner {hunter_id},"), result
+            results.append(result)
+            server.expect(r"^World Idle$", 15)
+    return "; ".join(results)
+
+
+def walk_out_of_the_arena() -> list[str]:
+    """The mech is destroyed at the edge after about 100 s, and its successor walks on."""
+    return ["--tap-ingame", f"{TURN_LEFT}@90:156"]  # to the west, where nothing is in the way
+
+
+def run_match_on_time(setup: Setup) -> str:
+    with (setup.server("--time-limit", "5", "--kill-limit", "unlimited") as server,
+          setup.joining_client("test", *walk_out_of_the_arena()) as one):  # fmt: skip
+        server.expect(r"^Players 1/2$", JOIN_S)
+        with setup.joining_client("best") as two:
+            server.expect(r"^Players 2/2$", JOIN_S)
+            generation = begin_load(server)
+            finish_load(server, [one, two], generation)
+            result = expect_result(server, [one, two], generation, "time_limit", 5 * 60 + 30)
+            ones, twos_in_one = damage_shown(one)
+            twos, ones_in_two = damage_shown(two)
+    lives = lives_shown(one)
+    assert lives > 0, "no mech has come back"
+    assert (ones, twos) == (ones_in_two, twos_in_one), "the clients show different damage"
+    return f"{result}; the first mech came back {lives} times"
 
 
 def run_client_dies(setup: Setup, while_loading: bool) -> str:
@@ -485,13 +634,16 @@ def run_killed_client_returns(setup: Setup) -> str:
             expect_seeing_each_other(staying, killed)
             killed.kill()
             left_at = last_place(killed).own
+            start = places_in(killed.whole_log())[0].own
+            assert math.dist(left_at, start) > 60.0, "too near its start to tell the two apart"
         with setup.joining_client("best") as restarted:
             restarted.expect(rf"round {generation}: answered loaded$", JOIN_S + ROUND_S)
             server.expect(rf"^Pilot Returned {generation} \d+$")
             restarted.expect(r"soak menus clock ", ROUND_S)
-            # The server's mech walked on for half a second before it stopped.
+            # The server's mech walked on for half a second and then took some 30 m to
+            # stop, and the last place in the log can be half a second old.
             off = math.dist(places_in(restarted.whole_log())[0].own, left_at)
-            assert off < 40.0, f"the restarted client's mech is {off:.0f} m from its old place"
+            assert off < 60.0, f"the restarted client's mech is {off:.0f} m from its old place"
             expect_walking([restarted])  # the other one may stand at a wall by now
             expect_seeing_each_other(staying, restarted)
             expect_same_arena(staying)
@@ -563,7 +715,7 @@ def main() -> int:
     parser.add_argument("build", type=Path)
     parser.add_argument("game", type=Path)
     parser.add_argument("work", type=Path)
-    parser.add_argument("--runs", default="ABCDEGHIJ")
+    parser.add_argument("--runs", default="ABCDEGHIJKLMNO")
     parser.add_argument("--default-client", type=Path)
     options = parser.parse_args()
     if "F" in options.runs and not options.default_client:
@@ -580,6 +732,11 @@ def main() -> int:
         "H": lambda setup: run_connection_cut(setup, cut_both=True),
         "I": run_killed_client_returns,
         "J": run_server_crashes,
+        "K": run_fight,
+        "L": run_matches_to_kill_limit,
+        "M": run_match_on_time,
+        "N": run_rounds_by_timer,
+        "O": run_round_by_ready,
     }
     failed = False
     # Three at a time: each run has its own port and folders, and the load

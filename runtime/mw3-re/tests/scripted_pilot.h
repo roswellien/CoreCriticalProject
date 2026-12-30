@@ -9,9 +9,12 @@
 
 // The game's command numbers (mech_control.cpp, Mech::command).
 namespace pilot_command {
-constexpr int kTurnLeft = 2, kTurnRight = 3, kPitchUp = 4, kTwistLeft = 8, kTwistRight = 9;
+constexpr int kTurnLeft = 2, kTurnRight = 3, kPitchUp = 4, kPitchDown = 5, kTwistLeft = 8, kTwistRight = 9;
 constexpr int kCentreTorso = 6, kCrouch = 0x13, kThrottleUp = 0x18, kThrottleDown = 0x19;
-constexpr int kFire = 0x3d, kPower = 0x3f;
+constexpr int kFire = 0x3d, kPower = 0x3f, kMasc = 0x6e;
+constexpr int kJetsUp = 0xc, kJetsForward = 0xd, kJetsLeft = 0xf;
+constexpr int kFireMode = 0x28, kFirstGroup = 0x2c, kSecondGroup = 0x2d, kThirdGroup = 0x2e;
+constexpr int kFourthGroup = 0x2f, kFifthGroup = 0x30;
 }  // namespace pilot_command
 
 // While this lives, `is_held` says which of the held commands' keys are down.
@@ -28,8 +31,14 @@ struct ScriptedPilot {
   void choose_steady_throttle_and_torso_return();
   // The launched mech now; the pilot's numbers stay 0. False without one.
   bool read_mech(znet::DedicatedMechState* out) const;
+  // Its heat, ammunition and so on.
+  znet::DedicatedCockpitState read_cockpit() const;
+  // What is left for its jump jets, 0 to 1.
+  float read_jet_fuel() const;
   // The other pilot's mech, by its owner. False when there is none.
   bool read_other_mech(uint32_t pilot_id, znet::DedicatedMechState* out) const;
+  // How often the game has said that a mech was destroyed, since this one began.
+  int count_kill_lines() const;
 };
 
 // A new process has launched no mech; the tests run several games in one.

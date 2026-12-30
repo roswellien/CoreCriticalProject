@@ -36,7 +36,8 @@ _PREVIEW_FIELDS = frozenset({"draw_distance", "fog_distance", "hud", "hud_text",
                              "stock_headlight_catalog", "replacement_headlights",
                              "enhanced_explosions", "supports_enhanced_explosions", "blast_sheets",
                              "world_rain", "supports_world_rain",
-                             "canopy_drops", "supports_canopy_drops"})
+                             "canopy_drops", "supports_canopy_drops",
+                             "performance_monitor", "supports_performance_monitor"})
 _BLAST_SHEET_FILES = (
     "dust_burst.mw3h",
     "fireball_dome.mw3h",
@@ -1059,6 +1060,8 @@ def _preview_choices(preview):
         "supports_world_rain": False,
         "canopy_drops": False,
         "supports_canopy_drops": False,
+        "performance_monitor": False,
+        "supports_performance_monitor": False,
     }
     choices.update(preview)
     distance = choices["draw_distance"]
@@ -1082,7 +1085,8 @@ def _preview_choices(preview):
             raise ValueError(f"Invalid native preview {field}")
     for field in ("dynamic_lighting", "shadows", "headlights", "water_detail", "cloud_detail",
                   "replacement_headlights", "enhanced_explosions", "supports_enhanced_explosions",
-                  "world_rain", "supports_world_rain", "canopy_drops", "supports_canopy_drops"):
+                  "world_rain", "supports_world_rain", "canopy_drops", "supports_canopy_drops",
+                  "performance_monitor", "supports_performance_monitor"):
         if type(choices[field]) is not bool:
             raise ValueError(f"Native preview {field} selection must be Boolean")
     if choices["headlights"] and not choices["dynamic_lighting"]:
@@ -1609,6 +1613,13 @@ def plan_launch(request):
             skipped_features.append({
                 "feature": "canopy_drops",
                 "reason": "The selected MW3-RE runtime does not advertise support for canopy raindrops.",
+            })
+        if preview["supports_performance_monitor"]:
+            argv.extend(("--cc-performance-monitor", "1" if preview["performance_monitor"] else "0"))
+        elif preview["performance_monitor"]:
+            skipped_features.append({
+                "feature": "performance_monitor",
+                "reason": "The installed game version has no performance monitor. Update the game.",
             })
     for asset in request["assets"]:
         argv.extend(("--assets", asset))

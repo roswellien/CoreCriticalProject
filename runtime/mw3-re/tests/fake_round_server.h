@@ -26,10 +26,17 @@ struct FakeRoundServer : znet::Transport {
   znet::DedicatedReturnKey joined_with{};  // the key of the last join, if any
   znet::RefusalReason refusal = znet::RefusalReason::kNone;
   uint32_t client_id = 2;
+  std::vector<Member> roster;  // empty: the client only knows itself
+  znet::DedicatedRules rules;  // of the rounds that begin
   // The arena: what the client sent, one per step, and the state it gets next.
   std::vector<znet::DedicatedControls> controls_sent;
   std::function<void()> on_controls;  // before a step's controls are taken
+  std::function<void()> after_controls;  // once controls_sent has them
   std::optional<znet::DedicatedWorldState> next_world_state;
+  std::vector<znet::DedicatedCrater> next_craters;  // the client gets them in this order
+  znet::DedicatedLobbyState lobby;
+  std::vector<bool> ready_presses;  // what the client sent, in order
+  bool takes_ready = true;          // else a press never reaches the server
   bool is_following = true;  // else it no longer hears the client's controls
 
   void begin(uint64_t generation, uint32_t map_key = kC1mp1) {
@@ -37,6 +44,7 @@ struct FakeRoundServer : znet::Transport {
     status.phase = znet::DedicatedRoundPhase::kLoading;
     status.load.generation = generation;
     status.load.map_key = map_key;
+    status.load.rules = rules;
     status.load.return_key = {static_cast<uint8_t>(generation), 0xab};
   }
   void end(znet::DedicatedRoundEnd reason) {
@@ -90,20 +98,39 @@ struct FakeRoundServer : znet::Transport {
     return false;
   }
   bool receive(znet::Packet*) override { return false; }
-  void answer_while_loading_round() override { ++answers_while_loading; }
+  void answer_while_loading_round(int) override { ++answers_while_loading; }
   znet::SessionMode session_mode() const override { return znet::SessionMode::kDedicatedServer; }
   znet::MatchAvailability match_availability() const override { return availability; }
   znet::DedicatedRoundStatus round_status() const override { return status; }
+  znet::DedicatedLobbyState lobby_state() const override { return lobby; }
+  bool set_ready(bool is_ready) override {
+    ready_presses.push_back(is_ready);
+    for (znet::DedicatedLobbyPlayer& player : lobby.players) {
+      if (takes_ready && player.pilot_id == client_id) player.is_ready = is_ready;
+    }
+    return true;
+  }
+  bool players(std::vector<Member>* out) override {
+    *out = roster;
+    return !roster.empty();
+  }
   uint32_t send_controls(const znet::DedicatedControls& controls) override {
     if (status.phase != znet::DedicatedRoundPhase::kActive) return 0;
     if (on_controls) on_controls();
     controls_sent.push_back(controls);
+    if (after_controls) after_controls();
     return static_cast<uint32_t>(controls_sent.size());
   }
   bool receive_world_state(znet::DedicatedWorldState* out) override {
     if (!next_world_state) return false;
     *out = *next_world_state;
     next_world_state.reset();
+    return true;
+  }
+  bool receive_crater(znet::DedicatedCrater* out) override {
+    if (next_craters.empty()) return false;
+    *out = next_craters.front();
+    next_craters.erase(next_craters.begin());
     return true;
   }
   bool is_following_controls() const override { return is_following; }

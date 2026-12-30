@@ -636,6 +636,13 @@ def _source_capabilities(source, *, executable=None, generated_files=()):
             and _file_contains_bytes(main_source, b"a.cc_assets.missile_exhaust =")
             and _file_contains_bytes(renderer_source, b"config.missile_exhaust = ")):
         caps.append(("missile-exhaust", (1,)))
+    # The launcher's performance monitor setting passes --cc-performance-monitor only when the
+    # runtime parses it, hands it to the renderer and draws the panel (#1262).
+    if (_file_contains_bytes(main_source, b"--cc-performance-monitor")
+            and _file_contains_bytes(main_source, b"a.cc_assets.performance_monitor =")
+            and _file_contains_bytes(renderer_source, b"config.performance_monitor = ")
+            and _file_contains_bytes(scene_source, b"draw_performance_monitor(swap_target);")):
+        caps.append(("performance-monitor", (1,)))
     # The launcher maps the whole prepared-ui-v1 profile to "ui-artwork" v1. That covers HUD sprite
     # packs, passed as --cc-hud-artwork roots, and menu packs, whose HD background is passed as
     # --cc-menu-background. Declare it only when main parses both into the HUD options and the

@@ -363,8 +363,15 @@ add_library(mw3core STATIC
   src/mech3/mp_connect.cpp
   src/mech3/mp_lobby.cpp
   src/mech3/dedicated_return_file.cpp
+  src/mech3/dedicated_lobby_view.cpp
   src/mech3/dedicated_round.cpp
   src/mech3/dedicated_mech.cpp
+  src/mech3/dedicated_loadout.cpp
+  src/mech3/dedicated_damage.cpp
+  src/mech3/dedicated_weapons.cpp
+  src/mech3/dedicated_opponent.cpp
+  src/mech3/dedicated_score.cpp
+  src/mech3/condition_correction.cpp
   src/mech3/dedicated_drive.cpp
   src/mech3/pose_correction.cpp
   src/mech3/chat_panel.cpp
@@ -540,17 +547,23 @@ if(NOT EMSCRIPTEN)
 
   add_library(mw3server_core STATIC
     src/server/preflight.cpp
+    src/server/lobby_start.cpp
     src/server/match.cpp
-    src/server/round_host.cpp)
+    src/server/round_host.cpp
+    src/server/server_settings.cpp
+    src/server/stock_variants.cpp)
   target_include_directories(mw3server_core PUBLIC src)
+  target_include_directories(mw3server_core SYSTEM PRIVATE third_party/tomlplusplus)
   target_link_libraries(mw3server_core PUBLIC mw3net)
 
   option(MW3_DEDICATED_WORLD_DEV "Build the experimental dedicated server round world core and tests" OFF)
   if(MW3_DEDICATED_WORLD_DEV)
     add_library(mw3world_core STATIC
       src/server/control_queue.cpp
+      src/server/round_rules.cpp
       src/server/round_world.cpp
       src/server/round_world_mech.cpp
+      src/server/round_world_weapons.cpp
       src/server/world_loop.cpp)
     target_include_directories(mw3world_core PUBLIC src)
     target_link_libraries(mw3world_core PUBLIC mw3core)
@@ -924,6 +937,10 @@ if(MSVC)
 endif()
 add_test(NAME mw3derived_cache_checks COMMAND mw3derived_cache_checks)
 set_tests_properties(mw3derived_cache_checks PROPERTIES TIMEOUT 30)
+add_executable(mw3performance_monitor_checks tests/test_performance_monitor.cpp)
+target_include_directories(mw3performance_monitor_checks PRIVATE src)
+target_compile_features(mw3performance_monitor_checks PRIVATE cxx_std_20)
+add_test(NAME mw3performance_monitor_checks COMMAND mw3performance_monitor_checks)
 add_executable(mw3prepared_checks tests/test_prepared_visuals.cpp)
 target_include_directories(mw3prepared_checks PRIVATE third_party)
 target_link_libraries(mw3prepared_checks PRIVATE mw3core)
@@ -968,6 +985,12 @@ add_executable(mw3tests
   tests/test_fixed_step.cpp
   tests/test_physics_scheduler.cpp
   tests/physics_scheduler.cpp
+  tests/test_physics_flight.cpp
+  tests/physics_flight.cpp
+  tests/test_physics_shots.cpp
+  tests/physics_shots.cpp
+  tests/physics_shots_pair.cpp
+  tests/physics_firing_range.cpp
   tests/test_core_critical_updates.cpp  # ours: upstream's updates off in Core Critical builds (#766)
   tests/test_interp.cpp
   tests/test_fixed_clock.cpp
@@ -1048,6 +1071,12 @@ if(WIN32)
 endif()
 target_link_libraries(mw3tests PRIVATE mw3core mw3ground_export Threads::Threads
                                        rekit_test_build)  # the kit's test build: never the real /Applications (rekit/test_build.h)
+# The physics tests repeat the game's arithmetic: rounded as mw3core rounds it.
+if(NOT MSVC)
+  target_compile_options(mw3tests PRIVATE -ffp-contract=off)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")  # clang-cl
+  target_compile_options(mw3tests PRIVATE /clang:-ffp-contract=off)
+endif()
 target_include_directories(mw3tests PRIVATE third_party tests)  # nlohmann-json and the shared test runner
 target_include_directories(mw3tests PRIVATE extern/re-kit/tests)  # own_home.h, the main's watch (BT-119)
 # Tests that read the player's install skip themselves when it is not there.
@@ -1060,10 +1089,15 @@ if(NOT EMSCRIPTEN)
     tests/test_net_enet.cpp
     tests/test_server_preflight.cpp
     tests/test_server_match.cpp
+    tests/test_server_settings.cpp
+    tests/test_lobby_start.cpp
     tests/test_round_host.cpp
     tests/scripted_pilot.cpp
+    tests/mech_misfortunes.cpp
+    tests/test_dedicated_lobby_view.cpp
     tests/test_dedicated_round.cpp
     tests/test_dedicated_drive.cpp
+    tests/test_condition_correction.cpp
     tests/test_pose_correction.cpp
     tests/test_dedicated_round_game.cpp)
   target_link_libraries(mw3tests PRIVATE mw3net mw3server_core)
@@ -1071,10 +1105,28 @@ if(NOT EMSCRIPTEN)
     target_sources(mw3tests PRIVATE
       tests/test_control_queue.cpp
       tests/test_dedicated_compare.cpp
+      tests/test_dedicated_fight.cpp
+      tests/test_dedicated_loadout.cpp
+      tests/test_dedicated_mechs.cpp
+      tests/test_new_pilots.cpp
+      tests/test_dedicated_scoring.cpp
+      tests/stepped_world.cpp
+      tests/test_round_rules.cpp
       tests/test_round_world.cpp
+      tests/test_round_duels.cpp
       tests/test_world_process.cpp)
     target_link_libraries(mw3tests PRIVATE mw3world_core mw3world_supervisor)
     add_dependencies(mw3tests mw3world)
+
+    # The server's world for tests that hold the client's in their own process.
+    add_executable(mw3stepped_world
+      tests/stepped_world_main.cpp tests/stepped_world.cpp tests/mech_misfortunes.cpp)
+    target_include_directories(mw3stepped_world PRIVATE tests)
+    target_link_libraries(mw3stepped_world PRIVATE mw3world_core mw3world_supervisor)
+    if(MSVC)
+      target_compile_options(mw3stepped_world PRIVATE /EHsc)
+    endif()
+    add_dependencies(mw3tests mw3stepped_world)
   endif()
 endif()
 

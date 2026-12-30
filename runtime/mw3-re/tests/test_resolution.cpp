@@ -716,3 +716,99 @@ TEST(resolution_hud_reticle_and_zoom_window_drawn_between_step_places) {
   for (auto it = hooks.nodes.rbegin(); it != hooks.nodes.rend(); ++it)
     EXPECT(zcls::node_delete(*it) == 0);
 }
+
+// Issue 1156: the canvas is 480 lines high, so one of its pixels is 3 of a
+// 1440-line screen's. The reticle and the zoom window are drawn between its
+// pixels, and put back on the step's whole ones after the draw.
+TEST(resolution_hud_reticle_and_zoom_window_drawn_between_canvas_pixels) {
+  ResolutionStateGuard state;
+  zfix::options().fixed = true;
+  zfix::options().any_resolution = true;
+  mech3::options().screen_w = 3440;
+  mech3::options().screen_h = 1440;
+  mech3::set_vmode(mech3::kCustomVMode);
+
+  HudZoomProjectionHooks hooks;
+  HudZoomProjectionHost host;
+  mech3::set_hud_hooks(&hooks);
+  ztwod::set_host(&host);
+  const bool was_in_steps = mech3::hud_in_steps();
+  mech3::set_hud_in_steps(true);
+  {
+    mech3::HudReticle reticle("ret_on", "ret_off");
+    mech3::HudZoomWindow& zoom = reticle.zoom;
+    zoom.zoom = zoom.zoom_before_step = 1.0f;
+    auto window_left = [&] {
+      int32_t x = 0, y = 0, width = 0, height = 0;
+      hooks.camera_window_rect(zoom.view.camera, &x, &y, &width, &height);
+      return x;
+    };
+    auto step = [&](int32_t x, int32_t y) {
+      reticle.set_pos(x, y);
+      zoom.follow(x, y);
+      mech3::count_hud_step();
+      reticle.step_done(mech3::hud_step_number());
+      zoom.step_done(mech3::hud_step_number());
+    };
+    // Two steps one canvas pixel apart, drawn at a third and two thirds of the way.
+    step(400, 240);
+    step(401, 240);
+    const int32_t step_left = window_left();
+    float drawn_at[2] = {};
+    int32_t drawn_left[2] = {};
+    for (int frame = 0; frame < 2; ++frame) {
+      const float alpha = frame == 0 ? 0.34f : 0.67f;
+      reticle.draw_begin(alpha);
+      zoom.draw_begin(alpha);
+      drawn_at[frame] = static_cast<float>(reticle.x) + reticle.drawn_part[0];
+      drawn_left[frame] = window_left();
+      zoom.draw_end();
+      reticle.draw_end();
+    }
+    EXPECT(std::fabs(drawn_at[0] - 400.34f) < 0.001f && std::fabs(drawn_at[1] - 400.67f) < 0.001f);
+    EXPECT(drawn_left[0] == step_left - 2 && drawn_left[1] == step_left - 1);  // each by one screen pixel
+    EXPECT(reticle.x == 401 && reticle.drawn_part[0] == 0.0f);
+    EXPECT(window_left() == step_left && zoom.drawn_part[0] == 0.0f);
+
+    // The mouse's motion since the step: one screen pixel at a time.
+    constexpr float kScreenPixel = 2.0f / 3440.0f;  // of the pointer's -1..1
+    float before = -1.0f;
+    int hops = 0;
+    for (int i = 0; i < 12; ++i) {
+      reticle.preview_at(static_cast<float>(i) * kScreenPixel, 0.0f);
+      const float at = static_cast<float>(reticle.x) + reticle.drawn_part[0];
+      const float moved = at - before;
+      if (i > 0 && !(moved > 0.2f && moved < 0.5f)) ++hops;  // a third of a canvas pixel
+      before = at;
+      reticle.preview_end();
+      EXPECT(reticle.x == 401 && reticle.y == 240 && reticle.drawn_part[0] == 0.0f);
+    }
+    EXPECT(hops == 0);
+  }
+  mech3::set_hud_in_steps(was_in_steps);
+  for (auto it = hooks.nodes.rbegin(); it != hooks.nodes.rend(); ++it)
+    EXPECT(zcls::node_delete(*it) == 0);
+}
+
+// Issue 1156: the target markers' world points blended between two steps.
+TEST(resolution_hud_target_markers_blend_between_steps) {
+  mech3::HudTarget::MarkerStep from, to;
+  int first_target = 0, second_target = 0;
+  from.on = to.on = true;
+  from.target = to.target = &first_target;
+  from.position[0] = 10.0f, to.position[0] = 12.0f;
+  from.size = 4.0f, to.size = 6.0f;
+  to.has_lead = true, to.lead[2] = 9.0f;  // no lead circle in the step before
+
+  auto blended = [&](float alpha) { return mech3::HudTarget::blend_markers(from, to, alpha); };
+  EXPECT(blended(0.25f).position[0] == 10.5f && blended(0.25f).size == 4.5f);
+  EXPECT(blended(0.25f).lead[2] == 9.0f);  // not swept in from nowhere
+  to.target = &second_target;  // another target: at its own place at once
+  EXPECT(blended(0.25f).position[0] == 12.0f && blended(0.25f).size == 6.0f);
+  to.target = &first_target;
+  to.position[0] = 100.0f;  // placed elsewhere
+  EXPECT(blended(0.25f).position[0] == 100.0f);
+  from.on = false;
+  to.position[0] = 12.0f;
+  EXPECT(blended(0.25f).position[0] == 12.0f);
+}

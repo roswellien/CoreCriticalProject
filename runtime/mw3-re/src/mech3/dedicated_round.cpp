@@ -4,7 +4,11 @@
 #include <cstdio>
 
 #include "gamez/znetwork/znet_dplay.h"
+#include "mech3/dedicated_loadout.h"
+#include "mech3/dedicated_lobby_view.h"
+#include "mech3/dedicated_mech_choice.h"
 #include "mech3/dedicated_return_file.h"
+#include "mech3/dedicated_score.h"
 #include "mech3/mods.h"
 
 namespace mech3 {
@@ -180,6 +184,8 @@ const char* round_end_text(znet::DedicatedRoundEnd reason) {
       return "Round ended. The server's world failed.";
     case znet::DedicatedRoundEnd::kDeadline: return "Round ended. Loading took too long.";
     case znet::DedicatedRoundEnd::kServerStopping: return "The server is stopping.";
+    case znet::DedicatedRoundEnd::kTimeLimit: return "Round over. The time is up.";
+    case znet::DedicatedRoundEnd::kKillLimit: return "Round over. The kill limit was reached.";
     case znet::DedicatedRoundEnd::kNone: break;
   }
   return "Round ended.";
@@ -238,6 +244,15 @@ const StockMpMap* dedicated_round_poll_lobby() {
   return find_stock_mp_map(static_cast<int32_t>(status.load.map_key));
 }
 
+namespace {
+// Only a round that has reached a limit has a winner.
+std::string result_of(const znet::DedicatedRoundStatus& status) {
+  const bool is_decided = status.end_reason == znet::DedicatedRoundEnd::kTimeLimit ||
+                          status.end_reason == znet::DedicatedRoundEnd::kKillLimit;
+  return is_decided ? " " + dedicated_result_text(status.final_scores) : "";
+}
+}  // namespace
+
 std::string dedicated_round_lobby_line() {
   if (!znet::is_dedicated_session()) return {};
   const znet::DedicatedRoundStatus status = znet::dedicated_round_status();
@@ -248,15 +263,25 @@ std::string dedicated_round_lobby_line() {
       if (g_round.has_missed_end) return "That round is over. Waiting for the next one.";
       const uint8_t protocol = znet::dedicated_match_availability().supported_protocol;
       const bool has_rounds = protocol == znet::kDedicatedRoundProtocol;
-      return has_rounds ? "Waiting for the server to start a round." : "";
+      if (!has_rounds) return "";
+      const bool has_timer = znet::dedicated_lobby_state().min_players > 0;
+      return has_timer ? "The round starts sooner if all are READY."
+                       : "Waiting for the server to start a round.";
     }
     case DedicatedRoundPhase::kLoading:
     case DedicatedRoundPhase::kActive:
       return has_own_reason ? g_round.own_reason : "The server is starting a round.";
     case DedicatedRoundPhase::kEnded:
-      return has_own_reason ? g_round.own_reason : round_end_text(status.end_reason);
+      if (has_own_reason) return g_round.own_reason;
+      return round_end_text(status.end_reason) + result_of(status);
   }
   return {};
+}
+
+void dedicated_round_offer_mech() {
+  const DedicatedMechChoice& own = dedicated_mechs().own;
+  const auto loadout = stock_loadout(own.roster, own.variant);
+  if (loadout.has_value()) znet::set_dedicated_mech_choice(*loadout);
 }
 
 bool dedicated_round_is_held() { return g_round.step != Step::kIdle; }
@@ -320,10 +345,12 @@ bool dedicated_round_take_return() {
 
 bool dedicated_round_is_reconnecting() { return g_round.step == Step::kReturning; }
 
-const char* dedicated_round_waiting_text() {
+std::string dedicated_round_waiting_text() {
   if (g_round.step == Step::kReturning) return "Connection lost. Reconnecting...";
-  const bool is_active = znet::dedicated_round_status().phase == DedicatedRoundPhase::kActive;
-  return is_active ? "Round active." : "Loaded. Waiting for the server.";
+  const znet::DedicatedRoundStatus status = znet::dedicated_round_status();
+  if (status.phase == DedicatedRoundPhase::kActive) return "Round active.";
+  const std::string load_line = dedicated_load_line(status.pilot_loads);
+  return load_line.empty() ? "Loaded. Waiting for the server." : load_line;
 }
 
 const char* dedicated_round_lost_text() {

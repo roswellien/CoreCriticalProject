@@ -77,10 +77,14 @@ void present() override {
                  (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) == 0,
                 0, 0};
   if (!window_state.visible) {
+    window_was_hidden_ = true;
     present_trace.set_status(frame_trace::EventStatus::Skipped);
     reject("benchmark window is no longer visible");
     return;
   }
+  // The renderer's worker owns the monitor's figures, so tell it in order (#1262).
+  if (std::exchange(window_was_hidden_, false))
+    submit_renderer_step([this] { renderer_->performance_monitor_interrupted(); });
   // Query after the event/game input path, so Shift+F12's first activation is
   // visible in this presentation, without moving the game's on_present hook.
   auto* editor = editor_source_ ? editor_source_->acquire_if_active() : nullptr;

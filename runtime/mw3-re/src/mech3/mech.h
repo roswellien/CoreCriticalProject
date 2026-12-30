@@ -211,6 +211,10 @@ struct Mech : Vehicle {
   // player and no view. So neither may change how it touches the ground and walls,
   // nor its level of detail.
   bool in_dedicated_round = false;
+  // Ours (#1151): a mech in a pilot's own copy of a dedicated round. Hits are only
+  // shown here. What they do to the mech comes from the server
+  // (dedicated_damage.h), which rolls its own dice for it.
+  bool is_hurt_by_server_only = false;
   // Ours (#289): the limping leg (0 or 1) while the walk/limp blend (slot 11)
   // plays, else -1. The limp leaves anim_index at the step/walk slot, so the
   // log reads the playing blend from here.
@@ -305,6 +309,10 @@ struct Mech : Vehicle {
   void begin_action(MechAction* act, int kind);
   void animate_action(float dt, MechAction* act, int kind);
   void animate_torso_hip(float dt);
+  // Ours (#1265), for the aim preview: whether the next update would read the player's aim, and whether it would
+  // also turn the torso by it.
+  bool reads_aim_input() const;
+  bool takes_torso_input() const;
   void animate_limbs(float dt);
   void jet_effects(bool firing);  // JumpJets' sound, flame and force feedback
   // The pose on the parts (mech_pose.cpp, docs/movement-pose.md).

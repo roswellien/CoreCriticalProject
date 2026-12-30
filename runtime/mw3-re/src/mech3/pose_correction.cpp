@@ -13,6 +13,7 @@ constexpr float kNegligibleDistance = 0.001f;
 constexpr float kNegligibleYaw = 0.0001f;
 constexpr float kNegligiblePush = 0.01f;  // the game itself drops a smaller push
 constexpr float kNegligibleControl = 0.0001f;
+constexpr float kNegligibleStride = 0.001f;
 
 float length_of(const std::array<float, 3>& v) {
   return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
@@ -38,6 +39,7 @@ float take_part_of_angle(float* difference) {
 }  // namespace
 
 float shortest_turn(float radians) { return std::remainder(radians, 2.0f * kPi); }
+float shortest_stride(float strides) { return std::remainder(strides, 1.0f); }
 
 void PoseCorrection::restart() {
   history_ = {};
@@ -90,6 +92,8 @@ void PoseCorrection::compare_with(const Entry& own, const MechPose& server) {
   }
   difference_.throttle = server.throttle - own.pose.throttle;
   difference_.turn = server.turn - own.pose.turn;
+  const bool is_same_gait = server.gait == own.pose.gait;
+  difference_.stride = is_same_gait ? shortest_stride(server.stride - own.pose.stride) : 0.0f;
 
   const float distance = length_of(difference_.position);
   ++totals_.compared;
@@ -112,6 +116,7 @@ MechPose PoseCorrection::take_change() {
   }
   change.throttle = take_at_once(&difference_.throttle, kNegligibleControl);
   change.turn = take_at_once(&difference_.turn, kNegligibleControl);
+  change.stride = take_at_once(&difference_.stride, kNegligibleStride);
   for (size_t i = 0; i < 3; ++i) {
     change.position[i] = difference_.position[i] * part;
     difference_.position[i] -= change.position[i];
@@ -130,6 +135,7 @@ MechPose PoseCorrection::take_change() {
     }
     entry.pose.throttle += change.throttle;
     entry.pose.turn += change.turn;
+    entry.pose.stride += change.stride;
   }
   if (is_jump) ++totals_.jumps;
   totals_.moved += distance * part;

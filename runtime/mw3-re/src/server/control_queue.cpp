@@ -5,7 +5,10 @@
 namespace mw3server {
 
 void ControlQueue::reset() {
+  const bool is_crouched = current_.is_crouched;
   stop();
+  current_ = znet::DedicatedControls{};
+  current_.is_crouched = is_crouched;
   newest_ = 0;
   applied_ = 0;
 }
@@ -56,10 +59,15 @@ void ControlQueue::start_at(int64_t newest) {
 }
 
 void ControlQueue::stop() {
-  // Nothing moves any more, but the mech keeps its posture. For an absolute
-  // torso, a twist of zero would be the way back to the middle.
+  // Nothing moves or fires any more, but the mech keeps its posture. For an
+  // absolute torso, a twist of zero would be the way back to the middle.
   znet::DedicatedControls at_rest;
   at_rest.is_crouched = current_.is_crouched;
+  // The pilot is only silent. The presses must not be counted from zero again.
+  at_rest.presses = current_.presses;
+  at_rest.fire_mode = current_.fire_mode;
+  at_rest.selected_weapons = current_.selected_weapons;
+  at_rest.current_weapon = current_.current_weapon;
   current_ = at_rest;
   waiting_.clear();
   is_following_ = false;

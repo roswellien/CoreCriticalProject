@@ -96,7 +96,7 @@ bool options_and_controls(mech3::Engine& e, std::string* why) {
 
 const std::vector<std::string>& config_keys() {
   static const std::vector<std::string> k = [] {
-    std::vector<std::string> v = {"bugfixes", "widemenus", "precisemouse", "mousevector", "labdrag", "gyroaim", "gyrospeed", "turretpitch", zfix::raw_mouse_key(false), zfix::raw_mouse_key(true),
+    std::vector<std::string> v = {"bugfixes", "widemenus", zfix::kPreciseMouseKey, zfix::kOldPreciseMouseKey, "mousevector", "labdrag", "gyroaim", "gyrospeed", "turretpitch", zfix::raw_mouse_key(false), zfix::raw_mouse_key(true),
                                   rumble::kKey, "throttle_reverse", "joystick", "joystick_axes", "windowed"};
     for (const Switch& s : switches()) v.push_back(std::string("upgrade_") + s.key);
     return v;
@@ -107,7 +107,7 @@ const std::vector<std::string>& config_keys() {
 void config_defaults() {
   if (!hosts()) apply(Config{});  // the five on
   zfix::options().wide_menus = true;
-  zfix::options().precise_mouse = false;
+  zfix::options().precise_mouse = zfix::kPreciseMouseDefault;
   zfix::options().mouse_vector = false;
   zfix::options().lab_drag = false;
   zfix::options().gyro_aim = 0;

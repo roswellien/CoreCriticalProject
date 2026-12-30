@@ -107,6 +107,14 @@ screen tearing. Setting `--cc-vsync 0` disables VSync for an uncapped frame rate
 (selecting immediate presentation when supported, otherwise mailbox). Plain SDL
 and Core Critical Vulkan backends honor this flag.
 
+Add `--cc-performance-monitor 1` to show average FPS, 1% low, highest FPS and
+average frame time over the last ten seconds, repainted four times a second. The
+1% low is the average of the slowest 1% of frames. The panel is copied onto the
+picture after the frame is finished, so screenshots and photos don't contain it,
+and benchmark runs leave it out. It is off (`0`) by default. The launcher's "Show
+performance monitor in game" setting passes it to runtimes that declare the
+`performance-monitor` capability.
+
 FXAA runs on world color before sharp HUD composition. AF uses generated mip
 levels and anisotropic world samplers; HUD sampling stays at level zero.
 SSAA resolves to the current SDL output dimensions, including readbacks and

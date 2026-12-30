@@ -37,10 +37,12 @@ using znet::DedicatedRoundPhase;
 void choose_hosting_rules() {
   mech3::MultiplayerGame* rules = mech3::current_pilot()->multiplayer();
   rules->x70 = 10, rules->x74 = 20.0f, rules->x90 = 1, rules->x94 = 2;
+  rules->b8c = 0;  // no respawn, unlike the server's rules
 }
 bool has_hosting_rules() {
   const mech3::MultiplayerGame* rules = mech3::current_pilot()->multiplayer();
-  return rules->x70 == 10 && rules->x74 == 20.0f && rules->x90 == 1 && rules->x94 == 2;
+  return rules->x70 == 10 && rules->x74 == 20.0f && rules->x90 == 1 && rules->x94 == 2 &&
+         rules->b8c == 0;
 }
 
 constexpr const char* kIdleLine = "Waiting for the server to start a round.";
@@ -104,6 +106,101 @@ TEST(dedicated_round_game_two_rounds_and_a_load_ended_early) {
   game.then("never began", [&] { return server.answers.size() == 5; }, [&] {
     EXPECT(server.answers.back() == DedicatedLoadOutcome::kLoadFailed);
     EXPECT(game.engine->loads == 3);
+  });
+  game.run();
+  EXPECT(game.boxes.empty() && server.game_messages_sent == 0);
+}
+
+namespace {
+bool is_shown(const ztwod::Text& text) { return (text.flags & ztwod::kHidden) == 0; }
+
+std::string player_line(const mech3::LobbyScreen& lobby, size_t index) {
+  const bool has_line = index < lobby.players_list.items.size();
+  return has_line ? std::string(lobby.players_list.items[index]->text) : "";
+}
+}  // namespace
+
+TEST(dedicated_round_game_lobby_shows_ready_the_timer_and_the_loads) {
+  if (!have_game()) return;
+  RoundProgram game("dedicated_lobby_start");
+  FakeRoundServer& server = game.server;
+  server.roster = {{1, "Alpha", "Alpha"}, {2, "Beta", "Beta"}};
+  constexpr int32_t kReadyButton = 0x15;
+  const auto press_ready = [&game](bool is_wanted) {
+    game.lobby()->ready_box.set_checked(is_wanted ? 1 : 0);
+    game.lobby()->on_button(kReadyButton, 0, 0);
+  };
+  game.then_join_from_the_main_menu();
+  game.then("no timer yet", game.lobby_says(kIdleLine), [&] {
+    EXPECT(!game.lobby()->ready_box.enabled && !is_shown(game.lobby()->start_line));
+    press_ready(true);
+    EXPECT(server.ready_presses.empty() && !game.lobby()->ready_box.checked);
+    server.lobby.min_players = 2;
+    server.lobby.players = {{2, false}};
+  });
+  const auto start_line_is = [&game](const std::string& text) {
+    return [&game, text] {
+      const mech3::LobbyScreen* lobby = game.lobby();
+      return lobby && is_shown(lobby->start_line) && text == lobby->start_line.text;
+    };
+  };
+  const auto warning_is = [&game](const std::string& text) {
+    return [&game, text] {
+      const mech3::LobbyScreen* lobby = game.lobby();
+      return lobby && is_shown(lobby->start_warning) && text == lobby->start_warning.text;
+    };
+  };
+  game.then("one missing", start_line_is("Waiting for 1 more player"), [&] {
+    EXPECT(game.lobby()->ready_box.enabled);
+    EXPECT(game.lobby_line() == "The round starts sooner if all are READY.");
+    server.lobby.players = {{1, true}, {2, false}};
+    server.lobby.is_timer_running = true;
+    server.lobby.ms_left = 42500;
+  });
+  game.then("timer", start_line_is("Round starts in 43 s"), [&] {
+    EXPECT(player_line(*game.lobby(), 0) == "Alpha Ready!");
+    EXPECT(player_line(*game.lobby(), 1) == "Beta");
+    EXPECT(!is_shown(game.lobby()->start_warning) && game.lobby()->warned_second == 0);
+    press_ready(true);
+    server.lobby.ms_left = 4800;
+  });
+  game.then("warning", warning_is("Starts in 5"), [&] {
+    EXPECT(server.ready_presses == std::vector<bool>{true});
+    EXPECT(game.engine->sound_find("menu_select") != 0);  // the warning is not silent
+    EXPECT(game.lobby()->ready_box.checked && game.lobby()->warned_second == 5);
+    EXPECT(player_line(*game.lobby(), 1) == "Beta Ready!");
+    EXPECT(!is_shown(game.lobby()->start_line));
+    server.lobby.ms_left = 3900;
+  });
+  game.then("next second", warning_is("Starts in 4"), [&] {
+    EXPECT(game.lobby()->warned_second == 4);
+    // Taken back, but the server does not hear of it: the box follows it again.
+    server.takes_ready = false;
+    press_ready(false);
+    game.lobby()->update(0.1f);
+    EXPECT(!game.lobby()->ready_box.checked);
+    game.lobby()->update(5.0f);
+    EXPECT(game.lobby()->ready_box.checked);
+    server.takes_ready = true;
+    press_ready(false);
+    server.lobby.ms_left = 30000;
+  });
+  game.then("taken back", start_line_is("Round starts in 30 s"), [&] {
+    EXPECT(!game.lobby()->ready_box.checked && game.lobby()->warned_second == 0);
+    EXPECT(!is_shown(game.lobby()->start_warning));
+    server.lobby = {};
+    server.begin(1);
+    using Stage = znet::DedicatedLoadStage;
+    server.status.pilot_loads = {{1, Stage::kLoading, 40}, {2, Stage::kLoaded, 100}};
+  });
+  game.then("other still loads", game.briefing_says("1 of 2 players loaded."), [&] {
+    server.status.pilot_loads[0].stage = znet::DedicatedLoadStage::kNotAwaited;
+  });
+  game.then("other given up", game.briefing_says(kWaitingLine),
+            [&] { server.end(DedicatedRoundEnd::kOperator); });
+  game.then("back", game.lobby_says("Round ended by the server."), [&] {
+    EXPECT(!game.lobby()->ready_box.enabled && !game.lobby()->ready_box.checked);
+    EXPECT(!is_shown(game.lobby()->start_line) && !is_shown(game.lobby()->start_warning));
   });
   game.run();
   EXPECT(game.boxes.empty() && server.game_messages_sent == 0);
