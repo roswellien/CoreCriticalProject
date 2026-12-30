@@ -19,7 +19,7 @@ std::optional<znet::DedicatedLoadout> loadout_of(const Config& config);
 
 // Why a pilot may not have this mech, in words for the pilot. Empty when it is one of
 // the game's own, or one that the MechLab could make. Knows the weapons' weights only
-// while a map is loaded; until then it refuses everything but the game's own.
+// while a map is loaded or with LabWeaponData; else it refuses all but the game's own.
 std::string find_loadout_fault(const znet::DedicatedLoadout& loadout);
 
 // The game's own variants of a chassis; the Elemental, which no player can have, has 0.

@@ -9,7 +9,7 @@
 #include "gamez/zutil/zutl_msgdll.h"
 #include "mech3/dedicated_loadout.h"
 #include "mech3/dedicated_round.h"
-#include "mech3/dedicated_start_display.h"
+#include "mech3/lab_weapon_data.h"
 #include "mech3/mech_config.h"
 #include "mech3/pilot.h"
 
@@ -21,10 +21,11 @@ namespace {
 using znet::DedicatedLoadout;
 using znet::DedicatedMechRules;
 
+constexpr const char* kNoBuiltinMech = "it is not one of the game's own mechs";
 constexpr int32_t kMadCat = 9;  // for a pilot who never chose a mech
 
 struct OwnMech {
-  bool is_checked = false;  // by this server's rules
+  std::optional<DedicatedMechRules> checked_by;
   std::string replaced_because;
 };
 OwnMech g_own_mech;
@@ -34,7 +35,7 @@ struct Lab {
   GameSlot* slot = nullptr;
   GameSlot mech_before;
   bool is_accepted = false;
-  std::unique_ptr<DedicatedStartDisplay> start_display;
+  LabWeaponData weapon_data;
 };
 std::unique_ptr<Lab> g_lab;  // while it is open
 
@@ -57,8 +58,8 @@ void put_into(GameSlot& slot, const DedicatedLoadout& stock) {
 
 void send_choice(const GameSlot& slot) {
   const std::optional<DedicatedLoadout> loadout = loadout_in(slot);
+  znet::set_dedicated_mech_choice(loadout);  // also none, instead of an earlier pilot's
   if (!loadout.has_value()) return;
-  znet::set_dedicated_mech_choice(*loadout);
   std::printf("mw3: dedicated server: this pilot's mech is %s, %s\n",
               zutl::format_message(mech_name_message(loadout->roster), nullptr).c_str(),
               find_stock_variant(*loadout) >= 0 ? "a stock variant" : "a variant of its own");
@@ -80,15 +81,19 @@ void offer_dedicated_mech() {
 }
 
 void keep_dedicated_mech_allowed(MultiplayerGame& game) {
-  if (g_own_mech.is_checked) return;
   const std::optional<DedicatedMechRules> rules = znet::dedicated_mech_rules();
-  if (!rules.has_value()) return;
-  g_own_mech.is_checked = true;
+  if (!rules.has_value() || g_own_mech.checked_by == rules) return;
+  g_own_mech.checked_by = rules;
+  g_own_mech.replaced_because.clear();
 
   GameSlot& slot = game.slot;
   const std::optional<DedicatedLoadout> wanted = loadout_in(slot);
-  const std::string fault = wanted.has_value() ? find_rule_fault(*wanted, *rules)
-                                               : "it is not one of the game's own";
+  std::string fault = kNoBuiltinMech;
+  if (wanted.has_value()) {
+    const LabWeaponData weapon_data;
+    fault = find_loadout_fault(*wanted);
+    if (fault.empty()) fault = find_rule_fault(*wanted, *rules);
+  }
   const std::optional<DedicatedLoadout> allowed =
       fault.empty() ? wanted : replacement_loadout(*rules);
   if (fault.empty() && slot.config != nullptr) return;
@@ -120,6 +125,8 @@ void begin_dedicated_lab(MultiplayerGame& game, const DedicatedMechRules& rules)
   g_lab->rules = rules;
   g_lab->slot = &game.slot;
   g_lab->mech_before.copy_from(game.slot);
+  // The free slots were counted without the weapons' sizes.
+  if (game.slot.config != nullptr) game.slot.config->recount();
 
   // The lab offers the chassis that are in the store, as LobbyScreen::lock_mech does it.
   Store& store = game.store;
@@ -156,7 +163,9 @@ void end_dedicated_lab(MultiplayerGame& game) {
 bool dedicated_lab_is_open() { return g_lab != nullptr; }
 
 bool dedicated_lab_offers(const Config& variant) {
-  if (g_lab == nullptr) return true;
+  // The pilot's own ones are always listed: SAVE works on the list's row of its new copy.
+  // ACCEPT refuses those that the rules do not allow.
+  if (g_lab == nullptr || variant.player_made) return true;
   const std::optional<DedicatedLoadout> loadout = loadout_of(variant);
   return loadout.has_value() && find_rule_fault(*loadout, g_lab->rules).empty();
 }
@@ -164,7 +173,7 @@ bool dedicated_lab_offers(const Config& variant) {
 std::string accept_in_dedicated_lab() {
   if (g_lab == nullptr) return "";
   const std::optional<DedicatedLoadout> loadout = loadout_in(*g_lab->slot);
-  std::string fault = "it is not one of the game's own";
+  std::string fault = kNoBuiltinMech;
   if (loadout.has_value()) fault = find_loadout_fault(*loadout);
   if (fault.empty()) fault = find_rule_fault(*loadout, g_lab->rules);
   g_lab->is_accepted = fault.empty();
@@ -172,18 +181,5 @@ std::string accept_in_dedicated_lab() {
 }
 
 bool dedicated_lab_must_close() { return g_lab != nullptr && dedicated_round_needs_lobby(); }
-
-void draw_dedicated_lab_start(float seconds_passed) {
-  if (g_lab == nullptr) return;
-  if (g_lab->start_display == nullptr) {
-    constexpr int32_t kLeft = 207, kTop = 374;
-    g_lab->start_display = std::make_unique<DedicatedStartDisplay>();
-    g_lab->start_display->load(kLeft, kTop);
-  }
-  DedicatedStartDisplay& display = *g_lab->start_display;
-  display.update(znet::dedicated_lobby_state());
-  display.line.update(seconds_passed);
-  display.warning.update(seconds_passed);
-}
 
 }  // namespace mech3

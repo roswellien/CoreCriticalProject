@@ -16,11 +16,14 @@
 #include "mech3/app_mech.h"
 #include "mech3/app_states.h"
 #include "mech3/briefing.h"
+#include "mech3/dedicated_loadout.h"
 #include "mech3/dedicated_return_file.h"
 #include "mech3/dedicated_round.h"
 #include "mech3/lab_screen.h"
 #include "mech3/mainmenu.h"
 #include "mech3/mech_config.h"
+#include "mech3/mech_names.h"
+#include "mech3/mech_reader.h"
 #include "mech3/mods_menu.h"
 #include "mech3/mp_lobby.h"
 #include "mech3/mp_version.h"
@@ -306,6 +309,7 @@ TEST(dedicated_round_game_lab_changes_the_mech) {
   game.then("told", [&] { return !game.boxes.empty(); }, [&] {
     EXPECT(game.boxes[0] == "Connection to the dedicated server was lost.");
     EXPECT(!mech3::dedicated_lab_is_open());
+    EXPECT(mech3::lobby_screen() == nullptr || !mech3::lobby_screen()->chat_edit.focus);
   });
   game.run();
   EXPECT(server.game_messages_sent == 0);
@@ -351,6 +355,88 @@ TEST(dedicated_round_game_lab_keeps_the_servers_rules) {
   });
   game.then("accepted", game.lobby_says(kIdleLine), [&] {
     EXPECT(server.mech_choices.back() == *mech3::stock_loadout(kStrider, 0));
+    // As after a restart of the server.
+    server.rules_for_mechs->stock_variants = {{kBlackHawk, 1}};
+  });
+  const std::string told_again = std::string(kIdleLine) +
+                                 " Your mech was changed, because this server does not allow " +
+                                 "this variant.";
+  game.then("other rules", game.lobby_says(told_again), [&] {
+    EXPECT(server.mech_choices.back() == *mech3::stock_loadout(kBlackHawk, 1));
+  });
+  game.run();
+  EXPECT(game.boxes.empty());
+}
+
+TEST(dedicated_round_game_lab_saves_a_variant) {
+  if (!have_game()) return;
+  RoundProgram game("dedicated_lab_save");
+  FakeRoundServer& server = game.server;
+  const LabUser lab{game};
+  constexpr int32_t kSaveButton = 16;
+  // Name and owner of each variant that the game knows for the new pilot's chassis.
+  const auto variants = [] {
+    std::vector<std::pair<std::string, bool>> all;
+    for (const mech3::Config* variant : mech3::mech_dfn(kNewPilotsMech)->configs->configs) {
+      all.emplace_back(variant->name, variant->player_made != 0);
+    }
+    return all;
+  };
+  std::vector<std::pair<std::string, bool>> stock_only;
+  // A weapon in no group, as a click on it in the lab makes it.
+  const auto change_and_save = [&] {
+    mech3::Config* config = mech3::current_pilot()->multiplayer()->slot.config;
+    for (mech3::ConfigItem* item : config->items) {
+      if (item->kind() == 1) item->group = -1;
+    }
+    config->modified = 1;
+    lab.screen()->on_button(kSaveButton, 0, 0);
+    EXPECT(lab.screen()->config_edit.x38c != 0 && variants().size() == stock_only.size() + 1);
+  };
+  game.then_join_from_the_main_menu();
+  const auto lab_can_be_used = [&] {
+    return game.lobby() != nullptr && game.lobby()->mechlab_btn.enabled != 0;
+  };
+  game.then("lobby", lab_can_be_used, [&] {
+    stock_only = variants();
+    lab.open();
+  });
+  game.then("lab", lab.is_open(), [&] {
+    change_and_save();
+    server.begin(1);  // while the copy still waits for its name
+  });
+  game.then("loaded", game.briefing_says(kWaitingLine), [&] {
+    EXPECT(variants() == stock_only);
+    EXPECT(server.mech_choices.back() == *mech3::stock_loadout(kNewPilotsMech, 0));
+    server.end(DedicatedRoundEnd::kOperator);
+  });
+  game.then("lobby again", lab_can_be_used, [&] { lab.open(); });
+  game.then("lab again", lab.is_open(), [&] {
+    change_and_save();
+    lab.screen()->config_edit.set_text("Mine");
+    EXPECT(lab.screen()->config_edit.finish(false));
+    auto with_mine = stock_only;
+    with_mine.emplace_back("Mine", true);
+    EXPECT(variants() == with_mine);
+    lab.press_accept();
+  });
+  game.then("out of the lab", lab_can_be_used, [&] {
+    const znet::DedicatedLoadout& chosen = server.mech_choices.back();
+    EXPECT(chosen.roster == kNewPilotsMech && mech3::find_stock_variant(chosen) < 0);
+    EXPECT(mech3::find_rule_fault(chosen, *server.rules_for_mechs).empty());
+  });
+  // The lobby is first drawn before it has heard that the lab is closed.
+  game.then("a frame later", lab_can_be_used, [&] { lab.open(); });
+  // Without a loaded map the lab must still know what the weapons weigh.
+  game.then("lab for a heavy one", lab.is_open(), [&] {
+    mech3::Config* config = mech3::current_pilot()->multiplayer()->slot.config;
+    const auto weight_with_weapons = static_cast<float>(config->weight(-1));
+    EXPECT(mech3::weapon_weight(0, mech3::kInnerSphere) > 0.0f);
+    const float room = mech3::max_mass(kNewPilotsMech) - weight_with_weapons;
+    config->armor_tons += room + 1.0f;
+    config->modified = 1;
+    lab.press_accept();
+    EXPECT(std::string(lab.screen()->message.text) == "Not allowed: it is too heavy.");
   });
   game.run();
   EXPECT(game.boxes.empty());

@@ -566,6 +566,7 @@ TEST(dedicated_drive_shows_the_mech_that_each_pilot_has) {
   });
   game.program.then("destroyed", game.has_sent(20), [&] {
     server.place_mechs[1] = mech3::stock_loadout(kAnnihilator, 0);
+    server.place_mechs[1]->armour[0] = 1;  // one of the new pilot's own variants
     state.mechs[1].pilot_id = kNewPilot;
     send();
   });

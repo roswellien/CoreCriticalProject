@@ -1082,7 +1082,7 @@ void EnetTransport::send_place_mech(uint64_t generation, uint8_t place,
   }
 }
 
-void EnetTransport::set_mech_choice(const znet::DedicatedLoadout& choice) {
+void EnetTransport::set_mech_choice(const znet::DedicatedLoadoutChoice& choice) {
   Impl& m = *impl_;
   m.own_mech_choice = choice;
   // Else it goes out with the match query.

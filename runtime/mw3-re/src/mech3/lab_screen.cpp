@@ -10,6 +10,7 @@
 #include <iterator>
 #include <string>
 
+#include "gamez/znetwork/znet_session.h"
 #include "gamez/zreader/zreader.h"
 #include "gamez/zinput/zinput.h"
 #include "gamez/zutil/zfix.h"
@@ -2599,6 +2600,17 @@ void LabScreen::default_config(Handle slot, Handle store) {
     done = e.lab_slot_cfg(slot);
   }
   if (!done) e.lab_slot_set_config(slot, list.empty() ? 0 : list[0], store);
+}
+
+void LabScreen::draw_dedicated_start(float seconds_passed) {
+  if (!dedicated_start_) {
+    constexpr int32_t kLeft = 207, kTop = 374;
+    dedicated_start_ = std::make_unique<DedicatedStartDisplay>();
+    dedicated_start_->load(kLeft, kTop);
+  }
+  dedicated_start_->update(znet::dedicated_lobby_state());
+  dedicated_start_->line.update(seconds_passed);
+  dedicated_start_->warning.update(seconds_passed);
 }
 
 // Mech3.exe 1.2 @ 0x0044ca20

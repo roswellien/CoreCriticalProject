@@ -242,7 +242,7 @@ bool set_dedicated_in_mech_lab(bool is_there) {
   return s.transport->set_in_mech_lab(is_there);
 }
 
-void set_dedicated_mech_choice(const DedicatedLoadout& choice) {
+void set_dedicated_mech_choice(const DedicatedLoadoutChoice& choice) {
   if (Transport* transport = session().transport) transport->set_mech_choice(choice);
 }
 

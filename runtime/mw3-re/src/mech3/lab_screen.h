@@ -1,10 +1,12 @@
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <new>
 #include <vector>
 
 #include "mech3/controls_menu.h"
 #include "mech3/debriefing.h"
+#include "mech3/dedicated_start_display.h"
 #include "mech3/lab_items.h"
 #include "mech3/menu_widgets.h"
 #include "upgrades/lab/lab_drag.h"
@@ -466,6 +468,8 @@ class LabScreen : public MenuScreen {
   void refresh();                    // 0x0044cf50: the page for the shown slot's loadout
   void refresh(Handle config);       // 0x0044cf70
   void edit_name(bool start, bool rename);  // 0x0044dca0
+  // Ours: the time until a dedicated server's round, over the screen.
+  void draw_dedicated_start(float seconds_passed);
   // 0x00449e10: a slot without a loadout gets the first its mech's list
   // has that the store can fill (else the first).
   void default_config(Handle slot, Handle store);
@@ -505,6 +509,9 @@ class LabScreen : public MenuScreen {
   LabChassisData* chassis_data = nullptr;  // +0x1a8c4  CHASSIS_DATA (new(0x188))
   LabEngineTable engine_table;             // +0x1a8c8
   LabMessage message;                // +0x1afb0  MESSAGE_AREA
+
+ private:
+  std::unique_ptr<DedicatedStartDisplay> dedicated_start_;  // ours; only when it is needed
 };
 
 }  // namespace mech3

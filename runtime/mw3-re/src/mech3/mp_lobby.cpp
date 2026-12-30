@@ -1617,6 +1617,8 @@ void LobbyScreen::resume() {
     chat_edit.set_focus(0);
     return;
   }
+  // Ours: with the connection gone, the lobby is about to close and needs no keyboard.
+  if (!znet::session().open) return;
   std::vector<uint32_t> d;
   if (my_data(&d)) {
     d[2] = static_cast<uint32_t>(saved_state);

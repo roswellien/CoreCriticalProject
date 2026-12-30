@@ -369,6 +369,7 @@ add_library(mw3core STATIC
   src/mech3/dedicated_loadout.cpp
   src/mech3/dedicated_mech_lab.cpp
   src/mech3/dedicated_start_display.cpp
+  src/mech3/lab_weapon_data.cpp
   src/mech3/dedicated_damage.cpp
   src/mech3/dedicated_weapons.cpp
   src/mech3/dedicated_opponent.cpp

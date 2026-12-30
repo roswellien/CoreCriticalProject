@@ -150,8 +150,8 @@ struct FakeRoundServer : znet::Transport {
     return true;
   }
   std::optional<znet::DedicatedMechRules> mech_rules() const override { return rules_for_mechs; }
-  void set_mech_choice(const znet::DedicatedLoadout& choice) override {
-    mech_choices.push_back(choice);
+  void set_mech_choice(const znet::DedicatedLoadoutChoice& choice) override {
+    if (choice.has_value()) mech_choices.push_back(*choice);
   }
   std::optional<znet::DedicatedPlaceMech> place_mech(size_t place) const override {
     constexpr int32_t kMadCat = 9;

@@ -320,7 +320,7 @@ class Transport {
   }
   // Which mech this pilot wants in the next round. It is kept for later sessions too.
   // The server checks it, and place_mech() tells what the pilot really gets.
-  virtual void set_mech_choice(const DedicatedLoadout& choice) { (void)choice; }
+  virtual void set_mech_choice(const DedicatedLoadoutChoice& choice) { (void)choice; }
   // What the server allows; nothing before it has agreed to rounds.
   virtual std::optional<DedicatedMechRules> mech_rules() const { return std::nullopt; }
   // The mech of a place of the round, in the order of the load's pilot ids. Nothing
@@ -489,7 +489,7 @@ bool set_dedicated_ready(bool is_ready);
 bool set_dedicated_in_mech_lab(bool is_there);
 // The transport's function of the same name. Also before a session is open: the
 // server needs the choice as soon as this pilot joins.
-void set_dedicated_mech_choice(const DedicatedLoadout& choice);
+void set_dedicated_mech_choice(const DedicatedLoadoutChoice& choice);
 std::optional<DedicatedMechRules> dedicated_mech_rules();
 // The mech that a pilot has in the round. Nothing until the server has told it.
 std::optional<DedicatedPlaceMech> dedicated_mech_of(uint32_t pilot_id);

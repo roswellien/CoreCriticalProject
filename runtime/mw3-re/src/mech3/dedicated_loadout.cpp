@@ -10,7 +10,6 @@
 #include "mech3/mech_data.h"
 #include "mech3/mech_names.h"
 #include "mech3/mech_reader.h"
-#include "mech3/weapon.h"
 
 namespace mech3 {
 namespace {
@@ -56,6 +55,17 @@ bool fits(int32_t value) {
   return value >= std::numeric_limits<Small>::min() && value <= std::numeric_limits<Small>::max();
 }
 
+// Everything here asks for the weights in the same way as the MechLab, so that it works with
+// a loaded map and with LabWeaponData.
+bool is_weapon_known(int32_t weapon) {
+  return weapon_weight(weapon, kClan) > 0.0f || weapon_weight(weapon, kInnerSphere) > 0.0f;
+}
+// 0 for a weapon that needs no ammunition.
+int32_t rounds_in_a_ton(int32_t weapon) {
+  const float tons_per_round = ammo_weight(weapon);
+  return tons_per_round > 0.0f ? static_cast<int32_t>(std::lround(1.0f / tons_per_round)) : 0;
+}
+
 // Null for a chassis that no player can have.
 const MechDfn* playable_chassis(int32_t roster) {
   if (roster < 0 || roster >= kBuiltinMechs || roster == kElemental) return nullptr;
@@ -87,14 +97,17 @@ std::optional<DedicatedLoadoutItem> read_item(const ConfigItem& from) {
   } else {
     return std::nullopt;  // the original never puts the others on a mech
   }
+  // The MechLab gives a weapon that was taken out of its group the group -1. The mech gets
+  // it in the first group then (WeaponManager::add).
+  const int32_t group = from.kind() == 1 && from.group < 0 ? 0 : from.group;
   const bool has_room = fits<uint8_t>(from.id()) && fits<uint8_t>(tech) &&
-                        fits<uint16_t>(from.count) && fits<uint8_t>(from.group) &&
+                        fits<uint16_t>(from.count) && fits<uint8_t>(group) &&
                         fits<int8_t>(from.part);
   if (!has_room) return std::nullopt;
   item.id = static_cast<uint8_t>(from.id());
   item.tech = static_cast<uint8_t>(tech);
   item.count = static_cast<uint16_t>(from.count);
-  item.group = static_cast<uint8_t>(from.group);
+  item.group = static_cast<uint8_t>(group);
   item.place = static_cast<int8_t>(from.part);
   return item;
 }
@@ -104,8 +117,7 @@ std::string find_weapon_fault(const DedicatedLoadoutItem& item, const MechDfn& c
   // weight the game's tables do not know.
   const bool has_known_tech = item.tech == kClan || item.tech == kInnerSphere;
   const bool exists = item.id < kBuiltinWeapons && has_known_tech &&
-                      weapon_has_tech(item.id, item.tech) &&
-                      weapon_type(weapon_name(item.id)) != nullptr;
+                      weapon_has_tech(item.id, item.tech) && is_weapon_known(item.id);
   if (!exists || item.count != 1) return "it has a weapon that does not exist";
   if (item.group >= kWeaponGroups) return "it has a weapon group that does not exist";
   const auto& firepoints = *chassis.firepoints;
@@ -117,8 +129,7 @@ std::string find_weapon_fault(const DedicatedLoadoutItem& item, const MechDfn& c
 
 std::string find_ammo_fault(const DedicatedLoadoutItem& item) {
   const bool exists = item.id < kBuiltinWeapons && weapon_uses_ammo(item.id) && item.tech == 0;
-  const WeaponType* weapon = exists ? weapon_type(weapon_name(item.id)) : nullptr;
-  if (weapon == nullptr) return "it has ammunition that does not exist";
+  if (!exists || rounds_in_a_ton(item.id) == 0) return "it has ammunition that does not exist";
   if (item.count < 1) return "it has ammunition without a round";
   if (item.place < kFirstPart || item.place > kLastPart) return "it has ammunition nowhere";
   return "";
@@ -156,7 +167,7 @@ std::string find_equipment_fault(const DedicatedLoadoutItem& item, const MechDfn
 std::string find_too_large_ammo(const DedicatedLoadout& loadout) {
   for (const DedicatedLoadoutItem& item : loadout.items) {
     if (item.kind != Kind::kAmmo) continue;
-    if (item.count <= weapon_type(weapon_name(item.id))->rounds_per_ton) continue;
+    if (item.count <= rounds_in_a_ton(item.id)) continue;
     const auto is_the_same = [&](const DedicatedLoadoutItem& other) {
       return other.kind == item.kind && other.id == item.id && other.count == item.count &&
              other.place == item.place;
@@ -330,8 +341,7 @@ std::string find_fault_of_custom(const DedicatedLoadout& loadout) {
   const MechDfn* chassis = playable_chassis(loadout.roster);
   if (chassis == nullptr || chassis->firepoints == nullptr) return "the chassis does not exist";
   // Without them every weapon would weigh nothing.
-  const bool has_weapon_tables = weapon_type(weapon_name(0)) != nullptr;
-  if (!has_weapon_tables) return "the game's weapon tables are not loaded";
+  if (!is_weapon_known(0)) return "the game's weapon tables are not loaded";
   if (stock_config(loadout.roster, loadout.base_variant) == nullptr) {
     return "it is made from a variant that does not exist";
   }
@@ -416,6 +426,27 @@ int32_t find_stock_variant(const DedicatedLoadout& loadout) {
   return -1;
 }
 
+namespace {
+DedicatedLoadout with_all_weapons_in_one_group(DedicatedLoadout loadout) {
+  for (DedicatedLoadoutItem& item : loadout.items) {
+    if (item.kind == Kind::kWeapon) item.group = 0;
+  }
+  return loadout;
+}
+
+// How a pilot groups the weapons is no change to the mech. So as in the original's games
+// with stock mechs only, a stock variant stays one.
+int32_t find_stock_variant_for_rules(const DedicatedLoadout& loadout) {
+  const DedicatedLoadout wanted = with_all_weapons_in_one_group(loadout);
+  const int32_t variants = count_stock_variants(loadout.roster);
+  for (int32_t i = 0; i < variants; ++i) {
+    const std::optional<DedicatedLoadout> stock = stock_loadout(loadout.roster, i);
+    if (stock.has_value() && with_all_weapons_in_one_group(*stock) == wanted) return i;
+  }
+  return -1;
+}
+}  // namespace
+
 std::string find_loadout_fault(const DedicatedLoadout& loadout) {
   if (find_stock_variant(loadout) >= 0) return "";
   return find_fault_of_custom(loadout);
@@ -426,7 +457,7 @@ std::string find_rule_fault(const DedicatedLoadout& loadout,
   if (max_mass(loadout.roster) > static_cast<float>(rules.max_tons)) {
     return "it is heavier than this server allows";
   }
-  const int32_t variant = find_stock_variant(loadout);
+  const int32_t variant = find_stock_variant_for_rules(loadout);
   const bool is_custom = variant < 0;
   if (is_custom && !rules.allows_custom) return "this server allows no variants of your own";
   if (rules.stock_variants.empty()) return "";

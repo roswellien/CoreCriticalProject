@@ -17,8 +17,8 @@ class MultiplayerGame;
 // Before joining a server: tells it which mech this pilot wants to have.
 void offer_dedicated_mech();
 
-// Called each frame in the lobby. Once the server has told its rules, a mech that they
-// do not allow is replaced, and the server is told.
+// Called each frame in the lobby. A mech that the server's rules do not allow is replaced,
+// and the server is told. A server that was started again can have other rules.
 void keep_dedicated_mech_allowed(MultiplayerGame& game);
 // Why that happened, for the pilot. Empty if it did not.
 std::string dedicated_replacement_text();
@@ -40,7 +40,5 @@ bool dedicated_lab_offers(const Config& variant);
 std::string accept_in_dedicated_lab();
 // The lobby is needed: a round begins, or the connection is gone.
 bool dedicated_lab_must_close();
-// The time until the round, over the lab's own screen.
-void draw_dedicated_lab_start(float seconds_passed);
 
 }  // namespace mech3

@@ -88,6 +88,9 @@ bool make_custom(DedicatedLoadout* loadout) {
   return true;
 }
 
+// Less armour on the first section, which also every mech can have.
+void remove_armour(DedicatedLoadout* loadout) { loadout->armour[0] = 1; }
+
 DedicatedLoadoutItem equipment(uint8_t id, uint8_t tech, int8_t place) {
   DedicatedLoadoutItem item;
   item.kind = Kind::kEquipment;
@@ -384,8 +387,11 @@ TEST(dedicated_loadout_rules_hold_in_every_combination) {
           const bool is_allowed = mech3::find_rule_fault(loadout, rules).empty();
           EXPECT(is_allowed == (is_light_enough && is_listed));
           if (is_allowed) heaviest = std::max(heaviest, mass);
+          DedicatedLoadout regrouped = loadout;
+          make_custom(&regrouped);
+          EXPECT(mech3::find_rule_fault(regrouped, rules).empty() == is_allowed);
           DedicatedLoadout custom = loadout;
-          if (!make_custom(&custom)) continue;
+          remove_armour(&custom);
           EXPECT(mech3::find_rule_fault(custom, rules).empty() ==
                  (is_light_enough && allows_custom && has_listed_chassis));
         }

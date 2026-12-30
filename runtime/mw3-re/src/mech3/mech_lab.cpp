@@ -127,6 +127,9 @@ bool LabState::update() {
 // Ours: ACCEPT's way out (0x0044ce30): the shown slot's mech back out of the store first.
 void LabState::close() {
   Engine& en = e();
+  // A copy that SAVE has made, but that has no name yet, is not kept.
+  LabScreen* screen = en.lab_screen(lab_screen_);
+  if (screen && screen->config_edit.x38c) screen->config_edit.finish(true);
   en.lab_store_remove(store_, en.lab_slot_mech(en.lab_slot(pilot_, slot_)));
   accept();
 }
@@ -218,7 +221,8 @@ void LabState::draw(float dt) {
     en.video_lock();
   }
   en.vcall(lab_screen_, 0x00, {zgame::bits(dt)});
-  draw_dedicated_lab_start(dt);  // ours
+  LabScreen* screen = dedicated_lab_is_open() ? en.lab_screen(lab_screen_) : nullptr;
+  if (screen) screen->draw_dedicated_start(dt);  // ours
   if (world_) en.video_end_3d();
   else en.video_unlock();
 }
