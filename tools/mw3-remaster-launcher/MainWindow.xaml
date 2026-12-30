@@ -78,11 +78,10 @@
             <Border Grid.Row="1" Background="#161B1B" BorderBrush="{StaticResource BrushRule}" BorderThickness="0,0,0,1">
                 <WrapPanel Orientation="Horizontal" Margin="16,0">
                     <RadioButton x:Name="TabPlay" Content="DASHBOARD" Style="{StaticResource NavTabStyle}" IsChecked="True" Checked="Tab_Checked" />
-                    <RadioButton x:Name="TabGraphics" Content="GRAPHICS &amp; DISPLAY" Style="{StaticResource NavTabStyle}" Checked="Tab_Checked" />
                     <Button Content="CONTROLS" Click="OpenControls" Style="{StaticResource SecondaryButton}" Padding="12,8" Margin="4,6" />
                     <RadioButton x:Name="TabMods" Content="MODS &amp; PACKS" Style="{StaticResource NavTabStyle}" Checked="Tab_Checked" />
                     <RadioButton x:Name="TabPhotoReplay" Content="PHOTO MODE" Style="{StaticResource NavTabStyle}" Checked="Tab_Checked" />
-                    <RadioButton x:Name="TabSettings" Content="SETTINGS &amp; STEAM" Style="{StaticResource NavTabStyle}" Checked="Tab_Checked" />
+                    <RadioButton x:Name="TabSettings" Content="SETTINGS" Style="{StaticResource NavTabStyle}" Checked="Tab_Checked" />
                 </WrapPanel>
             </Border>
 
@@ -242,100 +241,7 @@
                     </Border>
                 </Grid>
 
-                <!-- VIEW 2: GRAPHICS & DISPLAY -->
-                <Grid x:Name="ViewGraphics" Visibility="Collapsed">
-                    <Border Background="{StaticResource BrushGroundCard}" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="24">
-                        <ScrollViewer VerticalScrollBarVisibility="Auto">
-                            <StackPanel MaxWidth="680" HorizontalAlignment="Left">
-                                <TextBlock Text="GRAPHICS &amp; DISPLAY SETTINGS" FontFamily="{StaticResource FontHeader}" FontSize="18" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,16" />
-
-                                <!-- Engine Mode Selector for Graphics -->
-                                <Border Background="#121717" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="3" Padding="3" Margin="0,0,0,20" HorizontalAlignment="Left">
-                                    <StackPanel Orientation="Horizontal">
-                                        <RadioButton
-                                            x:Name="RadioGfxRemaster"
-                                            Content="★ MW3-RE NATIVE GRAPHICS"
-                                            Style="{StaticResource EngineToggleStyle}"
-                                            IsChecked="True"
-                                            Checked="GfxEngineRadio_Checked"
-                                            ToolTip="Native MW3-RE engine;
-                                            uses your enabled mech and map packs;
-                                            scenery choices are 800, 1200, 1600,
-                                            2400, or 3200." />
-                                        <RadioButton x:Name="RadioGfxD7vk" Content="⚙ ORIGINAL D7VK WRAPPER GRAPHICS" Style="{StaticResource EngineToggleStyle}" Checked="GfxEngineRadio_Checked" />
-                                    </StackPanel>
-                                </Border>
-
-                                <!-- PANEL A: MW3-RE GRAPHICS -->
-                                <StackPanel x:Name="PanelRemasterGraphics" Visibility="Visible">
-                                    <local:GraphicsPreferencesPanel x:Name="DisplayGraphics" Changed="SettingControl_Changed" />
-
-                                    <TextBlock Text="Install soundtrack .mw3pack files through Mods &amp; Packs → Install Pack. The first enabled soundtrack in pack order is used." TextWrapping="Wrap" Margin="0,0,0,12" />
-                                    <CheckBox x:Name="ChkPerformanceMonitor" Content="Show performance monitor in game" Margin="0,0,0,6" Checked="SettingControl_Changed" Unchecked="SettingControl_Changed" />
-                                    <TextBlock Text="AVG FPS, 1% Low FPS, High FPS and AVG Frame Time over the last 10 seconds. The 1% low uses the average of the slowest 1% of frames; High FPS uses the fastest frame. Applies on the next launch." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,16" />
-                                    <CheckBox x:Name="ChkRenderThread" Content="Run graphics on a separate thread (faster)" Margin="0,0,0,6" Checked="SettingControl_Changed" Unchecked="SettingControl_Changed" />
-                                    <TextBlock Text="Lets the game prepare the next frame while the graphics card draws this one. Turn it off if you see graphics problems. Applies on the next launch." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,16" />
-                                    <CheckBox x:Name="ChkCdAudio" Content="Enable soundtrack (original tracks or an enabled music pack)" Margin="0,0,0,16" Checked="SettingControl_Changed" Unchecked="SettingControl_Changed" />
-                                </StackPanel>
-
-                                <!-- PANEL B: D7VK WRAPPER GRAPHICS -->
-                                <StackPanel x:Name="PanelD7vkGraphics" Visibility="Collapsed">
-                                    <TextBlock Text="ORIGINAL GAME D7VK VULKAN SETTINGS" FontFamily="{StaticResource FontHeader}" FontSize="15" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,16" />
-
-                                    <!-- D7VK Resolution -->
-                                    <TextBlock Text="Target Display Resolution &amp; Aspect Ratio:" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                    <ComboBox x:Name="ComboD7vkResolution" Margin="0,0,0,6" SelectionChanged="D7vkSettingControl_Changed">
-                                        <ComboBoxItem Content="1920x1080 (1080p Widescreen 16:9)" Tag="1920x1080 (1080p Widescreen 16:9)" />
-                                        <ComboBoxItem Content="2560x1440 (1440p Widescreen 16:9)" Tag="2560x1440 (1440p Widescreen 16:9)" />
-                                        <ComboBoxItem Content="3440x1440 (Ultrawide 21:9)" Tag="3440x1440 (Ultrawide 21:9)" />
-                                        <ComboBoxItem Content="3840x2160 (4K Widescreen 16:9)" Tag="3840x2160 (4K Widescreen 16:9)" />
-                                        <ComboBoxItem Content="1024x768 (Native 4:3)" Tag="1024x768 (Native 4:3)" />
-                                        <ComboBoxItem Content="1440x1080 (1080p 4:3 Equivalent)" Tag="1440x1080 (1080p 4:3 Equivalent)" />
-                                        <ComboBoxItem Content="1920x1440 (1440p 4:3 Equivalent)" Tag="1920x1440 (1440p 4:3 Equivalent)" />
-                                        <ComboBoxItem Content="2880x2160 (4K 4:3 Equivalent)" Tag="2880x2160 (4K 4:3 Equivalent)" />
-                                        <ComboBoxItem Content="800x600 (Legacy 4:3)" Tag="800x600 (Legacy 4:3)" />
-                                        <ComboBoxItem Content="640x480 (Legacy 4:3)" Tag="640x480 (Legacy 4:3)" />
-                                    </ComboBox>
-                                    <TextBlock x:Name="TxtD7vkResHint" Text="Full HD 1080p widescreen with corrected 3D camera FOV (unstretched)" FontSize="12" Foreground="{StaticResource BrushMuted}" Margin="0,0,0,16" />
-
-                                    <!-- D7VK AA -->
-                                    <TextBlock Text="Anti-Aliasing (D7VK Multisample AA):" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                    <ComboBox x:Name="ComboD7vkAA" Margin="0,0,0,16" SelectionChanged="D7vkSettingControl_Changed">
-                                        <ComboBoxItem Content="Off (Pure 1:1 Rendering)" Tag="Off" />
-                                        <ComboBoxItem Content="2x MSAA (Multisample Anti-Aliasing)" Tag="2x MSAA" />
-                                        <ComboBoxItem Content="4x MSAA (Recommended Smooth Edges)" Tag="4x MSAA" />
-                                        <ComboBoxItem Content="8x MSAA (Maximum High-Fidelity)" Tag="8x MSAA" />
-                                    </ComboBox>
-
-                                    <!-- D7VK AF -->
-                                    <TextBlock Text="Anisotropic Texture Filtering (DXVK Sampler AF):" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                    <ComboBox x:Name="ComboD7vkAF" Margin="0,0,0,16" SelectionChanged="D7vkSettingControl_Changed">
-                                        <ComboBoxItem Content="16x Anisotropic (Ultra Sharp Ground Textures)" Tag="16x" />
-                                        <ComboBoxItem Content="8x Anisotropic" Tag="8x" />
-                                        <ComboBoxItem Content="4x Anisotropic" Tag="4x" />
-                                        <ComboBoxItem Content="2x Anisotropic" Tag="2x" />
-                                        <ComboBoxItem Content="Game default (1x Trilinear)" Tag="Game default" />
-                                    </ComboBox>
-
-                                    <!-- D7VK AI Textures Checkbox -->
-                                    <CheckBox x:Name="ChkD7vkAiTextures" Content="Load AI-Upscaled Textures (39 High-Definition Banks)" Margin="0,0,0,6" Checked="D7vkSettingControl_Changed" Unchecked="D7vkSettingControl_Changed" />
-                                    <TextBlock Text="Applies verified cumulative AI .zbd banks using fast NTFS hard-links and automatic TextureMemory_HW = 6 configuration." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,20" />
-
-                                    <!-- D7VK Architecture & Safety Guardrails Box -->
-                                    <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="14">
-                                        <StackPanel>
-                                            <TextBlock Text="D7VK WRAPPER ARCHITECTURE &amp; SAFEGUARDS" FontFamily="{StaticResource FontDisplay}" FontSize="12" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,8" />
-                                            <TextBlock Text="• 30 FPS Frame Ceiling: Fixed in dxvk.conf (d3d9.maxFrameRate = 30) to preserve original game simulation and physics timings.&#x0a;• Widescreen Camera FOV Injection: Automatically stages MechWarrior3FOVFix.asi and injects into Mech3.exe on launch to prevent stretching.&#x0a;• Safe InGameVMode Clamp: Sets registry InGameVMode to 7 to prevent retail surface-loss crash at 0x00577648.&#x0a;• Registry Isolation &amp; Auto-Revert: Registry settings are saved before launch and cleanly restored on game process exit."
-                                                       FontSize="12" Foreground="{StaticResource BrushInk}" LineHeight="20" TextWrapping="Wrap" />
-                                        </StackPanel>
-                                    </Border>
-                                </StackPanel>
-                            </StackPanel>
-                        </ScrollViewer>
-                    </Border>
-                </Grid>
-
-                <!-- VIEW 3: MODS & ASSET PACKS -->
+                <!-- VIEW 2: MODS & ASSET PACKS -->
                 <Grid x:Name="ViewMods" Visibility="Collapsed">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -579,7 +485,7 @@
                     </Border>
                 </Grid>
 
-                <!-- VIEW 4: PHOTO & REPLAY -->
+                <!-- VIEW 3: PHOTO & REPLAY -->
                 <Grid x:Name="ViewPhotoReplay" Visibility="Collapsed">
                     <Border Background="{StaticResource BrushGroundCard}" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="24">
                         <ScrollViewer VerticalScrollBarVisibility="Auto">
@@ -623,151 +529,260 @@
                     </Border>
                 </Grid>
 
-                <!-- VIEW 5: SETTINGS & STEAM -->
+                <!-- VIEW 4: SETTINGS -->
                 <Grid x:Name="ViewSettings" Visibility="Collapsed">
-                    <Border Background="{StaticResource BrushGroundCard}" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="24">
-                        <ScrollViewer VerticalScrollBarVisibility="Auto">
-                        <StackPanel MaxWidth="680" HorizontalAlignment="Left">
-                            <TextBlock Text="SYSTEM SETTINGS &amp; STEAM INTEGRATION" FontFamily="{StaticResource FontHeader}" FontSize="18" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,20" />
+                    <Border Background="{StaticResource BrushGroundCard}" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="24,12,24,24">
+                        <DockPanel>
+                        <!-- The tabs and engine choice stay in place while the settings scroll. -->
+                        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,20">
+                        <WrapPanel x:Name="SettingsTabs">
+                            <RadioButton x:Name="SettingsTabDisplay" Content="DISPLAY" Style="{StaticResource SettingsTabStyle}" IsChecked="True" Checked="SettingsTab_Checked" />
+                            <RadioButton x:Name="SettingsTabGraphics" Content="GRAPHICS" Style="{StaticResource SettingsTabStyle}" Checked="SettingsTab_Checked" />
+                            <RadioButton x:Name="SettingsTabEffects" Content="EFFECTS" Style="{StaticResource SettingsTabStyle}" Checked="SettingsTab_Checked" />
+                            <RadioButton x:Name="SettingsTabGameplay" Content="GAMEPLAY" Style="{StaticResource SettingsTabStyle}" Checked="SettingsTab_Checked" />
+                            <RadioButton x:Name="SettingsTabAccessibility" Content="ACCESSIBILITY" Style="{StaticResource SettingsTabStyle}" Checked="SettingsTab_Checked" />
+                            <RadioButton x:Name="SettingsTabSystem" Content="SYSTEM" Style="{StaticResource SettingsTabStyle}" Checked="SettingsTab_Checked" />
+                            <RadioButton x:Name="SettingsTabSupport" Content="SUPPORT" Style="{StaticResource SettingsTabStyle}" Checked="SettingsTab_Checked" />
+                            <RadioButton x:Name="SettingsTabBenchmark" Content="BENCHMARK" Style="{StaticResource SettingsTabStyle}" Checked="SettingsTab_Checked" />
+                        </WrapPanel>
 
-                            <!-- Original Game Folder -->
-                            <TextBlock Text="MechWarrior 3 Installation Directory:" FontWeight="SemiBold" Margin="0,0,0,6" />
-                            <Grid Margin="0,0,0,8">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="10" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <TextBox x:Name="TxtGamePath" Grid.Column="0" Background="{StaticResource BrushGroundLight}" Foreground="{StaticResource BrushInk}" BorderBrush="{StaticResource BrushRule}" Padding="10,8" FontSize="13" IsReadOnly="True" />
-                                <Button Grid.Column="2" Content="Browse..." Style="{StaticResource SecondaryButton}" Click="BtnBrowseGamePath_Click" />
-                            </Grid>
-                            <TextBlock x:Name="TxtValidationDetails" Text="Verifying game files..." FontSize="12" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,24" />
-
-                            <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,20">
-                                <StackPanel>
-                                    <TextBlock Text="PLAYTEST SUPPORT" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,6" />
-                                    <TextBlock x:Name="TxtLauncherBuild" Foreground="{StaticResource BrushMuted}" FontSize="12" Margin="0,0,0,6" />
-                                    <TextBlock Text="Open recent launch details or save a troubleshooting report for a bug report. Reports include selected settings, pack metadata and redacted log tails. Review before sharing." FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,14" />
-                                    <WrapPanel>
-                                        <Button Content="Open Logs" Style="{StaticResource SecondaryButton}" Click="BtnOpenLogs_Click" Margin="0,0,12,0" />
-                                        <Button Content="Export Report..." Style="{StaticResource SecondaryButton}" Click="BtnExportReport_Click" />
-                                        <Button Content="Updates..." Style="{StaticResource SecondaryButton}" Click="BtnLauncherUpdates_Click" Margin="12,0,0,0" />
-                                        <Button Content="Save Backups..." Style="{StaticResource SecondaryButton}" Click="BtnSaveBackups_Click" Margin="12,0,0,0" />
-                                        <Button x:Name="BtnAiArena" Content="AI Arena..." Style="{StaticResource SecondaryButton}" Click="BtnAiArena_Click" Margin="12,0,0,0" />
-                                    </WrapPanel>
-                                </StackPanel>
-                            </Border>
-
-                            <Border IsVisibleChanged="BenchmarkPanel_IsVisibleChanged" Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,20">
-                                <StackPanel>
-                                    <TextBlock Text="GRAPHICS BENCHMARK" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,6" />
-                                    <TextBlock Text="Replays four arena battles and shows a score, average FPS and 1% low for each scene. The first run prepares the replays from your MechWarrior 3 install, which takes several extra minutes. Keep the game window in front until it closes: switching to another app stops the run without a score."
-                                               FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,14" />
-                                    <StackPanel Margin="0,0,0,14">
-                                        <RadioButton x:Name="RadioBenchmarkCurrent" GroupName="BenchmarkMode" Content="Current launcher settings" IsChecked="True" Margin="0,0,0,4" Foreground="{StaticResource BrushInk}" FontSize="13" Cursor="Hand" />
-                                        <RadioButton x:Name="RadioBenchmarkStock" GroupName="BenchmarkMode" Content="Stock settings" Margin="0,0,0,6" Foreground="{StaticResource BrushInk}" FontSize="13" Cursor="Hand" />
-                                        <TextBlock Text="Stock plays the original game's look at your resolution: no packs or upgraded models, and dynamic lighting, shadows, headlights and detail effects off." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" />
+                        <!-- Engine Mode Selector for Graphics -->
+                        <Border x:Name="SettingsEngineSelector" Background="#121717" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="3" Padding="3" Margin="0,16,0,0" HorizontalAlignment="Left">
+                            <StackPanel Orientation="Horizontal">
+                                <RadioButton
+                                    x:Name="RadioGfxRemaster"
+                                    Content="★ MW3-RE NATIVE GRAPHICS"
+                                    Style="{StaticResource EngineToggleStyle}"
+                                    IsChecked="True"
+                                    Checked="GfxEngineRadio_Checked"
+                                    ToolTip="Native MW3-RE engine;
+                                    uses your enabled mech and map packs;
+                                    scenery choices are 800, 1200, 1600,
+                                    2400, or 3200." />
+                                <RadioButton x:Name="RadioGfxD7vk" Content="⚙ ORIGINAL D7VK WRAPPER GRAPHICS" Style="{StaticResource EngineToggleStyle}" Checked="GfxEngineRadio_Checked" />
+                            </StackPanel>
+                        </Border>
+                        </StackPanel>
+                        <ScrollViewer x:Name="SettingsScroll" VerticalScrollBarVisibility="Auto">
+                            <StackPanel MaxWidth="680" HorizontalAlignment="Left">
+                                <!-- MW3-RE settings: Display, Graphics, Effects, Gameplay and Accessibility -->
+                                <StackPanel x:Name="PanelRemasterGraphics">
+                                    <local:GraphicsPreferencesPanel x:Name="DisplayGraphics" ShowsSectionTabs="False" Changed="SettingControl_Changed" />
+                                    <StackPanel x:Name="SettingsDisplayExtras" Visibility="Collapsed">
+                                        <CheckBox x:Name="ChkPerformanceMonitor" Content="Show performance monitor in game" Margin="0,0,0,6" Checked="SettingControl_Changed" Unchecked="SettingControl_Changed" />
+                                        <TextBlock Text="AVG FPS, 1% Low FPS, High FPS and AVG Frame Time over the last 10 seconds. The 1% low uses the average of the slowest 1% of frames; High FPS uses the fastest frame." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,16" />
                                     </StackPanel>
-                                    <WrapPanel>
-                                        <Button x:Name="BtnRunBenchmark" Content="Run Benchmark" Style="{StaticResource SecondaryButton}" Click="BtnRunBenchmark_Click" Margin="0,0,12,0" />
-                                        <Button x:Name="BtnCancelBenchmark" Content="Cancel" Style="{StaticResource SecondaryButton}" Click="BtnCancelBenchmark_Click" Visibility="Collapsed" />
-                                    </WrapPanel>
-                                    <TextBlock x:Name="TxtBenchmarkStatus" FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,12,0,0" Visibility="Collapsed" />
-                                    <Border x:Name="BorderBenchmarkCard" Visibility="Collapsed" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="14" Margin="0,14,0,0" Background="{StaticResource BrushGroundCard}">
+                                    <StackPanel x:Name="SettingsGraphicsExtras" Visibility="Collapsed">
+                                        <CheckBox x:Name="ChkRenderThread" Content="Run graphics on a separate thread (faster)" Margin="0,0,0,6" Checked="SettingControl_Changed" Unchecked="SettingControl_Changed" />
+                                        <TextBlock Text="Lets the game prepare the next frame while the graphics card draws this one. Turn it off if you see graphics problems." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,16" />
+                                    </StackPanel>
+                                    <StackPanel x:Name="SettingsGameplayExtras" Visibility="Collapsed">
+                                        <CheckBox x:Name="ChkCdAudio" Content="Enable soundtrack (original tracks or an enabled music pack)" Margin="0,0,0,6" Checked="SettingControl_Changed" Unchecked="SettingControl_Changed" />
+                                        <TextBlock Text="Install soundtrack .mw3pack files through Mods &amp; Packs → Install Pack. The first enabled soundtrack in pack order is used." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,16" />
+
+                                        <TextBlock Text="AI ARENA" Style="{StaticResource SettingsGroupHeading}" />
+                                        <TextBlock Text="Set up and watch battles between computer pilots." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,10" />
+                                        <Button x:Name="BtnAiArena" Content="AI Arena..." Style="{StaticResource SecondaryButton}" HorizontalAlignment="Left" Click="BtnAiArena_Click" />
+                                    </StackPanel>
+                                </StackPanel>
+
+                                <!-- PANEL B: D7VK WRAPPER GRAPHICS -->
+                                <StackPanel x:Name="PanelD7vkGraphics" Visibility="Collapsed">
+                                    <TextBlock Text="ORIGINAL GAME D7VK VULKAN SETTINGS" FontFamily="{StaticResource FontHeader}" FontSize="15" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,16" />
+
+                                    <!-- D7VK Resolution -->
+                                    <TextBlock Text="Target Display Resolution &amp; Aspect Ratio:" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                    <ComboBox x:Name="ComboD7vkResolution" Margin="0,0,0,6" SelectionChanged="D7vkSettingControl_Changed">
+                                        <ComboBoxItem Content="1920x1080 (1080p Widescreen 16:9)" Tag="1920x1080 (1080p Widescreen 16:9)" />
+                                        <ComboBoxItem Content="2560x1440 (1440p Widescreen 16:9)" Tag="2560x1440 (1440p Widescreen 16:9)" />
+                                        <ComboBoxItem Content="3440x1440 (Ultrawide 21:9)" Tag="3440x1440 (Ultrawide 21:9)" />
+                                        <ComboBoxItem Content="3840x2160 (4K Widescreen 16:9)" Tag="3840x2160 (4K Widescreen 16:9)" />
+                                        <ComboBoxItem Content="1024x768 (Native 4:3)" Tag="1024x768 (Native 4:3)" />
+                                        <ComboBoxItem Content="1440x1080 (1080p 4:3 Equivalent)" Tag="1440x1080 (1080p 4:3 Equivalent)" />
+                                        <ComboBoxItem Content="1920x1440 (1440p 4:3 Equivalent)" Tag="1920x1440 (1440p 4:3 Equivalent)" />
+                                        <ComboBoxItem Content="2880x2160 (4K 4:3 Equivalent)" Tag="2880x2160 (4K 4:3 Equivalent)" />
+                                        <ComboBoxItem Content="800x600 (Legacy 4:3)" Tag="800x600 (Legacy 4:3)" />
+                                        <ComboBoxItem Content="640x480 (Legacy 4:3)" Tag="640x480 (Legacy 4:3)" />
+                                    </ComboBox>
+                                    <TextBlock x:Name="TxtD7vkResHint" Text="Full HD 1080p widescreen with corrected 3D camera FOV (unstretched)" FontSize="12" Foreground="{StaticResource BrushMuted}" Margin="0,0,0,16" />
+
+                                    <!-- D7VK AA -->
+                                    <TextBlock Text="Anti-Aliasing (D7VK Multisample AA):" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                    <ComboBox x:Name="ComboD7vkAA" Margin="0,0,0,16" SelectionChanged="D7vkSettingControl_Changed">
+                                        <ComboBoxItem Content="Off (Pure 1:1 Rendering)" Tag="Off" />
+                                        <ComboBoxItem Content="2x MSAA (Multisample Anti-Aliasing)" Tag="2x MSAA" />
+                                        <ComboBoxItem Content="4x MSAA (Recommended Smooth Edges)" Tag="4x MSAA" />
+                                        <ComboBoxItem Content="8x MSAA (Maximum High-Fidelity)" Tag="8x MSAA" />
+                                    </ComboBox>
+
+                                    <!-- D7VK AF -->
+                                    <TextBlock Text="Anisotropic Texture Filtering (DXVK Sampler AF):" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                    <ComboBox x:Name="ComboD7vkAF" Margin="0,0,0,16" SelectionChanged="D7vkSettingControl_Changed">
+                                        <ComboBoxItem Content="16x Anisotropic (Ultra Sharp Ground Textures)" Tag="16x" />
+                                        <ComboBoxItem Content="8x Anisotropic" Tag="8x" />
+                                        <ComboBoxItem Content="4x Anisotropic" Tag="4x" />
+                                        <ComboBoxItem Content="2x Anisotropic" Tag="2x" />
+                                        <ComboBoxItem Content="Game default (1x Trilinear)" Tag="Game default" />
+                                    </ComboBox>
+
+                                    <!-- D7VK AI Textures Checkbox -->
+                                    <CheckBox x:Name="ChkD7vkAiTextures" Content="Load AI-Upscaled Textures (39 High-Definition Banks)" Margin="0,0,0,6" Checked="D7vkSettingControl_Changed" Unchecked="D7vkSettingControl_Changed" />
+                                    <TextBlock Text="Applies verified cumulative AI .zbd banks using fast NTFS hard-links and automatic TextureMemory_HW = 6 configuration." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,20" />
+
+                                    <!-- D7VK Architecture & Safety Guardrails Box -->
+                                    <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="14">
                                         <StackPanel>
-                                            <StackPanel x:Name="PanelBenchmarkResults" Visibility="Collapsed">
-                                                <TextBlock Text="LATEST RESULT" FontFamily="{StaticResource FontDisplay}" FontSize="12" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,8" />
-                                                <StackPanel Orientation="Horizontal">
-                                                    <StackPanel Margin="0,0,24,0">
-                                                        <TextBlock Text="SCORE" FontSize="10" Foreground="{StaticResource BrushMuted}" />
-                                                        <TextBlock x:Name="TxtBenchmarkScore" FontFamily="{StaticResource FontDisplay}" FontSize="30" Foreground="{StaticResource BrushInk}" />
-                                                    </StackPanel>
-                                                    <StackPanel Margin="0,0,24,0">
-                                                        <TextBlock Text="AVERAGE FPS" FontSize="10" Foreground="{StaticResource BrushMuted}" />
-                                                        <TextBlock x:Name="TxtBenchmarkAverageFps" FontSize="16" Foreground="{StaticResource BrushInk}" />
-                                                    </StackPanel>
-                                                    <StackPanel>
-                                                        <TextBlock Text="AVERAGE 1% LOW" FontSize="10" Foreground="{StaticResource BrushMuted}" />
-                                                        <TextBlock x:Name="TxtBenchmarkAverageLow" FontSize="16" Foreground="{StaticResource BrushInk}" />
-                                                    </StackPanel>
-                                                </StackPanel>
-                                                <Grid Margin="0,14,0,4">
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="90" />
-                                                        <ColumnDefinition Width="90" />
-                                                    </Grid.ColumnDefinitions>
-                                                    <TextBlock Grid.Column="0" Text="Scene" FontSize="11" Foreground="{StaticResource BrushMuted}" />
-                                                    <TextBlock Grid.Column="1" Text="Avg FPS" FontSize="11" Foreground="{StaticResource BrushMuted}" HorizontalAlignment="Right" />
-                                                    <TextBlock Grid.Column="2" Text="1% low" FontSize="11" Foreground="{StaticResource BrushMuted}" HorizontalAlignment="Right" />
-                                                </Grid>
-                                                <ItemsControl x:Name="ListBenchmarkScenes">
-                                                    <ItemsControl.ItemTemplate>
-                                                        <DataTemplate>
-                                                            <Grid>
-                                                                <Grid.ColumnDefinitions>
-                                                                    <ColumnDefinition Width="*" />
-                                                                    <ColumnDefinition Width="90" />
-                                                                    <ColumnDefinition Width="90" />
-                                                                </Grid.ColumnDefinitions>
-                                                                <TextBlock Grid.Column="0" Text="{Binding Label}" FontSize="12" />
-                                                                <TextBlock Grid.Column="1" Text="{Binding AverageFps}" FontFamily="Consolas" FontSize="12" HorizontalAlignment="Right" />
-                                                                <TextBlock Grid.Column="2" Text="{Binding LowOnePercentFps}" FontFamily="Consolas" FontSize="12" HorizontalAlignment="Right" />
-                                                            </Grid>
-                                                        </DataTemplate>
-                                                    </ItemsControl.ItemTemplate>
-                                                </ItemsControl>
-                                                <TextBlock x:Name="TxtBenchmarkDetails" FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,10,0,0" />
-                                                <TextBlock x:Name="TxtBenchmarkChange" FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,4,0,0" Visibility="Collapsed" />
-                                                <TextBlock x:Name="TxtBenchmarkReferenceNote" FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,4,0,0" Visibility="Collapsed" />
-                                                <Button x:Name="BtnBenchmarkHistory" Content="Results History" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Left" Margin="0,12,0,0" Click="BtnBenchmarkHistory_Click" />
-                                            </StackPanel>
-                                            <TextBlock x:Name="TxtBenchmarkEmpty" Text="No benchmark results yet. Run the benchmark to see your score here." FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Visibility="Collapsed" />
+                                            <TextBlock Text="D7VK WRAPPER ARCHITECTURE &amp; SAFEGUARDS" FontFamily="{StaticResource FontDisplay}" FontSize="12" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,8" />
+                                            <TextBlock Text="• 30 FPS Frame Ceiling: Fixed in dxvk.conf (d3d9.maxFrameRate = 30) to preserve original game simulation and physics timings.&#x0a;• Widescreen Camera FOV Injection: Automatically stages MechWarrior3FOVFix.asi and injects into Mech3.exe on launch to prevent stretching.&#x0a;• Safe InGameVMode Clamp: Sets registry InGameVMode to 7 to prevent retail surface-loss crash at 0x00577648.&#x0a;• Registry Isolation &amp; Auto-Revert: Registry settings are saved before launch and cleanly restored on game process exit."
+                                                       FontSize="12" Foreground="{StaticResource BrushInk}" LineHeight="20" TextWrapping="Wrap" />
                                         </StackPanel>
                                     </Border>
                                 </StackPanel>
-                            </Border>
 
-                            <TextBlock Text="UPDATES" FontFamily="{StaticResource FontHeader}" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
-                            <CheckBox x:Name="ChkAutomaticUpdateChecks" Content="Automatically check for launcher and game updates"
-                                      Foreground="{StaticResource BrushInk}" Checked="AutomaticUpdateChecks_Changed" Unchecked="AutomaticUpdateChecks_Changed" />
-                            <TextBlock Text="Optional startup and 30-minute checks while idle. Downloads and installation always require your choice. When off, use Updates above to check manually."
-                                       TextWrapping="Wrap" Foreground="{StaticResource BrushMuted}" FontSize="12" Margin="0,8,0,24" />
+                                <StackPanel x:Name="SettingsSystem" Visibility="Collapsed">
+                                    <!-- Original Game Folder -->
+                                    <TextBlock Text="MechWarrior 3 Installation Directory:" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="10" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="TxtGamePath" Grid.Column="0" Background="{StaticResource BrushGroundLight}" Foreground="{StaticResource BrushInk}" BorderBrush="{StaticResource BrushRule}" Padding="10,8" FontSize="13" IsReadOnly="True" />
+                                        <Button Grid.Column="2" Content="Browse..." Style="{StaticResource SecondaryButton}" Click="BtnBrowseGamePath_Click" />
+                                    </Grid>
+                                    <TextBlock x:Name="TxtValidationDetails" Text="Verifying game files..." FontSize="12" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,24" />
 
-                            <TextBlock Text="CRASH REPORTS" FontFamily="{StaticResource FontHeader}" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
-                            <StackPanel Orientation="Horizontal">
-                                <CheckBox x:Name="ChkAutomaticCrashReports" Content="Automatically send crash reports for review"
-                                          Foreground="{StaticResource BrushInk}" Checked="AutomaticCrashReports_Changed" Unchecked="AutomaticCrashReports_Changed" />
-                                <TextBlock Margin="12,0,0,0" VerticalAlignment="Center">
-                                    <Hyperlink Foreground="{StaticResource BrushAmber}" Click="CrashReportDisclosure_Click">What's included?</Hyperlink>
-                                </TextBlock>
-                            </StackPanel>
-                            <TextBlock Text="Optional. When off, the launcher asks before sending after a failed session. Reports are stored in private review systems, including an admin-only archive retained until the maintainer deletes them. No saves, original media or memory dumps are sent."
-                                       TextWrapping="Wrap" Foreground="{StaticResource BrushMuted}" FontSize="12" Margin="0,8,0,24" />
+                                    <!-- Standalone Disc-Free Media Installer -->
+                                    <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,20">
+                                        <StackPanel>
+                                            <TextBlock Text="IMPORT ORIGINAL DISC MEDIA" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,6" />
+                                            <TextBlock Text="Use an existing MW3 installation, or install the original files from your own ISO and cumulative English 1.2 patch. Your existing game files stay unchanged." FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,14" />
+                                            <StackPanel Orientation="Horizontal">
+                                                <Button x:Name="BtnImportMedia" Content="Set Up Game…" Style="{StaticResource SecondaryButton}" Click="BtnImportMedia_Click" Margin="0,0,12,0" />
+                                                <TextBlock x:Name="TxtMediaStatus" Text="Status: Game setup available" FontSize="12" Foreground="{StaticResource BrushMuted}" VerticalAlignment="Center" />
+                                            </StackPanel>
+                                            <ProgressBar x:Name="ProgressMedia" Height="4" Background="#141717" Foreground="{StaticResource BrushAmber}" BorderThickness="0" Margin="0,10,0,0" Visibility="Collapsed" />
+                                        </StackPanel>
+                                    </Border>
 
-                            <!-- Standalone Disc-Free Media Installer -->
-                            <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,20">
-                                <StackPanel>
-                                    <TextBlock Text="IMPORT ORIGINAL DISC MEDIA" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,6" />
-                                    <TextBlock Text="Use an existing MW3 installation, or install the original files from your own ISO and cumulative English 1.2 patch. Your existing game files stay unchanged." FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,14" />
+                                    <TextBlock Text="UPDATES" FontFamily="{StaticResource FontHeader}" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
+                                    <CheckBox x:Name="ChkAutomaticUpdateChecks" Content="Automatically check for launcher and game updates"
+                                              Foreground="{StaticResource BrushInk}" Checked="AutomaticUpdateChecks_Changed" Unchecked="AutomaticUpdateChecks_Changed" />
+                                    <TextBlock Text="Optional startup and 30-minute checks while idle. Downloads and installation always require your choice. When off, use Updates below to check manually."
+                                               TextWrapping="Wrap" Foreground="{StaticResource BrushMuted}" FontSize="12" Margin="0,8,0,12" />
+                                    <Button Content="Updates..." Style="{StaticResource SecondaryButton}" HorizontalAlignment="Left" Click="BtnLauncherUpdates_Click" Margin="0,0,0,24" />
+
+                                    <!-- Steam Integration -->
+                                    <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,20">
+                                        <StackPanel>
+                                            <TextBlock Text="STEAM LIBRARY SHORTCUT &amp; ARTWORK" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,6" />
+                                            <TextBlock Text="Add MechWarrior 3 (MW3-RE) directly into your Steam client as a non-Steam game with high-definition custom capsule art, banner, and logo." FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,14" />
+                                            <Button x:Name="BtnAddToSteam" Content="Add to Steam Library" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Left" Click="BtnAddToSteam_Click" />
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
+
+                                <StackPanel x:Name="SettingsSupport" Visibility="Collapsed">
+                                    <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,20">
+                                        <StackPanel>
+                                            <TextBlock Text="PLAYTEST SUPPORT" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,6" />
+                                            <TextBlock x:Name="TxtLauncherBuild" Foreground="{StaticResource BrushMuted}" FontSize="12" Margin="0,0,0,6" />
+                                            <TextBlock Text="Open recent launch details or save a troubleshooting report for a bug report. Reports include selected settings, pack metadata and redacted log tails. Review before sharing." FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,14" />
+                                            <WrapPanel>
+                                                <Button Content="Open Logs" Style="{StaticResource SecondaryButton}" Click="BtnOpenLogs_Click" Margin="0,0,12,0" />
+                                                <Button Content="Export Report..." Style="{StaticResource SecondaryButton}" Click="BtnExportReport_Click" />
+                                                <Button Content="Save Backups..." Style="{StaticResource SecondaryButton}" Click="BtnSaveBackups_Click" Margin="12,0,0,0" />
+                                            </WrapPanel>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <TextBlock Text="CRASH REPORTS" FontFamily="{StaticResource FontHeader}" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
                                     <StackPanel Orientation="Horizontal">
-                                        <Button x:Name="BtnImportMedia" Content="Set Up Game…" Style="{StaticResource SecondaryButton}" Click="BtnImportMedia_Click" Margin="0,0,12,0" />
-                                        <TextBlock x:Name="TxtMediaStatus" Text="Status: Game setup available" FontSize="12" Foreground="{StaticResource BrushMuted}" VerticalAlignment="Center" />
+                                        <CheckBox x:Name="ChkAutomaticCrashReports" Content="Automatically send crash reports for review"
+                                                  Foreground="{StaticResource BrushInk}" Checked="AutomaticCrashReports_Changed" Unchecked="AutomaticCrashReports_Changed" />
+                                        <TextBlock Margin="12,0,0,0" VerticalAlignment="Center">
+                                            <Hyperlink Foreground="{StaticResource BrushAmber}" Click="CrashReportDisclosure_Click">What's included?</Hyperlink>
+                                        </TextBlock>
                                     </StackPanel>
-                                    <ProgressBar x:Name="ProgressMedia" Height="4" Background="#141717" Foreground="{StaticResource BrushAmber}" BorderThickness="0" Margin="0,10,0,0" Visibility="Collapsed" />
+                                    <TextBlock Text="Optional. When off, the launcher asks before sending after a failed session. Reports are stored in private review systems, including an admin-only archive retained until the maintainer deletes them. No saves, original media or memory dumps are sent."
+                                               TextWrapping="Wrap" Foreground="{StaticResource BrushMuted}" FontSize="12" Margin="0,8,0,24" />
                                 </StackPanel>
-                            </Border>
 
-                            <!-- Steam Integration -->
-                            <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,20">
-                                <StackPanel>
-                                    <TextBlock Text="STEAM LIBRARY SHORTCUT &amp; ARTWORK" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,6" />
-                                    <TextBlock Text="Add MechWarrior 3 (MW3-RE) directly into your Steam client as a non-Steam game with high-definition custom capsule art, banner, and logo." FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,14" />
-                                    <Button x:Name="BtnAddToSteam" Content="Add to Steam Library" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Left" Click="BtnAddToSteam_Click" />
+                                <StackPanel x:Name="SettingsBenchmark" Visibility="Collapsed">
+                                    <Border IsVisibleChanged="BenchmarkPanel_IsVisibleChanged" Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,20">
+                                        <StackPanel>
+                                            <TextBlock Text="GRAPHICS BENCHMARK" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,6" />
+                                            <TextBlock Text="Replays four arena battles and shows a score, average FPS and 1% low for each scene. The first run prepares the replays from your MechWarrior 3 install, which takes several extra minutes. Keep the game window in front until it closes: switching to another app stops the run without a score."
+                                                       FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,14" />
+                                            <StackPanel Margin="0,0,0,14">
+                                                <RadioButton x:Name="RadioBenchmarkCurrent" GroupName="BenchmarkMode" Content="Current launcher settings" IsChecked="True" Margin="0,0,0,4" Foreground="{StaticResource BrushInk}" FontSize="13" Cursor="Hand" />
+                                                <RadioButton x:Name="RadioBenchmarkStock" GroupName="BenchmarkMode" Content="Stock settings" Margin="0,0,0,6" Foreground="{StaticResource BrushInk}" FontSize="13" Cursor="Hand" />
+                                                <TextBlock Text="Stock plays the original game's look at your resolution: no packs or upgraded models, and dynamic lighting, shadows, headlights and detail effects off." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                            <WrapPanel>
+                                                <Button x:Name="BtnRunBenchmark" Content="Run Benchmark" Style="{StaticResource SecondaryButton}" Click="BtnRunBenchmark_Click" Margin="0,0,12,0" />
+                                                <Button x:Name="BtnCancelBenchmark" Content="Cancel" Style="{StaticResource SecondaryButton}" Click="BtnCancelBenchmark_Click" Visibility="Collapsed" />
+                                            </WrapPanel>
+                                            <TextBlock x:Name="TxtBenchmarkStatus" FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,12,0,0" Visibility="Collapsed" />
+                                            <Border x:Name="BorderBenchmarkCard" Visibility="Collapsed" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="14" Margin="0,14,0,0" Background="{StaticResource BrushGroundCard}">
+                                                <StackPanel>
+                                                    <StackPanel x:Name="PanelBenchmarkResults" Visibility="Collapsed">
+                                                        <TextBlock Text="LATEST RESULT" FontFamily="{StaticResource FontDisplay}" FontSize="12" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,8" />
+                                                        <StackPanel Orientation="Horizontal">
+                                                            <StackPanel Margin="0,0,24,0">
+                                                                <TextBlock Text="SCORE" FontSize="10" Foreground="{StaticResource BrushMuted}" />
+                                                                <TextBlock x:Name="TxtBenchmarkScore" FontFamily="{StaticResource FontDisplay}" FontSize="30" Foreground="{StaticResource BrushInk}" />
+                                                            </StackPanel>
+                                                            <StackPanel Margin="0,0,24,0">
+                                                                <TextBlock Text="AVERAGE FPS" FontSize="10" Foreground="{StaticResource BrushMuted}" />
+                                                                <TextBlock x:Name="TxtBenchmarkAverageFps" FontSize="16" Foreground="{StaticResource BrushInk}" />
+                                                            </StackPanel>
+                                                            <StackPanel>
+                                                                <TextBlock Text="AVERAGE 1% LOW" FontSize="10" Foreground="{StaticResource BrushMuted}" />
+                                                                <TextBlock x:Name="TxtBenchmarkAverageLow" FontSize="16" Foreground="{StaticResource BrushInk}" />
+                                                            </StackPanel>
+                                                        </StackPanel>
+                                                        <Grid Margin="0,14,0,4">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="90" />
+                                                                <ColumnDefinition Width="90" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <TextBlock Grid.Column="0" Text="Scene" FontSize="11" Foreground="{StaticResource BrushMuted}" />
+                                                            <TextBlock Grid.Column="1" Text="Avg FPS" FontSize="11" Foreground="{StaticResource BrushMuted}" HorizontalAlignment="Right" />
+                                                            <TextBlock Grid.Column="2" Text="1% low" FontSize="11" Foreground="{StaticResource BrushMuted}" HorizontalAlignment="Right" />
+                                                        </Grid>
+                                                        <ItemsControl x:Name="ListBenchmarkScenes">
+                                                            <ItemsControl.ItemTemplate>
+                                                                <DataTemplate>
+                                                                    <Grid>
+                                                                        <Grid.ColumnDefinitions>
+                                                                            <ColumnDefinition Width="*" />
+                                                                            <ColumnDefinition Width="90" />
+                                                                            <ColumnDefinition Width="90" />
+                                                                        </Grid.ColumnDefinitions>
+                                                                        <TextBlock Grid.Column="0" Text="{Binding Label}" FontSize="12" />
+                                                                        <TextBlock Grid.Column="1" Text="{Binding AverageFps}" FontFamily="Consolas" FontSize="12" HorizontalAlignment="Right" />
+                                                                        <TextBlock Grid.Column="2" Text="{Binding LowOnePercentFps}" FontFamily="Consolas" FontSize="12" HorizontalAlignment="Right" />
+                                                                    </Grid>
+                                                                </DataTemplate>
+                                                            </ItemsControl.ItemTemplate>
+                                                        </ItemsControl>
+                                                        <TextBlock x:Name="TxtBenchmarkDetails" FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,10,0,0" />
+                                                        <TextBlock x:Name="TxtBenchmarkChange" FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,4,0,0" Visibility="Collapsed" />
+                                                        <TextBlock x:Name="TxtBenchmarkReferenceNote" FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,4,0,0" Visibility="Collapsed" />
+                                                        <Button x:Name="BtnBenchmarkHistory" Content="Results History" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Left" Margin="0,12,0,0" Click="BtnBenchmarkHistory_Click" />
+                                                    </StackPanel>
+                                                    <TextBlock x:Name="TxtBenchmarkEmpty" Text="No benchmark results yet. Run the benchmark to see your score here." FontSize="12" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Visibility="Collapsed" />
+                                                </StackPanel>
+                                            </Border>
+                                        </StackPanel>
+                                    </Border>
                                 </StackPanel>
-                            </Border>
-                        </StackPanel>
+                            </StackPanel>
                         </ScrollViewer>
+                        </DockPanel>
                     </Border>
                 </Grid>
             </Grid>

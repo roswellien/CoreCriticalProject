@@ -7,7 +7,10 @@ using MW3RemasterLauncher.Core;
 
 namespace MW3RemasterLauncher;
 
-/// <summary>The same choices and validation in first-run setup and Display.</summary>
+/// <summary>The groups the graphics choices are sorted into, one tab each.</summary>
+public enum GraphicsSection { Display, Graphics, Effects, Gameplay, Accessibility }
+
+/// <summary>The same choices and validation in first-run setup and the Settings page.</summary>
 public partial class GraphicsPreferencesPanel : UserControl
 {
     public event RoutedEventHandler? Changed;
@@ -33,6 +36,13 @@ public partial class GraphicsPreferencesPanel : UserControl
     public bool SupportsNightVisibility => _supportsNightVisibility;
     public bool SupportsDaytimeLighting => _supportsDaytimeLighting;
 
+    /// <summary>False on the Settings page, whose own tabs pick the section.</summary>
+    public bool ShowsSectionTabs
+    {
+        get => SectionTabs.Visibility == Visibility.Visible;
+        set => SectionTabs.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     public GraphicsPreferencesPanel()
     {
         InitializeComponent();
@@ -48,6 +58,32 @@ public partial class GraphicsPreferencesPanel : UserControl
             _runtimeSupportGeneration++;
             _refreshPending = false;
         };
+    }
+
+    private (GraphicsSection Section, StackPanel Settings, RadioButton Tab)[] Sections =>
+        [
+            (GraphicsSection.Display, SectionDisplay, TabDisplay),
+            (GraphicsSection.Graphics, SectionGraphics, TabGraphics),
+            (GraphicsSection.Effects, SectionEffects, TabEffects),
+            (GraphicsSection.Gameplay, SectionGameplay, TabGameplay),
+            (GraphicsSection.Accessibility, SectionAccessibility, TabAccessibility)
+        ];
+
+    public void ShowSection(GraphicsSection section)
+    {
+        foreach (var entry in Sections)
+        {
+            var selected = entry.Section == section;
+            entry.Settings.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
+            if (selected) entry.Tab.IsChecked = true;
+        }
+    }
+
+    private void SectionTab_Checked(object sender, RoutedEventArgs e)
+    {
+        // XAML checks the first tab before the sections exist.
+        if (SectionAccessibility == null) return;
+        ShowSection(Sections.Single(entry => entry.Tab.IsChecked == true).Section);
     }
 
     public void SetRuntimeLocation(string basePath, string? dataRoot = null)
@@ -241,7 +277,7 @@ public partial class GraphicsPreferencesPanel : UserControl
             TxtDaytimeLightingStatus.Text = unavailableInRuntime;
         else if (!dynamicLightingOn)
             TxtDaytimeLightingStatus.Text =
-                "Needs Dynamic Lighting. Your choice is kept. Night Visibility works without it.";
+                "Needs Dynamic Lighting on the Graphics tab. Your choice is kept. Night Visibility works without it.";
         else
             TxtDaytimeLightingStatus.Text = "";
 
