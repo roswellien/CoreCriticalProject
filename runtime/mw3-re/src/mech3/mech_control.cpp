@@ -306,7 +306,6 @@ bool mouse_aims() {
   const AxisBinding* ax = axis_table().axes;
   return ax[1].source >= 9 && ax[2].source >= 9;
 }
-
 }  // namespace
 
 // Ours (PRECISE MOUSE, input.md section 15): the mouse's motion turns the torso (not the pointer or the free look).
@@ -350,6 +349,7 @@ void PlayerControls::turn_torso_by_mouse(float dt, float key_twist, float key_pi
   pitch = mouse_pitch.step(pitch_step, pitch);
 }
 
+// Ours (BT-50): in view 2, the pointer's place (the reticle's, look_x and look_y) after the next step's read.
 bool PlayerControls::preview_pointer(float* x, float* y) const {
   const AxisBinding* ax = axis_table().axes;
   if (owner && !owner->reads_aim_input()) return false;  // the next step leaves the pointer where it is (#1265)
