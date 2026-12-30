@@ -52,7 +52,7 @@ if (args.Length == 1 && args[0] == "--photo-only")
 {
     PhotoLibraryChecks.Run();
     var photoRoot = Directory.CreateTempSubdirectory("MW3PhotoUi-");
-    try { GraphicsSetupUiChecks.RunWithWpfApp(app => PhotoLibraryChecks.ExecuteUi(app, photoRoot.FullName)); }
+    try { GraphicsSetupUiChecks.RunWithWpfApp(app => PhotoPageUiChecks.ExecuteUi(app, photoRoot.FullName)); }
     finally { photoRoot.Delete(recursive: true); }
     return;
 }
@@ -61,7 +61,7 @@ if (args.Length == 1 && args[0] == "--photo-only")
 // Usage: --check-photo-page DATA_ROOT OUTPUT_DIR
 if (args.Length == 3 && args[0] == "--check-photo-page")
 {
-    GraphicsSetupUiChecks.RunWithWpfApp(app => PhotoLibraryChecks.CapturePage(app, args[1], args[2]));
+    GraphicsSetupUiChecks.RunWithWpfApp(app => PhotoPageUiChecks.CapturePage(app, args[1], args[2]));
     return;
 }
 

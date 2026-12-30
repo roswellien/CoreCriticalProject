@@ -96,6 +96,7 @@ namespace MW3RemasterLauncher
             _nativeGameRunner = new NativeGameRunner(_basePath, _dataRoot);
             _d7vkRunner = new D7VkRunner(_basePath, _dataRoot);
             InitializePackFolderPrompts();
+            PhotoGallery.Connect(_dataRoot, ReadPhotoKeys, new PhotoFileActions());
             BuildPackManagers();
             CmbPackGame.ItemsSource = GameCatalog.Games;
             CmbPackGame.SelectedValue = GameCatalog.Mw3;

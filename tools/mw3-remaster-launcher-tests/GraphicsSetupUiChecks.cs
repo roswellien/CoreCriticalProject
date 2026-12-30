@@ -22,7 +22,7 @@ static class GraphicsSetupUiChecks
     {
         ExecuteHeadlights(app, headlightsRoot);
         ExecuteControlsUi(app, controlsRoot);
-        PhotoLibraryChecks.ExecuteUi(app, photoRoot);
+        PhotoPageUiChecks.ExecuteUi(app, photoRoot);
         PackLibraryChecks.ExecuteFolderUi(packFolderRoot);
         ExecuteModsLayout(Path.Combine(packFolderRoot, "layout"), null);
     });
