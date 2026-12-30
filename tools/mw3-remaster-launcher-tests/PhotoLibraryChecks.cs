@@ -163,6 +163,14 @@ internal static class PhotoLibraryChecks
             var actual = NativeGameRunner.NextLaunchWriteDirectory(settings, dataRoot);
             Check(actual == Path.Combine(profiles, folder),
                 "Wrong save folder for the next launch: " + actual);
+
+            var screenshots = ScreenshotsFolder(dataRoot, folder);
+            var before = PhotoLibrary.FindNextLaunchFolder(settings, dataRoot);
+            Check(before == null && !Directory.Exists(screenshots),
+                "Looking for the screenshots folder should not create it");
+            Directory.CreateDirectory(screenshots);
+            Check(PhotoLibrary.FindNextLaunchFolder(settings, dataRoot) == screenshots,
+                "Didn't find the next launch's screenshots folder");
         }
     }
 

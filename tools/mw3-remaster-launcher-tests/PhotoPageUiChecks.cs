@@ -23,6 +23,7 @@ internal static class PhotoPageUiChecks
     {
         CheckControlsWindowText();
         CheckControlsButton(app, Path.Combine(dataRoot, "controls"));
+        CheckFooterButton(Path.Combine(dataRoot, "footer"));
         CheckGallery(Path.Combine(dataRoot, "gallery"));
         CheckManyPhotos(Path.Combine(dataRoot, "many"));
         Console.WriteLine("Photo page WPF checks passed.");
@@ -79,6 +80,34 @@ internal static class PhotoPageUiChecks
                 "The button didn't show the keys the game will use: " + text);
         }
         finally { window.Close(); }
+    }
+
+    // It once opened a folder in the MechWarrior 3 install, where MW3-RE never saves photos.
+    private static void CheckFooterButton(string dataRoot)
+    {
+        var folder = ScreenshotsFolder(dataRoot, NativeGameRunner.ProfileId);
+        WritePhoto(folder, "photo.png", FirstSaved);
+        var window = OpenPhotoPage(dataRoot);
+        try
+        {
+            var opened = "";
+            typeof(MainWindow).GetField("_photoActions",
+                BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(window, new PhotoFileActions { OpenFolder = path => opened = path });
+            var button = LogicalButtons(window).Single(item => item.Content is "Screenshots");
+            button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            Check(opened == folder, "The footer button opened the wrong folder: " + opened);
+        }
+        finally { window.Close(); }
+    }
+
+    private static IEnumerable<Button> LogicalButtons(DependencyObject parent)
+    {
+        foreach (var child in LogicalTreeHelper.GetChildren(parent).OfType<DependencyObject>())
+        {
+            if (child is Button button) yield return button;
+            foreach (var nested in LogicalButtons(child)) yield return nested;
+        }
     }
 
     private static void CheckGallery(string dataRoot)

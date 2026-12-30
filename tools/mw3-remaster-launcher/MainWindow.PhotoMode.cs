@@ -4,9 +4,11 @@ using MW3RemasterLauncher.Core;
 
 namespace MW3RemasterLauncher;
 
-// The Photo Mode page.
+// The Photo Mode page and the footer's Screenshots button.
 public partial class MainWindow
 {
+    private readonly PhotoFileActions _photoActions = new();
+
     private PhotoKeyGuide ReadPhotoKeys() =>
         PhotoKeyGuide.Read(_settingsMgr.Current, _basePath, _dataRoot);
 
@@ -21,5 +23,22 @@ public partial class MainWindow
             new PhotoControlsWindow(keys) { Owner = this }.ShowDialog();
         }
         finally { button.IsEnabled = true; }
+    }
+
+    private void BtnOpenScreenshots_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var folder = PhotoLibrary.FindNextLaunchFolder(_settingsMgr.Current, _dataRoot);
+            if (folder != null) _photoActions.OpenFolder(folder);
+            else
+                MessageBox.Show(this, "There are no screenshots yet.", "Screenshots",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception error)
+        {
+            MessageBox.Show(this, error.Message, "Cannot open the screenshots folder",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+        }
     }
 }

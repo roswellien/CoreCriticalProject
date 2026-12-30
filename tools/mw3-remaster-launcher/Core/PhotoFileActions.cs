@@ -22,6 +22,7 @@ public sealed class PhotoFileActions
 
     public Action<BitmapSource> CopyImage { get; init; } = Clipboard.SetImage;
     public Action<string> ShowInFolder { get; init; } = SelectInExplorer;
+    public Action<string> OpenFolder { get; init; } = OpenInExplorer;
 
     private static bool AskBeforeDelete(Window? owner)
     {
@@ -39,6 +40,9 @@ public sealed class PhotoFileActions
     private static void SelectInExplorer(string path) =>
         // Explorer reads its own command line and needs the quotes exactly here.
         Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\""))?.Dispose();
+
+    private static void OpenInExplorer(string folder) =>
+        Process.Start(new ProcessStartInfo("explorer.exe", $"\"{folder}\""))?.Dispose();
 
     private const uint DeleteOperation = 3; // FO_DELETE
     private const ushort NoConfirmation = 0x0010; // FOF_NOCONFIRMATION: the launcher already asked

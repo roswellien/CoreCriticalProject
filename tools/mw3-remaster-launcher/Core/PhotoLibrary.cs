@@ -18,6 +18,16 @@ public sealed record PhotoEntry(string Path, DateTime SavedUtc, long Length);
 public sealed class PhotoLibrary
 {
     public const string FolderName = "screenshots";
+
+    /// <summary>
+    /// Where the next game would save photos, or null when no photo has been saved there yet.
+    /// </summary>
+    public static string? FindNextLaunchFolder(LauncherSettings settings, string dataRoot)
+    {
+        var writeDirectory = NativeGameRunner.NextLaunchWriteDirectory(settings, dataRoot);
+        var folder = Path.Combine(writeDirectory, FolderName);
+        return Directory.Exists(folder) ? folder : null;
+    }
     private const int PreviewPixelWidth = 320;
 
     private readonly string profilesRoot;
