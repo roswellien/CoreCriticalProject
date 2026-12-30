@@ -26,6 +26,8 @@ internal static class PhotoPageUiChecks
         CheckFooterButton(Path.Combine(dataRoot, "footer"));
         CheckGallery(Path.Combine(dataRoot, "gallery"));
         CheckManyPhotos(Path.Combine(dataRoot, "many"));
+        CheckTallWindow(Path.Combine(dataRoot, "tall"));
+        CheckInstantReplayIsKept(Path.Combine(dataRoot, "settings"));
         Console.WriteLine("Photo page WPF checks passed.");
     });
 
@@ -220,17 +222,72 @@ internal static class PhotoPageUiChecks
         WaitFor(() => page.Tiles.Count == 1, "Coming back didn't list the photos again");
     }
 
-    private static void CheckManyPhotos(string dataRoot)
+    private static string WriteManyPhotos(string dataRoot, int count)
     {
-        const int photoCount = 130;
         var folder = ScreenshotsFolder(dataRoot, NativeGameRunner.ProfileId);
         var source = WritePhoto(folder, "photo-000.png", FirstSaved);
-        for (var index = 1; index < photoCount; index++)
+        for (var index = 1; index < count; index++)
         {
             var path = Path.Combine(folder, $"photo-{index:000}.png");
             File.Copy(source, path);
             File.SetLastWriteTimeUtc(path, FirstSaved.AddMinutes(-index));
         }
+        return folder;
+    }
+
+    // A window that fits every tile never scrolls, so new photos alone must bring more tiles.
+    private static void CheckTallWindow(string dataRoot)
+    {
+        var folder = WriteManyPhotos(dataRoot, 60);
+        var window = OpenPhotoPage(dataRoot, size: new Size(3440, 1400));
+        try
+        {
+            var page = new Page(window);
+            var scroll = (ScrollViewer)page.Gallery.FindName("TileScroll");
+            WaitFor(() => page.Tiles.Count == 60, "The tiles didn't load");
+            Pump();
+            Check(scroll.ScrollableHeight == 0, "This check needs a window that fits every tile");
+
+            WritePhoto(folder, "newer.png", FirstSaved.AddMinutes(1));
+            WaitFor(() => page.Tiles.Count == 61, "A new photo hid the oldest one");
+
+            page.ClickTile(0);
+            WritePhoto(folder, "newest.png", FirstSaved.AddMinutes(2));
+            page.WaitForOpen(position: 2, of: 62);
+            page.Press(Key.Escape);
+            Check(page.Tiles.Count == 62, "A photo saved behind the open one hid the oldest one");
+        }
+        finally { window.Close(); }
+    }
+
+    // The page keeps a hidden box for this setting, and saving any setting writes it back.
+    private static void CheckInstantReplayIsKept(string dataRoot)
+    {
+        // Without the data root, SettingsManager would use the player's real settings.
+        var saved = new SettingsManager(AppContext.BaseDirectory, dataRoot);
+        saved.Current.InstantReplay = true;
+        saved.Current.PerformanceMonitor = false;
+        saved.Save();
+
+        const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+        var window = OpenPhotoPage(dataRoot);
+        try
+        {
+            typeof(MainWindow).GetMethod("LoadSettingsIntoUi", hidden)!.Invoke(window, null);
+            typeof(MainWindow).GetField("_isInitializing", hidden)!.SetValue(window, false);
+            ((CheckBox)window.FindName("ChkPerformanceMonitor")).IsChecked = true;
+        }
+        finally { window.Close(); }
+
+        var reloaded = new SettingsManager(AppContext.BaseDirectory, dataRoot).Current;
+        Check(reloaded.PerformanceMonitor, "Changing a setting didn't save it");
+        Check(reloaded.InstantReplay, "Saving another setting lost the instant replay setting");
+    }
+
+    private static void CheckManyPhotos(string dataRoot)
+    {
+        const int photoCount = 130;
+        WriteManyPhotos(dataRoot, photoCount);
         var window = OpenPhotoPage(dataRoot);
         try
         {

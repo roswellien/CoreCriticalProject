@@ -153,7 +153,6 @@ public sealed class NativeGameRunner
         _ => throw new InvalidOperationException("Choose a supported window mode.")
     };
 
-    /// <summary>The active verified MW3-RE runtime folder, or the bundled one when no update is active.</summary>
     /// <summary>
     /// The contract of the runtime the next launch would use, or null when it is missing or
     /// unreadable: launching reports that, so a screen that only asks what the runtime supports
@@ -172,6 +171,7 @@ public sealed class NativeGameRunner
         }
     }
 
+    /// <summary>The active verified MW3-RE runtime folder, or the bundled one when no update is active.</summary>
     public string? FindRuntimeRoot() => Mw3ReUpdateLayout.ResolveRuntimeRoot(_basePath, _dataRoot, gateHeld: false);
 
     public string FindPlannerPython()

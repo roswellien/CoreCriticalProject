@@ -110,6 +110,7 @@ public partial class PhotoGalleryPanel : UserControl
         TxtEmpty.Visibility = photos.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         ShowTiles(Math.Max(TilesPerStep, _tiles.Count));
         UpdateCarousel();
+        AddTilesNearEnd();
     }
 
     // Changes only the tiles that differ, so the others keep their pictures and the page its place.
@@ -141,10 +142,18 @@ public partial class PhotoGalleryPanel : UserControl
         visit.IsLoadingPreviews = false;
     }
 
-    private void TileScroll_ScrollChanged(object sender, ScrollChangedEventArgs e)
+    private void TileScroll_ScrollChanged(object sender, ScrollChangedEventArgs e) =>
+        AddTilesNearEnd();
+
+    // Also called when the photos change: a new one pushes the oldest tile out, and a window that
+    // fits every tile never scrolls to bring it back.
+    private void AddTilesNearEnd()
     {
-        var distanceToEnd = e.ExtentHeight - e.VerticalOffset - e.ViewportHeight;
-        var isNearEnd = distanceToEnd < e.ViewportHeight;
+        if (!TilesView.IsVisible) return; // the open photo hides the tiles; closing it checks again
+        TileScroll.UpdateLayout();
+        var distanceToEnd =
+            TileScroll.ExtentHeight - TileScroll.VerticalOffset - TileScroll.ViewportHeight;
+        var isNearEnd = distanceToEnd < TileScroll.ViewportHeight;
         if (isNearEnd && _tiles.Count < _photos.Count) ShowTiles(_tiles.Count + TilesPerStep);
     }
 
@@ -221,6 +230,7 @@ public partial class PhotoGalleryPanel : UserControl
         CloseCarousel();
         // The arrow keys can reach photos whose tiles haven't been added yet.
         if (index >= _tiles.Count) ShowTiles(index + 1);
+        AddTilesNearEnd();
         UpdateLayout();
         if (Tiles.ItemContainerGenerator.ContainerFromIndex(index) is FrameworkElement tile)
             tile.MoveFocus(new TraversalRequest(FocusNavigationDirection.First));

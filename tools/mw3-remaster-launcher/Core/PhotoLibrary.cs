@@ -28,6 +28,7 @@ public sealed class PhotoLibrary
         var folder = Path.Combine(writeDirectory, FolderName);
         return Directory.Exists(folder) ? folder : null;
     }
+
     private const int PreviewPixelWidth = 320;
 
     private readonly string profilesRoot;
