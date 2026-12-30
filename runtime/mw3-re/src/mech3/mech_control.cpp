@@ -320,7 +320,7 @@ float camera_follow(const Mech& m, float dt) {
 bool looks_along_torso(const Mech& m) {
   const bool viewed = g_calls.view_target && g_calls.view_target() == &m;
   const auto* cockpit = dynamic_cast<const CockpitCamera*>(viewed && g_calls.view_mode ? g_calls.view_mode() : nullptr);
-  return cockpit && cockpit->torso_look && !cockpit->fixed;
+  return cockpit && cockpit->torso_look && !cockpit->fixed && cockpit->look_q[0] == 1.0f;  // 1: no look key's turn
 }
 }  // namespace
 
@@ -343,33 +343,39 @@ void PlayerControls::turn_torso_by_mouse(float dt, float key_twist, float key_pi
   yaw_step.key_rate = twist_key ? key_twist : 0.0f;
   pitch_step.key_rate = pitch_key ? key_pitch : 0.0f;
   yaw_step.camera_follow = pitch_step.camera_follow = camera_follow(*owner, dt);
+  if (looks_along_torso(*owner)) yaw_step.camera_bob = pitch_step.camera_bob = CockpitCamera::bob_ahead();
   const float yaw_motion = twist_key ? 0.0f : ax[1].delta(nullptr, m) * kMouseYaw;
   const float pitch_motion = pitch_key ? 0.0f : ax[2].delta(nullptr, m) * kMousePitch;
   // Centring the torso ends at the first turn asked for; what is left of an earlier stroke is not one.
   const bool centring = owner->torso && owner->torso->centring != 0 && yaw_motion == 0.0f && pitch_motion == 0.0f;
   Torso::Room room;
   if (!centring && owner->torso && owner->torso->room_to_turn(*owner, &room)) {
-    yaw_step.motion = yaw_motion, pitch_step.motion = pitch_motion;
+    yaw_step.motion = yaw_motion * room.turn_scale, pitch_step.motion = pitch_motion * room.turn_scale;
     yaw_step.room_low = room.yaw_low, yaw_step.room_high = room.yaw_high;
     pitch_step.room_low = room.pitch_low, pitch_step.room_high = room.pitch_high;
     yaw_step.turn_scale = pitch_step.turn_scale = room.turn_scale;
   }
   twist = mouse_yaw.step(yaw_step, twist);
   pitch = mouse_pitch.step(pitch_step, pitch);
+  hand_pitch = owner->torso ? owner->torso->pitch + mouse_pitch.hand_ahead : 0.0f;
 }
 
-void PlayerControls::add_lead(float yaw, float pitch_up, float* x, float* y) const {
-  float zoom[2];
-  if (!reticle_leads || !g_calls.view_zoom || !g_calls.view_zoom(zoom)) return;
-  float lead[2];
-  reticle_lead(yaw, pitch_up, zoom, lead);
-  *x = clamp1(*x + lead[0]);
-  *y = clamp1(*y + lead[1]);
+void PlayerControls::forget_mouse_turn() {
+  mouse_yaw = mouse_pitch = MouseTorsoAxis{};
+  reticle_leads = false;
+}
+
+void PlayerControls::place_reticle(float yaw_lead, float pitch_lead, float more_pitch, float out[2]) const {
+  out[0] = look_x, out[1] = look_y;
+  ReticleLead lead;
+  if (!reticle_leads || !g_calls.view_zoom || !g_calls.view_zoom(lead.zoom)) return;
+  lead.yaw = yaw_lead, lead.pitch = pitch_lead, lead.hand_pitch = hand_pitch + more_pitch;
+  lead.pointer[0] = look_x, lead.pointer[1] = look_y;
+  reticle_place(lead, out);
 }
 
 const float* PlayerControls::look_position() {
-  led_look[0] = look_x, led_look[1] = look_y;
-  add_lead(mouse_yaw.lead, mouse_pitch.lead, &led_look[0], &led_look[1]);
+  place_reticle(mouse_yaw.lead, mouse_pitch.lead, 0.0f, led_look);
   return led_look;
 }
 
@@ -386,11 +392,12 @@ bool PlayerControls::preview_pointer(float* x, float* y, float alpha) const {
   Torso::Room room;
   if (!reticle_leads || !owner->torso->room_to_turn(*owner, &room)) return false;
   const bool twist_key = held(kTwistLeft) || held(kTwistRight), pitch_key = held(kPitchUp) || held(kPitchDown);
-  const float yaw_motion = twist_key ? 0.0f : ax[1].delta(nullptr, &m) * kMouseYaw;
-  const float pitch_motion = pitch_key ? 0.0f : ax[2].delta(nullptr, &m) * kMousePitch;
-  *x = look_x, *y = look_y;
-  add_lead(mouse_yaw.drawn_lead(yaw_motion, room.turn_scale, alpha),
-           mouse_pitch.drawn_lead(pitch_motion, room.turn_scale, alpha), x, y);
+  const float yaw_motion = twist_key ? 0.0f : ax[1].delta(nullptr, &m) * kMouseYaw * room.turn_scale;
+  const float pitch_motion = pitch_key ? 0.0f : ax[2].delta(nullptr, &m) * kMousePitch * room.turn_scale;
+  float place[2];
+  place_reticle(mouse_yaw.drawn_lead(yaw_motion, alpha), mouse_pitch.drawn_lead(pitch_motion, alpha),
+                mouse_pitch.motion_taken(pitch_motion), place);
+  *x = place[0], *y = place[1];
   return true;
 }
 

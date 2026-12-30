@@ -339,6 +339,12 @@ bool CockpitCamera::update(float step, PlayerView& v) {
   return true;
 }
 
+// The update's bob is k x the rate x the scale, as an exponent, which is half the angle turned.
+float CockpitCamera::bob_ahead() {
+  constexpr float k = 0.2f;  // 0x005bd348, its sign taken off by the update
+  return g_hooks->head_bob() ? 2.0f * k * g_hooks->head_bob_scale() : 0.0f;
+}
+
 // Mech3.exe 1.2 @ 0x00421d40
 void CockpitCamera::reset(PlayerView& v) { MechCamera::reset(v); }
 

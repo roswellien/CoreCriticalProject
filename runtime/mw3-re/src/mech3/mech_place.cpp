@@ -81,6 +81,7 @@ void Mech::set_place(const float pos[3], float yaw) {
 // node's translation, then 0x005a85c0, which runs again after it.
 void Mech::reset_at(const float pos[3]) {
   controls->zero();
+  if (auto* player = dynamic_cast<PlayerControls*>(controls)) player->forget_mouse_turn();  // ours (PRECISE MOUSE)
   vec_3c = {0, 0, 0};  // 0x0063d870
   velocity = {0, 0, 0};
   vec_58 = {0, 0, 0};

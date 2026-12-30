@@ -1535,7 +1535,8 @@ namespace {
 constexpr float kStep = 1.0f / 30;
 mech3::MouseTorsoStep mouse_step(float motion) {
   mech3::MouseTorsoStep s;
-  s.dt = kStep, s.motion = motion, s.room_low = -10.0f, s.room_high = 10.0f, s.camera_follow = 0.2f;
+  s.dt = kStep, s.motion = motion, s.room_low = -10.0f, s.room_high = 10.0f;
+  s.camera_follow = 0.2f, s.camera_bob = 0.06f;
   return s;
 }
 }  // namespace
@@ -1566,14 +1567,17 @@ TEST(precise_mouse_reticle_points_where_the_hand_does) {
   for (int i = 0; i < 60; ++i) {
     const float motion = i < 10 ? 0.05f : i < 20 ? -0.03f : 0.0f;
     hand += motion;
-    torso += axis.step(mouse_step(motion), axis.rate) * kStep;
+    mech3::MouseTorsoStep s = mouse_step(motion);
+    s.turn_scale = i >= 5 && i < 15 ? 0.3f : 1.0f;  // zoomed for a while, mid-stroke
+    const float turned = axis.step(s, axis.rate) * kStep * s.turn_scale;
+    torso += turned;
     worst = std::max(worst, std::fabs(camera + axis.lead - hand));  // the step aims through the camera before its turn
     const float camera_before = camera;
-    camera += (torso - camera) * 0.2f;
+    camera += (torso + axis.rate * s.camera_bob - camera) * s.camera_follow;  // with the head's bob
     for (const float alpha : {0.0f, 0.5f, 1.0f}) {
       const float pending = 0.01f * alpha;
       const float drawn_camera = camera_before + (camera - camera_before) * alpha;
-      worst = std::max(worst, std::fabs(drawn_camera + axis.drawn_lead(pending, 1.0f, alpha) - (hand + pending)));
+      worst = std::max(worst, std::fabs(drawn_camera + axis.drawn_lead(pending, alpha) - (hand + pending)));
     }
   }
   std::printf("  furthest from the hand %.7f\n", worst);
@@ -1592,7 +1596,7 @@ TEST(precise_mouse_drops_motion_past_the_torso_limit) {
   };
   for (int i = 0; i < 60; ++i) turn(0.1f);
   EXPECT(yaw <= kLimit + 1e-5f && yaw > kLimit - 1e-3f);
-  EXPECT(axis.drawn_lead(1.0f, 1.0f, 1.0f) < axis.camera_behind + 1e-3f);  // nor is it drawn
+  EXPECT(axis.motion_taken(1.0f) < 1e-3f);  // nor is it drawn
   turn(-0.1f);
   EXPECT(axis.rate < 0.0f);
 }
@@ -1614,13 +1618,32 @@ TEST(precise_mouse_with_keys_and_a_halt) {
 }
 
 // The reticle's place: yaw is positive to the left and pitch up, the picture's x right and y down; held on the picture.
-TEST(precise_mouse_reticle_lead_on_the_picture) {
-  const float zoom[2] = {1.5f, 2.0f};
+TEST(precise_mouse_reticle_place_on_the_picture) {
+  mech3::ReticleLead lead;
+  lead.zoom[0] = 1.5f, lead.zoom[1] = 2.0f;
   float at[2];
-  mech3::reticle_lead(-0.1f, 0.1f, zoom, at);
-  EXPECT(std::fabs(at[0] - std::tan(0.1f) * 1.5f) < 1e-6f && at[1] < 0.0f);
-  mech3::reticle_lead(1.0f, -3.0f, zoom, at);
-  EXPECT(at[0] < 0.0f && at[1] > 0.0f && std::fabs(std::hypot(at[0], at[1]) - mech3::kMaxLead) < 1e-5f);
+  const auto place = [&](float yaw, float pitch, float camera_pitch) {
+    lead.yaw = yaw, lead.pitch = pitch, lead.hand_pitch = camera_pitch + pitch;
+    mech3::reticle_place(lead, at);
+  };
+  place(-0.1f, 0.0f, 0.0f);
+  EXPECT(std::fabs(at[0] - std::tan(0.1f) * 1.5f) < 1e-6f && std::fabs(at[1]) < 1e-6f);
+  place(0.0f, 0.1f, 0.4f);
+  EXPECT(std::fabs(at[0]) < 1e-6f && std::fabs(at[1] + std::tan(0.1f) * 2.0f) < 1e-6f);
+  // Looking 0.5 up, the hand 0.2 to the left at the same height: worked out from the two directions' dot products.
+  place(0.2f, 0.0f, 0.5f);
+  const float depth = std::sin(0.5f) * std::sin(0.5f) + std::cos(0.5f) * std::cos(0.5f) * std::cos(0.2f);
+  EXPECT(std::fabs(at[0] + std::sin(0.2f) * std::cos(0.5f) / depth * 1.5f) < 1e-6f);
+  EXPECT(at[1] < 0.0f);  // the horizon there curves up the picture
+  // A pointer parked off the middle: 0.2 rad right of the hand's own line, which is 0.1 further right.
+  lead.pointer[0] = std::tan(0.2f) * 1.5f;
+  place(-0.1f, 0.0f, 0.0f);
+  EXPECT(std::fabs(at[0] - std::tan(0.3f) * 1.5f) < 1e-6f);
+  place(0.0f, 0.0f, 0.3f);
+  EXPECT(std::fabs(at[0] - lead.pointer[0]) < 1e-6f && std::fabs(at[1]) < 1e-6f);
+  lead.pointer[0] = 0.0f;
+  place(2.5f, -1.0f, 0.0f);
+  EXPECT(at[0] < 0.0f && std::fabs(std::hypot(at[0], at[1]) - mech3::kMaxLead) < 1e-5f);
 }
 
 TEST(fix_action_momentum_per_second) {

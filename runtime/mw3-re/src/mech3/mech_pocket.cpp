@@ -275,6 +275,8 @@ MechControls* PocketControls::leave(bool free_self) {
   if (p) {
     p->set_owner(m);
     p->set_mode(p->flags);
+    // Ours: the camera caught up with the torso while the panel was open.
+    if (auto* player = dynamic_cast<PlayerControls*>(p)) player->forget_mouse_turn();
   }
   if (g_calls.view_pocket) g_calls.view_pocket(false);
   else note("0x004b5290", 0);

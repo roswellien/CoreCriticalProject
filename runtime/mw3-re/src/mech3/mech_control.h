@@ -150,10 +150,13 @@ struct PlayerControls : MechControls {
   // Ours (PRECISE MOUSE, input.md section 15): the torso's yaw and pitch from the mouse, and the reticle's lead.
   MouseTorsoAxis mouse_yaw, mouse_pitch;
   bool reticle_leads = false;  // in the cockpit, looking along the torso
+  float hand_pitch = 0;        // where the hand points up or down from level, at the last step
   float led_look[2] = {};      // look_position's answer
   bool mouse_turns_torso() const;
   void turn_torso_by_mouse(float dt, float key_twist, float key_pitch);
-  void add_lead(float yaw, float pitch, float* x, float* y) const;
+  // The reticle's place with the hand `yaw_lead` and `pitch_lead` from the camera, its pitch `more_pitch` past the step's.
+  void place_reticle(float yaw_lead, float pitch_lead, float more_pitch, float out[2]) const;
+  void forget_mouse_turn();  // nothing owed: the mech is placed anew, or these controls come back to it
   // Ours (GYRO AIM, BT-26; input.md section 17): the gyro's rates added over the eased inputs, and taken off them
   // again before the next frame's easing, so the gyro's part is never eased.
   float gyro_in[4] = {};   // what the gyro added: twist, pitch, the free look's pitch and yaw

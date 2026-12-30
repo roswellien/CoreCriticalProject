@@ -701,7 +701,7 @@ bool CoreState::frame() {
           engine->aim_preview_blend(-1.0f);
         }
         engine->hud_draw_end();
-        zcls::interp::restore();  // the held torso and camera back with the rest
+        zcls::interp::restore();
       }
     };
     if (blend) zcls::interp::apply(alpha);
@@ -724,9 +724,9 @@ bool CoreState::frame() {
               (std::uint32_t(program_view_look_state()) << 16));
     if (blend) en.hud_draw_begin(alpha);  // ours (#715): the zoom window's size, as apply did the cameras
     // Ours (#766, upstream's BT-50 aim preview on our step): what the mouse has
-    // moved since the last step, drawn as the next step will take it (the
-    // reticle in mouse mode 2; the torso and cockpit camera in modes 0 and 3
-    // with PRECISE MOUSE), held through the blend and put back after the draw.
+    // moved since the last step, drawn as the next step will take it: the
+    // reticle in mouse mode 2, and in modes 0 and 3 with PRECISE MOUSE, put
+    // back after the draw.
     // The motion stays in the input for that step, so no step's result changes.
     // Off with --no-aim-preview (fclock's switch, shared by both clocks).
     if (blend && fclock::state().preview) {

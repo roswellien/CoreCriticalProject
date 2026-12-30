@@ -267,7 +267,7 @@ class Torso : public MechPart {
   // Ours (PRECISE MOUSE): how far the player's inputs may still turn the torso, as 0x00464e80's steer limits them.
   struct Room {
     float turn_scale = 1;              // the part of a rate it turns by: 0.3 while zoomed
-    float yaw_low = 0, yaw_high = 0;   // in the inputs' radians, before turn_scale
+    float yaw_low = 0, yaw_high = 0;   // radians, as it turns
     float pitch_low = 0, pitch_high = 0;
   };
   // False while steer does not take the inputs as rates (the AI's aim, the absolute inputs, the free look, or a mech

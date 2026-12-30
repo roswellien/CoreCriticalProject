@@ -323,9 +323,6 @@ int32_t program_view_mode(bool* fixed) {
   if (auto* c = dynamic_cast<const CockpitCamera*>(g_view->mode)) *fixed = c->fixed != 0;
   return g_view->mode->id;
 }
-namespace {
-}  // namespace
-
 Mech* g_pointer_previewed = nullptr;
 
 // Ours (#766): the preview runs on Core Critical's fixed step and its interp
