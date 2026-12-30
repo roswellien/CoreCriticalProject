@@ -52,7 +52,8 @@ void print_usage(std::ostream& out, const char* program_name) {
 #ifdef MW3_DEDICATED_WORLD_DEV
   out << "Rounds, for development on this computer only:\n"
       << "  --world-check DIR    Rounds with the game files in DIR; needs --bind 127.0.0.1\n"
-      << "                       and --max-players 2. Commands on stdin: load, unload\n"
+      << "                       and --max-players 2. Commands on stdin: load, unload,\n"
+      << "                       maps (shows the rotation), map ID (the next one)\n"
       << "  --kill-limit KILLS   1, 5, 10, 20, 40 or unlimited (default: 5)\n"
       << "  --time-limit MINUTES 5, 10, 20, 30 or unlimited (default: 10)\n"
       << "  --no-respawn         A destroyed mech stays a wreck\n"
@@ -109,12 +110,13 @@ bool check_final_settings(const ServerSettings& settings, std::string* error) {
   if (settings.has_round_settings) {
 #ifdef MW3_DEDICATED_WORLD_DEV
     if (settings.address != "127.0.0.1" || settings.max_players != 2) {
-      *error = "Rounds, and so [start], [rules] and [mechs], only work with address 127.0.0.1 and "
-               "max_players 2 yet";
+      *error = "Rounds, and so [start], [rules], [mechs] and [maps], only work with address "
+               "127.0.0.1 and max_players 2 yet";
       return false;
     }
 #else
-    *error = "This server cannot run rounds, so [start], [rules] and [mechs] have no effect";
+    *error = "This server cannot run rounds, so [start], [rules], [mechs] and [maps] have no "
+             "effect";
     return false;
 #endif
   }
@@ -309,7 +311,7 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
     return false;
   }
   if (settings.has_round_settings && !config->world_check) {
-    *error = "[start], [rules] and [mechs] in the settings file require --world-check";
+    *error = "[start], [rules], [mechs] and [maps] in the settings file require --world-check";
     return false;
   }
   if (config->world_check) {

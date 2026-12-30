@@ -551,6 +551,7 @@ if(NOT EMSCRIPTEN)
   add_library(mw3server_core STATIC
     src/server/preflight.cpp
     src/server/lobby_start.cpp
+    src/server/map_rotation.cpp
     src/server/match.cpp
     src/server/round_host.cpp
     src/server/server_settings.cpp
@@ -1094,6 +1095,7 @@ if(NOT EMSCRIPTEN)
     tests/test_server_match.cpp
     tests/test_server_settings.cpp
     tests/test_lobby_start.cpp
+    tests/test_map_rotation.cpp
     tests/test_round_host.cpp
     tests/scripted_pilot.cpp
     tests/mech_misfortunes.cpp

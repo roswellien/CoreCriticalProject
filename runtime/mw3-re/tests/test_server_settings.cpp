@@ -48,6 +48,8 @@ TEST(server_settings_an_empty_file_changes_nothing) {
   EXPECT(settings.rules.has_respawn);
   EXPECT(settings.mech_rules == znet::DedicatedMechRules{});
   EXPECT(settings.mech_rules.max_tons == 100 && settings.mech_rules.allows_custom);
+  EXPECT(settings.rotation.maps.size() == 1 && !settings.rotation.is_random);
+  EXPECT(std::string(settings.rotation.maps[0]->map.id) == "c1mp1");
   EXPECT(!settings.has_address && !settings.has_max_players && !settings.has_round_settings);
 }
 
@@ -77,6 +79,10 @@ respawn = false
 max_tons = 75
 custom_variants = false
 stock_variants = ["Mad Cat: Primary", "thor: alternate b", "Madcat:Primary"]
+
+[maps]
+rotation = ["c3mp4", "c1mp1", "c3mp4"]
+order = "random"
 )";
   ServerSettings settings;
   std::string error;
@@ -94,6 +100,10 @@ stock_variants = ["Mad Cat: Primary", "thor: alternate b", "Madcat:Primary"]
   EXPECT(settings.mech_rules.max_tons == 75 && !settings.mech_rules.allows_custom);
   const std::vector<znet::DedicatedStockVariant> wanted = {{9, 0}, {17, 2}};
   EXPECT(settings.mech_rules.stock_variants == wanted);
+  const std::vector<const mech3::DedicatedMap*> maps = {mech3::find_dedicated_map("c3mp4"),
+                                                        mech3::find_dedicated_map("c1mp1"),
+                                                        mech3::find_dedicated_map("c3mp4")};
+  EXPECT(settings.rotation.maps == maps && settings.rotation.is_random);
 }
 
 TEST(server_settings_wrong_values_are_errors_with_their_line) {
@@ -113,6 +123,8 @@ TEST(server_settings_wrong_values_are_errors_with_their_line) {
       "[mechs]\nmax_tons = 25",                "[mechs]\nmax_tons = 105",
       "[mechs]\nmax_tons = 72",                "[mechs]\ncustom_variants = 1",
       "[mechs]\nstock_variants = []",          "[mechs]\nstock_variants = \"none\"",
+      "[maps]\nrotation = []",                "[maps]\nrotation = \"c1mp1\"",
+      "[maps]\norder = \"shuffled\"",
   };
   for (const std::string& text : wrong_lines) {
     const size_t key_begin = text.find('\n') + 1;
@@ -164,6 +176,18 @@ TEST(server_settings_mechs_must_be_the_games_and_light_enough) {
                              "stock_variants = [\"Thor: Primary\", \"Daishi: Primary\"]"),
                   {"Daishi: Primary", "100 tons", "max_tons"}));
   EXPECT(error_with("max_tons = 70\nstock_variants = [\"Thor: Primary\"]").empty());
+}
+
+TEST(server_settings_maps_must_be_the_games) {
+  ServerSettings settings;
+  std::string error;
+  EXPECT(parse_settings("[maps]\nrotation = \"all\"", &settings, &error));
+  EXPECT(settings.rotation.maps.size() == 10 && settings.has_round_settings);
+  for (const std::string id : {"\"c1mp3\"", "\"C1MP1\"", "\"\"", "5"}) {
+    EXPECT(mentions(error_of("[maps]\nrotation = [\"c1mp1\",\n " + id + "]"),
+                    {"line 3", "rotation", "none of the game's"}));
+  }
+  EXPECT(mentions(error_of("[maps]\nmaps = \"all\""), {"line 2", "unknown setting maps"}));
 }
 
 TEST(server_settings_a_missing_file_is_an_error) {
