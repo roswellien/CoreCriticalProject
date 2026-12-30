@@ -137,6 +137,9 @@ struct DedicatedDamage {
 };
 
 constexpr uint8_t kNoPlace = 255;
+// Instead of a place: the server has taken the mech out, because its place has a new
+// pilot, who gets a mech of their own. Nobody's kill.
+constexpr uint8_t kByServer = 254;
 constexpr uint8_t kMechActions = 9;  // Mech::action_objects, without the empty first one
 
 // One mech as the server has it after a step.
@@ -176,7 +179,7 @@ struct DedicatedMechState {
   bool has_masc_on = false;
   bool has_ams_on = false;
   bool has_narc = false;  // a NARC beacon is stuck to it
-  // The place whose mech destroyed this one, or kNoPlace while it still stands.
+  // The place whose mech destroyed this one, kByServer, or kNoPlace while it stands.
   uint8_t destroyed_by = kNoPlace;
   // How often the place's mech has come back, modulo 256. When it changes, this is a
   // new mech in a new place, and nothing before that says anything about it.
@@ -360,7 +363,8 @@ inline bool read_mech_state(WireReader* in, DedicatedMechState* out) {
   out->firing_beams = in->u16();
   for (uint8_t& count : out->shots) count = in->u8();
   const bool is_known_leg = out->limping_leg >= -1 && out->limping_leg <= 1;
-  const bool is_known_place = out->destroyed_by < kDedicatedPlaces || out->destroyed_by == kNoPlace;
+  const bool is_known_place = out->destroyed_by < kDedicatedPlaces ||
+                              out->destroyed_by == kNoPlace || out->destroyed_by == kByServer;
   return is_valid && !in->bad && out->pilot_id != 0 && out->top_speed >= 0 &&
          out->stride >= 0 && out->stride <= 1 &&
          out->action <= kMechActions && flags < 128 && is_known_leg && is_known_place;
@@ -392,8 +396,8 @@ inline void write_world_state(WireWriter* out, const DedicatedWorldState& state)
 }
 
 inline bool read_world_state(WireReader* in, DedicatedWorldState* out) {
-  out->step = in->u32();
-  bool is_valid = out->step != 0;
+  out->step = in->u32();  // 0: the round has not begun
+  bool is_valid = true;
   for (DedicatedMechState& mech : out->mechs) is_valid = read_mech_state(in, &mech) && is_valid;
   for (DedicatedCockpitState& cockpit : out->cockpits) {
     is_valid = read_cockpit_state(in, &cockpit) && is_valid;

@@ -189,7 +189,6 @@ bool read_request(int stdin_fd, mw3server::WorldLoadRequest* out) {
 }
 
 bool build_verified_reply(const mw3server::WorldLoadRequest& request,
-                          const mw3server::RoundWorldConfig& config,
                           const mw3server::RoundWorld& world,
                           mw3server::WorldReadyReply* out) {
   if (!world.is_loaded()) return false;
@@ -203,10 +202,10 @@ bool build_verified_reply(const mw3server::WorldLoadRequest& request,
   reply.generation = request.generation;
   for (size_t i = 0; i < 2; ++i) {
     if (pilots[i].pilot_id != request.pilot_ids[i]) return false;
-    if (pilots[i].mech_roster != config.mech_roster) return false;
     if (!std::isfinite(pilots[i].spawn_yaw)) return false;
     reply.pilots[i].pilot_id = pilots[i].pilot_id;
     reply.pilots[i].spawn_position = pilots[i].spawn_position;
+    reply.pilots[i].mech = mw3server::place_mech_of(pilots[i]);
   }
 
   if (!mw3server::world_ready_matches_request(request, reply)) return false;
@@ -242,6 +241,7 @@ int main(int argc, char* argv[]) {
   config.game_dir = std::filesystem::u8path(request.game_root);
   config.scratch_dir = std::filesystem::u8path(request.scratch_dir);
   config.pilot_ids = {request.pilot_ids[0], request.pilot_ids[1]};
+  config.wishes = request.mechs;
 
   mw3server::RoundWorld world;
   const mw3server::WorldResult load_result = world.load(config);
@@ -253,7 +253,7 @@ int main(int argc, char* argv[]) {
 
   mw3server::WorldReadyReply reply;
   std::array<uint8_t, mw3server::kWorldReadyFrameBytes> reply_frame = {};
-  if (!build_verified_reply(request, config, world, &reply) ||
+  if (!build_verified_reply(request, world, &reply) ||
       !mw3server::encode_world_ready(reply, &reply_frame)) {
     std::fprintf(stderr, "mw3world: post-load verification failed\n");
     return 1;

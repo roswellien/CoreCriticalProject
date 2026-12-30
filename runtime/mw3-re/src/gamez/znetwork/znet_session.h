@@ -3,9 +3,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "gamez/znetwork/dedicated_loadout.h"
 #include "gamez/znetwork/dedicated_lobby.h"
 #include "gamez/znetwork/dedicated_motion.h"
 
@@ -123,7 +125,7 @@ enum class MatchAvailabilityReason : uint8_t {
 
 // The match protocol with round messages. Both ends must have the same one: it
 // goes up whenever a round message changes.
-constexpr uint8_t kDedicatedRoundProtocol = 9;
+constexpr uint8_t kDedicatedRoundProtocol = 10;
 
 struct MatchAvailability {
   bool answered = false;
@@ -187,7 +189,10 @@ struct DedicatedPlaceChange {
   DedicatedPlaceEvent event = DedicatedPlaceEvent::kPilotAway;
   uint64_t generation = 0;
   uint32_t pilot_id = 0;
-  uint32_t previous_pilot_id = 0;  // kPlaceTaken only
+  // kPlaceTaken only. The choice is kept here because the new pilot's connection may be
+  // gone again before the server asks for it.
+  uint32_t previous_pilot_id = 0;
+  DedicatedLoadoutChoice mech_choice;
 };
 
 // Why a round ended (wire values 1..8; 0 = it has not).
@@ -307,6 +312,17 @@ class Transport {
   virtual bool set_ready(bool is_ready) {
     (void)is_ready;
     return false;
+  }
+  // Which mech this pilot wants in the next round. It is kept for later sessions too.
+  // The server checks it, and place_mech() tells what the pilot really gets.
+  virtual void set_mech_choice(const DedicatedLoadout& choice) { (void)choice; }
+  // What the server allows; nothing before it has agreed to rounds.
+  virtual std::optional<DedicatedMechRules> mech_rules() const { return std::nullopt; }
+  // The mech of a place of the round, in the order of the load's pilot ids. Nothing
+  // until the server has made it. A place's new pilot has another one.
+  virtual std::optional<DedicatedPlaceMech> place_mech(size_t place) const {
+    (void)place;
+    return std::nullopt;
   }
   // Sends one step of this pilot's controls. Call it once per simulation step
   // while the round is active. Returns the step's number, 0 if there is no
@@ -465,6 +481,9 @@ bool send_dedicated_load_result(uint64_t generation, DedicatedLoadOutcome outcom
 // The dedicated session's lobby; empty in any other session.
 DedicatedLobbyState dedicated_lobby_state();
 bool set_dedicated_ready(bool is_ready);
+// The transport's function of the same name. Also before a session is open: the
+// server needs the choice as soon as this pilot joins.
+void set_dedicated_mech_choice(const DedicatedLoadout& choice);
 // The transport's functions of the same names, in a dedicated session.
 uint32_t send_dedicated_controls(const DedicatedControls& controls);
 bool receive_dedicated_world_state(DedicatedWorldState* out);

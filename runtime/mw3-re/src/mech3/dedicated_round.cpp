@@ -4,7 +4,9 @@
 #include <cstdio>
 
 #include "gamez/znetwork/znet_dplay.h"
+#include "mech3/dedicated_loadout.h"
 #include "mech3/dedicated_lobby_view.h"
+#include "mech3/dedicated_mech_choice.h"
 #include "mech3/dedicated_return_file.h"
 #include "mech3/dedicated_score.h"
 #include "mech3/mods.h"
@@ -274,6 +276,12 @@ std::string dedicated_round_lobby_line() {
       return round_end_text(status.end_reason) + result_of(status);
   }
   return {};
+}
+
+void dedicated_round_offer_mech() {
+  const DedicatedMechChoice& own = dedicated_mechs().own;
+  const auto loadout = stock_loadout(own.roster, own.variant);
+  if (loadout.has_value()) znet::set_dedicated_mech_choice(*loadout);
 }
 
 bool dedicated_round_is_held() { return g_round.step != Step::kIdle; }

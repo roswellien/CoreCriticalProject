@@ -399,6 +399,7 @@ bool DedicatedSession::begin_round_load(const znet::DedicatedRoundLoad& load) {
     state->load_result_owed = true;
     state->has_loaded_round = false;
     state->craters_sent = 0;
+    state->mechs_sent = {};
   }
   running_round_ = load;
   for (size_t i = 0; i < places_.size(); ++i) {
@@ -442,6 +443,7 @@ bool DedicatedSession::join_round(void* peer) {
   state.load_result_owed = true;
   state.has_loaded_round = false;
   state.craters_sent = 0;
+  state.mechs_sent = {};
   return true;
 }
 
@@ -498,6 +500,26 @@ size_t DedicatedSession::note_craters_sent(void* peer, size_t count) {
   const size_t sent_before = state.craters_sent;
   state.craters_sent = std::max(sent_before, count);
   return sent_before;
+}
+
+void DedicatedSession::set_mech_choice(void* peer, const znet::DedicatedLoadout& choice) {
+  const auto it = peers_.find(peer);
+  if (it != peers_.end()) it->second.mech_choice = choice;
+}
+
+znet::DedicatedLoadoutChoice DedicatedSession::mech_choice(uint32_t pilot_id) const {
+  const auto member = members_.find(pilot_id);
+  if (member == members_.end()) return std::nullopt;
+  const auto peer = peers_.find(member->second.peer);
+  return peer != peers_.end() ? peer->second.mech_choice : std::nullopt;
+}
+
+bool DedicatedSession::note_mech_sent(void* peer, size_t place, uint32_t pilot_id) {
+  PeerState& state = peers_.at(peer);
+  const bool is_due = is_round_running() && places_[place].pilot_id == pilot_id &&
+                      state.mechs_sent[place] != pilot_id;
+  if (is_due) state.mechs_sent[place] = pilot_id;
+  return is_due;
 }
 
 std::vector<void*> DedicatedSession::round_peers(uint64_t generation) const {
@@ -615,7 +637,14 @@ DedicatedSession::Place* DedicatedSession::find_place_by_peer(const void* peer) 
 
 void DedicatedSession::add_place_change(znet::DedicatedPlaceEvent event, const Place& place,
                                         uint32_t previous_pilot_id) {
-  place_changes_.push_back({event, running_round_.generation, place.pilot_id, previous_pilot_id});
+  znet::DedicatedPlaceChange change;
+  change.event = event;
+  change.generation = running_round_.generation;
+  change.pilot_id = place.pilot_id;
+  change.previous_pilot_id = previous_pilot_id;
+  const bool is_new_pilot = event == znet::DedicatedPlaceEvent::kPlaceTaken;
+  if (is_new_pilot) change.mech_choice = mech_choice(place.pilot_id);
+  place_changes_.push_back(change);
 }
 
 }  // namespace sdlfe

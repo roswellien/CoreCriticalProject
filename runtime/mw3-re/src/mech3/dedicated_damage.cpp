@@ -112,12 +112,17 @@ void begin_death_fall(Mech& mech, const DedicatedMechState& state) {
 
 void read_dedicated_damage(const Mech& mech, DedicatedMechState* state) {
   DedicatedDamage& damage = state->damage;
-  for (size_t i = 0; i < znet::kTorsoArmourSections; ++i) {
-    damage.armour[i] = DedicatedDamage::from_fraction(mech.torso->get_armor(static_cast<int>(i)));
-  }
   for (size_t i = 0; i < znet::kTorsoStructureSections; ++i) {
     const float structure = mech.torso->get_internal(static_cast<int>(i));
     damage.structure[i] = DedicatedDamage::from_fraction(structure);
+  }
+  // The centre and both sides in front, then the same behind. The game keeps the armour
+  // behind a side that a shot in front destroyed, but gives none back to a side without
+  // structure (Torso::set_armor). So that side has none in the message either.
+  for (size_t i = 0; i < znet::kTorsoArmourSections; ++i) {
+    const bool is_gone = damage.structure[i % znet::kTorsoStructureSections] == 0;
+    const float armour = is_gone ? 0.0f : mech.torso->get_armor(static_cast<int>(i));
+    damage.armour[i] = DedicatedDamage::from_fraction(armour);
   }
   const std::array<MechPart*, znet::kLimbs> limbs = limbs_of(mech);
   for (size_t i = 0; i < limbs.size(); ++i) {

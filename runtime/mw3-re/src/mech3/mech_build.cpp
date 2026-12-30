@@ -180,10 +180,10 @@ Mech* mech_new(MechData* data, MechControls* ctl, Config* cfg, const char* name)
 // made); the destructor (vt+0 with 0), then the constructor with `name`
 // (its vt+0xa4, the caller's); its old skin again by name; the HUD's fall
 // mode 0 (0x0041ca30, inline). Nothing without the type's data.
-void mech_rebuild(Mech& m, int32_t roster, const char* name) {
+void mech_rebuild(Mech& m, int32_t roster, const char* name, Config* loadout) {
   const int32_t own = m.pilot ? m.pilot->roster : -2;
   const bool same = roster == own || roster == -1;
-  Config* cfg = same ? m.config : nullptr;
+  Config* cfg = loadout ? loadout : same ? m.config : nullptr;  // ours: `loadout`
   MechData* data = g_hooks->mech_data(same ? own : roster, 1);  // 0x00430d10
   if (!data) return;
   MechControls* ctl = m.controls;

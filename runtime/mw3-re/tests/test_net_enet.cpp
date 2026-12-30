@@ -1825,6 +1825,132 @@ TEST(net_enet_dedicated_rounds_load_activate_end_and_repeat) {
   EXPECT(pump({&server, &a}, [&] { return !server.t->load_result_owed(); }));
 }
 
+TEST(net_enet_dedicated_rounds_carry_choices_rules_and_mechs) {
+  const auto a_loadout = [](uint8_t roster) {
+    znet::DedicatedLoadout loadout;
+    loadout.roster = roster;
+    loadout.items.resize(3);
+    for (znet::DedicatedLoadoutItem& item : loadout.items) item.place = 1;
+    return loadout;
+  };
+  const auto bytes_of = [](const znet::DedicatedLoadout& loadout) {
+    znet::WireWriter out;
+    znet::write_loadout(&out, loadout);
+    return out.b;
+  };
+  NetOptions host_options = round_host_options();
+  host_options.dedicated_mech_rules.max_tons = 75;
+  host_options.dedicated_mech_rules.stock_variants = {{9, 0}};
+  Machine server(host_options);
+  EXPECT(server.t->host_dedicated(round_desc()));
+  Machine a(round_client_options(&server));
+  a.t->set_mech_choice(a_loadout(9));  // before it joins
+  EXPECT(!a.t->mech_rules());
+  EXPECT(a.t->join(at(*server.t)));
+  const uint32_t id_a = a.t->create_player("Alpha", "Alpha");
+  EXPECT(pump({&server, &a}, [&] { return a.t->match_availability().answered; }));
+  EXPECT(server.t->mech_choice(id_a) == a_loadout(9));
+  EXPECT(a.t->mech_rules() == host_options.dedicated_mech_rules);
+
+  RawPeer raw;
+  const uint32_t id_raw = admit_raw_pilot(&server, &raw, kRounds);
+  EXPECT(id_raw != 0 && !server.t->mech_choice(id_raw) && !server.t->mech_choice(99));
+  const auto send_choice = [&](std::vector<uint8_t> frame, uint8_t version, uint8_t channel) {
+    frame.insert(frame.begin(), {30, version});
+    ENetPacket* packet = enet_packet_create(frame.data(), frame.size(), ENET_PACKET_FLAG_RELIABLE);
+    enet_peer_send(raw.peer, channel, packet);
+    pump_raw(&server, &raw, [&] { return false; });
+  };
+  std::vector<uint8_t> cut_off = bytes_of(a_loadout(3));
+  cut_off.pop_back();
+  std::vector<uint8_t> too_long = bytes_of(a_loadout(3));
+  too_long.push_back(0);
+  send_choice(cut_off, 1, 0);
+  send_choice(too_long, 1, 0);
+  send_choice(bytes_of(a_loadout(3)), 2, 0);
+  send_choice(bytes_of(a_loadout(3)), 1, 1);
+  send_choice({}, 1, 0);
+  EXPECT(!server.t->mech_choice(id_raw));
+  send_choice(bytes_of(a_loadout(3)), 1, 0);
+  EXPECT(server.t->mech_choice(id_raw) == a_loadout(3));
+  a.t->set_mech_choice(a_loadout(17));  // another one, in the lobby
+  EXPECT(pump({&server, &a}, [&] { return server.t->mech_choice(id_a) == a_loadout(17); }));
+
+  // The round's mechs come once to each pilot, and only for the place's present pilot.
+  EXPECT(server.t->send_round_load({7, kRoundMapKey, {id_a, id_raw}}));
+  EXPECT(!a.t->place_mech(0));
+  raw.received.clear();
+  const auto mechs_heard_by_raw = [&] {
+    return std::count_if(raw.received.begin(), raw.received.end(),
+                         [](const std::vector<uint8_t>& frame) { return frame[0] == 31; });
+  };
+  for (int i = 0; i < 3; ++i) {
+    server.t->send_place_mech(7, 0, {id_a, true, a_loadout(17)});
+    server.t->send_place_mech(7, 1, {id_raw + 5, true, a_loadout(4)});
+    server.t->send_place_mech(7, 2, {id_raw, true, a_loadout(4)});
+    server.t->send_place_mech(8, 1, {id_raw, true, a_loadout(4)});
+  }
+  EXPECT(pump({&server, &a}, [&] { return a.t->place_mech(0).has_value(); }));
+  pump_raw(&server, &raw, [&] { return false; });
+  EXPECT(mechs_heard_by_raw() == 1 && !a.t->place_mech(1) && !a.t->place_mech(2));
+  EXPECT(a.t->place_mech(0)->pilot_id == id_a && a.t->place_mech(0)->is_own_choice);
+  EXPECT(a.t->place_mech(0)->loadout == a_loadout(17));
+  server.t->send_place_mech(7, 1, {id_raw, false, a_loadout(4)});
+  EXPECT(pump({&server, &a}, [&] { return a.t->place_mech(1).has_value(); }));
+  EXPECT(!a.t->place_mech(1)->is_own_choice);
+
+  // The next round has its own.
+  EXPECT(a.t->send_load_result(7, LoadOutcome::kLoaded));
+  raw.send_reliable(round_frame(21, 1, 7, {1}));
+  pump_raw(&server, &raw, [&] { return false; });
+  server.t->send_round_ended(7, RoundEnd::kOperator);
+  EXPECT(pump({&server, &a}, [&] { return !server.t->load_result_owed(); }));
+  EXPECT(server.t->send_round_load({8, kRoundMapKey, {id_a, id_raw}}));
+  EXPECT(pump({&server, &a}, [&] { return a.t->round_status().load.generation == 8; }));
+  EXPECT(!a.t->place_mech(0) && !a.t->place_mech(1));
+  EXPECT(server.t->mech_choice(id_a) == a_loadout(17));  // it holds for every round
+}
+
+// The server can be busy when a new pilot comes and goes. The pilot may still return to the
+// place, and then has to find the own mech in it.
+TEST(net_enet_dedicated_new_pilots_choice_outlives_the_connection) {
+  Machine server(round_host_options());
+  EXPECT(server.t->host_dedicated(round_desc()));
+  Machine a(round_client_options(&server)), b(round_client_options(&server));
+  EXPECT(a.t->join(at(*server.t)) && b.t->join(at(*server.t)));
+  const uint32_t id_a = a.t->create_player("Alpha", "Alpha");
+  const uint32_t id_b = b.t->create_player("Beta", "Beta");
+  EXPECT(pump({&server, &a, &b}, [&] {
+    return a.t->match_availability().answered && b.t->match_availability().answered;
+  }));
+  EXPECT(server.t->send_round_load({5, kRoundMapKey, {id_a, id_b}}));
+  a.t->close();  // for good
+  znet::DedicatedPlaceChange change;
+  EXPECT(pump({&server, &b}, [&] {
+    return server.t->receive_place_change(&change) &&
+           change.event == znet::DedicatedPlaceEvent::kPlaceOpen;
+  }));
+  EXPECT(!change.mech_choice);
+
+  znet::DedicatedLoadout own_mech;
+  own_mech.roster = 17;
+  uint32_t id_c = 0;
+  {
+    Machine c(round_client_options(&server));
+    c.t->set_mech_choice(own_mech);
+    EXPECT(c.t->join(at(*server.t)));
+    id_c = c.t->create_player("Gamma", "Gamma");
+    EXPECT(pump({&server, &b, &c}, [&] {
+      return c.t->round_status().phase == RoundPhase::kLoading;
+    }));
+    c.t->close();
+  }
+  EXPECT(pump({&server, &b}, [&] { return !server.t->mech_choice(id_c); }));
+  EXPECT(server.t->receive_place_change(&change));
+  EXPECT(change.event == znet::DedicatedPlaceEvent::kPlaceTaken && change.pilot_id == id_c);
+  EXPECT(change.previous_pilot_id == id_a && change.mech_choice == own_mech);
+}
+
 TEST(net_enet_dedicated_rounds_host_ignores_bad_results) {
   const uint64_t generation = 9;
   const uint8_t loaded = 1;

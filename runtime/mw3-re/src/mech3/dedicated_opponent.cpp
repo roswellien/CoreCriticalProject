@@ -41,16 +41,18 @@ float yaw_of(const DedicatedMechState& state) {
 WeaponManager& weapons_of(const Mech& mech) { return *static_cast<WeaponManager*>(mech.ammo); }
 
 NetMech* make_mech(uint32_t pilot_id) {
-  MechData* data = mech_build_hooks().mech_data(kDedicatedMechRoster, 1);
-  if (data == nullptr) return nullptr;
+  const DedicatedMechChoice& choice = dedicated_mechs().other;
+  MechData* data = mech_build_hooks().mech_data(choice.roster, 1);
+  Config* config = data != nullptr ? stock_variant(*data, choice.variant) : nullptr;
+  if (config == nullptr) return nullptr;
   auto* controls = new NetControls();
   controls->init();
   const char* name = znet::player_name(pilot_id);
-  NetMech* mech = net_mech_new(pilot_id, data, controls, mech_data_config(*data, 0),
+  NetMech* mech = net_mech_new(pilot_id, data, controls, config,
                                name != nullptr ? name : "Pilot");
   mech->set_team(kOtherTeam);
   mech->is_hurt_by_server_only = true;
-  const MechDfn* definition = mech_dfn(kDedicatedMechRoster);
+  const MechDfn* definition = mech_dfn(choice.roster);
   if (definition != nullptr && definition->skins != nullptr) {
     mech_set_skin(*mech, definition->skins->resolve_selection({}));
   }
@@ -145,6 +147,9 @@ void apply_state(NetMech& mech, const DedicatedMechState& state, const Predictio
 
   net_state_apply(mech, reinterpret_cast<const uint8_t*>(&message), sizeof message);
   if (is_first) net_reckon(mech, 0);
+  // This mech slides down slopes by itself too. Drawn towards the server's place at the
+  // same time, it could stay on one, and its own push would then grow in every step.
+  mech.push = {state.push[0], 0, state.push[1]};
   if (mech.max_speed != state.top_speed) mech.set_max_speed(state.top_speed);
   if (state.has_aim) {
     const Vec3f aim_point{state.aim[0], state.aim[1], state.aim[2]};

@@ -2,6 +2,7 @@
 #include <cstdint>
 
 #include "gamez/zgame/unported.h"
+#include "mech3/dedicated_mech_choice.h"
 #include "mech3/mech.h"
 #include "mech3/spectator_seat.h"
 
@@ -98,7 +99,7 @@ LaunchHooks& launch_hooks();
 // is the server's stock one, stands where the server has it and is powered up;
 // nothing of player-to-player play is set up: no player data, no pilot save.
 struct DedicatedSpawn {
-  int32_t roster = 0;
+  DedicatedMechChoice mech;
   float position[3] = {};
   float yaw = 0;
 };
