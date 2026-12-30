@@ -53,8 +53,33 @@ public sealed record StudioViewSettings(
         var look = ReadVector(camera, "look");
         var up = ReadVector(camera, "up");
         if (position is null || look is null || up is null) return null;
+        if (!FitsGraphicsPrecision(position) || !AreUsableAxes(look, up)) return null;
         return new StudioCamera(position, look, up);
     }
+
+    // The renderer uses 32-bit floats, so a larger number would reach it as Infinity.
+    private static bool FitsGraphicsPrecision(double[] vector) =>
+        vector.All(coordinate => float.IsFinite((float)coordinate));
+
+    // A camera needs a direction to look in and an up direction that is not parallel to it.
+    private static bool AreUsableAxes(double[] look, double[] up)
+    {
+        if (!FitsGraphicsPrecision(look) || !FitsGraphicsPrecision(up)) return false;
+        double lookLength = Length(look);
+        double upLength = Length(up);
+        if ((float)lookLength == 0 || (float)upLength == 0) return false;
+        double[] cross =
+        [
+            look[1] * up[2] - look[2] * up[1],
+            look[2] * up[0] - look[0] * up[2],
+            look[0] * up[1] - look[1] * up[0]
+        ];
+        double sineOfAngle = Length(cross) / lookLength / upLength;
+        return sineOfAngle > 1e-6;
+    }
+
+    private static double Length(double[] vector) =>
+        Math.Sqrt(vector.Sum(coordinate => coordinate * coordinate));
 
     private static double[]? ReadVector(JsonObject parent, string key)
     {
