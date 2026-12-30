@@ -29,9 +29,6 @@ void* program_view_target();                // its target: a mech, or the stealt
 Mech* program_view_mech();                  // its target as a mech: null while the view is on the stealth
 void program_aim_preview();
 void program_aim_preview_end();  // ours (BT-50): the reticle put back after the drawing
-// Ours (#766): where Core Critical's fixed step draws between its last two steps (interp's alpha) for the next
-// program_aim_preview, -1 for a draw that is not blended.
-void program_aim_preview_blend(float alpha);
 void program_controls_view(int32_t v);  // the viewed mech's controls' view state (0x00426780), as TOGGLE_TMODE sets it
 const uint8_t* program_view_camera_zones();
 // For the tests: the view's mode id (-1 none) and the cockpit camera's +0x64

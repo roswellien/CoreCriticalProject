@@ -82,8 +82,6 @@ class CockpitCamera : public MechCamera {
   bool update(float dt, PlayerView& v) override;        // 0x00421e40
   void reset(PlayerView& v) override;                   // 0x00421d40
   void on_switch(PlayerView& v, bool on) override;      // 0x00421d50
-  // Ours: how far past the torso the head's bob points the camera for a torso rate of 1 a second, in radians.
-  static float bob_ahead();
 };
 
 // "area" (vtable 0x005be9c8): a fixed camera that keeps the mech in view.

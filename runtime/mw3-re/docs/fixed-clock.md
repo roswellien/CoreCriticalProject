@@ -125,15 +125,11 @@ off.
   places it (`preview_pointer`, the axes' value as `read_axes` takes it), only the sprite and its zoom window,
   nothing aimed (`HudReticle::preview_at`); after the drawing it goes back (`preview_end`). The aim and the lock
   stay the step's.
-- Modes 0 and 3 (the mouse turns the torso) with PRECISE MOUSE: the reticle too. It leads the picture's middle by
-  what the torso and the cockpit camera still have to turn (input.md section 15). It is drawn from the camera as
-  blended between the last two steps, with the motion since the step added (`preview_pointer`,
-  `MouseTorsoAxis::drawn_lead`), so its aim moves evenly while the blend draws the torso and the camera turning. The
-  torso and the camera themselves are not previewed. With the eased mouse nothing is, nor in the free look (mode 1).
-- The mech's own state can keep the next step from taking the motion; drawn then, the aim would move between steps
-  and snap back at each one (#1265). So the reticle is not previewed while the mech is shut down, shutting down or
-  dead (`Mech::reads_aim_input`), nor in modes 0 and 3 while it falls, lies down or gets up
-  (`Mech::takes_torso_input`).
+- Modes 0, 1 and 3 (the mouse turns the torso or the free look) are not previewed: the torso eases and the camera
+  follows it, and the blend draws both smooth. Until 1.0.76 PRECISE MOUSE drew the torso and the camera turned by the
+  motion at once; the step's camera follows slowly, so the view changed speed at every step.
+- While the mech is shut down, shutting down or dead (`Mech::reads_aim_input`) the next step leaves the pointer where
+  it is; drawn then, it would move between steps and snap back at each one (#1265). So it is not previewed.
 - `--no-aim-preview` draws without it.
 
 Checked: `sdl_program_aim_preview_never_changes_the_step` (`--step-state`'s mouse moves the pointer, then the torso

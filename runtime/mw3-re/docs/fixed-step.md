@@ -332,7 +332,7 @@ in his was moved into this one:
   `--pin-start` also sets `frames().step` and restarts our step totals.
 - **Aim preview (BT-50).** In a blended draw, what the mouse has moved since
   the last step is drawn as the next step will take it: the reticle in mouse
-  mode 2, and in modes 0 and 3 with PRECISE MOUSE. It is put back after the
+  mode 2. It is put back after the
   draw; the motion stays in the input for the next step, so no step's result
   changes. Off with `--no-aim-preview`.
 - **Per-second fixes.** `zfix::step_fixes()` holds under this step, so the

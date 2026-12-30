@@ -1536,7 +1536,6 @@ constexpr float kStep = 1.0f / 30;
 mech3::MouseTorsoStep mouse_step(float motion) {
   mech3::MouseTorsoStep s;
   s.dt = kStep, s.motion = motion, s.room_low = -10.0f, s.room_high = 10.0f;
-  s.camera_follow = 0.2f, s.camera_bob = 0.06f;
   return s;
 }
 }  // namespace
@@ -1559,29 +1558,18 @@ TEST(precise_mouse_torso_keeps_the_original_easing) {
   EXPECT(std::fabs(yaw - hand) < 1e-5f && axis.rate == 0.0f);
 }
 
-// The reticle's aim does not wait for the torso or the camera: at every step, and between steps, the camera's
-// direction plus the lead is where the hand points.
-TEST(precise_mouse_reticle_points_where_the_hand_does) {
+// The zoom slows the motion made while zoomed, not a turn still owed when it starts or ends.
+TEST(precise_mouse_zoom_in_mid_stroke_loses_nothing) {
   mech3::MouseTorsoAxis axis;
-  float torso = 0.0f, camera = 0.0f, hand = 0.0f, worst = 0.0f;
-  for (int i = 0; i < 60; ++i) {
+  float torso = 0.0f, hand = 0.0f;
+  for (int i = 0; i < 90; ++i) {
     const float motion = i < 10 ? 0.05f : i < 20 ? -0.03f : 0.0f;
     hand += motion;
     mech3::MouseTorsoStep s = mouse_step(motion);
-    s.turn_scale = i >= 5 && i < 15 ? 0.3f : 1.0f;  // zoomed for a while, mid-stroke
-    const float turned = axis.step(s, axis.rate) * kStep * s.turn_scale;
-    torso += turned;
-    worst = std::max(worst, std::fabs(camera + axis.lead - hand));  // the step aims through the camera before its turn
-    const float camera_before = camera;
-    camera += (torso + axis.rate * s.camera_bob - camera) * s.camera_follow;  // with the head's bob
-    for (const float alpha : {0.0f, 0.5f, 1.0f}) {
-      const float pending = 0.01f * alpha;
-      const float drawn_camera = camera_before + (camera - camera_before) * alpha;
-      worst = std::max(worst, std::fabs(drawn_camera + axis.drawn_lead(pending, alpha) - (hand + pending)));
-    }
+    s.turn_scale = i >= 5 && i < 15 ? 0.3f : 1.0f;
+    torso += axis.step(s, axis.rate) * kStep * s.turn_scale;
   }
-  std::printf("  furthest from the hand %.7f\n", worst);
-  EXPECT(worst < 1e-5f);
+  EXPECT(std::fabs(torso - hand) < 1e-5f);
 }
 
 // At the torso's limit the hand's motion past it is dropped, so turning back answers at once.
@@ -1596,7 +1584,6 @@ TEST(precise_mouse_drops_motion_past_the_torso_limit) {
   };
   for (int i = 0; i < 60; ++i) turn(0.1f);
   EXPECT(yaw <= kLimit + 1e-5f && yaw > kLimit - 1e-3f);
-  EXPECT(axis.motion_taken(1.0f, -kLimit - yaw, kLimit - yaw) < 1e-3f);  // nor is it drawn
   turn(-0.1f);
   EXPECT(axis.rate < 0.0f);
 }
@@ -1625,12 +1612,14 @@ TEST(precise_mouse_stroke_finishes_after_the_view_changes) {
   torso.mode = 1;  // the player's
   m.torso = &torso, m.controls = &c, c.owner = &m;
   for (const int32_t next_view : {1, 2}) {
-    torso.yaw = 0.0f, c.view = 0, c.twist = 0.0f, c.forget_mouse_turn();
+    torso.yaw = 0.0f, c.view = 0, c.twist = 0.0f, c.mouse_yaw = {};
     motion = zin::MouseInfo{};
     motion.fdx = -0.4f;
     for (int i = 0; i < 90; ++i) {
       c.update(kStep);
       torso.yaw += c.twist * kStep;  // the torso's steer
+      // The reticle stays with the view, so the weapons and the arms do not aim ahead of the torso.
+      if (i == 0) EXPECT(c.mouse_yaw.owed > 0.0f && c.look_position()[0] == 0.0f && c.look_position()[1] == 0.0f);
       motion.fdx = 0.0f, c.view = next_view;
     }
     std::printf("  view %d: torso %.5f of %.5f\n", next_view, torso.yaw, 0.4f * 0.26f);
@@ -1649,42 +1638,13 @@ TEST(precise_mouse_with_keys_and_a_halt) {
   key.key_rate = 1.5f;
   EXPECT(std::fabs(axis.step(key, 0.0f) - 1.5f * 0.2f) < 1e-6f);
   for (int i = 0; i < 60; ++i) axis.step(key, axis.rate);
-  EXPECT(axis.rate == 1.5f && axis.lead == axis.camera_behind);  // the reticle does not lead for a key
+  EXPECT(axis.rate == 1.5f && axis.owed == 0.0f);
   const float let_go = axis.step(mouse_step(0.0f), axis.rate);
   EXPECT(std::fabs(let_go - 1.5f * 0.8f) < 1e-6f);  // eases to a stop
   for (int i = 0; i < 60; ++i) axis.step(mouse_step(0.0f), axis.rate);
   axis.step(mouse_step(0.3f), axis.rate);
   EXPECT(axis.owed > 0.2f);
   EXPECT(axis.step(mouse_step(0.0f), 0.0f) == 0.0f && axis.owed == 0.0f);
-}
-
-// The reticle's place: yaw is positive to the left and pitch up, the picture's x right and y down; held on the picture.
-TEST(precise_mouse_reticle_place_on_the_picture) {
-  mech3::ReticleLead lead;
-  lead.zoom[0] = 1.5f, lead.zoom[1] = 2.0f;
-  float at[2];
-  const auto place = [&](float yaw, float pitch, float camera_pitch) {
-    lead.yaw = yaw, lead.pitch = pitch, lead.hand_pitch = camera_pitch + pitch;
-    mech3::reticle_place(lead, at);
-  };
-  place(-0.1f, 0.0f, 0.0f);
-  EXPECT(std::fabs(at[0] - std::tan(0.1f) * 1.5f) < 1e-6f && std::fabs(at[1]) < 1e-6f);
-  place(0.0f, 0.1f, 0.4f);
-  EXPECT(std::fabs(at[0]) < 1e-6f && std::fabs(at[1] + std::tan(0.1f) * 2.0f) < 1e-6f);
-  // Looking 0.5 up, the hand 0.2 to the left at the same height: worked out from the two directions' dot products.
-  place(0.2f, 0.0f, 0.5f);
-  const float depth = std::sin(0.5f) * std::sin(0.5f) + std::cos(0.5f) * std::cos(0.5f) * std::cos(0.2f);
-  EXPECT(std::fabs(at[0] + std::sin(0.2f) * std::cos(0.5f) / depth * 1.5f) < 1e-6f);
-  EXPECT(at[1] < 0.0f);  // the horizon there curves up the picture
-  // A pointer parked off the middle: 0.2 rad right of the hand's own line, which is 0.1 further right.
-  lead.pointer[0] = std::tan(0.2f) * 1.5f;
-  place(-0.1f, 0.0f, 0.0f);
-  EXPECT(std::fabs(at[0] - std::tan(0.3f) * 1.5f) < 1e-6f);
-  place(0.0f, 0.0f, 0.3f);
-  EXPECT(std::fabs(at[0] - lead.pointer[0]) < 1e-6f && std::fabs(at[1]) < 1e-6f);
-  lead.pointer[0] = 0.0f;
-  place(2.5f, -1.0f, 0.0f);
-  EXPECT(at[0] < 0.0f && std::fabs(std::hypot(at[0], at[1]) - mech3::kMaxLead) < 1e-5f);
 }
 
 TEST(fix_action_momentum_per_second) {

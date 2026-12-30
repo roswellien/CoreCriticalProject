@@ -783,30 +783,26 @@ of the five switches the network host sends) takes both away:
   `mouse_set`, `mouse_from_cursor` and `mouse_centre` clear it), the pointer's
   `fx`, `fy` from that. The whole counts `dx`, `dy` stay the original's.
 - With twist and pitch both on the mouse in views 0 and 3, the torso keeps
-  the original's easing, which is its weight, and the aim does not wait for
-  it (`mech3/mouse_torso`). Easing the rate at 6/s is the same curve as
-  turning, each step, a fixed part of the angle still to go, so the controls
-  keep that angle: no motion is lost to the snap, and the torso ends exactly
-  where the hand pointed. The cockpit camera follows the torso with its own
-  easing (0x0040b750) and the head's bob (0x00421e40), which points it a
-  little past a turning torso. The reticle leads the picture's middle by what both
-  still have to turn, so it shows where the hand points at once, and the
-  weapons, which aim at the reticle's point (hud.md section 10), go there.
-  It comes back to the middle as the torso and the camera arrive. It stays
-  within 0.6 of the picture's half size; in a longer flick it waits there.
+  the original's easing, which is its weight (`mech3/mouse_torso`). Easing
+  the rate at 6/s is the same curve as turning, each step, a fixed part of
+  the angle still to go, so the controls keep that angle: no motion is lost
+  to the snap, and the torso ends exactly as far round as the mouse asked.
+- The reticle stays with the view and the arms stay locked to the torso, as
+  in the original, so a shot in mid-turn goes where the mech points then.
+  A reticle that ran ahead to where the hand points was tried and dropped:
+  the weapons and the arms aim at the reticle's point (hud.md section 10), so
+  the arms swung off the torso and shots left without waiting for its weight.
 - Motion past the torso's limit is dropped, so turning back answers at once.
   The zoom's 0.3x slows the motion made while zoomed, not a turn still owed.
-  A held twist or pitch key is eased on its own and does not lead the
-  reticle. Outside the cockpit the torso turns the same way but the reticle
-  stays in the middle, because those cameras do not look straight along the
-  torso. So it does with a look key held.
+  A held twist or pitch key is eased on its own.
 - In view 1 the free look takes the mouse's rates straight, with no easing. A
   stick and view 2 (the pointer) are as before. Zoom's 0.3x turn
   (mech_part_update's slow_turn) and the per-view factors (-0.26, -0.16, 1.5
   in view 1) stay. With TORSO AUTO RETURN the inputs are places the torso
   eases to by itself and are taken straight.
-- Under the fixed clock (fixed-clock.md, BT-50) the reticle is drawn with the
-  motion since the last step, before the step takes it.
+- Under the fixed clock (fixed-clock.md, BT-50) the reticle in view 2 is drawn
+  with the motion since the last step, before the step takes it. The torso
+  and the cockpit camera are only blended between steps.
 
 From 1.0.76 until this change views 0 and 3 took the rates straight: the torso
 turned and stopped at once, without its weight. The drawing between steps
@@ -821,10 +817,10 @@ and off; the probes' path the same as off), `fix_precise_mouse_free_look_unsmoot
 (view 1 the free look straight; views 0 and 3 one frame of easing on, off and
 on the probes' path; a stick's twist and a held twist key eased with the
 switch on), `precise_mouse_torso_keeps_the_original_easing`,
-`precise_mouse_reticle_points_where_the_hand_does`,
 `precise_mouse_drops_motion_past_the_torso_limit`,
 `precise_mouse_stroke_finishes_after_the_view_changes`,
-`precise_mouse_with_keys_and_a_halt`, `precise_mouse_reticle_place_on_the_picture`, `options_mouse_sensitivity_slider_headless` (the row
+`precise_mouse_zoom_in_mid_stroke_loses_nothing`,
+`precise_mouse_with_keys_and_a_halt`, `options_mouse_sensitivity_slider_headless` (the row
 on at first, under WIDE MENUS, taken and saved by ACCEPT as
 `precise_mouse=0`), `options_our_records_take_the_dialogs_font` (its record
 and box). Breaks, each caught: no exact motion from the host, the pointer

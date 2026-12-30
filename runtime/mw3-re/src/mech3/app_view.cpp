@@ -295,13 +295,6 @@ void wire_view(const ViewProgram* p) {
   k.mech_camera = p ? +[](Mech& m, int32_t id) -> CameraMode* { return g_hooks.mech_camera(m, id); } : nullptr;
   k.view_target = p ? +[]() -> Mech* { return program_view_mech(); } : nullptr;
   k.view_mode = p ? +[]() -> CameraMode* { return g_view ? g_view->mode : nullptr; } : nullptr;
-  k.view_zoom = p ? +[](float zoom[2]) {
-    const zcls::Node* n = g_view ? zn(g_view->camera) : nullptr;
-    if (!n || n->cls() != 1 || !n->data) return false;
-    const auto* c = static_cast<const zcls::Camera*>(n->data);
-    zoom[0] = c->get<float>(0x1d4), zoom[1] = c->get<float>(0x1d8);  // 0x004f3d90
-    return true;
-  } : nullptr;
   // [0x005f4c8c] +0x58 +0x40: the view's camera's look (0 and 1 the side views).
   k.camera_view = p ? +[]() -> int { return g_view && g_view->mode ? g_view->mode->look_ : 0; } : nullptr;
   k.mw2_jets = p ? +[]() {
@@ -325,26 +318,13 @@ int32_t program_view_mode(bool* fixed) {
 }
 Mech* g_pointer_previewed = nullptr;
 
-// Ours (#766): the preview runs on Core Critical's fixed step and its interp
-// blend; upstream's fixed clock (forced off in Core Critical) kept as the other
-// source so its code still runs if that clock is ever on. -1: no blended draw.
-float g_step_draw_alpha = -1.0f;
-void program_aim_preview_blend(float alpha) { g_step_draw_alpha = alpha; }
-
-namespace {
-float preview_alpha() { return fclock::on() ? fclock::draw_alpha() : g_step_draw_alpha; }
-bool preview_blended() { return fclock::on() ? fclock::blend_applied() : g_step_draw_alpha >= 0.0f; }
-}  // namespace
-
 // Ours (BT-50, docs/fixed-clock.md): the reticle drawn where the mouse has moved it since the last step.
 void program_aim_preview() {
   Mech* m = program_view_mech();
   const auto* pc = m ? dynamic_cast<const PlayerControls*>(m->controls) : nullptr;
   if (!pc) return;
-  // A drawing that is not blended shows the last step, its camera all the way through that step's turn.
-  const float alpha = preview_blended() ? preview_alpha() : 1.0f;
   float px = 0.0f, py = 0.0f;
-  if (!pc->preview_pointer(&px, &py, alpha)) return;
+  if (!pc->preview_pointer(&px, &py)) return;  // view 2: the reticle where the pointer will be
   hud_preview_pointer(*m, px, py);
   g_pointer_previewed = m;
   const float* at = m->controls->look_position();

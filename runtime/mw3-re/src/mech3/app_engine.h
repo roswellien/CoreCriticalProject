@@ -703,7 +703,6 @@ class GameEngine : public Engine {
   void view_settle() override;
   void aim_preview() override;
   void aim_preview_end() override;
-  void aim_preview_blend(float alpha) override;
   Handle interp_console_new(Handle script) override;  // 0x005960a0 on the interp ([0x006040b0])
   void hud_draw_begin(float alpha) override;
   void hud_draw_end() override;

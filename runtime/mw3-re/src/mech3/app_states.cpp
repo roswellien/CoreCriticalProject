@@ -696,10 +696,7 @@ bool CoreState::frame() {
       bool previewed = false;
       ~BlendedDrawScope() {
         if (!engine) return;
-        if (previewed) {  // the reticle back before the HUD's blend is undone
-          engine->aim_preview_end();
-          engine->aim_preview_blend(-1.0f);
-        }
+        if (previewed) engine->aim_preview_end();  // the reticle back before the HUD's blend is undone
         engine->hud_draw_end();
         zcls::interp::restore();
       }
@@ -725,13 +722,11 @@ bool CoreState::frame() {
     if (blend) en.hud_draw_begin(alpha);  // ours (#715): the zoom window's size, as apply did the cameras
     // Ours (#766, upstream's BT-50 aim preview on our step): what the mouse has
     // moved since the last step, drawn as the next step will take it: the
-    // reticle in mouse mode 2, and in modes 0 and 3 with PRECISE MOUSE, put
-    // back after the draw.
+    // reticle in mouse mode 2, put back after the draw.
     // The motion stays in the input for that step, so no step's result changes.
     // Off with --no-aim-preview (fclock's switch, shared by both clocks).
     if (blend && fclock::state().preview) {
       blended_draw.previewed = true;
-      en.aim_preview_blend(alpha);
       en.aim_preview();
     }
     {

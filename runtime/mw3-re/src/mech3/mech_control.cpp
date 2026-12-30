@@ -307,21 +307,6 @@ bool mouse_aims() {
   return ax[1].source >= 9 && ax[2].source >= 9;
 }
 
-// The part of its way to the torso the view's camera turns in a step (PlayerView::place_look); 0 when the view is not
-// on this mech or does not follow the torso.
-float camera_follow(const Mech& m, float dt) {
-  const bool viewed = g_calls.view_target && g_calls.view_target() == &m;
-  const CameraMode* mode = viewed && g_calls.view_mode ? g_calls.view_mode() : nullptr;
-  const auto* camera = dynamic_cast<const MechCamera*>(mode);
-  return camera && camera->torso_look ? std::clamp(camera->look_rate * dt, 0.0f, 1.0f) : 0.0f;
-}
-
-// Only the cockpit's camera looks straight along the torso, so only there is the hand's place on the picture known.
-bool looks_along_torso(const Mech& m) {
-  const bool viewed = g_calls.view_target && g_calls.view_target() == &m;
-  const auto* cockpit = dynamic_cast<const CockpitCamera*>(viewed && g_calls.view_mode ? g_calls.view_mode() : nullptr);
-  return cockpit && cockpit->torso_look && !cockpit->fixed && cockpit->look_q[0] == 1.0f;  // 1: no look key's turn
-}
 }  // namespace
 
 // Ours (PRECISE MOUSE, input.md section 15): the mouse's motion turns the torso (not the pointer or the free look).
@@ -348,8 +333,6 @@ void PlayerControls::turn_torso_by_mouse(float dt, float key_twist, float key_pi
   yaw_step.dt = pitch_step.dt = dt;
   yaw_step.key_rate = twist_key ? key_twist : 0.0f;
   pitch_step.key_rate = pitch_key ? key_pitch : 0.0f;
-  yaw_step.camera_follow = pitch_step.camera_follow = camera_follow(*owner, dt);
-  if (looks_along_torso(*owner)) yaw_step.camera_bob = pitch_step.camera_bob = CockpitCamera::bob_ahead();
   const bool turns = mouse_turns_torso();  // else only what is left of an earlier stroke
   const float yaw_motion = !turns || twist_key ? 0.0f : ax[1].delta(nullptr, m) * kMouseYaw;
   const float pitch_motion = !turns || pitch_key ? 0.0f : ax[2].delta(nullptr, m) * kMousePitch;
@@ -365,48 +348,15 @@ void PlayerControls::turn_torso_by_mouse(float dt, float key_twist, float key_pi
   }
   twist = mouse_yaw.step(yaw_step, twist);
   pitch = mouse_pitch.step(pitch_step, pitch);
-  hand_pitch = owner->torso ? owner->torso->pitch + mouse_pitch.hand_ahead : 0.0f;
 }
 
-void PlayerControls::forget_mouse_turn() {
-  mouse_yaw = mouse_pitch = MouseTorsoAxis{};
-  reticle_leads = false;
-}
-
-void PlayerControls::place_reticle(float yaw_lead, float pitch_lead, float more_pitch, float out[2]) const {
-  out[0] = look_x, out[1] = look_y;
-  ReticleLead lead;
-  if (!reticle_leads || !g_calls.view_zoom || !g_calls.view_zoom(lead.zoom)) return;
-  lead.yaw = yaw_lead, lead.pitch = pitch_lead, lead.hand_pitch = hand_pitch + more_pitch;
-  lead.pointer[0] = look_x, lead.pointer[1] = look_y;
-  reticle_place(lead, out);
-}
-
-const float* PlayerControls::look_position() {
-  place_reticle(mouse_yaw.lead, mouse_pitch.lead, 0.0f, led_look);
-  return led_look;
-}
-
-bool PlayerControls::preview_pointer(float* x, float* y, float alpha) const {
+bool PlayerControls::preview_pointer(float* x, float* y) const {
+  const AxisBinding* ax = axis_table().axes;
   if (owner && !owner->reads_aim_input()) return false;  // the next step leaves the pointer where it is (#1265)
   zin::MouseInfo m;
-  if (!mouse_aims() || !zin::mouse_preview(&m)) return false;
-  const AxisBinding* ax = axis_table().axes;
-  if (view == 2) {
-    *x = ax[1].value(nullptr, &m);
-    *y = ax[2].value(nullptr, &m);
-    return true;
-  }
-  Torso::Room room;
-  if (!reticle_leads || !owner->torso->room_to_turn(*owner, &room)) return false;
-  const bool twist_key = held(kTwistLeft) || held(kTwistRight), pitch_key = held(kPitchUp) || held(kPitchDown);
-  const float yaw_motion = twist_key ? 0.0f : ax[1].delta(nullptr, &m) * kMouseYaw * room.turn_scale;
-  const float pitch_motion = pitch_key ? 0.0f : ax[2].delta(nullptr, &m) * kMousePitch * room.turn_scale;
-  const float yaw_taken = mouse_yaw.motion_taken(yaw_motion, room.yaw_low, room.yaw_high);
-  const float pitch_taken = mouse_pitch.motion_taken(pitch_motion, room.pitch_low, room.pitch_high);
-  float place[2];
-  place_reticle(mouse_yaw.drawn_lead(yaw_taken, alpha), mouse_pitch.drawn_lead(pitch_taken, alpha), pitch_taken, place);
-  *x = place[0], *y = place[1];
+  if (view != 2 || ax[1].source < 9 || ax[2].source < 9 || !zin::mouse_preview(&m)) return false;
+  *x = ax[1].value(nullptr, &m);
+  *y = ax[2].value(nullptr, &m);
   return true;
 }
 
@@ -616,8 +566,7 @@ int PlayerControls::update(float dt) {
     set_turn(tn);
     if (!jump_held || jump_in < 0.0f || jump_in > 0.0f) set_jump(jump_in);
     // Ours (PRECISE MOUSE, issue #10; input.md section 15): the free look takes the mouse's rates as they are, not
-    // eased at 6/s. The torso keeps that easing, its weight, but turns exactly as far as the mouse, and the reticle
-    // shows at once where it will point.
+    // eased at 6/s. The torso keeps that easing, its weight, but turns exactly as far as the mouse.
     gyro_unadd();
     const bool by_mouse = mouse_turns_torso() || mouse_turn_unfinished();
     const bool exact = zfix::precise_mouse_on() && mouse_aims() && (view == 0 || view == 1 || view == 3);
@@ -641,19 +590,16 @@ int PlayerControls::update(float dt) {
     else approach(axis_2c, lp, dt), approach(axis_30, ly, dt);
     }
     if (!by_mouse) {
-      const float follow = camera_follow(m, dt);
-      mouse_yaw.rest(twist, follow);
-      mouse_pitch.rest(pitch, follow);
+      mouse_yaw.rest(twist);
+      mouse_pitch.rest(pitch);
     }
-    reticle_leads = mouse_turns_torso() && looks_along_torso(m);
     gyro_add(dt);
     jj_strafe = strafe;
     jj_forward = ahead;
   } else {
-    // Shut down: the torso turns no further, and the reticle comes back to the middle as the camera settles.
-    const float follow = camera_follow(m, dt);
-    mouse_yaw.rest(twist, follow);
-    mouse_pitch.rest(pitch, follow);
+    // Shut down: the torso turns no further for an earlier stroke.
+    mouse_yaw.rest(twist);
+    mouse_pitch.rest(pitch);
   }
   dedicated_drive_before_step(*this);  // ours (#1151)
   MechControls::update(dt);

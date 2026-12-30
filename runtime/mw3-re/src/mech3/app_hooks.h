@@ -740,9 +740,6 @@ class Engine : public zgame::AppHooks {
   // Ours (BT-50): the mouse's motion since the last step shown by the reticle, for this drawing.
   virtual void aim_preview() {}
   virtual void aim_preview_end() {}  // after the drawing: what aim_preview moved, back
-  // Ours (#766): Core Critical's fixed step runs the aim preview too; this gives it the draw's
-  // blend (interp's alpha), -1 after the draw.
-  virtual void aim_preview_blend(float alpha) { (void)alpha; }
   // The GameZ Interpreter console on the script object (operator new 0x71c, 0x005960a0; debug command 0xa3).
   virtual Handle interp_console_new(Handle script) { return unported("0x005960a0", {script}); }
   // Ours (#715): around a frame drawn between fixed steps, the zoom window at
