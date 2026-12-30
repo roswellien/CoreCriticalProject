@@ -719,7 +719,7 @@ void Torso::shake_q(float out[4]) const {
 }
 
 bool Torso::preview_angles(Mech& m, float dyaw, float dpitch, float* y, float* p) const {
-  if (mode != 1 || absolute || centring != 0 || view_aim) return false;
+  if (mode != 1 || absolute || centring != 0 || view_aim || !m.takes_torso_input()) return false;
   const float f = slow_turn(m) ? kSlow : 1.0f;
   const MechDfn* d = mech_def(m);  // the torso's limits (max_yaw and the rest end each update as the look's)
   const float top = d->get<float>(0x174), up = d->get<float>(0x178), down = d->get<float>(0x17c);
