@@ -48,7 +48,23 @@ if (args.Length == 2 && args[0] == "--check-mods-layout")
 }
 
 if(args.Length==1 && args[0]=="--benchmark-only") { BenchmarkRunnerChecks.Run(); BenchmarkUiChecks.Run(); return; }
-if (args.Length == 1 && args[0] == "--photo-only") { PhotoLibraryChecks.Run(); return; }
+if (args.Length == 1 && args[0] == "--photo-only")
+{
+    PhotoLibraryChecks.Run();
+    var photoRoot = Directory.CreateTempSubdirectory("MW3PhotoUi-");
+    try { GraphicsSetupUiChecks.RunWithWpfApp(app => PhotoLibraryChecks.ExecuteUi(app, photoRoot.FullName)); }
+    finally { photoRoot.Delete(recursive: true); }
+    return;
+}
+
+// Manual check (#1282): save pictures of the photo page on a data folder.
+// Usage: --check-photo-page DATA_ROOT OUTPUT_DIR
+if (args.Length == 3 && args[0] == "--check-photo-page")
+{
+    GraphicsSetupUiChecks.RunWithWpfApp(app => PhotoLibraryChecks.CapturePage(app, args[1], args[2]));
+    return;
+}
+
 if(args.Length==1 && args[0]=="--steam-only") { SteamShortcutChecks.Run(); return; }
 if(args.Length==4 && args[0]=="--add-steam-shortcut")
 {
@@ -558,8 +574,9 @@ try
     var tempHeadlights = tempUi.CreateSubdirectory("headlights");
     var tempControls = tempUi.CreateSubdirectory("controls");
     var tempPackFolder = tempUi.CreateSubdirectory("pf");
-    GraphicsSetupUiChecks.RunControlsHeadlightsAndPackFolder(tempHeadlights.FullName, tempControls.FullName,
-        tempPackFolder.FullName);
+    var tempPhotos = tempUi.CreateSubdirectory("photos");
+    GraphicsSetupUiChecks.RunDefaultUi(tempHeadlights.FullName, tempControls.FullName,
+        tempPhotos.FullName, tempPackFolder.FullName);
 }
 finally { tempUi.Delete(recursive: true); }
 ControllerChecks.Run();

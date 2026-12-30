@@ -154,6 +154,24 @@ public sealed class NativeGameRunner
     };
 
     /// <summary>The active verified MW3-RE runtime folder, or the bundled one when no update is active.</summary>
+    /// <summary>
+    /// The contract of the runtime the next launch would use, or null when it is missing or
+    /// unreadable: launching reports that, so a screen that only asks what the runtime supports
+    /// need not. Hashes every runtime file, so call it off the UI thread.
+    /// </summary>
+    public static Mw3ReRuntimeContract? TryReadSelectedContract(string basePath, string? dataRoot)
+    {
+        try
+        {
+            var root = Mw3ReUpdateLayout.ResolveRuntimeRoot(basePath, dataRoot, gateHeld: false);
+            return string.IsNullOrEmpty(root) ? null : Mw3ReRuntimeContract.ReadStructure(root);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
     public string? FindRuntimeRoot() => Mw3ReUpdateLayout.ResolveRuntimeRoot(_basePath, _dataRoot, gateHeld: false);
 
     public string FindPlannerPython()

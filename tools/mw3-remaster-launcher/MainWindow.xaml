@@ -584,7 +584,10 @@
                     <Border Background="{StaticResource BrushGroundCard}" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="24">
                         <ScrollViewer VerticalScrollBarVisibility="Auto">
                             <StackPanel MaxWidth="720" HorizontalAlignment="Left">
-                                <TextBlock Text="PHOTO MODE" FontFamily="{StaticResource FontHeader}" FontSize="18" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,16" />
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,16">
+                                    <TextBlock Text="PHOTO MODE" FontFamily="{StaticResource FontHeader}" FontSize="18" Foreground="{StaticResource BrushAmber}" VerticalAlignment="Center" />
+                                    <Button x:Name="BtnPhotoControls" Content="Controls and features" Style="{StaticResource SecondaryButton}" Margin="16,0,0,0" Click="BtnPhotoControls_Click" />
+                                </StackPanel>
                                 <TextBlock Text="Freeze a single-player mission, frame a shot and save a PNG." FontSize="13" Foreground="{StaticResource BrushMuted}" Margin="0,0,0,20" />
 
                                 <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,16">
