@@ -687,8 +687,11 @@ void check_local_light_core() {
     const mw34::materials::SurfaceKey empty_frame{32, 32, 1, 504};
 
     FlameBrightness flames;
+    require(flames.needs_pixels(opening), "an unseen fire frame did not ask for its pixels");
     require(fabs(flames.share(opening, fire, white) - 1.0) < 1e-9,
             "the brightest frame lights at full strength");
+    require(!flames.needs_pixels(opening) && flames.needs_pixels(fading),
+            "a fire frame's pixels were not read exactly once");
     require(fabs(flames.share(fading, fire, half_alpha_white) - 128.0 / 255.0) < 1e-9,
             "a fading frame lights by its share of the brightest");
     // A frame is measured once: its key, not the pixels passed later, decides.
