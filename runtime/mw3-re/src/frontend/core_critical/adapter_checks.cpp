@@ -5010,9 +5010,8 @@ void check_hemisphere_display_ambient() {
   const struct {
     const char *mission_id;
     float multiplier;
-    float shadow_lift;
-  } cases[] = {{"c1m1", 1.f, .78f}, {"c1m2", .8333333f, 0.f}, {"c1m3", .8333333f, 0.f}};
-  for (const auto &[mission_id, multiplier, shadow_lift] : cases) {
+  } cases[] = {{"c1m1", 1.f}, {"c1m2", 1.4f}, {"c1m3", 2.4496660f}};
+  for (const auto &[mission_id, multiplier] : cases) {
     auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
                                          true, false, nullptr, mission_id);
     settings.hemisphere = true;
@@ -5037,7 +5036,7 @@ void check_hemisphere_display_ambient() {
               "SDR must scale sky fill and its bounce while preserving direct sun bounce");
     }
     require(sdr.ambient == settings.ambient * 1.2f * multiplier &&
-                sdr.sdr_shadow_lift == shadow_lift &&
+                sdr.sdr_shadow_lift == .78f &&
                 sdr.sdr_extra_shadow_lift == settings.sdr_extra_shadow_lift,
             "Hemisphere SDR must apply the calibrated flat ambient gain and shadow lift");
     require(hdr.hemisphere_sky == settings.hemisphere_sky &&
@@ -5152,7 +5151,6 @@ void check_campaign_lighting_and_policy() {
              a.sdr_shadow_lift == b.sdr_shadow_lift &&
              a.sdr_extra_shadow_lift == b.sdr_extra_shadow_lift &&
              a.sdr_ambient_multiplier == b.sdr_ambient_multiplier &&
-             a.sdr_shadow_lift_enabled == b.sdr_shadow_lift_enabled &&
              a.hemisphere == b.hemisphere &&
              a.ground_albedo_known == b.ground_albedo_known &&
              a.hemisphere_sky_gain == b.hemisphere_sky_gain &&
@@ -5326,16 +5324,16 @@ void check_campaign_lighting_and_policy() {
                       c1m2_before.night_world_gain &&
                   c1m2_overridden.ambient_color == c1m2_before.ambient_color &&
                   c1m2_overridden.sdr_extra_shadow_lift == .9f &&
-                  c1m2_overridden.sdr_ambient_multiplier == .8333333f &&
-                  !c1m2_overridden.sdr_shadow_lift_enabled,
+                  c1m2_overridden.sdr_ambient_multiplier == 1.4f,
               "c1m2 override altered preserved mission fields or SDR tuning");
       const auto c1m2_sdr =
           mw34::sun::display_ambient(c1m2_overridden, true, false);
       const auto c1m2_hdr =
           mw34::sun::display_ambient(c1m2_overridden, true, true);
-      require(std::abs(c1m2_sdr.ambient - test_override.ambient) < 1e-6f &&
+      require(std::abs(c1m2_sdr.ambient -
+                       (test_override.ambient * 1.2f * 1.4f)) < 1e-6f &&
                   c1m2_hdr.ambient == test_override.ambient &&
-                  c1m2_sdr.sdr_shadow_lift == 0.f,
+                  c1m2_sdr.sdr_shadow_lift == .78f,
               "c1m2 override SDR/HDR ambient scaling mismatched");
     }
 
@@ -5547,24 +5545,26 @@ void check_campaign_lighting_and_policy() {
   const struct {
     std::string_view id;
     float multiplier;
-    float shadow_lift;
   } sdr_missions[] = {
-      {"c1m2", .8333333f, 0.f}, {"c1m3", .8333333f, 0.f}, {"c2m2", 1.4f, .78f},
-      {"c2m4", 1.4f, .78f}, {"c3m5", .8333333f, 0.f}, {"c3m6", .8333333f, 0.f},
-      {"c4m1", .2717f, .78f}, {"c4m2", .1237f, .78f}};
-  for (const auto &[id, multiplier, shadow_lift] : sdr_missions) {
+      {"c1m2", 1.4f}, {"c1m3", 2.4496660f}, {"c2m2", 1.4f}, {"c2m4", 1.4f},
+      {"c3m5", 1.4f}, {"c3m6", 1.4f},       {"c4m1", 1.4f}, {"c4m2", 1.4f}};
+  for (const auto &[id, multiplier] : sdr_missions) {
       const auto mission = resolve_mission_lighting(id);
       const auto authored = mission_sun_settings(base, mission, true, false);
       const auto adjusted = mw34::sun::display_ambient(authored, true, false);
       require(std::abs(adjusted.ambient - authored.ambient * 1.2f * multiplier) < 1e-6f &&
-                  adjusted.sdr_shadow_lift == shadow_lift &&
+                  adjusted.sdr_shadow_lift == .78f &&
                   adjusted.ambient_color == authored.ambient_color &&
                   adjusted.strength == authored.strength,
-              "Night or interior mission did not receive its calibrated SDR ambient");
+              "Night or interior mission did not receive its extra SDR ambient");
       require(mw34::sun::display_ambient(authored, true, true).ambient == authored.ambient &&
                   mw34::sun::display_ambient(authored, false, false).ambient == authored.ambient,
               "Extra SDR ambient reached HDR or lighting-off mode");
   }
+  const auto bridgehead_sdr = mw34::sun::display_ambient(
+      mission_sun_settings(base, resolve_mission_lighting("c1m3"), true, false), true, false);
+  require(std::abs(bridgehead_sdr.ambient - .10f * 1.2f * 11.023497f) < 1e-5f,
+          "Bridgehead lost the SDR fill the owner approved for #551");
   const auto daytime = mission_sun_settings(base, resolve_mission_lighting("c3m1"), true, false);
   require(mw34::sun::display_ambient(daytime, true, false).ambient == daytime.ambient * 1.2f,
           "Extra SDR ambient reached a daytime mission");
