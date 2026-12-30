@@ -366,6 +366,7 @@ add_library(mw3core STATIC
   src/mech3/dedicated_lobby_view.cpp
   src/mech3/dedicated_round.cpp
   src/mech3/dedicated_mech.cpp
+  src/mech3/dedicated_loadout.cpp
   src/mech3/dedicated_damage.cpp
   src/mech3/dedicated_weapons.cpp
   src/mech3/dedicated_opponent.cpp
@@ -549,7 +550,8 @@ if(NOT EMSCRIPTEN)
     src/server/lobby_start.cpp
     src/server/match.cpp
     src/server/round_host.cpp
-    src/server/server_settings.cpp)
+    src/server/server_settings.cpp
+    src/server/stock_variants.cpp)
   target_include_directories(mw3server_core PUBLIC src)
   target_include_directories(mw3server_core SYSTEM PRIVATE third_party/tomlplusplus)
   target_link_libraries(mw3server_core PUBLIC mw3net)
@@ -1104,6 +1106,9 @@ if(NOT EMSCRIPTEN)
       tests/test_control_queue.cpp
       tests/test_dedicated_compare.cpp
       tests/test_dedicated_fight.cpp
+      tests/test_dedicated_loadout.cpp
+      tests/test_dedicated_mechs.cpp
+      tests/test_new_pilots.cpp
       tests/test_dedicated_scoring.cpp
       tests/stepped_world.cpp
       tests/test_round_rules.cpp

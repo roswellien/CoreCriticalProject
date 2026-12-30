@@ -54,6 +54,8 @@ struct NetOptions {
   // Offer (client) or accept (dedicated host) the match protocol with round
   // messages. Off everywhere except development servers and their clients.
   bool dedicated_rounds = false;
+  // Dedicated host: what the pilots may choose from.
+  znet::DedicatedMechRules dedicated_mech_rules;
 };
 constexpr uint16_t kDefaultPort = 27930;
 
@@ -119,6 +121,11 @@ class EnetTransport : public znet::Transport {
   // that it has not been sent yet, reliably and in order.
   void send_new_craters(uint64_t generation, const std::vector<znet::DedicatedCrater>& craters);
 
+  // What this pilot last said it wants to have.
+  znet::DedicatedLoadoutChoice mech_choice(uint32_t pilot_id) const;
+  // To every pilot of the round that has not been told of this mech since its load.
+  void send_place_mech(uint64_t generation, uint8_t place, const znet::DedicatedPlaceMech& mech);
+
   // The lobby before a round: who is ready, and what the pilots shall see of it.
   std::vector<znet::DedicatedLobbyPlayer> lobby_players() const;
   void clear_ready();
@@ -136,6 +143,9 @@ class EnetTransport : public znet::Transport {
   void answer_while_loading_round(int percent) override;
   znet::DedicatedLobbyState lobby_state() const override;
   bool set_ready(bool is_ready) override;
+  void set_mech_choice(const znet::DedicatedLoadout& choice) override;
+  std::optional<znet::DedicatedMechRules> mech_rules() const override;
+  std::optional<znet::DedicatedPlaceMech> place_mech(size_t place) const override;
   uint32_t send_controls(const znet::DedicatedControls& controls) override;
   bool receive_world_state(znet::DedicatedWorldState* out) override;
   bool receive_crater(znet::DedicatedCrater* out) override;

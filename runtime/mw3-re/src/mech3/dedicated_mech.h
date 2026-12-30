@@ -1,5 +1,6 @@
 #pragma once
 #include "gamez/znetwork/dedicated_motion.h"
+#include "mech3/dedicated_mech_choice.h"
 #include "mech3/mech.h"
 
 // A dedicated round's mech, the same on the server and on the pilot's own
@@ -7,8 +8,12 @@
 // did differently would make the two mechs drift apart.
 namespace mech3 {
 
-// Everyone gets the stock Mad Cat so far, in its first configuration.
-constexpr int32_t kDedicatedMechRoster = 9;
+struct Config;
+struct MechData;
+
+// The loadout of a stock variant. Null if the game has none with this number: a
+// player's own and the training's come after them in the same list.
+Config* stock_variant(MechData& data, int32_t variant);
 
 // Puts a new mech into the world at exactly this place, safe from damage.
 void place_dedicated_mech(Mech& mech, const float position[3], float yaw);

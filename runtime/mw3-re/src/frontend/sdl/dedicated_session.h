@@ -129,6 +129,13 @@ class DedicatedSession {
   // Counts what this pilot has been sent of the running round's craters: returns
   // how many it had until now, and takes it that it gets all `count` of them.
   size_t note_craters_sent(void* peer, size_t count);
+  // What this pilot said it wants to have in the next round it gets a place in.
+  void set_mech_choice(void* peer, const znet::DedicatedLoadout& choice);
+  znet::DedicatedLoadoutChoice mech_choice(uint32_t pilot_id) const;
+  // Whether this peer must still be told of the mech that this pilot has in this
+  // place, because it has not been since its load. From now on it counts as told.
+  // Never for a pilot that does not have the place any more.
+  bool note_mech_sent(void* peer, size_t place, uint32_t pilot_id);
   // The connected peers that were sent this generation's load.
   std::vector<void*> round_peers(uint64_t generation) const;
   // Puts an admitted pilot that supports rounds into the running one: into its
@@ -171,6 +178,8 @@ class DedicatedSession {
     bool load_result_owed = false;
     bool has_loaded_round = false;  // its answer to that load
     size_t craters_sent = 0;        // since that load
+    std::array<uint32_t, 2> mechs_sent = {};  // since then: the pilots, by place
+    znet::DedicatedLoadoutChoice mech_choice;
     znet::DedicatedReturnKey return_key = {};  // as claimed; may be worthless
   };
 

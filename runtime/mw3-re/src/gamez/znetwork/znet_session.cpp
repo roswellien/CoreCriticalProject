@@ -236,6 +236,10 @@ bool set_dedicated_ready(bool is_ready) {
   return s.transport->set_ready(is_ready);
 }
 
+void set_dedicated_mech_choice(const DedicatedLoadout& choice) {
+  if (Transport* transport = session().transport) transport->set_mech_choice(choice);
+}
+
 uint32_t send_dedicated_controls(const DedicatedControls& controls) {
   const Session& s = session();
   if (!is_dedicated_session() || !s.transport) return 0;

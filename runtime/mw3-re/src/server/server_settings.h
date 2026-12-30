@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "frontend/sdl/net_enet.h"
+#include "gamez/znetwork/dedicated_loadout.h"
 #include "gamez/znetwork/dedicated_rules.h"
 #include "server/lobby_start.h"
 #include "server/round_host.h"
@@ -28,11 +29,12 @@ struct ServerSettings {
   StartSettings start;
   LoadPatience load_patience;
   znet::DedicatedRules rules;
+  znet::DedicatedMechRules mech_rules;
 
   // What was named and not left at its default.
   bool has_address = false;
   bool has_max_players = false;
-  bool has_round_settings = false;  // anything in [start] or [rules]
+  bool has_round_settings = false;  // anything in [start], [rules] or [mechs]
 };
 
 // Reads a settings file's text. What it does not name keeps its value. Anything

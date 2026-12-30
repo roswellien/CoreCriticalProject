@@ -108,6 +108,12 @@ TEST(round_rules_count_each_death_once) {
   RoundRules both(without_limits());
   run(&both, 100, {{{1, false}, {0, false}}});
   EXPECT(both.board().scores[0].kills == 1 && both.board().scores[1].kills == 1);
+  // Taken out by the server for a new pilot: nobody's kill, but it comes back like any other.
+  RoundRules replaced(without_limits());
+  const Fates taken_out = {{{kNoPlace, false}, {znet::kByServer, true}}};
+  run(&replaced, 300, taken_out);
+  EXPECT(replaced.board().scores[0].kills == 0 && replaced.board().scores[1].suicides == 0);
+  EXPECT(replaced.may_respawn(1));
   // More suicides than kills are not shown.
   RoundRules clumsy(without_limits());
   kill(&clumsy, 0, 0);

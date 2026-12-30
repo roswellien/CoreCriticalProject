@@ -112,6 +112,7 @@ class WorldCheckSupervisor {
   void take_load_results(sdlfe::EnetTransport& transport, std::ostream& out);
   void send_pilot_loads(sdlfe::EnetTransport& transport);
   void announce_active_round(sdlfe::EnetTransport& transport, std::ostream& out);
+  void send_place_mechs(sdlfe::EnetTransport& transport, std::ostream& out);
   void pass_controls_to_world(sdlfe::EnetTransport& transport);
   void send_world_state(sdlfe::EnetTransport& transport);
   void finish_round_at_limit(sdlfe::EnetTransport& transport, std::ostream& out);
@@ -120,9 +121,13 @@ class WorldCheckSupervisor {
 
   bool is_round_running() const;
   bool is_world_stepping() const;
-  // A place's pilot has gone, come back or changed: its mech stops, and its
-  // controls are counted anew.
-  void renew_place(uint32_t previous_pilot_id, uint32_t pilot_id);
+  // A place's pilot has gone or come back: its mech stops, and its controls are
+  // counted anew.
+  void restart_place(uint32_t pilot_id);
+  void give_place_to(uint32_t previous_pilot_id, uint32_t pilot_id,
+                     const znet::DedicatedLoadoutChoice& choice);
+  // Tells a ready world of the places' new pilots that it does not know yet.
+  void pass_new_pilots_to_world();
   // Every end of a started round goes through here: cancels the round and the
   // child, tells the pilots and prints "World <event> <generation> <detail>".
   void end_round(sdlfe::EnetTransport& transport, std::ostream& out, uint64_t generation,
@@ -160,8 +165,10 @@ class WorldCheckSupervisor {
   RoundHost::TimePoint pilot_loads_sent_at_{};
   WorldProcess world_process_;
   PipeCommandReader command_reader_;
-  std::array<uint32_t, 2> world_pilots_ = {};  // the ids the child was started with
   std::array<uint32_t, 2> place_pilots_ = {};  // whose places, and mechs, they are now
+  znet::DedicatedLoadoutChoices place_choices_;   // what they wanted when they got the places
+  std::array<uint32_t, 2> known_pilots_ = {};  // the places' pilots as the world was told
+  std::array<uint32_t, 2> reported_mechs_ = {};  // the pilots whose mechs the operator knows
   std::array<ControlLimiter, 2> control_limiters_;  // of the places
   uint64_t announced_generation_ = 0;  // the last round reported active
   znet::DedicatedScoreboard board_;    // of the running round's world

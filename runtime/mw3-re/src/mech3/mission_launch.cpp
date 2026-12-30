@@ -142,12 +142,12 @@ bool launch_player() {
   const Handle slot = h.game_slot(game);
   // Ours (#1151): a dedicated round has the server's mech, not the pilot's own.
   const bool is_dedicated_launch = g_dedicated_spawn && h.game_type(game) == 3;
-  const int32_t index = is_dedicated_launch ? g_dedicated_spawn->roster
+  const int32_t index = is_dedicated_launch ? g_dedicated_spawn->mech.roster
                                             : static_cast<int32_t>(h.field32(slot, 0x04));
   MechData* data = b.mech_data(index, 1);
   Config* config = nullptr;
   if (!is_dedicated_launch) config = h.config_of(h.field32(slot, 0x08));
-  else if (data) config = mech_data_config(*data, 0);
+  else if (data) config = stock_variant(*data, g_dedicated_spawn->mech.variant);
   Mech* m = mech_new(data, ctl, config, "player");
   g_launched = m;
   if (!m) {

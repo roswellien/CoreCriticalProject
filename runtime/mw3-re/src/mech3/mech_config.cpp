@@ -329,9 +329,9 @@ int32_t section_structure(int32_t mech, int32_t s) {
     default: return 0;
   }
 }
-// A section's most: twice its structure, the head 9.
-int32_t section_most(int32_t mech, int32_t s) { return s == 6 ? 9 : 2 * section_structure(mech, s); }
 }  // namespace
+
+int32_t section_most(int32_t mech, int32_t s) { return s == 6 ? 9 : 2 * section_structure(mech, s); }
 
 // Mech3.exe 1.2 @ 0x004247a0. The head first (up to 9), the rest by each
 // section's share rounded and capped, the rear torsos (3..5) cut to what

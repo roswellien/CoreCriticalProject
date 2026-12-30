@@ -326,7 +326,8 @@ void take_own_state(Mech& mech, const znet::DedicatedMechState& server) {
   if (server.respawns != g_drive.own_respawns) begin_new_life(mech, server);
   const bool is_first = !g_drive.has_condition;
   Mech* killer = destroyer_of(server) == znet::local_id() ? &mech : g_drive.opponent.mech();
-  if (take_dedicated_damage(mech, server, killer) && !is_first) {
+  const bool is_kill = server.destroyed_by != znet::kByServer;
+  if (take_dedicated_damage(mech, server, killer) && !is_first && is_kill) {
     show_kill(server.pilot_id, destroyer_of(server));
   }
   g_drive.correction.compare(server.controls_step, pose_of(server));
@@ -350,10 +351,11 @@ void show_opponent(Mech& own_mech) {
   // done that step.
   const bool is_known = own->controls_step != 0 && own->controls_step < g_drive.step;
   const uint32_t steps_ahead = is_known ? g_drive.step - own->controls_step : 0;
-  const bool is_kill =
+  const bool is_destroyed =
       g_drive.opponent.show(*state, g_drive.world_state.step,
                             static_cast<float>(steps_ahead) / kStepsPerSecond, &own_mech,
                             destroyer_of(*state) == own->pilot_id ? &own_mech : nullptr);
+  const bool is_kill = is_destroyed && state->destroyed_by != znet::kByServer;
   if (is_kill) show_kill(state->pilot_id, destroyer_of(*state));
 }
 
@@ -482,7 +484,7 @@ void dedicated_drive_prepare_launch() {
   const znet::DedicatedMechState* own = own_state();
   if (own == nullptr) return;
   DedicatedSpawn spawn;
-  spawn.roster = kDedicatedMechRoster;
+  spawn.mech = dedicated_mechs().own;
   std::memcpy(spawn.position, own->position.data(), sizeof spawn.position);
   spawn.yaw = yaw_of(own->facing_w, own->facing_y);
   set_dedicated_spawn(spawn);

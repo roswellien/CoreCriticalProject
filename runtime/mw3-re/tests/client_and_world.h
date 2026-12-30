@@ -48,6 +48,7 @@ struct Scenario {
   int delay = 0;
   std::function<bool(int step)> is_lost;  // the answer to this step never gets there
   float duel_distance = 0;  // SteppedWorldStart's
+  mech3::DedicatedMechs mechs;
   // Without rules, a destroyed mech stays destroyed and nothing is counted.
   std::optional<znet::DedicatedRules> rules;
   // Fills in the second pilot's controls for a step, given the state before it.
@@ -59,6 +60,7 @@ struct Scenario {
 struct Comparison {
   Drive drive;
   std::vector<DedicatedWorldState> server;  // after the same steps
+  std::vector<float> server_jet_fuel;  // of the first mech, after the same steps
   std::vector<znet::DedicatedCrater> craters;
   // Back in the lobby: its line about the round, and its score table.
   std::string lobby_line;
@@ -72,6 +74,7 @@ inline Comparison compare(const Scenario& scenario) {
   SteppedWorldStart start;
   start.game_dir = MW3_GAME_DIR;
   start.pilot_ids = {kOwnId, kOtherId};
+  start.mechs = {scenario.mechs.own, scenario.mechs.other};
   start.duel_distance = scenario.duel_distance;
   start.has_rules = scenario.rules.has_value();
   start.rules = scenario.rules.value_or(znet::DedicatedRules{});
@@ -82,6 +85,7 @@ inline Comparison compare(const Scenario& scenario) {
   if (!has_world) return result;
 
   RoundProgram game("dedicated_compare_client");
+  mech3::dedicated_mechs() = scenario.mechs;
   FakeRoundServer& server = game.server;
   server.rules = start.rules;
   server.rules.has_respawn = start.has_rules && start.rules.has_respawn;
@@ -116,6 +120,7 @@ inline Comparison compare(const Scenario& scenario) {
     answer.state.mechs[0].controls_step = static_cast<uint32_t>(step);
     answers.push_back(answer);
     result.server.push_back(answer.state);
+    result.server_jet_fuel.push_back(answer.jet_fuel[0]);
     result.craters.insert(result.craters.end(), answer.new_craters.begin(),
                           answer.new_craters.end());
     // The client takes this in after the present step.
@@ -161,6 +166,7 @@ inline Comparison compare(const Scenario& scenario) {
         result.lobby_scores = game.lobby()->shown_scores;
       });
   game.run();
+  mech3::dedicated_mechs() = {};
   result.drive.controls = server.controls_sent;
   EXPECT(result.drive.own_mech.size() >= static_cast<size_t>(scenario.steps));
   // The last step's end was not seen in the client.

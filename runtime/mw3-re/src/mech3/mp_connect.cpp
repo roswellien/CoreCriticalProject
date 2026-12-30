@@ -8,6 +8,7 @@
 #include "gamez/znetwork/znet_session.h"
 #include "gamez/zutil/zutl_msgdll.h"
 #include "mech3/dedicated_return_file.h"
+#include "mech3/dedicated_round.h"
 #include "upgrades/mods/ia_mods_menu.h"
 #include "upgrades/mods/entry_run.h"
 #include "upgrades/mods/screen_fit.h"
@@ -409,6 +410,7 @@ void ConnectScreen::join() {
   // Ours: a game that stopped during a dedicated round gets its place back.
   const std::string server_address = znet::session().games[static_cast<size_t>(sel)].address;
   const znet::DedicatedReturnKey return_key = load_dedicated_return_key(server_address);
+  dedicated_round_offer_mech();
   if (znet::open_join(g, return_key) < 0) {
     const znet::RefusalReason reason = znet::last_refusal();
     znet::close_session();

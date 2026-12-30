@@ -92,4 +92,9 @@ znet::DedicatedCockpitState ScriptedPilot::read_cockpit() const {
   return mech != nullptr ? mech3::read_dedicated_cockpit(*mech) : znet::DedicatedCockpitState{};
 }
 
+float ScriptedPilot::read_jet_fuel() const {
+  const mech3::Mech* mech = mech3::launched_mech();
+  return mech != nullptr ? mech->jet_fuel : 0.0f;
+}
+
 void forget_player_mech() { mech3::forget_launched_mech(); }
