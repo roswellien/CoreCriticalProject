@@ -589,7 +589,7 @@ public static class PlaytestDiagnostics
         : new { settings.Width, settings.Height, settings.WindowMode, settings.AntiAliasing,
             settings.AnisotropicFiltering, settings.DrawDistance, settings.FogDistance,
             settings.LocalCdAudio, settings.InstantReplay, settings.PerformanceMonitor,
-            settings.RenderThread };
+            settings.RenderThread, settings.NightVisibility };
 
     private static string[] SafeReadLines(string path)
     {

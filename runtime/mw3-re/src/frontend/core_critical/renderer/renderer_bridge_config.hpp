@@ -87,6 +87,9 @@ struct RendererBridgeConfig {
 
   // Missile exhaust (#895): on unless the launch turned it off.
   bool missile_exhaust{true};
+  // Night Visibility (#1283): how much brighter near-black world pixels become;
+  // 1 draws no pass.
+  float night_visibility_gain{1.f};
   // World rain (#997): an optional layer, off unless the launch turns it on
   // (the effects pack); off, the original rain is drawn exactly as before.
   bool world_rain{false};

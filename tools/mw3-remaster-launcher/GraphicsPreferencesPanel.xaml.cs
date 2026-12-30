@@ -16,6 +16,7 @@ public partial class GraphicsPreferencesPanel : UserControl
     private bool _supportsEnhancedExplosions;
     private bool _supportsWorldRain;
     private bool _supportsCanopyDrops;
+    private bool _supportsNightVisibility;
     private bool _hasExplicitRuntimeSupport;
     private string? _runtimeBasePath;
     private string? _runtimeDataRoot;
@@ -28,6 +29,7 @@ public partial class GraphicsPreferencesPanel : UserControl
     public bool SupportsEnhancedExplosions => _supportsEnhancedExplosions;
     public bool SupportsWorldRain => _supportsWorldRain;
     public bool SupportsCanopyDrops => _supportsCanopyDrops;
+    public bool SupportsNightVisibility => _supportsNightVisibility;
 
     public GraphicsPreferencesPanel()
     {
@@ -155,6 +157,8 @@ public partial class GraphicsPreferencesPanel : UserControl
             ChkEnhancedExplosions.IsChecked = settings.EnhancedExplosions;
             ChkWorldRain.IsChecked = settings.WorldRain;
             ChkCanopyDrops.IsChecked = settings.CanopyDrops;
+            Select(ComboNightVisibility,
+                settings.NightVisibility is "low" or "medium" or "high" ? settings.NightVisibility : "off");
             ChkShadows.IsChecked = settings.Shadows;
             ChkShadows.IsEnabled = settings.DynamicLighting;
             ChkWaterDetail.IsChecked = settings.WaterDetail;
@@ -187,7 +191,7 @@ public partial class GraphicsPreferencesPanel : UserControl
             ChkVsync.IsChecked == true, Value(ComboPomQuality), ChkUpscaledCutscenes.IsChecked == true,
             Value(ComboMechNormalMaps), ChkMissileExhaust.IsChecked == true,
             ChkEnhancedExplosions.IsChecked == true, ChkWorldRain.IsChecked == true,
-            ChkCanopyDrops.IsChecked == true);
+            ChkCanopyDrops.IsChecked == true, Value(ComboNightVisibility));
         result.Validate();
         return result;
     }
@@ -197,11 +201,14 @@ public partial class GraphicsPreferencesPanel : UserControl
         var explosions = runtime?.SupportsEnhancedExplosions == true;
         var rain = runtime?.SupportsWorldRain == true;
         var canopy = runtime?.SupportsCanopyDrops == true;
+        var nightVisibility = runtime?.SupportsNightVisibility == true;
         var changed = explosions != _supportsEnhancedExplosions ||
-            rain != _supportsWorldRain || canopy != _supportsCanopyDrops;
+            rain != _supportsWorldRain || canopy != _supportsCanopyDrops ||
+            nightVisibility != _supportsNightVisibility;
         _supportsEnhancedExplosions = explosions;
         _supportsWorldRain = rain;
         _supportsCanopyDrops = canopy;
+        _supportsNightVisibility = nightVisibility;
         UpdateOptionalEffectsUi();
         if (changed) RuntimeSupportChanged?.Invoke(this, EventArgs.Empty);
     }
@@ -209,7 +216,8 @@ public partial class GraphicsPreferencesPanel : UserControl
     private void UpdateOptionalEffectsUi()
     {
         if (ChkEnhancedExplosions == null || ChkWorldRain == null || ChkCanopyDrops == null ||
-            TxtEnhancedExplosionsStatus == null || TxtWorldRainStatus == null || TxtCanopyDropsStatus == null)
+            TxtEnhancedExplosionsStatus == null || TxtWorldRainStatus == null || TxtCanopyDropsStatus == null ||
+            ComboNightVisibility == null || TxtNightVisibilityStatus == null)
             return;
 
         const string unavailableInRuntime =
@@ -217,6 +225,10 @@ public partial class GraphicsPreferencesPanel : UserControl
         ChkEnhancedExplosions.IsEnabled = _supportsEnhancedExplosions;
         TxtEnhancedExplosionsStatus.Visibility = _supportsEnhancedExplosions ? Visibility.Collapsed : Visibility.Visible;
         TxtEnhancedExplosionsStatus.Text = _supportsEnhancedExplosions ? "" : unavailableInRuntime;
+
+        ComboNightVisibility.IsEnabled = _supportsNightVisibility;
+        TxtNightVisibilityStatus.Visibility = _supportsNightVisibility ? Visibility.Collapsed : Visibility.Visible;
+        TxtNightVisibilityStatus.Text = _supportsNightVisibility ? "" : unavailableInRuntime;
 
         ChkWorldRain.IsEnabled = _supportsWorldRain;
         TxtWorldRainStatus.Visibility = _supportsWorldRain ? Visibility.Collapsed : Visibility.Visible;

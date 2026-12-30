@@ -381,6 +381,8 @@ public sealed class NativeGameRunner
         var selectedUiPacks = uiPacks ?? Array.Empty<string>();
         if (settings.MechNormalMaps is not ("off" or "light" or "normal" or "strong" or "ultra"))
             throw new InvalidOperationException("Unknown mech normal map level: " + settings.MechNormalMaps);
+        if (settings.NightVisibility is not ("off" or "low" or "medium" or "high"))
+            throw new InvalidOperationException("Unknown night visibility level: " + settings.NightVisibility);
         return new Mw3RePlanningOptions
         {
             Width = settings.Width,
@@ -433,7 +435,9 @@ public sealed class NativeGameRunner
                 CanopyDrops = settings.CanopyDrops,
                 SupportsCanopyDrops = contract.SupportsCanopyDrops,
                 PerformanceMonitor = settings.PerformanceMonitor,
-                SupportsPerformanceMonitor = contract.SupportsPerformanceMonitor
+                SupportsPerformanceMonitor = contract.SupportsPerformanceMonitor,
+                NightVisibility = settings.NightVisibility,
+                SupportsNightVisibility = contract.SupportsNightVisibility
             }
         };
     }

@@ -4715,6 +4715,8 @@ void check_terrain_tile_indices() {
 #include "ultrawide_checks.inc"
 #include "lens_flare_checks.inc"
 #include "scene_overlap_checks.inc"
+#include "renderer/night_visibility.hpp"
+#include "night_visibility_checks.inc"
 #include "fsr_probe_checks.inc"
 
 void check_hemisphere_colours() {
@@ -8292,7 +8294,7 @@ int main(int argc, char **argv) {
   bool native_wsi = false, quality_check = false, prepared_check = false, material_check = false,
        scene_bindings_check = false, pom_check = false, producer_view_check = false,
        menu_ripple_check = false, lens_flare_check = false, native_sky_check = false;
-  bool scene_overlap_check = false;
+  bool scene_overlap_check = false, night_visibility_check = false;
   sdlfe::CoreCriticalQuality quality;
   for (int i = 1; i < argc; ++i) {
     const std::string_view option(argv[i]);
@@ -8308,6 +8310,8 @@ int main(int argc, char **argv) {
       lens_flare_check = true;
     else if (option == "--scene-overlap")
       scene_overlap_check = true;
+    else if (option == "--night-visibility")
+      night_visibility_check = true;
     else if (option == "--native-sky")
       native_sky_check = true;
     else if (option == "--wsi")
@@ -8340,6 +8344,7 @@ int main(int argc, char **argv) {
         std::fprintf(
             stderr, "usage: mw3ccvulkan_checks [--wsi] "
                     "[--menu-ripple|--lens-flare|--scene-overlap|--native-sky|"
+                    "--night-visibility|"
                     "--prepared|--materials|--scene-bindings|--producer-view|--pom] "
                     "[--quality MODE] [--fsr-probe <sdk folder> <pin file>]\n");
         return 1;
@@ -8466,7 +8471,9 @@ int main(int argc, char **argv) {
       check_lens_flare_policy();
       check_lens_flare_depth();
       check_lens_flare_host(window, backend);
-    } else if (scene_overlap_check)
+    } else if (night_visibility_check)
+      check_night_visibility(window, backend);
+    else if (scene_overlap_check)
       check_scene_overlap(window, backend);
     else if (native_sky_check)
       check_native_sky_unlit(window, backend);

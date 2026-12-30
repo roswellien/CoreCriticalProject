@@ -283,6 +283,7 @@ static class NativeRuntimeLayoutChecks
             CheckMechNormalMapsProjection(root, descriptor);
             CheckMissileExhaustProjection(root, descriptor);
             CheckPerformanceMonitorProjection(root, descriptor);
+            CheckNightVisibilityProjection(root, descriptor);
             CheckOptionalEffectsContractAndProjection(root, descriptor);
             foreach (var hdMovieVersions in new[] { null, new[] { 2 }, new[] { 1 } })
             {
@@ -1319,6 +1320,48 @@ static class NativeRuntimeLayoutChecks
                         .Any(item => item!["feature"]!.GetValue<string>() == "performance_monitor");
                     if (reported != (enabled && !supported))
                         throw new Exception("A missing performance monitor was not reported to the player.");
+                }
+            }
+        }
+        finally { File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(descriptor)); }
+    }
+
+    /// <summary>
+    /// #1283: the saved Night Visibility level reaches a runtime that declares it. An older
+    /// runtime never gets the unknown option, and the launch says why the setting is missing.
+    /// </summary>
+    private static void CheckNightVisibilityProjection(string root, JsonObject descriptor)
+    {
+        var descriptorPath = Path.Combine(root, "runtime.json");
+        try
+        {
+            foreach (var version in new[] { 0, 2, 1 })
+            {
+                var candidate = descriptor.DeepClone().AsObject();
+                if (version == 0) candidate["capabilities"]!.AsObject().Remove("night-visibility");
+                else candidate["capabilities"]!["night-visibility"] = new JsonArray(version);
+                File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(candidate));
+                var contract = Mw3ReRuntimeContract.ReadStructure(root);
+                var supported = version == 1;
+                if (contract.SupportsNightVisibility != supported)
+                    throw new Exception("Night Visibility capability version was not respected.");
+                foreach (var level in new[] { "off", "low", "medium", "high" })
+                {
+                    var settings = new LauncherSettings { NightVisibility = level };
+                    var options = NativeGameRunner.PlanningOptionsForSettings(settings, contract, 800,
+                        Array.Empty<string>(), Array.Empty<string>(), null);
+                    var json = Mw3ReLaunchRequest.Create(contract, options, "D:/Original MW3",
+                        Path.GetFullPath(Path.Combine(root, "..", "night-visibility-data")),
+                        "night-visibility-test");
+                    var plan = RunMw3RePlanner(json);
+                    var argv = plan["argv"]!.AsArray().Select(value => value!.GetValue<string>()).ToList();
+                    var flag = argv.IndexOf("--cc-night-visibility");
+                    if ((flag >= 0) != supported || (supported && argv[flag + 1] != level))
+                        throw new Exception("Night Visibility argv did not follow the setting and runtime.");
+                    var reported = plan["skipped_features"]!.AsArray()
+                        .Any(item => item!["feature"]!.GetValue<string>() == "night_visibility");
+                    if (reported != (level != "off" && !supported))
+                        throw new Exception("A missing Night Visibility setting was not reported to the player.");
                 }
             }
         }
