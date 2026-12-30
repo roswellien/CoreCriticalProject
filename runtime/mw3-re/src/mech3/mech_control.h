@@ -153,6 +153,7 @@ struct PlayerControls : MechControls {
   float hand_pitch = 0;        // where the hand points up or down from level, at the last step
   float led_look[2] = {};      // look_position's answer
   bool mouse_turns_torso() const;
+  bool mouse_turn_unfinished() const;
   void turn_torso_by_mouse(float dt, float key_twist, float key_pitch);
   // The reticle's place with the hand `yaw_lead` and `pitch_lead` from the camera, its pitch `more_pitch` past the
   // step's.

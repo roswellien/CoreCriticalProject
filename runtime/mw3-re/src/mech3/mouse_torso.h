@@ -29,17 +29,16 @@ struct MouseTorsoAxis {
   float camera_step = 0;    // what the camera turned of it in the last step
   float lead = 0;           // the hand's direction from the camera before that turn: the step aims through that camera
   float hand_ahead = 0;     // the hand's direction from the torso before that step's turn
-  float left_low = 0, left_high = 0;  // how far the hand may still go before the torso's limit
 
   // Takes a step and gives the torso's rate. `current` is the rate the controls hold: one that is not the last given
   // was set by something else (a power-down's halt), and what was owed is dropped.
   float step(const MouseTorsoStep& s, float current);
   // A step in which the mouse does not turn the torso (`current` is the rate the controls eased themselves).
   void rest(float current, float camera_follow);
-  // The hand's direction from the camera as drawn `alpha` (0..1) of the way through its last turn, with the mouse's
-  // `motion` since the step.
-  float drawn_lead(float motion, float alpha) const;
-  float motion_taken(float motion) const;  // the part of `motion` short of the torso's limit
+  // The part of the mouse's `motion` since the step that the next step will take, with the room the torso has now.
+  float motion_taken(float motion, float room_low, float room_high) const;
+  // The hand's direction from the camera as drawn `alpha` (0..1) of the way through its last turn, with that part.
+  float drawn_lead(float taken, float alpha) const;
 };
 
 // Where the hand points on the picture, -1..1 of its half size from the middle, x right and y down.

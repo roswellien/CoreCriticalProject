@@ -332,6 +332,12 @@ bool PlayerControls::mouse_turns_torso() const {
   return torso_view && !places && zfix::precise_mouse_on() && mouse_aims();
 }
 
+// Ours (PRECISE MOUSE): the torso still has to finish a stroke made before the view changed.
+bool PlayerControls::mouse_turn_unfinished() const {
+  const bool places = owner && owner->torso && owner->torso->absolute;
+  return !places && zfix::precise_mouse_on() && (mouse_yaw.owed != 0.0f || mouse_pitch.owed != 0.0f);
+}
+
 // Ours (PRECISE MOUSE): twist and pitch for this step. The keys are eased as ever; the mouse's motion is owed to the
 // torso, which turns toward it with the same easing (mouse_torso.h).
 void PlayerControls::turn_torso_by_mouse(float dt, float key_twist, float key_pitch) {
@@ -344,12 +350,14 @@ void PlayerControls::turn_torso_by_mouse(float dt, float key_twist, float key_pi
   pitch_step.key_rate = pitch_key ? key_pitch : 0.0f;
   yaw_step.camera_follow = pitch_step.camera_follow = camera_follow(*owner, dt);
   if (looks_along_torso(*owner)) yaw_step.camera_bob = pitch_step.camera_bob = CockpitCamera::bob_ahead();
-  const float yaw_motion = twist_key ? 0.0f : ax[1].delta(nullptr, m) * kMouseYaw;
-  const float pitch_motion = pitch_key ? 0.0f : ax[2].delta(nullptr, m) * kMousePitch;
+  const bool turns = mouse_turns_torso();  // else only what is left of an earlier stroke
+  const float yaw_motion = !turns || twist_key ? 0.0f : ax[1].delta(nullptr, m) * kMouseYaw;
+  const float pitch_motion = !turns || pitch_key ? 0.0f : ax[2].delta(nullptr, m) * kMousePitch;
   // Centring the torso ends at the first turn asked for; what is left of an earlier stroke is not one.
   const bool centring = owner->torso && owner->torso->centring != 0 && yaw_motion == 0.0f && pitch_motion == 0.0f;
+  if (centring) mouse_yaw.owed = mouse_pitch.owed = 0.0f;
   Torso::Room room;
-  if (!centring && owner->torso && owner->torso->room_to_turn(*owner, &room)) {
+  if (owner->torso && owner->torso->room_to_turn(*owner, &room)) {
     yaw_step.motion = yaw_motion * room.turn_scale, pitch_step.motion = pitch_motion * room.turn_scale;
     yaw_step.room_low = room.yaw_low, yaw_step.room_high = room.yaw_high;
     pitch_step.room_low = room.pitch_low, pitch_step.room_high = room.pitch_high;
@@ -394,9 +402,10 @@ bool PlayerControls::preview_pointer(float* x, float* y, float alpha) const {
   const bool twist_key = held(kTwistLeft) || held(kTwistRight), pitch_key = held(kPitchUp) || held(kPitchDown);
   const float yaw_motion = twist_key ? 0.0f : ax[1].delta(nullptr, &m) * kMouseYaw * room.turn_scale;
   const float pitch_motion = pitch_key ? 0.0f : ax[2].delta(nullptr, &m) * kMousePitch * room.turn_scale;
+  const float yaw_taken = mouse_yaw.motion_taken(yaw_motion, room.yaw_low, room.yaw_high);
+  const float pitch_taken = mouse_pitch.motion_taken(pitch_motion, room.pitch_low, room.pitch_high);
   float place[2];
-  place_reticle(mouse_yaw.drawn_lead(yaw_motion, alpha), mouse_pitch.drawn_lead(pitch_motion, alpha),
-                mouse_pitch.motion_taken(pitch_motion), place);
+  place_reticle(mouse_yaw.drawn_lead(yaw_taken, alpha), mouse_pitch.drawn_lead(pitch_taken, alpha), pitch_taken, place);
   *x = place[0], *y = place[1];
   return true;
 }
@@ -610,7 +619,7 @@ int PlayerControls::update(float dt) {
     // eased at 6/s. The torso keeps that easing, its weight, but turns exactly as far as the mouse, and the reticle
     // shows at once where it will point.
     gyro_unadd();
-    const bool by_mouse = mouse_turns_torso();
+    const bool by_mouse = mouse_turns_torso() || mouse_turn_unfinished();
     const bool exact = zfix::precise_mouse_on() && mouse_aims() && (view == 0 || view == 1 || view == 3);
     // The free look's stick of rates has no turn for the torso, which then eases to a stop.
     const bool exact_places = exact && !by_mouse && view != 1;
@@ -618,7 +627,8 @@ int PlayerControls::update(float dt) {
     const bool vec = !exact && !keys && zfix::mouse_vector_on() && mouse_aims();
     if (by_mouse) {
       turn_torso_by_mouse(dt, tw, p);
-      axis_2c = lp, axis_30 = ly;
+      if (exact) axis_2c = lp, axis_30 = ly;
+      else approach(axis_2c, lp, dt), approach(axis_30, ly, dt);
     } else if (vec) {
       approach_vector(twist, pitch, tw, p, dt);
       approach_vector(axis_2c, axis_30, lp, ly, dt);
@@ -635,7 +645,7 @@ int PlayerControls::update(float dt) {
       mouse_yaw.rest(twist, follow);
       mouse_pitch.rest(pitch, follow);
     }
-    reticle_leads = by_mouse && looks_along_torso(m);
+    reticle_leads = mouse_turns_torso() && looks_along_torso(m);
     gyro_add(dt);
     jj_strafe = strafe;
     jj_forward = ahead;

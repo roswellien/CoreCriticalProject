@@ -22,7 +22,6 @@ float MouseTorsoAxis::step(const MouseTorsoStep& s, float current) {
   if (std::fabs(s.key_rate - keyed) < kKeySnap) keyed = s.key_rate;
 
   owed = std::clamp(owed + s.motion, s.room_low, s.room_high);
-  left_low = s.room_low - owed, left_high = s.room_high - owed;
   hand_ahead = owed;
   lead = owed + camera_behind;
   const bool finishes = s.motion == 0.0f && std::fabs(owed) < kTurnDone;
@@ -40,16 +39,18 @@ float MouseTorsoAxis::step(const MouseTorsoStep& s, float current) {
 
 void MouseTorsoAxis::rest(float current, float camera_follow) {
   keyed = rate = current;
-  owed = hand_ahead = left_low = left_high = 0.0f;
+  owed = hand_ahead = 0.0f;
   lead = camera_behind;
   camera_step = camera_behind * camera_follow;
   camera_behind -= camera_step;
 }
 
-float MouseTorsoAxis::motion_taken(float motion) const { return std::clamp(motion, left_low, left_high); }
+float MouseTorsoAxis::motion_taken(float motion, float room_low, float room_high) const {
+  return std::clamp(owed + motion, room_low, room_high) - owed;
+}
 
-float MouseTorsoAxis::drawn_lead(float motion, float alpha) const {
-  return lead + motion_taken(motion) - camera_step * alpha;
+float MouseTorsoAxis::drawn_lead(float taken, float alpha) const {
+  return lead + taken - camera_step * alpha;
 }
 
 void reticle_place(const ReticleLead& lead, float out[2]) {

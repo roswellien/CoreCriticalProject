@@ -823,6 +823,7 @@ on the probes' path; a stick's twist and a held twist key eased with the
 switch on), `precise_mouse_torso_keeps_the_original_easing`,
 `precise_mouse_reticle_points_where_the_hand_does`,
 `precise_mouse_drops_motion_past_the_torso_limit`,
+`precise_mouse_stroke_finishes_after_the_view_changes`,
 `precise_mouse_with_keys_and_a_halt`, `precise_mouse_reticle_place_on_the_picture`, `options_mouse_sensitivity_slider_headless` (the row
 on at first, under WIDE MENUS, taken and saved by ACCEPT as
 `precise_mouse=0`), `options_our_records_take_the_dialogs_font` (its record

@@ -1596,9 +1596,50 @@ TEST(precise_mouse_drops_motion_past_the_torso_limit) {
   };
   for (int i = 0; i < 60; ++i) turn(0.1f);
   EXPECT(yaw <= kLimit + 1e-5f && yaw > kLimit - 1e-3f);
-  EXPECT(axis.motion_taken(1.0f) < 1e-3f);  // nor is it drawn
+  EXPECT(axis.motion_taken(1.0f, -kLimit - yaw, kLimit - yaw) < 1e-3f);  // nor is it drawn
   turn(-0.1f);
   EXPECT(axis.rate < 0.0f);
+}
+
+// A stroke made just before the free look or the pointer is finished to its end.
+TEST(precise_mouse_stroke_finishes_after_the_view_changes) {
+  static mech3::Mech m;
+  static mech3::Torso torso;
+  static mech3::PlayerControls c;
+  static mech3::MechDfn limits(0, nullptr);
+  m = mech3::Mech{}, torso = mech3::Torso{}, c = mech3::PlayerControls{};
+  const float most = 1.0f;
+  std::memcpy(limits.raw + 0x174, &most, sizeof most);
+  const auto saved_calls = mech3::update_calls();
+  const auto saved_controls = mech3::controls_calls();
+  const mech3::AxisTable saved_axes = mech3::axis_table();
+  const zfix::Options saved_options = zfix::options();
+  zfix::options().fixed = zfix::options().precise_mouse = true;
+  mech3::update_calls().dfn = [](mech3::Mech&) -> const mech3::MechDfn* { return &limits; };
+  mech3::axis_table().axes[1] = {9, 1.0f, 0, 0}, mech3::axis_table().axes[2] = {10, 1.0f, 0, 0};
+  auto& k = mech3::controls_calls();
+  k.command = [](int) { return 0u; };
+  k.joy_present = [] { return false; };
+  static zin::MouseInfo motion;
+  k.mouse_info = [] { return static_cast<const void*>(&motion); };
+  torso.mode = 1;  // the player's
+  m.torso = &torso, m.controls = &c, c.owner = &m;
+  for (const int32_t next_view : {1, 2}) {
+    torso.yaw = 0.0f, c.view = 0, c.twist = 0.0f, c.forget_mouse_turn();
+    motion = zin::MouseInfo{};
+    motion.fdx = -0.4f;
+    for (int i = 0; i < 90; ++i) {
+      c.update(kStep);
+      torso.yaw += c.twist * kStep;  // the torso's steer
+      motion.fdx = 0.0f, c.view = next_view;
+    }
+    std::printf("  view %d: torso %.5f of %.5f\n", next_view, torso.yaw, 0.4f * 0.26f);
+    EXPECT(std::fabs(torso.yaw - 0.4f * 0.26f) < 1e-4f && c.twist == 0.0f);
+  }
+  zfix::options() = saved_options;
+  mech3::axis_table() = saved_axes;
+  mech3::controls_calls() = saved_controls;
+  mech3::update_calls() = saved_calls;
 }
 
 // A held key adds its own eased rate; a rate set by something else (a power-down) drops what was owed.

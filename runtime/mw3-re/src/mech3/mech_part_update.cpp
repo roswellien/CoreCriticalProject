@@ -719,7 +719,7 @@ void Torso::shake_q(float out[4]) const {
 }
 
 bool Torso::room_to_turn(Mech& m, Room* room) const {
-  if (mode != 1 || absolute || view_aim || !m.takes_torso_input()) return false;
+  if (mode != 1 || absolute || !m.takes_torso_input()) return false;
   const MechDfn* d = mech_def(m);  // the torso's limits (max_yaw and the rest end each update as the look's)
   const float most_yaw = d->get<float>(0x174), most_up = d->get<float>(0x178), most_down = d->get<float>(0x17c);
   room->turn_scale = slow_turn(m) ? kSlow : 1.0f;

@@ -270,7 +270,7 @@ class Torso : public MechPart {
     float yaw_low = 0, yaw_high = 0;   // radians, as it turns
     float pitch_low = 0, pitch_high = 0;
   };
-  // False while steer does not take the inputs as rates (the AI's aim, the absolute inputs, the free look, or a mech
+  // False while steer does not take the inputs as rates (the AI's aim, the absolute inputs, or a mech
   // that is shut down, dead, down or falling: Mech::takes_torso_input).
   bool room_to_turn(Mech& m, Room* room) const;
   void hold_view(bool on);               // 0x00464c90: on, the view (+0xa4) taken from the turn, the look zeroed
