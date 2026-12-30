@@ -141,6 +141,9 @@ struct CoreCriticalAssets {
   bool canopy_drops = false;
   bool effect_lights = false, fixture_lights = false, mech_headlights = false;
   std::string effect_light_catalog, stock_headlights, headlight_bindings;
+  // Ours (#1262): the frame rate panel over the presented picture, off unless a
+  // launcher passes --cc-performance-monitor 1.
+  bool performance_monitor_explicit = false, performance_monitor = false;
   bool vsync_explicit = false, vsync = true;
   // vsync and vsync_explicit are intentionally excluded from empty() because plain SDL
   // supports vertical synchronization without requiring a Core Critical Vulkan backend.
@@ -153,6 +156,7 @@ struct CoreCriticalAssets {
            hemisphere_sky_gain == 1.f && hemisphere_ground_gain == 1.f &&
            !sun_shadows_explicit && !dynamic_lighting_explicit && !water_detail_explicit &&
            !cloud_detail_explicit && !missile_exhaust_explicit && !world_rain_explicit &&
+           !performance_monitor_explicit &&
            enhanced_explosions_catalog.empty() && blast_sheets.empty() && !effect_lights && !fixture_lights &&
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&

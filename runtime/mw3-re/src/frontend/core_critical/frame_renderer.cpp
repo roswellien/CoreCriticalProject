@@ -5926,6 +5926,7 @@ private:
   int held_width_{}, held_height_{};
   int32_t present_window_width_{}, present_window_height_{};
   bool window_bound_{}, presented_{}, reported_resident_{}, reset_pending_{};
+  bool window_was_hidden_{};
   const bool cpu_profile_ = cpu_profile_requested();
   mw34::timing::ProducerResourceTiming producer_resource_timing_{};
   std::uint64_t render_ticks_{}, transport_ticks_{};
@@ -6050,6 +6051,8 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   // above stays verbatim: stage_mw3_re_runtime.py detects the vsync capability
   // from it.
   if (assets.benchmark_run) config.vsync = false;
+  // A benchmark compares the presented pixels and must not pay for the monitor.
+  config.performance_monitor = assets.performance_monitor && !assets.benchmark_run;
   config.require_immediate_present = assets.benchmark_run != nullptr;
   config.strict_swapchain_readback = assets.benchmark_run && assets.benchmark_run->strict();
 #ifndef MW3_PACKAGE_BUILD

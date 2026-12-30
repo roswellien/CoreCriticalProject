@@ -282,6 +282,7 @@ static class NativeRuntimeLayoutChecks
             CheckVsyncProjection(root, descriptor);
             CheckMechNormalMapsProjection(root, descriptor);
             CheckMissileExhaustProjection(root, descriptor);
+            CheckPerformanceMonitorProjection(root, descriptor);
             CheckOptionalEffectsContractAndProjection(root, descriptor);
             foreach (var hdMovieVersions in new[] { null, new[] { 2 }, new[] { 1 } })
             {
@@ -1273,6 +1274,51 @@ static class NativeRuntimeLayoutChecks
                     if (argv.Contains("--cc-missile-exhaust") != supported ||
                         (supported && argv[argv.IndexOf("--cc-missile-exhaust") + 1] != expectedValue))
                         throw new Exception("Missile exhaust argv did not respect the setting and installed runtime.");
+                }
+            }
+        }
+        finally { File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(descriptor)); }
+    }
+
+    /// <summary>
+    /// #1262: "Show performance monitor in game" reaches --cc-performance-monitor when the runtime
+    /// declares performance-monitor v1. An older runtime gets no flag, because it would refuse the
+    /// unknown option, and the launch says why the monitor is missing.
+    /// </summary>
+    private static void CheckPerformanceMonitorProjection(string root, JsonObject descriptor)
+    {
+        var descriptorPath = Path.Combine(root, "runtime.json");
+        try
+        {
+            if (new LauncherSettings().PerformanceMonitor)
+                throw new Exception("The performance monitor must be off by default.");
+            foreach (var version in new[] { 0, 2, 1 })
+            {
+                var candidate = descriptor.DeepClone().AsObject();
+                if (version == 0) candidate["capabilities"]!.AsObject().Remove("performance-monitor");
+                else candidate["capabilities"]!["performance-monitor"] = new JsonArray(version);
+                File.WriteAllText(descriptorPath, GameRunner.SerializeLaunchProfile(candidate));
+                var contract = Mw3ReRuntimeContract.ReadStructure(root);
+                var supported = version == 1;
+                if (contract.SupportsPerformanceMonitor != supported)
+                    throw new Exception("Performance monitor capability version was not respected.");
+                foreach (var enabled in new[] { true, false })
+                {
+                    var settings = new LauncherSettings { PerformanceMonitor = enabled };
+                    var options = NativeGameRunner.PlanningOptionsForSettings(settings, contract, 800,
+                        Array.Empty<string>(), Array.Empty<string>(), null);
+                    var json = Mw3ReLaunchRequest.Create(contract, options, "D:/Original MW3",
+                        Path.GetFullPath(Path.Combine(root, "..", "performance-monitor-data")),
+                        "performance-monitor-test");
+                    var plan = RunMw3RePlanner(json);
+                    var argv = plan["argv"]!.AsArray().Select(value => value!.GetValue<string>()).ToList();
+                    var flag = argv.IndexOf("--cc-performance-monitor");
+                    if ((flag >= 0) != supported || (supported && argv[flag + 1] != (enabled ? "1" : "0")))
+                        throw new Exception("Performance monitor argv did not follow the setting and runtime.");
+                    var reported = plan["skipped_features"]!.AsArray()
+                        .Any(item => item!["feature"]!.GetValue<string>() == "performance_monitor");
+                    if (reported != (enabled && !supported))
+                        throw new Exception("A missing performance monitor was not reported to the player.");
                 }
             }
         }

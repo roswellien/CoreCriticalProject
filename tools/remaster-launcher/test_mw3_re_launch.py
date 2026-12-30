@@ -1499,6 +1499,28 @@ class NativePreviewPlanTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "must be Boolean"):
                 self.plan(self.request(missile_exhaust=bad))
 
+    def test_performance_monitor_choice_needs_a_runtime_that_has_it(self):
+        # #1262: a runtime without the monitor would refuse the flag, so it gets a reason instead.
+        def skipped(result):
+            return [item["feature"] for item in result["skipped_features"]]
+
+        for chosen, expected in ((True, "1"), (False, "0")):
+            with self.subTest(chosen=chosen):
+                result = self.plan(self.request(performance_monitor=chosen,
+                                                supports_performance_monitor=True))
+                argv = result["argv"]
+                self.assertEqual(argv[argv.index("--cc-performance-monitor") + 1], expected)
+                self.assertNotIn("performance_monitor", skipped(result))
+        older = self.plan(self.request(performance_monitor=True))
+        self.assertNotIn("--cc-performance-monitor", older["argv"])
+        self.assertIn("performance_monitor", skipped(older))
+        self.assertNotIn("--cc-performance-monitor", self.plan(self.request())["argv"])
+        for field in ("performance_monitor", "supports_performance_monitor"):
+            for bad in (1, "true", None):
+                with (self.subTest(field=field, bad=bad),
+                      self.assertRaisesRegex(ValueError, "must be Boolean")):
+                    self.plan(self.request(**{field: bad}))
+
     def test_surface_detail_does_not_relax_the_pom_lighting_requirement(self):
         request = self.request(water_detail=True)
         request["lighting"] = "flat"
