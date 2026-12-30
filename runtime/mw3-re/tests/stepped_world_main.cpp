@@ -106,9 +106,14 @@ int main() {
   config.game_dir = std::filesystem::u8path(start.game_dir);
   config.scratch_dir = std::filesystem::u8path(start.scratch_dir);
   config.pilot_ids = {start.pilot_ids[0], start.pilot_ids[1]};
-  config.stock_mechs = start.mechs;
+  config.wishes = znet::DedicatedMechWishes{};
+  for (size_t i = 0; i < start.mechs.size(); ++i) config.wishes->choices[i] = start.mechs[i];
   mw3server::RoundWorld world;
   if (world.load(config) != mw3server::WorldResult::kOk) return 1;
+  // Not the replacement for a mech that has a fault.
+  for (const mw3server::SpawnedPilot& pilot : world.pilots()) {
+    if (!pilot.is_own_choice) return 1;
+  }
   if (start.duel_distance > 0) begin_duel(&world, start.duel_distance);
 
   SteppedWorldAnswer answer;

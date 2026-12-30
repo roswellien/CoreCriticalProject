@@ -6,6 +6,7 @@
 
 #include "mech3/controls_menu.h"
 #include "mech3/dedicated_lobby_view.h"
+#include "mech3/dedicated_start_display.h"
 #include "mech3/menu_widgets.h"
 #include "mech3/mp_connect.h"
 #include "mech3/mp_stock.h"
@@ -204,11 +205,12 @@ class LobbyScreen : public MenuScreen {
   Handle pilot = 0;                  // +0x15058
   CopyLine internet_line, lan_line;  // ours (piece 9c)
   float reach_timer = 0;
-  // Ours: the start of a dedicated server's round (dedicated_lobby_view.h).
+  // Ours: a dedicated server's lobby.
   void update_dedicated_start(float dt);
   void hide_dedicated_start();
-  ztwod::Text start_line, start_warning;  // one at a time
-  uint32_t warned_second = 0;             // the last one that had its sound, 0 none
+  void open_dedicated_mech_lab();
+  DedicatedStartDisplay round_start;
+  ztwod::Text own_mech_line;
   std::vector<std::string> shown_scores;  // ours: SCORES_LIST's lines as last filled (the tests)
 
  private:

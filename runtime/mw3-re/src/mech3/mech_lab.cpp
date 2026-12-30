@@ -3,6 +3,7 @@
 // between mech_data.cpp and mech_map.cpp (0x00448830..0x004561ff).
 #include "mech3/app.h"
 #include "mech3/app_states.h"
+#include "mech3/dedicated_mech_lab.h"
 #include "mech3/lab_screen.h"
 
 #include <cstdio>
@@ -69,6 +70,10 @@ void LabState::leave() {
 // is never set, so the lab never leaves by its update.
 bool LabState::update() {
   Engine& en = e();
+  if (dedicated_lab_must_close()) {  // ours: a dedicated server's round begins
+    close();
+    return false;
+  }
   en.input_poll(0);
   if (!a().fullscreen() && (a().input_mode_ & 0xc) == 8) {
     int32_t x = 0, y = 0;
@@ -117,6 +122,13 @@ bool LabState::update() {
     }
   }
   return result_ != 0;
+}
+
+// Ours: ACCEPT's way out (0x0044ce30): the shown slot's mech back out of the store first.
+void LabState::close() {
+  Engine& en = e();
+  en.lab_store_remove(store_, en.lab_slot_mech(en.lab_slot(pilot_, slot_)));
+  accept();
 }
 
 // Mech3.exe 1.2 @ 0x00448870: the slots' +0x0c cleared, then back to the
@@ -206,6 +218,7 @@ void LabState::draw(float dt) {
     en.video_lock();
   }
   en.vcall(lab_screen_, 0x00, {zgame::bits(dt)});
+  draw_dedicated_lab_start(dt);  // ours
   if (world_) en.video_end_3d();
   else en.video_unlock();
 }

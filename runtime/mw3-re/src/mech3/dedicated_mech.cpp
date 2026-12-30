@@ -21,11 +21,6 @@ MechAnim* playing_gait(const Mech& mech) {
 }
 }  // namespace
 
-DedicatedMechs& dedicated_mechs() {
-  static DedicatedMechs mechs;
-  return mechs;
-}
-
 Config* stock_variant(MechData& data, int32_t variant) {
   if (variant < 0) return nullptr;
   Config* config = mech_data_config(data, variant);

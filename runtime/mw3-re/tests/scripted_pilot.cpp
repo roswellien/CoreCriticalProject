@@ -4,6 +4,7 @@
 #include "mech3/dedicated_mech.h"
 #include "mech3/mech.h"
 #include "mech3/mech_control.h"
+#include "mech3/mech_data.h"
 #include "mech3/mech_net.h"
 #include "mech3/mech_parts.h"
 #include "mech3/mission_launch.h"
@@ -77,6 +78,16 @@ bool ScriptedPilot::read_mech(znet::DedicatedMechState* out) const {
   *out = mech3::read_dedicated_state(*mech);
   mech3::read_dedicated_damage(*mech, out);
   return mech3::net_calls().position(*mech, out->position.data());
+}
+
+int32_t ScriptedPilot::read_roster() const {
+  const mech3::Mech* mech = mech3::launched_mech();
+  return mech != nullptr ? mech->pilot->roster : -1;
+}
+
+int32_t ScriptedPilot::read_other_roster(uint32_t pilot_id) const {
+  const mech3::NetMech* mech = mech3::net_mech(pilot_id);
+  return mech != nullptr ? mech->pilot->roster : -1;
 }
 
 bool ScriptedPilot::read_other_mech(uint32_t pilot_id, znet::DedicatedMechState* out) const {

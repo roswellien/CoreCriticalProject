@@ -2,6 +2,7 @@
 // its own controls, the page and slot switches. Original file unknown
 // (0x00448830..0x004561ff, between mech_data.cpp and mech_map.cpp).
 #include "mech3/lab_screen.h"
+#include "mech3/dedicated_mech_lab.h"
 
 #include <algorithm>
 #include <cmath>
@@ -32,6 +33,13 @@ int32_t g_none = -1;  // the tabs' and mech buttons' id until bound
 
 // Mech3.exe 1.2 @ 0x00484670: a mech's name from Mech3Msg.dll, "notmech"
 // out of range; CString::Format's "%s" gives "(null)" for none.
+// Ours (#1151): a dedicated server can allow only some of the variants.
+bool is_offered_by_server(Engine& e, Handle config) {
+  if (!dedicated_lab_is_open()) return true;
+  const Config* variant = e.lab_config_of(config);
+  return variant && dedicated_lab_offers(*variant);
+}
+
 std::string display_name(Engine& e, int32_t mech) {
   if (const char* t = mech_title(mech)) return t;  // ours: a mod's row
   if (mech < 0 || mech >= 19) return "notmech";
@@ -437,6 +445,7 @@ void LabConfigList::fill() {
   const Handle cur = e.lab_slot_cfg(slot);
   for (Handle c : e.lab_list_configs(list)) {
     if (!c || e.lab_config_byte(c, 0x1e) || (lab.flag_ && e.lab_config_byte(c, 0x1c))) continue;
+    if (!is_offered_by_server(e, c)) continue;
     std::string text = e.lab_config_name(c);
     if (!e.lab_store_full(store) && !e.lab_store_has_config(store, mech, cur, c)) {
       const char* m = e.message(0x23e);
@@ -2442,6 +2451,11 @@ void LabScreen::switch_page(int32_t p) {
   Engine& e = engine();
   LabState& lab = states().lab;
   if (p == 6) {
+    const std::string fault = accept_in_dedicated_lab();  // ours; empty in any other game
+    if (!fault.empty()) {
+      message.set_text("%s", fault.c_str());
+      return;
+    }
     const int32_t mech = e.lab_slot_mech(e.lab_slot(lab.pilot_, lab.slot_));
     e.lab_store_remove(lab.store_, mech);
     lab.accept();
@@ -2579,6 +2593,7 @@ void LabScreen::default_config(Handle slot, Handle store) {
   for (size_t i = 0; i < list.size() && !done; ++i) {
     const Handle c = list[i];
     if (!c || e.lab_config_byte(c, 0x1e) || (lab.flag_ && e.lab_config_byte(c, 0x1c))) continue;
+    if (!is_offered_by_server(e, c)) continue;
     if (!e.lab_store_has_config(store, mech, 0, c)) continue;
     e.lab_slot_set_config(slot, c, store);
     done = e.lab_slot_cfg(slot);

@@ -37,6 +37,9 @@ struct ScriptedPilot {
   float read_jet_fuel() const;
   // The other pilot's mech, by its owner. False when there is none.
   bool read_other_mech(uint32_t pilot_id, znet::DedicatedMechState* out) const;
+  // Which chassis they have, -1 without a mech.
+  int32_t read_roster() const;
+  int32_t read_other_roster(uint32_t pilot_id) const;
   // How often the game has said that a mech was destroyed, since this one began.
   int count_kill_lines() const;
 };

@@ -50,7 +50,8 @@ enum Kind : uint8_t {
   kDedicatedLoadProgress = 26, // pilot -> dedicated host: percent u8
   kDedicatedPilotLoads = 27,   // dedicated host -> the round's pilots: write_pilot_loads()
   // About the lobby, so without a generation:
-  kDedicatedReady = 28,        // client -> dedicated host: [28, version=1, ready u8]
+  // client -> dedicated host: [28, version=1, DedicatedLobbyActivity u8]
+  kDedicatedReady = 28,
   kDedicatedLobbyState = 29,   // dedicated host -> clients: [29, version=1], write_lobby_state()
   kDedicatedMechChoice = 30,   // client -> dedicated host: [30, version=1], write_loadout()
   // About the round: [31, version=1, generation u64, place u8], write_place_mech()
@@ -367,6 +368,7 @@ struct EnetTransport::Impl {
   void on_mech_rules(const uint8_t* d, size_t n);
   void on_place_mech(const uint8_t* d, size_t n);
   void send_mech_choice();
+  bool send_activity(znet::DedicatedLobbyActivity activity);
   void send_round_load_to(ENetPeer* peer);
   void send_round_state(uint64_t generation, uint8_t state, znet::DedicatedRoundEnd reason,
                         const znet::DedicatedFinalScores& final_scores);
@@ -1147,14 +1149,24 @@ znet::DedicatedLobbyState EnetTransport::lobby_state() const {
 }
 
 bool EnetTransport::set_ready(bool is_ready) {
-  Impl& m = *impl_;
+  using Activity = znet::DedicatedLobbyActivity;
+  return impl_->send_activity(is_ready ? Activity::kReady : Activity::kNotReady);
+}
+
+bool EnetTransport::set_in_mech_lab(bool is_there) {
+  using Activity = znet::DedicatedLobbyActivity;
+  return impl_->send_activity(is_there ? Activity::kInMechLab : Activity::kNotReady);
+}
+
+bool EnetTransport::Impl::send_activity(znet::DedicatedLobbyActivity activity) {
+  Impl& m = *this;
   const bool agreed = m.match_availability.supported_protocol == kDedicatedRoundProtocolVersion;
   const znet::DedicatedRoundPhase phase = m.rounds.status.phase;
   const bool is_in_round = phase == znet::DedicatedRoundPhase::kLoading ||
                            phase == znet::DedicatedRoundPhase::kActive;
   if (!m.is_dedicated_client() || !m.to_host || !agreed || is_in_round) return false;
   Writer w;
-  w.u8(kDedicatedReady), w.u8(kRoundMessageVersion), w.u8(is_ready ? 1 : 0);
+  w.u8(kDedicatedReady), w.u8(kRoundMessageVersion), w.u8(static_cast<uint8_t>(activity));
   m.put(m.to_host, 0, w.b);
   enet_host_flush(m.host);
   return true;
@@ -1557,8 +1569,9 @@ void EnetTransport::Impl::on_dedicated_host_frame(ENetPeer* from, uint8_t channe
   if (kind == kDedicatedLoadResult) on_load_result(from, d, n);
   if (kind == kDedicatedLoadProgress) on_load_progress(from, d, n);
   if (kind == kDedicatedReady) {
-    const bool is_valid = n == kReadyBytes && d[1] == kRoundMessageVersion && d[2] <= 1;
-    if (is_valid) dedicated.set_ready(from, d[2] == 1);
+    const bool is_valid =
+        n == kReadyBytes && d[1] == kRoundMessageVersion && znet::is_known_activity(d[2]);
+    if (is_valid) dedicated.set_activity(from, static_cast<znet::DedicatedLobbyActivity>(d[2]));
   }
   if (kind == kDedicatedMechChoice && o.dedicated_rounds) {
     // Only its form is checked here. The world knows whether there can be such a mech.

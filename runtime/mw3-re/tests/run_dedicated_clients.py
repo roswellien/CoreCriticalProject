@@ -5,7 +5,7 @@ Run by hand, not by CTest: it needs the player's own game files, a GPU and a
 build with MW3_DEDICATED_WORLD_DEV=ON. The clients are hidden and are driven
 through their real menus by mw3's scripting options.
 
-    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJKLMNO]
+    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJKLMNOP]
         [--default-client MW3_EXE]   (run F: a build without the option)
 
 A two rounds              B a client dies while loading   C a client dies while active
@@ -16,6 +16,7 @@ K the two shoot at each other
 L two matches to a kill limit, against a scripted pilot  M a match of five minutes, with several lives
 N three rounds that the start timer begins, without an operator
 O a round that both pilots start early with READY
+P both choose a mech in the MechLab; the timer then takes one of them out of it
 """
 
 from __future__ import annotations
@@ -62,6 +63,7 @@ FRAMES_LIMIT = 12000  # about 400 seconds: a client never outlives a broken run 
 MULTIPLAYER, ACCEPT, NET_NAME = "132,285", "470,320", "110,56"
 FIRST_GAME, JOIN = "100,143", "240,406"
 READY = "514,446"
+MECHLAB, LAB_CHASSIS, LAB_ACCEPT = "329,440", "470,{}", "595,460"
 THROTTLE_UP = "0xc8"  # the arrow key, by its DirectInput number
 TURN_LEFT, TURN_RIGHT, FIRE = "0xcb", "0xcd", "0x39"
 WHOLE_MECH = 19 * 255  # its sections' armour and structure
@@ -374,6 +376,37 @@ def run_round_by_ready(setup: Setup) -> str:
         # Each round takes READY back, so the next one has the whole time again.
         server.expect(rf"^Lobby Timer {timer_s}$", 15)
         return played
+
+
+def choose_in_lab(row_y: int, lab_again: bool) -> list[str]:
+    """Clicks counted from the frame in which both players are in the lobby."""
+    args = ["--verbose", "--click-players", f"{MECHLAB}@30/2",
+            "--click-players", f"{LAB_CHASSIS.format(row_y)}@150/2",
+            "--click-players", f"{LAB_ACCEPT}@210/2"]  # fmt: skip
+    if lab_again:
+        args += ["--click-players", f"{MECHLAB}@300/2"]
+    return args
+
+
+def run_mechs_from_the_lab(setup: Setup) -> str:
+    timer_s = 25
+    with (
+        setup.server_with_timer(timer_s) as server,
+        setup.joining_client("test", *choose_in_lab(93, lab_again=False)) as one,
+        setup.joining_client("best", *choose_in_lab(145, lab_again=True)) as two,
+    ):
+        server.expect(rf"^Lobby Timer {timer_s}$", JOIN_S)
+        chosen = [
+            client.expect(r"lobby back from the lab, mech (\d+)", timer_s).group(1)
+            for client in (one, two)
+        ]
+        assert chosen[0] != chosen[1], f"both have mech {chosen[0]}"
+        # The second one is in the lab again when the round begins, and changes nothing there.
+        two.expect(r"state Lab State", timer_s)
+        played = play_round(server, [one, two], by_timer=True)
+        last = re.findall(r"lobby back from the lab, mech (\d+)", two.whole_log())
+        assert last == [chosen[1]] * 2, f"the lab closed with mechs {last}"
+        return f"mechs {chosen[0]} and {chosen[1]}; {played}"
 
 
 def run_rounds_by_timer(setup: Setup) -> str:
@@ -715,7 +748,7 @@ def main() -> int:
     parser.add_argument("build", type=Path)
     parser.add_argument("game", type=Path)
     parser.add_argument("work", type=Path)
-    parser.add_argument("--runs", default="ABCDEGHIJKLMNO")
+    parser.add_argument("--runs", default="ABCDEGHIJKLMNOP")
     parser.add_argument("--default-client", type=Path)
     options = parser.parse_args()
     if "F" in options.runs and not options.default_client:
@@ -737,6 +770,7 @@ def main() -> int:
         "M": run_match_on_time,
         "N": run_rounds_by_timer,
         "O": run_round_by_ready,
+        "P": run_mechs_from_the_lab,
     }
     failed = False
     # Three at a time: each run has its own port and folders, and the load

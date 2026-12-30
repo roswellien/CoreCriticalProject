@@ -1,4 +1,5 @@
 #include "mech3/mp_lobby.h"
+#include "mech3/dedicated_mech_lab.h"
 #include "mech3/dedicated_round.h"
 #include "mech3/dedicated_score.h"
 #include "mech3/fixed_step.h"
@@ -52,12 +53,15 @@ DedicatedStatusState g_dedicated_status;
 // Where a dedicated round's start is shown, in the 640x480 screen: under the chat,
 // in the place of the team chat's box, which such a lobby hides.
 constexpr int32_t kStartTextX = 207, kStartTextY = 374;
-constexpr int32_t kWarningHeight = 26, kWarningWeight = 700;
-constexpr uint32_t kWarningColor = 0x1e28ff;  // red, as 0xBBGGRR
+// The pilot's own mech, under that.
+constexpr int32_t kOwnMechTextY = 402;
 
 std::string dedicated_status_text() {
   const std::string round_line = dedicated_round_lobby_line();
-  if (!round_line.empty()) return round_line;
+  if (!round_line.empty()) {
+    const std::string mech_line = dedicated_replacement_text();
+    return mech_line.empty() ? round_line : round_line + " " + mech_line;
+  }
   const znet::MatchAvailability avail = znet::dedicated_match_availability();
   if (!avail.answered) {
     return "Lobby only. Status unknown.";
@@ -140,7 +144,11 @@ void add_dedicated_player(uint32_t id, uint32_t, bool, const char* name, void*) 
   p->id = id, p->team = 0, p->host = 0, p->name = name ? name : "";
   constexpr int32_t kReady = 3;  // as in a player-hosted game's data
   p->skin = 0;
-  p->state = is_dedicated_pilot_ready(znet::dedicated_lobby_state(), id) ? kReady : 0;
+  p->state = 0;
+  constexpr int32_t kInMechLab = 1;
+  const znet::DedicatedLobbyState lobby = znet::dedicated_lobby_state();
+  if (is_dedicated_pilot_ready(lobby, id)) p->state = kReady;
+  else if (is_dedicated_pilot_in_mech_lab(lobby, id)) p->state = kInMechLab;
   if (!g_lobby->keep_order) p->order = g_order_next++;
   auto line = std::make_unique<ScoreLine>();
   line->kind = 1;
@@ -176,7 +184,7 @@ void apply_dedicated_controls(LobbyScreen& lobby) {
   lobby.chat_team.hide();
   lobby.chat_edit.set_focus(0);
   set_enabled(lobby.cancel_btn, 1);
-  lobby.update_dedicated_start(0.0f);  // READY is the only other one that can be used
+  lobby.update_dedicated_start(0.0f);  // READY and MECHLAB are the only others in use
 }
 
 void handle_session_lost(LobbyScreen& lobby) {
@@ -442,17 +450,15 @@ LobbyScreen::LobbyScreen(Engine& e, Handle s)
     l->hide();
   }
   // Ours: a dedicated round's start.
-  if (const Handle start_font = ztwod::host().font_find("main_red")) {
-    start_line.set_font(start_font);
+  round_start.load(kStartTextX, kStartTextY);
+  add(&round_start.line);
+  add(&round_start.warning);
+  if (const Handle own_mech_font = ztwod::host().font_find("main_red")) {
+    own_mech_line.set_font(own_mech_font);
   }
-  start_warning.create_font("Lucida Console", kWarningHeight, kWarningWeight, 0, 0, 0, 2);
-  start_warning.color_top = start_warning.color_bottom = kWarningColor;
-  start_warning.shadow = 1;
-  for (ztwod::Text* text : {&start_line, &start_warning}) {
-    text->set_pos(kStartTextX, kStartTextY);
-    add(text);
-    text->hide();
-  }
+  own_mech_line.set_pos(kStartTextX, kOwnMechTextY);
+  own_mech_line.hide();
+  add(&own_mech_line);
   set_flags_all(0);
   set_active(1);
   g_lobby = this;
@@ -647,6 +653,10 @@ void LobbyScreen::enter() {
 
 // Mech3.exe 1.2 @ 0x004984e0. Ours: the host's addresses each half second.
 void LobbyScreen::update(float dt) {
+  // Ours: the lobby does not run while a dedicated server's lab is on the screen. So the
+  // lab has just closed and resume() comes later, or it did not open at all. Its mech must
+  // be settled before a round is loaded.
+  if (dedicated_lab_is_open()) resume();
   if (znet::session().session_lost) {
     handle_session_lost(*this);
     return;
@@ -665,6 +675,7 @@ void LobbyScreen::update(float dt) {
         return;
       }
     }
+    if (game) keep_dedicated_mech_allowed(*game);
     if (znet::dedicated_lobby_state().players != listed_players_) g_lobby_dirty = 1;
     if (g_lobby_dirty) {
       refresh_lists();
@@ -733,6 +744,7 @@ void LobbyScreen::on_button(int32_t id, int32_t a, int32_t b) {
   if (id != 1 && dedicated_lobby()) {
     if (id == 0) start();
     if (id == 0x15) ready();
+    if (id == 10) open_dedicated_mech_lab();
     return;
   }
   switch (id) {
@@ -818,8 +830,10 @@ void LobbyScreen::refresh_lists() {
     teams_list.empty();
     players_list.empty();
     for (auto& p : game->lobby_players) {
-      const std::string ready_text = p->state == 3 ? std::string(" ") + e.message(0x2c0) : "";
-      players_list.add(p->name + ready_text, p.get());
+      std::string line = p->name;
+      if (p->state == 1) line += std::string(" ") + e.message(0x2bf);  // "In MechLab"
+      if (p->state == 3) line += std::string(" ") + e.message(0x2c0);  // "Ready!"
+      players_list.add(line, p.get());
     }
     listed_players_ = znet::dedicated_lobby_state().players;
     return;
@@ -1467,13 +1481,13 @@ void LobbyScreen::start_dedicated_round(const StockMpMap& map) {
 }
 
 void LobbyScreen::hide_dedicated_start() {
-  start_line.hide();
-  start_warning.hide();
-  warned_second = 0;
+  round_start.hide();
+  own_mech_line.hide();
   dedicated_ready_.reset();
 }
 
-// Each frame: READY as the server has it, and the time until the round.
+// Each frame: READY as the server has it, MECHLAB, the pilot's mech, and the time until
+// the round.
 void LobbyScreen::update_dedicated_start(float dt) {
   const znet::DedicatedLobbyState state = znet::dedicated_lobby_state();
   const uint32_t me = znet::local_id();
@@ -1487,26 +1501,28 @@ void LobbyScreen::update_dedicated_start(float dt) {
     set_enabled(ready_box, can_be_ready ? 1 : 0);  // last: it picks the picture of both
   }
 
-  const DedicatedStartLine line = dedicated_start_line(state);
-  ztwod::Text& shown = line.is_warning ? start_warning : start_line;
-  ztwod::Text& other = line.is_warning ? start_line : start_warning;
-  other.hide();
-  if (line.text.empty()) {
-    shown.hide();
-  } else {
-    shown.set_text("%s", line.text.c_str());
-    shown.show_for(-1.0f);
-  }
+  // As in a player-hosted game, a pilot who is ready has chosen.
+  const bool can_use_lab = game && can_open_dedicated_lab() && !is_checked;
+  if ((mechlab_btn.enabled != 0) != can_use_lab) set_enabled(mechlab_btn, can_use_lab ? 1 : 0);
 
-  if (!line.is_warning) {
-    warned_second = 0;
-  } else if (line.seconds_left != 0 &&
-             (warned_second == 0 || line.seconds_left < warned_second)) {
-    // Only downwards: a late message can set the time back a little.
-    warned_second = line.seconds_left;
-    ztwod::Host& host = ztwod::host();
-    if (const int32_t sound = host.sound_find("menu_select")) host.sound_play(sound, 1.0f);
+  const std::string own_mech = game && can_open_dedicated_lab() ? dedicated_mech_text(*game) : "";
+  if (own_mech.empty()) {
+    own_mech_line.hide();
+  } else {
+    own_mech_line.set_text("%s", own_mech.c_str());
+    own_mech_line.show_for(-1.0f);
   }
+  round_start.update(state);
+}
+
+void LobbyScreen::open_dedicated_mech_lab() {
+  const std::optional<znet::DedicatedMechRules> rules = znet::dedicated_mech_rules();
+  if (!game || !rules.has_value() || !can_open_dedicated_lab() || ready_box.checked) return;
+  begin_dedicated_lab(*game, *rules);
+  znet::set_dedicated_in_mech_lab(true);
+  Engine& e = engine();
+  const int32_t has_only_stock = rules->allows_custom ? 0 : 1;
+  e.mech_lab_open(e.store_handle(&game->store), has_only_stock);
 }
 
 // Mech3.exe 1.2 @ 0x0049bcb0: the host's places for its players; then our
@@ -1594,7 +1610,10 @@ void LobbyScreen::mech_lab() {
 // Mech3.exe 1.2 @ 0x0049b660: back from the lab, our state as it was; the
 // chat's bar given the keyboard again.
 void LobbyScreen::resume() {
-  if (dedicated_lobby()) {
+  if (dedicated_lobby() || dedicated_lab_is_open()) {
+    if (game) end_dedicated_lab(*game);
+    znet::set_dedicated_in_mech_lab(false);
+    g_lobby_dirty = 1;
     chat_edit.set_focus(0);
     return;
   }
