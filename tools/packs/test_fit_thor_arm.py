@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 import struct
 import sys
@@ -16,6 +17,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import fit_thor_arm as fta  # noqa: E402
+import thor_donor_socket as tds  # noqa: E402
 
 
 def _pack_vertex_buffer(
@@ -470,6 +472,520 @@ class TestFitThorArm(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "must be finite"):
             fta.parse_cli_args(["fit_thor_arm.py", "a.blend", "pack", "out", "nan", "0", "0"])
+
+
+class _FakeBone:
+    """Synthetic Blender-like rest bone with `name` and `head_local`."""
+
+    def __init__(self, name: str, head_local: tuple[float, float, float]) -> None:
+        self.name = name
+        self.head_local = np.array(head_local, dtype=np.float64)
+
+
+class _FakeBoneCollection:
+    """Synthetic Blender-like `armature.data.bones` supporting iteration and `.get()`."""
+
+    def __init__(self, bones: list[_FakeBone]) -> None:
+        self._bones = list(bones)
+        self._by_name = {bone.name: bone for bone in self._bones}
+
+    def get(self, name: str) -> _FakeBone | None:
+        return self._by_name.get(name)
+
+    def __iter__(self):
+        return iter(self._bones)
+
+
+class _FakeArmatureData:
+    """Synthetic Blender-like `armature.data`."""
+
+    def __init__(self, bones: list[_FakeBone]) -> None:
+        self.bones = _FakeBoneCollection(bones)
+
+
+class _FakeBlenderObject:
+    """Synthetic Blender-like object with parent hierarchy and `evaluated_get`."""
+
+    def __init__(
+        self,
+        name: str,
+        obj_type: str,
+        matrix_world: np.ndarray,
+        parent: _FakeBlenderObject | None = None,
+        parent_type: str = "OBJECT",
+        parent_bone: str = "",
+        data: object | None = None,
+        eval_matrix_world: np.ndarray | None = None,
+    ) -> None:
+        self.name = name
+        self.type = obj_type
+        self.matrix_world = np.asarray(matrix_world, dtype=np.float64)
+        self.parent = parent
+        self.parent_type = parent_type
+        self.parent_bone = parent_bone
+        self.data = data
+        self._eval_matrix_world = (
+            self.matrix_world
+            if eval_matrix_world is None
+            else np.asarray(eval_matrix_world, dtype=np.float64)
+        )
+
+    def evaluated_get(self, depsgraph: object) -> _FakeBlenderObject:
+        if depsgraph is None:
+            raise AssertionError("Expected non-None depsgraph when evaluated_get is called")
+        return _FakeBlenderObject(
+            name=self.name,
+            obj_type=self.type,
+            matrix_world=self._eval_matrix_world,
+            parent=self.parent,
+            parent_type=self.parent_type,
+            parent_bone=self.parent_bone,
+            data=self.data,
+        )
+
+
+def _translation_matrix(tx: float, ty: float, tz: float) -> np.ndarray:
+    """Return a 4x4 homogeneous translation matrix."""
+    matrix = np.eye(4, dtype=np.float64)
+    matrix[0:3, 3] = [tx, ty, tz]
+    return matrix
+
+
+def _rotation_z_translation_matrix(angle_rad: float, tx: float, ty: float, tz: float) -> np.ndarray:
+    """Return a 4x4 rigid transform with Z rotation and translation."""
+    cos_a = np.cos(angle_rad)
+    sin_a = np.sin(angle_rad)
+    matrix = np.eye(4, dtype=np.float64)
+    matrix[0, 0] = cos_a
+    matrix[0, 1] = -sin_a
+    matrix[1, 0] = sin_a
+    matrix[1, 1] = cos_a
+    matrix[0:3, 3] = [tx, ty, tz]
+    return matrix
+
+
+def _make_synthetic_thor_lod_bwmesh2(
+    total_batches: int,
+    larm_index: int,
+    larm_xyz: np.ndarray,
+    larm_normals: np.ndarray,
+    lhand_specs: dict[int, tuple[str, int]],
+) -> bytes:
+    """Build a synthetic BWMESH2 payload with caller-specified `lhand` batch indices/counts."""
+    batches: list[tuple[bytes, bytes, int, int, bytes]] = []
+    for index in range(total_batches):
+        if index == larm_index:
+            vertex_count = larm_xyz.shape[0]
+            batches.append(
+                (
+                    _pad32("larm"),
+                    _pad32("larm"),
+                    vertex_count,
+                    0x20000000 + index,
+                    _pack_vertex_buffer(larm_xyz, larm_normals),
+                )
+            )
+        elif index in lhand_specs:
+            visibility_name, vertex_count = lhand_specs[index]
+            batches.append(
+                (
+                    _pad32("lhand"),
+                    _pad32(visibility_name),
+                    vertex_count,
+                    0x30000000 + index,
+                    b"\x00" * (vertex_count * fta.VERTEX_STRIDE_BYTES),
+                )
+            )
+        else:
+            batches.append(
+                (
+                    _pad32("torso"),
+                    _pad32("torso"),
+                    3,
+                    0x10000000 + index,
+                    b"\x00" * (3 * fta.VERTEX_STRIDE_BYTES),
+                )
+            )
+    return _pack_bwmesh2(batches)
+
+
+class TestThorDonorSocket(unittest.TestCase):
+    """Tests for `tools/packs/thor_donor_socket.py` without `bpy`."""
+
+    def test_extract_donor_weapon_socket_direct_and_coordinate_conversion(self) -> None:
+        # Use non-identity transforms on both rig and weapon armature, plus unrelated weapons.
+        rig_eval_world = _rotation_z_translation_matrix(0.5, 1.0, -2.0, 0.75)
+        weapon_eval_world = _rotation_z_translation_matrix(-0.35, 0.4, 1.5, 2.2)
+
+        forearm_local = (0.3, -0.4, 1.1)
+        fire_local = (0.25, 1.6, -0.15)
+
+        rig = _FakeBlenderObject(
+            name="MechRig",
+            obj_type="ARMATURE",
+            # Unevaluated matrix intentionally differs to verify evaluated_get(depsgraph) is used.
+            matrix_world=_translation_matrix(99.0, 99.0, 99.0),
+            eval_matrix_world=rig_eval_world,
+            data=_FakeArmatureData([_FakeBone("Forearm_Left", forearm_local)]),
+        )
+        left_weapon = _FakeBlenderObject(
+            name="LeftWeaponRig",
+            obj_type="ARMATURE",
+            matrix_world=_translation_matrix(-50.0, -50.0, -50.0),
+            eval_matrix_world=weapon_eval_world,
+            parent=rig,
+            parent_type="BONE",
+            parent_bone="Forearm_Left",
+            data=_FakeArmatureData(
+                [_FakeBone("Root", (0.0, 0.0, 0.0)), _FakeBone("Fire00", fire_local)]
+            ),
+        )
+        # Unrelated weapons on other bones (including multiple Fire* on torso) must be ignored.
+        right_weapon = self._make_weapon_armature(
+            "RightWeaponRig",
+            rig,
+            [_FakeBone("Fire00", (1.0, 0.0, 0.0))],
+            ty=0.0,
+            parent_bone="Forearm_Right",
+        )
+        torso_weapon = self._make_weapon_armature(
+            "TorsoLauncherRig",
+            rig,
+            [_FakeBone("Fire00", (0.0, 1.0, 0.0)), _FakeBone("Fire01", (0.0, 2.0, 0.0))],
+            ty=0.0,
+            parent_bone="Torso_Twist",
+        )
+
+        extraction = tds.extract_donor_weapon_socket(
+            objects=[rig, right_weapon, torso_weapon, left_weapon],
+            rig=rig,
+            depsgraph=object(),
+            donor_to_native_fn=fta.donor_to_native,
+        )
+
+        forearm_world = (rig_eval_world @ np.array([*forearm_local, 1.0]))[:3]
+        fire_world = (weapon_eval_world @ np.array([*fire_local, 1.0]))[:3]
+        expected_native = fta.donor_to_native(fire_world - forearm_world)
+        expected_norm = float(np.linalg.norm(expected_native))
+
+        self.assertEqual(extraction.weapon_armature_name, "LeftWeaponRig")
+        self.assertEqual(extraction.fire_bone_name, "Fire00")
+        np.testing.assert_allclose(extraction.offset_native, expected_native, atol=1e-12)
+        self.assertAlmostEqual(extraction.offset_norm, expected_norm, places=12)
+        # Confirm vector is NOT normalized to unit length.
+        self.assertGreater(abs(extraction.offset_norm - 1.0), 0.1)
+
+    def test_extract_donor_weapon_socket_indirect_descendant(self) -> None:
+        rig = _FakeBlenderObject(
+            name="MechRig",
+            obj_type="ARMATURE",
+            matrix_world=_translation_matrix(0.5, 0.25, 1.0),
+            data=_FakeArmatureData([_FakeBone("Forearm_Left", (0.0, 0.0, 0.0))]),
+        )
+        mount_empty = _FakeBlenderObject(
+            name="LeftArmMount",
+            obj_type="EMPTY",
+            matrix_world=_translation_matrix(0.5, 0.25, 1.0),
+            parent=rig,
+            parent_type="BONE",
+            parent_bone="Forearm_Left",
+        )
+        weapon = _FakeBlenderObject(
+            name="MountedWeapon",
+            obj_type="ARMATURE",
+            matrix_world=_translation_matrix(1.25, -1.75, 1.5),
+            parent=mount_empty,
+            parent_type="OBJECT",
+            parent_bone="",
+            data=_FakeArmatureData([_FakeBone("Fire00", (0.0, 0.5, 0.25))]),
+        )
+
+        extraction = tds.extract_donor_weapon_socket(
+            objects=[rig, mount_empty, weapon],
+            rig=rig,
+            depsgraph=object(),
+            donor_to_native_fn=fta.donor_to_native,
+        )
+        # Delta donor = (1.25, -1.25, 1.75) - (0.5, 0.25, 1.0) = (0.75, -1.5, 0.75)
+        # donor_to_native((0.75, -1.5, 0.75)) = (1.5, 0.75, -0.75)
+        np.testing.assert_allclose(extraction.offset_native, (1.5, 0.75, -0.75), atol=1e-12)
+
+    def _make_rig(
+        self,
+        name: str = "MechRig",
+        bone_name: str = "Forearm_Left",
+    ) -> _FakeBlenderObject:
+        return _FakeBlenderObject(
+            name=name,
+            obj_type="ARMATURE",
+            matrix_world=np.eye(4),
+            data=_FakeArmatureData([_FakeBone(bone_name, (0.0, 0.0, 0.0))]),
+        )
+
+    def _make_weapon_armature(
+        self,
+        name: str,
+        parent: _FakeBlenderObject,
+        bones: list[_FakeBone],
+        *,
+        ty: float = 1.0,
+        parent_type: str = "BONE",
+        parent_bone: str = "Forearm_Left",
+    ) -> _FakeBlenderObject:
+        return _FakeBlenderObject(
+            name=name,
+            obj_type="ARMATURE",
+            matrix_world=_translation_matrix(0.0, ty, 0.0),
+            parent=parent,
+            parent_type=parent_type,
+            parent_bone=parent_bone,
+            data=_FakeArmatureData(bones),
+        )
+
+    def _build_fitted_thor_lods(
+        self,
+        *,
+        lod1_weapon_counts: tuple[int, int] = (234, 2817),
+    ) -> dict[str, object]:
+        linear_map_true = np.array(
+            [
+                [1.1, 0.15, -0.1],
+                [-0.08, 0.92, 0.2],
+                [0.12, -0.14, 1.05],
+            ],
+            dtype=np.float64,
+        )
+        joints = fta.DonorJoints(
+            shoulder=np.array([-1.2, 3.0, 0.3], dtype=np.float64),
+            elbow=np.array([-1.4, 2.2, 0.7], dtype=np.float64),
+            forearm=np.array([-1.5, 1.8, 1.4], dtype=np.float64),
+            torso=np.array([0.0, 2.6, -0.1], dtype=np.float64),
+        )
+        native_larm_rel_torso = np.array([-1.1, 0.3, 0.2], dtype=np.float64)
+
+        lod0_rigid_rel_s, lod0_rigid_normals = _make_tetrahedron_triangles()
+        forward_normal_matrix = np.linalg.inv(linear_map_true).T
+
+        lod0_installed_xyz = lod0_rigid_rel_s @ linear_map_true
+        lod0_installed_normals = lod0_rigid_normals @ forward_normal_matrix
+        lod0_installed_normals /= np.linalg.norm(lod0_installed_normals, axis=1, keepdims=True)
+
+        lod1_installed_xyz = (lod0_rigid_rel_s[:6] * 0.9) @ linear_map_true
+        lod1_installed_normals = lod0_rigid_normals[:6] @ forward_normal_matrix
+        lod1_installed_normals /= np.linalg.norm(lod1_installed_normals, axis=1, keepdims=True)
+
+        lod0_bwmesh2 = _make_synthetic_thor_lod_bwmesh2(
+            total_batches=17,
+            larm_index=1,
+            larm_xyz=lod0_installed_xyz,
+            larm_normals=lod0_installed_normals,
+            lhand_specs={4: ("lhand", 120), 15: ("lhand", 234), 16: ("lhand", 2817)},
+        )
+        lod1_bwmesh2 = _make_synthetic_thor_lod_bwmesh2(
+            total_batches=7,
+            larm_index=1,
+            larm_xyz=lod1_installed_xyz,
+            larm_normals=lod1_installed_normals,
+            lhand_specs={
+                4: ("lhand", 48),
+                5: ("lhand", lod1_weapon_counts[0]),
+                6: ("lhand", lod1_weapon_counts[1]),
+            },
+        )
+        lod0_bwmesh6, lod1_bwmesh6, fit, _c0, _c1 = fta.fit_and_convert_lods(
+            lod0_bwmesh2=lod0_bwmesh2,
+            lod1_bwmesh2=lod1_bwmesh2,
+            donor_larm_corners_native=lod0_rigid_rel_s + joints.shoulder,
+            donor_joints_native=joints,
+            native_larm_rel_torso=native_larm_rel_torso,
+        )
+        return {
+            "lod0_xyz": lod0_installed_xyz,
+            "lod0_normals": lod0_installed_normals,
+            "lod1_xyz": lod1_installed_xyz,
+            "lod1_normals": lod1_installed_normals,
+            "lod0_bwmesh2": lod0_bwmesh2,
+            "lod1_bwmesh2": lod1_bwmesh2,
+            "lod0_bwmesh6": lod0_bwmesh6,
+            "lod1_bwmesh6": lod1_bwmesh6,
+            "fit": fit,
+            "larm_rec": fta.build_larm_placement_records(joints),
+            "lhand_rec": fta.build_lhand_placement_records(joints, native_larm_rel_torso),
+        }
+
+    def test_reject_missing_and_ambiguous_bones(self) -> None:
+        rig_no_forearm = self._make_rig(bone_name="Upperarm_Left")
+        with self.assertRaisesRegex(ValueError, "Forearm_Left"):
+            tds.extract_donor_weapon_socket(
+                [rig_no_forearm], rig=rig_no_forearm, donor_to_native_fn=fta.donor_to_native
+            )
+
+        rig = self._make_rig()
+        bone_cases = [
+            ([_FakeBone("Root", (0.0, 0.0, 0.0))], "missing required 'Fire00'"),
+            (
+                [_FakeBone("Fire00", (0.0, 0.5, 0.0)), _FakeBone("Fire01", (0.0, 1.0, 0.0))],
+                "Ambiguous Fire\\*",
+            ),
+            (
+                [_FakeBone("Fire00", (0.0, 0.5, 0.0)), _FakeBone("fire_aux", (0.0, 1.0, 0.0))],
+                "Ambiguous Fire\\*",
+            ),
+            ([_FakeBone("Fire01", (0.0, 0.5, 0.0))], "expected exact 'Fire00'"),
+            ([_FakeBone("fire00", (0.0, 0.5, 0.0))], "expected exact 'Fire00'"),
+        ]
+        for bones, pattern in bone_cases:
+            weapon = self._make_weapon_armature("WeaponRig", rig, bones)
+            with self.assertRaisesRegex(ValueError, pattern):
+                tds.extract_donor_weapon_socket([rig, weapon], rig, fta.donor_to_native)
+
+    def test_reject_missing_ambiguous_and_misparented_mount(self) -> None:
+        rig = self._make_rig()
+        fire_bones = [_FakeBone("Fire00", (0.0, 0.5, 0.0))]
+
+        # Missing mount.
+        with self.assertRaisesRegex(ValueError, "No descendant weapon ARMATURE"):
+            tds.extract_donor_weapon_socket([rig], rig, fta.donor_to_native)
+
+        # Ambiguous: two weapon armatures on Forearm_Left.
+        weapon_a = self._make_weapon_armature("WeaponA", rig, fire_bones, ty=1.0)
+        weapon_b = self._make_weapon_armature("WeaponB", rig, fire_bones, ty=1.2)
+        with self.assertRaisesRegex(ValueError, "Ambiguous descendant weapon ARMATURE"):
+            tds.extract_donor_weapon_socket([rig, weapon_a, weapon_b], rig, fta.donor_to_native)
+
+        # Misparented: parent_bone set to Forearm_Left but parent_type is OBJECT, not BONE.
+        weapon_bad_type = self._make_weapon_armature(
+            "WrongParentType", rig, fire_bones, parent_type="OBJECT"
+        )
+        with self.assertRaisesRegex(ValueError, "Invalid/misparented"):
+            tds.extract_donor_weapon_socket([rig, weapon_bad_type], rig, fta.donor_to_native)
+
+        # Misparented: parent_bone Forearm_Left on an armature not descending from rig.
+        other_rig = self._make_rig(name="OtherRig")
+        weapon_other = self._make_weapon_armature("DetachedWeapon", other_rig, fire_bones)
+        with self.assertRaisesRegex(ValueError, "Invalid/misparented"):
+            tds.extract_donor_weapon_socket(
+                [rig, other_rig, weapon_other], rig, fta.donor_to_native
+            )
+
+    def test_offset_bounds_and_nonfinite_rejection(self) -> None:
+        # Exact upper boundary norm == 10.0 is allowed.
+        offset_tuple, norm = tds.validate_socket_offset(np.array([6.0, 8.0, 0.0]))
+        self.assertEqual(offset_tuple, (6.0, 8.0, 0.0))
+        self.assertAlmostEqual(norm, 10.0)
+
+        # Norm == 0.0 is rejected (strictly positive required).
+        with self.assertRaisesRegex(ValueError, "outside allowed range"):
+            tds.validate_socket_offset(np.array([0.0, 0.0, 0.0]))
+
+        # Norm > 10.0 is rejected.
+        with self.assertRaisesRegex(ValueError, "outside allowed range"):
+            tds.validate_socket_offset(np.array([10.01, 0.0, 0.0]))
+
+        # Non-finite components are rejected.
+        for bad_vec in (
+            np.array([float("nan"), 1.0, 0.0]),
+            np.array([1.0, float("inf"), 0.0]),
+            np.array([1.0, 0.0, float("-inf")]),
+        ):
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                tds.validate_socket_offset(bad_vec)
+
+    def test_bind_both_lods_socket_json_strict_keys_and_digests(self) -> None:
+        # LOD1 uses reversed weapon vertex counts (2817, 234) to verify order-independent matching.
+        fixture = self._build_fitted_thor_lods(lod1_weapon_counts=(2817, 234))
+        lod0_bwmesh2 = fixture["lod0_bwmesh2"]
+        lod1_bwmesh2 = fixture["lod1_bwmesh2"]
+        lod0_bwmesh6 = fixture["lod0_bwmesh6"]
+        lod1_bwmesh6 = fixture["lod1_bwmesh6"]
+
+        socket_offset = np.array([0.35, -0.125, 2.45], dtype=np.float64)
+        payload = tds.build_thor_socket_payload(socket_offset, lod0_bwmesh6, lod1_bwmesh6)
+        json_bytes = tds.serialize_thor_socket_json(payload)
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            out_path = Path(tmp_str) / tds.SOCKET_FILENAME
+            fta.write_new_file(out_path, json_bytes)
+            parsed = json.loads(out_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(
+            list(parsed.keys()),
+            ["version", "weapon", "firepoint", "owner", "visibility", "offset", "lods"],
+        )
+        self.assertEqual(parsed["version"], 1)
+        self.assertEqual(parsed["weapon"], "LB10XAC")
+        self.assertEqual(parsed["firepoint"], "firepoint03")
+        self.assertEqual(parsed["owner"], "lhand")
+        self.assertEqual(parsed["visibility"], "lhand")
+        np.testing.assert_allclose(parsed["offset"], socket_offset, atol=1e-12)
+
+        expected_lod0_sha = hashlib.sha256(lod0_bwmesh6).hexdigest()
+        expected_lod1_sha = hashlib.sha256(lod1_bwmesh6).hexdigest()
+        self.assertNotEqual(expected_lod0_sha, hashlib.sha256(lod0_bwmesh2).hexdigest())
+        self.assertNotEqual(expected_lod1_sha, hashlib.sha256(lod1_bwmesh2).hexdigest())
+
+        self.assertEqual(len(parsed["lods"]), 2)
+        self.assertEqual(list(parsed["lods"][0].keys()), ["sha256", "batches"])
+        self.assertEqual(list(parsed["lods"][1].keys()), ["sha256", "batches"])
+        self.assertEqual(parsed["lods"][0], {"sha256": expected_lod0_sha, "batches": [15, 16]})
+        self.assertEqual(parsed["lods"][1], {"sha256": expected_lod1_sha, "batches": [5, 6]})
+
+    def test_reject_invalid_bwmesh6_batch_layouts(self) -> None:
+        fixture = self._build_fitted_thor_lods()
+        valid_lod0_bwmesh2 = fixture["lod0_bwmesh2"]
+        valid_lod0_bwmesh6 = fixture["lod0_bwmesh6"]
+        valid_lod1_bwmesh6 = fixture["lod1_bwmesh6"]
+        fit = fixture["fit"]
+        larm_rec = fixture["larm_rec"]
+        lhand_rec = fixture["lhand_rec"]
+        offset = np.array([0.2, 0.1, 1.8], dtype=np.float64)
+
+        # Reject BWMESH2 bytes passed where BWMESH6 is required.
+        with self.assertRaisesRegex(ValueError, "Invalid BWMESH6 magic"):
+            tds.build_thor_socket_payload(offset, valid_lod0_bwmesh2, valid_lod1_bwmesh6)
+
+        # Reject trailing byte on BWMESH6.
+        with self.assertRaisesRegex(ValueError, "trailing byte"):
+            tds.build_thor_socket_payload(offset, valid_lod0_bwmesh6 + b"\x00", valid_lod1_bwmesh6)
+
+        bad_layout_cases = [
+            (
+                "LOD0",
+                {4: ("lhand", 120), 14: ("lhand", 234), 16: ("lhand", 2817)},
+                "expected 'lhand' owner on batch indices",
+            ),
+            (
+                "LOD0",
+                {4: ("lhand", 120), 15: ("larm", 234), 16: ("lhand", 2817)},
+                "expected 'lhand' visibility on batch indices",
+            ),
+            (
+                "LOD1",
+                {4: ("lhand", 48), 5: ("lhand", 234), 6: ("lhand", 2816)},
+                "vertex counts",
+            ),
+            (
+                "LOD1",
+                {4: ("lhand", 0), 5: ("lhand", 234), 6: ("lhand", 2817)},
+                "forearm batch 4 has zero vertices",
+            ),
+        ]
+        for lod_label, lhand_specs, pattern in bad_layout_cases:
+            is_lod0 = lod_label == "LOD0"
+            bad_bwmesh2 = _make_synthetic_thor_lod_bwmesh2(
+                total_batches=17 if is_lod0 else 7,
+                larm_index=1,
+                larm_xyz=fixture["lod0_xyz"] if is_lod0 else fixture["lod1_xyz"],
+                larm_normals=fixture["lod0_normals"] if is_lod0 else fixture["lod1_normals"],
+                lhand_specs=lhand_specs,
+            )
+            bad_bwmesh6, _ = fta.convert_lod_bwmesh2_to_bwmesh6(
+                bad_bwmesh2, fit, larm_rec, lhand_rec, lod_label=lod_label
+            )
+            lod0_arg = bad_bwmesh6 if is_lod0 else valid_lod0_bwmesh6
+            lod1_arg = valid_lod1_bwmesh6 if is_lod0 else bad_bwmesh6
+            with self.assertRaisesRegex(ValueError, pattern):
+                tds.build_thor_socket_payload(offset, lod0_arg, lod1_arg)
 
 
 if __name__ == "__main__":

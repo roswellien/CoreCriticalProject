@@ -24,6 +24,17 @@ import sys
 
 import numpy as np
 
+# Temporarily add this script's directory so sibling helper modules import under Blender.
+_script_dir = str(Path(__file__).resolve().parent)
+_added_script_dir = _script_dir not in sys.path
+if _added_script_dir:
+    sys.path.insert(0, _script_dir)
+try:
+    import thor_donor_socket  # noqa: E402
+finally:
+    if _added_script_dir and _script_dir in sys.path:
+        sys.path.remove(_script_dir)
+
 BWMESH2_MAGIC = b"BWMESH2\x00"
 BWMESH6_MAGIC = b"BWMESH6\x00"
 
@@ -697,7 +708,7 @@ def _find_lod0_mesh_object(bpy_module: object) -> object:
 
 def load_donor_blend_data(
     blend_path: Path,
-) -> tuple[np.ndarray, DonorJoints, str, str]:
+) -> tuple[np.ndarray, DonorJoints, str, str, thor_donor_socket.DonorSocketExtraction]:
     """Open the donor `.blend` read-only with scripts disabled and extract native geometry/joints.
 
     Imports `bpy` and `mathutils` lazily so the rest of this module remains
@@ -757,8 +768,14 @@ def load_donor_blend_data(
         torso=donor_to_native(world_heads_donor[BONE_TORSO_TWIST]),
     )
 
-    # Extract ordered evaluated world-space triangle corners in Upperarm_Left_DM0.
+    # Extract evaluated weapon socket offset and ordered world-space triangle corners.
     depsgraph = bpy.context.evaluated_depsgraph_get()
+    donor_socket = thor_donor_socket.extract_donor_weapon_socket(
+        objects=bpy.data.objects,
+        rig=rig,
+        depsgraph=depsgraph,
+        donor_to_native_fn=donor_to_native,
+    )
     eval_obj = lod0_mesh_obj.evaluated_get(depsgraph)
     eval_mesh = eval_obj.to_mesh()
     try:
@@ -799,7 +816,7 @@ def load_donor_blend_data(
         )
 
     donor_corners_native = donor_to_native(np.asarray(corners_donor, dtype=np.float64))
-    return donor_corners_native, donor_joints_native, rig.name, lod0_mesh_obj.name
+    return donor_corners_native, donor_joints_native, rig.name, lod0_mesh_obj.name, donor_socket
 
 
 def refit_surface_materials(pack_root: Path, original_mesh: bytes, fitted_mesh: bytes) -> bytes:
@@ -864,9 +881,13 @@ def main(argv: list[str] | None = None) -> int:
     lod0_bwmesh2 = read_verified_payload(args.pack_root, LOD0_SHA256, label="LOD0")
     lod1_bwmesh2 = read_verified_payload(args.pack_root, LOD1_SHA256, label="LOD1")
 
-    donor_corners_native, donor_joints_native, rig_name, mesh_name = load_donor_blend_data(
-        args.donor_blend
-    )
+    (
+        donor_corners_native,
+        donor_joints_native,
+        rig_name,
+        mesh_name,
+        donor_socket,
+    ) = load_donor_blend_data(args.donor_blend)
 
     lod0_bwmesh6, lod1_bwmesh6, fit, lod0_batches, lod1_batches = fit_and_convert_lods(
         lod0_bwmesh2=lod0_bwmesh2,
@@ -878,16 +899,25 @@ def main(argv: list[str] | None = None) -> int:
 
     lod0_output_path = args.output_dir / "thor-lod0.bin"
     lod1_output_path = args.output_dir / "thor-lod1.bin"
+    socket_output_path = args.output_dir / thor_donor_socket.SOCKET_FILENAME
     materials = refit_surface_materials(args.pack_root, lod0_bwmesh2, lod0_bwmesh6)
+    socket_payload = thor_donor_socket.build_thor_socket_payload(
+        offset_native=donor_socket.offset_native,
+        lod0_bwmesh6=lod0_bwmesh6,
+        lod1_bwmesh6=lod1_bwmesh6,
+    )
+    socket_json_bytes = thor_donor_socket.serialize_thor_socket_json(socket_payload)
     write_new_file(args.output_dir / "thor-materials.bin", materials)
     write_new_file(lod0_output_path, lod0_bwmesh6)
     write_new_file(lod1_output_path, lod1_bwmesh6)
+    write_new_file(socket_output_path, socket_json_bytes)
 
     larm_records = build_larm_placement_records(donor_joints_native)
     lhand_records = build_lhand_placement_records(donor_joints_native, native_larm_rel_torso)
 
     lod0_out_sha = hashlib.sha256(lod0_bwmesh6).hexdigest()
     lod1_out_sha = hashlib.sha256(lod1_bwmesh6).hexdigest()
+    socket_out_sha = hashlib.sha256(socket_json_bytes).hexdigest()
 
     print(f"Donor blend: {args.donor_blend}")
     print(f"Donor rig: {rig_name} | LOD0 mesh: {mesh_name}")
@@ -916,12 +946,22 @@ def main(argv: list[str] | None = None) -> int:
         f"anchor=({lhand_records.anchor.name!r}, {lhand_records.anchor.offset})"
     )
     print(
+        f"Donor weapon socket: armature={donor_socket.weapon_armature_name!r}, "
+        f"bone={donor_socket.fire_bone_name!r}, "
+        f"offset={list(donor_socket.offset_native)}, "
+        f"norm={donor_socket.offset_norm:.6f}"
+    )
+    print(
         f"Wrote {lod0_output_path}: {len(lod0_bwmesh6)} bytes, "
         f"{lod0_batches} batches, sha256={lod0_out_sha}"
     )
     print(
         f"Wrote {lod1_output_path}: {len(lod1_bwmesh6)} bytes, "
         f"{lod1_batches} batches, sha256={lod1_out_sha}"
+    )
+    print(
+        f"Wrote {socket_output_path}: {len(socket_json_bytes)} bytes, "
+        f"sha256={socket_out_sha}"
     )
     return 0
 
