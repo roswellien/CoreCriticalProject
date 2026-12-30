@@ -827,7 +827,7 @@ TEST(arena_record_every_update_c1mp1_4v4_headless) {
   const auto first = arena_headless_run(setup.dump(), 190000 / 33, [](int) {}, nullptr, 33, 7);
   const std::string bytes = file_text(first.log_path);
   const auto dense = mech3::arena::read_arena_log(first.log_path);
-  const std::string hash = mech3::sha256_file_hex(first.log_path);
+  const std::string hash = mech3::sha256_path_hex(first.log_path);
   mech3::replay::ReplayLog replay;
   std::string error;
   EXPECT(replay.load(first.log_path, &error));

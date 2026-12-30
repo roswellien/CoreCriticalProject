@@ -27,7 +27,7 @@ void check_native_fixture_core() {
   const auto square = triangulate_polygon(
       {at_uv(0, 0), at_uv(1, 0), at_uv(1, 1), at_uv(0, 1)});
 
-  check(catalog().size() == 32, "Fixture catalog lost an authenticated definition");
+  check(catalog().size() == 36, "Fixture catalog lost an authenticated definition");
   std::size_t vehicle_definitions = 0;
   for (const auto &definition : catalog()) {
     validate_definition(definition);

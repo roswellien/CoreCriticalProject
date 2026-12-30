@@ -1,11 +1,14 @@
 import { validateHeader } from "../_lib/crash-report-header.js";
 import { LOG_LABELS, LOG_ORDER } from "../_lib/crash-report-logs.js";
+import { reserveDailyIssueSlot } from "../_lib/daily-limits.js";
+import { addIssueComment, fetchOverflowIssue, github, reopenIfClosed } from "../_lib/github.js";
+import { json } from "../_lib/http.js";
+import { redactPaths } from "../_lib/path-redaction.js";
 
 const MAX_REQUEST_BYTES = 256 * 1024;
 const MAX_ISSUE_BODY_CHARS = 48_000;
 const MAX_ISSUE_REPORT_CHARS = 20_000;
 const MAX_FULL_LOG_REPEATS = 3;
-const MAX_QUOTED_PATH_CHARS = 4096;
 const DEFAULT_DAILY_ISSUE_LIMIT = 20;
 const ARCHIVE_SAVE_FAILED_LOG =
     "Crash report archive save to table crash_report_archive failed; check that website/migrations/0002_crash_report_archive.sql is applied:";
@@ -20,341 +23,6 @@ const GENERIC_FAILURES = [
 const MIN_INT32 = -2_147_483_648;
 const MAX_INT32 = 2_147_483_647;
 
-// Only the legacy host fault record may retain a module basename and numeric suffix.
-const NATIVE_MODULE_SUFFIX_LINE =
-    /^(HOST EXCEPTION (?:0x)?[0-9a-f]{1,8} at )((?:[A-Z]:[\\/]|\\\\)[^\r\n\t"<>|:]{1,1024}?)(\.(?:exe|dll)[ \t]*\+0x[0-9a-f]{1,16}(?: \(access [0-9]+ address (?:0x)?[0-9a-f]{1,16}\))?)(?=\r?$)/gim;
-
-const OPENING_QUOTE_DELIMITERS = new Set(["(", "[", "{", "=", ",", ";", ":", '"', "`", "<"]);
-const CLOSING_QUOTE_DELIMITERS = new Set([
-    ".",
-    ",",
-    ";",
-    ":",
-    "!",
-    "?",
-    ")",
-    "]",
-    "}",
-    '"',
-    "`",
-    ">",
-]);
-const DISALLOWED_PATH_CHARS = new Set(["\r", "\n", "\t", '"', "<", ">", "|"]);
-const TRAILING_WORD_STOP_CHARS = new Set([
-    "/",
-    "\\",
-    ":",
-    "=",
-    "(",
-    "[",
-    "{",
-    ",",
-    ";",
-    "!",
-    "?",
-    '"',
-    "`",
-]);
-const CONTINUATION_AFTER_CHARS = new Set([" ", ".", ",", ";", "!", "?", ")", "]"]);
-const EXT_DISALLOWED_FOLLOWERS = new Set(["'", "=", ":", ")", "]", "}", '"', "`", ">"]);
-
-function isWhiteSpace(c) {
-    return /\s/.test(c);
-}
-
-function isAsciiLetter(c) {
-    const code = c.charCodeAt(0);
-    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-}
-
-function isAsciiLetterOrDigit(c) {
-    const code = c.charCodeAt(0);
-    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
-}
-
-function isDrivePathStart(text, start) {
-    return (
-        start + 2 < text.length &&
-        isAsciiLetter(text[start]) &&
-        text[start + 1] === ":" &&
-        (text[start + 2] === "\\" || text[start + 2] === "/")
-    );
-}
-
-function isUncPathStart(text, start) {
-    return (
-        start + 2 < text.length &&
-        text[start] === "\\" &&
-        text[start + 1] === "\\" &&
-        !DISALLOWED_PATH_CHARS.has(text[start + 2]) &&
-        text[start + 2] !== "'"
-    );
-}
-
-function isQuotedPathOpeningBoundary(text, quoteIndex) {
-    if (quoteIndex === 0) return true;
-    const prev = text[quoteIndex - 1];
-    return isWhiteSpace(prev) || OPENING_QUOTE_DELIMITERS.has(prev);
-}
-
-function isQuotedPathClosingBoundary(text, quoteIndex) {
-    if (quoteIndex + 1 >= text.length) return true;
-    const next = text[quoteIndex + 1];
-    return isWhiteSpace(next) || CLOSING_QUOTE_DELIMITERS.has(next);
-}
-
-function hasFileExtension(text, segmentStart, segmentEnd) {
-    let lastDot = -1;
-    for (let i = segmentEnd - 1; i >= segmentStart; i--) {
-        if (text[i] === ".") {
-            lastDot = i;
-            break;
-        }
-    }
-    if (lastDot <= segmentStart || lastDot >= segmentEnd - 1) return false;
-    const extLength = segmentEnd - lastDot - 1;
-    if (extLength > 8) return false;
-    let hasLetter = false;
-    for (let i = lastDot + 1; i < segmentEnd; i++) {
-        const c = text[i];
-        if (!isAsciiLetterOrDigit(c)) return false;
-        if (isAsciiLetter(c)) hasLetter = true;
-    }
-    return hasLetter;
-}
-
-function isMixedForwardSlashContinuation(text, lastSlash, end, slashCount) {
-    if (slashCount <= 0 || lastSlash + 1 >= end) return false;
-    if (hasFileExtension(text, lastSlash + 1, end)) return true;
-    if (slashCount < 2) return false;
-    for (let i = lastSlash + 1; i < end; i++) {
-        if (isWhiteSpace(text[i])) return false;
-    }
-    return true;
-}
-
-function findContinuationClosingQuote(
-    text,
-    start,
-    expectedSeparator,
-    requirePathSeparator,
-    allowWhitespace,
-    scanLimit,
-) {
-    let sawSeparator = false;
-    let forwardSlashCount = 0;
-    let lastForwardSlash = -1;
-    for (let i = start; i < scanLimit; i++) {
-        const c = text[i];
-        if (DISALLOWED_PATH_CHARS.has(c) || c === ":") return -1;
-        if (!allowWhitespace && isWhiteSpace(c)) return -1;
-        if (c === expectedSeparator || c === "\\") {
-            sawSeparator = true;
-        } else if (c === "/") {
-            forwardSlashCount++;
-            lastForwardSlash = i;
-        }
-        if (c !== "'") continue;
-
-        if (isQuotedPathClosingBoundary(text, i)) {
-            if (!requirePathSeparator || sawSeparator) return i;
-            return isMixedForwardSlashContinuation(text, lastForwardSlash, i, forwardSlashCount)
-                ? i
-                : -1;
-        }
-
-        // An opening quote after a delimiter starts a separate quoted token,
-        // not a continuation.
-        if (isQuotedPathOpeningBoundary(text, i)) return -1;
-    }
-    return -1;
-}
-
-function scanSingleTrailingWordQuote(text, start, scanLimit) {
-    if (start >= scanLimit) return -1;
-    let length = 0;
-    for (let i = start; i < scanLimit; i++) {
-        const c = text[i];
-        if (DISALLOWED_PATH_CHARS.has(c) || isWhiteSpace(c)) return -1;
-        if (TRAILING_WORD_STOP_CHARS.has(c)) return -1;
-        if (c === "'") {
-            if (!isQuotedPathClosingBoundary(text, i)) {
-                length++;
-                continue;
-            }
-            return length > 0 ? i : -1;
-        }
-        length++;
-    }
-    return -1;
-}
-
-// Keep scanning past apostrophes followed by whitespace or punctuation inside a path
-// (such as "Players' Choice\mw3.exe" or "v1'.txt") without crossing into another quoted token.
-function continuePastInternalApostrophe(text, quoteIndex, expectedSeparator, scanLimit) {
-    if (quoteIndex + 1 >= scanLimit) return -1;
-
-    const after = text[quoteIndex + 1];
-    if (CONTINUATION_AFTER_CHARS.has(after)) {
-        const candidate = findContinuationClosingQuote(
-            text,
-            quoteIndex + 1,
-            expectedSeparator,
-            true,
-            true,
-            scanLimit,
-        );
-        if (candidate >= 0) return candidate;
-    }
-
-    if (
-        (after === "." || after === ",") &&
-        quoteIndex + 2 < scanLimit &&
-        !isWhiteSpace(text[quoteIndex + 2]) &&
-        !EXT_DISALLOWED_FOLLOWERS.has(text[quoteIndex + 2])
-    ) {
-        const candidate = findContinuationClosingQuote(
-            text,
-            quoteIndex + 2,
-            expectedSeparator,
-            false,
-            false,
-            scanLimit,
-        );
-        if (candidate >= 0) return candidate;
-    }
-
-    if (after === " ") {
-        const componentEnd = scanSingleTrailingWordQuote(text, quoteIndex + 2, scanLimit);
-        if (componentEnd >= 0) return componentEnd;
-    }
-
-    return -1;
-}
-
-function findSingleQuotedPathClose(
-    text,
-    pathStart,
-    initialScanIndex,
-    expectedSeparator,
-    scannedNoCloseUntil,
-) {
-    const scanLimit = Math.min(text.length, pathStart + MAX_QUOTED_PATH_CHARS);
-    let index = Math.max(initialScanIndex, scannedNoCloseUntil);
-    while (index < scanLimit) {
-        const c = text[index];
-        if (DISALLOWED_PATH_CHARS.has(c)) {
-            return { closeQuote: -1, noCloseBefore: index, scannedNoCloseUntil: index };
-        }
-        if (c !== "'") {
-            index++;
-            continue;
-        }
-
-        if (!isQuotedPathClosingBoundary(text, index)) {
-            index++;
-            continue;
-        }
-
-        // Extend continuation lookahead past scanLimit so an apostrophe near the
-        // 4096-char boundary cannot truncate a following valid quoted path mid-segment.
-        let closeQuote = index;
-        while (true) {
-            const continuationLimit = Math.min(text.length, closeQuote + MAX_QUOTED_PATH_CHARS);
-            const continuedQuote = continuePastInternalApostrophe(
-                text,
-                closeQuote,
-                expectedSeparator,
-                continuationLimit,
-            );
-            if (continuedQuote < 0) {
-                return { closeQuote, noCloseBefore: -1, scannedNoCloseUntil: -1 };
-            }
-            closeQuote = continuedQuote;
-        }
-    }
-
-    return {
-        closeQuote: -1,
-        noCloseBefore: scanLimit === text.length ? text.length : -1,
-        scannedNoCloseUntil: scanLimit,
-    };
-}
-
-function scrubSingleQuotedPaths(text) {
-    const parts = [];
-    let copyFrom = 0;
-    let index = 0;
-    let noCloseBefore = -1;
-    let scannedNoCloseUntil = -1;
-    while (index < text.length) {
-        if (text[index] !== "'" || !isQuotedPathOpeningBoundary(text, index)) {
-            index++;
-            continue;
-        }
-
-        const pathStart = index + 1;
-        let replacement = null;
-        let expectedSeparator = "\\";
-        if (isDrivePathStart(text, pathStart)) {
-            replacement = "'<local-path>'";
-            expectedSeparator = text[pathStart + 2] === "/" ? "/" : "\\";
-        } else if (isUncPathStart(text, pathStart)) {
-            replacement = "'<network-path>'";
-        }
-
-        if (replacement === null) {
-            index++;
-            continue;
-        }
-
-        if (pathStart < noCloseBefore) {
-            index++;
-            continue;
-        }
-
-        const result = findSingleQuotedPathClose(
-            text,
-            pathStart,
-            pathStart + 3,
-            expectedSeparator,
-            scannedNoCloseUntil,
-        );
-        if (result.closeQuote < 0) {
-            if (result.noCloseBefore > noCloseBefore) noCloseBefore = result.noCloseBefore;
-            if (result.scannedNoCloseUntil > scannedNoCloseUntil) {
-                scannedNoCloseUntil = result.scannedNoCloseUntil;
-            }
-            index++;
-            continue;
-        }
-
-        parts.push(text.slice(copyFrom, index), replacement);
-        copyFrom = result.closeQuote + 1;
-        index = copyFrom;
-    }
-
-    if (parts.length === 0) return text;
-    parts.push(text.slice(copyFrom));
-    return parts.join("");
-}
-
-function redactPaths(value) {
-    let text = value.replace(NATIVE_MODULE_SUFFIX_LINE, (_full, prefix, pathPart, suffix) => {
-        const token = pathPart.startsWith("\\\\") ? "<network-path>" : "<local-path>";
-        const lastSep = Math.max(pathPart.lastIndexOf("\\"), pathPart.lastIndexOf("/"));
-        const stem = lastSep >= 0 ? pathPart.slice(lastSep + 1) : pathPart;
-        if (/^[A-Za-z0-9._-]{1,64}$/.test(stem)) {
-            return `${prefix}${token}/${stem}${suffix}`;
-        }
-        return `${prefix}${token}${suffix}`;
-    });
-    text = scrubSingleQuotedPaths(text);
-    return text
-        .replace(/(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\r\n\t"<>|]*/g, "<local-path>")
-        .replace(/\\\\[^\r\n\t"<>|]+/g, "<network-path>");
-}
-
 function field(source, name) {
     const camelName = name[0].toLowerCase() + name.slice(1);
     return source?.[camelName] ?? source?.[name];
@@ -362,13 +30,6 @@ function field(source, name) {
 
 function hardwareField(source, name) {
     return field(source, name);
-}
-
-function json(body, status = 200) {
-    return new Response(JSON.stringify(body), {
-        status,
-        headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
-    });
 }
 
 function boundedText(value, maxLength) {
@@ -641,27 +302,6 @@ async function fingerprint(report) {
     return [...new Uint8Array(digest)].map((value) => value.toString(16).padStart(2, "0")).join("");
 }
 
-async function github(token, query, variables) {
-    const response = await fetch("https://api.github.com/graphql", {
-        method: "POST",
-        headers: {
-            authorization: `Bearer ${token}`,
-            "content-type": "application/json",
-            "user-agent": "Core-Critical-Crash-Report-Service",
-            "x-github-api-version": "2022-11-28",
-        },
-        body: JSON.stringify({ query, variables }),
-    });
-    const body = await response.json();
-    if (!response.ok || body.errors?.length) {
-        const detail =
-            body.errors?.map((error) => error.message).join("; ") ||
-            `GitHub returned HTTP ${response.status}.`;
-        throw new Error(detail);
-    }
-    return body.data;
-}
-
 function issueBody(
     report,
     crashFingerprint,
@@ -788,17 +428,6 @@ function boundIssueBody(body) {
     return body.length > MAX_ISSUE_BODY_CHARS ? body.slice(0, MAX_ISSUE_BODY_CHARS) : body;
 }
 
-async function reopenIfClosed(token, issue) {
-    if (issue.state !== "CLOSED") return;
-    await github(
-        token,
-        `mutation($issue:ID!) {
-    updateIssue(input:{id:$issue, state:OPEN}) { issue { id state } }
-  }`,
-        { issue: issue.id },
-    );
-}
-
 async function addReportComment(
     token,
     issue,
@@ -807,33 +436,11 @@ async function addReportComment(
     { includeLogs = true, overflow = false, archiveFailed = false } = {},
 ) {
     await reopenIfClosed(token, issue);
-    await github(
+    await addIssueComment(
         token,
-        `mutation($issue:ID!, $body:String!) {
-    addComment(input:{subjectId:$issue, body:$body}) { commentEdge { node { id } } }
-  }`,
-        {
-            issue: issue.id,
-            body: issueBody(report, crashFingerprint, { includeLogs, overflow, archiveFailed }),
-        },
+        issue.id,
+        issueBody(report, crashFingerprint, { includeLogs, overflow, archiveFailed }),
     );
-}
-
-async function reserveDailyIssueSlot(config) {
-    const day = new Date().toISOString().slice(0, 10);
-    const row = await config.database
-        .prepare(
-            `
-    INSERT INTO crash_issue_daily_limits (utc_day, issue_count)
-    VALUES (?, 1)
-    ON CONFLICT(utc_day) DO UPDATE SET issue_count = issue_count + 1
-      WHERE issue_count < ?
-    RETURNING issue_count
-  `,
-        )
-        .bind(day, config.dailyIssueLimit)
-        .first();
-    return row !== null;
 }
 
 async function archiveReport(database, report, crashFingerprint) {
@@ -856,17 +463,6 @@ async function archiveReport(database, report, crashFingerprint) {
             JSON.stringify(report),
         )
         .run();
-}
-
-async function fetchOverflowIssue(token, owner, name, number) {
-    const data = await github(
-        token,
-        `query($owner:String!, $name:String!, $number:Int!) {
-    repository(owner:$owner, name:$name) { issue(number:$number) { id url state } }
-  }`,
-        { owner, name, number },
-    );
-    return data.repository?.issue ?? null;
 }
 
 export async function onRequestPost({ request, env }) {
@@ -963,7 +559,7 @@ export async function onRequestPost({ request, env }) {
             });
         }
 
-        if (!(await reserveDailyIssueSlot(config))) {
+        if (!(await reserveDailyIssueSlot(config.database, config.dailyIssueLimit))) {
             const overflow = await fetchOverflowIssue(
                 config.token,
                 config.owner,

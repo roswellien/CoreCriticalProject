@@ -93,6 +93,22 @@ bool game_world_name(const std::string& name) {
 
 bool world_name_ok(const std::string& name) { return !name.empty() && name.find_first_of("/\\. ") == std::string::npos; }
 
+std::optional<int> mission_file_number(const std::string& file) {
+  const std::string prefix = "readerm", extension = ".zbd";
+  const std::string name = lower(file);
+  const size_t shortest = prefix.size() + 1 + extension.size();  // one digit
+  const size_t longest = shortest + 1;                           // two digits
+  if (name.size() < shortest || name.size() > longest) return std::nullopt;
+  if (name.compare(0, prefix.size(), prefix) != 0) return std::nullopt;
+  if (name.compare(name.size() - extension.size(), extension.size(), extension) != 0) return std::nullopt;
+
+  const std::string digits = name.substr(prefix.size(), name.size() - prefix.size() - extension.size());
+  // Compared as characters: isdigit follows the locale, and only ASCII digits count here.
+  const bool all_digits = std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; });
+  if (!all_digits || digits[0] == '0') return std::nullopt;
+  return std::stoi(digits);
+}
+
 std::vector<std::string> interp_archive_names(const std::string& file) {
   std::vector<std::string> out;
   std::ifstream f(file, std::ios::binary);

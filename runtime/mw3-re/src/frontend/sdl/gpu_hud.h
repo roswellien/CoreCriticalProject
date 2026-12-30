@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <set>
 #include <string>
@@ -76,6 +77,7 @@ class GpuHud final : public zrndr::DrawObserver {
   static constexpr uint64_t kMaxFrameResolvedRegions = 4096;
   static constexpr uint64_t kMaxFrameStrokeVertices = 65536;
   static constexpr uint64_t kMaxFrameStrokeCommands = 16384;
+  static constexpr int kMaxCircleSegments = 16384;
   static constexpr size_t kDefaultMaxCachedResources = kMaxFrameResolvedRegions + 512;
   static constexpr uint64_t kDefaultMaxCachedResourceBytes = 256ULL * 1024 * 1024;
   static constexpr size_t kMaxReasonKeys = 32;
@@ -88,6 +90,8 @@ class GpuHud final : public zrndr::DrawObserver {
     uint64_t circles{};
     uint64_t text_hits{};
     uint64_t resolved_regions{};
+    // Panel static drawn as an overlay (#957); also counted in resolved_regions.
+    uint64_t static_overlays{};
     // HD menu stage D: images drawn from a registered high-resolution artwork pack.
     uint64_t artwork_hits{};
     bool fallback{};
@@ -137,6 +141,10 @@ class GpuHud final : public zrndr::DrawObserver {
   void span(const uint16_t* destination, uint32_t count, uint16_t colour) override;
   void resolved_region(const uint16_t* destination, uint32_t width, uint32_t height,
                        uint32_t pitch_bytes, const char* operation) override;
+  // HUD panel static (#957): the painted noise pixels as one nearest-sampled overlay over the
+  // HD panel, transparent elsewhere; false (the caller falls back) in resolved_region's refusals.
+  bool static_overlay(const uint16_t* origin, uint32_t width, uint32_t height,
+                      uint32_t pitch_bytes, const uint8_t* painted) override;
   bool ripple(const void *target, int32_t x, int32_t y, int32_t inner, int32_t outer,
               int32_t amplitude, float wavelength, float phase, const int32_t *clip_rect) override;
   void framebuffer_write(const void* target, const char* operation) override;
@@ -240,6 +248,12 @@ class GpuHud final : public zrndr::DrawObserver {
     bool sharp;
     platform::TextureFilter filter{platform::TextureFilter::kDefault};
     int ripple_index{-1};
+    // Value-carried attribution survives deferred replay; legacy recording stays neutral.
+    cc::geometry::CpuReason cpu_reason{cc::geometry::CpuReason::none};
+    // Ours (#598): when true, first/count index screen_2d_records_ instead of vertices_.
+    bool is_screen_2d{false};
+    cc::geometry::Screen2DKind screen_2d_kind{cc::geometry::Screen2DKind::rect};
+    cc::geometry::Screen2DClip clip{};
   };
   void begin_frame(const uint16_t* target, int width, int height, int pitch, int output_height,
                    bool observation_only, bool menu_mode = false,
@@ -266,6 +280,7 @@ class GpuHud final : public zrndr::DrawObserver {
   void record_redundant(const std::string& key, const std::string& source, size_t binding,
                         size_t legacy_binding);
   void evict_old_resources();
+  void release_transient_resources();
   void remove_resolved_cache_entry(const platform::HudImage* image);
   struct StrokeVertex {
     float x, y, alpha;
@@ -284,10 +299,33 @@ class GpuHud final : public zrndr::DrawObserver {
     uint64_t expanded_vertices{};
     uint64_t vertex_budget{};
     uint64_t command_budget{};
+    uint64_t command_count{};
+    bool measure_only{};
   };
+  struct CircleSample { float cos_a, sin_a; };
+  struct StrokeScratch {
+    std::vector<float> dir_x, dir_y, miter_x, miter_y;
+    std::vector<StrokeVertex> core_pos, core_neg, outer_pos, outer_neg, strip;
+    std::vector<CircleSample> samples;
+  };
+  void prepare_stroke_scratch();
+  static bool clip_stroke_strip(const StrokeVertex *strip, size_t strip_count,
+                                const StrokeClip &clip, uint32_t argb, StrokeBatch &batch);
   static bool clip_stroke_strip(const std::vector<StrokeVertex> &strip, const StrokeClip &clip,
-                                uint32_t argb, StrokeBatch &batch);
+                                uint32_t argb, StrokeBatch &batch) {
+    return clip_stroke_strip(strip.data(), strip.size(), clip, argb, batch);
+  }
+  template <size_t Count>
+  static bool clip_stroke_strip(const StrokeVertex (&strip)[Count], const StrokeClip &clip,
+                                uint32_t argb, StrokeBatch &batch) {
+    return clip_stroke_strip(strip, Count, clip, argb, batch);
+  }
+  static bool clip_stroke_strip(std::initializer_list<StrokeVertex> strip, const StrokeClip &clip,
+                                uint32_t argb, StrokeBatch &batch) {
+    return clip_stroke_strip(strip.begin(), strip.size(), clip, argb, batch);
+  }
   StrokeBatch make_stroke_batch() const;
+  static bool measure_unclipped_stroke(uint64_t vertices, uint64_t commands, StrokeBatch &batch);
   void commit_stroke_batch(const StrokeBatch &batch);
   bool position(const uint16_t* pointer, int& x, int& y) const;
   bool geometry_bounds(uint16_t colour, const int32_t *clip, int64_t pixel_bounds[4],
@@ -296,8 +334,16 @@ class GpuHud final : public zrndr::DrawObserver {
   void rectangle(float x0, float y0, float x1, float y1, uint32_t colour, int texture = -1,
                  float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1,
                  platform::TextureFilter filter = platform::TextureFilter::kDefault);
+  bool use_gpu_screen_2d() const;
+  void append_screen_2d(const cc::geometry::Screen2DRecord& record,
+                        cc::geometry::CpuReason cpu_reason,
+                        const cc::geometry::Screen2DClip& clip);
+  void draw_screen_2d_cpu_fallback(const cc::geometry::Screen2DRecord* records, size_t count,
+                                   const platform::DrawState& state,
+                                   const cc::geometry::Screen2DClip& clip);
   void append(platform::TLVertex vertex, int texture, platform::Primitive primitive, bool sharp,
-              platform::TextureFilter filter = platform::TextureFilter::kDefault);
+              platform::TextureFilter filter = platform::TextureFilter::kDefault,
+              cc::geometry::CpuReason cpu_reason = cc::geometry::CpuReason::none);
   void record_shadow_reason(const char* operation);
   FrameRenderer& renderer_;
   HudOptions options_;
@@ -305,15 +351,19 @@ class GpuHud final : public zrndr::DrawObserver {
   std::map<uint64_t, std::string> artwork_roots_;
   std::map<const platform::HudImage*, Resource> resources_;
   std::map<uint64_t, std::vector<std::shared_ptr<const platform::HudImage>>> resolved_cache_;
+  // Per-frame static overlay images; their textures are released when the next frame begins.
+  std::vector<const platform::HudImage*> transient_resources_;
   std::map<const zimg::Texture*, Source> sources_;
   std::vector<platform::TLVertex> vertices_;
+  std::vector<cc::geometry::Screen2DRecord> screen_2d_records_;
   std::vector<Command> commands_;
+  StrokeScratch stroke_scratch_;
   std::vector<MenuRippleCommand> menu_ripples_;
   const uint16_t* target_{};
   int width_{}, height_{}, pitch_{};
   float density_{1};
   float output_pixel_width_{1};
-  uint64_t lines_{}, circles_{};
+  uint64_t lines_{}, circles_{}, static_overlays_{};
   uint64_t frame_{}, layers_{}, images_{}, hits_{}, text_hits_{}, points_{}, spans_{},
       resolved_regions_{};
   size_t max_cached_resources_{kDefaultMaxCachedResources};

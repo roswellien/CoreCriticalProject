@@ -1,5 +1,6 @@
 #pragma once
 #include <cfloat>
+#include <cstddef>
 #include <cstdint>
 #include <list>
 #include <vector>
@@ -84,6 +85,7 @@ struct Particle {
   std::vector<PuffGrowthKey> growth;     // +0x7c
   size_t growth_at;                // +0x8c
   uint8_t presentation_tag = 0;    // ours (#895): its puffer's tag when it was emitted
+  float last[3] = {};              // ours (BT-49): its position a step before, for the fixed clock's drawing
 };
 
 // Ours (#895): presentation tags. Only the Core Critical renderer reads them;
@@ -177,6 +179,9 @@ void wind_set_random_angvel(float radians);                // 0x0054b670
 void puff_tick_reset();                                    // 0x00549410
 // The tick node's callback: the wind, every puffer, every particle.
 void puff_tick();                                          // 0x005490e0
+// The wind's step alone, dt given (0x00548840, which nothing calls: puff_tick does the same inline with the
+// frame's dt; ported for preservation as the exe has it, its speed's step not scaled to the time).
+void wind_step(float dt);
 // One puffer's emission for a frame step (ECX puffer, stack dt).
 void puffer_update(Puffer& p, float dt);                   // 0x0054a090
 // Frees every puffer and particle and the tick node.

@@ -10,6 +10,8 @@ The convert command tests reuse the converter's own synthetic fixtures
 from __future__ import annotations
 
 import copy
+import contextlib
+import io
 import json
 import os
 import platform
@@ -17,21 +19,27 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 TESTS_DIR = Path(__file__).resolve().parent
 MOD_TOOLS_DIR = TESTS_DIR.parent
 BRIDGE_SCRIPT = MOD_TOOLS_DIR / "studio_bridge.py"
+MECH_BRIDGE_SCRIPT = MOD_TOOLS_DIR / "studio_bridge_mech.py"
 
 for _import_dir in (str(MOD_TOOLS_DIR), str(TESTS_DIR)):
     if _import_dir not in sys.path:
         sys.path.insert(0, _import_dir)
 
 import studio_bridge  # noqa: E402
+import studio_bridge_mech  # noqa: E402
 from mech_model_converter import ConversionError, convert  # noqa: E402
 from mech_model_converter.data import identity  # noqa: E402
 from test_mech_model_converter import fixture, glb_bytes, glb_fixture  # noqa: E402
+import complete_mech_builder  # noqa: E402
+import pack_checker  # noqa: E402
+from test_pack_checker import make_report  # noqa: E402
 
 FAKE_BLENDER_SCRIPT = """\
 import json
@@ -61,7 +69,7 @@ Path(destination).write_text(
 """
 
 
-def _run_bridge(*arguments: str) -> tuple[int, dict]:
+def _run_bridge(*arguments: str, cwd: Path | None = None) -> tuple[int, dict]:
     """Run studio_bridge.py in isolated mode and parse its single JSON stdout object."""
     completed = subprocess.run(
         [sys.executable, "-B", "-I", str(BRIDGE_SCRIPT), *arguments],
@@ -70,6 +78,7 @@ def _run_bridge(*arguments: str) -> tuple[int, dict]:
         encoding="utf-8",
         timeout=60,
         check=False,
+        cwd=cwd,
     )
     output_lines = [line for line in completed.stdout.splitlines() if line.strip()]
     if len(output_lines) != 1:
@@ -471,29 +480,109 @@ class StudioBridgeTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["context"], "arguments")
 
-        # A copy of the bridge in an empty folder cannot import mech_model_converter;
-        # it must still print exactly one JSON failure object and exit 1.
-        empty = self.root / "empty"
-        empty.mkdir()
-        bridge_copy = empty / "studio_bridge.py"
+        version_args = ["version"]
+        mech_args = [
+            "inspect-source",
+            "--project",
+            str(self.root / "unused-project.json"),
+            "--lod",
+            "0",
+            "--geometry-out",
+            str(self.root / "unused-scene.json"),
+        ]
+
+        # Dispatcher copied alone: both version and mech commands fail with one JSON
+        # bridge error naming studio_bridge_mech and never search-path substitute.
+        dispatcher_only = self.root / "dispatcher-only"
+        dispatcher_only.mkdir()
+        dispatcher_copy = dispatcher_only / "studio_bridge.py"
+        dispatcher_copy.write_text(BRIDGE_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+
+        search_env = dict(os.environ, PYTHONPATH=str(MOD_TOOLS_DIR))
+        for command_label, command_args in (("version", version_args), ("mech", mech_args)):
+            for mode_label, command, env in (
+                (
+                    "isolated",
+                    [sys.executable, "-B", "-I", str(dispatcher_copy), *command_args],
+                    None,
+                ),
+                (
+                    "pythonpath",
+                    [sys.executable, "-B", str(dispatcher_copy), *command_args],
+                    search_env,
+                ),
+            ):
+                with self.subTest(case=f"dispatcher-only-{command_label}-{mode_label}"):
+                    completed = subprocess.run(
+                        command,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        timeout=60,
+                        check=False,
+                        env=env,
+                    )
+                    self.assertEqual(completed.returncode, 1)
+                    self.assertNotIn("Traceback", completed.stderr)
+                    output_lines = [line for line in completed.stdout.splitlines() if line.strip()]
+                    self.assertEqual(len(output_lines), 1)
+                    payload = json.loads(output_lines[0])
+                    self.assertEqual(set(payload), {"ok", "context", "message"})
+                    self.assertFalse(payload["ok"])
+                    self.assertEqual(payload["context"], "bridge")
+                    self.assertIn("studio_bridge_mech", payload["message"])
+
+        # Dispatcher + sibling without mech_model_converter: both version and mech commands
+        # emit one JSON bridge failure naming mech_model_converter, exit 1, no traceback,
+        # and no SystemExit escaping from import.
+        missing_converter = self.root / "missing-converter"
+        missing_converter.mkdir()
+        bridge_copy = missing_converter / "studio_bridge.py"
+        mech_copy = missing_converter / "studio_bridge_mech.py"
         bridge_copy.write_text(BRIDGE_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
-        completed = subprocess.run(
-            [sys.executable, "-B", "-I", str(bridge_copy), "version"],
+        mech_copy.write_text(MECH_BRIDGE_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+        for command_label, command_args in (("version", version_args), ("mech", mech_args)):
+            with self.subTest(case=f"missing-converter-{command_label}"):
+                completed = subprocess.run(
+                    [sys.executable, "-B", "-I", str(bridge_copy), *command_args],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 1)
+                self.assertNotIn("Traceback", completed.stderr)
+                output_lines = [line for line in completed.stdout.splitlines() if line.strip()]
+                self.assertEqual(len(output_lines), 1)
+                payload = json.loads(output_lines[0])
+                self.assertEqual(set(payload), {"ok", "context", "message"})
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["context"], "bridge")
+                self.assertIn("mech_model_converter", payload["message"])
+
+        import_probe = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-I",
+                "-c",
+                (
+                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                    "import studio_bridge_mech"
+                ),
+                str(missing_converter),
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
             timeout=60,
             check=False,
         )
-        self.assertEqual(completed.returncode, 1)
-        self.assertNotIn("Traceback", completed.stderr)
-        output_lines = [line for line in completed.stdout.splitlines() if line.strip()]
-        self.assertEqual(len(output_lines), 1)
-        payload = json.loads(output_lines[0])
-        self.assertEqual(set(payload), {"ok", "context", "message"})
-        self.assertFalse(payload["ok"])
-        self.assertEqual(payload["context"], "bridge")
-        self.assertIn("mech_model_converter", payload["message"])
+        self.assertNotEqual(import_probe.returncode, 0)
+        self.assertEqual(import_probe.stdout, "")
+        self.assertIn("ImportError", import_probe.stderr)
+        self.assertNotIn("SystemExit", import_probe.stderr)
 
     def test_split_error_message(self) -> None:
         self.assertEqual(
@@ -512,6 +601,223 @@ class StudioBridgeTests(unittest.TestCase):
             studio_bridge.split_error_message(": leading separator"),
             ("bridge", ": leading separator"),
         )
+
+
+class StudioBridgePackTests(unittest.TestCase):
+    """Pack transport tests use authored archives; injected native output is not admission."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.install = self.root / "stock"
+        self.install.mkdir()
+        self.runtime = self.root / "absent-runtime.exe"
+
+    def arguments(self, command: str, *options: str) -> list[str]:
+        return [
+            command, *options, "--runtime", str(self.runtime), "--install", str(self.install)
+        ]
+
+    def run_main(self, arguments: list[str]) -> tuple[int, dict]:
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            exit_code = studio_bridge.main(arguments)
+        self.assertEqual(errors.getvalue(), "")
+        # Parsing the whole stream rejects a noisy tool's extra stdout, even valid JSON.
+        payload = json.loads(output.getvalue())
+        self.assertIsInstance(payload, dict)
+        return exit_code, payload
+
+    def archive(self, fixture_name: str) -> Path:
+        fixture_root = MOD_TOOLS_DIR.parents[2] / "tests/fixtures/packs" / fixture_name
+        archive = self.root / (fixture_root.name + ".mw3pack")
+        with zipfile.ZipFile(archive, "w") as stream:
+            for path in sorted(fixture_root.rglob("*")):
+                if path.is_file():
+                    stream.write(path, path.relative_to(fixture_root).as_posix())
+        return archive
+
+    def test_build_forwards_paths_and_captures_noisy_import_and_output(self) -> None:
+        source, output = Path("source spelling"), Path("output spelling")
+        archive = output / "candidate.mw3pack"
+
+        def noisy_build(*arguments, **keywords):
+            self.assertEqual(arguments, (source, output))
+            self.assertEqual(keywords, {"native_runtime": self.runtime, "stock_root": self.install})
+            print("builder: progress: detail")
+            print("builder stderr", file=sys.stderr)
+            return archive
+
+        original_import = __import__
+
+        def noisy_import(name, *arguments, **keywords):
+            if name == "complete_mech_builder":
+                print("import stdout")
+                print("import stderr", file=sys.stderr)
+            return original_import(name, *arguments, **keywords)
+
+        with (
+            patch.object(complete_mech_builder, "build_complete_mech", noisy_build),
+            patch("builtins.__import__", noisy_import),
+            patch.object(Path, "resolve", side_effect=AssertionError("expanded caller spelling")),
+        ):
+            exit_code, payload = self.run_main(self.arguments(
+                "build-pack", "--source", str(source), "--output", str(output)
+            ))
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(payload, {"ok": True, "archive": str(archive.absolute())})
+
+    def test_checker_forwarding_status_exits_noise_and_path_spelling(self) -> None:
+        diagnostic = "checker: first: detail\nchecker stderr\n"
+        for checker_code, raises in ((0, False), (1, False), (2, False), (0, True), (2, True)):
+            with self.subTest(code=checker_code, system_exit=raises):
+                def noisy_check(arguments):
+                    self.assertEqual(arguments, [
+                        "--runtime", str(self.runtime), "--install", str(self.install),
+                        "--", "-candidate.mw3pack",
+                    ])
+                    print("checker: first: detail")
+                    print("checker stderr", file=sys.stderr)
+                    if raises:
+                        raise SystemExit(checker_code)
+                    return checker_code
+
+                with (
+                    patch.object(pack_checker, "main", noisy_check),
+                    patch.object(Path, "resolve", side_effect=AssertionError("expanded spelling")),
+                ):
+                    exit_code, payload = self.run_main(self.arguments(
+                        "check-pack", "--pack=-candidate.mw3pack"
+                    ))
+                self.assertEqual(exit_code, 0 if checker_code == 0 else 1)
+                if checker_code == 0:
+                    self.assertEqual(payload, {
+                        "ok": True, "pack": str(Path("-candidate.mw3pack").absolute()),
+                        "message": diagnostic,
+                    })
+                else:
+                    self.assertEqual(payload, {
+                        "ok": False, "context": "checker", "message": "first: detail\nchecker stderr\n",
+                    })
+
+        # Exercise the real argparse exit, rather than only an injected SystemExit.
+        with patch.object(pack_checker, "build_parser", side_effect=lambda: pack_checker.argparse.ArgumentParser()):
+            exit_code, payload = self.run_main(self.arguments("check-pack", "--pack", "a.mw3pack"))
+        self.assertEqual(exit_code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertIn("unrecognized arguments", payload["message"])
+
+    def test_pack_errors_preserve_outer_context_and_diagnostics(self) -> None:
+        for module, function, arguments in (
+            (complete_mech_builder, "build_complete_mech", self.arguments(
+                "build-pack", "--source", "source", "--output", "output")),
+            (pack_checker, "main", self.arguments("check-pack", "--pack", "a.mw3pack")),
+        ):
+            with self.subTest(command=arguments[0]):
+                def refuse(*args, **kwargs):
+                    print("tool progress")
+                    print("tool diagnostic: more: detail", file=sys.stderr)
+                    raise ConversionError("outer field: refused: detail") from ConversionError("inner: hidden")
+
+                with patch.object(module, function, refuse):
+                    exit_code, payload = self.run_main(arguments)
+                self.assertEqual(exit_code, 1)
+                self.assertEqual(payload, {
+                    "ok": False, "context": "outer field",
+                    "message": "refused: detail\ntool progress\ntool diagnostic: more: detail\n",
+                })
+
+    def test_isolated_build_refusals_preserve_authored_source_and_previous_output(self) -> None:
+        source = self.root / "source"
+        (source / "payload").mkdir(parents=True)
+        (source / "payload/pack.json").write_text("{}", encoding="utf-8")
+        previous = self.root / "previous.mw3pack"
+        previous.write_bytes(b"earlier export")
+        for recipe, output, fragment in (
+            (None, self.root / "missing-recipe", "mech-source.json is missing"),
+            ('{"version":9}', self.root / "unsupported", "unsupported mech-source.json version"),
+            ('{"version":1}', source / "inside", "output is inside the authoring source"),
+            ('{"version":1}', self.root / "unavailable", "native complete-mech validation unavailable"),
+        ):
+            with self.subTest(case=fragment):
+                recipe_path = source / "mech-source.json"
+                if recipe is not None:
+                    recipe_path.write_text(recipe, encoding="utf-8")
+                before = {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()}
+                exit_code, payload = _run_bridge(*self.arguments(
+                    "build-pack", "--source", str(source), "--output", str(output)
+                ))
+                self.assertEqual(exit_code, 1)
+                self.assertEqual(set(payload), {"ok", "context", "message"})
+                self.assertFalse(payload["ok"])
+                self.assertIn(fragment, payload["context"] + ": " + payload["message"])
+                self.assertEqual(before, {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()})
+                self.assertEqual(previous.read_bytes(), b"earlier export")
+                self.assertEqual(list(output.glob("*.mw3pack")), [])
+
+    def test_authored_archives_check_contract_and_runtime_report_failures(self) -> None:
+        for fixture_name, fragment in (
+            ("broken/manifest-unknown-field", "the pack fails the contract 1 check"),
+            ("valid/gameplay-only", "no runtime found"),
+        ):
+            with self.subTest(fixture=fixture_name):
+                archive = self.archive(fixture_name)
+                before = archive.read_bytes()
+                exit_code, payload = _run_bridge(*self.arguments("check-pack", "--pack", str(archive)))
+                self.assertEqual(exit_code, 1)
+                self.assertFalse(payload["ok"])
+                self.assertIn(fragment, payload["context"] + ": " + payload["message"])
+                self.assertEqual(archive.read_bytes(), before)
+
+        archive = self.archive("valid/gameplay-only")
+        before = archive.read_bytes()
+        leading_dash_archive = archive.with_name("-candidate.mw3pack")
+        archive.rename(leading_dash_archive)
+        exit_code, payload = _run_bridge(
+            *self.arguments("check-pack", "--pack=-candidate.mw3pack"), cwd=self.root
+        )
+        self.assertEqual(exit_code, 1)
+        self.assertIn("no runtime found", payload["context"] + ": " + payload["message"])
+        self.assertEqual(leading_dash_archive.read_bytes(), before)
+        leading_dash_archive.rename(archive)
+        # The real archive/contract/report parsers run; only native execution is injected.
+        report = make_report("example-gameplay")
+        error_report = copy.deepcopy(report)
+        error_report["sources"][0]["problems"].append({
+            "code": "pack-id-clash", "severity": "error", "message": "refused: conflicting pack",
+        })
+        for output, expected_ok, fragment in (
+            (json.dumps(report), True, "0 errors, 0 warnings"),
+            (json.dumps(error_report), False, "1 error, 0 warnings"),
+            ("not JSON: broken: detail", False, "the runtime's report could not be read"),
+        ):
+            with self.subTest(report=output):
+                with patch.object(pack_checker, "run_content_report", return_value=output) as native:
+                    exit_code, payload = self.run_main(self.arguments("check-pack", "--pack", str(archive)))
+                self.assertEqual(exit_code, 0 if expected_ok else 1)
+                self.assertEqual(payload["ok"], expected_ok)
+                self.assertIn(fragment, payload.get("context", "") + ": " + payload["message"])
+                self.assertEqual(native.call_args.args[:2], (self.runtime, self.install))
+                self.assertEqual(archive.read_bytes(), before)
+
+    def test_pack_commands_missing_inputs_and_required_arguments(self) -> None:
+        commands = (
+            self.arguments("build-pack", "--source", str(self.root / "absent"), "--output", str(self.root / "out")),
+            self.arguments("check-pack", "--pack", str(self.root / "absent.mw3pack")),
+        )
+        for arguments in commands:
+            with self.subTest(command=arguments[0], missing="file"):
+                exit_code, payload = _run_bridge(*arguments)
+                self.assertEqual(exit_code, 1)
+                self.assertFalse(payload["ok"])
+            for index in range(1, len(arguments), 2):
+                with self.subTest(command=arguments[0], missing=arguments[index]):
+                    missing = arguments[:index] + arguments[index + 2:]
+                    exit_code, payload = _run_bridge(*missing)
+                    self.assertEqual(exit_code, 1)
+                    self.assertEqual(payload["context"], "arguments")
+                    self.assertFalse(payload["ok"])
 
 
 def _isolated_python_has_pillow() -> bool:
@@ -837,7 +1143,7 @@ class StudioBridgeConvertTests(unittest.TestCase):
         ]
         for error, expected in cases:
             with self.subTest(expected=expected):
-                self.assertEqual(str(studio_bridge.unwrap_convert_error(error)), expected)
+                self.assertEqual(str(studio_bridge_mech.unwrap_convert_error(error)), expected)
 
 
 if __name__ == "__main__":

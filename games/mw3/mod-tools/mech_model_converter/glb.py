@@ -395,6 +395,33 @@ class Glb:
             )
         return {"version": 1, "objects": objects}
 
+    def markers(self, label):
+        """World translations of every node named `label`, in traversal order.
+
+        Markers are plain nodes, such as the cockpit converter's cockpit_eye; the caller
+        decides what more than one means.
+        """
+        nodes = self.doc.get("nodes", [])
+        require(len(nodes) <= MAX_NODES, "nodes", "node work budget exceeded")
+        found = []
+        active = set()
+
+        def visit(index, parent, depth=0):
+            require(depth < MAX_DEPTH, "node", "traversal depth exceeded")
+            require(type(index) is int and 0 <= index < len(nodes), "node", "invalid node index")
+            require(index not in active, f"node {index}", "cycle or shared parent")
+            active.add(index)
+            world = matrix(multiply(parent, self.local(nodes[index])), f"node {index} world")
+            if nodes[index].get("name") == label:
+                found.append([world[3], world[7], world[11]])
+            for child in nodes[index].get("children", []):
+                visit(child, world, depth + 1)
+            active.remove(index)
+
+        for index in self.item("scenes", self.doc.get("scene", 0))["nodes"]:
+            visit(index, identity())
+        return found
+
     def material_names(self):
         names = [
             m.get("name", f"material_{i}") for i, m in enumerate(self.doc.get("materials", []))

@@ -3,13 +3,16 @@
 #include "gamez/zclass/window.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zimage/zimg_library.h"
+#include "gamez/zvideo/zvid_ddd3d.h"
 #include "mech3/app_engine.h"
+#include "gamez/ztwod/twod_lines.h"
+#include "mech3/dev_text.h"
 #include "upgrades/game_boxes.h"
 #include "mech3/game_editor.h"
 #include "mech3/mods.h"
 #include "mech3/force_feedback.h"
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #include <execinfo.h>
 #endif
 #include "gamez/zfmv/fmv_script.h"
@@ -17,6 +20,8 @@
 #include "mech3/patch12.h"
 #include "mech3/app.h"
 #include "mech3/app_states.h"
+#include "mech3/dedicated_drive.h"
+#include "mech3/dedicated_round.h"
 #include "mech3/fixed_step.h"
 #include "mech3/hud.h"
 #include "mech3/message_panel.h"
@@ -83,6 +88,7 @@
 #include "mech3/replay_hooks.h"
 #include "mech3/spectator_camera_hooks.h"
 #include "platform/platform.h"
+#include "upgrades/clock/fixed_clock.h"
 #include "platform/render3d.h"
 #include "platform/sound_output.h"
 
@@ -292,8 +298,14 @@ GameEngine::~GameEngine() {
   game_box() = nullptr;  // ours (upgrades/game_boxes.h): the game's box is gone with the engine
   if (force_) program_force_feedback(nullptr), force_.reset();  // an engine gone without the app's stop: its calls off
   delete_screens();
+  // Core Critical: a mission's load hands zVideo this engine's renderer (zvid::set_render3d), and nothing took it
+  // back, so the next engine's mission start (zvid::producer_mission_changed) called into a renderer already gone
+  // (heap damage when tests start one engine after another). The renderer goes with the engine that gave it.
+  if (p_.render && zvid::render3d() == p_.render) zvid::set_render3d(nullptr);
   if (g_engine == this) {
     g_engine = nullptr;
+    ztimer::set_clock(nullptr);  // the platform's clock and music go with the engine that installed them
+    zsnd_cd::set_backend(nullptr, nullptr, "music");
     set_options_hooks(nullptr);
     wire_mission_hooks(nullptr);
     wire_pilot_hooks(nullptr);
@@ -378,7 +390,7 @@ uint32_t GameEngine::unported(const char* key, std::initializer_list<Arg> args) 
   }
   // Ours, for finding a hook's caller: MW3_TRACE_UNPORTED=<key> prints where
   // each of its first eight reaches comes from.
-#if !defined(_WIN32)  // execinfo is POSIX
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)  // execinfo is POSIX; the browser has none
   static const char* trace = std::getenv("MW3_TRACE_UNPORTED");
   if (trace && std::strcmp(trace, key) == 0 && n <= 8) {
     void* frames[16];
@@ -691,6 +703,7 @@ void GameEngine::input_poll(uint8_t callbacks) {
   for (int32_t key = 0; key < 0x100; ++key)
     // A press this poll: 1, or 5 when let go again before it (a quick tap).
     if ((zin::key_state(key) & zin::kPressed) != 0) fresh_keys_[key] = true;
+  if (zin::joy_take_arrival()) stick_arrived(*this);  // FIX (B): a stick plugged in later
 }
 // Only the plain keys (DIK codes below 0x100) are kept; a key with Alt, Ctrl
 // or Shift (0x100 and up) is never fresh here.
@@ -775,7 +788,8 @@ int32_t GameEngine::video_open(uint32_t, int32_t hw, int32_t, int32_t) {
 
 // The screen at a size (FIX (A): DirectDraw's surfaces and the device made
 // for a mode): the 16-bit buffer, Render3D's viewport, the window's shape.
-void GameEngine::screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t frame_h) {
+void GameEngine::screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t frame_h,
+                             bool apply_window_frame_size) {
   if (p_.screen) p_.screen->cancel_overlay_16();
   if (!quiet) std::printf("mw3: screen: frame %d x %d, canvas %d x %d\n", frame_w > 0 ? frame_w : w, frame_h > 0 ? frame_h : h, w, h);  // ours (tests)
   width_ = w, height_ = h;
@@ -798,7 +812,8 @@ void GameEngine::screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t fram
   zvid::set_producer_canvas_rect(0, 0, frame_w > 0 ? frame_w : w, frame_h > 0 ? frame_h : h);
   if (p_.render) p_.render->set_viewport(0, 0, frame_w > 0 ? frame_w : w, frame_h > 0 ? frame_h : h);
   // The window's shape (ours, resolution.md step 2): the 3D frame, the 2D canvas over it (step 4).
-  if (p_.window) p_.window->frame_size(frame_w > 0 ? frame_w : w, frame_h > 0 ? frame_h : h, w, h);
+  if (apply_window_frame_size && p_.window)
+    p_.window->frame_size(frame_w > 0 ? frame_w : w, frame_h > 0 ? frame_h : h, w, h);
   // The tint quad as 0x00579c60 and the device's setup (0x0057a900, not
   // ported) leave it: unfogged, at depth 0.99 (without them the fades' quad
   // took the mission's fog colour); and fog enabled, as the setup leaves it
@@ -820,11 +835,62 @@ void GameEngine::screen_size(int32_t w, int32_t h, int32_t frame_w, int32_t fram
 // surfaces and the device made again (0x00577cd0), here the screen at that
 // size. A mode zVideo does not know keeps the size it had.
 int32_t GameEngine::video_set_mode(int32_t mode) {
+  const bool gameplay_mode =
+      mission_world_loaded_ && !missions().failed && screen_mode_gameplay_intent();
+  if (gameplay_mode) {
+    uint32_t prospective_w = 0, prospective_h = 0;
+    resolve_vmode_prospective_drawable(mode, &prospective_w, &prospective_h);
+    if (mode != mission_admitted_vmode_ ||
+        prospective_w != mission_admitted_drawable_w_ ||
+        prospective_h != mission_admitted_drawable_h_) {
+      if (!admit_in_game_vmode(mode)) return -1;
+    }
+  }
   int32_t fw = 0, fh = 0, w = width_, h = height_;
-  if (!mech3::vmode_size(mode, &fw, &fh) || !mech3::vmode_canvas(mode, &w, &h)) fw = w = width_, fh = h = height_;
-  screen_size(w, h, fw, fh);
+  if (!mech3::vmode_size(mode, &fw, &fh) || !mech3::vmode_canvas(mode, &w, &h))
+    fw = w = width_, fh = h = height_;
+  const int32_t eff_fw = fw > 0 ? fw : w;
+  const int32_t eff_fh = fh > 0 ? fh : h;
+  bool window_sized = false;
+  if (gameplay_mode && p_.window) {
+    const platform::Window::FrameState saved_frame = p_.window->save_frame_state();
+    p_.window->frame_size(eff_fw, eff_fh, w, h);
+    window_sized = true;
+    int actual_dw = 0, actual_dh = 0;
+    const bool measured = p_.window->drawable_size(&actual_dw, &actual_dh) &&
+                          actual_dw > 0 && actual_dh > 0;
+    if (!measured && p_.window->requires_drawable_size()) {
+      p_.window->restore_frame_state(saved_frame);
+      restore_last_live_mission_admission();
+      // A rejected toggle can keep playing. Entry has no verified gameplay view.
+      if (screen_mode_mandatory_entry()) mission_drawable_unavailable_ = true;
+      std::fprintf(stderr, "mw3: Cannot verify window pixel size. Restoring previous frame.\n");
+      return -1;
+    }
+    if (measured) {
+      const uint32_t actual_w = static_cast<uint32_t>(actual_dw);
+      const uint32_t actual_h = static_cast<uint32_t>(actual_dh);
+      if (actual_w != mission_admitted_drawable_w_ ||
+          actual_h != mission_admitted_drawable_h_) {
+        if (!admit_actual_in_game_drawable(mode, actual_w, actual_h)) {
+          p_.window->restore_frame_state(saved_frame);
+          restore_last_live_mission_admission();
+          return -1;
+        }
+      }
+    }
+  }
+  if (gameplay_mode) {
+    mission_drawable_unavailable_ = false;
+    mission_last_live_vmode_ = mode;
+    mission_last_live_drawable_w_ = mission_admitted_drawable_w_;
+    mission_last_live_drawable_h_ = mission_admitted_drawable_h_;
+  }
+  screen_size(w, h, fw, fh, !window_sized);
   return 0;
 }
+
+platform::Render3D* GameEngine::render3d() { return p_.render ? p_.render : zvid::render3d(); }
 
 // 0x0040f330 on the options' rects by their handles (1 render, 2 display, 3 window).
 void GameEngine::message_panel_place(Handle kept, Handle area) {
@@ -884,9 +950,13 @@ void GameEngine::video_clear(Handle) {
   if (p_.screen)
     p_.screen->begin_menu_observation(buffer_.data(), width_, height_, width_ * 2);
 }
-// 0x00576ea0: the back buffer to the screen.
+// 0x00576ea0: the back buffer to the screen, and zClass's frame counted
+// ([0x0072f338], PM's [0x008c4b60]; `inc` after the flip, every flip, menus
+// too; the exe skips both while the app is suspended, which the port never is).
 // A frame whose 3D scene was drawn (the Core state's) shows that instead.
 void GameEngine::video_flip(int32_t, int32_t, int32_t, int32_t) {
+  ++zcls::frames().drawn;  // ours (BT-47): under the fixed clock `frame` counts its steps (fclock::end_step)
+  if (!fclock::state().frame) ++zcls::frames().frame;
   // Ours (#559): an HD movie playing shows its own frame instead of the
   // 16-bit buffer (the stand-in's black picture), before any menu
   // observation is armed: no menu draws during a movie.
@@ -913,6 +983,11 @@ void GameEngine::video_flip(int32_t, int32_t, int32_t, int32_t) {
   // first) draws only the key colour; it does not count as a frame drawn,
   // or the lab's held frame was dropped and the box shown over the key's
   // magenta.
+  if (mission_targets_unusable()) {
+    scene_drawn_ = layer_drawn_ = false;
+    layer_blank_ = true;
+    return;
+  }
   if (held_ && !scene_drawn_ && (!layer_drawn_ || layer_blank_) && p_.render && p_.screen && p_.render->restore_frame()) {
     p_.screen->cancel_menu_observation();
     p_.screen->overlay_16(buffer_.data(), width_, height_, width_ * 2, true, kLayerKey, nullptr, nullptr);
@@ -1005,7 +1080,7 @@ void GameEngine::video_clear_a(Handle rect) {
 // 0x00576cf0: the frame before the Core state draws. The exe's colour clear is off here (0x005777f0), depth
 // only. FIX (bug): with bug fixes on, the fog's colour fills what no draw covers (zmod::fog_frame_fill).
 void GameEngine::video_clear_b(Handle) {
-  if (!p_.render) return;
+  if (!p_.render || mission_targets_unusable()) return;
   uint8_t r, g, b;
   zmod::fog_frame_fill(&r, &g, &b);
   p_.render->clear(zfix::options().fixed, r, g, b);
@@ -1105,21 +1180,31 @@ void GameEngine::camera_update() {
   if (MessagePanel* p = message_panel()) p->slide(frame_dt());
   program_hud_data(frame_dt());
 }
-// Mech3.exe 1.2 @ 0x0040fac0. Between the view target's frame and the
-// pocket commander the exe also runs the developer lines (0x0040fb50(2) and
-// their layer 0x005fc338), the frame-rate text (0x0040f1f0 on 0x005fc378)
-// and the debug text's layer 0x005fc838, and after it the interp console's
-// layer 0x00731ac0: none reachable in the release (hud.md section 20).
+// Mech3.exe 1.2 @ 0x0040fac0. The developers' pieces run as in the exe but show nothing in the release: the
+// readout's mode 2 acts only once 0x83 armed it, the layers only while active, the frame rate hidden (hud.md 20).
 void GameEngine::hud_update() {
   const float dt = frame_dt();
   program_hud_update(dt);                                // [[0x005f4c8c]+0x64] vt+0xe0
+  dev_readout(2);                                        // 0x0040fb50
+  dev_layer().ztwod::Layer::update(dt);                  // 0x0059fd20 on 0x005fc338
+  fps_text().FpsText::update(dt);                        // 0x0040f1f0 on 0x005fc378
+  dev_lines().ztwod::Layer::update(dt);                  // 0x0059fd20 on 0x005fc838
   if (MessagePanel* p = message_panel()) p->update(dt);  // [0x00603d7c] vt+0x24: its text
   pocket_draw(dt);                                       // 0x0046a410
+  ztwod::line_log().ztwod::Layer::update(dt);            // 0x0059fd20 on 0x00731ac0
 }
 void GameEngine::hud_in_steps(bool in_steps) { set_hud_in_steps(in_steps); }
 void GameEngine::hud_step() { program_hud_step(frame_dt()); }
 void GameEngine::hud_draw_begin(float alpha) { program_hud_draw_begin(alpha); }
 void GameEngine::hud_draw_end() { program_hud_draw_end(); }
+// Upstream's fixed clock (forced off while Core Critical's fixed step runs, #766).
+void GameEngine::step_sync() { sync_frame_step(ztimer::state().dt, ztimer::state().total_scaled); }
+void GameEngine::hud_step(float dt) { program_hud_step(dt); }
+void GameEngine::view_settle() { program_view_settle(); }
+void GameEngine::aim_preview() { program_aim_preview(); }
+void GameEngine::aim_step() { program_aim_step(); }
+void GameEngine::aim_preview_end() { program_aim_preview_end(); }
+void GameEngine::aim_preview_blend(float alpha) { program_aim_preview_blend(alpha); }
 void GameEngine::hud_draw() {
   mods_edit_frame();  // ours: MODS's EDIT opens the editor on the mission's first frame
   editor_frame();
@@ -1145,7 +1230,10 @@ void GameEngine::message_panel_init(Handle, Handle) { mech3::message_panel_creat
 void GameEngine::message_panel_free() { mech3::message_panel_destroy(); }
 // The mission's network start and end (mech_net.cpp, multiplayer-port.md piece 5).
 void GameEngine::multiplayer_launch_prep() { net_start(); }
-void GameEngine::network_leave() { net_end(); }
+void GameEngine::network_leave() {
+  dedicated_drive_end();  // ours (#1151)
+  net_end();
+}
 void GameEngine::video_begin_3d() { zvid::lock_3d(); }
 void GameEngine::video_end_3d() { zvid::unlock_3d(); }
 void GameEngine::video_begin_scene() {
@@ -1274,7 +1362,10 @@ void GameEngine::sound_free_playing(Handle l) {
     zsnd::free_playing(o);
   }
 }
-void GameEngine::mission_abort() { missions().abort_now(); }
+void GameEngine::mission_abort() {
+  clear_pending_in_game_vmode();
+  missions().abort_now();
+}
 void GameEngine::maps_init(const char* name) { maps_read(name); }
 void GameEngine::mech_data_shutdown() { maps_free(); }
 void GameEngine::set_reopen_training(uint8_t v) { app().set_reopen_training(v); }
@@ -1320,7 +1411,11 @@ void GameEngine::shadows_reset() { shade_apply(); }  // 0x004e6900: the option a
 
 namespace mech3 {
 // W45: a network game in play runs on while the window is inactive (FIX (A)).
-bool GameEngine::run_while_inactive() { return program_net_running(); }
+// So does a dedicated server's session with rounds: of two clients on one
+// computer at least one is unfocused, and it must still answer a load.
+bool GameEngine::run_while_inactive() {
+  return program_net_running() || dedicated_round_runs_unfocused();
+}
 void program_app_pause(bool on) {
   if (Mech3App* a = app_if_any()) on ? a->deactivate() : a->activate();
 }

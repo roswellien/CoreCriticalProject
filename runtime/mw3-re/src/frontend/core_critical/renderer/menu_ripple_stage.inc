@@ -195,7 +195,10 @@ void apply_menu_ripple(const MenuRipplePass &pass) {
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    trace::VkFrameTrace::ScopedRecord aux_trace(
+        vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxMenuRipple);
     check(f.vkBeginCommandBuffer(cmd, &begin), "begin menu ripple");
+    aux_trace.on_cmd_began(cmd);
     if (in_attachment_layout) {
         barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -269,13 +272,17 @@ void apply_menu_ripple(const MenuRipplePass &pass) {
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
 
-    check(f.vkEndCommandBuffer(cmd), "end menu ripple");
+    aux_trace.on_before_cmd_end(cmd);
+    const VkResult aux_end_r = f.vkEndCommandBuffer(cmd);
+    aux_trace.on_cmd_ended(aux_end_r);
+    check(aux_end_r, "end menu ripple");
     check(f.vkResetFences(device, 1, &fence), "reset menu ripple fence");
     VkSubmitInfo submit{};
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
-    check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit menu ripple");
+    check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &submit, fence); }),
+          "submit menu ripple");
     scene_pending = true;
     in_attachment_layout = true;
     ++menu_ripple_passes;

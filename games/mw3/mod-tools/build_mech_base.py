@@ -100,9 +100,15 @@ def palette_materials():
 def native_model(corners, materials=None):
     if materials is None:
         materials = palette_materials()
-    material_indices = {
-        tuple(m["Colored"]["color"][c] for c in "rgb"): i for i, m in enumerate(materials)
-    }
+    # Reuse only opaque face colours. A table chained from another tool (the cockpit
+    # converter appends after this one) may also hold Textured or translucent entries,
+    # which an opaque face of the same RGB must not borrow.
+    material_indices = {}
+    for index, material in enumerate(materials):
+        colored = material.get("Colored")
+        if colored is not None and colored.get("alpha") == 255:
+            rgb = tuple(colored["color"][c] for c in "rgb")
+            material_indices[rgb] = index
     positions = np.array([position for position, _ in corners])
     low, high = positions.min(axis=0), positions.max(axis=0)
     # Native controls and vertices use float32. Micrometre quantization makes

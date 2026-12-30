@@ -40,6 +40,16 @@ built against, by their number in [contracts.md](contracts.md).
 ### B. Runtime: gameplay delivery
 
 - **Owns:** `runtime/mw3-re/src/mech3/mods*` and `runtime/mw3-re/src/upgrades/mods/`.
+- **Modular HUD (issue 705, 2026-12-14).** B owns tasks 4 and 6 of the
+  [HUD plan](hud-design.md#9-tasks-in-dependency-order). This replaces the C labels
+  for those two tasks in the original plan. B owns record loading, resolution,
+  startup and reporting. In `runtime/mw3-re/src/upgrades/hud/` B alone edits
+  `hud_records.*`, `hud_resolver.cpp`, `hud_startup.*`, `test_hud_records.cpp` and
+  `test_hud_startup.cpp`. B alone edits
+  `src/upgrades/mods/` under `runtime/mw3-re/`, including `pack_manifest.cpp`,
+  `pack_manifest.h`, `content_report.cpp`, `content_report.h` and
+  `tests/test_content_report.cpp`. When either task needs an adapter or renderer
+  change, C makes that change in its own files and B checks the integration.
 - **Uses:** contracts 1, 2 and 3.
 - **Delivers:**
   - the second, read-only mods folder (contract 2);
@@ -50,7 +60,14 @@ built against, by their number in [contracts.md](contracts.md).
 ### C. Runtime: visual discovery
 
 - **Owns:** `runtime/mw3-re/src/frontend/core_critical/` and
-  `runtime/mw3-re/src/platform/prepared_*`.
+  `runtime/mw3-re/src/platform/prepared_*`. For the modular HUD
+  ([hud-design.md](hud-design.md)) it owns the HUD adapter and any remaining files
+  in `runtime/mw3-re/src/upgrades/hud/` outside B's list above, the
+  GPU HUD and its SDL seams (`runtime/mw3-re/src/frontend/sdl/gpu_hud*`,
+  `hud_selection_adapter.*` and `sdl_twod_host.*`), the marked HUD seams in the files
+  that mirror the original game (`runtime/mw3-re/src/mech3/hud.*`, `app_hud.*`,
+  `mech_hud.*`), `tools/vulkan-hud/`, and their tests, `runtime/mw3-re/tests/test_gpu_hud.cpp`
+  among them.
 - **Uses:** contracts 1, 2, 3 and 4.
 - **Delivers:**
   - the runtime reading a pack's `visuals` section itself, in place of flags worked out
@@ -78,8 +95,9 @@ built against, by their number in [contracts.md](contracts.md).
 
 ### E. Authoring tools
 
-- **Owns:** `games/mw3/mod-tools/`. It builds on workstream A's `tools/packs/` and asks A
-  for changes there.
+- **Owns:** `games/mw3/mod-tools/`, including the named HUD artwork exporter of HUD plan
+  task 8. It builds on workstream A's `tools/packs/` and asks A for changes there. The
+  exporter may read `tools/vulkan-hud/` but changes there are stream C's.
 - **Uses:** contracts 1, 3 and 4.
 - **Delivers:** a pack builder that writes `pack.json` and the file hashes, a checker
   that runs the runtime's content report on a pack folder, starter packs, and Mod Studio

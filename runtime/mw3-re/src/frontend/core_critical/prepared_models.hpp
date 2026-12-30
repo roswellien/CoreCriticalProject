@@ -4,14 +4,88 @@
 #include "frontend/sdl/sdl_render3d.h"
 #include "platform/prepared_model_emission.h"
 #include "renderer/surface_materials.hpp"
+#include "live_hierarchy.hpp"
 #include "prepared_cockpits.hpp"
 #include "prepared_skin_cache.hpp"
 
 #include "renderer/prepared_skinning.hpp"
 
 #include <optional>
+#include <string_view>
+
+#include <cfenv>
+#include <cstring>
+#if defined(__SSE__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 namespace cc_mw3_re {
+
+// Producer-only. One entry per immutable model, invalidated at scene start.
+template <typename Inputs = std::map<std::string, std::array<double, 16>>,
+          typename World = std::vector<std::array<double, 16>>>
+class PoseReuse {
+public:
+    PoseReuse() noexcept = default;
+
+    void reset() noexcept {
+        valid = false;
+        cached_inputs.clear();
+        cached_world.clear();
+    }
+
+    template <class Solve>
+    const World& resolve(const Inputs& live, Solve solve) {
+        const int round = std::fegetround();
+        unsigned mxcsr = 0;
+        bool new_cacheable = false;
+#if defined(__SSE__) || defined(_M_X64)
+        mxcsr = _mm_getcsr() & ~0x3fu;
+        new_cacheable = live.size() <= 4096 && round >= 0;
+#endif
+        if (!valid || !new_cacheable || cached_mxcsr != mxcsr ||
+            cached_round != round || !inputs_match(live)) {
+            valid = false;
+            cached_world = solve();
+            if (new_cacheable) {
+                cached_inputs = live;
+                cached_mxcsr = mxcsr;
+                cached_round = round;
+                valid = true;
+            }
+        }
+
+        return cached_world;
+    }
+
+private:
+    Inputs cached_inputs;
+    World cached_world;
+    bool valid = false;
+    unsigned int cached_mxcsr = 0;
+    int cached_round = 0;
+
+    bool inputs_match(const Inputs& live) const {
+        if (live.size() != cached_inputs.size()) {
+            return false;
+        }
+
+        auto live_it = live.begin();
+        auto cached_it = cached_inputs.begin();
+
+        while (live_it != live.end()) {
+            if (live_it->first != cached_it->first ||
+                std::memcmp(live_it->second.data(), cached_it->second.data(), 16 * sizeof(double)) != 0) {
+                return false;
+            }
+            ++live_it;
+            ++cached_it;
+        }
+
+        return true;
+    }
+};
+
 
 std::optional<::platform::prepared::Matrix>
 original_headlight_socket(const ::platform::ModelDrawContext &context,
@@ -43,6 +117,7 @@ struct PreparedBatchDraw {
     mutable std::vector<::platform::prepared::Vertex> deformed;
     std::vector<::platform::prepared::Matrix> donor_world;
     const std::vector<::platform::prepared::Vertex> &cpu_vertices() const;
+    std::string_view source_mesh_sha256;
     std::vector<mw34::skinning::Bone> donor_bones;
     // Ours (#971): per-batch extensions for the HD cockpit. The defaults keep
     // every model draw exactly as before.
@@ -65,6 +140,13 @@ struct PreparedBatchDraw {
     // otherwise the batch's own HD texture, opaque, since BWTEX1 has no alpha.
     const std::string *library_texture{};
     PreparedDrawIdentity identity{};
+    // Ours (#1199): temporal-only stable identity populated only while
+    // MW34_TEMPORAL_INPUTS is active, leaving `identity` and `stable_key`
+    // unchanged when temporal inputs are off.
+    PreparedDrawIdentity temporal_identity{};
+    // Ours (#1199): temporal-only marker set for animated HD cockpit screens
+    // (stock cycling MFD animations). Read only while MW34_TEMPORAL_INPUTS is on.
+    bool temporal_animated_screen = false;
 };
 struct PreparedModelDraw {
     bool replace{};
@@ -106,6 +188,7 @@ class PreparedModels {
     const CpuStatistics &cpu_statistics() const { return cpu_statistics_; }
     explicit PreparedModels(const sdlfe::CoreCriticalAssets &options,
                             const std::vector<PreparedMaterialBinding> &materials = {});
+    void reset_poses() const;
     bool empty() const { return models_.empty() && cockpits_.empty(); }
     struct LoadedAssets {
         std::size_t lods{}, normals{}, materials{}, skins{}, pack_lods{}, cockpits{};
@@ -141,15 +224,21 @@ class PreparedModels {
                            const std::string &bone_name,
                            std::vector<std::uintptr_t> *ancestry = nullptr) const;
 
+    std::string_view headlight_mesh_identity(const std::string &source_asset) const;
+    std::optional<::platform::prepared::Matrix>
+    batch_headlight_socket(const ::platform::ModelDrawContext &context, std::size_t batch_index,
+                           std::vector<std::uintptr_t> *ancestry = nullptr) const;
+
   private:
     struct SkinEmission {
         std::weak_ptr<const PreparedSkinVisual> skin;
         std::set<size_t> batches;
     };
     struct Model {
-        std::string source_asset, pack;
+        std::string source_asset, pack, mesh_sha256;
         bool distance_lod{};
         mutable bool disabled{};
+        mutable PoseReuse<> pose;
         mutable bool warned_cross_lod_fallback{};
         mutable bool logged_guard_clearance{};
         mutable bool warned_skin_fallback{};
@@ -159,14 +248,20 @@ class PreparedModels {
         std::map<int32_t, std::string> skin_normals;
         mutable std::set<int32_t> failed_skins;
         ::platform::prepared::Mesh mesh;
-        ::platform::prepared::Textures textures;
-        ::platform::prepared::Normals normals;
+        // Shared by every model that names the same file, such as a mech's near
+        // and distant models (#1277). Never null; normals can be empty.
+        std::shared_ptr<const ::platform::prepared::Textures> textures;
+        std::shared_ptr<const ::platform::prepared::Normals> normals =
+            std::make_shared<const ::platform::prepared::Normals>();
         std::map<size_t, ::mw34::emission::Record> emissions;
         mutable std::map<int32_t, SkinEmission> skin_emissions;
         std::shared_ptr<::mw34::materials::SurfaceMaterialPack> surface_materials;
         std::vector<std::shared_ptr<const ::mw34::materials::HeightBinding>> height_bindings;
     };
     void disable_pack_model(const Model &, const std::exception &) const;
+    static live_hierarchy::Cache::Entry::ModelCheck &
+    model_check(live_hierarchy::Cache::Entry &hierarchy, const Model &selected);
+    static void require_model_sources(const zcls::Node &root, const Model &selected);
     PreparedModelDraw draw_impl(const ::platform::ModelDrawContext &, bool, bool) const;
     std::optional<::platform::prepared::Matrix> donor_headlight_socket_impl(
         const ::platform::ModelDrawContext &, const std::string &,
@@ -175,6 +270,9 @@ class PreparedModels {
     ::platform::prepared::Textures named_;
     std::vector<Model> models_;
     PreparedCockpits cockpits_;
+    // Held by pointer so the drawing calls, which are const, can fill it.
+    const std::shared_ptr<live_hierarchy::Cache> hierarchies_ =
+        std::make_shared<live_hierarchy::Cache>();
     mutable PreparedSkinCache skin_cache_;
     mutable bool warned_skin_eviction_{};
     const bool cpu_profile_ = sdlfe::cpu_profile_requested();

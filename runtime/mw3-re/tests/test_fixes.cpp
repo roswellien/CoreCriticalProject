@@ -1,6 +1,7 @@
 // The frame-rate fixes (zfix::Options::per_second, docs/fixes.md): the same
 // second of play at 30 and 144 fps comes out the same, and the exe's
 // per-frame path does not.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -47,7 +48,11 @@
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zvideo/zvid_dd.h"
 #include "mech3/hud.h"
+#include "upgrades/gyro/gyro.h"
+#include "upgrades/lab/lab_drag.h"
+#include "upgrades/lance/repair_wait.h"
 #include "upgrades/settings/upgrades.h"
+#include "upgrades/sounds/menu_sounds.h"
 #include "mech3/mech_config.h"
 #include "mech3/mech_reader.h"
 #include "mech3/message_panel.h"
@@ -60,6 +65,7 @@
 #include "mech3/mech_build.h"
 #include "platform/platform.h"
 #include "mech3/mech_fieldbase.h"
+#include "mech3/app_vehicle.h"
 #include "mech3/mech_pocket.h"
 #include "mech3/pocket_panel.h"
 #include "mech3/mech_skin.h"
@@ -135,6 +141,16 @@ TEST(fix_smoke_drag_per_second) {
 // 2026-11-10): each of the page's lines has its gates here, by file, and every
 // `options().small_fixes` in src is some line's. A line with no gate fails, and
 // so does a gate with no line (list it, or make the fix always on).
+// The field-base wait line's name: the shown pilot name as it is (McAllister keeps its capital), else the
+// object name capitalized word by word.
+TEST(repair_wait_names_the_pilot_as_shown) {
+  EXPECT(upgrades::repair_wait_name("Alan Mattila", "Alan_Mattila") == "Alan Mattila");
+  EXPECT(upgrades::repair_wait_name("Ian McAllister", "ian_mcallister") == "Ian McAllister");
+  EXPECT(upgrades::repair_wait_name(nullptr, "epona_rhi") == "Epona Rhi");
+  EXPECT(upgrades::repair_wait_name("", "Alan_Mattila") == "Alan Mattila");
+  EXPECT(upgrades::repair_wait_name(nullptr, nullptr) == "Lancemate");
+}
+
 TEST(small_fixes_list_matches_its_gates) {
   struct Gate { const char* file; int count; };
   struct Line { const char* text; std::vector<Gate> gates; };
@@ -142,20 +158,26 @@ TEST(small_fixes_list_matches_its_gates) {
       {"A turret's charge or glow goes out when it dies.", {{"mech3/turret.cpp", 1}}},
       {"Two c4 enemies follow their scripted orders.", {{"mech3/zrdraiv.cpp", 1}}},
       {"Tripod turrets aim when facing straight up or down.", {{"mech3/turret.cpp", 1}}},
-      {"A vehicle's gun stops at its true aiming limit.", {{"mech3/veh_controls.cpp", 1}}},
+      {"A vehicle's gun stops at its true aiming limit.", {{"mech3/veh_controls.cpp", 1}, {"mech3/turret.cpp", 1}}},  // and the turrets' unused clamps
       {"A vehicle file with pitch and no roll keeps its pitch.", {{"mech3/veh_controls.cpp", 1}}},
       {"The reticle locks and reads past 800 m when weapons reach.", {{"mech3/hud.cpp", 2}}},
       {"The mech lab offers the plain PPC the data defines.", {{"mech3/mech_names.cpp", 2}}},
       {"TAG's strike lands where the target is, not was.", {{"mech3/weapon.cpp", 1}}},
       {"A held beam stays on a moving mech after release.", {{"mech3/weapon.cpp", 1}}},
       {"A destroyed weapon's selection moves to a working one.", {{"mech3/weapon.cpp", 1}}},
+      {"A weapon's loop sound stops when firing stops.", {{"mech3/weapon.cpp", 1}}},
       {"A mech re-placed where it stands keeps to its ground.", {{"mech3/mech_place.cpp", 1}}},
+      {"Torso auto return keeps the torso within its twist.", {{"mech3/mech_part_update.cpp", 1}}},
+      {"Pause, salvage and briefing buttons have sounds.", {{"upgrades/sounds/menu_sounds.cpp", 3}}},
       {"A mission's last animation can be waited for.", {{"gamez/zeffect/zeff_anim_init.cpp", 1}}},
       {"An animation whose object is missing waits its turn.", {{"gamez/zeffect/zeff_anim_init.cpp", 1}}},
       {"Leaving c4b mission 5's or 6's area fails it.", {{"mech3/zrdraiv.cpp", 1}}},
       {"c2 mission 3's objective waits for its two Fireflies.", {{"mech3/mech_objective.cpp", 1}}},
       {"The Sunder Alternate B loads all 360 LRM 20 missiles.", {{"mech3/mech_reader.cpp", 1}}},
       {"The Strider has its recoil slide (a number typed as text).", {{"mech3/mech_reader.cpp", 1}}},
+      {"The Vulture's DESERT camo has its cockpit canopy.", {{"mech3/mech_skin.cpp", 1}}},
+      {"A lancemate waiting for the field base point says so.", {{"upgrades/lance/repair_wait.cpp", 1}}},
+      {"Linked fire steps past a switched-off weapon.", {{"mech3/weapon.cpp", 2}}},
   };
   // The page's list and the table, line for line.
   const std::vector<const char*>& list = upgrades::small_fixes_list();
@@ -355,6 +377,28 @@ int unpause_plays(bool fix) {
   return out.plays;
 }
 }  // namespace
+
+// A flat sound (no 3D flag) given a place, as the stand-up's mech_crouch (0x00571f30): the exe
+// leaves the buffer at full volume; fixed, it takes its volume (the master's share) unplaced.
+TEST(fix_flat_sound_at_a_place_takes_its_volume) {
+  struct VolumeOutput : CountingOutput {
+    int32_t last = 1;
+    int32_t set_volume(platform::SoundBuffer, int32_t v) override { return last = v, 0; }
+  };
+  for (const bool fix : {true, false}) {
+    zfix::set_all(fix);
+    VolumeOutput out;
+    zsnd::hooks().output = &out;
+    zsnd::Sound s;
+    s.flags = zsnd::kLoaded;
+    s.voice.buffer = 1, s.voice.sound = &s, s.voice.volume = -1000;
+    const float at[3] = {10.0f, 0.0f, 5.0f};
+    EXPECT(zsnd::update_3d(&s.voice, at, nullptr, 0) == 1);
+    EXPECT(out.last == (fix ? -1000 : 1));
+    zsnd::hooks().output = nullptr;
+  }
+  zfix::set_all(true);
+}
 
 TEST(fix_sound_fade_to_a_partial_volume_ends) {
   EXPECT(fade_ends(true));
@@ -1450,6 +1494,42 @@ TEST(fix_throttle_easing_same_at_any_rate) {
   EXPECT(c.throttle == 0.508f);
 }
 
+// #1265: the aim is drawn ahead of the step only while the next step will take the mouse's motion. Otherwise the
+// view turns between steps and snaps back at each one: it shook with the mouse while the mech was shut down.
+TEST(aim_preview_stops_while_the_torso_takes_no_input) {
+  static mech3::Mech m;
+  static mech3::MechDfn limits(0, nullptr);
+  const float one_radian = 1.0f;
+  std::memcpy(limits.raw + 0x174, &one_radian, sizeof one_radian);  // the most yaw
+  const auto saved_calls = mech3::update_calls();
+  mech3::update_calls().dfn = [](mech3::Mech&) -> const mech3::MechDfn* { return &limits; };
+  mech3::Torso torso;
+  torso.mode = 1;  // the player's
+  constexpr float kMouseTurn = 0.25f;
+  constexpr int kStanding = 1, kDead = 10, kFallenBack = 12, kFallenFront = 13, kSuspended = 14;
+  const auto turns = [&] {
+    float yaw = 0.0f, pitch = 0.0f;
+    return torso.preview_angles(m, kMouseTurn, 0.0f, &yaw, &pitch) && yaw == kMouseTurn;
+  };
+  m = mech3::Mech{};
+  m.anim_state = kStanding;
+  EXPECT(turns());
+  m.power_down_pending = true;  // walking to a stop
+  EXPECT(!turns());
+  m.power_down_pending = false, m.powered_down = true;
+  EXPECT(!turns());
+  m.powered_down = false;
+  EXPECT(turns());  // powered up again
+  m.actions.push_back(1);  // falling
+  EXPECT(!turns());
+  m.actions.clear();
+  for (const int state : {kDead, kFallenBack, kFallenFront, kSuspended}) {
+    m.anim_state = state;
+    EXPECT(!turns());
+  }
+  mech3::update_calls() = saved_calls;
+}
+
 TEST(fix_action_momentum_per_second) {
   const float want = 10.0f * std::pow(0.6f, 30.0f);
   EXPECT(std::fabs(carried_momentum(30, true) - want) < want * 1e-3f);
@@ -2015,7 +2095,7 @@ TEST(fix_place_steps_ten_above) {
   EXPECT(std::fabs(place_on_bridge(true) - -49.99f) < 1e-3f);   // fixed: on it
 }
 
-// TAG (weapons.md "TAG, end to end"; Owen 2026-10-20). The frames the hold
+// TAG (weapons.md "TAG, end to end"; 2026-10-20). The frames the hold
 // needs on the target at a frame rate: the exe's float sum takes 61 at 60
 // fps and 145 at 144; in whole milliseconds, one second exactly.
 static int tag_hold_frames(int fps, bool fix) {
@@ -2386,6 +2466,53 @@ TEST(fix_vehicle_motion_chas_roll_and_missing_lists) {
   zrdr::free_contents(&mode);
 }
 
+// sound.md, the SYNTAX 1 reader 0x5706f0: what the exe reads through whatever it finds (a missing SETS, a set
+// or sound that is no list, a sound too short for its three words, words that are no strings) is read as
+// nothing there; the rest as the exe.
+TEST(fix_sounds_syntax1_malformed_items) {
+  auto list = [](std::initializer_list<zrdr::Node> items) {
+    zrdr::Node n{};
+    n.type = zrdr::List;
+    n.list = zrdr::new_nodes(zrdr::Int, static_cast<int32_t>(items.size()) + 1);
+    n.list[0].i = static_cast<int32_t>(items.size()) + 1;
+    int32_t k = 1;
+    for (const zrdr::Node& x : items) n.list[k++] = x;
+    return n;
+  };
+  auto str = [](const char* t) {
+    zrdr::Node n{};
+    n.type = zrdr::String, n.s = strdup(t);
+    return n;
+  };
+  auto num = [](int32_t v) {
+    zrdr::Node n{};
+    n.type = zrdr::Int, n.i = v;
+    return n;
+  };
+  zrdr::Node none = list({str("SOUND_PATH"), list({str("x")})});
+  zsnd::state().sets.clear();
+  EXPECT(zsnd::read_syntax1(&none) == 1 && zsnd::state().sets.empty());
+  zrdr::free_contents(&none);
+  zrdr::Node root = list({str("SETS"), list({str("a"),
+                                            list({list({str("n"), str("f.wav")}), num(5),
+                                                  list({str("n2"), str("f2.wav"), str("TRUE")}),
+                                                  list({str("n3"), str("f3.wav"), num(1), str("TRUE"), str("TRUE")})}),
+                                            str("b"), num(7)})});
+  zsnd::read_syntax1(&root);
+  auto& sets = zsnd::state().sets;
+  EXPECT(sets.size() == 2 && sets[0]->sounds.size() == 4 && sets[1]->sounds.empty());
+  if (sets.size() == 2 && sets[0]->sounds.size() == 4) {
+    const auto& v = sets[0]->sounds;
+    EXPECT(v[0].name && std::strcmp(v[0].name, "n") == 0 && v[0].flags == 0);  // no words: none TRUE
+    EXPECT(v[1].name == nullptr);                                  // no list: left empty
+    EXPECT(v[2].flags == zsnd::kLooped && v[2].volume == 1.0f);    // one word of three
+    EXPECT(v[3].flags == (zsnd::k3D | zsnd::kPurgeable));          // an int where the first word is
+    EXPECT(v[2].range_min == 50.0f && v[3].range_max == 400.0f);
+  }
+  zsnd::state().sets.clear();  // not freed: the sounds point into the tree
+  zrdr::free_contents(&root);
+}
+
 TEST(fix_vehicle_gun_clamp) {
   using namespace mech3;
   TurretLimits lim(-0.2588f, 0.5f);
@@ -2471,6 +2598,29 @@ TEST(fix_field_bases_alive_reads_three_slots) {
   EXPECT(r.alive() == 2);
 }
 
+// A mission's start (0x00459e80) forgets the last mission's dock point (FIX (A),
+// BT-33): it pointed into that mission's mcbwaynet, freed with it, and our
+// program_dock_point read it in the next mission before an M set it.
+TEST(fix_field_bases_mission_start_forgets_the_dock_point) {
+  struct Veh : mech3::VehBasicHooks {
+    mech3::Handle sound_find(const char*) override { return nullptr; }
+    mech3::Handle anim_find(const char*) override { return nullptr; }
+  } veh;
+  struct Bases : mech3::FieldBaseHooks {
+    mech3::ai::Valve* valve_get(const char*) override { return nullptr; }
+  } bases;
+  mech3::set_veh_basic_hooks(&veh);
+  mech3::set_field_base_hooks(&bases);
+  int last_mission = 0;
+  mech3::field_bases().dock_point = &last_mission;
+  mech3::field_bases_mission_start();
+  EXPECT(mech3::field_bases().dock_point == nullptr);
+  float at[3];
+  EXPECT(!mech3::field_bases().dock_point && !mech3::program_dock_point(nullptr, at));
+  mech3::set_field_base_hooks(nullptr);
+  mech3::set_veh_basic_hooks(nullptr);
+}
+
 // The turrets' turns (0x004a70d0, FIX (B)): by game time the pick takes as
 // many turns in two seconds at 60 fps as at 30 (a 1/30 s step each, the ids
 // in order); the exe's frame count takes twice as many at 60.
@@ -2512,6 +2662,72 @@ TEST(fix_turret_turns_by_time) {
   EXPECT(exe60 == 2 * turns(false, 30, &c));
   for (int k : b) EXPECT(k >= 4 && k <= 5);  // 60 steps over 14 turrets, each in turn
   zfix::options().per_second = true;
+  set_turret_hooks(nullptr);
+}
+
+// Ours (BT-67, upgrades/mods/turret_pitch.h): LIMITS / PITCH sets a turret's up and down limits with TURRET PITCH
+// on, read as the setup reads YAW and as the stand-in IFORCE2.dll reads it for the original; off, or on the probes'
+// path, the key is ignored as the original ignores it.
+TEST(upgrade_turret_pitch_sets_the_limits) {
+  using namespace mech3::tur;
+  struct Hooks : TurretHooks {} hooks;
+  set_turret_hooks(&hooks);
+  const bool saved = zfix::options().turret_pitch, saved_fixed = zfix::options().fixed;
+  auto deg = [](double d) {
+    const uint64_t bits = 0x3f91df46a2529983ull;  // [0x005c8860]
+    double k;
+    std::memcpy(&k, &bits, 8);
+    return static_cast<float>(d * k);
+  };
+  auto same = [](const TurnLimits& a, const TurnLimits& b) {
+    return a.kind == b.kind && std::memcmp(&a.lo_sin, &b.lo_sin, sizeof(float) * 10) == 0;
+  };
+  auto made = [](float lo, float hi, float ylo, float yhi) {
+    TurnLimits l;
+    l.make(lo, hi, ylo, yhi);
+    return l;
+  };
+  auto limits_of = [&](const char* json, float* yaw = nullptr) {
+    std::string why;
+    TurnLimits out;
+    zrdr::Node* def = zrdr::parse_json(json, &why);
+    EXPECT(def != nullptr);
+    if (!def) return out;
+    Turret* t = new Turret(0x100, 0, 0, def);
+    out = t->limits;
+    if (yaw) yaw[0] = t->yaw_lo, yaw[1] = t->yaw_hi;
+    delete t;
+    zrdr::free_node(def);
+    return out;
+  };
+  float yaw[2] = {};
+  const TurnLimits plain = limits_of("[\"HEALTH\", [20.0]]");
+  const TurnLimits yaw_only = limits_of("[\"LIMITS\", [\"YAW\", [-30.0, 30.0]]]", yaw);
+  const float level[3] = {0.0f, 0.1f, -0.99f}, below[3] = {0.0f, -0.5f, -0.866f}, steep[3] = {0.0f, 0.9f, -0.43f};
+  const float full = 6.2831855f;  // the constructor's yaw, 0x40c90fdb
+
+  zfix::options().turret_pitch = false;  // off: ignored
+  TurnLimits got = limits_of("[\"LIMITS\", [\"PITCH\", [0.0, 60.0]]]");
+  EXPECT(same(got, plain));
+  EXPECT(got.within(below));
+  zfix::options().turret_pitch = true;
+  zfix::options().fixed = false;  // the probes' path: ignored
+  EXPECT(same(limits_of("[\"LIMITS\", [\"PITCH\", [0.0, 60.0]]]"), plain));
+  zfix::options().fixed = true;
+
+  got = limits_of("[\"HEALTH\", [20.0], \"LIMITS\", [\"PITCH\", [0.0, 60.0]]]");
+  EXPECT(same(got, made(deg(0.0), deg(60.0), -full, full)) && got.kind == LimitKind::Full);
+  EXPECT(!got.within(below) && got.within(level) && !got.within(steep));
+  // Whole numbers read the same; YAW kept; a word keeps the default -90; one value, or PITCH outside LIMITS: ignored.
+  EXPECT(same(limits_of("[\"LIMITS\", [\"PITCH\", [0, 60]]]"), made(deg(0.0), deg(60.0), -full, full)));
+  got = limits_of("[\"LIMITS\", [\"YAW\", [-30.0, 30.0], \"PITCH\", [-10.0, 45.0]]]");
+  EXPECT(same(got, made(deg(-10.0), deg(45.0), yaw[0], yaw[1])) && got.kind == LimitKind::Narrow);
+  EXPECT(same(limits_of("[\"LIMITS\", [\"PITCH\", [\"low\", 60.0]]]"), made(deg(-90.0), deg(60.0), -full, full)));
+  EXPECT(same(limits_of("[\"LIMITS\", [\"PITCH\", [10.0]]]"), plain));
+  EXPECT(same(limits_of("[\"PITCH\", [0.0, 60.0], \"LIMITS\", [\"YAW\", [-30.0, 30.0]]]"), yaw_only));
+
+  zfix::options().turret_pitch = saved;
+  zfix::options().fixed = saved_fixed;
   set_turret_hooks(nullptr);
 }
 
@@ -2605,6 +2821,53 @@ TEST(fix_waynet_arrow_lets_go_of_released_images) {
     delete shown;
   }
   set_waynet_hooks(nullptr);
+  zfix::set_all(saved_bugs);
+}
+
+// FIX (bug), issue #10: the MFB command's second press with the waynet's element 0 selected (its default behaviour,
+// shown as an empty op point that N cycles onto). The exe asks the dock for it and the bases never come; the fix keeps
+// the command waiting for a point. A real point is asked for either way.
+TEST(fix_mfb_command_waits_for_a_point) {
+  using namespace mech3;
+  struct Hooks : WaynetHooks {
+    Handle mission = nullptr;
+    int asked = 0, waits = 0;
+    void image_path(const char*) override {}
+    Handle icon_make(const char*) override { return nullptr; }
+    void icon_free(Handle) override {}
+    Handle image_get(const char*) override { return nullptr; }
+    void image_release(Handle) override {}
+    int32_t bases_alive() override { return 1; }
+    void dock_message(Handle) override { ++asked; }
+    void say(int32_t line) override { waits += line == 4; }
+    Handle mission_waynet() override { return mission; }
+    void set_mission_waynet(Handle w) override { mission = w; }
+  } hooks;
+  const bool saved_bugs = zfix::all();
+  const int32_t saved_icons = waynet_icons_count();
+  set_waynet_hooks(&hooks);
+  for (int fix = 0; fix < 2; ++fix) {
+    for (int empty = 0; empty < 2; ++empty) {
+      zfix::set_all(fix != 0);
+      waynet_icons_count() = 1;  // this waynet's own, never dropped here
+      auto* mcb = new McbWaynet(10050, "mcbwaynet");
+      const float at[3] = {10, 0, 20};
+      mcb->add(new WaynetPoint("p", "mfb1", at, nullptr, 0, 1, 0, 1, 0, 0));
+      EXPECT(mcb->count() == 2 && !as_point(mcb->elem(0)) && as_point(mcb->elem(1)));
+      mcb->current = empty ? 0 : 1;
+      mcb->step = 1;
+      hooks.mission = mcb, hooks.asked = hooks.waits = 0;
+      mcb->command(nullptr);
+      const bool waits = fix && empty;
+      EXPECT(hooks.asked == (waits ? 0 : 1));
+      EXPECT(mcb->step == (waits ? 1 : 2));
+      EXPECT(hooks.waits == (waits ? 1 : 0));
+      hooks.mission = nullptr;
+      delete mcb;
+    }
+  }
+  set_waynet_hooks(nullptr);
+  waynet_icons_count() = saved_icons;
   zfix::set_all(saved_bugs);
 }
 
@@ -2711,7 +2974,7 @@ TEST(fix_aim_cone_widens_with_the_view) {
   c = kept;
 }
 
-// W50 (Owen, c1m2 on the Mac): zMath's e^-x table (0x00523f70) steps by
+// W50 (c1m2 on the Mac): zMath's e^-x table (0x00523f70) steps by
 // 1/51, so a per-second easing reads 1 on short frames: a rate of 3 at
 // 6 ms (166 fps) never eased at all. exp_neg_dt gives the 30 fps frame's
 // table value raised to the frame's share: at 1/30 s the table bit for bit
@@ -2839,7 +3102,7 @@ TEST(fix_throttle_lever_reaches_reverse) {
   zfix::set_all(true);
 }
 
-// W59 (Owen's v1.0 crash, zmth::load+0x1d in c4b's last fight): an unbalanced
+// W59 (the v1.0 crash, zmth::load+0x1d in c4b's last fight): an unbalanced
 // matrix stack is refused and logged, never a write through a stray slot.
 TEST(fix_matrix_stack_imbalance_is_refused_and_logged) {
   zmth::MatrixStack& st = zmth::matrix_stack();
@@ -2929,6 +3192,52 @@ TEST(fcs_shot_low_with_a_clear_line_reads_no_record) {
 
 // A 17th weapon, which the exe writes over the manager's owner: a mod's mech, or a peer's
 // config, which validate() lets through by weight alone (docs/weapons.md, Sixteen weapons).
+// The Medium and Small Lasers name their muzzle sounds with the words
+// swapped (wep_slaser_fire_medium for sounds.zrd's wep_slaser_medium_fire):
+// with the bug fixes on, sounds.zrd's names; off, none, as in the exe
+// (fixes.md). The Large Laser's right name is the same either way.
+TEST(laser_muzzle_sounds_read_as_meant) {
+  const std::string path = std::string(MW3_GAME_DIR) + "/zbd/reader.zbd";
+  if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+    std::fclose(f);
+  } else {
+    std::printf("  (skipped: no %s)\n", path.c_str());
+    return;
+  }
+  static const char* const kSounds[] = {"wep_slaser_fire", "wep_slaser_medium_fire", "wep_slaser_small_fire"};
+  const zfix::Options saved = zfix::options();
+  const zwep::InitHooks hooks = zwep::init_hooks();
+  zrdr::init();
+  EXPECT(zrdr::open_archive(path.c_str(), true));
+  for (const bool fixed : {true, false}) {
+    zfix::options().fixed = fixed;
+    zwep::init_hooks() = zwep::InitHooks{};
+    zwep::init_hooks().sound = [](const char* n) -> zwep::Handle {  // sounds.zrd's laser names only
+      for (const char* const& k : kSounds)
+        if (n && std::strcmp(n, k) == 0) return const_cast<char**>(&k);
+      return nullptr;
+    };
+    EXPECT(zwep::init(nullptr, "weapons.zrd", 0, nullptr) == 0);
+    const zwep::WeaponDef* lm = zwep::find_def("Laser_Medium");
+    const zwep::WeaponDef* ls = zwep::find_def("Laser_Small");
+    const zwep::WeaponDef* ll = zwep::find_def("Laser_Large");
+    EXPECT(lm && ls && ll);
+    if (lm && ls && ll) {
+      std::printf("  fixes %s: medium %s, small %s\n", fixed ? "on" : "off",
+                  lm->fire.sounds[0] ? *static_cast<const char* const*>(lm->fire.sounds[0]) : "(none)",
+                  ls->fire.sounds[0] ? *static_cast<const char* const*>(ls->fire.sounds[0]) : "(none)");
+      EXPECT(lm->fire.sound_count == 1 && ls->fire.sound_count == 1);
+      EXPECT(lm->fire.sounds[0] == (fixed ? &kSounds[1] : nullptr));
+      EXPECT(ls->fire.sounds[0] == (fixed ? &kSounds[2] : nullptr));
+      EXPECT(ll->fire.sounds[0] == &kSounds[0]);
+    }
+    zwep::shutdown(nullptr);
+  }
+  zrdr::close_archives(true);
+  zwep::init_hooks() = hooks;
+  zfix::options() = saved;
+}
+
 TEST(weapon_manager_refuses_a_seventeenth) {
   static mech3::WeaponType type;
   type.salvo_truecount = 1;  // the firepoint spread needs a mech
@@ -2961,7 +3270,7 @@ TEST(weapon_manager_refuses_a_seventeenth) {
   delete c;
 }
 
-// The mission cleanup with a beam firing (Owen, PM mission 2, REPLAY on the debriefing): the
+// The mission cleanup with a beam firing (PM mission 2, REPLAY on the debriefing): the
 // cleanup's kill ran on the BEAM defs and read a beam's list as shots, a null node at +0x54.
 TEST(fix_cleanup_leaves_a_firing_beam) {
   zwep::State& st = zwep::state();
@@ -3470,4 +3779,315 @@ TEST(native_light_lifetime_node_destroy_retained_world_clears_borrowed_arrays) {
   EXPECT(zcls::light_delete(light) == 0);
   EXPECT(zcls::node_live() == before_light - 1);
   if (zcls::node_live() == before_light - 1) fixture.forget(light);
+}
+
+// MW1's FIXES 107 (a machine gun's sound came on and never stopped), small_fixes: a weapon's looped sound
+// (U_LOOPED) plays from its trigger to its release. Outside group fire a group lets go of only its current weapon,
+// and the fire mode can change while the trigger is held: after a group volley the group's other weapons were never
+// released and their loops played on. With the fix each weapon still sounding is let go; without it, the exe's.
+namespace {
+struct LoopUnlimited : mech3::Weapon {
+  using mech3::Weapon::Weapon;
+  int32_t ammo() const override { return -1; }
+};
+std::vector<zwep::Handle> g_loops_stopped;
+}  // namespace
+
+TEST(fix_group_release_lets_every_loop_go) {
+  mech3::WeaponCalls& calls = mech3::weapon_calls();
+  const auto was_stop = calls.stop_sound;
+  const zfix::Options saved = zfix::options();
+  calls.stop_sound = [](zwep::Handle s) { g_loops_stopped.push_back(s); };
+  for (const bool fix : {true, false})
+    for (const int k : {0, 1}) {  // k 0: the mode key while firing; k 1: the trigger let go in single fire
+      zfix::options().small_fixes = fix;
+      g_loops_stopped.clear();
+      mech3::WeaponType type{};
+      type.heat = 0.1f, type.range = 1000.0f, type.range_sq = 1e6f;
+      zwep::WeaponDef def{};
+      def.type = &type;
+      def.flags = zwep::kBeam;
+      mech3::WeaponManager m(nullptr);
+      LoopUnlimited a(&def, nullptr, &m, true), b(&def, nullptr, &m, true), c(&def, nullptr, &m, true);
+      for (LoopUnlimited* w : {&a, &b, &c}) w->rating = 5.0f, w->reload = 0.0f;
+      m.weapons[0] = &a, m.weapons[1] = &b, m.weapons[2] = &c, m.count = 3;
+      m.groups[0]->add(&a), m.groups[0]->add(&b), m.groups[1]->add(&c);
+      a.group = 0, b.group = 0, c.group = 1;
+      m.group = 0, m.groups[0]->current_weapon = &a;
+      m.mode = 2, m.trigger_down = true;  // a group volley: both of group 0's loops playing, the trigger held
+      a.loop_sound = reinterpret_cast<zwep::Handle>(0xA), b.loop_sound = reinterpret_cast<zwep::Handle>(0xB);
+      if (k == 0) {  // the mode key while firing (mech_command 0x28): group fire to chain fire, reselected
+        m.mode = (m.mode + 1) % 3;
+        EXPECT(m.mode == 0 && m.select_group(m.group));
+      } else {
+        m.mode = 1;  // the mode changed while held; the trigger let go
+        m.set_trigger(false);
+        m.update(0.0f);
+      }
+      const auto gone = [](uintptr_t h) {
+        return std::count(g_loops_stopped.begin(), g_loops_stopped.end(), reinterpret_cast<zwep::Handle>(h)) > 0;
+      };
+      std::printf("  fix %d case %d: loops stopped a %d b %d\n", fix, k, gone(0xA), gone(0xB));
+      EXPECT(gone(0xA) && !a.loop_sound);
+      EXPECT(fix ? gone(0xB) && !b.loop_sound : !gone(0xB) && b.loop_sound != nullptr);  // the exe: b plays on
+      b.loop_sound = nullptr;
+      m.groups[0]->remove(&a), m.groups[0]->remove(&b), m.groups[1]->remove(&c);
+      for (int i = 0; i < 3; ++i) m.weapons[i] = nullptr;
+      m.count = 0;
+    }
+  calls.stop_sound = was_stop;
+  zfix::options() = saved;
+}
+
+// LAB DRAG (BT-60, issue #24; mechlab.md, Dragging a number): the drag's and the wheel's counting. A press arms it,
+// each 4 px sideways is a step (right +, left -, the remainder kept), a drag that stepped is not a click, the wheel's
+// first read only takes its position.
+TEST(lab_drag_counts_steps_and_notches) {
+  upgrades::NumberDrag d;
+  EXPECT(upgrades::lab_drag_steps(d, 500) == 0);  // not pressed on the number: nothing
+  upgrades::lab_drag_press(d, 100);
+  EXPECT(upgrades::lab_drag_steps(d, 103) == 0 && !d.moved);
+  EXPECT(upgrades::lab_drag_steps(d, 104) == 1 && d.moved && d.anchor == 104);
+  EXPECT(upgrades::lab_drag_steps(d, 105) == 0);
+  EXPECT(upgrades::lab_drag_steps(d, 121) == 4 && d.anchor == 120);  // the one pixel left over counts on
+  EXPECT(upgrades::lab_drag_steps(d, 109) == -2 && d.anchor == 112);
+  upgrades::lab_drag_end(d);
+  EXPECT(!d.armed && !d.moved && upgrades::lab_drag_steps(d, 0) == 0);
+  EXPECT(upgrades::lab_wheel_steps(d, 7) == 0);   // the first read
+  EXPECT(upgrades::lab_wheel_steps(d, 8) == 1);   // up
+  EXPECT(upgrades::lab_wheel_steps(d, 8) == 0);
+  EXPECT(upgrades::lab_wheel_steps(d, 6) == -1);  // down
+}
+
+// Pirate's Moon 1.0 @ 0x004b4a90 (small_fixes): in chain fire a press that cannot fire stays held when the current
+// weapon is switched off (an arm weapon turned out of view, a non-energy weapon under water), so the release steps on
+// to the next weapon. Off, the exe's 1.2: the press drops and the cycle stays. A reloading weapon is not off: it
+// holds the cycle either way.
+TEST(fix_linked_fire_steps_past_a_switched_off_weapon) {
+  const zfix::Options saved = zfix::options();
+  for (const bool fix : {true, false})
+    for (const int k : {0, 1}) {  // k 0: the weapon is switched off; k 1: it is reloading
+      zfix::options().small_fixes = fix;
+      mech3::WeaponType type{};
+      type.heat = 0.1f, type.range = 1000.0f, type.range_sq = 1e6f;
+      zwep::WeaponDef def{};
+      def.type = &type;
+      def.flags = zwep::kBeam;
+      mech3::WeaponManager m(nullptr);
+      LoopUnlimited a(&def, nullptr, &m, true), b(&def, nullptr, &m, true);
+      for (LoopUnlimited* w : {&a, &b}) w->rating = 5.0f, w->reload = 0.0f;
+      m.weapons[0] = &a, m.weapons[1] = &b, m.count = 2;
+      m.groups[0]->add(&a), m.groups[0]->add(&b);
+      a.group = 0, b.group = 0;
+      m.group = 0, m.groups[0]->current_weapon = &a, m.groups[0]->current = 0;
+      m.mode = 0, m.online = true;
+      if (k == 0) a.enabled = false;
+      else a.reload = 5.0f;
+      m.set_trigger(true);
+      m.update(0.0f);
+      const bool held = m.trigger_down;
+      m.set_trigger(false);
+      m.update(0.0f);
+      const bool stepped = m.groups[0]->current_weapon == &b;
+      std::printf("  fix %d %s: press held %d, stepped on %d\n", fix, k ? "reloading" : "off", held, stepped);
+      EXPECT(held == (fix && k == 0));
+      EXPECT(stepped == (fix && k == 0));
+      m.groups[0]->remove(&a), m.groups[0]->remove(&b);
+      for (int i = 0; i < 2; ++i) m.weapons[i] = nullptr;
+      m.count = 0;
+    }
+  zfix::options() = saved;
+}
+
+// Issue #19 (ours): two screens holding a sound set (a debriefing, then the salvage): the first one gone leaves it to
+// the second, the last one gone unloads it; a screen asked twice holds it once; none with SMALL FIXES off.
+TEST(menu_sounds_list_arrows_click) {
+  // The salvage and debriefing lists' arrows name lab_select, defined nowhere: with SMALL FIXES the salvage rows'
+  // click (box_rollover), not the mech lab's icon_select; silent as the original without.
+  const bool was = zfix::options().small_fixes;
+  zfix::options().small_fixes = true;
+  EXPECT(upgrades::menu_sound_for("lab_select") && std::string(upgrades::menu_sound_for("lab_select")) == "box_rollover");
+  zfix::options().small_fixes = false;
+  EXPECT(upgrades::menu_sound_for("lab_select") == nullptr);
+  zfix::options().small_fixes = was;
+}
+
+TEST(menu_sounds_holds_are_counted_between_screens) {
+  zsnd::State& st = zsnd::state();
+  const std::vector<zsnd::Set*> sets_was = st.sets;
+  const int32_t open_was = st.open, archives_was = st.archives_on;
+  const zfix::Options fix_was = zfix::options();
+  zsnd::Set set;
+  set.name = "HELD";
+  st.sets = {&set}, st.open = 1, st.archives_on = 0;
+  zfix::options().small_fixes = true;
+  auto* a = new upgrades::MenuSounds;
+  auto* b = new upgrades::MenuSounds;
+  a->hold("HELD"), a->hold("HELD"), b->hold("HELD"), b->hold("NONE");
+  EXPECT(set.loaded == 1);
+  delete a;
+  EXPECT(set.loaded == 1);
+  delete b;
+  EXPECT(set.loaded == 0);
+  zfix::options().small_fixes = false;
+  {
+    upgrades::MenuSounds c;
+    c.hold("HELD");
+    EXPECT(set.loaded == 0);
+  }
+  zfix::options() = fix_was;
+  st.sets = sets_was, st.open = open_was, st.archives_on = archives_was;
+}
+
+// PRECISE MOUSE (issue #10, the Upgrades page; input.md section 15): the mouse's twist, pitch and free look are taken
+// as the mouse gives them, not eased toward it at 6/s, so the aim goes exactly as far as the mouse. Off, and on the
+// probes' path (`fixed` off), the original's easing; a stick's twist and a held twist key are eased with it on.
+namespace {
+zin::MouseInfo g_precise_mouse;
+platform::JoyState g_precise_joy;
+zin::JoyAxis g_precise_axes[6];
+bool g_precise_key = false;
+struct PreciseAim {
+  float twist, pitch, look_yaw, look_pitch;
+};
+PreciseAim precise_aim(bool precise, bool fixed, bool stick, int32_t view, bool vec = false, float fdx = 0.01f,
+                       float fdy = 0.02f) {
+  const zfix::Options fix_was = zfix::options();
+  const mech3::AxisTable axes_was = mech3::axis_table();
+  zfix::options().fixed = fixed, zfix::options().precise_mouse = precise, zfix::options().mouse_vector = vec;
+  static mech3::Mech m;
+  static mech3::PlayerControls c;
+  m = mech3::Mech{};
+  c = mech3::PlayerControls{};
+  c.owner = &m;
+  m.controls = &c;
+  c.view = view;
+  mech3::AxisTable& t = mech3::axis_table();
+  if (stick) t.axes[1] = {6, -1.0f, 0, 0}, t.axes[2] = {2, 1.0f, 0, 0};
+  else t.axes[1] = {9, 1.0f, 0, 0}, t.axes[2] = {10, 1.0f, 0, 0};
+  for (zin::JoyAxis& a : g_precise_axes) a.scale = 0.001f, a.centre = 0;
+  g_precise_joy = platform::JoyState{};
+  g_precise_joy.rz = 500, g_precise_joy.y = 300;  // twist -0.5, pitch 0.3
+  g_precise_mouse = zin::MouseInfo{};
+  g_precise_mouse.fdx = fdx, g_precise_mouse.fdy = fdy;  // this frame's motion, scaled
+  auto& k = mech3::controls_calls();
+  k.command = [](int cmd) { return g_precise_key && cmd == 8 ? 2u : 0u; };  // CMD twist left
+  k.joy_present = [] { return true; };
+  k.joy_state = [] { return static_cast<const void*>(&g_precise_joy); };
+  k.joy_config = [] { return static_cast<const void*>(g_precise_axes); };
+  k.mouse_info = [] { return static_cast<const void*>(&g_precise_mouse); };
+  k.mouse_set = [](float, float) {};
+  c.update(1.0f / 30);
+  const PreciseAim r{c.twist, c.pitch, c.axis_30, c.axis_2c};
+  k = mech3::ControlsCalls{};
+  t = axes_was;
+  zfix::options() = fix_was;
+  return r;
+}
+}  // namespace
+
+TEST(fix_precise_mouse_aim_unsmoothed) {
+  const float tw = 0.01f * 30 * -0.26f, p = 0.02f * 30 * -0.16f;  // the rates read_axes makes (0x00427870)
+  const float ease = 6.0f / 30;                                    // one frame of the 6/s easing from 0
+  for (const int32_t view : {0, 3}) {
+    const PreciseAim on = precise_aim(true, true, false, view), off = precise_aim(false, true, false, view);
+    const PreciseAim probe = precise_aim(true, false, false, view);
+    std::printf("  view %d: twist on %.4f off %.4f probe %.4f; pitch on %.4f off %.4f\n", view, on.twist, off.twist,
+                probe.twist, on.pitch, off.pitch);
+    EXPECT(std::fabs(on.twist - tw) < 1e-6f && std::fabs(on.pitch - p) < 1e-6f);               // straight in
+    EXPECT(std::fabs(off.twist - tw * ease) < 1e-6f && std::fabs(off.pitch - p * ease) < 1e-6f);  // the original's
+    EXPECT(probe.twist == off.twist && probe.pitch == off.pitch);                                // never on the probes
+  }
+  const PreciseAim look_on = precise_aim(true, true, false, 1), look_off = precise_aim(false, true, false, 1);
+  std::printf("  view 1: look on %.4f, %.4f; off %.4f, %.4f\n", look_on.look_yaw, look_on.look_pitch, look_off.look_yaw,
+              look_off.look_pitch);
+  EXPECT(std::fabs(look_on.look_yaw - tw * 1.5f) < 1e-6f && std::fabs(look_on.look_pitch - p * 1.5f) < 1e-6f);
+  EXPECT(std::fabs(look_off.look_yaw - tw * 1.5f * ease) < 1e-6f);
+  // A stick's twist and pitch with the switch on: eased as ever (positions, -0.5 and 0.3).
+  const PreciseAim stick_on = precise_aim(true, true, true, 0), stick_off = precise_aim(false, true, true, 0);
+  std::printf("  stick: twist on %.4f off %.4f\n", stick_on.twist, stick_off.twist);
+  EXPECT(std::fabs(stick_on.twist - -0.5f * ease) < 1e-6f && stick_on.twist == stick_off.twist);
+  EXPECT(stick_on.pitch == stick_off.pitch);
+  // A held twist key over the mouse, with the switch on: eased to the key's 1.5.
+  g_precise_key = true;
+  const PreciseAim key_on = precise_aim(true, true, false, 0);
+  g_precise_key = false;
+  EXPECT(std::fabs(key_on.twist - 1.5f * ease) < 1e-6f && std::fabs(key_on.pitch - p) < 1e-6f);
+}
+
+// GYRO AIM (BT-26; input.md section 17): the filter alone. Samples at 200 Hz integrated by their own clock; a pad lying
+// still learns its bias in a second; a slow steady turn is not taken for one; hand-sized noise eased toward nothing; a
+// stall counted as a short gap. Tuning unchecked against a real pad (the published IMU class).
+namespace {
+void gyro_feed(upgrades::gyro::Filter& f, uint64_t& t, int n, float gx, float gy, float gz, float jitter = 0.0f) {
+  const float g[3] = {0.0f, 9.81f, 0.0f};
+  for (int i = 0; i < n; ++i) {
+    const float j = (i % 2 ? jitter : -jitter);
+    const float r[3] = {gx + j, gy - j, gz + j};
+    f.accel(g);
+    f.gyro(t, r);
+    t += 5000000;  // 200 Hz
+  }
+}
+}  // namespace
+
+TEST(gyro_filter_integrates_by_its_clock_and_learns_the_bias) {
+  using upgrades::gyro::Filter;
+  float y = 0, p = 0;
+  // A pad on the table, its bias 0.01 / -0.02 rad/s with jitter: learned after a second.
+  Filter f;
+  uint64_t t = 1000000000ull;
+  gyro_feed(f, t, 260, -0.02f, 0.01f, 0.004f, 0.003f);
+  std::printf("  rest: calibrated %d, bias %.4f %.4f %.4f\n", f.calibrated(), f.bias()[0], f.bias()[1], f.bias()[2]);
+  EXPECT(f.calibrated() && std::fabs(f.bias()[1] - 0.01f) < 0.001f && std::fabs(f.bias()[0] + 0.02f) < 0.001f);
+  f.take(&y, &p);
+  // Then a turn left at 0.5 rad/s and up at 0.2 for one second: 0.5 and 0.2 rad, the bias taken off.
+  gyro_feed(f, t, 200, 0.2f - 0.02f, 0.5f + 0.01f, 0.004f);
+  EXPECT(f.take(&y, &p));
+  std::printf("  turn: yaw %.4f, pitch %.4f\n", y, p);
+  EXPECT(std::fabs(y - 0.5f) < 0.004f && std::fabs(p - 0.2f) < 0.004f);
+  // Taken: nothing left.
+  EXPECT(!f.take(&y, &p) && y == 0.0f && p == 0.0f);
+  // A slow steady turn (0.2 rad/s yaw, the accelerometer unchanged, as a turn about gravity) for two seconds: past
+  // max_bias, not learned; it all reaches the aim.
+  Filter slow;
+  uint64_t ts = 0;
+  gyro_feed(slow, ts, 400, 0.0f, 0.2f, 0.0f);
+  slow.take(&y, &p);
+  std::printf("  slow turn: calibrated %d, yaw %.4f\n", slow.calibrated(), y);
+  EXPECT(!slow.calibrated() && std::fabs(y - 0.4f) < 0.004f);
+  // Noise under 0.7 deg/s eased (r * |r| / noise): half the noise level gives half its rate.
+  EXPECT(std::fabs(upgrades::gyro::ease_noise(0.006f, 0.012f) - 0.003f) < 1e-6f);
+  EXPECT(upgrades::gyro::ease_noise(0.5f, 0.012f) == 0.5f && upgrades::gyro::ease_noise(-0.5f, 0.012f) == -0.5f);
+  // A stall: two samples two seconds apart at 0.5 rad/s count as 0.05 s, not 2.
+  Filter gap;
+  const float r[3] = {0.0f, 0.5f, 0.0f};
+  gap.gyro(0, r);
+  gap.gyro(2000000000ull, r);
+  gap.take(&y, &p);
+  EXPECT(std::fabs(y - 0.025f) < 1e-5f);
+}
+
+// MOUSE VECTOR (BT-61, issue #24; input.md section 16): a small diagonal, one axis nearly at its target. Eased per
+// axis, that axis snaps within 0.05 while the other still eases, so the aim leans to the long axis; as a vector the
+// pair eases together and keeps the target's direction. Off, and on the probes' path, the original's.
+TEST(fix_mouse_vector_keeps_a_small_diagonals_direction) {
+  const float tw = 0.003846f * 30 * -0.26f, p = 0.041667f * 30 * -0.16f;  // about -0.03 and -0.2
+  const float ease = 6.0f / 30;
+  for (const int32_t view : {0, 3}) {
+    const PreciseAim on = precise_aim(false, true, false, view, true, 0.003846f, 0.041667f);
+    const PreciseAim off = precise_aim(false, true, false, view, false, 0.003846f, 0.041667f);
+    const PreciseAim probe = precise_aim(false, false, false, view, true, 0.003846f, 0.041667f);
+    std::printf("  view %d: on %.4f, %.4f; off %.4f, %.4f; probe %.4f, %.4f\n", view, on.twist, on.pitch, off.twist,
+                off.pitch, probe.twist, probe.pitch);
+    EXPECT(std::fabs(on.twist - tw * ease) < 1e-6f && std::fabs(on.pitch - p * ease) < 1e-6f);  // the ratio kept
+    EXPECT(std::fabs(off.twist - tw) < 1e-6f && std::fabs(off.pitch - p * ease) < 1e-6f);       // twist snapped
+    EXPECT(probe.twist == off.twist && probe.pitch == off.pitch);                               // never on the probes
+  }
+  const PreciseAim look_on = precise_aim(false, true, false, 1, true, 0.003846f, 0.041667f);
+  const PreciseAim look_off = precise_aim(false, true, false, 1, false, 0.003846f, 0.041667f);
+  EXPECT(std::fabs(look_on.look_yaw - tw * 1.5f * ease) < 1e-6f && std::fabs(look_off.look_yaw - tw * 1.5f) < 1e-6f);
+  // A stick's twist and pitch: eased as before with the switch on.
+  const PreciseAim stick_on = precise_aim(false, true, true, 0, true), stick_off = precise_aim(false, true, true, 0, false);
+  EXPECT(stick_on.twist == stick_off.twist && stick_on.pitch == stick_off.pitch);
 }

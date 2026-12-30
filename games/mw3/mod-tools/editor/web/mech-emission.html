@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Mech Emission · Mod Studio</title>
+        <link rel="stylesheet" href="static/css/mech-emission.css" />
+        <script defer src="static/js/three.min.js"></script>
+        <script defer src="static/js/OrbitControls.js"></script>
+        <script defer src="static/js/emission-model.js"></script>
+        <script defer src="static/js/mech-emission.js"></script>
+    </head>
+    <body>
+        <header>
+            <a href="/">Mod Studio</a>
+            <h1>Mech emission</h1>
+            <button id="export" disabled>Export both LODs</button>
+        </header>
+        <main>
+            <section class="preview">
+                <div id="viewport" aria-label="Mech model preview"></div>
+                <div class="controls preview-controls">
+                    <button id="front">Front</button>
+                    <button id="orbit">Three-quarter</button>
+                    <label><input id="glow" type="checkbox" checked /> Glow</label>
+                    <label><input id="spill" type="checkbox" checked /> Light spill</label>
+                </div>
+                <p id="status" role="status">
+                    Open a prepared mesh and color texture for each LOD.
+                </p>
+            </section>
+            <aside aria-label="Emission settings">
+                <label
+                    >Model LOD
+                    <select id="lod">
+                        <option value="0">Close · LOD 0</option>
+                        <option value="1">Distance · LOD 1</option>
+                    </select>
+                </label>
+                <fieldset>
+                    <legend>Source assets</legend>
+                    <label
+                        >Prepared mesh <input id="mesh-file" type="file" accept=".bwmesh"
+                    /></label>
+                    <label
+                        >Color texture <input id="texture-file" type="file" accept=".bwtex"
+                    /></label>
+                    <label
+                        >Import emission
+                        <input id="emission-file" type="file" accept=".emission" disabled
+                    /></label>
+                </fieldset>
+                <fieldset id="material-settings" disabled>
+                    <legend>Glowing surface</legend>
+                    <label
+                        >Mesh batch
+                        <select id="batch"></select
+                    ></label>
+                    <label
+                        >Brightness <input id="strength" type="number" min="0" max="2" step="0.01"
+                    /></label>
+                    <p>Drag on the texture to mark a glowing region.</p>
+                    <canvas
+                        id="texture"
+                        width="256"
+                        height="256"
+                        aria-label="Color texture and glow regions"
+                    ></canvas>
+                    <div class="controls">
+                        <select id="region" aria-label="Glow region"></select>
+                        <button id="remove-region">Remove region</button>
+                    </div>
+                    <div class="coordinates">
+                        <label
+                            >U min <input id="u-min" type="number" min="0" max="1" step="any"
+                        /></label>
+                        <label
+                            >V min <input id="v-min" type="number" min="0" max="1" step="any"
+                        /></label>
+                        <label
+                            >U max <input id="u-max" type="number" min="0" max="1" step="any"
+                        /></label>
+                        <label
+                            >V max <input id="v-max" type="number" min="0" max="1" step="any"
+                        /></label>
+                    </div>
+                    <button id="apply-region">Apply region</button>
+                </fieldset>
+                <fieldset id="spill-settings" disabled>
+                    <legend>Light spill</legend>
+                    <div class="controls">
+                        <button id="place-anchor">Place light</button>
+                        <select id="anchor" aria-label="Spill light"></select>
+                        <button id="remove-anchor">Remove light</button>
+                    </div>
+                    <div class="coordinates">
+                        <label>X <input id="anchor-x" type="number" step="any" /></label>
+                        <label>Y <input id="anchor-y" type="number" step="any" /></label>
+                        <label>Z <input id="anchor-z" type="number" step="any" /></label>
+                        <label>Color <input id="light-color" type="color" /></label>
+                        <label
+                            >Radius
+                            <input id="light-radius" type="number" min="0" max="4" step="0.01"
+                        /></label>
+                        <label
+                            >Intensity
+                            <input id="light-intensity" type="number" min="0" max="2" step="0.01"
+                        /></label>
+                    </div>
+                    <button id="apply-anchor">Apply light</button>
+                </fieldset>
+            </aside>
+        </main>
+    </body>
+</html>

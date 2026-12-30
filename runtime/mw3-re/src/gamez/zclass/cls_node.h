@@ -57,9 +57,15 @@ struct Node {                      // 0xd4-byte pool slot
   // mech root looks the same by asset and parent, so the flag tells them apart.
   // Never copied by copy_node_base: a clone is not the loaded cockpit.
   bool loaded_as_cockpit = false;
+  // Ours (#107): host-only static-scenery provenance for FidelityFX P2b. Set
+  // only at ZBD world-load time on rigid authored partition-cell subtrees;
+  // retired on any runtime transform/model/link/action mutation. Never
+  // serialized in raw[] or copied by copy_node_base().
+  bool temporal_static_scenery = false;
   uint32_t source_model_vertices = 0;
   int32_t prepared_skin_index = 0; // Host-only per-instance visual selection.
   std::uint64_t fixture_life = 0; // Never serialized or copied by copy_node_base.
+  uint32_t serial = 0;            // ours (BT-49): new at each node_alloc, so the drawing's blend knows a reused slot
 
   template <typename T> T get(int off) const {
     T v;
@@ -98,9 +104,15 @@ void fixture_source_retire(Node* node);
 void fixture_pool_retire();
 void fixture_load_retire();
 void fixture_source_changed(Node* node);
+// Appearance-only mutations (opacity/blend tint) advance FixtureNodeProof::source_revision
+// for fixture consumers without invalidating temporal motion-source continuity.
+void fixture_appearance_changed(Node* node);
 void fixture_transform_changed(Node* node);
+void mark_world_static_scenery(Node* world);
 void fixture_source_refresh(Node* node);
 std::optional<FixtureNodeProof> fixture_source_proof(std::uint64_t life);
+std::optional<std::uint64_t> fixture_motion_source_revision(std::uint64_t life);
+void fixture_motion_source_reset() noexcept;
 std::optional<FixtureVehicleProof> fixture_vehicle_proof(std::uint64_t root);
 void fixture_vehicle_register(const void* owner, Node* root, bool active, const float* pose);
 void fixture_vehicle_unregister(const void* owner);
@@ -144,8 +156,15 @@ struct Frames {
   // the shots' static hits read them, so a node is static once unchanged for
   // 160 steps (5.3 s, as at the exe's 30 fps) at any frame rate.
   uint32_t step = 0;
+  // Ours (BT-47): the flips, counted always. Under the fixed clock `frame` counts its steps (the logic's clock) and
+  // the drawing's once-a-frame guards read this (draw_frame).
+  uint32_t drawn = 0;
 };
 Frames& frames();
+// The counter the drawing's once-a-frame guards read: the flips under the fixed clock, else the exe's [0x0072f338].
+uint32_t draw_frame();
+// The frame counter reset to 1 and the stamps unfrozen; 0. Nothing calls it (ported for preservation).
+int32_t frames_reset();            // 0x004f8f20
 
 Node* node_alloc();                // 0x004eacd0
 int node_pool_grow();              // 0x004f8c80, 0 ok, 1 out of memory
@@ -169,6 +188,7 @@ void node_tree_unbind(Node* node, void* owner, uint32_t kind, uint32_t flags);
 int node_set_name(Node* node, const char* name);  // 0x004eb300
 void node_touch_frame();                        // 0x004ed960
 Node* node_find_in_tree(Node* node, const char* name);  // 0x004f9d60
+int node_set_lighting(Node* node, int32_t on);          // 0x004f9e50: its model's and its tree's
 Node* node_find(Node* node, const char* name);          // 0x004eb0d0: itself, then the children first to last
 int node_add_child(Node* parent, Node* child);  // 0x004eb9b0
 int node_unlink(Node* parent, Node* child);     // 0x004ebc30, 1 when not its child

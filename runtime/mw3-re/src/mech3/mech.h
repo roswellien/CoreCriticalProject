@@ -206,6 +206,15 @@ struct Mech : Vehicle {
   // mech, so without this the network would send its state, shots and death
   // as the host player's.
   bool arena_bot = false;
+  // Ours (#1151): a pilot's mech in a dedicated round. It must move alike in the
+  // pilot's own game, where it is the player's, and on the server, which has no
+  // player and no view. So neither may change how it touches the ground and walls,
+  // nor its level of detail.
+  bool in_dedicated_round = false;
+  // Ours (#1151): a mech in a pilot's own copy of a dedicated round. Hits are only
+  // shown here. What they do to the mech comes from the server
+  // (dedicated_damage.h), which rolls its own dice for it.
+  bool is_hurt_by_server_only = false;
   // Ours (#289): the limping leg (0 or 1) while the walk/limp blend (slot 11)
   // plays, else -1. The limp leaves anim_index at the step/walk slot, so the
   // log reads the playing blend from here.
@@ -251,6 +260,7 @@ struct Mech : Vehicle {
   void add_heat(float heat) { heat_added += heat; }  // 0x00419e40
   void power(int power_down);   // 0x0041cc30
   void finish_power_down();     // 0x0041cac0
+  int toggle_debug_bit();       // 0x0041ca90: +0x634 bit 1, which nothing reads (debug command 0x6d); 1
   void stop_controls(int arg);  // +0x37c vt+0x4c (0x00426c10)
   Foot* foot(int leg) const;    // 0x0041d4f0
   Calf* calf(int leg) const;    // 0x0041d4d0
@@ -299,6 +309,10 @@ struct Mech : Vehicle {
   void begin_action(MechAction* act, int kind);
   void animate_action(float dt, MechAction* act, int kind);
   void animate_torso_hip(float dt);
+  // Ours (#1265), for the aim preview: whether the next update would read the player's aim, and whether it would
+  // also turn the torso by it.
+  bool reads_aim_input() const;
+  bool takes_torso_input() const;
   void animate_limbs(float dt);
   void jet_effects(bool firing);  // JumpJets' sound, flame and force feedback
   // The pose on the parts (mech_pose.cpp, docs/movement-pose.md).
@@ -314,6 +328,9 @@ struct Mech : Vehicle {
   // The torso's aim as the AI asks it (docs/ai.md 17.7, mech_part_update.cpp):
   bool can_face(const Vec3& dir);                // vtable +0x8c, 0x0041dc70: the torso's limits allow it
   bool clamp_aim(const Vec3& dir, Vec3* out);    // vtable +0x90, 0x0041dca0: false when clamped (out the clamped)
+  // vtable +0x94, 0x0041dd90: the same by the torso's facing limits (0x00465c70). No call reaches it on a
+  // mech (ported for preservation; docs/movement.md, The mech's unreached slots).
+  bool clamp_face(const Vec3& dir, Vec3* out);
   bool faces_within(float cosine);               // vtable +0x150, 0x0041dba0: the torso's aim cosine above it
   void set_torso_aim(const Vec3* dir);           // vtable +0x154, 0x0041dbd0: the AI's aim (null: off)
   void lead_velocity(Vec3* out) const;           // vtable +0x08, 0x0041d400 (+0x0c's): what others lead it by
@@ -358,6 +375,13 @@ struct Mech : Vehicle {
     if (x > 1.0f) return 1.0f;
     return x < 0.0f || x != x ? 0.0f : x;
   }
+  // The mech's turn and stop slots no call reaches (the vehicles' own are used; ported for preservation,
+  // docs/movement.md, The mech's unreached slots). Returned in the register, unrounded, as the exe's.
+  double stop_distance_now() const;              // vt+0x124, 0x0041d280: stopping_distance at the throttle's speed
+  double turn_time(float speed, float share) const;  // vt+0x130, 0x0041d2c0: speed / the turn rate there (min 1e-4)
+  double turn_time_at(float share, float turn) const;  // vt+0x134, 0x0041d300: turn_time at a share of top speed
+  double turn_time_now() const;                  // vt+0x138, 0x0041d320: turn_time at the controls' throttle and turn
+  double turn_share(float amount, float turn) const;  // vt+0x13c, 0x0041d380: 0..1
   void destroy_part(int id);          // 0x0041cfa0
   bool start_limp(int leg, bool fall);  // 0x0041d5f0
   void fall();                        // 0x0041b640

@@ -28,7 +28,7 @@ $vs='C:/Program Files/Microsoft Visual Studio/18/Community'
 Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
 """
-    script += f"& {quote(compiler)} /nologo /std:c++20 /MD /EHsc /O2 /W4 /D_CRT_SECURE_NO_WARNINGS {quote('/I'+str(a.host_source.resolve()))} {quote('/I'+str(ROOT/'local/tools/vulkan-headers-v1.4.321/include'))} {quote(a.fixture.resolve())} {quote('/Fe:'+str(exe.resolve()))} {quote('/Fo:'+str(obj.resolve()))} /link user32.lib\n"
+    script += f"& {quote(compiler)} /nologo /std:c++20 /MD /EHsc /O2 /W4 /D_CRT_SECURE_NO_WARNINGS {quote('/I'+str(a.host_source.resolve()))} {quote('/I'+str(ROOT/'local/tools/vulkan-headers-v1.4.357/include'))} {quote(a.fixture.resolve())} {quote('/Fe:'+str(exe.resolve()))} {quote('/Fo:'+str(obj.resolve()))} /link user32.lib\n"
     script += "if($LASTEXITCODE){throw 'Sun fixture compile failed'}\n"
     subprocess.run(["powershell", "-NoProfile", "-Command", script], check=True)
     subprocess.run([str(exe.resolve())], check=True)

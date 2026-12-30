@@ -53,4 +53,9 @@ class PhotoFrameRandom {
     bool saved_in_drawn_frame_;
 };
 
+// Ours (BT-47, docs/fixed-clock.md): while set, msvc_rand draws from a second sequence of its own. The fixed clock's
+// drawing sets it, so the game's own sequence is the same however many frames are drawn between its steps.
+bool& rand_draw_stream();
+uint32_t rand_state();  // the game's own sequence's seed now (the tests' state digest)
+
 }  // namespace crt

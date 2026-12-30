@@ -4,6 +4,7 @@
 
 #include "gamez/zutil/zfix.h"
 #include "mech3/app_hooks.h"
+#include "mech3/dedicated_round.h"
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -31,6 +32,7 @@ QuitBox::QuitBox(Engine& e, const char* file, const char* name)
 
 // Mech3.exe 1.2 @ 0x0048e390
 void QuitBox::answer_ok() {
+  if (dedicated_round_is_held()) dedicated_round_leave();  // ours (#1151): gives up the place
   e_.network_leave();
   e_.network_set(0);  // 0x0047fc40 on the app's network part ([0x00608c88])
   e_.fade_to_state(kLobbyState, 0, 1, 2, kFadeSeconds, 0, 0, 0);
@@ -50,7 +52,7 @@ constexpr uint32_t kKeyY = 0x15, kKeyN = 0x31, kKeyEscape = 0x01;  // DIK codes
 // unbound meanwhile (a click answers the box, not the mech). FIX (bug),
 // playtest W44/W46: the box (drawn by nothing in the port then) kept the
 // mouse's fire unbound for the rest of the match; with bug fixes on the
-// match goes on under it untouched (Owen): the mouse stays bound, Y leaves,
+// match goes on under it untouched: the mouse stays bound, Y leaves,
 // N or Escape again closes it, and only Y's and N's own commands are lifted
 // while it shows.
 void QuitBox::prompt() {

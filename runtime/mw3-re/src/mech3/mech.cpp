@@ -101,6 +101,12 @@ void Mech::power(int power_down) {
   power_down_pending = false;
 }
 
+// Mech3.exe 1.2 @ 0x0041ca90
+int Mech::toggle_debug_bit() {
+  x634 ^= 2u;
+  return 1;
+}
+
 // Mech3.exe 1.2 @ 0x0041cac0
 void Mech::finish_power_down() {
   if (!power_down_pending) return;
@@ -127,7 +133,8 @@ Calf* Mech::calf(int leg) const { return legs[leg] ? legs[leg]->calf : nullptr; 
 // Mech3.exe 1.2 @ 0x00419190: the view's mech only; on, while the beep
 // sounds (state bits 0-1), sound 0x16 the first time and bit 24 set.
 void Mech::heat_override(bool on) {
-  if (this != g_world.player) return;
+  // Ours (#1151): on a dedicated server every mech is a player's, and none is viewed.
+  if (this != g_world.player && !in_dedicated_round) return;
   if (!on) {
     heat_state &= ~0x1000000u;
   } else if (heat_state & 3) {
@@ -203,7 +210,7 @@ void update_heat(Mech& m, float dt) {
   }
   // The exe adds 0.05 a frame. FIX (B): 0.05 per 1/30 s (docs/heat.md, Frame rate).
   if (m.foot(0)->soil == kLava || m.foot(1)->soil == kLava)
-    m.heat_added += zfix::options().per_second ? dt * (0.05f * zfix::kReferenceFps) : 0.05f;
+    m.heat_added += zfix::step_fixes() ? dt * (0.05f * zfix::kReferenceFps) : 0.05f;
   m.heat_dissipation *= m.heat_sinks.rate();
   m.heat_dissipation *= cheat_rate(&m == g_world.mission_player);  // ours: operation cwal (cheats.h)
 
@@ -350,6 +357,12 @@ void update_heat(Mech& m, float dt) {
       case 4:
       case kOverride | 4:
         if (!(w.time > m.shutdown_time)) break;
+        if (m.is_hurt_by_server_only) {
+          // Ours (#1151): whether the heat destroys something is the server's to roll.
+          m.shutdown_time = w.time + 3.0f;
+          s = next_shutdown(s, -1);
+          break;
+        }
         if (!critical && rand_unit() < 0.8f) {
           // Ride it out: maybe an ammo bin cooks off, then back to state 3.
           if (g_calls.ammo_explosion && g_calls.ammo_explosion(m) && player && g_calls.play_mech_sound)

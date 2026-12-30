@@ -30,6 +30,7 @@
 #include "mech3/music.h"
 #include "mech3/mission.h"
 #include "mech3/options.h"
+#include "platform/render3d.h"
 
 namespace mech3 {
 
@@ -172,10 +173,18 @@ int32_t Engine::menu_vmode() {
   // Owner decision: menu screens keep a 640x480 (4:3, mode 5) logical layout
   // by default while the GPU background covers the full window. MW3_MENU_WIDE=1
   // restores the legacy wide-menu canvas when wide_menus is enabled.
+  // Wide means a shape wider than 4:3, not a bigger canvas: the original's
+  // modes up to 10 (1600x1200) draw the 2D at full size, still 4:3.
   const bool wide = wide_menus_enabled_by_env() && zfix::options().any_resolution &&
                     zfix::options().wide_menus && mech3::vmode_canvas(m, &w, &h) &&
-                    w > 640 && w * 3 > h * 4;
+                    w > 640 && w * 3 > h * 4 && w >= wide_menus_min_width();
   return menu_vmode_ = wide ? m : 5;
+}
+// 641 by default: any canvas wider than 4:3 (16:10's 768 too). A game whose own wide layouts are fixed at 16:9 sets
+// 853, and its menus stay 4:3 on a narrower shape.
+int32_t& Engine::wide_menus_min_width() {
+  static int32_t w = 641;
+  return w;
 }
 void Engine::menu_mode_picked() {
   const int32_t old = menu_vmode_;
@@ -294,9 +303,27 @@ void Engine::video_mode_range(int32_t device, int32_t* lo, int32_t* hi) {
 // options' rects, the render targets, the software spans (or the hardware
 // clears), the cursor, the message panel, and every mech's cockpit: the view's
 // own mech's HUD laid out for the mode (resolution.md step 3).
+bool Engine::set_gameplay_screen_mode(int32_t mode, bool mandatory_entry) {
+  struct IntentGuard {
+    Engine& engine;
+    bool prev_intent;
+    bool prev_mandatory;
+    ~IntentGuard() {
+      engine.screen_mode_gameplay_intent_ = prev_intent;
+      engine.screen_mode_mandatory_entry_ = prev_mandatory;
+    }
+  } guard{*this, screen_mode_gameplay_intent_, screen_mode_mandatory_entry_};
+  screen_mode_gameplay_intent_ = true;
+  screen_mode_mandatory_entry_ = mandatory_entry;
+  const int32_t applied = set_screen_mode(mode);
+  return !last_screen_mode_failed_ && applied == mode;
+}
+
 int32_t Engine::set_screen_mode(int32_t mode) {
+  last_screen_mode_failed_ = false;
   const int32_t old = vmode();
-  if (mode == old) {
+  if (mode == old && (!screen_mode_gameplay_intent_ || vmode_is_gameplay_)) {
+    if (!screen_mode_gameplay_intent_) vmode_is_gameplay_ = false;
     video_restore();  // 0x00577cb0
     return mode;
   }
@@ -304,8 +331,12 @@ int32_t Engine::set_screen_mode(int32_t mode) {
   video_lock();
   if (!peek32(0x72f348)) still = video_grab(1);  // software: the screen kept to draw back
   video_unlock();
-  if (video_set_mode(mode) != 0) return old;
+  if (video_set_mode(mode) != 0) {
+    last_screen_mode_failed_ = true;
+    return old;
+  }
   set_vmode(mode);
+  vmode_is_gameplay_ = screen_mode_gameplay_intent_;
   // FIX (B), playtest W13: the camera's angle across for the new shape. The
   // exe sets it only at the mission's load (0x0040d590), its modes all 4:3.
   if (zfix::options().any_resolution && mech3::camera()) mech3::set_camera(mech3::camera());
@@ -330,11 +361,14 @@ int32_t Engine::set_screen_mode(int32_t mode) {
     if (span_init(window_h()) != 0) {  // 0x00564370
       print("Error opening HSE... ABORTING RUN\n", nullptr);
       flush_stdout();
+      last_screen_mode_failed_ = true;
       return old;
     }
   } else {
+    platform::FrontendCanvasScope frontend_scope(render3d(), !screen_mode_gameplay_intent_);
     video_clear_a(0);
     video_clear_b(0);
+    frontend_scope.restore();
   }
   video_show_cursor(static_cast<uint32_t>(pixel_double()));
   twod_set_cursor(static_cast<uint32_t>(pixel_double()));
@@ -363,6 +397,14 @@ void Engine::cockpit_refit(Handle mech) {
   if (hud) hud_setup(hud, mech);
 }
 
+Handle Engine::view_pick(Handle mech, Handle out) {
+  const Handle hud = mech == field32(player_view(), 0x64) ? pilot_hud(field32(mech, 0x684)) : 0;
+  if (!hud) return 0;
+  if (!out) return hud + 0x1d48;
+  for (uint32_t k = 0; k < 3; ++k) set_field32(out, 4 * k, field32(hud, 0x1d48 + 4 * k));
+  return out;
+}
+
 // Mech3.exe 1.2 @ 0x004ab910: Shift+V, the next mode in the device's range
 // (3 to 5, 5 to 6, 6 to 7, the rest to its lowest; past its highest, the
 // lowest), saved as InGameVMode. FIX (B): with any_resolution 7..15 step on
@@ -374,7 +416,12 @@ void Engine::vmode_toggle() {
   int32_t next = cur == 3 ? 5 : cur == 5 ? 6 : cur == 6 ? 7 : lo;
   if (zfix::options().any_resolution && cur >= 7 && cur < hi) next = cur + 1;
   if (next > hi) next = lo;
-  set_in_game_vmode(set_screen_mode(next));
+  if (!admit_in_game_vmode(next)) return;
+  if (!set_gameplay_screen_mode(next)) {
+    clear_pending_in_game_vmode();
+    return;
+  }
+  set_in_game_vmode(next);
 }
 void Engine::pop_state(uint32_t arg) { app().pop(arg); }
 std::string Engine::peek_string(Handle p) {

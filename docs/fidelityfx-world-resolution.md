@@ -98,19 +98,27 @@ cockpit parts and the sun glare are drawn between them, and the HUD after. Below
 4. renders everything else at output resolution: the HUD, the mech status panel
    and anything drawn when no gameplay world is open, such as menus.
 
-Coverage replay is no longer reachable from the game. Its code, shader and checks
-remain until a follow-up removes them; the checks reach it through a test-only
-switch.
+Coverage replay is no longer reachable from the game. Its code, its shader
+(`world_coverage.frag`), its output-size `reconstructedColor` image and the test-only
+switch that reached it were removed in
+[#983](https://github.com/roswellien/CoreCriticalProject/issues/983), so a reduced
+scale no longer allocates that extra output-size colour image. The 75% configurations
+of `check_radial_world_visibility` now render each sample inside a gameplay world and
+require exactly one world-phase promotion; they judge coverage on depth and check
+exact colours only away from edges, because the promotion blits colour with a linear
+filter and depth with a nearest one.
 
 **The exit line** now reads "World resolution: reduced frames, reduced scenes,
-promotions, world-phase promotions, other promotions, coverage replays".
+promotions, world-phase promotions, other promotions". Before #983 it ended with a
+"coverage replays" field, and a "World reconstruction" line was logged before it when
+a replay had run; the replay figures below were measured before that removal.
 World-phase promotions are the ones made at the end of the gameplay world; any
 other switch from the reduced to the output target is counted separately.
 
 **What was measured** (RX 9070, 2560x1440 mission size, the owner's packs,
 `--seed 1 --frame-ms 33`):
 
-| `c2m1` at 75%, presented run | Reduced scenes per frame | Promotions per frame | Coverage replays per frame |
+| `c2m1` at 75%, presented run | Reduced scenes per frame | Promotions per frame | Coverage replays per frame (field removed in #983) |
 | --- | --- | --- | --- |
 | Before, dynamic lighting on | 2 | 2 | 1 |
 | Before, dynamic lighting off | 4 | 2 | 1 |
@@ -186,6 +194,13 @@ The canonical host accepts `MW34_WORLD_SCALE_PERCENT=50..100` (integer, default
 `MW34_REMASTER_WIDTH` / `MW34_REMASTER_HEIGHT`; reduced mode supports AA Off or
 FXAA and rejects SSAA. FXAA retains its existing resident-rendering/GPU-HUD
 requirements. This control is intentionally absent from launcher settings.
+
+The next three paragraphs describe the canonical host's path, whose frozen copy
+is under `tools/m4-crt-heap-carry/host/`. The live MW3-RE renderer no longer has
+coverage replay or colour reconstruction since
+[#983](https://github.com/roswellien/CoreCriticalProject/issues/983): it draws the
+gameplay world on the reduced pair and promotes it once, as described above, and
+everything else stays on the output target.
 
 The renderer owns a second color/D32-depth image pair and framebuffer. A leading
 full color clear can begin reduced work. Otherwise resident opaque world runs

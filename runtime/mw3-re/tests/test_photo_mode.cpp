@@ -1851,6 +1851,9 @@ TEST(photo_mode_real_render_world_transports_camera_and_visibility_states) {
     struct PhotoDrawReceiver : platform::Render3D {
         platform::ProducerView current{}, observed{};
         int draws = 0;
+        int camera_resets = 0, camera_frames = 0;
+        void reset_drawn_camera_history() override { ++camera_resets; }
+        void begin_drawn_frame(std::uintptr_t, std::uint32_t) override { ++camera_frames; }
         platform::ProducerViewRestoreToken exchange_producer_view(
             const platform::ProducerView &view) override {
             platform::ProducerViewRestoreToken token{};
@@ -2008,10 +2011,13 @@ TEST(photo_mode_real_render_world_transports_camera_and_visibility_states) {
     EXPECT(mission.photo_mode.enter(engine, mission));
     expect_restored();
 
+    const int entry_camera_resets = receiver.camera_resets;
+
     // 1. Untouched cockpit entry: exterior hidden during render_world, cockpit drawn explicitly,
     //    transported ProducerView camera matches interpolated parented cockpit pose.
     EXPECT(!mission.update());
     EXPECT(engine.world_passes == 1);
+    EXPECT(receiver.camera_frames == 0 && receiver.camera_resets == entry_camera_resets + 1);
     EXPECT(engine.observed_producer.present);
     EXPECT(engine.observed_producer.purpose == platform::ProducerPurpose::MainWorld);
     EXPECT(!engine.observed_world_exterior_active);
@@ -2101,6 +2107,7 @@ TEST(photo_mode_real_render_world_transports_camera_and_visibility_states) {
     engine.frame_calls.clear();
     EXPECT(!mission.update());
     EXPECT(engine.world_passes == 5);
+    EXPECT(receiver.camera_frames == 0 && receiver.camera_resets == entry_camera_resets + 5);
     EXPECT(!engine.observed_world_exterior_active);
     EXPECT(engine.observed_world_forced_zone == 1);
     EXPECT(engine.cockpit_draws == 1);

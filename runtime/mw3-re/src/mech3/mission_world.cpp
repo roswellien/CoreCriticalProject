@@ -1,5 +1,6 @@
 #include "mech3/mission_world.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -13,6 +14,7 @@
 #include "gamez/zreader/zreader.h"
 #include "gamez/zrender/zrndr_fog.h"
 #include "gamez/zvideo/zvid_format.h"
+#include "mech3/world_rain.h"
 #include "platform/render3d.h"
 
 namespace mech3 {
@@ -28,6 +30,18 @@ bool hardware() { return zrndr::device_fog().active != 0; }  // 0x0072f348
 using zcls::world_get_fog_altitude;
 using zcls::world_get_fog_color;
 using zcls::world_get_fog_range;
+
+// Ours (#997): a stock RAIN block as the world rain's weather. A block without
+// a colour keeps the c4 missions' 128 128 172 rather than black.
+void remember_stock_rain(int32_t particles, const int32_t colour[3], float wind_heading, float wind_speed) {
+  WorldWeather& weather = mission_weather();
+  weather.precipitation = Precipitation::Rain;
+  weather.intensity = rain_intensity_from_particles(particles);
+  rain_wind_from_stock(wind_heading, wind_speed, weather.wind_x, weather.wind_z);
+  const bool has_colour = colour[0] != 0 || colour[1] != 0 || colour[2] != 0;
+  if (has_colour)
+    for (int c = 0; c < 3; ++c) weather.color[c] = static_cast<uint8_t>(std::clamp(colour[c], 0, 255));
+}
 }  // namespace
 
 Environment& environment() { return g_env; }
@@ -55,6 +69,7 @@ WorldHooks& world_hooks() { return g_hooks; }
 // Mech3.exe 1.2 @ 0x00491d70
 void world_init(MissionWorld& m) {
   m.weather = nullptr;
+  reset_mission_weather();  // ours (#997)
   m.sun = nullptr;
   m.fluctuate = 0;
   m.fog = 0;
@@ -68,6 +83,7 @@ bool world_clear(MissionWorld& m) {
     h.weather_destroy(m.weather);
   }
   m.weather = nullptr;
+  reset_mission_weather();  // ours (#997)
   if (m.sun) {
     delete m.sun;
     m.sun = nullptr;
@@ -108,7 +124,7 @@ void world_set_enabled(MissionWorld& m, bool on) {
 
 // Mech3.exe 1.2 @ 0x00491de0. Layout, defaults and per-mission values:
 // docs/drafts/world-params.md.
-bool world_read_params(MissionWorld& m, const char* file, const char* key) {
+bool world_read_params(MissionWorld& m, const char* file, const char* key, bool request_rain) {
   const WorldHooks& h = g_hooks;
   // A second read leaks the first handle, as the original does.
   if (Node* sunlight = zcls::list_find_by_name(zcls::kAllNodes, "sunlight"))
@@ -213,13 +229,22 @@ bool world_read_params(MissionWorld& m, const char* file, const char* key) {
         float gradient[2] = {0.0f, 0.0f};
         if (zrdr::get_vec2(weather, "alpha_gradient", gradient)) w.put(0x4c, gradient[1]), w.put(0x48, gradient[0]);
         h.weather_add(m.weather);
+        // Ours (#997): the same rain for the world rain, if the renderer draws it.
+        const char* type = zrdr::get_string(weather, "type");
+        if (type && std::strcmp(type, "RAIN") == 0)
+          remember_stock_rain(particles, c, w.get<float>(0x68), w.get<float>(0x6c));
       }
     }
-    // Ours (benchmark scenes): rain for a watched arena map without weather of
-    // its own, with the values c3mp2's stock RAIN uses (100 particles, colour
-    // 128 128 172, wind 0.2, gravity 3, alpha gradient 0.5 to 0).
-    if (!m.weather && platform::arena_weather() == "rain") {
-      m.weather = h.create_rain(100);
+    // Ours (benchmark scenes / campaign rain): rain for a watched arena map or
+    // campaign request without weather of its own, with the values c3mp2's stock
+    // RAIN uses (100 particles, colour 128 128 172, wind 0.2, gravity 3, alpha
+    // gradient 0.5 to 0).
+    if (!m.weather) {
+      if (request_rain) {
+        if (h.create_campaign_rain) m.weather = h.create_campaign_rain(100);
+      } else if (platform::arena_weather() == "rain") {
+        if (h.create_rain) m.weather = h.create_rain(100);
+      }
       if (m.weather) {
         Weather& w = *m.weather;
         w.put<uint16_t>(0x44, zvid::pack_bytes(128, 128, 172));
@@ -227,6 +252,8 @@ bool world_read_params(MissionWorld& m, const char* file, const char* key) {
         w.put(0x70, 3.0f);
         w.put(0x48, 0.5f), w.put(0x4c, 0.0f);
         h.weather_add(m.weather);
+        const int32_t colour[3] = {128, 128, 172};
+        remember_stock_rain(100, colour, 0.0f, 0.2f);  // ours (#997)
       }
     }
 

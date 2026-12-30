@@ -172,10 +172,7 @@ constexpr float kGlowPerHalfWidth = 1.5f;
 constexpr float kFlickerDepth = 0.075f;
 constexpr float kFlickerRate = 89.0f;  // radians per second
 
-struct ViewVertex {
-  float p[3];  // in FlameView space
-  float u, v;
-};
+}  // namespace
 
 ViewVertex to_view(const FlameView& view, const float world[3], float u, float v) {
   const float* m = view.m;
@@ -219,6 +216,25 @@ bool clip_and_project(const ViewVertex (&quad)[4], const FlameView& view, FlameF
   }
   return true;
 }
+
+FlameView current_flame_view() {
+  // puff_draw's camera (gmod_puff.cpp): the view with the projection folded in.
+  FlameView view;
+  const float* camera = zmth::view().view.m;
+  const zmth::Projection& projection = zmth::projection();
+  for (int row = 0; row < 4; ++row) {
+    view.m[3 * row] = camera[3 * row] * projection.fx_near;
+    view.m[3 * row + 1] = camera[3 * row + 1] * projection.fy_near;
+    view.m[3 * row + 2] = camera[3 * row + 2] * projection.inv_near;
+  }
+  view.cx = projection.cx, view.cy = projection.cy;
+  view.fx_near = projection.fx_near, view.fy_near = projection.fy_near;
+  view.near_plane = projection.near_z * projection.inv_near;
+  view.z_scale = projection.inv_near;
+  return view;
+}
+
+namespace {
 
 void cross(const float a[3], const float b[3], float out[3]) {
   out[0] = a[1] * b[2] - a[2] * b[1];
@@ -351,18 +367,7 @@ void draw_missile_exhausts() {
   static std::vector<platform::MissileExhaust> bodies;
   collect_missile_exhausts(bodies);
   if (!bodies.empty()) {
-    // puff_draw's camera (gmod_puff.cpp): the view with the projection folded in.
-    FlameView view;
-    const float* camera = zmth::view().view.m;
-    const zmth::Projection& projection = zmth::projection();
-    for (int row = 0; row < 4; ++row) {
-      view.m[3 * row] = camera[3 * row] * projection.fx_near;
-      view.m[3 * row + 1] = camera[3 * row + 1] * projection.fy_near;
-      view.m[3 * row + 2] = camera[3 * row + 2] * projection.inv_near;
-    }
-    view.cx = projection.cx, view.cy = projection.cy;
-    view.fx_near = projection.fx_near, view.fy_near = projection.fy_near;
-    view.near_plane = projection.near_z * projection.inv_near;
+    const FlameView view = current_flame_view();
     platform::EffectSprite effect;
     effect.kind = platform::EffectSpriteKind::MissileExhaust;
     const zvid::EffectSpriteScope label(effect);

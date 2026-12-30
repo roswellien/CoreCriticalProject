@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "rekit/files.h"
 #include "check.h"
 #include "mech3/source_archive.h"
 #include "mech3/source_map.h"
@@ -17,6 +18,8 @@
 #include "mech3/game_setup.h"
 #include "mech3/patch_import.h"
 #include "mech3/source_install.h"
+#include "mech3/compact.h"
+#include "rekit/hash.h"
 #include <filesystem>
 
 #if MW3_HAVE_LIBARCHIVE
@@ -282,6 +285,9 @@ TEST(setup_map_finds_the_game_inside_archives) {
   Found e = mech3::source::map_source(
       temp_file("pm.zip", write_archive("zip", {{"pm/disc.zip", write_archive("zip", {{"PM.iso", pm_iso}})}})));
   EXPECT(e.game == Found::kPiratesMoon && e.summary.find("click PIRATE'S MOON") != std::string::npos);
+  // Both games' discs in one download, Pirate's Moon's first: MechWarrior 3's is taken.
+  Found both = mech3::source::map_source(temp_file("both.zip", write_archive("zip", {{"a/PM.iso", pm_iso}, {"b/MW3.iso", iso}})));
+  EXPECT(both.game == Found::kMw3 && both.steps.size() == 1 && both.steps[0].entry == "b/MW3.iso");
   // The look stopped from its progress (SETUP's CANCEL): nothing found, said so.
   int asked = 0;
   Found s = mech3::source::map_source(temp_file("stop.zip", write_archive("zip", redump(iso, "Stop"))),
@@ -413,6 +419,23 @@ TEST(setup_install_streams_from_archives) {
   EXPECT(d.ok && d.music_tracks == 1 && disc.installed(tmp + "/redump") && wav.size() == 44 + 50 * 2352 &&
          wav.compare(0, 4, "RIFF") == 0 && wav.substr(44) == std::string(50 * 2352, '\x11'));
   EXPECT(!std::filesystem::exists(tmp + "/write/setup-staging"));
+  // ADD FROM MY DISC takes what an install lacks from the same downloads (2026-11-24).
+  const su::Result add = su::add_from_disc(redump_zip, tmp + "/add/video", tmp + "/add/music", nullptr);
+  std::printf("  add from the zip: %s\n", add.summary.c_str());
+  EXPECT(add.ok && add.movies > 0 && add.music_tracks == 1 && slurp(tmp + "/add/music/track02.wav") == wav);
+  EXPECT(slurp(tmp + "/add/video/C1.AVI") == disc.movie && !std::filesystem::exists(tmp + "/add/setup-staging"));
+  const su::Result bare = su::add_from_disc(sevenz, "", tmp + "/bare/music", nullptr);  // an .iso's: no music in it
+  std::printf("  no music in it: %s\n", bare.summary.c_str());
+  EXPECT(!bare.ok && bare.music_tracks == 0 && bare.summary.find("no music") != std::string::npos);
+  const su::Result half = su::add_from_disc(sevenz, tmp + "/half/video", tmp + "/half/music", nullptr);  // the movies all the same
+  EXPECT(half.ok && half.movies > 0 && half.music_tracks == 0 && half.warnings.size() == 1);
+  const su::Result copy = su::add_from_disc(zip, "", tmp + "/copy/music2", nullptr);
+  EXPECT(!copy.ok && copy.summary.find("installed copy") != std::string::npos);
+  const su::Result wrong = su::add_pm_from_disc(redump_zip, tmp + "/pmadd/music", "", nullptr);
+  std::printf("  the other game's: %s\n", wrong.summary.c_str());
+  EXPECT(!wrong.ok && wrong.summary.find("not Pirate's Moon's") != std::string::npos && !std::filesystem::exists(tmp + "/pmadd"));
+  const su::Result stop = su::add_from_disc(redump_zip, "", tmp + "/stop/music", [](const su::Progress&) { return false; });
+  EXPECT(stop.cancelled && !stop.ok && !std::filesystem::exists(tmp + "/stop/music") && !std::filesystem::exists(tmp + "/stop/setup-staging"));
 }
 
 // A cancel, a damaged archive and too little space: nothing is left behind.
@@ -454,6 +477,66 @@ TEST(setup_install_leaves_nothing_when_it_stops) {
   mech3::source::space_spare() = keep;
   std::printf("  no room: %s\n", c.summary.c_str());
   EXPECT(!c.ok && c.summary.find("free space") != std::string::npos && calls == 0 && nothing(tmp + "/c"));
+}
+
+// An all-users Setup's folders (2026-11-29): install\ and music\ there, made with their own rights, in an {app} no
+// player may write. The game is put together inside them and put in place there (rekit/files.h, A folder filled in
+// place): both folders kept (their mode here, the ACL on Windows), nothing made beside them; again over our own copy.
+TEST(setup_install_fills_a_setups_folders_in_place) {
+  if (!have_games()) return;
+  namespace su = mech3::setup;
+  namespace fs = std::filesystem;
+  TestDisc disc;
+  if (!disc.make()) return;
+  const fs::path tmp = fs::path(MW3_TEST_TMP) / "setup_fill", app = tmp / "app";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  const fs::perms own = fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec;
+  for (const char* d : {"install", "music"}) {
+    fs::create_directories(app / d);
+    fs::permissions(app / d, own);
+  }
+  const mech3::source::Found f = mech3::source::map_source(temp_file("fill.zip", write_archive("zip", redump(disc.iso, "MW3"))));
+  for (int round = 0; round < 2; ++round) {
+#if !defined(_WIN32)
+    fs::permissions(app, fs::perms::owner_read | fs::perms::owner_exec);  // {app}: nothing may be made there
+#endif
+    const su::Result r = su::install_from_source(f, (app / "install").string(), "", (app / "music").string(),
+                                                 (tmp / "write").string(), nullptr);
+#if !defined(_WIN32)
+    fs::permissions(app, fs::perms::owner_all);
+#endif
+    std::printf("  round %d: %s\n", round, r.summary.c_str());
+    EXPECT(r.ok && fs::exists(app / "install" / "zbd" / "reader.zbd") && fs::exists(app / "install" / "mw3-install.txt"));
+    std::vector<std::string> names;
+    for (const auto& e : fs::directory_iterator(app)) names.push_back(e.path().filename().string());
+    std::sort(names.begin(), names.end());
+    EXPECT(names == (std::vector<std::string>{"install", "music"}));  // no .new, .old or setup-staging beside them
+    for (const char* k : {rekit::kFillStage, rekit::kFillOld, rekit::kFillMark})
+      EXPECT(!fs::exists(app / "install" / k) && !fs::exists(app / "music" / k));
+#if !defined(_WIN32)
+    EXPECT((fs::status(app / "install").permissions() & fs::perms::all) == own);
+    EXPECT((fs::status(app / "music").permissions() & fs::perms::all) == own);
+#endif
+  }
+  // An installed copy on disk copied in (game_setup's own stage, not the disc's): into another Setup's install\.
+  const fs::path app2 = tmp / "app2";
+  fs::create_directories(app2 / "install");
+  fs::permissions(app2 / "install", own);
+  const mech3::source::Found copy = mech3::source::map_source((app / "install").string());
+#if !defined(_WIN32)
+  fs::permissions(app2, fs::perms::owner_read | fs::perms::owner_exec);
+#endif
+  const su::Result c = su::install_from_source(copy, (app2 / "install").string(), "", "", (tmp / "write").string(), nullptr);
+#if !defined(_WIN32)
+  fs::permissions(app2, fs::perms::owner_all);
+#endif
+  std::printf("  copied: %s\n", c.summary.c_str());
+  EXPECT(c.ok && fs::exists(app2 / "install" / "zbd" / "reader.zbd") && !fs::exists(app2 / "install" / rekit::kFillStage));
+  EXPECT(!fs::exists(app2 / "install.new") && std::distance(fs::directory_iterator(app2), fs::directory_iterator()) == 1);
+#if !defined(_WIN32)
+  EXPECT((fs::status(app2 / "install").permissions() & fs::perms::all) == own);
+#endif
 }
 
 // Pirate's Moon from its disc (docs/launcher.md, Pirate's Moon): the image's
@@ -499,10 +582,17 @@ TEST(setup_install_pirates_moon_from_its_disc) {
   EXPECT(slurp(tmp + "/a/Mech3.exe") == slurp(kGame + "/pm/Mech3.exe"));
   EXPECT(slurp(tmp + "/a/zbd/reader.zbd") == slurp(kGame + "/pm/zbd/reader.zbd"));
   EXPECT(same_as_pm(tmp + "/a") && read_back(tmp + "/a"));
-  // An installed copy on disk is used where it is.
-  const su::Result b = su::install_from_source(mech3::source::map_source(tmp + "/a"), tmp + "/unused", "", "", tmp + "/write",
+  // An installed copy on disk is copied in (2026-11-21: the original may then be deleted); the folder's
+  // own copy, picked again, is used where it is.
+  const su::Result b = su::install_from_source(mech3::source::map_source(tmp + "/a"), tmp + "/copy", "", "", tmp + "/write",
                                                nullptr);
-  EXPECT(b.ok && b.pirates_moon && b.install_dir == tmp + "/a" && !fs::exists(tmp + "/unused", ec));
+  std::printf("  copied: %s\n", b.summary.c_str());
+  EXPECT(b.ok && b.pirates_moon && b.install_dir == tmp + "/copy" && fs::exists(tmp + "/copy/mw3-install.txt", ec) &&
+         same_as_pm(tmp + "/copy") && b.summary.find("copied from") != std::string::npos);
+  const su::Result own = su::install_from_source(mech3::source::map_source(tmp + "/copy"), tmp + "/copy", "", "",
+                                                 tmp + "/write", nullptr);
+  EXPECT(own.ok && own.install_dir == tmp + "/copy" && !fs::exists(tmp + "/copy.new", ec));
+  fs::remove_all(tmp + "/copy", ec);
 
   // The image in a zip (stored: the test's own write), read out in one pass.
   const std::string zip = tmp + "/Pirate's Moon.zip";
@@ -530,6 +620,11 @@ TEST(setup_install_pirates_moon_from_its_disc) {
   EXPECT(c.ok && c.pirates_moon && c.version == "1.0" && c.music_tracks == 0 && !fs::exists(tmp + "/write/setup-staging", ec));
   EXPECT(slurp(tmp + "/c/Mech3.exe") == slurp(kGame + "/pm/Mech3.exe"));
   EXPECT(same_as_pm(tmp + "/c") && read_back(tmp + "/c"));
+  // ADD FROM MY DISC from that zip: its cabinet's sounds; an .iso has no music.
+  const su::Result za = su::add_pm_from_disc(zip, tmp + "/za/music", tmp + "/za", nullptr);
+  std::printf("  add from the zip: %s\n", za.summary.c_str());
+  EXPECT(za.ok && za.music_tracks == 0 && za.warnings.size() == 1 && slurp(tmp + "/za/zbd/soundsH.zbd") == slurp(kGame + "/pm/zbd/soundsH.zbd"));
+  EXPECT(!fs::exists(tmp + "/za/music", ec) && !fs::exists(tmp + "/za/setup-staging", ec));
   // A Pirate's Moon disc installs as Pirate's Moon only when told: MW3's
   // checks on it are not 1.0's (the plain disc install, for mw3 --install-from).
   const mech3::DiscInstall d = mech3::install_from_disc(kGame + "/pm-disc/pm.iso", tmp + "/d", "", "", nullptr);
@@ -675,6 +770,104 @@ TEST(setup_mechwarrior3_checks_before_a_start) {
 
 // The real thing, when the backups are here (a long read: MW3_SETUP_LONG=1):
 // Redump's MechWarrior 3 zip, its data track 626 MB and two audio tracks.
+// The compact original (docs/compact.md): a .tar.xz with its manifest first is named by it, and installed as a copy
+// with every file checked against it, its music moved to the music folder; a changed, missing or other game's file
+// installs nothing.
+TEST(setup_install_a_compact_original) {
+  if (!have_games()) return;
+  namespace su = mech3::setup;
+  const std::string tmp = std::string(MW3_TEST_TMP) + "/compact";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp, ec);
+  std::filesystem::create_directories(tmp, ec);
+  using Ordered = std::vector<std::pair<std::string, std::string>>;
+  const auto tar_xz = [&](const std::string& name, const Ordered& files) {
+    archive* a = archive_write_new();
+    archive_write_set_format_pax_restricted(a);
+    archive_write_add_filter_xz(a);
+    const std::string path = tmp + "/" + name;
+    archive_write_open_filename(a, path.c_str());
+    for (const auto& [p, data] : files) {
+      archive_entry* e = archive_entry_new();
+      archive_entry_set_pathname(e, p.c_str());
+      archive_entry_set_size(e, static_cast<la_int64_t>(data.size()));
+      archive_entry_set_filetype(e, AE_IFREG);
+      archive_entry_set_perm(e, 0644);
+      archive_write_header(a, e);
+      archive_write_data(a, data.data(), data.size());
+      archive_entry_free(e);
+    }
+    archive_write_close(a);
+    archive_write_free(a);
+    return path;
+  };
+  const auto sha = [](const std::string& s) { return rekit::sha256_hex(reinterpret_cast<const uint8_t*>(s.data()), s.size()); };
+  const Ordered files = {{"Mech3.exe", slurp(kGame + "/mw3-1.0/Mech3.exe")},
+                         {"zbd/reader.zbd", slurp(kGame + "/mw3-1.0/zbd/reader.zbd")},
+                         {"video/c1.webm", "pictures"},
+                         {"video/c1.flac", "sound"},
+                         {"video/c1.fmvh", "header"},
+                         {"music/track02.flac", "music"}};
+  const auto manifest = [&](const std::string& game, const std::string& bad_path, bool drop) {
+    std::string s = "{\"format\": \"compact 1\", \"game\": \"" + game + "\", \"version\": \"1.0\", \"name\": \"MechWarrior 3 1.0\", "
+                    "\"by\": \"a test\", \"files\": [";
+    bool first = true;
+    for (const auto& [p, data] : files) {
+      s += std::string(first ? "" : ", ") + "{\"path\": \"" + p + "\", \"size\": " + std::to_string(data.size()) + ", \"sha256\": \"" +
+           (p == bad_path ? std::string(64, '0') : sha(data)) + "\"}";
+      first = false;
+    }
+    if (drop) s += ", {\"path\": \"zbd/rimage.zbd\", \"size\": 1, \"sha256\": \"" + std::string(64, 'a') + "\"}";
+    return s + "]}";
+  };
+  const auto with = [&](const std::string& m) {
+    Ordered all = {{mech3::compact::kManifest, m}};
+    all.insert(all.end(), files.begin(), files.end());
+    return all;
+  };
+  const std::string good = tar_xz("mw3-compact.tar.xz", with(manifest("mw3", "", false)));
+  const mech3::source::Found f = mech3::source::map_source(good);
+  std::printf("  look: %s\n", mech3::source::game_words(f).c_str());
+  EXPECT(f.kind == mech3::source::Found::kInstall && f.compact == "MechWarrior 3 1.0 (compact, a test)" &&
+         mech3::source::game_words(f) == "MechWarrior 3 1.0 (compact, a test).");
+  const su::Result a = su::install_from_source(f, tmp + "/copy", "", tmp + "/music", tmp + "/write", nullptr);
+  std::printf("  install: %s\n", a.summary.c_str());
+  EXPECT(a.ok && a.music_tracks == 1 && slurp(tmp + "/music/track02.flac") == "music" &&
+         !std::filesystem::exists(tmp + "/copy/music") && slurp(tmp + "/copy/video/c1.webm") == "pictures" &&
+         std::filesystem::exists(tmp + std::string("/copy/") + mech3::compact::kManifest) &&
+         slurp(tmp + "/copy/mw3-install.txt").find("compact=MechWarrior 3 1.0") != std::string::npos &&
+         a.summary.find("every file checked") != std::string::npos);
+  // A changed file, a missing one, another game's: nothing installed, the reason given.
+  struct Bad {
+    std::string manifest, says;
+  };
+  const Bad bad[] = {{manifest("mw3", "video/c1.webm", false), "Its file video/c1.webm is not as its list says"},
+                     {manifest("mw3", "", true), "Its file zbd/rimage.zbd is missing"},
+                     {manifest("pm", "", false), "This compact copy is Pirate's Moon's, not this game's"}};
+  int n = 0;
+  for (const Bad& b : bad) {
+    const std::string name = "bad" + std::to_string(n++) + ".tar.xz";
+    const su::Result r = su::install_from_source(mech3::source::map_source(tar_xz(name, with(b.manifest))), tmp + "/bad", "",
+                                                 tmp + "/music-bad", tmp + "/write", nullptr);
+    std::printf("  %s: %s\n", name.c_str(), r.summary.c_str());
+    EXPECT(!r.ok && r.summary.find(b.says) != std::string::npos && !std::filesystem::exists(tmp + "/bad") &&
+           !std::filesystem::exists(tmp + "/bad.new") && !std::filesystem::exists(tmp + "/music-bad/track02.flac"));
+  }
+  // Not first in the archive: not named as a compact (a plain installed copy to the look).
+  Ordered late(files.begin(), files.end());
+  late.push_back({mech3::compact::kManifest, manifest("mw3", "", false)});
+  EXPECT(mech3::source::map_source(tar_xz("late.tar.xz", late)).compact.empty());
+  // The manifest's own checks: an unsafe path, a bad sum, another format.
+  mech3::compact::Manifest m;
+  std::string why;
+  EXPECT(!mech3::compact::parse(R"({"format": "compact 1", "game": "mw3", "files": [{"path": "../x", "size": 1, "sha256": ")" +
+                                    std::string(64, 'a') + "\"}]}",
+                                &m, &why) &&
+         why.find("not safe") != std::string::npos);
+  EXPECT(!mech3::compact::parse(R"({"format": "compact 1", "game": "mw3", "files": [{"path": "x", "size": 1, "sha256": "AB"}]})", &m, &why));
+  EXPECT(!mech3::compact::parse(R"({"format": "compact 2", "game": "mw3", "files": []})", &m, &why));
+}
+
 TEST(setup_map_the_real_redump_zip) {
   const char* zip = "/Volumes/iO/backups/win98/MechWarrior 3 (USA).zip";
   if (!std::getenv("MW3_SETUP_LONG") || !std::filesystem::exists(zip)) return;

@@ -13,6 +13,7 @@
 #include <string>
 #include <memory>
 #include <map>
+#include <optional>
 
 #include "gamez/znetwork/znet_session.h"
 #include "gamez/zclass/camera.h"
@@ -865,6 +866,14 @@ struct ProgramHudHooks : HudHooks {
   void flat_quad(const float v[4][3], int16_t colour, uint8_t alpha) override {
     zvid::TLVertex* tl = zvid::draw_buffers().tl;
     for (int i = 0; i < 4; ++i) tl[i].sx = v[i][0], tl[i].sy = v[i][1], tl[i].sz = v[i][2];
+    // Attribute translucent HUD panel quads to screen-2d-hud-panel in non-legacy
+    // geometry modes while keeping legacy diagnostics neutral.
+    std::optional<zvid::CpuDrawDiagnosticScope> panel_scope;
+    if (const auto* renderer = zvid::render3d();
+        renderer && renderer->geometry_mode() != cc::geometry::Mode::legacy) {
+      panel_scope.emplace(
+          platform::CpuDrawDiagnostic{cc::geometry::CpuReason::screen_2d_hud_panel});
+    }
     zvid::draw_flat(static_cast<uint32_t>(static_cast<int32_t>(colour)), alpha, 4, 0, 0);
   }
   void flush_transparent() override { zvid::flush_transparent(); }
@@ -1134,6 +1143,7 @@ void unwire_hud() {
 void* program_hud_node_object(void* node) { return hud_hooks().node_object(node); }
 void program_hud_update(float dt) {
   if (Mech* m = program_view_mech()) hud_handoff(*m, dt);
+  else if (void* t = program_view_target()) program_vehicle_hud(t, dt);
 }
 // Ours (#781): frozen HUD draw entry points without hud_handoff or updates.
 void program_hud_draw_photo() {
@@ -1196,6 +1206,7 @@ bool program_place_step_camera() {
 }
 
 void program_hud_force_over(bool on) { g_hooks.force_over = on; }
+void program_view_settle() { g_hooks.view_prepare(); }
 
 uint8_t* entity_active_flag(void* o) {
   if (!o) return nullptr;

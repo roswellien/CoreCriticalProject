@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -139,6 +140,13 @@ class PreparedCockpits {
         // Draw order: opaque batches, then screens, glass, damage, then decals.
         std::vector<std::size_t> opaque, glass;
         std::vector<std::pair<unsigned, std::size_t>> screens; // slot, batch
+        // Each animated screen batch (slots 0-2) with its texture v flipped, drawn
+        // when the stock animation's frame replaces the batch's own texture. BWTEX1
+        // images are stored bottom row first, so HD UVs put v = 0 at a picture's
+        // bottom; native textures are uploaded top row first. Without the flip the
+        // native frame shows upside down. Keyed by batch index; std::map keeps each
+        // batch at one address, which the GPU geometry cache keys on.
+        std::map<std::size_t, ::platform::prepared::Batch> native_screen_batches;
         // Batches drawn only while their native damage piece shows. When there
         // are none, damage is drawn as decals on the glass instead.
         std::vector<std::pair<DamagePiece, std::size_t>> damage;

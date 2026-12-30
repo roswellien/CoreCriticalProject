@@ -4,6 +4,7 @@
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "platform/float_state.hpp"
 #include "platform/prepared_visuals.h"
 #include "surface_materials.hpp"
 #include <cfenv>
@@ -109,16 +110,7 @@ struct NativeGroundHeightInput {
   bool enabled{}, eligible{};
 };
 
-class NativeGroundFloatScope {
-public:
-  NativeGroundFloatScope() {
-    if (std::fegetenv(&saved_) != 0)
-      throw std::runtime_error("Cannot preserve native ground floating-point state");
-  }
-  ~NativeGroundFloatScope() { std::fesetenv(&saved_); }
-private:
-  std::fenv_t saved_;
-};
+using NativeGroundFloatScope = ::platform::FloatStateScope;
 
 inline bool native_ground_eligible(const ::platform::ModelDrawContext &context) {
   NativeGroundFloatScope preserve;
@@ -147,7 +139,8 @@ inline bool native_ground_source_candidate(
 }
 
 // Selection does not depend on a texel key. A different original slot or a
-// known library source remains ordinary even if its image is shared.
+// known library source remains ordinary even if its image is shared. A raw
+// node slot can collide with an authenticated world slot and has no authority.
 inline const ::platform::prepared::MaterialTarget *select_native_ground_target(
     const std::vector<::platform::prepared::MaterialTarget> &targets,
     const zcls::Node *node, const zmod::Model *model) {
@@ -162,21 +155,6 @@ inline const ::platform::prepared::MaterialTarget *select_native_ground_target(
     if (selected)
       throw std::runtime_error("Ambiguous native ground source target");
     selected = &target;
-  }
-  const auto unknown_origin = [](const zcls::SourceAsset *source) {
-    return !source || (!source->world && source->name.empty());
-  };
-  if (!selected && unknown_origin(node->source_asset.get()) &&
-      (!model || unknown_origin(model->world_source_asset.get()))) {
-    // A raw original slot can only trigger visible rejection. It cannot supply
-    // the missing immutable member/container identity required by the guard.
-    // Streamed targets use normal-only shading for these unproven nodes. Raw
-    // slot collisions across ordinary scene nodes cannot authorize a binding.
-    const auto raw_slot = node->get<std::int32_t>(0x3c);
-    for (const auto &target : targets)
-      if (target.streamed_bindings.empty() && raw_slot >= 0 &&
-          std::uint32_t(raw_slot) == target.source.model_slot)
-        throw std::runtime_error("Possible selected native ground has no source owner");
   }
   return selected;
 }

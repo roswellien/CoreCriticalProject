@@ -11,7 +11,7 @@
 extern "C" __declspec(dllimport) unsigned short __stdcall RtlCaptureStackBackTrace(unsigned long, unsigned long, void**,
                                                                                    unsigned long*);
 extern "C" const char __ImageBase;  // the linker's, the image's start
-#else
+#elif !defined(__EMSCRIPTEN__)  // the browser has no backtrace (docs/web-trial.md)
 #include <dlfcn.h>
 #include <execinfo.h>
 #endif
@@ -57,11 +57,13 @@ namespace {
 StackFaults g_faults;
 Mat34 g_scratch;
 
-// The callers, as image offsets a linker map finds (Owen's v1.0 crash at
+// The callers, as image offsets a linker map finds (the v1.0 crash at
 // load+0x1d, W59): a few frames, once per kind of fault.
 void print_address(const void* a) {
 #if defined(_WIN32)
   std::fprintf(stderr, " mw3.exe+%#llx", static_cast<unsigned long long>(static_cast<const char*>(a) - &__ImageBase));
+#elif defined(__EMSCRIPTEN__)
+  std::fprintf(stderr, " %p", a);
 #else
   Dl_info d{};
   if (dladdr(a, &d) && d.dli_fbase)
@@ -78,6 +80,9 @@ void report(const char* what, int at) {
 #if defined(_WIN32)
   const int n = RtlCaptureStackBackTrace(1, 6, frames, nullptr);
   for (int i = 0; i < n; ++i) print_address(frames[i]);
+#elif defined(__EMSCRIPTEN__)
+  const int n = 0;
+  (void)frames;
 #else
   const int n = backtrace(frames, 6);
   for (int i = 1; i < n; ++i) print_address(frames[i]);
@@ -779,9 +784,11 @@ void inverse_transform_points_to(const Vec3* src, Vec3* dst, int32_t count) {
   }
   for (; count > 0; --count, ++src, ++dst) {
     const float* t = g_stack.matrix().m;
-    const float x = src->x - t[9], y = src->y - t[10], z = src->z - t[11];
-    *dst = {(x * t[0] + t[1] * y) + t[2] * z, (t[3] * x + t[5] * z) + t[4] * y,
-            (t[8] * z + t[7] * y) + t[6] * x};
+    using zgeo::X;  // the differences and sums on the x87, each word stored once (x87.py 522989 5229d3)
+    const X x = X(src->x) - t[9], y = X(src->y) - t[10], z = X(src->z) - t[11];
+    const Vec3 v = {((x * t[0] + X(t[1]) * y) + X(t[2]) * z).f(), ((X(t[3]) * x + X(t[5]) * z) + X(t[4]) * y).f(),
+                    ((X(t[8]) * z + X(t[7]) * y) + X(t[6]) * x).f()};
+    *dst = v;
   }
 }
 

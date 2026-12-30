@@ -3,7 +3,8 @@
 Bastion is a project-authored 50-ton box rig, licensed under MIT. The source
 generator is `tools/packs/make_bastion_fixture.py`; it reads no donor or game
 files. The payload contains its own definition, configuration, both native
-rigs, cockpit, six gaits, eleven footprint effects and their plate node, eject
+rigs, cockpit (an HD cockpit visual and its native base, both written by the
+mech cockpit converter from a formula scene), six gaits, eleven footprint effects and their plate node, eject
 and NARC effects, voice tone, default-soil step tone, four silhouette icons and both prepared
 mesh/texture bindings.
 

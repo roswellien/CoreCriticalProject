@@ -25,7 +25,8 @@ inline std::optional<effects::Candidate> spotlight(const Lamp &lamp,
                                                    const std::array<double, 16> &world,
                                                    double envelope, std::uint64_t source) {
     if (!(envelope > 0 && envelope <= 1) || !source ||
-        (lamp.space != "guest_node" && lamp.space != "donor_bone"))
+        (lamp.space != "guest_node" && lamp.space != "donor_bone" &&
+         lamp.space != "mesh_batch"))
         return std::nullopt;
 
     std::array<double, 3> position{}, direction{};
@@ -82,8 +83,9 @@ inline std::optional<LensEmitter> lens_emitter(const Lamp &lamp,
                                                const std::array<double, 16> &world,
                                                double envelope, std::uint64_t source,
                                                float radius = lens_radius,
-                                               float depth_tolerance = lens_depth_tolerance) {
-    if (lamp.space != "guest_node" || !std::isfinite(radius) || !(radius > 0.f) ||
+                                               float depth_tolerance = lens_depth_tolerance,
+                                               bool replacement = false) {
+    if ((!replacement && lamp.space != "guest_node") || !std::isfinite(radius) || !(radius > 0.f) ||
         !std::isfinite(depth_tolerance) || !(depth_tolerance > 0.f))
         return std::nullopt;
     for (float c : lamp.color)
@@ -113,7 +115,8 @@ inline std::optional<LensEmitter> lens_emitter(const Lamp &lamp,
     return emitter;
 }
 
-inline std::optional<LensPayload> pack_lens_payload(const std::vector<LensEmitter> &lenses) {
+inline std::optional<LensPayload> pack_lens_payload(const std::vector<LensEmitter> &lenses,
+                                                      bool surface_point = false) {
     if (lenses.size() > max_lens_count)
         return std::nullopt;
     LensPayload payload{};
@@ -142,7 +145,7 @@ inline std::optional<LensPayload> pack_lens_payload(const std::vector<LensEmitte
         payload.rows[base + 2] = {lens.color[0], lens.color[1], lens.color[2], lens.fade};
     }
     payload.count = lenses.size();
-    payload.params = {0.f, 0.f, float(payload.count), 0.f};
+    payload.params = {0.f, 0.f, float(payload.count), surface_point ? 1.f : 0.f};
     return payload;
 }
 
@@ -150,6 +153,7 @@ struct LiveLensMount {
     Lamp lamp;
     std::uintptr_t mount_node{};
     std::uint64_t stable_id{};
+    std::optional<LensEmitter> prepared_lens;
 };
 
 // Match a draw node's live singly-parented same-asset ancestry (draw node first,

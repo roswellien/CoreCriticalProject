@@ -50,9 +50,35 @@ class ConversionError(ValueError):
     """An authoring error, with its source object or project field in the message."""
 
 
+class CockpitError(ConversionError):
+    """A cockpit authoring error with a stable code (docs/packs/mech-model-converter.md).
+
+    The text keeps the converter's "<context>: <message>" shape with the code first in the
+    message, so the Mod Studio bridge still splits off the context at the first ": ".
+    """
+
+    def __init__(self, context, code, message):
+        super().__init__(f"{context}: {code}: {message}")
+        self.code = code
+
+
 def require(condition, context, message):
     if not condition:
         raise ConversionError(f"{context}: {message}")
+
+
+def require_cockpit(condition, context, code, message):
+    if not condition:
+        raise CockpitError(context, code, message)
+
+
+def safe_name(value):
+    """True for a BWTEX/BWMESH name: printable ASCII without / \\ :, 1-31 bytes."""
+    return (
+        isinstance(value, str)
+        and 0 < len(value) < 32
+        and all(32 <= ord(c) <= 126 and c not in "/\\:" for c in value)
+    )
 
 
 def fields(value, required, optional, context):

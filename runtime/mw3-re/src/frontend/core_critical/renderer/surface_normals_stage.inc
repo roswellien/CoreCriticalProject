@@ -453,6 +453,15 @@ native_surface_parameters(const mw34::materials::SurfaceKey &key, int texture) {
   return {record.roughness, record.reflectivity, record.metallic, 1.f};
 }
 
+// The region of the mission being played. Every surface asks, so the answer is kept.
+const std::string &mission_region() {
+  if (region_mission_id_ != current_mission_id_) {
+    mission_region_ = ::platform::prepared::environment_region(current_mission_id_);
+    region_mission_id_ = current_mission_id_;
+  }
+  return mission_region_;
+}
+
 std::shared_ptr<const mw34::materials::HeightBinding>
 native_height_binding(const mw34::materials::SurfaceKey &key, int texture) {
   VisualFloatScope preserve;
@@ -467,7 +476,7 @@ native_height_binding(const mw34::materials::SurfaceKey &key, int texture) {
       return {};
   }
   if (environment_ && !current_mission_id_.empty()) {
-    const auto region = ::platform::prepared::environment_region(current_mission_id_);
+    const auto &region = mission_region();
     const auto selected = environment_->material_targets.find(region);
     if (selected != environment_->material_targets.end()) {
       const auto *target = select_native_ground_target(
@@ -593,6 +602,10 @@ int surface_normal_index(const mw34::materials::SurfaceKey &input_key,
   const auto authored = cache.bindings.find(key);
   if (authored != cache.bindings.end() && authored->second < 0)
     return -1;
+  const bool checks_source =
+      bridge_config_.trace_native_bindings || !bridge_config_.native_material_sidecar.empty();
+  if (!checks_source && authored != cache.bindings.end())
+    return authored->second; // Already loaded: this is every surface on nearly every draw.
   const bool candidate =
       cache.bindings.count(key) || cache.world_bindings.count(key);
   if (bridge_config_.trace_native_bindings && !candidate &&
@@ -699,11 +712,47 @@ bool authenticated_deferred_world_draw() const {
          !(textures_[binding->texture].surface_key < binding->key);
 }
 
+// Ours (#1003, prototype): the carved walls of a draw-only refined terrain
+// model. Their ranges and polygons belong to the draw-only wall model, not to
+// node->model, so the native ground path, which checks polygon numbers and
+// materials against the original model, is not used. They take their
+// texture's normal map and surface parameters but no parallax height binding:
+// the carved triangles are the depth that parallax would otherwise imitate.
+// Limitation: with a strict native-material sidecar
+// (bridge_config_.native_material_sidecar), surface_normal_index checks the
+// producer's material scope, which this early handoff does not have, so the
+// walls then draw without normal maps (rejected visibly, never a wrong map).
+std::vector<NativeGroundRangeAdmission> draw_only_detail_admissions(
+    const std::shared_ptr<const cc::geometry::Resource> &resource,
+    const std::vector<cc::geometry::Material> &materials) {
+  // native_surface_parameters reads the producer's material scope; give it
+  // an empty one rather than whatever the previous draw left behind.
+  struct Restore {
+    NativeBindingContext &destination;
+    NativeBindingContext saved;
+    ~Restore() { destination = std::move(saved); }
+  } restore{native_context_, native_context_};
+  native_context_ = {};
+  std::vector<NativeGroundRangeAdmission> admissions(resource->ranges.size());
+  for (std::size_t index = 0; index < resource->ranges.size(); ++index) {
+    const auto &material = materials[index];
+    admissions[index].polygon = resource->ranges[index].polygon;
+    if (material.texture < 0) continue;
+    const auto &slot = textures_.at(std::size_t(material.texture));
+    admissions[index].normal_index = surface_normal_index(slot.surface_key, true, material.texture);
+    admissions[index].surface_parameters =
+        native_surface_parameters(slot.surface_key, material.texture);
+  }
+  return admissions;
+}
+
 std::vector<NativeGroundRangeAdmission> native_geometry_admissions(
     const std::shared_ptr<const cc::geometry::Resource> &resource,
     const ::platform::ModelDrawContext &context,
     const std::vector<cc::geometry::Material> &materials) {
   VisualFloatScope preserve;
+  if (context.draw_only_detail)
+    return draw_only_detail_admissions(resource, materials);
   // This scope is synchronous even when submit_model_geometry precedes the
   // normal begin_model_draw callback. Restore the caller's existing scope.
   struct Restore {
@@ -720,7 +769,7 @@ std::vector<NativeGroundRangeAdmission> native_geometry_admissions(
   const ::platform::prepared::MaterialTarget *target{};
   if (bridge_config_.parallax_materials && lighting_.normals &&
       native_context_.height_eligible && environment_ && !current_mission_id_.empty()) {
-    const auto region = ::platform::prepared::environment_region(current_mission_id_);
+    const auto &region = mission_region();
     const auto selected = environment_->material_targets.find(region);
     if (selected != environment_->material_targets.end())
       target = select_native_ground_target(selected->second, native_context_.node, model);
@@ -760,10 +809,6 @@ std::vector<NativeGroundRangeAdmission> native_geometry_admissions(
         admission.normal_index = surface_normal_index(slot.surface_key, true, material.texture);
         admission.surface_parameters = native_surface_parameters(slot.surface_key, material.texture);
         admission.height_binding = native_height_binding(slot.surface_key, material.texture);
-        if (admission.height_binding) {
-          const auto &record = admission.height_binding->material;
-          admission.surface_parameters = {record.roughness, record.reflectivity, record.metallic, 1.f};
-        }
         return admission;
       });
 }
@@ -870,7 +915,7 @@ std::shared_ptr<const CapturedNativeRigid> capture_original_rigid(
   const ::platform::prepared::MaterialTarget *target{};
   if (bridge_config_.parallax_materials && lighting_.normals &&
       native_context_.height_eligible && environment_ && !current_mission_id_.empty()) {
-    const auto region = ::platform::prepared::environment_region(current_mission_id_);
+    const auto &region = mission_region();
     const auto selected = environment_->material_targets.find(region);
     if (selected != environment_->material_targets.end())
       target = select_native_ground_target(selected->second, &node, &model);
@@ -921,11 +966,6 @@ std::shared_ptr<const CapturedNativeRigid> capture_original_rigid(
       out_range.normal_index = surface_normal_index(slot.surface_key, true, material.texture);
       out_range.surface_parameters = native_surface_parameters(slot.surface_key, material.texture);
       out_range.height_binding = native_height_binding(slot.surface_key, material.texture);
-      if (out_range.height_binding) {
-        const auto &record = out_range.height_binding->material;
-        out_range.surface_parameters =
-            {record.roughness, record.reflectivity, record.metallic, 1.f};
-      }
 
       auto albedo_it = local_albedo_images.find(material.texture);
       if (albedo_it == local_albedo_images.end()) {
@@ -938,7 +978,7 @@ std::shared_ptr<const CapturedNativeRigid> capture_original_rigid(
         auto img = std::make_shared<CapturedRgbaImage>();
         img->width = slot.width;
         img->height = slot.height;
-        img->pixels32 = slot.pixels;
+        img->pixels32 = slot.pixels.expand();
         albedo_it = local_albedo_images.emplace(material.texture, std::move(img)).first;
       }
       out_range.albedo_image = albedo_it->second;
@@ -1006,7 +1046,8 @@ std::shared_ptr<const CapturedNativeRigid> capture_original_rigid(
       if (slot.version != r.texture_version || slot.group_load_epoch != sampled_group_epoch ||
           slot.surface_key < r.albedo_key || r.albedo_key < slot.surface_key ||
           !r.albedo_image || slot.width != r.albedo_image->width ||
-          slot.height != r.albedo_image->height || slot.pixels != r.albedo_image->pixels32)
+          slot.height != r.albedo_image->height ||
+          slot.pixels.expand() != r.albedo_image->pixels32)
         throw std::runtime_error("Owned rigid capture texture slot mutated before seal");
     }
     if (r.normal_index >= 0) {
@@ -1064,7 +1105,7 @@ bool validate_captured_original_rigid(const CapturedNativeRigid &captured) {
         slot.width != r.albedo_image->width || slot.height != r.albedo_image->height ||
         r.albedo_image->pixels32.size() !=
             std::uint64_t(r.albedo_image->width) * r.albedo_image->height ||
-        slot.pixels != r.albedo_image->pixels32)
+        slot.pixels.expand() != r.albedo_image->pixels32)
       return false;
     if (r.normal_index >= 0) {
       if (std::size_t(r.normal_index) >= surface_normals_.cache.textures.size() ||

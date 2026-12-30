@@ -4,7 +4,9 @@
 #include "renderer/device_diagnostics.hpp"
 
 #include "frontend/sdl/sdl_child.h"
+#include "frontend/sdl/gpu_hud.h"
 #include "frontend/sdl/sdl_platform.h"
+#include "frontend/sdl/arena_benchmark.h"
 #include "frontend/sdl/sun_test_option.h"
 #include "gamez/zclass/cls_data.h"
 #include "gamez/zclass/camera.h"
@@ -34,8 +36,12 @@
 #include "renderer/campaign_environment_policy.hpp"
 #include "renderer/campaign_lighting.hpp"
 #include "renderer/campaign_sun_settings.hpp"
+#include "platform/terrain_tile.h"
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
+#include "renderer/blast_tracker.hpp"
+#include "renderer/blast_sheet_images.hpp"
+#include "renderer/flame_brightness.hpp"
 #include "renderer/effect_lighting_stage.inc"
 #include "renderer/material_normals.hpp"
 #include "renderer/native_surface_identity.hpp"
@@ -47,9 +53,15 @@
 #include "renderer/vk_scene.hpp"
 #include "renderer/lens_flare.hpp"
 #include "gamez/zrender/zrndr_flare.h"
+#include "platform/frame_trace.h"
+#include "frontend/sdl/frame_trace_output.h"
+#include "frontend/core_critical/render_worker.hpp"
+#include "renderer/vk_frame_trace.hpp"
 #include "platform/sha256.hpp"
 #include <sstream>
 #include <limits>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace mw34::materials {
 void set_active_surface_key(const SurfaceKey &key);
@@ -178,10 +190,13 @@ void check_device_fault_print() {
 }  // namespace
 #include "renderer/missile_exhaust.hpp"
 #include "renderer/soft_sprite_edges.hpp"
+#include "renderer/world_rain.hpp"
 namespace {
 #include "local_light_checks.inc"
 #include "soft_edge_checks.inc"
 #include "missile_exhaust_checks.inc"
+#include "performance_monitor_checks.inc"
+#include "world_rain_checks.inc"
 #include "native_fixture_checks.inc"
 #include "owned_rigid_capture_checks.inc"
 
@@ -195,6 +210,7 @@ void quad(platform::Render3D &renderer, float low, float high, float depth,
 }
 
 #include "local_light_gpu_checks.inc"
+#include "frame_trace_checks.inc"
 
 void check_menu_ripple_gpu(SDL_Window *window, sdlfe::RendererBackend backend) {
     auto renderer = make_check_renderer(window, backend);
@@ -609,6 +625,112 @@ void check_hemisphere_mid_scene_flush(SDL_Window *window, sdlfe::RendererBackend
             "Both sides of a mid-scene flush must contribute the same world area in every mode");
   }
   std::fprintf(stderr, "check_hemisphere_mid_scene_flush: passed (4 geometry modes, render thread %s)\n",
+               threaded_checks ? "on" : "off");
+}
+
+// The normal rows of transforms the inverse transpose cannot serve (#1203).
+void check_flattened_normals() {
+  using Matrix = std::array<double, 16>;
+  const auto rotated = [](std::array<double, 3> scale) {
+    const double cosine = .8, sine = .6;
+    return Matrix{cosine * scale[0], -sine * scale[1], 0, 5,
+                  sine * scale[0], cosine * scale[1], 0, 6,
+                  0, 0, scale[2], 7,
+                  0, 0, 0, 1};
+  };
+  const auto direction = [](const std::array<float, 12> &rows, std::array<float, 3> normal) {
+    std::array<double, 3> result{};
+    double length = 0;
+    for (unsigned row = 0; row < 3; ++row) {
+      for (unsigned column = 0; column < 3; ++column)
+        result[row] += double(rows[4 * row + column]) * normal[column];
+      length += result[row] * result[row];
+    }
+    length = std::sqrt(length);
+    require(std::isfinite(length) && length > 0, "A flattened transform lost a surface normal");
+    for (double &value : result)
+      value /= length;
+    return result;
+  };
+  const auto same = [](const std::array<double, 3> &left, const std::array<double, 3> &right) {
+    return std::abs(left[0] - right[0]) < 1e-3 && std::abs(left[1] - right[1]) < 1e-3 &&
+           std::abs(left[2] - right[2]) < 1e-3;
+  };
+  const std::array<float, 3> normals[] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {.48f, .6f, .64f}};
+  // Flat along its own y axis: the surface faces along the turned y axis.
+  const auto flat = mw34::sun::normal_matrix(rotated({1, 0, 1}));
+  require(same(direction(flat, {0, 1, 0}), {-.6, .8, 0}),
+          "A flat object's surface must face along its flattened axis");
+  require(flat[3] == 5 && flat[7] == 6 && flat[11] == 7, "A flat object lost its position");
+  // Very small, and very small and mirrored: the same as the full-size object.
+  for (const double mirror : {1., -1.}) {
+    const auto tiny = mw34::sun::normal_matrix(rotated({mirror * 1e-4, 1e-4, 1e-4}));
+    const auto full_size = mw34::sun::normal_matrix(rotated({mirror, 1, 1}));
+    for (const auto &normal : normals)
+      require(same(direction(tiny, normal), direction(full_size, normal)),
+              "A very small object must be lit like the same object at full size");
+  }
+  // Every normal stays usable, whatever the object shrank to.
+  const std::array<double, 3> collapsed[] = {
+      {1, 0, 1}, {0, 1, 1}, {1, 1, 0}, {0, 0, 1}, {1, 0, 0}, {0, 0, 0}, {1, 1e-12, 1}};
+  for (const auto &scale : collapsed)
+    for (const auto &normal : normals)
+      (void)direction(mw34::sun::normal_matrix(rotated(scale)), normal);
+}
+
+// A model scaled flat, or to nothing, is drawn like any other and must not end
+// the game (#1203). Flat ground flattened along its up axis is unchanged, so
+// its picture must be too.
+void check_flattened_models(SDL_Window *window, sdlfe::RendererBackend backend) {
+  check_flattened_normals();
+  const float positions[] = {-6, 0, 10, 6, 0, 10, -6, 0, 22};
+  const float up[] = {0, 1, 0};
+  const std::uint32_t corners[] = {2, 1, 0};
+  const std::uint32_t normal_corners[] = {0, 0, 0};
+  const auto ground = cc::geometry::register_resource(positions, 3, up, 1,
+                                                      {{3, corners, normal_corners, nullptr, false, true, 0}});
+  for (const std::string_view mode : {"partial", "gpu"}) {
+    sdlfe::CoreCriticalAssets assets;
+    assets.lighting = "flat";
+    assets.geometry = mode;
+    auto renderer = make_check_renderer(window, backend, {}, assets);
+    renderer->mission_scene_changed({1, 1}, true);
+    renderer->set_viewport(0, 0, 32, 32);
+    const auto render = [&](std::array<float, 3> scale) {
+      const float world[] = {scale[0], 0, 0, 0, scale[1], 0, 0, 0, scale[2], 0, 0, 0};
+      const float camera[] = {scale[0], 0, 0, 0, scale[1], 0, 0, 0, scale[2], 0, 3, 0};
+      platform::ModelDrawContext context{};
+      context.ordinary = true;
+      context.opacity = 1;
+      context.model_to_camera = camera;
+      context.model_to_world = world;
+      context.near_z = context.clip_near = 1;
+      context.far_z = 100;
+      context.fx_near = context.fy_near = context.cx = context.cy = 16;
+      cc::geometry::Material material;
+      material.color = 0xffffff;
+      renderer->clear(true, 0, 0, 0);
+      renderer->begin_scene();
+      require(renderer->submit_model_geometry(ground, context, {material}, {}) ==
+                  cc::geometry::Submission::submitted,
+              "A flattened model must still use the native geometry handoff");
+      renderer->end_scene();
+      std::vector<std::uint32_t> pixels;
+      int width{}, height{};
+      require(renderer->read_back(&pixels, &width, &height), "Could not read a flattened model");
+      return pixels;
+    };
+    const auto covered = [](const std::vector<std::uint32_t> &pixels) {
+      return std::count_if(pixels.begin(), pixels.end(),
+                           [](std::uint32_t pixel) { return (pixel & 0xffffff) != 0; });
+    };
+    const auto ordinary = render({1, 1, 1});
+    require(covered(ordinary) > 10, "The flattened model check drew no ground");
+    require(render({1, 0, 1}) == ordinary, "Flattening flat ground changed its picture");
+    require(covered(render({0, 0, 0})) == 0, "A model shrunk to a point drew pixels");
+    require(render({1, 1, 1}) == ordinary, "A flattened model spoiled the next frame");
+  }
+  std::fprintf(stderr, "check_flattened_models: passed (2 geometry modes, render thread %s)\n",
                threaded_checks ? "on" : "off");
 }
 
@@ -1168,10 +1290,13 @@ void check_terrain_surface_normals(SDL_Window *window,
   // Producer active surface key channel
   mw34::materials::set_active_surface_key(t1m1_terrain_key);
   std::vector<uint8_t> green_data(128 * 128 * 4);
+  // The card may store this texture at 16 or 32 bits, and this test compares the
+  // two. Use a colour that reads back the same from both: RGB565 red 4/31, green
+  // 34/63 and blue 4/31 round to 0x21, 0x8a, 0x21. Not every RGB565 colour does.
   for (size_t i = 0; i < 128 * 128; ++i) {
-    green_data[i * 4 + 0] = 34;
-    green_data[i * 4 + 1] = 139;
-    green_data[i * 4 + 2] = 34;
+    green_data[i * 4 + 0] = 0x21;
+    green_data[i * 4 + 1] = 0x8a;
+    green_data[i * 4 + 2] = 0x21;
     green_data[i * 4 + 3] = 255;
   }
   const auto tex =
@@ -1254,6 +1379,31 @@ void check_terrain_surface_normals(SDL_Window *window,
   require(renderer->asset_statistics().normal_draws > base_draws,
           "authenticated update accepted");
   require(pixels == normal_pixels, "pixels equal normal_pixels");
+
+  // #1277: the terrain texture and its normal map are no longer kept as full
+  // copies in RAM. When the card frees them (#496) they must still come back
+  // the same: first from the normal map's page, then from the copy kept once
+  // the card has lost it. They are compared with the first picture: a fresh image
+  // is stored at 16 bits again, as it was then, and some cards draw 16-bit and
+  // 32-bit storage one level apart.
+  for (unsigned loss = 0; loss < 2; ++loss) {
+    std::vector<uint32_t> ignored;
+    for (unsigned blank_frame = 0; blank_frame < 2; ++blank_frame) {
+      renderer->clear(true, 0, 0, 0);
+      quad(*renderer, 0, 64, .5f, 0xffffffff);
+      require(renderer->read_back(&ignored, &width, &height),
+              "Could not read back a frame without the terrain texture");
+    }
+    cc_mw3_re::testing::free_unused_textures(*renderer, 0);
+    require(!cc_mw3_re::testing::is_texture_gpu_resident(*renderer, tex),
+            "The unused terrain texture was not freed from the card");
+    const auto draws_before_loss = renderer->asset_statistics().normal_draws;
+    renderer->clear(true, 0, 0, 0);
+    quad(*renderer, 0, 64, .5f, 0xffffffff, state);
+    require(renderer->read_back(&pixels, &width, &height) && pixels == normal_pixels &&
+                renderer->asset_statistics().normal_draws > draws_before_loss,
+            "A terrain texture and normal map the card freed did not come back the same");
+  }
 
   stats = renderer->asset_statistics();
 
@@ -1340,7 +1490,7 @@ void check_terrain_surface_normals(SDL_Window *window,
     quad(*flat_renderer, 0, 64, .5f, 0xffffffff, blended_state);
     require(flat_renderer->read_back(&flat_blended_pixels, &width, &height),
             "Could not read back blended effect fixture");
-    require(flat_blended_pixels[32 * width + 32] == 0xff228b22,
+    require(flat_blended_pixels[32 * width + 32] == 0xff218a21,
             "Blended effect did not preserve its bright texture colour");
 
     auto additive_state = flat_state;
@@ -1352,7 +1502,7 @@ void check_terrain_surface_normals(SDL_Window *window,
             "Could not read back additive effect fixture");
     require(flat_additive_pixels != flat_blended_pixels,
             "Additive effect blend did not preserve ONE/ONE output");
-    require(flat_additive_pixels[32 * width + 32] == 0xff42cb82,
+    require(flat_additive_pixels[32 * width + 32] == 0xff41ca81,
             "Additive effect did not retain its bright ONE/ONE colour");
   }
 
@@ -1770,6 +1920,14 @@ void check_native_sky_unlit(SDL_Window *window,
     const int width = extent[0], height = extent[1];
     require(SDL_SetWindowSize(window, width, height) && SDL_SyncWindow(window),
             SDL_GetError());
+    // A tiny field of view that a check can aim at one sky ray (issue #1175).
+    const int narrow_view = 3;
+    struct NarrowSkyView {
+      float fx = 0.0f;
+      float fy = 0.0f;
+      float cx = 0.0f;
+      float cy = 0.0f;
+    } narrow_sky_view;
     // Both view axes vary, including yaw/pitch; projection variant 2 differs
     // ONLY in projection, to catch incomplete adjacent-draw compatibility.
     auto set_view = [&](int variant) {
@@ -1785,6 +1943,13 @@ void check_native_sky_unlit(SDL_Window *window,
       if (variant == 1)
         zmth::view().camera = {{.8f, .36f, -.48f, 0, .8f, .6f,
                                .6f, -.48f, .64f, 3, 4, 5}};
+      else if (variant == narrow_view) {
+        p.fx_near = narrow_sky_view.fx;
+        p.fy_near = narrow_sky_view.fy;
+        p.cx = narrow_sky_view.cx;
+        p.cy = narrow_sky_view.cy;
+        zmth::view().camera = {{-1, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0}};
+      }
     };
     auto poison_view = [&] {
       set_view(1);
@@ -1839,14 +2004,15 @@ void check_native_sky_unlit(SDL_Window *window,
         require(Hook::group_epoch(r) != 0,
                 "Sky fixture has no current texture epoch");
       }
+      const platform::MissionIdentity training{5, 1};
       // A negative face index omits that side. Separate submissions are also
       // the independent reference for combined, differently viewed sky draws.
       auto render = [&](int mode, bool sky, bool textured, int diagonal,
                         int left_view, int right_view, bool white = false,
-                        bool profile = false, bool poison = true) {
+                        platform::MissionIdentity mission = {},
+                        bool poison = true) {
         auto &r = *modes[mode].renderer;
-        r.mission_changed(profile ? platform::MissionIdentity{5, 1}
-                                  : platform::MissionIdentity{});
+        r.mission_changed(mission);
         set_view(0);
         r.clear(true, 7, 17, 27);
         r.begin_scene();
@@ -1876,7 +2042,8 @@ void check_native_sky_unlit(SDL_Window *window,
           if (poison)
             poison_view();
         }
-        if (profile && left_view >= 0 && right_view >= 0 &&
+        const bool has_sky_profile = mission.number != 0;
+        if (has_sky_profile && left_view >= 0 && right_view >= 0 &&
             left_view != right_view) {
           const auto observation = r.scene_binding_statistics();
           require(observation.supported && observation.draws == 2,
@@ -1976,21 +2143,21 @@ void check_native_sky_unlit(SDL_Window *window,
         for (int mode : {1, 2}) {
           for (bool textured : {true, false}) {
             const auto neutral = render(mode, true, textured, 0, 0, 0);
-            const auto profile = render(mode, true, textured, 0, 0, 0, false, true);
+            const auto profile = render(mode, true, textured, 0, 0, 0, false, training);
             require(profile != neutral,
                     "Intentional campaign sky-only profile no longer shades sky");
             for (int second_view : {1, 2}) {
-              const auto left = render(mode, true, textured, 0, 0, -1, false, true);
+              const auto left = render(mode, true, textured, 0, 0, -1, false, training);
               const auto right =
-                  render(mode, true, textured, 0, -1, second_view, false, true);
+                  render(mode, true, textured, 0, -1, second_view, false, training);
               const auto right_base =
-                  render(mode, true, textured, 0, -1, 0, false, true);
+                  render(mode, true, textured, 0, -1, 0, false, training);
               require(right != right_base,
                       "Profile sky view/projection pixel witness is insensitive");
               const auto combined =
-                  render(mode, true, textured, 0, 0, second_view, false, true);
+                  render(mode, true, textured, 0, 0, second_view, false, training);
               const auto unpoisoned =
-                  render(mode, true, textured, 0, 0, second_view, false, true, false);
+                  render(mode, true, textured, 0, 0, second_view, false, training, false);
               require(combined == unpoisoned,
                       "Sky retained a borrowed producer view after submission");
               for (int y = 0; y < height; ++y)
@@ -2002,6 +2169,165 @@ void check_native_sky_unlit(SDL_Window *window,
             }
           }
         }
+        // Procedural sky depends only on the view ray, so every mode, texture and
+        // triangle split must match the first one drawn at the same pixels. The
+        // outer pixels are skipped because raster coverage may differ there.
+        auto require_same_sky = [&](const std::vector<uint32_t> &reference,
+                                    const std::vector<uint32_t> &sample,
+                                    const char *failure) {
+          for (int y = 2; y < height - 2; ++y)
+            for (int x = 2; x < width - 2; ++x)
+              for (unsigned shift : {0u, 8u, 16u}) {
+                const int expected = (reference[y * width + x] >> shift) & 255;
+                const int actual = (sample[y * width + x] >> shift) & 255;
+                require(std::abs(actual - expected) <= 1, failure);
+              }
+        };
+        const platform::MissionIdentity comm_array{2, 6};  // c3m6, CloudyNight
+        const platform::MissionIdentity procedural_missions[] = {
+            {2, 1},      // c3m1, ClearDay
+            {0, 1},      // c1m1, Twilight
+            {2, 5},      // c3m5, ClearNight
+            {1, 3},      // c2m3, DustHaze
+            comm_array};
+        for (const auto mission : procedural_missions) {
+          for (int camera : {0, 1}) {
+            const auto reference =
+                render(1, true, true, 0, camera, camera, false, mission);
+            for (int mode : {1, 2})
+              for (bool textured : {true, false})
+                for (int diagonal : {0, 1})
+                  require_same_sky(reference,
+                                   render(mode, true, textured, diagonal, camera,
+                                          camera, false, mission),
+                                   "Procedural sky depends on the surface carrying it");
+          }
+        }
+
+        // Issue #1175: the cloudy-night clouds must stay continuous across the
+        // corners of their noise grid. Four narrow views, one in each cell around
+        // a corner, use the same screen pixels so the dither pattern cancels out.
+        auto aim_at_cloud_grid = [&](double grid_x, double grid_z) {
+          // Copies of the constants in cloudyNightCover (sun_scene.frag), which
+          // samples its first octave at first_octave * ray.xz / (ray.y + horizon_bias).
+          const double first_octave = 2.6;
+          const double horizon_bias = 0.35;
+          const double cloud_x = grid_x / first_octave;
+          const double cloud_z = grid_z / first_octave;
+          // ray.xz = cloud * (y + bias) and |ray| = 1 give a quadratic in y:
+          // (s + 1) y^2 + 2 s bias y + (s bias^2 - 1) = 0, with s = |cloud|^2.
+          const double s = cloud_x * cloud_x + cloud_z * cloud_z;
+          const double a = s + 1.0;
+          const double b = 2.0 * s * horizon_bias;
+          const double c = s * horizon_bias * horizon_bias - 1.0;
+          const double ray_y = (-b + std::sqrt(b * b - 4.0 * a * c)) / (2.0 * a);
+          const double ray_x = cloud_x * (ray_y + horizon_bias);
+          const double ray_z = cloud_z * (ray_y + horizon_bias);
+          // The narrow view's camera looks along negative z.
+          require(ray_y > 0.0 && ray_z < 0.0, "Cloud grid corner is out of view");
+          // At this focal length the sampled pixels stay within the aimed cell.
+          const double focal = 30000.0;
+          narrow_sky_view.fx = narrow_sky_view.fy = float(focal);
+          narrow_sky_view.cx = float(width * 0.5 - focal * ray_x / ray_z);
+          narrow_sky_view.cy = float(height * 0.5 + focal * ray_y / ray_z);
+        };
+        // Cloud cover here is neither 0 nor 1, so a wrong corner value shows.
+        const std::array<double, 2> grid_corners[] = {{-4.0, -2.0}, {-2.0, -2.0}};
+        const double cell_offset = 0.003;
+        double largest_step = 0.0;
+        for (int mode : {1, 2}) {
+          for (bool textured : {true, false}) {
+            for (int diagonal : {0, 1}) {
+              for (const auto &corner : grid_corners) {
+                double darkest = 255.0, brightest = 0.0;
+                for (double side_x : {-cell_offset, cell_offset}) {
+                  for (double side_z : {-cell_offset, cell_offset}) {
+                    aim_at_cloud_grid(corner[0] + side_x, corner[1] + side_z);
+                    const auto sky = render(mode, true, textured, diagonal, narrow_view,
+                                            narrow_view, false, comm_array);
+                    unsigned long blue_sum = 0;
+                    unsigned count = 0;
+                    for (int y = height / 2 - 8; y <= height / 2 + 8; ++y) {
+                      for (int x = width / 2 - 10; x <= width / 2 + 10; ++x) {
+                        if (x == width / 2)  // The two faces meet in this column.
+                          continue;
+                        const uint32_t pixel = sky[y * width + x];
+                        require(pixel != background, "Cloudy-night sky is blank");
+                        blue_sum += pixel & 255u;
+                        ++count;
+                      }
+                    }
+                    const double mean_blue = double(blue_sum) / double(count);
+                    darkest = std::min(darkest, mean_blue);
+                    brightest = std::max(brightest, mean_blue);
+                  }
+                }
+                largest_step = std::max(largest_step, brightest - darkest);
+              }
+            }
+          }
+        }
+        std::fprintf(stderr, "[NATIVE_SKY_CLOUD_CORNERS] largest_step=%.3f\n",
+                     largest_step);
+        require(largest_step <= 0.5,
+                "Cloudy-night sky has a discontinuity across a noise grid corner");
+
+        // A sky overlay must blend by its alpha. c1m2 keeps its original cloud
+        // artwork, so the overlay differs from the sky below it. On a procedural
+        // sky both layers have the same colour, which would hide a blending error.
+        const platform::MissionIdentity original_clouds{0, 2};
+        auto render_overlay = [&](bool base, int overlay_alpha) {
+          auto &r = *modes[1].renderer;
+          r.mission_changed(original_clouds);
+          set_view(0);
+          r.clear(true, 7, 17, 27);
+          r.begin_scene();
+          platform::DrawState state;
+          state.native_sky = true;
+          state.address_u = state.address_v = 3;
+          state.alpha_modulate = true;
+          for (int side = 0; side != 2; ++side) {
+            auto vertices = face(side, false);
+            if (base) {
+              state.texture = -1;
+              state.blend = false;
+              r.draw(platform::Primitive::kFan, vertices.data(), 4, state);
+            }
+            if (overlay_alpha >= 0) {
+              for (auto &vertex : vertices)
+                vertex.diffuse = (vertex.diffuse & 0x00ffffffu) | (uint32_t(overlay_alpha) << 24);
+              state.texture = modes[1].texture;
+              state.blend = true;
+              r.draw(platform::Primitive::kFan, vertices.data(), 4, state);
+            }
+          }
+          r.end_scene();
+          std::vector<uint32_t> pixels;
+          int read_width = 0, read_height = 0;
+          require(r.read_back(&pixels, &read_width, &read_height) &&
+                      read_width == width && read_height == height,
+                  "Sky overlay readback failed");
+          ++cases;
+          return pixels;
+        };
+        const auto base = render_overlay(true, -1);
+        const auto opaque_overlay = render_overlay(false, 255);
+        require(base != opaque_overlay, "Original cloud artwork is not visible");
+        require_same_sky(base, render_overlay(true, 0),
+                         "A transparent sky overlay changed the sky below it");
+        require_same_sky(opaque_overlay, render_overlay(true, 255),
+                         "An opaque sky overlay lost its own colour");
+        const auto half_overlay = render_overlay(true, 128);
+        for (int y = 2; y < height - 2; ++y)
+          for (int x = 2; x < width - 2; ++x)
+            for (unsigned shift : {0u, 8u, 16u}) {
+              const int below = (base[y * width + x] >> shift) & 255;
+              const int overlay = (opaque_overlay[y * width + x] >> shift) & 255;
+              const int blended = (half_overlay[y * width + x] >> shift) & 255;
+              // Dither and rounding can each move the average by one step.
+              require(std::abs(blended - (below + overlay) / 2) <= 2,
+                      "A half-transparent sky overlay did not blend evenly");
+            }
       }
     }
   }
@@ -2068,7 +2394,7 @@ void check_sealed_environment(SDL_Window *window,
     auto px_at = [&](const std::vector<uint32_t> &px, int x, int y) {
       return px[y * 32 + x];
     };
-    const platform::MissionIdentity sealed_ids[] = {{1, 2}, {1, 4}, {2, 5}};
+    const platform::MissionIdentity sealed_ids[] = {{1, 2}, {1, 4}};
     for (auto id : sealed_ids) {
       renderer->mission_changed(id);
       renderer->clear(true, 37, 89, 143);
@@ -2561,6 +2887,20 @@ void check_16bit_texture_storage() {
   played.prepare_canvas_textures({reference(17, 2, {}, TextureSource::canvas)});
   require(played.texture_format_for_test(17) == Pack16::none,
           "Canvas setup kept a 16-bit image for a canvas");
+  const std::vector<TextureRef> hud_refs{reference(17, 2, {}, TextureSource::canvas)};
+  require(played.reserve_hud(1, hud_refs) && played.hud_protected(17), "Canvas reserve failed");
+  played.retire_hud(2);
+  require(played.hud_protected(17), "Stale retirement unpinned canvas");
+  render({reference(17, 2, opaque, TextureSource::canvas)});
+  render({});
+  played.free_unused_textures_for_test(0);
+  require(!played.texture_awaiting_pixels(17) && played.texture_pixels_for_test(17) == opaque,
+          "Active HUD storage evicted");
+  played.retire_hud(1);
+  played.free_unused_textures_for_test(0);
+  require(played.texture_awaiting_pixels(17), "Retired HUD storage remained pinned");
+  require(!played.hud_protected(17), "Canvas still protected");
+  require(!played.reserve_hud(3, {reference(9000, 2, {}, TextureSource::canvas)}), "Missing canvas admitted");
 }
 
 // The texture memory line prints once per mission, after the first world
@@ -2727,6 +3067,11 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
                 mixed_resources.textures.size() == 1 &&
                 mixed_resources.normals.size() == 1,
             "Mixed-bone geometry warmup changed authored image selection");
+    // #1277: models that name the same files share one decoded copy, as a mech's
+    // near and distant models do.
+    require(mixed_resources.textures == authored_exact.textures &&
+                mixed_resources.normals == authored_exact.normals,
+            "Two models naming the same files decoded their own copies");
 
     const auto other_fallback =
         selection_models.resources_for_assets({"mech_other.flt"});
@@ -2982,6 +3327,82 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
                 !mw34::vkscene::evaluate_preload_budget(8 * gib, ~std::uint64_t{}, 1).admitted &&
                 !mw34::vkscene::evaluate_preload_budget(gib, 0, 1).admitted,
             "Preload budget boundary, minimum reserve or overflow protection changed");
+    {
+      constexpr std::uint64_t mib = 1024ULL * 1024ULL;
+      mw34::vkscene::HeapReservationLedger ledger{};
+
+      // Exact boundary and one-over rejection with pending reservation.
+      require(ledger.reserve(0, 256 * mib) && ledger.pending_bytes(0) == 256 * mib,
+              "Heap reservation ledger failed to record initial reservation");
+      require(ledger.fits_budget(0, 4 * gib, 1 * gib, 1 * gib, 2 * gib, true,
+                                 768 * mib) &&
+                  !ledger.fits_budget(0, 4 * gib, 1 * gib, 1 * gib, 2 * gib, true,
+                                      768 * mib + 1),
+              "Heap reservation budget boundary or one-over check failed");
+
+      // Arithmetic overflow and out-of-range heap index protection.
+      constexpr unsigned invalid_heap =
+          static_cast<unsigned>(mw34::vkscene::HeapReservationLedger::kMaxHeaps);
+      require(!ledger.reserve(0, ~std::uint64_t{}) &&
+                  !ledger.reserve(0, (~std::uint64_t{} - 256 * mib) + 1) &&
+                  ledger.pending_bytes(0) == 256 * mib &&
+                  !mw34::vkscene::heap_allocation_fits_budget(
+                      ~std::uint64_t{}, ~std::uint64_t{}, 1, 0) &&
+                  !mw34::vkscene::heap_allocation_fits_budget(
+                      2 * gib, 1 * gib, 256 * mib, ~std::uint64_t{}) &&
+                  !mw34::vkscene::heap_allocation_fits_budget(
+                      2 * gib, ~std::uint64_t{}, 0, 1) &&
+                  !ledger.reserve(invalid_heap, 1) &&
+                  !ledger.consume(invalid_heap, 1) &&
+                  !ledger.cancel(invalid_heap, 1) &&
+                  ledger.pending_bytes(invalid_heap) == 0,
+              "Heap reservation overflow or bounds protection failed");
+
+      // Independent accounting across two device-local heaps.
+      require(ledger.reserve(1, 64 * mib) && ledger.pending_bytes(1) == 64 * mib &&
+                  ledger.pending_bytes(0) == 256 * mib &&
+                  !ledger.fits_budget(0, 2 * gib, 1 * gib, 1 * gib, 2 * gib, true,
+                                      900 * mib) &&
+                  ledger.fits_budget(1, 2 * gib, 1 * gib, 1 * gib, 2 * gib, true,
+                                     900 * mib),
+              "Heap reservation accounting leaked across heaps");
+
+      // Conservative usage and budget clamping against stale driver figures.
+      require(ledger.fits_budget(0, 4 * gib, 1500 * mib, 500 * mib, 2 * gib, true,
+                                 292 * mib) &&
+                  !ledger.fits_budget(0, 4 * gib, 1500 * mib, 500 * mib, 2 * gib, true,
+                                      293 * mib) &&
+                  ledger.fits_budget(0, 4 * gib, 500 * mib, 1500 * mib, 2 * gib, true,
+                                     292 * mib) &&
+                  !ledger.fits_budget(0, 4 * gib, 500 * mib, 1500 * mib, 2 * gib, true,
+                                      293 * mib) &&
+                  ledger.fits_budget(0, 1 * gib, 512 * mib, 0, 4 * gib, true, 256 * mib) &&
+                  !ledger.fits_budget(0, 1 * gib, 512 * mib, 0, 4 * gib, true,
+                                      256 * mib + 1) &&
+                  ledger.fits_budget(0, 1 * gib, 512 * mib, 4 * gib, 0, false, 256 * mib) &&
+                  !ledger.fits_budget(0, 1 * gib, 512 * mib, 4 * gib, 0, false,
+                                      256 * mib + 1),
+              "Conservative heap usage or driver budget clamping failed on stale figures");
+
+      // Repeated reservations, checked consume/cancel, and release restoring room.
+      require(ledger.reserve(0, 128 * mib) && ledger.reserve(0, 64 * mib) &&
+                  ledger.pending_bytes(0) == 448 * mib &&
+                  !ledger.consume(0, 448 * mib + 1) &&
+                  !ledger.cancel(0, 448 * mib + 1) &&
+                  ledger.pending_bytes(0) == 448 * mib &&
+                  ledger.consume(0, 192 * mib) &&
+                  ledger.pending_bytes(0) == 256 * mib &&
+                  !ledger.fits_budget(0, 1 * gib, 512 * mib, 512 * mib, 1 * gib, true,
+                                      384 * mib) &&
+                  ledger.cancel(0, 128 * mib) &&
+                  ledger.pending_bytes(0) == 128 * mib &&
+                  ledger.fits_budget(0, 1 * gib, 512 * mib, 512 * mib, 1 * gib, true,
+                                     384 * mib) &&
+                  ledger.cancel(0, 128 * mib) && ledger.pending_bytes(0) == 0 &&
+                  ledger.reserve(0, 32 * mib) && ledger.pending_bytes(0) == 32 * mib &&
+                  ledger.pending_bytes(1) == 64 * mib,
+              "Heap reservation repeated reserve, consume or cancel semantics failed");
+    }
 
     // Inspect the backend before and after the fence; completed frontend
     // mission calls alone cannot expose prematurely published cache state.
@@ -3369,6 +3790,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
     mech3::world().player = mech3::world().mission_player = &player;
     const uint8_t native_pixels[16] = {0, 255, 0, 255, 0, 255, 0, 255,
                                        0, 255, 0, 255, 0, 255, 0, 255};
+    const mw34::materials::SurfaceKey native_albedo_key{2, 2, 1, 0x11223344ULL};
     zimg::TextureEntry far_texture{}, near_texture{};
     zvid::D3DTexture far_surface{}, near_surface{};
     far_texture.surface = &far_surface;
@@ -3383,7 +3805,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
     recovery_options.geometry = "partial";
     auto recovery_control = make_check_renderer(window, backend, quality, recovery_options);
     recovery_control->set_viewport(0, 0, 64, 64);
-    mw34::materials::set_active_surface_key({2, 2, 1, 0x11223344ULL});
+    mw34::materials::set_active_surface_key(native_albedo_key);
     const auto control_native_handle = recovery_control->create_texture(2, 2, native_pixels, 1);
     mw34::materials::clear_active_surface_key();
     recovery_control->mission_changed({});
@@ -3408,7 +3830,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
         auto failure_renderer = make_check_renderer(window, backend, quality, failure_options);
         set_preload_memory_block_cap(*failure_renderer, 1);
         failure_renderer->set_viewport(0, 0, 64, 64);
-        mw34::materials::set_active_surface_key({2, 2, 1, 0x11223344ULL});
+        mw34::materials::set_active_surface_key(native_albedo_key);
         const auto unused = failure_renderer->create_texture(2, 2, native_pixels, 1);
         far_surface.handle = failure_renderer->create_texture(2, 2, native_pixels, 1);
         near_surface.handle = failure_renderer->create_texture(2, 2, native_pixels, 1);
@@ -3611,11 +4033,19 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
     const auto expected_white = draw_texture(*texture_control, -1);
     require(expected_texture != expected_white,
             "Texture fault fixture can't tell its texture from white");
+    // A texture created under a surface key can be drawn lit, unlike the plain
+    // one above, so the preloaded textures need a control with the same key.
+    mw34::materials::set_active_surface_key(native_albedo_key);
+    const auto keyed_texture = texture_control->create_texture(2, 2, native_pixels, 1);
+    mw34::materials::clear_active_surface_key();
+    const auto expected_preloaded = draw_texture(*texture_control, keyed_texture);
+    require(expected_preloaded != expected_white,
+            "Texture fault fixture can't tell its keyed texture from white");
     // A renderer whose mission preload uploaded the nearby native albedo, so the
     // frontend holds a receipt for it and stops sending its pixels.
     auto preloaded_texture_renderer = [&](std::size_t model_failures) {
       auto preloaded = play_texture_fault(0, model_failures);
-      mw34::materials::set_active_surface_key({2, 2, 1, 0x11223344ULL});
+      mw34::materials::set_active_surface_key(native_albedo_key);
       far_surface.handle = preloaded->create_texture(2, 2, native_pixels, 1);
       near_surface.handle = preloaded->create_texture(2, 2, native_pixels, 1);
       mw34::materials::clear_active_surface_key();
@@ -3734,16 +4164,16 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
       // (g) A freed texture the frontend holds a receipt for gets its pixels
       // sent again: white only for frames already queued, then its pixels.
       auto preloaded = preloaded_texture_renderer(0);
-      require(draw_texture(*preloaded, near_surface.handle) == expected_texture,
+      require(draw_texture(*preloaded, near_surface.handle) == expected_preloaded,
               "Preloaded texture did not draw");
       age_to(*preloaded, scene_render_frame(*preloaded) + 301);
       free_unused_textures(*preloaded, 300);
       require(!is_texture_gpu_resident(*preloaded, near_surface.handle),
               "Preloaded texture was not freed");
       const auto first = draw_texture(*preloaded, near_surface.handle);
-      require(first == expected_texture || first == expected_white,
+      require(first == expected_preloaded || first == expected_white,
               "A freed preloaded texture drew neither its pixels nor white");
-      require(draw_texture(*preloaded, near_surface.handle) == expected_texture &&
+      require(draw_texture(*preloaded, near_surface.handle) == expected_preloaded &&
                   is_texture_gpu_resident(*preloaded, near_surface.handle) &&
                   !texture_awaiting_pixels(*preloaded, near_surface.handle),
               "A freed preloaded texture did not draw its pixels again");
@@ -3790,7 +4220,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
       // (h) A model failure never frees a texture the same frame draws, however
       // old: this one has a receipt, so a freed copy couldn't come back in-frame.
       auto preloaded = preloaded_texture_renderer(0);
-      require(draw_texture(*preloaded, near_surface.handle) == expected_texture,
+      require(draw_texture(*preloaded, near_surface.handle) == expected_preloaded,
               "Preloaded texture did not draw");
       age_to(*preloaded, scene_render_frame(*preloaded) + 301);
       mw34::vkscene::PreloadFaultInjection model_fault{};
@@ -4008,6 +4438,9 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
               renderer->asset_statistics().normal_draws > 0,
           "Prepared materials did not reach a per-pixel normal-map draw");
 
+  // The numeric checks below assume the normal map at full strength. The default
+  // mech level, "light", applies only a sixth of it.
+  options.mech_normals = "ultra";
   // Use a white albedo so lighting has a direct numeric oracle independent of
   // UV filtering.
   auto albedo = prepared_fixture::textures();
@@ -4250,6 +4683,28 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 } // namespace
 
 #include "world_promotion_checks.inc"
+void check_terrain_tile_indices() {
+    constexpr double low = -2147483648.0, high = 2147483647.0;
+
+    // Valid inputs
+    require(::platform::terrain_tile_index(low * 40, 40) == low, "Low bound input did not map to low bound");
+    require(::platform::terrain_tile_index((high + 0.5) * 40, 40) == high, "High bound input did not map to high bound");
+    require(::platform::terrain_tile_index(-0.1, 40) == -1, "Negative input did not map to -1");
+    require(::platform::terrain_tile_index(0, 40) == 0, "Zero input did not map to zero");
+    require(::platform::terrain_tile_index(40, 40) == 1, "Positive input did not map to 1");
+
+    // Invalid inputs
+    for (double value : {(low - 1.0) * 40.0, (high + 1.0) * 40.0, -1e300, 1e300, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+        bool refused = false;
+        try {
+            (void)::platform::terrain_tile_index(value, 40.0);
+        } catch (const std::runtime_error &) {
+            refused = true;
+        }
+        require(refused, "Invalid terrain tile input was accepted");
+    }
+}
+
 #include "geometry_checks.inc"
 #include "scene_binding_checks.inc"
 #include "producer_view_checks.inc"
@@ -4259,6 +4714,7 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
 #include "prepared_cockpit_checks.inc"
 #include "ultrawide_checks.inc"
 #include "lens_flare_checks.inc"
+#include "scene_overlap_checks.inc"
 #include "fsr_probe_checks.inc"
 
 void check_hemisphere_colours() {
@@ -4396,7 +4852,7 @@ void check_hemisphere_interior() {
   using namespace mw34::campaign;
   mw34::sun::Settings base{};
   base.enabled = true;
-  for (const char *mission_id : {"c1m1", "c2m2", "c2m4", "c3m5"}) {
+  for (const char *mission_id : {"c1m1", "c2m2", "c2m4"}) {
     auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
                                          true, false, nullptr, mission_id);
     // An outdoor profile with an Interior source isolates the source gate
@@ -4429,7 +4885,7 @@ void check_hemisphere_sealed_missions() {
               !mw34::sun::hemisphere_mission_requested(false, true, "c1m1") &&
               !mw34::sun::hemisphere_mission_requested(true, false, "c1m1"),
           "Hemisphere mission admission must require the flag and a campaign profile");
-  for (const char *mission_id : {"c2m2", "c2m4", "c3m5"}) {
+  for (const char *mission_id : {"c2m2", "c2m4"}) {
     require(sealed_mission(mission_id), "Sealed hemisphere fixture must use a sealed id");
     auto settings = mission_sun_settings(base, resolve_mission_lighting(mission_id),
                                          true, false, nullptr, mission_id);
@@ -4447,7 +4903,7 @@ void check_hemisphere_sealed_missions() {
         settings.ambient * settings.ambient_color[2], 0.f};
     require(!settings.hemisphere && uniform.hemisphere == std::array<float, 4>{} &&
                 uniform.ambient == flat_ambient,
-            "All three sealed ids must retain flat ambient with the flag on");
+            "All sealed ids must retain flat ambient with the flag on");
   }
   std::fprintf(stderr, "check_hemisphere_sealed_missions: passed\n");
 }
@@ -4595,7 +5051,7 @@ void check_hemisphere_display_ambient() {
 }
 
 void check_hemisphere_uniform_layout() {
-  require(sizeof(mw34::sun::Uniform) == 1088 &&
+  require(sizeof(mw34::sun::Uniform) == 1104 &&
               offsetof(mw34::sun::Uniform, skin) == 1072 &&
               offsetof(mw34::sun::Uniform, hemisphere) == 1056,
           "Hemisphere ground fill must append one std140 vec4 to the sun uniform");
@@ -4614,7 +5070,8 @@ void check_campaign_lighting_and_policy() {
       {"c1m1", 3.20f, .40f}, {"c1m2", .90f, .16f}, {"c1m3", .50f, .45f},
       {"c1m4", 2.15f, .42f}, {"c2m1", 2.50f, .39f}, {"c2m3", 1.26f, .65f},
       {"c3m1", 1.80f, .32f}, {"c3m2", 1.78f, .42f}, {"c3m3", 2.41f, .43f},
-      {"c3m4", .99f, .27f}, {"c3m6", .90f, .25f}, {"c4m1", .30f, .31f},
+      {"c3m4", .99f, .27f}, {"c3m5", .90f, .25f}, {"c3m6", .90f, .25f},
+      {"c4m1", .30f, .31f},
       {"c4m2", .60f, .38f}, {"c4m3", .75f, .35f}, {"c4m4", 2.40f, .34f},
       {"c4m5", 2.89f, .35f}, {"c4m6", 2.64f, .39f}, {"t1m1", 2.40f, .40f},
       {"t1m2", 2.30f, .42f}, {"t1m3", .65f, .60f}, {"t1m4", 2.65f, .40f}};
@@ -4803,7 +5260,7 @@ void check_campaign_lighting_and_policy() {
                   same_all_settings(lighting_off, lighting_off_before),
               "Disabled lighting must not accept test override");
       for (const std::string_view rejected_id :
-           {"", "unknown", "c2m2", "c2m4", "c3m5"}) {
+           {"", "unknown", "c2m2", "c2m4"}) {
         const auto resolved = resolve_mission_lighting(rejected_id);
         const auto before =
             mission_sun_settings(base, resolved, true, false, nullptr,
@@ -5093,7 +5550,7 @@ void check_campaign_lighting_and_policy() {
     float shadow_lift;
   } sdr_missions[] = {
       {"c1m2", .8333333f, 0.f}, {"c1m3", .8333333f, 0.f}, {"c2m2", 1.4f, .78f},
-      {"c2m4", 1.4f, .78f}, {"c3m5", .4636f, .78f}, {"c3m6", .8333333f, 0.f},
+      {"c2m4", 1.4f, .78f}, {"c3m5", .8333333f, 0.f}, {"c3m6", .8333333f, 0.f},
       {"c4m1", .2717f, .78f}, {"c4m2", .1237f, .78f}};
   for (const auto &[id, multiplier, shadow_lift] : sdr_missions) {
       const auto mission = resolve_mission_lighting(id);
@@ -5113,13 +5570,13 @@ void check_campaign_lighting_and_policy() {
           "Extra SDR ambient reached a daytime mission");
   platform::prepared::EnvironmentSelection low_light_pack{};
   low_light_pack.mission_ambient.emplace(
-      "c3m5", platform::prepared::MissionAmbientOverride{{.2f, .3f, .4f}, .25f});
-  const auto packed_interior = mission_sun_settings(base, resolve_mission_lighting("c3m5"), true,
-                                                    false, &low_light_pack, "c3m5");
+      "c2m4", platform::prepared::MissionAmbientOverride{{.2f, .3f, .4f}, .25f});
+  const auto packed_interior = mission_sun_settings(base, resolve_mission_lighting("c2m4"), true,
+                                                    false, &low_light_pack, "c2m4");
   require(std::abs(mw34::sun::display_ambient(packed_interior, true, false).ambient -
-                   (.25f * 1.2f * .4636f)) < 1e-6f &&
+                   (.25f * 1.2f * 1.4f)) < 1e-6f &&
               packed_interior.strength == 0.f,
-          "Hangar SDR ambient did not scale the pack override or gained directional light");
+          "Sealed interior SDR ambient did not scale the pack override or gained directional light");
   const auto bridgehead = mission_sun_settings(base, resolve_mission_lighting("c1m3"), true, false);
   require(bridgehead.strength == .50f, "Bridgehead moonlight intensity changed");
   const auto training = resolve_mission_lighting("t1m1");
@@ -5346,8 +5803,8 @@ void check_campaign_lighting_and_policy() {
   }
 
   // 3. Sealed policy independent of potentially contradictory profile input
-  // Sealed missions: c2m2, c2m4, c3m5
-  for (const char *sealed_id : {"c2m2", "c2m4", "c3m5"}) {
+  // Sealed missions: c2m2, c2m4
+  for (const char *sealed_id : {"c2m2", "c2m4"}) {
     require(sealed_mission(sealed_id) == true,
             "Expected sealed mission identity");
     const auto sealed_res = resolve_mission_lighting(sealed_id);
@@ -5404,14 +5861,17 @@ void check_campaign_lighting_and_policy() {
     require(mission_sky_source(id) == SkySource::Twilight,
             "Expected Twilight sky source");
   }
-  // ClearNight: c3m6
-  require(mission_sky_source("c3m6") == SkySource::ClearNight,
-          "c3m6 must be ClearNight");
+  // ClearNight: c3m5
+  require(mission_sky_source("c3m5") == SkySource::ClearNight,
+          "c3m5 must be ClearNight");
+  // CloudyNight: c3m6
+  require(mission_sky_source("c3m6") == SkySource::CloudyNight,
+          "c3m6 must be CloudyNight");
   // DustHaze: c2m3
   require(mission_sky_source("c2m3") == SkySource::DustHaze,
           "c2m3 must be DustHaze");
-  // Interior: c2m2, c2m4, c3m5
-  for (const char *id : {"c2m2", "c2m4", "c3m5"}) {
+  // Interior: c2m2, c2m4
+  for (const char *id : {"c2m2", "c2m4"}) {
     require(mission_sky_source(id) == SkySource::Interior,
             "Expected Interior sky source");
   }
@@ -5457,8 +5917,37 @@ void check_campaign_lighting_and_policy() {
           "c2m2 interior metrics mismatch");
 
   const auto *c3m5 = find_builtin_environment("c3m5");
-  require(c3m5 && c3m5->env_lights.size() == 4 && c3m5->is_interior,
-          "c3m5 interior light emitters mismatch");
+  const auto c3m5_res = resolve_mission_lighting("c3m5");
+  const auto c3m5_settings =
+      mission_sun_settings(base, c3m5_res, true, false, nullptr, "c3m5");
+  require(c3m5 && !sealed_mission("c3m5") && !c3m5->is_interior &&
+              c3m5->env_lights.size() == 4 && c3m5->azimuth == 140.0f &&
+              c3m5->elevation == 38.0f && c3m5->disc_width == 4.0f &&
+              c3m5->rain_intensity == 0.0f && c3m5->wet_reflection == 0.0f &&
+              !c3m5_res.policy.inside && !c3m5_res.policy.suppress_sun &&
+              !c3m5_res.policy.suppress_sky &&
+              c3m5_res.policy.sky_source == SkySource::ClearNight &&
+              c3m5_settings.azimuth == 140.0f &&
+              c3m5_settings.elevation == 38.0f &&
+              c3m5_settings.disc_width == 4.0f &&
+              c3m5_settings.sky_source ==
+                  static_cast<float>(SkySource::ClearNight),
+          "c3m5 clear-night outdoor profile or light emitters mismatch");
+
+  const auto *c3m6 = find_builtin_environment("c3m6");
+  const auto c3m6_res = resolve_mission_lighting("c3m6");
+  const auto c3m6_settings =
+      mission_sun_settings(base, c3m6_res, true, false, nullptr, "c3m6");
+  require(c3m6 && !c3m6->is_interior && c3m6->azimuth == 140.0f &&
+              c3m6->elevation == 77.0f && c3m6->disc_width == 4.0f &&
+              c3m6->rain_intensity == 0.55f && c3m6->wet_reflection == 0.0f &&
+              c3m6_res.policy.sky_source == SkySource::CloudyNight &&
+              c3m6_settings.azimuth == 140.0f &&
+              c3m6_settings.elevation == 77.0f &&
+              c3m6_settings.disc_width == 4.0f &&
+              c3m6_settings.sky_source ==
+                  static_cast<float>(SkySource::CloudyNight),
+          "c3m6 cloudy-night rain profile mismatch");
 
   const auto *c4m1 = find_builtin_environment("c4m1");
   require(c4m1 && c4m1->env_lights.size() == 3 && c4m1->volcanic_ash == 0.75f &&
@@ -6065,28 +6554,1770 @@ void check_mech_normal_levels() {
   require(uses_mech_normals(mech_model), "GPU mech model draw used the ground strength");
 }
 
+void check_mission_target_transaction() {
+  using namespace mw34::vkscene;
+
+  auto make_clear_scene = [](unsigned w, unsigned h, bool frontend, unsigned clear_flags = 3) {
+    Scene scene{};
+    scene.width = w;
+    scene.height = h;
+    scene.has_depth = true;
+    scene.frontend_canvas = frontend;
+    if (clear_flags) {
+      Clear clear{};
+      clear.flags = clear_flags;
+      clear.color[0] = 0.2f;
+      clear.color[1] = 0.3f;
+      clear.color[2] = 0.4f;
+      clear.color[3] = 1.f;
+      clear.z = 1.f;
+      clear.rects.push_back({{0, 0}, {w, h}});
+      scene.clears.push_back(std::move(clear));
+      scene.order.push_back({true, 0});
+    }
+    return scene;
+  };
+  auto make_texture = [](std::uint64_t key) {
+    return TextureRef{key, 1, 2, 2, TexFormat::rgba8888, {},
+                      {0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0xffffffffu}};
+  };
+  auto make_config = [] {
+    cc_mw3_re::RendererBridgeConfig cfg{};
+    cfg.world_scale_percent = 75;
+    cfg.lens_flare = true;
+    return cfg;
+  };
+
+  constexpr std::array<TargetFaultKind, 4> kFaultKinds{
+      TargetFaultKind::resize,
+      TargetFaultKind::backdrop,
+      TargetFaultKind::zoom_main_depth,
+      TargetFaultKind::zoom_pass_depth,
+  };
+
+  // 1. Twice-failing OOM rolls back cleanly with unchanged resource counts and
+  // keeps the active briefing target valid; non-OOM errors are not swallowed.
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    const auto base_allocs = renderer.live_allocation_count();
+    const auto base_bytes = renderer.tracked_device_local_bytes();
+    const auto base_rw = renderer.raster_width();
+    const auto base_rh = renderer.raster_height();
+    const auto mission_cfg = renderer.mission_target_config(true);
+    require(renderer.frontend_canvas() && !renderer.has_prepared_mission_targets() &&
+                !renderer.mission_heap_budget_active() &&
+                renderer.pending_device_local_bytes() == 0,
+            "Mission transaction fixture did not start in a clean briefing state");
+
+    for (const auto kind : kFaultKinds) {
+      PreloadFaultInjection fault{};
+      fault.fail_target_kind = kind;
+      fault.fail_next_target_allocations = 2;
+      fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      renderer.set_preload_fault(fault);
+      const auto prep = renderer.prepare_mission_targets(128, 96, mission_cfg);
+      require(prep == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                  !renderer.has_prepared_mission_targets() &&
+                  !renderer.mission_heap_budget_active() &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == base_allocs &&
+                  renderer.tracked_device_local_bytes() == base_bytes &&
+                  renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                  renderer.raster_height() == base_rh,
+              "Twice-failing mission target preparation did not roll back cleanly");
+      require(renderer.reserved_target_faults_for_test() == 2,
+              "Both failed target allocations must hold a live reservation");
+      require(renderer.first_target_failure_recorded_for_test() &&
+                  renderer.first_target_failure_kind_for_test() == TargetFaultKind::resize &&
+                  renderer.zoom_vram_stats().target_failures >= 2 &&
+                  std::strcmp(renderer.last_target_transaction_outcome_for_test(),
+                              "out_of_device_memory") == 0 &&
+                  renderer.last_target_transaction_attempts_for_test() == 2 &&
+                  renderer.target_transaction_log_count_for_test() == 1 &&
+                  renderer.last_target_failure_size_known_for_test() &&
+                  renderer.last_target_failure_heap_known_for_test() &&
+                  renderer.target_alloc_log_count_for_test() > 0,
+              "Target transaction failures did not retain first failure, terminal outcome, and totals");
+      const auto alloc_logs_before_briefing = renderer.target_alloc_log_count_for_test();
+      renderer.set_preload_fault({});
+      renderer.render(briefing, false, false);
+      renderer.settle();
+      require(renderer.target_alloc_log_count_for_test() == alloc_logs_before_briefing,
+              "Repeated identical briefing extent grew distinct target allocation logs");
+    }
+
+    // Target framebuffer OOM (twice failing) rolls back cleanly, non-OOM
+    // propagates without retry, and direct target() resize preserves active raster.
+    {
+      PreloadFaultInjection fb_oom{};
+      fb_oom.fail_target_kind = TargetFaultKind::framebuffer;
+      fb_oom.fail_next_target_allocations = 2;
+      fb_oom.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      renderer.set_preload_fault(fb_oom);
+      const auto prep = renderer.prepare_mission_targets(128, 96, mission_cfg);
+      renderer.set_preload_fault({});
+      require(prep == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                  !renderer.has_prepared_mission_targets() &&
+                  !renderer.mission_heap_budget_active() &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == base_allocs &&
+                  renderer.tracked_device_local_bytes() == base_bytes &&
+                  renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                  renderer.raster_height() == base_rh,
+              "Twice-failing target framebuffer OOM did not roll back cleanly");
+      renderer.render(briefing, false, false);
+      renderer.settle();
+
+      PreloadFaultInjection fb_host{};
+      fb_host.fail_target_kind = TargetFaultKind::framebuffer;
+      fb_host.fail_next_target_allocations = 1;
+      fb_host.injected_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      renderer.set_preload_fault(fb_host);
+      bool host_threw = false;
+      try {
+        (void)renderer.prepare_mission_targets(128, 96, mission_cfg);
+      } catch (const std::runtime_error &) {
+        host_threw = true;
+      }
+      renderer.set_preload_fault({});
+      require(host_threw && !renderer.has_prepared_mission_targets() &&
+                  !renderer.mission_heap_budget_active() &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == base_allocs &&
+                  renderer.tracked_device_local_bytes() == base_bytes &&
+                  renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                  renderer.raster_height() == base_rh,
+              "Non-OOM target framebuffer error was swallowed or retried");
+
+      renderer.set_preload_fault(fb_oom);
+      auto resized = make_clear_scene(128, 96, true);
+      bool resize_threw = false;
+      try {
+        renderer.render(resized, false, false);
+      } catch (const std::runtime_error &) {
+        resize_threw = true;
+      }
+      renderer.set_preload_fault({});
+      require(resize_threw && renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                  renderer.raster_height() == base_rh &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == base_allocs &&
+                  renderer.tracked_device_local_bytes() == base_bytes,
+              "Failed target framebuffer resize did not preserve the active raster or leaked allocations");
+      renderer.render(briefing, false, false);
+      renderer.settle();
+    }
+
+    // Non-OOM error must propagate without retry and still roll back cleanly.
+    {
+      PreloadFaultInjection host_fault{};
+      host_fault.fail_target_kind = TargetFaultKind::backdrop;
+      host_fault.fail_next_target_allocations = 1;
+      host_fault.injected_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      renderer.set_preload_fault(host_fault);
+      bool threw = false;
+      try {
+        (void)renderer.prepare_mission_targets(128, 96, mission_cfg);
+      } catch (const std::runtime_error &) {
+        threw = true;
+      }
+      renderer.set_preload_fault({});
+      require(threw && !renderer.has_prepared_mission_targets() &&
+                  !renderer.mission_heap_budget_active() &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == base_allocs &&
+                  renderer.tracked_device_local_bytes() == base_bytes &&
+                  std::strcmp(renderer.last_target_transaction_outcome_for_test(), "error") == 0 &&
+                  renderer.last_target_transaction_attempts_for_test() == 1,
+              "Non-OOM mission target error was swallowed or leaked partial resources");
+    }
+
+    // Direct target() resize failure (twice failing) must preserve the active
+    // raster and allocation counts without leaking partials.
+    {
+      PreloadFaultInjection resize_fault{};
+      resize_fault.fail_target_kind = TargetFaultKind::resize;
+      resize_fault.fail_next_target_allocations = 2;
+      resize_fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      renderer.set_preload_fault(resize_fault);
+      auto resized = make_clear_scene(128, 96, true);
+      bool threw = false;
+      try {
+        renderer.render(resized, false, false);
+      } catch (const std::runtime_error &) {
+        threw = true;
+      }
+      renderer.set_preload_fault({});
+      require(threw && renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                  renderer.raster_height() == base_rh &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == base_allocs &&
+                  renderer.tracked_device_local_bytes() == base_bytes &&
+                  std::strcmp(renderer.last_target_transaction_outcome_for_test(), "failed") == 0 &&
+                  renderer.last_target_transaction_attempts_for_test() == 2,
+              "Failed target resize did not preserve the active raster or leaked allocations");
+      renderer.render(briefing, false, false);
+      renderer.settle();
+    }
+  }
+
+  // 1b. Candidate framebuffer OOM: twice-failing typed rollback, rate-limited
+  // repeat terminal logging, unknown size/heap flags, non-OOM propagation, and
+  // single-OOM retry-once success with diagnostic outcome reporting.
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    const auto base_allocs = renderer.live_allocation_count();
+    const auto base_bytes = renderer.tracked_device_local_bytes();
+    const auto base_rw = renderer.raster_width();
+    const auto base_rh = renderer.raster_height();
+    const auto mission_cfg = renderer.mission_target_config(true);
+
+    PreloadFaultInjection fb_oom{};
+    fb_oom.fail_target_kind = TargetFaultKind::framebuffer;
+    fb_oom.fail_next_target_allocations = 2;
+    fb_oom.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    renderer.set_preload_fault(fb_oom);
+    const auto prep1 = renderer.prepare_mission_targets(128, 96, mission_cfg);
+    renderer.set_preload_fault({});
+    require(prep1 == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                !renderer.has_prepared_mission_targets() &&
+                !renderer.mission_heap_budget_active() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                renderer.live_allocation_count() == base_allocs &&
+                renderer.tracked_device_local_bytes() == base_bytes &&
+                renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                renderer.raster_height() == base_rh &&
+                renderer.first_target_failure_recorded_for_test() &&
+                renderer.first_target_failure_kind_for_test() == TargetFaultKind::framebuffer &&
+                renderer.last_target_failure_kind_for_test() == TargetFaultKind::framebuffer &&
+                !renderer.last_target_failure_size_known_for_test() &&
+                !renderer.last_target_failure_heap_known_for_test() &&
+                std::strcmp(renderer.last_target_transaction_outcome_for_test(),
+                            "out_of_device_memory") == 0 &&
+                renderer.last_target_transaction_attempts_for_test() == 2 &&
+                renderer.target_transaction_log_count_for_test() == 1 &&
+                renderer.zoom_vram_stats().target_failures == 2,
+            "Twice-failing candidate framebuffer OOM did not roll back or report terminal diagnostics");
+
+    // Repeated failure within the rate-limit window increments totals without spamming logs.
+    fb_oom.fail_next_target_allocations = 2;
+    renderer.set_preload_fault(fb_oom);
+    const auto prep2 = renderer.prepare_mission_targets(128, 96, mission_cfg);
+    renderer.set_preload_fault({});
+    require(prep2 == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                renderer.live_allocation_count() == base_allocs &&
+                renderer.tracked_device_local_bytes() == base_bytes &&
+                renderer.target_transaction_log_count_for_test() == 1 &&
+                renderer.zoom_vram_stats().target_failures == 4,
+            "Repeated candidate framebuffer OOM was not rate-limited after terminal result");
+
+    // Non-OOM candidate framebuffer error propagates without retry and preserves active targets.
+    PreloadFaultInjection fb_host{};
+    fb_host.fail_target_kind = TargetFaultKind::framebuffer;
+    fb_host.fail_next_target_allocations = 1;
+    fb_host.injected_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    renderer.set_preload_fault(fb_host);
+    bool threw = false;
+    try {
+      (void)renderer.prepare_mission_targets(128, 96, mission_cfg);
+    } catch (const std::runtime_error &) {
+      threw = true;
+    }
+    renderer.set_preload_fault({});
+    require(threw && !renderer.has_prepared_mission_targets() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                renderer.live_allocation_count() == base_allocs &&
+                renderer.tracked_device_local_bytes() == base_bytes &&
+                renderer.frontend_canvas() && renderer.raster_width() == base_rw &&
+                renderer.raster_height() == base_rh &&
+                std::strcmp(renderer.last_target_transaction_outcome_for_test(), "error") == 0 &&
+                renderer.last_target_transaction_attempts_for_test() == 1,
+            "Non-OOM candidate framebuffer error was swallowed or retried");
+    renderer.render(briefing, false, false);
+    renderer.settle();
+  }
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    renderer.set_preload_memory_block_cap_for_test(1);
+    renderer.begin_preload();
+    require(renderer.preload_texture(make_texture(0x10770002ULL)),
+            "Could not preload aged texture for candidate framebuffer retry check");
+    renderer.finalize_preload();
+    renderer.end_preload();
+    renderer.advance_render_frames_for_test(301);
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+
+    const auto mission_cfg = renderer.mission_target_config(true);
+    PreloadFaultInjection fb_retry{};
+    fb_retry.fail_target_kind = TargetFaultKind::framebuffer;
+    fb_retry.fail_next_target_allocations = 1;
+    fb_retry.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    renderer.set_preload_fault(fb_retry);
+    const auto prep = renderer.prepare_mission_targets(128, 96, mission_cfg);
+    renderer.set_preload_fault({});
+    require(prep == Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                !renderer.texture_resident(0x10770002ULL) &&
+                renderer.frontend_canvas() && renderer.raster_width() == 64 &&
+                renderer.raster_height() == 64 &&
+                renderer.first_target_failure_recorded_for_test() &&
+                renderer.first_target_failure_kind_for_test() == TargetFaultKind::framebuffer &&
+                !renderer.last_target_failure_size_known_for_test() &&
+                !renderer.last_target_failure_heap_known_for_test() &&
+                std::strcmp(renderer.last_target_transaction_outcome_for_test(),
+                            "succeeded_after_retry") == 0 &&
+                renderer.last_target_transaction_attempts_for_test() == 2 &&
+                renderer.target_transaction_log_count_for_test() == 1 &&
+                renderer.zoom_vram_stats().target_failures == 1,
+            "Single-OOM candidate framebuffer retry did not reclaim, succeed, and log terminal outcome");
+  }
+
+  // 2. Single OOM triggers one reclaim via free_unused_resources() and retries
+  // the whole candidate to success for every resource kind, including framebuffers.
+  constexpr std::array<TargetFaultKind, 5> kRetryFaultKinds{
+      TargetFaultKind::resize,
+      TargetFaultKind::backdrop,
+      TargetFaultKind::zoom_main_depth,
+      TargetFaultKind::zoom_pass_depth,
+      TargetFaultKind::framebuffer,
+  };
+  for (const auto kind : kRetryFaultKinds) {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    renderer.set_preload_memory_block_cap_for_test(1);
+    renderer.begin_preload();
+    require(renderer.preload_texture(make_texture(0x10770001ULL)),
+            "Could not preload aged texture for mission target retry check");
+    renderer.finalize_preload();
+    renderer.end_preload();
+    renderer.advance_render_frames_for_test(301);
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+
+    const auto mission_cfg = renderer.mission_target_config(true);
+    PreloadFaultInjection fault{};
+    fault.fail_target_kind = kind;
+    fault.fail_next_target_allocations = 1;
+    fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    renderer.set_preload_fault(fault);
+    const auto prep = renderer.prepare_mission_targets(128, 96, mission_cfg);
+    renderer.set_preload_fault({});
+    require(prep == Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                !renderer.texture_resident(0x10770001ULL) &&
+                renderer.frontend_canvas() && renderer.raster_width() == 64 &&
+                renderer.raster_height() == 64 &&
+                std::strcmp(renderer.last_target_transaction_outcome_for_test(),
+                            "succeeded_after_retry") == 0 &&
+                renderer.last_target_transaction_attempts_for_test() == 2 &&
+                renderer.target_transaction_log_count_for_test() == 1,
+            "Single-OOM mission target retry did not reclaim and succeed cleanly");
+  }
+
+  // 3. Swap to prepared mission set, zero-allocation zoom depth snapshots on
+  // both reduced and full extents, menu round-trip retention, repeat & cleanup.
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    const auto briefing_allocs = renderer.live_allocation_count();
+
+    const auto mission_cfg = renderer.mission_target_config(true);
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active() &&
+                renderer.frontend_canvas(),
+            "Mission target preparation did not retain set while keeping briefing active");
+
+    // Swap into the prebuilt mission set on matching target(..., false).
+    auto mission_scene = make_clear_scene(128, 96, false);
+    renderer.begin_gameplay_world();
+    renderer.render(mission_scene, false, false);
+    renderer.settle();
+    require(!renderer.frontend_canvas() && renderer.reduced_world_active_for_test() &&
+                !renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active(),
+            "Matching mission render did not swap to the prepared mission target set");
+    const auto mission_allocs = renderer.live_allocation_count();
+    const auto mission_bytes = renderer.tracked_device_local_bytes();
+
+    // Toggling zoom depth snapshots at reduced extent must not allocate.
+    const std::array<float, 4> zoom_bounds{0.1f, 0.1f, 0.5f, 0.5f};
+    renderer.capture_zoom_flare_depth(true, zoom_bounds);
+    renderer.capture_zoom_flare_depth(false, zoom_bounds);
+    renderer.settle();
+    require(renderer.zoom_flare_ready_for_test() &&
+                renderer.zoom_main_depth_target_for_test() == 1 &&
+                renderer.zoom_pass_depth_target_for_test() == 1,
+            "Reduced-extent zoom depth snapshots did not record reduced target indices");
+    renderer.end_gameplay_world();
+    renderer.settle();
+    require(!renderer.reduced_world_active_for_test() &&
+                renderer.live_allocation_count() == mission_allocs &&
+                renderer.tracked_device_local_bytes() == mission_bytes,
+            "Reduced-extent zoom depth snapshots triggered allocations");
+
+    // Toggling zoom depth snapshots at full output extent must not allocate.
+    renderer.begin_gameplay_world();
+    auto output_world = make_clear_scene(128, 96, false, 2);
+    renderer.render(output_world, false, false);
+    renderer.settle();
+    require(!renderer.reduced_world_active_for_test(),
+            "Depth-only world scene unexpectedly switched to reduced extent");
+    renderer.capture_zoom_flare_depth(true, zoom_bounds);
+    renderer.capture_zoom_flare_depth(false, zoom_bounds);
+    renderer.settle();
+    require(renderer.zoom_flare_ready_for_test() &&
+                renderer.zoom_main_depth_target_for_test() == 0 &&
+                renderer.zoom_pass_depth_target_for_test() == 0,
+            "Full-extent zoom depth snapshots did not record full target indices");
+    renderer.end_gameplay_world();
+    renderer.settle();
+    require(renderer.live_allocation_count() == mission_allocs &&
+                renderer.tracked_device_local_bytes() == mission_bytes,
+            "Full-extent zoom depth snapshots triggered allocations");
+
+    // Mixed-extent zoom snapshots (main at reduced extent, zoom pass after
+    // promotion to full extent) keep distinct indices without allocating.
+    renderer.begin_gameplay_world();
+    renderer.render(mission_scene, false, false);
+    renderer.settle();
+    require(renderer.reduced_world_active_for_test(),
+            "Mixed-extent zoom check did not start on reduced world target");
+    renderer.capture_zoom_flare_depth(true, zoom_bounds);
+    renderer.finish_world();
+    require(!renderer.reduced_world_active_for_test(),
+            "Mixed-extent zoom check did not promote to full output extent");
+    renderer.capture_zoom_flare_depth(false, zoom_bounds);
+    renderer.settle();
+    require(renderer.zoom_flare_ready_for_test() &&
+                renderer.zoom_main_depth_target_for_test() == 1 &&
+                renderer.zoom_pass_depth_target_for_test() == 0 &&
+                renderer.live_allocation_count() == mission_allocs &&
+                renderer.tracked_device_local_bytes() == mission_bytes,
+            "Mixed-extent zoom depth snapshots clobbered main index or allocated");
+    renderer.end_gameplay_world();
+    renderer.settle();
+
+    // Switching back to menus retains the mission set for immediate reuse.
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    require(renderer.frontend_canvas() && renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active(),
+            "Switching back to menus did not retain the prepared mission set");
+    const auto menu_with_retained_allocs = renderer.live_allocation_count();
+    const auto menu_with_retained_bytes = renderer.tracked_device_local_bytes();
+
+    // Repeat prepare_mission_targets with matching config is a no-op.
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.live_allocation_count() == menu_with_retained_allocs &&
+                renderer.tracked_device_local_bytes() == menu_with_retained_bytes,
+            "Repeated matching mission target preparation reallocated resources");
+
+    // Switching back to mission reuses the retained set with identical counts.
+    renderer.render(mission_scene, false, false);
+    renderer.settle();
+    require(!renderer.frontend_canvas() && !renderer.has_prepared_mission_targets() &&
+                renderer.live_allocation_count() == mission_allocs &&
+                renderer.tracked_device_local_bytes() == mission_bytes,
+            "Returning from menus to mission did not reuse the retained mission set");
+
+    // Return to menus and release the retained mission set cleanly.
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    renderer.release_prepared_mission_targets();
+    const auto after_release_allocs = renderer.live_allocation_count();
+    const auto after_release_bytes = renderer.tracked_device_local_bytes();
+    require(!renderer.has_prepared_mission_targets() &&
+                !renderer.mission_heap_budget_active() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                after_release_allocs == briefing_allocs &&
+                after_release_bytes < menu_with_retained_bytes,
+            "Releasing prepared mission targets did not restore briefing allocation counts");
+
+    // Repeat prepare + release returns to the exact same steady-state counts.
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active(),
+            "Repeated mission target preparation after release failed");
+    renderer.release_prepared_mission_targets();
+    require(!renderer.has_prepared_mission_targets() &&
+                !renderer.mission_heap_budget_active() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                renderer.live_allocation_count() == after_release_allocs &&
+                renderer.tracked_device_local_bytes() == after_release_bytes,
+            "Repeated mission target release leaked allocations or tracked bytes");
+  }
+
+  // 4. Non-preallocated mixed-extent zoom snapshots bind each captured view
+  // cleanly when drawing lens flares (uncaptured opposite slots remain null).
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto mission_scene = make_clear_scene(128, 96, false);
+    const std::array<float, 4> zoom_bounds{0.1f, 0.1f, 0.5f, 0.5f};
+    renderer.begin_gameplay_world();
+    renderer.render(mission_scene, false, false);
+    renderer.settle();
+    require(renderer.reduced_world_active_for_test(),
+            "Lazy mixed-extent flare check did not start on reduced world target");
+    renderer.capture_zoom_flare_depth(true, zoom_bounds);
+    renderer.finish_world();
+    require(!renderer.reduced_world_active_for_test(),
+            "Lazy mixed-extent flare check did not promote to full output extent");
+    renderer.capture_zoom_flare_depth(false, zoom_bounds);
+    renderer.settle();
+    require(renderer.zoom_flare_ready_for_test() &&
+                renderer.zoom_main_depth_target_for_test() == 1 &&
+                renderer.zoom_pass_depth_target_for_test() == 0,
+            "Lazy mixed-extent zoom snapshots did not preserve distinct target indices");
+    mw34::flare::Frame flare{};
+    flare.sources.push_back({{0.3f, 0.3f}, {1.f, 1.f, 1.f}, 0.5f, 1.f, 0, true});
+    flare.weight = 1.f;
+    renderer.draw_lens_flares(flare);
+    renderer.settle();
+    renderer.end_gameplay_world();
+    renderer.settle();
+  }
+
+  // 4. Mid-mission replacement failure at every stage preserves active targets
+  // and mismatched retained mission targets; repeated resize, supersampling,
+  // world-scale, success after rejection, zoom validity reset, and 3 reloads.
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    const auto briefing_allocs = renderer.live_allocation_count();
+    const auto mission_cfg = renderer.mission_target_config(true);
+
+    // Prepare and enter mission at 128x96.
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready,
+            "Could not prepare initial mission targets for resize preservation check");
+    auto mission_128 = make_clear_scene(128, 96, false);
+    renderer.begin_gameplay_world();
+    renderer.render(mission_128, false, false);
+    renderer.settle();
+    const std::array<float, 4> zoom_bounds{0.1f, 0.1f, 0.5f, 0.5f};
+    renderer.capture_zoom_flare_depth(true, zoom_bounds);
+    renderer.capture_zoom_flare_depth(false, zoom_bounds);
+    renderer.settle();
+    require(renderer.flare_zoom_ready_for_test(),
+            "Zoom flare depth snapshot did not become ready before resize check");
+    renderer.end_gameplay_world();
+    renderer.settle();
+
+    const auto active_allocs = renderer.live_allocation_count();
+    const auto active_bytes = renderer.tracked_device_local_bytes();
+    const auto active_rw = renderer.raster_width();
+    const auto active_rh = renderer.raster_height();
+    const auto gen_before_reject = renderer.target_generation();
+
+    // Reject mid-mission prepare_mission_targets at every replacement stage.
+    for (const auto kind : kFaultKinds) {
+      PreloadFaultInjection fault{};
+      fault.fail_target_kind = kind;
+      fault.fail_next_target_allocations = 2;
+      fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      renderer.set_preload_fault(fault);
+      const auto prep = renderer.prepare_mission_targets(160, 120, mission_cfg);
+      renderer.set_preload_fault({});
+      require(prep == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                  !renderer.has_prepared_mission_targets() &&
+                  renderer.has_usable_targets() &&
+                  !renderer.frontend_canvas() &&
+                  renderer.raster_width() == active_rw &&
+                  renderer.raster_height() == active_rh &&
+                  renderer.target_generation() == gen_before_reject &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == active_allocs &&
+                  renderer.tracked_device_local_bytes() == active_bytes,
+              "Mid-mission target replacement failure corrupted active mission targets");
+    }
+
+    // Optional try_resize_target, try_set_scale and try_set_world_scale must
+    // preserve old targets and mode on OOM.
+    {
+      PreloadFaultInjection fault{};
+      fault.fail_target_kind = TargetFaultKind::resize;
+      fault.fail_next_target_allocations = 2;
+      fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      renderer.set_preload_fault(fault);
+      require(renderer.try_resize_target(160, 120, false) ==
+                      Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                  renderer.raster_width() == active_rw &&
+                  renderer.raster_height() == active_rh &&
+                  renderer.live_allocation_count() == active_allocs &&
+                  renderer.tracked_device_local_bytes() == active_bytes,
+              "Failed optional extent resize did not preserve old targets");
+
+      fault.fail_next_target_allocations = 2;
+      renderer.set_preload_fault(fault);
+      require(renderer.try_set_scale(1.5f) ==
+                      Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                  renderer.current_scale() == 1.0f &&
+                  renderer.raster_width() == active_rw &&
+                  renderer.raster_height() == active_rh &&
+                  renderer.live_allocation_count() == active_allocs &&
+                  renderer.tracked_device_local_bytes() == active_bytes,
+              "Failed optional supersampling change did not preserve old targets and scale");
+
+      fault.fail_next_target_allocations = 2;
+      renderer.set_preload_fault(fault);
+      require(renderer.try_set_world_scale(100) ==
+                      Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                  renderer.world_scale_percent_for_test() == 75 &&
+                  renderer.live_allocation_count() == active_allocs &&
+                  renderer.tracked_device_local_bytes() == active_bytes,
+              "Failed optional world-scale change did not preserve old targets and world scale");
+      renderer.set_preload_fault({});
+    }
+
+    // Switch to menus (parks 128x96 mission set in retained_mission_targets_),
+    // then fail replacement for 160x120: mismatched retained targets must survive.
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    require(renderer.frontend_canvas() && renderer.has_prepared_mission_targets(),
+            "Switching to menu did not park active mission targets");
+    const auto parked_allocs = renderer.live_allocation_count();
+    const auto parked_bytes = renderer.tracked_device_local_bytes();
+    for (const auto kind : kFaultKinds) {
+      PreloadFaultInjection fault{};
+      fault.fail_target_kind = kind;
+      fault.fail_next_target_allocations = 2;
+      fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      renderer.set_preload_fault(fault);
+      const auto prep = renderer.prepare_mission_targets(160, 120, mission_cfg);
+      renderer.set_preload_fault({});
+      require(prep == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                  renderer.has_prepared_mission_targets() &&
+                  renderer.mission_heap_budget_active() &&
+                  renderer.pending_device_local_bytes() == 0 &&
+                  renderer.live_allocation_count() == parked_allocs &&
+                  renderer.tracked_device_local_bytes() == parked_bytes,
+              "Rejected replacement destroyed mismatched retained mission targets");
+    }
+
+    // Success after rejection: 160x120 replaces parked 128x96 and swaps in
+    // cleanly, resetting zoom validity and advancing target generation.
+    require(renderer.prepare_mission_targets(160, 120, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets(),
+            "Success after rejection failed to stage replacement mission targets");
+    auto mission_160 = make_clear_scene(160, 120, false);
+    renderer.render(mission_160, false, false);
+    renderer.settle();
+    require(!renderer.frontend_canvas() && !renderer.has_prepared_mission_targets() &&
+                renderer.raster_width() == 160 && renderer.raster_height() == 120 &&
+                !renderer.flare_zoom_ready_for_test() &&
+                renderer.target_generation() > gen_before_reject,
+            "Swapping replacement mission targets did not update extent or reset zoom validity");
+
+    // Repeated resize + world-scale toggle + supersampling change.
+    for (const auto extent : {std::array{96U, 72U}, std::array{144U, 108U}, std::array{128U, 96U}}) {
+      require(renderer.try_resize_target(extent[0], extent[1], false) ==
+                      Renderer::MissionTargetPrepResult::ready &&
+                  renderer.raster_width() == extent[0] &&
+                  renderer.raster_height() == extent[1] &&
+                  !renderer.flare_zoom_ready_for_test(),
+              "Repeated target resize did not succeed cleanly");
+    }
+    require(renderer.try_set_world_scale(100) == Renderer::MissionTargetPrepResult::ready &&
+                renderer.world_scale_percent_for_test() == 100 &&
+                renderer.try_set_world_scale(75) == Renderer::MissionTargetPrepResult::ready &&
+                renderer.world_scale_percent_for_test() == 75,
+            "World-scale target transaction did not round-trip cleanly");
+    require(renderer.try_set_scale(1.25f) == Renderer::MissionTargetPrepResult::ready &&
+                renderer.current_scale() == 1.25f &&
+                renderer.mission_target_config().scale == 1.25f &&
+                renderer.try_set_scale(1.0f) == Renderer::MissionTargetPrepResult::ready &&
+                renderer.current_scale() == 1.0f,
+            "Supersampling target transaction did not round-trip cleanly");
+
+    // Three full mission reload cycles return to exact briefing baseline.
+    for (int reload = 0; reload < 3; ++reload) {
+      renderer.render(briefing, false, false);
+      renderer.settle();
+      renderer.release_prepared_mission_targets();
+      require(!renderer.has_prepared_mission_targets() &&
+                  !renderer.mission_heap_budget_active() &&
+                  renderer.live_allocation_count() == briefing_allocs,
+              "Mission reload cleanup did not return to briefing allocation baseline");
+      require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                  Renderer::MissionTargetPrepResult::ready,
+              "Mission reload prepare_mission_targets failed");
+      renderer.render(mission_128, false, false);
+      renderer.settle();
+      require(!renderer.frontend_canvas() && renderer.raster_width() == 128 &&
+                  renderer.raster_height() == 96,
+              "Mission reload did not activate prepared mission targets");
+    }
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    renderer.release_prepared_mission_targets();
+    require(renderer.live_allocation_count() == briefing_allocs &&
+                renderer.pending_device_local_bytes() == 0,
+            "Final mission reload release leaked allocations");
+  }
+
+  // 5. Generic non-frontend target at the same size must still consume a
+  // staged mission target set on render or try_resize_target, stay allocation-
+  // free across repeated zoom captures, and keep a newer retained mission set
+  // across a frontend transition.
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto generic_nonfrontend = make_clear_scene(128, 96, false);
+    renderer.render(generic_nonfrontend, false, false);
+    renderer.settle();
+    require(!renderer.frontend_canvas() && !renderer.has_prepared_mission_targets() &&
+                !renderer.mission_heap_budget_active() && renderer.raster_width() == 128 &&
+                renderer.raster_height() == 96,
+            "Same-size mission swap fixture did not start with generic non-frontend targets");
+    const auto gen_before_swap = renderer.target_generation();
+
+    const auto mission_cfg = renderer.mission_target_config(true);
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active(),
+            "Staging mission targets over same-size generic targets failed");
+
+    // Rendering at the same non-frontend extent must consume the retained set.
+    renderer.begin_gameplay_world();
+    renderer.render(generic_nonfrontend, false, false);
+    renderer.settle();
+    require(!renderer.frontend_canvas() && !renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active() &&
+                renderer.target_generation() > gen_before_swap &&
+                renderer.raster_width() == 96 && renderer.raster_height() == 72,
+            "Same-size non-frontend render did not consume retained mission targets");
+
+    const auto mission_allocs = renderer.live_allocation_count();
+    const auto mission_bytes = renderer.tracked_device_local_bytes();
+    const auto mission_gen = renderer.target_generation();
+    const std::array<float, 4> zoom_bounds{0.1f, 0.1f, 0.5f, 0.5f};
+
+    for (int i = 0; i < 3; ++i) {
+      renderer.capture_zoom_flare_depth(true, zoom_bounds);
+      renderer.capture_zoom_flare_depth(false, zoom_bounds);
+      renderer.settle();
+      require(renderer.flare_zoom_ready_for_test() &&
+                  renderer.live_allocation_count() == mission_allocs &&
+                  renderer.tracked_device_local_bytes() == mission_bytes &&
+                  renderer.target_generation() == mission_gen,
+              "Repeated reduced-extent zoom after same-size swap grew target allocations");
+    }
+    renderer.end_gameplay_world();
+    renderer.settle();
+    require(renderer.raster_width() == 128 && renderer.raster_height() == 96,
+            "Same-size mission swap did not restore the output extent after the 75% world pass");
+
+    renderer.begin_gameplay_world();
+    auto output_world = make_clear_scene(128, 96, false, 2);
+    renderer.render(output_world, false, false);
+    renderer.settle();
+    for (int i = 0; i < 3; ++i) {
+      renderer.capture_zoom_flare_depth(true, zoom_bounds);
+      renderer.capture_zoom_flare_depth(false, zoom_bounds);
+      renderer.settle();
+      require(renderer.flare_zoom_ready_for_test() &&
+                  renderer.live_allocation_count() == mission_allocs &&
+                  renderer.tracked_device_local_bytes() == mission_bytes &&
+                  renderer.target_generation() == mission_gen,
+              "Repeated full-extent zoom after same-size swap grew target allocations");
+    }
+    renderer.end_gameplay_world();
+    renderer.settle();
+
+    // Stage a newer 160x120 mission while 128x96 is active, transition to a
+    // frontend canvas, and verify the newer retained set survives and swaps in
+    // without allocating.
+    require(renderer.prepare_mission_targets(160, 120, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets(),
+            "Staging newer replacement mission targets before frontend transition failed");
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    require(renderer.frontend_canvas() && renderer.has_prepared_mission_targets() &&
+                renderer.mission_heap_budget_active(),
+            "Frontend transition dropped newer retained mission targets");
+
+    PreloadFaultInjection no_alloc_fault{};
+    no_alloc_fault.fail_target_kind = TargetFaultKind::resize;
+    no_alloc_fault.fail_next_target_allocations = 2;
+    no_alloc_fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    renderer.set_preload_fault(no_alloc_fault);
+    const auto swap_160 = renderer.try_resize_target(160, 120, false);
+    renderer.set_preload_fault({});
+    require(swap_160 == Renderer::MissionTargetPrepResult::ready &&
+                !renderer.frontend_canvas() && !renderer.has_prepared_mission_targets() &&
+                renderer.raster_width() == 160 && renderer.raster_height() == 120,
+            "Frontend transition overwrote newer retained mission set with old active targets");
+
+    // Same-size try_resize_target over generic non-frontend targets also
+    // consumes a matching retained mission set without allocating.
+    Renderer generic_renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                              make_config());
+    generic_renderer.render(generic_nonfrontend, false, false);
+    generic_renderer.settle();
+    const auto generic_gen = generic_renderer.target_generation();
+    const auto generic_mission_cfg = generic_renderer.mission_target_config(true);
+    require(generic_renderer.prepare_mission_targets(128, 96, generic_mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                generic_renderer.has_prepared_mission_targets(),
+            "Staging mission targets before same-size try_resize_target failed");
+    generic_renderer.set_preload_fault(no_alloc_fault);
+    const auto swap_same = generic_renderer.try_resize_target(128, 96, false);
+    generic_renderer.set_preload_fault({});
+    require(swap_same == Renderer::MissionTargetPrepResult::ready &&
+                !generic_renderer.frontend_canvas() &&
+                !generic_renderer.has_prepared_mission_targets() &&
+                generic_renderer.target_generation() > generic_gen &&
+                generic_renderer.raster_width() == 128 &&
+                generic_renderer.raster_height() == 96,
+            "Same-size try_resize_target did not consume retained mission targets");
+  }
+
+  // 6. Development-only optional upload cap parser, admission, unconstrained
+  // vs capped comparison, repeated zoom zero growth, flare depth snapshots,
+  // distance-fade backdrops, unaffected pixels and pass ordering (#1077).
+  {
+    const auto unset_cap = parse_zoom_cap_mib(nullptr);
+    require(!unset_cap.present && unset_cap.valid && unset_cap.mib == 0 &&
+                unset_cap.bytes == 0,
+            "Unset MW3_TEST_ZOOM_CAP_MIB must parse as inactive and valid");
+    const auto min_cap = parse_zoom_cap_mib("1");
+    require(min_cap.present && min_cap.valid && min_cap.mib == kMinZoomCapMiB &&
+                min_cap.bytes == 1048576ULL,
+            "Minimum MW3_TEST_ZOOM_CAP_MIB did not parse cleanly");
+    const auto mid_cap = parse_zoom_cap_mib("256");
+    require(mid_cap.present && mid_cap.valid && mid_cap.mib == 256ULL &&
+                mid_cap.bytes == 256ULL * 1024ULL * 1024ULL,
+            "Valid MW3_TEST_ZOOM_CAP_MIB did not convert to bytes");
+    const auto max_cap = parse_zoom_cap_mib("1048576");
+    require(max_cap.present && max_cap.valid && max_cap.mib == kMaxZoomCapMiB &&
+                max_cap.bytes == kMaxZoomCapMiB * 1024ULL * 1024ULL,
+            "Maximum MW3_TEST_ZOOM_CAP_MIB did not parse cleanly");
+    for (const char *bad : {"", "0", "-1", "+64", " 64", "64 ", "64m", "12.5",
+                            "1048577", "99999999999999999999999"}) {
+      const auto parsed = parse_zoom_cap_mib(bad);
+      require(parsed.present && !parsed.valid && parsed.mib == 0 && parsed.bytes == 0,
+              "Invalid MW3_TEST_ZOOM_CAP_MIB input was not rejected");
+    }
+    constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
+    require(optional_upload_fits_cap(0, kMaxU64, kMaxU64, kMaxU64) &&
+                optional_upload_fits_cap(200, 100, 50, 50) &&
+                !optional_upload_fits_cap(200, 100, 50, 51) &&
+                !optional_upload_fits_cap(1000, kMaxU64, 0, 1) &&
+                !optional_upload_fits_cap(1000, 100, kMaxU64, 1),
+            "Optional upload cap preflight boundary or overflow check failed");
+
+#ifndef MW3_PACKAGE_BUILD
+    struct RestoreZoomEnv {
+      struct Entry {
+        const char *name;
+        std::optional<std::string> previous;
+      } entries[3];
+      RestoreZoomEnv() {
+        const std::array<const char *, 3> names{
+            "MW3_TEST_ZOOM_CAP_MIB", "MW3_TEST_ZOOM_STATS", "MW3_TEST_VRAM_BUDGET_MB"};
+        for (std::size_t i = 0; i < names.size(); ++i) {
+          entries[i].name = names[i];
+          if (const char *v = std::getenv(names[i]))
+            entries[i].previous = v;
+        }
+      }
+      ~RestoreZoomEnv() {
+        for (const auto &entry : entries)
+          local_light_test_env(entry.name, entry.previous ? entry.previous->c_str() : nullptr);
+      }
+    } restore_zoom_env;
+
+    local_light_test_env("MW3_TEST_VRAM_BUDGET_MB", "512");
+    local_light_test_env("MW3_TEST_ZOOM_CAP_MIB", "64");
+    local_light_test_env("MW3_TEST_ZOOM_STATS", "1");
+    const auto valid_bridge = cc_mw3_re::configure_bridge(
+        sdlfe::RendererBackend::core_critical_wsi, {}, {});
+    require(valid_bridge.test_vram_budget_mb == 512,
+            "MW3_TEST_VRAM_BUDGET_MB behavior changed under zoom cap env");
+
+    for (const char *bad_cap : {"0", "-5", "abc", "1048577"}) {
+      local_light_test_env("MW3_TEST_ZOOM_CAP_MIB", bad_cap);
+      bool rejected = false;
+      try {
+        (void)cc_mw3_re::configure_bridge(sdlfe::RendererBackend::core_critical_wsi, {}, {});
+      } catch (const std::runtime_error &) {
+        rejected = true;
+      }
+      require(rejected, "configure_bridge accepted invalid MW3_TEST_ZOOM_CAP_MIB");
+    }
+    local_light_test_env("MW3_TEST_ZOOM_CAP_MIB", nullptr);
+    for (const char *bad_stats : {"2", "yes"}) {
+      local_light_test_env("MW3_TEST_ZOOM_STATS", bad_stats);
+      bool rejected = false;
+      try {
+        (void)cc_mw3_re::configure_bridge(sdlfe::RendererBackend::core_critical_wsi, {}, {});
+      } catch (const std::runtime_error &) {
+        rejected = true;
+      }
+      require(rejected, "configure_bridge accepted invalid MW3_TEST_ZOOM_STATS");
+    }
+    local_light_test_env("MW3_TEST_ZOOM_STATS", nullptr);
+#endif
+
+    // Unconstrained vs capped optional uploads and repeated zoom under tight cap.
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, true, {}, false,
+                      make_config());
+    renderer.set_preload_memory_block_cap_for_test(1);
+    renderer.set_zoom_stats_enabled(true);
+    const auto mission_cfg = renderer.mission_target_config(true);
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready,
+            "Mission target preparation failed before capped zoom stress check");
+    auto main_scene = make_clear_scene(128, 96, false, 3);
+    renderer.begin_gameplay_world();
+    renderer.render(main_scene, false, false);
+    renderer.end_gameplay_world();
+    renderer.settle();
+
+    // Unconstrained optional preload succeeds cleanly.
+    renderer.begin_preload();
+    require(renderer.preload_texture(make_texture(0x10772001ULL)),
+            "Unconstrained optional preload texture failed");
+    renderer.finalize_preload();
+    renderer.end_preload();
+    require(renderer.texture_resident(0x10772001ULL) &&
+                renderer.zoom_vram_stats().denied_optional_uploads == 0,
+            "Unconstrained optional preload did not complete without denials");
+
+    // Cap optional uploads at current residency so new optional uploads are
+    // denied cleanly without unhandled failures while zoom targets stay intact.
+    renderer.set_optional_upload_cap_bytes(renderer.tracked_device_local_bytes());
+    renderer.reset_preload();
+    renderer.begin_preload();
+    require(!renderer.preload_texture(make_texture(0x10772002ULL)) &&
+                renderer.preload_stopped() &&
+                renderer.preload_stop_info().reason == PreloadStopReason::budget_denied,
+            "Capped optional preload texture was not cleanly budget-denied");
+    renderer.finalize_preload();
+    renderer.end_preload();
+    const auto denied_after_preload = renderer.zoom_vram_stats().denied_optional_uploads;
+    require(!renderer.texture_resident(0x10772002ULL) && denied_after_preload >= 1,
+            "Capped optional preload denial did not record skipped optional count");
+
+    // Play-time optional model upload under tight cap must deny cleanly without throwing.
+    auto play_model = std::make_shared<ModelGeometry>();
+    play_model->key = 0x10773001ULL;
+    play_model->hash = 1;
+    play_model->vertices.resize(3);
+    auto play_scene = make_clear_scene(128, 96, false, 3);
+    play_scene.model_warmup.push_back(play_model);
+    renderer.begin_gameplay_world();
+    renderer.render(play_scene, false, false);
+    renderer.end_gameplay_world();
+    renderer.settle();
+    require(!renderer.model_uploaded(play_model->key) &&
+                renderer.zoom_vram_stats().denied_optional_uploads > denied_after_preload,
+            "Capped play-time optional model upload was not cleanly denied");
+
+    // Warm the host-visible readback buffer before measuring zoom-cycle invariance.
+    auto warmup_readback = make_clear_scene(128, 96, false, 0);
+    warmup_readback.color.resize(128u * 96u);
+    warmup_readback.depth.resize(128u * 96u);
+    renderer.render(warmup_readback, false, true);
+    renderer.settle();
+
+    // Repeated zoom open/close cycles under cap: zero new target allocations,
+    // both flare depth inputs and distance-fade backdrops retained, unaffected
+    // pixels and pass ordering preserved.
+    const auto base_stats = renderer.zoom_vram_stats();
+    const auto base_live_allocs = renderer.live_allocation_count();
+    const auto base_tracked_bytes = renderer.tracked_device_local_bytes();
+    const auto base_gen = renderer.target_generation();
+    const std::array<float, 4> zoom_bounds{0.125f, 0.125f, 0.5f, 0.5f};
+
+    Scene zoom_pass{};
+    zoom_pass.width = 128;
+    zoom_pass.height = 96;
+    zoom_pass.has_depth = true;
+    Clear zoom_clear{};
+    zoom_clear.flags = 3;
+    zoom_clear.color[0] = 0.1f;
+    zoom_clear.color[1] = 0.9f;
+    zoom_clear.color[2] = 0.1f;
+    zoom_clear.color[3] = 1.f;
+    zoom_clear.z = 0.25f;
+    zoom_clear.rects.push_back({{16, 12}, {48, 36}});
+    zoom_pass.clears.push_back(zoom_clear);
+    zoom_pass.order.push_back({true, 0});
+
+    for (int cycle = 0; cycle < 3; ++cycle) {
+      renderer.begin_gameplay_world();
+      renderer.render(main_scene, false, false);
+      renderer.capture_zoom_flare_depth(true, zoom_bounds);
+      renderer.render(zoom_pass, false, false);
+      renderer.capture_zoom_flare_depth(false, zoom_bounds);
+      renderer.settle();
+      require(renderer.flare_zoom_ready_for_test() &&
+                  renderer.zoom_vram_stats().both_depth_snapshots_valid &&
+                  renderer.distance_fade_backdrops_valid_for_test(),
+              "Capped zoom cycle lost flare depth snapshots or distance-fade backdrops");
+      renderer.end_gameplay_world();
+      renderer.settle();
+
+      auto readback = warmup_readback;
+      renderer.render(readback, false, true);
+      renderer.settle();
+      require(readback.color.size() == 128u * 96u,
+              "Capped zoom readback returned unexpected pixel count");
+      const std::uint16_t inside_zoom = readback.color[24u * 128u + 32u];
+      const std::uint16_t outside_zoom = readback.color[80u * 128u + 100u];
+      const unsigned inside_g = (inside_zoom >> 5) & 0x3fu;
+      const unsigned outside_g = (outside_zoom >> 5) & 0x3fu;
+      const unsigned outside_b = outside_zoom & 0x1fu;
+      require(inside_zoom != outside_zoom && inside_g > 45u &&
+                  outside_g < 30u && outside_b >= 10u,
+              "Capped zoom pass ordering or unaffected pixels were corrupted");
+
+      // Closing transition frame (no zoom capture).
+      renderer.begin_gameplay_world();
+      renderer.render(main_scene, false, false);
+      renderer.end_gameplay_world();
+      renderer.settle();
+    }
+
+    const auto final_stats = renderer.zoom_vram_stats();
+    require(final_stats.zoom_open_transitions == 3 &&
+                final_stats.zoom_close_transitions == 3 &&
+                final_stats.zoom_target_alloc_growth == 0 &&
+                final_stats.zoom_allocs_unchanged &&
+                final_stats.target_allocations == base_stats.target_allocations &&
+                final_stats.both_depth_snapshots_valid &&
+                final_stats.peak_tracked_device_local_bytes >= base_tracked_bytes &&
+                renderer.live_allocation_count() == base_live_allocs &&
+                renderer.tracked_device_local_bytes() == base_tracked_bytes &&
+                renderer.target_generation() == base_gen,
+            "Repeated zoom under constrained VRAM grew allocations or broke stats");
+  }
+
+  // 7. Resize during briefing / initial launch mismatch and prospective
+  // auto-sizing geometry (#1077 review rework).
+  {
+    // 7a. Briefing (frontend) active + retained 128x96 mission set (flare sky
+    // enabled), then gameplay starts at mismatched 160x120. OOM must refuse
+    // without admitting generic gameplay; retry must stage full mission set
+    // including flare sky and drop the stale mismatched retained set.
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    const auto mission_cfg = renderer.mission_target_config(true);
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_prepared_mission_targets() && renderer.frontend_canvas(),
+            "Briefing resize fixture failed to stage initial 128x96 mission set");
+    const auto briefing_allocs = renderer.live_allocation_count();
+    const auto briefing_bytes = renderer.tracked_device_local_bytes();
+
+    PreloadFaultInjection oom{};
+    oom.fail_target_kind = TargetFaultKind::zoom_main_depth;
+    oom.fail_next_target_allocations = 2;
+    oom.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    renderer.set_preload_fault(oom);
+    const auto refused = renderer.try_resize_target(160, 120, false);
+    renderer.set_preload_fault({});
+    require(refused == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                renderer.frontend_canvas() && !renderer.has_usable_mission_targets() &&
+                !renderer.active_mission_targets_for_test() &&
+                renderer.has_prepared_mission_targets() &&
+                renderer.live_allocation_count() == briefing_allocs &&
+                renderer.tracked_device_local_bytes() == briefing_bytes,
+            "Mismatched briefing->gameplay OOM admitted generic gameplay or leaked targets");
+
+    require(renderer.try_resize_target(160, 120, false) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                !renderer.frontend_canvas() && renderer.has_usable_mission_targets() &&
+                renderer.active_mission_targets_for_test() &&
+                renderer.active_mission_flare_sky_for_test() &&
+                !renderer.has_prepared_mission_targets() &&
+                renderer.raster_width() == 160 && renderer.raster_height() == 120,
+            "Mismatched briefing->gameplay did not stage full mission set with flare sky");
+    const auto mission_160_allocs = renderer.live_allocation_count();
+    const auto mission_160_bytes = renderer.tracked_device_local_bytes();
+    const std::array<float, 4> zoom_bounds{0.1f, 0.1f, 0.5f, 0.5f};
+    auto mission_160 = make_clear_scene(160, 120, false);
+    renderer.begin_gameplay_world();
+    renderer.render(mission_160, false, false);
+    renderer.capture_zoom_flare_depth(true, zoom_bounds);
+    renderer.capture_zoom_flare_depth(false, zoom_bounds);
+    renderer.end_gameplay_world();
+    renderer.settle();
+    require(renderer.flare_zoom_ready_for_test() &&
+                renderer.live_allocation_count() == mission_160_allocs &&
+                renderer.tracked_device_local_bytes() == mission_160_bytes,
+            "Staged 160x120 mission set after briefing resize allocated during zoom");
+
+    // Menu transition from active 160x120 mission target remains preserved.
+    require(renderer.try_resize_target(64, 64, true) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.frontend_canvas() && renderer.has_prepared_mission_targets() &&
+                !renderer.has_usable_mission_targets(),
+            "Menu transition did not park active 160x120 mission targets");
+
+    // 7b. Generic non-frontend target already at 160x120 + retained 128x96
+    // mission set (dimension mismatch): try_resize_target(160, 120, false)
+    // must never short-circuit and admit generic gameplay.
+    Renderer generic(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                     make_config());
+    generic.render(mission_160, false, false);
+    generic.settle();
+    require(!generic.frontend_canvas() && !generic.active_mission_targets_for_test() &&
+                !generic.has_usable_mission_targets(),
+            "Generic mismatch fixture did not start on a generic non-frontend target");
+    const auto generic_cfg = generic.mission_target_config(true);
+    require(generic.prepare_mission_targets(128, 96, generic_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                generic.has_prepared_mission_targets(),
+            "Generic mismatch fixture failed to stage 128x96 retained set");
+    const auto generic_allocs = generic.live_allocation_count();
+    const auto generic_bytes = generic.tracked_device_local_bytes();
+
+    oom.fail_next_target_allocations = 2;
+    generic.set_preload_fault(oom);
+    const auto generic_refused = generic.try_resize_target(160, 120, false);
+    generic.set_preload_fault({});
+    require(generic_refused == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                !generic.has_usable_mission_targets() &&
+                !generic.active_mission_targets_for_test() &&
+                generic.has_prepared_mission_targets() &&
+                generic.live_allocation_count() == generic_allocs &&
+                generic.tracked_device_local_bytes() == generic_bytes,
+            "Same-extent generic target with mismatched retained set was admitted on OOM");
+
+    require(generic.try_resize_target(160, 120, false) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                generic.has_usable_mission_targets() &&
+                generic.active_mission_targets_for_test() &&
+                generic.active_mission_flare_sky_for_test() &&
+                !generic.has_prepared_mission_targets(),
+            "Same-extent generic target with mismatched retained set did not upgrade to full mission set");
+
+    // 7c. Prospective SDL auto-size geometry (usable bounds, hidden, DPI,
+    // fixed --window, fullscreen).
+    sdlfe::FrameShape mode6{};
+    mode6.frame_w = 800;
+    mode6.frame_h = 600;
+    mode6.fit = true;
+    int pw = 0, ph = 0;
+    require(sdlfe::prospective_auto_window_size(mode6, true, false, false, 2560, 1440, &pw, &ph) &&
+                pw == 1600 && ph == 1200,
+            "Large desktop auto-size did not double 800x600 to 1600x1200");
+    require(sdlfe::prospective_auto_window_size(mode6, true, false, false, 1920, 1080, &pw, &ph) &&
+                pw == 1296 && ph == 972,
+            "Visible usable bounds clamp did not shrink 1600x1200 to 90% height");
+    require(sdlfe::prospective_auto_window_size(mode6, true, false, true, 1920, 1080, &pw, &ph) &&
+                pw == 1600 && ph == 1200,
+            "Hidden window auto-size unexpectedly clamped to usable bounds");
+    int px_w = 0, px_h = 0;
+    sdlfe::scale_window_points_to_pixels(1600, 1200, 1.5f, &px_w, &px_h);
+    require(px_w == 2400 && px_h == 1800,
+            "DPI scaling did not convert prospective points to drawable pixels");
+    require(!sdlfe::prospective_auto_window_size(mode6, false, false, false, 2560, 1440, &pw, &ph) &&
+                !sdlfe::prospective_auto_window_size(mode6, true, true, false, 2560, 1440, &pw, &ph),
+            "Fixed --window or fullscreen must not report auto-size");
+  }
+
+  // 8. Different-size pause frontend parking preserves the last working mission
+  // target set (including zoom views) across speculative prospective choices
+  // and failed actual validation under a sustained allocation fault, returns to
+  // the old mission set without reallocating, allows subsequent resize to
+  // succeed, and leaves no leaks (#1077 pass 3).
+  {
+    Renderer renderer(Renderer::ColorTarget::rgba8, {}, {1, 1, 1, true}, false, {}, false,
+                      make_config());
+    auto briefing = make_clear_scene(64, 64, true);
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    const auto briefing_allocs = renderer.live_allocation_count();
+    const auto briefing_bytes = renderer.tracked_device_local_bytes();
+
+    const auto mission_cfg = renderer.mission_target_config(true);
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_retained_mission_targets() &&
+                !renderer.has_speculative_mission_targets(),
+            "Speculative parking fixture failed to prepare initial 128x96 mission set");
+
+    auto mission_128 = make_clear_scene(128, 96, false);
+    const std::array<float, 4> zoom_bounds{0.1f, 0.1f, 0.5f, 0.5f};
+    renderer.begin_gameplay_world();
+    renderer.render(mission_128, false, false);
+    renderer.capture_zoom_flare_depth(true, zoom_bounds);
+    renderer.capture_zoom_flare_depth(false, zoom_bounds);
+    renderer.end_gameplay_world();
+    renderer.settle();
+    require(!renderer.frontend_canvas() && renderer.has_usable_mission_targets() &&
+                !renderer.has_prepared_mission_targets() &&
+                renderer.flare_zoom_ready_for_test() &&
+                renderer.raster_width() == 128 && renderer.raster_height() == 96,
+            "Speculative parking fixture did not enter 128x96 mission with zoom views");
+    const auto mission_128_allocs = renderer.live_allocation_count();
+    const auto mission_128_bytes = renderer.tracked_device_local_bytes();
+
+    // Different-size pause frontend parks active 128x96 mission targets.
+    require(renderer.try_resize_target(64, 64, true) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.frontend_canvas() && renderer.has_retained_mission_targets() &&
+                !renderer.has_speculative_mission_targets() &&
+                renderer.raster_width() == 64 && renderer.raster_height() == 64,
+            "Different-size pause frontend did not park active 128x96 mission targets");
+    const auto parked_allocs = renderer.live_allocation_count();
+    const auto parked_bytes = renderer.tracked_device_local_bytes();
+
+    // Multiple prospective choices stage into speculative storage without
+    // destroying the parked 128x96 working set or leaking superseded choices.
+    require(renderer.prepare_mission_targets(144, 108, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_retained_mission_targets() &&
+                renderer.has_speculative_mission_targets(),
+            "First prospective choice did not stage into speculative storage");
+    require(renderer.prepare_mission_targets(160, 120, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_retained_mission_targets() &&
+                renderer.has_speculative_mission_targets(),
+            "Second prospective choice did not replace speculative storage cleanly");
+
+    // Actual SDL drawable diverges (192x144) and fails under a sustained
+    // allocation fault: speculative 160x120 is discarded, parked 128x96
+    // remains intact with exact parked allocation counts.
+    PreloadFaultInjection sustained_oom{};
+    sustained_oom.fail_target_kind = TargetFaultKind::resize;
+    sustained_oom.fail_next_target_allocations = 100;
+    sustained_oom.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    renderer.set_preload_fault(sustained_oom);
+    const auto actual_refused = renderer.prepare_mission_targets(192, 144, mission_cfg);
+    require(actual_refused == Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                renderer.frontend_canvas() && renderer.has_retained_mission_targets() &&
+                !renderer.has_speculative_mission_targets() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                renderer.live_allocation_count() == parked_allocs &&
+                renderer.tracked_device_local_bytes() == parked_bytes,
+            "Failed actual validation destroyed parked set or leaked speculative targets");
+
+    // While the sustained allocation fault is still armed, restoring the old
+    // 128x96 mission set and running zoom succeeds with zero new allocations.
+    const auto target_allocs_before_restore = renderer.zoom_vram_stats().target_allocations;
+    require(renderer.prepare_mission_targets(128, 96, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.try_resize_target(128, 96, false) ==
+                    Renderer::MissionTargetPrepResult::ready &&
+                !renderer.frontend_canvas() && renderer.has_usable_mission_targets() &&
+                !renderer.has_prepared_mission_targets() &&
+                renderer.raster_width() == 128 && renderer.raster_height() == 96 &&
+                renderer.zoom_vram_stats().target_allocations == target_allocs_before_restore &&
+                renderer.live_allocation_count() == mission_128_allocs &&
+                renderer.tracked_device_local_bytes() == mission_128_bytes,
+            "Restoring parked 128x96 mission set under sustained fault reallocated or failed");
+    renderer.begin_gameplay_world();
+    renderer.render(mission_128, false, false);
+    renderer.capture_zoom_flare_depth(true, zoom_bounds);
+    renderer.capture_zoom_flare_depth(false, zoom_bounds);
+    renderer.end_gameplay_world();
+    renderer.settle();
+    require(renderer.flare_zoom_ready_for_test() &&
+                renderer.zoom_vram_stats().target_allocations == target_allocs_before_restore &&
+                renderer.live_allocation_count() == mission_128_allocs &&
+                renderer.tracked_device_local_bytes() == mission_128_bytes,
+            "Restored 128x96 mission set allocated targets during zoom under sustained fault");
+
+    // Clear the fault: a subsequent resize to 160x120 succeeds cleanly.
+    renderer.set_preload_fault({});
+    require(renderer.prepare_mission_targets(160, 120, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_speculative_mission_targets() &&
+                !renderer.has_retained_mission_targets() &&
+                renderer.try_resize_target(160, 120, false) ==
+                    Renderer::MissionTargetPrepResult::ready &&
+                !renderer.frontend_canvas() && renderer.has_usable_mission_targets() &&
+                !renderer.has_prepared_mission_targets() &&
+                renderer.raster_width() == 160 && renderer.raster_height() == 120,
+            "Subsequent resize to 160x120 failed after parked rollback");
+    const auto mission_160_allocs = renderer.live_allocation_count();
+    const auto mission_160_bytes = renderer.tracked_device_local_bytes();
+
+    // Shift+V rollback while live at 160x120: prospective 192x144 stages into
+    // speculative storage, actual 208x156 fails under sustained fault, live
+    // 160x120 remains active with zero leaked speculative allocations.
+    require(renderer.prepare_mission_targets(192, 144, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_speculative_mission_targets(),
+            "Live prospective staging before Shift+V rollback failed");
+    renderer.set_preload_fault(sustained_oom);
+    require(renderer.prepare_mission_targets(208, 156, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::out_of_device_memory &&
+                !renderer.frontend_canvas() && renderer.has_usable_mission_targets() &&
+                !renderer.has_prepared_mission_targets() &&
+                renderer.raster_width() == 160 && renderer.raster_height() == 120 &&
+                renderer.live_allocation_count() == mission_160_allocs &&
+                renderer.tracked_device_local_bytes() == mission_160_bytes,
+            "Live Shift+V rollback corrupted active 160x120 targets or leaked speculative set");
+    renderer.set_preload_fault({});
+
+    // Unload releases all parked and speculative storage back to exact briefing baseline.
+    renderer.render(briefing, false, false);
+    renderer.settle();
+    require(renderer.prepare_mission_targets(192, 144, mission_cfg) ==
+                Renderer::MissionTargetPrepResult::ready &&
+                renderer.has_retained_mission_targets() &&
+                renderer.has_speculative_mission_targets(),
+            "Could not stage both retained and speculative sets before unload cleanup check");
+    renderer.release_prepared_mission_targets();
+    require(!renderer.has_prepared_mission_targets() &&
+                !renderer.mission_heap_budget_active() &&
+                renderer.pending_device_local_bytes() == 0 &&
+                renderer.live_allocation_count() == briefing_allocs &&
+                renderer.tracked_device_local_bytes() == briefing_bytes,
+            "Unload cleanup leaked retained or speculative mission targets");
+  }
+
+  std::fprintf(stderr, "check_mission_target_transaction: passed\n");
+}
+
+void check_frame_renderer_menu_handoff(sdlfe::RendererBackend backend) {
+  {
+    class FakeRender3D final : public platform::Render3D {
+     public:
+      int32_t create_texture(int width, int height, const uint8_t* rgba, uint8_t type) override { return 0; }
+      void release_texture(int32_t handle) override {}
+      void update_texture(int32_t handle, int width, int height, const uint8_t* rgba) override {}
+      void set_viewport(int x, int y, int width, int height) override {}
+      void clear(bool color, uint8_t r, uint8_t g, uint8_t b) override {}
+      void begin_scene() override {}
+      void end_scene() override {}
+      void draw(platform::Primitive type, const platform::TLVertex* vertices, int count, const platform::DrawState& state) override {}
+      void set_fog_color(uint8_t r, uint8_t g, uint8_t b) override {}
+      void present() override {}
+
+      bool set_frontend_canvas(bool active) override {
+        bool prev = previous_;
+        previous_ = active;
+        if (!active) {
+          throw std::runtime_error("flush rejected");
+        }
+        return prev;
+      }
+
+      void abandon_producer_work() noexcept override {
+        abandonment_count++;
+        pending = false;
+      }
+
+      bool previous_ = false;
+      int abandonment_count = 0;
+      bool pending = true;
+    };
+
+    FakeRender3D render;
+    const bool prev = render.previous_;
+
+    {
+      platform::FrontendCanvasScope scope(&render, true);
+      try {
+        scope.restore();
+        require(false, "restore did not rethrow");
+      } catch (const std::runtime_error& e) {
+        require(std::string(e.what()) == "flush rejected", "restore did not throw correct exception");
+        require(render.previous_ == prev, "previous bool not restored");
+        require(render.abandonment_count == 1, "abandonment count incorrect");
+      }
+    }
+
+    require(!render.pending && render.abandonment_count == 1, "Failed canvas replayed on destruction");
+    render.pending = true;
+    try {
+      platform::FrontendCanvasScope scope(&render, true);
+      throw std::runtime_error("outer");
+    } catch (const std::runtime_error& e) {
+      require(std::string(e.what()) == "outer", "outer exception not preserved");
+      require(render.previous_ == prev, "previous bool not restored");
+      require(!render.pending && render.abandonment_count == 2, "abandonment count incorrect");
+    }
+  }
+  auto *window = SDL_CreateWindow(
+      "Core Critical menu handoff check", 160, 120,
+      SDL_WINDOW_HIDDEN |
+          (backend == sdlfe::RendererBackend::core_critical_wsi ? SDL_WINDOW_VULKAN : 0));
+  require(window != nullptr, SDL_GetError());
+  struct WindowGuard {
+    SDL_Window *handle;
+    ~WindowGuard() {
+      if (handle)
+        SDL_DestroyWindow(handle);
+    }
+  } guard{window};
+
+  int win_w = 0, win_h = 0;
+  require(SDL_GetWindowSizeInPixels(window, &win_w, &win_h) && win_w > win_h && win_h >= 32,
+          "Menu handoff check requires a 4:3 hidden window");
+
+  sdlfe::FrameShape menu_shape{};
+  menu_shape.frame_w = 1;
+  menu_shape.frame_h = 1;
+  menu_shape.fit = true;
+  const auto menu_fit = sdlfe::fit_rect(float(win_w), float(win_h), menu_shape);
+  const unsigned menu_w = unsigned(std::max(1.0f, menu_fit.w));
+  const unsigned menu_h = unsigned(std::max(1.0f, menu_fit.h));
+
+  sdlfe::FrameShape gameplay_shape{};
+  gameplay_shape.frame_w = 4;
+  gameplay_shape.frame_h = 3;
+  gameplay_shape.fit = true;
+  const auto gameplay_fit = sdlfe::fit_rect(float(win_w), float(win_h), gameplay_shape);
+  const unsigned gameplay_w = unsigned(std::max(1.0f, gameplay_fit.w));
+  const unsigned gameplay_h = unsigned(std::max(1.0f, gameplay_fit.h));
+  require(menu_w != gameplay_w || menu_h != gameplay_h,
+          "Menu handoff check requires distinct menu and gameplay target sizes");
+
+  const auto check_handoff = [&](bool render_thread, unsigned samples_x) {
+    sdlfe::CoreCriticalAssets assets{};
+    assets.render_thread = render_thread;
+    assets.world_scale_percent = samples_x == 1 ? 75 : 100;
+    assets.lens_flare_explicit = true;
+    assets.lens_flare = true;
+    sdlfe::CoreCriticalQuality quality{};
+    quality.antialiasing = samples_x == 1 ? "off" : "ssaa2";
+    auto renderer = cc_mw3_re::make_renderer(window, backend, quality, assets);
+    require(renderer && renderer->ok(), "Menu handoff check failed to create FrameRenderer");
+
+    sdlfe::FrameShape shape = menu_shape;
+    renderer->set_shape(&shape);
+
+    sdlfe::HudOptions hud_opts{};
+    hud_opts.mode = "original";
+    hud_opts.menu_background_renderer = "cpu";
+    sdlfe::SdlScreen2D screen(renderer.get(), hud_opts, window, &shape);
+
+    std::vector<std::uint16_t> menu_pixels(64u * 64u, 0x1234u);
+    std::vector<std::uint16_t> hud_pixels(64u * 64u, 0x07e0u);
+
+    // 1. Initial SDL menu frame establishes a frontend target at menu size.
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    const auto initial = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(initial.frontend_canvas && initial.has_usable_targets &&
+                !initial.has_usable_mission_targets && !initial.has_prepared_mission_targets &&
+                initial.raster_width == samples_x * menu_w && initial.raster_height == menu_h,
+            "Initial SDL menu frame did not establish a frontend canvas at menu size");
+
+    // 2. Admit a mission at different-sized gameplay dimensions while still in menu shape.
+    platform::MissionIdentity mission{};
+    mission.world_index = 0;
+    mission.number = 1;
+    require(renderer->prepare_mission_scene_for_drawable(
+                mission, true, 4, 3, static_cast<uint32_t>(win_w),
+                static_cast<uint32_t>(win_h)) == platform::MissionAdmission::kReady,
+            "Mission admission failed before briefing menu frames");
+    const auto after_prep = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(after_prep.frontend_canvas && after_prep.has_prepared_mission_targets &&
+                !after_prep.has_usable_mission_targets &&
+                after_prep.raster_width == samples_x * menu_w && after_prep.raster_height == menu_h,
+            "Mission admission disturbed the active briefing frontend target");
+
+    // 3. Arm target allocation OOM fault, then present multiple SDL menu frames
+    // during briefing (exercising flush and recycled Scene reset) followed by
+    // the first gameplay draw + HUD overlay. Zero target reallocations may occur.
+    mw34::vkscene::PreloadFaultInjection no_alloc_fault{};
+    no_alloc_fault.fail_target_kind = mw34::vkscene::TargetFaultKind::resize;
+    no_alloc_fault.fail_next_target_allocations = 4;
+    no_alloc_fault.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    cc_mw3_re::testing::set_preload_fault_injection(*renderer, no_alloc_fault);
+
+    menu_pixels[0] ^= 0x001fu;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    menu_pixels[1] ^= 0x07e0u;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    const auto after_briefing = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() && after_briefing.frontend_canvas &&
+                after_briefing.has_prepared_mission_targets &&
+                !after_briefing.has_usable_mission_targets &&
+                after_briefing.target_allocations == after_prep.target_allocations &&
+                after_briefing.raster_width == samples_x * menu_w && after_briefing.raster_height == menu_h,
+            "Briefing SDL menu frames allocated targets or lost the retained gameplay set");
+
+    shape = gameplay_shape;
+    renderer->set_viewport(0, 0, int(gameplay_w), int(gameplay_h));
+    renderer->begin_gameplay_world();
+    renderer->clear(true, 16, 32, 48);
+    renderer->begin_scene();
+    const platform::TLVertex quad[4] = {
+        {0.0f, 0.0f, 0.5f, 1.0f, 0xff4080c0u, 0xff000000u, 0.0f, 0.0f},
+        {float(gameplay_w), 0.0f, 0.5f, 1.0f, 0xff4080c0u, 0xff000000u, 1.0f, 0.0f},
+        {float(gameplay_w), float(gameplay_h), 0.5f, 1.0f, 0xff4080c0u, 0xff000000u, 1.0f, 1.0f},
+        {0.0f, float(gameplay_h), 0.5f, 1.0f, 0xff4080c0u, 0xff000000u, 0.0f, 1.0f}};
+    platform::DrawState world_state{};
+    world_state.depth_write = true;
+    renderer->draw(platform::Primitive::kFan, quad, 4, world_state);
+    renderer->end_scene();
+    renderer->end_gameplay_world();
+    screen.overlay_16(hud_pixels.data(), 64, 64, 64 * 2, true, 0, nullptr, nullptr);
+    const auto after_handoff = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() && !after_handoff.frontend_canvas &&
+                after_handoff.has_usable_mission_targets &&
+                !after_handoff.has_prepared_mission_targets &&
+                after_handoff.target_allocations == after_prep.target_allocations &&
+                after_handoff.target_generation > after_briefing.target_generation &&
+                after_handoff.raster_width == samples_x * gameplay_w &&
+                after_handoff.raster_height == gameplay_h,
+            "First gameplay handoff reallocated targets or failed to swap the retained mission set");
+
+    // 4. Equal-size pause menu under low memory reuses the current usable view
+    // without staging a second full menu target set.
+    menu_pixels[2] ^= 0xf800u;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    const auto after_equal_pause = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() &&
+                after_equal_pause.has_usable_mission_targets &&
+                after_equal_pause.target_allocations == after_prep.target_allocations &&
+                after_equal_pause.raster_width == samples_x * gameplay_w &&
+                after_equal_pause.raster_height == gameplay_h,
+            "Equal-size menu frame allocated a second full target set under low memory");
+
+    // 4b. Unequal-size pause transition (e.g., auto-sized gameplay -> Pause -> Options
+    // menu mode): Engine::set_screen_mode runs hardware depth + color clears BEFORE
+    // present_16 inside platform::FrontendCanvasScope. Those clears must park the
+    // original gameplay targets rather than rebuilding non-frontend mission targets at
+    // menu size, so after a prospective candidate and sustained injected actual refusal
+    // + discard, original gameplay returns with zero allocations despite the fault.
+    cc_mw3_re::testing::set_preload_fault_injection(*renderer, {});
+    shape = menu_shape;
+    {
+      platform::FrontendCanvasScope transition_scope(renderer.get(), true);
+      renderer->set_viewport(0, 0, int(menu_w), int(menu_h));
+      renderer->begin_scene();
+      renderer->clear_depth_rect(0, 0, int(menu_w), int(menu_h));
+      renderer->end_scene();
+      renderer->clear(true, 0, 0, 0);
+      transition_scope.restore();
+    }
+    const auto after_pause_clear = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() && after_pause_clear.frontend_canvas &&
+                after_pause_clear.has_usable_targets &&
+                !after_pause_clear.has_usable_mission_targets &&
+                after_pause_clear.has_prepared_mission_targets &&
+                after_pause_clear.raster_width == samples_x * menu_w &&
+                after_pause_clear.raster_height == menu_h,
+            "Unequal pause hardware clears did not park original gameplay targets");
+    menu_pixels[2] ^= 0x07e0u;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    const auto after_unequal_menu = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() && after_unequal_menu.frontend_canvas &&
+                after_unequal_menu.has_prepared_mission_targets &&
+                after_unequal_menu.target_allocations == after_pause_clear.target_allocations &&
+                after_unequal_menu.raster_width == samples_x * menu_w &&
+                after_unequal_menu.raster_height == menu_h,
+            "Unequal pause menu draw disturbed the parked gameplay target set");
+    require(renderer->prepare_mission_scene_for_drawable(
+                mission, true, 4, 3, static_cast<uint32_t>(win_w + 16),
+                static_cast<uint32_t>(win_h + 12)) == platform::MissionAdmission::kReady,
+            "Prospective pause candidate mission target prep failed");
+    mw34::vkscene::PreloadFaultInjection sustained_oom{};
+    sustained_oom.fail_target_kind = mw34::vkscene::TargetFaultKind::resize;
+    sustained_oom.fail_next_target_allocations = 100;
+    sustained_oom.injected_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    cc_mw3_re::testing::set_preload_fault_injection(*renderer, sustained_oom);
+    require(renderer->prepare_mission_scene_for_drawable(
+                mission, true, 4, 3, static_cast<uint32_t>(win_w + 32),
+                static_cast<uint32_t>(win_h + 24)) ==
+                platform::MissionAdmission::kOutOfVideoMemory,
+            "Sustained fault did not refuse actual pause candidate drawable");
+    renderer->discard_pending_mission_targets();
+    const auto before_gameplay_return = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    shape = gameplay_shape;
+    renderer->set_viewport(0, 0, int(gameplay_w), int(gameplay_h));
+    renderer->begin_gameplay_world();
+    renderer->clear(true, 16, 32, 48);
+    renderer->begin_scene();
+    renderer->draw(platform::Primitive::kFan, quad, 4, world_state);
+    renderer->end_scene();
+    renderer->end_gameplay_world();
+    screen.overlay_16(hud_pixels.data(), 64, 64, 64 * 2, true, 0, nullptr, nullptr);
+    const auto after_gameplay_return = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() && !after_gameplay_return.frontend_canvas &&
+                after_gameplay_return.has_usable_mission_targets &&
+                !after_gameplay_return.has_prepared_mission_targets &&
+                after_gameplay_return.target_allocations ==
+                    before_gameplay_return.target_allocations &&
+                after_gameplay_return.raster_width == samples_x * gameplay_w &&
+                after_gameplay_return.raster_height == gameplay_h,
+            "Original gameplay return after pause refusal reallocated or lost parked targets");
+
+    // 4c. Failed unequal-size pause resize under sustained OOM fault retains the
+    // usable gameplay view across both hardware clears and repeated menu draws
+    // without repeated allocations or stale scene dimensions.
+    const auto before_failed_pause = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    shape = menu_shape;
+    {
+      platform::FrontendCanvasScope transition_scope(renderer.get(), true);
+      renderer->set_viewport(0, 0, int(menu_w), int(menu_h));
+      renderer->begin_scene();
+      renderer->clear_depth_rect(0, 0, int(menu_w), int(menu_h));
+      renderer->end_scene();
+      renderer->clear(true, 0, 0, 0);
+      transition_scope.restore();
+    }
+    menu_pixels[2] ^= 0x001fu;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    menu_pixels[2] ^= 0x07e0u;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    const auto after_failed_pause = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() && !after_failed_pause.frontend_canvas &&
+                after_failed_pause.has_usable_targets &&
+                after_failed_pause.has_usable_mission_targets &&
+                after_failed_pause.target_allocations ==
+                    before_failed_pause.target_allocations &&
+                after_failed_pause.raster_width == samples_x * gameplay_w &&
+                after_failed_pause.raster_height == gameplay_h,
+            "Failed unequal pause menu resize did not retain usable gameplay view");
+    shape = gameplay_shape;
+    renderer->set_viewport(0, 0, int(gameplay_w), int(gameplay_h));
+    renderer->begin_gameplay_world();
+    renderer->clear(true, 16, 32, 48);
+    renderer->begin_scene();
+    renderer->draw(platform::Primitive::kFan, quad, 4, world_state);
+    renderer->end_scene();
+    renderer->end_gameplay_world();
+    screen.overlay_16(hud_pixels.data(), 64, 64, 64 * 2, true, 0, nullptr, nullptr);
+    const auto after_failed_pause_return =
+        cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() &&
+                !after_failed_pause_return.frontend_canvas &&
+                after_failed_pause_return.has_usable_mission_targets &&
+                after_failed_pause_return.target_allocations ==
+                    before_failed_pause.target_allocations &&
+                after_failed_pause_return.raster_width == samples_x * gameplay_w &&
+                after_failed_pause_return.raster_height == gameplay_h,
+            "Gameplay return after failed unequal pause menu resize reallocated targets");
+
+    // 5. Different-size menu resize OOM refusal retains the valid prior menu target.
+    cc_mw3_re::testing::set_preload_fault_injection(*renderer, {});
+    require(renderer->prepare_mission_scene_for_drawable({}, false, 0, 0, 0, 0) ==
+                platform::MissionAdmission::kReady,
+            "Mission unload failed during menu handoff check");
+    shape = menu_shape;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    const auto before_refused_resize = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(before_refused_resize.frontend_canvas &&
+                before_refused_resize.raster_width == samples_x * menu_w &&
+                before_refused_resize.raster_height == menu_h,
+            "Menu target did not return to menu size after mission unload");
+
+    cc_mw3_re::testing::set_preload_fault_injection(*renderer, no_alloc_fault);
+    shape = gameplay_shape;
+    menu_pixels[3] ^= 0xffffu;
+    screen.present_16(menu_pixels.data(), 64, 64, 64 * 2, true);
+    const auto after_refused_resize = cc_mw3_re::testing::mission_target_test_state(*renderer);
+    require(!renderer->mission_targets_unusable() && after_refused_resize.frontend_canvas &&
+                after_refused_resize.has_usable_targets &&
+                after_refused_resize.raster_width == samples_x * menu_w &&
+                after_refused_resize.raster_height == menu_h,
+            "Menu resize OOM refusal did not retain the valid prior menu target");
+    cc_mw3_re::testing::set_preload_fault_injection(*renderer, {});
+  };
+  for (const bool render_thread : {false, true}) {
+    check_handoff(render_thread, 1);  // reduced world
+    check_handoff(render_thread, 2);  // SSAA doubles raster width, not scene width
+  }
+
+  std::fprintf(stderr, "check_frame_renderer_menu_handoff: passed\n");
+}
+
+#include "camera_history_checks.inc"
+#include "temporal_inputs_checks.inc"
+
 int main(int argc, char **argv) {
+  if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--screen-2d-contract") {
+    try {
+      if (argc == 3) {
+        // An explicitly supplied compiled module supports precision-contract
+        // negative controls without creating a Vulkan device or running the game.
+        std::ifstream input(argv[2], std::ios::binary | std::ios::ate);
+        const auto bytes = input.tellg();
+        require(input && bytes >= 20 && bytes <= 1024 * 1024 && bytes % 4 == 0,
+                "Invalid screen-2D contract module size");
+        std::vector<uint32_t> words(size_t(bytes) / 4);
+        input.seekg(0);
+        require(bool(input.read(reinterpret_cast<char *>(words.data()), bytes)),
+                "Cannot read screen-2D contract module");
+        check_screen_2d_arithmetic_contract(words.data(), words.size());
+      } else {
+        check_screen_2d_arithmetic_contract();
+      }
+      return 0;
+    } catch (const std::exception &error) {
+      std::fprintf(stderr, "Screen-2D contract failed: %s\n", error.what());
+      return 1;
+    }
+  }
+
+  bool camera_history_check = false;
+  bool temporal_inputs_check = false;
   bool fsr_probe = false;
   std::filesystem::path fsr_sdk_folder, fsr_pin_file;
-  bool geometry_check = false, ultrawide_check = false;
+  bool geometry_check = false, screen_2d_check = false, ultrawide_check = false;
   bool native_wsi = false, quality_check = false, prepared_check = false, material_check = false,
        scene_bindings_check = false, pom_check = false, producer_view_check = false,
-       menu_ripple_check = false, lens_flare_check = false;
+       menu_ripple_check = false, lens_flare_check = false, native_sky_check = false;
+  bool scene_overlap_check = false;
   sdlfe::CoreCriticalQuality quality;
   for (int i = 1; i < argc; ++i) {
     const std::string_view option(argv[i]);
     if (option == "--render-thread")
       threaded_checks = true;
+    else if (option == "--camera-history")
+      camera_history_check = true;
+    else if (option == "--temporal-inputs")
+      temporal_inputs_check = true;
     else if (option == "--menu-ripple")
         menu_ripple_check = true;
     else if (option == "--lens-flare")
       lens_flare_check = true;
+    else if (option == "--scene-overlap")
+      scene_overlap_check = true;
+    else if (option == "--native-sky")
+      native_sky_check = true;
     else if (option == "--wsi")
       native_wsi = true;
     else if (option == "--prepared")
       prepared_check = true;
     else if (option == "--geometry")
       geometry_check = true;
+    else if (option == "--screen-2d")
+      screen_2d_check = true;
     else if (option == "--scene-bindings")
       scene_bindings_check = true;
     else if (option == "--producer-view")
@@ -6108,7 +8339,8 @@ int main(int argc, char **argv) {
     } else {
         std::fprintf(
             stderr, "usage: mw3ccvulkan_checks [--wsi] "
-                    "[--menu-ripple|--lens-flare|--prepared|--materials|--scene-bindings|--producer-view|--pom] "
+                    "[--menu-ripple|--lens-flare|--scene-overlap|--native-sky|"
+                    "--prepared|--materials|--scene-bindings|--producer-view|--pom] "
                     "[--quality MODE] [--fsr-probe <sdk folder> <pin file>]\n");
         return 1;
     }
@@ -6138,10 +8370,14 @@ int main(int argc, char **argv) {
                                       (native_wsi ? SDL_WINDOW_VULKAN : 0));
   int result = 0;
   try {
+    check_drawn_camera_history();
     check_local_light_core();
     check_soft_sprite_edges();
     check_missile_exhaust();
     check_missile_exhaust_policy();
+    check_performance_monitor_policy();
+    check_world_rain();
+    check_world_rain_policy();
     check_native_fixture_core();
     check_native_fixture_sources_core();
     check_renderer_bridge_config();
@@ -6222,16 +8458,25 @@ int main(int argc, char **argv) {
     const auto backend = native_wsi
                              ? sdlfe::RendererBackend::core_critical_wsi
                              : sdlfe::RendererBackend::core_critical_dxgi;
-    if (lens_flare_check) {
+    if (camera_history_check) {
+      check_drawn_camera_bridge(window, backend);
+    } else if (temporal_inputs_check) {
+      check_temporal_inputs_gpu(window, backend);
+    } else if (lens_flare_check) {
       check_lens_flare_policy();
       check_lens_flare_depth();
       check_lens_flare_host(window, backend);
-    } else if (menu_ripple_check)
+    } else if (scene_overlap_check)
+      check_scene_overlap(window, backend);
+    else if (native_sky_check)
+      check_native_sky_unlit(window, backend);
+    else if (menu_ripple_check)
         check_menu_ripple_gpu(window, backend);
     else if (producer_view_check)
         check_producer_views(window, backend);
     else if (scene_bindings_check) {
       check_hemisphere_mid_scene_flush(window, backend);
+      check_flattened_models(window, backend);
       check_scene_bindings(window, backend);
     } else if (pom_check) {
       check_owned_rigid_capture(window, backend);
@@ -6239,7 +8484,10 @@ int main(int argc, char **argv) {
     }
     else if (ultrawide_check)
       check_ultrawide(window, backend);
+    else if (screen_2d_check)
+      check_gpu_screen_2d(window, backend);
     else if (geometry_check) {
+      check_terrain_tile_indices();
       check_radial_world_visibility();
       check_radial_model_views(window, backend);
       check_campaign_fog_color();
@@ -6247,6 +8495,7 @@ int main(int argc, char **argv) {
       check_distance_fog(window, backend);
       check_owned_rigid_capture(window, backend);
       check_strict_geometry(window, backend);
+      check_gpu_screen_2d(window, backend);
       const auto gpu = check_native_geometry(window, backend);
       const auto reference = check_native_geometry(window, backend, true);
       require(gpu.size() == reference.size(),
@@ -6276,17 +8525,23 @@ int main(int argc, char **argv) {
       check_upload_key_formats(window, backend);
       check_16bit_texture_storage();
       check_texture_memory_line(window, backend);
+      check_mission_target_transaction();
+      check_frame_renderer_menu_handoff(backend);
       check_prepared(window, backend, quality, material_check);
     } else if (quality_check)
       check_quality(window, backend, quality);
     else {
       check_hemisphere_mid_scene_flush(window, backend);
+      check_flattened_models(window, backend);
       check_local_light_gpu(window, backend);
       check_native_fixture_gpu(window, backend);
       check_stock_annihilator_headlight_lens_gpu(window, backend);
       check_scene(window, backend);
+      if (native_wsi) check_performance_monitor_gpu(window);
       check_menu_background_gpu(window, backend);
       check_menu_ripple_gpu(window, backend);
+      check_canopy_drops_gpu(window, backend);
+      check_frame_trace(window, backend);
     }
     if (native_wsi || material_check)
       check_fullscreen_resize(window, backend);

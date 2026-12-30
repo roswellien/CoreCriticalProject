@@ -19,18 +19,38 @@ static class PackStorageChecks
         {
             var manager = new PackManager(root, entryTicks: new PackEntryTicks(root, gameIsRunning: () => false));
             var archive = Path.Combine(root, "authored.mw3pack");
-            void Build(string id = "test.mech", string member = "payload/mesh.bin", bool corrupt = false, int schema = 2, string version = "1.0.0")
+            void Build(string id = "test.mech", string member = "payload/mesh.bin", bool corrupt = false, int schema = 2,
+                string version = "1.0.0", bool scenery = false, bool badSceneryRegistry = false)
             {
                 var content = Encoding.UTF8.GetBytes("authored mesh");
                 var registry = Encoding.UTF8.GetBytes("""{"schema_version":2,"payload_profile":"prepared-native-v1","models":[{"environment":{"MW34_ORION_MESH":"payload/mesh.bin"}}]}""");
+                var profile = scenery ? "prepared-scenery-v1" : "prepared-native-v1";
+                var registryPath = scenery ? "scenery/scenery.json" : "models/models.json";
+                if (scenery)
+                {
+                    registry = badSceneryRegistry
+                        ? Encoding.UTF8.GetBytes("""{"version":1,"placements":[],"resources":[]}""")
+                        : JsonSerializer.SerializeToUtf8Bytes(new {
+                            version = 1,
+                            archive = new { member = "zbd/c1/gamez.zbd", bytes = 11412064,
+                                sha256 = "552fd635bb6ee506c4d0aa85299bb672c3e4aa79e1cdb3f0b0a0d7f6f98fd64f" },
+                            resources = new[] { new { mesh = member, textures = member } },
+                            placements = new[] {
+                                new { root = 6045, roles = Enumerable.Range(0, 11)
+                                    .Select(role => new { node = 6048 + role, slot = role == 1 ? 65536 : 605 + role, resource = 0 }) },
+                                new { root = 6079, roles = Enumerable.Range(0, 11)
+                                    .Select(role => new { node = 6082 + role, slot = 605 + role, resource = 0 }) },
+                            },
+                        });
+                }
                 var files = new Dictionary<string, object>();
-                foreach (var (name, bytes) in new[] { (member, content), ("models/models.json", registry) })
+                foreach (var (name, bytes) in new[] { (member, content), (registryPath, registry) })
                     files[name] = new { bytes = bytes.Length, sha256 = corrupt && name == member ? new string('0', 64) : Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant() };
                 using var zip = ZipFile.Open(archive, ZipArchiveMode.Create);
                 void Write(string name, byte[] bytes) { using var stream = zip.CreateEntry(name).Open(); stream.Write(bytes); }
-                Write("pack.json", JsonSerializer.SerializeToUtf8Bytes(new { schema_version = schema, id, version, name = "Authored fixture", native_payload = new { profile = "prepared-native-v1", registry = "models/models.json", path_base = "pack-root" }, files }));
+                Write("pack.json", JsonSerializer.SerializeToUtf8Bytes(new { schema_version = schema, id, version, name = "Authored fixture", game_id = "mw3", native_payload = new { profile, registry = registryPath, path_base = "pack-root" }, files }));
                 Write(member, content);
-                Write("models/models.json", registry);
+                Write(registryPath, registry);
             }
             void Reject(Action action)
             {
@@ -61,7 +81,8 @@ static class PackStorageChecks
                 throw new Exception("Physical pack handoff selected a different installed payload.");
             var installedPayload = Path.Combine(installed.DirectoryPath, "payload/mesh.bin");
             if (!File.Exists(installedPayload)) throw new Exception("Pack payload not installed");
-            foreach (var bad in new[] { "../escape", "C:/escape", "//host/share", "payload/mesh.bin:stream", "payload/CON.bin", "payload/a. /b", "payload/../escape", "payload\\escape" })
+            foreach (var bad in new[] { "../escape", "C:/escape", "//host/share", "payload/mesh.bin:stream", "payload/CON.bin", "payload/COM\u00b9.bin",
+                "payload/LPT\u00b2.bin", "payload/a. /b", "payload/../escape", "payload\\escape" })
             {
                 File.Delete(archive); Build(member: bad);
                 Reject(() => manager.InstallPack(archive));
@@ -143,6 +164,23 @@ static class PackStorageChecks
             {
                 throw new Exception("A rejected online upgrade changed the installed version.");
             }
+            File.Delete(archive);
+            Build(id: "test.scenery", scenery: true, badSceneryRegistry: true);
+            Reject(() => manager.InstallPack(archive));
+            File.Delete(archive);
+            Build(id: "test.scenery", scenery: true);
+            var scenery = manager.InstallPack(archive);
+            var payload = scenery.NativePayload ?? throw new Exception("Scenery pack lost its native profile.");
+            Reject(() => RuntimeContentCapabilities.Require(new(), payload, scenery.Id));
+            var compatible = System.Text.Json.Nodes.JsonNode.Parse(
+                """{"content_capabilities":{"scenery-replacements":[1]}}""")!.AsObject();
+            RuntimeContentCapabilities.Require(compatible, payload, scenery.Id);
+            manager.RefreshPacks(new() { "test.scenery" });
+            if (manager.GetActivePackIds().Single() != "test.scenery")
+                throw new Exception("Installed scenery pack was not selectable.");
+            manager.RefreshPacks(new());
+            if (manager.GetActivePackIds().Count != 0)
+                throw new Exception("Disabled scenery pack stayed active.");
             Console.WriteLine("Pack install, online upgrade, rejection, preservation, disable, uninstall and recovery checks passed.");
         }
         finally { PackStorage.DeleteOwnedTree(root); }

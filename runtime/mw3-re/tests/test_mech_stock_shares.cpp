@@ -591,7 +591,7 @@ TEST(stock_shares_reference_effects_refuse_replaced_named_dependencies) {
 
 namespace {
 // A stock mechlib.zbd holding one cockpit tree, built from the Bastion fixture's
-// authored cockpit (a 0.15-unit cube named bastion_cage) and its one material.
+// authored cockpit (the cockpit converter's base, root bastion_cage) and its materials.
 void write_stock_cockpit_library(const fs::path &stock, const std::string &tree_name) {
     const fs::path mechlib =
         fs::path(MW3_SOURCE_DIR).parent_path().parent_path() /

@@ -15,6 +15,7 @@
 #include "mech3/mech_control.h"
 #include "mech3/mech3_interp.h"
 #include "mech3/weapon.h"
+#include "mech3/blast.h"
 
 namespace mech3 {
 
@@ -112,7 +113,8 @@ int MechPart::take_hit(WeaponDef* def, Collision*, float damage, Vec3* impulse) 
 
   bool crit = false;
   int kind = 0;
-  if (!m.invincible && armor <= kCritArmor && def && !(def->flags & 2)) {
+  const bool can_be_critical = !m.invincible && !m.is_hurt_by_server_only;
+  if (can_be_critical && armor <= kCritArmor && def && !(def->flags & 2)) {
     crit = true;
     const double r = rand_unit();
     if (!(r < 0.02)) crit = false;          // 0x005c2780
@@ -139,7 +141,7 @@ int MechPart::take_hit(WeaponDef* def, Collision*, float damage, Vec3* impulse) 
 // Mech3.exe 1.2 @ 0x00461300. Internal damage uses the armor before the hit
 // and is floored at the armor left (damage.md).
 void MechPart::apply_damage(float d, int s) {
-  if (destroyed) return;
+  if (destroyed || mech->is_hurt_by_server_only) return;
   const float h = get_internal(s);
   const float a = get_armor(s);
   const float inner = get_internal_scale(s) * (1.2f - a) * d;  // 0x005e4efc
@@ -333,6 +335,13 @@ void MechPart::lose_contents() {
 // Elemental); the owner's effects play; the contents are lost.
 void MechPart::destroy(int variant, int fly) {
   if (destroyed || !mech) return;
+  if ((id == kLeftArm || id == kRightArm || id == kLeftThigh || id == kRightThigh) && mech) {
+    // Ours (#939): the modern blast, staying with the part the limb came off
+    // (the torso for an arm, the hip for a leg) rather than the limb, which
+    // flies away.
+    MechPart* socket = part_by_id(*mech, id == kLeftArm || id == kRightArm ? kTorso : kHip);
+    blast_object_died(BlastType::Component, node, socket ? socket->node : nullptr);
+  }
   Mech& m = *mech;
   if (g_calls.weapons_lost) g_calls.weapons_lost(m, id);
   Vec3 from{}, x{}, vel{};
@@ -623,10 +632,12 @@ void Torso::destroy(int explode, int) {
 int Leg::take_hit(WeaponDef* def, Collision* coll, float damage, Vec3* impulse) {
   const int r = MechPart::take_hit(def, coll, damage * hit_globals().leg_scale, impulse);  // 0x005e1f74
   Mech* m = mech;
-  if (!m) return r;
+  if (!m || m->is_hurt_by_server_only) return r;
   // Mech vtable +0x5c (0x0040bae0) is 0 for every mech.
   if (m->limp == 0 || m->limp == 1) return r;
-  const float p = m == world().mission_player ? 0.35f : 1.0f;
+  // Ours (#1151): a dedicated round has only players' mechs.
+  const bool is_players = m == world().mission_player || m->in_dedicated_round;
+  const float p = is_players ? 0.35f : 1.0f;
   const float k = p - -1.0f;  // 0x005c27b4
   const float h = internal;
   const float chance = (h * h + -k * h) + p;

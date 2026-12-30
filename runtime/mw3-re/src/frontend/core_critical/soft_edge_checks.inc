@@ -21,7 +21,7 @@ void check_soft_sprite_edges() {
     sprite.texture_name = name;
     require((flags_for(sprite) & kFireballFlag) == 0, "A smoke or impact sprite was dimmed");
   }
-  require(kFireballBrightness == 0.5f, "Fireball brightness is not the chosen half");
+  require(kFireballBrightness == 0.65f, "Fireball brightness is not the chosen 0.65");
   // An animated fire keeps the slot's first name ("crate04" in c1mp1); its
   // pixels, through the catalog, still mark it as a fire or an impact.
   auto renamed_fire = fire;

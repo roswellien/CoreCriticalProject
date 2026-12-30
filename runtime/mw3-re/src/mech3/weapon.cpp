@@ -259,7 +259,7 @@ uint32_t salvo_spread(WeaponDef* def, const zwep::HitRecord*, zwep::Projectile* 
 
 // Mech3.exe 1.2 @ 0x004afed0: TAG's strike, four missiles from 1500 back along
 // the beam and 400 up, 50 apart, homing on the point. FIX (bug): on the unit
-// the beam marked, so a moving one is hit too (Owen 2026-10-20; zfix small_fixes).
+// the beam marked, so a moving one is hit too (2026-10-20; zfix small_fixes).
 void WeaponType::strike(zwep::Handle owner_node, const zwep::Vec3f3& dir, const zwep::Vec3f3& at,
                         zwep::Handle hit_node) {
   strike_point = at;
@@ -442,13 +442,20 @@ void WeaponGroup::prev() {
   current_weapon = at(static_cast<uint32_t>(current));
 }
 
-// Mech3.exe 1.2 @ 0x004b20b0
+// Mech3.exe 1.2 @ 0x004b20b0. FIX (bug), behind small_fixes (MW1's FIXES 107: a machine gun sounded to the
+// mission's end): outside group fire the exe lets go of the current weapon alone. The fire mode can change while
+// the trigger is held (the mode key: group fire to chain fire, the group selected again, which releases under the
+// new mode), so the group's other weapons the volley fired were never let go: a looped sound (U_LOOPED, the
+// machine gun's) played on. Here each other weapon still sounding or firing is let go too.
 void WeaponGroup::release() {
   if (!current_weapon) return;
   if (manager->mode == 2) {
     for (uint32_t i = 0; i < count; ++i) weapons[i]->release();
   } else {
     current_weapon->release();
+    if (zfix::options().small_fixes)
+      for (uint32_t i = 0; i < count; ++i)
+        if (Weapon* w = weapons[i]; w && w != current_weapon && (w->loop_sound || w->is_firing())) w->release();
   }
 }
 
@@ -807,7 +814,13 @@ void WeaponManager::update(float dt) {
     if (trigger_down) {
       if (!trigger_was) {
         state = 1;
-        if (!g || !g->trigger()) trigger_down = false;
+        if (!g || !g->trigger()) {
+          // FIX (bug), behind small_fixes: Pirate's Moon 1.0 @ 0x004b4a90 keeps a failed press held in chain fire
+          // when the current weapon is switched off, so the release steps past it (docs/fixes.md). A reloading
+          // weapon is not off and still holds the cycle, as in both.
+          const bool held = zfix::options().small_fixes && mode == 0 && g && g->current_weapon && !g->current_weapon->enabled;
+          if (!held) trigger_down = false;
+        }
       } else {
         state = 2;
         if (g) g->held();
@@ -816,7 +829,11 @@ void WeaponManager::update(float dt) {
       state = 3;
       if (g) {
         g->release();
-        if (mode == 0) g->next();
+        if (mode == 0) {
+          const bool off = zfix::options().small_fixes && g->current_weapon && !g->current_weapon->enabled;
+          g->next();
+          if (off) refresh_hud();
+        }
       }
     }
   } else if (!(g_world.clock < alpha_end)) {
@@ -915,7 +932,15 @@ void WeaponManager::destroy_all() {
 // Mech3.exe 1.2 @ 0x004b2da0. In the side views, or in free look with the
 // torso turned more than 35 degrees from the view, only one arm's weapons fire.
 bool WeaponManager::arm_restriction() {
-  int32_t side = -1;
+  const int32_t side = arm_side();
+  bool changed = false;
+  for (uint32_t i = 0; i < count; ++i)
+    if (weapons[i]->set_enabled(side, false)) changed = true;
+  return changed;
+}
+
+int32_t WeaponManager::arm_side() const {
+  int32_t side = is_player(owner) ? -1 : dedicated_arm_side;
   if (is_player(owner)) {
     Handle v = g_calls.view ? g_calls.view() : nullptr;
     if (v) {
@@ -941,10 +966,7 @@ bool WeaponManager::arm_restriction() {
       }
     }
   }
-  bool changed = false;
-  for (uint32_t i = 0; i < count; ++i)
-    if (weapons[i]->set_enabled(side, false)) changed = true;
-  return changed;
+  return side;
 }
 
 // Mech3.exe 1.2 @ 0x004b2530

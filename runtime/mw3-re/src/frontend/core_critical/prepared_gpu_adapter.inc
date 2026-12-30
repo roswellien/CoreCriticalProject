@@ -152,7 +152,7 @@ std::int32_t cockpit_library_texture(const std::string &texture_name) {
                  [](unsigned char c) { return char(std::tolower(c)); });
   const auto alive = [&](const CockpitLibraryTexture &copy) {
     return copy.handle >= 0 && std::size_t(copy.handle) < textures_.size() &&
-           !textures_[copy.handle].pixels.empty() &&
+           textures_[copy.handle].has_content() &&
            textures_[copy.handle].version == copy.version;
   };
   const auto known = cockpit_library_textures_.find(name);
@@ -230,20 +230,20 @@ void prepare_cockpit_decal_textures(const ::platform::CockpitLiveState &live) {
     for (const auto &[texture, quarter] :
          {std::pair{live.crack_textures[slot], true}, std::pair{live.ding_textures[slot], false}})
       if (texture.handle >= 0 && std::size_t(texture.handle) < textures_.size() &&
-          !textures_[texture.handle].pixels.empty())
+          textures_[texture.handle].has_content())
         cockpit_decal_texture(texture.handle, quarter);
 }
 
 std::int32_t cockpit_decal_texture(std::int32_t source_handle, bool quarter) {
   const auto &source = textures_.at(source_handle);
-  if (source.pixels.empty())
+  if (!source.has_content())
     throw std::runtime_error("mw3-re draw references a released texture");
   auto &cached = cockpit_decal_textures_[{source_handle, quarter}];
   // The copy is still ours only while its slot keeps the version we gave it;
   // a slot released and reused by another texture is never written to.
   const bool copy_alive = cached.handle >= 0 &&
                           std::size_t(cached.handle) < textures_.size() &&
-                          !textures_[cached.handle].pixels.empty() &&
+                          textures_[cached.handle].has_content() &&
                           textures_[cached.handle].version == cached.version;
   if (copy_alive && cached.source_version == source.version)
     return cached.handle;
@@ -269,7 +269,7 @@ std::int32_t cockpit_decal_texture(std::int32_t source_handle, bool quarter) {
   try {
     auto image = from_library ? make_decal_image(library_pixels, unsigned(library_width),
                                                  unsigned(library_height), layout)
-                              : make_decal_image(uploaded.pixels, uploaded.width,
+                              : make_decal_image(upload_pixels(source_handle), uploaded.width,
                                                  uploaded.height, layout);
     MW3_LOG(I, "Prepared cockpit decal picture %s: %s %dx%d, drawn %ux%u%s\n",
             name.empty() ? "(unnamed)" : name.c_str(),
@@ -361,6 +361,9 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
         context.near_z, context.clip_near, context.far_z})
     if (!std::isfinite(value))
       throw std::runtime_error("Nonfinite prepared projection");
+  const auto headlight_lenses = source.source_mesh_sha256.empty()
+                                    ? mw34::headlights::LensPayload{}
+                                    : capture_headlight_lenses(context, source.source_mesh_sha256);
   const auto geometry = prepared_geometry(*source.batch);
   // Ours (#971): a native texture handle shares the renderer's texture table,
   // so bind_texture serves both. Its batch takes no HD normal map.
@@ -451,8 +454,26 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
       if (source.unlit)
         draw.sun_tl.reset();
       apply_fixture_observation(draw, capture_fixture_prepared(source, texture));
+      apply_headlight_lens_payload(draw, headlight_lenses, true);
       if (normal >= 0)
         draw.normal_texture = int(bind_texture(normal, false));
+      if (temporal_dump_diagnostics_enabled()) {
+        mw34::temporal::TemporalDrawDiag diag{};
+        diag.path = (producer == vk::DrawProducer::cockpit || context.temporal.cockpit)
+                        ? mw34::temporal::TemporalDrawPath::cockpit_original
+                        : mw34::temporal::TemporalDrawPath::cpu_tl;
+        diag.has_producer_reason = true;
+        diag.producer_reason = blended ? mw34::temporal::TemporalKeyReason::blended
+                                       : (draw.height_binding
+                                              ? mw34::temporal::TemporalKeyReason::height
+                                              : mw34::temporal::TemporalKeyReason::no_lifetime);
+        diag.model_ptr = reinterpret_cast<std::uintptr_t>(source.batch);
+        diag.node_ptr = reinterpret_cast<std::uintptr_t>(context.node);
+        diag.geometry_key = geometry->key;
+        diag.node_name = mw34::temporal::copy_temporal_diag_name(context.temporal.node_name);
+        diag.source_asset = temporal_diag_asset(context.node);
+        record_temporal_draw_diag(draw, diag);
+      }
       // emit_reference_geometry pushes without observing; observe here so
       // cpu-reference checks see the same append rows as the GPU branch.
       observe_producer_draw(draw);
@@ -511,6 +532,58 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
     draw.stable_key = stable_key;
     apply_surface_material(draw, source, lighting_.normals, bridge_config_.parallax_materials,
                            group_load_epoch_, textures_.at(texture).version);
+    using TemporalReject = ::platform::ModelDrawContext::TemporalRejectReason;
+    // Current production POM (sun_scene.frag / parallax_material.glsl) only
+    // displaces UVs and never writes gl_FragDepth, so rigid POM shares exact
+    // geometric depth and vertex-interpolated object motion. Skinned POM
+    // remains P3b. context.temporal.reject_reason applies unconditionally to
+    // all prepared GPU draws (not only POM) so morph-capable, cycling, sky,
+    // blended, overlay, and wrong-view metadata cannot be bypassed.
+    const bool reject_reason_allowed =
+        context.temporal.reject_reason == TemporalReject::None ||
+        context.temporal.reject_reason == TemporalReject::NoLifetime;
+    const bool height_temporal_allowed =
+        !draw.height_binding || (source.donor_bones.empty() && !instance->skin);
+    if (bridge_config_.temporal_inputs && !blended && reject_reason_allowed &&
+        height_temporal_allowed && !source.temporal_animated_screen && !geometry_debug_ &&
+        !context.morphing && !context.overlay && !context.second_pass && producer_view_.present &&
+        (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
+         producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)) {
+      const auto &tid = source.identity.cockpit
+                            ? source.identity
+                            : (source.temporal_identity.generation ? source.temporal_identity
+                                                                   : source.identity);
+      const std::uint64_t life =
+          tid.generation ? tid.generation : context.temporal.node_life;
+      const std::uint32_t serial = context.temporal.node_serial;
+      if (life != 0u || serial != 0u) {
+        mw34::temporal::ModelObjectKey key{};
+        key.view_role =
+            producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom ? 1u : 0u;
+        key.kind = tid.cockpit ? 3u : 2u;
+        key.node = tid.instance ? tid.instance : reinterpret_cast<std::uintptr_t>(context.node);
+        key.node_life = life;
+        key.node_serial = serial;
+        key.source_revision = context.temporal.source_revision;
+        key.load_epoch = context.temporal.load_epoch;
+        key.geometry_key = geometry->key;
+        key.geometry_hash = geometry->hash;
+        key.model_ptr = reinterpret_cast<std::uintptr_t>(source.batch);
+        key.sub_index = tid.batch;
+        const auto skin_ptr = reinterpret_cast<std::uintptr_t>(source.texture);
+        const std::uint64_t native_tex_version =
+            native_texture ? textures_.at(texture).version : 0ULL;
+        key.skin_key =
+            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(context.temporal.prepared_skin))
+             << 32) ^
+            (static_cast<std::uint64_t>(skin_ptr) * 0x9e3779b97f4a7c15ULL) ^
+            static_cast<std::uint64_t>(static_cast<std::uint32_t>(texture)) ^
+            (native_tex_version * 0xbf58476d1ce4e5b9ULL);
+        if (key.has_lifetime_proof())
+          instance->temporal_identity =
+              std::make_shared<mw34::temporal::ModelObjectKey>(key);
+      }
+    }
     draw.model = std::move(instance);
     draw.geometry_debug_normals = geometry_debug_;
     draw.count = unsigned(geometry->vertices.size());
@@ -545,8 +618,55 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
     }
     draw.scissor = producer_scissor();
     apply_fixture_observation(draw, capture_fixture_prepared(source, texture));
-    scene_.order.push_back({false, unsigned(scene_.draws.size())});
-    scene_.draws.push_back(std::move(draw));
+    apply_headlight_lens_payload(draw, headlight_lenses, true);
+    const std::size_t draw_index = scene_.draws.size();
+    if (temporal_dump_diagnostics_enabled()) {
+      mw34::temporal::TemporalDrawDiag diag{};
+      if (source.identity.cockpit || context.temporal.cockpit)
+        diag.path = mw34::temporal::TemporalDrawPath::cockpit_original;
+      else if (!source.donor_bones.empty())
+        diag.path = mw34::temporal::TemporalDrawPath::prepared_gpu_skinned;
+      else
+        diag.path = mw34::temporal::TemporalDrawPath::prepared_gpu_rigid;
+      diag.has_producer_reason = true;
+      if (draw.model && draw.model->temporal_identity) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::eligible_key;
+      } else if (blended || context.temporal.reject_reason == TemporalReject::Blended) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::blended;
+      } else if (context.morphing ||
+                 context.temporal.reject_reason == TemporalReject::Morphing) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::morphing;
+      } else if (source.temporal_animated_screen ||
+                 context.temporal.reject_reason == TemporalReject::Cycling) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::cycling;
+      } else if (draw.height_binding && !height_temporal_allowed) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::height;
+      } else if (context.overlay || context.second_pass || geometry_debug_ ||
+                 context.temporal.reject_reason == TemporalReject::Overlay ||
+                 context.temporal.reject_reason == TemporalReject::Sky) {
+        diag.producer_reason = map_temporal_reject_reason(
+            context.temporal.reject_reason == TemporalReject::Sky
+                ? TemporalReject::Sky
+                : TemporalReject::Overlay);
+      } else if (!producer_view_.present ||
+                 (producer_view_.purpose != ::platform::ProducerPurpose::MainWorld &&
+                  producer_view_.purpose != ::platform::ProducerPurpose::WorldZoom) ||
+                 context.temporal.reject_reason == TemporalReject::WrongView) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::wrong_view;
+      } else if (!reject_reason_allowed) {
+        diag.producer_reason = map_temporal_reject_reason(context.temporal.reject_reason);
+      } else {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::no_lifetime;
+      }
+      diag.model_ptr = reinterpret_cast<std::uintptr_t>(source.batch);
+      diag.node_ptr = reinterpret_cast<std::uintptr_t>(context.node);
+      diag.geometry_key = geometry->key;
+      diag.node_name = mw34::temporal::copy_temporal_diag_name(context.temporal.node_name);
+      diag.source_asset = temporal_diag_asset(context.node);
+      record_temporal_draw_diag(draw, diag);
+    }
+    scene_.order.push_back({false, unsigned(draw_index)});
+    add_draw(std::move(draw));
     observe_producer_draw(scene_.draws.back());
     gpu_prepared_vertices_ += geometry->vertices.size();
   }

@@ -5,8 +5,10 @@
 #include <vector>
 
 #include "mech3/controls_menu.h"
+#include "mech3/dedicated_lobby_view.h"
 #include "mech3/menu_widgets.h"
 #include "mech3/mp_connect.h"
+#include "mech3/mp_stock.h"
 
 // The multiplayer lobby (docs/multiplayer-port.md, piece 11):
 // MULTIPLAYER_HOST_DIALOG of the main menu's dialog.zrd, the Multiplayer
@@ -118,6 +120,7 @@ class LobbyScreen : public MenuScreen {
   // 0x0049a300) and the skin's (0x0049a850; the new team's dialog, piece 13,
   // calls these two).
   void start();                      // 0x0049b790
+  void start_dedicated_round(const StockMpMap& map);  // ours: a dedicated server's load
   void ready();                      // 0x0049a970
   void mech_lab();                   // 0x0049b500
   void resume();                     // 0x0049b660
@@ -201,10 +204,17 @@ class LobbyScreen : public MenuScreen {
   Handle pilot = 0;                  // +0x15058
   CopyLine internet_line, lan_line;  // ours (piece 9c)
   float reach_timer = 0;
+  // Ours: the start of a dedicated server's round (dedicated_lobby_view.h).
+  void update_dedicated_start(float dt);
+  void hide_dedicated_start();
+  ztwod::Text start_line, start_warning;  // one at a time
+  uint32_t warned_second = 0;             // the last one that had its sound, 0 none
   std::vector<std::string> shown_scores;  // ours: SCORES_LIST's lines as last filled (the tests)
 
  private:
   bool handlers_on_ = false;
+  DedicatedReadyBox dedicated_ready_;
+  std::vector<znet::DedicatedLobbyPlayer> listed_players_;  // as PLAYERS_LIST shows them
 };
 
 // MULTIPLAYER_NEW_TEAM_DIALOG (0x0049bd80, vtable 0x005c7cd0), 0x11f3c
@@ -248,5 +258,8 @@ class TeamScreen : public MenuScreen {
 LobbyScreen* lobby_screen();
 extern uint8_t g_lobby_dirty;
 extern uint8_t g_lobby_back;
+
+// Ours: gives the pilot back the hosting rules that start_dedicated_round replaced.
+void restore_rules_after_dedicated_round();
 
 }  // namespace mech3

@@ -6,8 +6,12 @@
 #include <string>
 
 #include "gamez/zreader/zreader.h"
+#include "gamez/zinput/zinput.h"
 #include "gamez/zutil/zfix.h"
 #include "gamez/ztwod/twod_host.h"
+#include "platform/list_wheel.h"
+#include "upgrades/messages/messages.h"
+#include "upgrades/settings/rumble.h"
 #include "upgrades/settings/upgrades.h"
 #include "mech3/options.h"
 #include "mech3/controls_cfg.h"
@@ -49,6 +53,7 @@ void GameOptionsScreen::AcceptButton::on_left_up() {
   auto* s = dynamic_cast<MenuScreen*>(owner);
   if (!s) return;
   s->apply(1);
+  e_.note_pending_in_game_vmode_persist();
   e_.settings_write();
   s->state_escape();
 }
@@ -65,7 +70,7 @@ void GameOptionsScreen::UpgradesButton::on_left_up() {
 GameOptionsScreen::GameOptionsScreen(Engine& e, Handle s)
     : MenuScreen(e, s), accept(e), back(e), difficulty(e), camera(e), invincible(e, 1), infinite_ammo(e, 1),
       heat(e, 0), torso(e), throttle(e), jump_jets(e), invert_y(e), gfx_audio(e, 0x60986c),
-      controls(e, 0x609870), upgrades(e) {
+      controls(e, 0x609870), upgrades(e), raw_mouse(e), rumble(e) {
   target_buffers(e);
   const bool moving = !e.fast_menu();
   const bool bake_menu = bake_fast_menu();  // ours (#552): live layers only for ready HD presentation
@@ -73,6 +78,8 @@ GameOptionsScreen::GameOptionsScreen(Engine& e, Handle s)
     borrow_background(true);
     bind_primitive(&lines, "LINES");
     bind_primitive(&lines1, "LINES1");
+    if (options_sensitivity_slider()) bind_primitive(&raw_mouse_box, "RAW_MOUSE_BOX");  // ours
+    if (options_sensitivity_slider()) bind_primitive(&rumble_box, "RUMBLE_BOX");        // ours
     bind_button(&accept, "ACCEPT");
     bind_button(&back, "BACK");
     bind_button(&gfx_audio, "GFX_AUDIO_OPTIONS");
@@ -83,6 +90,8 @@ GameOptionsScreen::GameOptionsScreen(Engine& e, Handle s)
       remove(&background);
       remove(&lines);
       remove(&lines1);
+      remove(&raw_mouse_box);
+      remove(&rumble_box);
       accept.set_baked(true);
       back.set_baked(true);
       gfx_audio.set_baked(true);
@@ -99,6 +108,8 @@ GameOptionsScreen::GameOptionsScreen(Engine& e, Handle s)
     bind_button(&jump_jets, "MW2JJETS");
     bind_button(&invert_y, "CMD_INVERT_MOUSE_Y");
     if (options_sensitivity_slider()) has_sensitivity = bind_button(&sensitivity, "MOUSE_SENSITIVITY");  // ours
+    if (options_sensitivity_slider()) has_raw_mouse = bind_button(&raw_mouse, "RAW_MOUSE");               // ours
+    if (options_sensitivity_slider()) has_rumble = bind_button(&rumble, "RUMBLE");                        // ours
     unload();
   }
   set_flags_all(0);
@@ -130,6 +141,8 @@ void GameOptionsScreen::apply(int32_t to_options) {
     jump_jets.select(e.mw2_jump_jets() != 0);
     invert_y.select(e.mouse_accel_y() < 0.0f);
     if (has_sensitivity) sensitivity.set_value(slider_of_sensitivity(std::fabs(e.mouse_accel_x())));
+    if (has_raw_mouse) raw_mouse.select(zfix::options().raw_mouse);
+    if (has_rumble) rumble.select(upgrades::rumble::on());
     return;
   }
   e.set_game_intensity(difficulty.selected_value());
@@ -140,6 +153,14 @@ void GameOptionsScreen::apply(int32_t to_options) {
   e.set_torso_auto_return(torso.selected_value());
   e.set_throttle_const(throttle.selected_value());
   e.set_mw2_jump_jets(jump_jets.selected_value());
+  if (has_raw_mouse) {  // ours: at once (sdl_input.h, raw_mouse), saved to mw3.cfg
+    zfix::options().raw_mouse = raw_mouse.selected_value() != 0;
+    if (auto& save = options_upgrades_saver()) save(zfix::kRawMouseKey, zfix::options().raw_mouse);
+  }
+  if (has_rumble) {  // ours (issue #22): at once (off stops a playing effect), saved to mw3.cfg
+    upgrades::rumble::set(rumble.selected_value() != 0);
+    if (auto& save = options_upgrades_saver()) save(upgrades::rumble::kKey, upgrades::rumble::on());
+  }
   if (has_sensitivity) {  // ours: X and Y's magnitude from the slider, Y's sign from the invert box
     const float s = sensitivity_of_slider(sensitivity.value);
     e.set_mouse_accel_x(s);
@@ -179,6 +200,43 @@ std::function<void(const char* key, bool on)>& options_upgrades_saver() {
 
 // ---- ours: the upgrades page ----
 
+const std::vector<float>& gyro_speeds() {
+  static const std::vector<float> k = {0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f, 4.0f};
+  return k;
+}
+
+int32_t gyro_speed_step(float speed) {
+  const std::vector<float>& k = gyro_speeds();
+  int32_t best = 0;
+  for (int32_t i = 1; i < static_cast<int32_t>(k.size()); ++i)
+    if (std::fabs(k[i] - speed) < std::fabs(k[best] - speed)) best = i;
+  return best;
+}
+
+std::string gyro_speed_text(float speed) {
+  char t[16];
+  std::snprintf(t, sizeof t, "%g", speed);
+  return t;
+}
+
+void GyroAimCycle::after_bind() {
+  CycleButton::after_bind();
+  add_item(e_.message(0x20), 0);
+  add_item(e_.message(0x21), 1);
+  add_item(e_.message(upgrades::messages::kGyroWhileHeld), 2);
+}
+
+void GyroSpeedCycle::after_bind() {
+  CycleButton::after_bind();
+  const std::vector<float>& k = gyro_speeds();
+  for (size_t i = 0; i < k.size(); ++i) add_item((gyro_speed_text(k[i]) + "X").c_str(), static_cast<int32_t>(i));
+}
+
+std::function<void(const char* key, const std::string& value)>& options_text_saver() {
+  static std::function<void(const char*, const std::string&)> f;
+  return f;
+}
+
 void UpgradesScreen::AcceptButton::on_left_up() {
   auto* s = dynamic_cast<MenuScreen*>(owner);
   if (!s) return;
@@ -189,7 +247,8 @@ void UpgradesScreen::AcceptButton::on_left_up() {
 
 UpgradesScreen::UpgradesScreen(Engine& e, Handle s)
     : MenuScreen(e, s), accept(e), back(e), water(e), mfb_regroup(e), improved_ai(e), artemis(e), small_fixes(e),
-      wide_menus(e), small_list(e) {
+      wide_menus(e), precise_mouse(e), mouse_vector(e), lab_drag(e), gyro_aim(e), gyro_speed(e), small_list(e), switch_up(e, this, -1),
+      switch_down(e, this, 1) {
   target_buffers(e);
   const bool moving = !e.fast_menu();
   const bool bake_menu = bake_fast_menu();  // ours (#552): live layers only for ready HD presentation
@@ -198,7 +257,8 @@ UpgradesScreen::UpgradesScreen(Engine& e, Handle s)
     bind_primitive(&lines, "LINES");
     bind_primitive(&lines1, "LINES1");
     char name[8];
-    for (int k = 0; k < 6; ++k) std::snprintf(name, sizeof(name), "BOX%d", k + 1), bind_primitive(&box[k], name);
+    for (int k = 0; k < 9; ++k) std::snprintf(name, sizeof(name), "BOX%d", k + 1), bind_primitive(&box[k], name);
+    for (int k = kShown; k < 9; ++k) remove(&box[k]);  // ours (BT-154; docs/menus.md)
     bind_button(&accept, "ACCEPT");
     bind_button(&back, "BACK");
     if (bake_menu) {
@@ -213,14 +273,23 @@ UpgradesScreen::UpgradesScreen(Engine& e, Handle s)
     static const char* const kNames[5] = {"WATER", "MFB_REGROUP", "IMPROVED_AI", "ARTEMIS", "SMALL_FIXES"};
     for (int k = 0; k < 5; ++k) bind_button(five[k], kNames[k]);
     bind_button(&wide_menus, "WIDE_MENUS");
+    bind_button(&precise_mouse, "PRECISE_MOUSE");
+    bind_button(&mouse_vector, "MOUSE_VECTOR");
+    bind_button(&lab_drag, "LAB_DRAG");
+    bind_button(&gyro_aim, "GYRO_AIM");
+    bind_button(&gyro_speed, "GYRO_SPEED");
     bind_button(&small_list, "SMALL_LIST");
+    bind_button(&switch_up, "SWITCH_UP");
+    bind_button(&switch_down, "SWITCH_DOWN");
     unload();
   }
+  for (int k = 0; k < kRows; ++k) row_y[k] = rows[k]->get_y();
+  scroll_switches(0);
   small_list.clear_items();
   for (const char* line : upgrades::small_fixes_list()) small_list.add_item(line, 0);
   small_list.layout();
   note.set_font(ztwod::host().font_find("ia_dark_grey"));
-  note.set_pos(64, 290);
+  note.set_pos(64, 350);
   const bool hosts = upgrades::hosts();
   note.set_text("%s", hosts ? "In this network game the switches are the host's." : "Each switch off plays that part as the game shipped.");
   if (note.needs_render) note.render();
@@ -229,6 +298,47 @@ UpgradesScreen::UpgradesScreen(Engine& e, Handle s)
   set_active(1);
   if (hosts)
     for (OnOffCycle* c : five) c->enabled = 0, c->refresh();
+}
+
+// Ours (BT-154; docs/menus.md)
+void UpgradesScreen::scroll_switches(int32_t by) {
+  top = std::clamp(top + by, 0, kRows - kShown);
+  for (int32_t k = 0; k < kRows; ++k) {
+    CycleButton& r = *rows[k];
+    const int32_t slot = k - top;
+    const bool shown = slot >= 0 && slot < kShown;
+    if (shown) {
+      const int32_t dy = row_y[slot] - r.get_y();
+      if (r.labels.size() > 1) r.labels[1]->set_pos(r.labels[1]->get_x(), r.labels[1]->get_y() + dy);
+      r.set_pos(r.get_x(), row_y[slot]);
+    }
+    ztwod::Object2D* parts[] = {&r, &r.prev, &r.next, r.labels.empty() ? nullptr : r.labels[0],
+                                r.labels.size() > 1 ? r.labels[1] : nullptr};
+    for (ztwod::Object2D* o : parts)
+      if (o && shown) o->ztwod::Object2D::show_for(-1.0f);
+      else if (o) o->ztwod::Object2D::hide();
+  }
+  switch_up.enabled = top > 0;
+  switch_down.enabled = top < kRows - kShown;
+  switch_up.refresh();
+  switch_down.refresh();
+}
+
+void UpgradesScreen::SwitchArrow::on_left_up() {
+  Control::on_left_up();
+  screen->scroll_switches(by);
+}
+
+// Ours (BT-154; docs/menus.md)
+void UpgradesScreen::update(float dt) {
+  MenuScreen::update(dt);
+  if (!list_wheel_on()) return;
+  const zin::MouseInfo* mi = zin::mouse_info();
+  if (!mi) return;
+  const int32_t n = platform::list_wheel_notch(mi->z, wheel_z, wheel_read);
+  SwitchArrow* a = n > 0 ? &switch_up : n < 0 ? &switch_down : nullptr;
+  if (a && a->enabled && m.x < switch_up.get_x() + 16 && m.y >= switch_up.get_y() && m.y < switch_down.get_y() + 16)
+    a->on_left_up();
 }
 
 // The switches take hold at once, and wide menus too (ACCEPT's
@@ -240,16 +350,33 @@ void UpgradesScreen::apply(int32_t to_options) {
   if (!to_options) {
     for (size_t k = 0; k < sw.size(); ++k) five[k]->select(o.*sw[k].field);
     wide_menus.select(o.wide_menus);
+    precise_mouse.select(o.precise_mouse);
+    mouse_vector.select(o.mouse_vector);
+    lab_drag.select(o.lab_drag);
+    gyro_aim.select(o.gyro_aim);
+    gyro_speed.select(gyro_speed_step(o.gyro_speed));
     return;
   }
   const bool hosts = upgrades::hosts();
   if (!hosts)
     for (size_t k = 0; k < sw.size(); ++k) o.*sw[k].field = five[k]->selected_value() != 0;
   o.wide_menus = wide_menus.selected_value() != 0;
+  o.precise_mouse = precise_mouse.selected_value() != 0;  // a local preference, never the host's (input.md section 15)
+  o.mouse_vector = mouse_vector.selected_value() != 0;
+  o.lab_drag = lab_drag.selected_value() != 0;
+  o.gyro_aim = static_cast<uint8_t>(std::clamp(gyro_aim.selected_value(), 0, 2));
+  o.gyro_speed = gyro_speeds()[std::clamp<size_t>(static_cast<size_t>(std::max(0, gyro_speed.selected_value())), 0, gyro_speeds().size() - 1)];
   if (auto& save = options_upgrades_saver()) {
     if (!hosts)
       for (size_t k = 0; k < sw.size(); ++k) save((std::string("upgrade_") + sw[k].key).c_str(), o.*sw[k].field);
     save("widemenus", o.wide_menus);
+    save(zfix::kPreciseMouseKey, o.precise_mouse);
+    save("mousevector", o.mouse_vector);
+    save("labdrag", o.lab_drag);
+  }
+  if (auto& save = options_text_saver()) {
+    save("gyroaim", std::to_string(o.gyro_aim));
+    save("gyrospeed", gyro_speed_text(o.gyro_speed));
   }
 }
 
@@ -447,7 +574,7 @@ void GfxAudioScreen::apply(int32_t to_options) {
   if (!to_options) {
     music.set_raw(e.cd_volume());
     sfx.set_raw(e.sound_frequency());
-    resolution.select_each_value(e.in_game_vmode());
+    resolution.select_each_value(e.displayed_in_game_vmode());
     device.select_each_value(e.hw_card_dev());
     textures.select_each_value(e.texture_memory());
     lighting.select((e.gfx_flags() & 1) != 0);
@@ -478,7 +605,19 @@ void GfxAudioScreen::apply(int32_t to_options) {
   e.set_sound_lod(sound.selected_value());
   e.set_object_lod(level_of(detail.selected_value()));
   e.set_effects_level(level_of(effects.value_at(effects.index)));
-  e.set_in_game_vmode(resolution.selected_value());
+  const int32_t picked_vmode = resolution.selected_value();
+  if (e.defer_in_game_vmode_changes()) {
+    if (e.admit_in_game_vmode(picked_vmode)) {
+      e.stage_pending_in_game_vmode(picked_vmode);
+    } else {
+      e.clear_pending_in_game_vmode();
+      resolution.select_each_value(e.in_game_vmode());
+    }
+  } else if (e.admit_in_game_vmode(picked_vmode)) {
+    e.set_in_game_vmode(picked_vmode);
+  } else {
+    resolution.select_each_value(e.in_game_vmode());
+  }
   if (e.hw_card_flag() && e.install_options(0xff)) {
     flags = lighting.selected_value() ? flags | 1 : flags & ~1;
     e.set_gfx_flags(flags);

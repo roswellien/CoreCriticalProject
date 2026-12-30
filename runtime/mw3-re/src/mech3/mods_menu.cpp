@@ -18,6 +18,7 @@
 #include "mech3/mission.h"
 #include "mech3/mod_install.h"
 #include "upgrades/mods/campaign_entries.h"
+#include "upgrades/mods/found_worlds.h"
 #include "upgrades/mods/import_folder.h"
 #include "upgrades/mods/screen_fit.h"
 #include "upgrades/mods/mods_delete.h"
@@ -210,6 +211,22 @@ bool& mods_menu_reopen() {
   return on;
 }
 
+namespace {
+// The missions a world's folder has archives for, in number order. A set, because a disk that tells case apart
+// can hold readerm1.zbd and READERM1.zbd, which are one mission. The world's build script is not asked for: one
+// that is only in interp.zbd plays too.
+std::set<int32_t> world_mission_numbers(const std::filesystem::path& world_folder) {
+  std::set<int32_t> numbers;
+  std::error_code folder_error;  // no such folder: no missions
+  for (const auto& entry : std::filesystem::directory_iterator(world_folder, folder_error)) {
+    std::error_code entry_error;
+    if (!entry.is_regular_file(entry_error)) continue;
+    if (const auto number = mission_file_number(entry.path().filename().string())) numbers.insert(*number);
+  }
+  return numbers;
+}
+}  // namespace
+
 std::vector<ModsEditRow> mods_edit_rows(const ModInfo& m) {
   std::vector<ModsEditRow> rows;
   for (const ModCampaign& c : mod_campaigns())
@@ -222,16 +239,7 @@ std::vector<ModsEditRow> mods_edit_rows(const ModInfo& m) {
   if (!rows.empty()) return rows;
   namespace fs = std::filesystem;
   for (const std::string& w : m.worlds) {
-    std::error_code ec;
-    std::vector<int32_t> found;
-    for (const auto& f : fs::directory_iterator(fs::path(m.path) / "zbd" / w, ec)) {
-      const std::string n = f.path().filename().string();
-      int32_t k = 0;
-      char tail[8] = {};
-      if (std::sscanf(n.c_str(), "readerm%d%7s", &k, tail) == 2 && std::string(tail) == ".zbd" && k > 0) found.push_back(k);
-    }
-    std::sort(found.begin(), found.end());
-    for (int32_t k : found) rows.push_back({w, k});
+    for (int32_t number : world_mission_numbers(fs::path(m.path) / "zbd" / w)) rows.push_back({w, number});
   }
   return rows;
 }
@@ -240,16 +248,7 @@ std::vector<ModsEditRow> mods_test_rows(const ModInfo& m, const std::string& ins
   std::vector<ModsEditRow> rows = mods_edit_rows(m);
   namespace fs = std::filesystem;
   for (int32_t w = 0; w < 9; ++w) {  // the game's nine worlds (0x00484c50); a mod's come after
-    std::error_code ec;
-    std::vector<int32_t> found;
-    for (const auto& f : fs::directory_iterator(fs::path(install) / "zbd" / mission_dir(w), ec)) {
-      const std::string n = f.path().filename().string();
-      int32_t k = 0;
-      char tail[8] = {};
-      if (std::sscanf(n.c_str(), "readerm%d%7s", &k, tail) == 2 && std::string(tail) == ".zbd" && k > 0) found.push_back(k);
-    }
-    std::sort(found.begin(), found.end());
-    for (int32_t k : found) {
+    for (int32_t k : world_mission_numbers(fs::path(install) / "zbd" / mission_dir(w))) {
       bool seen = false;
       for (const ModsEditRow& r : rows) seen = seen || (crt::msvc_stricmp(r.world.c_str(), mission_dir(w)) == 0 && r.number == k);
       if (!seen) rows.push_back({mission_dir(w), k});
@@ -291,7 +290,7 @@ void target_buffers(Engine& e) {
   const Handle r = e.video_buffer_d90();
   e.render_set_target2(e.video_target(), r, b, a);
 }
-// Ours (Owen, 2026-11-09): the pilot screen's lines (pilot_bg_lines, 619x445)
+// Ours (2026-11-09): the pilot screen's lines (pilot_bg_lines, 619x445)
 // with the pilots' box of six bars (24,113 to 256,437) taken out and a copy
 // of its right box (the games' plain one, 378,33, 241x210) put in its place,
 // the CAMPAIGNS list's box lined up with MODS'. The same size and place, so
@@ -968,7 +967,7 @@ void ModsScreen::report() {
   std::printf("mw3: mods: report on %s: %zu lines\n", folder.c_str(), lines.size());
 }
 
-// MISSIONS (ours, Owen 2026-11-11; modding.md, The MODS screen): the chosen campaign's missions in the left
+// MISSIONS (ours, 2026-11-11; modding.md, The MODS screen): the chosen campaign's missions in the left
 // box (a mod's own first, then the campaign's, then the game's); PLAY starts the one chosen in play, where
 // the pause's switch or Shift+F12 opens the editor (it replaces TEST and EDITOR). BACK: the tables again.
 void ModsScreen::missions() {
@@ -1160,7 +1159,7 @@ void ModsScreen::add_mod(const std::string& path) {
   // A whole modded game folder: what differs from the player's install becomes the mod (upgrades/mods/import_folder.h).
   std::string took;
   // A file inside a folder mod stands for the folder (import_folder.h, import_pick_root).
-  // "Which game is it for?" when nothing in the mod says: the game's own box (W16, Owen, 2026-11-12: no
+  // "Which game is it for?" when nothing in the mod says: the game's own box (W16, 2026-11-12: no
   // system dialogs outside the editor): YES MechWarrior 3, NO Pirate's Moon, CANCEL not added.
   std::function<int(const std::string&)> ask = mods_menu_platform().ask_game;
   if (!ask)
@@ -1171,7 +1170,7 @@ void ModsScreen::add_mod(const std::string& path) {
       return r == 6 ? 1 : r == 7 ? 2 : 0;
     };
   const ModAddDone d = import_folder_run(mods_menu_write_dir(), import_pick_root(path), mods_menu_install(), ask, nullptr, &took);
-  if (d.other_game) {  // W15 (Owen, 2026-11-12): the other game's mod, put in its mods (or not), said in the game's own box
+  if (d.other_game) {  // W15 (2026-11-12): the other game's mod, put in its mods (or not), said in the game's own box
     std::printf("mw3: mods: %s\n", d.message.c_str());
     engine().message_box_words(0, "Add a mod", d.message);
     tell(d.ok ? "Added to the other game's mods." : "Not added.");

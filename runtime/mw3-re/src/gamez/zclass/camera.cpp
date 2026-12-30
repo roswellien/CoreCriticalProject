@@ -639,6 +639,8 @@ int32_t render_lod(Node* node, int32_t mode) {
       const float t = (d->get<float>(0xc) - d->get<float>(0x4c)) * distance_scale_squared;
       const float far_squared = d->get<float>(0xc) * distance_scale_squared;
       const float d2 = g_walk.lod[g_walk.lod_level].d2;
+      // Capability is unsafe even when this LoD currently selects factor zero.
+      if (zmod::draw_state().static_world_walk) node->temporal_static_scenery = false;
       g_walk.morph = 1;
       g_walk.morph_factor = t < d2 ? (d2 - t) / (far_squared - t) : 0.0f;
     }
@@ -665,7 +667,11 @@ int32_t render_lod(Node* node, int32_t mode) {
         g_walk.overlay = 1;
         zmod::set_overlay(1);
       }
+      const bool previous_lod_static = zmod::draw_state().static_world_walk;
+      if ((scaled || g_walk.morph) && previous_lod_static)
+        zmod::draw_state().static_world_walk = false;
       for (int32_t i = 0; i < node->child_count(); ++i) render_node(node->children[i], node->child_count());
+      if (previous_lod_static) zmod::draw_state().static_world_walk = true;
       if (scaled) zmth::pop();
       if (faded) pop_opacity();
       if (caster) zmod::set_shadows(saved);
@@ -1169,7 +1175,7 @@ int camera_matrices(Node* node, Camera* d, const float* offset) {
   if (interp::photo_drawing())
       return 0; // Ours (#781): keep sound listener history frozen.
   if (!(d->get<uint32_t>(0x10) & 1)) return 0;
-  if (frames().frame < g_walk.listener_frame) return 0;
+  if (draw_frame() < g_walk.listener_frame) return 0;  // ours (BT-47): the flips under the fixed clock
   float v[3] = {0, 0, 0};
   const float dt = ztimer::state().dt;
   const float* p = d->floats(0x68);
@@ -1183,7 +1189,7 @@ int camera_matrices(Node* node, Camera* d, const float* offset) {
   }
   std::memcpy(g_walk.listener_last, p, 12);
   if (g_hooks.listener) g_hooks.listener(g_hooks.ctx, d->floats(0x44), v);
-  g_walk.listener_frame = frames().frame + 1;
+  g_walk.listener_frame = draw_frame() + 1;
   return 0;
 }
 
@@ -1262,6 +1268,27 @@ void render_node(Node* node, int32_t siblings) {
   if ((nu(node, 0x2c) & 0x20) && g_walk.pre) g_walk.pre(node);
   const bool horizon = !zvid::draw_state().native_sky && is_walk_sky_node(node);
   const bool previous_sky = horizon && zvid::set_native_sky(true);
+  const bool previous_static = zmod::draw_state().static_world_walk;
+  // A morph-capable model is unknown even at factor zero: returning to zero
+  // does not supply its previous deformation. Retire transient actions/types
+  // permanently too, rather than accidentally re-admitting them one frame
+  // after motion stops. The off path never reads these model fields.
+  if (previous_static && node->temporal_static_scenery &&
+      (horizon || node->action != nullptr ||
+       (node->cls() != 5 && node->cls() != 6 && node->cls() != 11) ||
+       (node->model && (node->model->count(0) != 0 ||
+                        node->model->count(0x1c) != 0 ||
+                        (node->model->header[8] & 8U) != 0 ||
+                        node->model->count(0x20) != 0))))
+    node->temporal_static_scenery = false;
+  // Only unmutated authored ZBD partition subtrees (classes 5/6/11) stay
+  // static. Clearing on any non-static, moved, runtime-linked, animated, or
+  // horizon ancestor automatically invalidates all descendants. When temporal
+  // inputs are off, previous_static is already false so this short-circuits.
+  if (previous_static &&
+      (horizon || !node->temporal_static_scenery || node->action != nullptr ||
+       (node->cls() != 5 && node->cls() != 6 && node->cls() != 11)))
+    zmod::draw_state().static_world_walk = false;
   switch (node->cls()) {
     case 1: render_camera(node, siblings); break;
     case 5: render_object3d(node, siblings); break;
@@ -1273,6 +1300,7 @@ void render_node(Node* node, int32_t siblings) {
     case 11: render_switch(node, siblings); break;
     default: std::fprintf(stderr, "Unrecognized node rendering type: %s\n", node->name()); break;
   }
+  if (previous_static) zmod::draw_state().static_world_walk = true;
   if (horizon) zvid::set_native_sky(previous_sky);
   if ((nu(node, 0x2c) & 0x40) && g_walk.post) g_walk.post(node);
 }
@@ -1491,7 +1519,23 @@ int render_cells(Node* world, Node* camera_node, Camera* cam) {
           if (p.nodes[i]->flags() & 0x8000) render_node(p.nodes[i], count);
         continue;
       }
-      for (int32_t i = 0; i < count; ++i) render_node(p.nodes[i], count);
+      {
+        auto* renderer = zvid::render3d();
+        const bool track_static =
+            renderer && renderer->wants_drawn_camera() && !interp::photo_drawing();
+        struct StaticWorldWalkScope {
+          bool active;
+          bool previous;
+          explicit StaticWorldWalkScope(bool enable)
+              : active(enable), previous(zmod::draw_state().static_world_walk) {
+            if (active) zmod::draw_state().static_world_walk = true;
+          }
+          ~StaticWorldWalkScope() {
+            if (active) zmod::draw_state().static_world_walk = previous;
+          }
+        } static_scope(track_static);
+        for (int32_t i = 0; i < count; ++i) render_node(p.nodes[i], count);
+      }
       // Fade entries (0x44 each; none in the files): node, matrix, near and
       // far on the squared distance (0x0051dfa0 returns it squared), factor.
       const int32_t fades = p.get<int32_t>(0x40);
@@ -1746,6 +1790,8 @@ namespace {
 // The cameras render_world drew since rendered_cameras() was last emptied,
 // in the order first drawn (#485: camera_prepare's).
 std::vector<Node*> g_rendered_cameras;
+// Ours (#997): the camera whose puffer step is running (puffer_step_camera).
+Node* g_puffer_step_camera = nullptr;
 
 // Part of 0x004f7030: the zones the scene walk starts from. The camera's own
 // list (+0x1e4) while it has one set (+0x1e0, zone mode 1), else the ground's
@@ -1795,6 +1841,8 @@ void camera_prepare(Node* camera_node) {
 // Mech3.exe 1.2 @ 0x004f7030 (ECX camera node, EDX: after the flush, 0x005a67c0).
 // The Direct3D frame's 3D part: LoD scale, lights, camera, horizon,
 // viewport, zones, then the scene walk between BeginScene and EndScene.
+Node* puffer_step_camera() { return g_puffer_step_camera; }
+
 int render_world(Node* camera_node, int32_t after) {
   if (skip_camera_with_empty_window(camera_node)) return 0;
   // Ours (#781): a frozen photo frame does not add to the rendered-camera list.
@@ -1826,6 +1874,20 @@ int render_world(Node* camera_node, int32_t after) {
   horizon_follow();
   zmod::set_camera(g_walk.camera);
   producer_view.begin_emission();
+  if (auto* renderer = zvid::render3d(); renderer && renderer->wants_drawn_camera()) {
+    // This is the world walk's effective camera, after native/aspect/zoom
+    // setup and before restore can replace the blended state. Subtree/MFD,
+    // cockpit and batch draws deliberately have no camera-history hook.
+    platform::DrawnCamera captured;
+    captured.view = zvid::capture_producer_view();
+    captured.context = reinterpret_cast<std::uintptr_t>(world);
+    captured.node = reinterpret_cast<std::uintptr_t>(camera_node);
+    captured.data = reinterpret_cast<std::uintptr_t>(cam);
+    captured.window = reinterpret_cast<std::uintptr_t>(cam->nodes[1]);
+    std::memcpy(captured.inverse.data(), zmth::view().view.m, sizeof(zmth::view().view.m));
+    captured.cut_epoch = interp::camera_history_epoch(camera_node);
+    renderer->capture_drawn_camera(captured);
+  }
   zmod::world_update_lights(world);
   if (g_hooks.world_sounds && !interp::photo_drawing()) g_hooks.world_sounds(g_hooks.ctx, world);
   if (zmod::shadows_on()) {
@@ -1843,7 +1905,14 @@ int render_world(Node* camera_node, int32_t after) {
     const WalkSkyScope sky_scope(g_walk.camera);
     render_scene(world, camera_node, g_walk.camera);
   }
-  if (g_hooks.puffers) g_hooks.puffers(g_hooks.ctx);
+  if (g_hooks.puffers) {
+    struct RestoreCamera {
+      Node* previous;
+      ~RestoreCamera() { g_puffer_step_camera = previous; }
+    } restore_camera{g_puffer_step_camera};
+    g_puffer_step_camera = camera_node;
+    g_hooks.puffers(g_hooks.ctx);
+  }
   const int32_t end_flare = zrndr::flare_count();
   producer_view.end_emission();
   zmth::pop();
@@ -1940,5 +2009,68 @@ void shadow_lod(Node* node) {
   shadow_model_morphed(node);
   shadow_children(node);
 }
+
+// The script engine's camera commands and getters (docs/interp.md, The commands the shipped scripts never use):
+// ported for preservation, the engine's entries left null.
+
+// Mech3.exe 1.2 @ 0x004f32a0 (ECX on, stack the distance): the walk's dynamic LoD and its frame time to hold, 1 over
+// the distance (0: 0.04).
+void camera_set_dynamic_lod(int32_t on, float distance) {
+  SceneWalk& w = scene_walk();
+  w.lod_target = distance == 0.0f ? 0.04f : 1.0f / distance;
+  w.lod_dynamic = on;
+}
+
+// Mech3.exe 1.2 @ 0x004f3550 (ECX on)
+int camera_set_object_hse_test(int32_t on) {
+  scene_walk().hidden_surface = on;
+  return 0;
+}
+
+// Mech3.exe 1.2 @ 0x004f39d0: the place set (+0x14), or with +0x10 bit 1 the world one (+0xa4).
+int camera_get_translate(Node* node, float* x, float* y, float* z) {
+  if (int r = check_class(node, 1, kFile, 0x562)) return r;
+  Camera* c = cam_of(node);
+  const float* p = c->floats((c->get<uint32_t>(0x10) & 2) ? 0xa4 : 0x14);
+  *x = p[0], *y = p[1], *z = p[2];
+  return 0;
+}
+
+// Mech3.exe 1.2 @ 0x004f3b00
+int camera_get_clip(Node* node, float* near_clip, float* far_clip) {
+  if (int r = check_class(node, 1, kFile, 0x5f0)) return r;
+  Camera* c = cam_of(node);
+  *near_clip = c->get<float>(0xb0), *far_clip = c->get<float>(0xb4);
+  return 0;
+}
+
+// Mech3.exe 1.2 @ 0x004f3d00: camera_set_fov's two factors (+0xd8, +0xdc).
+int camera_get_fov(Node* node, float* h, float* v) {
+  if (int r = check_class(node, 1, kFile, 0x64f)) return r;
+  Camera* c = cam_of(node);
+  *h = c->get<float>(0xd8), *v = c->get<float>(0xdc);
+  return 0;
+}
+
+// Mech3.exe 1.2 @ 0x004f3f70: camera_set_lod_scale's factor (+0xd0).
+int camera_get_lod_scale(Node* node, float* f) {
+  if (int r = check_class(node, 1, kFile, 0x6ca)) return r;
+  *f = cam_of(node)->get<float>(0xd0);
+  return 0;
+}
+
+// Mech3.exe 1.2 @ 0x004f6c70 (ECX out): the walk's zone list as drawn (0x0060bb98) for the developer lines
+// (0x0040fb82's); ported for preservation.
+int camera_walk_zone(uint32_t* out) {
+  *out = scene_walk().zone;
+  return 0;
+}
+
+int32_t& camera_unread_word() {
+  static int32_t word = 0;  // 0x005ea53c
+  return word;
+}
+// Mech3.exe 1.2 @ 0x004f3540
+void camera_set_unread_word(int32_t v) { camera_unread_word() = v; }
 
 }  // namespace zcls

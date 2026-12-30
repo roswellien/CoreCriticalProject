@@ -988,7 +988,7 @@ the Owens in mode 2 and fires: the hits wear a torso section's internal to
 intact. Headless runs load no 2D images, so the test gives the silhouette
 set distinct stand-ins first.
 
-**What it shows** (Owen's playtest, 2026-10-29: "only the left arm
+**What it shows** (the playtest, 2026-10-29: "only the left arm
 outlined (or the right one)"). Each part is an outline over the
 background's translucent fill (`dmg_bg_blue`, an alpha image of 0x001f;
 red or green for TARGET's enemy or neutral): blue at full health, green
@@ -1002,7 +1002,7 @@ colours differ and showed. Fixed in the cover, not here: an opaque write
 ends a pixel's record. mw3sdltests
 `sdl_host_damage_diagram_shows_every_part` draws the view with the shipped
 images at every band for each part and checks every outline texel opaque;
-with the cover unfixed it shows Owen's picture (seven parts with 0 texels
+with the cover unfixed it shows the picture (seven parts with 0 texels
 at full health). Shots: c1m1, `--tap 0x20@800` (all blue at frame 900);
 with `--vehicle-ahead 40 --vehicle-hold` the vehicle's hits turn the left
 arm and leg green by frame 2400.
@@ -1204,9 +1204,9 @@ writer in the exe:
 |---|---|---|
 | 0x480df0, 0x490480, 0x490ab0 | all 25 cleared (vt+0x7c with "") | yes, at the Core state's start and the mission's load and cleanup |
 | 0x4a2ef0 | lines 1-4: a vehicle's developer readout (vehicles.md, The debug readout) | only with a vehicle as the view's target (its vt+0xe0); the player's view targets the player's mech |
-| 0x4a56b0 | the stealth object's readout (BASIC / FLY ...) | only with the stealth object as the target: not in the release (vehicles.md, The stealth object) |
-| 0x4a33f0 | all 25 cleared, then a listing of the mechs ([0x73655c]) | only from the app key handler's command 0x89 |
-| 0x40fb50 | mode 0 clears all, 1 arms ([0x603f8c] = 1), 2 (each frame, from 0x40fac0) picks a line under the cursor | modes 0 and 1 only from command 0x83; so mode 2 never acts |
+| 0x4a56b0 | the stealth object's readout (BASIC / FLY ...) | only with the stealth object as the target and its overlay active: the game editor's view (vehicles.md, The stealth object) |
+| 0x4a33f0 | all 25 cleared, then the view onto the next mech of zEntity's list ([0x73655c]) | only from the app key handler's command 0x89 |
+| 0x40fb50 | mode 0 clears all, 1 arms ([0x603f8c] = 1), 2 (each frame, from 0x40fac0) writes the readout into the first lines (below, The port) | modes 0 and 1 only from command 0x83; so mode 2 never acts |
 | 0x43c820 | the HUD's debug overlays (lines 6.., section 11) | only while the debug text [0x5fc378] shows: command 0x82 |
 | 0x40e4b0 | the lines drawn and hit-tested by the mouse (hover colour 0xff00) | its hit test needs [0x5fc314], set by 0x40e430 and cleared by 0x40e7d0, only from the same key handler |
 
@@ -1232,11 +1232,11 @@ command 0x82 toggles it, so it is never seen in the release.
 [0x5fc378], a tick of the debug text's layer 0x5fc838, the message panel's
 update (vt+0x24), the pocket commander 0x46a410, and a tick of 0x731ac0, the
 text console layer of the interp's debug console (twod.md). The program
-runs it as one call (`GameEngine::hud_update`): the view target's frame,
-the message panel and the pocket commander; the developer pieces are left
-out. With the fixed step (#485, fixed-step.md) the view target's frame leaves
-out its missile lock and its arms' aim (`hud_step`), which run once per
-1/30 s step instead.
+runs it as one call (`GameEngine::hud_update`), the developer pieces with
+it since S5 (2026-11-14): none of them shows anything until a debug command
+turns it on (keybindings.md, The debug commands). With the fixed step (#485,
+fixed-step.md) the view target's frame leaves out its missile lock and its
+arms' aim (`hud_step`), which run once per 1/30 s step instead.
 
 **0x5a6790 / 0x5a67c0 are not the HUD's**: both take the object at
 [0x736328], the manager the mission's weather is added to (0x59fbe0;
@@ -1248,6 +1248,51 @@ program `create_snow`, `create_rain` and `weather_add` (app_mission.cpp)
 were empty, so no weather was made: c3, c4 and t1 set
 RAIN and c4b missions 4 and 6 SNOW in world.zrd. Both are ported since item
 19 (`weather.md`).
+
+**The port** (2026-11-14, `mech3/dev_text`, for preservation; since S5 run
+each frame as 0x40fac0 runs them, and the debug commands 0x82 / 0x83 toggle
+them, which no key reaches; the program draws none of it). The rows (`DevLines`, 0x0040ff40; each a
+`DevText` in mech_string, 0x0040e840), the frame rate (`FpsText`, 0x0040f150
+and its update 0x0040f1f0, reading the game through `DevTextHooks`), the
+empty layer [0x5fc338], their set-up and reset (0x0040f7f0, 0x0040f870; the mission load's ECX and
+EDX, 0x0040d750 and 0x0040d7b0, go through both untouched to the message
+panel's place 0x0040f330), the
+layers on and off (0x0040f890 / 0x0040f8b0), the readout (0x0040fb50: in
+mode 2 the camera's last zones, the node, model and material counts, the
+weapon pool and the texture memory, its kilobytes kept as doubles as the
+x87 keeps them), the timing marks 0x0040fef0 (off in the data, [0x005e14f0]
+= 0; each would put a briefing line and its progress, every table value 0)
+and the HUD frame's two debug texts (the zones "[ 3 7 ]" 0x0043cb10, the
+motion state's name 0x0043cc00). Test: `test_dev_text.py` against the exe
+(the names, 26 zone lists, 60 readouts on the exe's own set_text, show and
+hide, 1,101 frames of the frame rate in both of its formats).
+
+### HD text shadows one output pixel from the text (issue #962)
+
+A shadowed font (fonts.zrd `shadow`, the gauge labels' `gauge_shadow`) draws
+its text twice through `FontText::render`: first the shadow, one native pixel
+off (normally down and right), then the text itself. The HD text renderer
+(`SdlTwodHost::hud_text_image`) used to scale that offset along with the text,
+so at 1280x960 the shadow sat two output pixels away and more at higher
+resolutions. Against the thinner HD strokes it read as a dark ghost copy
+rather than an outline.
+
+`hud_text_image` now pairs each shadow line with its text line and draws the
+shadow with the text line's geometry (position, opaque background cells and
+clip) moved one output pixel in the original direction. A shadow line is an
+earlier recorded line with the same string, font and background mode, another
+colour, an offset of at most one native pixel each way, and a clip that moved
+by the same offset (`render` shifts the whole rect). Its partner is the nearest
+later such line, because multi-line text draws all its shadow lines first. A
+line takes part in at most one pair, so a label repainted without clearing
+(shadow, text, shadow, text) never treats a text line as a shadow. A row tint
+is looked up on the native row the shadow was really drawn on. The 640x480
+canvas, the Original HUD and unpaired text are unchanged.
+
+`mw3hud_checks --fonts DIR` checks, at density 3: down-right and up-left
+shadows exactly one output pixel from the text, the text where it would be
+drawn alone, a clip tight against the glyphs, two-line text, and a repaint
+without clearing.
 
 ## 21. The static (0x0043cd20, hud-plan item 6b)
 
@@ -1342,7 +1387,7 @@ turned to the centroid (0x00523ac0, 0x004f36b0); then, with the mech's
 see-through flag (object3d flag 2, 0x004fbb90) and an attached cockpit model
 (MechData +0x228's node under the torso's) off, the mech's node drawn alone
 (0x004428b0) between its vt+0x68(1) and (0). Mode 1 shows the player's own
-mech from the front, as Owen describes; mode 2 is the damage diagram, mode
+mech from the front, as remembered; mode 2 is the damage diagram, mode
 3 the armour bars (section 16).
 
 **TARGET's view of its target (hud-plan 6c3).** 0x00441410 in mode 1
@@ -1366,7 +1411,7 @@ mode 1 shows any target that is not hidden (vt+0xa8), so turrets as well
 as mechs and vehicles; targets.zrd's objects answer vt+0xa8 and show mode
 0. The program read every target's node as a mech's (`Mech::node`). A
 turret's `self` and `node` are 32-bit handles, so that read took the two
-handles for a pointer, and `render_subtree` crashed on it (Owen's Windows
+handles for a pointer, and `render_subtree` crashed on it (the Windows
 playtest, 2026-10-29: `Node::parent_count`). `object_node` now takes the
 node by class (`hud_object_node`, the sensors' lookup). A removed object
 resolves to null through its handle, and a dead mech keeps its node as
@@ -1718,3 +1763,43 @@ line fidelity, off-clip/empty-core rejection, joined polylines and per-segment
 fallback, stroke/pixel mixing, frame budget decline/reset, FP state
 preservation, and CPU canvas/coverage identity; live rendering and
 output-resolution captures need separate validation.
+
+## 29. Panel static as a GPU overlay (issue #957)
+
+Damage and heat raise the HUD's panel static: heat from 0.8 through
+`heat_haze` -> `Hud::raise_static` (between the 0.7 warning beep and the 0.95
+voiced shutdown warning), and low torso or head internal structure through
+`Hud::static_tick`. `zrndr::static_fill` paints the noise into the target,
+MFD, weapons and equipment panel rectangles. It used to report each painted
+pixel as an unknown CPU write, so the GPU HUD dropped the frame's drawing and
+showed the whole 640x480 canvas: all HD text, strokes, artwork and the reticle
+went blocky while the static showed.
+
+`static_fill` now records which pixels it painted, in a mask for a rectangle
+wholly inside the target, and offers it once through
+`DrawObserver::static_overlay`. Its loops, random calls, table reads and writes
+are unchanged, and nothing is recorded when no observer is set (Original HUD,
+headless runs). `GpuHud` draws the painted pixels as one nearest-sampled
+overlay at the rectangle, transparent elsewhere, so the HD panel shows through
+untouched pixels. Each painted pixel follows the coverage plane's rule
+(`cover_blend`):
+
+- It still holds the colour an earlier blend recorded there. The canvas would
+  show that one blend, which the frame's GPU list has already drawn, so the
+  overlay leaves the pixel transparent instead of blending it a second time.
+- It is the layer key (`0xf81f` without a plane). The canvas would erase it to
+  the world, which an overlay drawn on top cannot do, so the whole static
+  declines.
+- Any other colour is opaque.
+
+Every overlay texel is therefore fully opaque or fully transparent. Each
+static texture is used for one frame and released when the next frame begins,
+so it never fills the long-lived artwork cache.
+
+The overlay declines, and the old single `damage static` write and fallback
+apply, for another target, an RGB555 target, bad geometry, a key-colour pixel,
+an exhausted resolved-region budget, a frame already on the CPU canvas, menu
+frames or the menu-coverage observation. A rectangle not wholly inside the
+target keeps the per-pixel notification. The radar's noisy rings and lines
+(`circle16_noisy`, `line16_noisy`) keep their pixel path, because the scatter
+is the effect.

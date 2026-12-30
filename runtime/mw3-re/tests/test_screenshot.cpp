@@ -60,7 +60,10 @@ struct ScreenshotRenderer : sdlfe::FrameRenderer {
   void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
   void capture_next(const char*) override {}
   void flush() override { ++flushes; }
-  void viewport(int*, int*, int*, int*) const override {}
+  bool viewport(int* x, int* y, int* width, int* height) const override {
+    *x = *y = 0; *width = 3; *height = 2;
+    return true;
+  }
   void set_shape(const sdlfe::FrameShape*) override {}
   void present() override {
     capture_png_frame();

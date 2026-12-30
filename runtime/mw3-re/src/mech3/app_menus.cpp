@@ -28,6 +28,7 @@
 #include "mech3/app_states.h"
 #include "mech3/briefing.h"
 #include "mech3/debriefing.h"
+#include "mech3/dedicated_drive.h"
 #include "mech3/lab_screen.h"
 #include "mech3/mech_objective.h"
 #include "mech3/mech_reader.h"
@@ -243,7 +244,7 @@ const std::vector<ScreenGroups>& screen_groups() {
       // The briefing: one block, the map in the middle, its sides from its
       // terrain, past the grid's labels and the north arrow at its edges.
       {0x405230, {}, {}, 40},
-      // The debriefing: one block (Owen, 2026-11-06: the columns kept together,
+      // The debriefing: one block (2026-11-06: the columns kept together,
       // the extra width open at the sides); its dark circuit board's sides
       // barely dimmed (dimmed as the others, black).
       {0x47b430, {}, {}, 0, 256, 160},
@@ -1115,6 +1116,7 @@ bool GameEngine::missions_loaded() { return missions().finished(); }
 // The launch 0x00491150 ends by emptying the missions object's +0xc0 store
 // (mission_launch.cpp walks it through memory); here the ported store.
 bool GameEngine::mission_launch() {
+  if (mission_renderer_refused_) return false;
   zrndr::set_menu_background_source(nullptr);
   const bool ok = launch_player();
   if (ok) mission_salvage().clear();
@@ -1437,7 +1439,9 @@ std::string GameEngine::message_format_isi(int32_t id, int32_t a, const char* s,
 }
 void GameEngine::mission_cleanup(int32_t unload) {
   zrndr::set_menu_background_source(nullptr);
+  dedicated_drive_end();  // ours (#1151): its mechs go while the mission is still there
   missions().cleanup(unload != 0);
+  clear_mission_admission(unload != 0);
 }
 void GameEngine::replace_state(int32_t n) { app().replace(app().state(n), 0); }
 
@@ -1515,6 +1519,7 @@ void GameEngine::network_set(int32_t on) {
   }
   if (!network_on_) return;
   app().byte_at(0x1b2) = 1;
+  dedicated_drive_end();  // ours (#1151)
   net_end();
   znet::off(0xc, network_error_shown);  // 0x00587b20
   znet::shutdown();
@@ -1588,6 +1593,11 @@ void GameEngine::multiplayer_resume(Handle screen) {
   } else {
     Engine::multiplayer_resume(screen);
   }
+}
+
+// Ours: the pause screen's sounds back (PauseState::escape's FIX (bug)).
+void GameEngine::pause_restore_sounds(Handle screen) {
+  if (auto* p = dynamic_cast<PauseScreen*>(screen_of(screen))) p->restore_sounds();
 }
 
 }  // namespace mech3

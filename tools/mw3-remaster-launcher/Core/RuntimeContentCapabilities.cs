@@ -11,6 +11,7 @@ public static class RuntimeContentCapabilities
         ["prepared-cinematic-v1"] = "cinematic-replacements",
         ["prepared-native-v1"] = "prepared-mechs",
         ["prepared-environment-v1"] = "environment-resources",
+        ["prepared-scenery-v1"] = "scenery-replacements",
         ["prepared-music-v1"] = "soundtrack",
         [SkinPack.Profile] = "additional-mech-skins",
         [ChassisPack.Profile] = "additional-mech-chassis"

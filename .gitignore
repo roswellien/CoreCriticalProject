@@ -25,6 +25,10 @@
 *.msi
 *.img
 *.wav
+# mech3-re's own launcher menu sounds (generated for that project, not MW3 media;
+# see runtime/mw3-re/assets/launcher/README.md). Pending the maintainer's OK in issue 766's PR.
+!runtime/mw3-re/assets/launcher/click.wav
+!runtime/mw3-re/assets/launcher/hover.wav
 *.mp3
 *.avi
 *.mpg
@@ -36,6 +40,8 @@
 *.res
 *.zbd
 *.zrd
+# mw3-re's authored controls fixture (tests/data/controls/make_fixture.cpp writes it), not game data.
+!runtime/mw3-re/tests/data/controls/keys/pre-bt167.zrd
 # Local credentials and signing keys; example configuration can be reviewed.
 .env
 .env.*

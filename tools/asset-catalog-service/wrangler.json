@@ -4,10 +4,19 @@
   "compatibility_date": "2026-11-26",
   "workers_dev": true,
   "preview_urls": false,
+  "routes": [
+    {
+      "pattern": "playtest.corecritical.dev/*",
+      "zone_name": "corecritical.dev"
+    }
+  ],
+  "build": {
+    "command": "python mech_release.py"
+  },
   "assets": {
     "directory": "./assets",
     "binding": "ASSETS",
-    "run_worker_first": ["/packs", "/packs/*"]
+    "run_worker_first": true
   },
   "r2_buckets": [
     {

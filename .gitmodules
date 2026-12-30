@@ -1,0 +1,3 @@
+[submodule "runtime/mw3-re/extern/re-kit"]
+	path = runtime/mw3-re/extern/re-kit
+	url = https://github.com/telltaleatheist/re-kit.git

@@ -13,11 +13,12 @@ enum class SkySource : unsigned {
   Twilight = 3,
   ClearNight = 4,
   Interior = 5,
-  DustHaze = 6
+  DustHaze = 6,
+  CloudyNight = 7
 };
 
 inline bool sealed_mission(std::string_view id) noexcept {
-  return id == "c2m2" || id == "c2m4" || id == "c3m5";
+  return id == "c2m2" || id == "c2m4";
 }
 
 inline bool sealed_mission(const char *id) noexcept {
@@ -37,8 +38,11 @@ inline SkySource mission_sky_source(std::string_view id,
       id == "c3m4" || id == "c4m3" || id == "c4m4" || id == "c4m5") {
     return SkySource::Twilight;
   }
-  if (id == "c3m6") {
+  if (id == "c3m5") {
     return SkySource::ClearNight;
+  }
+  if (id == "c3m6") {
+    return SkySource::CloudyNight;
   }
   if (id == "c2m3") {
     return SkySource::DustHaze;

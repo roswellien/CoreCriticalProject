@@ -403,6 +403,16 @@ differ:
 - mech3ax fakes a material count of 4096 when checking polygon indices; the
   exe does no check. In the file indices run 0..441 of 442.
 
+## Writing the materials (ported for preservation, S14)
+
+The library has a writer for its "materials" entry, which nothing calls (mechlib.zbd is only read):
+0x4fc990 adds the entry to the library's archive when it has materials, 0x4fcca0 writes the count and each
+material, and 0x4fc4d0 one material's 0x28 bytes and, when it has a texture, the texture's name. A material
+read and not yet resolved writes the bytes it came from (their texture word cleared by the reader, so no name
+follows); a resolved one's first word is the world material it became, so the exe writes that material's
+record and its texture's name. Ported (`mechlib_write_materials`, `write_materials`, `write_material`) with
+the texture word written as 1 rather than an address (fixes.md); `test_s14_misc.py` against the exe.
+
 ## Discoveries
 
 - `lab.flt` is never loaded: every name the exe builds starts with `mech_`
@@ -424,6 +434,28 @@ differ:
 - 0x4fc8f0's second and third arguments are unused (both callers pass 0, 0).
 - 0x518c60 writes `\0` over the texture name's last `.` while it looks the
   texture up, then puts it back.
+
+## 3D printing (`mw3stl`, 2026-11-26)
+
+`tools/viewer/mw3stl.cpp` (ours, a development tool beside `mw3view`) writes each of the 19 mechs of the player's own
+`mechlib.zbd` as a binary STL, posed through the viewer's scene code (`viewer::Mech::parts`). The stance: the
+mech's `_walk` (48 samples) with both feet levelled (each foot turned to its rest-pose world rotation under its
+parent, the toes at rest), at the frame scoring the widest stride against the soles' height difference (20 to 1,
+over 0.15 m ruled out; under 0.8 mm at 1:100 on every mech), the `torso` turned
+25 degrees about its pivot, each arm (`larm`, `rarm`) pitched until its barrel line (a `firepoint`'s parent to the
+firepoint) rises 3 degrees. Then for printing: each part's open boundary loops closed with a fan (every mech has
+50-158 open edges, the faces the game never drew), flag 0x100's single-sided panels made 0.8 mm slabs (Orion,
+Owens), groups of parts that touch nothing else strutted to the body (the Vulture's gun pods hang free), and a
+bevelled hex base under the feet. 1:100 by default, millimetres, Z up, facing -Y. `--stats` lists the open edges,
+panels and sizes; `--frames <mech> <motion>` the soles through a motion. The feet: `lfoot`/`rfoot` and their toes,
+or the calf when the foot node has no polygons (the Elemental draws its feet with its calves). `--smooth N` runs N
+levels of Loop subdivision (triangles x4 each) where the game smooths its shading: an edge stays a crease where the
+two polygons' normals (flag 0x200; 171 of the Mad Cat's 237 polygons have them) differ at either end by more than
+about 5 degrees, either polygon has none, or it is not shared by two. Level 3 rounds the Mad Cat's nose, calves and
+barrels and keeps its boxes square (36k triangles). But the game also shades smooth some shapes built square (the
+Sunder's legs, the Mad Cat's faceted canopy): `--sharp D` keeps every edge whose faces meet at more than D degrees
+too. `--smooth 3 --sharp 20` keeps the designed corners and facets and softens only the gentle bends; at 30 the Mad
+Cat's canopy rounds again. One level alone (x4) comes out crumpled, not rounded.
 
 ## Porting order (leaves first)
 
@@ -456,3 +488,68 @@ those of each sine and cosine rounded once from the true value: a float
 `lcalf`: cos 0.855211 is 0x3f27f37b in the file, 0x3f27f37c from macOS's
 `cosf`, 0x3f27f37b from its `__sincosf` and from double). The port's JSON
 reader rounds from double (`cls_mechlib_json.cpp`); docs/modding.md.
+
+## Moving a node (BT-166, 2026-12-21)
+
+What the game does with a node's place in a mech's model, for the weapons page's node mover. Read from the exe; the
+port's names in brackets.
+
+**The record.** A node's place is its Object3d's translation, the last row of its 3x4 matrix (data +0x54, inside the
+matrix at +0x30). mech3ax writes it as `translate`, and as the last row of `original` when that matrix is kept
+because it differs from the one built from the angles; both have to change together. At the first update a node
+without USE_MATRIX has its matrix rebuilt from angles, place and scale (0x4eca00, the Object3d case), so the place is
+what counts. A model's vertices are in its node's frame; a mech part takes its node's matrix and place by pointer
+(0x460190 [part_set_node]).
+
+**What the motions set.** Walking and the other gaits (0x417bbc..0x41818d [Mech::pose_gait]) give the hip a height
+and a turn (its z dropped), each foot a place and a turn, and only turns to the torso (0x418184, a null place), the
+arms and the hands (0x417f1c..0x417fca: vt+0x28/+0x2c with the place argument 0). One-shot actions such as falls
+(0x416fb8..0x417293 [pose_action]) place the hip and the feet and turn the rest (0x460210 with a null place for the
+torso, thighs, calves, arms and hands). The jump pose is the gait's. So:
+- the arms, hands, torso, head, toes and firepoints keep the model's place, and the motions turn them about it;
+- the hip's height and the feet's places come from motion.zbd while the mech moves; their places in the model
+  matter only as below. The hip's height in the model sets how deep the mech crouches (0.7 of it) when the
+  definition gives no crouch_height (0x462130 [Hip::setup]), and the thighs' spacing is read there too.
+
+**Knees.** The leg's lengths are read off the full model once, when the mech is built (0x4637b0 [Leg::setup]): the
+thigh's length is the calf node's place in y and z; the calf's runs from the knee to the foot's place, taken through
+the thigh's and calf's matrices into the calf's frame (y and z again); `hip_x` is the foot's x. Each frame the knee
+is solved so the foot lands where the motion puts it (0x463c90, 0x463e40 [Leg::solve, Leg::reach]). A moved knee
+bends at its new place. A foot the solve can't reach is pulled in along the line to it (the leg straight); a leg much
+longer than the stock folds deeper. Sideways (x) offsets of the calf don't enter the lengths. The foot's place in the
+model sets the calf's length and `hip_x`, so moving a foot does change the walk though the motion places it.
+
+**Firepoints.** At build (0x46cb80 [mech_firepoints]) each firepoint the definition names is found in the full model,
+and its place is the node's own translation, kept with the part that owns the node. When firing, the muzzle is that
+place through the part's node's world matrix (0x4b36e0 [Weapon::aim]). So a firepoint has to stay a direct child of a
+part node (as all stock ones are): under any other node its place would be read in the wrong frame. The low-detail
+model's firepoints are never read.
+
+**The low-detail model.** Past the type's range the mech swaps to `mech_<mech>_1.flt` (0x41e9f0 [lod_switch]); each
+part takes the low model's node of its name with its own place and the full model's turn (0x467290). The leg lengths
+stay the full model's. So a move has to reach the low model too, or the low model's legs are solved with lengths
+that don't fit them. The low models have no toes. `mech_<mech>_hud.flt` is the cockpit's glass and cracks, no part
+of the mech's tree.
+
+**Boxes.** Each node keeps three boxes: its model's (+0x8c), its children's in its frame (+0xa4) and their union
+(+0x74). Loading a mechlib model sets the model without working its box out (0x4fcf20 reads it from the file);
+attaching a model elsewhere does (0x4eb370 -> 0x4ed220). The children's box is worked out again whenever a child's
+matrix changes (0x4ecf70, 0x4ecc00), which for a mech is every frame. A model also keeps a bounding sphere
+(`bbox_mid`, `bbox_diag`). So a move that shifts a model's vertices has to shift its model box and sphere as well;
+the others are rewritten up the chain to match. In every stock model the stored boxes are exactly these rules: a
+model's box is its vertices' extent and `bbox_mid` its middle; a node's children's box is the union of the children's
+own boxes (those not all zero) through their matrices; its own box the union of its model's and its children's (all
+1,127 nodes and 558 models of the 19 mechs, full and low). A foot's sole is put at its box's bottom when it is built
+(0x462590), so a foot's box decides how high it stands.
+
+**Where a mech is hit.** Shots test the models' polygons in their node's frame (0x54cad0), after a box test on the
+node's box (0x4ef570, 0x4f1470); mech nodes don't have INTERSECT_BBOX. The part hit is the part that owns the node
+(0x460050 marks each part's node and everything under it). So a moved node is hit where it is drawn, and as the part
+it belongs to; a pivot-only move, which shifts the vertices back, changes neither. The torso's front/rear split
+(0x460350) is centred on the torso node's own origin; only the size of `torso_polys`' box enters (its half width and
+depth, 0x464290 [Torso::setup]). So moving `torso_polys` doesn't move the split, and a pivot-only move of the torso
+does.
+
+**Multiplayer.** Nothing compares mechlib.zbd between players: the only check is a CRC of the rules block
+(0x46fbd7). Each machine draws and hits mechs with its own mechlib, and the victim's machine decides its own damage
+(network-messages.md). Every player needs the same file.

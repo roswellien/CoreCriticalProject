@@ -77,6 +77,35 @@ def body_of(folder, addr):
     return []
 
 
+ATEXIT = {'mw3': 0x005ac140}  # the CRT's atexit registration the static initializers jump to (push dtor; call)
+
+
+def shape_asm(ins):
+    """For a function with no decomp (found by hand or by the sweep): the trivial shapes read off its instructions,
+    else None (unlabelled: a look is due). A body of code is never called empty for want of a decomp."""
+    if not ins:
+        return None
+    i0 = ins[0]
+    if re.match(r'^ret( 0x[0-9a-f]+)?$', i0):
+        return 'folded', 'empty: does nothing (from the disassembly)'
+    if len(ins) >= 2 and i0.startswith('call 0x') and ins[1].startswith('jmp 0x'):
+        return 'folded', ('a static initializer (from the disassembly: the constructor it calls, then its destructor '
+                          'registered with atexit); the port\'s statics construct and destroy themselves')
+    if re.match(r'^jmp 0x[0-9a-f]+$', i0):
+        return 'folded', 'a thunk: one jump to another function (from the disassembly)'
+    if i0 == 'sub ecx, dword ptr [ecx - 0x4]':
+        return 'folded', ('a virtual-base adjustor thunk (this moved by the vtordisp, then the function it jumps to; '
+                          'from the disassembly)')
+    if len(ins) >= 2 and re.match(r'^ret( 0x[0-9a-f]+)?$', ins[1]):
+        if re.match(r'^lea eax, \[ecx \+ 0x[0-9a-f]+\]$', i0):
+            return 'folded', 'a getter of a member\'s address (from the disassembly)'
+        if re.match(r'^(xor al, al|mov al, 0x[0-9a-f]+|xor eax, eax|mov eax, 0x[0-9a-f]+)$', i0):
+            return 'folded', 'returns a constant (from the disassembly)'
+        if re.match(r'^mov dword ptr \[(ecx \+ 0x[0-9a-f]+|0x[0-9a-f]+)\], 0x[0-9a-f]+$', i0):
+            return 'folded', 'sets a member or a global (from the disassembly)'
+    return None
+
+
 def shape(body):
     """A label for the trivial shapes a port folds into its callers, else None."""
     b = [t for t in body if t not in ('return;',)]
@@ -268,7 +297,9 @@ def write_doc(o, g, rows):
     out = ['# Port audit: the original functions not ported (' + o.game + ')', '',
            'Every game function of the original (below the C runtime) that has no port of its own, labelled from its decomp,',
            'its callers and callees, the port\'s comments and the docs (tools/analysis/port_audit.py; labels with their',
-           'reasons in tools/analysis/port_audit_labels.tsv). Addresses and plain words only.', '',
+           'reasons in tools/analysis/port_audit_labels.tsv). Addresses and plain words only. Besides Ghidra\'s functions,',
+           'the ones it never made that were found by hand (message maps, vtables) or by the sweep of every code pointer in the data '
+           '(tools/analysis/sweep_tables.py) are counted: tools/analysis/port_audit_extra.tsv.', '',
            'Classes: **folded** (into its callers or a ported class: getters, setters, constructors, destructors, thunks,',
            'container code, or covered where the port names it); **replaced** (SDL or the platform layer); **PORT (preserve)**',
            '(debug and dev tools, unused code: to be ported for preservation, not called by the game); **MISSING LOGIC**',
@@ -406,6 +437,8 @@ def main():
     ap.add_argument('--module')
     ap.add_argument('--doc', help='write the audit document (docs/port-audit.md) from the labels')
     ap.add_argument('--labels', help='the labels (default port_audit_labels.tsv, PM: port_audit_labels_pm.tsv)')
+    ap.add_argument('--extra', default=str(ROOT / 'tools' / 'analysis' / 'port_audit_extra.tsv'),
+                    help="functions Ghidra never made (found through a message map or a vtable), by hand")
     ap.add_argument('--mw3-labels', default=str(ROOT / 'tools' / 'analysis' / 'port_audit_labels.tsv'),
                     help="PM: the MW3 labels a same-logic pair takes")
     o = ap.parse_args()
@@ -413,6 +446,17 @@ def main():
         o.labels = str(ROOT / 'tools' / 'analysis' / ('port_audit_labels_pm.tsv' if o.game == 'pm' else 'port_audit_labels.tsv'))
     g = GAMES[o.game]
     f2f = json.load(open(g['f2f']))
+    # The hand-listed functions (port_audit_extra.tsv: game, address, the source file as func2file.json gives it,
+    # how it was found): each joins the list, its size up to the next function's start, counted in instructions.
+    extra = {}
+    if o.extra and Path(o.extra).exists():
+        for line in open(o.extra, errors='replace'):
+            if not line.strip() or line.startswith('#'):
+                continue
+            gm, a, path, *_ = line.rstrip('\n').split('\t')
+            if gm == o.game and a.lower() not in f2f:
+                f2f[f'0x{int(a, 16):x}'] = path
+                extra[int(a, 16)] = 0
     crt = crt_start(f2f, g['crt'])
     every = sorted(int(a, 16) for a in f2f)
     game = [a for a in every if a < crt]
@@ -456,6 +500,25 @@ def main():
         for x in json.load(open(A / 'pm-diff' / 'pairs.json')):
             if 'pm' in x and 'mw3' in x:
                 pairs[int(x['pm'], 16)] = x
+    extra_asm = defaultdict(list)  # a hand-listed function's first instructions, for one Ghidra never decompiled
+    if extra:
+        starts = sorted(every)
+        ins = re.compile(r'^\s*([0-9a-f]+):\s+(?:[0-9a-f]{2} )*\s*([a-z]\S*)\s*([^<]*)')
+        want = {a: starts[bisect.bisect_right(starts, a)] if bisect.bisect_right(starts, a) < len(starts) else a + 0x100
+                for a in extra}
+        lo, hi = min(want), max(want.values())
+        for line in open(g['asm'], errors='replace'):
+            m = ins.match(line)
+            if not m:
+                continue
+            v = int(m.group(1), 16)
+            if v < lo or v >= hi or m.group(2) in ('nop', 'int3'):
+                continue
+            for a, end in want.items():
+                if a <= v < end:
+                    extra[a] += 1
+                    if len(extra_asm[a]) < 12:
+                        extra_asm[a].append(f'{m.group(2)} {m.group(3).strip()}'.strip())
     callers, callees, refs, data_refs = scan_asm(g['asm'], every)
     tables = scan_tables(g['exe'], set(every))
     refs_from = defaultdict(set)
@@ -497,7 +560,7 @@ def main():
         sa = m if m is not None else a
         rows.append(dict(
             addr=f'0x{a:08x}', status=status, module=module_of(path), file=path,
-            lines=decomp_lines(g['decomp'], a),
+            lines=decomp_lines(g['decomp'], a) or extra.get(a, 0),
             named_in=sorted(set(named.get(a, [])))[:6] if status in ('named', 'changed') else [],  # changed: where the pm port mentions it, to read with
             callers=[f'0x{c:08x}' for c in sorted(callers[a])],
             callees=[f'0x{c:08x}' for c in sorted(callees[a])],
@@ -507,7 +570,8 @@ def main():
             reached=a in reach,
             ported_in=ported.get(a, '') or shared,
             shape=None if status in ('ported', 'changed') else (['folded', 'ported, by docs/symbols.csv: ' + sym[sa][:120]]
-                                             if (o.game == 'mw3' or same) and sym.get(sa, '').lower().startswith('ported') else shape(body_of(g['decomp'], a))),
+                                             if (o.game == 'mw3' or same) and sym.get(sa, '').lower().startswith('ported') else shape(body_of(g['decomp'], a)) if decomp_lines(g['decomp'], a)
+                                             else shape_asm(extra_asm.get(a, []))),
             symbols=sym.get(sa, '') if (o.game == 'mw3' or m is not None) else '',
             near='' if a in ported else near(a),
             mw3=f'0x{m:08x}' if m is not None else '',

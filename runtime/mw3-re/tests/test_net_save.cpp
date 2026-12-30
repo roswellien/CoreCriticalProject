@@ -4,6 +4,7 @@
 // every shipped archive rewritten with an entry's own bytes is the same file;
 // the editor's own mod: made with its marker, reused, a folder not ours passed
 // over, an earlier save kept as .bak, turned on just before its source.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -699,7 +700,9 @@ TEST(editor_save_as_over_a_campaign_kept_as_changed_entries) {
 
 // A copy exported and imported elsewhere is an imported mod there (EXPORT
 // leaves the editor's marker out): the editor never writes it, an edit makes
-// that player's own copy of it, built on the imported one.
+// that player's own copy of it, built on the imported one. EXPORT and IMPORT
+// need libarchive, so a build without it has nothing to check here.
+#if MW3_HAVE_LIBARCHIVE
 TEST(editor_never_writes_an_imported_copy) {
   const fs::path root = fs::path(MW3_TEST_TMP_ROOT) / "save_as_export";
   std::error_code ec;
@@ -756,3 +759,4 @@ TEST(editor_never_writes_an_imported_copy) {
   mech3::current_entry() = mech3::official_entries().front().id;
   zutl::mounts() = saved;
 }
+#endif  // MW3_HAVE_LIBARCHIVE

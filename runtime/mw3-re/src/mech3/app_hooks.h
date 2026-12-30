@@ -12,6 +12,7 @@ namespace zcls { struct Node; }
 namespace zimg { struct Texture; }
 namespace ztwod { class Object2D; class Dialog; }
 namespace zrdr { struct Node; }
+namespace platform { class Render3D; }
 
 // What the game's app and states call in code not ported yet (docs/game-loop.md).
 // One method per original function, its address in the key; by default each
@@ -61,6 +62,8 @@ class Engine : public zgame::AppHooks {
   // picked in the menus applies to them at the next start.
   int32_t menu_vmode();
   int32_t menu_vmode_ = -1;
+  // Ours: the narrowest canvas the wide menus take; a game sets it at start (MW1: 853).
+  static int32_t& wide_menus_min_width();
   // Ours: an ACCEPT that may change the menus' mode (GRAPHICS' resolution,
   // UPGRADES' wide menus). From the main menu the menus are made again in the
   // new shape at once: the screens above the main menu's are popped and its
@@ -441,7 +444,36 @@ class Engine : public zgame::AppHooks {
   // the mode it is in after, the old one when zVideo refuses), ported on the
   // hooks below; Shift+V 0x004ab910, the next in the device's range.
   virtual int32_t set_screen_mode(int32_t mode);
+  // Distinguish gameplay screen-mode transitions from menu transitions even when
+  // the numeric mode equals menu_vmode() (e.g. mode 5).
+  bool set_gameplay_screen_mode(int32_t mode, bool mandatory_entry = false);
+  bool screen_mode_gameplay_intent() const { return screen_mode_gameplay_intent_; }
+  bool screen_mode_mandatory_entry() const { return screen_mode_mandatory_entry_; }
+  bool vmode_is_gameplay() const { return vmode_is_gameplay_; }
+  virtual platform::Render3D* render3d() { return nullptr; }
   virtual void vmode_toggle();
+  // Unified gameplay resolution admission check (#1077): returns false when
+  // the renderer refuses the mode, before set_screen_mode / set_in_game_vmode
+  // / note_player_screen_choice can persist it.
+  virtual bool admit_in_game_vmode(int32_t mode) {
+    (void)mode;
+    return true;
+  }
+  // Deferred pause resolution choice (#1077): during a live mission with
+  // any_resolution enabled, GfxAudioScreen::apply stages the prospectively
+  // approved mode without mutating in_game_vmode or calling
+  // note_player_screen_choice(); PauseState::resume verifies actual drawable
+  // admission before committing and persisting it once.
+  virtual bool defer_in_game_vmode_changes() { return false; }
+  virtual int32_t displayed_in_game_vmode() { return in_game_vmode(); }
+  virtual void stage_pending_in_game_vmode(int32_t mode) { (void)mode; }
+  virtual void note_pending_in_game_vmode_persist() {}
+  virtual void clear_pending_in_game_vmode() {}
+  virtual void resume_pause_screen_mode() { set_gameplay_screen_mode(in_game_vmode()); }
+  bool screen_mode_gameplay_intent_ = false;
+  bool screen_mode_mandatory_entry_ = false;
+  bool vmode_is_gameplay_ = false;
+  bool last_screen_mode_failed_ = false;
   // zVideo's mode (0x00576c80, ECX the mode: its sizes, the surfaces and the
   // device made again; non-zero when that fails).
   virtual int32_t video_set_mode(int32_t mode) { return static_cast<int32_t>(unported("0x00576c80", {mode})); }
@@ -454,6 +486,11 @@ class Engine : public zgame::AppHooks {
   // has its cockpit refitted (0x0041cdc0). The program keeps its own list.
   virtual void screen_mode_cockpits();
   virtual void cockpit_refit(Handle mech);   // 0x0041cdc0, ported
+  // Mech3.exe 1.2 @ 0x0041cee0: a mech's vt+0xf8, the view's pick (the crosshair's ground point, the pilot HUD's
+  // +0x1d48) when it is the viewed mech: copied into `out` (returned) when given, else the HUD's own; 0 for any
+  // other mech or no HUD. Asked only by the AI net editor's commands 0x00402d60 / 0x00403160 through the viewed
+  // vehicle; the port's editor answers for the stealth object only (app_vehicle.cpp). Preserved, unwired.
+  virtual Handle view_pick(Handle mech, Handle out);
   virtual void hud_setup(Handle hud, Handle mech) { unported("0x0043bb80", {hud, mech}); }
   // What the controls screen calls (docs/menus.md, The controls screen): zInput's
   // key and button capture and its command map (the current map's 0x0051d2xx
@@ -608,6 +645,8 @@ class Engine : public zgame::AppHooks {
   virtual void lab_start(Handle cfg, int32_t a) { unported("0x005a2ba0", {cfg, a}); }
   virtual void mech_apply_config(Handle mech, uint32_t cfg) { unported("0x00414430", {mech, cfg}); }
   virtual void mech_set_mode_a(Handle mech, int32_t a) { unported("0x0041ca30", {mech, a}); }
+  // Ours (the pause's Escape FIX): the pause screen's RESUME sounds given back (PauseScreen::restore_sounds).
+  virtual void pause_restore_sounds(Handle screen) { (void)screen; }
   virtual void mech_set_mode_b(Handle mech, int32_t a) { unported("0x0041cc30", {mech, a}); }
   virtual void mech_draw_cockpit(Handle mech) { unported("0x0041ab90", {mech}); }
   // The draw paths' HUD calls after the HUD frame: the pilot's HUD (MechData
@@ -690,6 +729,23 @@ class Engine : public zgame::AppHooks {
   // (hud_step) instead of in hud_update. `in_steps` false puts it back there.
   virtual void hud_in_steps(bool in_steps) { (void)in_steps; }
   virtual void hud_step() {}
+  // Upstream's fixed clock hooks below are kept so its code compiles, but the
+  // clock is forced off while Core Critical's fixed step runs (zfix::fixed_clock_on, #766).
+  // Ours (BT-47, upgrades/clock): under the fixed clock, each step: the step's frame time into the modules' copies
+  // of it, and the HUD frame's play part (the missile lock and the aim at the reticle; its drawing stays per frame).
+  virtual void step_sync() {}
+  virtual void hud_step(float dt) { (void)dt; }
+  // Ours (BT-49): the player's camera made again from the scene as the steps left it, after a blended drawing.
+  virtual void view_settle() {}
+  // Ours (BT-50): the mouse's motion since the last step shown in the cockpit, for this drawing (fclock's blend).
+  virtual void aim_preview() {}
+  virtual void aim_step() {}  // after each step: what the preview starts from
+  virtual void aim_preview_end() {}  // after the drawing: what aim_preview moved, back
+  // Ours (#766): Core Critical's fixed step runs the aim preview too; this gives it the draw's
+  // blend (interp's alpha), -1 after the draw.
+  virtual void aim_preview_blend(float alpha) { (void)alpha; }
+  // The GameZ Interpreter console on the script object (operator new 0x71c, 0x005960a0; debug command 0xa3).
+  virtual Handle interp_console_new(Handle script) { return unported("0x005960a0", {script}); }
   // Ours (#715): around a frame drawn between fixed steps, the zoom window at
   // the blend of its last two step sizes (alpha 0..1), then back as the step left it.
   virtual void hud_draw_begin(float alpha) { (void)alpha; }
@@ -1040,6 +1096,15 @@ class Engine : public zgame::AppHooks {
   // The missions object [0x006098d0]: loaded (0x00490930), the launch
   // (0x00491150, true with the player's mech), the cleanup (0x00491780).
   virtual bool missions_loaded() { return unported("0x00490930", {}) != 0; }
+  // Renderer mission admission (#1077): tracked separately from mission file failure.
+  virtual bool mission_renderer_refused() { return false; }
+  virtual bool mission_retry_renderer_admission() { return true; }
+  virtual void mission_notify_renderer_refusal() {}
+  virtual bool mission_targets_unusable() { return false; }
+  virtual bool restoring_mission_loadout() { return false; }
+  virtual void clear_gameplay_mode_oom() {}
+  virtual bool last_gameplay_mode_oom() const { return false; }
+  virtual bool recover_failed_gameplay_mode_entry() { return false; }
   virtual bool mission_launch() { return unported("0x00491150", {}) != 0; }
   virtual void mission_cleanup(int32_t unload) { unported("0x00491780", {unload}); }
   // The mission ended now as a failure (0x0048fa80; not in multiplayer).

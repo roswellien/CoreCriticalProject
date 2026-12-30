@@ -2,6 +2,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <unordered_map>
 #include <utility>
@@ -62,6 +63,11 @@ struct Tile {
   std::array<Cell, kTile * kTile * kLevels> cells;
   int built = 0;   // places built: grounds 0..n, then edges n..2n; 2n done
   bool done() const { return built >= 2 * kTile * kTile; }
+  // A promised tile's places (BT-10), each built when read: 1 its ground, 2 its
+  // edges (after its own ground and its east and south neighbours'), in any
+  // order the same cells; `next` the background's place. Empty otherwise.
+  std::vector<uint8_t> place;
+  int next = 0;
 };
 
 class Grid {
@@ -71,7 +77,18 @@ class Grid {
   // The tile (tx, tz) built for at most `*steps` places' work, taken off it
   // (true when it is done). By work, not time: the same mission plays the same.
   bool build(int tx, int tz, int* steps);
-  const Cell* cell(int cx, int cz, int level) const;  // null: its tile not built yet
+  // Ours (BT-10): the tile taken as built now (the version moves as a build's
+  // does); each place's work done when it is first read, the rest by
+  // build_promised, so the start's tiles cost no wait at LAUNCH and read the
+  // same as built ones.
+  void promise(int tx, int tz);
+  bool build_promised(int* steps);  // the promised tiles' work for at most `*steps` places; true when none is left
+  int promised() const { return static_cast<int>(promised_.size()); }
+  // Told each promised tile as its work is done, and by reset each one left half
+  // done (its `place` non-empty: which places were built). For the checks.
+  std::function<void(int tx, int tz, const Tile&)> on_promised_done;
+  bool done_at(int tx, int tz) const;  // the tile built, or promised
+  const Cell* cell(int cx, int cz, int level) const;  // null: its tile not built yet (a promised one's place is built now)
   bool built(int cx, int cz) const { return cell(cx, cz, 0) != nullptr; }
   // The floor here nearest height y, -1 none.
   int level_at(int cx, int cz, float y) const;
@@ -111,6 +128,10 @@ class Grid {
     uint16_t what;
   };
   Tile* tile(int tx, int tz, bool make);
+  bool finish(uint64_t k, int* steps) const;  // a promised tile's work: true when it is done (or not promised)
+  void ensure(Tile& t, int tx, int tz, int i) const;  // a promised tile's place i built
+  void ensure_ground(Tile& t, int tx, int tz, int i) const;
+  void promised_done(uint64_t k, int tx, int tz, Tile& t) const;
   void build_ground(Tile& t, int tx, int tz, int i);
   void build_edges(Tile& t, int tx, int tz, int i);
   Cell* held_cell(const Held& h);
@@ -119,6 +140,9 @@ class Grid {
   std::unordered_map<uint64_t, std::unique_ptr<Tile>> fresh_;  // being built again
   std::unordered_map<uint64_t, float> refreshed_;              // when each tile was last asked again
   std::vector<Held> held_;
+  // Taken as built, not built yet, in the order promised; a read builds its
+  // place (const, as reading a built tile is).
+  mutable std::vector<uint64_t> promised_;
 };
 Grid& grid();
 
@@ -168,9 +192,11 @@ class PathSearch {
   bool finish(Grid& g, Way* out);
 };
 
-// The once-a-frame work: the queued tiles built for `steps` places, the holds
-// past their time lifted. `now` the game's time (s).
-void service(float now, int steps, int search_steps = 3000);
+// The once-a-frame work: the promised tiles built for `promised_steps` places
+// (256: the first frames no slower than before; reads build their own places)
+// and the queued ones for `steps`, the holds past their time lifted. `now` the
+// game's time (s).
+void service(float now, int steps, int search_steps = 3000, int promised_steps = 256);
 // A mission's start, replays too (the same world's address, its nodes new): the
 // grid and what it watches begun again.
 void restart();

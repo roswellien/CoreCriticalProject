@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "gamez/zgame/unported.h"
+#include "gamez/zrender/zrndr_blit.h"
 #include "gamez/zreader/zreader.h"
 #include "gamez/zweapon/zwep_init.h"
 #include "gamez/ztwod/twod.h"
@@ -325,6 +326,9 @@ class HudRadar : public ztwod::FilledBox {
 struct HudViewWindow {
   explicit HudViewWindow(const char* name);  // 0x004b5440
   void set_area(const ztwod::Rect& r);  // inlined in 0x0043f660: the area and its target
+  // Ours (#1156): the node's place on the frame moved on by a part of a canvas
+  // pixel, for a window drawn between whole canvas pixels.
+  void shift_on_frame(float part_x, float part_y);
   uint32_t node = 0;                 // +0x04
   ztwod::Rect area{};                // +0x08
   ztwod::Rect target{};              // +0x18
@@ -450,11 +454,41 @@ class HudTarget : public HudMfd {
   int32_t shown_mode() override;     // +0x80  0x004413a0: none without a live target
   void track(float dt);              // 0x00440b00: the camera, the arrow or circle, the triangle (hud.md section 14)
   void triangle(int32_t team, float dt, bool zoomed);  // 0x00440510: the three lines around the target
-  // Ours (#715): around a frame drawn between fixed steps, the step's triangle
-  // in the zoom window cut to the window as drawn (HudZoomWindow::draw_begin),
-  // then the step's cut put back. Its corners stay where the step put them.
-  void cut_to_drawn_window(const HudZoomWindow& z);
-  void cut_back();
+  // Ours: the parts of track and triangle that a frame between steps runs too.
+  struct Sighting {
+    int32_t code = 0;                // 0 on screen, 1 left, 2 right, 4 top, 8 bottom, -1 none drawn
+    float at[3] = {};                // on the canvas
+    bool zoomed = false;             // seen through the zoom window
+    bool on_main = false;            // projected through the player's view
+  };
+  Sighting sight(const float point[3]);
+  void place_lead_circle(float at[3], uint16_t colour);
+  void place_edge_arrow(int32_t code, float at[3], int32_t team);
+  // Ours (#1156): the markers (the triangle, the lead circle, the edge arrow)
+  // in a frame drawn between fixed steps. A step's `track` places them for the
+  // step's own readers (`over`, for the lock) from the step's exact view. The
+  // drawn world and cameras move on every frame, so markers left at the step's
+  // place hopped at 30 Hz over what they mark. `track` also keeps the world
+  // points it used (MarkerStep); update, drawing between steps, projects the
+  // blend of the last two steps' points through the cameras as drawn, draws
+  // the markers there, then puts the step's own markers back.
+  struct MarkerStep {
+    bool on = false;                 // track had a live target and placed markers
+    void* target = nullptr;
+    float position[3] = {};          // the target's centroid node: the triangle's middle
+    float centre[3] = {};            // the target's centre, with `size` the triangle's height
+    float size = 0.0f;
+    float pulse = 0.0f;              // x240c: a new target's triangle starts larger
+    int32_t team = 2;                // 0 enemy, 1 ally, 2 other
+    bool has_lead = false;           // the lead circle was drawn
+    float lead[3] = {};
+    float lead_jitter[2] = {};       // ECM's throw this step, canvas pixels
+  };
+  void step_done(uint32_t step_number);  // once a step, from Hud::lock_step
+  void draw_begin(float alpha) { draw_alpha = alpha; }
+  void draw_end() { draw_alpha = -1.0f; }
+  bool draws_own_markers() const;
+  static MarkerStep blend_markers(const MarkerStep& from, const MarkerStep& to, float alpha);
   void draw3d(float dt) override;    // +0x28  0x00441410: mode 1 the target through the view
   ztwod::Shape shape1;               // +0xcd8
   ztwod::Line2D lines[3];            // +0xdfc (0x004400e0: all zero)
@@ -469,17 +503,32 @@ class HudTarget : public HudMfd {
   float since_set = 0.0f;            // ours: seconds since the target last changed, for the shots' log
   int32_t line_h = 0;                // +0x2410
 
-  // Ours (#715): the last step's triangle, for cut_to_drawn_window.
-  bool triangle_in_zoom = false;     // ours: this step's triangle was cut to the zoom window
-  bool triangle_round = false;       // ours: to its circle (else its rect, at draw time)
-  float triangle_corners[3][2] = {}; // ours: the corners before the cut
-  ztwod::Rect triangle_step_rect{};  // ours: the step's cut rect (g_triangle_rect)
-  struct LineState {
-    int32_t x0, y0, x1, y1;
-    bool hidden;
+  MarkerStep marker_running;         // ours (#1156): the step now running's, from track
+  MarkerStep marker_previous, marker_current;  // ours: the last two steps'
+  uint32_t marker_step_number = 0;   // ours: the HUD step count at the last step_done
+  float draw_alpha = -1.0f;          // ours: how far the frame is to the next step; -1 not between steps
+
+  // The markers as the step left them, kept while a frame draws its own.
+  struct KeptMarkers {
+    struct Line {
+      int32_t x = 0, y = 0, end_x = 0, end_y = 0, clipped = 0;
+      uint32_t flags = 0, color = 0;
+    };
+    Line lines[3];
+    int32_t frame_x = 0, frame_y = 0, frame_radius = 0, frame_radius_sq = 0;
+    uint32_t frame_flags = 0, frame_color = 0;
+    int32_t marker_x = 0, marker_y = 0;
+    uint32_t marker_flags = 0;
+    zimg::Texture* marker_image = nullptr;
   };
-  LineState triangle_step_lines[3] = {};  // ours: the step's cut lines, while the draw has others
-  bool triangle_recut = false;       // ours: between cut_to_drawn_window and cut_back
+  KeptMarkers keep_markers() const;
+  void put_back_markers(const KeptMarkers& kept);
+  void place_drawn_markers();        // the frame's own, through the cameras as drawn
+  void place_drawn_triangle(const MarkerStep& points, bool zoomed);
+  // Where the drawn markers lie past their whole canvas pixels.
+  zrndr::DrawOffset line_offsets[3];
+  float frame_part[2] = {};
+  float marker_part[2] = {};
 };
 
 // The reticle's zoom window (0x00442ac0, vtable 0x005c0608): the zoom
@@ -510,6 +559,11 @@ class HudZoomWindow : public HudZoomView {
   // which each fixed step runs from the exact scene (program_place_step_camera).
   // False, and nothing placed, while hidden with no scale: no draw shows it.
   bool place_camera_pose();
+  // Ours (#1156): in a frame drawn between steps, the zoom camera at the
+  // player camera as drawn, looking through the reticle as drawn. The steps'
+  // poses blended (interp) lag a reticle the aim preview has already moved.
+  // interp puts the step's pose back after the draw.
+  void place_drawn_camera();
   // +0x28 0x00442f50: the zoom's 3D pass (hud.md section 23). Direct3D only
   // (the software path is not ported, CLAUDE.md Rendering).
   void draw3d(float dt) override;
@@ -555,8 +609,11 @@ class HudZoomWindow : public HudZoomView {
   // drawn between steps puts the window at their blend. The mouse moves the
   // reticle once a step; drawn at the step's place, the window moved at 30 Hz
   // while the world and its own picture moved at the frame rate.
-  int32_t rect_xy_previous[2] = {};
-  int32_t rect_xy_current[2] = {};
+  // Ours (#1156): with the part of a canvas pixel the reticle lies at.
+  float rect_xy_previous[2] = {};
+  float rect_xy_current[2] = {};
+  float step_part[2] = {};           // ours: the step's place past rect_args, set by HudReticle::place
+  float drawn_part[2] = {};          // ours: the drawn place past its whole canvas pixel; 0 outside a draw
   bool shown_last_step = false;      // ours: the last step's follow placed the window (not shut)
 };
 
@@ -572,9 +629,13 @@ class HudReticle : public ztwod::Image {
   void draw3d(float dt) override;    // +0x28  0x00444230: the zoom window's
   void reset();                      // 0x00443cc0
   void update(float dt) override;    // +0x24  0x004441a0: the zoom, then itself while the zoom is away
+  void step(float dt);               // ours (BT-47): its lock timers, each fixed-clock step
   // 0x004445f0: at the display's centre plus (fx, fy) of its half size, the
   // aim worked out, the zoom window following.
   void place(float fx, float fy);
+  // Ours (BT-50, docs/fixed-clock.md): drawn at (fx, fy) as place puts it, nothing aimed, until preview_end.
+  void preview_at(float fx, float fy);
+  void preview_end();
   void aim();                        // 0x00444350: the ray through the reticle into the world
   void set_hit(const zwep::HitRecord* h, float d);  // 0x00444710
   void set_miss(const float* far_point, float far_z);  // 0x004446a0
@@ -597,6 +658,18 @@ class HudReticle : public ztwod::Image {
   // read in the exe's frame. 0 to 3 like the light's images; 0 as `state`
   // starts, for a frame drawn before the first step.
   int32_t state_seen = 0;
+  bool previewed = false;            // ours (BT-50): preview_at's, and the place it keeps
+  int32_t kept_x = 0, kept_y = 0;
+  float kept_part[2] = {};
+  // Ours (#1156): the reticle's middle on the canvas, unrounded. The canvas is
+  // 480 lines high whatever the screen, so one of its pixels is 3 of a 1440
+  // screen's: rounded to it, the reticle and the shots aimed through it moved
+  // on a coarse grid. x and y stay the whole pixels, for the original's code.
+  float exact_middle[2] = {};
+  float middle_x();                  // exact_middle, or the whole pixel when something else moved the image
+  float middle_y();
+  void draw_middle_at(float at_x, float at_y);  // the image there, for this frame's drawing
+  float drawn_part[2] = {};          // ours: the drawn place past x, y; 0 outside a draw
   void aim_state(bool over);         // 0x00443d20: the lock and the reticle's image
   void lock_tick(float dt);          // ours (#485): update's lock timers, on their own
   void* source = nullptr;            // +0x958 (not set by the constructor)
@@ -608,8 +681,8 @@ class HudReticle : public ztwod::Image {
   void step_done(uint32_t step_number);
   void draw_begin(float alpha);
   void draw_end();
-  int32_t step_xy_previous[2] = {};  // ours: x, y as of the step before the last
-  int32_t step_xy_current[2] = {};   // ours: x, y as of the last step
+  float step_xy_previous[2] = {};    // ours: middle_x, middle_y as of the step before the last
+  float step_xy_current[2] = {};     // ours: middle_x, middle_y as of the last step
   uint32_t last_step_number = 0;     // ours: the HUD step count at the last step_done
   bool has_stepped = false;          // ours: a step_done has run (the count starts at 0 too)
   int32_t xy_exact[2] = {};          // ours: the step's x, y, kept while the draw has the blend
@@ -1202,6 +1275,21 @@ class Hud : public ztwod::Layer {
   // its blended size, then back as the step left it (HudZoomWindow::draw_begin).
   void draw_begin(float alpha);
   void draw_end();
+  // Ours (#1156): the compass's and the radar's directions as data_update last
+  // set them, so a frame drawn between steps turns them with the drawn view.
+  struct Directions {
+    bool on = false;                 // data_update set them (the HUD is on)
+    float compass = 0.0f;            // radians
+    float radar[3] = {}, radar_heading[3] = {};
+    float orientation[4] = {};       // the mech's, which turns the radar's blips
+  };
+  void set_directions(const Directions& d);
+  Directions directions_running, directions_previous, directions_current;
+  uint32_t directions_step_number = 0;
+  bool directions_blended = false;   // between draw_begin and draw_end
+  float drawn_orientation[4] = {};   // the blend, while directions_blended
+  void radar_orientation(float q[4]);  // the mech's orientation as this frame draws it
+  void step(float dt);  // upstream's name (BT-47) for lock_step; forwards to it (#766)
   void draw3d(float dt);             // 0x0043c6b0: the Direct3D pass (from the mech's 0x0041cd90)
   void data_update(float dt);        // 0x0043c390: the game's numbers into the pieces (from 0x0040f8d0)
   void reset();                      // 0x0043be10

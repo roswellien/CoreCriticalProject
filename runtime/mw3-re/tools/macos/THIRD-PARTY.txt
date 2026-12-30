@@ -9,7 +9,7 @@ of their authors.
 Each was built unmodified from its official release source.
 
 
-SDL 3 (libSDL3), version 3.4.12
+SDL 3 (libSDL3), version 3.4.20
 -------------------------------
 Simple DirectMedia Layer, https://www.libsdl.org/
 Copyright (C) 1997-2026 Sam Lantinga and others. zlib licence.
@@ -19,8 +19,8 @@ SDL_ttf 3 (libSDL3_ttf), version 3.2.2
 --------------------------------------
 https://github.com/libsdl-org/SDL_ttf. Copyright (C) 1997-2025 Sam Lantinga
 and others. zlib licence. Built into it (no other library):
-- FreeType 2.13.2, under the FreeType License (FTL, licenses/libSDL3_ttf.0.dylib/
-  freetype-2.13.2/FTL.TXT), https://freetype.org/license.html. Portions of
+- FreeType 2.14.3, under the FreeType License (FTL, licenses/libSDL3_ttf.0.dylib/
+  freetype-2.14.3/FTL.TXT), https://freetype.org/license.html. Portions of
   this software are copyright (C) The FreeType Project (www.freetype.org).
   All rights reserved.
 
@@ -35,8 +35,8 @@ SIL Open Font License 1.1 (licenses/liberation/OFL.txt,
 licenses/anton/OFL.txt). Unchanged, under their reserved names.
 
 
-Saira Condensed Bold (Resources/assets/launcher/font.ttf)
----------------------------------------------------------
+Saira Condensed Bold and Medium (Resources/assets/launcher/font.ttf, Resources/assets/launcher/font_body.ttf)
+-------------------------------------------------------------------------------------------------------------
 The launcher's lettering. Copyright 2016 The Saira Project Authors,
 https://github.com/Omnibus-Type/Saira. SIL Open Font License 1.1
 (licenses/saira-condensed/OFL.txt). Unchanged, under its reserved name.
@@ -192,6 +192,16 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+RmlUi 6.3 (built into the programs)
+-----------------------------------
+The launcher's screens, https://github.com/mikke89/RmlUi. MIT licence
+(licenses/rmlui/LICENSE.txt; the containers it carries, robin_hood
+and itlib, also MIT: LICENSE-containers.txt beside it). Its text is drawn
+with FreeType 2.14.3, built into the program too (under SDL_ttf above).
+Copyright (c) 2008-2014 CodePoint Ltd, Shift Technology Ltd, and contributors
+Copyright (c) 2019-2026 The RmlUi Team, and contributors
 
 
 MechWarrior 3

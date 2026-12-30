@@ -34,7 +34,9 @@ const char* player_name(uint32_t id) {
 // Mech3.exe 1.2 @ 0x005898b0: the host check against [0x00730760]; the count
 // ([0x007307b0]).
 int32_t each_player(EachFn fn, void* ctx) {
-  for (auto& p : lists().players) fn(p->id, p->team, session().host_id == p->id, p->short_name.c_str(), ctx);
+  const bool dedicated = session().mode == SessionMode::kDedicatedServer;
+  for (auto& p : lists().players)
+    fn(p->id, p->team, !dedicated && session().host_id == p->id, p->short_name.c_str(), ctx);
   return static_cast<int32_t>(lists().players.size());
 }
 
@@ -80,7 +82,8 @@ PlayerRecord* add_record(uint32_t id, const std::string& short_name, const std::
   r->id = id;
   r->short_name = clipped(short_name, 0x50);
   r->long_name = clipped(long_name, 0x50);
-  r->caps_flags = tp() && tp()->is_host(id) ? 2u : 0u;  // 0x00589870(1)
+  const bool dedicated = session().mode == SessionMode::kDedicatedServer;
+  r->caps_flags = (!dedicated && tp() && tp()->is_host(id)) ? 2u : 0u;  // 0x00589870(1)
   r->is_host = (r->caps_flags >> 1) & 1;
   lists().players.push_back(std::move(r));
   return lists().players.back().get();
@@ -139,9 +142,14 @@ void system_message(const Packet& p) {
       local(4, e.id);
       return;
     case kSysSessionLost:  // DPERR_SESSIONLOST's name as a network error
+      s.session_lost = true;
+      if (s.transport && s.last_refusal == RefusalReason::kNone) {
+        s.last_refusal = s.transport->last_refusal();
+      }
       network_error(zutl::localize("MSG_DPERR_SESSIONLOST"));  // 0x0058a8c0's name for 0x88770136
       return;
     case kSysHost: {  // we are the host now: say so, to all and to ourselves
+      if (s.mode == SessionMode::kDedicatedServer) return;
       if (s.local) s.local->is_host = 1;
       say_host();
       const uint8_t m[4] = {0x0d, 0, 4, 0};
@@ -177,7 +185,10 @@ void network_error(const std::string& text) {
 }
 
 // Mech3.exe 1.2 @ 0x00586d50
-void on_host(uint32_t from, const uint8_t*, size_t) { session().host_id = from; }
+void on_host(uint32_t from, const uint8_t*, size_t) {
+  if (session().mode == SessionMode::kDedicatedServer) return;
+  session().host_id = from;
+}
 
 
 // Mech3.exe 1.2 @ 0x00588390: DPNAME's short and long names both the name.
@@ -274,6 +285,9 @@ int32_t enum_players() {
   if (!tp()) return 0;
   std::vector<Transport::Member> ps;
   if (!tp()->players(&ps)) return 0;
+  if (session().mode == SessionMode::kDedicatedServer) {
+    lists().players.clear();
+  }
   for (const Transport::Member& p : ps)
     if (!player(p.id)) add_record(p.id, p.short_name, p.long_name);
   return static_cast<int32_t>(lists().players.size());
@@ -319,21 +333,29 @@ bool set_team_data(uint32_t id, const void* data, uint32_t size) {
 uint32_t create_player(const char* name) {
   Session& s = session();
   if (!tp()) return 0;
+  s.last_refusal = RefusalReason::kNone;
+  const bool dedicated = s.mode == SessionMode::kDedicatedServer;
   const std::string n = name ? name : "noname";
   enum_players();       // 0x005885c0
-  enum_teams();         // 0x00588200
-  enum_team_players();  // 0x00588300
+  if (!dedicated) {
+    enum_teams();         // 0x00588200
+    enum_team_players();  // 0x00588300
+  }
   const uint32_t id = tp()->create_player(clipped(n, 0x50), clipped(n, 0x50));
   if (!id) {
+    s.last_refusal = tp()->last_refusal();
     network_error(zutl::localize("MSG_DPERR_GENERIC"));
     return 0;
   }
   s.local = std::make_unique<Player>();
   s.local->id = id;
   poll(-1);  // 0x00588930
+  if (dedicated) {
+    enum_players();
+  }
   PlayerRecord* r = player(id);
   if (!r) r = add_record(id, n, n);  // our record at the list's end
-  if (tp()->is_host(id)) {  // 0x00589870(0): DPCAPS_ISHOST
+  if (!dedicated && tp()->is_host(id)) {  // 0x00589870(0): DPCAPS_ISHOST
     s.host_id = id;
     r->is_host = s.local->is_host = 1;
     say_host();

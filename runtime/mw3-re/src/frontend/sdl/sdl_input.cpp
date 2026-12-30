@@ -1,5 +1,8 @@
 #include "frontend/sdl/sdl_input.h"
 
+#include "platform/pointer_hands_off.h"
+
+#include "gamez/zutil/zfix.h"
 #include "gamez/zutil/zutl_reg.h"
 #include "platform/sha256.hpp"
 
@@ -544,7 +547,7 @@ void SdlInput::close(Device d) {
   if (d == kJoystick && controller_config_) controller_state_.update(*controller_config_, ControllerSample{});
   if (d == kJoystick && pad_) SDL_CloseGamepad(pad_), pad_ = nullptr, joy_ = nullptr;
   if (d == kJoystick && joy_) SDL_CloseJoystick(joy_), joy_ = nullptr;
-  if (d == kJoystick) unplugged_ = false;
+  if (d == kJoystick) unplugged_ = false, gyro_on_ = false, gyro_.reset();
   if (d == kKeyboard) keys_.clear();
 }
 
@@ -553,7 +556,9 @@ void SdlInput::close(Device d) {
 int32_t SdlInput::acquire(Device d) {
   if (!opened_[d]) return kNotAcquired;
   check_focus();  // W4: the focus as it really is
-  if ((coop_[d] & 5) == 5 && !focused_) return kNotAcquired;
+  // FIX (A), issue #16: refused for want of the focus, it reads "lost", so
+  // zInput asks again (it takes the stick again only on that, 0x0051dc20).
+  if ((coop_[d] & 5) == 5 && !focused_) return lost_[d] = true, kNotAcquired;
   acquired_[d] = true;
   lost_[d] = false;
   if (d == kMouse) refresh();
@@ -565,7 +570,7 @@ int32_t SdlInput::unacquire(Device d) {
   acquired_[d] = false;
   if (d == kMouse) refresh();
   if (d == kKeyboard) keys_.clear();  // a lost device's buffer is gone
-  if (d == kMouse) dx_ = dy_ = dz_ = 0;
+  if (d == kMouse) dx_ = dy_ = dz_ = 0, carry_x_ = carry_y_ = 0;
   return 0;
 }
 
@@ -586,11 +591,83 @@ void SdlInput::capture(bool on) {
     if (focus_report) std::printf("mw3: mouse: taken (%s)\n", focus_report().c_str());
   }
   captured_ = on;
-  if (on) SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, "1");  // the system's speed and acceleration (sdl_input.h)
+  if (on) sync_scale_hint();
+  if (on && raw_source()) {  // counts from before the capture are not the game's
+    float x, y;
+    raw_counts(&x, &y);
+    held_x_ = held_y_ = 0;
+  }
   if (window) SDL_SetWindowRelativeMouseMode(window, on);
 }
 
+// Ours (issue #15, input.md section 13): one line a mission, the mouse's motion at
+// each step: SDL's pixels (the system's speed), the counts handed to zInput (times
+// the frame's scale), and zInput's after MOUSE SENSITIVITY, which the aim reads.
+void SdlInput::motion_report() {
+  int w = 0, h = 0;
+  if (window_size) window_size(&w, &h);
+  else if (window) SDL_GetWindowSize(window, &w, &h);
+  const zin::State& z = zin::state();
+  const char* drv = SDL_GetCurrentVideoDriver();
+  const char* scaled = SDL_GetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE);
+  std::printf("mw3: mouse over the mission: %llu motion events (%llu under a pixel), %.0f px from SDL, %.0f counts to "
+              "the game, %.0f after MOUSE SENSITIVITY %.2f/%.2f; window %dx%d, frame %dx%d, %.3f counts a pixel; %s, "
+              "system speed %s, raw mouse %s (%.0f raw counts), captured %d\n",
+              static_cast<unsigned long long>(stats_.events), static_cast<unsigned long long>(stats_.small), stats_.sdl,
+              stats_.counts, z.moved - stats_.moved_at_start, static_cast<double>(stats_.accel_x),
+              static_cast<double>(stats_.accel_y), w, h, z.width, z.height, static_cast<double>(motion_scale()),
+              drv ? drv : "no video driver", scaled ? scaled : "unset",
+              !raw_wanted() ? "off" : !raw_counts ? "on" : raw_silent_ ? "on, the system's motion" : "on, GCMouse",
+              stats_.raw, captured_ ? 1 : 0);
+  std::fflush(stdout);
+}
+
+// The system's speed and acceleration, or with RAW MOUSE the counts
+// (sdl_input.h, raw_mouse); set when it changes, SDL taking it at once.
+void SdlInput::sync_scale_hint() {
+  const char* want = raw_wanted() ? "0" : "1";
+  if (hint_ && std::strcmp(hint_, want) == 0) return;
+  SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, want);
+  hint_ = want;
+}
+
+// Ours (issue #15, sdl_input.h raw_counts): the raw source's counts at the
+// frame's scale; SDL's held motion dropped while it gives them, taken when it
+// is silent past kRawSilentPx (a trackpad or a mouse GCMouse does not see).
+void SdlInput::take_raw(float rx, float ry, bool got) {
+  if (got) {
+    const float k = motion_scale();
+    dx_ += rx * k, dy_ += ry * k;
+    if (mission_) stats_.raw += std::fabs(rx) + std::fabs(ry);
+    held_x_ = held_y_ = 0;
+    raw_silent_ = false;
+    return;
+  }
+  if (raw_silent_ || std::fabs(held_x_) + std::fabs(held_y_) > kRawSilentPx) {
+    if (!raw_said_) std::printf("mw3: mouse: no raw counts from the system for this motion; the system's motion taken\n");
+    raw_silent_ = raw_said_ = true;
+    dx_ += held_x_, dy_ += held_y_, held_x_ = held_y_ = 0;
+  }
+}
+
 uint64_t SdlInput::clock() const { return now_ns ? now_ns() : SDL_GetTicksNS(); }
+
+// Ours (BT-50, docs/fixed-clock.md): the motion the next read will give, its carried fraction left out. The raw
+// source's counts come in now (the read then adds what follows), and the read counts them as got.
+bool SdlInput::mouse_pending(float* x, float* y, int32_t* whole_x, int32_t* whole_y) {
+  *x = *y = 0.0f, *whole_x = *whole_y = 0;
+  if (!opened_[kMouse] || !acquired_[kMouse] || muted() || absolute_) return false;
+  float rx = 0, ry = 0;
+  if (raw_source() && raw_counts(&rx, &ry) && (rx != 0 || ry != 0)) {
+    const float k = motion_scale();
+    dx_ += rx * k, dy_ += ry * k;
+    if (mission_) stats_.raw += std::fabs(rx) + std::fabs(ry);
+    raw_peeked_ = true;
+  }
+  *x = dx_ - carry_x_, *y = dy_ - carry_y_;
+  *whole_x = static_cast<int32_t>(dx_), *whole_y = static_cast<int32_t>(dy_);
+  return true;
+}
 
 // FIX (A), playtest W4 (sdl_input.h, has_focus): the focus as it really is.
 // A difference from what the events said is taken as the event that did not
@@ -658,6 +735,7 @@ float SdlInput::motion_scale() const {
 // in a window only in a mission and not let go (sdl_input.h).
 void SdlInput::refresh() {
   check_focus();
+  gyro_sync();
   if (captured_ && !motion_seen_ && !quiet_said_ && clock() - captured_ns_ >= kQuietNs) {  // W4: once, for the log
     quiet_said_ = true;
     std::printf("mw3: mouse: no motion in 3 s since it was taken%s\n", focus_report ? (" (" + focus_report() + ")").c_str() : "");
@@ -666,7 +744,9 @@ void SdlInput::refresh() {
   win_ = windowed && windowed();
   const bool mission = in_mission && in_mission();
   if (mission != mission_) {
+    if (mission_) motion_report();  // out of the mission (or into the pause)
     mission_ = mission;
+    if (mission) stats_ = MotionStats{}, stats_.moved_at_start = zin::state().moved;
     if (mission) released_ = win_ && !focused_;  // into the mission (or out of the pause): held
     // FIX (A), playtest W30: a press from the screen before (LAUNCH, RESUME)
     // is not the mission's fire. The exe's load took seconds, so the click
@@ -679,11 +759,13 @@ void SdlInput::refresh() {
   const bool absolute = (win_ && !mission_) || free;
   if (absolute && !absolute_) cursor_moved_ = false;
   absolute_ = absolute;
-  const bool want = acquired_[kMouse] && (coop_[kMouse] & 1) && focused_ && !free && !(win_ && (!mission_ || released_));
+  const bool menu = menu_up && menu_up();
+  const bool want = !menu && acquired_[kMouse] && (coop_[kMouse] & 1) && focused_ && !free && !(win_ && (!mission_ || released_));
   // Playtest W19: SDL's own state, not only ours; a relative mode refused or
   // dropped (a fullscreen switch, the focus) is asked for again, else the
   // system's cursor showed at the centre the game puts it each frame.
   if (want != captured_ || (window && SDL_GetWindowRelativeMouseMode(window) != want)) capture(want);
+  if (captured_) sync_scale_hint();  // RAW MOUSE switched on the pause's options: at once
   // The menus and a held mouse draw the game's own cursor or none; a mouse let
   // go in a window shows the system's.
   if (free != free_) {
@@ -703,7 +785,7 @@ void SdlInput::refresh() {
     swallow_held_buttons(3);
   }
   // The game editor's pointer is the system's cursor.
-  const bool hide = (absolute_ && !free_) || captured_;
+  const bool hide = !menu && ((absolute_ && !free_) || captured_);
   if (window && (hide != cursor_hidden_ || SDL_CursorVisible() == hide)) {
     if (hide) SDL_HideCursor();
     else SDL_ShowCursor();
@@ -741,37 +823,63 @@ void SdlInput::release_chord(SDL_Scancode s, bool down) {
     return;
   }
   chord_held_ = static_cast<SDL_Keymod>(chord_held_ & ~m);
-  if (chord_armed_ && !chord_spoiled_ && win_ && mission_ && !released_) {
-    released_ = true;
-    reset_extended_input();
-    swallow_held_buttons(3);
-    std::fill(std::begin(buttons_), std::end(buttons_), 0);
-    std::fill(std::begin(latched_), std::end(latched_), 0);
-    dx_ = dy_ = dz_ = 0;
-    refresh();
-  }
+  if (chord_armed_ && !chord_spoiled_) let_go();
   chord_armed_ = false;
+}
+
+// The chord's release: a held mission mouse in a window let go, until a click inside.
+void SdlInput::let_go() {
+  if (!win_ || !mission_ || released_) return;
+  released_ = true;
+  reset_extended_input();
+  swallow_held_buttons(3);
+  std::fill(std::begin(buttons_), std::end(buttons_), 0);
+  std::fill(std::begin(latched_), std::end(latched_), 0);
+  dx_ = dy_ = dz_ = 0, carry_x_ = carry_y_ = 0;
+  refresh();
 }
 
 void SdlInput::set_cooperative_level(Device d, uint32_t flags) { coop_[d] = flags; }
 
+bool SdlInput::mouse_exact(float* x, float* y) {
+  *x = exact_x_, *y = exact_y_;
+  return true;
+}
+
+bool SdlInput::mouse_carry(float* x, float* y) {
+  *x = carry_x_, *y = carry_y_;
+  return true;
+}
+
 int32_t SdlInput::mouse_state(platform::MouseState* out) {
   refresh();
   latched_[4] = 0;
+  float rx = 0, ry = 0;  // the raw source's counts, taken at every read so none wait for a later one
+  bool raw = raw_source() && raw_counts(&rx, &ry) && (rx != 0 || ry != 0);
+  raw = raw || (raw_peeked_ && raw_source()), raw_peeked_ = false;  // counts mouse_pending took in
   if (!opened_[kMouse] || !acquired_[kMouse]) return lost_[kMouse] ? kInputLost : kNotAcquired;
   if (muted() || photo_quarantine_) {  // Ours (#781): no motion or buttons while frozen
     *out = platform::MouseState{};
-    dx_ = dy_ = dz_ = 0;
+    dx_ = dy_ = dz_ = 0, held_x_ = held_y_ = 0;
+    carry_x_ = carry_y_ = exact_x_ = exact_y_ = 0;
     return 0;
   }
+  if (raw_source()) take_raw(rx, ry, raw);
+  else held_x_ = held_y_ = 0, raw_silent_ = false;
   if (absolute_ && absolute_cursor && cursor_moved_) {  // the menus in a window: zInput's mouse at the cursor
     absolute_cursor(mouse_x, mouse_y);
-    dx_ = dy_ = 0;
+    dx_ = dy_ = 0, carry_x_ = carry_y_ = 0;
   }
   // Direct device reads outside zInput's poll retain the legacy wheel axis.
   if (wheel_pending_[0] || wheel_pending_[1]) route_wheel(false);
+  exact_x_ = dx_ - carry_x_, exact_y_ = dy_ - carry_y_;  // ours (PRECISE MOUSE): this read's own motion, unrounded
   out->x = static_cast<int32_t>(dx_), out->y = static_cast<int32_t>(dy_), out->z = static_cast<int32_t>(dz_);
   dx_ -= out->x, dy_ -= out->y, dz_ -= out->z;  // the fractions carry over
+  carry_x_ = dx_, carry_y_ = dy_;
+  if (mission_) {
+    stats_.counts += std::abs(out->x) + std::abs(out->y);
+    stats_.accel_x = zin::state().accel_x, stats_.accel_y = zin::state().accel_y;
+  }
   // FIX (A): DirectInput's device state caught a click shorter than a frame
   // through its buffer; SDL's events can press and release between two reads,
   // so a press stays down for the read after it.
@@ -800,7 +908,7 @@ int32_t SdlInput::joystick_state(platform::JoyState* out) {
     if (!unplugged_) return kNotAcquired;
     if (controller_config_) controller_state_.update(*controller_config_, ControllerSample{});
     neutral(out);
-    return acquired_[kJoystick] ? 0 : kNotAcquired;
+    return joystick_result();
   }
   SDL_UpdateJoysticks();  // Poll (IDirectInputDevice2 +0x64)
   poll_controller();
@@ -826,13 +934,15 @@ int32_t SdlInput::joystick_state(platform::JoyState* out) {
           case 1: c0 = calibrated_axis(1, SDL_GAMEPAD_AXIS_LEFTY); break;
           case 2:  // DirectInput Z is left trigger minus right trigger.
             {
-              const auto calibrated_trigger = [this](size_t calibration, SDL_GamepadAxis axis) {
+              // A trigger bound as a button (joystick_bound) is left out, as in pad_axis.
+              const auto calibrated_trigger = [this](size_t calibration, SDL_GamepadAxis axis, int button) {
+                if (bound_ >> button & 1) return 0.0;
                 const auto& profile_axis = controller_config_->calibration[calibration];
                 const double rest = profile_axis.inverted ? 1.0 : 0.0;
                 return profile_axis.adjust(SDL_GetGamepadAxis(pad_, axis), true) - rest;
               };
-              c0 = calibrated_trigger(4, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) -
-                   calibrated_trigger(5, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+              c0 = calibrated_trigger(4, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, platform::Input::kPadLeftTrigger) -
+                   calibrated_trigger(5, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, platform::Input::kPadRightTrigger);
             }
             break;
           case 3: c0 = calibrated_axis(2, SDL_GAMEPAD_AXIS_RIGHTX); break;
@@ -857,12 +967,27 @@ int32_t SdlInput::joystick_state(platform::JoyState* out) {
         SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_BACK,
         SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK};
     for (int i = 0; i < 10; ++i) out->buttons[i] = SDL_GetGamepadButton(pad_, kButtons[i]) ? 0x80 : 0;
-    const int hat = (SDL_GetGamepadButton(pad_, SDL_GAMEPAD_BUTTON_DPAD_UP) ? 1 : 0) |
-                    (SDL_GetGamepadButton(pad_, SDL_GAMEPAD_BUTTON_DPAD_RIGHT) ? 2 : 0) |
-                    (SDL_GetGamepadButton(pad_, SDL_GAMEPAD_BUTTON_DPAD_DOWN) ? 4 : 0) |
-                    (SDL_GetGamepadButton(pad_, SDL_GAMEPAD_BUTTON_DPAD_LEFT) ? 8 : 0);
+    // FIX (B), mw3-re #14: the d-pad's four directions and the triggers (half
+    // way down) are buttons 11..16 as well; a bound direction leaves the hat
+    // (the free look) and a bound trigger the Z axis (pad_axis).
+    static const SDL_GamepadButton kDpad[4] = {SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
+                                               SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT};
+    int hat = 0;
+    for (int i = 0; i < 4; ++i) {
+      const bool down = SDL_GetGamepadButton(pad_, kDpad[i]);
+      out->buttons[platform::Input::kPadDpadUp - 1 + i] = down ? 0x80 : 0;
+      if (down && !(bound_ >> (platform::Input::kPadDpadUp + i) & 1)) hat |= 1 << i;
+    }
+    out->buttons[platform::Input::kPadLeftTrigger - 1] = trigger(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) >= 0.5 ? 0x80 : 0;
+    out->buttons[platform::Input::kPadRightTrigger - 1] = trigger(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) >= 0.5 ? 0x80 : 0;
     const int32_t a = kAngles[hat];
     out->pov[0] = a < 0 ? 0xffffffffu : static_cast<uint32_t>(a);
+    // FIX (B): a stick or HOTAS seen as a gamepad keeps the buttons its
+    // mapping doesn't name: raw button i is 17+i, up to 128. A mapped one reads
+    // as its 1..16 too, which the controls screen's scan finds first.
+    SDL_Joystick* raw = SDL_GetGamepadJoystick(pad_);
+    const int nb = raw ? SDL_GetNumJoystickButtons(raw) : 0;
+    for (int i = 0; i < 112 && i < nb; ++i) out->buttons[16 + i] = SDL_GetJoystickButton(raw, i) ? 0x80 : 0;
   } else {
     const int nh = SDL_GetNumJoystickHats(joy_);
     for (int i = 0; i < 4 && i < nh; ++i) {
@@ -918,7 +1043,16 @@ int32_t SdlInput::joystick_state(platform::JoyState* out) {
     if (!photo_quarantine_ && released) photo_joystick_gate_ = false;
   }
   last_ = *out;
-  return acquired_[kJoystick] ? 0 : kNotAcquired;
+  return joystick_result();
+}
+
+// FIX (A), issue #16: a rumble pad is exclusive and foreground (zInput's
+// level 5); taken away by a focus loss or refused at the start, it reads
+// "input lost", as the mouse does, so zInput takes it again once the window
+// has the focus. "Not acquired" left it dead for good: no buttons, no axes.
+int32_t SdlInput::joystick_result() const {
+  if (acquired_[kJoystick]) return 0;
+  return lost_[kJoystick] ? kInputLost : kNotAcquired;
 }
 
 // The axes DirectInput's layout has: a gamepad's five (X, Y, Z, RX, RY),
@@ -933,11 +1067,14 @@ int SdlInput::axis_count() const {
 // they are, Z the left trigger less the right one (each 0..1).
 double SdlInput::pad_axis(int i) const {
   auto ax = [this](SDL_GamepadAxis a) { return (SDL_GetGamepadAxis(pad_, a) + 32768) / 65535.0 * 2.0 - 1.0; };
-  auto trig = [this](SDL_GamepadAxis a) { return SDL_GetGamepadAxis(pad_, a) / 32767.0; };
+  // FIX (B): a trigger bound as a button (joystick_bound) is left out.
+  auto trig = [this](SDL_GamepadAxis a, int button) { return bound_ >> button & 1 ? 0.0 : trigger(a); };
   switch (i) {
     case 0: return ax(SDL_GAMEPAD_AXIS_LEFTX);
     case 1: return ax(SDL_GAMEPAD_AXIS_LEFTY);
-    case 2: return trig(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) - trig(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+    case 2:
+      return trig(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, platform::Input::kPadLeftTrigger) -
+             trig(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, platform::Input::kPadRightTrigger);
     case 3: return ax(SDL_GAMEPAD_AXIS_RIGHTX);
     case 4: return ax(SDL_GAMEPAD_AXIS_RIGHTY);
     default: return 0.0;
@@ -1009,6 +1146,7 @@ void SdlInput::focus_lost() {
   dz_ = 0;
   std::fill(std::begin(held_), std::end(held_), false);
   mouse_buttons = 0;
+  gyro_.drop();
   for (int d = 0; d < 3; ++d) {
     if (acquired_[d] && (coop_[d] & 5) == 5) {  // the system takes a foreground device away
       acquired_[d] = false;
@@ -1112,6 +1250,7 @@ void SdlInput::set_photo_quarantine(bool active) {
   photo_blocked_buttons_ |= photo_buttons_ | SDL_GetMouseState(nullptr, nullptr);
   photo_joystick_gate_ = true;
   discard_loading_input();
+  gyro_.drop();  // motion no step had taken yet
   zin::reset();
   // reset() retains legacy wheel/button quirks; transitions require no pending edges.
   auto& state = zin::state();
@@ -1129,6 +1268,29 @@ void SdlInput::set_photo_quarantine(bool active) {
   photo_quarantine_ = active;
 }
 
+// Ours (GYRO AIM, BT-26; input.md section 17)
+void SdlInput::gyro_sync() {
+  const bool want = pad_ && zfix::gyro_aim_on() && SDL_GamepadHasSensor(pad_, SDL_SENSOR_GYRO);
+  if (want == gyro_on_) return;
+  if (pad_) {
+    SDL_SetGamepadSensorEnabled(pad_, SDL_SENSOR_GYRO, want);
+    if (SDL_GamepadHasSensor(pad_, SDL_SENSOR_ACCEL)) SDL_SetGamepadSensorEnabled(pad_, SDL_SENSOR_ACCEL, want);
+  }
+  gyro_on_ = want;
+  gyro_.reset();
+  if (want) {
+    const char* name = SDL_GetGamepadName(pad_);
+    std::printf("mw3: gyro aim on: \"%s\", %.0f Hz\n", name ? name : "", SDL_GetGamepadSensorDataRate(pad_, SDL_SENSOR_GYRO));
+  } else {
+    std::printf("mw3: gyro aim off\n");
+  }
+}
+
+bool SdlInput::gyro_take(float* yaw, float* pitch) {
+  if (!gyro_on_ || !gyro_counts()) return gyro_.drop(), *yaw = *pitch = 0.0f, false;
+  return gyro_.take(yaw, pitch);
+}
+
 void SdlInput::on_event(const SDL_Event& e) {
   // Ours (#781): lifecycle/device events continue through the existing handlers.
   if (photo_release_event_) { photo_release_event_ = false; return; }
@@ -1139,6 +1301,15 @@ void SdlInput::on_event(const SDL_Event& e) {
   if ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
       (photo_blocked_buttons_ & SDL_BUTTON_MASK(e.button.button))) return;
   switch (e.type) {
+    case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
+      if (gyro_on_ && pad_ && e.gsensor.which == id_) {
+        if (e.gsensor.sensor == SDL_SENSOR_ACCEL) gyro_.accel(e.gsensor.data);
+        else if (e.gsensor.sensor == SDL_SENSOR_GYRO) {
+          gyro_.gyro(e.gsensor.sensor_timestamp ? e.gsensor.sensor_timestamp : e.gsensor.timestamp, e.gsensor.data);
+          if (!gyro_counts()) gyro_.drop();
+        }
+      }
+      break;
     case SDL_EVENT_JOYSTICK_REMOVED:  // ours (W54): centred until it is back
       if (joy_ && e.jdevice.which == id_) {
         std::printf("mw3: joystick taken out: it reads centred until it is back\n");
@@ -1147,6 +1318,7 @@ void SdlInput::on_event(const SDL_Event& e) {
         pad_ = nullptr, joy_ = nullptr, unplugged_ = true;
         lancemate_joy_gate_.block_all();  // its last read is stale once it's back (#693)
         if (controller_config_) controller_state_.update(*controller_config_, ControllerSample{});
+        gyro_on_ = false, gyro_.reset();
       }
       break;
     case SDL_EVENT_JOYSTICK_ADDED:  // the same device back: read again, its map kept
@@ -1157,8 +1329,9 @@ void SdlInput::on_event(const SDL_Event& e) {
           joy_ = pad_ ? SDL_GetGamepadJoystick(pad_) : SDL_OpenJoystick(e.jdevice.which);
           if (joy_) id_ = e.jdevice.which, unplugged_ = false, std::printf("mw3: joystick back\n");
         }
-      } else if (!joy_ && tried_) {  // none at the start: zInput set up without one
-        std::printf("mw3: a joystick was plugged in: the game takes it at its next start\n");
+      } else if (!joy_ && tried_) {  // none at the start: zInput opens it at its next poll (FIX (B))
+        std::printf("mw3: a joystick was plugged in\n");
+        arrived_ = true;
       }
       break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
@@ -1201,7 +1374,12 @@ void SdlInput::on_event(const SDL_Event& e) {
       raw_dx_ += e.motion.xrel, raw_dy_ += e.motion.yrel;
       if (acquired_[kMouse] && !muted()) {
         const float k = motion_scale();
-        dx_ += e.motion.xrel * k, dy_ += e.motion.yrel * k;
+        if (raw_source()) held_x_ += e.motion.xrel * k, held_y_ += e.motion.yrel * k;  // take_raw decides
+        else dx_ += e.motion.xrel * k, dy_ += e.motion.yrel * k;
+        if (mission_) {  // issue #15: the mission's mouse line
+          const double d = std::fabs(e.motion.xrel) + std::fabs(e.motion.yrel);
+          ++stats_.events, stats_.small += d < 1.0 ? 1 : 0, stats_.sdl += d;
+        }
       }
       break;
     case SDL_EVENT_MOUSE_WHEEL:
@@ -1312,7 +1490,7 @@ uint32_t SdlZinHost::map_virtual_key(uint32_t scan) {
 bool SdlZinHost::keyboard_state(uint8_t* st) {
   std::memset(st, 0, 256);
   if (input_ && input_->photo_quarantined()) return true;  // Ours (#781)
-  const SDL_Keymod m = SDL_GetModState();
+  const SDL_Keymod m = platform::pointer_hands_off() ? SDL_KMOD_NONE : SDL_GetModState();  // a run no player is at: none
   // Ours (#781): polling modifiers must obey the same post-exit release gates.
   const auto visible = [&](SDL_Keymod modifier, uint32_t scan) {
     return (m & modifier) && (!input_ || !input_->photo_key_blocked(scan));

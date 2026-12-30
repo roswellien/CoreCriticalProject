@@ -359,6 +359,7 @@ DebriefScreen::DebriefScreen(Engine& e, Handle state, int32_t campaign, int32_t 
       won(w) {
   clean = e.mission_cheated() ? 0 : 1;
   const int32_t fast = e.exchange_fast_menu(0);
+  for (const char* set : {"MENU", "MECHLAB"}) menu_sounds.hold(set);  // ours (issue #19)
   if (load("dlgWin.zrd", "WINMENU", true)) {
     bind_primitive(&background, "WIN_BACKGROUND");
     abort_btn.id = kAbort;
@@ -367,6 +368,7 @@ DebriefScreen::DebriefScreen(Engine& e, Handle state, int32_t campaign, int32_t 
     bind_button(&replay_btn, "ICON_REPLAY");
     continue_btn.id = kContinue;
     bind_button(&continue_btn, "ICON_CONTINUE");
+    for (HelpButton* b : {&abort_btn, &replay_btn, &continue_btn}) upgrades::menu_sounds_for_button(*b);  // ours (issue #19)
     static const char* const kCards[] = {"ICON_PLAYER0", "ICON_PLAYER1", "ICON_PLAYER2", "ICON_PLAYER3"};
     for (int i = 0; i < 4; ++i) bind_button(&cards[i], kCards[i]);
     bind_button(&title, "WIN_TITLE");
@@ -704,6 +706,10 @@ void DebriefScreen::on_button(int32_t id, int32_t a, int32_t b) {
     e.mission_cleanup(0);
   } else if (kind == kCampaign) {
     if (*won) {
+      // FIX (bug) (#1202): the exe leaves the mission loaded here, alone of all the ways out. The next mission's
+      // load then freed this world under the mech shading's sun light, which it still read: a crash, some of the
+      // time. Cleaned up as ABORT does, which also goes on to the main menu.
+      if (zfix::options().fixed) e.mission_cleanup(1);
       e.replace_state_at(kWinMovieState);
       return;
     }

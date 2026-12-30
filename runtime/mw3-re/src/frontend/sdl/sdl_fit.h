@@ -149,4 +149,35 @@ inline void default_window(const FrameShape& s, int* w, int* h) {
   *w = s.frame_w * k, *h = s.frame_h * k;
 }
 
+// Shrinks (w, h) uniformly to fit within 90% of usable display bounds (leaving
+// room for the title bar), matching SdlWindow::inside_usable.
+inline void clamp_to_usable_bounds(int usable_w, int usable_h, int* w, int* h) {
+  if (!w || !h || *w <= 0 || *h <= 0 || usable_w <= 0 || usable_h <= 0) return;
+  const float k = std::fmin(1.0f, std::fmin(usable_w * 0.9f / *w, usable_h * 0.9f / *h));
+  *w = static_cast<int>(*w * k);
+  *h = static_cast<int>(*h * k);
+}
+
+// Prospective auto-sized window size in points for `s` when windowed
+// any_resolution auto-sizing applies. False for fixed --window, fullscreen,
+// or !s.fit.
+inline bool prospective_auto_window_size(const FrameShape& s, bool auto_size, bool fullscreen,
+                                         bool hidden, int usable_w, int usable_h, int* w, int* h) {
+  if (!w || !h || !s.fit || !auto_size || fullscreen || s.frame_w <= 0 || s.frame_h <= 0) return false;
+  default_window(s, w, h);
+  if (!hidden) clamp_to_usable_bounds(usable_w, usable_h, w, h);
+  return *w > 0 && *h > 0;
+}
+
+// Converts window points to physical drawable pixels using the window's DPI
+// pixel density.
+inline void scale_window_points_to_pixels(int point_w, int point_h, float pixel_density,
+                                          int* pixel_w, int* pixel_h) {
+  const float scale = (pixel_density > 0.0f && std::isfinite(pixel_density)) ? pixel_density : 1.0f;
+  const int pw = point_w > 0 ? static_cast<int>(std::lround(point_w * scale)) : 0;
+  const int ph = point_h > 0 ? static_cast<int>(std::lround(point_h * scale)) : 0;
+  if (pixel_w) *pixel_w = point_w > 0 ? (pw > 0 ? pw : 1) : 0;
+  if (pixel_h) *pixel_h = point_h > 0 ? (ph > 0 ? ph : 1) : 0;
+}
+
 }  // namespace sdlfe

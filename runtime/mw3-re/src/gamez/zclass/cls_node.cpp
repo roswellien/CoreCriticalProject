@@ -7,6 +7,7 @@
 #include <cstring>
 #include <new>
 
+#include "gamez/zclass/camera.h"
 #include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_data.h"
 #include "gamez/zclass/cls_mechlib.h"
@@ -20,23 +21,29 @@
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_light.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "gamez/zutil/zfix.h"
 #include "platform/platform.h"
 
 namespace zcls {
 
 namespace {
 NodePool g_pool;
+uint32_t g_serial = 0;  // ours (BT-49): Node::serial
 Frames g_frames;
 platform::Alert* g_alert = nullptr;
 }  // namespace
 
 NodePool& nodes() { return g_pool; }
 Frames& frames() { return g_frames; }
-
+uint32_t draw_frame() { return zfix::fixed_clock_on() ? g_frames.drawn : g_frames.frame; }
 
 namespace {
 std::uint64_t g_fixture_next_life = 1, g_fixture_pool = 1, g_fixture_load = 1;
 std::map<std::uint64_t, FixtureNodeProof> g_fixture_nodes;
+// Lazily allocated only when camera history is enabled and a valid registered
+// life is queried; tracks structural motion-source continuity separately from
+// appearance-only mutations (opacity/blend tint).
+std::unique_ptr<std::map<std::uint64_t, std::uint64_t>> g_fixture_motion_revisions;
 std::map<std::uint64_t, FixtureVehicleProof> g_fixture_vehicles;
 std::map<const void*, std::uint64_t> g_fixture_owners;
 std::array<std::uint64_t, 64> g_fixture_walk{};
@@ -75,6 +82,7 @@ void fixture_source_begin(Node* node) {
 void fixture_source_retire(Node* node) {
   if (!node || !node->fixture_life) return;
   g_fixture_nodes.erase(node->fixture_life);
+  if (g_fixture_motion_revisions) g_fixture_motion_revisions->erase(node->fixture_life);
   g_fixture_vehicles.erase(node->fixture_life);
   for (auto it = g_fixture_owners.begin(); it != g_fixture_owners.end();) {
     if (it->second == node->fixture_life) it = g_fixture_owners.erase(it);
@@ -85,27 +93,86 @@ void fixture_source_retire(Node* node) {
 void fixture_pool_retire() {
   ++g_fixture_pool;
   g_fixture_nodes.clear();
+  g_fixture_motion_revisions.reset();
   g_fixture_vehicles.clear();
   g_fixture_owners.clear();
 }
 void fixture_load_retire() {
   ++g_fixture_load;
   g_fixture_nodes.clear();
+  g_fixture_motion_revisions.reset();
   g_fixture_vehicles.clear();
   g_fixture_owners.clear();
 }
 void fixture_source_changed(Node* node) {
+  if (auto* proof = fixture_mutable(node)) {
+    ++proof->source_revision;
+    if (g_fixture_motion_revisions) {
+      if (auto it = g_fixture_motion_revisions->find(proof->life); it != g_fixture_motion_revisions->end())
+        ++it->second;
+    }
+  }
+  fixture_source_refresh(node);
+}
+void fixture_appearance_changed(Node* node) {
+  // Appearance-only mutations (opacity/blend tint) alter shading without
+  // changing vertex correspondence, so advance fixture proof revision only.
   if (auto* proof = fixture_mutable(node)) ++proof->source_revision;
   fixture_source_refresh(node);
 }
 void fixture_transform_changed(Node* node) {
+  if (node) node->temporal_static_scenery = false;
   if (auto* proof = fixture_mutable(node)) ++proof->transform_revision;
+}
+void mark_world_static_scenery(Node* world) {
+  // P2a owns this development-only enable state. Avoid both metadata writes
+  // and traversal storage when the optional temporal producer is disabled.
+  if (!interp::camera_history_enabled()) return;
+  if (!world || world->cls() != 2 || !world->data) return;
+  auto* w = static_cast<World*>(world->data);
+  if (!w->rows) return;
+  const int32_t rows = w->get<int32_t>(0x8c);
+  const int32_t cols = w->get<int32_t>(0x88);
+  std::vector<Node*> stack;
+  for (int32_t z = 0; z < rows; ++z) {
+    for (int32_t x = 0; x < cols; ++x) {
+      const Partition& p = w->rows[z][x];
+      const int32_t count = p.get<int16_t>(0x3a);
+      if (!p.nodes) continue;
+      for (int32_t i = 0; i < count; ++i)
+        if (p.nodes[i]) stack.push_back(p.nodes[i]);
+    }
+  }
+  while (!stack.empty()) {
+    Node* n = stack.back();
+    stack.pop_back();
+    if (!n || n->temporal_static_scenery) continue;
+    const int32_t cls = n->cls();
+    // Only rigid Object3d (5), LoD (6), and Switch (11) authored cell nodes
+    // carry static-scenery provenance; Sequence (7), Animate (8), and other
+    // classes stop static propagation into their subtrees.
+    if ((cls != 5 && cls != 6 && cls != 11) || n->action != nullptr) continue;
+    n->temporal_static_scenery = true;
+    if (!n->children) continue;
+    for (int32_t i = 0; i < n->child_count(); ++i)
+      if (n->children[i] && !n->children[i]->temporal_static_scenery)
+        stack.push_back(n->children[i]);
+  }
 }
 std::optional<FixtureNodeProof> fixture_source_proof(std::uint64_t life) {
   auto found = g_fixture_nodes.find(life);
   if (found == g_fixture_nodes.end()) return std::nullopt;
   return found->second;
 }
+std::optional<std::uint64_t> fixture_motion_source_revision(std::uint64_t life) {
+  if (!interp::camera_history_enabled()) return std::nullopt;
+  auto found = g_fixture_nodes.find(life);
+  if (found == g_fixture_nodes.end()) return std::nullopt;
+  if (!g_fixture_motion_revisions)
+    g_fixture_motion_revisions = std::make_unique<std::map<std::uint64_t, std::uint64_t>>();
+  return g_fixture_motion_revisions->emplace(life, found->second.source_revision).first->second;
+}
+void fixture_motion_source_reset() noexcept { g_fixture_motion_revisions.reset(); }
 std::optional<FixtureVehicleProof> fixture_vehicle_proof(std::uint64_t root) {
   auto found = g_fixture_vehicles.find(root);
   if (found == g_fixture_vehicles.end()) return std::nullopt;
@@ -178,6 +245,13 @@ void fixture_observe_world(const Node* node, const float* world) {
   vehicle.world_valid = true;
 }
 
+// Mech3.exe 1.2 @ 0x004f8f20
+int32_t frames_reset() {
+  g_frames.update_frame = 1;
+  g_frames.frozen = 0;
+  return 0;
+}
+
 void set_alert(platform::Alert* alert) { g_alert = alert; }
 
 // Mech3.exe 1.2 @ 0x004eada0. FIX (A): the message box goes through the
@@ -216,6 +290,7 @@ Node* node_alloc() {
   fixture_source_retire(n);
   *n = Node{};
   n->link = link;
+  n->serial = ++g_serial;
   ++p.live;
   push_front(kAllNodes, n);
   n->set_flags(0x0108001c);
@@ -328,27 +403,56 @@ int node_link(Node* parent, Node* child) {
   }
   parent->set_flags(parent->flags() | 2);
   if (parent->changed) parent->changed->removable = 0;
+  child->temporal_static_scenery = false;
   fixture_source_changed(parent);
   fixture_source_changed(child);
   return 0;
 }
 
-// Mech3.exe 1.2 @ 0x004eb9b0. By the parent's class; the classes whose own
-// add-child is not ported yet stop the game rather than guess.
+namespace {
+// Mech3.exe 1.2 @ 0x004fd8c0. Animate.c's add-child: null checks, then linked.
+int animate_add_child(Node* parent, Node* child) {
+  const char* file = "C:\\zipper\\GameZMech3\\zClass\\Animate.c";
+  if (!parent) return zerr::report(0x400, file, 0x8d, "Null node pointer."), 5;
+  if (!child) return zerr::report(0x400, file, 0x8e, "Null node pointer."), 5;
+  return node_link(parent, child);
+}
+
+// Mech3.exe 1.2 @ 0x004fd1e0. Switch.c's: the same, and the class data set.
+int switch_add_child(Node* parent, Node* child) {
+  const char* file = "C:\\zipper\\GameZMech3\\zClass\\Switch.c";
+  if (!parent) return zerr::report(0x400, file, 0x80, "Null node pointer."), 5;
+  if (!child) return zerr::report(0x400, file, 0x81, "Null node pointer."), 5;
+  if (!parent->data) return zerr::report(0x400, file, 0x82, "Null class data pointer"), 5;
+  return node_link(parent, child);
+}
+}  // namespace
+
+// Mech3.exe 1.2 @ 0x004eb9b0. By the parent's class. A sequence (7) or an
+// unknown class is reported (0x0050da70) and refused, as the removal does.
 int node_add_child(Node* parent, Node* child) {
   if (!child) return zerr::report(0x400, kClassFile, 0x78f, "Null node pointer."), 5;
   if (!parent) return zerr::report(0x400, kClassFile, 0x790, "Null node pointer."), 5;
   if (parent == child) return 1;
+  const char* fmt;
+  int line;
   switch (parent->cls()) {
+    case 1: return camera_add_child(parent, child);
     case 2: return world_add_child(parent, child);
     case 3: case 4: case 9: case 10: return node_link(parent, child);
     case 5: return object3d_add_child(parent, child);
-    default: {
-      char msg[80];
-      std::snprintf(msg, sizeof msg, "node_add_child: class %d is not ported yet", parent->cls());
-      gamez_abort(msg);
-    }
+    case 6: return node_link(parent, child);  // the LoD's 0x004fe0a0, a jump to it
+    case 7:
+      fmt = "%s: Line %d: ERROR: Please use dedicated function gwSequenceAddChild() for node: %s\n", line = 0x7b3;
+      break;
+    case 8: return animate_add_child(parent, child);
+    case 11: return switch_add_child(parent, child);
+    default: fmt = "%s: Line %d: ERROR: Unrecognized node class type for node: %s\n", line = 0x7cb; break;
   }
+  char msg[160];
+  std::snprintf(msg, sizeof msg, fmt, kClassFile, line, parent->name());
+  zerr::report(1, "C:\\zipper\\GameZMech3\\zError\\zerr_old.c", 0x23, msg);
+  return 1;
 }
 
 // Mech3.exe 1.2 @ 0x004ed960
@@ -481,6 +585,7 @@ int set_action(Node* node, NodeAction action, int null_line, bool back) {
     list_remove(list, node);
   }
   node->action = reinterpret_cast<void*>(action);
+  if (action) node->temporal_static_scenery = false;
   return 0;
 }
 }  // namespace
@@ -606,6 +711,7 @@ int node_unlink(Node* parent, Node* child) {
   }
   parent->set_flags(parent->flags() | 2);
   if (parent->changed) parent->changed->removable = 0;
+  child->temporal_static_scenery = false;
   fixture_source_changed(parent);
   fixture_source_changed(child);
   return 0;
@@ -646,6 +752,7 @@ int32_t& immediate_delete() { return g_immediate; }
 // Mech3.exe 1.2 @ 0x004eb370
 int node_set_model(Node* node, zmod::Model* model) {
   if (!node) return zerr::report(0x400, kClassFile, 0x52a, "Null node pointer."), 5;
+  node->temporal_static_scenery = false;
   if (node->model) add_uses(node->model->header, -1);  // 0x00539d60
   node->model = model;
   if (model && model->world_source_asset)
@@ -822,6 +929,15 @@ int check_class(const Node* node, int cls, const char* file, int line) {
     std::snprintf(msg, sizeof msg, "Bad Class Found.\n Wanted (%d)\n Found (%d)", node->cls(), cls);
     return zerr::report(0x400, file, line + 2, msg), 3;
   }
+  return 0;
+}
+
+// Mech3.exe 1.2 @ 0x004f9e50 (ECX node, EDX on): the node's model's and every descendant's lighting bit (0x00539cf0).
+// The script command NodeSetLighting's (ported for preservation; the engine's entry is null). The exe returns
+// whatever EAX held; 0 here.
+int node_set_lighting(Node* node, int32_t on) {
+  if (node->model) zmod::model_set_lighting(node->model, static_cast<uint32_t>(on));
+  for (int32_t i = 0; i < node->child_count(); ++i) node_set_lighting(node->children[i], on);
   return 0;
 }
 

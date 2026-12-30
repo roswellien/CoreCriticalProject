@@ -118,13 +118,23 @@ void placement(Reader &reader, std::string &name, std::array<float, 3> &offset) 
 Rig read_rig(Reader &reader) {
     Rig rig;
     const auto bones = reader.u32(), references = reader.u32(), flags = reader.u32();
-    if (!bones || bones > 256 || !references || references > 128 || flags > 3)
-        Reader::fail("invalid rig counts or flags");
+    if (!bones || bones > 256 || !references || references > 128)
+        Reader::fail("invalid rig counts");
+    constexpr uint32_t ground_reference = 1;
+    constexpr uint32_t measured_hinges = 8;
+    constexpr uint32_t shoulder_limits = 16;
+    if (flags == 6 || flags == 7)
+        Reader::fail("legacy measured rig flags; re-export the prepared mesh");
+    const bool atlas = flags == 2 || flags == 3;
+    if (!atlas && ((flags & ~(ground_reference | measured_hinges | shoulder_limits)) ||
+        ((flags & shoulder_limits) && !(flags & measured_hinges))))
+        Reader::fail("unsupported rig flags");
     reader.need(40 + uint64_t(bones) * 196 + uint64_t(references) * 160);
-    rig.ground_reference = flags == 1;
-    rig.source_joint_pose = flags >= 2;
+    rig.ground_reference = !atlas && (flags & ground_reference) != 0;
+    rig.source_joint_pose = atlas;
     rig.authored_arm_rest = flags == 3;
-
+    rig.hinge_axes = (flags & measured_hinges) != 0;
+    rig.shoulder_limits = (flags & shoulder_limits) != 0;
     rig.hip_drop = reader.f64();
     for (auto &value : rig.walk_x)
         value = reader.f64();
@@ -137,6 +147,10 @@ Rig read_rig(Reader &reader) {
         Bone bone;
         bone.name = reader.name();
         bone.control = reader.name(true);
+        if (atlas && (bone.name.rfind("HingeAxis_", 0) == 0 ||
+                      bone.name.rfind("HingeMin_", 0) == 0 ||
+                      bone.name.rfind("HingeMax_", 0) == 0))
+            Reader::fail("legacy measured rig flags; re-export the prepared mesh");
         const auto parent = reader.u32();
         if (parent != 0xffffffff && parent >= i)
             Reader::fail("invalid bone parent");
@@ -395,6 +409,23 @@ void validate_bindings(const Mesh &mesh, const Textures &textures) {
         Reader::fail("mesh/texture batch mismatch");
 }
 
+mw34::donor::Rig rig_for(const Rig &source) {
+    mw34::donor::Rig rig;
+    rig.ground_reference = source.ground_reference;
+    rig.source_joint_pose = source.source_joint_pose;
+    rig.authored_arm_rest = source.authored_arm_rest;
+    rig.hinge_axes = source.hinge_axes;
+    rig.shoulder_limits = source.shoulder_limits;
+    rig.hip_drop = source.hip_drop;
+    rig.walk_x = source.walk_x;
+    rig.walk_z = source.walk_z;
+    for (const auto &bone : source.bones)
+        rig.bones.push_back({bone.name, bone.control, bone.parent, bone.rest});
+    for (const auto &reference : source.references)
+        rig.reference.emplace(reference.name, reference.rest);
+    return rig;
+}
+
 void validate_mech_rig(const Mesh &mesh) {
     if (mesh.version != 4)
         return;
@@ -412,18 +443,10 @@ void validate_mech_rig(const Mesh &mesh) {
                              "rthigh", "lcalf", "rcalf"})
         if (!references.count(name))
             throw std::runtime_error(std::string("Prepared donor rig is missing a required source reference: ") + name);
-
-    if (mesh.rig.authored_arm_rest) {
-        mw34::donor::Rig arm_rig;
-        arm_rig.source_joint_pose = mesh.rig.source_joint_pose;
-        arm_rig.authored_arm_rest = mesh.rig.authored_arm_rest;
-
-        for (const auto &bone : mesh.rig.bones) {
-            arm_rig.bones.push_back({bone.name, bone.control, bone.parent, bone.rest});
-        }
-
-        mw34::donor::validate_arm_rest(arm_rig);
-    }
+    if (mesh.rig.hinge_axes)
+        mw34::donor::validate_hinge_metadata(rig_for(mesh.rig));
+    if (mesh.rig.authored_arm_rest)
+        mw34::donor::validate_arm_rest(rig_for(mesh.rig));
 }
 
 mw34::materials::SurfaceMaterialPack

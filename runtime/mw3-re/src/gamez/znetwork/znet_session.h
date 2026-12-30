@@ -1,9 +1,15 @@
 #pragma once
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
+
+#include "gamez/znetwork/dedicated_loadout.h"
+#include "gamez/znetwork/dedicated_lobby.h"
+#include "gamez/znetwork/dedicated_motion.h"
 
 // zNetwork's session (gamezmech3\znetwork\znet_session.cpp and znet_dplay.cpp,
 // 0x00586c20..0x00589540; docs/multiplayer-port.md). The exe wrapped
@@ -85,6 +91,156 @@ enum SystemKind : uint32_t {
   kSysSendComplete = 0x010d,
 };
 
+// How the opened session is hosted: legacy peer-hosted mesh, or a dedicated
+// server that owns membership without creating a local pilot.
+enum class SessionMode : uint8_t {
+  kLegacyPeerHost = 0,
+  kDedicatedServer = 1,
+};
+
+// Why a join or player registration was refused or ended before admission.
+enum class RefusalReason : uint8_t {
+  kNone = 0,
+  kIncompatibleProtocol = 1,
+  kFull = 2,
+  kLocked = 3,
+  kInvalidName = 4,
+  kDuplicateName = 5,
+  kAlreadyRegistered = 6,
+  kInvalidState = 7,
+  kTimeout = 8,
+  kDisconnected = 9,
+  kRejected = 10,
+  // Never sent as a refusal: another client showed this one's return key.
+  kPlaceTakenOver = 11,
+};
+
+// Post-admission dedicated match availability reason (wire values 1..3; 0 = unknown/legacy).
+enum class MatchAvailabilityReason : uint8_t {
+  kUnknown = 0,
+  kMissingInputs = 1,
+  kIncompatibleProtocol = 2,
+  kSimulationUnavailable = 3,
+};
+
+// The match protocol with round messages. Both ends must have the same one: it
+// goes up whenever a round message changes.
+constexpr uint8_t kDedicatedRoundProtocol = 10;
+
+struct MatchAvailability {
+  bool answered = false;
+  uint8_t supported_protocol = 0;  // 0 means unsupported
+  MatchAvailabilityReason reason = MatchAvailabilityReason::kUnknown;
+};
+
+// Proves that a returning client is the pilot whose connection was lost: names
+// can be copied, so they prove nothing. Random, and different for each pilot
+// and round. All zeros means none.
+using DedicatedReturnKey = std::array<uint8_t, 16>;
+
+// Dedicated rounds (ours, kDedicatedRoundProtocol; development servers only). The
+// server asks each pilot to load a map, each answers for itself, and the
+// server says when the round is active and why it ended. Every message carries
+// the server's round generation so one from an earlier round never counts.
+// A round has two places and goes on when their pilots lose the connection.
+struct DedicatedRoundLoad {
+  uint64_t generation = 0;
+  uint32_t map_key = 0;  // a StockMpMap's world_key
+  std::array<uint32_t, 2> pilot_ids = {};
+  DedicatedReturnKey return_key = {};  // the receiving pilot's own; the host makes it
+  DedicatedRules rules = {};
+};
+
+// A pilot's own load result (wire values 1..4; 0 = not answered yet).
+enum class DedicatedLoadOutcome : uint8_t {
+  kNone = 0,
+  kLoaded = 1,
+  kLoadFailed = 2,
+  kWrongMap = 3,
+  kModsActive = 4,
+};
+
+struct DedicatedLoadResult {
+  uint32_t pilot_id = 0;  // from the connection, never from the message
+  uint64_t generation = 0;
+  DedicatedLoadOutcome outcome = DedicatedLoadOutcome::kNone;
+};
+
+// A pilot's controls for its latest steps, as the server received them.
+// Sending each step several times makes up for lost messages.
+constexpr size_t kDedicatedStepsPerMessage = 4;
+struct DedicatedPilotControls {
+  uint32_t pilot_id = 0;  // from the connection, never from the message
+  uint64_t generation = 0;
+  uint32_t newest_step = 0;  // the pilot counts its steps from 1 after each load
+  size_t count = 0;
+  std::array<DedicatedControls, kDedicatedStepsPerMessage> steps = {};  // the newest first
+};
+
+// What happened to one of the running round's two places, for the server.
+enum class DedicatedPlaceEvent : uint8_t {
+  kPilotAway,      // its connection is gone
+  kPilotReturned,  // it is back, and has been sent the load again
+  kPlaceOpen,      // the pilot quit, or was away for too long
+  kPlaceTaken,     // a new pilot has it now, and has been sent the load
+};
+
+struct DedicatedPlaceChange {
+  DedicatedPlaceEvent event = DedicatedPlaceEvent::kPilotAway;
+  uint64_t generation = 0;
+  uint32_t pilot_id = 0;
+  // kPlaceTaken only. The choice is kept here because the new pilot's connection may be
+  // gone again before the server asks for it.
+  uint32_t previous_pilot_id = 0;
+  DedicatedLoadoutChoice mech_choice;
+};
+
+// Why a round ended (wire values 1..8; 0 = it has not).
+enum class DedicatedRoundEnd : uint8_t {
+  kNone = 0,
+  kOperator = 1,
+  kPilotLeft = 2,        // from earlier servers only: rounds go on
+  kPilotLoadFailed = 3,  // without that pilot now
+  kServerWorldFailed = 4,
+  kDeadline = 5,
+  kServerStopping = 6,
+  kTimeLimit = 7,
+  kKillLimit = 8,
+};
+
+enum class DedicatedRoundPhase : uint8_t {
+  kNone = 0,
+  kLoading,
+  kActive,
+  kEnded,
+};
+
+// What a client needs to get back into a round after losing the connection.
+struct DedicatedReturnTicket {
+  std::string address;  // the server's, as it was joined
+  DedicatedReturnKey key = {};
+  std::string pilot_name;
+};
+
+// How a client's way back into its round stands.
+enum class DedicatedReturnState : uint8_t {
+  kNone,      // not on its way back
+  kTrying,    // tries again and again until one of the next three
+  kReturned,  // the same place in the same round; its load is owed an answer
+  kNewcomer,  // in the server's lobby, but no longer part of that round
+  kRefused,   // the server does not let this pilot in (last_refusal says why)
+};
+
+// The latest round as a client knows it.
+struct DedicatedRoundStatus {
+  DedicatedRoundPhase phase = DedicatedRoundPhase::kNone;
+  DedicatedRoundLoad load;
+  DedicatedLoadOutcome result = DedicatedLoadOutcome::kNone;  // what this client answered
+  DedicatedRoundEnd end_reason = DedicatedRoundEnd::kNone;
+  DedicatedFinalScores final_scores = {};  // once it has ended
+  std::vector<DedicatedPilotLoad> pilot_loads;  // while it loads, as last heard
+};
+
 // The platform's side: one machine's place in a session.
 class Transport {
  public:
@@ -93,6 +249,12 @@ class Transport {
   // address (DirectPlay's Open, DPOPEN_CREATE or DPOPEN_JOIN).
   virtual bool host(const SessionDesc& desc) = 0;
   virtual bool join(const std::string& address) = 0;
+  // Joins as the pilot of a dedicated round that this key belongs to. If the
+  // server does not know the key, this is an ordinary join.
+  virtual bool rejoin(const std::string& address, const DedicatedReturnKey& key) {
+    (void)key;
+    return join(address);
+  }
   // The local player in the opened session (CreatePlayer, its DPNAME); its
   // id, 0 when it failed. The others hear of it (DPSYS_CREATEPLAYERORGROUP).
   virtual uint32_t create_player(const std::string& short_name, const std::string& long_name) {
@@ -117,6 +279,74 @@ class Transport {
   virtual bool async_sends() const { return true; }
   // Whether a player is the session's host (GetPlayerCaps' DPCAPS_ISHOST).
   virtual bool is_host(uint32_t id) const { (void)id; return false; }
+  // The active session's hosting mode and the last refusal reason, if any.
+  virtual SessionMode session_mode() const { return SessionMode::kLegacyPeerHost; }
+  virtual RefusalReason last_refusal() const { return RefusalReason::kNone; }
+  virtual MatchAvailability match_availability() const { return {}; }
+  // A dedicated server's rounds: the latest one, and this client's answer to
+  // its load (once per load). A transport without them has no round.
+  virtual DedicatedRoundStatus round_status() const { return {}; }
+  virtual bool send_load_result(uint64_t generation, DedicatedLoadOutcome outcome) {
+    (void)generation, (void)outcome;
+    return false;
+  }
+  // After a lost connection: starts to get this client back into its round.
+  // Never waits; receive() carries it on. False if there is no round to return
+  // to, for example because it had already ended.
+  virtual bool start_return(const DedicatedReturnTicket& ticket) {
+    (void)ticket;
+    return false;
+  }
+  virtual DedicatedReturnState return_state() const { return DedicatedReturnState::kNone; }
+  virtual uint32_t local_player_id() const { return 0; }
+  // Reads and answers the network until this client has answered its load, and
+  // keeps the messages for later. Does nothing at any other time.
+  // Call it with each step of the load, and only then: the server takes a pilot
+  // that it has not heard from in this way for too long as stuck.
+  // `percent` is how far the load is, negative if that is not known.
+  virtual void answer_while_loading_round(int percent) { (void)percent; }
+  // A dedicated server's lobby, as last heard. The time left is as of this call.
+  virtual DedicatedLobbyState lobby_state() const { return {}; }
+  // Tells the server that this pilot is ready for the next round, or no longer.
+  // Each round takes it back. False if it was not sent, as during a round.
+  virtual bool set_ready(bool is_ready) {
+    (void)is_ready;
+    return false;
+  }
+  // Which mech this pilot wants in the next round. It is kept for later sessions too.
+  // The server checks it, and place_mech() tells what the pilot really gets.
+  virtual void set_mech_choice(const DedicatedLoadout& choice) { (void)choice; }
+  // What the server allows; nothing before it has agreed to rounds.
+  virtual std::optional<DedicatedMechRules> mech_rules() const { return std::nullopt; }
+  // The mech of a place of the round, in the order of the load's pilot ids. Nothing
+  // until the server has made it. A place's new pilot has another one.
+  virtual std::optional<DedicatedPlaceMech> place_mech(size_t place) const {
+    (void)place;
+    return std::nullopt;
+  }
+  // Sends one step of this pilot's controls. Call it once per simulation step
+  // while the round is active. Returns the step's number, 0 if there is no
+  // active round.
+  virtual uint32_t send_controls(const DedicatedControls& controls) {
+    (void)controls;
+    return 0;
+  }
+  // The newest state of the server's world, once. False if there is none since
+  // the last.
+  virtual bool receive_world_state(DedicatedWorldState* out) {
+    (void)out;
+    return false;
+  }
+  // The next crater that shots have made in the server's world since this client
+  // began to load the round. A pilot that has returned gets all of them again.
+  virtual bool receive_crater(DedicatedCrater* out) {
+    (void)out;
+    return false;
+  }
+  // Whether the server has lately used this pilot's controls. When it has not,
+  // for as long as kDedicatedMaxStepsWithoutNews, it has stopped the mech, and
+  // the connection may be lost.
+  virtual bool is_following_controls() const { return true; }
 
   // Teams, players and their data (piece 3b; DirectPlay's groups and its
   // replicated "remote" data, every player told by a system event).
@@ -178,6 +408,9 @@ struct Session {
   uint32_t lobby = 0;         // [0x0073072c]  a lobby's connection (never: the lobby launch is not ported)
   bool async = false;         // [0x00730765]  sends asynchronous
   uint32_t host_id = 0;       // [0x00730760]  the host's player id
+  SessionMode mode = SessionMode::kLegacyPeerHost;  // negotiated hosting mode kept for the open session
+  RefusalReason last_refusal = RefusalReason::kNone;  // preserved across session cleanup for UI reporting
+  bool session_lost = false;  // set on kSysSessionLost, handled once by the active screen outside dispatch
   std::unique_ptr<Player> local;  // [0x0073075c]
   SessionDesc desc;               // [0x00730730]'s description (DPSYS_SETSESSIONDESC, 0x00587740)
   Transport* transport = nullptr;  // [0x00730724]'s place
@@ -187,6 +420,7 @@ struct Session {
   // answers of the last search) and the connection's address ("" the LAN).
   std::vector<FoundGame> games;
   std::string address;
+  std::string joined_address;  // ours: of the session joined, empty when we host
   // The system events' translation into MW3 messages 2..0xe (0x00588a70,
   // with the players' lists: piece 3); null drops them.
   void (*system_message)(const Packet& p) = nullptr;
@@ -228,7 +462,8 @@ int32_t open_host(const GameInfo& info);
 // (SetSessionDesc); 0x00586e10: the description asked again (GetSessionDesc).
 bool set_game_info(const GameInfo& info);
 bool refresh_session();
-int32_t open_join(const GameInfo& info);
+// Ours: `return_key` takes a pilot back to its place in a dedicated round.
+int32_t open_join(const GameInfo& info, const DedicatedReturnKey& return_key = {});
 // Ours: the session joined left (its local player not made yet), zNetwork
 // still up for another search (the connection screen's name in use).
 void close_session();
@@ -236,6 +471,33 @@ void close_session();
 bool active();          // 0x00586ce0: up, with a session or a lobby's
 uint32_t local_id();    // 0x00586d10: the local player's id, 0 without one
 bool is_host();         // 0x00586d20: the local player is the host
+SessionMode session_mode();
+bool is_dedicated_session();
+RefusalReason last_refusal();
+MatchAvailability dedicated_match_availability();
+// The dedicated session's round; phase kNone in any other session.
+DedicatedRoundStatus dedicated_round_status();
+bool send_dedicated_load_result(uint64_t generation, DedicatedLoadOutcome outcome);
+// The dedicated session's lobby; empty in any other session.
+DedicatedLobbyState dedicated_lobby_state();
+bool set_dedicated_ready(bool is_ready);
+// The transport's function of the same name. Also before a session is open: the
+// server needs the choice as soon as this pilot joins.
+void set_dedicated_mech_choice(const DedicatedLoadout& choice);
+// The transport's functions of the same names, in a dedicated session.
+uint32_t send_dedicated_controls(const DedicatedControls& controls);
+bool receive_dedicated_world_state(DedicatedWorldState* out);
+bool receive_dedicated_crater(DedicatedCrater* out);
+bool is_following_dedicated_controls();
+// After the dedicated server was lost: starts to get the local pilot back into
+// its round, while the session stays open and lost. False if it cannot return.
+bool start_dedicated_return(const DedicatedReturnTicket& ticket);
+// Called each frame after that. Once the state is kReturned or kNewcomer, the
+// session is a working one again.
+DedicatedReturnState continue_dedicated_return();
+// For the middle of a map load, where no message may be handled: shows the
+// dedicated server that this client is alive. Safe to call at any time.
+void answer_while_loading_dedicated_round(int percent);
 // 0x005888a0: a message from the local player to `to` (0 all); the async
 // send's id, else 0 (also on a failure, which is reported).
 uint32_t send(const void* msg, uint32_t size, bool guaranteed, uint32_t to);

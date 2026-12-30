@@ -481,6 +481,30 @@ void check_gpu_prepared_cockpit(SDL_Window *window, sdlfe::RendererBackend backe
         require(rgb(anib[screen1_pixel]) == 0xff0000U && rgb(anib[screen0_pixel]) == 0x0000ffU,
                 "The fixed screen slots did not follow cpit_anib");
         zcls::node_set_name(tree.screen, "cpit_ania");
+        //    An asymmetric native frame (top half red, bottom half green, top row
+        //    first as native textures are uploaded) keeps its top at the HD
+        //    screen's v = 1 end, where a BWTEX1 picture has its top: the frame is
+        //    the right way up, not mirrored top to bottom. kScreen0's v runs from
+        //    y = -4 (v = 0) to y = -2 (v = 1).
+        {
+            const std::array<std::uint8_t, 16> top_red{255, 0,   0, 255, 255, 0,   0, 255,
+                                                       0,   255, 0, 255, 0,   255, 0, 255};
+            zvid::D3DTexture frame{};
+            frame.handle = renderer->create_texture(1, 4, top_red.data(), 1);
+            zimg::TextureEntry entry{};
+            entry.surface = &frame;
+            zimg::TextureEntry *frames[2]{&entry, &entry};
+            tree.cycle.textures = frames;
+            tree.screen_quad.material.texture = &entry;
+            zcls::frames().frame = 1010;
+            const auto upright = walk.render(*renderer, tree);
+            require(rgb(upright[pixel_at(0.f, -2.3f)]) == 0xff0000U &&
+                        rgb(upright[pixel_at(0.f, -3.7f)]) == 0x00ff00U,
+                    "A native screen frame is drawn upside down on the HD screen");
+            tree.cycle.textures = tree.cycle_textures;
+            tree.screen_quad.material.texture = &tree.screen_entries[0];
+            tree.cycle.index = 0;
+        }
         // 3. Decal: an active crack shows its picture with its transparency
         //    on the glass, and clears on reset.
         zcls::node_set_active(tree.crack, 0);

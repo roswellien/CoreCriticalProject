@@ -16,6 +16,9 @@ namespace mech3 {
 
 class Mech3App;
 
+// Mech3.exe 1.2 @ 0x004810d0: the GameZ Interpreter console on or off (debug command 0xa3).
+void interp_console_toggle(Engine& en);
+
 class State : public zgame::State {
  public:
   State(const char* name, uint32_t addr) : name_(name), addr_(addr) {}
@@ -136,6 +139,7 @@ class CoreState : public State {
   void resume(uint32_t arg) override;   // 0x00481170
 
   bool frame();                       // 0x00481e70
+  bool frame_stepped();               // ours (BT-47): the same under the fixed clock (upgrades/clock)
   void pick_renderer();               // 0x00480bf0
   void start_mission();               // 0x00480df0
   bool draw_software(Handle veh, bool flag);  // 0x00481290

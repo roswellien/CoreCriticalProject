@@ -19,21 +19,49 @@ void initialise(Transport* t) {
   s.transport = t;
   s.initialised = t != nullptr;
   s.async = t && t->async_sends();
+  s.mode = SessionMode::kLegacyPeerHost;
+  s.last_refusal = RefusalReason::kNone;
+  s.session_lost = false;
   if (t) wire_players();  // 0x00586bfc's registration of 0xd, the translation
 }
 
 bool host_session(const SessionDesc& desc, const char* name) {
   Session& s = session();
-  if (!s.initialised || s.open || !s.transport->host(desc)) return false;
+  if (!s.initialised || s.open || !s.transport) return false;
+  s.last_refusal = RefusalReason::kNone;
+  s.session_lost = false;
+  if (!s.transport->host(desc)) {
+    s.last_refusal = s.transport->last_refusal();
+    s.mode = SessionMode::kLegacyPeerHost;
+    return false;
+  }
   s.open = true, s.desc = desc;
-  return create_player(name) != 0;
+  s.mode = s.transport->session_mode();
+  if (create_player(name) == 0) {
+    close_session();
+    return false;
+  }
+  return true;
 }
 
 bool join_session(const std::string& address, const char* name) {
   Session& s = session();
-  if (!s.initialised || s.open || !s.transport->join(address)) return false;
+  if (!s.initialised || s.open || !s.transport) return false;
+  s.last_refusal = RefusalReason::kNone;
+  s.session_lost = false;
+  if (!s.transport->join(address)) {
+    s.last_refusal = s.transport->last_refusal();
+    s.mode = SessionMode::kLegacyPeerHost;
+    return false;
+  }
   s.open = true, s.desc = s.transport->session_desc();  // 0x00587580's copy of the joined one
-  return create_player(name) != 0;
+  s.joined_address = address;
+  s.mode = s.transport->session_mode();
+  if (create_player(name) == 0) {
+    close_session();
+    return false;
+  }
+  return true;
 }
 
 // Mech3.exe 1.2 @ 0x005881f0
@@ -97,29 +125,54 @@ bool refresh_session() {
 int32_t open_host(const GameInfo& info) {
   Session& s = session();
   if (!s.initialised || s.open || !s.transport) return kErrGeneric;
+  s.last_refusal = RefusalReason::kNone;
+  s.session_lost = false;
   SessionDesc d;
   d.name = info.name, d.max_players = info.max_players;
   for (int i = 0; i < 4; ++i) d.user[i] = info.user[i];
-  if (!s.transport->host(d)) return kErrGeneric;
+  if (!s.transport->host(d)) {
+    s.last_refusal = s.transport->last_refusal();
+    s.mode = SessionMode::kLegacyPeerHost;
+    return kErrGeneric;
+  }
   s.open = true, s.desc = d;
+  s.mode = s.transport->session_mode();
   return kOk;
 }
 
 // Mech3.exe 1.2 @ 0x00586fb0 (0x00587580 Open on the entry)
-int32_t open_join(const GameInfo& info) {
+int32_t open_join(const GameInfo& info, const DedicatedReturnKey& return_key) {
   Session& s = session();
   if (!s.initialised || s.open || !s.transport) return kErrGeneric;
   if (info.index < 0 || static_cast<size_t>(info.index) >= s.games.size()) return kErrGeneric;
-  if (!s.transport->join(s.games[static_cast<size_t>(info.index)].address)) return kErrGeneric;
+  s.last_refusal = RefusalReason::kNone;
+  s.session_lost = false;
+  const std::string address = s.games[static_cast<size_t>(info.index)].address;
+  const bool has_key = return_key != DedicatedReturnKey{};
+  const bool has_joined =
+      has_key ? s.transport->rejoin(address, return_key) : s.transport->join(address);
+  if (!has_joined) {
+    s.last_refusal = s.transport->last_refusal();
+    s.mode = SessionMode::kLegacyPeerHost;
+    return kErrGeneric;
+  }
   s.open = true, s.desc = s.transport->session_desc();
+  s.joined_address = address;
+  s.mode = s.transport->session_mode();
   return kOk;
 }
 
 void close_session() {
   Session& s = session();
-  if (!s.open) return;
-  if (s.transport) s.transport->close();
+  // Capture refusal before transport->close() clears it, so callers can report it after cleanup.
+  if (s.transport && s.last_refusal == RefusalReason::kNone) {
+    s.last_refusal = s.transport->last_refusal();
+  }
+  if (s.open && s.transport) s.transport->close();
   s.open = false, s.desc = SessionDesc{}, s.host_id = 0;
+  s.joined_address.clear();
+  s.mode = SessionMode::kLegacyPeerHost;
+  s.session_lost = false;
   s.local.reset();
   clear_lists();
 }
@@ -139,7 +192,111 @@ uint32_t local_id() {
 // Mech3.exe 1.2 @ 0x00586d20
 bool is_host() {
   const Session& s = session();
-  return s.local && s.host_id == local_id();
+  return s.mode != SessionMode::kDedicatedServer && s.local && s.host_id == local_id();
+}
+
+SessionMode session_mode() { return session().mode; }
+
+bool is_dedicated_session() {
+  const Session& s = session();
+  return s.open && s.mode == SessionMode::kDedicatedServer;
+}
+
+RefusalReason last_refusal() { return session().last_refusal; }
+
+MatchAvailability dedicated_match_availability() {
+  const Session& s = session();
+  if (!s.open || s.mode != SessionMode::kDedicatedServer || !s.transport) {
+    return {};
+  }
+  return s.transport->match_availability();
+}
+
+DedicatedRoundStatus dedicated_round_status() {
+  const Session& s = session();
+  if (!s.open || s.mode != SessionMode::kDedicatedServer || !s.transport) return {};
+  return s.transport->round_status();
+}
+
+bool send_dedicated_load_result(uint64_t generation, DedicatedLoadOutcome outcome) {
+  const Session& s = session();
+  if (!s.open || s.mode != SessionMode::kDedicatedServer || !s.transport) return false;
+  return s.transport->send_load_result(generation, outcome);
+}
+
+DedicatedLobbyState dedicated_lobby_state() {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return {};
+  return s.transport->lobby_state();
+}
+
+bool set_dedicated_ready(bool is_ready) {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return false;
+  return s.transport->set_ready(is_ready);
+}
+
+void set_dedicated_mech_choice(const DedicatedLoadout& choice) {
+  if (Transport* transport = session().transport) transport->set_mech_choice(choice);
+}
+
+uint32_t send_dedicated_controls(const DedicatedControls& controls) {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return 0;
+  return s.transport->send_controls(controls);
+}
+
+bool receive_dedicated_world_state(DedicatedWorldState* out) {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return false;
+  return s.transport->receive_world_state(out);
+}
+
+bool receive_dedicated_crater(DedicatedCrater* out) {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return false;
+  return s.transport->receive_crater(out);
+}
+
+bool is_following_dedicated_controls() {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return false;
+  return s.transport->is_following_controls();
+}
+
+bool start_dedicated_return(const DedicatedReturnTicket& ticket) {
+  Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return false;
+  if (!s.transport->start_return(ticket)) {
+    s.last_refusal = s.transport->last_refusal();
+    return false;
+  }
+  // The transport knows of the loss before its event has been handled.
+  s.session_lost = true;
+  return true;
+}
+
+DedicatedReturnState continue_dedicated_return() {
+  Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return DedicatedReturnState::kNone;
+  const DedicatedReturnState state = s.transport->return_state();
+  const bool has_joined =
+      state == DedicatedReturnState::kReturned || state == DedicatedReturnState::kNewcomer;
+  if (has_joined && s.session_lost) {
+    s.session_lost = false;
+    s.last_refusal = RefusalReason::kNone;
+    refresh_session();
+    enum_players();
+    if (s.local) s.local->id = s.transport->local_player_id();
+  }
+  if (state == DedicatedReturnState::kRefused) s.last_refusal = s.transport->last_refusal();
+  return state;
+}
+
+void answer_while_loading_dedicated_round(int percent) {
+  const Session& s = session();
+  if (!s.open || s.mode != SessionMode::kDedicatedServer || !s.transport) return;
+  s.transport->answer_while_loading_round(percent);
 }
 
 // Mech3.exe 1.2 @ 0x005888a0: SendEx from the local player, DPSEND_GUARANTEED
@@ -241,9 +398,13 @@ void shutdown() {
   s.lobby = 0;
   s.async = false;
   s.host_id = 0;
+  s.mode = SessionMode::kLegacyPeerHost;
+  s.last_refusal = RefusalReason::kNone;
+  s.session_lost = false;
   s.local.reset();
   s.games.clear();
   s.address.clear();
+  s.joined_address.clear();
   s.transport = nullptr;
   clear_lists();  // 0x00587db0, 0x00587e30, 0x00587ed0
 }

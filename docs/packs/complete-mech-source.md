@@ -137,6 +137,20 @@ and no payload image may replace a stock image such as the `cpit*` set. The payl
 also hold one HD `cockpit` visual on `mech-model:<model>`
 ([contract 4](contracts.md#cockpits)) beside its two model LODs.
 
+[`convert_mech_cockpit.py`](mech-model-converter.md#cockpit) writes both cockpit layers
+and reports the eye. An own native cockpit needs more than admission checks for the game
+to use it fully: a `grill` node under the cage (the crack animation binds to it and is
+dead without it), the nodes `crack01`-`03`, `ding01`-`03` and `hcrack01`-`03` (the HD
+cockpit reads them every frame), crack and ding quads with a textured first material
+(the HD decals use that picture; native image names hold at most 19 bytes), and for each
+`cpit_ania`/`b`/`c` screen node a textured quad whose material no other polygon uses
+(the screen animation changes that material). Every node needs its bounding box flags
+(`bbox_model` with a model, `bbox_child` with a boxed child, `bbox_node` on either) or it
+and its children never draw; see-through glass needs a texture with alpha, since a
+Colored material's alpha is not drawn; and faces seen from the eye must be wound
+counter-clockwise, as the renderer culls the others. The converter generates all of
+these.
+
 Motion JSON keeps the historical Mech3AX field order: named rotation fields
 `x, y, z, w` are written in file order and read by the native sampler as
 `w, x, y, z`. To serialize native WXYZ samples, assign them to JSON XYZW fields

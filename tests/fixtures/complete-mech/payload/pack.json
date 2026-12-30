@@ -7,6 +7,7 @@
   "gameplay": {
     "root": "mod"
   },
+  "min_engine_version": "1.0.0",
   "visuals": [
     {
       "target": "mech-model:bastion",
@@ -26,6 +27,16 @@
       "files": {
         "mesh": "visuals/distant.bwmesh",
         "textures": "visuals/colour.bwtex"
+      }
+    },
+    {
+      "target": "mech-model:bastion",
+      "kind": "cockpit",
+      "needs_gameplay": true,
+      "files": {
+        "mesh": "visuals/cockpit.bwmesh",
+        "textures": "visuals/cockpit.bwtex",
+        "marks": "visuals/cockpit-marks.json"
       }
     }
   ]

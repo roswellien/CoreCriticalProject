@@ -2,6 +2,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/crash-reports.test.mjs"
+    "test": "node --test tests/crash-reports.test.mjs tests/player-reports.test.mjs"
   }
 }

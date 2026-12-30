@@ -31,7 +31,11 @@ public sealed class RuntimeUpdates
     private readonly string _application;
     private readonly string _dataRoot;
     private readonly RuntimeUpdateTrust _trust;
+    private bool IsMw3Re => NativeGameRunner.UsesBundledMw3Re(_application);
     public string Store => _store;
+
+    private RuntimeUpdateTrust ResolveTrust() =>
+        _trust.PublicKeys is { Count: > 0 } ? _trust : ReadTrust(_application);
 
     public RuntimeUpdates(string application, RuntimeUpdateTrust trust, string? dataRoot = null)
     {
@@ -45,7 +49,8 @@ public sealed class RuntimeUpdates
     {
         var identity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
             Path.TrimEndingDirectorySeparator(Path.GetFullPath(application)).ToUpperInvariant())))[..24].ToLowerInvariant();
-        return Path.Combine(dataRoot ?? LauncherPaths.DataRoot, "runtime-updates", identity);
+        var root = Path.Combine(dataRoot ?? LauncherPaths.DataRoot, "runtime-updates", identity);
+        return NativeGameRunner.UsesBundledMw3Re(application) ? Path.Combine(root, "mw3-re") : root;
     }
 
     public static RuntimeUpdateTrust ReadTrust(string application)
@@ -94,7 +99,8 @@ public sealed class RuntimeUpdates
         using var document = JsonDocument.Parse(envelope);
         var root = document.RootElement;
         var keyId = root.GetProperty("key_id").GetString() ?? "";
-        if (!_trust.PublicKeys.TryGetValue(keyId, out var pem)) throw new InvalidDataException("This update is signed by an untrusted key.");
+        var trust = ResolveTrust();
+        if (!trust.PublicKeys.TryGetValue(keyId, out var pem)) throw new InvalidDataException("This update is signed by an untrusted key.");
         var payload = Convert.FromBase64String(root.GetProperty("payload").GetString() ?? "");
         var signature = Convert.FromBase64String(root.GetProperty("signature").GetString() ?? "");
         using var rsa = RSA.Create();
@@ -105,8 +111,15 @@ public sealed class RuntimeUpdates
             ?? throw new InvalidDataException("Empty update manifest.");
         if (GameCatalog.Get(manifest.GameId).Id != GameCatalog.Mw3)
             throw new InvalidDataException("This update targets another game. Only MechWarrior 3 runtime updates are supported yet.");
-        if (manifest.SchemaVersion != 1 || manifest.PreparationContract is not ("mw3-local-runtime-v1" or "mw3-source-runtime-v2"))
+        if (manifest.SchemaVersion != 1)
             throw new InvalidDataException("This update needs an unsupported preparation service. Update the launcher first.");
+        var isMw3ReContract = manifest.PreparationContract == Mw3ReUpdateLayout.PreparationContract;
+        if (!isMw3ReContract && manifest.PreparationContract is not ("mw3-local-runtime-v1" or "mw3-source-runtime-v2"))
+            throw new InvalidDataException("This update needs an unsupported preparation service. Update the launcher first.");
+        if (isMw3ReContract && !IsMw3Re)
+            throw new InvalidDataException("This MW3-RE runtime update can only be installed on an MW3-RE installation.");
+        if (!isMw3ReContract && IsMw3Re)
+            throw new InvalidDataException("Legacy runtime updates cannot be installed on an MW3-RE installation.");
         PackStorage.ValidateId(manifest.Version);
         if (manifest.Sequence < 1 || !Version.TryParse(manifest.MinimumLauncherVersion, out var minimum) ||
             minimum > typeof(RuntimeUpdates).Assembly.GetName().Version)
@@ -116,16 +129,23 @@ public sealed class RuntimeUpdates
         if (!string.IsNullOrEmpty(manifest.PackageUrl)) Https(manifest.PackageUrl);
         ValidateFiles(manifest.Files, MaxExpandedBytes);
         ValidateFiles(manifest.OriginalInputs, MaxExpandedBytes);
-        if (manifest.PreparationContract == "mw3-source-runtime-v2" &&
-            !new HashSet<string>(manifest.OriginalInputs.Keys, StringComparer.OrdinalIgnoreCase).SetEquals(new[] {
-                "MECH3.EXE", "MECH3MSG.DLL", "native-inputs/MFC42.DLL", "native-inputs/MSVCRT.DLL",
-                "native-inputs/MSVCP50.DLL", "native-inputs/Ir50_32.dll" }))
-            throw new InvalidDataException("Source preparation requires the complete admitted original input set.");
-        if (!manifest.OriginalInputs.Keys.Any(p => p.Equals("MECH3.EXE", StringComparison.OrdinalIgnoreCase)))
-            throw new InvalidDataException("An update must identify its original game executable input.");
-        PackStorage.ValidatePath(manifest.Preparer);
-        if (!manifest.Preparer.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || !manifest.Files.ContainsKey(manifest.Preparer))
-            throw new InvalidDataException("Missing native preparation tool.");
+        if (isMw3ReContract)
+        {
+            Mw3ReUpdateLayout.ValidateManifest(manifest, typeof(RuntimeUpdates).Assembly.GetName().Version);
+        }
+        else
+        {
+            if (manifest.PreparationContract == "mw3-source-runtime-v2" &&
+                !new HashSet<string>(manifest.OriginalInputs.Keys, StringComparer.OrdinalIgnoreCase).SetEquals(new[] {
+                    "MECH3.EXE", "MECH3MSG.DLL", "native-inputs/MFC42.DLL", "native-inputs/MSVCRT.DLL",
+                    "native-inputs/MSVCP50.DLL", "native-inputs/Ir50_32.dll" }))
+                throw new InvalidDataException("Source preparation requires the complete admitted original input set.");
+            if (!manifest.OriginalInputs.Keys.Any(p => p.Equals("MECH3.EXE", StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException("An update must identify its original game executable input.");
+            PackStorage.ValidatePath(manifest.Preparer);
+            if (!manifest.Preparer.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || !manifest.Files.ContainsKey(manifest.Preparer))
+                throw new InvalidDataException("Missing native preparation tool.");
+        }
         return new(manifest, Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant(), Convert.ToBase64String(envelope));
     }
 
@@ -166,6 +186,8 @@ public sealed class RuntimeUpdates
 
     public static string? SelectedRoot(string application, string? dataRoot = null)
     {
+        if (NativeGameRunner.UsesBundledMw3Re(application))
+            return Mw3ReUpdateLayout.SelectedUpdateRoot(application, dataRoot);
         var updates = new RuntimeUpdates(application, new("", new()), dataRoot);
         var active = updates.State().Active;
         // A full installer can replace explicitly retired runtime releases while
@@ -184,14 +206,14 @@ public sealed class RuntimeUpdates
 
     private string VersionRoot(string version) => PackStorage.Resolve(_store, "versions/" + PackStorage.ValidateId(version));
 
-    private FileStream MutationLock()
+    internal FileStream MutationLock()
     {
         PackStorage.EnsureNoLinks(_store);
         Directory.CreateDirectory(_store);
         return new FileStream(Path.Combine(_store, ".update-lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
     }
 
-    private void WriteState(RuntimeUpdateState state)
+    internal void WriteState(RuntimeUpdateState state)
     {
         var target = PackStorage.Resolve(_store, "selection.json");
         var temporary = PackStorage.Resolve(_store, ".selection-" + Guid.NewGuid().ToString("N"));
@@ -218,8 +240,26 @@ public sealed class RuntimeUpdates
         using var storageLock = MutationLock();
         RequireGameStopped();
         var state = State();
-        update = Verify(Convert.FromBase64String(update.SignedEnvelope));
+        var envelopeBytes = Convert.FromBase64String(update.SignedEnvelope);
+        update = Verify(envelopeBytes);
         var manifest = update.Manifest;
+        var isMw3ReUpdate = manifest.PreparationContract == Mw3ReUpdateLayout.PreparationContract;
+        if (isMw3ReUpdate)
+        {
+            var bundledVersion = Mw3ReUpdateLayout.RequireBundledVersion(_application);
+            if (state.Active != null && Mw3ReUpdateLayout.TryParseStrictVersion(state.Active, out var activeVersion) &&
+                activeVersion! <= bundledVersion)
+            {
+                state = new(null, null, state.HighestSequence);
+                WriteState(state);
+            }
+            if (!Mw3ReUpdateLayout.TryParseStrictVersion(manifest.Version, out var candidateVersion) ||
+                candidateVersion! <= bundledVersion)
+                throw new InvalidDataException($"MW3-RE {manifest.Version} is not newer than the bundled {bundledVersion} runtime.");
+            if (state.Active != null && Mw3ReUpdateLayout.TryParseStrictVersion(state.Active, out var currentActive) &&
+                candidateVersion <= currentActive!)
+                throw new InvalidDataException($"MW3-RE {manifest.Version} is not newer than the active {currentActive} runtime.");
+        }
         if (manifest.Sequence <= state.HighestSequence) throw new InvalidDataException("This update is already installed or older than a previously installed update.");
         progress?.Report("Verifying original game files…");
         var originalPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -238,11 +278,18 @@ public sealed class RuntimeUpdates
         if (Directory.Exists(installed))
         {
             // A crash after publishing the directory but before selecting it must be retryable.
-            var receipt = PackStorage.Resolve(installed, ".prepared-update.json");
-            using var recovery = JsonDocument.Parse(ReadSmall(receipt));
-            if (recovery.RootElement.GetProperty("manifest_sha256").GetString() != update.ManifestSha256)
-                throw new InvalidDataException("A different update already owns this runtime version.");
-            ValidateGeneratedRuntime(installed);
+            if (isMw3ReUpdate)
+            {
+                Mw3ReUpdateLayout.VerifyReuse(_application, _store, ResolveTrust(), update, installed);
+            }
+            else
+            {
+                var receipt = PackStorage.Resolve(installed, ".prepared-update.json");
+                using var recovery = JsonDocument.Parse(ReadSmall(receipt));
+                if (recovery.RootElement.GetProperty("manifest_sha256").GetString() != update.ManifestSha256)
+                    throw new InvalidDataException("A different update already owns this runtime version.");
+                ValidateGeneratedRuntime(installed);
+            }
             RequireGameStopped();
             cancellation.ThrowIfCancellationRequested();
             WriteState(new(manifest.Version, state.Active, manifest.Sequence));
@@ -308,6 +355,8 @@ public sealed class RuntimeUpdates
             foreach (var child in Directory.EnumerateDirectories(directory)) InspectTools(child);
         }
         InspectTools(tools);
+        if (isMw3ReUpdate)
+            Mw3ReUpdateLayout.ValidateRuntimeDirectory(Path.Combine(tools, "Runtime"), manifest);
         cancellation.ThrowIfCancellationRequested();
         progress?.Report(precompiled ? "Installing native runtime. Your current version stays available…" :
             "Preparing this version from your game files. Your current version stays available…");
@@ -323,7 +372,9 @@ public sealed class RuntimeUpdates
             info.ArgumentList.Add("--original-inputs");
             info.ArgumentList.Add(inputMap);
         }
-        var previous = state.Active == null ? Path.Combine(_application, "Runtime") : VersionRoot(state.Active);
+        var previous = state.Active == null
+            ? Path.Combine(_application, isMw3ReUpdate ? NativeGameRunner.RuntimeFolder : "Runtime")
+            : VersionRoot(state.Active);
         if (Directory.Exists(previous)) { info.ArgumentList.Add("--previous"); info.ArgumentList.Add(previous); }
         using var process = Process.Start(info) ?? throw new IOException("The preparation tool did not start.");
         var attempt = Guid.NewGuid().ToString("N");
@@ -340,12 +391,22 @@ public sealed class RuntimeUpdates
         await Task.WhenAll(stdout, stderr);
         if (process.ExitCode != 0) throw new IOException($"Game preparation failed (exit code {process.ExitCode}). Your current version was kept. Details: " + work);
         cancellation.ThrowIfCancellationRequested();
-        ValidateGeneratedRuntime(output);
+        if (isMw3ReUpdate)
+            Mw3ReUpdateLayout.ValidateRuntimeDirectory(output, manifest);
+        else
+            ValidateGeneratedRuntime(output);
         // Original inputs are read-only by contract; detect accidental preparation-tool changes.
         foreach (var (name, pin) in manifest.OriginalInputs) VerifyFile(originalPaths[name], pin);
         RequireGameStopped();
         cancellation.ThrowIfCancellationRequested();
-        File.WriteAllText(Path.Combine(output, ".prepared-update.json"), JsonSerializer.Serialize(new { manifest_sha256 = update.ManifestSha256 }));
+        if (isMw3ReUpdate)
+        {
+            Mw3ReUpdateLayout.WriteEnvelope(_store, manifest.Version, envelopeBytes);
+        }
+        else
+        {
+            File.WriteAllText(Path.Combine(output, ".prepared-update.json"), JsonSerializer.Serialize(new { manifest_sha256 = update.ManifestSha256 }));
+        }
         Directory.CreateDirectory(Path.GetDirectoryName(installed)!);
         Directory.Move(output, installed);
         File.WriteAllText(Path.Combine(work, "update.json"), JsonSerializer.Serialize(new { manifest.Version, update.ManifestSha256 }));
@@ -487,6 +548,12 @@ public sealed class RuntimeUpdates
         RequireGameStopped();
         var state = State();
         if (state.Active == null) throw new InvalidDataException("No runtime update is active.");
+        if (IsMw3Re)
+        {
+            var target = Mw3ReUpdateLayout.ValidateRollbackTarget(_application, _store, ResolveTrust(), state.Previous);
+            WriteState(new(target, state.Active, state.HighestSequence));
+            return;
+        }
         if (state.Previous != null) ValidateGeneratedRuntime(VersionRoot(state.Previous));
         else NativeRuntimeLayout.ReadRoot(Path.Combine(_application, "Runtime"));
         WriteState(new(state.Previous, state.Active, state.HighestSequence));

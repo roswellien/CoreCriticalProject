@@ -163,6 +163,31 @@ class MechBaseTests(unittest.TestCase):
             for value, target in zip(result["nodes"][0]["node_bbox"][corner].values(), expected):
                 self.assertAlmostEqual(value, target)
 
+    def test_native_model_reuses_only_opaque_coloured_materials(self):
+        import numpy as np
+
+        # A chained table (the cockpit converter appends after this one) can hold Textured
+        # and translucent entries; an opaque face never borrows either.
+        textured = {"Textured": {"texture_name": "walker_s0", "ptr": 1}}
+        translucent = {"Colored": {"color": {"r": 10, "g": 20, "b": 30}, "alpha": 96}}
+        opaque = {"Colored": {"color": {"r": 40, "g": 50, "b": 60}, "alpha": 255}}
+        materials = [textured, translucent, opaque]
+        corners = [
+            (np.array(p, dtype=float), {"r": 10, "g": 20, "b": 30})
+            for p in ((0, 0, 0), (1, 0, 0), (0, 1, 0))
+        ]
+        corners += [
+            (np.array(p, dtype=float), {"r": 40, "g": 50, "b": 60})
+            for p in ((0, 0, 1), (1, 0, 1), (0, 1, 1))
+        ]
+        model = base.native_model(corners, materials)
+        self.assertEqual(materials[:3], [textured, translucent, opaque])
+        self.assertEqual(
+            materials[3], {"Colored": {"color": {"r": 10, "g": 20, "b": 30}, "alpha": 255}}
+        )
+        indices = [polygon["materials"][0]["material_index"] for polygon in model["polygons"]]
+        self.assertEqual(indices, [3, 2])
+
     def test_triangle_budget_is_deterministic_and_preserves_parts(self):
         import numpy as np
         from mech_base_simplify import allocate_triangles, simplify

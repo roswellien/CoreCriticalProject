@@ -6,11 +6,16 @@
 #include <cstdio>
 #include <functional>
 
-#include "frontend/sdl/sdl_render3d.h"
+#if !defined(__EMSCRIPTEN__)
+#include "frontend/sdl/sdl_render3d.h"  // the shots (the browser build runs the chain without them)
+#endif
 #include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_node.h"
+#include "gamez/zeffect/zeff_anim_init.h"
+#include "gamez/zeffect/zeff_anim_save.h"
 #include "gamez/zclass/cls_zbd.h"
 #include "gamez/zclass/list.h"
+#include "gamez/zutil/ztimer.h"
 #include "mech3/app.h"
 #include "mech3/app_engine.h"
 #include "mech3/app_mech.h"
@@ -138,7 +143,9 @@ void CampaignChain::shoot(const char* what) {
   }
   std::snprintf(path, sizeof path, "%s/chain_%02d_%s.bmp", o_.dir.c_str(), shots_++, what);
   shot_path_ = path;  // capture_next keeps the pointer until the frame is shown
+#if !defined(__EMSCRIPTEN__)
   render_->capture_next(shot_path_.c_str());
+#endif
   std::printf("mw3: chain shot %s (%s)\n", path, mission_name().c_str());
 }
 
@@ -230,8 +237,9 @@ void CampaignChain::shoot_hostiles() {
   }
   // retry: the first try ends as the pause's REPLAY ends it (0x0048fa80),
   // 15 frames into the shooting (c1m4 is won at 94); CONTINUE briefs it again.
-  if (o_.retry && core_frames_ == 75 &&
-      std::find(failed_.begin(), failed_.end(), launched_) == failed_.end()) {
+  // CHAIN_RETRIES=N (ours, docs/discoveries.md's REPLAY finding): each mission failed N times first, not once.
+  static const long retries = std::getenv("CHAIN_RETRIES") ? std::strtol(std::getenv("CHAIN_RETRIES"), nullptr, 10) : 1;
+  if (o_.retry && core_frames_ == 75 && std::count(failed_.begin(), failed_.end(), launched_) < retries) {
     failed_.push_back(launched_), failing_ = true;
     std::printf("mw3: chain fails %s on purpose (%d kills, core frame %d): the pause's REPLAY\n", launched_.c_str(),
                 kills_, core_frames_);
@@ -530,7 +538,7 @@ void CampaignChain::frame() {
   ++frames_;
   mech3::States& st = mech3::states();
   const zgame::State* now = app_.current();
-  if (now != last_state_) last_state_ = now, frames_in_state_ = 0;
+  if (now != last_state_) last_state_ = now, frames_in_state_ = 0, state_since_s_ = ztimer::state().total_raw;
   // Ours (#787): while a movie plays (GameEngine::movie_running) a hidden run
   // flips thousands of frames a second and an HD movie adds its own flips, so
   // those frames are not counted and the stuck check cannot fire; the state's
@@ -628,6 +636,18 @@ void CampaignChain::frame() {
     }
   } else if (now == &st.core) {
     if (frames_in_state_ == 1) core_frames_ = 0, objectives_done_.clear();
+    if (core_frames_ == 30 && std::getenv("CHAIN_ANIM_CENSUS")) {  // ours: what the mission holds as play starts
+      const zeff::AnimState& a = zeff::anim();
+      int running = 0, copies = 0, live = 0;
+      for (int i = 1; i < a.def_count(); ++i)
+        for (const zeff::AnimDef* d = &a.defs[i]; d; d = d->instance) {
+          ++live;
+          const uint8_t st = d->raw[0x98];
+          if (st == 2 || st == 6) ++running, copies += d != &a.defs[i];
+        }
+      std::printf("mw3: chain anim census %s at core frame 30: log %d, defs and copies %d, running %d (copies %d), "
+                  "nodes %d\n", launched_.c_str(), zeff::log_count(), live, running, copies, zcls::node_live());
+    }
     if (o_.retry && core_frames_ == 30) {  // every node's flags, the first try against the retry
       std::map<int32_t, uint32_t> nodes;
       for (zcls::ListItem* it = zcls::list_head(zcls::kAllNodes); it; it = it->next)
@@ -724,7 +744,9 @@ void CampaignChain::frame() {
     std::printf("mw3: chain credits after %d wins (entered %d): CANCEL\n", wins_, credits_entered_);
     if (scr) scr->cancel.on_left_up();
     after_credits_ = true;
-  } else if (frames_in_state_ == 3000) {
+  } else if (frames_in_state_ >= 3000 && ztimer::state().total_raw - state_since_s_ >= 30.0f) {
+    // Stuck: 3000 frames and 30 s of the game's clock. Frames alone ran out inside a 2 s fade in a hidden Release run
+    // (about 0.4 ms a frame, 2026-11-28).
     const auto* ms = dynamic_cast<const mech3::State*>(now);
     std::printf("mw3: chain stuck in %s\n", ms ? ms->name() : "?");
     done_ = true;

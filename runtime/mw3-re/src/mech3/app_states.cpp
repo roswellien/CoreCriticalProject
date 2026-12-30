@@ -10,6 +10,8 @@
 #include "mech3/app_states.h"
 #include "gamez/zutil/zfix.h"
 #include "mech3/app_shadows.h"
+#include "upgrades/clock/blend.h"
+#include "upgrades/clock/fixed_clock.h"
 
 #include <cstdio>
 
@@ -18,6 +20,10 @@
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zvideo/zvid_format.h"
 #include "mech3/app.h"
+#include "mech3/dedicated_drive.h"
+#include "mech3/dedicated_round.h"
+#include "mech3/message_panel.h"
+#include "mech3/mp_lobby.h"
 #include "mech3/pilot.h"
 #include "mech3/spectator_seat.h"
 #include "mech3/step_log.h"
@@ -31,6 +37,9 @@
 #include "gamez/zclass/interp.h"
 #include "gamez/zinput/zinput.h"
 #include "gamez/ztwod/twod_weather.h"
+#include "platform/frame_trace.h"
+#include "gamez/zvideo/zvid_ddd3d.h"
+#include "mech3/app_view.h"
 
 namespace mech3 {
 
@@ -199,6 +208,7 @@ bool TrDummyState::enter() {
 bool MultiExitState::enter() {
   Engine& en = e();
   en.mission_cleanup(1);  // 0x00491780
+  restore_rules_after_dedicated_round();  // ours (#1151): does nothing after another game
   en.replace_state(2);    // 0x00590250 with 0x00482970(2): the main menu
   return true;
 }
@@ -282,6 +292,19 @@ bool PreLabState::update() {
 // Mech3.exe 1.2 @ 0x00481280
 void CoreState::on_activate(uint32_t) { e().video_restore(); }
 
+namespace {
+// Ours (#1151): without its gameplay views a dedicated round's client goes back
+// to the lobby. The player's own matches offer another try instead, which a
+// round on a server cannot wait for. False when there is no such round.
+bool leave_dedicated_round_without_views(Mech3App& game) {
+  if (!dedicated_round_is_held()) return false;
+  dedicated_round_give_up("This game ran out of video memory.");
+  dedicated_round_take_return();
+  game.replace(&states().multi_exit, 0);
+  return true;
+}
+}  // namespace
+
 // Mech3.exe 1.2 @ 0x00480c70. FIX (A): SystemParametersInfo(SPI_SETSCREENSAVERRUNNING)
 // (Windows 9x: no Alt-Tab or Ctrl-Alt-Del) goes through the platform hook.
 bool CoreState::enter() {
@@ -293,9 +316,31 @@ bool CoreState::enter() {
   // Ours (#287): a spectator's launch has no vehicle by design (the arena's
   // seat), so only the pilot's absence sends it back to the menu.
   const bool no_vehicle = pilot != 0 && en.field32(pilot, 0x14) == 0;
-  if (pilot == 0 || (no_vehicle && !launch_spectator())) a().replace(a().state(2), 0);
+  if (en.mission_targets_unusable() || en.mission_renderer_refused()) {
+    photo_mode.teardown();
+    if (leave_dedicated_round_without_views(a())) return true;
+    const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
+    a().replace(a().state(exit_noninteractive ? 2 : 6), 0);
+    return true;
+  }
+  if (pilot == 0 || (no_vehicle && !launch_spectator())) {
+    a().replace(a().state(2), 0);
+  }
   paused_ = 0;
-  en.set_screen_mode(en.in_game_vmode());
+  en.clear_gameplay_mode_oom();
+  if (!en.set_gameplay_screen_mode(en.in_game_vmode(), /*mandatory_entry=*/true)) {
+    photo_mode.teardown();
+    if (leave_dedicated_round_without_views(a())) return true;
+    if (en.mission_targets_unusable() || en.last_gameplay_mode_oom()) {
+      const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
+      a().replace(a().state(exit_noninteractive ? 2 : 6), 0);
+      return true;
+    }
+    en.mission_cleanup(1);
+    en.set_screen_mode(en.menu_vmode());
+    a().replace(a().state(2), 0);
+    return true;
+  }
   pick_renderer();
   message_box_ = en.message_box_new("dlgMessage.zrd", "MESSAGEBOX");
   en.vcall(message_box_, 0x04, {0});
@@ -312,6 +357,11 @@ bool CoreState::enter() {
   }
   en.mouse_set_accel(en.mouse_accel_x(), en.mouse_accel_y());
   active_ = 1;
+  fclock::start(true);  // ours (BT-47): the step count from 0, and --pin-start's hook
+  // Ours (#766): --pin-start (fclock's start hook) may have just set ztimer's
+  // totals; our fixed step's clock starts from them too.
+  step_total_scaled_ = ztimer::state().total_scaled;
+  step_total_raw_ = ztimer::state().total_raw;
   return true;
 }
 
@@ -452,14 +502,30 @@ void CoreState::start_mission() {
 }
 
 namespace {
-void world_tick(Engine& en);  // below, with the drawing paths that call it
+void world_tick(Engine& en, bool in_draw = false);  // below, with the drawing paths that call it
+
+std::atomic<std::uint64_t> g_next_producer_frame_token{1u};
+constexpr std::uint32_t kTraceFrameCore = 1u;
+constexpr std::uint32_t kTraceFramePhotoBypass = 2u;
+constexpr std::uint32_t kTraceFrameReplay = 3u;
+constexpr std::uint32_t kTraceFrameTransition = 4u;
+constexpr std::uint32_t kTraceSimFixedSteps = 1u;
+constexpr std::uint32_t kTraceSimPollLists = 2u;
+constexpr std::uint32_t kTraceSimWorldTick = 3u;
+constexpr std::uint32_t kTraceDrawPrepWorld = 10u;
+constexpr std::uint32_t kTraceDrawPrepHud = 11u;
 }  // namespace
 
 // Mech3.exe 1.2 @ 0x00481e70, one mission frame. True when command 1 (Escape)
 // asks for the pause menu; in multiplayer the message box asks instead.
 // The input poll and the action lists, the frame's first half in the exe.
 // False when a 3D replay has stopped and no world frame should follow.
+// (Upstream's fixed clock entered frame_stepped() from here; that clock is
+// forced off while Core Critical's fixed step runs, #766.)
 bool CoreState::poll_and_run_lists(bool replay) {
+  cc_mw3_re::frame_trace::ScopedEvent poll_ev(
+      cc_mw3_re::frame_trace::EventKind::Simulation, false,
+      cc_mw3_re::frame_trace::active_recorder(), kTraceSimPollLists, replay ? 1u : 0u);
   Engine& en = e();
   ++zcls::frames().step;  // ours (#485): a step begins
   if (!paused_) {
@@ -470,7 +536,11 @@ bool CoreState::poll_and_run_lists(bool replay) {
       en.mouse_set_pos(x, y);
     }
   }
-  if (replay && !en.replay_before_lists()) return false;
+  if (replay && !en.replay_before_lists()) {
+    poll_ev.set_aux(kTraceSimPollLists, 3u);
+    poll_ev.set_status(cc_mw3_re::frame_trace::EventStatus::Skipped);
+    return false;
+  }
   if (!replay || en.replay_advance_lists()) {
     en.lists_update();
     if (replay) en.replay_after_lists();  // update the replay time and puppets
@@ -486,9 +556,19 @@ void CoreState::run_fixed_steps() {
   Engine& en = e();
   ztimer::State& timer = ztimer::state();
   const ztimer::State frame_clock = timer;
+  // #1164: the timer's own dt (from whole milliseconds), never raw_ns, which
+  // would run some steps on an earlier drawn frame and sample input early.
   const int steps = mission_fixed_step().feed(frame_clock.dt);
+  cc_mw3_re::frame_trace::ScopedEvent steps_ev(
+      cc_mw3_re::frame_trace::EventKind::Simulation, false,
+      cc_mw3_re::frame_trace::active_recorder(), kTraceSimFixedSteps,
+      static_cast<std::uint32_t>(steps > 0 ? steps : 0));
+  if (steps == 0) steps_ev.set_status(cc_mw3_re::frame_trace::EventStatus::Skipped);
   const float step_seconds = static_cast<float>(FixedStep::kStepSeconds);
+  fclock::State& counted = fclock::state();  // the mission's step count (--step-state, the digest)
   for (int i = 0; i < steps; ++i) {
+    // Ours (#766, BT-47's test): --step-state's held controls by step number.
+    if (fclock::step_hook()) fclock::step_hook()(counted.steps + 1);
     step_total_scaled_ += step_seconds;
     step_total_raw_ += step_seconds;
     timer.dt = timer.raw_dt = step_seconds;
@@ -511,6 +591,9 @@ void CoreState::run_fixed_steps() {
     // The step's transforms, for drawing between steps (none drawn in a hidden arena run).
     if (!arena::arena_headless()) zcls::interp::record();
     if (after_each_step()) after_each_step()();  // the tests' look at each step
+    ++counted.steps;
+    en.aim_step();  // ours (BT-50): the torso's angles the aim preview starts from
+    if (fclock::step_end_hook()) fclock::step_end_hook()(counted.steps);
   }
   timer.dt = frame_clock.dt, timer.raw_dt = frame_clock.raw_dt;
   timer.total_scaled = frame_clock.total_scaled, timer.total_raw = frame_clock.total_raw;
@@ -520,6 +603,7 @@ void CoreState::run_fixed_steps() {
 // Ours (#485): no time built up carries over a mission start or a return
 // from the pause menu; the steps' clock starts from the timer's.
 void CoreState::restart_fixed_step(bool resuming) {
+  if (auto* renderer = zvid::render3d()) renderer->reset_drawn_camera_history();
   mission_fixed_step().reset();
   zcls::interp::clear(resuming);
   ztwod::weather_tint_step_begin();  // ours (#950): no held tint carries over
@@ -528,9 +612,27 @@ void CoreState::restart_fixed_step(bool resuming) {
 }
 
 bool CoreState::frame() {
+  namespace ft = cc_mw3_re::frame_trace;
+  auto* trace_rec = ft::active_recorder();
+  const std::uint64_t frame_token =
+      (trace_rec != nullptr && trace_rec->is_accepting())
+          ? g_next_producer_frame_token.fetch_add(1u, std::memory_order_relaxed)
+          : 0u;
+  std::optional<ft::ScopedContext> frame_ctx;
+  if (frame_token != 0u) {
+    frame_ctx.emplace(frame_token, 0u, 0u, ft::ThreadRole::Main);
+  }
+  ft::ScopedEvent frame_ev(ft::EventKind::Frame, true, frame_token != 0u ? trace_rec : nullptr,
+                           kTraceFrameCore, static_cast<std::uint32_t>(renderer_));
+  if (e().mission_targets_unusable()) {
+    frame_ev.set_status(ft::EventStatus::Skipped);
+    return false;
+  }
     // Ours (#781): frozen and resume-transition frames bypass all simulation,
     // input, action lists, sound updates and HUD/message-box updates.
     if (photo_mode.state() != PhotoMode::State::kInactive) {
+        if (auto* renderer = zvid::render3d()) renderer->reset_drawn_camera_history();
+        frame_ev.set_aux(kTraceFramePhotoBypass, static_cast<std::uint32_t>(photo_mode.state()));
         world_tick_in_draw_ = false;
         return draw_photo_frame();
     }
@@ -540,6 +642,7 @@ bool CoreState::frame() {
   // Ours (#289): a 3D replay polls without the command callbacks, so no game
   // command fires (replay_hooks.h).
   const bool replay = en.replay_on();
+  if (replay) frame_ev.set_aux(kTraceFrameReplay, static_cast<std::uint32_t>(renderer_));
   // Ours (#485): with the fixed step, world_tick runs in the steps, not in the
   // drawing paths, and the drawing's random numbers come from their own state.
   // A 3D replay simulates nothing (it poses every mech from the log's time) and
@@ -559,6 +662,7 @@ bool CoreState::frame() {
     drawn_frame_random.emplace();
     drawn_frame_input.emplace();
   } else if (!poll_and_run_lists(replay)) {
+    frame_ev.set_status(ft::EventStatus::Skipped);
     return false;  // a replay that has stopped: no world frame
   }
   // The replay's end of the frame (its real clock back), however it returns.
@@ -590,37 +694,184 @@ bool CoreState::frame() {
     // blended camera, transform or zoom window size outlives the draw.
     struct BlendedDrawScope {
       Engine* engine;
+      bool previewed = false;
       ~BlendedDrawScope() {
         if (!engine) return;
+        if (previewed) {  // the reticle back before the HUD's blend is undone
+          engine->aim_preview_end();
+          engine->aim_preview_blend(-1.0f);
+        }
         engine->hud_draw_end();
-        zcls::interp::restore();
+        zcls::interp::restore();  // the held torso and camera back with the rest
       }
     };
     if (blend) zcls::interp::apply(alpha);
     BlendedDrawScope blended_draw{blend ? &en : nullptr};  // from here, even if hud_draw_begin throws
+    // The history clock belongs to this drawn frame, not to native scenes.
+    // Each world walk copies its effective camera into this scope's sidecar.
+    struct CameraFrameScope {
+      platform::Render3D* renderer;
+      bool completed = false;
+      ~CameraFrameScope() {
+        if (renderer && !completed) {
+          try { renderer->end_drawn_frame(false); } catch (...) {}
+        }
+      }
+    } camera_frame{zvid::render3d()};
+    if (camera_frame.renderer)
+      camera_frame.renderer->begin_drawn_frame(
+          reinterpret_cast<std::uintptr_t>(program_view_target()),
+          (std::uint32_t(program_view_mode_id()) & 0xffffU) |
+              (std::uint32_t(program_view_look_state()) << 16));
     if (blend) en.hud_draw_begin(alpha);  // ours (#715): the zoom window's size, as apply did the cameras
-    switch (renderer_) {
-      case kSoftware: stop = draw_software(veh, flag); break;
-      case kDoubled: stop = draw_doubled(veh, flag); break;
-      case kHardware: stop = draw_hardware(veh, flag); break;
-      default: break;  // the original calls through a null object here
+    // Ours (#766, upstream's BT-50 aim preview on our step): what the mouse has
+    // moved since the last step, drawn as the next step will take it (the
+    // reticle in mouse mode 2; the torso and cockpit camera in modes 0 and 3
+    // with PRECISE MOUSE), held through the blend and put back after the draw.
+    // The motion stays in the input for that step, so no step's result changes.
+    // Off with --no-aim-preview (fclock's switch, shared by both clocks).
+    if (blend && fclock::state().preview) {
+      blended_draw.previewed = true;
+      en.aim_preview_blend(alpha);
+      en.aim_preview();
     }
+    {
+      ft::ScopedEvent draw_ev(ft::EventKind::DrawPrep, false,
+                              frame_token != 0u ? trace_rec : nullptr, kTraceDrawPrepWorld,
+                              static_cast<std::uint32_t>(renderer_));
+      switch (renderer_) {
+        case kSoftware: stop = draw_software(veh, flag); break;
+        case kDoubled: stop = draw_doubled(veh, flag); break;
+        case kHardware: stop = draw_hardware(veh, flag); break;
+        default: break;  // the original calls through a null object here
+      }
+    }
+    if (camera_frame.renderer)
+      camera_frame.renderer->end_drawn_frame(!stop && renderer_ == kHardware);
+    camera_frame.completed = true;
   }
   if (stop) {
     if (en.vcall(en.field32(en.pilot(), 0x6c), 0x2c, {}) != 3) return true;
     en.message_box_quit_prompt(message_box_);
   }
   // The hardware path's, past its stop, is in its 2D with the HUD (W46).
+  if (en.mission_targets_unusable()) {
+    frame_ev.set_status(ft::EventStatus::Skipped);
+    return false;
+  }
   if (renderer_ != kHardware || stop) en.vcall(message_box_, 0x00, {zgame::bits(en.frame_dt())});
   en.video_flip(0, 0, 0, 0);
   return false;
 }
 
+// Ours (BT-47, docs/fixed-clock.md): 0x00481e70 under the fixed clock. Its logic (the mission clock, the input,
+// the action lists, the sensors, missions and pilot, the HUD's lock and aim) runs once for each 1/30 s step owed;
+// the rest (sound, the drawing, the HUD, the message box, the flip) once, with the frame's own time.
+// Core Critical (#766): unused. Core Critical's fixed step (run_fixed_steps, docs/fixed-step.md) is the one
+// clock; this stays compiled, and zfix::fixed_clock_on() stays false, so weekly upstream pulls still merge.
+bool CoreState::frame_stepped() {
+  Engine& en = e();
+  const int steps = fclock::begin_frame();
+  for (int i = 0; i < steps; ++i) {
+    fclock::begin_step();
+    en.step_sync();
+    const float dt = en.frame_dt();
+    elapsed_ = dt + elapsed_;
+    if (!paused_) {
+      en.input_poll(1);
+      if (!a().fullscreen() && (a().input_mode_ & 0xc) == 8) {
+        int32_t x = 0, y = 0;
+        en.cursor_pos(&x, &y);
+        en.mouse_set_pos(x, y);
+      }
+    }
+    en.network_poll(-1, 0);
+    en.lists_update();
+    en.sensors_update();
+    en.missions_update(0x6098d0, dt);
+    en.pilot_update(en.pilot(), dt);
+    en.hud_step(dt);
+    fclock::end_step();
+    en.aim_step();  // ours (BT-50)
+  }
+  fclock::begin_draw();
+  fclock::blend_apply(fclock::draw_alpha());  // ours (BT-49): the world between its last two steps
+  if (fclock::state().preview) en.aim_preview();  // ours (BT-50): the mouse's motion since the step
+  en.sound_update(0, 1);
+  const Handle view = en.player_view();
+  const Handle target = en.field32(view, 0x64);
+  const Handle veh = target ? en.vcall(target, 0x50, {}) : 0;
+  bool flag = false;
+  if (veh) {
+    const Handle cam = en.field32(en.player_view(), 0x58);
+    flag = cam && en.field32(cam, 0x4) == 1;
+  }
+  bool stop = false;
+  switch (renderer_) {
+    case kSoftware: stop = draw_software(veh, flag); break;
+    case kDoubled: stop = draw_doubled(veh, flag); break;
+    case kHardware: stop = draw_hardware(veh, flag); break;
+    default: break;
+  }
+  en.aim_preview_end();     // ours (BT-50): the reticle back
+  fclock::blend_restore();  // the steps' matrices back, and the camera made from them (BT-49)
+  en.view_settle();
+  if (stop && en.vcall(en.field32(en.pilot(), 0x6c), 0x2c, {}) != 3) {
+    fclock::end_frame();
+    return true;
+  }
+  if (stop) en.message_box_quit_prompt(message_box_);
+  if (renderer_ != kHardware || stop) en.vcall(message_box_, 0x00, {zgame::bits(en.frame_dt())});
+  en.video_flip(0, 0, 0, 0);
+  fclock::end_frame();
+  return false;
+}
+
+namespace {
+// Ours (#1151): the arena's part of a dedicated round, each drawn frame. False
+// once the round is over here; the way back to the lobby has then begun.
+bool update_dedicated_round(Mech3App& game, Engine& en) {
+  if (!dedicated_round_is_held()) return true;
+  if (en.mission_targets_unusable() && leave_dedicated_round_without_views(game)) return false;
+  const bool was_lost = dedicated_round_is_reconnecting();
+  if (dedicated_round_take_return()) {
+    game.replace(&states().multi_exit, 0);
+    return false;
+  }
+  dedicated_drive_receive();
+  const bool is_lost = dedicated_round_is_reconnecting();
+  constexpr float kUntilReplaced = 3600.0f;
+  if (is_lost && !was_lost) {
+    message_panel_clear();
+    message_panel_add_for(kUntilReplaced, "%s", dedicated_round_waiting_text().c_str());
+  } else if (was_lost && !is_lost) {
+    message_panel_clear();
+    message_panel_add_for(3.0f, "Connected again.");
+  }
+  return true;
+}
+}  // namespace
+
 // Mech3.exe 1.2 @ 0x00481f70: Escape pushes the pause menu; a new screen mode
 // picks the drawing path again.
 bool CoreState::update() {
   Engine& en = e();
-  if (frame()) a().push(a().state(3), 0);
+  if (!update_dedicated_round(a(), en)) return false;
+  if (en.mission_targets_unusable()) {
+    photo_mode.teardown();
+    const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
+    a().replace(a().state(exit_noninteractive ? 2 : 6), 0);
+    return false;
+  }
+  const bool pause_requested = frame();
+  if (en.mission_targets_unusable()) {
+    photo_mode.teardown();
+    if (leave_dedicated_round_without_views(a())) return false;
+    const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
+    a().replace(a().state(exit_noninteractive ? 2 : 6), 0);
+    return false;
+  }
+  if (pause_requested) a().push(a().state(3), 0);
   // Ours (#287): an arena match's log and end, after the frame's play; with the
   // fixed step it runs in each step instead (#485: its log records every
   // simulation update, and the match ends on the steps' time).
@@ -643,6 +894,9 @@ Handle mech_torso(Engine& en, Handle veh) { return en.cockpit_node(veh); }
 // The HUD update and the overlay (0x0040fac0, 0x0040e4b0, then the debug view or
 // 0x0041ab90 on the pilot's mech).
 void hud(Engine& en) {
+  cc_mw3_re::frame_trace::ScopedEvent hud_ev(cc_mw3_re::frame_trace::EventKind::DrawPrep, false,
+                                             cc_mw3_re::frame_trace::active_recorder(),
+                                             kTraceDrawPrepHud, 0u);
   en.hud_update();
   en.hud_draw();
   if (Handle dv = globals().debug_view) en.vcall(dv, 0x04, {});
@@ -661,7 +915,11 @@ void zoom_pass(Engine& en, Handle veh) {
   if (!veh) return;
   en.hud_zoom_pass(en.pilot_hud(en.field32(veh, 0x684)), en.frame_dt());
 }
-void world_tick(Engine& en) {
+void world_tick(Engine& en, bool in_draw) {
+  cc_mw3_re::frame_trace::ScopedEvent tick_ev(
+      cc_mw3_re::frame_trace::EventKind::Simulation, false,
+      cc_mw3_re::frame_trace::active_recorder(), kTraceSimWorldTick,
+      (en.replay_on() ? 1u : 0u) | (in_draw ? 2u : 0u));
   // Ours (#289): a 3D replay simulates nothing; only its camera runs.
   if (en.replay_on()) {
     en.camera_update();
@@ -699,7 +957,7 @@ bool CoreState::draw_software(Handle veh, bool flag) {
     if (flag && veh) en.node_set_active(en.vehicle_node(veh), 1);
     return true;
   }
-  if (world_tick_in_draw_) world_tick(en);
+  if (world_tick_in_draw_) world_tick(en, true);
   en.weather_rect(0, render);
   en.video_lock();
   en.weather_tick(en.frame_dt());
@@ -827,7 +1085,7 @@ bool CoreState::draw_hardware(Handle veh, bool flag) {
     en.end_gameplay_world();
     return true;
   }
-  if (world_tick_in_draw_) world_tick(en);
+  if (world_tick_in_draw_) world_tick(en, true);
   en.weather_rect(0, window);
   en.video_begin_3d();
   en.weather_tick(en.frame_dt());
@@ -933,7 +1191,7 @@ bool CoreState::draw_doubled(Handle veh, bool flag) {
     draw_part(en, mech_torso(en, veh));
     en.scene_draw(scene);
   }
-  if (world_tick_in_draw_) world_tick(en);
+  if (world_tick_in_draw_) world_tick(en, true);
   en.weather_rect(0, render);
   en.video_begin_3d();
   en.weather_tick(en.frame_dt());
@@ -961,8 +1219,10 @@ bool CoreState::draw_doubled(Handle veh, bool flag) {
 
 // Mech3.exe 1.2 @ 0x00481fc0
 void CoreState::leave() {
+  if (auto* renderer = zvid::render3d()) renderer->reset_drawn_camera_history();
   photo_mode.teardown();  // Ours (#781): release borrowed sound before mission resources retire.
   Engine& en = e();
+  en.clear_pending_in_game_vmode();
   en.mouse_set_accel(1.3f, 1.3f);
   en.set_screen_mode(en.menu_vmode());  // 5 (ours: the wide canvas with wide_menus)
   en.cd_stop();
@@ -983,9 +1243,22 @@ void CoreState::leave() {
   active_ = 0;
 }
 
+// Mech3.exe 1.2 @ 0x004810d0 (0x00480b20's, on the app; debug command 0xa3): the GameZ Interpreter console made
+// on the script object, or the one up deleted; while up it is drawn instead of the cockpit (hud below).
+void interp_console_toggle(Engine& en) {
+  if (Handle dv = globals().debug_view) {
+    en.vcall(dv, 0x00, {1});
+    globals().debug_view = 0;
+    return;
+  }
+  globals().debug_view = en.interp_console_new(globals().script);
+}
+
 // Mech3.exe 1.2 @ 0x00481250
 void CoreState::suspend(uint32_t) {
+  if (auto* renderer = zvid::render3d()) renderer->reset_drawn_camera_history();
   Engine& en = e();
+  en.clear_pending_in_game_vmode();
   en.mouse_set_accel(1.3f, 1.3f);
   if (Handle dv = globals().debug_view) {
     en.vcall(dv, 0x00, {1});
@@ -999,7 +1272,19 @@ void CoreState::resume(uint32_t arg) {
   Engine& en = e();
   restart_fixed_step(true);  // ours (#485): the pause's time is not caught up
   en.mouse_set_accel(en.mouse_accel_x(), en.mouse_accel_y());
-  en.set_screen_mode(en.in_game_vmode());
+  en.clear_gameplay_mode_oom();
+  if (!en.set_gameplay_screen_mode(en.in_game_vmode(), /*mandatory_entry=*/true)) {
+    photo_mode.teardown();
+    if (en.mission_targets_unusable() || en.last_gameplay_mode_oom()) {
+      const bool exit_noninteractive = en.recover_failed_gameplay_mode_entry();
+      a().replace(a().state(exit_noninteractive ? 2 : 6), 0);
+      return;
+    }
+    en.mission_cleanup(1);
+    en.set_screen_mode(en.menu_vmode());
+    a().replace(a().state(2), 0);
+    return;
+  }
   pick_renderer();
   if (arg == 4) {
     const Handle cfg = en.vcall(en.field32(en.pilot(), 0x6c), 0x34, {0});
@@ -1365,6 +1650,7 @@ bool PauseState::enter() {
 // Mech3.exe 1.2 @ 0x004931e0: also the three option menus the main menu made.
 void PauseState::leave() {
   Engine& en = e();
+  en.clear_pending_in_game_vmode();
   ShellState::leave();
   if (screen_) en.vcall(screen_, 0x08, {1});
   delete_object(en, 0x609868);
@@ -1377,15 +1663,20 @@ void PauseState::leave() {
   en.poke32(0x609870, 0);
 }
 
-// Mech3.exe 1.2 @ 0x00493250: Escape returns to the mission (resume arg 6).
-void PauseState::escape() { a().pop(6); }
+// Mech3.exe 1.2 @ 0x00493250: Escape returns to the mission (resume arg 6). FIX (bug): the exe leaves the
+// sounds the pause stopped and zSound's groups it took held for good (only RESUME gives them back); here Escape
+// gives them back as RESUME does (Pirate's Moon's Escape is its RESUME, 0x00496650). docs/fixes.md.
+void PauseState::escape() {
+  if (zfix::options().fixed) e().pause_restore_sounds(screen_);
+  a().pop(6);
+}
 
 // FIX (B), playtest W36: back from the options (which switch to the menus'
 // mode 5, 0x00438c90), the pause shows over the mission again in its mode,
 // not the menus' 640x480 until the mission resumes (the exe's modes were all
 // 4:3, the jump unseen).
 void PauseState::resume(uint32_t arg) {
-  if (zfix::options().any_resolution) e().set_screen_mode(e().in_game_vmode());
+  if (zfix::options().any_resolution) e().resume_pause_screen_mode();
   ShellState::resume(arg);
 }
 
@@ -1640,6 +1931,9 @@ void FadeState::leave() {
 // still it ends at once.
 bool FadeState::step(float dt) {
   if (!image_) return false;
+  cc_mw3_re::frame_trace::ScopedEvent fade_ev(cc_mw3_re::frame_trace::EventKind::Frame, false,
+                                              cc_mw3_re::frame_trace::active_recorder(),
+                                              kTraceFrameTransition, 0u);
   Engine& en = e();
   bool going = true;
   float alpha = t_ = rate_ * dt + t_;

@@ -10,7 +10,7 @@ Home for MechWarrior 3 modding tools built on the native recompilation (`MW34Rec
 | [Pack builder](pack_builder.py) | **Working**, 2026-11-27 | Turns a folder of authored content into a schema 3 `.mw3pack`; see [Build a pack](#build-a-pack) |
 | [Pack checker](pack_checker.py) | **Working**, 2026-11-28 | Runs the contract 1 check, then shows the runtime's content report on the pack; see [Check a pack](#check-a-pack) |
 | [Skin builder](skin_builder.py) | **CLI core** | Paint templates, validated PNG import, schema 3 skin builds and versioned updates; see [Paint a mech skin](#paint-a-mech-skin) |
-| [Core Critical Mod Studio](../../../tools/core-critical-mod-studio/CoreCriticalModStudio.csproj) | **Working setup and convert (PR 2)** | WPF desktop app to create/open/save a mech project folder, import LOD 0/1 `.glb` or `.blend` models via [`studio_bridge.py`](studio_bridge.py), inspect objects in 3D, edit the four project fields, assign rigid bones per LOD and convert; see [Core Critical Mod Studio](#core-critical-mod-studio) |
+| [Core Critical Mod Studio](../../../tools/core-critical-mod-studio/CoreCriticalModStudio.csproj) | **Export, installation and test orchestration** | WPF desktop app to create/open/save a mech project folder, import LOD 0/1 `.glb` or `.blend` models via [`studio_bridge.py`](studio_bridge.py), inspect objects in 3D, edit the four project fields, assign rigid bones per LOD, convert, export checked packs and install for an Instant Action test; see [Core Critical Mod Studio](#core-critical-mod-studio) |
 
 ## Quick Start: Launching the Editor
 
@@ -28,6 +28,24 @@ or via Python directly:
 ```powershell
 & ".venv-mod-tools/Scripts/python.exe" games/mw3/mod-tools/run_editor.py --operation c1 --mission c1m1
 ```
+
+## Author mech emission
+
+Open **Mech emission** from Mod Studio. For each LOD, load its prepared
+`.bwmesh` and matching `.bwtex`. Choose a rigid batch, drag rectangles on its
+texture, and set the brightness. Use **Place light** to pick a point on that
+batch in the 3D view, then adjust its local position, color, radius, and
+intensity. The **Glow** and **Light spill** switches let you inspect each
+effect separately. The browser approximates the game's lighting and shows
+spill for the selected batch.
+
+To revise an existing effect, use **Import emission** with the matching
+`.emission` file. **Export both LODs** saves a ZIP containing
+`visuals/close.emission`, `visuals/distance.emission`, and the corresponding
+entries for your `pack.json`. Copy the sidecars into the pack source and merge
+the `emission` file reference into each existing LOD's `files` object.
+The pack builder can regenerate file sizes and hashes. The game needs an
+emission-capable launcher and runtime.
 
 ## Running the Automated Test Suite
 
@@ -121,6 +139,11 @@ to respect the native shadow renderer's 1,024-vertex workspace. It does not
 change controls or animation. `prepare_mech_normals.py` creates BWNRM2 from an
 explicit material-to-map recipe, with separate per-map slope strength and
 disabled-material bindings. Both require native admission and live validation.
+`convert_mech_cockpit.py` converts the project's cockpit section into the HD cockpit
+(BWMESH2, BWTEX1, marks) and the native `mech_<model>_hud.flt.json`, appends its
+materials and images after the bases, and reports the definition's eye line
+([cockpit reference](../../../docs/packs/mech-model-converter.md#cockpit)). It and
+`build_mech_base.py` need a source checkout with NumPy and are not in the release zip yet.
 
 The checker treats the pack as untrusted and the runtime you name as trusted: it is
 your own `mw3` executable. A runtime that misbehaves — keeps writing until the time
@@ -242,9 +265,18 @@ Core Critical Mod Studio (`tools/core-critical-mod-studio/CoreCriticalModStudio.
 mech project folder; imports LOD 0 and LOD 1 `.glb` or `.blend` sources through
 [`studio_bridge.py`](studio_bridge.py); shows each LOD's meshes in a HelixToolkit.Wpf.SharpDX 3D
 view with two-way selection between the viewport and object list; edits the four top-level project
-fields and the per-LOD rigid bone mapping; and runs conversion through the bridge. Pack export,
-pack installation and game launch are the next PR of #824. Rig fitting, vertex groups, controller
-decoding and native base building remain external steps.
+fields and the per-LOD rigid bone mapping; converts, exports a checked complete pack, and installs it
+for a native test with `--open-ia`.
+
+A bare Blender file is not enough to build a complete mech. Rig fitting, vertex-group mapping,
+controls/emitters/visibility, decoded controllers and native bases must already be supplied in the
+project's complete source. These remain external steps; see the
+[complete-source guide](../../../docs/packs/complete-mech-source.md) and
+[converter reference](../../../docs/packs/mech-model-converter.md). `.blend` import requires your
+own Blender 4.2 to 5.x, selected with **Set Blender…**. Export also requires valid saved launcher game
+settings, the original MW3 installation, and a bundled MW3-RE runtime that supports the source.
+Keep projects outside the application installation and original game folders.
+In source mode, the application installation is the checkout, so projects must also stay outside it.
 
 A mech project is a plain folder that also works with the command-line tools:
 
@@ -323,6 +355,83 @@ at that field's editor. `LOD <n>, object <name>` — also `LOD <n>, <name>`, wit
 highlights the object. A bare object name marks every matching row and, when the name exists in
 both LODs, says it is ambiguous. An unrecognized context stays visible in the status and details without
 selecting a target.
+
+### Export a checked complete pack
+
+Save field and bone edits and convert before using **Export pack**. Export refuses unsaved edits;
+it does not save the project or rewrite `studio.json`. It revalidates the newest successful
+conversion report and artifact hashes. An externally edited complete source is read from disk
+without a whole-project save.
+
+Export copies the entire authored `source/` tree into a fresh
+`build/pack-<UTC timestamp>/source/`. It reads that copy's `payload/pack.json` and maps the
+converted model's LOD 0 and LOD 1 mesh and texture files to the matching model `visuals[]`
+entries' `files.mesh` and `files.textures` paths. Other payload roles keep their authored bytes.
+Invalid, aliased, linked or escaping paths and source changes during copying stop the export.
+The authored source and previous builds remain unchanged on success or failure.
+
+The bridge's `build-pack` command runs `complete_mech_builder.py`, including the runtime's
+`--check-mech-source`, into the run's separate `output/` folder. `check-pack` then runs
+`pack_checker.py` against the runtime and stock installation. A successful export records the
+absolute `.mw3pack` path and its SHA-256; the archive must stay unchanged during checking.
+Missing or malformed launcher settings, invalid stock files or a missing runtime stop the chain.
+The saved game path may name the game directory or executable; Studio validates it and passes a
+normalized stock directory. The runtime comes from the launcher's normal runtime discovery.
+Writable storage must not overlap the stock installation.
+
+Every pack run is retained, including failed and cancelled runs, for diagnosis. Remove an
+unneeded `build/pack-<timestamp>/` folder manually when no export or install is using it. This
+retention is separate from conversion's newest-three policy. Reopening the project requires a
+fresh export before installation; a previous archive on disk is not automatically a checked run.
+
+### Install and test
+
+**Install & Test** uses the checked export from the current open session. It rechecks the archive
+and verifies its SHA-256 before handing it to the launcher's normal pack installer. Studio reads
+a detached launcher settings snapshot, resolves the default or custom library through the same
+library rules as the launcher, and refuses unavailable storage, stock/storage overlaps, a running
+game or a modular content profile before constructing the installer.
+
+Installation uses the normal pack library transaction. Its usual effects are accepted: the new
+visuals selection is appended and gameplay defaults can be installed. Studio displays the
+installer's default-tick warnings. It does not rewrite the launcher's saved `ActivePacks` order
+or settings file, and the authored source and stock game installation remain unchanged. Refresh
+or restart an already-open launcher to list the installed pack.
+
+After installation, Studio launches the native runtime with the existing active pack directories
+plus the new pack and `--open-ia`. A launch failure leaves the pack installed and reports the
+failure separately. Remove installed packs through the launcher's normal pack removal controls;
+removing a retained build folder does not uninstall a pack.
+
+Cancellation stops cancellable export/build/check work and keeps earlier successful runs.
+Once installation starts, cancellation waits for its transaction to finish and stops before
+launch; it does not terminate or independently roll back the installer. After launch, session
+completion continues to be observed independently of UI cancellation, without killing the game.
+
+Automated fixtures verify this orchestration and preservation boundary. They do not prove that
+the Hatamoto model renders correctly or that the native game reaches Instant Action with the
+pack active. For the attended check, import a fitted candidate, map both LODs, convert,
+export and install. Record the result in Instant Action.
+
+### Installer upgrades and recovery
+
+Normal launcher builds include Mod Studio, shared Planner Python and the Mod Tools
+with hash-checked Pillow. Before a full or launcher-only install, setup moves the
+existing `ModStudio` and `Tools/ModTools` folders into a new
+`Studio-backup-YYYYMMDD-HHMMSS-N` folder under the launcher installation.
+This also happens when rolling back to a build made with `-IncludeModStudio:$false`.
+Runtime-only updates leave these folders alone.
+
+Close Studio first. Setup stops if it cannot move a folder. If the second move
+fails, setup tries to put the first folder back. Check the reported backup path
+before retrying. If installation stops later, the old files remain in the backup.
+Setup logs the location. Upgrades and uninstall leave backups in place.
+
+Keep projects outside the launcher folder. To recover an older project, copy its
+entire project folder from the backup to a location outside the launcher and game
+folders. Verify the copy before removing any backup.
+
+### Run from source
 
 Run from a repository checkout on Windows (source mode, requiring the .NET 8 SDK and Python 3.11+
 on `PATH`):

@@ -360,6 +360,28 @@ if (args.Length == 6 && args[0] == "--check-precompiled-update")
     await updates.PrepareAsync(update, args[2], args[5], new Progress<string>(Console.WriteLine));
     var selected = RuntimeUpdates.SelectedRoot(args[1], args[3])
         ?? throw new InvalidDataException("Precompiled update was not activated.");
+    if (NativeGameRunner.UsesBundledMw3Re(args[1]))
+    {
+        var runner = new NativeGameRunner(args[1], args[3]);
+        var resolvedRoot = runner.FindRuntimeRoot()
+            ?? throw new InvalidDataException("NativeGameRunner did not resolve the active MW3-RE update.");
+        if (!string.Equals(Path.GetFullPath(resolvedRoot), Path.GetFullPath(selected), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("NativeGameRunner did not select the active MW3-RE update root.");
+        var contract = Mw3ReUpdateLayout.ValidateRuntimeDirectory(selected, update.Manifest);
+        var version = Mw3ReUpdateLayout.ReadPinnedRuntimeVersion(contract);
+        if (version.ToString() != update.Manifest.Version)
+            throw new InvalidDataException("Selected MW3-RE version marker does not match manifest version.");
+        if (!OnlineUpdateService.InstalledRuntimeVersion(args[1], args[3]).Contains(update.Manifest.Version, StringComparison.Ordinal))
+            throw new InvalidDataException("InstalledRuntimeVersion did not report the selected MW3-RE update.");
+        updates.Rollback();
+        if (updates.State().Active != null || updates.State().HighestSequence != update.Manifest.Sequence ||
+            RuntimeUpdates.SelectedRoot(args[1], args[3]) != null ||
+            !string.Equals(Path.GetFullPath(runner.FindRuntimeRoot() ?? ""),
+                Path.GetFullPath(Path.Combine(args[1], NativeGameRunner.RuntimeFolder)), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("MW3-RE precompiled rollback or sequence retention failed.");
+        Console.WriteLine("Signed MW3-RE precompiled update verified, installed, activated, validated and rolled back.");
+        return;
+    }
     RuntimeUpdates.ValidateGeneratedRuntime(selected);
     updates.Rollback();
     if (updates.State().Active != null || updates.State().HighestSequence != update.Manifest.Sequence)
@@ -586,8 +608,8 @@ if (JsonNode.Parse(serializedProfile)!["native"]!["prepared_pack_roots"]![0]!.Ge
     throw new Exception("Serialized installed-pack root changed");
 void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
 Check(profile["native"]!["runtime_environment"]!["MW34_PERF_OVERLAY"]!.GetValue<string>() == "0", "Monitor must default off");
-Check(!new LauncherSettings().RenderThread, "New installations must default to the render thread off");
-Check(profile["native"]!["runtime_environment"]!["MW34_RENDER_THREAD"]!.GetValue<string>() == "0", "Render thread must default off");
+Check(new LauncherSettings().RenderThread, "New installations must default to the render thread on");
+Check(profile["native"]!["runtime_environment"]!["MW34_RENDER_THREAD"]!.GetValue<string>() == "1", "Render thread must default on");
 Check(!new LauncherSettings().DynamicLighting, "New installations must default to stock lighting");
 Check(!profile["native"]!["presentation"]!["dynamic_lighting"]!.GetValue<bool>(), "Stock lighting choice missing");
 settings.DynamicLighting = true;
@@ -647,6 +669,11 @@ try {
     monitorSettings.Save();
     Check(!new SettingsManager(monitorSettingsRoot, monitorSettingsRoot).Current.DynamicLighting, "Lighting off setting did not persist");
     Check(!new SettingsManager(monitorSettingsRoot, monitorSettingsRoot).Current.RenderThread, "Render thread off setting did not persist");
+    // Settings saved while the render thread was off by default have no version for it.
+    var settingsBeforeDefault = JsonNode.Parse(File.ReadAllText(monitorSettings.SettingsPath))!.AsObject();
+    settingsBeforeDefault.Remove(nameof(LauncherSettings.RenderThreadSettingsVersion));
+    File.WriteAllText(monitorSettings.SettingsPath, settingsBeforeDefault.ToJsonString());
+    Check(new SettingsManager(monitorSettingsRoot, monitorSettingsRoot).Current.RenderThread, "Older settings did not turn the render thread on");
 } finally { if (Directory.Exists(monitorSettingsRoot)) Directory.Delete(monitorSettingsRoot, true); }
 Check(profile["graphics"]!["width"]!.GetValue<int>() == 3440, "Lost requested width");
 Check(profile["graphics"]!["window_mode"]!.GetValue<string>() == "fullscreen_windowed", "Borderless choice was not preserved");

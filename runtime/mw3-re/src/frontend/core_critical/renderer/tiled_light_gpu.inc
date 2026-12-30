@@ -16,9 +16,37 @@ bool tiledAffineFallbackReported{};
 // the tiled stage cannot use; a new renderer (device reset, another test) warns again.
 bool tiledProjectionFallbackReported{};
 
-void init_tiled() {
-  if (tiledPipeline)
+// Each scene slot has its own sets: the views and lists they name differ.
+void init_tiled_sets() {
+  if (tiledPool)
     return;
+  const unsigned n = unsigned(mw34::tiled::max_views);
+  const VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, n * 2},
+                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n}};
+  VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  pi.maxSets = n;
+  pi.poolSizeCount = 2;
+  pi.pPoolSizes = sizes;
+  check(f.vkCreateDescriptorPool(device, &pi, nullptr, &tiledPool), "tiled descriptor pool");
+  std::vector<VkDescriptorSetLayout> layouts(n, tiledSetLayout);
+  tiledSets.resize(n);
+  VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  ai.descriptorPool = tiledPool;
+  ai.descriptorSetCount = n;
+  ai.pSetLayouts = layouts.data();
+  const VkResult allocated = f.vkAllocateDescriptorSets(device, &ai, tiledSets.data());
+  if (allocated != VK_SUCCESS) {
+    // Without its sets the pool must not look ready to the next scene.
+    f.vkDestroyDescriptorPool(device, tiledPool, nullptr);
+    tiledPool = {};
+  }
+  check(allocated, "tiled descriptor sets");
+}
+void init_tiled() {
+  if (tiledPipeline) {
+    init_tiled_sets();
+    return;
+  }
   unsigned count = 0;
   f.vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, nullptr);
   std::vector<VkQueueFamilyProperties> families(count);
@@ -72,27 +100,15 @@ void init_tiled() {
         f.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp, nullptr, &tiledPipeline);
     f.vkDestroyShaderModule(device, module, nullptr);
     check(result, "tiled compute pipeline");
-    const unsigned n = unsigned(mw34::tiled::max_views);
-    const VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, n * 2},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n}};
-    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pi.maxSets = n;
-    pi.poolSizeCount = 2;
-    pi.pPoolSizes = sizes;
-    check(f.vkCreateDescriptorPool(device, &pi, nullptr, &tiledPool), "tiled descriptor pool");
-    std::vector<VkDescriptorSetLayout> layouts(n, tiledSetLayout);
-    tiledSets.resize(n);
-    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = tiledPool;
-    ai.descriptorSetCount = n;
-    ai.pSetLayouts = layouts.data();
-    check(f.vkAllocateDescriptorSets(device, &ai, tiledSets.data()), "tiled descriptor sets");
+    init_tiled_sets();
   } catch (...) {
     destroy_tiled();
     throw;
   }
 }
 void destroy_tiled() {
+  // A failed first setup gets here while earlier scenes may still use the shared list.
+  wait_spare_slots_before_destroy();
   if (tiledPool)
     f.vkDestroyDescriptorPool(device, tiledPool, nullptr);
   if (tiledPipeline)
@@ -141,8 +157,14 @@ void prepare_tiled(const std::vector<mw34::tiled::View> &views) {
   }
   // A driver may recycle a destroyed buffer handle. Its old descriptors are
   // invalid even when the replacement gets the same handle, offset and range.
-  if (!tiledLists.buffer || tiledLists.size < total ||
-      (!views.empty() && (!tiledViews.buffer || tiledViews.size < tiledViewStride * views.size())))
+  if (!tiledLists.buffer || tiledLists.size < total) {
+    // Every scene set describes the one shared list.
+    tiledDescriptorInfo = {};
+    for (auto &slot : spare_slots_)
+      slot.tiled_info = {};
+  }
+  if (!views.empty() &&
+      (!tiledViews.buffer || tiledViews.size < tiledViewStride * views.size()))
     tiledDescriptorInfo = {};
   ensure_device_buffer(tiledLists, total,
                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,

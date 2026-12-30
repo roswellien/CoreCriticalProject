@@ -262,10 +262,13 @@ void check_owned_rigid_capture(SDL_Window *window, sdlfe::RendererBackend backen
             "Captured normal pixels mismatch");
     require(captured->ranges()[0].height_binding != nullptr &&
                 captured->ranges()[0].height_binding->image != nullptr &&
-                captured->ranges()[0].surface_parameters[0] == 0.65f &&
+                captured->ranges()[0].height_binding->material.roughness == 0.65f &&
+                captured->ranges()[0].surface_parameters[3] == 0.0f &&
                 captured->ranges()[2].height_binding != nullptr &&
-                captured->ranges()[2].surface_parameters[0] == 0.8f,
-            "Captured height binding or surface parameters missing");
+                captured->ranges()[2].height_binding->image != nullptr &&
+                captured->ranges()[2].height_binding->material.roughness == 0.8f &&
+                captured->ranges()[2].surface_parameters[3] == 0.0f,
+            "Captured height binding missing or changed baseline lighting");
     require(Hook::validate_captured_original_rigid(*renderer, *captured),
             "Fresh capture failed producer validation");
     require(!Hook::validate_captured_original_rigid(*other_renderer, *captured),
@@ -290,6 +293,16 @@ void check_owned_rigid_capture(SDL_Window *window, sdlfe::RendererBackend backen
         Hook::native_geometry_admissions(*renderer, reg_base.resource, rig.context, mats);
     require(base_adm.size() == 3 && base_adm[0].height_binding != nullptr,
             "Baseline native_geometry_admissions failed with matching live caches");
+    // The same relief ground scaled flat is still drawn, without its relief (#1203).
+    {
+      const float flat[] = {1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 10};
+      auto flat_context = rig.context;
+      flat_context.model_to_camera = flat_context.model_to_world = flat;
+      require(renderer->submit_model_geometry(reg_base.resource, flat_context, mats, {}) ==
+                  cc::geometry::Submission::submitted,
+              "Flattened relief ground was not drawn");
+      renderer->flush();
+    }
     rig.model.render_materials[1] = &rig.mat_b;
     bool slot_rejected = false;
     try {
@@ -461,7 +474,8 @@ void check_owned_rigid_capture(SDL_Window *window, sdlfe::RendererBackend backen
         (void)cc_mw3_re::admit_native_ground_height(base_target, input, budget);
       } catch (const std::runtime_error &error) {
         selected_identity_rejected = std::string_view(error.what()) ==
-                                     "Native ground source identity/epoch mismatch";
+                                     (rig.node.source_asset ? "Native ground source identity/epoch mismatch"
+                                                            : "Native ground source owner mismatch");
       }
       const auto scene_after = renderer->scene_binding_statistics();
       require(selected_identity_rejected && !rig.model.render_geometry &&
@@ -507,12 +521,12 @@ void check_owned_rigid_capture(SDL_Window *window, sdlfe::RendererBackend backen
           r.node.source_asset = std::make_shared<zcls::SourceAsset>(*r.source_asset);
         },
         "Node/model source_asset owner mismatch did not reject");
-    expect_capture_throws(
-        [](RigFixture &r, ::platform::prepared::MaterialTarget &) {
+    expect_known_unselected(
+        [](RigFixture &r) {
           r.node.source_asset.reset();
           r.model.world_source_asset.reset();
         },
-        "Missing source owner for selected raw model slot did not reject");
+        "Unproven raw slot collision did not retain ordinary capture without height");
     expect_capture_throws(
         [](RigFixture &, ::platform::prepared::MaterialTarget &t) {
           t.polygon_materials[2] = "wrong_name";

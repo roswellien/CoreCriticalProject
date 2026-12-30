@@ -45,7 +45,10 @@ downloadable media. Keep the original installation read-only, and put builds,
 profiles, decoded inputs and packs under `local/` or another owned scratch root.
 
 Prepare the model and controller together. Assemble the body, exterior cockpit
-and all four weapon meshes in rest pose. Bake procedural colour and wear into
+and all four weapon meshes in rest pose. Model the interior cockpit, the one seen in
+first person, as its own collection or file in the same world rest pose, aligned with
+the exterior, and add an empty named `cockpit_eye` where the pilot's eye should be;
+the cockpit step below converts both. Bake procedural colour and wear into
 opaque images; keep normal maps as linear OpenGL tangent data. Prepare a separate
 distance collection. Apply geometry modifiers before export and give each
 corner one rigid influence. Do not let a simplifier blend joints. Hatamoto's
@@ -83,7 +86,8 @@ python games/mw3/mod-tools/convert_mech_model.py $project $export --blender $ble
 
 Inspect `report.json`: height, both triangle counts, bindings, warnings and file
 hashes. Repeat into a second fresh directory and compare hashes. The converter
-does not export animations, native base geometry or normal maps. A renamed PNG
+does not export animations, native base geometry, normal maps or the cockpit; the
+cockpit has its own command, in the cockpit step below. A renamed PNG
 or GLB is not BWTEX1 or BWMESH4.
 
 For the original-format base, supply a native controller JSON for each LOD,
@@ -131,8 +135,9 @@ ignores per-corner albedo. The result preserves broad paint, with no texture
 detail inside a face or tangent normals. Those remain HD features in this tool;
 the native format itself does support textures. Use the final distance table as
 native `materials.json` for **both** LODs: `--materials-input` retains the close
-indices and appends distance colours. White stays at zero for the supplied
-cockpit. Additional cockpit materials need explicit remapping.
+indices and appends distance colours. The cockpit command then appends its own
+materials after that distance table, so run it after both bases and use the
+`materials.json` it writes as the final table for all three models.
 
 Remaining geometry is split into identity children of at most 1,023 triangle
 corners for the native 1,024-vertex draw/shadow workspace. Raising the budget can
@@ -148,6 +153,45 @@ Write the base pair to `payload/mod/zbd/mechlib/mech_hatamoto.flt.json` and
 `mech_hatamoto_1.flt.json`, with the required `mech_hatamoto_hud.flt.json` and
 `materials.json` beside them. The HUD model is a separate input; it is not the
 distance model. Native admission checks all three through the real readers.
+
+### Cockpit
+
+The cockpit is converted after the two native bases. Describe it in the project's
+`cockpit` section ([converter reference](mech-model-converter.md#cockpit)): its source
+(`collection` in the same `.blend`, or a separate file), a material map whose output
+names start with `hatamoto_`, the glass materials, the screen slots and the base mode.
+Leave `damage` out unless you modelled crack and pane pieces; without it the game draws
+its crack and ding decals on your glass. Then run:
+
+```powershell
+python games/mw3/mod-tools/convert_mech_cockpit.py $project local/hatamoto/cockpit --blender $blender --materials-input local/hatamoto/materials.json --overlays-input local/hatamoto/named-overlays.json
+```
+
+`--overlays-input` is the source's existing `named-overlays.json`, if it has one. The
+command converts the cockpit from the mech's world rest pose into the torso node's space
+and writes, into the fresh output folder:
+
+- `hatamoto-cockpit.bwmesh`, `hatamoto-cockpit.bwtex` and `hatamoto-cockpit-marks.json`,
+  the HD cockpit: copy them to `payload/visuals/`;
+- `mech_hatamoto_hud.flt.json`, the generated native cockpit (cage, `grill`, glass, the
+  nine crack/ding/pane nodes and one node per marked screen slot 0-2), the final
+  `materials.json` and `named-overlays.json`: copy them to `payload/mod/zbd/mechlib/` and
+  `payload/mod/zbd/`, and the `images/` folder to `payload/mod/images/`;
+- `cockpit-visual.json`: add it to the `visuals` list in `pack.json`, and set
+  `min_engine_version` to the first release that supports cockpit visuals;
+- `cockpit-report.json`: the eye, the exact definition line, the cage line and the
+  eye-in-box pre-check.
+
+Paste the report's `"camera" ("attach" ("desired_pos" (x y z)))` line and its
+`"hud" ("cage" ("hatamoto_cage"))` line into the definition. The command refuses an eye
+outside the generated cockpit's box grown by 0.25 or at the game default, as admission
+would. It verifies its own files before writing them, including that every damage piece
+you mark has its native node. For cockpit normal maps, run `prepare_mech_normals.py` on
+`hatamoto-cockpit.bwtex` with a recipe keyed by the cockpit output names and add the
+result as the visual's `normals` role. `base` mode `authored` takes your own low-poly
+cockpit instead of decimating the HD one. Alternatively borrow a stock cockpit through a
+`cockpit` share with slot `hud` and the stock cage name, and convert the HD cockpit in
+`stock` mode, fitted to that stock mech's eye; no native cockpit is written then.
 
 Prepare normals with an explicit map recipe. Its keys must be the BWTEX output
 names (`Body`, `Variant`, `Weapons`, `Window` here), which can differ from long
@@ -168,7 +212,7 @@ texture and normal sidecar into the payload and reference them in its matching
 LOD's model binding. Keep `needs_gameplay: true` and `mech-model:hatamoto`.
 
 Use the template's authored definition and row, or write equivalent metadata for
-your own mech. The six explicit `sink` items are in addition to ten engine sinks;
+your own mech. Its eye and cage lines come from the cockpit report. The six explicit `sink` items are in addition to ten engine sinks;
 six items do not mean six total sinks. Omitted `internal` means standard structure.
 The template's armour allocation sums to 248 points. A plain `PPC` is distinct
 from `ERPPC`. Plain PPC support requires SMALL FIXES, on by default; turning on
@@ -218,7 +262,10 @@ python games/mw3/mod-tools/pack_checker.py local/hatamoto/packs/corecritical-hat
 ```
 
 The pack checker passes the explicit runtime/install through stock-share
-validation. It enables the candidate for IA only inside its temporary profile,
+validation. Admission checks the cockpit's cage node and eye; the pack check checks
+the cockpit marks; the cockpit command's self-check covers its HD files and damage
+nodes. Nothing else decodes the HD cockpit before the game loads it. The checker
+enables the candidate for IA only inside its temporary profile,
 matching a fresh launcher install; otherwise a new mech's own visual target
 would appear unavailable. It never changes the player's profile. Errors such as
 `stock-share-invalid`, `visual-skeleton-mismatch`, material-name mismatch or an
@@ -239,6 +286,12 @@ under the same mission/seed/input sequence. Observe upright pose, both feet
 planting, position advancement and projectiles spawning from each PPC marker.
 Check close and distant draw emission. Repeat with the library's visuals off,
 keeping gameplay and SMALL FIXES on; `--original` is not an HD-only switch.
+Check the cockpit in first person. With HD on: the HD cockpit draws, the glass is
+tinted and see-through, screen slots 0-2 animate the right way up, the view sits at
+the intended eye and nothing clips while the torso turns and pitches. With visuals
+off: the native cockpit draws from the same eye and its glass stays see-through. A
+head hit shows a crack or ding in both modes and the reset clears it. A detached
+photo camera hides the cockpit.
 Inspect screenshots as well as pose/projectile logs. Record failures and frame
 counts explicitly. Admission, replay, loaded-file messages and a preview image
 cannot substitute for live play.

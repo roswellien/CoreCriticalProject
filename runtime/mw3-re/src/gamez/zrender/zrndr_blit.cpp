@@ -113,6 +113,12 @@ GeometryScope::GeometryScope(bool accepted) : saved_(g_geometry_active) {
 }
 GeometryScope::~GeometryScope() { g_geometry_active = saved_; }
 void set_draw_observer(DrawObserver* value) { g_observer = value; }
+namespace {
+DrawOffset g_draw_offset;
+}  // namespace
+const DrawOffset& draw_offset() { return g_draw_offset; }
+ScopedDrawOffset::ScopedDrawOffset(const DrawOffset& offset) : saved_(g_draw_offset) { g_draw_offset = offset; }
+ScopedDrawOffset::~ScopedDrawOffset() { g_draw_offset = saved_; }
 void observe_framebuffer_write(const void* target, const char* operation) {
   if (g_observer) g_observer->framebuffer_write(target, operation);
 }
@@ -125,6 +131,10 @@ bool observe_ripple(const void *target, int32_t x, int32_t y, int32_t inner, int
 void observe_resolved_region(const uint16_t* destination, uint32_t width, uint32_t height,
                              uint32_t pitch_bytes, const char* operation) {
   if (g_observer) g_observer->resolved_region(destination, width, height, pitch_bytes, operation);
+}
+bool observe_static_overlay(const uint16_t* origin, uint32_t width, uint32_t height,
+                            uint32_t pitch_bytes, const uint8_t* painted) {
+  return g_observer && g_observer->static_overlay(origin, width, height, pitch_bytes, painted);
 }
 ScopedMuteDrawObserver::ScopedMuteDrawObserver() : saved_(g_observer) { g_observer = nullptr; }
 ScopedMuteDrawObserver::~ScopedMuteDrawObserver() {

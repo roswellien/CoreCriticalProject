@@ -92,7 +92,10 @@ std::vector<std::array<float, 6>> probe_prepared_skinning(
     f.vkUpdateDescriptorSets(device, unsigned(writes.size()), writes.data(), 0, nullptr);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset skin probe");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    trace::VkFrameTrace::ScopedRecord aux_trace(
+        vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxSkinProbe);
     check(f.vkBeginCommandBuffer(cmd, &begin), "begin skin probe");
+    aux_trace.on_cmd_began(cmd);
     f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
     f.vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof count, &count);
@@ -102,12 +105,16 @@ std::vector<std::array<float, 6>> probe_prepared_skinning(
     barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                           0, 1, &barrier, 0, nullptr, 0, nullptr);
-    check(f.vkEndCommandBuffer(cmd), "end skin probe");
+    aux_trace.on_before_cmd_end(cmd);
+    const VkResult aux_end_r = f.vkEndCommandBuffer(cmd);
+    aux_trace.on_cmd_ended(aux_end_r);
+    check(aux_end_r, "end skin probe");
     check(f.vkResetFences(device, 1, &fence), "reset skin probe fence");
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
-    check(f.vkQueueSubmit(queue, 1, &submit, fence), "submit skin probe");
+    check(aux_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &submit, fence); }),
+          "submit skin probe");
     scene_pending = true;
     settle();
     std::vector<std::array<float, 6>> result(count);

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 #include <type_traits>
@@ -14,6 +15,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gamez/zmodel/gmod_const.h"
@@ -38,6 +40,7 @@
 #include "gamez/zimage/zimg_texture.h"
 #include "gamez/zinterp/zinterp.h"
 #include "gamez/zmath/zmth_matrix.h"
+#include "gamez/zmath/zmth_vector.h"
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zmodel/gmod_fog.h"
@@ -52,7 +55,11 @@
 #include "gamez/zsound/zsnd.h"
 #include "gamez/ztwod/twod_weather.h"
 #include "gamez/zutil/zutl_msg.h"
+#include "gamez/zinterp/zinterp_console.h"
+#include "gamez/ztwod/twod_lines.h"
+#include "gamez/zeffect/zeff_anim_events.h"
 #include "gamez/zutil/zutl_path.h"
+#include "gamez/ztwod/twod_host.h"
 #include "gamez/zvideo/zvid_dd.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
 #include "gamez/zvideo/zvid_format.h"
@@ -62,6 +69,8 @@
 #include "gamez/zentity/zent_init.h"
 #include "mech3/replay_hooks.h"
 #include "mech3/missile_exhaust.h"
+#include "mech3/blast.h"
+#include "mech3/world_rain.h"
 #include "mech3/cheats.h"
 #include "mech3/cockpit_sound.h"
 #include "mech3/landmines.h"
@@ -75,6 +84,7 @@
 #include "mech3/zai_target.h"
 #include "mech3/zai_valve.h"
 #include "mech3/app.h"
+#include "mech3/dedicated_round.h"
 #include "mech3/app_engine.h"
 #include "mech3/app_hud.h"
 #include "mech3/hud.h"
@@ -86,6 +96,8 @@
 #include "mech3/turret.h"
 #include "mech3/app_vehicle.h"
 #include "mech3/app_view.h"
+#include "mech3/debug_keys.h"
+#include "mech3/game_editor_vehicles.h"
 #include "mech3/app_keys.h"
 #include "gamez/zinput/zinput.h"
 #include "mech3/player_view.h"
@@ -120,6 +132,7 @@
 #include "mech3/spectator_seat.h"
 #include "platform/loading.hpp"
 #include "platform/render3d.h"
+#include "upgrades/lance/order_log.h"
 #include "upgrades/mods/save_mods.h"
 
 namespace mech3 {
@@ -194,7 +207,8 @@ ProgramWeather* program_weather(std::unique_ptr<ztwod::Weather> obj) {
 // world.zrd's block through the ported reader 0x00491de0, with the hooks it
 // needs: the wind and the clouds to zModel, the sun to the world's light, the
 // rain and snow to the weather manager [0x00736328].
-void read_world_params(const char* file, const char* block, zcls::Node* camera, int32_t type, int32_t number) {
+void read_world_params(const char* file, const char* block, zcls::Node* camera, int32_t type, int32_t number,
+                       bool request_rain = false) {
   static int32_t s_type, s_number;
   s_type = type, s_number = number;
   WorldHooks& h = world_hooks();
@@ -220,6 +234,9 @@ void read_world_params(const char* file, const char* block, zcls::Node* camera, 
   };
   h.create_rain = [](int32_t particles) -> Weather* {  // new(0x98) + 0x005a60a0
     return program_weather(std::make_unique<ztwod::Rain>(particles));
+  };
+  h.create_campaign_rain = [](int32_t particles) -> Weather* {
+    return program_weather(std::make_unique<ztwod::Rain>(particles, 947u));
   };
   h.weather_add = [](Weather* w) {  // 0x0059fbe0 on [0x00736328]
     auto* p = static_cast<ProgramWeather*>(w);
@@ -256,7 +273,7 @@ void read_world_params(const char* file, const char* block, zcls::Node* camera, 
   MissionWorld& m = missions().world;  // the missions object's first 0x4c bytes
   m = MissionWorld{};
   world_init(m);
-  if (!world_read_params(m, file, block)) std::fprintf(stderr, "mw3: no block %s in %s\n", block, file);
+  if (!world_read_params(m, file, block, request_rain)) std::fprintf(stderr, "mw3: no block %s in %s\n", block, file);
 }
 
 // The AI mechs made this mission (app_mech.h), with their records' names.
@@ -918,7 +935,29 @@ struct WiredBrainHooks : ai::BrainHooks {
   }
   void forward(Handle v, float* x, float* z) override {
     float f[3] = {0, 0, 0};
-    if (void* m = mech(v)) mech_forward(m, f);
+    if (void* m = mech(v); m && (entity_is_mech(m) || is_program_vehicle(m))) {
+      mech_forward(m, f);
+    } else {
+      // The original keeps this heading on every entity (+0x24) and refills it from the node's own
+      // matrix (0x005a84e0, 0x005a86e0). The port stores it only on vehicles, so any other contact
+      // reads the matrix here.
+      zcls::Node* node = nullptr;
+      if (PocketMarker* pocket_marker = marker(v)) {
+        node = static_cast<zcls::Node*>(pocket_marker->node);
+      } else if (tur::Turret* gun = turret(v)) {
+        node = static_cast<zcls::Node*>(e->object_of(gun->node));
+      } else if (ai::CZAiTarget* object_target = target(v)) {
+        node = static_cast<zcls::Node*>(e->object_of(object_target->node));
+      }
+      if (node && node->data && node->cls() == 5) {
+        if (const float* matrix = zcls::object3d_matrix(node)) {
+          zmth::Vec3 flat{-matrix[6], 0.0f, -matrix[8]};
+          zmth::normalize(flat);
+          f[0] = flat.x;
+          f[2] = flat.z;
+        }
+      }
+    }
     *x = f[0], *z = f[2];
   }
   // The firing's (docs/ai.md 17.7) on the mechs' weapon managers.
@@ -1090,7 +1129,16 @@ struct WiredBrainHooks : ai::BrainHooks {
   bool dock_point(float out[3]) override { return program_mcb_point(out); }
   bool dock_drive() override { return program_dock_drive(); }
   bool dock_contact() override { return program_dock_contact(); }
+  void hud_line(const char* text) override {  // ours, as the dock's lines (0x0040fe20, 4 s)
+    if (message_panel()) message_panel_add_for(4.0f, "%s", text ? text : "");
+  }
   void mech_power(Handle m, int32_t down) override { mech3::mech_power(mech(m), down); }
+  // Ours: the lance orders in the log (upgrades/lance/order_log).
+  void lance_order_answered(ai::Brain& b, int32_t order, ai::Contact* c, int32_t answer) override {
+    upgrades::lance_order_answered(b, order, c, answer);
+  }
+  void lance_order_unheard(int32_t order, const char* why) override { upgrades::lance_order_unheard(order, why); }
+  const char* mfb_refused(Handle v) override { return program_mfb_refused(mech(v)); }
 };
 WiredBrainHooks g_brain_hooks;
 
@@ -1593,7 +1641,12 @@ struct WiredMissionHooks : MissionHooks {
     void* part = program_mech_part(e->object_of(mech), v);
     return part ? e->handle_of(part) : 0;
   }
-  void action_start(Handle a) override { program_part_set_internal(e->object_of(a), 0.0f, 0); }
+  void action_start(Handle a) override {
+    // Ours (#1151): a dedicated server says itself when a mech has left the arena. If
+    // both decided it, a pilot could see a wreck where the server has a mech.
+    if (program_is_hurt_by_server_only()) return;
+    program_part_set_internal(e->object_of(a), 0.0f, 0);
+  }
   uint8_t mp_flag() override { return mp_mobile_bases() ? 1 : 0; }
   void mp_stations(Handle h) override { program_mp_stations(e->object_of(h)); }  // 0x00490950
   WiredObjectiveHooks& ob() { return g_objective_hooks; }
@@ -1878,7 +1931,7 @@ struct WiredMissionHooks : MissionHooks {
     skin_globals().damage_mode = on;
   }
   void set_use_archive() override { zint::globals().use_archive = 1; }
-  void clear_9a17c0() override { e->poke32(0x9a17c0, 0); }
+  void clear_9a17c0() override { zwep::hit_state().hits = 0; }  // the weapons' saved count
   void set_view(Handle v) override { e->poke32(0x5f4c8c, v); }
   Handle view() override { return e->peek32(0x5f4c8c); }
   void set_608c84(Handle v) override { e->poke32(0x608c84, v); }
@@ -1936,7 +1989,10 @@ struct WiredMissionHooks : MissionHooks {
   void mech_types_clear() override { mech3::mech_types_forget(); }  // 0x004318e0
   void mech_defs_clear() override { mech3::mech_types_close(); }    // 0x004844b0: mechlib and the definitions
   void sound_set_unload_608dd4() override {}  // the app's +0x14c is never written: no set by that name
-  void effects_free() override { zeff::effects_free(); }   // 0x0050d570
+  void effects_free() override {  // 0x0050d570
+    mech3::clear_blasts();  // ours (#939): before the blasts' nodes and scripts are freed
+    zeff::effects_free();
+  }
   void anims_free() override { zeff::anim_free_all(); }    // 0x0050b380
   void weapons_free() override { zwep::shutdown(mech3::free_weapon_type); }  // 0x00584a60(0x004b0090)
   void view_free(Handle view) override {  // its window (+0x08), then itself: the port's view
@@ -1952,7 +2008,7 @@ struct WiredMissionHooks : MissionHooks {
     zmod::ModelPool& p = zmod::models();
     for (int32_t i = 0; i < p.count; ++i) zmod::model_release(&p.slots[i]);  // 0x00539150
     zmod::models() = zmod::ModelPool{};
-    zmod::materials() = zmod::MaterialTable{};
+    zmod::materials_free();
   }
   void textures_free() override { zimg::textures_free(); }  // 0x00516f30: 0x00518b70
   void set_field8(Handle h, uint32_t off, uint8_t v) override { e->poke8(h + off, v); }
@@ -2070,7 +2126,10 @@ struct WiredMissionHooks : MissionHooks {
     h.puffers = [](void*) {
       zmod::puff_draw();
       mech3::draw_missile_exhausts();  // ours (#895)
+      mech3::draw_blasts();            // ours (#939)
+      mech3::draw_world_rain();        // ours (#997)
     };
+    ztwod::weather_hooks().rain_replaced = mech3::world_rain_replaces_original;  // ours (#997)
     h.world_sounds = [](void*, zcls::Node* world) { zcls::world_sounds(world); };  // 0x004f3170
     // 0x004eda10 at the camera: the ground below kept to one hit, its polygon's zone word.
     h.zone_probe = [](void*, zcls::Node* world, const float pos[3], uint32_t* zone) -> int32_t {
@@ -2170,6 +2229,7 @@ struct WiredMissionHooks : MissionHooks {
         out->count = i + 1;
       }
     };
+    r.started = [](void*, zeff::AnimDef* def) { mech3::blast_script_started(def); };  // ours (#939)
     r.detonate = [](void*, uint8_t* name, const float p[3]) {  // 0x00581ed0, then 0x005822c0
       if (zwep::WeaponDef* d = zwep::find_def(reinterpret_cast<const char*>(name))) {
         const zwep::Vec3f3 at{p[0], p[1], p[2]};
@@ -2193,12 +2253,17 @@ struct WiredMissionHooks : MissionHooks {
     // Event 36's tint to the weather manager's (0x005a6730), drawn by its
     // next update (anim-run.md, The screen tint).
     r.screen_tint = [](void*, uint16_t colour, double alpha) { ztwod::weather_tint(colour, alpha); };
-    r.fbfx_wave = [](void*, zeff::AnimDef*, zeff::SeqDef*, uint8_t*) -> int32_t {
-      if (GameEngine* g = engine_of_hooks()) g->unported("0x005076c0", {});
-      return 2;
+    // Event 37's wave to the weather manager's (0x005a6760), drawn as a
+    // ripple by its next update (anim-run.md, The screen wave).
+    r.screen_wave = [](void*, int32_t x, int32_t y, int32_t inner, int32_t outer, int32_t amp, float wl, float ph) {
+      ztwod::weather_wave(x, y, inner, outer, amp, wl, ph);
     };
-    r.message = [](void*, uint8_t*) {
-      if (GameEngine* g = engine_of_hooks()) g->unported("0x00507970", {});
+    // Event 38 (no shipped file uses it): the message to zTwoD's line log for 3 seconds (0x00507970 ->
+    // 0x005a3fd0), whose lines the original never draws (twod_lines.h).
+    r.message = [](void*, uint8_t* e) {
+      zeff::ev_message(
+          e, [](int32_t id) { return zutl::messages().get_text ? zutl::messages().get_text(id) : nullptr; },
+          [](const char* t, float seconds) { ztwod::line_log_add(t ? t : "", seconds); });
     };
   }
   void anim_load(const char*) override { zeff::anim_load(); }
@@ -2218,18 +2283,22 @@ struct WiredMissionHooks : MissionHooks {
     };
   }
   // 0x0050d2c0: zEffect's table from effects.zrd (an empty list in both games).
-  void effects_load(Handle, Handle, const char* file) override {
+  // The entries' calls stay zeff's defaults (unported: no shipped file has an entry; docs/weapon-effects.md).
+  void effects_load(Handle world, Handle camera, const char* file) override {
     zeff::EffectHooks& h = zeff::effect_hooks();
-    h.unported = [](const char* key, int32_t i) {
-      if (GameEngine* g = engine_of_hooks()) g->unported(key, {i});
-    };
     h.error = [](const char* f) {
       if (GameEngine* g = engine_of_hooks(); g && !g->quiet) std::fprintf(stderr, "mw3: Failed to read %s\n", f);
     };
-    zeff::effects_init(file);
+    zeff::effects_init(file, zeff::EffectHooks::p(world), zeff::EffectHooks::p(camera));
   }
   void world_params(const char* file, const char* block) override {
-    read_world_params(file, block, mission_node(*e, e->mission_camera()), e->launch().type, e->launch().number);
+    const auto& l = e->launch();
+    const char* dir = mission_dir(l.index);
+    const auto* render = e->platform_parts().render;
+    const bool request_rain =
+        render && render->enhanced_campaign_lighting() &&
+        l.type == 1 && l.index == 2 && l.number == 6 && dir && std::strcmp(dir, "c3") == 0;
+    read_world_params(file, block, mission_node(*e, e->mission_camera()), l.type, l.number, request_rain);
   }
   void reader_open(const char* path, int32_t current) override { zrdr::open_archive(path, current != 0); }
   // 0x00583880: weapons.zrd into zWeapon's definitions (each def's game half
@@ -2479,7 +2548,51 @@ void wire_mission_hooks(GameEngine* e) {
       if (message_panel()) message_panel_toggle();
     };
     keys.vmode_cycle = [] { g_mission_engine->vmode_toggle(); };  // 0x004ab910 (resolution.md step 3)
-    keys.debug_7e = [] { g_mission_engine->unported("0x004abbc0", {}); };
+    keys.debug_7e = [] {  // 0x004abbc0: the screenshot (docs/screenshots.md)
+      ShotHooks h;
+      // The shown frame read back: the SDL host keeps buffer 2 for the message box's held frame (playtest W25,
+      // its backdrop the layer's key colour), so the front buffer the exe asks for is buffer 0 here.
+      h.grab = [](int32_t) { return ztwod::host().screen_grab(0); };
+      h.free_image = [](zimg::Texture* t) { ztwod::host().texture_free(t); };
+      h.lobby = [] { return g_mission_engine->network_lobby_active() != 0; };
+      h.hardware = [] { return true; };  // the port draws through the GPU
+      h.gdi_surface = [] { g_mission_engine->unported("0x00577340", {}); };
+      h.show_cursor = [](int32_t on) { return static_cast<int32_t>(g_mission_engine->unported("ShowCursor", {on})); };
+      h.save_dialog = []() -> const char* { return nullptr; };  // GetSaveFileNameA: no dialog in the port (unported)
+      h.exists = [](const char* p) { return zutl::exists(p); };
+      h.process_id = current_process_id;
+      h.keys_reset = [] { zin::kbd_reset(); };
+      debug_screenshot(h);
+    };
+    // The debug commands (no key reaches them in the release; app_keys.h). FIX (A): each asks the pilot's mech
+    // or the view's target only when there is one (the exe reads through null).
+    keys.mech_debug_bit = [] {  // 0x0041ca90 on [0x0060861c] +0x14
+      GameEngine& en = *g_mission_engine;
+      if (void* m = en.object_of(en.pilot() ? en.field32(en.pilot(), 0x14) : 0)) program_mech_debug_bit(m);
+    };
+    keys.mech_list_dialog = [] { return static_cast<int32_t>(g_mission_engine->unported("0x00432c60", {})); };
+    keys.mech_remake = [](int32_t roster) { g_mission_engine->unported("0x004783c0", {roster}); };
+    keys.next_view_mech = [] {  // 0x004a33f0, then the mech's vt+0x108 (0x0041ce30)
+      std::vector<void*> list;
+      for (const ai::Handle h : ai::entity_list()) list.push_back(g_mission_engine->object_of(h));
+      if (void* m = next_view_mech(list, program_view_target(), [](void* e) -> void* { return entity_is_mech(e) ? e : nullptr; }))
+        program_view_attach(*static_cast<Mech*>(m));
+    };
+    keys.vehicle_dialog = [] { g_mission_engine->unported("0x004a3550", {}); };
+    keys.camera_mode = [](int32_t id) { program_view_set_camera(id); };  // 0x0040ae70
+    keys.camera_dialog = [] { g_mission_engine->unported("0x0040bb00", {}); };
+    keys.show_cursor = [](int32_t show) { return static_cast<int32_t>(g_mission_engine->unported("ShowCursor", {show})); };
+    keys.marker = [] {  // 0x004a3220 on [0x005f4c8c] +0x64
+      if (void* t = program_view_target())
+        if (const float* p = program_entity_position(t)) debug_marker(p);
+    };
+    keys.teleport = [] { g_mission_engine->unported("0x004a37a0", {}); };
+    keys.soft_mip_toggle = [] { return static_cast<int32_t>(g_mission_engine->unported("0x00557f70", {})); };
+    keys.edit_vehicles = [] { edit_vehicles(0); };  // 0x004b86e0
+    keys.soft_mip_bias = [] { return zgame::from_bits(g_mission_engine->unported("0x00535ef0", {})); };
+    keys.set_soft_mip_bias = [](float b) { g_mission_engine->unported("0x00535ed0", {zgame::bits(b)}); };
+    keys.interp_console = [] { interp_console_toggle(*g_mission_engine); };
+    keys.mech_lab = [] { g_mission_engine->unported("0x00448830", {}); };
   }
   set_player_hooks(e ? &g_player_hooks : nullptr);
   g_brain_hooks.e = e;
@@ -2565,10 +2678,329 @@ void wire_mission_hooks(GameEngine* e) {
   });
 }
 
+void GameEngine::resolve_vmode_target_size(int32_t mode, uint32_t* width, uint32_t* height) {
+  int32_t frame_w = 0, frame_h = 0;
+  vmode_size(mode, &frame_w, &frame_h);
+  int32_t canvas_w = 0, canvas_h = 0;
+  vmode_canvas(mode, &canvas_w, &canvas_h);
+  int32_t w = frame_w > 0 && frame_h > 0 ? frame_w : canvas_w;
+  int32_t h = frame_w > 0 && frame_h > 0 ? frame_h : canvas_h;
+  if (w <= 0 || h <= 0) {
+    w = 640;
+    h = 480;
+  }
+  if (width) *width = static_cast<uint32_t>(w);
+  if (height) *height = static_cast<uint32_t>(h);
+}
+
+void GameEngine::resolve_vmode_prospective_drawable(int32_t mode, uint32_t* drawable_w,
+                                                    uint32_t* drawable_h) {
+  uint32_t out_w = 0, out_h = 0;
+  if (auto* window = platform_parts().window) {
+    int32_t frame_w = 0, frame_h = 0, canvas_w = 0, canvas_h = 0;
+    if (vmode_size(mode, &frame_w, &frame_h) && vmode_canvas(mode, &canvas_w, &canvas_h)) {
+      const int32_t eff_fw = frame_w > 0 ? frame_w : canvas_w;
+      const int32_t eff_fh = frame_h > 0 ? frame_h : canvas_h;
+      int pw = 0, ph = 0;
+      if (window->prospective_drawable_size(eff_fw, eff_fh, canvas_w, canvas_h, &pw, &ph) &&
+          pw > 0 && ph > 0) {
+        out_w = static_cast<uint32_t>(pw);
+        out_h = static_cast<uint32_t>(ph);
+      }
+    }
+  }
+  if (drawable_w) *drawable_w = out_w;
+  if (drawable_h) *drawable_h = out_h;
+}
+
+void GameEngine::resolve_mission_target_size(uint32_t* width, uint32_t* height) {
+  resolve_vmode_target_size(in_game_vmode(), width, height);
+}
+
+void GameEngine::clear_mission_admission(bool notify_renderer) {
+  ++mission_generation_;
+  clear_pending_in_game_vmode_state();
+  vmode_is_gameplay_ = false;
+  mission_identity_type_ = 0;
+  mission_identity_index_ = 0;
+  mission_identity_number_ = 0;
+  mission_admitted_vmode_ = -1;
+  mission_last_live_vmode_ = -1;
+  mission_last_live_drawable_w_ = 0;
+  mission_last_live_drawable_h_ = 0;
+  mission_admitted_drawable_w_ = 0;
+  mission_admitted_drawable_h_ = 0;
+  mission_world_loaded_ = false;
+  mission_renderer_refused_ = false;
+  mission_renderer_warning_pending_ = false;
+  mission_launch_refused_exit_ = false;
+  restoring_mission_loadout_ = false;
+  mission_targets_unusable_ = false;
+  mission_drawable_unavailable_ = false;
+  last_vmode_admission_oom_ = false;
+  if (notify_renderer) {
+    const platform::MissionIdentity empty{};
+    zvid::producer_mission_changed(empty);
+    if (auto* render = platform_parts().render) {
+      render->prepare_mission_scene_for_drawable(empty, false, 0, 0, 0, 0);
+    }
+  }
+}
+
+bool GameEngine::mission_renderer_refused() { return mission_renderer_refused_; }
+
+void GameEngine::mission_notify_renderer_refusal() {
+  if (!mission_renderer_refused_ || !mission_renderer_warning_pending_) return;
+  mission_renderer_warning_pending_ = false;
+  if (may_ask || on_message_box)
+    message_box_plain(0, 0x1e0, kMissionVramWarning);
+}
+
+bool GameEngine::admit_in_game_vmode(int32_t mode) {
+  last_vmode_admission_oom_ = false;
+  if (!mission_world_loaded_ || missions().failed) return true;
+  uint32_t target_w = 0, target_h = 0;
+  uint32_t drawable_w = 0, drawable_h = 0;
+  resolve_vmode_target_size(mode, &target_w, &target_h);
+  resolve_vmode_prospective_drawable(mode, &drawable_w, &drawable_h);
+  if (mode == in_game_vmode() && !mission_renderer_refused_ &&
+      mission_admitted_vmode_ == mode &&
+      drawable_w == mission_admitted_drawable_w_ &&
+      drawable_h == mission_admitted_drawable_h_)
+    return true;
+  const uint64_t generation = mission_generation_;
+  const platform::MissionIdentity identity = platform::make_mission_identity(
+      mission_identity_type_, mission_identity_index_, mission_identity_number_, true);
+  platform::MissionAdmission admission = platform::MissionAdmission::kReady;
+  if (auto* render = platform_parts().render) {
+    admission = render->prepare_mission_scene_for_drawable(
+        identity, true, target_w, target_h, drawable_w, drawable_h);
+  }
+  if (generation != mission_generation_ || !mission_world_loaded_ || missions().failed)
+    return false;
+  if (admission == platform::MissionAdmission::kOutOfVideoMemory) {
+    last_vmode_admission_oom_ = true;
+    restore_last_live_mission_admission();
+    if (!screen_mode_mandatory_entry()) {
+      std::fprintf(stderr, "mw3: %s\n", kResizeVramWarning);
+      const bool suppress_box = !vmode_is_gameplay() && !may_ask && launch_.auto_launch;
+      if (!suppress_box && (may_ask || on_message_box))
+        message_box_plain(0, 0x1e0, kResizeVramWarning);
+    }
+    return false;
+  }
+  mission_admitted_vmode_ = mode;
+  mission_admitted_drawable_w_ = drawable_w;
+  mission_admitted_drawable_h_ = drawable_h;
+  mission_renderer_refused_ = false;
+  mission_renderer_warning_pending_ = false;
+  return true;
+}
+
+bool GameEngine::admit_actual_in_game_drawable(int32_t mode, uint32_t drawable_w,
+                                               uint32_t drawable_h) {
+  last_vmode_admission_oom_ = false;
+  if (!mission_world_loaded_ || missions().failed) return true;
+  uint32_t target_w = 0, target_h = 0;
+  resolve_vmode_target_size(mode, &target_w, &target_h);
+  const uint64_t generation = mission_generation_;
+  const platform::MissionIdentity identity = platform::make_mission_identity(
+      mission_identity_type_, mission_identity_index_, mission_identity_number_, true);
+  platform::MissionAdmission admission = platform::MissionAdmission::kReady;
+  if (auto* render = platform_parts().render) {
+    admission = render->prepare_mission_scene_for_drawable(
+        identity, true, target_w, target_h, drawable_w, drawable_h);
+  }
+  if (generation != mission_generation_ || !mission_world_loaded_ || missions().failed)
+    return false;
+  if (admission == platform::MissionAdmission::kOutOfVideoMemory) {
+    last_vmode_admission_oom_ = true;
+    restore_last_live_mission_admission();
+    if (!screen_mode_mandatory_entry()) {
+      std::fprintf(stderr, "mw3: %s\n", kResizeVramWarning);
+      const bool suppress_box = !vmode_is_gameplay() && !may_ask && launch_.auto_launch;
+      if (!suppress_box && (may_ask || on_message_box))
+        message_box_plain(0, 0x1e0, kResizeVramWarning);
+    }
+    return false;
+  }
+  mission_admitted_vmode_ = mode;
+  mission_admitted_drawable_w_ = drawable_w;
+  mission_admitted_drawable_h_ = drawable_h;
+  mission_renderer_refused_ = false;
+  mission_renderer_warning_pending_ = false;
+  return true;
+}
+
+bool GameEngine::defer_in_game_vmode_changes() {
+  return zfix::options().any_resolution && mission_world_loaded_ && !missions().failed;
+}
+
+int32_t GameEngine::displayed_in_game_vmode() {
+  if (pending_in_game_vmode_.has_value() && mission_world_loaded_ && !missions().failed &&
+      pending_in_game_vmode_generation_ == mission_generation_) {
+    return *pending_in_game_vmode_;
+  }
+  return in_game_vmode();
+}
+
+void GameEngine::stage_pending_in_game_vmode(int32_t mode) {
+  if (!defer_in_game_vmode_changes()) {
+    clear_pending_in_game_vmode();
+    return;
+  }
+  pending_in_game_vmode_ = mode;
+  pending_in_game_vmode_generation_ = mission_generation_;
+  pending_in_game_vmode_persist_ = false;
+}
+
+void GameEngine::note_pending_in_game_vmode_persist() {
+  if (pending_in_game_vmode_.has_value() && mission_world_loaded_ && !missions().failed &&
+      pending_in_game_vmode_generation_ == mission_generation_) {
+    pending_in_game_vmode_persist_ = true;
+  }
+}
+
+void GameEngine::clear_pending_in_game_vmode_state() {
+  pending_in_game_vmode_.reset();
+  pending_in_game_vmode_generation_ = 0;
+  pending_in_game_vmode_persist_ = false;
+}
+
+void GameEngine::restore_last_live_mission_admission() {
+  if (auto* render = platform_parts().render) {
+    render->discard_pending_mission_targets();
+  }
+  mission_admitted_vmode_ = mission_last_live_vmode_;
+  mission_admitted_drawable_w_ = mission_last_live_drawable_w_;
+  mission_admitted_drawable_h_ = mission_last_live_drawable_h_;
+}
+
+void GameEngine::clear_pending_in_game_vmode() {
+  clear_pending_in_game_vmode_state();
+  if (mission_world_loaded_ && !missions().failed) {
+    restore_last_live_mission_admission();
+  }
+}
+
+void GameEngine::resume_pause_screen_mode() {
+  // Pause can draw its menu frame while the gameplay drawable is unavailable.
+  // Keep actual renderer failures intact for Core to handle on resume.
+  const auto restore_pause_frame = [&] {
+    mission_drawable_unavailable_ = false;
+    set_screen_mode(menu_vmode());
+  };
+  const bool has_pending =
+      pending_in_game_vmode_.has_value() && mission_world_loaded_ && !missions().failed &&
+      pending_in_game_vmode_generation_ == mission_generation_;
+  const std::optional<int32_t> pending = has_pending ? pending_in_game_vmode_ : std::nullopt;
+  const bool persist = has_pending && pending_in_game_vmode_persist_;
+  clear_pending_in_game_vmode_state();
+  if (!pending.has_value()) {
+    if (!set_gameplay_screen_mode(in_game_vmode(), /*mandatory_entry=*/true)) {
+      restore_last_live_mission_admission();
+      restore_pause_frame();
+    }
+    return;
+  }
+  const int32_t candidate = *pending;
+  const int32_t prior = in_game_vmode();
+  if (set_gameplay_screen_mode(candidate)) {
+    set_in_game_vmode(candidate);
+    if (persist) settings_write();
+    return;
+  }
+  restore_last_live_mission_admission();
+  if (!set_gameplay_screen_mode(prior, /*mandatory_entry=*/true)) {
+    restore_pause_frame();
+  }
+}
+
+void GameEngine::note_mission_targets_unusable() {
+  if (!mission_world_loaded_) return;
+  mission_targets_unusable_ = true;
+  mission_admitted_vmode_ = -1;
+  mission_last_live_vmode_ = -1;
+  mission_last_live_drawable_w_ = 0;
+  mission_last_live_drawable_h_ = 0;
+  mission_admitted_drawable_w_ = 0;
+  mission_admitted_drawable_h_ = 0;
+}
+
+bool GameEngine::mission_targets_unusable() {
+  if (mission_drawable_unavailable_) return true;
+  if (mission_world_loaded_ && !mission_targets_unusable_) {
+    if (auto* render = platform_parts().render; render && render->mission_targets_unusable()) {
+      note_mission_targets_unusable();
+    }
+  }
+  return mission_targets_unusable_;
+}
+
+bool GameEngine::recover_failed_gameplay_mode_entry() {
+  const bool unusable = mission_targets_unusable();
+  const bool oom = std::exchange(last_vmode_admission_oom_, false);
+  if (!unusable && !oom && !mission_renderer_refused_) return false;
+  const char* warning = mission_drawable_unavailable_
+                            ? "Cannot verify the game window size. Restore the window and try again."
+                            : kMissionVramWarning;
+  const bool noninteractive = mission_launch_refused_exit_ || (!may_ask && (launch_.auto_launch || !on_message_box));
+  mission_targets_unusable_ = false;
+  launch_.auto_launch = false;
+  suppress_next_load_autolaunch_ = true;
+  mission_cleanup(1);
+  set_screen_mode(menu_vmode());
+  if (noninteractive) {
+    mission_launch_refused_exit_ = true;
+  }
+  std::fprintf(stderr, "mw3: %s\n", warning);
+  if (!noninteractive && (may_ask || on_message_box))
+    message_box_plain(0, 0x1e0, warning);
+  return noninteractive;
+}
+
+bool GameEngine::mission_retry_renderer_admission() {
+  if (!mission_renderer_refused_) return true;
+  if (!mission_world_loaded_ || missions().failed) return false;
+  const uint64_t generation = mission_generation_;
+  const platform::MissionIdentity identity = platform::make_mission_identity(
+      mission_identity_type_, mission_identity_index_, mission_identity_number_, true);
+  uint32_t target_w = 0, target_h = 0;
+  uint32_t drawable_w = 0, drawable_h = 0;
+  resolve_mission_target_size(&target_w, &target_h);
+  resolve_vmode_prospective_drawable(in_game_vmode(), &drawable_w, &drawable_h);
+  platform::MissionAdmission admission = platform::MissionAdmission::kReady;
+  if (auto* render = platform_parts().render) {
+    platform::loading::Phase phase("renderer-mission-preparation");
+    admission = render->prepare_mission_scene_for_drawable(
+        identity, true, target_w, target_h, drawable_w, drawable_h);
+  }
+  if (generation != mission_generation_ || !mission_world_loaded_ || missions().failed)
+    return false;
+  if (admission == platform::MissionAdmission::kOutOfVideoMemory) {
+    mission_renderer_refused_ = true;
+    mission_renderer_warning_pending_ = true;
+    std::fprintf(stderr, "mw3: %s\n", kMissionVramWarning);
+    return false;
+  }
+  mission_renderer_refused_ = false;
+  mission_renderer_warning_pending_ = false;
+  mission_admitted_vmode_ = in_game_vmode();
+  mission_last_live_vmode_ = in_game_vmode();
+  mission_last_live_drawable_w_ = drawable_w;
+  mission_last_live_drawable_h_ = drawable_h;
+  mission_admitted_drawable_w_ = drawable_w;
+  mission_admitted_drawable_h_ = drawable_h;
+  return true;
+}
+
 // 0x00490880 on the missions object: the load, then (a debug launch, our
 // addition standing in for the briefing's Launch button) the Core state.
 void GameEngine::missions_start(uint32_t list) {
   if (list != 0x6098d0) return Engine::missions_start(list);
+  const bool suppress_autolaunch = std::exchange(suppress_next_load_autolaunch_, false);
+  clear_mission_admission(mission_world_loaded_);
+  const uint64_t generation = mission_generation_;
   if (ReplayHooks* replay = replay_hooks()) replay->scene_load_enter();
   platform::loading::Session loading("mission-load", "Loading mission");
   Missions& m = missions();
@@ -2587,7 +3019,11 @@ void GameEngine::missions_start(uint32_t list) {
   if (m.failed) {
     std::fprintf(stderr, "mw3: the mission load failed\n");
     // FIX (bug): the exe's report is empty, so a failed load went back to the briefing without a word.
-    if (may_ask || on_message_box)
+    // A dedicated round tells the player in the lobby instead: a box here would
+    // keep this client from answering the server.
+    if (dedicated_round_is_held())
+      dedicated_round_note_load_failure(m.failed_why);
+    else if (may_ask || on_message_box)
       message_box_plain(0, 0x1e0, "This mission could not be loaded: " + (m.failed_why.empty() ? std::string("its files are incomplete") : m.failed_why) +
                                       ". Your game files may be damaged or incomplete: install them again from your disc (the launcher's GAME FILES).");
   }
@@ -2597,16 +3033,62 @@ void GameEngine::missions_start(uint32_t list) {
       launch_.type, static_cast<int32_t>(launch_.index),
       static_cast<int32_t>(launch_.number), !m.failed);
   zvid::producer_mission_changed(identity);
+  uint32_t target_w = 0, target_h = 0;
+  uint32_t drawable_w = 0, drawable_h = 0;
+  if (!m.failed) {
+    resolve_mission_target_size(&target_w, &target_h);
+    resolve_vmode_prospective_drawable(in_game_vmode(), &drawable_w, &drawable_h);
+  }
+  platform::MissionAdmission admission = platform::MissionAdmission::kReady;
   if (auto *render = platform_parts().render) {
     platform::loading::Phase phase("renderer-mission-preparation");
-    render->mission_scene_changed(identity, !m.failed);
+    admission = render->prepare_mission_scene_for_drawable(
+        identity, !m.failed, target_w, target_h, drawable_w, drawable_h);
+  }
+  if (!m.failed && generation == mission_generation_) {
+    mission_identity_type_ = launch_.type;
+    mission_identity_index_ = static_cast<int32_t>(launch_.index);
+    mission_identity_number_ = static_cast<int32_t>(launch_.number);
+    mission_world_loaded_ = true;
+    mission_renderer_refused_ = (admission == platform::MissionAdmission::kOutOfVideoMemory);
+    mission_renderer_warning_pending_ = mission_renderer_refused_;
+    if (!mission_renderer_refused_) {
+      mission_admitted_vmode_ = in_game_vmode();
+      mission_last_live_vmode_ = in_game_vmode();
+      mission_last_live_drawable_w_ = drawable_w;
+      mission_last_live_drawable_h_ = drawable_h;
+      mission_admitted_drawable_w_ = drawable_w;
+      mission_admitted_drawable_h_ = drawable_h;
+    }
+    restoring_mission_loadout_ = suppress_autolaunch;
+    if (suppress_autolaunch) {
+      launch_.auto_launch = false;
+      if (!mission_renderer_refused_ && game_kind() == kMultiplayer) {
+        // Keep multiplayer in BriefingScreen until the player manually retries or aborts.
+        mission_renderer_refused_ = true;
+        mission_renderer_warning_pending_ = false;
+      }
+    }
+    if (mission_renderer_refused_ && admission == platform::MissionAdmission::kOutOfVideoMemory) {
+      std::fprintf(stderr, "mw3: %s\n", kMissionVramWarning);
+      const bool noninteractive = !may_ask && (launch_.auto_launch || !on_message_box);
+      if (dedicated_round_is_held()) {
+        // As for a failed load above: the lobby tells the player, and the client stays in the
+        // session for the next round.
+        mission_renderer_warning_pending_ = false;
+        dedicated_round_note_load_failure("there is not enough video memory");
+      } else if (noninteractive) {
+        mission_renderer_warning_pending_ = false;
+        mission_launch_refused_exit_ = true;
+      }
+    }
   }
   zcls::Node* cam = mission_node(*this, camera_);
   if (launch_.active && launch_.have_pos && cam) {  // as the debug viewer places it (render.md section 0)
     zcls::camera_set_rotation(cam, -launch_.pitch, launch_.yaw + 3.14159265f, 0.0f);
     zcls::camera_set_position(cam, launch_.eye[0], launch_.eye[1], launch_.eye[2]);
   }
-  if (launch_.active && launch_.auto_launch && !m.failed) {
+  if (launch_.active && launch_.auto_launch && !m.failed && !mission_renderer_refused_) {
     // The briefing's MAP pick (0x00405160 -> 0x004582a0), which a debug start
     // has none of (our addition): the campaign briefings' MAP is the
     // mission's name, c1m1 and so on.
@@ -2632,6 +3114,10 @@ void GameEngine::missions_start(uint32_t list) {
     }
     app().replace(app().state(5), 0);
   }
+  // Last, so that a "loaded" answer covers the renderer's work above too.
+  const bool has_load_failed = m.failed != 0 || mission_renderer_refused_;
+  dedicated_round_finish_load({m.loaded != 0, has_load_failed, static_cast<int32_t>(launch_.index),
+                               static_cast<int32_t>(launch_.number)});
 }
 
 // 0x004a8cd0 and 0x004d5ca0: the ports (mech3/sensors).
@@ -2674,7 +3160,7 @@ void GameEngine::save_init() {
 }
 void GameEngine::save_shutdown() { zsave::shutdown(); }
 void GameEngine::anim_enable(int32_t on) { zeff::anim_enable_save(on); }
-void GameEngine::weapons_set_mode(int32_t v) { zwep::set_network(v); }
+void GameEngine::weapons_set_mode(int32_t v) { zwep::set_save(v); }
 
 void GameEngine::timer_update() {
   if (photo_mode_ && photo_mode_->update_clock()) return;  // Ours (#781): before any movie/CD or game-clock work.
@@ -2724,7 +3210,10 @@ void GameEngine::missions_reset(uint32_t list) {
   // Ours: the last mission's world is freed by now in the port (its cleanup's
   // world_clear); the waynets built here see none, as the exe's do before
   // the world parameters are read again.
-  if (list == 0x6098d0) world_hooks().world = nullptr, world_hooks().camera = nullptr;
+  if (list == 0x6098d0) {
+    clear_mission_admission(false);
+    world_hooks().world = nullptr, world_hooks().camera = nullptr;
+  }
   if (list != 0x6098d0 || !pilot_) return void(Engine::missions_reset(list));  // the exe reads the pilot's game
   missions().number = launch_.number;
   missions().open_readers(mission_dir(launch_.index));  // 0x00490630
@@ -2846,8 +3335,28 @@ void GameEngine::view_draw_node(Handle, Handle node, Handle) {
   scene_drawn_ = true;
 }
 
+namespace {
+zint::InterpConsole* g_interp_console = nullptr;  // the app's [0x00608f74] while it is the console
+}  // namespace
+Handle GameEngine::interp_console_new(Handle) {
+  zint::Interp* in = interp();  // [0x006040b0]
+  if (!in) return 0;  // FIX (A): the exe's console writes into the script object unchecked
+  g_interp_console = new zint::InterpConsole(in);
+  return handle_of(g_interp_console);
+}
+
 uint32_t GameEngine::vcall(Handle obj, uint32_t slot, std::initializer_list<Arg> args) {
   uint32_t r = 0;
+  // The interpreter console as the app's debug view: +0x00 its deleting destructor, +0x04 its draw (0x005a4410).
+  if (obj && g_interp_console && obj == handle_of(g_interp_console) && (slot == 0x00 || slot == 0x04)) {
+    if (slot == 0x04) {
+      g_interp_console->draw();
+    } else {
+      delete g_interp_console;
+      g_interp_console = nullptr;
+    }
+    return 0;
+  }
   // A mech answers vt+0x50 with itself (vehicles.md, Telling a mech).
   if (obj && slot == 0x50 && entity_is_mech(object_of(obj))) return obj;
   if (menu_vcall(obj, slot, args, &r)) return r;
@@ -2884,7 +3393,7 @@ uint32_t GameEngine::vcall(Handle obj, uint32_t slot, std::initializer_list<Arg>
     return 0;
   }
   // The view's +0x04 runs its camera: the world drawn by the scene walk
-  // (0x004f7030), the frame counted as the class lists' pass counts it.
+  // (0x004f7030). The frame is counted at the flip (GameEngine::video_flip).
   // +0x08 its update (0x0040ada0, the port's).
   if (obj && obj == view_ && slot == 0x08 && program_view()) {
     program_view()->update(zgame::from_bits(args.begin()->v));
@@ -2892,8 +3401,8 @@ uint32_t GameEngine::vcall(Handle obj, uint32_t slot, std::initializer_list<Arg>
     return 0;
   }
   if (obj && obj == view_ && slot == 0x04) {
+    if (mission_targets_unusable()) return 0;
     if (zcls::Node* cam = mission_node(*this, camera_)) {
-      ++zcls::frames().frame;
       const zvid::ProducerPurposeScope producer_view(platform::ProducerPurpose::MainWorld);
       // Ours (#287): a hidden arena match draws nothing (arena.h, set_arena_headless).
       if (!arena::arena_headless()) zcls::render_world(cam, 0);
@@ -2983,6 +3492,8 @@ void GameEngine::arena_tick() { arena::arena_tick(); }
 
 // Ours (W58, docs/lancemate-pathing.md): as play starts, the 3 x 3 tiles
 // round the player built when a pilot uses the grid (the lance starts by him).
+// BT-10: promised, not built here: each is built when first read or over the
+// first frames (nav::service), and reads as it would have built here.
 void GameEngine::nav_prebuild() {
   if (zfix::options().improved_ai) ai::nav::restart();
   void* p = mech_mission_player();
@@ -2994,18 +3505,45 @@ void GameEngine::nav_prebuild() {
   if (!any) return;
   float pos[3];
   mech_world_position(p, pos);
-  const auto t0 = std::chrono::steady_clock::now();
   ai::nav::Grid& g = ai::nav::grid();
   const int tx = ai::nav::tile_of(ai::nav::cell_of(pos[0])), tz = ai::nav::tile_of(ai::nav::cell_of(pos[2]));
+  // MW3_NAV_CHECK=1 (the tests): the tiles also built here as before, into a grid of
+  // their own, and each promised one compared with its copy when its work is done,
+  // or its built places when the next mission's restart drops it half done. The
+  // build's own flags only: holds and avoid marks come later, in both.
+  static ai::nav::Grid check;
+  const char* env = std::getenv("MW3_NAV_CHECK");
+  const bool checking = env && *env == '1';
+  g.on_promised_done = nullptr;
+  if (checking) {
+    check.reset(g.world());
+    for (int dz = -1; dz <= 1; ++dz)
+      for (int dx = -1; dx <= 1; ++dx) {
+        int budget = 1 << 30;
+        check.build(tx + dx, tz + dz, &budget);
+      }
+    g.on_promised_done = [](int x, int z, const ai::nav::Tile& t) {
+      using namespace ai::nav;
+      const Cell* c = check.cell(x * kTile, z * kTile, 0);
+      const uint16_t built = kNoGround | kWallE | kWallS | kLow;
+      int differ = 0, places = 0;
+      for (int i = 0; c && i < kTile * kTile; ++i) {
+        const int has = t.place.empty() ? 3 : t.place[i];
+        places += (has & 2) != 0;
+        for (int l = 0; has && l < kLevels; ++l) {
+          const Cell& a = t.cells[i * kLevels + l];
+          const Cell& b = c[i * kLevels + l];
+          differ += a.y != b.y || a.depth != b.depth || ((a.flags ^ b.flags) & (has & 2 ? built : built & ~(kWallE | kWallS))) ||
+                    (has & 2 && (a.east != b.east || a.south != b.south));
+        }
+      }
+      std::printf("mw3: nav check: tile %d,%d at %.3f s: %s (%d cells differ, %d of %d places)\n", x, z, ai::brain_hooks().now(),
+                  c && !differ ? "same" : "differs", differ, places, kTile * kTile);
+    };
+  }
   for (int dz = -1; dz <= 1; ++dz)
-    for (int dx = -1; dx <= 1; ++dx) {
-      int budget = 1 << 30;
-      g.build(tx + dx, tz + dz, &budget);
-    }
-  if (!quiet)
-    std::printf("mw3: nav: %d tiles round the player built in %lld ms\n", g.tiles_done(),
-                static_cast<long long>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()));
+    for (int dx = -1; dx <= 1; ++dx) g.promise(tx + dx, tz + dz);
+  if (!quiet) std::printf("mw3: nav: %d tiles round the player promised\n", g.promised());
 }
 
 }  // namespace mech3

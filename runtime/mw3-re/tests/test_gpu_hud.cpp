@@ -21,6 +21,7 @@
 
 #include "crt/msvc_rand.h"
 #include "frontend/sdl/gpu_hud.h"
+#include "platform/rgb565.hpp"
 #include "frontend/sdl/hud_selection_adapter.h"
 #include "frontend/sdl/sdl_input.h"
 #include "frontend/sdl/sdl_platform.h"
@@ -123,6 +124,17 @@ class Recorder : public sdlfe::FrameRenderer {
     std::vector<uint32_t> pixels;
   };
   std::vector<Draw> draws;
+  struct Screen2DBatch {
+    std::vector<cc::geometry::Screen2DRecord> records;
+    platform::DrawState state;
+    cc::geometry::CpuReason family{cc::geometry::CpuReason::none};
+    cc::geometry::Screen2DClip clip{};
+    bool hud_canvas{};
+  };
+  std::vector<Screen2DBatch> screen_2d_batches;
+  bool gpu_screen_2d = false;
+  bool screen_2d_fallback = false;
+  bool screen_2d_strict_fail = false;
   std::vector<std::vector<uint32_t>> images;
   std::vector<ImageRecord> image_records;
   std::vector<int> released;
@@ -141,20 +153,46 @@ class Recorder : public sdlfe::FrameRenderer {
   }
   bool flushed = false;
   bool allocation_fails = false;
+  unsigned hud_preflights = 0;
+  void prepare_hud_textures(const std::vector<int32_t>& handles) override {
+    ++hud_preflights;
+    prepare_canvas_textures(handles);
+  }
   bool preflight_throws = false;
+  cc::geometry::Mode mode = cc::geometry::Mode::legacy;
   int x = 3, y = 4, w = 5, h = 6;
   bool ok() const override { return true; }
+  cc::geometry::Mode geometry_mode() const override { return mode; }
+  bool supports_gpu_screen_2d() const noexcept override { return gpu_screen_2d; }
+  unsigned screen_2d_submissions{};
+  cc::geometry::Screen2DSubmission submit_screen_2d(
+      const cc::geometry::Screen2DRecord* records, std::size_t count,
+      const platform::DrawState& state, cc::geometry::CpuReason family,
+      const cc::geometry::Screen2DClip& clip = {}, bool hud_canvas = false) override {
+    ++screen_2d_submissions;
+    if (!gpu_screen_2d || (mode != cc::geometry::Mode::partial && mode != cc::geometry::Mode::gpu))
+      return cc::geometry::Screen2DSubmission::unsupported;
+    if (screen_2d_strict_fail && mode == cc::geometry::Mode::gpu)
+      throw std::runtime_error(std::string("Strict GPU geometry: GPU 2D submission failed (reason=") +
+                               cc::geometry::cpu_reason_name(family) + ", detail=buffer-full)");
+    if (screen_2d_fallback)
+      return cc::geometry::Screen2DSubmission::fallback;
+    order.push_back('g');
+    screen_2d_batches.push_back({{records, records + count}, state, family, clip, hud_canvas});
+    return cc::geometry::Screen2DSubmission::submitted;
+  }
   void capture_next(const char*) override {}
   void set_shape(const sdlfe::FrameShape*) override {}
   void flush() override { flushed = true; }
   void prepare_canvas_textures(const std::vector<int32_t>&) override {
     if (preflight_throws) throw std::runtime_error("Synthetic HUD preflight failure");
   }
-  void viewport(int* a, int* b, int* c, int* d) const override {
+  bool viewport(int* a, int* b, int* c, int* d) const override {
     *a = x;
     *b = y;
     *c = w;
     *d = h;
+    return true;
   }
   void set_viewport(int a, int b, int c, int d) override {
     require(flushed, "HUD changed viewport before flushing world draws");
@@ -494,6 +532,31 @@ void geometry_drawing_checks() {
                 std::abs(left - (10.f - 1.f / 3)) < .0001f &&
                 std::abs(right - (31.f + 1.f / 3)) < .0001f,
             "Line width, pixel-centre endpoints or physical feather width changed");
+
+    // #1156: a scoped offset moves each end by its own part of a canvas pixel, and ends with its scope.
+    const auto line_bounds = [&](const zrndr::DrawOffset &offset) {
+        recorder.draws.clear();
+        begin();
+        {
+            const zrndr::ScopedDrawOffset scope(offset);
+            require(hud.line(10, 10, 30, 10, 0xffff, nullptr, 0), "Offset line was rejected");
+        }
+        require(hud.finish(), "Offset line did not submit");
+        float min_x = 120, max_x = 0;
+        for (const auto &draw : recorder.draws)
+            for (const auto &vertex : draw.vertices) {
+                min_x = std::min(min_x, vertex.sx);
+                max_x = std::max(max_x, vertex.sx);
+            }
+        return std::pair(min_x, max_x);
+    };
+    const auto whole = line_bounds({});
+    const auto shifted = line_bounds({.25f, 0.f, .75f, 0.f});
+    require(std::abs(shifted.first - whole.first - .25f) < .0001f &&
+                std::abs(shifted.second - whole.second - .75f) < .0001f,
+            "A line's offset did not move its ends");
+    require(zrndr::draw_offset().x == 0.f && zrndr::draw_offset().end_x == 0.f,
+            "A line's offset outlived its scope");
 
     // Tiny/minimized output heights must clamp output_pixel_width_ to <= 1 logical pixel.
     for (int small_output : {50, 1}) {
@@ -1291,9 +1354,207 @@ void drawing_checks() {
     zrndr::set_finish_target(shadow.data(), 8, 6, 16);
     random_calls = 0;
     zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
-    require(
-        !hud.finish() && shadow == baseline && random_calls == baseline_calls,
-        "Damage static changed native pixels/random calls or discarded compatibility composition");
+    // #957: supported static is drawn as an overlay, so the frame keeps its GPU list (the line
+    // above stays HD) instead of falling back; native pixels and random calls are unchanged.
+    require(hud.frame_stats().static_overlays == 1 && hud.finish() &&
+                !hud.frame_stats().fallback && shadow == baseline &&
+                random_calls == baseline_calls,
+            "Damage static changed native pixels/random calls or was not drawn as an overlay");
+    {
+      // A sparse mask: pixels the static did not paint are transparent in the overlay, and
+      // painted ones carry the target's own colour.
+      auto& table = zrndr::noise_table();
+      for (size_t i = 0; i < table.size(); ++i) table[i] = (i % 2) ? 0 : 255;
+      target(shadow);
+      const auto before_static = shadow;
+      const size_t images_before = recorder.images.size();
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(nullptr, 0.5, 0x001f, 0x07e0, 0xf800, fixed_random);
+      require(hud.finish() && !hud.frame_stats().fallback &&
+                  recorder.images.size() == images_before + 1,
+              "Sparse damage static was not uploaded as one overlay image");
+      const auto& overlay = recorder.images.back();
+      size_t transparent = 0, opaque = 0;
+      bool colours_match = true;
+      // static_fill(nullptr) covers [0, width-1) x [0, height-1): a 7 x 5 overlay.
+      for (int row = 0; row < 5; ++row)
+        for (int col = 0; col < 7; ++col) {
+          const uint32_t pixel = overlay[size_t(row) * 7 + col];
+          const uint16_t now = shadow[size_t(row) * 8 + col];
+          if (pixel == 0) {
+            ++transparent;
+            colours_match = colours_match && now == before_static[size_t(row) * 8 + col];
+          } else {
+            ++opaque;
+            colours_match = colours_match && pixel == platform::rgb565::to_rgba8(now);
+          }
+        }
+      require(transparent > 0 && opaque > 0 && colours_match,
+              "Static overlay mask or colours did not match what static_fill painted");
+      table.assign(0x6401, 32);
+    }
+    {
+      // Missions draw the HUD with a coverage plane, and the overlay applies its rule per painted
+      // pixel. Table byte 32 < 0x55, so every painted pixel is lo (0x001f).
+      // - column 0 still holds the colour a blend recorded there: the GPU list already shows that
+      //   blend, so the overlay leaves it transparent rather than blending it twice;
+      // - column 1 has a recorded alpha but another colour: the new colour is opaque;
+      // - columns without a recorded alpha are opaque.
+      std::vector<uint8_t> alpha(8 * 6, 0);
+      std::vector<uint16_t> colours(8 * 6, 0);
+      for (int row = 0; row < 6; ++row) {
+        alpha[size_t(row) * 8] = alpha[size_t(row) * 8 + 1] = 128;
+        colours[size_t(row) * 8] = 0x001f;
+        colours[size_t(row) * 8 + 1] = 0x07e0;
+      }
+      const auto saved_cover = zrndr::layer_cover();
+      const size_t images_before = recorder.images.size();
+      target(shadow);
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::layer_cover() = {alpha.data(), colours.data(), 0xf81f};
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      zrndr::layer_cover() = saved_cover;
+      const uint32_t lo_opaque = platform::rgb565::to_rgba8(0x001f);
+      require(hud.finish() && !hud.frame_stats().fallback &&
+                  recorder.images.size() == images_before + 1 && recorder.images.back()[0] == 0 &&
+                  recorder.images.back()[1] == lo_opaque && recorder.images.back()[2] == lo_opaque,
+              "Static overlay did not apply the coverage plane's rule");
+    }
+    {
+      // A painted pixel that is the layer key would be erased to the world by the canvas, which
+      // an overlay drawn on top cannot do: the static declines and falls back, with or without a
+      // coverage plane.
+      std::vector<uint8_t> alpha(8 * 6, 0);
+      std::vector<uint16_t> colours(8 * 6, 0);
+      const auto saved_cover = zrndr::layer_cover();
+      for (const bool with_plane : {false, true}) {
+        target(shadow);
+        hud.begin(shadow.data(), 8, 6, 16, 18);
+        if (with_plane) zrndr::layer_cover() = {alpha.data(), colours.data(), 0xf81f};
+        zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+        zrndr::static_fill(nullptr, 1, 0xf81f, 0xf81f, 0xf81f, fixed_random);
+        zrndr::layer_cover() = saved_cover;
+        require(!hud.finish() && hud.frame_stats().static_overlays == 0 &&
+                    hud.frame_stats().shadow_reasons.count("damage static") == 1,
+                "Static painting the layer key did not fall back");
+      }
+    }
+    {
+      // A panel rectangle away from the origin on a padded target (pitch 24 bytes for 8 pixels):
+      // the overlay is the rectangle's size, carries the pixels at that offset and is drawn there,
+      // nearest-sampled, after the frame's earlier draws.
+      std::vector<uint16_t> padded(12 * 6, 0x1234);
+      const int32_t panel[4] = {2, 1, 6, 4};
+      const size_t images_before = recorder.images.size();
+      const auto saved_target = zrndr::target2d();
+      zrndr::target2d() = {reinterpret_cast<uint8_t*>(padded.data()), 8, 6, 24, 6};
+      hud.begin(padded.data(), 8, 6, 24, 18);
+      zrndr::set_finish_target(padded.data(), 8, 6, 24);
+      zrndr::line16(0, 5, 7, 5, 0xffff);
+      zrndr::static_fill(panel, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      recorder.draws.clear();
+      const bool finished = hud.finish();
+      zrndr::target2d() = saved_target;
+      bool pixels_match = recorder.images.size() == images_before + 1 &&
+                          recorder.image_records.back().width == 4 &&
+                          recorder.image_records.back().height == 3;
+      for (int row = 0; pixels_match && row < 3; ++row)
+        for (int col = 0; col < 4; ++col)
+          pixels_match = pixels_match &&
+                         recorder.images.back()[size_t(row) * 4 + col] ==
+                             platform::rgb565::to_rgba8(padded[size_t(row + 1) * 12 + col + 2]);
+      const Recorder::Draw* overlay_draw = nullptr;
+      size_t overlay_index = 0;
+      for (size_t i = 0; i < recorder.draws.size(); ++i)
+        if (recorder.draws[i].state.texture >= 0 &&
+            recorder.draws[i].state.filter == platform::TextureFilter::kNearest)
+          overlay_draw = &recorder.draws[i], overlay_index = i;
+      float min_x = 1e9f, min_y = 1e9f, max_x = -1e9f, max_y = -1e9f;
+      if (overlay_draw)
+        for (const auto& vertex : overlay_draw->vertices) {
+          min_x = std::min(min_x, vertex.sx), max_x = std::max(max_x, vertex.sx);
+          min_y = std::min(min_y, vertex.sy), max_y = std::max(max_y, vertex.sy);
+        }
+      // The recorder sees native 640x480-style coordinates: the panel rectangle itself.
+      const bool placed = overlay_draw && overlay_index > 0 && std::abs(min_x - 2) < .01f &&
+                          std::abs(min_y - 1) < .01f && std::abs(max_x - 6) < .01f &&
+                          std::abs(max_y - 4) < .01f;
+      if (!placed && overlay_draw)
+        std::fprintf(stderr, "static overlay drawn at %g,%g - %g,%g (draw %zu)\n", min_x, min_y,
+                     max_x, max_y, overlay_index);
+      require(finished && !hud.frame_stats().fallback && pixels_match && placed,
+              "Offset static overlay had the wrong size, pixels, placement or order");
+    }
+    {
+      // A rectangle not wholly inside the target keeps the per-pixel notification, so the frame
+      // falls back exactly as before and the native pixels match an unobserved run.
+      // Start on row one so x = -1 lands in the preceding row within the backing array.
+      const int32_t outside[4] = {-1, 1, 4, 4};
+      auto unobserved = shadow;
+      target(unobserved);
+      zrndr::set_finish_target(unobserved.data(), 8, 6, 16);
+      zrndr::static_fill(outside, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      target(shadow);
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(outside, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      require(!hud.finish() && hud.frame_stats().static_overlays == 0 &&
+                  hud.frame_stats().shadow_reasons.count("damage static") == 1 &&
+                  shadow == unobserved,
+              "Static outside the target did not keep the per-pixel fallback");
+    }
+    {
+      // A failed static overlay texture allocation falls back without counting the overlay as
+      // drawn or resolved.
+      Recorder failing;
+      failing.allocation_fails = true;
+      sdlfe::GpuHud failed_hud(failing, options);
+      target(shadow);
+      failed_hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      require(!failed_hud.finish(),
+              "Static overlay frame did not fall back after texture allocation failure");
+      require(failed_hud.frame_stats().fallback,
+              "Static overlay allocation failure did not mark frame as fallback");
+      require(failed_hud.frame_stats().shadow_reasons.count(
+                  "static overlay texture allocation failed") == 1,
+              "Static overlay allocation failure did not record the expected shadow reason");
+      require(failed_hud.frame_stats().static_overlays == 0,
+              "Failed static overlay still incremented frame static_overlays");
+      require(failed_hud.frame_stats().resolved_regions == 0,
+              "Failed static overlay still incremented frame resolved_regions");
+      require(failing.draws.empty(), "Failed static overlay still emitted draws");
+    }
+    {
+      // Each static texture is used for one frame: it is released when the next frame begins,
+      // instead of staying in the long-lived artwork cache.
+      target(shadow);
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      require(hud.finish(), "Static overlay frame fell back");
+      const size_t released_before = recorder.released.size();
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      require(recorder.released.size() == released_before + 1,
+              "Last frame's static overlay texture was not released");
+      hud.cancel();
+    }
+    {
+      // An RGB555 target is one the overlay cannot reproduce: it declines and the frame falls
+      // back exactly as before, with the old reason.
+      target(shadow);
+      hud.begin(shadow.data(), 8, 6, 16, 18);
+      zrndr::target2d().format = 5;
+      zrndr::set_finish_target(shadow.data(), 8, 6, 16);
+      zrndr::static_fill(nullptr, 1, 0x001f, 0x07e0, 0xf800, fixed_random);
+      zrndr::target2d().format = 6;
+      require(!hud.finish() && hud.frame_stats().fallback &&
+                  hud.frame_stats().shadow_reasons.count("damage static") == 1,
+              "Declined static overlay did not fall back with its reason");
+    }
     hud.begin(shadow.data(), 8, 6, 16, 18);
     source_pixels[0] = 0xf81f;
     source.flags = zimg::kTwoBytes;
@@ -2499,6 +2760,7 @@ void stage_b_primitive_checks(const std::filesystem::path& directory) {
                   hud.frame_stats().shadow_reasons.count("texture preflight failed") == 1 &&
                   recorder.draws.empty(),
               "Preflight exception in GpuHud::finish escaped or submitted partial draws");
+      require(recorder.hud_preflights == 1, "HUD preflight route not used");
     }
 
     // Bounded reason keys (<= 32 distinct reasons + "other") and once-per-reason stderr diagnostic
@@ -2634,6 +2896,105 @@ void text_checks(const char* fonts) {
   static_cast<uint16_t*>(image->pixels)[0] = 0;
   require(!host.hud_text_image(image, 3, 0xf81f),
           "Stale text replaced externally changed native pixels");
+  {
+    // #962: a shadowed font draws its shadow one native pixel off (here red), then the text
+    // (green). At density 3 the HD shadow must sit one output pixel from the text, not three, and
+    // the text itself must not move.
+    struct Extent {
+      int left = 1 << 20, top = 1 << 20, right = -1, bottom = -1;
+    };
+    struct Call {
+      ztwod::Rect rect;
+      uint32_t colour;
+      const char* text;
+    };
+    // Draws the calls into a fresh image and measures where each colour is the stronger one.
+    auto draw = [&](std::initializer_list<Call> calls, int height, Extent& red, Extent& green) {
+      auto* image = host.image_new(64, height);
+      image->flags |= zimg::kAlpha;
+      std::fill_n(static_cast<uint16_t*>(image->pixels), 64 * height, uint16_t(0xf81f));
+      const auto image_dc = host.image_dc(image);
+      host.SelectObject(image_dc, font);
+      host.SetBkMode(image_dc, 1);
+      for (Call call : calls) {
+        host.SetTextColor(image_dc, call.colour);
+        host.DrawTextA(image_dc, call.text, -1, &call.rect, 0);
+      }
+      const auto hd = host.hud_text_image(image, 3, 0xf81f);
+      require(hd && hd->width == 192 && int(hd->height) == height * 3,
+              "Shadowed HUD text was not rasterized");
+      for (int y = 0; y < height * 3; ++y)
+        for (int x = 0; x < 192; ++x) {
+          const uint32_t pixel = hd->pixels[size_t(y) * 192 + x];
+          const unsigned r = pixel & 255, g = (pixel >> 8) & 255, alpha = pixel >> 24;
+          if (alpha < 128 || r == g) continue;
+          Extent& extent = r > g ? red : green;
+          extent.left = std::min(extent.left, x);
+          extent.top = std::min(extent.top, y);
+          extent.right = std::max(extent.right, x);
+          extent.bottom = std::max(extent.bottom, y);
+        }
+      host.DeleteDC(image_dc);
+      host.texture_free(image);
+    };
+    auto report = [](const char* name, const Extent& red, const Extent& green) {
+      std::fprintf(stderr, "%s: shadow %d,%d-%d,%d text %d,%d-%d,%d\n", name, red.left, red.top,
+                   red.right, red.bottom, green.left, green.top, green.right, green.bottom);
+    };
+    const uint32_t shadow_red = 0x0000ff, text_green = 0x00ff00;
+    Extent alone_red, alone;
+    draw({{{4, 4, 40, 24}, text_green, "MW3"}}, 32, alone_red, alone);
+    // Down and right (gauge_shadow): the text stays where it was drawn alone.
+    Extent red, green;
+    draw({{{5, 5, 41, 25}, shadow_red, "MW3"},
+          {{4, 4, 40, 24}, text_green, "MW3"}},
+         32, red, green);
+    bool ok = red.right - green.right == 1 && red.bottom - green.bottom == 1 &&
+              green.right == alone.right && green.bottom == alone.bottom &&
+              green.left == alone.left && green.top == alone.top;
+    if (!ok) report("down-right", red, green);
+    require(ok, "HD text shadow was not drawn one output pixel from its text");
+    // Up and left (FontText's default -1, -1 moves the text rect instead).
+    red = green = {};
+    draw({{{4, 4, 40, 24}, shadow_red, "MW3"},
+          {{5, 5, 41, 25}, text_green, "MW3"}},
+         32, red, green);
+    ok = green.left - red.left == 1 && green.top - red.top == 1;
+    if (!ok) report("up-left", red, green);
+    require(ok, "Up-left HD text shadow was not drawn one output pixel from its text");
+    // A clip tight against the glyphs: the shadow's clip moves with it, so it still shows one
+    // output pixel past the clipped text.
+    red = green = {};
+    draw({{{5, 5, 23, 25}, shadow_red, "MW3"},
+          {{4, 4, 22, 24}, text_green, "MW3"}},
+         32, red, green);
+    ok = green.right == 22 * 3 - 1 && red.right == 22 * 3;
+    if (!ok) report("tight clip", red, green);
+    require(ok, "Clipped HD text shadow did not keep its clip one output pixel from the text");
+    // Two lines: all shadow lines are drawn first, then the text lines.
+    red = green = {};
+    draw({{{5, 5, 61, 45}, shadow_red, "MW3\nMW3"}, {{4, 4, 60, 44}, text_green, "MW3\nMW3"}}, 48,
+         red, green);
+    ok = red.right - green.right == 1 && red.bottom - green.bottom == 1 &&
+         green.top - red.top == -1;
+    if (!ok) report("two lines", red, green);
+    require(ok, "Multi-line HD text shadow was not paired line by line");
+    // Repainted without clearing (shadow, text, shadow, text): a text line is never taken for
+    // the shadow of the next shadow line, so no text shows past the shadow.
+    red = green = {};
+    draw({{{5, 5, 41, 25}, shadow_red, "MW3"},
+          {{4, 4, 40, 24}, text_green, "MW3"},
+          {{5, 5, 41, 25}, shadow_red, "MW3"},
+          {{4, 4, 40, 24}, text_green, "MW3"}},
+         32, red, green);
+    // Drawing each glyph twice strengthens its faint anti-aliased edge pixels, so the extents can
+    // grow by a pixel; the defect this guards against drew a text line two output pixels past
+    // where it was drawn alone. The text must never reach past that, and the shadow still shows.
+    ok = green.right <= alone.right && green.bottom <= alone.bottom &&
+         red.right > alone.right && red.bottom > alone.bottom;
+    if (!ok) report("repaint", red, green);
+    require(ok, "Repainted HD text shadow paired a text line as a shadow");
+  }
   host.DeleteDC(dc);
   host.DeleteObject(font);
   host.texture_free(image);
@@ -5036,6 +5397,447 @@ void named_artwork_checks(const std::filesystem::path& directory) {
 
   zrndr::target2d() = {};
 }
+
+void cpu_diagnostic_checks() {
+  using Reason = cc::geometry::CpuReason;
+  const RenderStateGuard render_state;
+  constexpr int width = 64, height = 64, pitch = width * 2;
+  std::vector<uint16_t> target(size_t(width) * height, 0);
+  std::array<uint16_t, 4> tex_pixels{0xffff, 0x07e0, 0x001f, 0xf800};
+  zimg::Texture tex{};
+  tex.width = 2;
+  tex.height = 2;
+  tex.width_again = 2;
+  tex.pixels = tex_pixels.data();
+  const int32_t poly_pts[]{12, 30, 24, 30, 36, 40};
+  const int32_t clip[4]{0, 0, width - 1, height - 1};
+  sdlfe::HudOptions options{.text = false, .mode = "core-critical"};
+
+  auto run_mission_frame = [&](cc::geometry::Mode mode) {
+    Recorder recorder;
+    recorder.mode = mode;
+    sdlfe::GpuHud hud(recorder, options);
+    zrndr::target2d() = {reinterpret_cast<uint8_t*>(target.data()), width, height, pitch, 6};
+    zrndr::layer_cover() = {};
+    hud.begin(target.data(), width, height, pitch, height);
+    hud.image(&tex, 1, 1, 0, nullptr);
+    hud.span(target.data() + 4 * width + 2, 10, 0x07e0);
+    // Two adjacent pixels merge into a single stroke strip and must keep their label.
+    hud.pixel(target.data() + 8 * width + 3, 0xffff);
+    hud.pixel(target.data() + 8 * width + 4, 0xf800);
+    require(hud.line(10, 12, 30, 24, 0x07e0, nullptr, 0),
+            "HUD line producer declined valid diagnostic fixture");
+    require(hud.line_list(poly_pts, 2, clip, 0x001f),
+            "HUD polyline producer declined valid diagnostic fixture");
+    require(hud.circle(32, 32, 10, 0xffe0, nullptr),
+            "HUD circle producer declined valid diagnostic fixture");
+    require(hud.finish(), "HUD finish failed in CPU diagnostic fixture");
+    return recorder.draws;
+  };
+
+  const auto nonlegacy_draws = run_mission_frame(cc::geometry::Mode::partial);
+  const auto legacy_draws = run_mission_frame(cc::geometry::Mode::legacy);
+  require(nonlegacy_draws.size() >= 6 && nonlegacy_draws.size() == legacy_draws.size(),
+          "Mission HUD CPU diagnostics changed draw count");
+
+  // Textured image keeps sharp=true and default neutral diagnostic.
+  require(nonlegacy_draws[0].state.sharp && nonlegacy_draws[0].state.texture >= 0 &&
+              nonlegacy_draws[0].state.cpu_diagnostic.reason == Reason::none,
+          "Textured HUD image changed sharp exemption or acquired a CPU reason");
+
+  // Untextured span keeps sharp=false and receives screen-2d-canvas-rectangle.
+  require(!nonlegacy_draws[1].state.sharp && nonlegacy_draws[1].state.texture == -1 &&
+              nonlegacy_draws[1].state.depth_always && nonlegacy_draws[1].state.blend &&
+              !nonlegacy_draws[1].state.depth_write &&
+              nonlegacy_draws[1].state.cpu_diagnostic.reason ==
+                  Reason::screen_2d_canvas_rectangle &&
+              nonlegacy_draws[1].state.cpu_diagnostic.name_id ==
+                  cc::geometry::CpuCensus::kStaticNameId &&
+              platform::classify_cpu_draw(nonlegacy_draws[1].primitive,
+                                          nonlegacy_draws[1].state) ==
+                  Reason::screen_2d_canvas_rectangle &&
+              std::strcmp(platform::fallback_cpu_draw_name(Reason::screen_2d_canvas_rectangle,
+                                                           nonlegacy_draws[1].primitive),
+                          "screen-2d-canvas-rectangle") == 0,
+          "Untextured HUD span did not carry screen-2d-canvas-rectangle");
+
+  // Merged pixel strip and tessellated line/polyline/circle batches keep sharp=false
+  // and receive screen-2d-canvas-stroke.
+  require(nonlegacy_draws[2].primitive == platform::Primitive::kStrip &&
+              nonlegacy_draws[2].vertices.size() == 10,
+          "Consecutive HUD pixels did not retain strip batching");
+  for (size_t i = 2; i < nonlegacy_draws.size(); ++i) {
+    const auto& draw = nonlegacy_draws[i];
+    require(!draw.state.sharp && draw.state.texture == -1 && draw.state.depth_always &&
+                draw.state.blend && !draw.state.depth_write &&
+                draw.state.cpu_diagnostic.reason == Reason::screen_2d_canvas_stroke &&
+                draw.state.cpu_diagnostic.name_id == cc::geometry::CpuCensus::kStaticNameId &&
+                platform::classify_cpu_draw(draw.primitive, draw.state) ==
+                    Reason::screen_2d_canvas_stroke &&
+                std::strcmp(platform::fallback_cpu_draw_name(Reason::screen_2d_canvas_stroke,
+                                                             draw.primitive),
+                            "screen-2d-canvas-stroke") == 0,
+            "HUD stroke command did not carry screen-2d-canvas-stroke");
+  }
+
+  // Legacy mode retains neutral diagnostics and identical rendering fields on every draw.
+  for (size_t i = 0; i < legacy_draws.size(); ++i) {
+    const auto& legacy = legacy_draws[i];
+    const auto& modern = nonlegacy_draws[i];
+    require(legacy.primitive == modern.primitive &&
+                legacy.vertices.size() == modern.vertices.size() &&
+                std::memcmp(legacy.vertices.data(), modern.vertices.data(),
+                            legacy.vertices.size() * sizeof(platform::TLVertex)) == 0 &&
+                legacy.state.sharp == modern.state.sharp &&
+                legacy.state.texture == modern.state.texture &&
+                legacy.state.blend == modern.state.blend &&
+                legacy.state.depth_always == modern.state.depth_always &&
+                legacy.state.depth_write == modern.state.depth_write &&
+                legacy.state.filter == modern.state.filter &&
+                legacy.state.address_u == modern.state.address_u &&
+                legacy.state.address_v == modern.state.address_v &&
+                legacy.state.cpu_diagnostic.reason == Reason::none &&
+                legacy.state.cpu_diagnostic.name_id == cc::geometry::CpuCensus::kStaticNameId,
+            "Legacy HUD finish lost neutral diagnostics or altered rendering fields");
+  }
+
+  // Sealed menu submit_menu path: commands retain value reasons across creation and
+  // sealing, and gate propagation on the renderer's geometry mode at replay time.
+  auto run_menu_frame = [&](cc::geometry::Mode record_mode, cc::geometry::Mode replay_mode) {
+    Recorder recorder;
+    recorder.mode = record_mode;
+    sdlfe::GpuHud hud(recorder, options);
+    zrndr::target2d() = {reinterpret_cast<uint8_t*>(target.data()), width, height, pitch, 6};
+    zrndr::layer_cover() = {};
+    require(hud.begin_menu(target.data(), width, height, pitch, height),
+            "Menu begin failed in CPU diagnostic fixture");
+    hud.image(&tex, 1, 1, 0, nullptr);
+    hud.span(target.data() + 4 * width + 2, 8, 0x07e0);
+    hud.pixel(target.data() + 8 * width + 3, 0xffff);
+    hud.pixel(target.data() + 8 * width + 4, 0xf800);
+    require(hud.seal_menu(), "Menu seal failed in CPU diagnostic fixture");
+    recorder.mode = replay_mode;
+    require(hud.submit_menu(nullptr, true), "Menu submit failed in CPU diagnostic fixture");
+    return recorder.draws;
+  };
+
+  // Deferred command reasons survive sealing before a later partial-mode replay.
+  const auto menu_modern = run_menu_frame(cc::geometry::Mode::partial, cc::geometry::Mode::partial);
+  // Recorded in partial, replayed in legacy: legacy replay stays neutral.
+  const auto menu_legacy = run_menu_frame(cc::geometry::Mode::partial, cc::geometry::Mode::legacy);
+  const auto legacy_recorded = run_menu_frame(cc::geometry::Mode::legacy, cc::geometry::Mode::partial);
+  for (const auto& draw : legacy_recorded)
+    require(draw.state.cpu_diagnostic.reason == Reason::none,
+            "Legacy command recording stored a census label before deferred replay");
+  require(menu_modern.size() == 3 && menu_legacy.size() == 3,
+          "Sealed menu CPU diagnostic fixture produced unexpected draw count");
+  require(menu_modern[0].state.sharp && menu_modern[0].state.texture >= 0 &&
+              menu_modern[0].state.cpu_diagnostic.reason == Reason::none &&
+              !menu_modern[1].state.sharp && menu_modern[1].state.texture == -1 &&
+              menu_modern[1].state.depth_always &&
+              menu_modern[1].state.cpu_diagnostic.reason == Reason::screen_2d_canvas_rectangle &&
+              menu_modern[1].state.cpu_diagnostic.name_id ==
+                  cc::geometry::CpuCensus::kStaticNameId &&
+              !menu_modern[2].state.sharp && menu_modern[2].state.texture == -1 &&
+              menu_modern[2].state.depth_always &&
+              menu_modern[2].primitive == platform::Primitive::kStrip &&
+              menu_modern[2].state.cpu_diagnostic.reason == Reason::screen_2d_canvas_stroke &&
+              menu_modern[2].state.cpu_diagnostic.name_id ==
+                  cc::geometry::CpuCensus::kStaticNameId,
+          "Sealed menu submit_menu did not retain or propagate canvas diagnostic reasons");
+  for (size_t i = 0; i < menu_legacy.size(); ++i) {
+    require(menu_legacy[i].primitive == menu_modern[i].primitive &&
+                menu_legacy[i].vertices.size() == menu_modern[i].vertices.size() &&
+                std::memcmp(menu_legacy[i].vertices.data(), menu_modern[i].vertices.data(),
+                            menu_legacy[i].vertices.size() * sizeof(platform::TLVertex)) == 0 &&
+                menu_legacy[i].state.sharp == menu_modern[i].state.sharp &&
+                menu_legacy[i].state.texture == menu_modern[i].state.texture &&
+                menu_legacy[i].state.blend == menu_modern[i].state.blend &&
+                menu_legacy[i].state.depth_always == menu_modern[i].state.depth_always &&
+                menu_legacy[i].state.depth_write == menu_modern[i].state.depth_write &&
+                menu_legacy[i].state.filter == menu_modern[i].state.filter &&
+                menu_legacy[i].state.cpu_diagnostic.reason == Reason::none &&
+                menu_legacy[i].state.cpu_diagnostic.name_id ==
+                    cc::geometry::CpuCensus::kStaticNameId,
+            "Legacy menu submit_menu lost neutral diagnostics or altered rendering fields");
+  }
+}
+
+void gpu_screen_2d_checks() {
+  const RenderStateGuard render_state;
+  using Reason = cc::geometry::CpuReason;
+  using Kind = cc::geometry::Screen2DKind;
+  constexpr int width = 96, height = 64, pitch = width * 2;
+  std::vector<uint16_t> target(size_t(width) * height, 0);
+  uint16_t sprite_pixels[4]{0xffff, 0xf800, 0x07e0, 0x001f};
+  zimg::Texture tex{};
+  tex.pixels = sprite_pixels;
+  tex.width = 2;
+  tex.height = 2;
+  tex.width_again = 2;
+  sdlfe::HudOptions options;
+  options.mode = "core-critical";
+  options.text = false;
+
+  // 1. Legacy and cpu-reference retain CPU TL construction even when the renderer
+  //    advertises GPU screen-2D capability.
+  for (const auto mode : {cc::geometry::Mode::legacy, cc::geometry::Mode::cpu_reference}) {
+    Recorder recorder;
+    recorder.mode = mode;
+    recorder.gpu_screen_2d = true;
+    sdlfe::GpuHud hud(recorder, options);
+    zrndr::target2d() = {reinterpret_cast<uint8_t*>(target.data()), width, height, pitch, 6};
+    zrndr::layer_cover() = {};
+    hud.begin(target.data(), width, height, pitch, height);
+    hud.span(target.data() + 2 * width + 3, 6, 0x07e0);
+    hud.pixel(target.data() + 5 * width + 4, 0xf800);
+    require(hud.line(4, 10, 40, 22, 0x001f, nullptr, 0), "CPU-mode HUD line failed");
+    require(hud.circle(48, 32, 10, 0xffff, nullptr), "CPU-mode HUD circle failed");
+    require(hud.finish(), "CPU-mode HUD finish failed");
+    require(recorder.screen_2d_submissions == 0 && recorder.screen_2d_batches.empty() &&
+                recorder.draws.size() >= 4,
+            "Legacy or cpu-reference mode unexpectedly used GPU screen-2D route");
+    const auto expected_rect = mode == cc::geometry::Mode::legacy
+                                   ? Reason::none
+                                   : Reason::screen_2d_canvas_rectangle;
+    require(recorder.draws[0].state.cpu_diagnostic.reason == expected_rect,
+            "Legacy or cpu-reference rectangle diagnostic mismatch");
+  }
+
+  // 2. Partial and strict gpu modes route canvas rectangles and strokes to GPU 2D,
+  //    coalesce compatible consecutive records, split on clip/kind/texture changes,
+  //    and preserve exact order against interleaved textured sharp sprites.
+  for (const auto mode : {cc::geometry::Mode::partial, cc::geometry::Mode::gpu}) {
+    Recorder recorder;
+    recorder.mode = mode;
+    recorder.gpu_screen_2d = true;
+    sdlfe::GpuHud hud(recorder, options);
+    zrndr::target2d() = {reinterpret_cast<uint8_t*>(target.data()), width, height, pitch, 6};
+    zrndr::layer_cover() = {};
+    hud.begin(target.data(), width, height, pitch, height);
+    const int32_t clip_a[4]{2, 2, 60, 50};
+    const int32_t clip_b[4]{10, 10, 70, 55};
+    const int32_t open_poly[]{12, 12, 30, 12, 30, 30};
+    // The stroke contract rejects turns sharper than 90 degrees; a rectangle exercises closure.
+    const int32_t closed_poly[]{16, 16, 40, 16, 40, 36, 16, 36, 16, 16};
+
+    hud.image(&tex, 1, 1, 0, nullptr);                  // 'd' (sharp textured)
+    hud.span(target.data() + 4 * width + 2, 8, 0x07e0); // 'g' rect batch 0 (rec 0)
+    hud.span(target.data() + 5 * width + 2, 4, 0xf800); // 'g' rect batch 0 (rec 1, coalesced)
+    hud.image(&tex, 8, 1, 0, nullptr);                  // 'd' (splits batches)
+    hud.pixel(target.data() + 8 * width + 3, 0xffff);   // 'g' stroke-rect batch 1 (rec 0)
+    hud.pixel(target.data() + 8 * width + 4, 0x001f);   // 'g' stroke-rect batch 1 (rec 1)
+    require(hud.line(4, 12, 40, 20, 0x07e0, clip_a, 0), "GPU line 1 failed");
+    require(hud.line(6, 14, 42, 22, 0xf800, clip_a, 0), "GPU line 2 failed");
+    require(hud.line(12, 16, 50, 28, 0x001f, clip_b, 0), "GPU line 3 failed");
+    require(hud.line_list(open_poly, 2, clip_b, 0xffff), "GPU open polyline failed");
+    require(hud.line_list(closed_poly, 4, clip_b, 0x07e0), "GPU closed polyline failed");
+    require(hud.circle(48, 32, 10, 0xffff, clip_b), "GPU circle failed");
+    hud.image(&tex, 20, 1, 0, nullptr);                 // 'd' (trailing sharp textured)
+    require(hud.finish(), "GPU-mode HUD finish failed");
+
+    const std::vector<char> expected_order{'d', 'g', 'd', 'g', 'g', 'g', 'g', 'd'};
+    require(recorder.order == expected_order,
+            "GPU screen-2D draw order or batch splitting against interleaved textures failed");
+    require(recorder.draws.size() == 3,
+            "GPU screen-2D leaked untextured primitives onto CPU draw path");
+    for (const auto& d : recorder.draws)
+      require(d.state.sharp && d.state.texture >= 0,
+              "Non-sharp draw reached CPU draw path in GPU screen-2D mode");
+
+    require(recorder.screen_2d_batches.size() == 5, "Unexpected GPU screen-2D batch count");
+    const auto& b0 = recorder.screen_2d_batches[0];
+    require(b0.family == Reason::screen_2d_canvas_rectangle && b0.records.size() == 2 &&
+                cc::geometry::screen_2d_kind(b0.records[0]) == Kind::rect &&
+                b0.records[0].data0[0] == 2.f && b0.records[0].data0[1] == 4.f &&
+                b0.records[0].data0[2] == 10.f && b0.records[0].data0[3] == 5.f &&
+                b0.records[0].diffuse == 0xff00ff00u &&
+                b0.records[1].diffuse == 0xffff0000u,
+            "GPU screen-2D canvas rectangle batch mismatch");
+    const auto& b1 = recorder.screen_2d_batches[1];
+    require(b1.family == Reason::screen_2d_canvas_stroke && b1.records.size() == 2 &&
+                cc::geometry::screen_2d_kind(b1.records[0]) == Kind::rect &&
+                b1.records[0].data0[0] == 3.f && b1.records[0].data0[2] == 4.f &&
+                b1.records[0].diffuse == 0xffffffffu &&
+                b1.records[1].diffuse == 0xff0000ffu,
+            "GPU screen-2D pixel batch mismatch");
+    const auto& b2 = recorder.screen_2d_batches[2];
+    require(b2.family == Reason::screen_2d_canvas_stroke && b2.records.size() == 2 &&
+                cc::geometry::screen_2d_kind(b2.records[0]) == Kind::stroke_segment &&
+                b2.clip.active && b2.clip.left == 2 && b2.clip.top == 2 &&
+                b2.clip.right == 61 && b2.clip.bottom == 51,
+            "GPU screen-2D clip-A line batch mismatch");
+    const auto& b3 = recorder.screen_2d_batches[3];
+    require(b3.family == Reason::screen_2d_canvas_stroke && b3.records.size() == 7 &&
+                b3.clip.active && b3.clip.left == 10 && b3.clip.top == 10 &&
+                b3.clip.right == 71 && b3.clip.bottom == 56,
+            "GPU screen-2D clip-B stroke batch mismatch");
+    const auto& b4 = recorder.screen_2d_batches[4];
+    require(b4.family == Reason::screen_2d_canvas_stroke && !b4.records.empty() &&
+                b4.records.size() == b4.records[0].segment_count * 3 &&
+                cc::geometry::screen_2d_kind(b4.records[0]) == Kind::stroke_circle &&
+                b4.records[0].segment_count >= 16u &&
+                (b4.records[0].segment_count % 4u) == 0u,
+            "GPU screen-2D circle batch mismatch");
+  }
+
+  // Forced fallback must retain the reference command topology and every TL byte,
+  // including rounded clipped alpha and the open strip's reverse negative edge.
+  for (int density : {1, 3}) {
+    const auto capture = [&](bool fallback) {
+      Recorder recorder;
+      recorder.mode = fallback ? cc::geometry::Mode::partial : cc::geometry::Mode::cpu_reference;
+      recorder.gpu_screen_2d = true;
+      recorder.screen_2d_fallback = fallback;
+      sdlfe::GpuHud hud(recorder, options);
+      zrndr::target2d() = {reinterpret_cast<uint8_t*>(target.data()), width, height, pitch, 6};
+      zrndr::layer_cover() = {};
+      hud.begin(target.data(), width, height, pitch, height * density);
+      const int32_t clip[]{6, 6, 56, 56};
+      const int32_t diagonal[]{10, 10, 24, 28, 40, 34};
+      const int32_t closed[]{12, 12, 42, 12, 42, 44, 12, 44, 12, 12};
+      require(hud.line(2, 12, 34, 42, 0x07ff, clip, 0), "Fallback clipped line rejected");
+      require(hud.line_list(diagonal, 2, clip, 0xf800), "Fallback diagonal join rejected");
+      require(hud.line_list(closed, 4, clip, 0xffff), "Fallback closed join rejected");
+      require(hud.circle(54, 32, 10, 0x07e0, clip), "Fallback clipped circle rejected");
+      hud.span(target.data() + 60 * width + 10, 8, 0xffff);
+      hud.pixel(target.data() + 60 * width + 20, 0x07e0);
+      hud.pixel(target.data() + 60 * width + 21, 0xf800);
+      require(hud.finish(), "Fallback byte fixture finish failed");
+      return recorder.draws;
+    };
+    const auto reference = capture(false), fallback = capture(true);
+    require(reference.size() == fallback.size(), "Fallback changed reference command count");
+    for (size_t i = 0; i < reference.size(); ++i) {
+      require(reference[i].primitive == fallback[i].primitive &&
+                  reference[i].vertices.size() == fallback[i].vertices.size() &&
+                  std::memcmp(reference[i].vertices.data(), fallback[i].vertices.data(),
+                              reference[i].vertices.size() * sizeof(platform::TLVertex)) == 0,
+              "Fallback stroke TL bytes or topology differed from reference");
+    }
+  }
+
+  // Charge the same clipped expansion and source command budget, even when
+  // the GPU uses one compact batch. Probe the actual exhaustion boundary.
+  for (int shape : {0, 1, 2, 3, 4, 5}) {
+    const auto admitted = [&](bool gpu) {
+      Recorder recorder;
+      recorder.mode = gpu ? cc::geometry::Mode::partial : cc::geometry::Mode::cpu_reference;
+      recorder.gpu_screen_2d = true;
+      sdlfe::GpuHud hud(recorder, options);
+      zrndr::target2d() = {reinterpret_cast<uint8_t*>(target.data()), width, height, pitch, 6};
+      zrndr::layer_cover() = {};
+      hud.begin(target.data(), width, height, pitch, height);
+      const int32_t clip[]{6, 6, 56, 56};
+      unsigned count = 0;
+      while (count < 10000) {
+        const int32_t open[]{10, 20, 30, 20, 30, 40};
+        const int32_t closed[]{10, 20, 30, 20, 30, 40, 10, 40, 10, 20};
+        bool accepted = false;
+        switch (shape) {
+        case 0: accepted = hud.line(2, 12, 34, 42, 0xffff, clip, 0); break;
+        case 1: accepted = hud.circle(54, 32, 10, 0xffff, clip); break;
+        case 2: accepted = hud.line(12, 20, 34, 42, 0xffff, clip, 0); break;
+        case 3: accepted = hud.circle(30, 32, 10, 0xffff, clip); break;
+        case 4: accepted = hud.line_list(open, 2, clip, 0xffff); break;
+        case 5: accepted = hud.line_list(closed, 4, clip, 0xffff); break;
+        }
+        if (!accepted)
+          break;
+        ++count;
+      }
+      hud.cancel();
+      require(count < 10000, "Stroke budget fixture never reached the limit");
+      return count;
+    };
+    require(admitted(false) == admitted(true), "GPU stroke budget differs from reference");
+  }
+
+  // 3. Clipped/degenerate stroke rejection equivalence between legacy and GPU 2D.
+  {
+    const int32_t tight_clip[4]{30, 30, 40, 40};
+    auto check_degenerate = [&](cc::geometry::Mode mode, bool gpu_2d) {
+      Recorder recorder;
+      recorder.mode = mode;
+      recorder.gpu_screen_2d = gpu_2d;
+      sdlfe::GpuHud hud(recorder, options);
+      zrndr::target2d() = {reinterpret_cast<uint8_t*>(target.data()), width, height, pitch, 6};
+      zrndr::layer_cover() = {};
+      hud.begin(target.data(), width, height, pitch, height);
+      const bool line_accepted = hud.line(20, 29, 29, 20, 0xffff, tight_clip, 0);
+      const bool circle_accepted = hud.circle(35, 35, 25, 0xffff, tight_clip);
+      const bool zero_line = hud.line(35, 35, 35, 35, 0xffff, tight_clip, 0);
+      const int32_t acute_poly[]{32, 32, 38, 32, 33, 33};
+      const bool acute_accepted = hud.line_list(acute_poly, 2, tight_clip, 0xffff);
+      hud.cancel();
+      return std::array<bool, 4>{line_accepted, circle_accepted, zero_line, acute_accepted};
+    };
+    const auto legacy_res = check_degenerate(cc::geometry::Mode::legacy, false);
+    const auto gpu_res = check_degenerate(cc::geometry::Mode::gpu, true);
+    require(legacy_res == gpu_res && !gpu_res[0] && !gpu_res[1] && !gpu_res[2] && !gpu_res[3],
+            "Degenerate/clipped stroke rejection differed between legacy and GPU 2D");
+  }
+
+  // 4. Sealed menu submit_menu scales GPU screen-2D rectangles identically to CPU vertices.
+  {
+    Recorder recorder;
+    recorder.mode = cc::geometry::Mode::partial;
+    recorder.gpu_screen_2d = true;
+    sdlfe::GpuHud hud(recorder, options);
+    zrndr::target2d() = {reinterpret_cast<uint8_t*>(target.data()), width, height, pitch, 6};
+    zrndr::layer_cover() = {};
+    require(hud.begin_menu(target.data(), width, height, pitch, height),
+            "Menu begin failed in GPU 2D scaling check");
+    hud.span(target.data() + 4 * width + 10, 8, 0x07e0);
+    require(hud.seal_menu(), "Menu seal failed in GPU 2D scaling check");
+    const platform::MenuBackgroundLayerRect dest{100.f, 50.f, float(width * 2), float(height * 2)};
+    require(hud.submit_menu(&dest, true), "Menu submit failed in GPU 2D scaling check");
+    require(recorder.screen_2d_batches.size() == 1 && recorder.draws.empty(),
+            "Menu GPU 2D rectangle did not stay on GPU 2D path");
+    const auto& r = recorder.screen_2d_batches[0].records[0];
+    require(r.data0[0] == 120.f && r.data0[1] == 58.f &&
+                r.data0[2] == 136.f && r.data0[3] == 60.f,
+            "Menu submit_menu did not scale GPU 2D rectangle coordinates");
+  }
+
+  // 5. Partial fallback expands to counted CPU draws; strict gpu failure throws visibly.
+  {
+    Recorder recorder;
+    recorder.mode = cc::geometry::Mode::partial;
+    recorder.gpu_screen_2d = true;
+    recorder.screen_2d_fallback = true;
+    sdlfe::GpuHud hud(recorder, options);
+    zrndr::target2d() = {reinterpret_cast<uint8_t*>(target.data()), width, height, pitch, 6};
+    zrndr::layer_cover() = {};
+    hud.begin(target.data(), width, height, pitch, height);
+    hud.span(target.data() + 2 * width + 2, 5, 0x07e0);
+    require(hud.line(4, 10, 30, 18, 0xf800, nullptr, 0), "Fallback line failed");
+    require(hud.finish(), "Partial fallback HUD finish failed");
+    require(recorder.screen_2d_batches.empty() && recorder.draws.size() >= 2 &&
+                recorder.draws[0].state.cpu_diagnostic.reason == Reason::screen_2d_canvas_rectangle &&
+                recorder.draws[1].state.cpu_diagnostic.reason == Reason::screen_2d_canvas_stroke,
+            "Partial-mode GPU 2D fallback did not emit named CPU draws");
+  }
+  {
+    Recorder recorder;
+    recorder.mode = cc::geometry::Mode::gpu;
+    recorder.gpu_screen_2d = true;
+    recorder.screen_2d_strict_fail = true;
+    sdlfe::GpuHud hud(recorder, options);
+    zrndr::target2d() = {reinterpret_cast<uint8_t*>(target.data()), width, height, pitch, 6};
+    zrndr::layer_cover() = {};
+    hud.begin(target.data(), width, height, pitch, height);
+    hud.span(target.data() + 2 * width + 2, 5, 0x07e0);
+    bool threw = false;
+    try {
+      hud.finish();
+    } catch (const std::runtime_error& err) {
+      threw = std::string_view(err.what()).find("screen-2d-canvas-rectangle") !=
+              std::string_view::npos;
+    }
+    require(threw, "Strict gpu mode did not fail visibly on GPU 2D rejection");
+  }
+}
 }  // namespace
 int main(int argc, char **argv) {
     const auto directory =
@@ -5046,6 +5848,8 @@ int main(int argc, char **argv) {
         if (geometry_only) {
             geometry_canvas_checks();
             geometry_drawing_checks();
+            cpu_diagnostic_checks();
+            gpu_screen_2d_checks();
         } else {
             startup_selection_checks(directory / "startup-selection");
             const bool named_only = argc == 2 && std::string(argv[1]) == "--named-only";
@@ -5057,6 +5861,8 @@ int main(int argc, char **argv) {
                 drawing_checks();
                 geometry_canvas_checks();
                 geometry_drawing_checks();
+                cpu_diagnostic_checks();
+                gpu_screen_2d_checks();
                 menu_ripple_checks();
                 menu_background_checks(directory);
                 observation_checks();

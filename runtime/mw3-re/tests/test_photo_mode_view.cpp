@@ -31,8 +31,9 @@ struct PhotoRenderer : sdlfe::FrameRenderer {
   void present() override {}
   void capture_next(const char*) override {}
   void flush() override { ++flushes; }
-  void viewport(int* x, int* y, int* width, int* height) const override {
+  bool viewport(int* x, int* y, int* width, int* height) const override {
     *x = *y = 0; *width = 1280; *height = 720;
+    return true;
   }
   void set_shape(const sdlfe::FrameShape*) override {}
   void set_photo_time_hold(bool held) override { time_held = held; }

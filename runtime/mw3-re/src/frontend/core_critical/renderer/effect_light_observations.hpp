@@ -20,6 +20,9 @@ class ObservedLights {
     Point a, b;
     double observed;
     std::uint64_t source;
+    // A fire sprite's share of its brightest animation frame (#921), from
+    // FlameBrightness; 1 for every other light.
+    double flame_share;
   };
   static constexpr size_t max_entries = 256;
   static constexpr double dedup2 = 0.75 * 0.75;
@@ -32,22 +35,32 @@ class ObservedLights {
   // tried first and were still too bright, together with the game's own
   // explosion lights (kNativeLightGain in effect_lighting_stage.inc). The gain
   // is applied here so installed catalogs keep working without being rebuilt.
+  // After playing c1m2 with the modern blast on 2026-12-09 the owner found all
+  // fire and explosions dimmed a little too far: every gain here, the game
+  // lights' and the fireball's went up 1.5 times (0.03 to 0.045). On
+  // 2026-12-13, after the night rain demo, the owner asked for fires and
+  // explosions brighter again and lighting farther: 0.045 to 0.07, and every
+  // fire light's reach times fire_reach_scale.
   static constexpr unsigned fire_kind = 6;
-  static constexpr double fire_gain = 0.03;
+  static constexpr double fire_gain = 0.07;
+  // How much farther a fire's or explosion's light (and its soft glow) reaches
+  // than the catalog's reach (28 for a burning fire, 45 for a blast).
+  static constexpr float fire_reach_scale = 1.4f;
   // A burning fire (a wreck's flames, fire_f*) is lit separately from an
   // explosion flash (nuke*): at 0.03 the owner found a burning wreck gave
   // almost no light, even at night (2026-12-06). The catalog tells them apart
   // only by reach: prepare_effect_lights.py gives fire 28 and explosions 45.
   static constexpr float burning_fire_max_radius = 36.0f;
-  // Brings a burning fire's light to 0.5: a clear warm pool at night, still
-  // well below sunlight by day.
-  static constexpr double burning_fire_gain = 0.2;
+  // Brings a burning fire's light to about 1.1 (0.5 before the 2026-12-09
+  // raise, 0.75 before the 2026-12-13 one): a clear warm pool at night.
+  static constexpr double burning_fire_gain = 0.45;
   // Emitter kind 5 is a weapon impact flash (impact*, laser_impact_*,
   // starbursts). Its catalog strength reaches 2.6 and lit a bright orange pool
   // around a hit mech; the same comparison chose 0.3, bringing it to about 0.8
-  // at most. Laser, PPC and Gauss muzzle and trail lights are unchanged.
+  // at most, raised with the rest on 2026-12-09 to 0.45 (about 1.2). Laser,
+  // PPC and Gauss muzzle and trail lights are unchanged.
   static constexpr unsigned impact_kind = 5;
-  static constexpr double impact_gain = 0.3;
+  static constexpr double impact_gain = 0.45;
   // One fire is drawn as several sprites a few world units apart. Sprites
   // closer together than this fraction of their light radius count as the same
   // fire, and so does a chain of such sprites, so a fire spread over a wide
@@ -140,7 +153,7 @@ public:
     std::vector<FireGlow> glows;
     for (size_t index = first_fire; index < lights.size(); ++index) {
       const Light &light = lights[index].light;
-      const bool burning_fire = light.start[3] <= burning_fire_max_radius;
+      const bool burning_fire = light.start[3] <= burning_fire_max_radius * fire_reach_scale;
       const double glow_power =
           burning_fire ? light.color[3] * (fire_gain / burning_fire_gain) : light.color[3];
       glows.push_back(FireGlow{{light.start[0], light.start[1], light.start[2]},
@@ -174,7 +187,7 @@ private:
         kind_gain = e.emitter.radius <= burning_fire_max_radius ? burning_fire_gain : fire_gain;
       else if (e.emitter.kind == impact_kind)
         kind_gain = impact_gain;
-      const double power = e.emitter.intensity * kind_gain * fade * fade;
+      const double power = e.emitter.intensity * kind_gain * fade * fade * e.flame_share;
       if (!std::isfinite(power))
         throw std::runtime_error("ObservedLights: non-finite power");
       if (power <= 0.0001)
@@ -355,7 +368,7 @@ private:
         c.light.start[axis] = middle;
         c.light.end[axis] = middle; // a point light must have end equal to start
       }
-      c.light.start[3] = look.radius;
+      c.light.start[3] = look.radius * fire_reach_scale;
       c.light.end[3] = 0.f;
       c.light.color = {look.color[0], look.color[1], look.color[2],
                        static_cast<float>(brightest)};
@@ -366,8 +379,10 @@ private:
   }
 
 public:
-  void observe(const Emitter &e, const std::vector<Point> &points,
-               double time) {
+  // `flame_share` scales a fire sprite's light by how bright its current
+  // animation frame is (FlameBrightness, #921); other lights pass 1.
+  void observe(const Emitter &e, const std::vector<Point> &points, double time,
+               double flame_share = 1.0) {
     const float radius = e.radius, intensity = e.intensity,
                 lifetime = e.lifetime;
     if (e.kind < 1 || e.kind > 6 || !(lifetime > 0) ||
@@ -379,6 +394,8 @@ public:
         throw std::runtime_error("ObservedLights: invalid color");
     if (points.empty() || points.size() > 1024)
       throw std::runtime_error("ObservedLights: invalid point count");
+    if (!(flame_share >= 0.0 && flame_share <= 1.0))
+      throw std::runtime_error("ObservedLights: invalid flame share");
     for (const Point &p : points)
       for (const float v : p)
         if (!std::isfinite(v) || std::fabs(v) > 1e6)
@@ -425,7 +442,7 @@ public:
           old.emitter.radius == radius && old.emitter.intensity == intensity &&
           old.emitter.lifetime == lifetime && squared(old.a, a) < dedup2 &&
           squared(old.b, b) < dedup2) {
-        old = Entry{e, a, b, time, old.source};
+        old = Entry{e, a, b, time, old.source, flame_share};
         return;
       }
     }
@@ -439,9 +456,9 @@ public:
         if (it->observed < victim->observed ||
             (it->observed == victim->observed && it->source < victim->source))
           victim = it;
-      *victim = Entry{e, a, b, time, next_id_};
+      *victim = Entry{e, a, b, time, next_id_, flame_share};
     } else {
-      entries_.push_back(Entry{e, a, b, time, next_id_});
+      entries_.push_back(Entry{e, a, b, time, next_id_, flame_share});
     }
     ++next_id_;
   }

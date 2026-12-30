@@ -1,8 +1,8 @@
 """Check a pull request's base branch, branch name and title against the project conventions.
 
 The rules are described in "Names and formats" in docs/github-workflow.md. A PR
-into `main` that does not come from `develop` is an error, because GitHub branch
-protection is unavailable on this repository's plan. Branch names and titles
+into `main` normally comes from `develop`. The only topic exception is a verified
+same-repository PR adding one dated MechLab Markdown file. Branch names and titles
 that break the documented formats are warnings only, so in-flight work is not
 blocked while contributors and agents adopt the formats.
 
@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import date
 import os
 import re
+import subprocess
 import sys
 from typing import Mapping, TextIO
 
@@ -50,9 +52,11 @@ class Finding:
     message: str
 
 
-def check(title: str, head: str, base: str, author: str) -> list[Finding]:
+def check(title: str, head: str, base: str, author: str, *, mechlab_only: bool = False) -> list[Finding]:
     """Return every convention problem for one PR, errors first."""
     if base == "main":
+        if head != "develop" and mechlab_only:
+            return _check_branch(head, author) + _check_title(title)
         return _check_release(title, head)
     if base == "develop" and head == "main":
         return _check_sync(title)
@@ -60,6 +64,46 @@ def check(title: str, head: str, base: str, author: str) -> list[Finding]:
         return _check_branch(head, author) + _check_title(title)
     # PRs stacked on a topic branch are not checked.
     return []
+
+
+def is_mechlab_addition(raw_diff: bytes) -> bool:
+    """Accept exactly one regular Markdown addition for a real calendar date."""
+    parts = raw_diff.split(b"\0")
+    if len(parts) != 3 or parts[-1]:
+        return False
+    header, path, _ = parts
+    if re.fullmatch(rb":000000 100644 0+ [0-9a-f]+ A", header) is None:
+        return False
+    match = re.fullmatch(rb"docs/mechlab/([0-9]{4}-[0-9]{2}-[0-9]{2})\.md", path)
+    if match is None:
+        return False
+    try:
+        date.fromisoformat(match[1].decode("ascii"))
+    except ValueError:
+        return False
+    return True
+
+
+def verified_mechlab_merge(env: Mapping[str, str]) -> bool:
+    """Read the full merge diff only when checkout and event have the same parents."""
+    if not env.get("GITHUB_REPOSITORY") or env.get("PR_HEAD_REPO") != env["GITHUB_REPOSITORY"]:
+        return False
+    base_sha, head_sha = env.get("PR_BASE_SHA"), env.get("PR_HEAD_SHA")
+    if not base_sha or not head_sha:
+        return False
+    try:
+        parents = subprocess.check_output(["git", "rev-list", "--parents", "-n", "1", "HEAD"])
+        if parents.decode("ascii").split()[1:] != [base_sha, head_sha]:
+            return False
+        topic = subprocess.check_output(["git", "rev-list", "--parents", "-n", "1", "HEAD^2"])
+        if topic.decode("ascii").split() != [head_sha, base_sha]:
+            return False
+        diff = subprocess.check_output(
+            ["git", "diff", "--raw", "--no-renames", "--no-abbrev", "-z", "HEAD^1", "HEAD", "--"]
+        )
+        return is_mechlab_addition(diff)
+    except (OSError, subprocess.CalledProcessError, UnicodeDecodeError):
+        return False
 
 
 def base_branch_error(head: str, base: str) -> Finding | None:
@@ -162,7 +206,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base", required=True, help="the branch the PR merges into")
     parser.add_argument("--author", required=True, help="the PR author's GitHub login")
     args = parser.parse_args(argv)
-    findings = check(args.title, args.head, args.base, args.author)
+    mechlab_only = args.base == "main" and args.head != "develop" and verified_mechlab_merge(os.environ)
+    findings = check(args.title, args.head, args.base, args.author, mechlab_only=mechlab_only)
     report(findings, os.environ, sys.stdout)
     return 1 if any(finding.level == "error" for finding in findings) else 0
 

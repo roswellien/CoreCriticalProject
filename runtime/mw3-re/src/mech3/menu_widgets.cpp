@@ -14,6 +14,8 @@
 #include "gamez/zreader/zreader.h"
 #include "gamez/zutil/zfix.h"
 #include "gamez/zutil/ztimer.h"
+#include "gamez/zinput/zinput.h"
+#include "platform/list_wheel.h"
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -292,8 +294,8 @@ void SlideButton::update(float dt) {
   ripple.outer = radius;
   ripple.phase = phase;
   ripple.wavelength = wavelength;
-  ripple.clip = nullptr;
-  ripple.draw_ripple();
+  ripple.rect = nullptr;
+  ripple.draw_in_rect();
 }
 
 // Mech3.exe 1.2 @ 0x00485590: a baked button's bounds are its normal image's.
@@ -1270,12 +1272,19 @@ void FileList::hide() {
   if (roll_image) roll_image->hide();
 }
 
+// Ours, always on (2026-11-28, issue #20; upgrades-sort.md, (a)): a menu convenience, like the HUD's and the text's,
+// on no Upgrades switch (was under SMALL FIXES, 2026-11-25); `fixed` is off only on the probes' original path.
+bool list_wheel_on() { return platform::list_wheel() || zfix::options().fixed; }
+
 // Mech3.exe 1.2 @ 0x0048c910: the arrows light under the cursor and repeat
 // while the left button is held on them (after repeat_delay, then every
 // repeat_rate seconds of the frame time); the rollover image follows the lit
 // row; UP is enabled past the first item, DOWN while items are below.
 void FileList::update(float dt) {
-  if (flags & ztwod::kHidden) return;
+  if (flags & ztwod::kHidden) {
+    wheel_read = false;  // ours: shown again, the wheel's turns meanwhile aren't this list's
+    return;
+  }
   Object2D::update(dt);
   if (!inside) {
     repeating = 0;
@@ -1345,6 +1354,16 @@ void FileList::update(float dt) {
     down->refresh();
     down->update(dt);
   }
+  // Ours (platform/list_wheel.h): the wheel over the list presses its arrow, shown and enabled. Over it by the
+  // list's own test on this frame's mouse, not `inside` alone: a screen that re-enters its lists by hand (the
+  // salvage screen's refill, 0x0047dcf0) leaves `inside` set on one the pointer is not over.
+  if (list_wheel_on())
+    if (const zin::MouseInfo* m = zin::mouse_info()) {
+      const int32_t n = platform::list_wheel_notch(m->z, wheel_z, wheel_read);
+      auto* a = n > 0 ? up : n < 0 ? down : nullptr;
+      const auto* w = a && inside ? dynamic_cast<const ztwod::Window*>(owner) : nullptr;
+      if (w && hit(w->m.x, w->m.y) && !(a->flags & ztwod::kHidden) && a->enabled) a->on_left_up();
+    }
 }
 
 // ---- the game's edit bar ----

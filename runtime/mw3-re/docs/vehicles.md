@@ -540,7 +540,7 @@ are the supports' vertical speeds (floats), [8..15] their in-air flags.
   two supports counted in quicksand, else lava_slowdown with two in lava.
   The count is by the pick's water flag, which is only 0 or 1, so the
   quicksand (3) and lava (4) counts never rise: vehicles are never slowed
-  (and the 0.3 sink of such supports never happens). A candidate for Owen
+  (and the 0.3 sink of such supports never happens). A candidate
   (fixes.md).
 - **The supports**: the lowest-ground support is left as it is; each other
   one steps (0x4a2820: gravity x1c, falling while above its ground, landing
@@ -673,7 +673,7 @@ and that path never writes the count (+0x214): it stays 0 (nothing else
 in the exe writes it). The TRACK step then places no collision points, and
 the sweeps' segments run between unset ones, except a slide's side points
 (6..11), placed afresh. So vehicles cross walls and buildings unless
-sliding. The list path writes 12; a candidate for Owen (fixes.md): giving
+sliding. The list path writes 12; a candidate (fixes.md): giving
 the model path the count would make vehicles collide as their data says,
 which may change how the AI's vehicles get round obstacles.
 
@@ -860,7 +860,7 @@ and done return it, the message aborts, the abort clears the dock's marker
 |---|---|---|
 | idle +0xbc | 0x5c25e0 | waits (+0xb8 set); its message 0x45a780 is a mech's request (below), which queues the six others in the order below |
 | places +0xe0 | 0x5c2620 | five frames on, says mcb_contact ("move into position"?); done when every active base with a valve has its valve set (each base's net sets it at its place) |
-| contact +0xd0 | 0x5c25c0 | says mcb_waiting once (in play the bases' "we have arrived and are ready to deploy", Owen 2026-10-24); done when the requester is within 12 m (squared 144, [0x5e4a18]) of the dock point and powered down (vt+0xa0); [0x60b4cc] set |
+| contact +0xd0 | 0x5c25c0 | says mcb_waiting once (in play the bases' "we have arrived and are ready to deploy", 2026-10-24); done when the requester is within 12 m (squared 144, [0x5e4a18]) of the dock point and powered down (vt+0xa0); [0x60b4cc] set |
 | deploy +0xf4 | 0x5c2640 | busy (+0x78); each active base's drive out queued at the front of its steps; the player's view onto camera mode 4 (its own kept at +0x80); the mech at rest at the dock point (0x418e90); done with the three drives, saying mcb_deploy (no shipped sound); the mech powering up aborts |
 | repair +0x110 | 0x5c25a0 | busy; the effects `mfbeffects` on each active base (0x458cf0); twelve seconds, then the mech repaired (0x4154e0 with that frame's time); powering up aborts; its end says mcb_complete and stops the effects |
 | close +0x124 | 0x5c2580 | each base's drive in; the view back to its camera if still on mode 4; done with the drives; [0x60b4cc] cleared |
@@ -922,7 +922,7 @@ program's brain hooks gave the way finder no position (`pilot_of` left the
 pilot's `pos` null), so every go-to failed. The bases then followed net_01's
 links as any net walk does, round MFB 2, 3 and 4 before Charlie, and took
 whichever slot their link picks led to: in one run base 02 came up behind
-base 01 on node 22 and stopped 30 m short, its valve never set; in Owen's
+base 01 on node 22 and stopped 30 m short, its valve never set; in the playtest's
 game one drove on past the slots (each slot links on toward nodes 32 and
 33) into the enemy. With the position, each base gets its way to its own
 slot (link i of "MFB Charlie": nodes 22, 23, 24), and all three park there.
@@ -1035,7 +1035,7 @@ player's Mad Cat worn to 25 % armour, 50 % internals, the ammo bins
 emptied, coolant 0: after the 12 s all back, 440 rounds from the store,
 18 half tons of armour).
 
-**After a repair, and the bases staying (2026-10-30, Owen; ours behind
+**After a repair, and the bases staying (2026-10-30; ours behind
 `bugs`).** In the exe a repair is followed by three steps:
 1. The close: the bases drive in to their far points and fold their arms.
 2. The reset: "drive" and "contact" cleared, "mcbdeploy" 0, the bases
@@ -1049,7 +1049,7 @@ can use only a dock the player has called, and only while it waits for its
 mech. Then the lancemate replaces the player as the requester. After a
 repair, his F10 is refused (disregard_order).
 
-Owen: the bases should stay. With `bugs` (FIX (bug), ours):
+The bases should stay. With `bugs` (FIX (bug), ours):
 - A completed repair marks the dock (`FieldBases::park`). The reset keeps
   "drive" and "mcbdeploy" and queues `DockParked` in place of the idle
   state.
@@ -1123,6 +1123,39 @@ BrainHooks (`bases_alive`, `mfb_ask`, `has_mcb`, `dock_point`,
 - **Its end** (0x4d0ba0): the context read; in phases 4-6 the own fights
   back; in 7 also powered up and +0x2a4 0. A normal end powers up twice
   (the run's, then this one on the pop).
+
+- **A second refit** (FIX (bug), behind `fixed`; 2026-11-29). The exe's
+  0x4ea260 pushes another repair behaviour whatever the pilot is doing,
+  and the dock takes it whenever the bases drive and are not busy, the
+  close after his repair included. The new state's phases 1-5 walk and
+  never power up, so a pilot given it while down on the dock stays down
+  for good, the first state suspended under it at phase 7. FOLLOW (its
+  stop, 0x4ea4e0) unwinds only to the top unmarked order, the new one, and
+  pushes the follow over the old state. With the bases staying after a
+  repair, each further order repairs him again. The port answers a refit
+  to a pilot whose current order is a repair state with 1 and nothing
+  pushed, the dock asked for him again (0x47a780): a new MFB call since
+  his first order makes the player its requester, and the contact would
+  wait for the player. Test `mission_c4m1_alan_powers_up_after_the_field_bases_headless`
+  (c4m1, Alan: a second refit at deploy, repair and close, and FOLLOW at
+  the repair; the exe's path on c2m1 with Dominic, where c4m1's bases jam
+  without W8: the close's order taken and the mate down for good).
+- **The player on the dock point** (2026-11-29, a play report on c4m1).
+  The walk's steering (0x4ceb50) pushes the carrot back to 30 m (kKeepNear)
+  short of any contact ahead of the pilot within 10 m of his line
+  (0x4ce780..0x4ce9f0, the same for every walking AI). Phases 3-5 end only
+  when the carrot reaches the dock point, and they have no timeout, so with
+  the player standing on the point (just repaired there and calling the
+  bases again, M M picks the point nearest him) the mate stands about 29 m
+  out, powered up, in phase 4, for as long as the player stays; he walks in
+  once the point clears. Kept as the exe's. Ours, under SMALL FIXES
+  (`upgrades/lance/repair_wait`): held 5 s in phases 3-5 (less than 2 m of
+  progress) with the player within 30 m of the point, the HUD's message line
+  says "<name>: waiting for the field base point to clear", once per repair
+  order. Test `mission_c4m1_lancemate_waits_for_the_field_base_point_to_clear_headless`
+  (on the point, said once; the exe's path on c2m1, the same wait and
+  nothing said; 30 m off, taken in; a new call between two F10s, the second
+  taking him in once the player steps off).
 
 The repair itself is the dock's (Mech::repair at the repair state's end):
 the lancemate is repaired as the player would be, from the player's store.
@@ -1336,6 +1369,7 @@ turn); on its node (0x4a6230: 0x4d6c90, zEntity's list 0x5a7f50), the setup.
 | `IS_IDLE` | +0x27c |
 | `SOUNDS` / `FIRE` | the fire sound (0x56f6f0) |
 | `LIMITS` / `YAW` | degrees (default -360, 360) into +0x204 / +0x208 radians and the limits rebuilt with them |
+| `LIMITS` / `PITCH` | not read by the exe; ours (BT-67, below): degrees (default -90, 90), the limits rebuilt with them as the pitch |
 | `BBOX` | the healthy node's box collision flag (0x4eb750; 1 without it) |
 | `WEAPON` | `NAME` (one name: zWeapon's definition 0x581ed0), `AMMO`, `DETECTION_RANGE` (else the weapon's +0x1c), `FIRE_LIMITS` (two values' bits: a burst's length and the pause after it), `FIRE_RATE` |
 | `AMS_RANGE` | an AMS (0x4b3ab0: range, period 0, 100 rounds), +0x138 set |
@@ -1365,6 +1399,27 @@ vtable 0x5c8310); under pi 0x4a4580, under 2 pi 0x4a4800 (both over
 TurretLimits). A new kind is built over the old one in place (the old one's
 destructor runs, nothing is freed). Only triturret has a yaw (-30..30:
 narrow). Their within / clamp are the aim's (4c2).
+
+**PITCH, ours (BT-67).** The exe gives every turret the pitch -1.570796..1.570796 (0x4a5f46, and again in YAW's
+path, the pushes at 0x4a67c5 / 0x4a67d0) and reads no key for it. `LIMITS` / `PITCH` low high, in degrees, sets
+it, read as YAW is (0x4a674a..0x4a67d5): 0x5569e0 finds `LIMITS` in the definition (fastcall: ECX the node, EDX the
+key; the item after it, nested lists searched depth first, capitals exact), 0x5570d0 reads two numbers from the key
+inside it (fastcall, the out array on the stack, `ret 4`; false without two items; an item that isn't a number
+keeps its default, here -90 / 90), each times the double [0x5c8860] (0.01745329251994) and rounded to a float,
+then 0x4a4b30 on +0x20c (thiscall; pitch low, pitch high, yaw low, yaw high; `ret 0x10`) with the yaw the setup
+left at +0x204 / +0x208 (YAW's, else the constructor's -2 pi..2 pi). Without the key nothing changes. The limits'
+within compares the direction's y with the two sines, so a target outside is refused as any other: the turret
+keeps its facing and holds fire. An angle past -90 or 90 folds back (its sine), and a low above the high refuses
+every direction. Two routes read it, so one `aiTurrets.zrd` behaves the same in both:
+
+- **The original:** the weapons patch's stand-in IFORCE2.dll (tools/weapon-patch/proxy) redirects the
+  constructor's call to the setup (`4a5fa1: e8 ca 02 00 00`, thiscall, `ret 8` at 0x4a6bd4, its only caller) to
+  its own: the setup, then PITCH as above through the exe's own functions. It checks 30 bytes and dwords first
+  (the call, the setup's exception handler push and `ret 8`, YAW's keys, offsets and call, the reader's and the
+  limits' entries and returns, the double) and leaves the turrets alone on any other exe.
+- **This rebuild:** `upgrades::turret_pitch` (src/upgrades/mods/turret_pitch.cpp) after YAW in `Turret::setup`,
+  behind TURRET PITCH (`zfix::turret_pitch_on()`: mw3.cfg `turretpitch=1`, `--turret-pitch`; off by default and on
+  the probes' path). `upgrade_turret_pitch_sets_the_limits` (mw3tests); the stand-in's in test_proxy.py.
 
 **Damage and death.** The callback 0x4a7940 hands a hit to 0x4a7530: the
 health fraction loses damage / HEALTH, the attacker's object (0x581e40,
@@ -1455,7 +1510,7 @@ the kill count (+0x3fc) (4c3).
    FIRE_RATE.
 9. A beam on without the aim: stopped (0x581400).
 
-**The pick** 0x4a70d0 (FIX (B), Owen 2026-10-24, behind `per_second`: the
+**The pick** 0x4a70d0 (FIX (B), 2026-10-24, behind `per_second`: the
 turn by game time, below): a turret without an AMS looks only on the frames
 whose number (zClass's [0x72f338]) over the turrets made ([0x609a48])
 leaves its id: one turret a frame, each in turn. Then the turn count
@@ -1512,7 +1567,22 @@ the two sines; NaN passes), then by kind: Fixed 0x4a4330, its heading's
 across part squared under 1e-5 of the flat length squared (along the one
 heading, forward or back); Narrow 0x4a45b0, on the inner side of both edges;
 Wide 0x4a4830, of either; Full 0x4a4180, the pitch alone. Unordered edge
-tests fail. Nothing in the turret asks their clamp (vt+0x04).
+tests fail. Nothing in the release asks their clamp (vt+0x04).
+
+**The turn limits' clamp** (vt+0x04; ported for preservation 2026-11-14, `TurnLimits::clamp`, not wired in):
+within, the direction itself and true; else a direction put back and false. Unordered compares count as past.
+- Fixed 0x4a43c0: past the pitch, the one heading (lo_edge's (z, -x)) scaled to the passed limit's cosine with
+  its sine as y. Within the pitch and along the heading, itself; across it, the heading with the direction's own
+  pitch (0x4a3fe0: the cosine sqrt(1 - y y) from its sine).
+- Narrow 0x4a4660 and Wide 0x4a4830's 0x4a48e0: a direction within the pitch comes back as it is, true only when
+  its heading is inside too (quirk: a heading outside is not put back). One past the pitch keeps its heading when
+  inside, else takes an edge's heading (Narrow: the low edge when it is the further out, Wide the reverse), and
+  comes back level: the sine and cosine stay 0x4a3fb0's 0 and 1 (quirk: nothing sets them from the limit).
+- Full: the vehicles' 0x4a41b0 (The gun's aim).
+Each scales by cos / hypot(x, y) where the heading's length is hypot(x, z), reading `out`'s y before it is
+written; FIX (bug), behind `small_fixes` as 0x4a41b0's. `test_turn_clamp.py` against the exe: 20,000 clamps over
+the four kinds (records as 0x4a4b30 makes them and random ones, NaNs, directions on the limits and edges), within
+4 ulps; with the fix on, a Fixed clamp past the pitch lands on the limit at the heading; 6 of 6 breaks.
 
 **The lead's three questions** (2026-10-24):
 
@@ -1597,7 +1667,7 @@ total, the turrets' and the AMS's) was never copied into the weapons' world
 in the program, so the AMS's period never passed and a turret never took a
 turn; `sync_frame_step` copies it each frame with the step.
 
-**The turn by game time** (FIX (B), Owen 2026-10-24, behind `per_second`):
+**The turn by game time** (FIX (B), 2026-10-24, behind `per_second`):
 the pick's turn comes on game time in 1/30 s steps instead of frames: a
 turret's turn is the step whose number over the turrets made leaves its id,
 at most one a frame (`turn_due`), so with N turrets each looks every N/30 s
@@ -1610,6 +1680,82 @@ twice as many at 60.
 list; with the player walked up to tur_srm08 it is sensed, picks, targets
 the player and fires; killed outright (vt+0x70) it shuts down and the
 player's kills of buildings go 0 to 1 (200 points).
+
+## Turrets on a building (BT-165, 2026-12-21)
+
+The weapons page's "make a building shoot" (`edit_gamez.py turret`, `web/gamez-edit.js` `makeTurrets`) puts invisible
+guns on a building such as c1's `rbunk01` or c1m4's `lastower01` (call it T). Traced in the exe, which is what players
+with the original and the weapons patch run.
+
+**The shape.** Per gun, T gets one more child, last: `T_tk` (an Object3d at the gun's place, no model), under it
+`healthy`, `turret`, `gun` and `firepoint` (no models; the firepoint 0.3 m in front of the gun, or out to
+the wall plus 0.5 m for a gun at the middle of the top). `T_tk` alone has a box (below). The `aiTurrets.zrd` entry is
+`T_tk (PARTS (turret gun firepoint) WEAPON (...) LIMITS (YAW (lo hi)) DEACTIVATE (T healthy))`, with no HEALTH and no
+DESTROY_ANIM. T keeps its own health, destroy animation and targets.zrd entry; anim.zbd and the partitions are not
+touched.
+
+- **Found and made.** 0x4a76b0 walks list 6 by the entry's name as a prefix and needs the node's `healthy` (0x4f9d60)
+  active; `T_tk` matches only its own entry (the page refuses a name that starts another, and stops at 9 guns, as
+  `T_t1` would start `T_t10`).
+- **Why last.** 0x4eb0d0 searches preorder, first child to last; the game's lookups from T (its `healthy` for the
+  turret load of T itself and DEACTIVATE, its `target` and `centroid` for zEntity3d 0x5a8390) find T's own parts
+  before reaching the guns. 0x4f9d60 runs last to first but is only called from the turret's own node.
+- **DEACTIVATE.** 0x4a63d1 finds T by name (0x4f7fe0), then `healthy` under it with 0x4eb0d0, into +0xf8. The frame
+  (0x4a6be0) reads the turret's own `healthy` (0x4a6c3a), its node (0x4a6c48) and +0xf8 (0x4a6c52..0x4a6c60); any one
+  inactive goes to 0x4a70b3, `push 0; call 0x4a7620`: a shutdown, not a destruction (no animation, no kill credit
+  from it). So when T's destroy animation turns its `healthy` off, the guns go quiet.
+- **Can't be shot.** With no DESTROY_ANIM and no GENERIC_DESTROY_ANIM, the setup only reports (0x49bfd0, empty in
+  release) and installs no hit handler; with no model nothing is drawn or hit.
+- **The tower crash** (a modder's earlier hand-made try): the aim 0x4a71c0 reads `[esi+0x120]+0x24` (the gun's
+  matrix) at 0x4a71cb with no null check. +0x120 is set only when PARTS gave a gun (0x4a6969..0x4a6978), so a turret
+  without one crashes at its first aim, once the pick finds a target within DETECTION_RANGE (the weapon's range by
+  default). The port returns instead (FIX (bug)). The page always makes the gun.
+- **Line of sight.** 0x4d5980 casts from the turret's centroid (+0x14) to the target's and clears the flag only on
+  the two entities' own nodes: the building's walls block it. So the gun sits at the slit, outside the wall, or at the
+  top.
+- **Markers.** zEntity3d's set-node (0x5a8390) makes `centroid` and `target` under `T_tk` when missing (0x4fb740,
+  0x4eb300), from the free node slots at load: the chain must not run into the new nodes (docs/gamez.md, Adding
+  nodes). The page's wasm writer sets the head and the last free slot's link itself; `edit_gamez.py` relinks them in
+  the JSON for rezbd.
+- **Zones.** The turret's zone record (+0x64) comes from where it is placed (0x5a80f0), not the node's zone id; the
+  new nodes take T's.
+- **The box, and the markers' heights** (2026-12-22). The setup reads the node's box (0x4a6b08 -> 0x4ebd50, 0 only with
+  flag 0x100) and puts `centroid` 0.5 ([0x5c8870]) and `target`, the marker missiles home on, 0.65 ([0x5c8874]) of its
+  y extent above the node; without one it takes height 8 and width 4, so a gun's marker sat 5.2 m above it and
+  missiles flew over the bunkers. The AiTarget's height (+0x68) is `TURRET_HEIGHT`, else the larger of the y and x
+  extents x 1.15 ([0x5c8878]). `T_tk`'s box is x -4..4, y 0..h, z 0: h = (marker - gun) / 0.65, and the width 8 keeps
+  the height 9.2 for any h up to 8 (never 0).
+  - A node box alone does not last. Adding the markers links two children to `T_tk` (0x4eba90 sets +0x2c bit 2), and
+    the pending updates run before the box is read (0x4a6ad7 -> 0x4f7e50 -> 0x4eca00 -> 0x4ecf70, then 0x4ecc00).
+    0x4ecc00 rebuilds the node box from the model box (flag 0x200, +0x8c) and the children's (0x400, +0xa4), and with
+    neither clears 0x100 (0x4ecf5c). So `T_tk` has `bbox_node` and `bbox_model` with `model_bbox` the same box, and no
+    model. The other readers of 0x200 either want a model first (0x50ea6f, 0x50ef8d) or only read the box (0x506138).
+  - `bbox_model` is cleared by `node_set_model` (0x4eb370), which the destructible buildings' reset runs on every
+    node of a building (0x500760 -> 0x4ff730). The markers were placed at the setup and stay.
+  - **The building's own box.** With a box, `T_tk`'s update marks T (0x4ecc00's parents), and T's box is rebuilt from
+    its children's, the gun's included (0x4ecf70), and T refiled in its world cell. The bunkers' guns lie inside their
+    box. The tower's lift stands 0.77 m above its 56 m. A raised marker may grow T's box upward.
+  - **Hit tests and culling.** The segment, ground and point queries test a node's box before its children and model
+    (0x4f1470, 0x4f1350, 0x4f12e0); `T_tk` and its children have no model and not `intersect_bbox`, so nothing new is
+    hit. The renderer now culls `T_tk` by its sphere instead of skipping it; there is nothing to draw either way.
+  - **Line of sight from and to the gun** is cast at the centroid (0x4d5980), both ways. A slit's gun is outside the
+    wall, so h = 0: it sees and is seen from the gun's own height, over its own front faces (hills between hide it
+    where the old centroid, 4 m above the roof, saw over them). On the tower h = 0 puts the centroid level with the
+    arm's top, and nothing on the ground sees it (a probe in this rebuild, a mech at 24 places 40 to 180 m out: seen
+    from none, though the gun still saw out), so a gun at a place given has its marker 0.5 m up (seen from 21 of 24, as
+    without a box). A gun at the middle of a roof keeps no box (marker 5.2 m up, seen from 21): on c1's bunkers a
+    marker at the roof's height left it seen from 7 of 24, 1 m above it from 15.
+- **YAW.** In the node's frame, the direction for yaw psi is (-sin psi, 0, -cos psi): 0 is -z, -90 is +x. The limits'
+  edges (0x4a4b30) are sines and cosines, so a range across 180 (150 to 210) works.
+
+The bunker's slits are painted, not cut: model 115 is a hexagon with walls 10.75 m from the middle; the three faces
+textured `bunkr02.tif` (facing yaw 180, -60 and 60) have a dark band at about 3.4 m, the other three (`bunkr01.tif`)
+are sloped armor. The tower (model 898) leans its arm over -z to a tip 56 m up at (0, -8.3).
+
+Checked by `mission_c1_bunker_turrets_headless` (`tools/weapon-patch/test_turret_load.py`): the rebuild loads c1m1
+with the bunkers' guns, each a turret with its parts, its own centroid and target at the gun's height, seen by the
+player's mech, DEACTIVATE on its bunker's healthy,
+the bunkers' own parts found first, no live node in the free chain, and a bunker's guns quiet once its healthy is off.
 
 ## The stealth object and BASIC mode (2026-10-23; ported 2026-11-01, editor S1)
 
@@ -1624,7 +1770,13 @@ player's tick only while the view is on it.
 
 Ported (mech3/veh_stealth, editor.md S1): the object, its overlay (a zTwoD
 layer with the image "ret_off" and a readout of its movement mode, drawn
-while the view is on it) and its own controls (0x4a51b0, below). In the
+while the view is on it) and its own controls (0x4a51b0, below). Since S5
+(2026-11-14) also its HUD slot (vt+0xe0, 0x4a50b0: the overlay's update,
+run by 0x40fac0 while it is the view's target), the overlay's readout
+(0x4a56b0: developer lines 1 and 2, "STEALTH:  <node> using <mode>
+dynamics" and "POS x y z YAW degrees", hidden in the release; tested in
+test_debug_keys.py) and its command slot (vt+0xfc, 0x4a50e0; keybindings.md,
+The debug commands). In the
 program (app_vehicle.cpp, app_mission.cpp, app_mech.cpp), three places
 assumed nothing outlives a mission's vehicles and were made to keep it as
 the original does:
@@ -1705,7 +1857,7 @@ stealth object does when the view is on it, through its own frame 0x4a5050
 matrix; no path test as a basic vehicle's 0x4a1040 has), ported 2026-11-01
 (editor.md S4).
 
-## The basic vehicle's own controls (open; deferred 2026-11-01)
+## The basic vehicle's own controls (ported for preservation, 2026-11-14; not wired in)
 
 A vehicle made without AI controls makes its own (0x4ac860(0xa70), then
 0x4ae270; vtables 0x5c8c50, IControls 0x5c8b98): settings from the
@@ -1721,6 +1873,73 @@ t1m1..t1m4, every Instant Action map (c1..c4 ia1..ia3, t1ia1) and every
 multiplayer map (c1mp1..2, c2mp1..2, c3mp1..4, c4mp1..2, t1mp1, hosted
 alone): 48 missions, none. The line's break check (its condition
 inverted) names c1m1's four vehicles.
+
+**Part 1, ported for preservation (2026-11-14; not wired in).** `mech3/veh_basic_controls` holds the class
+over `VehicleControls` (`BasicControls`, 0xa70 bytes): its constructor 0x4ae270 (the base's, the net's
+number at +0xa04, then init), init 0x4ae3c0, setup 0x4ae6b0 and the answers vt+0x04 0x4ae340 (the mode
++0xa14), vt+0x08 0x4ae350 (the net node's +0x2c) and vt+0x1c 0x4ae6a0 (state 4), with IControls'
+vt+0x70 0x4ae690 (on a path: state 2, so the vehicle frame 0x4a1040 moves it only while it follows a record) and
+vt+0x64 0x4ae650 (a record let go: following that one, state 4 and no record) and vt+0x04 0x4ae5e0 (set_net, as pm's: a net
+handed over; stopped, with an owner and its node, and a version-105 net (its vt+0x38), its number (vt+0x18) kept and
+the base's init 0x4ac8a0 run again; no net at all is 0, FIX (A)), each behind a virtual-base adjustor (0x4aeaf0, 0x4aeae0, 0x4aea00; found by the S20
+sweep). Init, with the vehicle's
+node, runs the base's init. A positive net number that names a record (0x4022c0 over [0x5f4c4c]: the
+version-105 nets' records, a stand-in `Net105Record` until that group is ported) sets state 2. The mode comes
+from the record's kind (0, 2 or 3). The node is the record's net's element nearest the vehicle (0x4d51d0, then
+the element's vt+0x80). The vehicle's "healthy" node gets the box test on and flag 8 off. The ranges come from
+the record, each 0 (or a NaN, the fcomp's unordered) its default (activation 320^2, +0xa24 1500, +0xa1c 10,
+pursuit 68^2 / 70^2, the dwell 3, return 250^2), and the vehicle's +0xe0 is set to itself (its constructor
+zeroes it after). No record: state 4; no positive number leaves +0xa08 as it was. Setup keeps its third
+argument as the number, runs the base's setup, and with state 2 takes the definition's activation,
+pursuit_range (two values), not_pursuit_dwell and return_range for the record's zeros, putting the pursuit pair
+in order. `test_basic_controls.py` runs init, setup and the answers against the exe over 600 random cases
+(records with zeros, NaNs and values, each kind, no node, no record, no element, no "healthy", each key): call
+traces and fields equal. Breaks: a NaN taken as non-zero (83 differ), +0xa08 cleared (28), no swap (31), the
+dwell squared (25). The record and its nodes are dev 1's `ai::Net105` / `Net105Node` (mech3/zainet105, the v105 nets' group).
+
+**Part 2, the path follower (ported for preservation, 2026-11-14; not wired in).** The controls' frame (IControls
+vt+0x0c, 0x4ae850) runs 0x401050 when not destroyed, the player's mech ([0x60861c]+0x14) as the target; each mode
+runs on the vehicle (`BasicControls::follow`, `basic_*` in mech3/veh_basic_controls.cpp):
+- mode 0 (0x401100), along the links. The followed link is the node in hand's (+0xa0c) slot +0xa10. Blocked (the
+  last frame hit an object or wall, or a sweep 0x4a0910 to the place ahead by the velocity x 0.7143 hits one): on
+  to the next node, mode 4, turning to face the new link's node (+0x760, the heading +0x748). Else toward the link's
+  node: ahead, the throttle 1 - |cross| (at least 0.25) and the turn the cross; behind, once it was ahead (+0xa54),
+  on to the next node at once; else stopped, turning +-1. A submarine pitches by the height to the node (the
+  controls' +0x7ec, x 0.01745 less the pitch, x 5.7, through the input curve). Within 10, on to the next node.
+- on to the next node (0x401500): the link's node; a node made at run time left behind is freed (0x4024a0); at
+  one, link 0 (a kind-1 net's vehicle back in mode 2); else a link other than the one back (0x401620: one link the
+  first, two the first, else rand() % count, the next when it is the one back; the links are packed from slot 0).
+- after mode 0 and in mode 4 (the turn 0, back to mode 0 once the heading is reached): the engage (0x401940).
+  Armed, past the dwell (+0xa18), both centroids' matrices fresh, the centroids' places (+0x84 of their nodes' data)
+  within attack_rad with a clear line (0x4d5980): the pursuit (mode 1). The weapon's next shot now, a breadcrumb
+  toward the link's node, its place kept (+0xa34), +0x350, the dwell's end = now + attack_dwell. A clear line
+  refused: +0x350 off.
+- a breadcrumb (0x401ab0): 400 or more (squared) from the node in hand, a node made at the vehicle's place, its
+  link 0 the given node, its record measured (0x4023d0, width 10); the node in hand, link 0, the next one a second
+  on (+0xa40).
+- mode 1, the pursuit (0x401680): a breadcrumb (linked to the node in hand) when due; toward the target: ahead,
+  the throttle 1 past pursuit_far, -1 inside pursuit_near, else 0; behind, 0 and the turn +-1. A submarine pitches
+  (0.8 x the rise over the length) and banks (0.1 x the height) through the curve. The lock point is aimed at
+  (+0x6f0), then the fire check. The pursuit holds only while all of these are true: before the dwell's end, the
+  target active, within the return range of the kept place, and at 0.8 of full health. Otherwise it goes back to
+  the path (0x401bf0: a breadcrumb linked to the node in hand, mode 0), and the next engage waits not_pursuit_dwell.
+- mode 2 (a kind-1 net's, 0x401c30): standing, turning to face, the lock point; once engaged, every vehicle on the
+  +0xe0 ring still in mode 2 joins: mode 1, a breadcrumb, its dwell's end now + attack_dwell.
+- mode 3 (a kind-2 net's, 0x401e30): turning to face, the lock point, the fire check.
+- the fire check (0x401f50, the first weapon slot: +0x24 the next shot, +0x28 the interval, +0x2c / +0x30 the
+  range, squared). Not beaming, the target active, due, facing past 0.75 and within range: fire (+0x390), the next
+  shot an interval on. A beam weapon (def +0x6c bit 1) starts its beam (0x581230, ECX the beam, EDX the controls'
+  +0x14). A locking one (bit 15) locks (+0x65c, +0x664 the lock point, +0x668 the target's velocity). Beaming:
+  past the time, facing under 0.75, out of range or the target gone ends the fire.
+The exe reads through null in two places a working net never reaches: the fire check with no weapon (the port
+returns), and a link pick naming an empty slot when a node's links have a gap. The measure 0x4023d0 is also the v105
+nets' (`ai::net105_link_fill` defaults to `basic_link_fill`). `test_basic_follow.py`: 800 random scenes
+(each mode, run-time and loaded nodes, blocked or not, within 10, the submarine, armed or not, the target in and out
+of each range, active or not, a clear line or not, beam and locking weapons, rings of up to three) against the
+exe, the traces, every vehicle's controls' fields (the curve's two outputs within an ulp) and the made nodes
+equal; and 600 measures on their own. Breaks: no exclusion in the pick (8 differ), the pursuit's ranges swapped
+(7), the sweep ignored (the run fails), no half-width floor (124 of the measures), the way back's breadcrumb
+linked to the link's node (8).
 
 ## Why 2.1 waits for the AI (2026-10-21)
 
@@ -1896,7 +2115,7 @@ nose high. At 33 ms frames: c2m3's APCs reach 30 to 40 degrees and 20 to 25 m/s,
 exe's own suspension (0x4a1760 with its support step 0x4a2820) run in Unicorn on
 the port's dumped state, frame by frame through that launch (80 frames at 33 ms,
 150 at 6 ms with a roll of 84 degrees), gives the port's numbers exactly. So it is
-the original's, and stays (no change without Owen's word).
+the original's, and stays (no change without the word).
 
 **2. Short frames make it much worse.** A support on the ground takes its vertical
 speed from the ground's step over the frame, `(ground - y) / dt` (0x4a2820): the
@@ -1925,7 +2144,7 @@ What the fix leaves: c2m3 at short frames. Its vehicles still spend far longer p
 speeds lower than the original's; some other per-frame term keeps them tilted, not
 found. c1m1 and c1m2 match 33 ms.
 
-**A possible later fix (Owen chose the one-liner for now, 2026-11-04): the move at a
+**A possible later fix (the one-liner chosen for now, 2026-11-04): the move at a
 fixed 1/30 s with drawn-position blending.** Time accumulated per vehicle in
 `vehicle_frame`, the move (0x4a1240, the track step and suspension) run once per
 1/30 s of game time, the controls still per frame. Measured on a prototype, events

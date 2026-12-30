@@ -4,6 +4,7 @@
 #include "mech3/zai_attack.h"
 #include "mech3/zai_brain.h"
 #include "mech3/zai_steps.h"
+#include "upgrades/lance/repair_wait.h"
 
 // The AI's side of the field bases (docs/vehicles.md, The AI at the dock;
 // docs/ai.md 17.6): the refit order 0x004ea260 asks the dock for the pilot
@@ -37,6 +38,7 @@ class RepairState : public BehaviourState {
   RepairState(Order* o, const RepairBehaviour& b, const float* dock);  // 0x004d0a10
   NavWay nav;          // ours (W58): by the grid to the approach point
   float nav_turn = 0;
+  upgrades::RepairWait wait;  // ours (Small fixes): held on the walk in, said once
   ~RepairState() override;                                            // 0x004d0ba0
   bool may_break_in() const override { return false; }  // 0x004d72a0
   bool may_fire() const override { return false; }      // 0x004d7290

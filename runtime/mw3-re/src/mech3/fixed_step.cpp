@@ -2,12 +2,17 @@
 
 #include <algorithm>
 
+#include "gamez/zutil/zfix.h"
+
 namespace mech3 {
 
 namespace {
 bool g_enabled = true;
 }  // namespace
 
+// #1164: this rounding decides which drawn frame a step runs on, and so which
+// frame's input it samples. Counting the time more exactly (whole nanoseconds,
+// integer units) moves steps to other frames, which changes gameplay.
 int FixedStep::feed(double frame_seconds) {
   const double counted = std::clamp(frame_seconds, 0.0, kMaxFrameSeconds);
   pending_seconds_ += counted;
@@ -29,7 +34,10 @@ float FixedStep::alpha() const {
 void FixedStep::reset() { pending_seconds_ = 0; }
 
 bool fixed_step_enabled() { return g_enabled; }
-void set_fixed_step_enabled(bool on) { g_enabled = on; }
+void set_fixed_step_enabled(bool on) {
+  g_enabled = on;
+  zfix::core_critical_fixed_step() = on;  // ours (#766): keeps upstream's fixed clock off while this runs
+}
 
 FixedStep& mission_fixed_step() {
   static FixedStep step;

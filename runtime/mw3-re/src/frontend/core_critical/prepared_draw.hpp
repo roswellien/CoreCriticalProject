@@ -71,6 +71,11 @@ inline void apply_surface_material(mw34::vkscene::Draw &draw,
   draw.height_binding.reset();
   if (!enabled || !source.surface_material)
     return;
+  // Shine and relief need the camera's place, found by inverting the model's
+  // transform. A flattened object has no inverse, so it takes plain lighting
+  // (#1203).
+  if (mw34::sun::is_flattened(source.camera))
+    return;
   const auto &material = *source.surface_material;
   const auto eye = matrix_rows(
       mw34::donor::product(source.world, mw34::donor::inverse(source.camera)));

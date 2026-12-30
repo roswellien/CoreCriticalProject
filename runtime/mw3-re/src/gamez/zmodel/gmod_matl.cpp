@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <vector>
 
 #include "gamez/zerror/zerr.h"
+#include "gamez/zimage/zimg_texture.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zclass/cls_zbd.h"
 #include "gamez/zreader/zreader.h"
@@ -232,6 +234,19 @@ Material* material_find_texture(zimg::TextureEntry* t) {
 // material; every caller passes one.
 Material* material_copy(const Material& m) { return new_material(m); }
 
+// Mech3.exe 1.2 @ 0x005372c0 (the materials' half of the models' free, 0x00526920): every material freed as
+// material_free does one, so each animated material's cycle (its texture list, then itself) goes, then an empty
+// table. The port had replaced the table alone, and every cycle leaked on each mission's unload (MW1's playthrough).
+void materials_free() {
+  MaterialTable& t = g_table;
+  for (int32_t i = 0; i < t.capacity; ++i) {
+    Material& m = t.at(i);
+    if ((m.flags & 4) && m.cycle) std::free(m.cycle->textures), std::free(m.cycle);
+    m.cycle = nullptr;
+  }
+  t = MaterialTable{};
+}
+
 // Mech3.exe 1.2 @ 0x00537070: a material back on the free list: its cycle
 // freed, everything but the links cleared, then 0x10 (as the exe) and 0x20,
 // unlinked from the used list to the free list's front. The free head
@@ -286,6 +301,7 @@ int32_t materials_purge() {
 // Mech3.exe 1.2 @ 0x005363d0. FIX (A): owned blocks (MaterialTable); the
 // capacity is rounded up to whole blocks.
 int read_materials(std::FILE* f, zcls::ZbdReadContext* proof) {
+  read_bound().begin(f);  // FIX (A): each section's read starts its own bound (no file's state carries over)
   MaterialTable& t = g_table;
   int32_t size, count, free_head, used_head;
   if (proof) proof->span(f, 16);
@@ -303,6 +319,12 @@ int read_materials(std::FILE* f, zcls::ZbdReadContext* proof) {
   }
   t.capacity = size, t.count = count, t.free_head = free_head, t.used_head = used_head;
   if (size == 0) return 0;
+  // FIX (A) memory safety (zmod::ReadBound, docs/fixes.md): a table the file can't hold is not allocated.
+  if (size < 0 || !read_bound().fits(f, static_cast<uint64_t>(size) * 0x2c, "the material table")) {
+    t.capacity = 0;
+    zerr::report(0x200, kFile, 0, "Error reading GameZ Material buffer data.");
+    return -1;
+  }
   const int blocks = (size + kBlock - 1) / kBlock;
   if (proof && proof->strict()) proof->allocate(std::uint64_t(blocks) * kBlock * sizeof(Material));
   // FIX (A), the owned blocks' other half: the exe reads over the blocks it has (0x0063fbc8, never freed here),
@@ -380,6 +402,13 @@ int read_materials(std::FILE* f, zcls::ZbdReadContext* proof) {
                         "invalid material cycle count");
         proof->span(f, std::uint64_t(c->texture_count) * 4);
         proof->allocate(std::uint64_t(c->texture_count) * sizeof(void*));
+      }
+      if (!read_bound().fits(f, uint64_t{c->texture_count} * 4, "a material's texture cycle")) {  // FIX (A)
+        // A strict proof's context already owns `c` (own_malloc) and frees it; freeing here too would double free.
+        if (!(proof && proof->strict())) std::free(c);
+        m.flags &= ~4;  // no cycle: nothing may take this one's
+        zerr::report(0x200, kFile, 0x3c0, "Error reading GameZ Material cycle texture data.");
+        return -1;
       }
       c->textures = static_cast<zimg::TextureEntry**>(std::malloc(c->texture_count * sizeof(void*)));
       if (proof && (c->texture_count || c->textures)) proof->own_malloc(c->textures);
@@ -496,6 +525,85 @@ int32_t material_sweep(int32_t step) {
   }
   g_sweep = 0;
   return freed;
+}
+
+// The world's writers (WriteZBD's; ported for preservation, docs/gamez.md, Writing a world back).
+
+// Mech3.exe 1.2 @ 0x00535ff0 (ECX m): its index in the table, -1 for none or one outside it; it is marked
+// referenced (flag 0x10) either way.
+int32_t material_index(Material* m) {
+  if (!m) return -1;
+  m->flags |= 0x10;
+  return g_table.index_of(m);
+}
+
+// Mech3.exe 1.2 @ 0x005360c0 (ECX file): the table's four numbers, every block whole (a textured material's
+// texture as its row), then each used material's cycle (0x1c bytes, then its textures' rows) in the used list's
+// order. The capacity, 0 when a block or a cycle could not be written (reported). The exe writes a cycled
+// material's +0x24 and a cycle's +0x18 as its pointers, which the reader replaces; the file's value and 0 here.
+int write_materials(std::FILE* f) {
+  MaterialTable& t = g_table;
+  const struct {
+    const int32_t* v;
+    int line;
+  } head[] = {{&t.capacity, 0x277}, {&t.count, 0x284}, {&t.free_head, 0x291}, {&t.used_head, 0x29e}};
+  for (const auto& h : head)
+    if (std::fwrite(h.v, 4, 1, f) != 1) zerr::report(0x200, kFile, h.line, "Error writing material buffer.");
+  int32_t result = kBlock;
+  std::vector<uint8_t> raw(static_cast<size_t>(kBlock) * 0x2c);
+  for (size_t b = 0; b < t.blocks.size(); ++b) {
+    for (int32_t i = 0; i < kBlock; ++i) {
+      const Material& m = t.blocks[b][i];
+      uint8_t* r = raw.data() + i * 0x2c;
+      r[0] = m.alpha, r[1] = m.flags;
+      std::memcpy(r + 2, &m.rgb, 2);
+      std::memcpy(r + 4, &m.r, 4), std::memcpy(r + 8, &m.g, 4), std::memcpy(r + 0xc, &m.b, 4);
+      const uint32_t tex = (m.flags & 1) ? static_cast<uint32_t>(zimg::texture_index(m.texture)) : m.texture_index;
+      std::memcpy(r + 0x10, &tex, 4);
+      std::memcpy(r + 0x14, m.unk_14, 12);
+      std::memcpy(r + 0x20, &m.soil, 4);
+      std::memcpy(r + 0x24, &m.file_cycle, 4);
+      std::memcpy(r + 0x28, &m.prev, 2), std::memcpy(r + 0x2a, &m.next, 2);
+    }
+    if (std::fwrite(raw.data(), raw.size(), 1, f) != 1) {
+      zerr::report(0x200, kFile, 0x2c1, "Error writing material buffer.");
+      result = 0;
+    }
+  }
+  for (int32_t i = t.used_head; i >= 0; i = t.at(i).next) {
+    const Material& m = t.at(i);
+    if (!(m.flags & 4)) continue;
+    const Cycle* c = m.cycle;
+    uint8_t cr[0x1c] = {};
+    std::memcpy(cr, &c->looping, 4), std::memcpy(cr + 4, &c->frame, 4), std::memcpy(cr + 8, &c->index, 4);
+    std::memcpy(cr + 0xc, &c->speed, 4), std::memcpy(cr + 0x10, &c->texture_count, 4), std::memcpy(cr + 0x14, &c->added, 4);
+    if (std::fwrite(cr, sizeof cr, 1, f) != 1) {
+      zerr::report(0x200, kFile, 0x2d8, "Error writing material buffer.");
+      return 0;
+    }
+    std::vector<int32_t> rows(c->texture_count);
+    for (uint32_t k = 0; k < c->texture_count; ++k) rows[k] = zimg::texture_index(c->textures[k]);
+    // A cycle of no textures fails here as in the exe: its fwrite of 0 bytes returns 0 (MSVC's).
+    if (rows.empty() || std::fwrite(rows.data(), rows.size() * 4, 1, f) != 1) {
+      zerr::report(0x200, kFile, 0x2f5, "Error writing material buffer.");
+      return 0;
+    }
+  }
+  return result;
+}
+
+int32_t material_set_flag2(Material* m, int32_t on) {
+  if (!m) return 0;
+  m->flags = static_cast<uint8_t>((m->flags & ~2u) | ((on & 1) << 1));  // bit 9 of the exe's word at +0
+  return 1;
+}
+
+void material_unload(Material* m, void (*free_image)(void*)) {
+  if (!m || !(m->flags & 1) || !(m->flags & 2)) return;
+  zimg::chain_unload(m->texture, free_image);
+  if (!m->cycle) return;
+  for (uint32_t i = 0; static_cast<int32_t>(i) < static_cast<int32_t>(m->cycle->texture_count); ++i)
+    zimg::chain_unload(m->cycle->textures[i], free_image);
 }
 
 }  // namespace zmod

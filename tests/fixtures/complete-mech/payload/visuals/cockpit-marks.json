@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "glass": [
+    "bastion_cpit_glass"
+  ],
+  "screens": [
+    {
+      "slot": 0,
+      "material": "bastion_cpit_screen0"
+    }
+  ]
+}

@@ -17,6 +17,33 @@ cmake -S . -B build -G Ninja && cmake --build build
 ./build/mw3sdltests       # the SDL front end's tests
 ```
 
+### The test ledger
+
+A test that passed is not run again on the same code (2026-11-27).
+`tools/test_ledger.py run build/mw3sdltests --tests a,b --programs mw3,mw3launcher`
+builds nothing. It fingerprints the code the test binary and the programs it starts are made from:
+- every source, header and library Ninja lists for them;
+- the files CMake writes into the build folder while configuring (games.json built in as text, the kit's
+  embedded assets), which no build step makes; Windows' version resources stay out;
+- the build commands, without the version define;
+- the compiler's version.
+It skips each named test that already passed on that fingerprint, runs the rest in one process (`MW3_TEST`,
+under `tests/differential/run_capped.py`), and adds each `ok` or `FAIL` to the ledger. Without `--tests` it covers
+all of the binary's tests. `status` shows what passed on the current code. `--force` runs them anyway; it needs
+`--reason "..."`, and its lines are marked forced with that reason. A run without `--tests` (a whole
+binary), or one the ledger estimates at 30 minutes or more from each test's last recorded time, is refused unless
+it has a `--reason` too; the reason goes on its lines, and every line records the test's time (`secs`). The ledger is `$MW3_TEST_LEDGER`, else the machine's shared one (`KEEP_LEDGER` in the
+script), else `test-ledger.jsonl` in the build folder. The data the tests read is in the fingerprint too: every file
+under `assets/`, always, and under each `--data` path. The game install (`game/`) is not. It reads Ninja builds
+only, and covers the test binaries that take `MW3_TEST`, not the tests ctest runs as CMake scripts.
+`tools/test_ledger.py selftest` checks the tool itself.
+
+macOS can leave a crashed process stuck exiting (`ps` state `E`), where no signal ends it and only a reboot clears it.
+The runner waits 10 seconds for a test it killed, then prints its pid and "stuck exiting, needs a reboot" and ends with
+the same code (124 time, 125 memory, 130 interrupted); the ledger stops reading there, as the stuck process still holds
+its output. `python3 tests/differential/test_run_capped.py` checks this with a stand-in child, and the ledger's
+self-test with a stand-in runner.
+
 Per platform: [windows.md](windows.md), [macos.md](macos.md),
 [linux.md](linux.md). Cutting a release: [release.md](release.md).
 

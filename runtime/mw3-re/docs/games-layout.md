@@ -1,6 +1,6 @@
 # How the rebuild is organised: MW3, Pirate's Moon and the launcher
 
-Decided with Owen, 2026-10-31. (The original exe's own structure is
+Decided 2026-10-31. (The original exe's own structure is
 `architecture.md`; this page is about the rebuild.)
 
 ## Three programs, one package
@@ -42,16 +42,30 @@ own MW3 or PM files) and keeps its own settings and saves.
   (`MW3_EXE=pm` runs a test against PM's exe), so a PM change cannot break
   MW3's suite unseen.
 
-## One repo, and when PM arrives
+## Which branch builds what (2026-11-04, replacing the shared-engine plan)
 
-- Until MW3 is tagged `v1.0` (`release.md`, "MW3 v1.0"), `main` is MW3
-  only and PM work stays on the branch `mac5/pm`.
-- Before `v1.0` the launcher moves into its own program, so MW3's final
-  layout is this one from the start. Done 2026-11-01: `mw3launcher`
-  (launcher.md, The two programs); `mw3pm`'s entry is greyed until it sits beside
-  the launcher (launcher.md, Pirate's Moon).
-- After `v1.0`, `mac5/pm` merges into `main` (after the full MW3
-  differential set passes on it, `pm-map.md`), and both games live on
-  `main` from then on. One branch per game would mean merging every
-  engine fix across by hand forever; one repo with separate folders and
-  targets keeps them apart without that.
+PM lives on the branch `pm`, which never merges into `main`: a complete copy
+of the game with PM's changes in place, as the original's `branchep1` was.
+
+| Branch | Builds | Released from |
+|---|---|---|
+| `main` | `mw3`, the launcher (`mw3launcher`), MW3's tests | a tag on `main` (`v1.x.y`) |
+| `pm` | `mw3pm`, PM's tests (`mw3pmtests`, `mw3pmsdltests`, `pmprobe`), `zipkit` | a tag on `pm` (`pm-v1.x.y`) |
+| `mw1` | `mw1` (MechWarrior 1 Remake, in `mw1/`), `mw1tests`; PM's engine with it | a ref on `mw1`, in the combined package |
+
+- The combined package (launcher, `mw3`, `mw3pm`, `mw1`) takes the launcher and
+  `mw3` from a tag on `main`, `mw3pm` from a tag on `pm` and `mw1` from `mw1`
+  (`release.md`, The combined package). The launcher
+  knows every game and starts each by its path; the games know nothing of
+  each other.
+- Fixes cross by git. MW3's fixes merge from `main` into `pm`. A bug found on
+  `pm` that MW3 also has is cherry-picked or redone on `main`. PM's
+  improvements never reach `main`.
+- MW3's targets stay in `pm`'s CMakeLists behind `-DMW3_BUILD_MW3` (OFF), so
+  `main`'s merges into `pm` stay clean and a shared-code change on `pm` can
+  be checked against MW3's tests (`pm-tests.md`, MW3's tests built from
+  `pm`). Nothing is built or released from them.
+- MechWarrior 1 Remake (2026-11-17: into mw3-re as the branch
+  `mw1`, public, packaged with the other two) takes PM's engine by merging
+  `pm` into `mw1`, and never merges back. Its launcher entry is `main`'s
+  launcher's (`launcher.md`, MechWarrior 1).

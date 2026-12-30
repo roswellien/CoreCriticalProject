@@ -52,6 +52,7 @@ class CampaignChain {
   ChainOptions o_;
   bool done_ = false;
   int wins_ = 0, shots_ = 0, frames_in_state_ = 0, core_frames_ = 0;
+  float state_since_s_ = 0;  // the game clock's total when the state began (the stuck limit's time)
   // Ours (#787): the movie playing now, timed for the wall-clock stuck check;
   // movie frames are not counted, so a stalled movie needs its own limit.
   std::chrono::steady_clock::time_point movie_since_{};

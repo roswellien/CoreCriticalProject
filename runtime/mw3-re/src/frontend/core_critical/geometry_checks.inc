@@ -1,4 +1,6 @@
+#include "prepared_models.hpp"
 #include "renderer/geometry/reference.hpp"
+#include "command_capture.h"
 
 std::array<float, 3> reference_haze_color(const mw34::sun::Settings &settings,
                                          const std::array<float, 3> &view) {
@@ -188,8 +190,22 @@ void check_radial_world_visibility() {
     enum class Sample {
         world, tinted, tinted_textured_diffuse_alpha, tinted_textured, sky, haze, crossing, layered, zoom
     };
-    std::vector<std::uint16_t> reference_color, reference_depth;
+    std::vector<std::uint16_t> reference_depth;
     unsigned reference_textured_coverage[2]{};
+    unsigned reference_cutout_boundary_length[2]{};
+    const auto interior_pixel = [](const std::vector<std::uint16_t> &depth, unsigned x, unsigned y) {
+        const bool drawn = depth[y * width + x] != 0;
+        // Clamp at the image border so a uniformly drawn surface still has interior there.
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                const unsigned neighbour_x = unsigned(std::clamp(int(x) + dx, 0, int(width) - 1));
+                const unsigned neighbour_y = unsigned(std::clamp(int(y) + dy, 0, int(height) - 1));
+                if ((depth[neighbour_y * width + neighbour_x] != 0) != drawn)
+                    return false;
+            }
+        }
+        return true;
+    };
     struct Configuration {
         unsigned scale;
         bool explicit_output_size;
@@ -206,17 +222,38 @@ void check_radial_world_visibility() {
         config.world_scale_percent = scale;
         vk::Renderer renderer(vk::Renderer::ColorTarget::rgba8, {}, {1,1,1,false},
                               false, {}, false, config);
-        // These configurations cover coverage replay, which the game itself will no longer use.
-        if (scale < 100)
-            renderer.set_legacy_world_reconstruction_for_test(true);
+        unsigned angle_index = 0;
         auto sample = [&](float radius, float angle, Sample sample = Sample::world) {
             auto [scene, draw] = make_world_visibility_fixture();
             if (sample == Sample::zoom)
                 for (std::size_t i = 0; i < scene.color.size(); ++i)
                     scene.color[i] = i % width < width/2 ? 0x07e0 : 0x001f;
-            // Start with a resident backdrop. A subsequent opaque batch
-            // exercises the actual high-resolution coverage replay at 75%.
-            renderer.render(scene, true, false);
+            const auto world_phase_promotions = renderer.world_phase_promotions;
+            const auto other_promotions = renderer.other_promotions;
+            if (scale == 100) {
+                renderer.render(scene, true, false);
+            } else {
+                renderer.begin_gameplay_world();
+                // A leading full clear admits the scene to the reduced world target.
+                const vk::Clear full_clear{3, {0, 0, 1, 1}, 0, {{{0, 0}, {width, height}}}};
+                if (sample == Sample::zoom) {
+                    auto main_world = make_world_visibility_fixture().first;
+                    main_world.clears.push_back(full_clear);
+                    main_world.order.push_back({true, 0});
+                    // Colour-only halves leave depth zero outside the later zoom scissor.
+                    main_world.clears.push_back({1, {0, 1, 0, 1}, 0,
+                                                 {{{0, 0}, {width/2, height}}}});
+                    main_world.order.push_back({true, 1});
+                    main_world.clears.push_back({1, {0, 0, 1, 1}, 0,
+                                                 {{{int(width/2), 0}, {width/2, height}}}});
+                    main_world.order.push_back({true, 2});
+                    renderer.render(main_world, false, false);
+                    // A colour clear here would prevent copying the resident zoom backdrop.
+                } else {
+                    scene.clears.push_back(full_clear);
+                    scene.order.push_back({true, 0});
+                }
+            }
             if (sample == Sample::tinted || sample == Sample::tinted_textured_diffuse_alpha ||
                 sample == Sample::tinted_textured) {
                 draw.push.mode[0] |= 128U | 32U;
@@ -225,7 +262,7 @@ void check_radial_world_visibility() {
                 draw.push.mode[1] = 0x0000ffU;
                 // As a float this is about 0.5, a normal tint weight. As an alpha
                 // operation it is SUBTRACT (10) of diffuse from diffuse: alpha 0
-                // discards every pixel, so a replay misreading mode.z covers nothing.
+                // discards every pixel, so misreading mode.z covers nothing.
                 // Only flag 512 selects cutout alpha; other tinted draws use vertex alpha 0xff.
                 draw.push.mode[2] = 0x3f00000aU;
             }
@@ -287,21 +324,53 @@ void check_radial_world_visibility() {
             // Texture alpha must ignore diffuse alpha when flag 512 is set.
             append(false, depth, sample == Sample::tinted_textured ? 0x00ff0000 : 0xffff0000);
             renderer.render(scene, false, false);
+            if (scale < 100)
+                renderer.end_gameplay_world();
             renderer.fetch_resident(scene);
+            if (scale < 100)
+                require(renderer.world_phase_promotions == world_phase_promotions + 1 &&
+                            renderer.other_promotions == other_promotions,
+                        "Reduced sample did not promote exactly once at the gameplay-world boundary");
+            if (sample == Sample::zoom) {
+                // These edges map to whole internal pixels at 75%; nearest depth cannot
+                // move them. Check the entire mask before colour so shifts name this failure.
+                for (unsigned y = 0; y < height; ++y) {
+                    for (unsigned x = 0; x < width; ++x) {
+                        const bool inside = x >= width/4 && x < 3*width/4 &&
+                                            y >= height/4 && y < 3*height/4;
+                        require((scene.depth[y * width + x] != 0) == inside,
+                                "Zoom depth edges moved from their exact scissor");
+                    }
+                }
+            }
             unsigned drawn = 0;
             for (std::size_t i = 0; i < scene.depth.size(); ++i) {
+                const unsigned pixel_x = unsigned(i % width), pixel_y = unsigned(i / width);
                 if (sample == Sample::zoom) {
-                    const unsigned x = unsigned(i % width), y = unsigned(i / width);
+                    const unsigned x = pixel_x, y = pixel_y;
                     const bool inside = x >= width/4 && x < 3*width/4 && y >= height/4 && y < 3*height/4;
+                    drawn += scene.depth[i] != 0;
+                    // Linear colour filtering can mix the two sides within one output pixel
+                    // of a scissor edge or the green/blue seam, unlike nearest depth.
+                    const bool vertical_edge = y >= height/4 - 1 && y <= 3*height/4 + 1 &&
+                        (std::abs(float(x) - width/4) <= 1.f ||
+                         std::abs(float(x) - 3*width/4) <= 1.f);
+                    const bool horizontal_edge = x >= width/4 - 1 && x <= 3*width/4 + 1 &&
+                        (std::abs(float(y) - height/4) <= 1.f ||
+                         std::abs(float(y) - 3*height/4) <= 1.f);
+                    const bool colour_edge = vertical_edge || horizontal_edge ||
+                        std::abs(float(x) - width/2) <= 1.f;
+                    if (scale < 100 && (colour_edge || !interior_pixel(scene.depth, x, y)))
+                        continue;
                     const auto color = scene.color[i];
                     if (inside) {
-                        ++drawn;
-                        require(scene.depth[i] && ((color >> 11) == 3 || (color >> 11) == 4) &&
+                        // At 1530 m the fade leaves about 12% red over the retained backdrop.
+                        require(((color >> 11) == 3 || (color >> 11) == 4) &&
                             (x < width/2 ? ((color >> 5) & 63) >= 54 && !(color & 31) :
                                            (color & 31) >= 27 && !(color & 0x07e0)),
                             "Zoom fade did not sample its retained scissor backdrop");
                     } else {
-                        require(!scene.depth[i] && color == (x < width/2 ? 0x07e0 : 0x001f),
+                        require(color == (x < width/2 ? 0x07e0 : 0x001f),
                                 "Zoom backdrop changed pixels outside its scissor");
                     }
                 } else if (sample == Sample::layered) {
@@ -313,40 +382,87 @@ void check_radial_world_visibility() {
                     const float remaining = 1.f - fade * fade * (3.f - 2.f * fade);
                     const bool green = i % width < width/2;
                     const auto color = scene.color[i];
-                    if (!(std::abs(int(color >> 11) - remaining * 31.f) <= 1.01f &&
-                            std::abs(int((color >> 5) & 63) - (green ? (1.f - remaining) * 63.f : 0.f)) <= 1.01f &&
-                            std::abs(int(color & 31) - (green ? 0.f : (1.f - remaining) * 31.f)) <= 1.01f)) {
-                        std::fprintf(stderr, "range fixture scale=%u pixel=%zu,%zu color=%x expected=%.3f depth=%u r=%.2f\n",
-                                     scale,i%width,i/width,color,remaining,scene.depth[i],r);
-                        require(false, "World sample did not fade continuously against its own sky pixel");
+                    // One internal pixel spans 4/3 output pixels at 75%; a two-pixel seam
+                    // band excludes colours for which neither sky half's fade formula applies.
+                    if (scale == 100 || std::abs(float(pixel_x) - width/2) > 2.f) {
+                        const std::array<float, 3> errors{
+                            std::abs(int(color >> 11) - remaining * 31.f),
+                            std::abs(int((color >> 5) & 63) - (green ? (1.f - remaining) * 63.f : 0.f)),
+                            std::abs(int(color & 31) - (green ? 0.f : (1.f - remaining) * 31.f))};
+                        // Internal RGBA8 rounding, linear promotion and RGB565 rounding
+                        // measured at most 0.7036 of a channel step at 75% on the RX 9070.
+                        // The 100% tolerance of 1.01 steps covers that with room for other GPUs.
+                        const float tolerance = 1.01f;
+                        for (unsigned channel = 0; channel < errors.size(); ++channel) {
+                            require(errors[channel] <= tolerance,
+                                    "World sample did not fade continuously against its own sky pixel");
+                        }
                     }
 
                     const auto foreground = scene.depth[(height / 2) * width + width / 2];
                     const auto background = scene.depth[0];
                     require(foreground > background && background > 0, "Layered sky depth was lost");
-                    if (std::abs(r - range) > .01f)
+                    const float contour_radius = std::sqrt(float(range * range) - radius * radius) *
+                                                 depth * projection.fx_near;
+                    // Nearest depth may move the radial contour by one internal pixel,
+                    // rounded up to two output pixels; away from it both depths must agree.
+                    const bool contour_band = scale < 100 &&
+                        std::abs(std::hypot(x, y) - contour_radius) <= 2.f;
+                    // At 100% the tiny radial epsilon avoids the shader's exact cutoff;
+                    // one depth unit allows the existing readback quantization rounding.
+                    if (!contour_band && std::abs(r - range) > .01f)
                         require(std::abs(int(scene.depth[i]) - int(r < range ? foreground : background)) <= 1,
                                 "Smooth world fade wrote incorrect depth");
+                    if (scale < 100 && !contour_band)
+                        require(scene.depth[i] == reference_depth[i],
+                                "Reduced world changed depth away from the radial contour");
                     drawn += r < range;
-                } else if (scene.depth[i]) {
-                    ++drawn;
-                    // Reconstruction can filter RGB across cutout edges; depth still
-                    // distinguishes passing texels from discarded ones at output resolution.
-                    require(sample == Sample::tinted_textured || scene.color[i] == 0xf800,
-                            "Admitted world sample lost its surface color");
                 } else {
-                    require(scene.color[i] == 0x001f, "Culled world sample changed backdrop");
+                    const bool admitted = scene.depth[i] != 0;
+                    drawn += admitted;
+                    // Perspective texture RHWs can slope the cutout boundary. Count its
+                    // output-pixel edges so the coverage limit follows its actual length.
+                    if (scale == 100 && sample == Sample::tinted_textured) {
+                        if (pixel_x + 1 < width)
+                            reference_cutout_boundary_length[angle_index] +=
+                                admitted != (scene.depth[i + 1] != 0);
+                        if (pixel_y + 1 < height)
+                            reference_cutout_boundary_length[angle_index] +=
+                                admitted != (scene.depth[i + width] != 0);
+                    }
+                    // Crossing colour is checked only at its centre and corner, both far from
+                    // its dithered fade, which promotion can mix; other samples check colour
+                    // on interior pixels, away from edges the linear colour blit blends.
+                    const bool crossing_witness = i == 0 || i == (height/2) * width + width/2;
+                    const bool check_colour = scale == 100 ||
+                        (sample == Sample::crossing ? crossing_witness
+                                                    : interior_pixel(scene.depth, pixel_x, pixel_y));
+                    if (check_colour) {
+                        if (admitted) {
+                            require(scene.color[i] == 0xf800,
+                                    "Admitted world sample lost its surface color");
+                        } else {
+                            require(scene.color[i] == 0x001f, "Culled world sample changed backdrop");
+                        }
+                    }
                 }
             }
             if (sample == Sample::layered) {
                 require(drawn > 0 && drawn < scene.depth.size(), "Layered fixture missed the fade boundary");
                 if (scale == 100) {
-                    reference_color = scene.color;
                     reference_depth = scene.depth;
-                } else {
-                    require(scene.color == reference_color && scene.depth == reference_depth,
-                            "Reduced coverage changed color or depth along a varying radial boundary");
                 }
+            }
+            if (sample == Sample::zoom) {
+                unsigned blended = 0;
+                // This row is above the scissor, so only promotion can blend the sky seam.
+                // Two pixels on either side include the linear filter's entire footprint.
+                for (unsigned x = width/2 - 2; x <= width/2 + 2; ++x) {
+                    const auto color = scene.color[(height/8) * width + x];
+                    blended += color != 0x07e0 && color != 0x001f;
+                }
+                require(scale < 100 ? blended > 0 : blended == 0,
+                        "Zoom backdrop seam did not use linear colour promotion only below 100%");
             }
             if (sample == Sample::crossing) {
                 require(scene.depth[(height / 2) * width + width / 2] && scene.depth[0] == 0,
@@ -354,29 +470,38 @@ void check_radial_world_visibility() {
             }
             return drawn;
         };
-        unsigned angle_index = 0;
+        // Run the exact zoom witnesses first so broken promotion filtering or placement
+        // reports the dedicated seam or depth-edge failure before broader coverage checks.
+        require(sample(1530, 0, Sample::zoom) == width * height / 4, "Zoom scissor lost coverage");
         for (float angle : {0.f, .7f}) {
-            const unsigned world_coverage = sample(1150, angle);
+            const unsigned near_coverage = sample(1150, angle);
             if (!explicit_output_size)
-                require(world_coverage == width * height && renderer.reduced_world_scenes > 0 &&
-                        renderer.coverage_scenes > 0,
+                require(near_coverage == width * height && renderer.reduced_world_scenes > 0 &&
+                        renderer.world_phase_promotions > 0,
                         "Reduced world resolution needed an explicit output resolution");
-            require(world_coverage == width * height, "Near terrain lost radial coverage");
+            require(near_coverage == width * height, "Near terrain lost radial coverage");
             const unsigned tinted_coverage = sample(1150, angle, Sample::tinted);
-            require(tinted_coverage > 0 && tinted_coverage == world_coverage,
-                    "Tinted draw lost coverage in world coverage replay");
+            require(tinted_coverage > 0 && tinted_coverage == near_coverage,
+                    "Tinted draw lost radial coverage");
             const unsigned diffuse_alpha_coverage =
                 sample(1150, angle, Sample::tinted_textured_diffuse_alpha);
-            require(diffuse_alpha_coverage == world_coverage,
+            require(diffuse_alpha_coverage == near_coverage,
                     "Textured tinted draw without texture alpha lost coverage");
             const unsigned textured_coverage = sample(1150, angle, Sample::tinted_textured);
             if (scale == 100)
                 reference_textured_coverage[angle_index] = textured_coverage;
-            require(textured_coverage > 0 && textured_coverage < world_coverage &&
-                    textured_coverage == reference_textured_coverage[angle_index],
-                    "Textured tinted draw changed coverage in world coverage replay");
+            // One internal pixel rounds up to two output pixels on each side of every
+            // cutout boundary, times the boundary length measured at output resolution.
+            const unsigned cutout_limit = scale == 100 ? 0 :
+                2 * 2 * reference_cutout_boundary_length[angle_index];
+            require(textured_coverage > 0 && textured_coverage < near_coverage &&
+                    std::abs(int(textured_coverage) - int(reference_textured_coverage[angle_index])) <=
+                        int(cutout_limit),
+                    "Textured tinted draw changed depth coverage beyond its cutout boundary limit");
             ++angle_index;
             const unsigned retained = sample(1530, angle);
+            // Bayer dithering retains about 12% at 1530 m; this band allows its phase
+            // to change with internal resolution while rejecting a missing radial fade.
             require(retained >= width * height * .115f && retained <= width * height * .135f, "1530 m coverage should be about 12 percent");
             require(sample(1620, angle) == 0, "Beyond-range world geometry still writes depth");
         }
@@ -385,8 +510,8 @@ void check_radial_world_visibility() {
                 "Haze-routed scenery beyond the radial range remained visible");
         sample(1000, 0, Sample::crossing);
         sample(1000, 0, Sample::layered);
-        require(sample(1530, 0, Sample::zoom) == width * height / 4, "Zoom scissor lost coverage");
-        require(scale == 100 || renderer.coverage_scenes > 0, "Reduced world coverage pass was skipped");
+        require(scale == 100 || renderer.world_phase_promotions > 0,
+                "Reduced gameplay-world promotion was skipped");
         vk::Scene resized{};
         resized.width = resized.height = 32;
         resized.has_depth = true;
@@ -644,22 +769,64 @@ void check_distance_fog(SDL_Window *window, sdlfe::RendererBackend backend) {
 }
 
 void check_strict_geometry(SDL_Window *window, sdlfe::RendererBackend backend) {
+    using Reason = cc::geometry::CpuReason;
     sdlfe::CoreCriticalAssets options;
     options.geometry = "gpu";
     auto renderer = make_check_renderer(window, backend, {}, options);
     renderer->set_viewport(0, 0, 32, 32);
     renderer->begin_scene();
     renderer->clear(true, 0, 0, 0);
+    // A failed target admission enters the same native-draw suppression path
+    // as a prepared replacement. Restore target availability before drawing so
+    // only the suppression flag can exclude the strict-mode CPU submission.
+    cc_mw3_re::testing::set_mission_targets_unusable_for_test(*renderer, true);
+    renderer->begin_model_draw({});
+    cc_mw3_re::testing::set_mission_targets_unusable_for_test(*renderer, false);
+    platform::DrawState suppressed_state;
+    quad(*renderer, 4, 28, .5f, 0xffff0000, suppressed_state);
+    const auto suppressed_stats = renderer->geometry_statistics();
+    require(suppressed_stats.cpu_draw_calls == 0 &&
+                suppressed_stats.cpu_census.total_draws == 0,
+            "Suppressed native draw was counted or aborted in strict mode");
+    renderer->end_model_draw();
     for (bool overlay : {false, true}) {
         platform::DrawState state;
         state.depth_always = overlay;
-        bool rejected = false;
+        std::string message;
         try {
             quad(*renderer, 4, 28, .5f, 0xffff0000, state);
         } catch (const std::runtime_error &error) {
-            rejected = std::string_view(error.what()).find("Strict GPU geometry: CPU 3D draw") == 0;
+            message = error.what();
         }
-        require(rejected, "Strict mode silently admitted CPU geometry or a 3D overlay");
+        const std::string_view expected_reason =
+            overlay ? "reason=unlabelled-overlay" : "reason=unlabelled-tl-draw";
+        require(std::string_view(message).find("Strict GPU geometry: CPU 3D draw") == 0 &&
+                    message.find(expected_reason) != std::string::npos,
+                "Strict mode silently admitted CPU geometry or omitted exact draw reason");
+    }
+    {
+        platform::DrawState rain;
+        rain.effect_sprite.kind = platform::EffectSpriteKind::Rain;
+        std::string message;
+        try {
+            quad(*renderer, 4, 28, .5f, 0xffff0000, rain);
+        } catch (const std::runtime_error &error) {
+            message = error.what();
+        }
+        require(message.find("reason=weather-rain") != std::string::npos,
+                "Strict mode did not name weather-rain on CPU rain draw");
+    }
+    {
+        platform::DrawState flare;
+        flare.flare_diagnostic.slot = 0;
+        std::string message;
+        try {
+            quad(*renderer, 4, 28, .5f, 0xffff0000, flare);
+        } catch (const std::runtime_error &error) {
+            message = error.what();
+        }
+        require(message.find("reason=lens-flare") != std::string::npos,
+                "Strict mode did not name lens-flare on CPU flare draw");
     }
     platform::DrawState hud;
     hud.sharp = hud.depth_always = true;
@@ -671,8 +838,279 @@ void check_strict_geometry(SDL_Window *window, sdlfe::RendererBackend backend) {
     require(renderer->read_back(&pixels, &width, &height) && width == 32 && height == 32 &&
                 pixels[16 * 32 + 16] == 0xff00ff00,
             "Strict mode lost the permitted output-resolution HUD");
-    require(renderer->geometry_statistics().cpu_draw_calls == 2,
-            "Residual CPU draw attempts were not reported");
+    const auto strict_stats = renderer->geometry_statistics();
+    require(strict_stats.cpu_draw_calls == 4 &&
+                strict_stats.cpu_census.total_draws == 4 &&
+                strict_stats.cpu_census.at(Reason::unlabelled_tl_draw).draws == 1 &&
+                strict_stats.cpu_census.at(Reason::unlabelled_overlay).draws == 1 &&
+                strict_stats.cpu_census.at(Reason::weather_rain).draws == 1 &&
+                strict_stats.cpu_census.at(Reason::lens_flare).draws == 1,
+            "Strict residual CPU draw attempts did not reconcile per reason");
+
+    // Partial-mode CPU 3D census across effects, flares, points, unlabelled, and
+    // prepared mixed-bone CPU deformation (plus strict rejection of prepared deformation).
+    auto make_deformed_fixture = [](zcls::Node &node,
+                                    platform::prepared::Batch &batch,
+                                    platform::prepared::Image &image,
+                                    cc_mw3_re::PreparedBatchDraw &draw,
+                                    platform::ModelDrawContext &context,
+                                    std::array<float, 12> &matrix) {
+        std::memset(node.raw, 0, sizeof(node.raw));
+        std::strncpy(reinterpret_cast<char *>(node.raw), "deform_mech", 0x23);
+        node.serial = 77;
+        batch = {};
+        batch.color = 0xffffffff;
+        batch.vertices = {
+            {-1.f, -1.f, 3.f, 0.f, 0.f, -1.f, 0.f, 0.f},
+            {1.f, -1.f, 3.f, 0.f, 0.f, -1.f, 1.f, 0.f},
+            {0.f, 1.f, 3.f, 0.f, 0.f, -1.f, 0.5f, 1.f},
+        };
+        image = {};
+        image.width = 2;
+        image.height = 2;
+        image.pixels.assign(4, 0xffff);
+        draw = {};
+        draw.batch = &batch;
+        draw.texture = &image;
+        draw.camera = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        draw.world = draw.camera;
+        draw.deformed = batch.vertices;
+        // Empty donor_bones forces the mixed-bone CPU deformation fallback in emit_prepared.
+        draw.donor_bones.clear();
+        matrix = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+        context = {};
+        context.node = &node;
+        context.model_to_camera = matrix.data();
+        context.model_to_world = matrix.data();
+        context.ordinary = true;
+        context.near_z = context.clip_near = 1.f;
+        context.far_z = 10.f;
+        context.fx_near = context.fy_near = 16.f;
+        context.cx = context.cy = 16.f;
+    };
+    {
+        sdlfe::CoreCriticalAssets partial_options;
+        partial_options.geometry = "partial";
+        auto partial = make_check_renderer(window, backend, {}, partial_options);
+        partial->set_viewport(0, 0, 32, 32);
+        partial->begin_scene();
+        partial->clear(true, 0, 0, 0);
+        zcls::Node node{};
+        platform::prepared::Batch batch{};
+        platform::prepared::Image image{};
+        cc_mw3_re::PreparedBatchDraw deformed{};
+        platform::ModelDrawContext context{};
+        std::array<float, 12> matrix{};
+        make_deformed_fixture(node, batch, image, deformed, context, matrix);
+        const platform::CpuModelIdentity identity{
+            reinterpret_cast<std::uintptr_t>(&node), node.serial, 0};
+        // A previous invocation at this address may have returned before any
+        // late callback (point models and strict refusal are examples).
+        partial->note_cpu_model_geometry(Reason::point_model, node.name(), identity);
+        cc_mw3_re::testing::emit_prepared_for_test(*partial, deformed, context, 3);
+        auto snapshot = partial->geometry_statistics();
+        require(snapshot.cpu_census.at(Reason::point_model).models == 1 &&
+                    snapshot.cpu_census.at(Reason::prepared_cpu_deformation).models == 1 &&
+                    snapshot.cpu_census.at(Reason::prepared_cpu_deformation).draws == 3 &&
+                    snapshot.unsupported_models == 2 && snapshot.cpu_draw_calls == 3,
+                "Prepared multi-batch draw lost a model after prior point refusal at same address");
+        // Each new call has fresh batch deduplication, including a reused node.
+        cc_mw3_re::testing::emit_prepared_for_test(*partial, deformed, context, 2);
+        snapshot = partial->geometry_statistics();
+        require(snapshot.cpu_census.at(Reason::prepared_cpu_deformation).models == 2 &&
+                    snapshot.cpu_census.at(Reason::prepared_cpu_deformation).draws == 5,
+                "Prepared fallback deduplication escaped a single model invocation");
+        for (auto reason : {Reason::prepared_binding_deferred, Reason::model_lights}) {
+            const auto name_id = partial->note_cpu_model_geometry(reason, node.name(), identity);
+            context.cpu_diagnostic = {reason, name_id};
+            cc_mw3_re::testing::emit_prepared_for_test(*partial, deformed, context, 3);
+            snapshot = partial->geometry_statistics();
+            const auto &entry = snapshot.cpu_census.at(reason);
+            require(entry.models == 1 && entry.draws == 3 && entry.top_names.size() == 1 &&
+                        entry.top_names[0].name == "deform_mech" &&
+                        entry.top_names[0].models == 1 && entry.top_names[0].draws == 3,
+                    "Late prepared CPU fallback split its first refusal model and draws");
+        }
+        const auto counted_name = partial->note_cpu_model_geometry(
+            Reason::material_alpha, nullptr, {0x1234, 1, 0x5678});
+        platform::DrawState state;
+        state.cpu_diagnostic = {Reason::material_alpha, counted_name};
+        quad(*partial, 4, 28, .5f, 0xffffffff, state);
+        snapshot = partial->geometry_statistics();
+        const auto &unnamed = snapshot.cpu_census.at(Reason::material_alpha);
+        require(unnamed.models == 1 && unnamed.draws == 1 && unnamed.top_names.size() == 1 &&
+                    unnamed.top_names[0].name == "(unnamed)" &&
+                    unnamed.top_names[0].models == 1 && unnamed.top_names[0].draws == 1,
+                "Real renderer split unnamed model count and draw across two names");
+        state.cpu_diagnostic = {Reason::model_lights, context.cpu_diagnostic.name_id};
+        state.effect_sprite.kind = platform::EffectSpriteKind::Rain;
+        quad(*partial, 4, 28, .5f, 0xffffffff, state);
+        state.effect_sprite = {};
+        state.flare_diagnostic.slot = 0;
+        quad(*partial, 4, 28, .5f, 0xffffffff, state);
+        snapshot = partial->geometry_statistics();
+        require(snapshot.cpu_census.at(Reason::weather_rain).top_names[0].name == "weather-rain" &&
+                    snapshot.cpu_census.at(Reason::lens_flare).top_names[0].name == "lens-flare",
+                "Real renderer attributed overriding effect or flare to the outer model");
+        require(snapshot.unsupported_models == snapshot.cpu_census.total_models &&
+                    snapshot.cpu_draw_calls == snapshot.cpu_census.total_draws,
+                "Prepared fallback regression totals did not reconcile");
+        partial->end_scene();
+    }
+    {
+        zcls::Node deform_node{};
+        platform::prepared::Batch batch{};
+        platform::prepared::Image image{};
+        cc_mw3_re::PreparedBatchDraw deformed{};
+        platform::ModelDrawContext ctx{};
+        std::array<float, 12> mat{};
+        make_deformed_fixture(deform_node, batch, image, deformed, ctx, mat);
+        renderer->begin_scene();
+        std::string message;
+        try {
+            cc_mw3_re::testing::emit_prepared_for_test(*renderer, deformed, ctx);
+        } catch (const std::runtime_error &error) {
+            message = error.what();
+        }
+        renderer->end_scene();
+        require(message.find("reason=prepared-cpu-deformation") != std::string::npos &&
+                    message.find("name=deform_mech") != std::string::npos,
+                "Strict mode did not name prepared-cpu-deformation and node name");
+    }
+    {
+        sdlfe::CoreCriticalAssets partial_opts;
+        partial_opts.geometry = "partial";
+        auto partial = make_check_renderer(window, backend, {}, partial_opts);
+        partial->set_viewport(0, 0, 32, 32);
+        partial->begin_scene();
+        partial->clear(true, 0, 0, 0);
+
+        const auto intern_requests = partial->geometry_statistics().cpu_census.name_intern_requests;
+        require(partial->submit_model_geometry(nullptr, {}, {}, {}) ==
+                    cc::geometry::Submission::unsupported &&
+                    partial->last_model_submission_refusal() == Reason::backend_invalid_context,
+                "Invalid backend model context lost its refusal reason");
+
+        platform::DrawState st{};
+        st.effect_sprite.kind = platform::EffectSpriteKind::MissileExhaust;
+        quad(*partial, 4, 28, .5f, 0xffff0000, st);
+        st = {};
+        st.effect_sprite.kind = platform::EffectSpriteKind::MissileTrail;
+        quad(*partial, 4, 28, .5f, 0xffff0000, st);
+        st = {};
+        st.effect_sprite.kind = platform::EffectSpriteKind::Rain;
+        quad(*partial, 4, 28, .5f, 0xffff0000, st);
+        for (auto kind : {platform::EffectSpriteKind::BlastFire,
+                          platform::EffectSpriteKind::BlastSmoke,
+                          platform::EffectSpriteKind::BlastSheet}) {
+            st.effect_sprite.kind = kind;
+            quad(*partial, 4, 28, .5f, 0xffff0000, st);
+        }
+        st = {};
+        st.blend = true;
+        quad(*partial, 4, 28, .5f, 0xffff0000, st);
+        st = {};
+        st.cpu_diagnostic.reason = Reason::particle_sprite;
+        quad(*partial, 4, 28, .5f, 0xffff0000, st);
+        st = {};
+        st.flare_diagnostic.slot = 1;
+        quad(*partial, 4, 28, .5f, 0xffff0000, st);
+        st = {};
+        const platform::TLVertex pt{16.f, 16.f, .5f, .5f, 0xffffffff, 0xff000000, 0, 0};
+        partial->draw(platform::Primitive::kPoints, &pt, 1, st);
+        // 2D sharp draw must stay excluded from CPU 3D census.
+        quad(*partial, 4, 28, 0.f, 0xff00ff00, hud);
+        require(partial->geometry_statistics().cpu_census.name_intern_requests == intern_requests,
+                "CPU effect draws performed name collection in the hot path");
+
+        zcls::Node deform_node{};
+        platform::prepared::Batch batch{};
+        platform::prepared::Image image{};
+        cc_mw3_re::PreparedBatchDraw deformed{};
+        platform::ModelDrawContext ctx{};
+        std::array<float, 12> mat{};
+        make_deformed_fixture(deform_node, batch, image, deformed, ctx, mat);
+        cc_mw3_re::testing::emit_prepared_for_test(*partial, deformed, ctx);
+        partial->end_scene();
+
+        const auto stats = partial->geometry_statistics();
+        std::uint64_t sum_models = 0, sum_draws = 0;
+        for (const auto &entry : stats.cpu_census.reasons) {
+            sum_models += entry.models;
+            sum_draws += entry.draws;
+        }
+        require(stats.cpu_draw_calls == 11 && stats.cpu_census.total_draws == 11 &&
+                    sum_draws == stats.cpu_draw_calls &&
+                    stats.unsupported_models == 1 && stats.cpu_census.total_models == 1 &&
+                    sum_models == stats.unsupported_models &&
+                    stats.cpu_census.at(Reason::effect_missile_exhaust).draws == 1 &&
+                    stats.cpu_census.at(Reason::effect_missile_trail).draws == 1 &&
+                    stats.cpu_census.at(Reason::weather_rain).draws == 1 &&
+                    stats.cpu_census.at(Reason::effect_blast_fire).draws == 1 &&
+                    stats.cpu_census.at(Reason::effect_blast_smoke).draws == 1 &&
+                    stats.cpu_census.at(Reason::effect_blast_sheet).draws == 1 &&
+                    stats.cpu_census.at(Reason::unlabelled_transparent).draws == 1 &&
+                    stats.cpu_census.at(Reason::particle_sprite).draws == 1 &&
+                    stats.cpu_census.at(Reason::particle_sprite).top_names[0].name ==
+                        "particle-sprite" &&
+                    stats.cpu_census.at(Reason::lens_flare).draws == 1 &&
+                    stats.cpu_census.at(Reason::unlabelled_points).draws == 1 &&
+                    stats.cpu_census.at(Reason::prepared_cpu_deformation).models == 1 &&
+                    stats.cpu_census.at(Reason::prepared_cpu_deformation).draws == 1 &&
+                    !stats.cpu_census.at(Reason::prepared_cpu_deformation).top_names.empty() &&
+                    stats.cpu_census.at(Reason::prepared_cpu_deformation).top_names[0].name ==
+                        "deform_mech",
+                "Partial-mode CPU geometry census failed to attribute or reconcile draws");
+        // Eleven observed families exceed MW3_LOG's ten-repeat allowance.
+        // Capture the real destructor output: checking only the snapshot would
+        // miss a logger silently dropping the last family from a live census.
+        const auto summary_path = std::filesystem::temp_directory_path() /
+            ("mw3-cpu-summary-" + std::to_string(SDL_GetPerformanceCounter()) + ".txt");
+        struct SummaryFileScope {
+            std::filesystem::path path;
+            ~SummaryFileScope() noexcept {
+                std::error_code ignored;
+                std::filesystem::remove(path, ignored);
+            }
+        } summary_file{summary_path};
+        std::string summary;
+        {
+            check::CommandCapture capture(stdout, summary_path);
+            partial.reset();
+            summary = capture.text();
+        }
+        require(summary.find("Geometry CPU census") != std::string::npos,
+                "CPU geometry summary header was repeat-suppressed");
+        unsigned observed = 0;
+        for (const auto &entry : stats.cpu_census.reasons) {
+            if (!entry.models && !entry.draws)
+                continue;
+            ++observed;
+            const std::string row =
+                std::string("[CPU_GEOMETRY] reason=") +
+                cc::geometry::cpu_reason_name(entry.reason) + " models=" +
+                std::to_string(entry.models) + " draws=" + std::to_string(entry.draws);
+            require(summary.find(row) != std::string::npos,
+                    "CPU geometry summary omitted an observed family after ten rows");
+        }
+        require(observed > 10, "CPU geometry summary fixture no longer exceeds the log limit");
+    }
+    {
+        sdlfe::CoreCriticalAssets legacy_opts;
+        legacy_opts.geometry = "legacy";
+        auto legacy = make_check_renderer(window, backend, {}, legacy_opts);
+        legacy->set_viewport(0, 0, 32, 32);
+        legacy->begin_scene();
+        legacy->clear(true, 0, 0, 0);
+        platform::DrawState st{};
+        quad(*legacy, 4, 28, .5f, 0xffff0000, st);
+        legacy->end_scene();
+        const auto stats = legacy->geometry_statistics();
+        require(stats.cpu_draw_calls == 0 && stats.unsupported_models == 0 &&
+                    stats.cpu_census.total_draws == 0 && stats.cpu_census.total_models == 0 &&
+                    stats.cpu_census.interned_names == 0,
+                "Legacy off path recorded CPU geometry census entries");
+    }
 }
 
 std::vector<std::vector<std::uint32_t>> check_native_geometry(SDL_Window *window,
@@ -916,4 +1354,953 @@ std::vector<std::vector<std::uint32_t>> check_native_geometry(SDL_Window *window
     std::printf("Native %s transforms, fog and near/far clipping pass\n",
                 cpu_reference ? "CPU reference" : "indexed GPU");
     return {first, moved, fogged, clipped, near_rejected, far, normal_debug, back_normal};
+}
+
+// Inspect the exact module embedded in the renderer, not shader source spelling.
+void check_screen_2d_spirv_contract(const uint32_t *words, size_t word_count) {
+    require(word_count >= 5 && words[0] == 0x07230203, "Invalid screen-2D SPIR-V header");
+    std::unordered_map<uint32_t, std::string> names;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> inputs, stores;
+    std::unordered_map<uint32_t, uint32_t> operations;
+    std::unordered_set<uint32_t> no_contraction;
+    std::unordered_set<uint32_t> vertex_entries, rte32_entries;
+    bool rte_capability = false, float_controls_extension = false;
+    unsigned integer_products = 0;
+    for (size_t i = 5; i < word_count;) {
+        const uint32_t length = words[i] >> 16, op = words[i] & 65535;
+        require(length > 0 && length <= word_count - i, "Malformed screen-2D SPIR-V");
+        // Guard every operand before reading it, including variable-length strings.
+        const auto operands = [&](unsigned minimum) {
+            require(length >= minimum, "Truncated screen-2D SPIR-V operands");
+        };
+        const auto string_operand = [&](unsigned offset) {
+            operands(offset + 1);
+            const char *begin = reinterpret_cast<const char *>(words + i + offset);
+            const char *end = static_cast<const char *>(
+                std::memchr(begin, 0, (length - offset) * sizeof(uint32_t)));
+            require(end != nullptr, "Unterminated screen-2D SPIR-V string");
+            return std::string(begin, end);
+        };
+        if (op == 5) { // OpName (glslang retains names in these embedded modules).
+            operands(3);
+            names[words[i + 1]] = string_operand(2);
+        }
+        if (op == 10) // OpExtension
+            float_controls_extension |= string_operand(1) == "SPV_KHR_float_controls";
+        if (op == 11) // OpExtInstImport
+            (void)string_operand(2);
+        if (op == 15) { // OpEntryPoint
+            (void)string_operand(3);
+            if (words[i + 1] == 0) // Vertex execution model
+                vertex_entries.insert(words[i + 2]);
+        }
+        if (op == 16) { // OpExecutionMode RoundingModeRTE, width 32
+            operands(3);
+            if (words[i + 2] == 4462) {
+                require(length == 4, "Malformed screen-2D RoundingModeRTE");
+                if (words[i + 3] == 32)
+                    rte32_entries.insert(words[i + 1]);
+            }
+        }
+        if (op == 17) { // OpCapability
+            operands(2);
+            rte_capability |= words[i + 1] == 4467;
+        }
+        if (op == 71) { // OpDecorate NoContraction
+            operands(3);
+            if (words[i + 2] == 42)
+                no_contraction.insert(words[i + 1]);
+        }
+        if (op == 12) { // GLSL.std.450 Fma is opcode 50; no other ext set in this shader.
+            operands(5);
+            require(words[i + 4] != 50, "Screen-2D SPIR-V must not depend on Fma");
+        }
+        if (op == 151) { // OpUMulExtended: exact 24 x 24 -> 48-bit product.
+            operands(5);
+            ++integer_products;
+        }
+        if (op == 62) {
+            operands(3);
+            stores[words[i + 1]].push_back(words[i + 2]);
+        }
+        if (op == 61 || op == 79 || op == 80 || op == 81 || op == 127 ||
+            op == 129 || op == 131 || op == 133 || op == 136 || (op >= 142 && op <= 148)) {
+            operands(op == 79 ? 6 : (op == 61 || op == 80 || op == 127 ? 4 : 5));
+            operations[words[i + 2]] = op;
+            // CompositeExtract's indices are literals, not IDs.
+            const size_t end = op == 81 ? i + 4 : (op == 79 ? i + 5 : i + length);
+            inputs[words[i + 2]] = {words + i + 3, words + end};
+        }
+        i += length;
+    }
+    require(rte_capability && float_controls_extension && !vertex_entries.empty() &&
+                std::all_of(vertex_entries.begin(), vertex_entries.end(),
+                            [&](auto entry) { return rte32_entries.count(entry) != 0; }),
+            "Screen-2D SPIR-V requires RoundingModeRTE 32 on every vertex entry point");
+    require(integer_products > 0, "Screen-2D division lost its exact integer product");
+    std::unordered_set<uint32_t> visited;
+    unsigned checked = 0, roots = 0;
+    const auto inspect = [&](auto &&self, uint32_t id) -> void {
+        if (!visited.insert(id).second)
+            return;
+        const auto op = operations.find(id);
+        if (op != operations.end() && (op->second == 129 || op->second == 131 || op->second == 133 ||
+                                       (op->second >= 142 && op->second <= 148))) {
+            require(no_contraction.count(id) != 0,
+                    "Screen-2D position/clip arithmetic lost NoContraction");
+            ++checked;
+        }
+        for (auto input : inputs[id])
+            self(self, input);
+        for (auto value : stores[id])
+            self(self, value);
+    };
+    for (const auto &[id, name] : names) {
+        if (name.starts_with("corePos") || name.starts_with("coreNeg") ||
+            name.starts_with("outerPos") || name.starts_with("outerNeg") ||
+            name.starts_with("pIn") || name.starts_with("pOut") ||
+            name == "intersection" || name == "previousDistance" ||
+            name == "currentDistance" || name == "denominator" || name == "numerator") {
+            ++roots;
+            inspect(inspect, id);
+        }
+    }
+    require(roots >= 10 && checked >= 40, "Screen-2D precision inspection missed critical arithmetic");
+    std::printf("Screen-2D SPIR-V: RoundingModeRTE 32; no Fma; %u exact integer products; %u NoContraction operations\n",
+                integer_products, checked);
+}
+
+void check_screen_2d_arithmetic_contract(
+    const uint32_t *words = screen_2d_vert_spv,
+    size_t word_count = sizeof(screen_2d_vert_spv) / sizeof(screen_2d_vert_spv[0])) {
+    check_screen_2d_spirv_contract(words, word_count);
+    for (uint32_t opcode : {5u, 10u, 11u, 12u, 15u, 16u, 17u, 61u, 62u, 71u,
+                            79u, 80u, 81u, 127u, 129u, 131u, 133u, 136u,
+                            142u, 143u, 144u, 145u, 146u, 147u, 148u, 151u}) {
+        const uint32_t malformed[]{0x07230203u, 0x10000u, 0, 1, 0, 0x10000u | opcode};
+        std::string failure;
+        try {
+            check_screen_2d_spirv_contract(malformed, std::size(malformed));
+        } catch (const std::runtime_error &error) {
+            failure = error.what();
+        }
+        require(failure == "Truncated screen-2D SPIR-V operands",
+                "Malformed instruction escaped screen-2D operand bounds check");
+    }
+    for (uint32_t opcode : {5u, 10u, 11u, 15u}) {
+        const unsigned offset = opcode == 10 ? 1 : (opcode == 15 ? 3 : 2);
+        std::vector<uint32_t> malformed{0x07230203u, 0x10000u, 0, 1, 0};
+        malformed.resize(5 + offset + 1, 0xffffffffu);
+        malformed[5] = ((offset + 1) << 16) | opcode;
+        std::string failure;
+        try {
+            check_screen_2d_spirv_contract(malformed.data(), malformed.size());
+        } catch (const std::runtime_error &error) {
+            failure = error.what();
+        }
+        require(failure == "Unterminated screen-2D SPIR-V string",
+                "Malformed instruction escaped screen-2D string bounds check");
+    }
+
+    const auto bits = [](float value) {
+        uint32_t result;
+        std::memcpy(&result, &value, sizeof(result));
+        return result;
+    };
+    const auto value = [](uint32_t raw) {
+        float result;
+        std::memcpy(&result, &raw, sizeof(result));
+        return result;
+    };
+    // CPU emulation of referenceDivide, with the GPU quotient supplied explicitly.
+    // uint64_t here emulates the shader's exact two-word operations/UMulExtended.
+    const auto corrected = [&](float n, float d, float approximate) {
+        const uint32_t nb = bits(n), db = bits(d), qb = bits(approximate);
+        const uint32_t sign = (nb ^ db) & 0x80000000u;
+        if ((nb & 0x7fffffffu) == 0)
+            return value(sign);
+        const uint32_t nm = (nb & 0x7fffffu) | 0x800000u;
+        const uint32_t dm = (db & 0x7fffffu) | 0x800000u;
+        const unsigned shift = nm < dm ? 24 : 23;
+        int exponent = int((nb >> 23) & 255) - int((db >> 23) & 255) + 127 - int(shift - 23);
+        const uint64_t dividend = uint64_t(nm) << shift;
+        uint32_t candidate = (qb & 0x7fffffu) | 0x800000u;
+        const int offset = int((qb >> 23) & 255) - exponent;
+        if (offset > 0)
+            candidate <<= offset;
+        else if (offset < 0)
+            candidate >>= -offset;
+        uint64_t product = uint64_t(candidate) * dm;
+        for (unsigned i = 0; i < 4 && dividend < product; ++i) {
+            --candidate;
+            product -= dm;
+        }
+        uint64_t remainder = dividend - product;
+        for (unsigned i = 0; i < 4 && remainder >= dm; ++i) {
+            ++candidate;
+            remainder -= dm;
+        }
+        require(remainder < dm, "Screen-2D quotient correction exceeded its bound");
+        if (2 * remainder > dm || (2 * remainder == dm && (candidate & 1)))
+            ++candidate;
+        if (candidate == 0x1000000u) {
+            candidate >>= 1;
+            ++exponent;
+        }
+        return value(sign | (uint32_t(exponent) << 23) | (candidate & 0x7fffffu));
+    };
+    // (248,250)-(616,119), canvas 853x480 -> 2560x1440: one feather corner.
+    // Force separately rounded mul/sub so this reproduces permitted UNFUSED Fma.
+    volatile float numerator = 1579534.375f, denominator = 853.f;
+    volatile float quotient = 1851.7401123046875f;
+    volatile float product = quotient * denominator;
+    volatile float residual = numerator - product;
+    volatile float correction = residual / denominator;
+    volatile float unfused = quotient + correction;
+    const float reference = numerator / denominator;
+    require(reference == 1851.740234375f && unfused != reference && residual == 0.f,
+            "Unfused division regression no longer reproduces the review case");
+    require(corrected(numerator, denominator, quotient) == reference,
+            "Exact quotient correction failed the permitted unfused case");
+    // Astra: (98,40)-(762,471), 853x480 canvas -> 2560x1440 output.
+    // Even exact quotient correction cannot undo an RTZ-rounded scaling product.
+    volatile float corner = 763.6527099609375f, output_width = 2560.f;
+    const double exact_product = double(corner) * double(output_width);
+    volatile float rte_product = corner * output_width;
+    const float rtz_product = std::nextafter(rte_product, 0.f);
+    const float rte_position = corrected(rte_product, 853.f, rte_product / 853.f);
+    const float rtz_position = corrected(rtz_product, 853.f, rtz_product / 853.f);
+    require(exact_product == 1954950.9375 && rte_product == 1954951.f &&
+                rtz_product == 1954950.875f && double(rtz_product) < exact_product &&
+                rte_position == 2291.853515625f && rtz_position == 2291.853271484375f &&
+                std::lround(rte_position * 256.f) == 586715 &&
+                std::lround(rtz_position * 256.f) == 586714,
+            "RTE/RTZ scaling regression no longer reproduces Astra's subpixel case");
+    unsigned power_of_two_cases = 0;
+    for (float n : {1.f, -1.f, 1.5f, -1.5f, 12.f}) {
+        for (float d : {n, -n, n * 2.f, -n * 8.f}) {
+            volatile float rounded = n / d;
+            // At a binade boundary the 2.5-ULP allowance reaches 3.75
+            // normalized candidate units: exercise the full four-step repair.
+            for (int perturbation = -7; perturbation <= 3; ++perturbation) {
+                require(bits(corrected(n, d, value(bits(rounded) + perturbation))) == bits(rounded),
+                        "Screen-2D exact power-of-two quotient correction failed");
+                ++power_of_two_cases;
+            }
+        }
+    }
+    uint32_t random = 0x5981229u;
+    const auto next = [&] { random = random * 1664525u + 1013904223u; return random; };
+    for (unsigned i = 0; i < 50000; ++i) {
+        const float n = value((next() & 0x807fffffu) | ((90u + next() % 70u) << 23));
+        const float d = value((next() & 0x807fffffu) | ((90u + next() % 70u) << 23));
+        volatile float rounded = n / d;
+        for (int perturbation = -2; perturbation <= 2; ++perturbation) {
+            const float approximate = value(bits(rounded) + perturbation);
+            require(bits(corrected(n, d, approximate)) == bits(rounded),
+                    "Screen-2D integer division differs from CPU round-to-nearest/even");
+        }
+    }
+    for (float n : {0.f, -0.f, 1.f, -1.f, 16777215.f}) {
+        for (float d : {1.f, -1.f, 2.f, 853.f}) {
+            volatile float rounded = n / d;
+            for (int perturbation = -2; perturbation <= 2; ++perturbation)
+                require(bits(corrected(n, d, value(bits(rounded) + perturbation))) == bits(rounded),
+                        "Screen-2D division zero/sign/binade regression");
+        }
+    }
+    std::printf("Screen-2D CPU emulation: unfused and RTE/RTZ cases; 250,100 perturbed quotients; "
+                "%u power-of-two quotients; parser bounds pass\n", power_of_two_cases);
+}
+
+void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
+    check_screen_2d_arithmetic_contract();
+    using Reason = cc::geometry::CpuReason;
+    struct Screen2DStateGuard {
+        platform::Render3D *render = zvid::render3d();
+        zvid::DeviceState device = zvid::device_state();
+        platform::DrawState draw = zvid::draw_state();
+        zrndr::Target2D target = zrndr::target2d();
+        decltype(zrndr::layer_cover()) cover = zrndr::layer_cover();
+        zrndr::DrawObserver *observer = zrndr::draw_observer();
+        ~Screen2DStateGuard() {
+            zrndr::set_draw_observer(observer);
+            zrndr::target2d() = target;
+            zrndr::layer_cover() = cover;
+            zvid::set_render3d(render);
+            zvid::device_state() = device;
+            zvid::draw_state() = draw;
+            zvid::reset_producer_transport();
+        }
+    } guard;
+
+    constexpr int width = 64, height = 64, pitch = width * 2;
+    // The adapter runner's shared window is 32x32. Use an owned target large
+    // enough for every authored primitive instead of clipping half the fixture.
+    std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> fixture_window(
+        SDL_CreateWindow("GPU screen-2D checks", width, height,
+                         SDL_WINDOW_HIDDEN |
+                             (backend == sdlfe::RendererBackend::core_critical_wsi
+                                  ? SDL_WINDOW_VULKAN : 0)),
+        SDL_DestroyWindow);
+    require(fixture_window != nullptr, SDL_GetError());
+    window = fixture_window.get();
+    std::vector<uint16_t> canvas(std::size_t(width) * height, 0);
+    std::array<uint16_t, 4> sprite_pixels{0xffff, 0xf800, 0x07e0, 0x001f};
+    zimg::Texture tex{};
+    tex.pixels = sprite_pixels.data();
+    tex.width = 2;
+    tex.height = 2;
+    tex.width_again = 2;
+    sdlfe::HudOptions hud_options;
+    hud_options.mode = "core-critical";
+    hud_options.text = false;
+
+    auto render_all_families = [&](const char *mode_name,
+                                   cc::geometry::Statistics *out_stats, bool atmosphere = false,
+                                   cc_mw3_re::testing::TemporalInputsTestReadback *out_temporal = nullptr,
+                                   bool panels = true, bool crossing = false) {
+        sdlfe::CoreCriticalAssets opts;
+        opts.geometry = mode_name;
+        if (atmosphere) {
+            opts.lighting = "normal";
+            opts.dynamic_lighting_explicit = true;
+            opts.dynamic_lighting = true;
+        }
+        auto renderer = make_check_renderer(window, backend, {}, opts);
+        if (atmosphere)
+            renderer->mission_changed({2, 3});
+        renderer->set_viewport(0, 0, width, height);
+        renderer->set_fog_color(200, 120, 60);
+        zvid::set_render3d(renderer.get());
+        zvid::reset_producer_transport();
+        zvid::reset_tint_quad();
+        zvid::set_tint_depth(0.99f);
+        zvid::device_state() = {};
+        zvid::device_state().primitive = 6;
+        zvid::draw_state() = {};
+        // Mirror live mission state where FOGENABLE stays on during 3D/HUD passes.
+        zvid::set_fog(1);
+        if (atmosphere) {
+            platform::ProducerView view;
+            view.present = true;
+            view.purpose = platform::ProducerPurpose::MainWorld;
+            view.producer_generation = view.mission_epoch = 1;
+            view.mission = {2, 3};
+            view.canvas_available = view.camera_rect_available = true;
+            view.canvas = view.camera_rect = {0, 0, width, height};
+            view.projection.near_z = view.clip_near = 1;
+            view.projection.far_z = 800;
+            view.projection.fx_near = view.projection.fy_near = 32;
+            view.projection.cx = view.projection.cy = 32;
+            view.camera[0] = view.camera[4] = view.camera[8] = 1;
+            renderer->exchange_producer_view(view);
+        }
+
+
+        if (atmosphere) {
+            renderer->begin_drawn_frame(42, 1);
+            renderer->begin_gameplay_world();
+        }
+        renderer->begin_scene();
+        renderer->clear(true, 12, 24, 48);
+        if (atmosphere) {
+            // A current-epoch keyed surface supplies the same borrowed world
+            // camera that routes live translucent panels through directional haze.
+            const uint16_t pixel = 0xffff;
+            mw34::materials::set_active_surface_key({1, 1, 1,
+                mw34::materials::normal_hash(&pixel, sizeof(pixel))});
+            const int texture = renderer->create_named_texture("panel-lighting-receiver", 1, 1,
+                reinterpret_cast<const uint8_t*>(&pixel), 1);
+            mw34::materials::clear_active_surface_key();
+            platform::DrawState receiver;
+            receiver.texture = texture;
+            receiver.fog = true;
+            quad(*renderer, 0, 3, .25f, 0xffffffff, receiver);
+        }
+
+        // Family 1: screen-2d-hud-panel (two translucent quads through transparent queue).
+        zvid::TLVertex *tl = zvid::draw_buffers().tl;
+        auto set_quad = [&](float x0, float y0, float x1, float y1, float z) {
+            tl[0].sx = x0; tl[0].sy = y0; tl[0].sz = z;
+            tl[1].sx = x1; tl[1].sy = y0; tl[1].sz = z;
+            tl[2].sx = x1; tl[2].sy = y1; tl[2].sz = z;
+            tl[3].sx = x0; tl[3].sy = y1; tl[3].sz = z;
+        };
+        if (panels) {
+            const zvid::CpuDrawDiagnosticScope scope({Reason::screen_2d_hud_panel});
+            set_quad(4.f, 4.f, 36.f, 26.f, 0.5f);
+            zvid::draw_flat(0x07e0u, 160, 4, 0, 0);
+            set_quad(20.f, 14.f, 56.f, 40.f, 0.75f);
+            zvid::draw_flat(0xf800u, 180, 4, 0, 0);
+        }
+        zvid::flush_transparent();
+
+        // Family 2: tint-quad with active fog state.
+        const int32_t tint_rect[4]{0, 0, width, height};
+        zvid::set_tint_quad(0x001fu, tint_rect, 0.25);
+        zvid::draw_tint_quad();
+        renderer->end_scene();
+        if (atmosphere)
+            renderer->end_gameplay_world();
+
+        // Families 3 & 4: screen-2d-canvas-rectangle and screen-2d-canvas-stroke
+        // interleaved with textured state.sharp sprites.
+        sdlfe::GpuHud hud(*renderer, hud_options);
+        zrndr::target2d() = {reinterpret_cast<uint8_t *>(canvas.data()), width, height, pitch, 6};
+        zrndr::layer_cover() = {};
+        hud.begin(canvas.data(), width, height, pitch, height);
+        const int32_t stroke_clip[4]{6, 6, 56, 56};
+        const int32_t open_poly[]{10, 46, 26, 46, 26, 54};
+        // Keep every turn within the existing stroke admission contract.
+        const int32_t closed_poly[]{36, 44, 52, 44, 52, 54, 36, 54, 36, 44};
+        hud.span(canvas.data() + 3 * width + 4, 14, 0x07e0);
+        hud.span(canvas.data() + 4 * width + 4, 10, 0xf800);
+        hud.image(&tex, 2, 2, 0, nullptr);
+        hud.pixel(canvas.data() + 10 * width + 10, 0xffff);
+        hud.pixel(canvas.data() + 10 * width + 11, 0x001f);
+        require(hud.line(8, 18, 48, 30, 0xffff, nullptr, 0),
+                "Real-backend screen-2D unclipped line failed");
+        require(hud.line(2, 12, 34, 42, 0x07ff, stroke_clip, 0),
+                "Real-backend screen-2D clipped line failed");
+        require(hud.line_list(open_poly, 2, stroke_clip, 0xffe0),
+                "Real-backend screen-2D open polyline failed");
+        require(hud.line_list(closed_poly, 4, stroke_clip, 0xf810),
+                "Real-backend screen-2D closed polyline failed");
+        require(hud.circle(32, 32, 12, 0x07e0, nullptr),
+                "Real-backend screen-2D unclipped circle failed");
+        require(hud.circle(54, 32, 10, 0xf800, stroke_clip),
+                "Real-backend screen-2D clipped circle failed");
+        // Degenerate / off-clip strokes must decline identically in all modes.
+        const int32_t tight_clip[4]{20, 20, 26, 26};
+        require(!hud.line(10, 19, 19, 10, 0xffff, tight_clip, 0) &&
+                    !hud.circle(23, 23, 20, 0xffff, tight_clip),
+                "Real-backend screen-2D accepted degenerate clipped stroke");
+        if (crossing) {
+            const int32_t points[]{8, 20, 28, 40, 42, 40, 56, 26, 42, 12, 28, 12, 8, 32};
+            const int32_t full_clip[]{0, 0, width - 1, height - 1};
+            require(hud.line_list(points, 6, full_clip, 0xbdf7),
+                    "Self-crossing polyline was not admitted");
+        }
+        hud.image(&tex, 58, 58, 0, nullptr);
+        require(hud.finish(), "Real-backend screen-2D HUD finish failed");
+
+        if (atmosphere)
+            renderer->end_drawn_frame(true);
+        std::vector<std::uint32_t> pixels;
+        int out_w{}, out_h{};
+        require(renderer->read_back(&pixels, &out_w, &out_h) && out_w == width && out_h == height,
+                "Real-backend screen-2D readback failed");
+        *out_stats = renderer->geometry_statistics();
+        if (atmosphere) {
+            require(renderer->asset_statistics().lit_draws >= 2,
+                    "Panel fixture did not exercise lit receiver and directional haze panels");
+            auto temporal = cc_mw3_re::testing::temporal_inputs_readback(*renderer);
+            require(temporal.allocated && !temporal.depth.empty(),
+                    "Panel fixture did not allocate and write temporal inputs");
+            if (out_temporal)
+                *out_temporal = std::move(temporal);
+        }
+        zvid::set_render3d(nullptr);
+        return pixels;
+    };
+
+    cc::geometry::Statistics ref_stats{}, partial_stats{};
+    const auto ref_pixels = render_all_families("cpu-reference", &ref_stats);
+    const auto partial_pixels = render_all_families("partial", &partial_stats);
+
+    unsigned differing = 0;
+    for (std::size_t i = 0; i < ref_pixels.size(); ++i) {
+        if (ref_pixels[i] != partial_pixels[i]) {
+            if (differing < 20)
+                std::fprintf(stderr, "Screen-2D mismatch (%zu,%zu): reference=%08x GPU=%08x\n",
+                             i % width, i / width, ref_pixels[i], partial_pixels[i]);
+            ++differing;
+        }
+    }
+    std::fprintf(stderr, "Screen-2D differing pixels: %u\n", differing);
+
+    // Exact pixel identity (zero tolerance) against CPU-reference across all 4 families.
+    require(partial_pixels == ref_pixels,
+            "Real-backend partial GPU screen-2D pixels differed from cpu-reference");
+
+
+    // Strict coverage of tint and canvas families must not depend on world panels,
+    // which intentionally fail strict admission before insertion.
+    cc::geometry::Statistics strict_reference_stats{}, strict_stats{};
+    const auto strict_reference = render_all_families("cpu-reference", &strict_reference_stats,
+                                                     false, nullptr, false);
+    const auto strict_pixels = render_all_families("gpu", &strict_stats, false, nullptr, false);
+    require(strict_pixels == strict_reference && strict_stats.screen_2d.canvas_rectangles == 2 &&
+                strict_stats.screen_2d.tint_quads == 1 && strict_stats.screen_2d.fallbacks == 0 &&
+                strict_stats.cpu_census.total_draws == 0,
+            "Strict GPU tint/canvas real-backend pixels or admission differed");
+    {
+        cc::geometry::Statistics unused{};
+        const auto reference = render_all_families("cpu-reference", &unused, false, nullptr,
+                                                  false, true);
+        for (const char *mode : {"partial", "gpu"}) {
+            const auto actual = render_all_families(mode, &unused, false, nullptr, false, true);
+            unsigned different = 0, max_delta = 0;
+            for (size_t i = 0; i < reference.size(); ++i) {
+                different += actual[i] != reference[i];
+                for (unsigned shift = 0; shift < 32; shift += 8)
+                    max_delta = std::max(max_delta, unsigned(std::abs(
+                        int((actual[i] >> shift) & 255) - int((reference[i] >> shift) & 255))));
+            }
+            // Lock parity for this authored crossing, observed on the RX 9070.
+            // Different CPU whole-strip/GPU per-segment ordering still precludes
+            // a claim about every possible self-crossing polyline.
+            std::printf("Self-crossing polyline %s: %u differing pixels, max channel delta %u\n",
+                        mode, different, max_delta);
+            require(different == 0, "Authored self-crossing polyline lost exact pixel parity");
+        }
+    }
+
+    // The live radar uses a fractional horizontal scale and a three-times
+    // output density. A unit-scale fixture misses its feather-rounding boundary.
+    {
+        constexpr int canvas_width = 853, canvas_height = 480;
+        constexpr int output_width = 2560, output_height = 1440;
+        std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> radar_window(
+            SDL_CreateWindow("GPU radar scale checks", output_width, output_height,
+                             SDL_WINDOW_HIDDEN |
+                                 (backend == sdlfe::RendererBackend::core_critical_wsi
+                                      ? SDL_WINDOW_VULKAN : 0)),
+            SDL_DestroyWindow);
+        require(radar_window != nullptr, SDL_GetError());
+        std::vector<std::uint16_t> radar_canvas(canvas_width * canvas_height);
+        const auto radar_frame = [&](const char *mode, const std::array<int, 3> &background) {
+            sdlfe::CoreCriticalAssets assets;
+            assets.geometry = mode;
+            auto renderer = make_check_renderer(radar_window.get(), backend, {}, assets);
+            renderer->set_viewport(0, 0, canvas_width, canvas_height);
+            renderer->begin_scene();
+            renderer->clear(true, background[0], background[1], background[2]);
+            renderer->end_scene();
+            sdlfe::GpuHud hud(*renderer, hud_options);
+            zrndr::target2d() = {reinterpret_cast<std::uint8_t *>(radar_canvas.data()),
+                                  uint32_t(canvas_width), canvas_height, uint32_t(canvas_width * 2), 6};
+            zrndr::layer_cover() = {};
+            hud.begin(radar_canvas.data(), canvas_width, canvas_height, canvas_width * 2,
+                      output_height);
+            require(hud.line(248, 250, 616, 119, 0x07e0, nullptr, 0),
+                    "Concrete unfused-FMA stroke was rejected");
+            require(hud.line(98, 40, 762, 471, 0x001f, nullptr, 0),
+                    "Concrete RTE-required stroke was rejected");
+            require(hud.line(43, 103, 95, 84, 0xf800, nullptr, 0),
+                    "Fractionally scaled radar stroke was rejected");
+            require(hud.finish(), "Fractionally scaled radar HUD finish failed");
+            std::vector<std::uint32_t> pixels;
+            int actual_width{}, actual_height{};
+            require(renderer->read_back(&pixels, &actual_width, &actual_height) &&
+                        actual_width == output_width && actual_height == output_height,
+                    "Fractionally scaled radar readback extent changed");
+            return pixels;
+        };
+        for (const auto &background : {std::array<int, 3>{239, 112, 85},
+                                      std::array<int, 3>{255, 128, 96},
+                                      std::array<int, 3>{128, 100, 72}}) {
+            const auto reference = radar_frame("cpu-reference", background);
+            for (const char *mode : {"partial", "gpu"}) {
+                const auto actual = radar_frame(mode, background);
+                unsigned radar_differences = 0;
+                for (std::size_t i = 0; i < reference.size(); ++i) {
+                    if (actual[i] != reference[i]) {
+                        if (radar_differences < 20)
+                            std::fprintf(stderr,
+                                         "Radar %s mismatch (%zu,%zu): reference=%08x GPU=%08x\n",
+                                         mode, i % output_width, i / output_width,
+                                         reference[i], actual[i]);
+                        ++radar_differences;
+                    }
+                }
+                std::fprintf(stderr, "Radar %s background %d/%d/%d differing pixels: %u\n",
+                             mode, background[0], background[1], background[2], radar_differences);
+                require(actual == reference,
+                        "Fractionally scaled radar pixels differed from cpu-reference");
+            }
+        }
+    }
+
+    {
+        struct RestoreTemporal {
+            std::optional<std::string> previous;
+            RestoreTemporal() {
+                if (const char *value = std::getenv("MW34_TEMPORAL_INPUTS"))
+                    previous = value;
+                local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
+            }
+            ~RestoreTemporal() {
+                local_light_test_env("MW34_TEMPORAL_INPUTS", previous ? previous->c_str() : nullptr);
+            }
+        } temporal;
+        cc::geometry::Statistics reference_stats{}, atmosphere_stats{};
+        cc_mw3_re::testing::TemporalInputsTestReadback reference_temporal, actual_temporal;
+        const auto reference = render_all_families("cpu-reference", &reference_stats, true,
+                                                  &reference_temporal);
+        const auto actual = render_all_families("partial", &atmosphere_stats, true,
+                                               &actual_temporal);
+        require(reference_temporal.depth == actual_temporal.depth &&
+                reference_temporal.motion == actual_temporal.motion &&
+                reference_temporal.validity == actual_temporal.validity,
+                "World panel temporal depth/motion/validity differed from cpu-reference");
+        require(actual == reference, "Lit sky/temporal panel pixels differed from cpu-reference");
+        require(atmosphere_stats.screen_2d.fallbacks == 2 &&
+                atmosphere_stats.cpu_census.at(Reason::screen_2d_hud_panel).draws == 2,
+                "World panels escaped the counted CPU atmosphere/temporal route");
+        std::fprintf(stderr, "Lit sky/temporal world panel comparison: zero differences, 2 fallbacks\n");
+    }
+
+    // Fractional output densities expose half-pixel clip boundaries, rounded
+    // miters and small-circle directions that unit-scale axis-aligned tests miss.
+    for (const int output_height : {720, 1080, 1440}) {
+        for (int finding = 0; finding < 4; ++finding) {
+            const int canvas_width = finding == 0 ? 640 : 853;
+            constexpr int canvas_height = 480;
+            const int output_width = finding == 0 ? output_height * 4 / 3 : output_height * 16 / 9;
+            std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> scaled_window(
+                SDL_CreateWindow("GPU 2D review regressions", output_width, output_height,
+                                 SDL_WINDOW_HIDDEN |
+                                     (backend == sdlfe::RendererBackend::core_critical_wsi
+                                          ? SDL_WINDOW_VULKAN
+                                          : 0)),
+                SDL_DestroyWindow);
+            require(scaled_window != nullptr, SDL_GetError());
+            std::vector<uint16_t> scaled_canvas(canvas_width * canvas_height);
+            const auto frame = [&](const char *mode, bool force_fallback) {
+                sdlfe::CoreCriticalAssets assets;
+                assets.geometry = mode;
+                auto renderer = make_check_renderer(scaled_window.get(), backend, {}, assets);
+                if (force_fallback)
+                    cc_mw3_re::testing::set_screen_2d_capacity_for_test(*renderer, 0);
+                renderer->set_viewport(0, 0, canvas_width, canvas_height);
+                renderer->begin_scene();
+                renderer->clear(true, 239, 112, 85);
+                renderer->end_scene();
+                if (finding == 3) {
+                    platform::DrawState state;
+                    state.depth_always = true;
+                    state.depth_write = false;
+                    renderer->begin_scene();
+                    for (int edge = 0; edge < 65; ++edge) {
+                        for (int tie = 0; tie < 3; ++tie) {
+                            for (int neighbor = -2; neighbor <= 2; ++neighbor) {
+                                for (const auto kind : {cc::geometry::Screen2DKind::rect,
+                                                        cc::geometry::Screen2DKind::quad}) {
+                                    const float raster_edge =
+                                        float(32 + edge * 29) + .5f + float(tie) / 512.f;
+                                    const float logical_edge =
+                                        raster_edge * float(canvas_width) / float(output_width);
+                                    float left = 102.79251098632812f;
+                                    if (edge != 0) {
+                                        left = logical_edge;
+                                        for (int step = 0; step < std::abs(neighbor); ++step)
+                                            left =
+                                                std::nextafter(left, neighbor < 0 ? 0.f : 10000.f);
+                                    }
+                                    const float top =
+                                        float((tie * 5 + neighbor + 2) * 28) +
+                                        (kind == cc::geometry::Screen2DKind::rect ? .125f
+                                                                                  : 12.625f);
+                                    cc::geometry::Screen2DRecord record{};
+                                    record.kind_flags = uint32_t(kind);
+                                    record.diffuse = 0xff07d9b3;
+                                    const platform::TLVertex corners[]{
+                                        {left, top, 0, 1, record.diffuse, 0, 0, 0},
+                                        {left + 2.375f, top, 0, 1, record.diffuse, 0, 0, 0},
+                                        {left + 2.375f, top + 6.1875f, 0, 1, record.diffuse, 0, 0,
+                                         0},
+                                        {left, top + 6.1875f, 0, 1, record.diffuse, 0, 0, 0}};
+                                    record.data0[0] = corners[0].sx;
+                                    record.data0[1] = corners[0].sy;
+                                    if (kind == cc::geometry::Screen2DKind::rect) {
+                                        record.data0[2] = corners[2].sx;
+                                        record.data0[3] = corners[2].sy;
+                                        record.data1[1] = 1;
+                                    } else {
+                                        record.data0[2] = corners[1].sx;
+                                        record.data0[3] = corners[1].sy;
+                                        record.data1[0] = corners[2].sx;
+                                        record.data1[1] = corners[2].sy;
+                                        record.data1[2] = corners[3].sx;
+                                        record.data1[3] = corners[3].sy;
+                                    }
+                                    const auto result = renderer->submit_screen_2d(
+                                        &record, 1, state, Reason::screen_2d_canvas_rectangle, {},
+                                        true);
+                                    if (result != cc::geometry::Screen2DSubmission::submitted)
+                                        renderer->draw(platform::Primitive::kFan, corners, 4,
+                                                       state);
+                                }
+                            }
+                        }
+                    }
+                    renderer->end_scene();
+                } else {
+                    sdlfe::GpuHud hud(*renderer, hud_options);
+                    zrndr::target2d() = {reinterpret_cast<uint8_t *>(scaled_canvas.data()),
+                                         uint32_t(canvas_width), canvas_height,
+                                         uint32_t(canvas_width * 2), 6};
+                    zrndr::layer_cover() = {};
+                    hud.begin(scaled_canvas.data(), canvas_width, canvas_height, canvas_width * 2,
+                              output_height);
+                    const int top = output_height < 1080 ? 3 : 6;
+                    const int32_t clip[]{top, top, 700, 450};
+                    if (finding == 0) {
+                        require(hud.line(2, top, 150, top, 0x07ff, clip, 0) &&
+                                    hud.line(top, 2, top, 150, 0xffff, clip, 0) &&
+                                    hud.line(2, 12, 34, 42, 0xf800, clip, 0),
+                                "Half-pixel clipped strokes rejected");
+                        // Large, valid offscreen endpoints amplify a permitted
+                        // division error during clipping; they remain inside the
+                        // producer's documented +/-32768 coordinate bounds.
+                        require(hud.line(-30000, -30000, 30000, 30001, 0x07e0, clip, 0) &&
+                                    hud.line(-30000, 30400, 30000, -29600, 0xf800, clip, 0),
+                                "Long clipped strokes rejected");
+                    } else if (finding == 1) {
+                        const int32_t diagonal[]{120, 80, 160, 120, 200, 120};
+                        const int32_t acute[]{328, 6, 356, 241, 375, 418};
+                        require(hud.line_list(diagonal, 2, clip, 0xffff) &&
+                                    hud.line_list(acute, 2, clip, 0xf800),
+                                "Fractional polyline joins rejected");
+                        // Sweep translated diagonal joins across raster subpixel
+                        // ties. One reported miter can quantize to the same edge on
+                        // a given GPU even though its packed float bits are wrong.
+                        for (int sample = 0; sample < 400; ++sample) {
+                            const int x = 12 + sample % 20 * 32;
+                            const int y = 10 + sample / 20 * 20;
+                            const int32_t points[]{x,
+                                                   y,
+                                                   x + 11 + sample % 5,
+                                                   y + 3 + sample % 4,
+                                                   x + 21 + sample % 8,
+                                                   y + 14};
+                            require(hud.line_list(points, 2, clip, sample % 2 ? 0xffff : 0xf800),
+                                    "Translated diagonal miter sweep rejected");
+                        }
+                    } else {
+                        require(hud.circle(140, 160, 43, 0x07e0, nullptr) &&
+                                    hud.circle(28, 52, 30, 0xf800, clip),
+                                "Fractional radar circles rejected");
+                        for (int sample = 0; sample < 12; ++sample) {
+                            require(hud.circle(90 + sample % 4 * 180, 100 + sample / 4 * 130,
+                                               17 + sample * 2, sample % 2 ? 0x07e0 : 0xf800,
+                                               nullptr),
+                                    "Translated radar circle sweep rejected");
+                        }
+                    }
+                    require(hud.finish(), "Review regression HUD finish failed");
+                }
+                std::vector<uint32_t> pixels;
+                int width{}, height{};
+                require(renderer->read_back(&pixels, &width, &height) && width == output_width &&
+                            height == output_height,
+                        "Review regression output extent changed");
+                return pixels;
+            };
+            const auto reference = frame("cpu-reference", false);
+            for (int route = 0; route < 3; ++route) {
+                const auto actual = frame(route == 1 ? "gpu" : "partial", route == 2);
+                size_t differences = 0;
+                for (size_t pixel = 0; pixel < reference.size(); ++pixel)
+                    differences += reference[pixel] != actual[pixel];
+                std::fprintf(stderr,
+                             "Review fixture finding=%d height=%d route=%d differences=%zu\n",
+                             finding, output_height, route, differences);
+                require(actual == reference,
+                        "Review GPU/fallback pixels differed from cpu-reference");
+            }
+        }
+    }
+
+    // Verify GPU stats, batching/splitting, zero CPU census in partial/gpu, and sharp count.
+    require(ref_stats.screen_2d.total_primitives == 0 &&
+                ref_stats.cpu_census.at(Reason::screen_2d_canvas_rectangle).draws == 2 &&
+                ref_stats.cpu_census.at(Reason::screen_2d_canvas_stroke).draws > 0 &&
+                ref_stats.cpu_census.at(Reason::screen_2d_hud_panel).draws == 2 &&
+                ref_stats.cpu_census.at(Reason::tint_quad).draws == 1 &&
+                ref_stats.sharp_cpu_canvas_draws == 2,
+            "Real-backend cpu-reference screen-2D census or sharp count mismatch");
+
+    for (const auto &stats : {partial_stats}) {
+        require(stats.screen_2d.canvas_rectangles == 2 &&
+                    stats.screen_2d.canvas_strokes > 0 &&
+                    stats.screen_2d.hud_panels == 0 &&
+                    stats.screen_2d.tint_quads == 1 &&
+                    stats.screen_2d.fallbacks == 2 &&
+                    stats.screen_2d.batches >= 3 &&
+                    stats.cpu_draw_calls == 2 &&
+                    stats.cpu_census.total_draws == 2 &&
+                    stats.cpu_census.at(Reason::screen_2d_hud_panel).draws == 2 &&
+                    stats.sharp_cpu_canvas_draws == 2,
+                "Real-backend GPU screen-2D statistics, batching or sharp separation mismatch");
+    }
+
+    // Exercise the same queried-property predicate that gates shader creation.
+    // Both absent RTE and incompatible independence must refuse compact draws.
+    for (bool independence : {false, true}) {
+        for (const char *mode : {"partial", "gpu"}) {
+            sdlfe::CoreCriticalAssets opts;
+            opts.geometry = mode;
+            auto renderer = make_check_renderer(window, backend, {}, opts);
+            renderer->set_viewport(0, 0, width, height);
+            renderer->begin_scene();
+            renderer->clear(true, 0, 0, 0);
+            cc_mw3_re::testing::set_screen_2d_rounding_unsupported_for_test(*renderer, independence);
+            zvid::set_render3d(renderer.get());
+            zvid::reset_producer_transport();
+            zvid::reset_tint_quad();
+            zvid::set_tint_depth(0.99f);
+            zvid::device_state() = {};
+            zvid::device_state().primitive = 6;
+            zvid::draw_state() = {};
+            const int32_t tint_rect[4]{0, 0, width, height};
+            zvid::set_tint_quad(0x07e0u, tint_rect, 0.5);
+            std::string refusal;
+            try {
+                zvid::draw_tint_quad();
+            } catch (const std::runtime_error &error) {
+                refusal = error.what();
+            }
+            const auto stats = renderer->geometry_statistics();
+            if (std::string_view(mode) == "partial") {
+                require(refusal.empty() && stats.screen_2d.fallbacks == 1 &&
+                            stats.screen_2d.total_primitives == 0 &&
+                            stats.cpu_census.at(Reason::tint_quad).draws == 1,
+                        "Unsupported FP32 RTE did not take a counted partial CPU fallback");
+            } else {
+                require(refusal.find("float32-rte-unsupported") != std::string::npos &&
+                            refusal.find("tint-quad") != std::string::npos &&
+                            stats.screen_2d.total_primitives == 0,
+                        "Unsupported FP32 RTE did not fail strict GPU with an explicit reason");
+            }
+            renderer->end_scene();
+            zvid::set_render3d(nullptr);
+        }
+    }
+
+    // Real-backend capacity (buffer-full) and pipeline-unavailable hooks in partial vs strict gpu.
+    {
+        sdlfe::CoreCriticalAssets opts;
+        opts.geometry = "partial";
+        auto partial = make_check_renderer(window, backend, {}, opts);
+        partial->set_viewport(0, 0, width, height);
+        zvid::set_render3d(partial.get());
+        zvid::reset_producer_transport();
+        zvid::reset_tint_quad();
+        zvid::set_tint_depth(0.99f);
+        zvid::device_state() = {};
+        zvid::device_state().primitive = 6;
+        zvid::draw_state() = {};
+
+        partial->begin_scene();
+        partial->clear(true, 0, 0, 0);
+        cc_mw3_re::testing::set_screen_2d_capacity_for_test(*partial, 0);
+        const int32_t tint_rect[4]{0, 0, width, height};
+        zvid::set_tint_quad(0x07e0u, tint_rect, 0.5);
+        zvid::draw_tint_quad();
+        cc_mw3_re::testing::set_screen_2d_capacity_for_test(
+            *partial, cc::geometry::kMaxScreen2DPrimitivesPerScene);
+        cc_mw3_re::testing::set_screen_2d_pipeline_unavailable_for_test(*partial, true);
+        zvid::set_tint_quad(0xf800u, tint_rect, 0.5);
+        zvid::draw_tint_quad();
+        cc_mw3_re::testing::set_screen_2d_pipeline_unavailable_for_test(*partial, false);
+        partial->end_scene();
+        const auto stats = partial->geometry_statistics();
+        require(stats.screen_2d.fallbacks == 2 &&
+                    stats.screen_2d.tint_quads == 0 &&
+                    stats.cpu_census.at(Reason::tint_quad).draws == 2,
+                "Real-backend partial mode did not fall back and count buffer-full/pipeline-unavailable");
+        zvid::set_render3d(nullptr);
+    }
+    {
+        sdlfe::CoreCriticalAssets opts;
+        opts.geometry = "gpu";
+        auto strict = make_check_renderer(window, backend, {}, opts);
+        strict->set_viewport(0, 0, width, height);
+        strict->begin_scene();
+        strict->clear(true, 0, 0, 0);
+
+        cc::geometry::Screen2DRecord rect{};
+        rect.data0[2] = 16.f;
+        rect.data0[3] = 16.f;
+        rect.data1[1] = 1.f;
+        rect.diffuse = 0xff00ff00u;
+        rect.kind_flags = static_cast<std::uint32_t>(cc::geometry::Screen2DKind::rect);
+        platform::DrawState state{};
+        state.blend = true;
+        state.depth_always = true;
+        state.depth_write = false;
+
+        {
+            auto world_state = state;
+            world_state.depth_always = false;
+            std::string refusal;
+            try {
+                strict->submit_screen_2d(&rect, 1, world_state, Reason::screen_2d_hud_panel,
+                                         {}, false);
+            } catch (const std::runtime_error &error) {
+                refusal = error.what();
+            }
+            require(refusal.find("world-scene-unsupported") != std::string::npos &&
+                    refusal.find("screen-2d-hud-panel") != std::string::npos,
+                    "Strict screen-2D admitted a world-scene panel");
+        }
+        {
+            std::vector<cc::geometry::Screen2DRecord> circle(48);
+            for (auto &record : circle) {
+                record.kind_flags = uint32_t(cc::geometry::Screen2DKind::stroke_circle);
+                record.segment_count = 16;
+            }
+            circle.back().kind_flags = uint32_t(cc::geometry::Screen2DKind::rect);
+            std::string refusal;
+            try {
+                strict->submit_screen_2d(circle.data(), circle.size(), state,
+                                         Reason::screen_2d_canvas_stroke, {}, true);
+            } catch (const std::runtime_error &error) {
+                refusal = error.what();
+            }
+            require(refusal.find("mixed-primitive-batch") != std::string::npos,
+                    "Strict GPU accepted a non-circle record in a circle batch");
+        }
+        cc_mw3_re::testing::set_screen_2d_capacity_for_test(*strict, 0);
+        std::string cap_msg;
+        try {
+            (void)strict->submit_screen_2d(&rect, 1, state, Reason::screen_2d_canvas_rectangle,
+                                           {}, true);
+        } catch (const std::runtime_error &err) {
+            cap_msg = err.what();
+        }
+        require(cap_msg.find("screen-2d-canvas-rectangle") != std::string::npos &&
+                    cap_msg.find("buffer-full") != std::string::npos,
+                "Real-backend strict gpu mode did not fail visibly on buffer-full");
+
+        cc_mw3_re::testing::set_screen_2d_capacity_for_test(
+            *strict, cc::geometry::kMaxScreen2DPrimitivesPerScene);
+        cc_mw3_re::testing::set_screen_2d_pipeline_unavailable_for_test(*strict, true);
+        std::string pipe_msg;
+        try {
+            (void)strict->submit_screen_2d(&rect, 1, state, Reason::tint_quad, {}, false);
+        } catch (const std::runtime_error &err) {
+            pipe_msg = err.what();
+        }
+        require(pipe_msg.find("tint-quad") != std::string::npos &&
+                    pipe_msg.find("pipeline-unavailable") != std::string::npos,
+                "Real-backend strict gpu mode did not fail visibly on pipeline-unavailable");
+
+        cc_mw3_re::testing::set_screen_2d_pipeline_unavailable_for_test(*strict, false);
+        // Strict gpu still rejects the first 3D CPU draw family visibly.
+        platform::DrawState world_3d{};
+        std::string draw_3d_msg;
+        try {
+            quad(*strict, 4, 28, 0.5f, 0xffff0000u, world_3d);
+        } catch (const std::runtime_error &err) {
+            draw_3d_msg = err.what();
+        }
+        require(draw_3d_msg.find("Strict GPU geometry: CPU 3D draw") == 0,
+                "Real-backend strict gpu mode lost first 3D CPU draw rejection");
+        strict->end_scene();
+    }
+    std::printf("Real-backend GPU screen-2D pixel identity, batching, fallback and strict checks pass\n");
 }

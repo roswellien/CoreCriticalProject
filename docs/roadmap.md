@@ -18,6 +18,14 @@ routine development/releases.
 See the [renderer and feature parity roadmap](renderer-feature-parity.md) for
 MW3-RE integration status, remaining milestones and contributor pickup.
 
+## Vegetation and scenery plan (2026-12-06)
+
+The [vegetation and scenery plan](vegetation-and-scenery-plan-2026-12-06.md)
+proposes optional CC0 replacements for existing scenery and a separate map
+vegetation workflow for added trees and low scatter. The first milestone uses a
+placeholder for the large Operation 1 dry tree. The owner chooses
+replacement models.
+
 ## Windows portable and macOS Apple Silicon release plan: 2026-11-24
 
 The [Windows portable and macOS release plan](portable-and-macos-release-plan.md)

@@ -9,13 +9,16 @@
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "check.h"
+#include "mods_game_mw3.h"
 #include "upgrades/mods/campaign_entries.h"
+#include "upgrades/mods/found_worlds.h"
 #include "zip_write.h"
 #include "gamez/zreader/zreader.h"
 #include "gamez/zutil/zfix.h"
@@ -33,6 +36,9 @@
 #include "upgrades/mods/anim_defs.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/list.h"
+#include "gamez/zmodel/gmod_matl.h"
+#include "gamez/zmodel/gmod_const.h"
+#include "gamez/zimage/zimg_texture.h"
 #include "gamez/zsave/zsave.h"
 #include "gamez/zeffect/zeff_anim_save.h"
 #include "gamez/zeffect/zeff_anim_json.h"
@@ -45,6 +51,7 @@
 #include "upgrades/mods/mod_needs.h"
 #include "upgrades/mods/mod_report.h"
 #include "gamez/zweapon/zwep_init.h"
+#include "mech3/mods_menu.h"
 #include "mech3/mods_tables.h"
 #include "mech3/patch12.h"
 #include "mech3/mod_campaign.h"
@@ -163,7 +170,7 @@ TEST(mods_mount_in_order_and_game_data_only) {
   EXPECT(mech3::mods_found(wd).size() == 3);
 }
 
-// One file's fault never refuses a mod (Owen, 2026-11-11): the file is left out and the rest added. Only the
+// One file's fault never refuses a mod (2026-11-11): the file is left out and the rest added. Only the
 // mod's own fault does: here, nothing in it usable.
 TEST(mods_check_refuses_only_a_mod_with_nothing_usable) {
   const std::string root = tmp("mods_nothing_usable");
@@ -1172,6 +1179,7 @@ TEST(mods_pm_anim_files_it_does_not_read_are_said) {
 // needed); an off mod's as if turned on; a row with one flagged, its note
 // saying it first. Nothing refuses a mod.
 TEST(mods_needs_warn_never_block) {
+  const ModsGameMw3 mw3;  // MW3's names (tests/mods_game_mw3.h)
   mech3::ModInfo m;
   EXPECT(mech3::mod_parse("name=X\nneeds=Green HUD 1.2\nneeds=base\nneeds=Pack v2\nconflicts=Red HUD\ngame_version=1.1.0\n", &m));
   EXPECT((m.needs == std::vector<std::pair<std::string, std::string>>{{"Green HUD", "1.2"}, {"base", ""}, {"Pack", "v2"}}));
@@ -1361,7 +1369,7 @@ TEST(mods_worlds_declared) {
   EXPECT(mech3::mission_dir_count() == 9 && std::string(mech3::mission_dir(9)) == "none");
 }
 
-// A reader archive's entries, hand-edited ones included (Owen, 2026-11-11: mods' makers edit these by hand; make
+// A reader archive's entries, hand-edited ones included (2026-11-11: mods' makers edit these by hand; make
 // them work, and fail gracefully). A list that says more items than its entry holds takes the entries after it
 // as its tail, as the original's 0x00557180 does and the community's mpinfo.zrd and aiv.zrd entries need. At the
 // first thing that is no node (a word of no type, a count or a string no file could hold, nesting past the limit,
@@ -3010,6 +3018,91 @@ TEST(mods_screen_campaign_rows_ticks_order_and_conflicts) {
   EXPECT(mech3::mods_enabled(wd).empty());  // mw3.cfg is not where ticks live
 }
 
+// MODS' EDIT and TEST missions read from a world's files (mods_edit_rows, mods_test_rows): only names the strict
+// rule takes (found_worlds.h, mission_file_number), in number order, each mission once.
+namespace {
+// The rows come from the files only when the mod has no mounted campaign: none for the test, the caller's put back.
+struct NoCampaigns {
+  std::vector<mech3::ModCampaign> saved = mech3::mod_campaigns();
+  NoCampaigns() { mech3::mod_campaigns().clear(); }
+  ~NoCampaigns() { mech3::mod_campaigns() = saved; }
+};
+std::string mission_rows_text(const std::vector<mech3::ModsEditRow>& rows) {
+  std::string text;
+  for (const mech3::ModsEditRow& row : rows) text += row.world + " " + std::to_string(row.number) + "|";
+  return text;
+}
+mech3::ModInfo mod_with_world(const std::string& folder, const std::string& world) {
+  mech3::ModInfo info;
+  info.path = folder;
+  info.folder = fs::path(folder).filename().string();
+  info.worlds = {world};
+  return info;
+}
+// Names that are no mission archive. The first six were rows when the screen read them with sscanf.
+void put_names_that_are_no_mission(const std::string& world_folder) {
+  for (const char* file : {"readerm01.zbd", "readerm0002.zbd", "readerm05.zbd", "readerm100.zbd", "readerm+6.zbd", "readerm 7.zbd",
+                           "readerm123456789012345678901234567890.zbd", "readerm0.zbd", "readerm-8.zbd", "readerm9.zbd.bak",
+                           "readermp1.zbd", "readeria1.zbd", "reader.zbd"})
+    put(world_folder + "/" + file, "x");
+}
+// A folder with a mission archive's name (mission 20, which no test here has as a file). True once it is there.
+bool make_folder_named_as_mission(const std::string& world_folder) {
+  const fs::path folder = fs::path(world_folder) / "readerm20.zbd";
+  std::error_code ec;
+  fs::create_directories(folder, ec);
+  return fs::is_directory(folder, ec);
+}
+}  // namespace
+
+TEST(mods_edit_missions_take_strict_file_names_once) {
+  NoCampaigns none;
+  const std::string mod = tmp("mods_edit_missions");
+  put_names_that_are_no_mission(mod + "/zbd/coast");
+  // readerm1 stands beside readerm01: mission 1 is one row. Any case of a name counts.
+  for (const char* file : {"readerm1.zbd", "ReaderM3.ZBD", "readerm10.zbd", "readerm99.zbd"}) put(mod + "/zbd/coast/" + file, "x");
+  // Where the disk tells case apart these are two files, still one mission; elsewhere the second is the first again.
+  put(mod + "/zbd/coast/READERM1.zbd", "x");
+  EXPECT(make_folder_named_as_mission(mod + "/zbd/coast"));
+  const std::string rows = mission_rows_text(mech3::mods_edit_rows(mod_with_world(mod, "coast")));
+  std::printf("  edit rows: %s\n", rows.c_str());
+  EXPECT(rows == "coast 1|coast 3|coast 10|coast 99|");
+}
+
+TEST(mods_test_missions_take_strict_file_names_once) {
+  NoCampaigns none;
+  const std::string root = tmp("mods_test_missions"), mod = root + "/m", install = root + "/install";
+  put(mod + "/zbd/coast/readerm2.zbd", "x");
+  put_names_that_are_no_mission(install + "/zbd/c1");
+  for (const char* file : {"readerm1.zbd", "ReaderM4.ZBD", "readerm12.zbd"}) put(install + "/zbd/c1/" + file, "x");
+  put(install + "/zbd/c1/READERM1.zbd", "x");
+  EXPECT(make_folder_named_as_mission(install + "/zbd/c1"));
+  put(install + "/zbd/c4b/readerm4.zbd", "x");
+  const std::string rows = mission_rows_text(mech3::mods_test_rows(mod_with_world(mod, "coast"), install));
+  std::printf("  test rows: %s\n", rows.c_str());
+  EXPECT(rows == "coast 2|c1 1|c1 4|c1 12|c4b 4|");  // the mod's own first, then the game's worlds in their order
+}
+
+// A world whose build script is only in the mod's interp.zbd (a zStudio export's way) plays, so its missions stay on
+// the list: MODS shares the content report's rule for file names, not its need for a loose script.
+TEST(mods_missions_kept_for_a_world_scripted_in_interp_zbd) {
+  NoCampaigns none;
+  const std::string mod = tmp("mods_archived_script");
+  for (const char* file : {"gamez.zbd", "readerm1.zbd", "readerm4.zbd"}) put(mod + "/zbd/coast/" + file, "x");
+  {
+    std::ofstream archive(mod + "/zbd/interp.zbd", std::ios::binary);
+    const uint32_t header[3] = {0x08971119u, 7, 1};  // the signature, a version, one script
+    archive.write(reinterpret_cast<const char*>(header), sizeof header);
+    const char name[128] = "coast.gs";
+    archive.write(name, sizeof name);
+  }
+  const std::vector<mech3::FoundWorld> worlds = mech3::found_worlds(mod);
+  EXPECT(worlds.size() == 1 && worlds[0].script_archive && !worlds[0].script_root);
+  const mech3::ModInfo info = mod_with_world(mod, "coast");
+  EXPECT(mission_rows_text(mech3::mods_edit_rows(info)) == "coast 1|coast 4|");
+  EXPECT(mission_rows_text(mech3::mods_test_rows(info, mod + "/no-install")) == "coast 1|coast 4|");
+}
+
 // The modding reference's JSON forms (docs/modding-reference.md): every member our readers look up in
 // mech3ax's JSON (zutl_json's get and member report each), by form, while they read unzbd's export of
 // the shipped files: the motions, mechlib, every world's anim.zbd and gamez.zbd. Equal to each registry.
@@ -3226,4 +3319,64 @@ TEST(mods_starter_mods_made_checked_and_loaded) {
   mech3::weapon_rows_clear();
   mech3::mod_worlds().clear(), mech3::mod_ia_worlds().clear(), mech3::mod_campaigns().clear();
   zwep::init_hooks() = hooks;
+}
+
+// The mod check's anim.zbd read with a world up (the lab's in play, or one a test left): read unbound, as with
+// none (FIX (A), fixes.md). Bound, each def found the world's nodes and made lights, sounds and puffers in it,
+// through hooks unset outside play (a crash in the anim reader at the first puffer).
+TEST(mod_check_reads_anims_unbound_with_a_world_up) {
+  const std::string install = MW3_GAME_DIR;
+  std::error_code ec;
+  if (!fs::exists(install + "/zbd/c1/anim.zbd", ec)) return;
+  struct Kept {
+    SavedMounts mounts;
+    std::unique_ptr<zimg::TextureTable> textures = std::make_unique<zimg::TextureTable>(zimg::textures());
+    zmod::MaterialTable materials = std::move(zmod::materials());
+    zmod::ModelPool models = std::move(zmod::models());
+    zcls::NodePool nodes = std::move(zcls::nodes());
+    zcls::Lists lists = std::move(zcls::lists());
+    ~Kept() {
+      zimg::textures() = *textures;
+      zmod::materials() = std::move(materials);
+      zmod::models() = std::move(models);
+      zcls::nodes() = std::move(nodes);
+      zcls::lists() = std::move(lists);
+    }
+  } keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(install);
+  zimg::textures().count = 0;
+  zmod::materials() = zmod::MaterialTable{};
+  zmod::models() = zmod::ModelPool{};
+  zcls::nodes() = zcls::NodePool{};
+  zcls::lists() = zcls::Lists{};
+  EXPECT(zcls::read_zbd((install + "/zbd/c1/gamez.zbd").c_str()) == 0);
+  auto live = [] {
+    int32_t n = 0;
+    for (int32_t i = 0; i < zcls::nodes().capacity; ++i) n += (zcls::node_at(i)->link & zcls::kNodeLive) != 0;
+    return n;
+  };
+  const int32_t before = live();
+  const zcls::ListItem* head = zcls::lists().list[zcls::kAllNodes].head;
+  // The running game's animation state (its defs, random table, level, switches) comes back as it was.
+  const zeff::AnimState anim_was = std::move(zeff::anim());
+  zeff::anim() = zeff::AnimState{};
+  static zeff::AnimDef running_defs[2];
+  zeff::anim().defs = running_defs;
+  zeff::anim().block.put<int16_t>(0x0a, 2);
+  zeff::anim().random[7] = 0.25f;
+  zeff::anim().level = 3;
+  zeff::anim().fix_prerequisites = false;
+  const std::string dir = tmp("mods_anim_unbound");
+  fs::create_directories(dir + "/zbd/c1", ec);
+  fs::copy_file(install + "/zbd/c1/anim.zbd", dir + "/zbd/c1/anim.zbd", ec);
+  int errors = 0;
+  bool read = false;
+  for (const std::string& l : mech3::mod_check(dir, install, &errors)) read |= l.find("animations read") != std::string::npos;
+  std::printf("  %d nodes up; read %d, errors %d, %d nodes after\n", before, read, errors, live());
+  EXPECT(read && errors == 0);
+  EXPECT(before > 1000 && live() == before && zcls::lists().list[zcls::kAllNodes].head == head);
+  EXPECT(zeff::anim().defs == running_defs && zeff::anim().def_count() == 2 && zeff::anim().random[7] == 0.25f &&
+         zeff::anim().level == 3 && !zeff::anim().fix_prerequisites);
+  zeff::anim() = anim_was;
 }

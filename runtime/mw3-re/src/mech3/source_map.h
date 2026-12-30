@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "rekit/sources.h"
+
 // Where the game is in whatever a player points SETUP at (ours, not original
 // code; docs/setup-sources.md, the map): an installed copy (its folder or its
 // Mech3.exe), the disc or its drive, a disc image (.iso, or a .cue with its
@@ -14,13 +16,8 @@
 // regions may label differently.
 namespace mech3::source {
 
-// One way into the next container, from the picked path: an archive entry
-// opened as an archive, or as a disc image (raw 2352-byte sectors or 2048).
-struct Step {
-  enum Kind { kArchive, kImage, kRawImage } kind = kArchive;
-  std::string entry;     // the entry's path in the container before it
-  int raw_offset = 16;   // kRawImage: the user data's place in a sector (MODE1 16, MODE2 24)
-};
+// One way into the next container (rekit/sources.h).
+using Step = rekit::Step;
 
 struct Found {
   enum Kind { kNothing, kInstall, kDisc } kind = kNothing;
@@ -37,6 +34,7 @@ struct Found {
   std::string data_track;      // a cue's data track's entry (or file)
   int raw_offset = 16;         // the data track's sectors (2352: 16 or 24; 2048: 0)
   bool raw = false;
+  std::string compact;         // a compact original's words (its manifest: mech3/compact.h), else ""
   std::string summary;         // what to tell the player
   std::string detail;          // what was read, for the log
   bool cancelled = false;      // the look was stopped (MapProgress)
@@ -52,7 +50,15 @@ using MapProgress = std::function<bool(double fraction, const std::string& entry
 // header (DATA1.HDR, about 200 MB in on the MW3 disc) and no further.
 Found map_source(const std::string& path, const MapProgress& progress = nullptr);
 
+// The rules map_source walks with (rekit/sources.h): the games "mw3" and "pm".
+const rekit::SourceRules& source_rules();
+// A walk's find with those rules as map_source's (its summary in the player's words).
+Found from_kit(const rekit::Found& k);
+
 // Plain words for a game found, for the player.
 std::string game_words(const Found& f);
+// The game on the disc in a drive (2026-11-27, --status's look at the drives): its DATA1.HDR's file list as
+// map_source reads it (a few KB, nothing else); kUnknown without one or when it holds neither game.
+Found::Game disc_game(const std::string& drive);
 
 }  // namespace mech3::source
