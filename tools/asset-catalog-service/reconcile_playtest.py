@@ -196,7 +196,8 @@ class EvidenceReader:
             previous = artifacts.get(item.key)
             if previous is None or item.sequence > previous.sequence:
                 artifacts[item.key] = item
-        decision = policy.classify(objects, live, history, receipts, protected, now, True)
+        decision = policy.classify(objects, live, history, receipts, protected, now, True,
+                                   self.configuration.get("canonical_pack_keys", []))
         return Evidence(decision, artifacts, snapshots)
 
 
@@ -215,29 +216,7 @@ def served_listing_readback(client: Any) -> None:
 
 def verify_visible(evidence: Evidence) -> None:
     for files in evidence.snapshots.values():
-        document = policy.strict_json(files["packs.json"])
-        rows = [item for section in ("packs", "setup") for item in document[section]]
-        known = {item["key"] for item in rows}
-        should_show = {key for key in evidence.decision.visible
-                       if evidence.artifacts[key].role in ("pack", "installer", "manual")}
-        policy.require(should_show <= known, "Promoted download missing from listing")
-        for key in should_show:
-            matches = [row for row in rows if row["key"] == key]
-            item = evidence.artifacts[key]
-            policy.require(len(matches) == 1 and matches[0]["bytes"] == item.size
-                           and matches[0]["sha256"] == item.sha256,
-                           "Promoted listing metadata conflicts with approved evidence")
-            checksums = files["SHA256SUMS.txt"].decode("utf-8").splitlines()
-            names = (key, key.rsplit("/", 1)[-1])
-            policy.require(any(line.strip().split(None, 1) ==
-                               [item.sha256, name] for name in names for line in checksums),
-                           "Promoted checksum missing")
-        policy.require(should_show <= set(listings.links(files["index.html"].decode())),
-                       "Promoted HTML download missing")
-        policy.require(not (known & evidence.decision.hide), "Superseded manifest entry remains")
-        policy.require(not (set(listings.links(files["index.html"].decode())) &
-                            evidence.decision.hide), "Superseded HTML entry remains")
-
+        listings.verify_latest_listing(files, evidence.decision, evidence.artifacts)
 
 def report(evidence: Evidence) -> None:
     decision = evidence.decision
@@ -287,7 +266,7 @@ def load_configuration(path: Path) -> dict:
     policy.require(isinstance(configuration, dict), "Configuration is not an object")
     required = {"schema_version", "endpoint", "routes", "artifacts",
                 "archive_host", "archive_root", "all_publishers_coordinated"}
-    optional = {"rollback_keys", "recoverable_runtime_keys", "bundled_native_receipt", "archive_indexes"}
+    optional = {"rollback_keys", "recoverable_runtime_keys", "bundled_native_receipt", "archive_indexes", "canonical_pack_keys"}
     policy.require(required <= set(configuration) <= required | optional and
                    configuration["schema_version"] == 1, "Unknown configuration schema")
     policy.require(bool(re.fullmatch(r"https://[a-f0-9]{32}\.r2\.cloudflarestorage\.com",

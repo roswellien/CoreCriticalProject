@@ -1,6 +1,7 @@
 """Synthetic storage-retention fixtures. No Cloudflare or archive service calls."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime as dt
 import hashlib
@@ -69,9 +70,12 @@ class RetentionPolicyTests(unittest.TestCase):
                                                            release_old.key})
 
     def test_missing_evidence_never_retires_anything(self):
-        item = obj("packs/old/texture.mw3pack")
-        result = policy.classify([item], [], [], [], [], NOW)
-        self.assertEqual(result.keep, {item.key})
+        previous = pack((1, 0, 0), "packs/old/texture.mw3pack")
+        current = pack((2, 0, 0), "packs/new/texture.mw3pack")
+        result = policy.classify([obj(previous.key),obj(current.key)],
+                                 [cat("live",[current])], [cat("expired",[previous],-1)],
+                                 [], [], NOW, evidence_complete=False)
+        self.assertEqual(result.keep, {previous.key,current.key})
         self.assertFalse(result.archive or result.retire)
 
     def test_current_version_missing_or_conflicting_is_rejected(self):
@@ -99,6 +103,18 @@ class RetentionPolicyTests(unittest.TestCase):
             policy.classify([obj(a.key), obj(b.key)], [cat("live", [a, b])],
                             [], [], [], NOW, True)
 
+    def test_manual_same_version_encoding_uses_explicit_reviewed_selection(self):
+        a = pack((1,0,0), "packs/old-encoding/x.mw3pack")
+        b = pack((1,0,0), "packs/new-encoding/x.mw3pack")
+        current = runtime((1,0,76), "online-updates/current/1.0.76.zip")
+        inventory = [obj(i.key) for i in (a,b,current)]
+        with self.assertRaises(policy.RetentionError):
+            policy.classify(inventory,[cat("live",[current])],[],[a,b],[],NOW,True)
+        result = policy.classify(inventory,[cat("live",[current])],[],[a,b],[],NOW,True,
+                                 canonical_pack_keys=[b.key])
+        self.assertIn(b.key,result.visible)
+        self.assertIn(a.key,result.hide)
+        self.assertEqual({item.key for item in result.archive},{a.key})
     def test_input_validation(self):
         for value in ('{"packs":[],"Packs":[]}', '{"v":NaN}'):
             with self.subTest(value=value), self.assertRaises(policy.RetentionError):
@@ -158,7 +174,7 @@ class ListingTests(unittest.TestCase):
                     "unrelated":"guide"}
         rows = "".join(f'<tr data-category="setup"><td><a href="https://{policy.PROTECTED_HOST}/{i.key}">Install</a></td></tr>'
                        for i in (old, new))
-        html = '<p id="pack-count">1 asset packs, 2 setup items, and 0 mod tools</p><table><tbody>'+rows+'</tbody></table><a href="https://playtest.corecritical.dev/setup/README.html">Guide</a>'
+        html = '<p id="pack-count">1 asset packs, 2 setup items, and 0 mod tools</p><table><tbody>'+rows+'<tr data-category="textures"><td><a href="https://playtest.corecritical.dev/'+p.key+'">Pack</a></td></tr></tbody></table><a href="https://playtest.corecritical.dev/setup/README.html">Guide</a>'
         sums = "".join(f"{x.sha256}  {x.key.rsplit('/',1)[-1]}\n" for x in (p,old,new))
         self.fixture = {"packs.json":json.dumps(manifest).encode(),
                         "index.html":html.encode(), "SHA256SUMS.txt":sums.encode()}
@@ -177,6 +193,16 @@ class ListingTests(unittest.TestCase):
         listings.publish_listings(client, plan, lambda: None)
         self.assertEqual(client.writes, writes)
 
+    def test_missing_promoted_row_blocks_before_any_write(self):
+        client = FakeListingClient(self.fixture)
+        for prefix in policy.LISTING_PREFIXES:
+            key = prefix + "/packs.json"
+            manifest = json.loads(client.data[key])
+            manifest["setup"] = [row for row in manifest["setup"] if row["key"] != self.new.key]
+            client.data[key] = json.dumps(manifest).encode()
+        with self.assertRaises(policy.RetentionError):
+            listings.prepare_listings(client, self.decision, self.artifacts)
+        self.assertEqual(client.writes, 0)
     def test_partial_write_rolls_back_exact_previous_snapshots(self):
         client = FakeListingClient(self.fixture)
         before = client.data.copy()
@@ -314,6 +340,28 @@ class StorageTests(unittest.TestCase):
             archive.verify(original,item)
 
 
+    def test_stream_hash_mismatch_never_renames_final_item(self):
+        client = FakeStorage()
+        item = pack((1,0,0),"packs/old/x.mw3pack")
+        client.data[item.key] = b"0123456789"
+        source = storage.head(client, item.key)
+        archive = storage.SshArchive("hel","/archive")
+        archive.ensure_directory = lambda key: "/archive/"+key
+        commands = []
+        def remote(command, input_data=None):
+            commands.append(command)
+            return b"no" if "printf no" in command else b""
+        archive.run = remote
+        process = mock.Mock()
+        process.stdin = io.BytesIO()
+        process.wait.return_value = 0
+        process.poll.return_value = 0
+        with mock.patch.object(storage.subprocess,"Popen",return_value=process):
+            with self.assertRaises(policy.RetentionError):
+                archive.ensure(client, source, item)
+        self.assertFalse(any("mv -n" in command for command in commands))
+        self.assertIn(item.key, client.data)
+
 class DriverTests(unittest.TestCase):
     def test_dry_run_by_default_and_uncoordinated_apply_refused(self):
         configuration = {"schema_version":1,
@@ -347,6 +395,64 @@ class DriverTests(unittest.TestCase):
             with self.assertRaises(policy.RetentionError):
                 reader.read()
         client.delete_object.assert_not_called()
+
+class PublicationWrapperTests(unittest.TestCase):
+    def test_wrapper_runs_reconciliation_only_after_success(self):
+        config = {"schema_version":1,
+                  "endpoint":"https://"+"a"*32+".r2.cloudflarestorage.com",
+                  "routes":{}, "artifacts":[], "archive_host":"hel",
+                  "archive_root":"/archive", "all_publishers_coordinated":True}
+        events = []
+
+        class FakeLock:
+            def __init__(self, client):
+                pass
+
+            @contextlib.contextmanager
+            def held(self):
+                events.append("acquire")
+                try:
+                    yield lambda: events.append("verify")
+                finally:
+                    events.append("release")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"config.json"
+            path.write_text(json.dumps(config))
+            def publish(command, check):
+                events.append("publish")
+                new_config = dict(config, recoverable_runtime_keys=["online-updates/old/old.zip"])
+                path.write_text(json.dumps(new_config))
+            def reconcile(client, updated, lock):
+                lock()
+                self.assertEqual(updated["recoverable_runtime_keys"],
+                                 ["online-updates/old/old.zip"])
+                events.append("reconcile")
+
+            with mock.patch.dict(sys.modules,{"boto3":mock.Mock()}), \
+                    mock.patch.object(storage,"probe_capability",side_effect=lambda client:events.append("probe")), \
+                    mock.patch.object(storage,"PublisherLock",FakeLock), \
+                    mock.patch.object(driver.subprocess,"run",side_effect=publish), \
+                    mock.patch.object(driver,"reconcile",side_effect=reconcile):
+                self.assertEqual(driver.main(["--config",str(path),"--apply",
+                                              "--publish-command","publisher"]),0)
+            self.assertEqual(events,["probe","acquire","publish","verify","reconcile","release"])
+
+    def test_bundled_route_requires_current_promotion_receipt(self):
+        release = runtime((1,0,76),"online-updates/current/1.0.76.zip")
+        current = cat("launcher",[release])
+        reader = driver.EvidenceReader(mock.Mock(),{})
+        self.assertFalse(reader.bundle_receipt_valid([current]))
+        reader.configuration["bundled_native_receipt"] = {
+            "catalog_sequence":1,
+            "launcher_payload_sha256":release.sha256,
+            "verified_packaged_online_updates":{
+                "schema_version":1, "catalog_url":driver.LIVE_URLS["launcher"],
+                "channel":"playtest"},
+            "packaged_config_verified":True}
+        self.assertTrue(reader.bundle_receipt_valid([current]))
+        reader.configuration["bundled_native_receipt"]["verified_packaged_online_updates"]["mw3_re_catalog_url"] = driver.LIVE_URLS["native"]
+        self.assertFalse(reader.bundle_receipt_valid([current]))
 
 
 if __name__ == "__main__":

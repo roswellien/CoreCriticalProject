@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import dataclasses
 import datetime as dt
-import hashlib
 import json
 import re
 import subprocess
@@ -258,7 +257,8 @@ class Decision:
 def classify(inventory: Iterable[ObjectIdentity], live: Iterable[Catalog],
              history: Iterable[Catalog], receipts: Iterable[Artifact],
              pinned: Iterable[str], now: dt.datetime,
-             evidence_complete: bool = False) -> Decision:
+             evidence_complete: bool = False,
+             canonical_pack_keys: Iterable[str] = ()) -> Decision:
     """A read-only decision. Unknown objects never become deletion candidates."""
     objects = {}
     for item in inventory:
@@ -268,6 +268,7 @@ def classify(inventory: Iterable[ObjectIdentity], live: Iterable[Catalog],
     live = tuple(live)
     history = tuple(history)
     receipts = tuple(receipts)
+    canonical = {safe_key(key) for key in canonical_pack_keys}
     if not evidence_complete or not live:
         return Decision(frozenset(), frozenset(), frozenset(objects), (), (), total, total,
                         "Incomplete publication evidence; all objects retained")
@@ -319,6 +320,10 @@ def classify(inventory: Iterable[ObjectIdentity], live: Iterable[Catalog],
                 continue
             selected_version = max(item.version for item in promoted)
             current = [item for item in promoted if item.version == selected_version]
+            if family[0] == "pack" and len(current) > 1:
+                chosen = [item for item in current if item.key in canonical]
+                require(len(chosen) == 1, "Ambiguous manually promoted pack encoding")
+                current = chosen
         require(all(item.key in objects for item in current), "Selected artifact missing")
         versions = sorted({item.version for item in items if item.key in objects}, reverse=True)
         if family[0] == "pack":

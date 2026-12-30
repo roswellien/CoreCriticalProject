@@ -219,10 +219,12 @@ For an MW3-RE runtime-only update with no new launcher or installer:
    The signed installer is a separate, protected Setup download. Upload it
    under `installers/<release-date>-<revision>/<setup_filename>` in that same
    bucket, with the `README.txt` and `SHA256SUMS.txt` for the exact artifact.
-   Preserve the private playtest Setup catalog history and all existing rows;
-   add the new installer/update links and checksums to both current catalog
-   snapshots at `packs/2026-10-21-r1/` and `packs/2026-10-21-r2/`. Preserve old
-   release objects and compatibility URLs. The public update-only Worker must
+   During pre-promotion staging, preserve the current private Setup rows; add
+   the new installer/update links and checksums to both current catalog
+   snapshots at `packs/2026-10-21-r1/` and `packs/2026-10-21-r2/`. Retain immutable
+   artifacts required for current and valid signed updates; the post-promotion
+   retention gate removes superseded default listings and retires eligible
+   objects. The public update-only Worker must
    not expose installer, pack, ISO, patch or other protected objects.
 
    Wrangler command form for each object (use a new local readback file):
@@ -282,8 +284,10 @@ For an MW3-RE runtime-only update with no new launcher or installer:
     `packs/2026-10-21-<revision>/index.html`,
     `packs/2026-10-21-<revision>/packs.json` and
     `packs/2026-10-21-<revision>/SHA256SUMS.txt`. Verify only the intended
-    setup rows, release fields and checksum lines changed; retain every existing
-    pack, asset and native-update row. Read the objects back after upload, then
+    setup rows, release fields and checksum lines changed; preserve unrelated
+    rows. After verified signed promotion, reconcile both snapshots to
+    latest-only under the retention gate below. Read the objects back after
+    upload, then
     check the versioned installer URL and download filename through
     `playtest.corecritical.dev`. Keep this protected installer publication
     separate from the public update-only feed.
@@ -294,6 +298,38 @@ For an MW3-RE runtime-only update with no new launcher or installer:
     to verify the GitHub Release and Discord announcement and record their
     URLs and the signed catalog sequence on the release checklist issue.
 
+
+
+## Post-promotion playtest storage retention
+
+Owner policy (#1278): the protected playtest page lists the newest promoted
+release per supported product/platform and newest approved pack per pack ID.
+R2 keeps the newest and one previous launcher/runtime release and only the
+newest asset pack per ID, except artifacts still required by current or
+unexpired signed catalogs, rollback/dependency references or listings. Keep
+superseded asset packs on the private maintainer-configured HEL archive with
+their original object keys and independently verified SHA-256 receipts. The
+10 GB budget is a target; never break signed downloads to meet it.
+
+All supported publication paths must use the same conditional publication lock
+from before the first promotion-related mutation through signed-feed readback,
+latest-only listing reconciliation and retention receipt. The maintainer
+driver and configuration contract are described in
+[playtest retention](../tools/asset-catalog-service/README.md#playtest-retention).
+Use its guarded publish-command wrapper around the complete existing
+promotion procedure; it runs reconciliation only after a successful command.
+The release command must update the private promotion receipts/configuration
+after verified publication. Do not run the retention command on every partial
+object upload, skip the final gate, or race a manual writer.
+
+A failure to archive, verify a listing, prove conditional storage semantics or
+resolve a signed reference defers deletion (and is recorded on the release
+checklist); it does not require taking a valid newly published release offline.
+Retry reconciliation with the same lock once the blocker clears. Record the
+exact retained/deferred/removed objects, before/after byte usage and the six
+listing readbacks alongside the release receipt. Never enable destructive
+apply until the maintainer has approved the scoped credentials, verified
+conditional operation probes, and coordinated all writers.
 
 ## Asset pack updates
 

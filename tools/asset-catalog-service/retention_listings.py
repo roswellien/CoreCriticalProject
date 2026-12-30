@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import re
 from html.parser import HTMLParser
@@ -126,6 +127,29 @@ def latest_listing(files: Mapping[str, bytes], decision: Decision,
             "SHA256SUMS.txt": "".join(preserved_lines).encode("utf-8")}
 
 
+def verify_latest_listing(files: Mapping[str, bytes], decision: Decision,
+                          artifacts: Mapping[str, Artifact]) -> None:
+    document = strict_json(files["packs.json"])
+    rows = [item for section in ("packs", "setup") for item in document[section]]
+    known = {item["key"] for item in rows}
+    should_show = {key for key in decision.visible
+                   if artifacts[key].role in ("pack", "installer", "manual")}
+    require(should_show <= known, "Promoted download missing from listing")
+    for key in should_show:
+        matches = [row for row in rows if row["key"] == key]
+        item = artifacts[key]
+        require(len(matches) == 1 and matches[0]["bytes"] == item.size
+                and matches[0]["sha256"] == item.sha256,
+                "Promoted listing metadata conflicts with approved evidence")
+        checksums = files["SHA256SUMS.txt"].decode("utf-8").splitlines()
+        names = (key, key.rsplit("/", 1)[-1])
+        require(any(line.strip().split(None, 1) == [item.sha256, name]
+                    for name in names for line in checksums), "Promoted checksum missing")
+    linked = set(links(files["index.html"].decode("utf-8")))
+    require(should_show <= linked, "Promoted HTML download missing")
+    require(not (known & decision.hide), "Superseded manifest entry remains")
+    require(not (linked & decision.hide), "Superseded HTML entry remains")
+
 @dataclasses.dataclass(frozen=True)
 class Snapshot:
     key: str
@@ -160,6 +184,7 @@ def prepare_listings(client: Any, decision: Decision,
     for prefix, files in old.items():
         updated = latest_listing({name: item.body for name, item in files.items()},
                                  decision, artifacts)
+        verify_latest_listing(updated, decision, artifacts)
         for name, item in files.items():
             planned.append((item, updated[name]))
     require(all(planned[i][1] == planned[i + len(LISTING_NAMES)][1]
@@ -204,7 +229,6 @@ def publish_listings(client: Any, planned: tuple[tuple[Snapshot, bytes], ...],
             assert_lock()
             current = snapshot(client, old.key)
             require(current.body == body, "Final listing readback mismatch")
-            import hashlib
             result[old.key] = hashlib.sha256(body).hexdigest()
         return result
     except Exception as exc:

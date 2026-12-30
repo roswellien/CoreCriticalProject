@@ -35,8 +35,11 @@ aliases, and `.mw3pack` paths (or disguised suffixes) outside `/packs/` on the
 protected host are denied `404` with `Cache-Control: no-store` before any
 backend request.
 
-- **Historical URLs preserved:** the 38 existing immutable release archives are
-  pinned in `approved-packs.json` so historical URLs continue working.
+- **Reviewed historical identities:** historical immutable release archives
+  remain pinned in approved-packs.json. The retention gate preserves objects
+  still referenced by current or valid signed catalogs; superseded objects may
+  be archived to HEL and retired after verification. Do not remove or
+  regenerate reviewed pins automatically.
 - **Independent reviewed admission:** adding any future archive requires a
   reviewed code change updating `approved-packs.json` before delivery. Do
   **not** generate or auto-import `approved-packs.json` from the live R2 bucket.
@@ -78,8 +81,9 @@ authoring baseline.
   completion and abort-on-failure, stream-verifies the remote `GET` body against
   the pin, and only then prepends the fixed approved row onto
   `packs/2026-10-21-r1` and `packs/2026-10-21-r2` (`index.html`, `packs.json`,
-  `SHA256SUMS.txt`) using `IfMatch` ETags while preserving old rows and
-  unrelated data.
+  `SHA256SUMS.txt`) using IfMatch ETags while preserving unrelated data. This upload-time stage
+  must not decide which signed generation is current; finalize latest-only
+  rows after successful signed catalog promotion with the retention gate below.
 - **Signed catalog deploy gate:** `wrangler.json` configures
   `"build": { "command": "python mech_release.py" }` so every Wrangler dry run
   and deploy fails closed if `assets/channels/playtest/catalog.json` drifts from
@@ -153,3 +157,78 @@ outside Git.
    any check fails. Archives are immutable: never overwrite an existing R2 key
    with different bytes. A new pack version always gets a new `packs/<release>/`
    folder.
+## Playtest retention
+
+After a successful signed catalog promotion, run the common maintainer
+reconciliation described in [the release process](../../docs/launcher-and-website-release.md#post-promotion-playtest-storage-retention).
+The command is read-only by default:
+
+    python tools/asset-catalog-service/reconcile_playtest.py --config <private-config.json>
+
+The configuration is private publication evidence, outside the checkout. It
+must contain schema_version 1, the exact authorized R2 S3 HTTPS account endpoint,
+routes (verified public URL to exact R2 object-key mapping from publication
+receipts/Worker configuration), artifacts (verified publication receipts for
+manual installer/update and optional pack rows), archive_host (existing SSH
+alias), archive_root (existing absolute private mode-0700 directory), and
+all_publishers_coordinated (false until every writer participates in the
+shared lock). No credential belongs in this file. Each artifact receipt is
+an object with key, bytes, sha256, etag (unquoted), modified (timestamp),
+family (["pack", canonical_pack_id] or ["release", product, os, architecture]),
+version (numeric three-part version, optionally -preview), role (pack,
+metadata, payload, installer, manual, instructions, checksums), and sequence
+(positive verified promotion sequence). Optional rollback_keys are explicit
+additional exact keys; recoverable_runtime_keys identify older runtime/launcher
+artifacts backed by maintainer-verified recovery evidence. archive_indexes is
+a list of root-relative historical HEL archive receipt files; exact original
+key, size, ETag, expected SHA and verified destination readback are required
+before adopting an existing archive copy. canonical_pack_keys selects the
+exact reviewed current encoding for a manually promoted pack when more than
+one approved key shares its newest version; defer ambiguous candidates rather
+than guessing.
+
+Both signed launcher routes and the signed asset catalog must be verified
+against the shipped trust keys. An absent separate native route is **not**
+retirement proof by itself. If the maintainer has verified the shipped current
+launcher package uses the bundled runtime with no separate route, its reviewed
+bundled_native_receipt may record catalog_sequence, launcher_payload_sha256,
+verified_packaged_online_updates (the exact verified installed configuration),
+and packaged_config_verified true. The receipt must match the current signed
+launcher payload and sequence, and the installed configuration must omit
+mw3_re_catalog_url. Every archived signed catalog must still be checked.
+
+Use the maintainer's authenticated boto3-compatible client (standard credential
+provider; dependency supplied by maintainer). For actual served listing readback,
+provide a separately authorized Cloudflare Access service credential in process
+as CORECRITICAL_PLAYTEST_ACCESS_CLIENT_ID and
+CORECRITICAL_PLAYTEST_ACCESS_CLIENT_SECRET. Do not use the playtester-management
+API token for R2 or site authentication. Without authorized readback, pruning
+defers.
+
+After approval of guarded live operation, wrap the complete maintainer
+publication command (including recording exact newly promoted receipts into
+the private configuration):
+
+    python tools/asset-catalog-service/reconcile_playtest.py --config <private-config.json> --apply --publish-command <publisher-executable> <args>
+
+The driver automatically reconciles after the command succeeds. It performs a
+scoped conditional create/write/delete scratch probe, acquires the shared
+publication lock, runs the selected publisher without shell evaluation, then
+re-reads evidence, reconciles the six protected listing objects with IfMatch
+and exact readback, archives superseded pack bytes to HEL, verifies served
+listings and exact still-eligible objects under the lock, and conditionally
+deletes only those objects. A separate invocation with --apply and no publish
+command retries a deferred cleanup. Never pass --apply when the publisher
+coordination flag is unverified, or the endpoint's conditional operations are
+unsupported. Do not replace it with a prefix/age lifecycle rule, manually
+delete a lock held by another writer, or ignore a partial write/rollback
+error. A stale lock must be investigated by the maintainer; no automatic steal.
+
+A dry-run or branch test is not evidence that live deletion has been enabled.
+The initial apply requires the owner's explicit rollout approval; if HEL,
+signed catalog, listing, credential or lock verification fails, retain the R2
+source and record the deferred reason. The hourly retention check remains a
+retry/backstop until the post-promotion hook has been verified. Test with the
+synthetic client and archive fixtures:
+
+    python -m unittest tools/asset-catalog-service/test_mech_release.py tools/asset-catalog-service/test_release_retention.py
