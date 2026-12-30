@@ -776,7 +776,7 @@ void check_tiled_gpu() {
   require(coverage[0] > 0 && coverage[1] > 0, "Tiled fixture failed to exercise actual culling");
   std::reverse(views.begin(), views.end());
   verify(views, lights);
-  // A full budget: every lane tests three lights (light_cull_tiled.comp, #913).
+  // A full budget: every tile's list holds as many lights as it can (#913).
   lights.params[0] = float(effects::capacity);
   for (auto &l : lights.lights)
     l = lights.lights[0];
