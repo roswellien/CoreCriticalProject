@@ -46,6 +46,15 @@ void Mech::animate_torso_hip(float dt) {
   hip->update(dt);
 }
 
+// Ours (#1265): update() below leaves the torso alone, or its controls unread, in each of these. Drawing the
+// mouse's motion then would turn the view between steps and the next step would turn it back.
+bool Mech::takes_torso_input() const {
+  const bool lying_down = anim_state == kFallenBack || anim_state == kFallenFront;
+  const bool not_updated = anim_state == kSuspended || anim_state == kDead;
+  const bool falling_or_getting_up = !actions.empty();
+  return !is_powered_down() && !lying_down && !not_updated && !falling_or_getting_up;
+}
+
 // Ours (#289): Update's leg and arm poses.
 void Mech::animate_limbs(float dt) {
   legs[0]->update(dt);

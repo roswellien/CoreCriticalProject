@@ -319,6 +319,7 @@ bool PlayerControls::preview_turn(float* yaw, float* pitch) const {
 // Ours (BT-50): in view 2, the pointer's place (the reticle's, look_x and look_y) after the next step's read.
 bool PlayerControls::preview_pointer(float* x, float* y) const {
   const AxisBinding* ax = axis_table().axes;
+  if (owner && owner->is_powered_down()) return false;  // update() does not read the pointer then (#1265)
   zin::MouseInfo m;
   if (view != 2 || ax[1].source < 9 || ax[2].source < 9 || !zin::mouse_preview(&m)) return false;
   *x = ax[1].value(nullptr, &m);

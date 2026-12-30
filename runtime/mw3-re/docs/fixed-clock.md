@@ -135,6 +135,9 @@ off.
   and put back with it. Drawing at the step's angles plus the motion keeps it continuous across a step: the step
   lands where the last drawing showed it. With the eased mouse, a stick or a held twist key the torso eases, and
   the blend draws that smooth; the free look (mode 1) is not previewed.
+- Nothing is previewed while the next step would not take the motion, or the view would turn between steps and
+  snap back at each one (#1265): the pointer and the torso while the mech is shut down or shutting down, and the
+  torso also while the mech falls, lies down, gets up or is dead (`Mech::takes_torso_input`).
 - `--no-aim-preview` draws without it.
 
 Checked: `sdl_program_aim_preview_never_changes_the_step` (`--step-state`'s mouse moves the pointer, then the torso
