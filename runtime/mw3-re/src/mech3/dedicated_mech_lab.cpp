@@ -113,7 +113,10 @@ std::string dedicated_mech_text(const MultiplayerGame& game) {
   if (slot.config == nullptr || slot.mech < 0) return "";
   const std::string chassis = zutl::format_message(mech_name_message(slot.mech), nullptr);
   const std::string variant = slot.config->name != nullptr ? slot.config->name : "";
-  return "Your mech: " + chassis + (variant.empty() ? "" : " " + variant);
+  std::string text = "Your mech: " + chassis + (variant.empty() ? "" : " " + variant);
+  constexpr size_t kMostCharacters = 40;  // as many as fit between the lobby's panels
+  if (text.size() > kMostCharacters) text = text.substr(0, kMostCharacters - 3) + "...";
+  return text;
 }
 
 bool can_open_dedicated_lab() {

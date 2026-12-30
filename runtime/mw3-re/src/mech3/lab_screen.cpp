@@ -2604,7 +2604,8 @@ void LabScreen::default_config(Handle slot, Handle store) {
 
 void LabScreen::draw_dedicated_start(float seconds_passed) {
   if (!dedicated_start_) {
-    constexpr int32_t kLeft = 207, kTop = 374;
+    // Under the message line, the only place that is free on every page.
+    constexpr int32_t kLeft = 335, kTop = 450;
     dedicated_start_ = std::make_unique<DedicatedStartDisplay>();
     dedicated_start_->load(kLeft, kTop);
   }

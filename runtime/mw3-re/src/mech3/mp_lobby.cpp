@@ -53,8 +53,8 @@ DedicatedStatusState g_dedicated_status;
 // Where a dedicated round's start is shown, in the 640x480 screen: under the chat,
 // in the place of the team chat's box, which such a lobby hides.
 constexpr int32_t kStartTextX = 207, kStartTextY = 374;
-// The pilot's own mech, under that.
-constexpr int32_t kOwnMechTextY = 402;
+// The pilot's own mech, in the row between the chat's entry and that.
+constexpr int32_t kOwnMechTextY = 364;
 
 std::string dedicated_status_text() {
   const std::string round_line = dedicated_round_lobby_line();
@@ -453,7 +453,7 @@ LobbyScreen::LobbyScreen(Engine& e, Handle s)
   round_start.load(kStartTextX, kStartTextY);
   add(&round_start.line);
   add(&round_start.warning);
-  if (const Handle own_mech_font = ztwod::host().font_find("main_red")) {
+  if (const Handle own_mech_font = ztwod::host().font_find("main_green_small")) {
     own_mech_line.set_font(own_mech_font);
   }
   own_mech_line.set_pos(kStartTextX, kOwnMechTextY);
