@@ -67,7 +67,8 @@ void reticle_place(const ReticleLead& lead, float out[2]) {
   const float camera_sin = std::sin(camera_pitch), camera_cos = std::cos(camera_pitch);
   const float depth = std::max(ahead * camera_cos + y * camera_sin, kLeastDepth);
   const float seen_up = y * camera_cos - ahead * camera_sin;
-  float from_pointer[2] = {x / depth * lead.zoom[0] - lead.pointer[0], -seen_up / depth * lead.zoom[1] - lead.pointer[1]};
+  const float seen[2] = {x / depth * lead.zoom[0], -seen_up / depth * lead.zoom[1]};
+  const float from_pointer[2] = {seen[0] - lead.pointer[0], seen[1] - lead.pointer[1]};
   const float length = std::hypot(from_pointer[0], from_pointer[1]);
   const float kept = length > kMaxLead ? kMaxLead / length : 1.0f;
   for (int i = 0; i < 2; ++i) out[i] = std::clamp(lead.pointer[i] + from_pointer[i] * kept, -1.0f, 1.0f);
