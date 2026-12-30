@@ -246,6 +246,7 @@ def catalog_from_payload(name: str, document: Mapping[str, Any],
 @dataclasses.dataclass(frozen=True)
 class Decision:
     visible: frozenset[str]
+    hide: frozenset[str]
     keep: frozenset[str]
     archive: tuple[ObjectIdentity, ...]
     retire: tuple[ObjectIdentity, ...]
@@ -268,7 +269,7 @@ def classify(inventory: Iterable[ObjectIdentity], live: Iterable[Catalog],
     history = tuple(history)
     receipts = tuple(receipts)
     if not evidence_complete or not live:
-        return Decision(frozenset(), frozenset(objects), (), (), total, total,
+        return Decision(frozenset(), frozenset(), frozenset(objects), (), (), total, total,
                         "Incomplete publication evidence; all objects retained")
     require(all(catalog.expires > now for catalog in live), "Expired live catalog")
     protected = {safe_key(key) for key in pinned}
@@ -299,6 +300,7 @@ def classify(inventory: Iterable[ObjectIdentity], live: Iterable[Catalog],
     for item in records.values():
         grouped[item.family].append(item)
     visible: set[str] = set()
+    hide: set[str] = set()
     keep = protected | (set(objects) - set(records))
     for family, items in grouped.items():
         current = [item for item in items if item.key in active]
@@ -322,17 +324,18 @@ def classify(inventory: Iterable[ObjectIdentity], live: Iterable[Catalog],
         if family[0] == "pack":
             require(len(current) == 1, "Ambiguous canonical pack encoding")
             visible.add(current[0].key)
+            hide.update(item.key for item in items if item.key != current[0].key)
             keep.add(current[0].key)
         else:
             # Keep every artifact role for the newest and previous version, including
             # the signed payload and its manual/setup companions.
             visible.update(item.key for item in items if item.version == selected_version)
+            hide.update(item.key for item in items if item.version != selected_version)
             retained_versions = set(versions[:2])
             keep.update(item.key for item in items if item.version in retained_versions)
     archive = tuple(objects[key] for key, item in sorted(records.items())
-                    if key in objects and item.family[0] == "pack" and key not in visible)
+                    if key in objects and item.family[0] == "pack" and key in hide)
     retire = tuple(objects[key] for key in sorted(set(objects) - keep))
-    return Decision(frozenset(visible), frozenset(keep), archive, retire,
+    return Decision(frozenset(visible), frozenset(hide), frozenset(keep), archive, retire,
                     sum(item.size for key, item in objects.items() if key in keep),
                     total, "Complete evidence; removal still requires archive and apply guards")
-

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import io
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -11,6 +14,7 @@ if SERVICE_DIR not in sys.path:
     sys.path.insert(0, SERVICE_DIR)
 
 import release_retention as policy
+import retention_listings as listings
 
 NOW = dt.datetime(2026, 12, 30, tzinfo=dt.timezone.utc)
 SHA = "a" * 64
@@ -108,6 +112,83 @@ class RetentionPolicyTests(unittest.TestCase):
                 "issued_utc": (NOW-dt.timedelta(days=2)).isoformat(),
                 "expires_utc": (NOW-dt.timedelta(days=1)).isoformat(), "packs": []
             }, {}, NOW, True)
+
+class FakeListingClient:
+    def __init__(self, body):
+        self.data = {f"{prefix}/{name}": value for prefix in policy.LISTING_PREFIXES
+                     for name, value in body.items()}
+        self.writes = 0
+        self.fail_at = None
+
+    def get_object(self, Bucket, Key):
+        content = self.data[Key]
+        return {"Body": io.BytesIO(content), "ETag": hashlib.md5(content).hexdigest(),
+                "ContentType": "text/plain"}
+
+    def put_object(self, Bucket, Key, Body, IfMatch, **metadata):
+        self.writes += 1
+        if self.writes == self.fail_at:
+            raise RuntimeError("synthetic write failure")
+        if hashlib.md5(self.data[Key]).hexdigest() != IfMatch:
+            raise RuntimeError("synthetic precondition")
+        self.data[Key] = Body
+
+
+class ListingTests(unittest.TestCase):
+    def setUp(self):
+        old = runtime((1, 0, 75), "installers/old/setup-1.0.75.exe", "installer")
+        new = runtime((1, 0, 76), "installers/new/setup-1.0.76.exe", "installer")
+        active = runtime((1, 0, 76), "online-updates/new/1.0.76.zip")
+        p = pack((1, 1, 0), "packs/current/p.mw3pack")
+        self.artifacts = {x.key: x for x in (old, new, active, p)}
+        self.old = old
+        self.new = new
+        self.decision = policy.classify([obj(x.key) for x in self.artifacts.values()],
+                                        [cat("live", [active, p])], [], [old, new],
+                                        [], NOW, True)
+        def row(item):
+            return {"key":item.key, "file":item.key.rsplit("/",1)[-1],
+                    "bytes":item.size, "sha256":item.sha256}
+        manifest = {"packs":[row(p)], "setup":[row(old),row(new)], "tools":[],
+                    "unrelated":"guide"}
+        rows = "".join(f'<tr data-category="setup"><td><a href="https://{policy.PROTECTED_HOST}/{i.key}">Install</a></td></tr>'
+                       for i in (old, new))
+        html = '<p id="pack-count">1 asset packs, 2 setup items, and 0 mod tools</p><table><tbody>'+rows+'</tbody></table><a href="https://playtest.corecritical.dev/setup/README.html">Guide</a>'
+        sums = "".join(f"{x.sha256}  {x.key.rsplit('/',1)[-1]}\n" for x in (p,old,new))
+        self.fixture = {"packs.json":json.dumps(manifest).encode(),
+                        "index.html":html.encode(), "SHA256SUMS.txt":sums.encode()}
+
+    def test_coherent_latest_only_update_and_idempotence(self):
+        client = FakeListingClient(self.fixture)
+        plan = listings.prepare_listings(client, self.decision, self.artifacts)
+        self.assertEqual(client.writes, 0)
+        receipt = listings.publish_listings(client, plan, lambda: None)
+        self.assertEqual(len(receipt), 6)
+        for data in client.data.values():
+            self.assertNotIn(b"1.0.75", data)
+        self.assertIn(b"Guide", client.data[policy.LISTING_PREFIXES[0]+"/index.html"])
+        plan = listings.prepare_listings(client, self.decision, self.artifacts)
+        writes = client.writes
+        listings.publish_listings(client, plan, lambda: None)
+        self.assertEqual(client.writes, writes)
+
+    def test_partial_write_rolls_back_exact_previous_snapshots(self):
+        client = FakeListingClient(self.fixture)
+        before = client.data.copy()
+        plan = listings.prepare_listings(client, self.decision, self.artifacts)
+        client.fail_at = 3
+        with self.assertRaises(policy.RetentionError):
+            listings.publish_listings(client, plan, lambda: None)
+        self.assertEqual(before, client.data)
+
+    def test_concurrent_change_blocks_before_any_write(self):
+        client = FakeListingClient(self.fixture)
+        plan = listings.prepare_listings(client, self.decision, self.artifacts)
+        key = policy.LISTING_PREFIXES[1]+"/index.html"
+        client.data[key] += b"changed"
+        with self.assertRaises(policy.RetentionError):
+            listings.publish_listings(client, plan, lambda: None)
+        self.assertEqual(client.writes, 0)
 
 
 if __name__ == "__main__":
