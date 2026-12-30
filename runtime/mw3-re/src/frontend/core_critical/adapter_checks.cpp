@@ -5592,7 +5592,7 @@ void check_campaign_lighting_and_policy() {
     mw34::campaign::apply_daytime_interior(daytime_interior);
     const auto own_sdr = mw34::sun::display_ambient(interior, true, false);
     const auto daytime_sdr = mw34::sun::display_ambient(daytime_interior, true, false);
-    require(daytime_interior.ambient == 1.f && std::abs(daytime_sdr.ambient - 1.2f) < 1e-6f &&
+    require(daytime_interior.ambient == 2.f && std::abs(daytime_sdr.ambient - 1.2f) < 1e-6f &&
                 daytime_sdr.ambient > own_sdr.ambient,
             "Daytime Lighting did not raise an interior's fill to near daylight");
     require(daytime_interior.strength == 0.f && daytime_interior.suppress_sky,

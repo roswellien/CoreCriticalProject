@@ -31,13 +31,16 @@ inline std::string lighting_mission_id(const std::string &mission_id,
 }
 // Daytime Lighting in a sealed interior (#1287): there is no sky or sun to let in,
 // so its own fill rises to near daylight instead. It replaces the mission's or
-// the pack's fill, and drops the extra SDR boost that fill needed.
+// the pack's fill and the extra SDR boost that went with it. SDR output also gets
+// a shadow lift that HDR does not, so HDR needs twice the fill to look as bright.
 inline void apply_daytime_interior(sun::Settings &settings) {
   if (!settings.enabled)
     return;
   settings.ambient_color = {1.f, .97f, .92f};
-  settings.ambient = 1.f;
-  settings.sdr_ambient_multiplier = 1.f;
+  constexpr float sdr_fill = 1.f;
+  constexpr float hdr_fill = 2.f;
+  settings.ambient = hdr_fill;
+  settings.sdr_ambient_multiplier = sdr_fill / hdr_fill;
 }
 // Start from immutable configuration on every transition. Unknown/failure/reset
 // must never inherit the preceding mission's colour or directional intensity.
