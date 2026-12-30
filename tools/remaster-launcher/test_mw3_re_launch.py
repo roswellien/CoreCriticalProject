@@ -1955,6 +1955,285 @@ class NativePreviewPlanTests(unittest.TestCase):
             with self.subTest(blast_sheets_type=bad), self.assertRaises(ValueError):
                 self.plan(self.request(blast_sheets=bad))
 
+    @staticmethod
+    def _thor_bwmesh6(lod_index, *, extra_lhand=False, weapon_counts=(234, 2817), tag=0.0):
+        batch_count = 17 if lod_index == 0 else 7
+        weapon_batches = (15, 16) if lod_index == 0 else (5, 6)
+        lhand_batches = {4, *weapon_batches}
+        if extra_lhand:
+            lhand_batches.add(0)
+        blob = bytearray(struct.pack("<8sI", b"BWMESH6\x00", batch_count))
+        for idx in range(batch_count):
+            name = b"lhand" if idx in lhand_batches else b"torso"
+            blob.extend(name.ljust(32, b"\x00") + name.ljust(32, b"\x00"))
+            for frame_idx in range(3):
+                val = tag if frame_idx == 0 and idx == 0 else 0.0
+                blob.extend(b"".ljust(32, b"\x00") + struct.pack("<3f", val, 0.0, 0.0))
+            if idx == weapon_batches[0]:
+                vcount = weapon_counts[0]
+            elif idx == weapon_batches[1]:
+                vcount = weapon_counts[1]
+            else:
+                vcount = 3
+            blob.extend(struct.pack("<II", vcount, 0xFFFFFFFF))
+            blob.extend(b"\x00" * (vcount * 32))
+        return bytes(blob)
+
+    def _thor_socket_pack(self, name, *, include_socket=True, require_cap=True,
+                          offset=None, skins="BCDEFGH", omit_lod1=False,
+                          lod0_bytes=None, lod1_bytes=None, socket_override=None,
+                          extra_models=(), tamper_registry_pin=False,
+                          pack_self_caps=False):
+        lod0 = lod0_bytes if lod0_bytes is not None else self._thor_bwmesh6(0, tag=1.0)
+        lod1 = lod1_bytes if lod1_bytes is not None else self._thor_bwmesh6(1, tag=2.0)
+        tex = b"BWTEX1\0\0" + name.encode()
+        nrm = b"BWNRM2\0\0" + name.encode()
+        files = {}
+        env = {}
+
+        def add_file(rel, data, fmt):
+            self.write(f"{name}/{rel}", data)
+            files[rel] = {
+                "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "format": fmt,
+            }
+
+        add_file("payload/thor_lod0.bin", lod0, "BWMESH6")
+        add_file("payload/thor_tex0.bin", tex, "BWTEX1")
+        add_file("payload/thor_nrm0.bin", nrm, "BWNRM2")
+        env["MW34_THOR_MESH"] = "payload/thor_lod0.bin"
+        env["MW34_THOR_TEXTURES"] = "payload/thor_tex0.bin"
+        env["MW34_THOR_NORMALS"] = "payload/thor_nrm0.bin"
+        if not omit_lod1:
+            add_file("payload/thor_lod1.bin", lod1, "BWMESH6")
+            add_file("payload/thor_tex1.bin", tex, "BWTEX1")
+            add_file("payload/thor_nrm1.bin", nrm, "BWNRM2")
+            env["MW34_THOR_LOD1_MESH"] = "payload/thor_lod1.bin"
+            env["MW34_THOR_LOD1_TEXTURES"] = "payload/thor_tex1.bin"
+            env["MW34_THOR_LOD1_NORMALS"] = "payload/thor_nrm1.bin"
+        for letter in skins:
+            rel0 = f"payload/thor_skin_{letter}_0.bin"
+            add_file(rel0, tex, "BWTEX1")
+            env[f"MW34_THOR_SKIN_{letter}_TEXTURES"] = rel0
+            if not omit_lod1:
+                rel1 = f"payload/thor_skin_{letter}_1.bin"
+                add_file(rel1, tex, "BWTEX1")
+                env[f"MW34_THOR_LOD1_SKIN_{letter}_TEXTURES"] = rel1
+
+        model = {
+            "id": "thor", "backend": "native", "status": "runtime-ready",
+            "environment": env,
+        }
+        sha0 = hashlib.sha256(lod0).hexdigest()
+        sha1 = hashlib.sha256(lod1).hexdigest()
+        if include_socket:
+            thor_socket = {
+                "version": 1,
+                "weapon": "LB10XAC",
+                "firepoint": "firepoint03",
+                "owner": "lhand",
+                "visibility": "lhand",
+                "offset": [0.25, -0.5, 1.5] if offset is None else offset,
+                "lods": [
+                    {"sha256": sha0, "batches": [15, 16]},
+                    {"sha256": sha1, "batches": [5, 6]},
+                ],
+            }
+            if socket_override is not None:
+                thor_socket = socket_override(thor_socket)
+            model["thor_socket"] = thor_socket
+
+        registry = {"schema_version": 2, "payload_profile": "prepared-native-v1",
+                    "models": [model, *extra_models]}
+        reg_bytes = json.dumps(registry).encode("utf-8")
+        self.write(f"{name}/models/models.json", reg_bytes)
+        files["models/models.json"] = {
+            "bytes": len(reg_bytes),
+            "sha256": ("0" * 64) if tamper_registry_pin else hashlib.sha256(reg_bytes).hexdigest(),
+        }
+        payload = {
+            "profile": "prepared-native-v1", "path_base": "pack-root",
+            "registry": "models/models.json",
+        }
+        if require_cap:
+            payload["required_capabilities"] = {"thor-visual-muzzle": 1}
+        if pack_self_caps:
+            payload["content_capabilities"] = {"prepared-mechs": [1], "thor-visual-muzzle": [1]}
+        manifest = {
+            "id": f"fixture.{name}", "schema_version": 2,
+            "native_payload": payload, "files": files,
+        }
+        self.write(f"{name}/pack.json", manifest)
+        return os.path.join(self.root, name), sha0, sha1
+
+    @unittest.skipUnless(os.name == "nt", "pack translation reads Windows paths")
+    def test_thor_socket_planning_direct_and_selected_runtime(self):
+        planner_module = importlib.import_module("mw3_re_launch")
+        runtime = os.path.join(self.root, "thor-runtime")
+        self.write("thor-runtime/runtime.json", {
+            "capabilities": {"prepared-mechs": [1], "thor-visual-muzzle": [1]},
+        })
+        old_runtime = os.path.join(self.root, "thor-old-runtime")
+        self.write("thor-old-runtime/runtime.json", {
+            "capabilities": {"prepared-mechs": [1]},
+        })
+
+        # Valid Thor pack with lights/headlights off and all 7 retail skins B-H.
+        pack, sha0, sha1 = self._thor_socket_pack("thor-ok", skins="BCDEFGH")
+        req = self.request(
+            model_packs=[pack],
+            dynamic_lighting=False,
+            headlights=False,
+            replacement_headlights=False,
+        )
+        req.update(runtime_root=runtime, executable=os.path.join(runtime, "bin", "mw3.exe"))
+        planned = self.plan(req)
+        self.assertTrue(planned["ok"])
+        argv = planned["argv"]
+        self.assertEqual(argv.count("--cc-thor-socket"), 1)
+        idx = argv.index("--cc-thor-socket")
+        self.assertEqual(argv[idx:idx + 6], ["--cc-thor-socket", sha0, sha1, "0.25", "-0.5", "1.5"])
+        self.assertEqual(len(self.skin_bindings(planned)), 14)
+
+        # Direct _model_pack_arguments with explicit host_capabilities matches plan_launch.
+        direct_args, overridden, skipped = planner_module._model_pack_arguments(
+            pack, host_capabilities={"prepared-mechs": [1], "thor-visual-muzzle": [1]})
+        self.assertEqual(overridden, [])
+        self.assertEqual(skipped, [])
+        self.assertEqual(direct_args.count("--cc-thor-socket"), 1)
+        didx = direct_args.index("--cc-thor-socket")
+        self.assertEqual(direct_args[didx:didx + 6], ["--cc-thor-socket", sha0, sha1, "0.25", "-0.5", "1.5"])
+
+        # Direct call without host_capabilities or with old host_capabilities rejects thor_socket.
+        with self.assertRaisesRegex(ValueError, "thor-visual-muzzle"):
+            planner_module._model_pack_arguments(pack)
+        with self.assertRaisesRegex(ValueError, "thor-visual-muzzle"):
+            planner_module._model_pack_arguments(pack, host_capabilities={"prepared-mechs": [1]})
+
+        # Old selected runtime rejects the pack; pack cannot self-authorize.
+        old_req = dict(req, runtime_root=old_runtime,
+                       executable=os.path.join(old_runtime, "bin", "mw3.exe"))
+        with self.assertRaisesRegex(ValueError, "thor-visual-muzzle"):
+            self.plan(old_req)
+        self_auth_pack, _, _ = self._thor_socket_pack("thor-self-auth", pack_self_caps=True)
+        old_self_req = dict(old_req, preview={**old_req["preview"], "model_packs": [self_auth_pack]})
+        with self.assertRaisesRegex(ValueError, "thor-visual-muzzle"):
+            self.plan(old_self_req)
+
+        # Absent thor_socket works on old runtime and emits no --cc-thor-socket.
+        plain_pack, _, _ = self._thor_socket_pack("thor-plain", include_socket=False, require_cap=False)
+        plain_req = dict(old_req, preview={**old_req["preview"], "model_packs": [plain_pack]})
+        plain_res = self.plan(plain_req)
+        self.assertTrue(plain_res["ok"])
+        self.assertNotIn("--cc-thor-socket", plain_res["argv"])
+
+        # Shadowed Thor: first winning pack controls --cc-thor-socket.
+        second_pack, sha0_b, sha1_b = self._thor_socket_pack(
+            "thor-second", offset=[1.0, 2.0, 3.0],
+            lod0_bytes=self._thor_bwmesh6(0, tag=5.0),
+            lod1_bytes=self._thor_bwmesh6(1, tag=6.0),
+        )
+        # Plain Thor first shadows socket Thor second -> no --cc-thor-socket emitted.
+        shadowed_none = self.plan(dict(req, preview={**req["preview"], "model_packs": [plain_pack, second_pack]}))
+        self.assertNotIn("--cc-thor-socket", shadowed_none["argv"])
+        self.assertEqual(shadowed_none["overridden_models"][0]["chassis"], "thor")
+        # Socket Thor first shadows second socket Thor -> emitted once for first only.
+        shadowed_first = self.plan(dict(req, preview={**req["preview"], "model_packs": [pack, second_pack]}))
+        self.assertEqual(shadowed_first["argv"].count("--cc-thor-socket"), 1)
+        sidx = shadowed_first["argv"].index("--cc-thor-socket")
+        self.assertEqual(shadowed_first["argv"][sidx + 1:sidx + 3], [sha0, sha1])
+        self.assertNotEqual([sha0, sha1], [sha0_b, sha1_b])
+
+    @unittest.skipUnless(os.name == "nt", "pack translation reads Windows paths")
+    def test_thor_socket_rejects_malformed_pins_lods_duplicates_and_paths(self):
+        runtime = os.path.join(self.root, "thor-neg-runtime")
+        self.write("thor-neg-runtime/runtime.json", {
+            "capabilities": {"prepared-mechs": [1], "thor-visual-muzzle": [1]},
+        })
+
+        def plan_pack(pack_root):
+            req = self.request(model_packs=[pack_root], dynamic_lighting=False, headlights=False)
+            req.update(runtime_root=runtime, executable=os.path.join(runtime, "bin", "mw3.exe"))
+            return self.plan(req)
+
+        # Bad registry pin.
+        bad_pin, _, _ = self._thor_socket_pack("thor-bad-pin", tamper_registry_pin=True)
+        with self.assertRaisesRegex(ValueError, "integrity"):
+            plan_pack(bad_pin)
+
+        # Null registry pin must not bypass integrity verification.
+        null_pin, _, _ = self._thor_socket_pack("thor-null-pin")
+        null_manifest_path = Path(null_pin) / "pack.json"
+        null_manifest = json.loads(null_manifest_path.read_text(encoding="utf-8"))
+        null_manifest["files"]["models/models.json"] = None
+        null_manifest_path.write_text(json.dumps(null_manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "integrity"):
+            plan_pack(null_pin)
+
+        # Missing LOD1.
+        missing_lod1, _, _ = self._thor_socket_pack("thor-no-lod1", omit_lod1=True)
+        with self.assertRaisesRegex(ValueError, "LOD"):
+            plan_pack(missing_lod1)
+
+        # Missing capability declaration when thor_socket is present, and vice versa.
+        no_cap, _, _ = self._thor_socket_pack("thor-no-cap", include_socket=True, require_cap=False)
+        with self.assertRaisesRegex(ValueError, "thor-visual-muzzle"):
+            plan_pack(no_cap)
+        no_decl, _, _ = self._thor_socket_pack("thor-no-decl", include_socket=False, require_cap=True)
+        with self.assertRaisesRegex(ValueError, "thor_socket"):
+            plan_pack(no_decl)
+
+        # Duplicate Thor entry in the same registry.
+        dup_model = {"id": "thor", "backend": "native", "status": "runtime-ready", "environment": {}}
+        dup_pack, _, _ = self._thor_socket_pack("thor-dup", extra_models=(dup_model,))
+        with self.assertRaisesRegex(ValueError, "Duplicate thor"):
+            plan_pack(dup_pack)
+
+        # Non-finite JSON value in registry.
+        nan_pack, _, _ = self._thor_socket_pack("thor-nan")
+        reg_path = Path(nan_pack) / "models" / "models.json"
+        nan_text = reg_path.read_text(encoding="utf-8").replace("0.25", "NaN")
+        nan_bytes = nan_text.encode("utf-8")
+        reg_path.write_bytes(nan_bytes)
+        manifest_path = Path(nan_pack) / "pack.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["files"]["models/models.json"] = {
+            "bytes": len(nan_bytes), "sha256": hashlib.sha256(nan_bytes).hexdigest(),
+        }
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Non-finite"):
+            plan_pack(nan_pack)
+
+        # Bool masquerading as int, bad digest, out-of-range offset, wrong batches.
+        for label, mutator in (
+            ("bool-version", lambda s: {**s, "version": True}),
+            ("bool-offset", lambda s: {**s, "offset": [True, 0.0, 0.0]}),
+            ("bool-batch", lambda s: {**s, "lods": [{**s["lods"][0], "batches": [True, 16]}, s["lods"][1]]}),
+            ("bad-digest", lambda s: {**s, "lods": [{**s["lods"][0], "sha256": "a" * 64}, s["lods"][1]]}),
+            ("norm-over-10", lambda s: {**s, "offset": [10.0, 0.01, 0.0]}),
+        ):
+            with self.subTest(case=label):
+                bad_pack, _, _ = self._thor_socket_pack(f"thor-mut-{label}", socket_override=mutator)
+                with self.assertRaises(ValueError):
+                    plan_pack(bad_pack)
+
+        # Rejected traversal path in Thor mesh binding.
+        esc_pack, _, _ = self._thor_socket_pack("thor-escape")
+        reg_path = Path(esc_pack) / "models" / "models.json"
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        reg["models"][0]["environment"]["MW34_THOR_MESH"] = "../outside.bin"
+        reg_bytes = json.dumps(reg).encode("utf-8")
+        reg_path.write_bytes(reg_bytes)
+        manifest_path = Path(esc_pack) / "pack.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["files"]["models/models.json"] = {
+            "bytes": len(reg_bytes), "sha256": hashlib.sha256(reg_bytes).hexdigest(),
+        }
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            plan_pack(esc_pack)
+
 
 if __name__ == "__main__":
     unittest.main()

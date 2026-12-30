@@ -18,6 +18,7 @@
 #include "gamez/zweapon/zweapon.h"
 #include "mech3/mech_names.h"
 #include "mech3/cheats.h"
+#include "mech3/shot_presentation.h"
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -1493,9 +1494,31 @@ bool Weapon::fire(const Vec3f* velocity) {
   if ((def->fire.flags & 2) && firepoint) zwep::attach_fire(def, node, firepoint->position);
   const uint32_t team = g_calls.player_team ? g_calls.player_team() : 0;
   const uint32_t enemies = g_calls.entity_enemies ? g_calls.entity_enemies(e) : 0;
-  spawn_projectile(def, g_calls.entity_node ? g_calls.entity_node(e) : nullptr,
-                   g_calls.entity_x64 ? g_calls.entity_x64(e) : nullptr, &muzzle, &direction, velocity, 0, 0,
-                   (team & enemies) != 0);  // hostile to the player
+  Handle owner_node = g_calls.entity_node ? g_calls.entity_node(e) : nullptr;
+  if (shot_presentation::has_observer()) {
+    shot_presentation::FireContext fire_ctx{};
+    fire_ctx.weapon_key = def ? def->key : nullptr;
+    fire_ctx.weapon_name = def ? def->name : nullptr;
+    fire_ctx.firepoint_name = firepoint ? firepoint->name : nullptr;
+    fire_ctx.firepoint_part = firepoint ? firepoint->part : -1;
+    fire_ctx.firepoint_model_part = firepoint ? firepoint->model_part : -1;
+    if (firepoint) std::memcpy(fire_ctx.firepoint_offset, firepoint->position, sizeof fire_ctx.firepoint_offset);
+    fire_ctx.mount_node = node;
+    fire_ctx.owner_node = owner_node;
+    fire_ctx.native_muzzle[0] = muzzle.x;
+    fire_ctx.native_muzzle[1] = muzzle.y;
+    fire_ctx.native_muzzle[2] = muzzle.z;
+    fire_ctx.direction[0] = direction.x;
+    fire_ctx.direction[1] = direction.y;
+    fire_ctx.direction[2] = direction.z;
+    fire_ctx.has_attached_fire = def && (def->fire.flags & 2) && firepoint != nullptr;
+    shot_presentation::ScopedFire fire_scope(fire_ctx);
+    spawn_projectile(def, owner_node, g_calls.entity_x64 ? g_calls.entity_x64(e) : nullptr, &muzzle, &direction,
+                     velocity, 0, 0, (team & enemies) != 0);  // hostile to the player
+  } else {
+    spawn_projectile(def, owner_node, g_calls.entity_x64 ? g_calls.entity_x64(e) : nullptr, &muzzle, &direction,
+                     velocity, 0, 0, (team & enemies) != 0);  // hostile to the player
+  }
   if (owner == g_world.mission_player && g_world.force_feedback && g_calls.ff_weapon) g_calls.ff_weapon(index);
   if (g_calls.test_fired) g_calls.test_fired(*this);
   if (is_player(owner) && (def->flags & zwep::kLockOn) && salvo_left == 0 && g_calls.lock_shot) g_calls.lock_shot(*this);

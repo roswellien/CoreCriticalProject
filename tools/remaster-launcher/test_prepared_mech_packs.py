@@ -252,6 +252,164 @@ class PreparedPackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "hash mismatch"):
             packs.compose([str(root)], host)
 
+    @staticmethod
+    def _synthetic_thor_bwmesh6(lod_index, *, extra_lhand=False, weapon_counts=(234, 2817), tag=0.0):
+        import struct
+        batch_count = 17 if lod_index == 0 else 7
+        weapon_batches = (15, 16) if lod_index == 0 else (5, 6)
+        lhand_batches = {4, *weapon_batches}
+        if extra_lhand:
+            lhand_batches.add(0)
+        blob = bytearray(struct.pack("<8sI", b"BWMESH6\x00", batch_count))
+        for idx in range(batch_count):
+            name = b"lhand" if idx in lhand_batches else b"torso"
+            blob.extend(name.ljust(32, b"\x00") + name.ljust(32, b"\x00"))
+            for frame_idx in range(3):
+                blob.extend(b"".ljust(32, b"\x00") + struct.pack("<3f", tag if frame_idx == 0 and idx == 0 else 0.0, 0.0, 0.0))
+            if idx == weapon_batches[0]:
+                vcount = weapon_counts[0]
+            elif idx == weapon_batches[1]:
+                vcount = weapon_counts[1]
+            else:
+                vcount = 3
+            blob.extend(struct.pack("<II", vcount, 0xFFFFFFFF))
+            blob.extend(b"\x00" * (vcount * 32))
+        return bytes(blob)
+
+    def _build_thor_socket_pack(self, name="thor-socket", *, include_socket=True,
+                                require_cap=True, skins=(), socket_override=None,
+                                lod0_bytes=None, lod1_bytes=None):
+        root = self.root / name
+        (root / "payload").mkdir(parents=True)
+        lod0 = lod0_bytes if lod0_bytes is not None else self._synthetic_thor_bwmesh6(0, tag=1.0)
+        lod1 = lod1_bytes if lod1_bytes is not None else self._synthetic_thor_bwmesh6(1, tag=2.0)
+        files = {}
+        bindings = {}
+        for key in packs.MODEL_KEYS["thor"]:
+            if key in packs.SURFACE_KEYS["thor"]:
+                continue
+            if key in packs.SKIN_KEYS["thor"] and not any("_SKIN_" + s.upper() + "_" in key for s in skins):
+                continue
+            if key == "MW34_THOR_MESH":
+                fmt, content = "BWMESH6", lod0
+            elif key == "MW34_THOR_LOD1_MESH":
+                fmt, content = "BWMESH6", lod1
+            elif key.endswith("_NORMALS"):
+                fmt, content = "BWNRM2", b"BWNRM2\0\0" + name.encode()
+            else:
+                fmt, content = "BWTEX1", b"BWTEX1\0\0" + name.encode()
+            relative = "payload/" + key + ".bin"
+            (root / relative).write_bytes(content)
+            files[relative] = dict(bytes=len(content), sha256=hashlib.sha256(content).hexdigest(), format=fmt)
+            bindings[key] = relative
+        model = dict(
+            id="thor", name="Thor", backend="native", status="runtime-ready",
+            environment=bindings, required_formats=["BWMESH6", "BWTEX1", "BWNRM2"],
+            skin_ids=list(skins),
+        )
+        if include_socket:
+            thor_socket = {
+                "version": 1,
+                "weapon": "LB10XAC",
+                "firepoint": "firepoint03",
+                "owner": "lhand",
+                "visibility": "lhand",
+                "offset": [0.125, -0.5, 2.25],
+                "lods": [
+                    {"sha256": hashlib.sha256(lod0).hexdigest(), "batches": [15, 16]},
+                    {"sha256": hashlib.sha256(lod1).hexdigest(), "batches": [5, 6]},
+                ],
+            }
+            if socket_override is not None:
+                thor_socket = socket_override(thor_socket)
+            model["thor_socket"] = thor_socket
+        registry = dict(schema_version=2, payload_profile="prepared-native-v1", models=[model])
+        (root / "models").mkdir()
+        reg_bytes = json.dumps(registry).encode()
+        (root / "models/models.json").write_bytes(reg_bytes)
+        files["models/models.json"] = dict(bytes=len(reg_bytes), sha256=hashlib.sha256(reg_bytes).hexdigest())
+        native_payload = dict(
+            profile="prepared-native-v1", registry="models/models.json", path_base="pack-root",
+            required_formats=["BWMESH6", "BWTEX1", "BWNRM2"],
+        )
+        if require_cap:
+            native_payload["required_capabilities"] = {"thor-visual-muzzle": 1}
+        manifest = dict(schema_version=2, id="test." + name, provides=dict(mechs=["thor"]),
+                        files=files, native_payload=native_payload)
+        (root / "pack.json").write_text(json.dumps(manifest))
+        return root
+
+    def test_thor_socket_compose_validation_and_compatibility(self):
+        thor_host = dict(
+            self.host,
+            content_capabilities={"prepared-mechs": [1], "thor-visual-muzzle": [1]},
+            model_ids=["thor", "orion"],
+            skin_ids={"thor": list("bcdefgh")},
+            mesh_payload_versions=[2, 6],
+        )
+        old_host = dict(thor_host, content_capabilities={"prepared-mechs": [1]})
+
+        # Absent thor_socket remains compatible with old hosts.
+        plain_thor = self._build_thor_socket_pack("thor-plain", include_socket=False, require_cap=False)
+        models, env = packs.compose([str(plain_thor)], old_host)
+        self.assertEqual([m["id"] for m in models], ["thor"])
+        self.assertIn("MW34_THOR_MESH", env)
+
+        # Valid thor_socket with all skins passes on compatible host and fails on old host.
+        valid_thor = self._build_thor_socket_pack("thor-valid", skins=list("bcdefgh"))
+        models, env = packs.compose([str(valid_thor)], thor_host)
+        self.assertEqual([m["id"] for m in models], ["thor"])
+        self.assertIn("MW34_THOR_SKIN_H_TEXTURES", env)
+        self.assertIn("MW34_THOR_LOD1_SKIN_H_TEXTURES", env)
+        with self.assertRaisesRegex(ValueError, "thor-visual-muzzle"):
+            packs.compose([str(valid_thor)], old_host)
+        with self.assertRaises(ValueError):
+            packs.compose([str(valid_thor)], dict(thor_host, content_capabilities={"prepared-mechs": [1], "thor-visual-muzzle": [2]}))
+
+        # Biconditional capability <-> declaration checks.
+        missing_cap = self._build_thor_socket_pack("thor-no-cap", include_socket=True, require_cap=False)
+        with self.assertRaisesRegex(ValueError, "thor-visual-muzzle"):
+            packs.compose([str(missing_cap)], thor_host)
+        missing_decl = self._build_thor_socket_pack("thor-no-decl", include_socket=False, require_cap=True)
+        with self.assertRaisesRegex(ValueError, "thor_socket"):
+            packs.compose([str(missing_decl)], thor_host)
+
+        # Malformed thor_socket cases fail closed (including bool masquerading as int).
+        bad_cases = {
+            "bool-version": lambda s: {**s, "version": True},
+            "version-2": lambda s: {**s, "version": 2},
+            "extra-key": lambda s: {**s, "extra": 1},
+            "bad-weapon": lambda s: {**s, "weapon": "PPC"},
+            "bad-firepoint": lambda s: {**s, "firepoint": "firepoint01"},
+            "bad-owner": lambda s: {**s, "owner": "rhand"},
+            "bad-visibility": lambda s: {**s, "visibility": "rhand"},
+            "zero-norm": lambda s: {**s, "offset": [0.0, 0.0, 0.0]},
+            "over-norm": lambda s: {**s, "offset": [10.0, 0.1, 0.0]},
+            "bool-offset": lambda s: {**s, "offset": [True, 0.0, 0.0]},
+            "nan-offset": lambda s: {**s, "offset": [float("nan"), 0.0, 1.0]},
+            "inf-offset": lambda s: {**s, "offset": [float("inf"), 0.0, 1.0]},
+            "uppercase-sha": lambda s: {**s, "lods": [{**s["lods"][0], "sha256": s["lods"][0]["sha256"].upper()}, s["lods"][1]]},
+            "duplicate-sha": lambda s: {**s, "lods": [s["lods"][0], {**s["lods"][1], "sha256": s["lods"][0]["sha256"]}]},
+            "wrong-batches": lambda s: {**s, "lods": [{**s["lods"][0], "batches": [15, 17]}, s["lods"][1]]},
+            "bool-batch": lambda s: {**s, "lods": [{**s["lods"][0], "batches": [True, 16]}, s["lods"][1]]},
+            "extra-lod-key": lambda s: {**s, "lods": [{**s["lods"][0], "x": 1}, s["lods"][1]]},
+        }
+        for label, mutator in bad_cases.items():
+            with self.subTest(case=label):
+                bad_root = self._build_thor_socket_pack(f"thor-bad-{label}", socket_override=mutator)
+                with self.assertRaises(ValueError):
+                    packs.compose([str(bad_root)], thor_host)
+
+        # Bad BWMESH6 layout (extra lhand batch or wrong weapon vertex counts) is rejected.
+        bad_layout = self._build_thor_socket_pack(
+            "thor-bad-layout", lod0_bytes=self._synthetic_thor_bwmesh6(0, extra_lhand=True, tag=3.0))
+        with self.assertRaisesRegex(ValueError, "lhand"):
+            packs.compose([str(bad_layout)], thor_host)
+        bad_verts = self._build_thor_socket_pack(
+            "thor-bad-verts", lod1_bytes=self._synthetic_thor_bwmesh6(1, weapon_counts=(234, 999), tag=4.0))
+        with self.assertRaisesRegex(ValueError, "vertex counts"):
+            packs.compose([str(bad_verts)], thor_host)
+
 
 if __name__ == "__main__":
     unittest.main()
