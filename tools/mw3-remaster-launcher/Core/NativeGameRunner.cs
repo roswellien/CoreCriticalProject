@@ -86,6 +86,12 @@ public sealed class NativeGameRunner
     public static string StandardWriteDirectory(string dataRoot) =>
         Path.GetFullPath(Path.Combine(ProfilesRoot(dataRoot), ProfileId));
 
+    /// <summary>The save folder of the game the player's current settings would launch.</summary>
+    public static string NextLaunchWriteDirectory(LauncherSettings settings, string dataRoot) =>
+        string.IsNullOrWhiteSpace(settings.ModularContentProfile)
+            ? StandardWriteDirectory(dataRoot)
+            : ModProfiles.WriteDirectory(dataRoot, settings.ModularContentProfile);
+
     public ProcessStartInfo ContentReportCommand(string gameDirectory, string packLibrary)
     {
         var root = FindRuntimeRoot() ?? throw new FileNotFoundException("The bundled runtime is missing.");

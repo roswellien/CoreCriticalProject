@@ -48,6 +48,7 @@ if (args.Length == 2 && args[0] == "--check-mods-layout")
 }
 
 if(args.Length==1 && args[0]=="--benchmark-only") { BenchmarkRunnerChecks.Run(); BenchmarkUiChecks.Run(); return; }
+if (args.Length == 1 && args[0] == "--photo-only") { PhotoLibraryChecks.Run(); return; }
 if(args.Length==1 && args[0]=="--steam-only") { SteamShortcutChecks.Run(); return; }
 if(args.Length==4 && args[0]=="--add-steam-shortcut")
 {
@@ -564,6 +565,7 @@ finally { tempUi.Delete(recursive: true); }
 ControllerChecks.Run();
 JoystickSelectionChecks.Run();
 SaveBackupChecks.Run();
+PhotoLibraryChecks.Run();
 BenchmarkRunnerChecks.Run();
 ArenaSetupChecks.Run();
 NativeRuntimeLayoutChecks.Run();
