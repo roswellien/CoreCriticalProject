@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "client_and_world.h"
@@ -87,6 +88,10 @@ std::string name_of(const Trial& trial) {
   return std::string(trial.map->map.id) + start + " | " + name_of(trial.mechs);
 }
 
+bool is_from(const Trial& trial, std::string_view map_id, int start_point) {
+  return trial.map->map.id == map_id && trial.start_point && *trial.start_point == start_point;
+}
+
 Scenario scenario_of(const Trial& trial) {
   Scenario scenario;
   scenario.mechs = trial.mechs;
@@ -152,12 +157,12 @@ void try_walking(const Trial& trial) {
   // every real round, they do not.
   const float most_apart = WantedPart("MW3_ALL_MECHS").is_given() ? 2.0f : 0.01f;
   if (trial.walks_with_answers) {
-    EXPECT(apart < 3.0f && apart_at_end < 0.3f);
+    EXPECT(apart < 3.0f && apart_at_end < 0.3f && torso < 0.001f);
     return;
   }
-  if (trial.start_point && apart >= most_apart) {
-    // From one of the 160 start points (c3mp3's number 1) this walk brushes a building, which
-    // only one of the two mechs notices. The server's answers have to bring them together.
+  if (is_from(trial, "c3mp3", 1) && apart >= most_apart) {
+    // This walk brushes a building, which only one of the two mechs notices. The server's
+    // answers have to bring them together.
     Trial again = trial;
     again.walks_with_answers = true;
     try_walking(again);
@@ -302,9 +307,10 @@ void try_fighting(const Trial& trial) {
   EXPECT(wrong_ammo <= kMostStepsWithOtherAmmo);
   // A bump or falling debris can set them apart for a moment, never for long.
   EXPECT(own_sum / steps < 0.3 && other_sum / steps < 1.0 && heat_sum / steps < 0.02);
-  // The most is with a mech that slides down a steep slope at 100 m/s and hits a wall there.
-  // Its opponent sees that a few steps late.
-  const float most_off = trial.start_point ? 40.0f : 15.0f;
+  // From these two, a mech slides down a steep slope at 100 m/s and hits a wall there. Its
+  // opponent sees that a few steps late.
+  const bool is_at_steep_slope = is_from(trial, "c1mp1", 15) || is_from(trial, "c2mp2", 11);
+  const float most_off = is_at_steep_slope ? 40.0f : 15.0f;
   EXPECT(own_off < most_off && other_off < most_off);
 }
 

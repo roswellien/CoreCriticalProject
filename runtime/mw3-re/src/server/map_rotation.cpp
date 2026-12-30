@@ -38,7 +38,7 @@ const mech3::DedicatedMap* take_one(Maps* left, const mech3::DedicatedMap* previ
 
 MapRotation::MapRotation(const RotationSettings& settings, uint32_t random_seed)
     : settings_(settings), random_(random_seed) {
-  refill(nullptr);
+  refill();
 }
 
 const mech3::DedicatedMap& MapRotation::next() const {
@@ -47,6 +47,7 @@ const mech3::DedicatedMap& MapRotation::next() const {
 
 void MapRotation::note_played(const mech3::DedicatedMap& map) {
   forget_failures();
+  last_played_ = &map;
   take_out(map);
 }
 
@@ -81,16 +82,18 @@ void MapRotation::take_out(const mech3::DedicatedMap& map) {
   }
   // The operator had chosen it, and then chose another one.
   if (due_.back() != &map) return;
-  const mech3::DedicatedMap* const last = due_.back();
   due_.pop_back();
-  if (due_.empty()) refill(last);
+  if (due_.empty()) refill();
+  // Chosen while the one before it was loading: it would be played twice.
+  if (chosen_ == due_.back()) chosen_ = nullptr;
 }
 
-void MapRotation::refill(const mech3::DedicatedMap* previous) {
+void MapRotation::refill() {
   Maps in_order = settings_.maps;
   if (settings_.is_random) {
     Maps left = std::move(in_order);
     in_order.clear();
+    const mech3::DedicatedMap* previous = last_played_;
     while (!left.empty()) {
       previous = take_one(&left, previous, &random_);
       in_order.push_back(previous);

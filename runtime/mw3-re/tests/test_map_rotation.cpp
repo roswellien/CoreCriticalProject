@@ -147,6 +147,21 @@ TEST(map_rotation_keeps_a_map_chosen_while_another_one_loads) {
   rotation.choose_next(map_named("c3mp1"));
   rotation.note_failure(map_named("c4mp1"));
   EXPECT(play(&rotation) == "c3mp1" && play(&rotation) == "c1mp2" && play(&rotation) == "c1mp1");
+  // One that comes after the loading one anyway is played once.
+  const DedicatedMap& second = rotation.next();
+  rotation.choose_next(map_named("c1mp1"));
+  rotation.note_played(second);
+  EXPECT(play(&rotation) == "c1mp1" && play(&rotation) == "c1mp2");
+}
+
+TEST(map_rotation_at_random_does_not_repeat_a_map_after_a_failure) {
+  for (uint32_t seed = 0; seed < 200; ++seed) {
+    MapRotation rotation(settings_of({"c1mp1", "c1mp2", "c2mp1"}, true), seed);
+    play(&rotation);
+    const std::string last_played = play(&rotation);
+    rotation.note_failure(rotation.next());
+    EXPECT(rotation.next().map.id != last_played);
+  }
 }
 
 TEST(map_sizes_follow_the_area_inside_the_boundary) {

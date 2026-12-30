@@ -247,19 +247,19 @@ def plain_world_args(port: int, root: Path) -> list[str]:
     return ["--bind", "127.0.0.1", "--port", str(port), "--max-players", "2", "--world-check", str(root), "--manual-start"]
 
 
-def start_round(srv: ManagedProcess, peers: dict[int, ManagedProcess]) -> tuple[int, tuple[int, int]]:
+def start_round(srv: ManagedProcess, peers: dict[int, ManagedProcess], map_key: int = MAP_KEY) -> tuple[int, tuple[int, int]]:
     """Loads a round and waits until both peers have been told to load it."""
     deadline = time.monotonic() + SHORT_S
     while True:
         srv.send("load")
-        line = srv.read_line()
+        line = srv.wait_prefix("World ")
         # A result sent just before may still be on its way.
         if line != "World Rejected busy" or time.monotonic() > deadline:
             break
         time.sleep(0.05)
     gen, pilots = parse_loading(line, set(peers))
     for peer in peers.values():
-        assert peer.read_line() == f"Round Load {gen} {MAP_KEY} {pilots[0]} {pilots[1]}"
+        assert peer.read_line() == f"Round Load {gen} {map_key} {pilots[0]} {pilots[1]}"
     return gen, pilots
 
 
@@ -1245,15 +1245,14 @@ def has_map(game_root: Path, name: str) -> bool:
     return any(wanted <= {file.name.lower() for file in f.iterdir()} for f in folders if f.name.lower() == name[:2])
 
 
-def play_one_round(srv: ManagedProcess, peers: dict[int, ManagedProcess], name: str) -> None:
-    """Loads the map, makes both pilots drive a second, and ends the round."""
-    srv.send("load")
+def play_one_round(srv: ManagedProcess, peers: dict[int, ManagedProcess], name: str) -> tuple[str, ...]:
+    """Loads the map, begins and ends the round, and returns where the first mech started."""
     started = time.monotonic()
-    gen, pilots = parse_loading(srv.wait_prefix("World Loading "), set(peers))
+    gen, pilots = start_round(srv, peers, map_key_of(name))
     for peer in peers.values():
-        assert peer.read_line() == f"Round Load {gen} {map_key_of(name)} {pilots[0]} {pilots[1]}"
         peer.send("loaded")
-    verify_ready(srv.read_line(timeout_s=READY_S), gen, pilots)
+    ready = srv.read_line(timeout_s=READY_S)
+    verify_ready(ready, gen, pilots)
     print(f"{name} ready after {time.monotonic() - started:.1f} s")
     for program in (srv, *peers.values()):
         assert program.read_line() == f"Round Active {gen}"
@@ -1262,6 +1261,7 @@ def play_one_round(srv: ManagedProcess, peers: dict[int, ManagedProcess], name: 
     assert srv.wait_prefix("World ") == f"World Ended {gen} operator"
     expect_ended(list(peers.values()), gen, OPERATOR)
     assert srv.read_line() == "World Idle"
+    return tuple(ready.split()[4:7])
 
 
 def test_map_rotation(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
@@ -1283,9 +1283,11 @@ def test_map_rotation(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: 
         with ManagedProcess(peer_bin, [str(port), "Alpha"], work_dir) as p1, ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
             peers = {parse_joined(p1.read_line()): p1, parse_joined(p2.read_line()): p2}
             srv.wait_prefix("Players 2/2")
+            starts = set()
             for name in present:
                 wait_answer(p1, "map", lambda key, name=name: key == [map_key_of(name)])
-                play_one_round(srv, peers, name)
+                starts.add(play_one_round(srv, peers, name))
+            assert len(starts) == len(present)  # so the world really was on another map each time
             wait_answer(p2, "map", lambda key: key == [map_key_of(present[0])])
 
             # The operator's map comes first, and the one that was due comes after it.
@@ -1305,6 +1307,79 @@ def test_map_rotation(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: 
     args = ["--config", str(write_settings(work_dir / "two.toml", '[maps]\nrotation = ["c1mp1", "c4mp2"]\n')), *plain_world_args(port, partial)]
     refused = run_short(dev_srv, args, work_dir, pipe_stdin=True)
     assert refused.returncode != 0 and "c4mp2" in refused.stderr
+
+
+def make_game_with_broken_map(game_root: Path, root: Path) -> None:
+    """All that c1mp1 needs, and files for c2mp1 that are there but cannot be loaded."""
+    zbd = next(path for path in game_root.iterdir() if path.name.lower() == "zbd")
+    folder = next(path for path in zbd.iterdir() if path.name.lower() == "c1")
+    (root / "zbd" / "c1").mkdir(parents=True)
+    (root / "zbd" / "c2").mkdir()
+    shutil.copy2(next(path for path in game_root.iterdir() if path.name.lower() == "mech3msg.dll"), root)
+    for path in zbd.iterdir():
+        if path.name.lower() in ("interp.zbd", "mechlib.zbd", "motion.zbd", "reader.zbd"):
+            shutil.copy2(path, root / "zbd")
+    for path in folder.iterdir():
+        if path.name.lower() in ("gamez.zbd", "anim.zbd", "reader.zbd", "readermp1.zbd"):
+            shutil.copy2(path, root / "zbd" / "c1")
+            (root / "zbd" / "c2" / path.name.lower()).write_bytes(b"broken")
+
+
+def test_broken_map(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    """A map that cannot be loaded is skipped. With no other one, the automatic starts stop."""
+    root = work_dir / "broken_game"
+    make_game_with_broken_map(game_root, root)
+    both = write_settings(work_dir / "both.toml", '[maps]\nrotation = ["c2mp1", "c1mp1"]\n')
+    port, env = free_port(), isolated_env(work_dir / "broken_tmp")
+    with ManagedProcess(dev_srv, ["--config", str(both), *plain_world_args(port, root)], work_dir, env) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
+        with ManagedProcess(peer_bin, [str(port), "Alpha"], work_dir) as p1, ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
+            peers = {parse_joined(p1.read_line()): p1, parse_joined(p2.read_line()): p2}
+            srv.wait_prefix("Players 2/2")
+            gen, _ = start_round(srv, peers, map_key_of("c2mp1"))
+            assert srv.wait_prefix("World Failed ", timeout_s=READY_S).startswith(f"World Failed {gen} ")
+            after_failure = {srv.read_line(), srv.read_line()}
+            assert after_failure == {"World Idle", "Next Map c1mp1"}, after_failure
+            for peer in peers.values():
+                assert peer.read_line() == f"Round Ended {gen} {SERVER_WORLD_FAILED}"
+                peer.send("loaded")  # until then the server keeps the next round waiting
+
+            # A round that the operator ends while it loads does not use the map up.
+            gen, _ = start_round(srv, peers, map_key_of("c1mp1"))
+            srv.send("unload")
+            srv.wait_prefix("World Idle")
+            for peer in peers.values():
+                assert peer.read_line() == f"Round Ended {gen} {OPERATOR}"
+                peer.send("loaded")
+            play_one_round(srv, peers, "c1mp1")
+            wait_answer(p1, "map", lambda key: key == [map_key_of("c2mp1")])
+
+    only_broken = write_settings(work_dir / "broken.toml", '[start]\ntimer_seconds = 5\n[maps]\nrotation = ["c2mp1"]\n')
+    port = free_port()
+    args = ["--config", str(only_broken), *plain_world_args(port, root)]
+    args.remove("--manual-start")
+    with ManagedProcess(dev_srv, args, work_dir, env) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
+        with ManagedProcess(peer_bin, [str(port), "Alpha"], work_dir) as p1, ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
+            ids = {parse_joined(p1.read_line()), parse_joined(p2.read_line())}
+            for _ in range(3):
+                srv.wait_prefix("World Failed ", timeout_s=READY_S)
+                for peer in (p1, p2):
+                    assert peer.read_line().startswith("Round Load ")
+                    assert peer.read_line().startswith("Round Ended ")
+                    peer.send("loaded")
+            srv.wait_prefix("Map Rotation Stopped")
+            wait_answer(p1, "lobby", lambda lobby: lobby[:3] == [0, 0, 0])
+            srv.assert_quiet_except("World Idle", 7)
+            # The operator's map gives the server a new chance.
+            srv.send("map c1mp1")
+            assert srv.wait_prefix("Next Map ") == "Next Map c1mp1"
+            gen, _ = parse_loading(srv.wait_prefix("World Loading ", timeout_s=20), ids)
+            for peer in (p1, p2):
+                peer.send("loaded")
+            assert srv.wait_prefix("Round Active ", timeout_s=READY_S) == f"Round Active {gen}"
+            srv.send("unload")
+            srv.wait_prefix("World Idle")
 
 
 def expect_silent_pilot_dropped(srv: ManagedProcess, silent: ManagedProcess, state: str) -> None:
@@ -1614,6 +1689,7 @@ def main(argv: list[str]) -> int:
         test_mech_choice(dev_srv, peer_bin, game_root, work_dir)
         test_new_pilots_without_respawns(dev_srv, peer_bin, game_root, work_dir)
         test_map_rotation(dev_srv, peer_bin, game_root, work_dir)
+        test_broken_map(dev_srv, peer_bin, game_root, work_dir)
         test_lobby_start(dev_srv, peer_bin, game_root, work_dir)
         test_round_starts_without_pilots(dev_srv, peer_bin, game_root, work_dir)
         test_silent_peers(dev_srv, peer_bin, game_root, work_dir)

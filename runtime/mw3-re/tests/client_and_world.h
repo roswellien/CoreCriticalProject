@@ -162,7 +162,7 @@ inline Comparison compare(const Scenario& scenario) {
                                arriving.new_craters.end());
   };
   game.then_join_from_the_main_menu();
-  game.then("lobby", [&] { return game.lobby() != nullptr; }, 
+  game.then("lobby", [&] { return game.lobby() != nullptr; },
             [&] { server.begin(1, scenario.map_key); });
   game.then(
       "loaded", [&] { return server.answers.size() == 1; },

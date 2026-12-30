@@ -40,11 +40,12 @@ class MapRotation {
 
  private:
   void take_out(const mech3::DedicatedMap& map);
-  void refill(const mech3::DedicatedMap* previous);
+  void refill();
 
   RotationSettings settings_;
   std::mt19937 random_;
   std::vector<const mech3::DedicatedMap*> due_;  // the next one last
+  const mech3::DedicatedMap* last_played_ = nullptr;
   const mech3::DedicatedMap* chosen_ = nullptr;  // by the operator, before those
   std::set<const mech3::DedicatedMap*> failed_;
   int failures_in_a_row_ = 0;
