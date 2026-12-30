@@ -85,8 +85,8 @@ authoring baseline.
   must not decide which signed generation is current; finalize latest-only
   rows after successful signed catalog promotion with the retention gate below.
 - **Signed catalog deploy gate:** `wrangler.json` configures
-  `"build": { "command": "python mech_release.py" }` so every Wrangler dry run
-  and deploy fails closed if `assets/channels/playtest/catalog.json` drifts from
+  `python mech_release.py && python validate_asset_promotion.py` as its build
+  command so every Wrangler dry run and deploy fails closed if `assets/channels/playtest/catalog.json` drifts from
   the pinned `com.mw3remaster.mw5-mechs` 1.5.6 entry, has duplicate/case-aliased
   JSON keys, or lets another entry reuse the official archive namespace.
 - **Prohibited practices:** Do **not** perform ad hoc raw uploads to R2
@@ -96,7 +96,7 @@ authoring baseline.
   files without ETag preconditions, and do **not** deploy prior `wrangler.json`
   configs or unguarded deployments that omit `approved-packs.json`,
   `run_worker_first: true`, the `playtest.corecritical.dev/*` route, or the
-  `python mech_release.py` build hook. Keep all private assets and staged
+  dual catalog validation build hook. Keep all private assets and staged
   catalogs outside Git.
 
 ## Publish
@@ -187,7 +187,15 @@ manual installer/update and optional pack rows), archive_host (existing SSH
 alias), asset_archive_root and release_archive_root (distinct existing absolute
 private mode-0700 directories), and
 all_publishers_coordinated (false until every writer participates in the
-shared lock). No credential belongs in this file. Each artifact receipt is
+shared lock), and signed_history_complete (false until the maintainer has
+verified that the sequence-addressed catalog archive contains every previously
+issued envelope that could still be valid, including both update routes and the
+static asset Worker catalog). A missing archival object is not proof that an
+envelope was never published. Recover and verify missing signed envelopes from
+authorized publication receipts or staged releases before enabling this flag;
+if recovery is impossible, keep apply disabled until the original maximum
+validity window passes with no unarchived publication. No credential belongs
+in this file. Each artifact receipt is
 an object with key, bytes, sha256, etag (unquoted), modified (timestamp),
 family (["pack", canonical_pack_id] or ["release", product, os, architecture]),
 version (numeric three-part version, optionally -preview), role (pack,
@@ -227,14 +235,17 @@ the private configuration):
 
 The driver automatically reconciles after the command succeeds. It performs a
 scoped conditional create/write/delete scratch probe, acquires the shared
-publication lock, runs the selected publisher without shell evaluation, then
-re-reads evidence, reconciles the six protected listing objects with IfMatch
+publication lock, cryptographically verifies and conditionally archives the
+exact current signed envelopes under their sequence-addressed R2 history keys,
+runs the selected publisher without shell evaluation, archives the promoted
+signed envelopes, then re-reads evidence, reconciles the six protected listing objects with IfMatch
 and exact readback, archives all superseded asset and release bytes to their separate HEL roots, verifies served
 listings and exact still-eligible objects under the lock, and conditionally
 deletes only those objects. A separate invocation with --apply and no publish
 command retries a deferred cleanup. Never pass --apply when the publisher
 coordination flag is unverified, or the endpoint's conditional operations are
-unsupported. Do not replace it with a prefix/age lifecycle rule, manually
+unsupported or signed catalog history coverage is not established. Do not
+replace it with a prefix/age lifecycle rule, manually
 delete a lock held by another writer, or ignore a partial write/rollback
 error. A stale lock must be investigated by the maintainer; no automatic steal.
 

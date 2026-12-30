@@ -241,7 +241,7 @@ For an MW3-RE runtime-only update with no new launcher or installer:
    Then extend the existing Worker's `PUBLIC_OBJECTS` allowlist with the new
    update metadata/package paths and exact byte counts from `publication.json`,
    retaining every existing entry. In the Cloudflare dashboard, open Workers &
-   Pages â†’ `core-critical-updates` â†’ Settings â†’ Variables and Secrets. Copy the
+   Pages → `core-critical-updates` → Settings → Variables and Secrets. Copy the
    current `PUBLIC_OBJECTS` JSON object, add one entry for each new object
    listed in `publication.json` using `public_path` as the property name and
    `key` and `bytes` as the value, then save and deploy. Keep the `UPDATES` R2
@@ -314,7 +314,10 @@ their original object keys and independently verified SHA-256 receipts. The
 
 All supported publication paths must use the same conditional publication lock
 from before the first promotion-related mutation through signed-feed readback,
-latest-only listing reconciliation and retention receipt. The maintainer
+latest-only listing reconciliation and retention receipt. Preserve each
+previous and new signed catalog envelope at its exact immutable sequence key;
+verify complete coverage of all envelopes that can still be valid before
+enabling retention. The maintainer
 driver and configuration contract are described in
 [playtest retention](../tools/asset-catalog-service/README.md#playtest-retention).
 Use its guarded publish-command wrapper around the complete existing

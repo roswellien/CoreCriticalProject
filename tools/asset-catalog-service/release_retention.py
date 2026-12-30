@@ -338,9 +338,11 @@ def classify(inventory: Iterable[ObjectIdentity], live: Iterable[Catalog],
         else:
             # Keep every artifact role for the newest promoted version, including
             # its manual/setup companions. Valid older references are protected separately.
-            visible.update(item.key for item in items if item.version == selected_version)
+            selected_keys = {item.key for item in items if item.version == selected_version}
+            require(selected_keys <= set(objects), "Selected release companion missing")
+            visible.update(selected_keys)
             hide.update(item.key for item in items if item.version != selected_version)
-            keep.update(item.key for item in items if item.version == selected_version)
+            keep.update(selected_keys)
     archive = tuple(objects[key] for key, item in sorted(records.items())
                     if key in objects and key in hide)
     retire = tuple(objects[key] for key in sorted(set(objects) - keep))

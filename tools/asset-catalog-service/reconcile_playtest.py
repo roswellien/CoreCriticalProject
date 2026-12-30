@@ -106,6 +106,8 @@ class EvidenceReader:
                 and "mw3_re_catalog_url" not in config
                 and receipt.get("packaged_config_verified") is True)
     def read(self) -> Evidence:
+        policy.require(self.configuration.get("signed_history_complete") is True,
+                       "Unverified signed catalog history coverage")
         now = dt.datetime.now(dt.timezone.utc)
         objects = storage.inventory(self.client)
         identities = {item.key: item for item in objects}
@@ -142,6 +144,12 @@ class EvidenceReader:
             policy.require(etag.strip('"') == info.etag and len(body) == info.size,
                            "Catalog changed since inventory")
             doc = self.verified(key, body)
+            policy.require(policy.positive_integer(doc.get("sequence"), "catalog sequence")
+                           == int(key.rsplit("/", 1)[-1].removesuffix(".json")),
+                           "Archived catalog sequence differs from its key")
+            policy.require((doc.get("type") == "corecritical-asset-pack-catalog-v1")
+                           == key.startswith("asset-pack-updates/"),
+                           "Archived catalog family differs from its key")
             # An expired catalog may lack old route mappings once old files have
             # already gone; it cannot supply new deletion candidates in that case.
             try:
@@ -199,6 +207,47 @@ class EvidenceReader:
         decision = policy.classify(objects, live, history, receipts, protected, now, True,
                                    self.configuration.get("canonical_pack_keys", []))
         return Evidence(decision, artifacts, snapshots)
+
+
+def archive_live_catalog(client: Any, name: str, envelope: bytes,
+                         document: dict, assert_lock: Any) -> None:
+    """Preserve exact signed bytes at the immutable, sequence-addressed R2 key."""
+    sequence = policy.positive_integer(document.get("sequence"), "catalog sequence")
+    prefix = {
+        "asset": "asset-pack-updates/catalogs/playtest",
+        "launcher": "online-updates/catalogs/playtest",
+        "native": "online-updates/catalogs/playtest/mw3-re",
+    }[name]
+    key = f"{prefix}/{sequence}.json"
+    assert_lock()
+    if storage.head(client, key) is None:
+        client.put_object(Bucket=policy.BUCKET, Key=key, Body=envelope,
+                          ContentType="application/json", IfNoneMatch="*")
+    stored, _ = storage.read_object(client, key)
+    policy.require(stored == envelope, "Conflicting immutable signed catalog archive")
+
+
+def archive_live_catalogs(client: Any, config: dict, assert_lock: Any) -> None:
+    """Capture each live signed envelope before and after a coordinated promotion."""
+    policy.require(config.get("signed_history_complete") is True,
+                   "Unverified signed catalog history coverage")
+    reader = EvidenceReader(client, config)
+    now = dt.datetime.now(dt.timezone.utc)
+    live = []
+    for name, url in LIVE_URLS.items():
+        assert_lock()
+        try:
+            envelope = bounded_https(url)
+        except CatalogNotFound:
+            if name == "native" and reader.bundle_receipt_valid(live):
+                continue
+            raise
+        document = reader.verified(name, envelope)
+        catalog = policy.catalog_from_payload(name, document, config["routes"], now, False)
+        policy.require(all((item.family[0] == "pack") == (name == "asset")
+                           for item in catalog.artifacts), "Catalog family mismatch")
+        live.append(catalog)
+        archive_live_catalog(client, name, envelope, document, assert_lock)
 
 
 def served_listing_readback(client: Any) -> None:
@@ -267,7 +316,8 @@ def load_configuration(path: Path) -> dict:
     configuration = policy.strict_json(path.read_bytes())
     policy.require(isinstance(configuration, dict), "Configuration is not an object")
     required = {"schema_version", "endpoint", "routes", "artifacts",
-                "archive_host", "asset_archive_root", "release_archive_root", "all_publishers_coordinated"}
+                "archive_host", "asset_archive_root", "release_archive_root",
+                "all_publishers_coordinated", "signed_history_complete"}
     optional = {"rollback_keys", "bundled_native_receipt", "asset_archive_indexes", "release_archive_indexes", "canonical_pack_keys"}
     policy.require(required <= set(configuration) <= required | optional and
                    configuration["schema_version"] == 1, "Unknown configuration schema")
@@ -275,7 +325,8 @@ def load_configuration(path: Path) -> dict:
                                     configuration["endpoint"])), "Unexpected R2 endpoint")
     policy.require(isinstance(configuration["routes"], dict) and
                    isinstance(configuration["artifacts"], list) and
-                   type(configuration["all_publishers_coordinated"]) is bool,
+                   type(configuration["all_publishers_coordinated"]) is bool and
+                   type(configuration["signed_history_complete"]) is bool,
                    "Invalid retention configuration fields")
     roots = (configuration["asset_archive_root"], configuration["release_archive_root"])
     policy.require(all(isinstance(root, str) for root in roots)
@@ -305,18 +356,22 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         policy.require(configuration["all_publishers_coordinated"],
                        "Not all publishers use the shared lock; apply disabled")
+        policy.require(configuration["signed_history_complete"],
+                       "Unverified signed catalog history coverage")
         # Must be demonstrably supported on this endpoint before touching live data.
         storage.probe_capability(client)
         with storage.PublisherLock(client).held() as assert_lock:
+            archive_live_catalogs(client, configuration, assert_lock)
             if args.publish_command:
                 # Maintainer chose the command explicitly; never evaluate catalog text.
                 subprocess.run(args.publish_command, check=True)
                 updated = load_configuration(args.config)
                 for field in ("endpoint", "archive_host", "asset_archive_root",
-                              "release_archive_root", "all_publishers_coordinated"):
+                              "release_archive_root", "all_publishers_coordinated", "signed_history_complete"):
                     policy.require(updated[field] == configuration[field],
                                    "Publication changed retention authority")
                 configuration = updated
+                archive_live_catalogs(client, configuration, assert_lock)
             reconcile(client, configuration, assert_lock)
         return 0
     except policy.RetentionError as exc:

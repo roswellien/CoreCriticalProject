@@ -77,6 +77,7 @@ def latest_listing(files: Mapping[str, bytes], decision: Decision,
         if not keys or keys[0] not in stale:
             return row
         key = keys[0]
+        require(set(keys) == {key}, "Superseded HTML row contains another download")
         require(key not in removed_rows, "Duplicate superseded HTML row")
         removed_rows.add(key)
         return ""
@@ -91,6 +92,12 @@ def latest_listing(files: Mapping[str, bytes], decision: Decision,
     removed_checksums: set[str] = set()
     retained_names = {item.key.rsplit("/", 1)[-1] for item in artifacts.values()
                       if item.key not in stale}
+    # Unclassified downloads (guides and tools) can share a basename with
+    # classified release files. Never remove their only checksum by guessing.
+    retained_names.update(key.rsplit("/", 1)[-1] for key in links(new_html))
+    for section in ("packs", "setup", "tools", "unavailable_packs"):
+        for row in manifest.get(section, []):
+            retained_names.add(safe_key(row["key"]).rsplit("/", 1)[-1])
     for line in text.splitlines(keepends=True):
         parts = line.strip().split(None, 1)
         if len(parts) != 2:

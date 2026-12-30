@@ -228,6 +228,10 @@ class SshArchive:
         require(data == expected, "Archive receipt does not match immutable source")
         require(self.file_identity(target) == (original.size, item.sha256),
                 "Archived artifact checksum/size mismatch")
+        # A successful readback can come from the filesystem cache. Flush the
+        # filesystem containing both archive and receipt before authorizing
+        # retirement, including the new directory entries.
+        self.run(f"sync -f -- {shlex.quote(target)} {q}")
         return ArchiveReceipt(original, item.sha256, target)
 
     def import_verified_index(self, client: Any, original: ObjectIdentity,

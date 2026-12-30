@@ -112,6 +112,14 @@ class RetentionPolicyTests(unittest.TestCase):
         self.assertEqual({x.key for x in result.retire}, {old.key})
         self.assertEqual({x.key for x in result.archive}, {old.key})
 
+    def test_missing_current_release_companion_blocks_retention(self):
+        active = runtime((1,0,76), "online-updates/current/1.0.76.zip")
+        companion = runtime((1,0,76), "installers/current/setup.exe", "installer")
+        old = runtime((1,0,75), "installers/old/setup.exe", "installer")
+        with self.assertRaises(policy.RetentionError):
+            policy.classify([obj(active.key), obj(old.key)], [cat("live", [active])],
+                            [], [companion, old], [], NOW, True)
+
     def test_unknown_and_ambiguous_pack_encodings_are_not_deleted(self):
         a = pack((1, 0, 0), "packs/a/x.mw3pack")
         b = pack((1, 0, 0), "packs/b/x.mw3pack")
@@ -217,6 +225,30 @@ class ListingTests(unittest.TestCase):
         writes = client.writes
         listings.publish_listings(client, plan, lambda: None)
         self.assertEqual(client.writes, writes)
+
+    def test_superseded_row_with_unrelated_link_blocks_publication(self):
+        fixture = dict(self.fixture)
+        html = fixture["index.html"].replace(
+            b">Install</a></td></tr>",
+            b'>Install</a><a href="https://playtest.corecritical.dev/setup/other.html">Other</a></td></tr>',
+            1)
+        fixture["index.html"] = html
+        client = FakeListingClient(fixture)
+        with self.assertRaises(policy.RetentionError):
+            listings.prepare_listings(client, self.decision, self.artifacts)
+        self.assertEqual(client.writes, 0)
+
+    def test_unclassified_retained_checksum_basename_blocks_publication(self):
+        fixture = dict(self.fixture)
+        manifest = json.loads(fixture["packs.json"])
+        other = {"key":"tools/other/setup-1.0.75.exe", "file":"setup-1.0.75.exe",
+                 "bytes":10, "sha256":SHA}
+        manifest["tools"] = [other]
+        fixture["packs.json"] = json.dumps(manifest).encode()
+        client = FakeListingClient(fixture)
+        with self.assertRaises(policy.RetentionError):
+            listings.prepare_listings(client, self.decision, self.artifacts)
+        self.assertEqual(client.writes, 0)
 
     def test_missing_promoted_row_blocks_before_any_write(self):
         client = FakeListingClient(self.fixture)
@@ -363,9 +395,14 @@ class StorageTests(unittest.TestCase):
         archive.ensure_directory = lambda key: "/archive/"+key
         record = {"source":dataclasses.asdict(original),"sha256":item.sha256,
                   "destination":"/archive/"+item.key}
-        archive.run = lambda command: json.dumps(record).encode()
+        commands = []
+        def run(command):
+            commands.append(command)
+            return json.dumps(record).encode()
+        archive.run = run
         archive.file_identity = lambda path: (original.size,item.sha256)
         self.assertEqual(archive.verify(original,item).sha256,item.sha256)
+        self.assertTrue(any("sync -f --" in command for command in commands))
         archive.file_identity = lambda path: (original.size,"b"*64)
         with self.assertRaises(policy.RetentionError):
             archive.verify(original,item)
@@ -454,7 +491,7 @@ class DriverTests(unittest.TestCase):
         configuration = {"schema_version":1,
                          "endpoint":"https://"+"a"*32+".r2.cloudflarestorage.com",
                          "routes":{}, "artifacts":[], "archive_host":"hel",
-                         "asset_archive_root":"/assets", "release_archive_root":"/releases", "all_publishers_coordinated":False}
+                         "asset_archive_root":"/assets", "release_archive_root":"/releases", "all_publishers_coordinated":False, "signed_history_complete":True}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/"private.json"
             path.write_text(json.dumps(configuration))
@@ -477,7 +514,7 @@ class DriverTests(unittest.TestCase):
     def test_unverified_live_route_does_not_produce_deletion_plan(self):
         client = mock.Mock()
         client.list_objects_v2.return_value = {"Contents":[],"IsTruncated":False}
-        reader = driver.EvidenceReader(client,{"routes":{}})
+        reader = driver.EvidenceReader(client,{"routes":{}, "signed_history_complete":True})
         with mock.patch.object(driver,"bounded_https",side_effect=policy.RetentionError("offline")):
             with self.assertRaises(policy.RetentionError):
                 reader.read()
@@ -488,7 +525,7 @@ class PublicationWrapperTests(unittest.TestCase):
         config = {"schema_version":1,
                   "endpoint":"https://"+"a"*32+".r2.cloudflarestorage.com",
                   "routes":{}, "artifacts":[], "archive_host":"hel",
-                  "asset_archive_root":"/assets", "release_archive_root":"/releases", "all_publishers_coordinated":True}
+                  "asset_archive_root":"/assets", "release_archive_root":"/releases", "all_publishers_coordinated":True, "signed_history_complete":True}
         events = []
 
         class FakeLock:
@@ -519,11 +556,37 @@ class PublicationWrapperTests(unittest.TestCase):
             with mock.patch.dict(sys.modules,{"boto3":mock.Mock()}), \
                     mock.patch.object(storage,"probe_capability",side_effect=lambda client:events.append("probe")), \
                     mock.patch.object(storage,"PublisherLock",FakeLock), \
+                    mock.patch.object(driver,"archive_live_catalogs",
+                                      side_effect=lambda client, config, lock:events.append("archive-catalog")), \
                     mock.patch.object(driver.subprocess,"run",side_effect=publish), \
                     mock.patch.object(driver,"reconcile",side_effect=reconcile):
                 self.assertEqual(driver.main(["--config",str(path),"--apply",
                                               "--publish-command","publisher"]),0)
-            self.assertEqual(events,["probe","acquire","publish","verify","reconcile","release"])
+            self.assertEqual(events,["probe","acquire","archive-catalog","publish",
+                                     "archive-catalog","verify","reconcile","release"])
+
+    def test_archive_live_catalog_is_immutable_and_verified(self):
+        client = FakeStorage()
+        document = AssetPromotionTests.document(37, dt.datetime.now(dt.timezone.utc), 7)
+        for name, prefix in (("asset", "asset-pack-updates/catalogs/playtest"),
+                             ("launcher", "online-updates/catalogs/playtest"),
+                             ("native", "online-updates/catalogs/playtest/mw3-re")):
+            with self.subTest(name=name):
+                key = f"{prefix}/37.json"
+                driver.archive_live_catalog(client, name, b"signed", document, lambda: None)
+                self.assertEqual(client.data[key], b"signed")
+                driver.archive_live_catalog(client, name, b"signed", document, lambda: None)
+                client.data[key] = b"conflicting"
+                with self.assertRaises(policy.RetentionError):
+                    driver.archive_live_catalog(client, name, b"signed", document, lambda: None)
+                self.assertEqual(client.data[key], b"conflicting")
+
+    def test_missing_asset_history_coverage_blocks_evidence(self):
+        client = mock.Mock()
+        reader = driver.EvidenceReader(client, {"routes": {}})
+        with self.assertRaisesRegex(policy.RetentionError, "signed catalog history"):
+            reader.read()
+        client.list_objects_v2.assert_not_called()
 
     def test_bundled_route_requires_current_promotion_receipt(self):
         release = runtime((1,0,76),"online-updates/current/1.0.76.zip")
