@@ -3108,6 +3108,9 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
   p.window = &window, p.alert = &alert, p.clock = &clock, p.input = &input, p.force = &force, p.vfw = vfw, p.sound = sound.get();
   p.hd_movies = a.hd_movies;
   if (stepped) p.movie_clock = &movie_clock;
+  // Ours (#1303): a --frame-ms clock isn't real time either, so an HD movie
+  // must not run on it between the sound's steps (Platform::movie_clock).
+  else if (clock.frame_ms) p.movie_clock = &clock;
   p.music = music.get(), p.files = &files, p.render = render3d, p.screen = &screen;
   p.window_width = a.win_w, p.window_height = a.win_h;
   // The registry's keys as a file in the write dir (docs/settings.md).
@@ -3178,6 +3181,12 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
   int result = 1;
   {
     mech3::GameEngine engine(p, "mech3.exe" + a.original);
+    // Ours: write the next frame drawn. An HD movie's picture already shown
+    // isn't drawn again by itself (#1303), so a draw is asked for as well.
+    const auto capture_next_frame = [&engine, &window](const char* path) {
+      window.render()->capture_next(path);
+      engine.hd_movie_redraw_ = true;
+    };
     // MW3_BOX_ANSWER=N (checks): every message box answered N at once (1 OK, 2 CANCEL), said with its text;
     // a check's scripted click repeats while a box is up, so it cannot press the box's own buttons.
     if (const char* answer = std::getenv("MW3_BOX_ANSWER"))
@@ -3618,9 +3627,9 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
           std::string base = a.shot;
           if (base.size() > 4 && base.compare(base.size() - 4, 4, ".bmp") == 0) base.resize(base.size() - 4);
           series.push_back(base + "_" + std::to_string(shots + 1) + ".bmp");
-          window.render()->capture_next(series.back().c_str());
+          capture_next_frame(series.back().c_str());
         }
-        if (!a.shot.empty() && shots == a.shot_frame - 1) window.render()->capture_next(a.shot.c_str());
+        if (!a.shot.empty() && shots == a.shot_frame - 1) capture_next_frame(a.shot.c_str());
         if (!a.shot.empty() && shots == a.shot_frame) std::printf("mw3: wrote %s (frame %d)\n", a.shot.c_str(), shots);
         if (a.fire > 0 && shots >= a.fire && (shots - a.fire) % 5 == 0) {
           zwep::PoolStats ps;
@@ -3897,9 +3906,9 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
           std::string base = a.shot;
           if (base.size() > 4 && base.compare(base.size() - 4, 4, ".bmp") == 0) base.resize(base.size() - 4);
           menu_series.push_back(base + "_" + std::to_string(menu_frames + 1) + ".bmp");
-          window.render()->capture_next(menu_series.back().c_str());
+          capture_next_frame(menu_series.back().c_str());
         }
-        if (!a.shot.empty() && menu_frames == a.shot_frame - 1) window.render()->capture_next(a.shot.c_str());
+        if (!a.shot.empty() && menu_frames == a.shot_frame - 1) capture_next_frame(a.shot.c_str());
         if (!a.shot.empty() && menu_frames == a.shot_frame) std::printf("mw3: wrote %s (frame %d)\n", a.shot.c_str(), menu_frames);
         // --verbose (ours): each state the app moves to, by name.
         static const zgame::State* last_state = nullptr;

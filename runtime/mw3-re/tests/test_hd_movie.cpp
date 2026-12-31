@@ -437,6 +437,72 @@ HdFrame fake_picture(double pts, uint64_t serial) {
 
 }  // namespace
 
+// #1303, through the player and the engine: with a clock in real time and a
+// sound cursor moving 10 ms at a time, a 24 fps movie's pictures reach the
+// screen once each and evenly, the script's 15 fps flips adding none.
+TEST(hd_movie_host_shows_each_picture_once_at_even_times) {
+  struct RealClock : platform::Clock {
+    uint32_t ms = 1000;
+    uint32_t ticks_ms() override { return ms; }
+    uint64_t ticks_ns() override { return uint64_t{ms} * 1000000u; }
+  } clock;
+  StepClock device;  // the sound's cursor follows this one
+  HdScreen screen;
+  platform::SilentSoundOutput sound;
+  sound.clock = &device;
+  mech3::Platform p;
+  p.clock = &clock, p.screen = &screen, p.sound = &sound;
+  p.hd_movies["intro"] = "intro.mp4";
+  p.hd_movie_factory = []() -> std::unique_ptr<HdMovieSource> {
+    auto fake = std::make_unique<FakeSource>();
+    fake->info = intro_clip();
+    fake->sound_frames = 22050 * 5;
+    HdFrame picture = fake_picture(0.0, 1);  // its pixels shared by all
+    for (int i = 0; i < 24 * 5; ++i) {
+      picture.pts = i / 24.0, picture.serial = static_cast<uint64_t>(i + 1);
+      fake->frames.push_back(picture);
+    }
+    return fake;
+  };
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    zsnd::state() = zsnd::State{};
+    EXPECT(engine.sound_init(0) == 1);
+    EXPECT(zsnd::open_device() == 1);
+    zsnd::state().open = 1;
+    zfmv::Host& host = zfmv::host();
+    {
+      zfmv::Stream stream("./video\\INTRO.AVI", true);
+      stream.frame(-1);
+      host.stream_image(&stream);
+      std::vector<uint32_t> drawn_at;
+      int flips = 0, last_sound_frame = -1;
+      for (uint32_t ms = 1; ms <= 4000; ++ms) {
+        clock.ms = 1000 + ms, device.ms = ms / 10 * 10;
+        const int sound_frame = stream.sound_frame();
+        const bool script_flips = sound_frame != last_sound_frame;
+        last_sound_frame = sound_frame;
+        EXPECT(engine.present_hd_movie(script_flips));
+        flips += script_flips;
+        while (drawn_at.size() < screen.shown.size()) drawn_at.push_back(ms);
+      }
+      EXPECT(flips >= 59);
+      bool each_once = true, even = true;
+      for (size_t i = 1; i < drawn_at.size(); ++i) {
+        each_once = each_once && screen.shown[i].serial == screen.shown[i - 1].serial + 1;
+        const uint32_t gap = drawn_at[i] - drawn_at[i - 1];
+        // The first second settles on the cursor's average.
+        if (drawn_at[i - 1] > 1000) even = even && gap >= 40 && gap <= 44;
+      }
+      EXPECT(each_once && even);
+      EXPECT(drawn_at.size() >= 94 && drawn_at.size() <= 97);  // 24 a second for 4 s
+    }
+    engine.sound_shutdown();
+  }
+  zsnd::hooks() = zsnd::Hooks{};
+}
+
 // The whole path a mapped movie takes in the program, with a fake decoder:
 // the script's file check finds it without the original AVI, the ported
 // player (zfmv::Stream) opens the stand-in through the host and plays it on

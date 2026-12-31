@@ -83,8 +83,9 @@ void HdFrameQueue::stop() {
 }
 
 double HdMovieClock::follow(double sound_seconds, double now_seconds) {
-  // Further than this from the sound isn't a device's step but a real break
-  // (the window was away, the device stopped): the sound's time is taken.
+  // Further than this from the sound is a real break (the window was away,
+  // the device stopped), or a device with very large blocks: the sound's time
+  // is taken.
   constexpr double kLargestDifference = 0.1;
   // How long a small difference takes to close. Much longer than a device's
   // block, so its steps don't show, and short enough to follow a device whose

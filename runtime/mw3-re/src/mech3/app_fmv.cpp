@@ -283,9 +283,8 @@ class GameFmvHost : public zfmv::Host {
   }
 
   // Ours (#1303): the seconds of sound played, smoothed between the audio
-  // device's steps (HdMovieClock). A debug movie clock (--movie with
-  // --nosound, the tests) moves on each time it is read and has no device
-  // steps, so there the sound's own seconds are used.
+  // device's steps (HdMovieClock). Needs a clock that runs in real time; with
+  // a debug run's or a test's movie clock the sound's own seconds are used.
   double hd_movie_seconds(double sound_seconds) {
     const mech3::Platform& p = e_->platform_parts();
     const uint64_t now_ns = p.movie_clock || !p.clock ? 0 : p.clock->ticks_ns();

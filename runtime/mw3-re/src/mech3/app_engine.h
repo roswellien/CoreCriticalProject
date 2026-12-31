@@ -49,7 +49,9 @@ struct Platform {
   platform::Window* window = nullptr;
   platform::Alert* alert = nullptr;
   platform::Clock* clock = nullptr;
-  platform::Clock* movie_clock = nullptr;  // zFMV's timeGetTime (ours: the tests' fast one); none: `clock`
+  // zFMV's timeGetTime when it isn't `clock` in real time (ours: the tests' fast one, a debug run's stepped
+  // one); none: `clock`, which HD movies then also run on between the sound's steps (#1303).
+  platform::Clock* movie_clock = nullptr;
   platform::Input* input = nullptr;
   platform::ForceDevice* force = nullptr;  // FIX (A): IFORCE2's effects (none: no force feedback)
   platform::VideoForWindows* vfw = nullptr;  // FIX (A): the movies' AVIFile and Indeo 5 (none: the imported files)
