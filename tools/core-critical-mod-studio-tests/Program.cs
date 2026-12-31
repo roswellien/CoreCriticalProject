@@ -11,6 +11,29 @@ using CoreCriticalModStudio.Core;
 using Microsoft.Win32.SafeHandles;
 using MW3RemasterLauncher.Core;
 
+if (args.Contains("__donor_env_1__") || args.Contains("__donor_env_0__"))
+    return DonorFeatureChecks.EnvironmentProbe(args);
+if (args.Contains("--donor-contract-probe")) return await DonorFeatureChecks.ProbeAsync();
+if (args.Contains("--donor-storage-check"))
+{
+    var name = args[Array.IndexOf(args, "--donor-storage-check") + 1];
+    var folder = Path.Combine(Path.GetTempPath(), "DonorStorage-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        switch (name)
+        {
+            case "storage": DonorProjectChecks.Storage(folder); break;
+            case "refusals": DonorProjectChecks.Refusals(folder); break;
+            case "transactions": DonorProjectChecks.Transactions(folder); break;
+            case "arrays": DonorProjectChecks.Arrays(folder); break;
+            default: throw new ArgumentException("Unknown donor storage check.");
+        }
+        Console.WriteLine("PASS donor storage: " + name);
+        return 0;
+    }
+    finally { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); }
+}
+
 if (args.Contains("--fake-bridge-error"))
 {
     Console.WriteLine("""{"ok":false,"context":"LOD 1, object Torso","message":"bad: geometry"}""");
@@ -45,6 +68,9 @@ try
     Check("pending state rejects malformed and contradictory projects", () => DonorProjectChecks.Refusals(Folder("donor-refusals")));
     Check("pending transactions preserve bytes, conflicts and writer locks", () => DonorProjectChecks.Transactions(Folder("donor-transactions")));
     Check("array insertions and removals preserve nested bytes, BOM and newlines", () => DonorProjectChecks.Arrays(Folder("donor-arrays")));
+    await CheckAsync("donor guard resolves once and propagates explicit child environments", DonorFeatureChecks.ProcessesAsync);
+    await CheckAsync("New project choices and pending UI block unavailable operations",
+        () => wpf.RunAsync("Pending donor UI", _ => DonorFeatureChecks.WindowAsync(root), TimeSpan.FromSeconds(30)));
     Check("new project template and non-empty folder refusal", NewProject);
     Check("projects refuse launcher install folders before reading or copying", ProjectInstallLocation);
     await CheckAsync("WPF checked exports, read-only input guards and installation lifecycle", WindowExportLifecycle);

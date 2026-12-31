@@ -121,7 +121,7 @@ class StudioBridgeTests(unittest.TestCase):
     def test_version_isolated_mode_and_missing_pillow(self) -> None:
         exit_code, payload = _run_bridge("version")
         self.assertEqual(exit_code, 0)
-        self.assertEqual(set(payload), {"ok", "bridge_version", "python", "pillow"})
+        self.assertEqual(set(payload), {"ok", "bridge_version", "python", "pillow", "numpy", "capabilities"})
         self.assertTrue(payload["ok"])
         self.assertIsInstance(payload["bridge_version"], str)
         self.assertTrue(payload["bridge_version"])
@@ -130,7 +130,7 @@ class StudioBridgeTests(unittest.TestCase):
 
         with patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
             no_pillow = studio_bridge.command_version()
-        self.assertEqual(set(no_pillow), {"ok", "bridge_version", "python", "pillow"})
+        self.assertEqual(set(no_pillow), {"ok", "bridge_version", "python", "pillow", "numpy", "capabilities"})
         self.assertTrue(no_pillow["ok"])
         self.assertIsNone(no_pillow["pillow"])
 
@@ -491,12 +491,14 @@ class StudioBridgeTests(unittest.TestCase):
             str(self.root / "unused-scene.json"),
         ]
 
-        # Dispatcher copied alone: both version and mech commands fail with one JSON
+        # Dispatcher and donor skeleton copied without the mech sibling: both version and mech commands fail with one JSON
         # bridge error naming studio_bridge_mech and never search-path substitute.
         dispatcher_only = self.root / "dispatcher-only"
         dispatcher_only.mkdir()
         dispatcher_copy = dispatcher_only / "studio_bridge.py"
         dispatcher_copy.write_text(BRIDGE_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+        (dispatcher_only / "studio_bridge_donor.py").write_bytes(
+            (MOD_TOOLS_DIR / "studio_bridge_donor.py").read_bytes())
 
         search_env = dict(os.environ, PYTHONPATH=str(MOD_TOOLS_DIR))
         for command_label, command_args in (("version", version_args), ("mech", mech_args)):
@@ -541,6 +543,8 @@ class StudioBridgeTests(unittest.TestCase):
         mech_copy = missing_converter / "studio_bridge_mech.py"
         bridge_copy.write_text(BRIDGE_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
         mech_copy.write_text(MECH_BRIDGE_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+        (missing_converter / "studio_bridge_donor.py").write_bytes(
+            (MOD_TOOLS_DIR / "studio_bridge_donor.py").read_bytes())
         for command_label, command_args in (("version", version_args), ("mech", mech_args)):
             with self.subTest(case=f"missing-converter-{command_label}"):
                 completed = subprocess.run(

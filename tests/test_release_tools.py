@@ -466,6 +466,7 @@ class ReleaseToolsTests(unittest.TestCase):
                 self.assertEqual(names, set(manifest["files"]) | {"PACKAGE-CONTENTS.json"})
                 self.assertIn("games/mw3/mod-tools/studio_bridge.py", names)
                 self.assertIn("games/mw3/mod-tools/studio_bridge_mech.py", names)
+                self.assertIn("games/mw3/mod-tools/studio_bridge_donor.py", names)
                 for name in self.donor_schema_names:
                     self.assertIn(f"docs/packs/schemas/{name}-v1.schema.json", names)
                 self.assertFalse(any(name.startswith(("local/", "MW3/", "reports/", "mods/"))
@@ -473,6 +474,24 @@ class ReleaseToolsTests(unittest.TestCase):
                                      for name in names))
                 for entry in json.loads(package.read("PACKAGE-CONTENTS.json"))["files"]:
                     self.assertEqual(hashlib.sha256(package.read(entry["path"])).hexdigest(), entry["sha256"])
+                installed = output / "installed"
+                package.extractall(installed)
+            environment = dict(os.environ)
+            environment.pop("CORE_CRITICAL_STUDIO_DONOR_IMPORT", None)
+            bridge = installed / "games/mw3/mod-tools/studio_bridge.py"
+            for enabled in (False, True):
+                if enabled:
+                    environment["CORE_CRITICAL_STUDIO_DONOR_IMPORT"] = "1"
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", str(bridge), "donor-import", "--request",
+                     str(output / "missing-request.json")], cwd=output, env=environment,
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(len(result.stdout.splitlines()), 1)
+                payload = json.loads(result.stdout)
+                self.assertIs(payload["ok"], False)
+                self.assertEqual(payload["context"], "donor-import")
+                self.assertIn("unavailable" if enabled else "disabled", payload["message"])
             with self.assertRaisesRegex(ValueError, "already exist"):
                 builder.build(output / "first")
 
