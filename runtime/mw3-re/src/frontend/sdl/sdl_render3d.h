@@ -129,7 +129,8 @@ struct CoreCriticalAssets {
   // scenes: "off", "low", "medium" or "high" (--cc-night-visibility).
   std::string night_visibility = "off";
   // Ours (#1287): lights every outdoor campaign and Training mission as daytime
-  // and raises interiors to near daylight (--cc-daytime-lighting 1). Needs dynamic lighting; visual only.
+  // and raises interiors to near daylight (--cc-daytime-lighting 1). Needs
+  // dynamic lighting; visual only.
   bool daytime_lighting = false;
   // Ours (#1049): opt-in catalog for enhanced explosions (--cc-enhanced-explosions);
   // nonempty is the sole opt-in, independent of dynamic lighting.

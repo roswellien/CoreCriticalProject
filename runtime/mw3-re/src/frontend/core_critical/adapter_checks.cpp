@@ -2459,6 +2459,56 @@ void check_sealed_environment(SDL_Window *window,
   }
 }
 
+// Daytime Lighting (#1287) through the renderer: a night mission is drawn with the
+// daytime profile's sky, and every mission keeps its own rain.
+void check_daytime_lighting(SDL_Window *window, sdlfe::RendererBackend backend) {
+  struct RestoreView {
+    zmth::Projection projection = zmth::projection();
+    zmth::View view = zmth::view();
+    ~RestoreView() {
+      zmth::projection() = projection;
+      zmth::view() = view;
+    }
+  } restore_view;
+  zmth::projection() = {};
+  zmth::view().camera = {{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}};
+  require(SDL_SetWindowSize(window, 32, 32) && SDL_SyncWindow(window), SDL_GetError());
+
+  struct Look {
+    uint32_t sky;
+    float rain;
+  };
+  const auto look_at = [&](platform::MissionIdentity mission, bool daytime) {
+    sdlfe::CoreCriticalAssets assets;
+    assets.lighting = "flat";
+    assets.daytime_lighting = daytime;
+    auto renderer = make_check_renderer(window, backend, {}, assets);
+    renderer->set_viewport(0, 0, 32, 32);
+    renderer->mission_changed(mission);
+    renderer->clear(true, 37, 89, 143);
+    renderer->begin_scene();
+    platform::DrawState sky_state;
+    sky_state.native_sky = true;
+    quad(*renderer, 0.0f, 32.0f, 0.0001f, 0xFFFF0000, sky_state);
+    renderer->end_scene();
+    std::vector<uint32_t> pixels;
+    int width = 0, height = 0;
+    require(renderer->read_back(&pixels, &width, &height) && width == 32 && height == 32,
+            "Daytime Lighting readback failed");
+    return Look{pixels[2 * 32 + 30], renderer->campaign_rain_intensity()};
+  };
+  const platform::MissionIdentity canyon_noon{2, 1}, comm_array_night{2, 6}, fortress_night{3, 2};
+  const auto noon = look_at(canyon_noon, false);
+  for (const auto mission : {comm_array_night, fortress_night}) {
+    const auto own = look_at(mission, false);
+    const auto daytime = look_at(mission, true);
+    require(own.sky != noon.sky && daytime.sky == noon.sky,
+            "Daytime Lighting did not reach the renderer's sky");
+    require(own.rain > 0.f && daytime.rain == own.rain,
+            "Daytime Lighting changed a mission's rain");
+  }
+}
+
 // 16-bit TexFormat payloads reach the card widened by texture_staging's table
 // copy, the same way through a mission preload and through a played frame (#518).
 void check_16bit_texture_staging() {
@@ -8505,9 +8555,10 @@ int main(int argc, char **argv) {
       check_night_visibility(window, backend);
     else if (scene_overlap_check)
       check_scene_overlap(window, backend);
-    else if (native_sky_check)
+    else if (native_sky_check) {
       check_native_sky_unlit(window, backend);
-    else if (menu_ripple_check)
+      check_daytime_lighting(window, backend);
+    } else if (menu_ripple_check)
         check_menu_ripple_gpu(window, backend);
     else if (producer_view_check)
         check_producer_views(window, backend);

@@ -126,11 +126,11 @@ Night Visibility setting passes it to runtimes that declare the
 
 Add `--cc-daytime-lighting 1` to light every outdoor campaign and Training
 mission as clear daytime: the sun, sky, haze and fill of mission c3m1, the same
-profile an AI arena match's "day" borrows. Sealed
-interiors have no sky, so their own fill rises to near daylight instead. It
-needs dynamic lighting. Weather and gameplay do not change, and an arena match's own time of
-day wins. The default is `0`. The launcher's Daytime Lighting setting passes it
-to runtimes that declare the `daytime-lighting` capability.
+profile an AI arena match's "day" borrows. Sealed interiors have no sky, so
+their own fill rises to near daylight instead. It needs dynamic lighting.
+Weather and gameplay do not change, and an arena match's own time of day wins.
+The default is `0`. The launcher's Daytime Lighting setting passes it to
+runtimes that declare the `daytime-lighting` capability.
 
 FXAA runs on world color before sharp HUD composition. AF uses generated mip
 levels and anisotropic world samplers; HUD sampling stays at level zero.
