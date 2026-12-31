@@ -5478,7 +5478,10 @@ private:
   // pixels draw white. The flag keeps the common case to one atomic load.
   std::mutex freed_texture_mutex_;
   std::vector<std::uint64_t> freed_texture_keys_;
-  std::atomic<bool> freed_textures_waiting_{false};
+  // On its own cache line: the game thread reads it for every texture it binds, and must
+  // not wait each time the render worker writes a neighbouring member.
+  alignas(64) std::atomic<bool> freed_textures_waiting_{false};
+  alignas(64) char after_freed_textures_waiting_{};
   // Play-time video memory figures (#496), logged once and then at most once a minute.
   std::chrono::steady_clock::time_point video_memory_full_logged_at_{};
   std::size_t video_memory_full_log_count_{};
@@ -7203,6 +7206,9 @@ public:
   // Keys of textures freed since the last call, for the frontend to drop their
   // upload receipts (#496). Safe to call from the game thread while render()
   // runs on the render worker.
+  bool freed_textures_waiting() const {
+    return freed_textures_waiting_.load(std::memory_order_acquire);
+  }
   std::vector<std::uint64_t> take_freed_texture_keys() {
     if (!freed_textures_waiting_.load(std::memory_order_acquire))
       return {};

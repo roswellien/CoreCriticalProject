@@ -1156,35 +1156,17 @@ void quality_levels_distance_lod_and_grazing(vk::Renderer &high_renderer,
 }
 
 void region_catalog_bwsfm1_validation() {
-  std::vector<std::uint32_t> pixels(16 * 16, 0xff808080U);
-  const auto hash = mat::normal_hash(pixels.data(), pixels.size() * 4);
+  const auto hash = region_catalog_fixture::height_hash();
   auto build_catalog = [&](const char *magic, std::uint64_t uv_hash, float amplitude,
-                           std::uint32_t height_img, std::uint64_t img_hash,
-                           bool truncate) -> std::string {
-    std::ostringstream out(std::ios::binary);
-    auto u32 = [&](std::uint32_t v) {
-      for (unsigned b = 0; b < 4; ++b) out.put(char(v >> (b * 8)));
-    };
-    auto u64 = [&](std::uint64_t v) { u32(std::uint32_t(v)); u32(std::uint32_t(v >> 32)); };
-    auto f32 = [&](float v) { u32(std::bit_cast<std::uint32_t>(v)); };
-    auto text = [&](std::string_view s) {
-      u32(std::uint32_t(s.size()));
-      out.write(s.data(), std::streamsize(s.size()));
-    };
-    out.write(magic, 8);
-    u32(1); u32(1); u32(1); u32(1); u64(uv_hash); u32(0);
-    text("operation2"); text("c2ter01");
-    u32(height_img); u32(mat::no_surface_image);
-    f32(.5f); f32(amplitude); f32(std::abs(amplitude)); u32(1);
-    f32(1.f); f32(1.f); f32(0.f); f32(0.f);
-    u32(mat::surface_address_wrap); u32(mat::surface_address_wrap);
-    f32(0.f); f32(0.f); f32(1.f); f32(1.f);
-    for (unsigned i = 0; i < 6; ++i) f32(0.f);
-    f32(.75f); f32(.04f); f32(0.f);
-    text("h_c2ter01"); u32(mat::surface_role_height); u32(16); u32(16); u64(img_hash);
-    const std::size_t write_bytes = truncate ? pixels.size() * 2 : pixels.size() * 4;
-    out.write(reinterpret_cast<const char *>(pixels.data()), std::streamsize(write_bytes));
-    return out.str();
+                           std::uint32_t height_img, std::uint64_t img_hash, bool truncate) {
+    region_catalog_fixture::Options options;
+    options.magic = magic;
+    options.uv_hash = uv_hash;
+    options.amplitude = amplitude;
+    options.height_image = height_img;
+    options.image_hash = img_hash;
+    options.truncate = truncate;
+    return region_catalog_fixture::encode(options);
   };
 
   auto budget = std::make_shared<mat::SurfaceDecodedBudget>();
