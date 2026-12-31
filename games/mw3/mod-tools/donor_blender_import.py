@@ -79,6 +79,15 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _scrubbed_blender_env() -> dict[str, str]:
+    """Return a child environment with Python/Blender hook variables removed."""
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith(("PYTHON", "BLENDER"))
+    }
+
+
 def qualify_blender(
     blender_exe: Path | None, *, timeout: int = BLENDER_VERSION_TIMEOUT_SECONDS
 ) -> tuple[str, str]:
@@ -91,7 +100,7 @@ def qualify_blender(
         raise BlenderImportError(
             "blender",
             f"Blender {QUALIFIED_BLENDER_VERSION_TEXT} is required for this import. "
-            "Configure it in File > Set Blenderâ€¦",
+            "Configure it in File > Set Blender…",
         )
     exe_path = Path(blender_exe)
     exe_text = str(exe_path)
@@ -105,11 +114,12 @@ def qualify_blender(
         raise BlenderImportError(
             "blender",
             f"Configured Blender executable was not found: {exe_path}. "
-            "Select Blender 5.2.2 in File > Set Blenderâ€¦",
+            "Select Blender 5.2.2 in File > Set Blender…",
         )
     try:
         completed = subprocess.run(
             [str(exe_path), *BLENDER_SAFETY_FLAGS, "--version"],
+            env=_scrubbed_blender_env(),
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -209,6 +219,7 @@ def run_blender_import(
             completed = subprocess.run(
                 command,
                 cwd=str(staging_dir),
+                env=_scrubbed_blender_env(),
                 stdout=stream,
                 stderr=subprocess.STDOUT,
                 timeout=timeout,
@@ -286,6 +297,8 @@ def _blender_apply_uv_smart_project(mesh_objects: list[Any]) -> None:
     import bpy  # type: ignore[import-not-found]
 
     smart_project = _blender_resolve_operator("uv.smart_project")
+    if getattr(bpy.context, "mode", "OBJECT") != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
     for obj in mesh_objects:
         if obj.data.uv_layers:
             continue
@@ -336,13 +349,15 @@ def _blender_run(config_path: Path) -> None:
     if not mesh_objects:
         raise RuntimeError("Imported scene contains no mesh objects.")
 
-    had_source_uvs = any(bool(obj.data.uv_layers) for obj in mesh_objects)
-    had_source_materials = any(bool(obj.data.materials) for obj in mesh_objects)
+    had_source_uvs = all(bool(obj.data.uv_layers) for obj in mesh_objects)
+    had_source_materials = all(bool(obj.data.materials) for obj in mesh_objects)
 
     if uv_generation == "blender_smart_project":
         _blender_apply_uv_smart_project(mesh_objects)
 
-    has_uvs = any(bool(obj.data.uv_layers) for obj in mesh_objects)
+    has_uvs = all(bool(obj.data.uv_layers) for obj in mesh_objects)
+    any_uvs = any(bool(obj.data.uv_layers) for obj in mesh_objects)
+    generated_uvs = uv_generation == "blender_smart_project" and (not had_source_uvs) and has_uvs
 
     if plain_color is not None:
         fallback_mat = bpy.data.materials.new(name="plain_color")
@@ -366,7 +381,7 @@ def _blender_run(config_path: Path) -> None:
         export_format="GLB",
         use_selection=False,
         export_apply=True,
-        export_texcoords=has_uvs,
+        export_texcoords=any_uvs,
         export_normals=True,
         export_materials="EXPORT",
         export_skins=True,
@@ -375,8 +390,8 @@ def _blender_run(config_path: Path) -> None:
 
     unit_system = str(getattr(bpy.context.scene.unit_settings, "system", "NONE"))
     raw_units = float(bpy.context.scene.unit_settings.scale_length)
-    units_valid = math.isfinite(raw_units) and raw_units > 0 and unit_system != "NONE"
-    units = raw_units if (math.isfinite(raw_units) and raw_units > 0) else 1.0
+    units_valid = math.isfinite(raw_units) and 0 < raw_units <= 1e12 and unit_system != "NONE"
+    units = raw_units if (math.isfinite(raw_units) and 0 < raw_units <= 1e12) else 1.0
 
     armatures = sorted(
         [obj for obj in bpy.context.scene.objects if obj.type == "ARMATURE"],
@@ -398,15 +413,26 @@ def _blender_run(config_path: Path) -> None:
 
     sockets: dict[str, Any] = {}
     for obj in sorted(bpy.context.scene.objects, key=lambda o: o.name):
-        if obj.type == "EMPTY":
-            kind = "weapon" if "weapon" in obj.name.lower() or "muzzle" in obj.name.lower() else (
-                "cockpit-eye" if "cockpit_eye" in obj.name.lower() else "other"
-            )
-            sockets[obj.name] = {
-                "joint": obj.parent_bone if obj.parent and obj.parent.type == "ARMATURE" and obj.parent_bone else None,
-                "transform": _blender_matrix_row_major(obj.matrix_world),
-                "kind": kind,
-            }
+        if obj.type != "EMPTY":
+            continue
+        lowered = obj.name.lower()
+        if "cockpit_eye" in lowered or "cockpit-eye" in lowered:
+            kind = "cockpit-eye"
+        elif any(tok in lowered for tok in ("weapon", "muzzle", "hardpoint")):
+            kind = "weapon"
+        elif "socket" in lowered:
+            kind = "other"
+        else:
+            continue
+        sockets[obj.name] = {
+            "joint": (
+                obj.parent_bone
+                if obj.parent and obj.parent.type == "ARMATURE" and obj.parent_bone
+                else None
+            ),
+            "transform": _blender_matrix_row_major(obj.matrix_world),
+            "kind": kind,
+        }
 
     metadata = {
         "units": units,
@@ -414,15 +440,14 @@ def _blender_run(config_path: Path) -> None:
         "units_valid": units_valid,
         "had_source_uvs": had_source_uvs,
         "has_uvs": has_uvs,
+        "generated_uvs": generated_uvs,
         "had_source_materials": had_source_materials,
         "operator": operator_id or "blend.open",
         "joints": joints,
         "sockets": sockets,
         "mesh_count": len(mesh_objects),
     }
-    Path(config["metadata_out"]).write_text(
-        json.dumps(metadata, allow_nan=False), encoding="utf-8"
-    )
+    Path(config["metadata_out"]).write_text(json.dumps(metadata, allow_nan=False), encoding="utf-8")
 
 
 if __name__ == "__main__":

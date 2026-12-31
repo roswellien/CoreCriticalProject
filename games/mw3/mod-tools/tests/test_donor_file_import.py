@@ -44,6 +44,32 @@ from donor_file_import import (
 from mech_model_converter.glb import Glb
 
 
+def _leave_skin_unbound(document: dict) -> None:
+    """Exercise metadata validation without the mesh reader rejecting an inconsistent bind first."""
+    for node in document["nodes"]:
+        node.pop("skin", None)
+    for mesh in document["meshes"]:
+        for primitive in mesh["primitives"]:
+            primitive["attributes"].pop("JOINTS_0", None)
+            primitive["attributes"].pop("WEIGHTS_0", None)
+
+
+def _append_inverse_binds(document: dict, binary: bytearray, count: int) -> int:
+    """Add explicit identity binds; the skinned fixture normally uses implicit identities."""
+    start = len(binary)
+    identity = [1.0 if row == col else 0.0 for col in range(4) for row in range(4)]
+    binary.extend(struct.pack("<16f", *identity) * count)
+    view_index = len(document["bufferViews"])
+    document["bufferViews"].append({"buffer": 0, "byteOffset": start, "byteLength": count * 64})
+    accessor_index = len(document["accessors"])
+    document["accessors"].append(
+        {"bufferView": view_index, "componentType": 5126, "count": count, "type": "MAT4"}
+    )
+    document["skins"][0]["inverseBindMatrices"] = accessor_index
+    document["buffers"][0]["byteLength"] = len(binary)
+    return start
+
+
 def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -71,7 +97,9 @@ def _build_fbx_binary(
             return b"f" + struct.pack("<III", arr_len, encoding, len(payload)) + payload
         raise ValueError(f"Unsupported test prop code: {code}")
 
-    def encode_node(name: str, props: list[tuple[str, object]], children: list, start_offset: int) -> bytes:
+    def encode_node(
+        name: str, props: list[tuple[str, object]], children: list, start_offset: int
+    ) -> bytes:
         name_bytes = name.encode("ascii")
         prop_bytes = b"".join(encode_prop(c, v) for c, v in props)
         prop_end = start_offset + hdr_size + len(name_bytes) + len(prop_bytes)
@@ -158,9 +186,7 @@ class DonorFileImportTests(unittest.TestCase):
         self.assertIn("socket_weapon_left", doc_r["sockets"])
         self.assertNotIn("no_uvs", doc_r["omissions"])
         self.assertNotIn("no_materials", doc_r["omissions"])
-        self.assertEqual(
-            [e["path"] for e in doc_r["inputs"].values()], ["inputs/rigid_direct.glb"]
-        )
+        self.assertEqual([e["path"] for e in doc_r["inputs"].values()], ["inputs/rigid_direct.glb"])
         self.assertEqual(
             _sha256_file(out_rigid / "inputs" / "rigid_direct.glb"), _sha256_file(iso_rigid_glb)
         )
@@ -260,10 +286,14 @@ class DonorFileImportTests(unittest.TestCase):
         invalid_materials.mkdir()
         shutil.copyfile(FIXTURES / "material.obj", invalid_materials / "material.obj")
         for invalid in ("nan", "inf", "2"):
-            (invalid_materials / "material.mtl").write_text("newmtl hull_steel\nKd " + invalid + " 0 0\n")
+            (invalid_materials / "material.mtl").write_text(
+                "newmtl hull_steel\nKd " + invalid + " 0 0\n"
+            )
             with self.subTest(diffuse=invalid):
                 with self.assertRaisesRegex(DonorFileImportError, "finite"):
-                    import_donor_file(invalid_materials / "material.obj", self.root / ("bad-colour-" + invalid))
+                    import_donor_file(
+                        invalid_materials / "material.obj", self.root / ("bad-colour-" + invalid)
+                    )
 
     def test_plain_and_islands_stl_color_uvs_stable_ids_and_invalidation(self) -> None:
         out1 = self.root / "donor" / "import-001"
@@ -355,7 +385,9 @@ class DonorFileImportTests(unittest.TestCase):
 
         def mutate_mtl(_stage_dir: Path) -> None:
             mtl_path = obj_toctou_dir / "material.mtl"
-            mtl_path.write_text(mtl_path.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
+            mtl_path.write_text(
+                mtl_path.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8"
+            )
 
         out_mtl_fail = self.root / "donor" / "import-toctou-mtl"
         with self.assertRaisesRegex(DonorFileImportError, "modified during staging"):
@@ -491,7 +523,11 @@ class DonorFileImportTests(unittest.TestCase):
                 run_blender_import(fake_blender, dummy_input, stage_dir, ".fbx")
 
         # Missing importer operator and missing UV operator fail closed inside Blender helper.
-        fake_bpy = types.SimpleNamespace(ops=types.SimpleNamespace(import_scene=types.SimpleNamespace(), uv=types.SimpleNamespace()))
+        fake_bpy = types.SimpleNamespace(
+            ops=types.SimpleNamespace(
+                import_scene=types.SimpleNamespace(), uv=types.SimpleNamespace()
+            )
+        )
         with mock.patch.dict(sys.modules, {"bpy": fake_bpy}):
             with self.assertRaisesRegex(RuntimeError, "import_scene.fbx"):
                 _blender_resolve_operator("import_scene.fbx")
@@ -566,11 +602,11 @@ class DonorFileImportTests(unittest.TestCase):
         (ascii_dir / "maps" / "arm.png").write_bytes(b"PNG-ascii")
         ascii_fbx = ascii_dir / "mech.fbx"
         ascii_fbx.write_text(
-            '; FBX 7.4.0 project file\n'
-            'FBXHeaderExtension: {\n}\n'
-            'Objects: {\n'
+            "; FBX 7.4.0 project file\n"
+            "FBXHeaderExtension: {\n}\n"
+            "Objects: {\n"
             '    RelativeFilename: "maps/arm.png"\n'
-            '}\n',
+            "}\n",
             encoding="utf-8",
         )
         deps_a, _ = _discover_fbx_dependencies(ascii_fbx)
@@ -615,9 +651,7 @@ class DonorFileImportTests(unittest.TestCase):
             ),
             (
                 "bin_bad_compression",
-                _build_fbx_binary(
-                    [("Vertices", [("f_array", (1, 2, b"\x00\x00\x00\x00"))], [])]
-                ),
+                _build_fbx_binary([("Vertices", [("f_array", (1, 2, b"\x00\x00\x00\x00"))], [])]),
                 "Unsupported FBX array compression",
             ),
             (
@@ -663,8 +697,7 @@ class DonorFileImportTests(unittest.TestCase):
         (tex_dir / "a" / "red.png").write_bytes(b"PNG-A-RED")
         (tex_dir / "b" / "red.png").write_bytes(b"PNG-B-RED-DIFFERENT")
         (tex_dir / "mats.mtl").write_text(
-            "newmtl mat_a\nKd 1 0 0\nmap_Kd a/red.png\n"
-            "newmtl mat_b\nKd 0 1 0\nmap_Kd b/red.png\n",
+            "newmtl mat_a\nKd 1 0 0\nmap_Kd a/red.png\nnewmtl mat_b\nKd 0 1 0\nmap_Kd b/red.png\n",
             encoding="utf-8",
         )
         (tex_dir / "model.obj").write_text(
@@ -701,7 +734,9 @@ class DonorFileImportTests(unittest.TestCase):
 
         # Mixed UV coverage must report the missing batch while retaining supplied UVs.
         mixed = self.root / "mixed.obj"
-        mixed.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl first\nf 1/1 2/2 3/3\nusemtl second\nf 1 2 3\n")
+        mixed.write_text(
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl first\nf 1/1 2/2 3/3\nusemtl second\nf 1 2 3\n"
+        )
         mixed_result = import_donor_file(mixed, self.root / "mixed-run")
         mixed_report = json.loads(Path(mixed_result["import"]).read_text())
         self.assertIn("no_uvs", mixed_report["omissions"])
@@ -778,7 +813,11 @@ class DonorFileImportTests(unittest.TestCase):
         for label, mutate, message in [
             ("lines", lambda d: d["meshes"][0]["primitives"][0].update(mode=1), "triangles"),
             ("cycle", lambda d: d["nodes"][0].update(children=[0]), "cycle"),
-            ("extra_weights", lambda d: d["meshes"][0]["primitives"][0]["attributes"].update(WEIGHTS_1=0), "unsupported vertex"),
+            (
+                "extra_weights",
+                lambda d: d["meshes"][0]["primitives"][0]["attributes"].update(WEIGHTS_1=0),
+                "unsupported vertex",
+            ),
         ]:
             with self.subTest(label=label):
                 document = json.loads(json.dumps(original))
@@ -795,7 +834,9 @@ class DonorFileImportTests(unittest.TestCase):
         original["scenes"][0]["nodes"].append(3)
         source = fixture / "transformed.gltf"
         source.write_text(json.dumps(original))
-        result = import_donor_file(source, self.root / "transformed", uv_generation="box", plain_color=[0.2, 0.3, 0.4])
+        result = import_donor_file(
+            source, self.root / "transformed", uv_generation="box", plain_color=[0.2, 0.3, 0.4]
+        )
         report = json.loads(Path(result["import"]).read_text())
         preview = Path(result["import"]).parent / report["preview"]["path"]
         self.assertEqual(_sha256_file(preview), report["preview"]["sha256"])
@@ -831,13 +872,16 @@ class DonorFileImportTests(unittest.TestCase):
     def test_text_parser_reserves_before_expansion(self):
         import donor_file_import as importer
         from mech_model_converter.data import Budget, ConversionError
+
         # A tiny real budget must stop at the facet header, before reading any vertices.
         read_lines = []
         original_lines = importer._text_lines
+
         def tracked(path):
             for line in original_lines(path):
                 read_lines.append(line)
                 yield line
+
         with mock.patch("mech_model_converter.data.MAX_ALLOCATION_BYTES", 1):
             with mock.patch.object(importer, "_text_lines", tracked):
                 with self.assertRaisesRegex(ConversionError, "budget"):
@@ -849,14 +893,21 @@ class DonorFileImportTests(unittest.TestCase):
             with self.assertRaisesRegex(ConversionError, "budget"):
                 importer._import_obj_to_glb(vertex_only, {}, Budget(), None, None)
 
-
     def test_gltf_image_sidecar_is_embedded_and_bound_to_material(self):
         import zlib
+
         fixture = self.root / "image-sidecar"
         fixture.mkdir()
         shutil.copyfile(FIXTURES / "rigid.bin", fixture / "rigid.bin")
+
         def png_chunk(kind, payload):
-            return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload))
+            return (
+                struct.pack(">I", len(payload))
+                + kind
+                + payload
+                + struct.pack(">I", zlib.crc32(kind + payload))
+            )
+
         png = b"\x89PNG\r\n\x1a\n"
         png += png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
         png += png_chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00"))
@@ -877,6 +928,895 @@ class DonorFileImportTests(unittest.TestCase):
         texture = next(iter(report["textures"].values()))
         self.assertEqual((texture["material"], texture["role"]), ("armor_main", "base-color"))
         self.assertEqual((Path(result["import"]).parent / texture["path"]).read_bytes(), png)
+
+    def test_pre_blender_external_ref_refusals_for_glb_and_obj_mtl(self) -> None:
+        # G2: GLB with external images[].uri or buffers[].uri must fail closed BEFORE Blender runs.
+        fake_blender = self.root / "blender.exe"
+        fake_blender.write_bytes(b"fake-blender")
+        rigid_run = self.root / "gen_glb_for_g2"
+        rigid_res = import_donor_file(FIXTURES / "rigid.gltf", rigid_run)
+        raw_glb = Path(rigid_res["exterior"]).read_bytes()
+        json_len = struct.unpack_from("<I", raw_glb, 12)[0]
+        base_doc = json.loads(raw_glb[20 : 20 + json_len].decode("utf-8"))
+        bin_chunk = raw_glb[20 + json_len + 8 :]
+
+        def _build_glb_with(mutated_doc: dict) -> bytes:
+            jb = bytearray(json.dumps(mutated_doc, separators=(",", ":")).encode("utf-8"))
+            while len(jb) % 4:
+                jb.append(0x20)
+            return (
+                struct.pack("<4sII", b"glTF", 2, 28 + len(jb) + len(bin_chunk))
+                + struct.pack("<II", len(jb), 0x4E4F534A)
+                + jb
+                + struct.pack("<II", len(bin_chunk), 0x004E4942)
+                + bin_chunk
+            )
+
+        def _fail_if_blender_called(*_args, **_kwargs):
+            raise AssertionError("Blender subprocess must not be launched on rejected inputs")
+
+        for label, mutate, pattern in (
+            (
+                "external_image_uri",
+                lambda d: d.__setitem__("images", [{"uri": r"\\attacker\share\pwn.png"}]),
+                "external images",
+            ),
+            (
+                "external_buffer_uri",
+                lambda d: d["buffers"][0].__setitem__("uri", "../outside.bin"),
+                "embedded GLB buffers",
+            ),
+        ):
+            with self.subTest(glb_case=label):
+                doc = json.loads(json.dumps(base_doc))
+                mutate(doc)
+                bad_glb = self.root / f"ext_{label}.glb"
+                bad_glb.write_bytes(_build_glb_with(doc))
+                with mock.patch(
+                    "donor_blender_import.subprocess.run", side_effect=_fail_if_blender_called
+                ) as run_mock:
+                    with self.assertRaisesRegex(DonorFileImportError, pattern):
+                        import_donor_file(
+                            bad_glb,
+                            self.root / "donor" / f"bad-glb-{label}",
+                            blender=fake_blender,
+                            uv_generation="blender_smart_project",
+                        )
+                    run_mock.assert_not_called()
+
+        # G2: OBJ with tab-separated mtllib and multi-file mtllib must fail closed BEFORE Blender.
+        for label, mtllib_line in (
+            ("tab_mtllib", "mtllib\ta.mtl"),
+            ("multi_mtllib", "mtllib ok.mtl a.mtl"),
+        ):
+            with self.subTest(obj_mtllib=label):
+                obj_dir = self.root / f"obj_g2_{label}"
+                obj_dir.mkdir()
+                (obj_dir / "ok.mtl").write_text("newmtl m0\nKd 1 0 0\n", encoding="utf-8")
+                (obj_dir / "a.mtl").write_text(
+                    "newmtl m1\nmap_Kd C:/secret.png\n", encoding="utf-8"
+                )
+                (obj_dir / "m.obj").write_text(
+                    f"{mtllib_line}\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8"
+                )
+                with mock.patch(
+                    "donor_blender_import.subprocess.run", side_effect=_fail_if_blender_called
+                ) as run_mock:
+                    with self.assertRaisesRegex(DonorFileImportError, "Absolute"):
+                        import_donor_file(
+                            obj_dir / "m.obj",
+                            self.root / "donor" / f"bad-obj-{label}",
+                            blender=fake_blender,
+                            uv_generation="blender_smart_project",
+                        )
+                    run_mock.assert_not_called()
+
+        # G2: Every previously ignored MTL map/file directive must fail closed BEFORE Blender.
+        for directive in (
+            "map_Ka",
+            "map_Ks",
+            "map_Ns",
+            "map_d",
+            "map_Pr",
+            "map_Pm",
+            "map_Ke",
+            "bump",
+            "norm",
+            "disp",
+            "decal",
+            "refl",
+        ):
+            with self.subTest(mtl_directive=directive):
+                mtl_dir = self.root / f"obj_g2_{directive}"
+                mtl_dir.mkdir()
+                (mtl_dir / "m.mtl").write_text(
+                    f"newmtl m1\n{directive} C:/secret.png\n", encoding="utf-8"
+                )
+                (mtl_dir / "m.obj").write_text(
+                    "mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8"
+                )
+                with mock.patch(
+                    "donor_blender_import.subprocess.run", side_effect=_fail_if_blender_called
+                ) as run_mock:
+                    with self.assertRaisesRegex(DonorFileImportError, "Absolute"):
+                        import_donor_file(
+                            mtl_dir / "m.obj",
+                            self.root / "donor" / f"bad-mtl-{directive}",
+                            blender=fake_blender,
+                            uv_generation="blender_smart_project",
+                        )
+                    run_mock.assert_not_called()
+
+    def test_duplicate_joint_weights_are_merged_before_sorting(self) -> None:
+        # G3: joints=[1, 1, 0, 0] with weights=[0.3, 0.3, 0.4, 0.0] -> joint 1 is 0.6 (slot 0).
+        from donor_file_import import _normalize_weights
+
+        out_j, out_w = _normalize_weights([1, 1, 0, 0], [0.3, 0.3, 0.4, 0.0], "test")
+        self.assertEqual(out_j[:2], [1, 0])
+        self.assertAlmostEqual(out_w[0], 0.6, places=6)
+        self.assertAlmostEqual(out_w[1], 0.4, places=6)
+        self.assertEqual(out_j[2:], [0, 0])
+        self.assertEqual(out_w[2:], [0.0, 0.0])
+
+    def test_discovery_to_staging_main_file_mutation_is_refused(self) -> None:
+        # G8: mutating the selected main file AFTER discovery reads it and BEFORE staging
+        # must fail closed via the pre-discovery source hash check.
+        import donor_file_import as importer
+
+        case_dir = self.root / "g8_discovery_mut"
+        case_dir.mkdir()
+        obj_path = case_dir / "material.obj"
+        shutil.copyfile(FIXTURES / "material.obj", obj_path)
+        shutil.copyfile(FIXTURES / "material.mtl", case_dir / "material.mtl")
+
+        real_discover = importer._discover_obj_dependencies
+        mutated = False
+
+        def mutating_discover(path: Path):
+            nonlocal mutated
+            res = real_discover(path)
+            if not mutated:
+                mutated = True
+                obj_path.write_text(
+                    obj_path.read_text(encoding="utf-8") + "\n# mutated after discovery\n",
+                    encoding="utf-8",
+                )
+            return res
+
+        out_dir = self.root / "donor" / "g8-discovery-mut"
+        with mock.patch.object(
+            importer, "_discover_obj_dependencies", side_effect=mutating_discover
+        ):
+            with self.assertRaisesRegex(
+                DonorFileImportError, "changed between discovery and staging"
+            ):
+                import_donor_file(obj_path, out_dir)
+        self.assertFalse(out_dir.exists())
+
+    def test_post_stage_fbx_texture_refs_refresh_is_used(self) -> None:
+        # G8: post-stage _discover_fbx_dependencies(staged_main) texture_refs must be captured
+        # and used when publishing textures/.
+        import donor_file_import as importer
+
+        fake_blender = self.root / "blender.exe"
+        fake_blender.write_bytes(b"fake-blender")
+        rigid_res = import_donor_file(FIXTURES / "rigid.gltf", self.root / "g8_fbx_base")
+
+        fbx_dir = self.root / "g8_fbx_refresh"
+        (fbx_dir / "tex").mkdir(parents=True)
+        (fbx_dir / "tex" / "hull.png").write_bytes(b"PNG-refreshed-fbx")
+        fbx_path = fbx_dir / "mech.fbx"
+        fbx_path.write_bytes(
+            _build_fbx_binary(
+                [
+                    (
+                        "Objects",
+                        [],
+                        [("Texture", [], [("RelativeFilename", [("S", "tex/hull.png")], [])])],
+                    )
+                ],
+                version=7400,
+            )
+        )
+
+        real_discover = importer._discover_fbx_dependencies
+        calls = 0
+
+        def wrapped_discover(path: Path):
+            nonlocal calls
+            calls += 1
+            deps, tex_refs = real_discover(path)
+            if calls == 1:
+                # Simulate pre-stage scan returning empty texture_refs while still staging tex/hull.png.
+                return deps, []
+            return deps, tex_refs
+
+        def fake_blender_ok(_exe, _inp, staging_dir, _ext, **_kw):
+            shutil.copyfile(Path(rigid_res["exterior"]), staging_dir / "exterior.glb")
+            return {
+                "units": 1.0,
+                "unit_system": "METRIC",
+                "units_valid": True,
+                "had_source_uvs": True,
+                "has_uvs": True,
+                "had_source_materials": True,
+                "blender_version": "5.2.2",
+                "blender_sha256": "a" * 64,
+            }
+
+        out_dir = self.root / "donor" / "g8-fbx-refresh"
+        with (
+            mock.patch.object(importer, "_discover_fbx_dependencies", side_effect=wrapped_discover),
+            mock.patch("donor_file_import.run_blender_import", side_effect=fake_blender_ok),
+        ):
+            res = import_donor_file(fbx_path, out_dir, blender=fake_blender)
+        self.assertEqual(calls, 2)
+        report = json.loads(Path(res["import"]).read_text(encoding="utf-8"))
+        tex_paths = [entry["path"] for entry in report["textures"].values()]
+        self.assertIn("textures/tex/hull.png", tex_paths)
+        self.assertEqual(
+            (out_dir / "textures" / "tex" / "hull.png").read_bytes(), b"PNG-refreshed-fbx"
+        )
+
+    def test_fbx_shifted_property_paths_and_blender_env_scrubbing(self) -> None:
+        # M1: shifted P property positions in binary and ASCII FBX must fail closed before Blender.
+        fake_blender = self.root / "blender.exe"
+        fake_blender.write_bytes(b"fake-blender")
+        shifted_bin = _build_fbx_binary(
+            [
+                (
+                    "P",
+                    [
+                        ("S", "FileName"),
+                        ("S", "KString"),
+                        ("S", ""),
+                        ("S", ""),
+                        ("S", ""),
+                        ("S", "C:/Users/victim/secret.png"),
+                    ],
+                    [],
+                )
+            ]
+        )
+        shifted_ascii = (
+            b"; FBX 7.4.0\nFBXHeaderExtension: {}\n"
+            b'P: "FileName", "KString", "", "", "", "C:/Users/victim/secret.png"\n'
+        )
+        for label, payload in (("bin_shifted", shifted_bin), ("ascii_shifted", shifted_ascii)):
+            with self.subTest(case=label):
+                case_dir = self.root / f"fbx_{label}"
+                case_dir.mkdir()
+                fbx_path = case_dir / "shifted.fbx"
+                fbx_path.write_bytes(payload)
+                with mock.patch("donor_blender_import.subprocess.run") as run_mock:
+                    with self.assertRaisesRegex(DonorFileImportError, "Absolute"):
+                        import_donor_file(
+                            fbx_path, self.root / "donor" / f"fbx-{label}", blender=fake_blender
+                        )
+                    run_mock.assert_not_called()
+
+        # M2: qualify_blender and run_blender_import scrub PYTHON* and BLENDER* env vars.
+        stage_dir = self.root / "env_scrub_stage"
+        stage_dir.mkdir()
+        dummy_fbx = stage_dir / "m.fbx"
+        dummy_fbx.write_bytes(b"placeholder")
+        poison_env = {
+            "PYTHONPATH": "C:/evil/py",
+            "PYTHONHOME": "C:/evil/home",
+            "BLENDER_SYSTEM_SCRIPTS": "C:/evil/scripts",
+            "BLENDER_USER_SCRIPTS": "C:/evil/user",
+        }
+        with mock.patch.dict(os.environ, poison_env, clear=False):
+            with mock.patch(
+                "donor_blender_import.subprocess.run",
+                side_effect=[
+                    mock.Mock(returncode=0, stdout="Blender 5.2.2\n", stderr=""),
+                    mock.Mock(returncode=1, stdout="", stderr=""),
+                ],
+            ) as run_mock:
+                with self.assertRaises(BlenderImportError):
+                    run_blender_import(fake_blender, dummy_fbx, stage_dir, ".fbx")
+                self.assertEqual(len(run_mock.call_args_list), 2)
+                for call in run_mock.call_args_list:
+                    passed_env = call.kwargs.get("env")
+                    self.assertIsInstance(passed_env, dict)
+                    for key in passed_env:
+                        self.assertFalse(
+                            key.upper().startswith(("PYTHON", "BLENDER")),
+                            f"Unscrubbed env var passed to Blender: {key}",
+                        )
+
+    def test_schema_bounds_units_and_matrices_refused(self) -> None:
+        # G9/M3: units > 1e12 from Blender rejected; over-limit socket, world-rest, and
+        # inverse-bind matrices rejected on the export path.
+        fake_blender = self.root / "blender.exe"
+        fake_blender.write_bytes(b"fake-blender")
+        rigid_res = import_donor_file(FIXTURES / "rigid.gltf", self.root / "base_rigid")
+        fbx_file = self.root / "units_test.fbx"
+        fbx_file.write_bytes(_build_fbx_binary([("FBXHeaderExtension", [], [])], version=7400))
+
+        def bad_units_blender(_exe, _inp, staging_dir, _ext, **_kw):
+            shutil.copyfile(Path(rigid_res["exterior"]), staging_dir / "exterior.glb")
+            return {
+                "units": 1e13,
+                "unit_system": "METRIC",
+                "units_valid": True,
+                "had_source_uvs": True,
+                "has_uvs": True,
+                "had_source_materials": True,
+                "blender_version": "5.2.2",
+                "blender_sha256": "a" * 64,
+            }
+
+        with mock.patch("donor_file_import.run_blender_import", side_effect=bad_units_blender):
+            with self.assertRaisesRegex(DonorFileImportError, "Blender scene units must be finite"):
+                import_donor_file(fbx_file, self.root / "donor" / "bad-units", blender=fake_blender)
+
+        # Over-limit socket transform matrix (> 1e12).
+        sock_dir = self.root / "over_limit_socket"
+        sock_dir.mkdir()
+        shutil.copyfile(FIXTURES / "rigid.bin", sock_dir / "rigid.bin")
+        doc_sock = json.loads((FIXTURES / "rigid.gltf").read_text(encoding="utf-8"))
+        for node in doc_sock["nodes"]:
+            if node.get("name") == "socket_weapon_left":
+                node["translation"] = [2e12, 0.0, 0.0]
+        (sock_dir / "sock.gltf").write_text(json.dumps(doc_sock), encoding="utf-8")
+        with self.assertRaisesRegex(DonorFileImportError, "exceed schema bound"):
+            import_donor_file(sock_dir / "sock.gltf", self.root / "donor" / "over-limit-sock")
+
+        # Over-limit joint world-rest matrix (> 1e12).
+        rest_dir = self.root / "over_limit_rest"
+        rest_dir.mkdir()
+        shutil.copyfile(FIXTURES / "skinned.bin", rest_dir / "skinned.bin")
+        doc_rest = json.loads((FIXTURES / "skinned.gltf").read_text(encoding="utf-8"))
+        _leave_skin_unbound(doc_rest)
+        j0 = doc_rest["skins"][0]["joints"][0]
+        doc_rest["nodes"][j0]["translation"] = [2e12, 0.0, 0.0]
+        (rest_dir / "rest.gltf").write_text(json.dumps(doc_rest), encoding="utf-8")
+        with self.assertRaisesRegex(DonorFileImportError, "exceed schema bound"):
+            import_donor_file(rest_dir / "rest.gltf", self.root / "donor" / "over-limit-rest")
+
+        # Over-limit joint inverseBindMatrices entry (> 1e12).
+        ibm_dir = self.root / "over_limit_ibm"
+        ibm_dir.mkdir()
+        doc_ibm = json.loads((FIXTURES / "skinned.gltf").read_text(encoding="utf-8"))
+        _leave_skin_unbound(doc_ibm)
+        bin_ibm = bytearray((FIXTURES / "skinned.bin").read_bytes())
+        ibm_start = _append_inverse_binds(doc_ibm, bin_ibm, len(doc_ibm["skins"][0]["joints"]))
+        # Column-major MAT4 translation X is float index 12 (keeps affine bottom row [0,0,0,1]).
+        struct.pack_into("<f", bin_ibm, ibm_start + 12 * 4, 2e12)
+        (ibm_dir / "skinned.bin").write_bytes(bin_ibm)
+        (ibm_dir / "ibm.gltf").write_text(json.dumps(doc_ibm), encoding="utf-8")
+        with self.assertRaisesRegex(DonorFileImportError, "exceed schema bound"):
+            import_donor_file(ibm_dir / "ibm.gltf", self.root / "donor" / "over-limit-ibm")
+
+    def test_schema_bounds_socket_count_over_1024_refused(self) -> None:
+        # G9: >1024 sockets refused on export path.
+        case_dir = self.root / "over_1024_sockets"
+        case_dir.mkdir()
+        shutil.copyfile(FIXTURES / "rigid.bin", case_dir / "rigid.bin")
+        doc = json.loads((FIXTURES / "rigid.gltf").read_text(encoding="utf-8"))
+        base_len = len(doc["nodes"])
+        for i in range(1025):
+            doc["nodes"].append({"name": f"socket_{i:04d}"})
+            doc["scenes"][0]["nodes"].append(base_len + i)
+        (case_dir / "many_sockets.gltf").write_text(json.dumps(doc), encoding="utf-8")
+        with self.assertRaisesRegex(DonorFileImportError, "Socket count exceeds schema limit"):
+            import_donor_file(case_dir / "many_sockets.gltf", self.root / "donor" / "many-sockets")
+
+    def test_unreferenced_malformed_skin_variants_refused(self) -> None:
+        # G9: malformed unreferenced skins[0] variants must raise DonorFileImportError.
+        base_doc = json.loads((FIXTURES / "rigid.gltf").read_text(encoding="utf-8"))
+        cases = [
+            ("missing_joints", [{"inverseBindMatrices": 0}], "between 1 and 4096"),
+            ("empty_joints", [{"joints": []}], "between 1 and 4096"),
+            ("oversize_joints", [{"joints": [0] * 4097}], "between 1 and 4096"),
+            ("invalid_joint_index", [{"joints": [999]}], "invalid or outside scene"),
+            ("duplicate_joint_index", [{"joints": [0, 0]}], "duplicate joint node"),
+            (
+                "extensions_on_skin",
+                [{"joints": [0], "extensions": {"EXT_bad": {}}}],
+                "Unsupported or malformed",
+            ),
+        ]
+        for label, skins_val, pattern in cases:
+            with self.subTest(skin_case=label):
+                case_dir = self.root / f"bad_skin_{label}"
+                case_dir.mkdir()
+                shutil.copyfile(FIXTURES / "rigid.bin", case_dir / "rigid.bin")
+                doc = json.loads(json.dumps(base_doc))
+                doc["skins"] = skins_val
+                (case_dir / "m.gltf").write_text(json.dumps(doc), encoding="utf-8")
+                with self.assertRaisesRegex(DonorFileImportError, pattern):
+                    import_donor_file(
+                        case_dir / "m.gltf", self.root / "donor" / f"bad-skin-{label}"
+                    )
+
+        # Inactive joint node (exists in nodes[] but not in active scene graph).
+        with self.subTest(skin_case="inactive_joint"):
+            case_dir = self.root / "bad_skin_inactive"
+            case_dir.mkdir()
+            shutil.copyfile(FIXTURES / "rigid.bin", case_dir / "rigid.bin")
+            doc = json.loads(json.dumps(base_doc))
+            orphan_idx = len(doc["nodes"])
+            doc["nodes"].append({"name": "orphan_joint"})
+            doc["skins"] = [{"joints": [orphan_idx]}]
+            (case_dir / "m.gltf").write_text(json.dumps(doc), encoding="utf-8")
+            with self.assertRaisesRegex(DonorFileImportError, "invalid or outside scene"):
+                import_donor_file(case_dir / "m.gltf", self.root / "donor" / "bad-skin-inactive")
+
+        # Unreferenced skin with inverseBindMatrices count mismatch.
+        with self.subTest(skin_case="inverse_bind_count_mismatch"):
+            case_dir = self.root / "bad_skin_ibm_count"
+            case_dir.mkdir()
+            doc = json.loads((FIXTURES / "skinned.gltf").read_text(encoding="utf-8"))
+            _leave_skin_unbound(doc)
+            binary = bytearray((FIXTURES / "skinned.bin").read_bytes())
+            _append_inverse_binds(doc, binary, len(doc["skins"][0]["joints"]))
+            (case_dir / "skinned.bin").write_bytes(binary)
+            extra_idx = len(doc["nodes"])
+            doc["nodes"].append({"name": "extra_joint"})
+            doc["scenes"][0]["nodes"].append(extra_idx)
+            doc["skins"][0]["joints"].append(extra_idx)
+            (case_dir / "m.gltf").write_text(json.dumps(doc), encoding="utf-8")
+            with self.assertRaisesRegex(DonorFileImportError, "inverseBindMatrices count mismatch"):
+                import_donor_file(case_dir / "m.gltf", self.root / "donor" / "bad-skin-ibm")
+
+    def test_projected_inputs_and_textures_path_prefix_length_refused(self) -> None:
+        # G9: projected "textures/<rel>" and "inputs/<rel>" > 1024 chars refused
+        # even when <rel> itself is <= 1024 chars (mocked ordinary-file check avoids OS MAX_PATH).
+        import donor_file_import as importer
+
+        long_rel = "/".join(["a" * 50] * 19) + "/" + "b" * 45 + ".png"
+        self.assertEqual(len(long_rel), 1018)
+        self.assertGreater(len(f"textures/{long_rel}"), 1024)
+        self.assertGreater(len(f"inputs/{long_rel}"), 1024)
+
+        with mock.patch.object(
+            importer, "require_ordinary_local_file", side_effect=lambda p, _ctx: p
+        ):
+            with self.assertRaisesRegex(DonorFileImportError, "exceeds 1024"):
+                importer._validate_relative_dep(long_rel, self.root, self.root, "test")
+
+        stage_dir = self.root / "stage_long_input"
+        stage_dir.mkdir()
+        with self.assertRaisesRegex(DonorFileImportError, "exceeds 1024"):
+            importer._stage_files_with_toctou_check([(self.root / "x.stl", long_rel)], stage_dir)
+
+    def test_socket_filtering_and_mirrored_node_normals(self) -> None:
+        # M6: plain organizational non-mesh nodes (like "SceneRoot") are NOT recorded as sockets.
+        org_dir = self.root / "org_nodes"
+        org_dir.mkdir()
+        shutil.copyfile(FIXTURES / "rigid.bin", org_dir / "rigid.bin")
+        doc_org = json.loads((FIXTURES / "rigid.gltf").read_text(encoding="utf-8"))
+        doc_org["nodes"].append({"name": "SceneRoot"})
+        doc_org["scenes"][0]["nodes"].append(len(doc_org["nodes"]) - 1)
+        (org_dir / "org.gltf").write_text(json.dumps(doc_org), encoding="utf-8")
+        res_org = import_donor_file(org_dir / "org.gltf", self.root / "donor" / "org-run")
+        report_org = json.loads(Path(res_org["import"]).read_text(encoding="utf-8"))
+        self.assertNotIn("SceneRoot", report_org["sockets"])
+        self.assertIn("socket_weapon_left", report_org["sockets"])
+
+        # G11: mirrored node (det < 0) without NORMAL computes outward world geometric normal.
+        mir_dir = self.root / "mirrored"
+        mir_dir.mkdir()
+        shutil.copyfile(FIXTURES / "rigid.bin", mir_dir / "rigid.bin")
+        doc_mir = json.loads((FIXTURES / "rigid.gltf").read_text(encoding="utf-8"))
+        for mesh in doc_mir["meshes"]:
+            for prim in mesh["primitives"]:
+                prim["attributes"].pop("NORMAL", None)
+        doc_mir["nodes"][0]["scale"] = [-1.0, 1.0, 1.0]
+        (mir_dir / "mirrored.gltf").write_text(json.dumps(doc_mir), encoding="utf-8")
+        res_mir = import_donor_file(mir_dir / "mirrored.gltf", self.root / "donor" / "mir-run")
+        preview_mir = json.loads(
+            (Path(res_mir["import"]).parent / "preview.json").read_text(encoding="utf-8")
+        )
+        torso_verts = next(o for o in preview_mir["objects"] if o["name"] == "Torso")["vertices"]
+        p0, p1, p2 = (
+            torso_verts[0]["position"],
+            torso_verts[1]["position"],
+            torso_verts[2]["position"],
+        )
+        ab = [p1[i] - p0[i] for i in range(3)]
+        ac = [p2[i] - p0[i] for i in range(3)]
+        expected_n = [
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        ]
+        dot = sum(a * b for a, b in zip(torso_verts[0]["normal"], expected_n))
+        self.assertGreater(dot, 0.0, "Mirrored node geometric normal pointed inward.")
+
+    def test_uv_omission_accuracy_obj_partial_uv_stl_and_blender(self) -> None:
+        # G10: OBJ without UVs and OBJ with partial UVs + uv_generation="box" report generated_uvs
+        # and do NOT report no_uvs.
+        partial_obj = self.root / "partial_uv.obj"
+        partial_obj.write_text(
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\n"
+            "usemtl with_uv\nf 1/1 2/2 3/3\n"
+            "usemtl without_uv\nf 1 2 3\n",
+            encoding="utf-8",
+        )
+        res_partial = import_donor_file(
+            partial_obj, self.root / "donor" / "obj-partial-box", uv_generation="box"
+        )
+        doc_partial = json.loads(Path(res_partial["import"]).read_text(encoding="utf-8"))
+        self.assertIn("generated_uvs", doc_partial["omissions"])
+        self.assertNotIn("no_uvs", doc_partial["omissions"])
+
+        # G10: STL with uv_generation="box" records generated_uvs and not no_uvs.
+        stl_res = import_donor_file(FIXTURES / "plain.stl", self.root / "donor" / "stl-gen-uv")
+        stl_doc = json.loads(Path(stl_res["import"]).read_text(encoding="utf-8"))
+        self.assertIn("generated_uvs", stl_doc["omissions"])
+        self.assertNotIn("no_uvs", stl_doc["omissions"])
+
+        # G10: UV-less FBX via Blender mock: uv_generation="box" clears no_uvs and sets generated_uvs;
+        # uv_generation="none" reports no_uvs and does not set generated_uvs.
+        fake_blender = self.root / "blender.exe"
+        fake_blender.write_bytes(b"fake-blender")
+        no_uv_dir = self.root / "no_uv_base"
+        no_uv_dir.mkdir()
+        shutil.copyfile(FIXTURES / "rigid.bin", no_uv_dir / "rigid.bin")
+        raw_gltf = json.loads((FIXTURES / "rigid.gltf").read_text(encoding="utf-8"))
+        for mesh in raw_gltf["meshes"]:
+            for prim in mesh["primitives"]:
+                prim["attributes"].pop("TEXCOORD_0", None)
+        (no_uv_dir / "bare.gltf").write_text(json.dumps(raw_gltf), encoding="utf-8")
+        bare_res = import_donor_file(no_uv_dir / "bare.gltf", self.root / "donor" / "bare-base")
+
+        fbx_file = self.root / "nouv_box.fbx"
+        fbx_file.write_bytes(_build_fbx_binary([("FBXHeaderExtension", [], [])], version=7400))
+
+        def fake_blender_nouv(_exe, _inp, staging_dir, _ext, **_kw):
+            shutil.copyfile(Path(bare_res["exterior"]), staging_dir / "exterior.glb")
+            return {
+                "units": 1.0,
+                "unit_system": "METRIC",
+                "units_valid": True,
+                "had_source_uvs": False,
+                "has_uvs": False,
+                "had_source_materials": True,
+                "blender_version": "5.2.2",
+                "blender_sha256": "a" * 64,
+            }
+
+        with mock.patch("donor_file_import.run_blender_import", side_effect=fake_blender_nouv):
+            res_box = import_donor_file(
+                fbx_file, self.root / "donor" / "fbx-box", blender=fake_blender, uv_generation="box"
+            )
+            res_none = import_donor_file(
+                fbx_file,
+                self.root / "donor" / "fbx-none",
+                blender=fake_blender,
+                uv_generation="none",
+            )
+        doc_box = json.loads(Path(res_box["import"]).read_text(encoding="utf-8"))
+        self.assertNotIn("no_uvs", doc_box["omissions"])
+        self.assertIn("generated_uvs", doc_box["omissions"])
+        doc_none = json.loads(Path(res_none["import"]).read_text(encoding="utf-8"))
+        self.assertIn("no_uvs", doc_none["omissions"])
+        self.assertNotIn("generated_uvs", doc_none["omissions"])
+
+        # G10: Mixed Blender source materials/UVs in _blender_run report had_source_uvs=False,
+        # had_source_materials=False, has_uvs=False (all, not any), while keeping export_texcoords=True.
+        from donor_blender_import import _blender_run
+
+        export_calls: list[dict] = []
+
+        class _ExportOp:
+            def get_rna_type(self) -> None:
+                pass
+
+            def __call__(self, **kwargs) -> None:
+                export_calls.append(kwargs)
+                Path(kwargs["filepath"]).write_bytes(b"glb-placeholder")
+
+        mesh_with = types.SimpleNamespace(
+            type="MESH",
+            name="A_WithUvMat",
+            data=types.SimpleNamespace(uv_layers=[object()], materials=[object()]),
+        )
+        mesh_without = types.SimpleNamespace(
+            type="MESH",
+            name="B_WithoutUvMat",
+            data=types.SimpleNamespace(uv_layers=[], materials=[]),
+        )
+        fake_bpy = types.SimpleNamespace(
+            data=types.SimpleNamespace(objects=[mesh_with, mesh_without]),
+            context=types.SimpleNamespace(
+                view_layer=types.SimpleNamespace(update=lambda: None),
+                scene=types.SimpleNamespace(
+                    objects=[mesh_with, mesh_without],
+                    unit_settings=types.SimpleNamespace(system="METRIC", scale_length=1.0),
+                ),
+            ),
+            ops=types.SimpleNamespace(
+                export_scene=types.SimpleNamespace(gltf=_ExportOp()),
+            ),
+        )
+        fake_mathutils = types.SimpleNamespace(
+            Matrix=types.SimpleNamespace(Identity=lambda _n: None)
+        )
+        cfg_path = self.root / "blender_mixed_cfg.json"
+        meta_out = self.root / "blender_mixed_meta.json"
+        ext_out = self.root / "blender_mixed_ext.glb"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "input": str(self.root / "dummy.blend"),
+                    "source_ext": ".blend",
+                    "operator": None,
+                    "exterior_out": str(ext_out),
+                    "metadata_out": str(meta_out),
+                    "plain_color": None,
+                    "uv_generation": "none",
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(sys.modules, {"bpy": fake_bpy, "mathutils": fake_mathutils}):
+            _blender_run(cfg_path)
+        meta = json.loads(meta_out.read_text(encoding="utf-8"))
+        self.assertFalse(meta["had_source_uvs"])
+        self.assertFalse(meta["had_source_materials"])
+        self.assertFalse(meta["has_uvs"])
+        self.assertEqual(len(export_calls), 1)
+        self.assertTrue(export_calls[0]["export_texcoords"])
+
+    def test_embedded_image_glb_succeeds_under_scaled_budget(self) -> None:
+        # G12: Real valid embedded-image GLB (~128 KiB PNG) under a 1 MiB scaled allocation budget.
+        # Old code charged 3x Glb(exterior_path, budget) (> 1.2 MiB, failing budget); new code
+        # reuses the unchanged Glb reader (~450 KiB) and emits exact texture bytes and geometry.
+        import zlib
+
+        def png_chunk(kind: bytes, payload: bytes) -> bytes:
+            return (
+                struct.pack(">I", len(payload))
+                + kind
+                + payload
+                + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+            )
+
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n"
+            + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + png_chunk(b"IDAT", zlib.compress(b"\x00\x20\x80\xff"))
+            + png_chunk(b"tEXt", b"pad\x00" + b"A" * (128 * 1024))
+            + png_chunk(b"IEND", b"")
+        )
+        src_dir = self.root / "g12_build_src"
+        src_dir.mkdir()
+        shutil.copyfile(FIXTURES / "rigid.bin", src_dir / "rigid.bin")
+        (src_dir / "albedo.png").write_bytes(png_bytes)
+        gltf_doc = json.loads((FIXTURES / "rigid.gltf").read_text(encoding="utf-8"))
+        gltf_doc["images"] = [{"uri": "albedo.png"}]
+        gltf_doc["textures"] = [{"source": 0}]
+        gltf_doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = {"index": 0}
+        (src_dir / "embedded.gltf").write_text(json.dumps(gltf_doc), encoding="utf-8")
+
+        built = import_donor_file(src_dir / "embedded.gltf", self.root / "g12_built")
+        glb_src = self.root / "embedded_128k.glb"
+        shutil.copyfile(Path(built["exterior"]), glb_src)
+
+        out_dir = self.root / "donor" / "g12-scaled-budget"
+        with mock.patch("mech_model_converter.data.MAX_ALLOCATION_BYTES", 1024 * 1024):
+            res = import_donor_file(glb_src, out_dir)
+        self.assertTrue(res["ok"])
+        report = json.loads(Path(res["import"]).read_text(encoding="utf-8"))
+        tex_entry = next(iter(report["textures"].values()))
+        self.assertEqual((out_dir / tex_entry["path"]).read_bytes(), png_bytes)
+        preview = json.loads((out_dir / report["preview"]["path"]).read_text(encoding="utf-8"))
+        self.assertEqual(sorted(o["name"] for o in preview["objects"]), ["LeftArm", "Torso"])
+
+    def test_malformed_obj_and_stl_inputs_raise_donor_file_import_error(self) -> None:
+        # G16/M5: malformed OBJ face index / vertex number / float32 overflow / UTF-8
+        # and malformed ASCII STL numbers / UTF-8 must raise DonorFileImportError.
+        cases: list[tuple[str, str, bytes]] = [
+            ("obj_bad_vertex", "bad_v.obj", b"v 0 abc 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"),
+            ("obj_bad_face_index", "bad_f.obj", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1/bad 2 3\n"),
+            ("obj_float32_overflow", "overflow.obj", b"v 1e39 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"),
+            ("obj_bad_utf8", "bad_utf8.obj", b"\xff\xfe\xfdnot-utf8-obj"),
+            (
+                "stl_bad_ascii_normal",
+                "bad_norm.stl",
+                b"solid s\nfacet normal 0 bad 1\nouter loop\nvertex 0 0 0\n"
+                b"vertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid s\n",
+            ),
+            (
+                "stl_bad_ascii_vertex",
+                "bad_vert.stl",
+                b"solid s\nfacet normal 0 0 1\nouter loop\nvertex 0 bad 0\n"
+                b"vertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid s\n",
+            ),
+            ("stl_bad_utf8", "bad_utf8.stl", b"\xff\xfe\xfdnot-utf8-stl"),
+        ]
+        for label, filename, payload in cases:
+            with self.subTest(malformed=label):
+                bad_path = self.root / filename
+                bad_path.write_bytes(payload)
+                with self.assertRaises(DonorFileImportError):
+                    import_donor_file(bad_path, self.root / "donor" / f"malformed-{label}")
+
+    def test_obj_names_with_spaces_preserved(self) -> None:
+        # G16: OBJ o/g/usemtl preserve names containing spaces.
+        space_dir = self.root / "space_mtl"
+        space_dir.mkdir()
+        (space_dir / "s.mtl").write_text("newmtl Hull Steel\nKd 0.5 0.5 0.5\n", encoding="utf-8")
+        (space_dir / "s.obj").write_text(
+            "mtllib s.mtl\n"
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\n"
+            "o Left Arm Assembly\nusemtl Hull Steel\nf 1 2 3\n"
+            "g Upper Hull Plate\nusemtl Hull Steel\nf 1 2 3\n",
+            encoding="utf-8",
+        )
+        res = import_donor_file(space_dir / "s.obj", self.root / "donor" / "space-mtl-run")
+        scene = Glb(Path(res["exterior"])).scene(allow_missing_attributes=True)
+        self.assertEqual(
+            sorted(o["name"] for o in scene["objects"]), ["Left Arm Assembly", "Upper Hull Plate"]
+        )
+        self.assertTrue(all(o["material"] == "Hull Steel" for o in scene["objects"]))
+
+    def test_fallback_material_name_collision_is_disambiguated(self) -> None:
+        # G16: existing material named "donor_fallback_1" must not collide with generated fallback.
+        coll_dir = self.root / "fallback_collision"
+        coll_dir.mkdir()
+        shutil.copyfile(FIXTURES / "rigid.bin", coll_dir / "rigid.bin")
+        doc = json.loads((FIXTURES / "rigid.gltf").read_text(encoding="utf-8"))
+        doc["materials"] = [
+            {
+                "name": "donor_fallback_1",
+                "pbrMetallicRoughness": {"baseColorFactor": [0.9, 0.1, 0.1, 1.0]},
+            }
+        ]
+        doc["meshes"][0]["primitives"][0]["material"] = 0
+        doc["meshes"][1]["primitives"][0].pop("material", None)
+        (coll_dir / "coll.gltf").write_text(json.dumps(doc), encoding="utf-8")
+
+        res = import_donor_file(
+            coll_dir / "coll.gltf",
+            self.root / "donor" / "fallback-coll-run",
+            plain_color=[0.2, 0.3, 0.4],
+        )
+        reader = Glb(Path(res["exterior"]))
+        mat_names = [m["name"] for m in reader.doc["materials"]]
+        self.assertEqual(len(mat_names), 2)
+        self.assertEqual(len(set(mat_names)), 2)
+        self.assertIn("donor_fallback_1", mat_names)
+        self.assertIn("donor_fallback_1_2", mat_names)
+
+    def test_blender_smart_uv_switches_to_object_mode_before_deselect(self) -> None:
+        # G17: _blender_apply_uv_smart_project switches to OBJECT mode before DESELECT.
+        calls: list[tuple[str, object]] = []
+
+        class _SmartOp:
+            def get_rna_type(self) -> None:
+                pass
+
+            def __call__(self) -> None:
+                calls.append(("smart_project", None))
+
+        fake_obj = types.SimpleNamespace(
+            data=types.SimpleNamespace(uv_layers=[]),
+            select_set=lambda v: calls.append(("select_set", v)),
+        )
+        fake_obj.data.uv_layers = type(
+            "_UvLayers", (), {"__bool__": lambda s: False, "new": lambda s, name: None}
+        )()
+        fake_bpy = types.SimpleNamespace(
+            context=types.SimpleNamespace(
+                mode="EDIT_MESH",
+                view_layer=types.SimpleNamespace(objects=types.SimpleNamespace(active=None)),
+            ),
+            ops=types.SimpleNamespace(
+                uv=types.SimpleNamespace(smart_project=_SmartOp()),
+                object=types.SimpleNamespace(
+                    mode_set=lambda mode: calls.append(("mode_set", mode)),
+                    select_all=lambda action: calls.append(("select_all", action)),
+                ),
+                mesh=types.SimpleNamespace(
+                    select_all=lambda action: calls.append(("mesh_select_all", action))
+                ),
+            ),
+        )
+        with mock.patch.dict(sys.modules, {"bpy": fake_bpy}):
+            _blender_apply_uv_smart_project([fake_obj])
+        self.assertEqual(calls[0], ("mode_set", "OBJECT"))
+        self.assertEqual(calls[1], ("select_all", "DESELECT"))
+
+    def test_load_donor_import_request_refuses_reparse_point_with_valid_payload(self) -> None:
+        # G19: valid donor-import-request-v1 JSON succeeds normally, but is refused when
+        # the request file is a symlink/reparse point.
+        from donor_import import load_donor_import_request
+
+        req = self.root / "valid_req.json"
+        req.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "source_kind": "file",
+                    "input": str(FIXTURES / "plain.stl"),
+                    "output": str(self.root / "donor" / "import-001"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded = load_donor_import_request(req)
+        self.assertEqual(loaded["version"], 1)
+
+        with mock.patch("donor_blend_scan.is_reparse_or_link", return_value=True):
+            with self.assertRaisesRegex(DonorFileImportError, "Linked or reparse"):
+                load_donor_import_request(req)
+
+    def test_validate_relative_dep_refuses_windows_trailing_dots_spaces_and_reserved_devices(
+        self,
+    ) -> None:
+        # G19: importer relative path validator rejects trailing dots/spaces and Windows device names.
+        import donor_file_import as importer
+
+        for bad_rel in ("tex/a.png.", "tex/a.png ", "CON", "NUL.png", "sub/COM1.mtl", "LPT9.bin"):
+            with self.subTest(rel=bad_rel):
+                with self.assertRaisesRegex(DonorFileImportError, "reserved Windows"):
+                    importer._validate_relative_dep(bad_rel, self.root, self.root, "test")
+
+        # Public OBJ import path also refuses reserved device name in mtllib.
+        obj_path = self.root / "bad_dev.obj"
+        obj_path.write_text(
+            "mtllib CON.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8"
+        )
+        with self.assertRaisesRegex(DonorFileImportError, "reserved Windows"):
+            import_donor_file(obj_path, self.root / "donor" / "bad-dev-obj")
+
+    def test_pack_gltf_to_glb_refuses_traversal_and_absolute_buffer_uri_directly(self) -> None:
+        # M4: _pack_gltf_to_glb itself must refuse ../outside.bin and absolute local paths
+        # even when the target file exists and discovery was bypassed.
+        import donor_file_import as importer
+        from mech_model_converter.data import Budget
+
+        outside_bin = self.root / "outside.bin"
+        outside_bin.write_bytes((FIXTURES / "rigid.bin").read_bytes())
+        sub = self.root / "sub"
+        sub.mkdir()
+        base_doc = json.loads((FIXTURES / "rigid.gltf").read_text(encoding="utf-8"))
+
+        for label, uri, pattern in (
+            ("traversal", "../outside.bin", "traversal"),
+            ("absolute", str(outside_bin), "Absolute"),
+        ):
+            with self.subTest(uri_case=label):
+                doc = json.loads(json.dumps(base_doc))
+                doc["buffers"][0]["uri"] = uri
+                gltf_path = sub / f"{label}.gltf"
+                gltf_path.write_text(json.dumps(doc), encoding="utf-8")
+                with self.assertRaisesRegex(DonorFileImportError, pattern):
+                    importer._pack_gltf_to_glb(gltf_path, Budget())
+
+    def test_user_facing_messages_use_clean_utf8_without_mojibake(self) -> None:
+        # G15/M8: exact UTF-8 ellipsis assertions (no mojibake).
+        expected_phrase = "File > Set Blender\u2026"
+        mojibake_markers = ("\u00c3", "\u00e2\u20ac", "\u00c2")
+
+        with self.assertRaises(BlenderImportError) as ctx_none:
+            qualify_blender(None)
+        self.assertIn(expected_phrase, str(ctx_none.exception))
+        for marker in mojibake_markers:
+            self.assertNotIn(marker, str(ctx_none.exception))
+
+        with self.assertRaises(BlenderImportError) as ctx_missing:
+            qualify_blender(self.root / "no-such-blender.exe")
+        self.assertIn(expected_phrase, str(ctx_missing.exception))
+        for marker in mojibake_markers:
+            self.assertNotIn(marker, str(ctx_missing.exception))
+
+        with self.assertRaises(DonorFileImportError) as ctx_import:
+            import_donor_file(
+                FIXTURES / "plain.stl",
+                self.root / "donor" / "utf8-check",
+                uv_generation="blender_smart_project",
+                blender=None,
+            )
+        self.assertIn(expected_phrase, str(ctx_import.exception))
+        for marker in mojibake_markers:
+            self.assertNotIn(marker, str(ctx_import.exception))
 
 
 if __name__ == "__main__":

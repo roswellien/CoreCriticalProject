@@ -26,7 +26,6 @@ import hashlib
 import io
 import json
 import math
-import os
 import re
 import shutil
 import struct
@@ -36,6 +35,7 @@ from typing import Any, Callable
 from urllib.parse import unquote
 
 from donor_blend_scan import (
+    WINDOWS_RESERVED_DEVICE_NAMES,
     BlendScanError,
     is_reparse_or_link,
     require_ordinary_local_file,
@@ -46,13 +46,11 @@ from mech_model_converter.data import (
     Budget,
     ConversionError,
     identity,
-    inverse,
     matrix,
     multiply,
     number,
     require,
     unique_pairs,
-    vector,
 )
 from mech_model_converter.glb import Glb
 
@@ -65,8 +63,12 @@ MAX_SOURCE_FILE_BYTES = 512 * 1024 * 1024
 MAX_DEPENDENCIES = 4096
 MAX_TEXT_LINE_BYTES = 65536
 MAX_PREVIEW_BYTES = 64 * 1024 * 1024
-STABLE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+MAX_SOCKETS = 1024
+MAX_JOINTS = 4096
+MAX_SCHEMA_MAGNITUDE = 1e12
+MAX_RELATIVE_PATH_LEN = 1024
 URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+FBX_UNSAFE_URI_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|[A-Za-z][A-Za-z0-9+.-]*://|\\\\)")
 
 
 class DonorFileImportError(ValueError):
@@ -89,7 +91,10 @@ def _text_lines(path: Path):
                 return
             if len(raw) > MAX_TEXT_LINE_BYTES:
                 raise DonorFileImportError(path.name, "Text record exceeds 64 KiB limit.")
-            yield raw.decode("utf-8")
+            try:
+                yield raw.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise DonorFileImportError(path.name, "Input is not valid UTF-8 text.") from error
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -121,7 +126,7 @@ def _make_unique_id(base: str, used: set[str], prefix: str = "id") -> str:
         return candidate
     suffix = 2
     while True:
-        trimmed = candidate[: 120]
+        trimmed = candidate[:120]
         next_id = f"{trimmed}_{suffix}"
         if next_id not in used:
             used.add(next_id)
@@ -150,21 +155,37 @@ def _require_ordinary_output_path(output: Path) -> Path:
     return output
 
 
-def _validate_relative_dep(raw_uri: str, base_dir: Path, approved_root: Path, context: str) -> tuple[Path, str]:
+def _validate_relative_dep(
+    raw_uri: str, base_dir: Path, approved_root: Path, context: str
+) -> tuple[Path, str]:
     """Validate and resolve a local relative dependency inside `approved_root`."""
-    if not raw_uri or len(raw_uri) > 1024 or any(ord(ch) < 32 for ch in raw_uri):
-        raise DonorFileImportError(context, "Dependency path is empty or contains control characters.")
+    if not raw_uri or len(raw_uri) > MAX_RELATIVE_PATH_LEN or any(ord(ch) < 32 for ch in raw_uri):
+        raise DonorFileImportError(
+            context, "Dependency path is empty or contains control characters."
+        )
     decoded = unquote(raw_uri)
-    if decoded.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", decoded):
-        raise DonorFileImportError(context, f"Absolute or drive-rooted dependency refused: {raw_uri}")
     if URL_SCHEME_RE.match(decoded):
+        if re.match(r"^[A-Za-z]:", decoded):
+            raise DonorFileImportError(
+                context, f"Absolute or drive-rooted dependency refused: {raw_uri}"
+            )
         raise DonorFileImportError(context, f"External or data URI refused: {raw_uri}")
     if decoded.startswith(("/", "\\")) or ":" in decoded:
-        raise DonorFileImportError(context, f"Absolute or drive-rooted dependency refused: {raw_uri}")
+        raise DonorFileImportError(
+            context, f"Absolute or drive-rooted dependency refused: {raw_uri}"
+        )
     normalized = decoded.replace("\\", "/")
     segments = normalized.split("/")
     if any(seg in ("", ".", "..") for seg in segments):
         raise DonorFileImportError(context, f"Path traversal refused in dependency: {raw_uri}")
+    for seg in segments:
+        if (
+            seg.endswith((".", " "))
+            or seg.split(".", 1)[0].upper() in WINDOWS_RESERVED_DEVICE_NAMES
+        ):
+            raise DonorFileImportError(
+                context, f"Unsafe or reserved Windows path segment refused: {raw_uri}"
+            )
 
     candidate = base_dir.joinpath(*segments)
     try:
@@ -185,6 +206,11 @@ def _validate_relative_dep(raw_uri: str, base_dir: Path, approved_root: Path, co
     # case-collision checks trigger reliably on case-insensitive filesystems.
     base_rel = base_dir.resolve().relative_to(resolved_root)
     logical_rel = base_rel.joinpath(*segments).as_posix()
+    if len(f"textures/{logical_rel}") > MAX_RELATIVE_PATH_LEN:
+        raise DonorFileImportError(
+            context,
+            f"Dependency relative path exceeds {MAX_RELATIVE_PATH_LEN} character schema limit.",
+        )
     return resolved_candidate, logical_rel
 
 
@@ -205,10 +231,16 @@ def _validate_plain_color(plain_color: list[float] | None) -> list[float] | None
     if plain_color is None:
         return None
     if not isinstance(plain_color, list) or len(plain_color) != 3:
-        raise DonorFileImportError("import_settings", "plain_color must be 3 RGB numbers in [0, 1].")
+        raise DonorFileImportError(
+            "import_settings", "plain_color must be 3 RGB numbers in [0, 1]."
+        )
     result: list[float] = []
     for channel in plain_color:
-        if type(channel) not in (int, float) or not math.isfinite(channel) or not (0.0 <= float(channel) <= 1.0):
+        if (
+            type(channel) not in (int, float)
+            or not math.isfinite(channel)
+            or not (0.0 <= float(channel) <= 1.0)
+        ):
             raise DonorFileImportError(
                 "import_settings", "plain_color components must be finite numbers in [0, 1]."
             )
@@ -231,17 +263,25 @@ def _stage_files_with_toctou_check(
     file_entries: list[tuple[Path, str]],
     stage_source_dir: Path,
     *,
+    expected_hashes: dict[str, str] | None = None,
     after_stage_hook: Callable[[Path], None] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Copy approved files into `stage_source_dir` while checking for case collisions and edits."""
     if len(file_entries) > MAX_DEPENDENCIES:
-        raise DonorFileImportError("staging", f"Too many dependency files (limit {MAX_DEPENDENCIES}).")
+        raise DonorFileImportError(
+            "staging", f"Too many dependency files (limit {MAX_DEPENDENCIES})."
+        )
 
     seen_casefold: dict[str, str] = {}
     pre_hashes: list[tuple[Path, str, Path, str, int]] = []
     total_source_bytes = 0
 
     for src_path, rel_path in file_entries:
+        if len(f"inputs/{rel_path}") > MAX_RELATIVE_PATH_LEN:
+            raise DonorFileImportError(
+                rel_path,
+                f"Input relative path exceeds {MAX_RELATIVE_PATH_LEN} character schema limit.",
+            )
         folded = rel_path.casefold()
         existing = seen_casefold.get(folded)
         if existing is not None and existing != rel_path:
@@ -264,6 +304,11 @@ def _stage_files_with_toctou_check(
         if total_source_bytes > MAX_SOURCE_FILE_BYTES:
             raise DonorFileImportError("staging", "Combined input/dependency bytes exceed 512 MiB.")
         digest_before = _sha256_file(src_path)
+        if expected_hashes is not None and rel_path in expected_hashes:
+            if digest_before != expected_hashes[rel_path]:
+                raise DonorFileImportError(
+                    rel_path, "Source file changed between discovery and staging; import aborted."
+                )
 
         dest_path = stage_source_dir.joinpath(*rel_path.split("/"))
         dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -315,13 +360,16 @@ def _copy_verified_inputs_to_publish(
         if existing is not None and existing != publish_rel:
             raise DonorFileImportError(
                 "inputs",
-                f"Case-insensitive input destination collision between '{existing}' and '{publish_rel}'.",
+                f"Case-insensitive input destination collision between '{existing}' "
+                f"and '{publish_rel}'.",
             )
         seen_casefold[folded] = publish_rel
 
         staged_file = stage_source_dir.joinpath(*rel_path.split("/"))
         if not staged_file.is_file() or is_reparse_or_link(staged_file):
-            raise DonorFileImportError(rel_path, "Verified staged input disappeared before publish.")
+            raise DonorFileImportError(
+                rel_path, "Verified staged input disappeared before publish."
+            )
         dest_file = stage_publish_dir.joinpath(*publish_rel.split("/"))
         dest_file.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(staged_file, dest_file)
@@ -343,15 +391,23 @@ def _pad4(data: bytearray, pad_byte: bytes = b"\x00") -> None:
         data.extend(pad_byte * (4 - rem))
 
 
+def _pack_floats(fmt: str, values: tuple[float, ...], context: str) -> bytes:
+    try:
+        packed = struct.pack(fmt, *values)
+    except (OverflowError, struct.error) as error:
+        raise DonorFileImportError(
+            context, "Geometry value exceeds 32-bit floating-point range."
+        ) from error
+    return packed
+
+
 def _build_glb_bytes(
     meshes_data: list[dict[str, Any]],
     materials_data: list[dict[str, Any]],
     *,
-    joints_data: list[dict[str, Any]] | None = None,
-    sockets_data: list[dict[str, Any]] | None = None,
     scene_extras: dict[str, Any] | None = None,
 ) -> bytes:
-    """Pack triangles, materials, optional skin and extras into a valid GLB 2.0 binary."""
+    """Pack triangles, materials and extras into a valid GLB 2.0 binary."""
     binary = bytearray()
     buffer_views: list[dict[str, Any]] = []
     accessors: list[dict[str, Any]] = []
@@ -420,45 +476,6 @@ def _build_glb_bytes(
             }
         )
 
-    skin_index: int | None = None
-    joint_node_indices: dict[str, int] = {}
-    if joints_data:
-        # Create joint nodes first so skin.joints references valid node indices.
-        for joint in joints_data:
-            idx = len(gltf_nodes)
-            joint_node_indices[joint["id"]] = idx
-            gltf_nodes.append({"name": joint["name"]})
-        for joint in joints_data:
-            idx = joint_node_indices[joint["id"]]
-            parent_id = joint.get("parent")
-            if parent_id is not None and parent_id in joint_node_indices:
-                parent_node = gltf_nodes[joint_node_indices[parent_id]]
-                parent_node.setdefault("children", []).append(idx)
-            else:
-                scene_nodes.append(idx)
-            # Store local matrix if non-identity (glTF uses column-major matrices).
-            local_mat = joint.get("local_matrix")
-            if local_mat is not None and local_mat != identity():
-                col_major = [local_mat[r * 4 + c] for c in range(4) for r in range(4)]
-                gltf_nodes[idx]["matrix"] = col_major
-
-        ibm_bytes = bytearray()
-        for joint in joints_data:
-            ibm = joint["inverse_bind"]
-            col_major = [ibm[r * 4 + c] for c in range(4) for r in range(4)]
-            ibm_bytes.extend(struct.pack("<16f", *col_major))
-        ibm_acc = add_accessor(bytes(ibm_bytes), 5126, len(joints_data), "MAT4")
-        skin_index = 0
-        gltf_skins = [
-            {
-                "name": "DonorSkeleton",
-                "joints": [joint_node_indices[j["id"]] for j in joints_data],
-                "inverseBindMatrices": ibm_acc,
-            }
-        ]
-    else:
-        gltf_skins = []
-
     for mesh_entry in meshes_data:
         primitives: list[dict[str, Any]] = []
         for prim in mesh_entry["primitives"]:
@@ -472,7 +489,7 @@ def _build_glb_bytes(
             min_p = [float("inf"), float("inf"), float("inf")]
             max_p = [float("-inf"), float("-inf"), float("-inf")]
             for px, py, pz in positions:
-                pos_bytes.extend(struct.pack("<3f", px, py, pz))
+                pos_bytes.extend(_pack_floats("<3f", (px, py, pz), mesh_entry["name"]))
                 min_p[0] = min(min_p[0], px)
                 min_p[1] = min(min_p[1], py)
                 min_p[2] = min(min_p[2], pz)
@@ -482,7 +499,7 @@ def _build_glb_bytes(
 
             norm_bytes = bytearray()
             for nx, ny, nz in normals:
-                norm_bytes.extend(struct.pack("<3f", nx, ny, nz))
+                norm_bytes.extend(_pack_floats("<3f", (nx, ny, nz), mesh_entry["name"]))
 
             attrs: dict[str, int] = {
                 "POSITION": add_accessor(
@@ -494,18 +511,8 @@ def _build_glb_bytes(
                 uv_bytes = bytearray()
                 for u, v in uvs:
                     # glTF V=0 is top; flip back from Blender/MW3 bottom-left convention on write.
-                    uv_bytes.extend(struct.pack("<2f", u, 1.0 - v))
+                    uv_bytes.extend(_pack_floats("<2f", (u, 1.0 - v), mesh_entry["name"]))
                 attrs["TEXCOORD_0"] = add_accessor(bytes(uv_bytes), 5126, vcount, "VEC2")
-
-            if prim.get("joints") is not None and prim.get("weights") is not None:
-                j_bytes = bytearray()
-                w_bytes = bytearray()
-                for j_tuple in prim["joints"]:
-                    j_bytes.extend(struct.pack("<4H", *j_tuple))
-                for w_tuple in prim["weights"]:
-                    w_bytes.extend(struct.pack("<4f", *w_tuple))
-                attrs["JOINTS_0"] = add_accessor(bytes(j_bytes), 5123, vcount, "VEC4")
-                attrs["WEIGHTS_0"] = add_accessor(bytes(w_bytes), 5126, vcount, "VEC4")
 
             idx_bytes = bytearray()
             if vcount <= 65535:
@@ -535,25 +542,8 @@ def _build_glb_bytes(
 
         node_idx = len(gltf_nodes)
         node_obj: dict[str, Any] = {"name": mesh_entry["name"], "mesh": mesh_idx}
-        if skin_index is not None and mesh_entry.get("skinned"):
-            node_obj["skin"] = skin_index
         gltf_nodes.append(node_obj)
         scene_nodes.append(node_idx)
-
-    if sockets_data:
-        for sock in sockets_data:
-            node_idx = len(gltf_nodes)
-            mat = sock["transform"]
-            col_major = [mat[r * 4 + c] for c in range(4) for r in range(4)]
-            node_obj = {"name": sock["name"], "matrix": col_major}
-            gltf_nodes.append(node_obj)
-            parent_joint = sock.get("joint")
-            if parent_joint is not None and parent_joint in joint_node_indices:
-                gltf_nodes[joint_node_indices[parent_joint]].setdefault("children", []).append(
-                    node_idx
-                )
-            else:
-                scene_nodes.append(node_idx)
 
     _pad4(binary)
     doc: dict[str, Any] = {
@@ -567,8 +557,6 @@ def _build_glb_bytes(
         "bufferViews": buffer_views,
         "accessors": accessors,
     }
-    if gltf_skins:
-        doc["skins"] = gltf_skins
     if scene_extras:
         doc["scenes"][0]["extras"] = scene_extras
 
@@ -641,9 +629,7 @@ def _partition_connected_islands(
     return islands
 
 
-def _box_project_uvs(
-    positions: list[list[float]], normals: list[list[float]]
-) -> list[list[float]]:
+def _box_project_uvs(positions: list[list[float]], normals: list[list[float]]) -> list[list[float]]:
     """Deterministic finite tri-planar/box UV projection normalized to [0, 1]."""
     if not positions:
         return []
@@ -677,12 +663,14 @@ def _normalize_weights(
     joints: list[int], weights: list[float], context: str
 ) -> tuple[list[int], list[float]]:
     """Normalize skin weights so positive weights sum to 1 and strongest weight is preserved."""
-    cleaned: list[tuple[int, float]] = []
+    merged: dict[int, float] = {}
     for joint_idx, weight in zip(joints, weights):
         if not math.isfinite(weight) or weight < 0:
             raise DonorFileImportError(context, "Skin weights must be finite non-negative numbers.")
         if weight > 0:
-            cleaned.append((int(joint_idx), float(weight)))
+            key = int(joint_idx)
+            merged[key] = merged.get(key, 0.0) + float(weight)
+    cleaned = list(merged.items())
     total = sum(w for _, w in cleaned)
     if total <= 0:
         raise DonorFileImportError(context, "Skinned vertex has zero total bone weight.")
@@ -698,19 +686,53 @@ def _normalize_weights(
     return out_j, out_w
 
 
+def _validate_schema_matrix(values: list[float], context: str) -> list[float]:
+    """Validate an affine row-major matrix and enforce the P01 schema [-1e12, 1e12] bound."""
+    try:
+        validated = matrix(values, context)
+    except ConversionError as error:
+        raise DonorFileImportError(context, str(error)) from error
+    if any(abs(entry) > MAX_SCHEMA_MAGNITUDE for entry in validated):
+        raise DonorFileImportError(
+            context, f"Matrix entries exceed schema bound (+/-{MAX_SCHEMA_MAGNITUDE:g})."
+        )
+    return validated
+
+
+def _validate_glb_before_staging(glb_path: Path) -> None:
+    """Statically verify a GLB has no external buffers or images before staging/Blender."""
+    try:
+        reader = Glb(glb_path, Budget())
+        require(
+            not any(
+                isinstance(image, dict) and "uri" in image for image in reader.doc.get("images", [])
+            ),
+            "GLB images",
+            "external images unsupported in GLB; embed them or import local glTF sidecars",
+        )
+    except ConversionError as error:
+        raise DonorFileImportError("glb", str(error)) from error
+
+
 # ---------------------------------------------------------------------------
 # Format-specific parsers & neutral importers
 # ---------------------------------------------------------------------------
 
 
 def _extract_glb_metadata_and_skeleton(
-    glb_path: Path, run_id: str, budget: Budget, *,
-    plain_color: list[float] | None = None, uv_generation: str | None = None,
+    glb_path: Path,
+    run_id: str,
+    budget: Budget,
+    *,
+    plain_color: list[float] | None = None,
+    uv_generation: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any], dict[str, Any]]:
     """Validate a GLB via existing `Glb` reader and extract skeleton, sockets and summary."""
     try:
-        preparation = _prepare_neutral_glb(glb_path, budget, plain_color, uv_generation)
-        reader = Glb(glb_path, budget)
+        preparation, reused_reader = _prepare_neutral_glb(
+            glb_path, budget, plain_color, uv_generation
+        )
+        reader = reused_reader if reused_reader is not None else Glb(glb_path, budget)
     except ConversionError as error:
         raise DonorFileImportError("glb", str(error)) from error
 
@@ -784,16 +806,38 @@ def _extract_glb_metadata_and_skeleton(
     skeleton_doc: dict[str, Any] | None = None
     joint_node_to_id: dict[int, str] = {}
     skins = doc.get("skins", [])
+    if not isinstance(skins, list):
+        raise DonorFileImportError("skeleton", "glTF skins must be an array.")
     if len(skins) > 1:
-        raise DonorFileImportError("skeleton", "Multiple skins are unsupported; select one rig before importing.")
+        raise DonorFileImportError(
+            "skeleton", "Multiple skins are unsupported; select one rig before importing."
+        )
     if skins:
         skin = skins[0]
-        joint_nodes: list[int] = skin["joints"]
-        binds = (
-            reader.accessor(skin["inverseBindMatrices"], "MAT4")
-            if "inverseBindMatrices" in skin
-            else [identity()] * len(joint_nodes)
-        )
+        if not isinstance(skin, dict) or skin.get("extensions"):
+            raise DonorFileImportError("skeleton", "Unsupported or malformed glTF skin entry.")
+        joint_nodes = skin.get("joints")
+        if not isinstance(joint_nodes, list) or not (0 < len(joint_nodes) <= MAX_JOINTS):
+            raise DonorFileImportError(
+                "skeleton", f"Skin must list between 1 and {MAX_JOINTS} joint nodes."
+            )
+        for j_node in joint_nodes:
+            if type(j_node) is not int or j_node not in worlds:
+                raise DonorFileImportError(
+                    "skeleton", "Skin joint node is invalid or outside scene."
+                )
+        if len(set(joint_nodes)) != len(joint_nodes):
+            raise DonorFileImportError("skeleton", "Skin contains duplicate joint node indices.")
+        try:
+            binds = (
+                reader.accessor(skin["inverseBindMatrices"], "MAT4")
+                if "inverseBindMatrices" in skin
+                else [identity()] * len(joint_nodes)
+            )
+        except ConversionError as error:
+            raise DonorFileImportError("skeleton", str(error)) from error
+        if len(binds) < len(joint_nodes):
+            raise DonorFileImportError("skeleton", "Skin inverseBindMatrices count mismatch.")
         used_joint_ids: dict[str, str] = {}
         for j_node in joint_nodes:
             j_name = nodes[j_node].get("name") or f"joint_{j_node}"
@@ -812,14 +856,15 @@ def _extract_glb_metadata_and_skeleton(
             jid = joint_node_to_id[j_node]
             p_node = parents.get(j_node)
             parent_id = joint_node_to_id.get(p_node) if p_node is not None else None
-            bind_row = matrix(
+            rest_mat = _validate_schema_matrix(worlds[j_node], f"joint {jid} rest")
+            bind_row = _validate_schema_matrix(
                 [bind_col[c * 4 + r] for r in range(4) for c in range(4)],
                 f"joint {jid} inverse_bind",
             )
             joints_map[jid] = {
                 "name": nodes[j_node].get("name") or jid,
                 "parent": parent_id,
-                "rest": worlds[j_node],
+                "rest": rest_mat,
                 "inverse_bind": bind_row,
             }
         _validate_skeleton_graph(joints_map)
@@ -841,18 +886,24 @@ def _extract_glb_metadata_and_skeleton(
         lowered = raw_name.lower()
         if not raw_name:
             continue
-        if any(tok in lowered for tok in ("socket", "weapon", "muzzle", "hardpoint")):
-            kind = "weapon"
-        elif "cockpit_eye" in lowered or "cockpit-eye" in lowered:
+        if "cockpit_eye" in lowered or "cockpit-eye" in lowered:
             kind = "cockpit-eye"
-        else:
+        elif any(tok in lowered for tok in ("weapon", "muzzle", "hardpoint")):
+            kind = "weapon"
+        elif "socket" in lowered:
             kind = "other"
+        else:
+            continue
+        if len(sockets) >= MAX_SOCKETS:
+            raise DonorFileImportError(
+                "sockets", f"Socket count exceeds schema limit ({MAX_SOCKETS})."
+            )
         sid = _make_unique_id(raw_name, used_socket_ids, prefix="socket")
         p_node = parents.get(idx)
         parent_joint = joint_node_to_id.get(p_node) if p_node is not None else None
         sockets[sid] = {
             "joint": parent_joint,
-            "transform": world,
+            "transform": _validate_schema_matrix(world, f"socket {sid} transform"),
             "kind": kind,
         }
 
@@ -869,6 +920,7 @@ def _extract_glb_metadata_and_skeleton(
         "scene": scene,
         "preparation": preparation,
         "has_materials": has_materials,
+        "reader": reader,
     }
     return basis, skeleton_doc, sockets, summary
 
@@ -877,13 +929,21 @@ def _prepare_neutral_glb(path: Path, budget: Budget, plain_color, uv_generation)
     """Preserve supplied attributes; normalize weights and apply selected missing-data fallbacks."""
     reader = Glb(path, budget)
     doc = reader.doc
-    require(not any("uri" in image for image in doc.get("images", [])),
-            "GLB images", "external images unsupported in GLB; embed them or import local glTF sidecars")
+    require(
+        not any("uri" in image for image in doc.get("images", [])),
+        "GLB images",
+        "external images unsupported in GLB; embed them or import local glTF sidecars",
+    )
     binary = bytearray(reader.binary)
     changed = False
     preparation = {"generated_uvs": False, "missing_materials": False, "missing_normals": False}
     meshes = doc.get("meshes", [])
     require(isinstance(meshes, list) and len(meshes) <= 4096, "meshes", "mesh budget exceeded")
+    existing_material_names: set[str] = {
+        m.get("name", f"material_{idx}")
+        for idx, m in enumerate(doc.get("materials", []))
+        if isinstance(m, dict)
+    }
 
     def append_accessor(rows, kind, component=5126, *, count=None):
         nonlocal changed
@@ -896,10 +956,13 @@ def _prepare_neutral_glb(path: Path, budget: Budget, plain_color, uv_generation)
         for row in rows:
             binary.extend(struct.pack(layout, *row))
         view_index = len(doc.setdefault("bufferViews", []))
-        doc["bufferViews"].append({"buffer": 0, "byteOffset": start, "byteLength": len(binary) - start})
+        doc["bufferViews"].append(
+            {"buffer": 0, "byteOffset": start, "byteLength": len(binary) - start}
+        )
         index = len(doc.setdefault("accessors", []))
-        doc["accessors"].append({"bufferView": view_index, "componentType": component,
-                                 "count": row_count, "type": kind})
+        doc["accessors"].append(
+            {"bufferView": view_index, "componentType": component, "count": row_count, "type": kind}
+        )
         changed = True
         return index
 
@@ -913,8 +976,17 @@ def _prepare_neutral_glb(path: Path, budget: Budget, plain_color, uv_generation)
                 if plain_color is not None:
                     materials = doc.setdefault("materials", [])
                     material_index = len(materials)
-                    materials.append({"name": f"donor_fallback_{material_index}",
-                                      "pbrMetallicRoughness": {"baseColorFactor": [*plain_color, 1.0]}})
+                    fallback_name = _make_unique_id(
+                        f"donor_fallback_{material_index}",
+                        existing_material_names,
+                        prefix="donor_fallback",
+                    )
+                    materials.append(
+                        {
+                            "name": fallback_name,
+                            "pbrMetallicRoughness": {"baseColorFactor": [*plain_color, 1.0]},
+                        }
+                    )
                     primitive["material"] = material_index
                     changed = True
             if "WEIGHTS_0" in attributes:
@@ -926,10 +998,15 @@ def _prepare_neutral_glb(path: Path, budget: Budget, plain_color, uv_generation)
                 # with both decoded accessors and defeat their allocation reservations.
                 attributes["JOINTS_0"] = append_accessor(
                     (_normalize_weights(j, w, "weights")[0] for j, w in zip(joints, weights)),
-                    "VEC4", 5123, count=len(joints))
+                    "VEC4",
+                    5123,
+                    count=len(joints),
+                )
                 attributes["WEIGHTS_0"] = append_accessor(
                     (_normalize_weights(j, w, "weights")[1] for j, w in zip(joints, weights)),
-                    "VEC4", count=len(joints))
+                    "VEC4",
+                    count=len(joints),
+                )
             if "TEXCOORD_0" not in attributes and uv_generation == "box":
                 positions = reader.accessor(attributes["POSITION"], "VEC3")
                 if "NORMAL" in attributes:
@@ -937,14 +1014,28 @@ def _prepare_neutral_glb(path: Path, budget: Budget, plain_color, uv_generation)
                 else:
                     budget.allocate(len(positions) * 256, "projection normals")
                     normals = [[0.0, 0.0, 0.0] for _ in positions]
-                    indices = ([row[0] for row in reader.accessor(primitive["indices"], "SCALAR", (5121, 5123, 5125))]
-                               if "indices" in primitive else list(range(len(positions))))
-                    require(primitive.get("mode", 4) == 4 and len(indices) % 3 == 0,
-                            "UV projection", "only triangles supported")
-                    require(all(0 <= index < len(positions) for index in indices),
-                            "UV projection", "invalid triangle index")
+                    indices = (
+                        [
+                            row[0]
+                            for row in reader.accessor(
+                                primitive["indices"], "SCALAR", (5121, 5123, 5125)
+                            )
+                        ]
+                        if "indices" in primitive
+                        else list(range(len(positions)))
+                    )
+                    require(
+                        primitive.get("mode", 4) == 4 and len(indices) % 3 == 0,
+                        "UV projection",
+                        "only triangles supported",
+                    )
+                    require(
+                        all(0 <= index < len(positions) for index in indices),
+                        "UV projection",
+                        "invalid triangle index",
+                    )
                     for start in range(0, len(indices), 3):
-                        face = indices[start:start + 3]
+                        face = indices[start : start + 3]
                         face_normal = _compute_face_normal(*(positions[index] for index in face))
                         for index in face:
                             for axis in range(3):
@@ -955,7 +1046,9 @@ def _prepare_neutral_glb(path: Path, budget: Budget, plain_color, uv_generation)
     if changed:
         _pad4(binary)
         doc["buffers"] = [{"byteLength": len(binary)}]
-        json_bytes = bytearray(json.dumps(doc, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+        json_bytes = bytearray(
+            json.dumps(doc, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        )
         _pad4(json_bytes, b" ")
         budget.allocate(len(binary) * 2 + len(json_bytes) * 2, "neutral serialization")
         with path.open("wb") as stream:
@@ -964,7 +1057,7 @@ def _prepare_neutral_glb(path: Path, budget: Budget, plain_color, uv_generation)
             stream.write(json_bytes)
             stream.write(struct.pack("<II", len(binary), 0x004E4942))
             stream.write(binary)
-    return preparation
+    return preparation, (None if changed else reader)
 
 
 def _write_preview(path: Path, scene: dict, budget: Budget):
@@ -980,18 +1073,19 @@ def _write_preview(path: Path, scene: dict, budget: Budget):
     return {"path": path.name, "sha256": _sha256_file(path), "bytes": total}
 
 
-def _embedded_textures(glb_path: Path, output: Path, budget: Budget):
+def _embedded_textures(reader: Glb, output: Path):
     """Inventory embedded images by their actual material slot and texture role."""
-    reader = Glb(glb_path, budget)
     images = reader.doc.get("images", [])
     require(len(images) <= 256, "textures", "image count exceeds 256")
     roles = {}
     for material in reader.doc.get("materials", []):
         material_id = _sanitize_stable_id(material.get("name", "unassigned"), "material")
         pbr = material.get("pbrMetallicRoughness", {})
-        for reference, role in [(pbr.get("baseColorTexture"), "base-color"),
-                                (material.get("normalTexture"), "normal"),
-                                (pbr.get("metallicRoughnessTexture"), "other")]:
+        for reference, role in [
+            (pbr.get("baseColorTexture"), "base-color"),
+            (material.get("normalTexture"), "normal"),
+            (pbr.get("metallicRoughnessTexture"), "other"),
+        ]:
             if reference is not None:
                 texture = reader.item("textures", reference["index"])
                 image_index = texture["source"]
@@ -999,7 +1093,11 @@ def _embedded_textures(glb_path: Path, output: Path, budget: Budget):
                 roles.setdefault(image_index, []).append((material_id, role))
     result = {}
     for index, image in enumerate(images):
-        require(image.get("mimeType") in ("image/png", "image/jpeg"), "image", "unsupported embedded image type")
+        require(
+            image.get("mimeType") in ("image/png", "image/jpeg"),
+            "image",
+            "unsupported embedded image type",
+        )
         blob, _ = reader.view(image["bufferView"])
         extension = ".png" if image["mimeType"] == "image/png" else ".jpg"
         relative = f"textures/embedded/image_{index}{extension}"
@@ -1009,7 +1107,12 @@ def _embedded_textures(glb_path: Path, output: Path, budget: Budget):
         target.write_bytes(blob)
         for material_id, role in roles.get(index, [("unassigned", "other")]):
             key = _make_unique_id(f"image_{index}_{material_id}_{role}", set(result), "texture")
-            result[key] = {"path": relative, "sha256": _sha256_file(target), "role": role, "material": material_id}
+            result[key] = {
+                "path": relative,
+                "sha256": _sha256_file(target),
+                "role": role,
+                "material": material_id,
+            }
     return result
 
 
@@ -1018,7 +1121,9 @@ def _validate_skeleton_graph(joints: dict[str, Any]) -> None:
     for jid, joint in joints.items():
         parent = joint["parent"]
         if parent is not None and parent not in joints:
-            raise DonorFileImportError("skeleton", f"Joint '{jid}' references missing parent '{parent}'.")
+            raise DonorFileImportError(
+                "skeleton", f"Joint '{jid}' references missing parent '{parent}'."
+            )
         matrix(joint["rest"], f"joint {jid} rest")
         matrix(joint["inverse_bind"], f"joint {jid} inverse_bind")
 
@@ -1027,7 +1132,9 @@ def _validate_skeleton_graph(joints: dict[str, Any]) -> None:
         curr: str | None = jid
         while curr is not None:
             if curr in seen:
-                raise DonorFileImportError("skeleton", f"Cycle detected in joint hierarchy at '{curr}'.")
+                raise DonorFileImportError(
+                    "skeleton", f"Cycle detected in joint hierarchy at '{curr}'."
+                )
             seen.add(curr)
             curr = joints[curr]["parent"]
 
@@ -1052,9 +1159,9 @@ def _pack_gltf_to_glb(staged_gltf: Path, budget: Budget) -> bytes:
         uri = buf["uri"]
         if not isinstance(uri, str):
             raise DonorFileImportError(staged_gltf.name, f"Buffer {idx} uri must be a string.")
-        buf_path = staged_gltf.parent.joinpath(*unquote(uri).replace("\\", "/").split("/"))
-        if not buf_path.is_file():
-            raise DonorFileImportError(staged_gltf.name, f"Missing staged buffer sidecar: {uri}")
+        buf_path, _ = _validate_relative_dep(
+            uri, staged_gltf.parent, staged_gltf.parent, f"{staged_gltf.name} (buffer {idx})"
+        )
         raw = buf_path.read_bytes()
         expected_len = buf.get("byteLength")
         if type(expected_len) is not int or expected_len < 0 or len(raw) < expected_len:
@@ -1081,7 +1188,8 @@ def _pack_gltf_to_glb(staged_gltf: Path, budget: Budget) -> bytes:
         if "uri" not in image:
             continue
         image_path, _ = _validate_relative_dep(
-            image["uri"], staged_gltf.parent, staged_gltf.parent, "image")
+            image["uri"], staged_gltf.parent, staged_gltf.parent, "image"
+        )
         image_size = image_path.stat().st_size
         budget.allocate(image_size * 3 + 512, "embedded image")
         raw_image = image_path.read_bytes()
@@ -1093,8 +1201,9 @@ def _pack_gltf_to_glb(staged_gltf: Path, budget: Budget) -> bytes:
             raise DonorFileImportError("image", "Only PNG and JPEG glTF images are supported.")
         _pad4(merged_bin)
         view_index = len(packed_doc.setdefault("bufferViews", []))
-        packed_doc["bufferViews"].append({"buffer": 0, "byteOffset": len(merged_bin),
-                                          "byteLength": len(raw_image)})
+        packed_doc["bufferViews"].append(
+            {"buffer": 0, "byteOffset": len(merged_bin), "byteLength": len(raw_image)}
+        )
         merged_bin.extend(raw_image)
         image.pop("uri")
         image["bufferView"] = view_index
@@ -1116,7 +1225,9 @@ def _pack_gltf_to_glb(staged_gltf: Path, budget: Budget) -> bytes:
     return bytes(out)
 
 
-def _discover_gltf_dependencies(gltf_path: Path) -> tuple[list[tuple[Path, str]], list[tuple[str, str, str]]]:
+def _discover_gltf_dependencies(
+    gltf_path: Path,
+) -> tuple[list[tuple[Path, str]], list[tuple[str, str, str]]]:
     """Return approved local dependencies and image texture roles for a .gltf file."""
     doc = _read_strict_json(gltf_path, gltf_path.name)
     if not isinstance(doc, dict) or doc.get("asset", {}).get("version") != "2.0":
@@ -1131,8 +1242,12 @@ def _discover_gltf_dependencies(gltf_path: Path) -> tuple[list[tuple[Path, str]]
     for idx, buf in enumerate(doc.get("buffers", [])):
         uri = buf.get("uri") if isinstance(buf, dict) else None
         if not isinstance(uri, str):
-            raise DonorFileImportError(gltf_path.name, f"Buffer {idx} requires a local relative uri.")
-        dep_path, rel = _validate_relative_dep(uri, gltf_path.parent, approved_root, f"buffer {idx}")
+            raise DonorFileImportError(
+                gltf_path.name, f"Buffer {idx} requires a local relative uri."
+            )
+        dep_path, rel = _validate_relative_dep(
+            uri, gltf_path.parent, approved_root, f"buffer {idx}"
+        )
         deps.append((dep_path, rel))
 
     textures_info: list[tuple[str, str, str]] = []
@@ -1141,10 +1256,56 @@ def _discover_gltf_dependencies(gltf_path: Path) -> tuple[list[tuple[Path, str]]
             uri = img["uri"]
             if not isinstance(uri, str):
                 raise DonorFileImportError(gltf_path.name, f"Image {idx} uri must be a string.")
-            dep_path, rel = _validate_relative_dep(uri, gltf_path.parent, approved_root, f"image {idx}")
+            dep_path, rel = _validate_relative_dep(
+                uri, gltf_path.parent, approved_root, f"image {idx}"
+            )
             deps.append((dep_path, rel))
             textures_info.append((rel, "base-color", "default"))
     return deps, textures_info
+
+
+MTL_FILE_DIRECTIVES = frozenset({"bump", "norm", "disp", "decal", "refl"})
+MTL_OPTION_ARG_COUNTS: dict[str, int] = {
+    "-blendu": 1,
+    "-blendv": 1,
+    "-cc": 1,
+    "-clamp": 1,
+    "-mm": 2,
+    "-bm": 1,
+    "-boost": 1,
+    "-imfchan": 1,
+    "-type": 1,
+    "-texres": 1,
+    "-o": 3,
+    "-s": 3,
+    "-t": 3,
+}
+
+
+def _extract_mtl_map_path(rest: str, context: str) -> str:
+    """Extract the file path from an MTL texture directive after stripping known options."""
+    tokens = rest.split()
+    idx = 0
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        opt = tokens[idx].lower()
+        if opt in ("-o", "-s", "-t"):
+            idx += 1
+            consumed = 0
+            while idx < len(tokens) and consumed < 3:
+                try:
+                    float(tokens[idx])
+                except ValueError:
+                    break
+                idx += 1
+                consumed += 1
+            continue
+        arg_count = MTL_OPTION_ARG_COUNTS.get(opt)
+        if arg_count is None:
+            raise DonorFileImportError(context, f"Unsupported MTL texture option '{tokens[idx]}'.")
+        idx += 1 + arg_count
+    if idx >= len(tokens):
+        raise DonorFileImportError(context, "MTL texture directive is missing a file path.")
+    return " ".join(tokens[idx:])
 
 
 def _parse_mtl_file(
@@ -1164,12 +1325,15 @@ def _parse_mtl_file(
         if len(parts) < 2:
             continue
         keyword, rest = parts[0], parts[1].strip()
-        if keyword == "newmtl":
+        kw_lower = keyword.lower()
+        if kw_lower == "newmtl":
             current_name = rest
             if current_name not in materials and len(materials) >= 4096:
                 raise DonorFileImportError(mtl_path.name, "Material slot budget exceeded.")
-            materials.setdefault(current_name, {"name": current_name, "base_color": list(DEFAULT_PLAIN_COLOR)})
-        elif current_name is not None and keyword == "Kd":
+            materials.setdefault(
+                current_name, {"name": current_name, "base_color": list(DEFAULT_PLAIN_COLOR)}
+            )
+        elif current_name is not None and kw_lower == "kd":
             comps = rest.split()
             if len(comps) != 3:
                 raise DonorFileImportError(mtl_path.name, "Expected three diffuse colour values.")
@@ -1178,16 +1342,23 @@ def _parse_mtl_file(
             except ValueError as error:
                 raise DonorFileImportError(mtl_path.name, "Invalid diffuse colour.") from error
             if not all(math.isfinite(component) and 0 <= component <= 1 for component in rgb):
-                raise DonorFileImportError(mtl_path.name, "Diffuse colour must be finite and in [0, 1].")
+                raise DonorFileImportError(
+                    mtl_path.name, "Diffuse colour must be finite and in [0, 1]."
+                )
             materials[current_name]["base_color"] = rgb
-        elif current_name is not None and keyword in ("map_Kd", "map_Bump", "bump", "norm"):
-            tex_path_str = rest.split()[-1]
+        elif kw_lower.startswith("map_") or kw_lower in MTL_FILE_DIRECTIVES:
+            tex_path_str = _extract_mtl_map_path(rest, f"{mtl_path.name} ({keyword})")
             dep_path, rel = _validate_relative_dep(
                 tex_path_str, mtl_path.parent, approved_root, f"{mtl_path.name} ({keyword})"
             )
             deps.append((dep_path, rel))
-            role = "base-color" if keyword == "map_Kd" else "normal"
-            tex_refs.append((rel, role, current_name))
+            if kw_lower == "map_kd":
+                role = "base-color"
+            elif kw_lower in ("map_bump", "bump", "norm"):
+                role = "normal"
+            else:
+                role = "other"
+            tex_refs.append((rel, role, current_name or "unassigned"))
             if len(deps) > MAX_DEPENDENCIES:
                 raise DonorFileImportError(mtl_path.name, "Material dependency budget exceeded.")
     return materials, deps, tex_refs
@@ -1206,16 +1377,23 @@ def _discover_obj_dependencies(
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        if line.startswith("mtllib "):
-            mtl_rel = line[len("mtllib ") :].strip()
-            mtl_path, rel = _validate_relative_dep(mtl_rel, obj_path.parent, approved_root, "mtllib")
-            deps.append((mtl_path, rel))
-            parsed_mats, mtl_deps, mtl_tex = _parse_mtl_file(mtl_path, approved_root)
-            materials.update(parsed_mats)
-            deps.extend(mtl_deps)
-            tex_refs.extend(mtl_tex)
-            if len(deps) > MAX_DEPENDENCIES or len(materials) > 4096:
-                raise DonorFileImportError(obj_path.name, "OBJ dependency/material budget exceeded.")
+        parts = line.split()
+        if parts[0].lower() == "mtllib":
+            if len(parts) < 2:
+                raise DonorFileImportError(obj_path.name, "mtllib directive is missing a filename.")
+            for mtl_rel in parts[1:]:
+                mtl_path, rel = _validate_relative_dep(
+                    mtl_rel, obj_path.parent, approved_root, "mtllib"
+                )
+                deps.append((mtl_path, rel))
+                parsed_mats, mtl_deps, mtl_tex = _parse_mtl_file(mtl_path, approved_root)
+                materials.update(parsed_mats)
+                deps.extend(mtl_deps)
+                tex_refs.extend(mtl_tex)
+                if len(deps) > MAX_DEPENDENCIES or len(materials) > 4096:
+                    raise DonorFileImportError(
+                        obj_path.name, "OBJ dependency/material budget exceeded."
+                    )
     return deps, materials, tex_refs
 
 
@@ -1238,11 +1416,25 @@ def _import_obj_to_glb(
     saw_uv = False
 
     def parse_index(token: str, total: int) -> int:
-        idx = int(token)
+        try:
+            idx = int(token)
+        except ValueError as error:
+            raise DonorFileImportError(
+                staged_obj.name, f"Malformed OBJ face index: {token}"
+            ) from error
         resolved = idx - 1 if idx > 0 else total + idx
         if not (0 <= resolved < total):
             raise DonorFileImportError(staged_obj.name, f"Face index out of range: {token}")
         return resolved
+
+    def parse_floats(tokens: list[str], label: str) -> list[float]:
+        try:
+            vals = [float(tok) for tok in tokens]
+        except ValueError as error:
+            raise DonorFileImportError(staged_obj.name, f"Malformed OBJ {label} number.") from error
+        if not all(math.isfinite(v) for v in vals):
+            raise DonorFileImportError(staged_obj.name, f"Non-finite {label} in OBJ.")
+        return vals
 
     for raw_line in _text_lines(staged_obj):
         line = raw_line.strip()
@@ -1251,29 +1443,25 @@ def _import_obj_to_glb(
         parts = line.split()
         cmd = parts[0]
         if cmd == "v" and len(parts) >= 4:
-            vals = [float(parts[1]), float(parts[2]), float(parts[3])]
-            if not all(math.isfinite(v) for v in vals):
-                raise DonorFileImportError(staged_obj.name, "Non-finite vertex position in OBJ.")
+            vals = parse_floats(parts[1:4], "vertex position")
             budget.allocate(384, "OBJ positions")
             verts.append(vals)
         elif cmd == "vt" and len(parts) >= 3:
-            vals = [float(parts[1]), float(parts[2])]
-            if not all(math.isfinite(v) for v in vals):
-                raise DonorFileImportError(staged_obj.name, "Non-finite UV coordinate in OBJ.")
+            vals = parse_floats(parts[1:3], "UV coordinate")
             budget.allocate(320, "OBJ UVs")
             uvs.append(vals)
         elif cmd == "vn" and len(parts) >= 4:
-            vals = [float(parts[1]), float(parts[2]), float(parts[3])]
-            if not all(math.isfinite(v) for v in vals):
-                raise DonorFileImportError(staged_obj.name, "Non-finite normal in OBJ.")
+            vals = parse_floats(parts[1:4], "normal")
             budget.allocate(384, "OBJ normals")
             norms.append(vals)
         elif cmd in ("o", "g") and len(parts) >= 2:
-            budget.allocate(len(parts[1]) * 4 + 256, "OBJ names")
-            current_obj = parts[1]
+            name_text = line.split(None, 1)[1].strip()
+            budget.allocate(len(name_text) * 4 + 256, "OBJ names")
+            current_obj = name_text
         elif cmd == "usemtl" and len(parts) >= 2:
-            budget.allocate(len(parts[1]) * 4 + 256, "OBJ material names")
-            current_mat = parts[1]
+            mat_text = line.split(None, 1)[1].strip()
+            budget.allocate(len(mat_text) * 4 + 256, "OBJ material names")
+            current_mat = mat_text
         elif cmd == "f" and len(parts) >= 4:
             # Reserve both representations before parsing/triangulating the polygon.
             budget.corners((len(parts) - 3) * 3, staged_obj.name, "source")
@@ -1301,6 +1489,7 @@ def _import_obj_to_glb(
     meshes_by_name: dict[str, list[dict[str, Any]]] = {}
     used_mats: dict[str, dict[str, Any]] = {}
     face_counter = 0
+    any_generated_uvs = False
 
     for (obj_name, mat_name), tris in groups.items():
         if mat_name not in used_mats:
@@ -1334,6 +1523,7 @@ def _import_obj_to_glb(
         if missing_uv_in_group:
             if uv_generation == "box":
                 final_uvs: list[list[float]] | None = _box_project_uvs(positions, out_normals)
+                any_generated_uvs = True
             else:
                 final_uvs = None
         else:
@@ -1350,8 +1540,7 @@ def _import_obj_to_glb(
         )
 
     meshes_data = [
-        {"name": obj_name, "primitives": prims, "skinned": False}
-        for obj_name, prims in meshes_by_name.items()
+        {"name": obj_name, "primitives": prims} for obj_name, prims in meshes_by_name.items()
     ]
     glb_bytes = _build_glb_bytes(
         meshes_data,
@@ -1362,7 +1551,7 @@ def _import_obj_to_glb(
         "face_count": face_counter,
         "has_uvs": saw_uv or uv_generation == "box",
         "had_materials": all(material in materials for _, material in groups),
-        "generated_uvs": (not saw_uv) and uv_generation == "box",
+        "generated_uvs": any_generated_uvs,
         "object_count": len(meshes_data),
     }
 
@@ -1373,11 +1562,13 @@ def _parse_stl_triangles(
     """Reserve triangles before expansion; stream both binary and ASCII records."""
     file_bytes = stl_path.stat().st_size
     triangles = []
+
     def facet_normal(values, first, second, third):
         length = math.hypot(*values)
         if length > 0:
             return [value / length for value in values]
         return _compute_face_normal(first, second, third)
+
     with stl_path.open("rb") as stream:
         header = stream.read(84)
         triangle_count = struct.unpack_from("<I", header, 80)[0] if len(header) == 84 else 0
@@ -1392,8 +1583,10 @@ def _parse_stl_triangles(
                 values = struct.unpack("<12fH", record)
                 if not all(math.isfinite(value) for value in values[:12]):
                     raise DonorFileImportError(stl_path.name, f"Non-finite STL triangle {index}.")
-                first, second, third = [list(values[start:start + 3]) for start in (3, 6, 9)]
-                triangles.append((first, second, third, facet_normal(values[:3], first, second, third)))
+                first, second, third = [list(values[start : start + 3]) for start in (3, 6, 9)]
+                triangles.append(
+                    (first, second, third, facet_normal(values[:3], first, second, third))
+                )
             return triangles
 
     current_vertices = []
@@ -1406,16 +1599,23 @@ def _parse_stl_triangles(
         if words[:2] == ["facet", "normal"]:
             if inside_facet or len(words) != 5:
                 raise DonorFileImportError(stl_path.name, "Malformed ASCII STL facet.")
-            if not all(math.isfinite(float(value)) for value in words[2:]):
+            try:
+                parsed_normal = [float(value) for value in words[2:]]
+            except ValueError as error:
+                raise DonorFileImportError(stl_path.name, "Malformed ASCII STL normal.") from error
+            if not all(math.isfinite(value) for value in parsed_normal):
                 raise DonorFileImportError(stl_path.name, "Non-finite ASCII STL normal.")
-            current_normal = [float(value) for value in words[2:]]
+            current_normal = parsed_normal
             budget.corners(3, stl_path.name, "source")
             budget.corners(3, stl_path.name, "prepared")
             inside_facet = True
         elif words[0] == "vertex":
             if not inside_facet or len(words) != 4 or len(current_vertices) >= 3:
                 raise DonorFileImportError(stl_path.name, "Malformed ASCII STL vertex.")
-            point = [float(value) for value in words[1:]]
+            try:
+                point = [float(value) for value in words[1:]]
+            except ValueError as error:
+                raise DonorFileImportError(stl_path.name, "Malformed ASCII STL vertex.") from error
             if not all(math.isfinite(value) for value in point):
                 raise DonorFileImportError(stl_path.name, "Non-finite ASCII STL vertex.")
             current_vertices.append(point)
@@ -1423,7 +1623,9 @@ def _parse_stl_triangles(
             if not inside_facet or len(current_vertices) != 3:
                 raise DonorFileImportError(stl_path.name, "Incomplete ASCII STL facet.")
             first, second, third = current_vertices
-            triangles.append((first, second, third, facet_normal(current_normal, first, second, third)))
+            triangles.append(
+                (first, second, third, facet_normal(current_normal, first, second, third))
+            )
             current_vertices = []
             inside_facet = False
         elif words[0] not in ("solid", "endsolid", "outer", "endloop"):
@@ -1539,14 +1741,13 @@ FBX_PATH_NODE_NAMES = frozenset({"FileName", "RelativeFilename", "Media"})
 FBX_PATH_PROP_NAMES = frozenset(
     {"FileName", "RelativeFilename", "Path", "ExternalFile", "TextureFile", "Media"}
 )
+FBX_BENIGN_PROP_TOKENS = frozenset(
+    {"", "KString", "Url", "XRefUrl", "A", "A+", "U", "N", "H", "L", "C"}
+)
 FBX_FORBIDDEN_REF_NODES = frozenset({"XRef", "FileReference", "ExternalReference"})
-FBX_ASCII_DIRECT_PATH_RE = re.compile(
-    r'^\s*(FileName|RelativeFilename|Media)\s*:\s*"([^"]*)"'
-)
-FBX_ASCII_PROP_PATH_RE = re.compile(
-    r'^\s*P\s*:\s*"(FileName|RelativeFilename|Path|ExternalFile|TextureFile|Media)"\s*,'
-    r'\s*"[^"]*"\s*,\s*"[^"]*"\s*,\s*"[^"]*"\s*,\s*"([^"]*)"'
-)
+FBX_ASCII_DIRECT_PATH_RE = re.compile(r'^\s*(FileName|RelativeFilename|Media)\s*:\s*"([^"]*)"')
+FBX_ASCII_PROP_LINE_RE = re.compile(r"^\s*P\s*:")
+FBX_ASCII_QUOTED_RE = re.compile(r'"([^"]*)"')
 FBX_ASCII_FORBIDDEN_RE = re.compile(r"^\s*(XRef|FileReference|ExternalReference)\s*:")
 
 
@@ -1586,7 +1787,9 @@ def _extract_fbx_binary_paths(data: bytes, context: str) -> list[tuple[str, str]
         keep_values = node_name in FBX_PATH_NODE_NAMES or node_name == "P"
         for _ in range(num_props):
             if pos >= prop_end:
-                raise DonorFileImportError(context, f"Truncated property in FBX node '{node_name}'.")
+                raise DonorFileImportError(
+                    context, f"Truncated property in FBX node '{node_name}'."
+                )
             code = data[pos]
             pos += 1
             if code in FBX_SCALAR_SIZES:
@@ -1611,7 +1814,8 @@ def _extract_fbx_binary_paths(data: bytes, context: str) -> list[tuple[str, str]
                 if encoding not in (0, 1):
                     raise DonorFileImportError(
                         context,
-                        f"Unsupported FBX array compression encoding ({encoding}) in '{node_name}'.",
+                        f"Unsupported FBX array compression encoding ({encoding}) "
+                        f"in '{node_name}'.",
                     )
                 if encoding == 0 and comp_len != arr_len * FBX_ARRAY_SIZES[code]:
                     raise DonorFileImportError(
@@ -1656,7 +1860,9 @@ def _extract_fbx_binary_paths(data: bytes, context: str) -> list[tuple[str, str]
     def walk_nodes(start: int, limit: int, depth: int) -> None:
         nonlocal node_count
         if depth > MAX_FBX_DEPTH:
-            raise DonorFileImportError(context, f"FBX node nesting exceeds limit ({MAX_FBX_DEPTH}).")
+            raise DonorFileImportError(
+                context, f"FBX node nesting exceeds limit ({MAX_FBX_DEPTH})."
+            )
         pos = start
         while pos < limit:
             if pos + hdr_size > limit:
@@ -1684,16 +1890,21 @@ def _extract_fbx_binary_paths(data: bytes, context: str) -> list[tuple[str, str]
                 for pcode, pval in props:
                     if pcode == ord("S") and isinstance(pval, str) and pval.strip():
                         extracted.append((node_name, pval))
-            elif node_name == "P" and len(props) >= 5:
+            elif node_name == "P" and len(props) >= 2:
                 pname = props[0][1]
-                pval = props[4][1]
-                if (
-                    isinstance(pname, str)
-                    and pname in FBX_PATH_PROP_NAMES
-                    and isinstance(pval, str)
-                    and pval.strip()
-                ):
-                    extracted.append((f"P:{pname}", pval))
+                is_path_prop = isinstance(pname, str) and pname in FBX_PATH_PROP_NAMES
+                for prop_idx, (pcode, pval) in enumerate(props[1:], start=1):
+                    if pcode != ord("S") or not isinstance(pval, str):
+                        continue
+                    stripped = pval.strip()
+                    if not stripped:
+                        continue
+                    if is_path_prop and (prop_idx >= 4 or stripped not in FBX_BENIGN_PROP_TOKENS):
+                        extracted.append((f"P:{pname}", pval))
+                    elif FBX_UNSAFE_URI_RE.match(stripped):
+                        raise DonorFileImportError(
+                            context, f"Absolute or network FBX property value refused: {pval}"
+                        )
 
             if prop_end < end_offset:
                 if end_offset - prop_end < sentinel_size:
@@ -1702,7 +1913,9 @@ def _extract_fbx_binary_paths(data: bytes, context: str) -> list[tuple[str, str]
                     )
                 walk_nodes(prop_end, end_offset, depth + 1)
             pos = end_offset
-        raise DonorFileImportError(context, "Truncated binary FBX: missing terminating null record.")
+        raise DonorFileImportError(
+            context, "Truncated binary FBX: missing terminating null record."
+        )
 
     walk_nodes(27, total_len, 0)
     return extracted
@@ -1720,9 +1933,7 @@ def _extract_fbx_ascii_paths(data: bytes, context: str) -> list[tuple[str, str]]
         ) from error
 
     if "FBXHeaderExtension:" not in text[:8192] and not text.lstrip().startswith("; FBX"):
-        raise DonorFileImportError(
-            context, "Unrecognized FBX header or unsupported compression."
-        )
+        raise DonorFileImportError(context, "Unrecognized FBX header or unsupported compression.")
 
     extracted: list[tuple[str, str]] = []
     lines = io.StringIO(text)
@@ -1744,11 +1955,21 @@ def _extract_fbx_ascii_paths(data: bytes, context: str) -> list[tuple[str, str]]
             if value.strip():
                 extracted.append((field_name, value))
             continue
-        prop_match = FBX_ASCII_PROP_PATH_RE.match(raw_line)
-        if prop_match is not None:
-            prop_name, value = prop_match.group(1), prop_match.group(2)
-            if value.strip():
-                extracted.append((f"P:{prop_name}", value))
+        if FBX_ASCII_PROP_LINE_RE.match(raw_line):
+            quoted = FBX_ASCII_QUOTED_RE.findall(raw_line)
+            if len(quoted) >= 2:
+                prop_name = quoted[0]
+                is_path_prop = prop_name in FBX_PATH_PROP_NAMES
+                for q_idx, q_val in enumerate(quoted[1:], start=1):
+                    stripped = q_val.strip()
+                    if not stripped:
+                        continue
+                    if is_path_prop and (q_idx >= 4 or stripped not in FBX_BENIGN_PROP_TOKENS):
+                        extracted.append((f"P:{prop_name}", q_val))
+                    elif FBX_UNSAFE_URI_RE.match(stripped):
+                        raise DonorFileImportError(
+                            context, f"Absolute or network FBX property value refused: {q_val}"
+                        )
     return extracted
 
 
@@ -1757,11 +1978,11 @@ def _discover_fbx_dependencies(
 ) -> tuple[list[tuple[Path, str]], list[tuple[str, str, str]]]:
     """Statically validate an FBX file and discover approved relative sidecars before Blender."""
     context = fbx_path.name
-    if fbx_path.stat().st_size > 128 * 1024 * 1024:
-        raise DonorFileImportError(context, "FBX exceeds the 128 MiB static scan byte budget.")
     size = fbx_path.stat().st_size
-    if size == 0 or size > MAX_SOURCE_FILE_BYTES:
-        raise DonorFileImportError(context, "FBX file is empty or exceeds 512 MiB limit.")
+    if size == 0:
+        raise DonorFileImportError(context, "FBX file is empty.")
+    if size > 128 * 1024 * 1024:
+        raise DonorFileImportError(context, "FBX exceeds the 128 MiB static scan byte budget.")
     raw = fbx_path.read_bytes()
 
     if raw.startswith(FBX_BINARY_MAGIC):
@@ -1828,14 +2049,12 @@ def import_donor_file(
         raise DonorFileImportError(
             "blender",
             "Blender 5.2.2 is required for this format or UV option. "
-            "Configure it in File > Set BlenderÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦",
+            "Configure it in File > Set Blender…",
         )
 
     # Effective settings for STL (explicit defaults recorded in import_settings).
     effective_color = validated_color if validated_color is not None else list(DEFAULT_PLAIN_COLOR)
-    effective_uv = validated_uv if validated_uv is not None else (
-        "box" if ext == ".stl" else None
-    )
+    effective_uv = validated_uv if validated_uv is not None else ("box" if ext == ".stl" else None)
     settings_canonical = json.dumps(
         {"plain_color": effective_color, "uv_generation": effective_uv},
         separators=(",", ":"),
@@ -1844,12 +2063,18 @@ def import_donor_file(
     )
     settings_sha256 = _sha256_bytes(settings_canonical.encode("utf-8"))
 
+    # Record primary source hash before discovery so staging detects edits between
+    # dependency scanning and staging copy (TOCTOU).
+    src_hash_before = _sha256_file(src)
+
     # Discover approved local dependencies BEFORE creating any staging directory
     # or spawning Blender (all static security scans fail closed first).
     deps: list[tuple[Path, str]] = [(src, src.name)]
     obj_materials: dict[str, dict[str, Any]] = {}
     texture_refs: list[tuple[str, str, str]] = []
-    if ext == ".gltf":
+    if ext == ".glb":
+        _validate_glb_before_staging(src)
+    elif ext == ".gltf":
         deps, texture_refs = _discover_gltf_dependencies(src)
     elif ext == ".obj":
         deps, obj_materials, texture_refs = _discover_obj_dependencies(src)
@@ -1876,19 +2101,24 @@ def import_donor_file(
         stage_publish.mkdir()
 
         inputs_manifest = _stage_files_with_toctou_check(
-            deps, stage_source, after_stage_hook=after_stage_hook
+            deps,
+            stage_source,
+            expected_hashes={src.name: src_hash_before},
+            after_stage_hook=after_stage_hook,
         )
         _copy_verified_inputs_to_publish(inputs_manifest, stage_source, stage_publish)
         staged_main = stage_source / src.name
-        if ext == ".blend":
+        if ext == ".glb":
+            _validate_glb_before_staging(staged_main)
+        elif ext == ".blend":
             try:
                 scan_blend_dependencies(staged_main)
             except BlendScanError as error:
                 raise DonorFileImportError(error.context, error.detail) from error
         elif ext == ".fbx":
-            _discover_fbx_dependencies(staged_main)
+            _, texture_refs = _discover_fbx_dependencies(staged_main)
         elif ext == ".gltf":
-            _discover_gltf_dependencies(staged_main)
+            _, texture_refs = _discover_gltf_dependencies(staged_main)
         elif ext == ".obj":
             _, obj_materials, texture_refs = _discover_obj_dependencies(staged_main)
 
@@ -1905,10 +2135,18 @@ def import_donor_file(
         ]
         for module_name in ("donor_blend_scan", "donor_blender_import"):
             module_path = Path(__file__).with_name(module_name + ".py")
-            tools.append({"name": module_name, "version": "1.0.0", "sha256": _sha256_file(module_path)})
+            tools.append(
+                {"name": module_name, "version": "1.0.0", "sha256": _sha256_file(module_path)}
+            )
         for module_name in ("glb", "data"):
             module_path = Path(__file__).parent / "mech_model_converter" / (module_name + ".py")
-            tools.append({"name": "mech_model_" + module_name, "version": "1.0.0", "sha256": _sha256_file(module_path)})
+            tools.append(
+                {
+                    "name": "mech_model_" + module_name,
+                    "version": "1.0.0",
+                    "sha256": _sha256_file(module_path),
+                }
+            )
         basis: dict[str, Any] = {
             "forward": "+X",
             "up": "+Z",
@@ -1935,9 +2173,23 @@ def import_donor_file(
 
             shutil.copyfile(staging_root / "exterior.glb", exterior_path)
             basis, glb_skeleton, glb_sockets, glb_summary = _extract_glb_metadata_and_skeleton(
-                exterior_path, run_id, budget, plain_color=effective_color, uv_generation=effective_uv
+                exterior_path,
+                run_id,
+                budget,
+                plain_color=effective_color,
+                uv_generation=effective_uv,
             )
-            basis["units"] = float(blender_meta.get("units", 1.0))
+            raw_units = blender_meta.get("units", 1.0)
+            if (
+                type(raw_units) not in (int, float)
+                or not math.isfinite(float(raw_units))
+                or not (0.0 < float(raw_units) <= MAX_SCHEMA_MAGNITUDE)
+            ):
+                raise DonorFileImportError(
+                    "basis",
+                    f"Blender scene units must be finite and in (0, {MAX_SCHEMA_MAGNITUDE:g}].",
+                )
+            basis["units"] = float(raw_units)
             skeleton_doc = glb_skeleton
             sockets = glb_sockets
             tools.append(
@@ -1949,15 +2201,26 @@ def import_donor_file(
             )
             if skeleton_doc is None:
                 omissions["no_skeleton"] = {
-                    "reason": "Source scene has no armature rig; assign rigid parts or face/island pivots during fit.",
+                    "reason": (
+                        "Source scene has no armature rig; "
+                        "assign rigid parts or face/island pivots during fit."
+                    ),
                     "context": src.name,
                 }
-            if blender_meta.get("has_uvs") is False or not glb_summary["has_uvs"] or glb_summary["missing_uvs"]:
+            if not glb_summary["has_uvs"] or glb_summary["missing_uvs"]:
                 omissions["no_uvs"] = {
                     "reason": "Imported Blender scene has missing UV coordinates.",
                     "context": src.name,
                 }
-            if blender_meta.get("had_source_materials") is False or not glb_summary["has_materials"]:
+            if blender_meta.get("generated_uvs"):
+                omissions["generated_uvs"] = {
+                    "reason": "Missing source UVs were generated with Blender Smart UV Project.",
+                    "context": src.name,
+                }
+            if (
+                blender_meta.get("had_source_materials") is False
+                or not glb_summary["has_materials"]
+            ):
                 omissions["no_materials"] = {
                     "reason": "Imported Blender scene had no source materials.",
                     "context": src.name,
@@ -1968,17 +2231,25 @@ def import_donor_file(
                 or ext == ".stl"
             ):
                 omissions["unreliable_units"] = {
-                    "reason": "Source scene did not declare reliable physical units; assumed scale 1.0.",
+                    "reason": (
+                        "Source scene did not declare reliable physical units; assumed scale 1.0."
+                    ),
                     "context": src.name,
                 }
         elif ext == ".glb":
             shutil.copyfile(staged_main, exterior_path)
             basis, skeleton_doc, sockets, glb_summary = _extract_glb_metadata_and_skeleton(
-                exterior_path, run_id, budget, plain_color=effective_color, uv_generation=effective_uv
+                exterior_path,
+                run_id,
+                budget,
+                plain_color=effective_color,
+                uv_generation=effective_uv,
             )
             if skeleton_doc is None:
                 omissions["no_skeleton"] = {
-                    "reason": "Rigid GLB has no skin/skeleton; ready for rigid part mapping during fit.",
+                    "reason": (
+                        "Rigid GLB has no skin/skeleton; ready for rigid part mapping during fit."
+                    ),
                     "context": src.name,
                 }
             if not glb_summary["has_uvs"] or glb_summary["missing_uvs"]:
@@ -1995,11 +2266,17 @@ def import_donor_file(
             glb_bytes = _pack_gltf_to_glb(staged_main, budget)
             exterior_path.write_bytes(glb_bytes)
             basis, skeleton_doc, sockets, glb_summary = _extract_glb_metadata_and_skeleton(
-                exterior_path, run_id, budget, plain_color=effective_color, uv_generation=effective_uv
+                exterior_path,
+                run_id,
+                budget,
+                plain_color=effective_color,
+                uv_generation=effective_uv,
             )
             if skeleton_doc is None:
                 omissions["no_skeleton"] = {
-                    "reason": "Rigid glTF has no skin/skeleton; ready for rigid part mapping during fit.",
+                    "reason": (
+                        "Rigid glTF has no skin/skeleton; ready for rigid part mapping during fit."
+                    ),
                     "context": src.name,
                 }
             if not glb_summary["has_uvs"] or glb_summary["missing_uvs"]:
@@ -2018,7 +2295,10 @@ def import_donor_file(
             )
             exterior_path.write_bytes(glb_bytes)
             omissions["no_skeleton"] = {
-                "reason": "OBJ files carry no skeleton; ready for rigid part or face/island assignment during fit.",
+                "reason": (
+                    "OBJ files carry no skeleton; "
+                    "ready for rigid part or face/island assignment during fit."
+                ),
                 "context": src.name,
             }
             if not obj_meta["had_materials"]:
@@ -2029,6 +2309,11 @@ def import_donor_file(
             if not obj_meta["has_uvs"]:
                 omissions["no_uvs"] = {
                     "reason": "OBJ had no UV coordinates and UV generation was disabled.",
+                    "context": src.name,
+                }
+            if obj_meta["generated_uvs"]:
+                omissions["generated_uvs"] = {
+                    "reason": "Missing source UVs were generated with box projection.",
                     "context": src.name,
                 }
         elif ext == ".stl":
@@ -2042,7 +2327,8 @@ def import_donor_file(
             omissions["no_skeleton"] = {
                 "reason": (
                     f"STL has no skeleton ({stl_meta['island_count']} connected island(s), "
-                    f"{stl_meta['face_count']} face(s)); route to explicit face/island/pivot assignment."
+                    f"{stl_meta['face_count']} face(s)); "
+                    "route to explicit face/island/pivot assignment."
                 ),
                 "context": src.name,
             }
@@ -2059,20 +2345,50 @@ def import_donor_file(
                     "reason": "STL has no UV coordinates and UV generation was disabled.",
                     "context": src.name,
                 }
+            else:
+                omissions["generated_uvs"] = {
+                    "reason": "Missing source UVs were generated with box projection.",
+                    "context": src.name,
+                }
 
         if glb_summary is None:
             _, _, _, glb_summary = _extract_glb_metadata_and_skeleton(exterior_path, run_id, budget)
         preparation = glb_summary["preparation"]
         if glb_summary["missing_uvs"]:
-            omissions.setdefault("no_uvs", {"reason": "At least one mesh or material batch has no UV coordinates.", "context": src.name})
+            omissions.setdefault(
+                "no_uvs",
+                {
+                    "reason": "At least one mesh or material batch has no UV coordinates.",
+                    "context": src.name,
+                },
+            )
         if preparation["generated_uvs"]:
-            omissions["generated_uvs"] = {"reason": "Missing source UVs were generated with box projection.", "context": src.name}
+            omissions["generated_uvs"] = {
+                "reason": "Missing source UVs were generated with box projection.",
+                "context": src.name,
+            }
         if preparation["missing_materials"]:
-            omissions.setdefault("no_materials", {"reason": "Source material slots were absent; use the saved plain-colour fallback.", "context": src.name})
+            omissions.setdefault(
+                "no_materials",
+                {
+                    "reason": (
+                        "Source material slots were absent; use the saved plain-colour fallback."
+                    ),
+                    "context": src.name,
+                },
+            )
         if preparation["missing_normals"]:
-            omissions["no_normals"] = {"reason": "Source normals were absent; the preview uses geometric face normals.", "context": src.name}
+            omissions["no_normals"] = {
+                "reason": "Source normals were absent; the preview uses geometric face normals.",
+                "context": src.name,
+            }
         if ext == ".obj":
-            omissions["unreliable_units"] = {"reason": "OBJ has no declared physical units or axis basis; assumed +Z up, scale 1.0.", "context": src.name}
+            omissions["unreliable_units"] = {
+                "reason": (
+                    "OBJ has no declared physical units or axis basis; assumed +Z up, scale 1.0."
+                ),
+                "context": src.name,
+            }
         preview_entry = _write_preview(stage_publish / "preview.json", glb_summary["scene"], budget)
 
         # Copy approved local textures into publish/textures/ preserving approved
@@ -2106,7 +2422,7 @@ def import_donor_file(
                     "material": _sanitize_stable_id(mat_name, prefix="mat"),
                 }
 
-        embedded = _embedded_textures(exterior_path, stage_publish, budget)
+        embedded = _embedded_textures(glb_summary["reader"], stage_publish)
         if ext == ".gltf":
             # The neutral GLB owns these images; its inventory has the exact material roles.
             textures_manifest = embedded
@@ -2118,7 +2434,9 @@ def import_donor_file(
         skeleton_entry: dict[str, Any] | None = None
         if skeleton_doc is not None:
             skeleton_path = stage_publish / "skeleton.json"
-            skeleton_bytes = json.dumps(skeleton_doc, indent=2, allow_nan=False).encode("utf-8") + b"\n"
+            skeleton_bytes = (
+                json.dumps(skeleton_doc, indent=2, allow_nan=False).encode("utf-8") + b"\n"
+            )
             skeleton_path.write_bytes(skeleton_bytes)
             skeleton_entry = {
                 "path": "skeleton.json",

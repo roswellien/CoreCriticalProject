@@ -14,6 +14,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from donor_blend_scan import BlendScanError, require_ordinary_local_file
 from donor_file_import import DonorFileImportError, import_donor_file
 from mech_model_converter.data import ConversionError, fields, number, unique_pairs
 
@@ -61,9 +62,10 @@ def _is_absolute_local_path_text(value: str) -> bool:
 
 def load_donor_import_request(request_path: Path) -> dict[str, Any]:
     """Read and strictly validate a `donor-import-request-v1` JSON file."""
-    path = Path(request_path)
-    if not path.is_file():
-        raise DonorFileImportError("donor-import", f"Request file not found: {path.name}")
+    try:
+        path = require_ordinary_local_file(Path(request_path), "donor-import")
+    except BlendScanError as error:
+        raise DonorFileImportError("donor-import", error.detail) from error
     if path.stat().st_size > REQUEST_MAX_BYTES:
         raise DonorFileImportError("donor-import", "Request JSON exceeds 1 MiB limit.")
     try:

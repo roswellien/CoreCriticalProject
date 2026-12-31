@@ -401,6 +401,10 @@ class Glb:
                         vertex_normal = [ab[1]*ac[2] - ab[2]*ac[1],
                                          ab[2]*ac[0] - ab[0]*ac[2],
                                          ab[0]*ac[1] - ab[1]*ac[0]]
+                        if determinant < 0:
+                            # Indices were flipped for negative-determinant mirroring, and
+                            # normal() applies the inverse-transpose (which already reflects).
+                            vertex_normal = [-c for c in vertex_normal]
                     # glTF images start at the top; native/Blender UVs start below.
                     uv[1] = 1 - uv[1]
                     vertices.append(
