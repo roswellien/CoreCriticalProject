@@ -1177,254 +1177,254 @@ struct Context {
 };
 
 void load_stock_worlds(Context &c) {
-            StockReadScope stock_scope(c.stocks);
-            for (const auto &stock : c.stocks) {
-                const auto resolved_stock = zutl::any_case(stock, "");
-                require(!resolved_stock.empty() && fs::is_directory(fs::u8path(resolved_stock)),
-                        "stock root missing or not a directory: " + stock);
-                const auto folder = zutl::any_case(resolved_stock, "zbd");
-                require(!folder.empty(), "stock zbd folder missing");
-                size_t worlds = 0;
-                for (const auto &entry : fs::directory_iterator(fs::u8path(folder))) {
-                    c.deadline();
-                    require(++worlds <= 256, "stock world count limit");
-                    if (!entry.is_directory())
-                        continue;
-                    const auto bank = zutl::any_case(entry.path().u8string(), "anim.zbd");
-                    if (bank.empty())
-                        continue;
-                    const auto world = content_io::lower(entry.path().filename().string());
-                    if (!c.stock_effects.count(world)) {
-                        zcls::ZbdReadContext proof(zcls::ZbdReadMode::StrictExport);
-                        std::unique_ptr<StrictWorldLease> isolated;
-                        if (c.collecting) isolated = std::make_unique<StrictWorldLease>();
-                        auto &defs = c.stock_effects[world];
-                        const auto logical = fs::u8path(bank)
-                                                 .lexically_relative(fs::u8path(resolved_stock))
-                                                 .generic_u8string();
-                        const auto bytes =
-                            read(fs::u8path(resolved_stock), logical, 64 * 1024 * 1024);
-                        require(bytes.size() <= 128ull * 1024 * 1024 - c.stock_animation_bytes,
-                                "stock animation collection exceeds 128 MiB");
-                        c.stock_animation_bytes += bytes.size();
-                        std::vector<anim_defs::DefSpan> spans;
-                        require(
-                            anim_defs::def_spans(reinterpret_cast<const uint8_t *>(bytes.data()),
-                                                 bytes.size(), &spans),
-                            world + ": invalid native animation bank");
-                        if (c.collecting) {
-                            const auto logical_world = "zbd/" + world + "/gamez.zbd";
-                            const auto file = stock_file(logical_world.c_str());
-                            require(!file.empty(), world + ": missing stock world nodes");
-                            c.world_evidence[world] = digest_file(fs::u8path(file), logical_world);
-                            require(c.world_evidence[world].at("bytes").get<uint64_t>() <= 512ull * 1024 * 1024,
-                                    world + ": stock world byte limit");
-                            proof.expected = {logical_world,
-                                              c.world_evidence[world].at("sha256").get<std::string>(),
-                                              c.world_evidence[world].at("bytes").get<uint64_t>(), {}};
-                        }
-                        require(zcls::read_zbd(("zbd/" + world + "/gamez.zbd").c_str(),
-                                              c.collecting ? &proof : nullptr) == 0,
-                                world + ": native world node read failed");
-                        for (size_t i = 1; i < spans.size(); ++i) {
-                            const auto &span = spans[i];
-                            const auto name =
-                                bytes.substr(span.at, bytes.find('\0', span.at) - span.at);
-                            c.stock_effect_names.insert(content_io::lower(name));
-                            std::vector<uint8_t> def(bytes.begin() + span.at,
-                                                     bytes.begin() + span.at + span.size);
-                            std::string missing;
-                            if (anim_defs::def_nodes_found(def, &missing))
-                                defs.emplace(name, std::move(def));
-                            else
-                                c.stock_missing_nodes[world + "/" + name] = missing;
-                        }
-                        for (int i = 0; i < zcls::nodes().capacity; ++i)
-                            if (const auto *node = zcls::node_at(i);
-                                node && (node->link & zcls::kNodeLive))
-                                c.stock_nodes[world].insert(node->name());
-                        for (const char *stub : {"lleg_stub01.flt", "rleg_stub01.flt",
-                                                 "larm_stub01.flt", "rarm_stub01.flt"})
-                            require(zcls::list_find_by_name(zcls::kAllNodes, stub),
-                                    world + ": missing stock stub node " + stub);
-                        if (!c.collecting) {
-                            zcls::classes_reset();
-                            zmod::reset_pool();
-                        }
-                    }
+    StockReadScope stock_scope(c.stocks);
+    for (const auto &stock : c.stocks) {
+        const auto resolved_stock = zutl::any_case(stock, "");
+        require(!resolved_stock.empty() && fs::is_directory(fs::u8path(resolved_stock)),
+                "stock root missing or not a directory: " + stock);
+        const auto folder = zutl::any_case(resolved_stock, "zbd");
+        require(!folder.empty(), "stock zbd folder missing");
+        size_t worlds = 0;
+        for (const auto &entry : fs::directory_iterator(fs::u8path(folder))) {
+            c.deadline();
+            require(++worlds <= 256, "stock world count limit");
+            if (!entry.is_directory())
+                continue;
+            const auto bank = zutl::any_case(entry.path().u8string(), "anim.zbd");
+            if (bank.empty())
+                continue;
+            const auto world = content_io::lower(entry.path().filename().string());
+            if (!c.stock_effects.count(world)) {
+                zcls::ZbdReadContext proof(zcls::ZbdReadMode::StrictExport);
+                std::unique_ptr<StrictWorldLease> isolated;
+                if (c.collecting) isolated = std::make_unique<StrictWorldLease>();
+                auto &defs = c.stock_effects[world];
+                const auto logical = fs::u8path(bank)
+                                         .lexically_relative(fs::u8path(resolved_stock))
+                                         .generic_u8string();
+                const auto bytes =
+                    read(fs::u8path(resolved_stock), logical, 64 * 1024 * 1024);
+                require(bytes.size() <= 128ull * 1024 * 1024 - c.stock_animation_bytes,
+                        "stock animation collection exceeds 128 MiB");
+                c.stock_animation_bytes += bytes.size();
+                std::vector<anim_defs::DefSpan> spans;
+                require(
+                    anim_defs::def_spans(reinterpret_cast<const uint8_t *>(bytes.data()),
+                                         bytes.size(), &spans),
+                    world + ": invalid native animation bank");
+                if (c.collecting) {
+                    const auto logical_world = "zbd/" + world + "/gamez.zbd";
+                    const auto file = stock_file(logical_world.c_str());
+                    require(!file.empty(), world + ": missing stock world nodes");
+                    c.world_evidence[world] = digest_file(fs::u8path(file), logical_world);
+                    require(c.world_evidence[world].at("bytes").get<uint64_t>() <= 512ull * 1024 * 1024,
+                            world + ": stock world byte limit");
+                    proof.expected = {logical_world,
+                                      c.world_evidence[world].at("sha256").get<std::string>(),
+                                      c.world_evidence[world].at("bytes").get<uint64_t>(), {}};
+                }
+                require(zcls::read_zbd(("zbd/" + world + "/gamez.zbd").c_str(),
+                                      c.collecting ? &proof : nullptr) == 0,
+                        world + ": native world node read failed");
+                for (size_t i = 1; i < spans.size(); ++i) {
+                    const auto &span = spans[i];
+                    const auto name =
+                        bytes.substr(span.at, bytes.find('\0', span.at) - span.at);
+                    c.stock_effect_names.insert(content_io::lower(name));
+                    std::vector<uint8_t> def(bytes.begin() + span.at,
+                                             bytes.begin() + span.at + span.size);
+                    std::string missing;
+                    if (anim_defs::def_nodes_found(def, &missing))
+                        defs.emplace(name, std::move(def));
+                    else
+                        c.stock_missing_nodes[world + "/" + name] = missing;
+                }
+                for (int i = 0; i < zcls::nodes().capacity; ++i)
+                    if (const auto *node = zcls::node_at(i);
+                        node && (node->link & zcls::kNodeLive))
+                        c.stock_nodes[world].insert(node->name());
+                for (const char *stub : {"lleg_stub01.flt", "rleg_stub01.flt",
+                                         "larm_stub01.flt", "rarm_stub01.flt"})
+                    require(zcls::list_find_by_name(zcls::kAllNodes, stub),
+                            world + ": missing stock stub node " + stub);
+                if (!c.collecting) {
+                    zcls::classes_reset();
+                    zmod::reset_pool();
                 }
             }
+        }
+    }
 
 }
 
 void load_own_effects(Context &c) {
-        std::string why;
-        const auto anim_folder = c.root / "zbd/anim";
-        if (fs::is_directory(anim_folder))
-            for (const auto &entry : fs::directory_iterator(anim_folder)) {
-                const auto name = entry.path().filename().string();
-                if (name.size() >= 9 && name.substr(name.size() - 9) == ".flt.json") {
-                    require(name.rfind(c.model_name + "_", 0) == 0,
-                            "complete source cannot replace a stock/global effect node: " + name);
-                    const auto node_text = read(c.root, "zbd/anim/" + name);
-                    const auto node_doc = document(node_text);
-                    if (c.collecting)
-                        for (size_t i = 0; i < node_doc.at("nodes").size(); ++i) {
-                            const auto &node = node_doc.at("nodes").at(i);
-                            const auto node_name = i == 0 ? name.substr(0, name.size() - 5)
-                                                         : node.at("name").get<std::string>();
-                            require(node_name.rfind(c.model_name + "_", 0) == 0,
-                                    "own effect node conflicts with stock/global namespace: " + node_name);
-                            require(c.own_node_evidence.emplace(node_name,
-                                digest_bytes("payload/mod/zbd/anim/" + name, node_text.data(), node_text.size())).second,
-                                "duplicate own effect node name: " + node_name);
-                        }
-                    for (const auto &mat : node_doc.at("materials"))
-                        if (mat.contains("Textured"))
-                            require(c.own_image(mat.at("Textured").at("texture_name")),
-                                    "effect node texture missing from payload");
-                    reader_result(anim_defs::node_file_reads(entry.path().u8string(), &why),
-                                  "effect node: ", why);
-                    auto *node = anim_defs::load_node_file(entry.path().u8string(), &why);
-                    require(node != nullptr, "effect node: " + why);
-                    zcls::node_set_name(node, name.substr(0, name.size() - 5).c_str());
-                }
-            }
-        if (fs::is_directory(anim_folder))
-            for (const auto &entry : fs::directory_iterator(anim_folder)) {
-                const auto name = entry.path().filename().string();
-                if (entry.path().extension() != ".json" ||
-                    name.find(".flt.json") != std::string::npos || name.rfind("si-script-", 0) == 0)
-                    continue;
-                std::vector<uint8_t> bytes;
-                std::string key;
-                const auto text = read(c.root, "zbd/anim/" + name);
-                const auto doc = document(text);
-                const auto effect_name = doc.at("anim_name").get<std::string>();
+    std::string why;
+    const auto anim_folder = c.root / "zbd/anim";
+    if (fs::is_directory(anim_folder))
+        for (const auto &entry : fs::directory_iterator(anim_folder)) {
+            const auto name = entry.path().filename().string();
+            if (name.size() >= 9 && name.substr(name.size() - 9) == ".flt.json") {
+                require(name.rfind(c.model_name + "_", 0) == 0,
+                        "complete source cannot replace a stock/global effect node: " + name);
+                const auto node_text = read(c.root, "zbd/anim/" + name);
+                const auto node_doc = document(node_text);
                 if (c.collecting)
-                    c.own_effect_evidence[effect_name] = digest_bytes("payload/mod/zbd/anim/" + name, text.data(), text.size());
-                require(c.model_resource(effect_name) &&
-                            !c.stock_effect_names.count(content_io::lower(effect_name)),
-                        "complete source cannot replace a stock/global effect");
-                require(doc.at("sequences").is_array() && !doc.at("sequences").empty(),
-                        "required authored effects must have executable sequences");
-                bool events = false;
-                for (const auto &sequence : doc.at("sequences"))
-                    events |= sequence.at("events").is_array() && !sequence.at("events").empty();
-                require(events, "required authored effect cannot be an empty replacement");
-                for (const char *unsupported : {"puffers", "dynamic_sounds", "effects"})
-                    require(doc.at(unsupported).is_null() || doc.at(unsupported).empty(),
-                            std::string("complete v1 cannot validate authored ") + unsupported +
-                                "; use self-contained nodes or explicit stock effect shares");
-                c.effect_documents.push_back(doc);
-                const auto file = [&](const std::string &path) {
-                    return read(c.root, "zbd/anim/" + path);
-                };
-                reader_result(zeff::anim_def_from_json(text, file, &bytes, &key, &why),
-                              "effect " + name + ": ", why);
-                reader_result(anim_defs::def_nodes_found(bytes, &why),
-                              "effect " + name + " missing node: ", why);
-                require(
-                    c.effects.emplace(reinterpret_cast<const char *>(bytes.data()), bytes).second,
-                    "duplicate effect name");
+                    for (size_t i = 0; i < node_doc.at("nodes").size(); ++i) {
+                        const auto &node = node_doc.at("nodes").at(i);
+                        const auto node_name = i == 0 ? name.substr(0, name.size() - 5)
+                                                     : node.at("name").get<std::string>();
+                        require(node_name.rfind(c.model_name + "_", 0) == 0,
+                                "own effect node conflicts with stock/global namespace: " + node_name);
+                        require(c.own_node_evidence.emplace(node_name,
+                            digest_bytes("payload/mod/zbd/anim/" + name, node_text.data(), node_text.size())).second,
+                            "duplicate own effect node name: " + node_name);
+                    }
+                for (const auto &mat : node_doc.at("materials"))
+                    if (mat.contains("Textured"))
+                        require(c.own_image(mat.at("Textured").at("texture_name")),
+                                "effect node texture missing from payload");
+                reader_result(anim_defs::node_file_reads(entry.path().u8string(), &why),
+                              "effect node: ", why);
+                auto *node = anim_defs::load_node_file(entry.path().u8string(), &why);
+                require(node != nullptr, "effect node: " + why);
+                zcls::node_set_name(node, name.substr(0, name.size() - 5).c_str());
             }
-        require(!c.stock_effects.empty(), "no admitted stock worlds");
+        }
+    if (fs::is_directory(anim_folder))
+        for (const auto &entry : fs::directory_iterator(anim_folder)) {
+            const auto name = entry.path().filename().string();
+            if (entry.path().extension() != ".json" ||
+                name.find(".flt.json") != std::string::npos || name.rfind("si-script-", 0) == 0)
+                continue;
+            std::vector<uint8_t> bytes;
+            std::string key;
+            const auto text = read(c.root, "zbd/anim/" + name);
+            const auto doc = document(text);
+            const auto effect_name = doc.at("anim_name").get<std::string>();
+            if (c.collecting)
+                c.own_effect_evidence[effect_name] = digest_bytes("payload/mod/zbd/anim/" + name, text.data(), text.size());
+            require(c.model_resource(effect_name) &&
+                        !c.stock_effect_names.count(content_io::lower(effect_name)),
+                    "complete source cannot replace a stock/global effect");
+            require(doc.at("sequences").is_array() && !doc.at("sequences").empty(),
+                    "required authored effects must have executable sequences");
+            bool events = false;
+            for (const auto &sequence : doc.at("sequences"))
+                events |= sequence.at("events").is_array() && !sequence.at("events").empty();
+            require(events, "required authored effect cannot be an empty replacement");
+            for (const char *unsupported : {"puffers", "dynamic_sounds", "effects"})
+                require(doc.at(unsupported).is_null() || doc.at(unsupported).empty(),
+                        std::string("complete v1 cannot validate authored ") + unsupported +
+                            "; use self-contained nodes or explicit stock effect shares");
+            c.effect_documents.push_back(doc);
+            const auto file = [&](const std::string &path) {
+                return read(c.root, "zbd/anim/" + path);
+            };
+            reader_result(zeff::anim_def_from_json(text, file, &bytes, &key, &why),
+                          "effect " + name + ": ", why);
+            reader_result(anim_defs::def_nodes_found(bytes, &why),
+                          "effect " + name + " missing node: ", why);
+            require(
+                c.effects.emplace(reinterpret_cast<const char *>(bytes.data()), bytes).second,
+                "duplicate effect name");
+        }
+    require(!c.stock_effects.empty(), "no admitted stock worlds");
 }
 
 void traverse_own_effects(Context &c) {
-        std::map<std::string, std::vector<std::string>> effect_refs;
-        for (const auto &doc : c.effect_documents) {
-            const std::string name = doc.at("anim_name");
-            c.record("effect", name, "own");
-            if (doc.at("static_sounds").is_array())
-                for (const auto &sound : doc.at("static_sounds")) {
-                    const std::string target = sound.at("name");
-                    if (!c.own_sound(target) || c.collecting)
-                        c.service("sound", target);
-                }
-            if (doc.at("anim_refs").is_array())
-                for (const auto &ref : doc.at("anim_refs")) {
-                    require(ref.contains("CallAnimation"),
-                            "complete v1 cannot validate object connectors");
-                    effect_refs[name].push_back(ref.at("CallAnimation").at("name"));
-                }
-            if (doc.at("activ_prereqs").is_array())
-                for (const auto &ref : doc.at("activ_prereqs"))
-                    if (ref.contains("Animation"))
-                        effect_refs[name].push_back(ref.at("Animation").at("name"));
-        }
-        std::set<std::string> visiting, visited;
-        const auto visit_effect = [&](const auto &self, const std::string &name) -> void {
-            if (visited.count(name))
-                return;
-            if (!c.effects.count(name)) {
-                c.service("effect", name);
-                return;
+    std::map<std::string, std::vector<std::string>> effect_refs;
+    for (const auto &doc : c.effect_documents) {
+        const std::string name = doc.at("anim_name");
+        c.record("effect", name, "own");
+        if (doc.at("static_sounds").is_array())
+            for (const auto &sound : doc.at("static_sounds")) {
+                const std::string target = sound.at("name");
+                if (!c.own_sound(target) || c.collecting)
+                    c.service("sound", target);
             }
-            require(visiting.size() < 32 && visiting.insert(name).second,
-                    "cyclic/deep authored effect reference: " + name);
-            for (const auto &target : effect_refs[name])
-                self(self, target);
-            visiting.erase(name);
-            visited.insert(name);
-        };
-        for (const auto &[name, bytes] : c.effects)
-            visit_effect(visit_effect, name);
+        if (doc.at("anim_refs").is_array())
+            for (const auto &ref : doc.at("anim_refs")) {
+                require(ref.contains("CallAnimation"),
+                        "complete v1 cannot validate object connectors");
+                effect_refs[name].push_back(ref.at("CallAnimation").at("name"));
+            }
+        if (doc.at("activ_prereqs").is_array())
+            for (const auto &ref : doc.at("activ_prereqs"))
+                if (ref.contains("Animation"))
+                    effect_refs[name].push_back(ref.at("Animation").at("name"));
+    }
+    std::set<std::string> visiting, visited;
+    const auto visit_effect = [&](const auto &self, const std::string &name) -> void {
+        if (visited.count(name))
+            return;
+        if (!c.effects.count(name)) {
+            c.service("effect", name);
+            return;
+        }
+        require(visiting.size() < 32 && visiting.insert(name).second,
+                "cyclic/deep authored effect reference: " + name);
+        for (const auto &target : effect_refs[name])
+            self(self, target);
+        visiting.erase(name);
+        visited.insert(name);
+    };
+    for (const auto &[name, bytes] : c.effects)
+        visit_effect(visit_effect, name);
 }
 
 void collect_canned(Context &c, const MechDfn &dfn, zrdr::Node *animations,
                     const std::set<std::string> &omissions) {
-        auto *canned = zrdr::find(const_cast<zrdr::Node *>(animations), "canned");
-        for (const char *slot : {"eject", "jumpjets", "narc"}) {
-            auto *body = zrdr::find(canned, slot);
-            // Every mech can eject and can receive a NARC beacon, regardless
-            // of its own loadout. Jet effects apply only to equipped configs.
-            bool required = std::string(slot) == "eject" || std::string(slot) == "narc";
-            for (const auto *config : dfn.configs->configs)
-                required |= std::string(slot) == "jumpjets" && config->jump_jets() > 0;
-            if (std::string_view(slot) == "narc" && omissions.count("narc_visual")) {
-                require(!body, "NARC visual omission conflicts with canned effect");
-                c.note("canned", slot, "explicitly omitted");
-                continue;
-            }
-            require(body || !required, std::string("missing required canned effect ") + slot);
-            if (!body)
-                continue;
-            require(body->type == zrdr::List && body->list[0].i > 1 &&
-                        body->list[1].type == zrdr::String,
-                    std::string("invalid canned effect ") + slot);
-            if (zrdr::find(body, "ofs")) {
-                float offset[3] = {};
-                require(zrdr::get_vec3(body, "ofs", offset) && std::isfinite(offset[0]) &&
-                            std::isfinite(offset[1]) && std::isfinite(offset[2]),
-                        std::string("invalid canned effect offset ") + slot);
-            }
-            const std::string target = body->list[1].s;
-            if (!c.effects.count(target))
-                c.service("effect", target);
-            if (const char *node = zrdr::get_string(body, "node"))
-                if (c.collecting || !zcls::list_find_by_name(zcls::kAllNodes, node))
-                    c.service("node", node);
-            c.note("canned", slot, target);
+    auto *canned = zrdr::find(const_cast<zrdr::Node *>(animations), "canned");
+    for (const char *slot : {"eject", "jumpjets", "narc"}) {
+        auto *body = zrdr::find(canned, slot);
+        // Every mech can eject and can receive a NARC beacon, regardless
+        // of its own loadout. Jet effects apply only to equipped configs.
+        bool required = std::string(slot) == "eject" || std::string(slot) == "narc";
+        for (const auto *config : dfn.configs->configs)
+            required |= std::string(slot) == "jumpjets" && config->jump_jets() > 0;
+        if (std::string_view(slot) == "narc" && omissions.count("narc_visual")) {
+            require(!body, "NARC visual omission conflicts with canned effect");
+            c.note("canned", slot, "explicitly omitted");
+            continue;
         }
+        require(body || !required, std::string("missing required canned effect ") + slot);
+        if (!body)
+            continue;
+        require(body->type == zrdr::List && body->list[0].i > 1 &&
+                    body->list[1].type == zrdr::String,
+                std::string("invalid canned effect ") + slot);
+        if (zrdr::find(body, "ofs")) {
+            float offset[3] = {};
+            require(zrdr::get_vec3(body, "ofs", offset) && std::isfinite(offset[0]) &&
+                        std::isfinite(offset[1]) && std::isfinite(offset[2]),
+                    std::string("invalid canned effect offset ") + slot);
+        }
+        const std::string target = body->list[1].s;
+        if (!c.effects.count(target))
+            c.service("effect", target);
+        if (const char *node = zrdr::get_string(body, "node"))
+            if (c.collecting || !zcls::list_find_by_name(zcls::kAllNodes, node))
+                c.service("node", node);
+        c.note("canned", slot, target);
+    }
 }
 
 void collect_common(Context &c) {
-        for (const char *sound :
-             {"mech_engine",         "mech_engine_water", "mech_limp",
-              "mech_jumpjet",        "mech_servo",        "mech_heat_warning",
-              "mech_heat_warning1",  "mech_engine_up",    "mech_engine_down",
-              "mech_lockon_warning", "mech_eject",        "mech_crouch",
-              "mech_landing",        "mech_collide",      "mech_jumpjet_start",
-              "mech_jumpjet_stop",   "radar_up",          "radar_down",
-              "mech_falling",        "mech_fall",         "mech_shutdown_warning",
-              "mech_shutdown",       "mech_shutdown_off", "mech_zoom"})
-            c.service("sound", sound);
-        for (const char *node :
-             {"lleg_stub01.flt", "rleg_stub01.flt", "larm_stub01.flt", "rarm_stub01.flt"})
-            c.service("node", node);
-        for (const char *effect : {"mech_splash", "nuke_splash", "cpit_effects_explosion"})
-            c.service("effect", effect);
+    for (const char *sound :
+         {"mech_engine",         "mech_engine_water", "mech_limp",
+          "mech_jumpjet",        "mech_servo",        "mech_heat_warning",
+          "mech_heat_warning1",  "mech_engine_up",    "mech_engine_down",
+          "mech_lockon_warning", "mech_eject",        "mech_crouch",
+          "mech_landing",        "mech_collide",      "mech_jumpjet_start",
+          "mech_jumpjet_stop",   "radar_up",          "radar_down",
+          "mech_falling",        "mech_fall",         "mech_shutdown_warning",
+          "mech_shutdown",       "mech_shutdown_off", "mech_zoom"})
+        c.service("sound", sound);
+    for (const char *node :
+         {"lleg_stub01.flt", "rleg_stub01.flt", "larm_stub01.flt", "rarm_stub01.flt"})
+        c.service("node", node);
+    for (const char *effect : {"mech_splash", "nuke_splash", "cpit_effects_explosion"})
+        c.service("effect", effect);
 }
 void visuals(Context &c, const Json &manifest, const Tree &close, const Tree &distant) {
     std::set<int> seen;
