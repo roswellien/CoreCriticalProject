@@ -579,10 +579,6 @@
                                     <StackPanel x:Name="SettingsGameplayExtras" Visibility="Collapsed">
                                         <CheckBox x:Name="ChkCdAudio" Content="Enable soundtrack (original tracks or an enabled music pack)" Margin="0,0,0,6" Checked="SettingControl_Changed" Unchecked="SettingControl_Changed" />
                                         <TextBlock Text="Install soundtrack .mw3pack files through Mods &amp; Packs → Install Pack. The first enabled soundtrack in pack order is used." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,16" />
-
-                                        <TextBlock Text="AI ARENA" Style="{StaticResource SettingsGroupHeading}" />
-                                        <TextBlock Text="Set up and watch battles between computer pilots." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,10" />
-                                        <Button x:Name="BtnAiArena" Content="AI Arena..." Style="{StaticResource SecondaryButton}" HorizontalAlignment="Left" Click="BtnAiArena_Click" />
                                     </StackPanel>
                                 </StackPanel>
 
@@ -707,6 +703,11 @@
                                     </StackPanel>
                                     <TextBlock Text="Optional. When off, the launcher asks before sending after a failed session. Reports are stored in private review systems, including an admin-only archive retained until the maintainer deletes them. No saves, original media or memory dumps are sent."
                                                TextWrapping="Wrap" Foreground="{StaticResource BrushMuted}" FontSize="12" Margin="0,8,0,24" />
+
+                                    <!-- Always runs MW3-RE, so it stays on a tab both engines show. -->
+                                    <TextBlock Text="AI ARENA" Style="{StaticResource SettingsGroupHeading}" />
+                                    <TextBlock Text="Set up and watch battles between computer pilots." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" Margin="0,0,0,10" />
+                                    <Button x:Name="BtnAiArena" Content="AI Arena..." Style="{StaticResource SecondaryButton}" HorizontalAlignment="Left" Margin="0,0,0,24" Click="BtnAiArena_Click" />
                                 </StackPanel>
 
                                 <StackPanel x:Name="SettingsBenchmark" Visibility="Collapsed">

@@ -218,7 +218,7 @@ public partial class GraphicsPreferencesPanel : UserControl
     {
         if (ComboMechNormalMaps.SelectedItem is null)
             throw new InvalidOperationException(
-                "The saved mech normal map level is not supported. Choose a mech normal map level.");
+                "The saved mech normal map level is not supported. Choose one on the Graphics tab.");
         var parts = Value(ComboResolution).Split('x');
         if (parts.Length != 2 || !int.TryParse(parts[0], out var width) || !int.TryParse(parts[1], out var height))
             throw new InvalidOperationException("Choose a display resolution.");

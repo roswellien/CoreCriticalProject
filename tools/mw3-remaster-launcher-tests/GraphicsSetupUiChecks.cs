@@ -24,6 +24,7 @@ static class GraphicsSetupUiChecks
         ExecuteControlsUi(app, controlsRoot);
         PackLibraryChecks.ExecuteFolderUi(packFolderRoot);
         ExecuteModsLayout(Path.Combine(packFolderRoot, "layout"), null);
+        ExecuteSettingsTabs(Path.Combine(packFolderRoot, "tabs"), null);
     });
 
     public static void RunModsLayout(string capturePath) => RunWithWpfApp(app =>
@@ -100,9 +101,14 @@ static class GraphicsSetupUiChecks
         finally { root.Delete(recursive: true); }
     });
 
+    /// <summary>Checks every Settings tab; saves pictures only when given a folder for them.</summary>
     private static void ExecuteSettingsTabs(string root, string captureFolder)
     {
-        Directory.CreateDirectory(captureFolder);
+        if (captureFolder != null) Directory.CreateDirectory(captureFolder);
+        void SavePicture(Window shown, string fileName)
+        {
+            if (captureFolder != null) Capture(shown, Path.Combine(captureFolder, fileName));
+        }
         // app.Run normally does this. Opening the Benchmark tab reads its results in the
         // background and must come back to this thread.
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
@@ -125,10 +131,11 @@ static class GraphicsSetupUiChecks
                 "ComboPomQuality", "ComboMechNormalMaps", "ChkLoadCache", "ChkRenderThread"],
             ["Effects"] = ["ChkEnhancedExplosions", "ChkMissileExhaust", "ChkWorldRain", "ChkCanopyDrops",
                 "ChkWaterDetail", "ChkCloudDetail"],
-            ["Gameplay"] = ["ChkHeadlights", "ChkUpscaledCutscenes", "ChkCdAudio", "BtnAiArena"],
+            ["Gameplay"] = ["ChkHeadlights", "ChkUpscaledCutscenes", "ChkCdAudio"],
             ["Accessibility"] = ["ComboNightVisibility", "ChkDaytimeLighting"],
             ["System"] = ["TxtGamePath", "BtnImportMedia", "ChkAutomaticUpdateChecks", "BtnAddToSteam"],
-            ["Support"] = ["ChkAutomaticCrashReports"],
+            ["Support"] = ["Open Logs", "Export Report...", "Save Backups...", "ChkAutomaticCrashReports",
+                "BtnAiArena"],
             ["Benchmark"] = ["RadioBenchmarkCurrent", "RadioBenchmarkStock", "BtnRunBenchmark"]
         };
         // These two appear only while a benchmark runs or once it has results.
@@ -164,12 +171,11 @@ static class GraphicsSetupUiChecks
                     window.Width = size.Width;
                     window.Height = size.Height;
                     LetWindowSettle();
-                    Capture(window, Path.Combine(captureFolder,
-                        $"{tabName.ToLowerInvariant()}-{(int)size.Width}.png"));
+                    SavePicture(window, $"{tabName.ToLowerInvariant()}-{(int)size.Width}.png");
                 }
                 foreach (var control in settings.Where(control => control.IsVisible)) timesShown[control]++;
                 foreach (var name in expected)
-                    Check(settings.Any(control => control.Name == name && control.IsVisible),
+                    Check(settings.Any(control => IsCalled(control, name) && control.IsVisible),
                         $"{name} is not shown on the {tabName} tab.");
                 foreach (var control in settings.Where(control => control.IsVisible))
                     Check(IsInsideParents(control, scroll),
@@ -178,6 +184,8 @@ static class GraphicsSetupUiChecks
                     $"The {tabName} tab leaves too little room for its settings at the smallest window size.");
                 Console.WriteLine($"{tabName}: {settings.Count(control => control.IsVisible)} controls, " +
                     $"{scroll.ExtentHeight / scroll.ViewportHeight:0.0} screens at the smallest window size");
+                if (tabName == "Graphics" || nativeTabs.Contains(tabName))
+                    CheckChoicesAreSaved(window, settings.Where(control => control.IsVisible));
             }
             // Tabs must all fit on one row at the smallest window size.
             var tabRow = (WrapPanel)window.FindName("SettingsTabs");
@@ -194,7 +202,12 @@ static class GraphicsSetupUiChecks
                 nativeTabs.All(name => !Tab("SettingsTab" + name).IsVisible) &&
                 !((FrameworkElement)window.FindName("PanelRemasterGraphics")).IsVisible,
                 "Choosing the original game did not lead to its own graphics settings.");
-            Capture(window, Path.Combine(captureFolder, "original-game.png"));
+            SavePicture(window, "original-game.png");
+            foreach (var name in new[] { "ComboD7vkResolution", "ComboD7vkAA", "ComboD7vkAF", "ChkD7vkAiTextures" })
+                Check(((UIElement)window.FindName(name)).IsVisible, $"{name} is not shown for the original game.");
+            Tab("SettingsTabSupport").IsChecked = true;
+            Check(((UIElement)window.FindName("BtnAiArena")).IsVisible,
+                "AI Arena cannot be opened while the original game is selected.");
             Tab("SettingsTabSystem").IsChecked = true;
             Check(!originalPanel.IsVisible, "The original game's graphics settings also showed on the System tab.");
             Tab("SettingsTabGraphics").IsChecked = true;
@@ -230,6 +243,36 @@ static class GraphicsSetupUiChecks
         }
         finally { host.Close(); }
         Console.WriteLine("Settings tabs passed: every setting is on exactly one tab.");
+    }
+
+    /// <summary>Matches a control by its name or, for a button without one, by its text.</summary>
+    private static bool IsCalled(Control control, string name) =>
+        control.Name == name || (control as ContentControl)?.Content as string == name;
+
+    /// <summary>Changes each choice in turn, then puts it back. The saved settings must follow.</summary>
+    private static void CheckChoicesAreSaved(MainWindow window, IEnumerable<Control> choices)
+    {
+        var manager = (SettingsManager)typeof(MainWindow).GetField("_settingsMgr",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(window)!;
+        string SavedSettings() => System.Text.Json.JsonSerializer.Serialize(manager.Current);
+        foreach (var control in choices.Where(control => control.IsEnabled).ToList())
+        {
+            var before = SavedSettings();
+            if (control is CheckBox box)
+            {
+                var original = box.IsChecked;
+                box.IsChecked = original != true;
+                Check(SavedSettings() != before, $"Changing {control.Name} did not change the saved settings.");
+                box.IsChecked = original;
+            }
+            else if (control is ComboBox list && list.Items.Count > 1)
+            {
+                var original = list.SelectedIndex;
+                list.SelectedIndex = original == 0 ? 1 : 0;
+                Check(SavedSettings() != before, $"Changing {control.Name} did not change the saved settings.");
+                list.SelectedIndex = original;
+            }
+        }
     }
 
     /// <summary>True when no container between the control and <paramref name="page"/> cuts it off.</summary>
