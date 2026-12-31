@@ -50,7 +50,7 @@ WorldLoadRequest make_valid_request(uint64_t generation, std::array<uint32_t, 2>
   WorldLoadRequest request;
   request.generation = generation;
   request.pilot_ids = pilot_ids;
-  request.map_name = std::string(mw3server::kFixedWorldMap);
+  request.map_name = "c1mp1";
 #if defined(_WIN32)
   request.game_root = "C:\\mw3\\game";
   request.scratch_dir = "C:\\temp\\mw3world-scratch";
@@ -695,7 +695,7 @@ TEST(world_process_steps_with_the_pilots_controls) {
   WorldProcess proc;
   znet::DedicatedMechWishes mechs;
   mechs.rules.stock_variants = {{9, 0}};  // Mad Cats, whose first weapon needs ammunition
-  EXPECT(proc.start(game_dir, 42, {701, 702}, {}, mechs));
+  EXPECT(proc.start(game_dir, 42, {701, 702}, mech3::kDedicatedMaps[0], {}, mechs));
   EXPECT(poll_until_not_in(proc, WorldProcessState::kLoading, std::chrono::seconds(60)) ==
          WorldProcessState::kReady);
   if (proc.state() != WorldProcessState::kReady) return;

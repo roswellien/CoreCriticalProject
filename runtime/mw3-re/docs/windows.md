@@ -115,6 +115,23 @@ and benchmark runs leave it out. It is off (`0`) by default. The launcher's "Sho
 performance monitor in game" setting passes it to runtimes that declare the
 `performance-monitor` capability.
 
+Add `--cc-night-visibility off|low|medium|high` to brighten dark missions for
+players who find them hard to see. After the world and cockpit are drawn, and
+before the HUD, one full-screen pass multiplies the darkest tones by 1.6, 2.4 or
+3.6 and leaves black and full brightness where they are. It works with dynamic
+lighting on or off and in SDR and HDR, and changes only the picture: sensors and
+gameplay are untouched. The default is `off`, which draws no pass. The launcher's
+Night Visibility setting passes it to runtimes that declare the
+`night-visibility` capability.
+
+Add `--cc-daytime-lighting 1` to light every outdoor campaign and Training
+mission as clear daytime: the sun, sky, haze and fill of mission c3m1, the same
+profile an AI arena match's "day" borrows. Sealed interiors have no sky, so
+their own fill rises to near daylight instead. It needs dynamic lighting.
+Weather and gameplay do not change, and an arena match's own time of day wins.
+The default is `0`. The launcher's Daytime Lighting setting passes it to
+runtimes that declare the `daytime-lighting` capability.
+
 FXAA runs on world color before sharp HUD composition. AF uses generated mip
 levels and anisotropic world samplers; HUD sampling stays at level zero.
 SSAA resolves to the current SDL output dimensions, including readbacks and

@@ -72,7 +72,7 @@ bool WorldProcess::running() const {
 
 bool WorldProcess::start(const std::filesystem::path& game_root, uint64_t generation,
                          const std::array<uint32_t, 2>& pilot_ids,
-                         const znet::DedicatedRules& rules,
+                         const mech3::DedicatedMap& map, const znet::DedicatedRules& rules,
                          const znet::DedicatedMechWishes& mechs) {
   if (running()) {
     return false;
@@ -88,7 +88,7 @@ bool WorldProcess::start(const std::filesystem::path& game_root, uint64_t genera
   WorldLoadRequest request;
   request.generation = generation;
   request.pilot_ids = pilot_ids;
-  request.map_name = std::string(kFixedWorldMap);
+  request.map_name = map.map.id;
   request.game_root = game_root.u8string();
   request.rules = rules;
   request.mechs = mechs;

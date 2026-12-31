@@ -532,6 +532,7 @@ void usage() {
 #endif
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
       "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1] [--cc-missile-exhaust 0|1] [--cc-world-rain 0|1] [--cc-canopy-drops 0|1]\n"
+      "    [--cc-night-visibility off|low|medium|high] [--cc-daytime-lighting 0|1]\n"
       "    [--cc-enhanced-explosions CATALOG] [--cc-blast-sheets DIR]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
       "    [--cc-mech-headlights STOCK-CATALOG BINDINGS]\n"
@@ -998,6 +999,20 @@ bool parse(int argc, char** argv, Args& a) {
       a.cc_assets.enhanced_explosions_catalog = argv[++i];
     } else if (s == "--cc-blast-sheets" && next(1)) {
       a.cc_assets.blast_sheets = argv[++i];
+    } else if (s == "--cc-night-visibility" && next(1)) {
+      const std::string value = argv[++i];
+      if (value != "off" && value != "low" && value != "medium" && value != "high") {
+        std::fprintf(stderr, "--cc-night-visibility supports off, low, medium or high\n");
+        return false;
+      }
+      a.cc_assets.night_visibility = value;
+    } else if (s == "--cc-daytime-lighting" && next(1)) {
+      const std::string value = argv[++i];
+      if (value != "0" && value != "1") {
+        std::fprintf(stderr, "--cc-daytime-lighting requires 0 or 1\n");
+        return false;
+      }
+      a.cc_assets.daytime_lighting = value == "1";
     } else if (s == "--cc-world-rain" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {

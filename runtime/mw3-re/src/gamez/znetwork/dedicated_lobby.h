@@ -34,6 +34,7 @@ struct DedicatedLobbyState {
   uint8_t min_players = 0;
   bool is_timer_running = false;
   uint32_t ms_left = 0;  // when it was sent, or asked for on the client
+  uint32_t next_map_key = 0;  // a StockMpMap's world_key; 0: not known yet
   std::vector<DedicatedLobbyPlayer> players;
 };
 
@@ -66,6 +67,7 @@ inline void write_lobby_state(WireWriter* out, const DedicatedLobbyState& state)
   out->u8(state.min_players);
   out->u8(state.is_timer_running ? 1 : 0);
   out->u32(state.ms_left);
+  out->u32(state.next_map_key);
   out->u8(static_cast<uint8_t>(state.players.size()));
   for (const DedicatedLobbyPlayer& player : state.players) {
     out->u32(player.pilot_id);
@@ -80,6 +82,7 @@ inline bool read_lobby_state(WireReader* in, DedicatedLobbyState* out) {
   const uint8_t timer_running = in->u8();
   out->is_timer_running = timer_running != 0;
   out->ms_left = in->u32();
+  out->next_map_key = in->u32();
   const size_t count = in->u8();
   const bool is_valid = !in->bad && timer_running <= 1 && count <= kDedicatedMaxListedPilots &&
                         in->remaining() == count * kPlayerBytes;

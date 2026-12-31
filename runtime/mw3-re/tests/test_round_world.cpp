@@ -17,6 +17,9 @@
 #include "mech3/mission_launch.h"
 #include "mech3/turret.h"
 #include "mech3/veh_basic_object.h"
+#include "mech3/zainet_region.h"
+#include "server/preflight.h"
+#include "server/round_world_mech.h"
 
 namespace {
 
@@ -435,4 +438,94 @@ TEST(round_world_mechs_bump_into_each_other) {
   EXPECT(nearest < 12.0f);  // they did meet
   EXPECT(nearest > 6.0f);
   EXPECT(largest_step < 3.0f);
+}
+
+namespace {
+
+using Point = std::array<float, 3>;
+
+std::vector<Point> corners_of(const mech3::ai::EdgeNet& loop) {
+  std::vector<Point> corners;
+  for (size_t i = 0; i < loop.elems.size(); ++i) {
+    const float* const at = loop.edge(static_cast<int32_t>(i))->point;
+    corners.push_back({at[0], at[1], at[2]});
+  }
+  return corners;
+}
+
+float square_km_of(const std::vector<Point>& corners) {
+  double twice_the_area = 0;
+  for (size_t i = 0; i < corners.size(); ++i) {
+    const Point& a = corners[i];
+    const Point& b = corners[(i + 1) % corners.size()];
+    twice_the_area += static_cast<double>(a[0]) * b[2] - static_cast<double>(b[0]) * a[2];
+  }
+  constexpr double kSquareMetersPerKm2 = 1.0e6;
+  return static_cast<float>(std::abs(twice_the_area) / 2 / kSquareMetersPerKm2);
+}
+
+// Moves the mech this far to the inner side of the middle of the boundary's first side
+// (or to the outer one, if negative), lets a step pass and says whether it still lives.
+bool survives_at(mw3server::RoundWorld* world, const mech3::ai::EdgeNet& boundary, float inwards) {
+  const std::vector<Point> corners = corners_of(boundary);
+  const float* const normal = boundary.edge(0)->normal;
+  Point at = {};
+  for (size_t i = 0; i < at.size(); ++i) {
+    at[i] = (corners[0][i] + corners[1][i]) / 2 + normal[i] * inwards;
+  }
+  mech3::Mech& mech = *world->pilots()[0].mech;
+  mech.set_place(at.data(), 0);
+  mech.collider.place(mech.transform);
+  world->step({});
+  return world->state().mechs[0].destroyed_by == znet::kNoPlace;
+}
+
+void check_map(const mech3::DedicatedMap& map) {
+  mw3server::RoundWorld world;
+  mw3server::RoundWorldConfig config;
+  config.map = &map;
+  config.game_dir = MW3_GAME_DIR;
+  config.scratch_dir = make_scratch_dir("rw_map");
+  config.pilot_ids = {1, 2};
+  EXPECT(world.load(config) == mw3server::WorldResult::kOk);
+  if (!world.is_loaded()) {
+    std::printf("  %s: %s\n", map.map.id, world.last_error().c_str());
+    return;
+  }
+  mech3::ai::Region* const warning = mech3::ai::region_find(map.warning_region);
+  mech3::ai::Region* const outer = mech3::ai::region_find(map.outer_region);
+  EXPECT(warning != nullptr && outer != nullptr);
+  if (warning == nullptr || outer == nullptr) return;
+
+  const float km2 = square_km_of(corners_of(*warning));
+  std::printf("  %s: %.2f km2, %s\n", map.map.id, km2, mech3::map_size_of(km2).name);
+  EXPECT(std::abs(km2 - map.km2) < 0.01f);
+  for (const Point& corner : corners_of(*warning)) EXPECT(outer->inside(corner.data()));
+  for (int i = 0; i < 16; ++i) {
+    const std::string name = "remote_" + std::to_string(i);
+    Point at = {};
+    float yaw = 0;
+    EXPECT(mw3server::detail::read_stock_spawn_point(name.c_str(), at.data(), &yaw));
+    EXPECT(warning->inside(at.data()));
+  }
+  EXPECT(survives_at(&world, *outer, 5));
+  EXPECT(!survives_at(&world, *outer, -5));
+}
+
+}  // namespace
+
+TEST(round_world_every_map_has_its_size_its_starts_and_its_boundary) {
+  if (!have_local_mw3()) return;
+  // The game's folder may be a link here, which has_map_files() refuses.
+  const std::string game_dir = std::filesystem::canonical(MW3_GAME_DIR).u8string();
+  int checked = 0;
+  for (const mech3::DedicatedMap& map : mech3::kDedicatedMaps) {
+    if (!mw3server::has_map_files(game_dir, map.map)) {
+      std::printf("  %s: skipped, its files are not there\n", map.map.id);
+      continue;
+    }
+    check_map(map);
+    ++checked;
+  }
+  EXPECT(checked > 0);
 }

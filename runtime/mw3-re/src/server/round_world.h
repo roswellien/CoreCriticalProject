@@ -11,6 +11,7 @@
 
 #include "gamez/znetwork/dedicated_loadout.h"
 #include "gamez/znetwork/dedicated_motion.h"
+#include "mech3/dedicated_maps.h"
 #include "mech3/dedicated_mech_choice.h"
 
 namespace mech3 {
@@ -51,6 +52,7 @@ inline znet::DedicatedPlaceMech place_mech_of(const SpawnedPilot& pilot) {
 }
 
 struct RoundWorldConfig {
+  const mech3::DedicatedMap* map = &mech3::kDedicatedMaps[0];
   std::filesystem::path game_dir;
   std::filesystem::path scratch_dir;
   std::vector<uint32_t> pilot_ids;
@@ -64,7 +66,7 @@ struct RoundWorldConfig {
   std::function<bool()> after_first_spawn_hook;
 };
 
-// RAII owner of one headless native MW3 1.2 c1mp1 stock free-for-all world
+// RAII owner of one headless native MW3 1.2 free-for-all world
 // holding two locally simulated, colliding, independently controlled mechs.
 // Uses private scratch writes only and activates no graphics/audio device,
 // local pilot mech, AI bots, spectator seat, remote proxies, or network wire.

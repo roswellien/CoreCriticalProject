@@ -86,14 +86,17 @@ public sealed class ModProfiles
         return start;
     }
 
+    /// <summary>The save folder MW3-RE uses when it runs this content profile.</summary>
+    public static string WriteDirectory(string dataRoot, string contentProfile) =>
+        Path.Combine(NativeGameRunner.ProfilesRoot(dataRoot), Path.GetFileNameWithoutExtension(contentProfile));
+
     public static Process Launch(LauncherSettings settings, string gameDirectory, string dataRoot, Action<string>? log,
         Action<string>? beforeStart = null)
     {
         var tool = new ContentToolClient(settings.ModularContentTool);
         tool.RunAsync(new[] { "resolve", Path.GetFullPath(settings.ModularContentProfile), "--store", Path.GetFullPath(settings.ModularContentStore) })
             .GetAwaiter().GetResult();
-        var write = Path.Combine(Path.GetFullPath(dataRoot), "mw3-re", "profiles",
-            Path.GetFileNameWithoutExtension(settings.ModularContentProfile));
+        var write = WriteDirectory(dataRoot, settings.ModularContentProfile);
         Directory.CreateDirectory(write);
         var start = LaunchInfo(settings, gameDirectory, write);
         beforeStart?.Invoke(write);
