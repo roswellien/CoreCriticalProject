@@ -50,10 +50,10 @@ public sealed record DonorImportSummary(
         var lines = new List<string>
         {
             $"Donor import run: {RunId} ({SourceFormat})",
-            $"Units: {Units.ToString("G6", CultureInfo.InvariantCulture)} Â· Basis: {BasisDescription}",
-            $"Geometry: {TriangleCount:N0} triangles Â· {ObjectCount} mesh object(s) Â· {IslandCount} island(s)",
+            $"Units: {Units.ToString("G6", CultureInfo.InvariantCulture)} · Basis: {BasisDescription}",
+            $"Geometry: {TriangleCount:N0} triangles · {ObjectCount} mesh object(s) · {IslandCount} island(s)",
             $"Materials ({Materials.Count}): {(Materials.Count == 0 ? "none" : string.Join(", ", Materials))}",
-            $"Rig / Joints: {(HasRig ? $"{JointCount} joint(s)" : "none (skeletonless)")} Â· Sockets: {SocketCount}",
+            $"Rig / Joints: {(HasRig ? $"{JointCount} joint(s)" : "none (skeletonless)")} · Sockets: {SocketCount}",
             $"UVs: {(HasUvs ? (UvGeneration is null ? "present" : $"present; missing UV fallback: {UvGeneration}") : "missing")}",
         };
         if (PlainColor is { Length: 3 })
@@ -91,7 +91,7 @@ public static class DonorImportFlow
     public const long MaxGlbBytes = 512L * 1024 * 1024;
     public const long MaxMetadataBytes = 32L * 1024 * 1024;
     public const string SetBlenderMessage =
-        "This donor import requires Blender 5.2.2. Select it in File > Set Blenderâ€¦ before importing.";
+        "This donor import requires Blender 5.2.2. Select it in File > Set Blender… before importing.";
 
     private static readonly Regex RunFolderPattern =
         new(@"\Aimport-(\d{3,})\z", RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -110,10 +110,10 @@ public static class DonorImportFlow
         var fullProject = Path.GetFullPath(projectFolder);
         ExportSource.RequireUnlinkedPath(fullProject);
         var donorRoot = Path.Combine(fullProject, "donor");
+        ExportSource.RequireUnlinkedPath(donorRoot, allowMissing: true);
         int nextNumber = 1;
         if (Directory.Exists(donorRoot))
         {
-            ExportSource.RequireUnlinkedPath(donorRoot);
             foreach (var entry in Directory.GetDirectories(donorRoot))
             {
                 var name = Path.GetFileName(entry);
@@ -182,13 +182,16 @@ public static class DonorImportFlow
             var returnedImport = RequireResponseFileInsideRun(response, "import", runDirectory);
             _ = RequireResponseFileInsideRun(response, "exterior", runDirectory);
 
-            var importBytes = ReadBoundedFile(returnedImport, MaxMetadataBytes, "donor-import.json");
-            var importSha256 = ComputeSha256Hex(importBytes);
-            var relativeImportPath = MechProject.SourcePathForProject(project.Folder, returnedImport);
-
             // Validate candidate metadata, exterior/skeleton digests+lengths, and preview
-            // BEFORE mutating in-memory Fit or saving fit.json.
-            var loaded = LoadFromReference(project.Folder, relativeImportPath, importSha256);
+            // off the UI thread BEFORE mutating in-memory Fit or saving fit.json on the caller thread.
+            var (importSha256, relativeImportPath, loaded) = await Task.Run(() =>
+            {
+                var importBytes = ReadBoundedFile(returnedImport, MaxMetadataBytes, "donor-import.json");
+                var sha = ComputeSha256Hex(importBytes);
+                var relPath = MechProject.SourcePathForProject(project.Folder, returnedImport);
+                var candidate = LoadFromReference(project.Folder, relPath, sha);
+                return (sha, relPath, candidate);
+            }, cancellation);
             cancellation.ThrowIfCancellationRequested();
 
             // Snapshot prior Fit fields so any save/transaction/external-edit failure
@@ -201,6 +204,10 @@ public static class DonorImportFlow
             var prevJointMappings = project.Fit["joint_mappings"]?.DeepClone();
             bool hadPartAssignments = project.Fit.ContainsKey("part_assignments");
             var prevPartAssignments = project.Fit["part_assignments"]?.DeepClone();
+            bool hadPreset = project.Fit.ContainsKey("preset");
+            var prevPreset = project.Fit["preset"]?.DeepClone();
+            bool hadAuthoredLod1 = project.Fit.ContainsKey("authored_lod1");
+            var prevAuthoredLod1 = project.Fit["authored_lod1"]?.DeepClone();
 
             try
             {
@@ -214,6 +221,8 @@ public static class DonorImportFlow
                 project.Fit["accepted"] = null;
                 project.Fit.Remove("joint_mappings");
                 project.Fit.Remove("part_assignments");
+                project.Fit.Remove("preset");
+                project.Fit.Remove("authored_lod1");
                 project.Save();
             }
             catch
@@ -222,6 +231,8 @@ public static class DonorImportFlow
                 RestoreField(project.Fit, "accepted", hadAccepted, prevAccepted);
                 RestoreField(project.Fit, "joint_mappings", hadJointMappings, prevJointMappings);
                 RestoreField(project.Fit, "part_assignments", hadPartAssignments, prevPartAssignments);
+                RestoreField(project.Fit, "preset", hadPreset, prevPreset);
+                RestoreField(project.Fit, "authored_lod1", hadAuthoredLod1, prevAuthoredLod1);
                 throw;
             }
 
@@ -244,15 +255,49 @@ public static class DonorImportFlow
     public static DonorImportLoaded? LoadExisting(MechProject project)
     {
         ArgumentNullException.ThrowIfNull(project);
+        DonorImportFeature.RequireEnabled();
         if (project.Fit is null || project.Fit["donor_import"] is not JsonObject reference)
             return null;
 
-        var relativePath = reference["path"]?.GetValue<string>();
-        var expectedSha = reference["sha256"]?.GetValue<string>();
+        var relativePath = ReadRequiredString(reference, "path", "fit.json donor_import");
+        var expectedSha = ReadRequiredString(reference, "sha256", "fit.json donor_import");
         if (string.IsNullOrWhiteSpace(relativePath) || string.IsNullOrWhiteSpace(expectedSha))
             throw new InvalidDataException("fit.json donor_import reference is incomplete.");
 
         return LoadFromReference(project.Folder, relativePath, expectedSha);
+    }
+
+    private static JsonObject ParseStrictJsonObject(byte[] bytes, string label)
+    {
+        try
+        {
+            return JsonFieldWriter.Parse(bytes, label).Model;
+        }
+        catch (JsonException error)
+        {
+            throw new InvalidDataException($"{label} contains malformed JSON: {error.Message}", error);
+        }
+    }
+
+    private static int ReadRequiredInt(JsonObject obj, string property, string label)
+    {
+        if (obj[property] is JsonValue val && val.TryGetValue<int>(out var result))
+            return result;
+        throw new InvalidDataException($"{label} field '{property}' must be an integer.");
+    }
+
+    private static string ReadRequiredString(JsonObject obj, string property, string label)
+    {
+        if (obj[property] is JsonValue val && val.TryGetValue<string>(out var result))
+            return result;
+        throw new InvalidDataException($"{label} field '{property}' must be a string.");
+    }
+
+    private static double ReadRequiredDouble(JsonObject obj, string property, string label)
+    {
+        if (obj[property] is JsonValue val && val.TryGetValue<double>(out var result))
+            return result;
+        throw new InvalidDataException($"{label} field '{property}' must be a number.");
     }
 
     private static DonorImportLoaded LoadFromReference(
@@ -271,12 +316,13 @@ public static class DonorImportFlow
         if (!actualSha.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Saved donor-import.json digest does not match fit.json.");
 
-        var importDoc = JsonNode.Parse(importBytes) as JsonObject
-            ?? throw new InvalidDataException("donor-import.json must be a JSON object.");
-        if (importDoc["version"]?.GetValue<int>() != 1)
+        var importDoc = ParseStrictJsonObject(importBytes, "donor-import.json");
+        if (ReadRequiredInt(importDoc, "version", "donor-import.json") != 1)
             throw new InvalidDataException("Unsupported donor import version.");
         var runDir = Path.GetDirectoryName(importFilePath)!;
-        var runId = importDoc["run"]?.GetValue<string>() ?? Path.GetFileName(runDir);
+        var runId = importDoc.ContainsKey("run")
+            ? ReadRequiredString(importDoc, "run", "donor-import.json")
+            : Path.GetFileName(runDir);
 
         var exteriorNode = importDoc["exterior"] as JsonObject
             ?? throw new InvalidDataException("donor-import.json is missing exterior metadata.");
@@ -296,19 +342,19 @@ public static class DonorImportFlow
             skeletonPath = skelPath;
             var skelBytes = ReadVerifiedBoundedFile(
                 skelPath, skelSha, skelLen, MaxMetadataBytes, "skeleton.json");
-            var skelDoc = JsonNode.Parse(skelBytes) as JsonObject
-                ?? throw new InvalidDataException("skeleton.json must be a JSON object.");
+            var skelDoc = ParseStrictJsonObject(skelBytes, "skeleton.json");
             if (skelDoc["joints"] is not JsonObject jointsObj)
                 throw new InvalidDataException("skeleton.json is missing its joints object.");
-            if (skelDoc["version"]?.GetValue<int>() != 1 || jointsObj.Count > 4096)
+            if (ReadRequiredInt(skelDoc, "version", "skeleton.json") != 1 || jointsObj.Count > 4096)
                 throw new InvalidDataException("Unsupported or oversized donor skeleton.");
             jointCount = jointsObj.Count;
         }
 
-        var basisObj = importDoc["basis"] as JsonObject;
-        double units = basisObj?["units"]?.GetValue<double>() ?? 1.0;
-        string forward = basisObj?["forward"]?.GetValue<string>() ?? "+X";
-        string up = basisObj?["up"]?.GetValue<string>() ?? "+Z";
+        var basisObj = importDoc["basis"] as JsonObject
+            ?? throw new InvalidDataException("donor-import.json is missing basis metadata.");
+        double units = ReadRequiredDouble(basisObj, "units", "donor-import.json basis");
+        string forward = ReadRequiredString(basisObj, "forward", "donor-import.json basis");
+        string up = ReadRequiredString(basisObj, "up", "donor-import.json basis");
         if (!double.IsFinite(units) || units <= 0 || units > 1e12
             || !((forward == "+X" && up == "+Z") || (forward == "-Z" && up == "+Y")))
             throw new InvalidDataException("Invalid donor basis or units.");
@@ -324,27 +370,69 @@ public static class DonorImportFlow
 
         var omissions = new List<string>();
         bool hasNoUvsOmission = false;
-        if (importDoc["omissions"] is JsonObject omissionsObj)
+        if (importDoc["omissions"] is JsonNode omissionsNode)
         {
+            if (omissionsNode is not JsonObject omissionsObj)
+                throw new InvalidDataException("donor-import.json omissions must be an object.");
             hasNoUvsOmission = omissionsObj.ContainsKey("no_uvs");
             foreach (var entry in omissionsObj)
             {
-                var reason = entry.Value?["reason"]?.GetValue<string>() ?? "";
+                if (entry.Value is not JsonObject omissionEntry)
+                    throw new InvalidDataException($"donor-import.json omission '{entry.Key}' must be an object.");
+                var reason = ReadRequiredString(omissionEntry, "reason", $"donor-import.json omissions.{entry.Key}");
                 omissions.Add($"{entry.Key}: {reason}");
             }
         }
 
-        var settingsObj = importDoc["import_settings"] as JsonObject;
         double[]? plainColor = null;
-        if (settingsObj?["plain_color"] is JsonArray { Count: 3 } colorArr)
-            plainColor = [colorArr[0]!.GetValue<double>(), colorArr[1]!.GetValue<double>(), colorArr[2]!.GetValue<double>()];
-        string? uvGen = settingsObj?["uv_generation"] is JsonValue uvVal && uvVal.TryGetValue<string>(out var uvText)
-            ? uvText : null;
-        string? settingsSha = settingsObj?["settings_sha256"] is JsonValue shaVal && shaVal.TryGetValue<string>(out var shaText)
-            ? shaText : null;
+        string? uvGen = null;
+        string? settingsSha = null;
+        if (importDoc["import_settings"] is JsonNode settingsNode)
+        {
+            if (settingsNode is not JsonObject settingsObj)
+                throw new InvalidDataException("donor-import.json import_settings must be an object.");
+            if (settingsObj["plain_color"] is JsonNode colorNode)
+            {
+                if (colorNode is not JsonArray { Count: 3 } colorArr)
+                    throw new InvalidDataException("donor-import.json plain_color must be a 3-element array or null.");
+                var channels = new double[3];
+                for (int i = 0; i < 3; i++)
+                {
+                    if (colorArr[i] is not JsonValue cVal || !cVal.TryGetValue<double>(out var channel)
+                        || !double.IsFinite(channel) || channel < 0 || channel > 1)
+                        throw new InvalidDataException("donor-import.json plain_color values must be finite numbers in [0, 1].");
+                    channels[i] = channel;
+                }
+                plainColor = channels;
+            }
+            if (settingsObj["uv_generation"] is JsonNode uvNode)
+            {
+                if (uvNode is not JsonValue uvVal || !uvVal.TryGetValue<string>(out var uvText))
+                    throw new InvalidDataException("donor-import.json uv_generation must be a string or null.");
+                uvGen = uvText;
+            }
+            if (settingsObj["settings_sha256"] is JsonNode shaNode)
+            {
+                if (shaNode is not JsonValue shaVal || !shaVal.TryGetValue<string>(out var shaText))
+                    throw new InvalidDataException("donor-import.json settings_sha256 must be a string.");
+                settingsSha = shaText;
+            }
+        }
 
-        string sourceFormat = importDoc["identity"]?["build"]?.GetValue<string>() ?? "file";
-        int socketCount = importDoc["sockets"] is JsonObject socketsObj ? socketsObj.Count : 0;
+        string sourceFormat = "file";
+        if (importDoc["identity"] is JsonNode identityNode)
+        {
+            if (identityNode is not JsonObject identityObj)
+                throw new InvalidDataException("donor-import.json identity must be an object.");
+            sourceFormat = ReadRequiredString(identityObj, "build", "donor-import.json identity");
+        }
+        int socketCount = 0;
+        if (importDoc["sockets"] is JsonNode socketsNode)
+        {
+            if (socketsNode is not JsonObject socketsObj || socketsObj.Count > 1024)
+                throw new InvalidDataException("donor-import.json sockets must be an object of at most 1024 entries.");
+            socketCount = socketsObj.Count;
+        }
         bool hasRig = jointCount > 0;
         bool hasUvs = glbPreview.HasUvs && !hasNoUvsOmission;
 
@@ -482,7 +570,8 @@ public static class DonorImportFlow
         int corners = 0;
         while (reader.Read())
         {
-            if (reader.TokenType == JsonTokenType.PropertyName && reader.ValueTextEquals("vertices"))
+            if (vertexArrayDepth < 0 && reader.TokenType == JsonTokenType.PropertyName
+                && string.Equals(reader.GetString(), "vertices", StringComparison.OrdinalIgnoreCase))
                 awaitingVertices = true;
             else if (awaitingVertices)
             {
@@ -491,9 +580,11 @@ public static class DonorImportFlow
                 vertexArrayDepth = reader.CurrentDepth;
                 awaitingVertices = false;
             }
-            else if (vertexArrayDepth >= 0 && reader.TokenType == JsonTokenType.StartObject
-                && reader.CurrentDepth == vertexArrayDepth + 1)
+            else if (vertexArrayDepth >= 0 && reader.CurrentDepth == vertexArrayDepth + 1
+                && reader.TokenType != JsonTokenType.EndObject)
             {
+                if (reader.TokenType != JsonTokenType.StartObject)
+                    throw new InvalidDataException("Preview vertices must be objects.");
                 corners++;
                 if (corners > 139810 * 3)
                     throw new InvalidDataException("Preview exceeds the 512 MiB corner budget.");

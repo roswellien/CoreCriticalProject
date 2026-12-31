@@ -93,6 +93,9 @@ public partial class MechSection : UserControl
         // so a failed open leaves the current project, selection and edits as they are.
         string?[] sourcePaths = [SourcePathOf(opened, 0), SourcePathOf(opened, 1)];
         var bones = ReadBones(opened);
+        DonorImportLoaded? existingDonor = opened.IsPending && DonorImportFeature.Enabled
+            ? DonorImportFlow.LoadExisting(opened)
+            : null;
         var openedConversions = Layout is null || opened.IsPending ? null
             : new ConversionRuns(opened, CreateBridge(Layout), studioSettings);
 
@@ -109,7 +112,6 @@ public partial class MechSection : UserControl
         RestoreView();
         if (opened.IsPending)
         {
-            var existingDonor = DonorImportFlow.LoadExisting(opened);
             if (existingDonor is not null)
             {
                 ApplyDonorPreview(existingDonor);
@@ -294,12 +296,18 @@ public partial class MechSection : UserControl
         {
             Layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
             var client = CreateBridge(Layout);
-            var loaded = await Task.Run(() => DonorImportFlow.ImportAsync(
-                current, client, studioSettings, options, cancellation.Token), cancellation.Token);
+            // Await directly so Project.Fit updates and Save() execute on the UI thread;
+            // only pure candidate file validation runs off-thread inside ImportAsync.
+            var loaded = await DonorImportFlow.ImportAsync(
+                current, client, studioSettings, options, cancellation.Token);
             if (!StillCurrent()) return;
             ApplyDonorPreview(loaded);
-            HasUnsavedChanges = false;
             Status.Text = $"Imported {loaded.Summary.RunId}: {loaded.Summary.TriangleCount:N0} triangles. {loaded.Summary.RoutingHint}";
+        }
+        catch (TimeoutException)
+        {
+            if (!StillCurrent()) return;
+            Status.Text = "Donor import exceeded its deadline. Previous runs remain intact.";
         }
         catch (OperationCanceledException)
         {

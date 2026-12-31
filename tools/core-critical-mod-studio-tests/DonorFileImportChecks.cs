@@ -36,6 +36,19 @@ internal static class DonorFileImportChecks
         Require(bridgeCalls == 0 && !Directory.Exists(Path.Combine(disabledProject.Folder, "donor")),
             "Disabled donor import created files or called the bridge.");
 
+        // G5: LoadExisting must also fail closed in the default-off parent process.
+        disabledProject.Fit!["donor_import"] = new JsonObject
+        {
+            ["path"] = "donor/import-001/donor-import.json",
+            ["sha256"] = new string('a', 64)
+        };
+        try
+        {
+            DonorImportFlow.LoadExisting(disabledProject);
+            throw new Exception("Default-off LoadExisting was admitted.");
+        }
+        catch (InvalidOperationException) { }
+
         // Verify explicit CORE_CRITICAL_STUDIO_DONOR_IMPORT=0 stays blocked in an isolated child process.
         var executable = Environment.ProcessPath ?? throw new Exception("Missing check executable.");
         var client = new ContentToolClient(executable);
@@ -125,6 +138,41 @@ internal static class DonorFileImportChecks
             catch (InvalidOperationException) { }
             Require(bridgeCalls == 0 && !Directory.Exists(Path.Combine(project.Folder, "donor")),
                 "Guard-off donor import created files or called the bridge.");
+
+            // G5: LoadExisting must also fail closed when donor import is disabled.
+            project.Fit!["donor_import"] = new JsonObject
+            {
+                ["path"] = "donor/import-001/donor-import.json",
+                ["sha256"] = new string('a', 64)
+            };
+            try
+            {
+                DonorImportFlow.LoadExisting(project);
+                throw new Exception("Guard-off LoadExisting was admitted.");
+            }
+            catch (InvalidOperationException) { }
+
+            // G5: Opening a pending project with donor_import via MechSection.UseProjectAsync
+            // when disabled must NOT load the donor preview or throw on the missing run.
+            var application = await WpfTestApplication.StartAsync();
+            try
+            {
+                await application.RunAsync("Guard-off UseProjectAsync", async _ =>
+                {
+                    var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+                    try
+                    {
+                        await window.MechEditor.UseProjectAsync(project);
+                        Require(window.MechEditor.DonorSummary is null,
+                            "Guard-off UseProjectAsync unexpectedly loaded donor summary.");
+                        Require(window.MechEditor.ImportDonorButton.Visibility == Visibility.Collapsed,
+                            "Guard-off ImportDonorButton must remain collapsed.");
+                    }
+                    finally { window.Close(); }
+                }, TimeSpan.FromSeconds(30));
+            }
+            finally { application.Shutdown(); }
+
             Console.WriteLine("{\"ok\":true}");
             return 0;
         }
@@ -182,7 +230,7 @@ internal static class DonorFileImportChecks
             }
             catch (InvalidOperationException error)
             {
-                Require(error.Message.Contains("Set Blender"), "Preflight error must point to File > Set Blenderâ€¦");
+                Require(error.Message.Contains("Set Blender"), "Preflight error must point to File > Set Blender…");
             }
         }
         Require(preflightCalls == 0, "Missing Blender spawned the bridge.");
@@ -199,7 +247,7 @@ internal static class DonorFileImportChecks
             await editor.UseProjectAsync(project);
 
             Require(editor.ImportDonorButton.Visibility == Visibility.Visible && editor.ImportDonorButton.IsEnabled,
-                "Enabled pending project must show and enable Import donorâ€¦");
+                "Enabled pending project must show and enable Import donor…");
             Require(!editor.ConvertButton.IsEnabled && !editor.ExportButton.IsEnabled
                 && !editor.InstallButton.IsEnabled && !editor.ImportButton.IsEnabled,
                 "Pending project must keep converter actions disabled.");
@@ -232,9 +280,23 @@ internal static class DonorFileImportChecks
                 && editor.Rows(0).Count == 2,
                 "Reopening pending project did not restore the imported preview.");
 
-            // Seed fake downstream fit mappings, then reimport with a different plain colour.
-            // Confirm import-002 is created, downstream mappings are invalidated, and import-001 is unchanged.
+            // G6: Unsaved ModelEditor.Text edits must be preserved across ImportDonorAsync.
+            editor.ModelEditor.Text = "unsaved_name";
+            Require(editor.HasUnsavedChanges, "Editing ModelEditor should mark unsaved changes.");
+
+            // G7: Seed fake downstream fit mappings plus preset and authored_lod1, then reimport.
+            // Confirm import-002 is created, all downstream fields are invalidated, and import-001 is unchanged.
             reopened.Fit!["joint_mappings"] = new JsonObject { ["pelvis"] = "pelvis" };
+            reopened.Fit["preset"] = new JsonObject
+            {
+                ["path"] = "presets/default.json",
+                ["sha256"] = new string('b', 64)
+            };
+            reopened.Fit["authored_lod1"] = new JsonObject
+            {
+                ["path"] = "edits/lod1.glb",
+                ["sha256"] = new string('c', 64)
+            };
             reopened.Save();
             editor.CreateBridge = tools => new BridgeClient(tools);
             await editor.ImportDonorAsync(new DonorImportOptions(
@@ -242,8 +304,15 @@ internal static class DonorFileImportChecks
                 PlainColor: [0.62, 0.56, 0.44],
                 UvGeneration: "box"));
             Require(editor.DonorSummary!.RunId == "import-002", "Reimport did not allocate import-002.");
-            Require(!reopened.Fit.ContainsKey("joint_mappings") && reopened.Fit["accepted"] is null,
-                "Changed import choices did not invalidate downstream fit state.");
+            Require(!reopened.Fit.ContainsKey("joint_mappings")
+                && !reopened.Fit.ContainsKey("preset")
+                && !reopened.Fit.ContainsKey("authored_lod1")
+                && reopened.Fit["accepted"] is null,
+                "Changed import choices did not invalidate downstream fit state (including preset and authored_lod1).");
+            Require(editor.ModelEditor.Text == "unsaved_name" && editor.HasUnsavedChanges,
+                "ImportDonorAsync cleared unsaved ModelEditor edits.");
+            editor.ModelEditor.Text = "stlmech";
+            editor.HasUnsavedChanges = false;
             Require(File.ReadAllBytes(run1ImportFile).SequenceEqual(run1Bytes),
                 "Prior immutable run import-001 was modified by reimport.");
 
@@ -267,10 +336,12 @@ internal static class DonorFileImportChecks
                 "Failed import modified prior immutable run import-002.");
 
             // 2b. Timed-out import (bridge throws OperationCanceledException without caller cancel -> TimeoutException)
-            // preserves current reference, preview & files.
+            // preserves current reference, preview & files, and reports deadline status (G14).
             editor.CreateBridge = tools => new BridgeClient(tools.BridgePath,
                 (_, _, _) => throw new OperationCanceledException("Simulated bridge timeout."));
             await editor.ImportDonorAsync(new DonorImportOptions(Path.Combine(fixtures, "plain.stl")));
+            Require(editor.Status.Text == "Donor import exceeded its deadline. Previous runs remain intact.",
+                $"Unexpected timeout status text: {editor.Status.Text}");
             Require(editor.DonorSummary!.RunId == "import-002" && editor.Rows(0).Count == 2,
                 "Timed-out import overwrote current preview or summary.");
             Require(reopened.Fit["donor_import"]!.ToJsonString() == prevFitRefJson
@@ -348,12 +419,23 @@ internal static class DonorFileImportChecks
                 "Corrupt candidate mutated Fit or fit.json before validation.");
 
             // 2e. External edit protection on fit.json: if fit.json changed on disk before Save(),
-            // ImportAsync must fail and restore in-memory Fit selection.
+            // ImportAsync must fail and restore in-memory Fit selection including preset/authored_lod1 (G7).
             var extEditFolder = Path.Combine(root, "ext-edit-mech");
             var extProject = MechProject.CreatePending(extEditFolder, "extmech", layout.InstallRoot);
             await DonorImportFlow.ImportAsync(extProject, new BridgeClient(layout), settings,
                 new DonorImportOptions(Path.Combine(fixtures, "plain.stl")));
-            var extPrevRef = extProject.Fit!["donor_import"]!.ToJsonString();
+            extProject.Fit!["preset"] = new JsonObject
+            {
+                ["path"] = "presets/default.json",
+                ["sha256"] = new string('d', 64)
+            };
+            extProject.Fit["authored_lod1"] = new JsonObject
+            {
+                ["path"] = "edits/lod1.glb",
+                ["sha256"] = new string('e', 64)
+            };
+            extProject.Save();
+            var extPrevRef = extProject.Fit["donor_import"]!.ToJsonString();
             var extFitPath = Path.Combine(extEditFolder, "fit.json");
             File.WriteAllText(extFitPath, File.ReadAllText(extFitPath) + "\n");
             try
@@ -363,8 +445,36 @@ internal static class DonorFileImportChecks
                 throw new Exception("External edit to fit.json did not block save.");
             }
             catch (IOException) { }
-            Require(extProject.Fit["donor_import"]!.ToJsonString() == extPrevRef,
-                "Failed save on external edit did not restore previous in-memory Fit selection.");
+            Require(extProject.Fit["donor_import"]!.ToJsonString() == extPrevRef
+                && extProject.Fit.ContainsKey("preset")
+                && extProject.Fit.ContainsKey("authored_lod1"),
+                "Failed save on external edit did not restore previous in-memory Fit selection and preset/authored_lod1.");
+
+            // G5/M9: Opening a damaged pending project via UseProjectAsync must preserve prior project,
+            // preview rows, summary, and editor text.
+            var damagedFolder = Path.Combine(root, "damaged-open");
+            var damagedProject = MechProject.CreatePending(damagedFolder, "damagedmech", layout.InstallRoot);
+            damagedProject.Fit!["donor_import"] = new JsonObject
+            {
+                ["path"] = "donor/import-001/donor-import.json",
+                ["sha256"] = new string('f', 64)
+            };
+            damagedProject.Save();
+            var priorProject = editor.Project;
+            var priorRunId = editor.DonorSummary!.RunId;
+            var priorRows = editor.Rows(0).Count;
+            var priorModelText = editor.ModelEditor.Text;
+            try
+            {
+                await editor.UseProjectAsync(damagedProject);
+                throw new Exception("Damaged pending project opened without error.");
+            }
+            catch (FileNotFoundException) { }
+            Require(ReferenceEquals(editor.Project, priorProject)
+                && editor.DonorSummary?.RunId == priorRunId
+                && editor.Rows(0).Count == priorRows
+                && editor.ModelEditor.Text == priorModelText,
+                "Failed UseProjectAsync corrupted prior project, preview, or editor state.");
 
             editor.CreateBridge = tools => new BridgeClient(tools);
 
@@ -465,13 +575,111 @@ internal static class DonorFileImportChecks
             }
             catch (InvalidDataException) { }
 
-            // 4. Verify DonorImportWindow blocks missing Blender for .blend before closing.
+            var forgedImportPath = Path.Combine(transformedProject.Folder, "donor", "import-001", "donor-import.json");
+            var origImportBytes = File.ReadAllBytes(forgedImportPath);
+            var origFitRef = transformedProject.Fit!["donor_import"]!.DeepClone();
+            // G4: Neither alternate casing nor a nested vertices property may reset the preflight.
+            // Non-object elements must also fail before the scene's vertex lists are allocated.
+            foreach (var firstVertex in new[] { "{}", "{\"vertices\":[]}", "null" })
+            {
+                var forgedPreviewBytes = System.Text.Encoding.UTF8.GetBytes(
+                    "{\"version\":1,\"objects\":[{\"name\":\"A\",\"material\":\"m\",\"Vertices\":["
+                    + firstVertex + "," + string.Join(",", Enumerable.Repeat("{}", 139810 * 3)) + "]}]}");
+                File.WriteAllBytes(previewFile, forgedPreviewBytes);
+                var forgedImportDoc = JsonNode.Parse(origImportBytes)!.AsObject();
+                forgedImportDoc["preview"]!["bytes"] = forgedPreviewBytes.LongLength;
+                forgedImportDoc["preview"]!["sha256"] = Convert.ToHexString(
+                    System.Security.Cryptography.SHA256.HashData(forgedPreviewBytes)).ToLowerInvariant();
+                var forgedImportBytes = System.Text.Encoding.UTF8.GetBytes(forgedImportDoc.ToJsonString());
+                File.WriteAllBytes(forgedImportPath, forgedImportBytes);
+                transformedProject.Fit["donor_import"]!["sha256"] = Convert.ToHexString(
+                    System.Security.Cryptography.SHA256.HashData(forgedImportBytes)).ToLowerInvariant();
+                try
+                {
+                    DonorImportFlow.LoadExisting(transformedProject);
+                    throw new Exception("Capitalized 'Vertices' bypassed preview corner budget.");
+                }
+                catch (InvalidDataException error)
+                {
+                    var expectedReason = firstVertex == "null" ? "must be objects" : "corner budget";
+                    Require(error.Message.Contains(expectedReason),
+                        $"Expected {expectedReason} refusal, got: {error.Message}");
+                }
+            }
+
+            // G13: Duplicate keys, missing basis, wrong metadata types, and out-of-range plain_color
+            // must throw InvalidDataException (not InvalidOperationException or silent defaults).
+            previewBytes[^1] ^= 1;
+            File.WriteAllBytes(previewFile, previewBytes);
+            var dupKeyBytes = System.Text.Encoding.UTF8.GetBytes(
+                "{\"version\":1,\"version\":1,\"run\":\"import-001\"}");
+            File.WriteAllBytes(forgedImportPath, dupKeyBytes);
+            transformedProject.Fit["donor_import"]!["sha256"] = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(dupKeyBytes)).ToLowerInvariant();
+            try
+            {
+                DonorImportFlow.LoadExisting(transformedProject);
+                throw new Exception("Duplicate JSON keys in donor-import.json were accepted.");
+            }
+            catch (InvalidDataException) { }
+
+            var wrongTypeDoc = JsonNode.Parse(origImportBytes)!.AsObject();
+            wrongTypeDoc["version"] = "1";
+            var wrongTypeBytes = System.Text.Encoding.UTF8.GetBytes(wrongTypeDoc.ToJsonString());
+            File.WriteAllBytes(forgedImportPath, wrongTypeBytes);
+            transformedProject.Fit["donor_import"]!["sha256"] = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(wrongTypeBytes)).ToLowerInvariant();
+            try
+            {
+                DonorImportFlow.LoadExisting(transformedProject);
+                throw new Exception("String version in donor-import.json was accepted.");
+            }
+            catch (InvalidDataException) { }
+
+            var missingBasisDoc = JsonNode.Parse(origImportBytes)!.AsObject();
+            missingBasisDoc.Remove("basis");
+            var missingBasisBytes = System.Text.Encoding.UTF8.GetBytes(missingBasisDoc.ToJsonString());
+            File.WriteAllBytes(forgedImportPath, missingBasisBytes);
+            transformedProject.Fit["donor_import"]!["sha256"] = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(missingBasisBytes)).ToLowerInvariant();
+            try
+            {
+                DonorImportFlow.LoadExisting(transformedProject);
+                throw new Exception("Missing basis in donor-import.json was accepted.");
+            }
+            catch (InvalidDataException) { }
+
+            var badColorDoc = JsonNode.Parse(origImportBytes)!.AsObject();
+            badColorDoc["import_settings"]!["plain_color"] = new JsonArray(1.5, 0.0, 0.0);
+            var badColorBytes = System.Text.Encoding.UTF8.GetBytes(badColorDoc.ToJsonString());
+            File.WriteAllBytes(forgedImportPath, badColorBytes);
+            transformedProject.Fit["donor_import"]!["sha256"] = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(badColorBytes)).ToLowerInvariant();
+            try
+            {
+                DonorImportFlow.LoadExisting(transformedProject);
+                throw new Exception("Out-of-range plain_color in donor-import.json was accepted.");
+            }
+            catch (InvalidDataException error)
+            {
+                Require(error.Message.Contains("plain_color"),
+                    $"Expected plain_color refusal, got: {error.Message}");
+            }
+
+            File.WriteAllBytes(forgedImportPath, origImportBytes);
+            transformedProject.Fit["donor_import"] = origFitRef;
+
+            // 4. Verify DonorImportWindow blocks missing Blender for .blend before closing (G18).
             var dialog = new DonorImportWindow(settings);
             try
             {
                 dialog.SourcePathBox.Text = Path.Combine(root, "needs-blender.blend");
                 Require(dialog.BlenderHint.Text.Contains("Set Blender"),
                     "DonorImportWindow did not warn about missing Blender 5.2.2.");
+                dialog.ImportConfirmButton.RaiseEvent(
+                    new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                Require(dialog.ErrorMessage.Text.Contains("Set Blender") && dialog.Options is null,
+                    "DonorImportWindow did not block ImportConfirmButton when Blender is missing.");
             }
             finally { dialog.Close(); }
         }
