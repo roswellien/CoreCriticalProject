@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "frontend/core_critical/renderer/normal_storage.hpp"
 #include "frontend/core_critical/renderer/kept_pixels.hpp"
 #include "frontend/core_critical/renderer/resource_timing.hpp"
 #include "frontend/core_critical/renderer/texture_memory_report.hpp"
@@ -42,14 +43,16 @@ void check_memory_line_totals() {
   const std::vector<TextureMemoryRow> rows{
       {TextureSource::guest, 256, 256, 256 * 256 * 4, false},
       {TextureSource::guest, 256, 256, 256 * 256 * 2, true},
-      {TextureSource::prepared_skin, 512, 512, 512 * 512 * 4, false},
+      {TextureSource::prepared_skin, 512, 512, 512 * 512 * 4, false, true},
       {TextureSource::normal, 1024, 512, 1024 * 512 * 4, false},
+      {TextureSource::normal, 1024, 256, 1024 * 256 * 4, false, true},
       // The parallax height images arrive as one total with no size.
       {TextureSource::height, 0, 0, 3 * kMiB / 2, false},
   };
   const std::string sources =
-      "textures 4.8 MiB in 4, 16-bit 0.1 MiB; guest 0.3, skin 1.0, normal 2.0, canvas 0.0, "
-      "height 1.5 MiB; top: 1024x512 n=1 2.0 MiB, 512x512 n=1 1.0 MiB, 256x256 n=2 0.3 MiB";
+      "textures 5.8 MiB in 5, 16-bit 0.1 MiB; guest 0.3, skin 1.0, normal 3.0, canvas 0.0, "
+      "height 1.5 MiB; top: 1024x512 n=1 2.0 MiB, 1024x256 n=1 1.0 MiB, 512x512 n=1 "
+      "1.0 MiB, 256x256 n=2 0.3 MiB; normal two-channel 1.0 MiB, four-channel 2.0 MiB";
   check_equal(mw34::vkscene::texture_memory_line("mission preload", rows, 8 * kMiB,
                                                  DriverFigures{3072 * kMiB, 6144 * kMiB}),
               "mw3: texture memory (mission preload): tracked 8.0 MiB, driver usage 3072.0 of "
@@ -66,7 +69,7 @@ void check_memory_line_sizes() {
   check_equal(mw34::vkscene::texture_memory_line("empty", {}, 0, std::nullopt),
               "mw3: texture memory (empty): tracked 0.0 MiB, driver figures unavailable; "
               "textures 0.0 MiB in 0, 16-bit 0.0 MiB; guest 0.0, skin 0.0, normal 0.0, "
-              "canvas 0.0, height 0.0 MiB; top: none",
+              "canvas 0.0, height 0.0 MiB; top: none; normal two-channel 0.0 MiB, four-channel 0.0 MiB",
               "Memory line with no textures");
   // Ten sizes of equal total: only the eight largest sizes are listed, larger first.
   std::vector<TextureMemoryRow> rows;
@@ -112,6 +115,73 @@ unsigned replicate(unsigned value, unsigned bits) {
 }
 std::uint32_t texel(unsigned red, unsigned green, unsigned blue, unsigned alpha) {
   return red | green << 8 | blue << 16 | alpha << 24;
+}
+
+void check_normal_storage() {
+  namespace normal = mw34::normal_storage;
+
+  const std::array<std::uint32_t, 2> flat = {texel(128, 128, 255, 255), texel(128, 128, 255, 255)};
+  check(normal::qualifies_for_two_channels(flat.data(), flat.size()), "Flat normal map qualifies");
+
+  const std::array<std::uint32_t, 2> translucent = {texel(128, 128, 255, 255),
+                                                    texel(128, 128, 255, 254)};
+  check(!normal::qualifies_for_two_channels(translucent.data(), translucent.size()),
+        "One alpha 254 texel rejects the map");
+
+  const std::uint32_t blue_two_off = texel(204, 128, 228, 255);
+  check(normal::qualifies_for_two_channels(&blue_two_off, 1), "Blue two bytes off qualifies");
+
+  const std::uint32_t blue_three_off = texel(204, 128, 227, 255);
+  check(!normal::qualifies_for_two_channels(&blue_three_off, 1),
+        "Blue three bytes off rejects the map");
+
+  const std::uint32_t neutral = texel(128, 128, 255, 255);
+  check(normal::qualifies_for_two_channels(&neutral, 1), "Neutral texel qualifies");
+
+  const std::uint32_t blue_zero = texel(128, 128, 0, 255);
+  check(!normal::qualifies_for_two_channels(&blue_zero, 1),
+        "Neutral texel with blue zero rejects the map");
+
+  const std::array<std::uint32_t, 3> odd = {texel(128, 128, 255, 255), texel(204, 128, 230, 255),
+                                            texel(128, 204, 224, 255)};
+  check(!normal::qualifies_for_two_channels(odd.data(), odd.size()),
+        "Odd map checks the final texel");
+
+  const std::array<std::uint32_t, 3> pack_input = {texel(1, 2, 30, 40), texel(51, 62, 70, 80),
+                                                   texel(91, 102, 110, 120)};
+  std::array<unsigned char, 7> packed = {0, 0, 0, 0, 0, 0, 0xa5};
+  staging::stage_rgba8(packed.data(), pack_input.data(), pack_input.size(), Pack16::r8g8_normal);
+  const std::array<unsigned char, 7> expected = {1, 2, 51, 62, 91, 102, 0xa5};
+  check(packed == expected, "Packer writes red then green for every texel");
+  check(staging::staged_bytes(3, 1, Pack16::r8g8_normal) == 8,
+        "Three two-channel texels do not stage in 8 aligned bytes");
+}
+
+// Which storage a normal map gets, over every image it may find in the cache.
+void check_normal_storage_choice() {
+  const auto is = [](staging::Pack16Choice choice, Pack16 pack, bool recreate) {
+    return choice.pack == pack && choice.recreate == recreate;
+  };
+  constexpr bool has_image = true, same_size = true, fits = true;
+  using staging::choose_normal_storage;
+  check(is(choose_normal_storage(!has_image, !same_size, Pack16::none, fits),
+           Pack16::r8g8_normal, false),
+        "A new normal map that fits was not stored as two channels");
+  check(is(choose_normal_storage(!has_image, !same_size, Pack16::none, !fits), Pack16::none, false),
+        "A new normal map that does not fit was not stored as RGBA8");
+  check(is(choose_normal_storage(has_image, same_size, Pack16::none, fits), Pack16::none, false),
+        "An RGBA8 normal map was narrowed in place");
+  check(is(choose_normal_storage(has_image, same_size, Pack16::r8g8_normal, fits),
+           Pack16::r8g8_normal, false),
+        "A two-channel image was remade for content that still fits");
+  check(is(choose_normal_storage(has_image, same_size, Pack16::r8g8_normal, !fits), Pack16::none,
+           true),
+        "A two-channel image was kept for content that needs its own blue");
+  check(is(choose_normal_storage(has_image, !same_size, Pack16::none, fits), Pack16::r8g8_normal,
+           true),
+        "A resized normal map did not choose its storage afresh");
+  check(is(choose_normal_storage(has_image, same_size, Pack16::r5g6b5, !fits), Pack16::none, true),
+        "A normal map was put in a 16-bit colour image");
 }
 
 // Every 16-bit value of one format, widened one way into RGBA8, packs back to
@@ -344,6 +414,8 @@ int main() {
   check_memory_line_totals();
   check_memory_line_sizes();
   check_periodic_gate();
+  check_normal_storage();
+  check_normal_storage_choice();
   check_pack_formats();
   check_staging_sizes();
   check_sources_and_rule();

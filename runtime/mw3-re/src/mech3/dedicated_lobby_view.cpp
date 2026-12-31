@@ -42,7 +42,12 @@ DedicatedStartLine dedicated_start_line(const znet::DedicatedLobbyState& state) 
 
 bool is_dedicated_pilot_ready(const znet::DedicatedLobbyState& state, uint32_t pilot_id) {
   const znet::DedicatedLobbyPlayer* player = find_player(state, pilot_id);
-  return player != nullptr && player->is_ready;
+  return player != nullptr && player->is_ready();
+}
+
+bool is_dedicated_pilot_in_mech_lab(const znet::DedicatedLobbyState& state, uint32_t pilot_id) {
+  const znet::DedicatedLobbyPlayer* player = find_player(state, pilot_id);
+  return player != nullptr && player->activity == znet::DedicatedLobbyActivity::kInMechLab;
 }
 
 bool can_dedicated_pilot_be_ready(const znet::DedicatedLobbyState& state, uint32_t pilot_id) {

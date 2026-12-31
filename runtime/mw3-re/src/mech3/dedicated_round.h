@@ -55,13 +55,12 @@ void dedicated_round_forget();
 // The same when the player chose to leave: the place in the round is given up.
 void dedicated_round_leave();
 
-// Before joining a server: tells it which mech this pilot wants to have. For now that is
-// always the Mad Cat, because it is the only one this client can show (dedicated_mechs()).
-void dedicated_round_offer_mech();
-
 // Called by the lobby each frame. Answers a load that will not start. Returns
 // the map to load when one should: the round then counts as started.
 const StockMpMap* dedicated_round_poll_lobby();
+// The lobby has something to do about a round, or about a lost connection, and the
+// MechLab must give way to it.
+bool dedicated_round_needs_lobby();
 // The lobby's line about rounds, empty when this server runs none.
 std::string dedicated_round_lobby_line();
 

@@ -68,10 +68,15 @@ inline void copy(unsigned char* destination,const std::uint16_t* source,std::siz
 // sample the same 16-bit values it came from. The frontend says which format
 // each texture's texels came from (TextureRef's pack16); nothing reads the
 // texels to work it out.
-enum class Pack16 : std::uint8_t { none, r5g6b5, a1r5g5b5, b4g4r4a4 };
+//
+// r8g8_normal (#1008) is the odd one out: not a colour format but a normal map's
+// red and green bytes, for maps whose blue the shader can recompute
+// (normal_storage.hpp). Only choose_normal_storage hands it out.
+enum class Pack16 : std::uint8_t { none, r5g6b5, a1r5g5b5, b4g4r4a4, r8g8_normal };
 
 // Bit flags for masks of 16-bit formats (which ones a device can use).
 constexpr unsigned pack16_bit(Pack16 format) { return 1u << unsigned(format); }
+// The colour formats; r8g8_normal has its own bit and is not one of them.
 constexpr unsigned kAllPack16 =
     pack16_bit(Pack16::r5g6b5) | pack16_bit(Pack16::a1r5g5b5) | pack16_bit(Pack16::b4g4r4a4);
 
@@ -99,6 +104,8 @@ inline std::uint16_t pack16_texel(std::uint32_t texel, Pack16 format) {
     return std::uint16_t((red >> 3) << 11 | (green >> 2) << 5 | blue >> 3);
   if (format == Pack16::a1r5g5b5) // VK_FORMAT_A1R5G5B5_UNORM_PACK16
     return std::uint16_t((alpha >> 7) << 15 | (red >> 3) << 10 | (green >> 3) << 5 | blue >> 3);
+  if (format == Pack16::r8g8_normal) // VK_FORMAT_R8G8_UNORM: red in the first byte
+    return std::uint16_t(red | green << 8);
   // VK_FORMAT_B4G4R4A4_UNORM_PACK16
   return std::uint16_t((blue >> 4) << 12 | (green >> 4) << 8 | (red >> 4) << 4 | alpha >> 4);
 }
@@ -184,5 +191,18 @@ inline Pack16Choice choose_pack16(Pack16Rule rule, bool has_image, Pack16 curren
   if (narrowing)
     return {current, false};
   return {Pack16::none, true};
+}
+
+// How a normal map picks its storage (#1008), at a preload and during play
+// alike. `fits_two_channels` says the device and this content allow r8g8_normal.
+// An RGBA8 image that keeps its size stays RGBA8, which holds any content: a
+// preload image shares its memory block, so remaking it would free nothing.
+inline Pack16Choice choose_normal_storage(bool has_image, bool same_size, Pack16 current,
+                                          bool fits_two_channels) {
+  if (has_image && same_size && current == Pack16::none)
+    return {Pack16::none, false};
+  const Pack16 wanted = fits_two_channels ? Pack16::r8g8_normal : Pack16::none;
+  const bool recreate = has_image && (!same_size || current != wanted);
+  return {wanted, recreate};
 }
 }

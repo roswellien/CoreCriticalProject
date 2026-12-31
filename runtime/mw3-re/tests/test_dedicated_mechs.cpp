@@ -56,6 +56,12 @@ std::string name_of(const DedicatedMechChoice& mech) {
          std::to_string(mech.variant);
 }
 
+std::string name_of(const MechsOfPilots& mechs) {
+  const std::string own = name_of(mechs.own) + (mechs.own.change ? " custom" : "");
+  const bool is_same = mechs.own == mechs.other;
+  return is_same ? own : own + " against " + name_of(mechs.other);
+}
+
 float distance_between(const DedicatedMechState& a, const DedicatedMechState& b) {
   return std::hypot(a.position[0] - b.position[0], a.position[1] - b.position[1],
                     a.position[2] - b.position[2]);
@@ -69,10 +75,10 @@ bool is_down(const DedicatedMechState& mech) {
 bool is_within(int step, int from, int to) { return step >= from && step < to; }
 
 // Without any answer from the server, so both must do exactly the same by themselves.
-void try_walking(const DedicatedMechChoice& mech) {
+void try_walking(const MechsOfPilots& mechs) {
   using namespace pilot_command;
   Scenario scenario;
-  scenario.mechs = {mech, mech};
+  scenario.mechs = mechs;
   scenario.steps = 900;
   scenario.is_held = [](int step, int command) {
     if (command == kThrottleUp) return is_within(step, 30, 120) || is_within(step, 600, 700);
@@ -98,7 +104,7 @@ void try_walking(const DedicatedMechChoice& mech) {
     top_speed = std::max(top_speed, server.top_speed);
   }
   std::printf("  TRIAL walk | %s | apart %.4f m | torso %.5f | way %.0f m | speed %.1f\n",
-              name_of(mech).c_str(), apart, torso, way, top_speed);
+              name_of(mechs).c_str(), apart, torso, way, top_speed);
   EXPECT(way > 50.0f);
   // The light mechs come a little apart after a long way without an answer, more so when
   // other games ran before in this program. The cause is not known. With answers, as in
@@ -109,10 +115,10 @@ void try_walking(const DedicatedMechChoice& mech) {
 
 // A hard landing can make a mech fall, by chance. The server decides, so here the
 // client gets its answers, as in a real round.
-void try_jumping(const DedicatedMechChoice& mech) {
+void try_jumping(const MechsOfPilots& mechs) {
   using namespace pilot_command;
   Scenario scenario;
-  scenario.mechs = {mech, mech};
+  scenario.mechs = mechs;
   scenario.steps = 900;
   scenario.has_answers = true;
   scenario.delay = kDelay;
@@ -146,7 +152,7 @@ void try_jumping(const DedicatedMechChoice& mech) {
                                               result.drive.own_mech.back());
   std::printf("  TRIAL jump | %s | jets %s | apart %.3f m, at the end %.3f m | fuel apart %.4f, "
               "least %.2f here and %.2f there | %d steps down\n",
-              name_of(mech).c_str(), server_least < 1 ? "yes" : "no", apart, apart_at_end,
+              name_of(mechs).c_str(), server_least < 1 ? "yes" : "no", apart, apart_at_end,
               fuel_apart, client_least, server_least, steps_down);
   EXPECT(apart < 1.0f && apart_at_end < 0.3f);
   EXPECT(fuel_apart < 0.05f);
@@ -154,10 +160,10 @@ void try_jumping(const DedicatedMechChoice& mech) {
 
 // Both walk and fire all their weapons, group after group. Then both are destroyed
 // and come back.
-void try_fighting(const DedicatedMechChoice& mech) {
+void try_fighting(const MechsOfPilots& mechs) {
   using namespace pilot_command;
   Scenario scenario;
-  scenario.mechs = {mech, mech};
+  scenario.mechs = mechs;
   scenario.steps = 1200;
   scenario.has_answers = true;
   scenario.delay = kDelay;
@@ -233,7 +239,7 @@ void try_fighting(const DedicatedMechChoice& mech) {
   std::printf("  TRIAL fight | %s | off at most %.2f and %.2f m, on average %.3f and %.3f | "
               "wrong steps of %d: life %d, damage %d, ammunition %d | heat apart %.3f in step "
               "%d, on average %.4f | %d weapons, %d shots | came back %d and %d times\n",
-              name_of(mech).c_str(), own_off, other_off, own_sum / steps, other_sum / steps,
+              name_of(mechs).c_str(), own_off, other_off, own_sum / steps, other_sum / steps,
               steps, wrong_life, wrong_damage, wrong_ammo, heat_apart, most_apart_step,
               heat_sum / steps, weapons, shots, last.mechs[0].respawns, last.mechs[1].respawns);
   EXPECT(steps > 1000 && weapons > 0);
@@ -248,12 +254,42 @@ void try_fighting(const DedicatedMechChoice& mech) {
   EXPECT(own_off < 15.0f && other_off < 15.0f);
 }
 
-void try_all(void (*attempt)(const DedicatedMechChoice&)) {
+void try_all(void (*attempt)(const MechsOfPilots&)) {
   if (!have_game()) return;
-  for (const DedicatedMechChoice& mech : mechs_to_try()) attempt(mech);
+  for (const DedicatedMechChoice& mech : mechs_to_try()) {
+    attempt({MechOfPilot(mech), MechOfPilot(mech)});
+  }
+}
+
+// As a pilot could change it in the MechLab: one weapon less, half of an arm's armour,
+// half of the ammunition, and a weapon in another group.
+void make_custom(znet::DedicatedLoadout* loadout) {
+  using Kind = znet::DedicatedLoadoutItem::Kind;
+  auto& items = loadout->items;
+  const auto is_weapon = [](const auto& item) { return item.kind == Kind::kWeapon; };
+  items.erase(std::find_if(items.begin(), items.end(), is_weapon));
+  const auto weapon = std::find_if(items.begin(), items.end(), is_weapon);
+  if (weapon != items.end()) weapon->group = weapon->group == 0 ? 1 : 0;
+  for (znet::DedicatedLoadoutItem& item : items) {
+    if (item.kind == Kind::kAmmo) item.count = static_cast<uint16_t>((item.count + 1) / 2);
+  }
+  constexpr size_t kLeftArm = 2;
+  loadout->armour[kLeftArm] /= 2;
+}
+
+// Each pilot has another chassis, and both have changed theirs.
+void try_two_custom_ones(void (*attempt)(const MechsOfPilots&)) {
+  if (!have_game()) return;
+  MechOfPilot black_hawk(DedicatedMechChoice{2, 0}), strider(DedicatedMechChoice{14, 4});
+  black_hawk.change = strider.change = make_custom;
+  attempt({black_hawk, strider});
+  attempt({strider, black_hawk});
 }
 }  // namespace
 
 TEST(dedicated_mechs_walk_alike) { try_all(try_walking); }
 TEST(dedicated_mechs_jump_alike) { try_all(try_jumping); }
 TEST(dedicated_mechs_fight_alike) { try_all(try_fighting); }
+TEST(dedicated_mechs_custom_ones_walk_alike) { try_two_custom_ones(try_walking); }
+TEST(dedicated_mechs_custom_ones_jump_alike) { try_two_custom_ones(try_jumping); }
+TEST(dedicated_mechs_custom_ones_fight_alike) { try_two_custom_ones(try_fighting); }

@@ -390,12 +390,13 @@ void print_final_scores(const znet::DedicatedFinalScores& scores) {
   std::fflush(stdout);
 }
 
-// "Lobby MIN_PLAYERS TIMER_RUNS MS_LEFT", then pilot and ready of each player
+// "Lobby MIN_PLAYERS TIMER_RUNS MS_LEFT", then pilot and activity of each player
 void print_lobby(const znet::DedicatedLobbyState& lobby) {
   std::printf("Lobby %u %d %u", static_cast<unsigned>(lobby.min_players),
               lobby.is_timer_running ? 1 : 0, static_cast<unsigned>(lobby.ms_left));
   for (const znet::DedicatedLobbyPlayer& player : lobby.players) {
-    std::printf(" %u %d", static_cast<unsigned>(player.pilot_id), player.is_ready ? 1 : 0);
+    std::printf(" %u %d", static_cast<unsigned>(player.pilot_id),
+                static_cast<int>(player.activity));
   }
   std::printf("\n");
   std::fflush(stdout);

@@ -488,44 +488,16 @@
                 <!-- VIEW 3: PHOTO & REPLAY -->
                 <Grid x:Name="ViewPhotoReplay" Visibility="Collapsed">
                     <Border Background="{StaticResource BrushGroundCard}" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="24">
-                        <ScrollViewer VerticalScrollBarVisibility="Auto">
-                            <StackPanel MaxWidth="720" HorizontalAlignment="Left">
-                                <TextBlock Text="PHOTO MODE" FontFamily="{StaticResource FontHeader}" FontSize="18" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,16" />
-                                <TextBlock Text="Freeze a single-player mission, frame a shot and save a PNG." FontSize="13" Foreground="{StaticResource BrushMuted}" Margin="0,0,0,20" />
-
-                                <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,16">
-                                    <StackPanel>
-                                        <TextBlock Text="PHOTO KEYS" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
-                                        <CheckBox Visibility="Collapsed" x:Name="ChkInstantReplay" Content="Replay buffer unavailable" Margin="0,0,0,8" Checked="SettingControl_Changed" Unchecked="SettingControl_Changed" />
-                                        <TextBlock Text="F11 and F9 are defaults. Change them in Controls. Custom photo keys need a newer MW3-RE runtime; Controls shows support. F10 is reserved for later replay clips." FontSize="11" Foreground="{StaticResource BrushMuted}" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                </Border>
-
-                                <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,16">
-                                    <StackPanel>
-                                        <TextBlock Text="PHOTO MODE" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
-                                        <TextBlock Text="F11: Enter or leave photo mode in Campaign, Instant Action or Training.&#x0a;Esc: Leave photo mode.&#x0a;C: Switch free / orbit camera.&#x0a;H: Toggle HUD and cockpit.&#x0a;F1: Toggle the key list and status."
-                                                   FontSize="13" Foreground="{StaticResource BrushInk}" LineHeight="22" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                </Border>
-
-                                <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16" Margin="0,0,0,16">
-                                    <StackPanel>
-                                        <TextBlock Text="CAMERA CONTROLS" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
-                                        <TextBlock Text="W/A/S/D: Fly; W/S changes orbit radius. Q/E: Down/up.&#x0a;Mouse or arrows: Look. Z/X: Roll.&#x0a;PgUp/PgDn or wheel: Change FOV (10-120 degrees).&#x0a;Shift / Ctrl: Fast / slow. + / -: Change fly speed.&#x0a;R: Reset roll and entry FOV.&#x0a;Tab or ]: Next target. [: Previous target."
-                                                   FontSize="13" Foreground="{StaticResource BrushInk}" LineHeight="22" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                </Border>
-
-                                <Border Background="#1C2220" BorderBrush="{StaticResource BrushRule}" BorderThickness="1" CornerRadius="4" Padding="16">
-                                    <StackPanel>
-                                        <TextBlock Text="SCREENSHOTS" FontFamily="{StaticResource FontDisplay}" FontSize="13" Foreground="{StaticResource BrushAmber}" Margin="0,0,0,10" />
-                                        <TextBlock Text="F9: Save a PNG during normal mission play or photo mode.&#x0a;Saved beneath the writable profile in screenshots/.&#x0a;The key list and status are left out of screenshots."
-                                                   FontSize="13" Foreground="{StaticResource BrushInk}" LineHeight="22" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                </Border>
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,12">
+                                <TextBlock Text="PHOTO MODE" FontFamily="{StaticResource FontHeader}" FontSize="18" Foreground="{StaticResource BrushAmber}" VerticalAlignment="Center" />
+                                <Button x:Name="BtnPhotoControls" Content="Controls and features" Style="{StaticResource SecondaryButton}" Margin="16,0,0,0" Click="BtnPhotoControls_Click" />
                             </StackPanel>
-                        </ScrollViewer>
+                            <TextBlock DockPanel.Dock="Top" Text="Freeze a single-player mission, frame a shot and save a PNG." FontSize="13" Foreground="{StaticResource BrushMuted}" Margin="0,0,0,16" />
+                            <!-- Not shown, but loading and saving settings go through it. -->
+                            <CheckBox DockPanel.Dock="Top" Visibility="Collapsed" x:Name="ChkInstantReplay" Content="Replay buffer unavailable" Checked="SettingControl_Changed" Unchecked="SettingControl_Changed" />
+                            <local:PhotoGalleryPanel x:Name="PhotoGallery" />
+                        </DockPanel>
                     </Border>
                 </Grid>
 

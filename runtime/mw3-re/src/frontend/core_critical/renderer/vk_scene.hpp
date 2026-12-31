@@ -66,6 +66,7 @@
 #include "model_scene_vert.h"
 #include "native_geometry_vert.h"
 #include "native_texture_identity.hpp"
+#include "normal_storage.hpp"
 #include "performance_monitor.hpp"
 #include "platform/rgb565.hpp"
 #include "platform/vk_loader.hpp"
@@ -3344,6 +3345,12 @@ private:
                                   s.detail_time);
           u.detail_motion[3] =
               draw.key.blend ? -1.f : environment.night_world_gain;
+          // Tells the shader to work out the normal's blue, which this image lacks (#1008).
+          const Tex *normal_map =
+              bound_normal_map(draw, bound, stand_in_slots, environment, s.detail_settings);
+          u.detail_motion[1] =
+              normal_map && normal_map->pack == mw34::texture_staging::Pack16::r8g8_normal ? 1.f
+                                                                                          : 0.f;
           s.emissions.apply(draw.emission_index, u);
           if (tiledDrawViews[at] == allEffectLights) {
             u.tiled_lights = {0, 0, 0, 2};
@@ -3441,25 +3448,15 @@ private:
     if (lighting_settings.enabled) {
       for (size_t i = 0; i < s.draws.size(); ++i) {
         const auto &d = s.draws[i];
-        const auto &normal_settings = environment;
-        const float normal_strength = uses_mech_normals(d)
-                                          ? normal_settings.normal_strength
-                                          : normal_settings.ground_normal_strength;
-        const bool normal_active =
-            (normal_strength > 0 ||
-             mw34::detail::enabled(d.detail_role, s.detail_settings));
-        if (normal_active && d.normal_texture >= 0 &&
+        if (normal_map_active(d, environment, s.detail_settings) && d.normal_texture >= 0 &&
             size_t(d.normal_texture) >= bound.size())
           throw std::runtime_error(
               "Scene normal texture slot out of range: draw=" +
               std::to_string(i) + " slot=" + std::to_string(d.normal_texture) +
               " textures=" + std::to_string(bound.size()));
-        // A normal map waiting for its pixels shades flat rather than white (#496).
-        const bool normal_bound = normal_active && d.normal_texture >= 0 &&
-                                  !stand_in_slots[size_t(d.normal_texture)];
-        Tex *t = normal_bound
-                     ? bound[size_t(d.normal_texture)]
-                     : &flatNormal;
+        Tex *normal_map =
+            bound_normal_map(d, bound, stand_in_slots, environment, s.detail_settings);
+        Tex *t = normal_map ? normal_map : &flatNormal;
         const unsigned normal_sampler =
             d.detail_role > 0 && d.detail_role < 3 ? 0x10113U : d.sampler;
         // A normal texture's cache hash is its immutable upload version. Height
@@ -4814,7 +4811,8 @@ private:
     std::uint64_t last_used_frame{};
     // Set when the image is made; the texture memory line sums by it (#518).
     TextureSource source{};
-    // How the image stores texels: RGBA8, or one of the 16-bit formats (#518).
+    // How the image stores texels: RGBA8, one of the 16-bit formats (#518), or
+    // a normal map's red and green (#1008).
     mw34::texture_staging::Pack16 pack{};
   };
   // One texture a frame uploads: the format it was staged in and where its

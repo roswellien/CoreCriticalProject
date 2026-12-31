@@ -12,12 +12,19 @@ namespace znet {
 // The end of the start timer, shown more noticeably.
 constexpr uint32_t kDedicatedStartWarningMs = 5000;
 
+// What a pilot in the lobby does, as it is sent.
+enum class DedicatedLobbyActivity : uint8_t { kNotReady = 0, kReady = 1, kInMechLab = 2 };
+inline bool is_known_activity(uint8_t value) {
+  return value <= static_cast<uint8_t>(DedicatedLobbyActivity::kInMechLab);
+}
+
 struct DedicatedLobbyPlayer {
   uint32_t pilot_id = 0;
-  bool is_ready = false;
+  DedicatedLobbyActivity activity = DedicatedLobbyActivity::kNotReady;
 
+  bool is_ready() const { return activity == DedicatedLobbyActivity::kReady; }
   bool operator==(const DedicatedLobbyPlayer& other) const {
-    return pilot_id == other.pilot_id && is_ready == other.is_ready;
+    return pilot_id == other.pilot_id && activity == other.activity;
   }
 };
 
@@ -62,7 +69,7 @@ inline void write_lobby_state(WireWriter* out, const DedicatedLobbyState& state)
   out->u8(static_cast<uint8_t>(state.players.size()));
   for (const DedicatedLobbyPlayer& player : state.players) {
     out->u32(player.pilot_id);
-    out->u8(player.is_ready ? 1 : 0);
+    out->u8(static_cast<uint8_t>(player.activity));
   }
 }
 
@@ -80,9 +87,9 @@ inline bool read_lobby_state(WireReader* in, DedicatedLobbyState* out) {
   out->players.resize(count);
   for (DedicatedLobbyPlayer& player : out->players) {
     player.pilot_id = in->u32();
-    const uint8_t ready = in->u8();
-    player.is_ready = ready != 0;
-    if (player.pilot_id == 0 || ready > 1) return false;
+    const uint8_t activity = in->u8();
+    if (player.pilot_id == 0 || !is_known_activity(activity)) return false;
+    player.activity = static_cast<DedicatedLobbyActivity>(activity);
   }
   return true;
 }

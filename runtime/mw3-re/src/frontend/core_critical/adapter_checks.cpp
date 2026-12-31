@@ -4760,6 +4760,7 @@ void check_terrain_tile_indices() {
 #include "scene_binding_checks.inc"
 #include "producer_view_checks.inc"
 #include "parallax_checks.inc"
+#include "normal_storage_checks.inc"
 #include "platform_checks.inc"
 #include "prepared_gpu_checks.inc"
 #include "prepared_cockpit_checks.inc"
@@ -8612,6 +8613,7 @@ int main(int argc, char **argv) {
       check_upload_format_matches_decode();
       check_upload_key_formats(window, backend);
       check_16bit_texture_storage();
+      check_two_channel_normals();
       check_texture_memory_line(window, backend);
       check_mission_target_transaction();
       check_frame_renderer_menu_handoff(backend);

@@ -10,7 +10,7 @@ znet::DedicatedLobbyState lobby_with(size_t player_count) {
   znet::DedicatedLobbyState state;
   state.min_players = 2;
   for (size_t i = 0; i < player_count; ++i) {
-    state.players.push_back({static_cast<uint32_t>(i + 1), false});
+    state.players.push_back({static_cast<uint32_t>(i + 1), {}});
   }
   return state;
 }
@@ -42,7 +42,7 @@ TEST(dedicated_lobby_view_warns_in_the_last_seconds) {
 
 TEST(dedicated_lobby_view_ready_needs_a_timer_and_a_place) {
   znet::DedicatedLobbyState state = lobby_with(2);
-  state.players[1].is_ready = true;
+  state.players[1].activity = znet::DedicatedLobbyActivity::kReady;
   EXPECT(!mech3::is_dedicated_pilot_ready(state, 1) && mech3::is_dedicated_pilot_ready(state, 2));
   EXPECT(mech3::can_dedicated_pilot_be_ready(state, 1));
   EXPECT(!mech3::can_dedicated_pilot_be_ready(state, 3));

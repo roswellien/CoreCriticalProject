@@ -17,11 +17,12 @@ static class GraphicsSetupUiChecks
     public static void RunControlsUi(string root) => RunWithWpfApp(app => ExecuteControlsUi(app, root));
 
     // The default run's UI checks share one application: a process can create only one.
-    public static void RunControlsHeadlightsAndPackFolder(string headlightsRoot, string controlsRoot,
+    public static void RunDefaultUi(string headlightsRoot, string controlsRoot, string photoRoot,
         string packFolderRoot) => RunWithWpfApp(app =>
     {
         ExecuteHeadlights(app, headlightsRoot);
         ExecuteControlsUi(app, controlsRoot);
+        PhotoPageUiChecks.ExecuteUi(app, photoRoot);
         PackLibraryChecks.ExecuteFolderUi(packFolderRoot);
         ExecuteModsLayout(Path.Combine(packFolderRoot, "layout"), null);
         ExecuteSettingsTabs(Path.Combine(packFolderRoot, "tabs"), null);
@@ -288,7 +289,7 @@ static class GraphicsSetupUiChecks
         return true;
     }
 
-    private static void RunWithWpfApp(Action<App> body)
+    internal static void RunWithWpfApp(Action<App> body)
     {
         ExceptionDispatchInfo failure = null!;
         var thread = new Thread(() =>

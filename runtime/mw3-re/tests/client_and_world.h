@@ -7,6 +7,8 @@
 #include <vector>
 
 #include "check.h"
+#include "mech3/dedicated_loadout.h"
+#include "mech3/dedicated_mech_choice.h"
 #include "round_program.h"
 #include "scripted_pilot.h"
 #include "stepped_world.h"
@@ -37,6 +39,26 @@ struct Blow {
   SteppedWorldOrder::Blow blow;
 };
 
+// One of the game's own mechs, with changes that a pilot could make in the MechLab.
+struct MechOfPilot : mech3::DedicatedMechChoice {
+  MechOfPilot() = default;
+  explicit MechOfPilot(const DedicatedMechChoice& stock) : DedicatedMechChoice(stock) {}
+  std::function<void(znet::DedicatedLoadout*)> change;
+
+  // Only while a game is open, which knows its own mechs.
+  znet::DedicatedLoadout loadout() const {
+    const auto stock = mech3::stock_loadout(roster, variant);
+    EXPECT(stock.has_value());
+    znet::DedicatedLoadout result = stock.value_or(znet::DedicatedLoadout{});
+    if (change) change(&result);
+    return result;
+  }
+};
+struct MechsOfPilots {
+  MechOfPilot own;
+  MechOfPilot other;
+};
+
 struct Scenario {
   IsHeld is_held;
   std::vector<Press> presses;
@@ -48,7 +70,7 @@ struct Scenario {
   int delay = 0;
   std::function<bool(int step)> is_lost;  // the answer to this step never gets there
   float duel_distance = 0;  // SteppedWorldStart's
-  mech3::DedicatedMechs mechs;
+  MechsOfPilots mechs;
   // Without rules, a destroyed mech stays destroyed and nothing is counted.
   std::optional<znet::DedicatedRules> rules;
   // Fills in the second pilot's controls for a step, given the state before it.
@@ -74,19 +96,19 @@ inline Comparison compare(const Scenario& scenario) {
   SteppedWorldStart start;
   start.game_dir = MW3_GAME_DIR;
   start.pilot_ids = {kOwnId, kOtherId};
-  start.mechs = {scenario.mechs.own, scenario.mechs.other};
   start.duel_distance = scenario.duel_distance;
   start.has_rules = scenario.rules.has_value();
   start.rules = scenario.rules.value_or(znet::DedicatedRules{});
+  RoundProgram game("dedicated_compare_client");
+  start.mechs = {scenario.mechs.own.loadout(), scenario.mechs.other.loadout()};
   SteppedWorld world;
   DedicatedWorldState at_start;
   const bool has_world = world.start(start, &at_start);
   EXPECT(has_world);
   if (!has_world) return result;
 
-  RoundProgram game("dedicated_compare_client");
-  mech3::dedicated_mechs() = scenario.mechs;
   FakeRoundServer& server = game.server;
+  server.place_mechs = {start.mechs[0], start.mechs[1]};
   server.rules = start.rules;
   server.rules.has_respawn = start.has_rules && start.rules.has_respawn;
   int step = 0;
@@ -166,7 +188,6 @@ inline Comparison compare(const Scenario& scenario) {
         result.lobby_scores = game.lobby()->shown_scores;
       });
   game.run();
-  mech3::dedicated_mechs() = {};
   result.drive.controls = server.controls_sent;
   EXPECT(result.drive.own_mech.size() >= static_cast<size_t>(scenario.steps));
   // The last step's end was not seen in the client.

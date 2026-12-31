@@ -318,21 +318,26 @@ bool DedicatedSession::on_match_query(void* peer, uint8_t agreed_protocol) {
   return true;
 }
 
-void DedicatedSession::set_ready(void* peer, bool is_ready) {
+void DedicatedSession::set_activity(void* peer, znet::DedicatedLobbyActivity activity) {
   auto it = peers_.find(peer);
   if (is_round_running() || it == peers_.end()) return;
   PeerState& state = it->second;
-  if (state.match_protocol == kDedicatedRoundProtocolVersion) state.is_ready = is_ready;
+  if (state.match_protocol == kDedicatedRoundProtocolVersion) state.activity = activity;
 }
 
 void DedicatedSession::clear_ready() {
-  for (auto& [peer, state] : peers_) state.is_ready = false;
+  // Who is in the MechLab stays there.
+  for (auto& [peer, state] : peers_) {
+    if (state.activity == znet::DedicatedLobbyActivity::kReady) {
+      state.activity = znet::DedicatedLobbyActivity::kNotReady;
+    }
+  }
 }
 
 std::vector<znet::DedicatedLobbyPlayer> DedicatedSession::lobby_players() const {
   std::vector<znet::DedicatedLobbyPlayer> players;
   for (const auto& [id, member] : members_) {
-    players.push_back({id, peers_.at(member.peer).is_ready});
+    players.push_back({id, peers_.at(member.peer).activity});
   }
   return players;
 }
@@ -394,7 +399,7 @@ bool DedicatedSession::begin_round_load(const znet::DedicatedRoundLoad& load) {
   }
 
   for (PeerState* state : pilots) {
-    state->is_ready = false;
+    state->activity = znet::DedicatedLobbyActivity::kNotReady;
     state->round_generation = load.generation;
     state->load_result_owed = true;
     state->has_loaded_round = false;

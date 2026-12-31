@@ -15,6 +15,7 @@
 #include "mech3/app_mech.h"
 #include "mech3/app_states.h"
 #include "mech3/briefing.h"
+#include "mech3/dedicated_mech_lab.h"
 #include "mech3/dedicated_round.h"
 #include "mech3/mainmenu.h"
 #include "mech3/mods_menu.h"
@@ -173,6 +174,7 @@ struct RoundProgram {
   void join() {
     server.availability = {true, znet::kDedicatedRoundProtocol,
                            znet::MatchAvailabilityReason::kUnknown};
+    mech3::offer_dedicated_mech();  // as ConnectScreen::join
     EXPECT(znet::join_session("test", "Beta") && znet::is_dedicated_session());
     EXPECT(engine->run_while_inactive());
   }
@@ -189,6 +191,7 @@ struct RoundProgram {
     };
     then("main menu", at_main, [this, open_session] {
       mech3::current_pilot() = mech3::create_pilot("Beta");
+      engine->pilot_chosen(mech3::current_pilot());
       engine->network_set(1);
       open_session();
       engine->vcall(engine->peek32(0x609854) + kMultiplayerButton, 0x30, {});

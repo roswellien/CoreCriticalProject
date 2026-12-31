@@ -724,7 +724,7 @@ void WorldCheckSupervisor::run_lobby(sdlfe::EnetTransport& transport, std::ostre
   if (can_run) {
     const bool is_everyone_ready =
         std::all_of(players.begin(), players.end(),
-                    [](const znet::DedicatedLobbyPlayer& player) { return player.is_ready; });
+                    [](const znet::DedicatedLobbyPlayer& player) { return player.is_ready(); });
     lobby_start_.update(players.size(), is_everyone_ready, now);
   } else {
     lobby_start_.stop();
