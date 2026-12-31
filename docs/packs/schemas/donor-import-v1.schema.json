@@ -265,6 +265,10 @@
           "$ref": "#/$defs/sha256"
         }
       }
+    },
+    "preview": {
+      "$ref": "#/$defs/file",
+      "description": "Optional bounded normalized world-space preview, hashed with this immutable run."
     }
   },
   "$defs": {

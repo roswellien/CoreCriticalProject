@@ -592,6 +592,13 @@ class ReleaseToolsTests(unittest.TestCase):
                 self.assertIn("games/mw3/mod-tools/studio_bridge.py", names)
                 self.assertIn("games/mw3/mod-tools/studio_bridge_mech.py", names)
                 self.assertIn("games/mw3/mod-tools/studio_bridge_donor.py", names)
+                for donor_file in (
+                    "games/mw3/mod-tools/donor_import.py",
+                    "games/mw3/mod-tools/donor_file_import.py",
+                    "games/mw3/mod-tools/donor_blend_scan.py",
+                    "games/mw3/mod-tools/donor_blender_import.py",
+                ):
+                    self.assertIn(donor_file, names)
                 for name in self.donor_schema_names:
                     self.assertIn(f"docs/packs/schemas/{name}-v1.schema.json", names)
                 self.assertFalse(any(name.startswith(("local/", "MW3/", "reports/", "mods/"))
@@ -604,19 +611,45 @@ class ReleaseToolsTests(unittest.TestCase):
             environment = dict(os.environ)
             environment.pop("CORE_CRITICAL_STUDIO_DONOR_IMPORT", None)
             bridge = installed / "games/mw3/mod-tools/studio_bridge.py"
-            for enabled in (False, True):
-                if enabled:
-                    environment["CORE_CRITICAL_STUDIO_DONOR_IMPORT"] = "1"
-                result = subprocess.run(
-                    [sys.executable, "-I", "-B", str(bridge), "donor-import", "--request",
-                     str(output / "missing-request.json")], cwd=output, env=environment,
-                    capture_output=True, text=True, timeout=15)
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertEqual(len(result.stdout.splitlines()), 1)
-                payload = json.loads(result.stdout)
-                self.assertIs(payload["ok"], False)
-                self.assertEqual(payload["context"], "donor-import")
-                self.assertIn("unavailable" if enabled else "disabled", payload["message"])
+            # Guarded when off; when enabled, actually import an authored fixture outside the checkout.
+            disabled_result = subprocess.run(
+                [sys.executable, "-I", "-B", str(bridge), "donor-import", "--request",
+                 str(output / "missing-request.json")], cwd=output, env=environment,
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(disabled_result.returncode, 1, disabled_result.stdout + disabled_result.stderr)
+            self.assertEqual(len(disabled_result.stdout.splitlines()), 1)
+            disabled_payload = json.loads(disabled_result.stdout)
+            self.assertIs(disabled_payload["ok"], False)
+            self.assertEqual(disabled_payload["context"], "donor-import")
+            self.assertIn("disabled", disabled_payload["message"])
+
+            environment["CORE_CRITICAL_STUDIO_DONOR_IMPORT"] = "1"
+            fixture_src = ROOT / "tests/fixtures/donor-import/files/islands.stl"
+            donor_out = output / "donor-run-001"
+            req_path = output / "donor-request.json"
+            req_path.write_text(json.dumps({
+                "version": 1,
+                "source_kind": "file",
+                "input": str(fixture_src),
+                "output": str(donor_out),
+            }), encoding="utf-8")
+            import_result = subprocess.run(
+                [sys.executable, "-I", "-B", str(bridge), "donor-import", "--request",
+                 str(req_path), "--plain-color", "0.4,0.5,0.6", "--uv-generation", "box"],
+                cwd=output, env=environment, capture_output=True, text=True, timeout=30)
+            self.assertEqual(import_result.returncode, 0, import_result.stdout + import_result.stderr)
+            self.assertEqual(len(import_result.stdout.splitlines()), 1)
+            import_payload = json.loads(import_result.stdout)
+            self.assertIs(import_payload["ok"], True)
+            self.assertTrue(Path(import_payload["import"]).is_file())
+            self.assertTrue(Path(import_payload["exterior"]).is_file())
+            # Unimplemented donor operations still refuse visibly when enabled.
+            unimpl_result = subprocess.run(
+                [sys.executable, "-I", "-B", str(bridge), "donor-fit", "--request",
+                 str(output / "missing-request.json")], cwd=output, env=environment,
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(unimpl_result.returncode, 1, unimpl_result.stdout + unimpl_result.stderr)
+            self.assertIn("unavailable", json.loads(unimpl_result.stdout)["message"])
             with self.assertRaisesRegex(ValueError, "already exist"):
                 builder.build(output / "first")
 

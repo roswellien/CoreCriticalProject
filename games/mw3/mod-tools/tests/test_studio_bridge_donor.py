@@ -51,14 +51,28 @@ class DonorBridgeTests(unittest.TestCase):
         for flag in (None, "0", "1", "true", ""):
             with self.subTest(flag=flag):
                 version = self.run_bridge("version", flag=flag)
-                state = "unavailable" if flag == "1" else "guarded"
-                self.assertEqual(version["capabilities"], dict.fromkeys(OPERATIONS, state))
+                expected_caps = (
+                    {
+                        "donor-import": "available",
+                        "mw3-read-controller": "unavailable",
+                        "donor-fit": "unavailable",
+                        "prepare-export": "unavailable",
+                    }
+                    if flag == "1"
+                    else dict.fromkeys(OPERATIONS, "guarded")
+                )
+                self.assertEqual(version["capabilities"], expected_caps)
                 self.assertIn("numpy", version)
                 for operation in OPERATIONS:
                     payload = self.run_bridge(*self.arguments(operation), flag=flag)
                     self.assertEqual(set(payload), {"ok", "context", "message"})
                     self.assertEqual(payload["context"], operation)
-                    self.assertIn("unavailable" if flag == "1" else "disabled", payload["message"])
+                    if flag != "1":
+                        self.assertIn("disabled", payload["message"])
+                    elif operation == "donor-import":
+                        self.assertIn("not found", payload["message"])
+                    else:
+                        self.assertIn("unavailable", payload["message"])
                 self.assertEqual(list(self.root.iterdir()), [])
 
     def test_required_machine_arguments_and_absolute_request(self):
@@ -135,7 +149,15 @@ class DonorBridgeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(result.stdout)
         self.assertTrue(payload["enabled"])
-        self.assertEqual(payload["capabilities"], dict.fromkeys(OPERATIONS, "unavailable"))
+        self.assertEqual(
+            payload["capabilities"],
+            {
+                "donor-import": "available",
+                "mw3-read-controller": "unavailable",
+                "donor-fit": "unavailable",
+                "prepare-export": "unavailable",
+            },
+        )
         self.assertEqual(payload["fields"]["mw3-read-controller"],
                          ["definition", "controllers", "motions", "summary"])
         self.assertEqual(payload["fields"]["prepare-export"],
