@@ -6,15 +6,18 @@ there is no automatic regeneration, bypass, version exception, or trust in archi
 metadata. Updating the lock requires a deliberate code review comparing #1144
 pack_store.verify against the independent R4 authoring baseline.
 
-Two publication boundaries are enforced here:
-1. Protected website publication (R2 bucket ``core-critical-playtests``): streams the
+Two independent locks and publication boundaries are enforced here:
+1. Protected website publication (R2 bucket ``core-critical-playtests``): governed by the
+   independent protected-only archive lock (``PROTECTED_MECH_RELEASE``, 1.5.7). Streams the
    source archive into a private temporary snapshot and verifies exact bytes and SHA-256
    before any remote write, uploads via immutable multipart with conditional completion
-   (``IfNoneMatch="*"``) and abort-on-failure, stream-verifies the remote ``GET`` body
-   against the pin, and promotes the approved row onto ``packs/2026-10-21-r1`` /
-   ``packs/2026-10-21-r2`` listings with ``IfMatch`` ETags.
+   (``IfNoneMatch="*"``) and abort-on-failure, stream-verifies the remote ``GET`` body and
+   strong ETag against the pin, and promotes the approved row onto ``packs/2026-10-21-r1`` /
+   ``packs/2026-10-21-r2`` listings with ``IfMatch`` ETags. It carries no public catalog
+   metadata and cannot publish to the public signed catalog.
 2. Signed asset catalog deploy gate (invoked by ``wrangler.json`` ``build.command``):
-   validates ``assets/channels/playtest/catalog.json`` before Wrangler can deploy.
+   validates ``assets/channels/playtest/catalog.json`` against ``OFFICIAL_MECH_RELEASE``
+   (1.5.6) before Wrangler can deploy.
 """
 
 from __future__ import annotations
@@ -22,7 +25,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import html
 import json
 import re
 import sys
@@ -30,9 +32,15 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any, Protocol
 from urllib.parse import unquote, urlsplit
+
+from mech_release_locks import (
+    OFFICIAL_MECH_RELEASE as OFFICIAL_MECH_RELEASE,
+    PROTECTED_MECH_RELEASE as PROTECTED_MECH_RELEASE,
+    MechReleaseLock as MechReleaseLock,
+    ProtectedMechReleaseLock as ProtectedMechReleaseLock,
+)
 
 DEFAULT_CATALOG_PATH = Path("assets/channels/playtest/catalog.json")
 ALLOWED_LISTING_PREFIXES: tuple[str, ...] = (
@@ -85,105 +93,6 @@ class S3CompatibleClient(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
-class MechReleaseLock:
-    """Independent reviewed exact lock for the official 1.5.6 MW3 Remastered Models store."""
-
-    pack_id: str
-    game_id: str
-    version: str
-    name: str
-    category: str
-    description: str
-    install_note: str
-    size_label: str
-    bucket: str
-    release_prefix: str
-    filename: str
-    bytes: int
-    sha256: str
-    catalog_origin: str
-    protected_site_origin: str
-    bundled_runtime_capabilities: Mapping[str, int]
-
-    @property
-    def key(self) -> str:
-        return f"{self.release_prefix}/{self.filename}"
-
-    @property
-    def signed_catalog_url(self) -> str:
-        return f"{self.catalog_origin}/{self.key}"
-
-    @property
-    def protected_site_url(self) -> str:
-        return f"{self.protected_site_origin}/{self.key}"
-
-    def protected_listing_json_row(self) -> dict[str, Any]:
-        return {
-            "id": self.pack_id,
-            "file": self.filename,
-            "name": self.name,
-            "version": self.version,
-            "bytes": self.bytes,
-            "sha256": self.sha256,
-            "key": self.key,
-            "url": self.protected_site_url,
-            "category": self.category,
-            "description": self.description,
-            "install_note": self.install_note,
-        }
-
-    def protected_listing_html_table_row(self) -> str:
-        escaped_note = html.escape(self.install_note, quote=False)
-        return (
-            f'<tr data-category="{html.escape(self.category, quote=True)}">'
-            f'<td><a href="{html.escape(self.protected_site_url, quote=True)}">'
-            f"{html.escape(self.name, quote=False)}</a>"
-            f"<br><small>Version {html.escape(self.version, quote=False)} &middot; "
-            f"{escaped_note}</small></td>"
-            f"<td>{html.escape(self.size_label, quote=False)}</td></tr>"
-        )
-
-    def protected_listing_checksum_line(self) -> str:
-        return f"{self.sha256}  {self.key}"
-
-
-# Independent reviewed exact archive lock for the complete 1.5.6 store file
-# (87 precise lamp placements, complete R4 torso/collar/lowered guards at both LODs).
-OFFICIAL_MECH_RELEASE = MechReleaseLock(
-    pack_id="com.mw3remaster.mw5-mechs",
-    game_id="mw3",
-    version="1.5.6",
-    name="MW3 Remastered Models",
-    category="models",
-    description="18 upgraded mechs with 87 headlights and the R4 Orion.",
-    install_note=(
-        "Includes 87 headlights across 18 mechs and the full R4 Orion torso, collar and "
-        "lowered hip guards. Use Mods & Packs to update. Enable headlights in the launcher "
-        "and press L in game with the default controls. Requires a launcher with pack store "
-        "support and a runtime with mech headlights v2. Tested with 1.0.74-preview."
-    ),
-    size_label="1.82 GB",
-    bucket="core-critical-playtests",
-    release_prefix="packs/2026-12-23-mechs-r1",
-    filename="mw3-remastered-models-1.5.6.mw3pack",
-    bytes=1824115632,
-    sha256="1c50cc1fbc5323df55c7625499dbe98bab8177cc3113da10318e58e27b103a12",
-    catalog_origin="https://core-critical-asset-catalog.jcblackwell84.workers.dev",
-    protected_site_origin="https://playtest.corecritical.dev",
-    bundled_runtime_capabilities=MappingProxyType(
-        {
-            "prepared-mechs": 1,
-            "mesh-payload": 7,
-            "normal-map": 2,
-            "surface-materials": 1,
-            "pack-store-container": 1,
-            "mech-headlights": 2,
-        }
-    ),
-)
-
-
-@dataclass(frozen=True, slots=True)
 class RemoteVerificationResult:
     """Outcome of stream-verifying the published archive via remote GET."""
 
@@ -215,6 +124,18 @@ class ProtectedReleaseResult:
 def _is_exact_int(value: Any) -> bool:
     """Return True only for plain ints (rejecting bools, which subclass int)."""
     return type(value) is int
+
+
+def _normalize_strong_etag(etag: Any) -> str | None:
+    """Return the unquoted strong ETag, or None when missing or weak."""
+    if not isinstance(etag, str):
+        return None
+    trimmed = etag.strip()
+    if not trimmed or trimmed.startswith(("W/", "w/")):
+        return None
+    if len(trimmed) >= 2 and trimmed[0] == '"' and trimmed[-1] == '"':
+        trimmed = trimmed[1:-1]
+    return trimmed or None
 
 
 def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -292,7 +213,11 @@ def _read_streaming_body(body: StreamingBody, *, max_bytes: int | None = None) -
     return b"".join(chunks)
 
 
-def _stage_verified_snapshot(source_path: Path, snapshot_path: Path, lock: MechReleaseLock) -> None:
+def _stage_verified_snapshot(
+    source_path: Path,
+    snapshot_path: Path,
+    lock: ProtectedMechReleaseLock | MechReleaseLock,
+) -> None:
     """Copy source into a private temp snapshot while verifying exact size and SHA-256."""
     if not source_path.is_file():
         raise ReleaseVerificationError(
@@ -318,7 +243,7 @@ def _stage_verified_snapshot(source_path: Path, snapshot_path: Path, lock: MechR
     digest = hasher.hexdigest()
     if total_bytes != lock.bytes or not hmac.compare_digest(digest, lock.sha256):
         raise ReleaseVerificationError(
-            "Local archive does not match pinned 1.5.6 lock: "
+            f"Local archive does not match pinned {lock.version} lock: "
             f"got {total_bytes} bytes / {digest}, "
             f"expected {lock.bytes} bytes / {lock.sha256}"
         )
@@ -327,7 +252,7 @@ def _stage_verified_snapshot(source_path: Path, snapshot_path: Path, lock: MechR
 def _upload_snapshot_multipart(
     client: S3CompatibleClient,
     snapshot_path: Path,
-    lock: MechReleaseLock,
+    lock: ProtectedMechReleaseLock | MechReleaseLock,
 ) -> str | None:
     """Upload the verified temp snapshot immutably with conditional completion and abort on error."""
     if _remote_object_exists(client, lock.bucket, lock.key):
@@ -402,8 +327,8 @@ def _upload_snapshot_multipart(
 
 
 def verify_remote_archive(client: S3CompatibleClient) -> RemoteVerificationResult:
-    """Stream-verify the remote GET body of the pinned archive against the exact lock."""
-    lock = OFFICIAL_MECH_RELEASE
+    """Stream-verify the remote GET body of the pinned protected archive against the exact lock."""
+    lock = PROTECTED_MECH_RELEASE
     response = client.get_object(Bucket=lock.bucket, Key=lock.key)
     body = response.get("Body") if isinstance(response, Mapping) else None
     if body is None or not hasattr(body, "read"):
@@ -430,12 +355,19 @@ def verify_remote_archive(client: S3CompatibleClient) -> RemoteVerificationResul
     digest = hasher.hexdigest()
     if total_bytes != lock.bytes or not hmac.compare_digest(digest, lock.sha256):
         raise ReleaseVerificationError(
-            "Remote archive body does not match pinned 1.5.6 lock: "
+            f"Remote archive body does not match pinned {lock.version} lock: "
             f"got {total_bytes} bytes / {digest}, "
             f"expected {lock.bytes} bytes / {lock.sha256}"
         )
 
     etag = response.get("ETag")
+    if lock.etag is not None:
+        normalized_etag = _normalize_strong_etag(etag)
+        if normalized_etag is None or not hmac.compare_digest(normalized_etag, lock.etag):
+            raise ReleaseVerificationError(
+                f"Remote archive ETag does not match pinned {lock.version} lock: "
+                f"got {etag!r}, expected {lock.etag!r}"
+            )
     return RemoteVerificationResult(
         bucket=lock.bucket,
         key=lock.key,
@@ -452,7 +384,7 @@ def publish_mech_archive(
     temp_dir: Path | str | None = None,
 ) -> tuple[str | None, RemoteVerificationResult]:
     """Verify source on a private snapshot, upload immutably, and stream-verify remote GET."""
-    lock = OFFICIAL_MECH_RELEASE
+    lock = PROTECTED_MECH_RELEASE
     archive_etag = _stage_and_upload_archive(client, Path(source_path), lock, temp_dir=temp_dir)
     verification = verify_remote_archive(client)
     return archive_etag, verification
@@ -461,7 +393,7 @@ def publish_mech_archive(
 def _stage_and_upload_archive(
     client: S3CompatibleClient,
     source_path: Path,
-    lock: MechReleaseLock,
+    lock: ProtectedMechReleaseLock | MechReleaseLock,
     *,
     temp_dir: Path | str | None = None,
 ) -> str | None:
@@ -490,7 +422,10 @@ def _validate_listing_prefixes(listing_prefixes: Sequence[str]) -> tuple[str, ..
     return tuple(validated)
 
 
-def _update_sha256sums(existing_text: str, lock: MechReleaseLock) -> tuple[str, bool]:
+def _update_sha256sums(
+    existing_text: str,
+    lock: ProtectedMechReleaseLock | MechReleaseLock,
+) -> tuple[str, bool]:
     newline = "\r\n" if "\r\n" in existing_text else "\n"
     approved_line = lock.protected_listing_checksum_line()
     exact_matches = 0
@@ -530,7 +465,10 @@ def _update_sha256sums(existing_text: str, lock: MechReleaseLock) -> tuple[str, 
     return approved_line + newline + suffix, True
 
 
-def _update_packs_json(existing_text: str, lock: MechReleaseLock) -> tuple[str, bool]:
+def _update_packs_json(
+    existing_text: str,
+    lock: ProtectedMechReleaseLock | MechReleaseLock,
+) -> tuple[str, bool]:
     try:
         data = _strict_json_loads(existing_text, context="packs.json")
     except CatalogDriftError as exc:
@@ -576,7 +514,10 @@ def _update_packs_json(existing_text: str, lock: MechReleaseLock) -> tuple[str, 
     return json.dumps(data, indent=2) + "\n", True
 
 
-def _update_index_html(existing_text: str, lock: MechReleaseLock) -> tuple[str, bool]:
+def _update_index_html(
+    existing_text: str,
+    lock: ProtectedMechReleaseLock | MechReleaseLock,
+) -> tuple[str, bool]:
     newline = "\r\n" if "\r\n" in existing_text else "\n"
     tbody_match = re.search(
         r"(<tbody\b[^>]*>)(.*?)(</tbody>)",
@@ -661,7 +602,7 @@ def promote_protected_listings(
     listing_prefixes: Sequence[str] = ALLOWED_LISTING_PREFIXES,
 ) -> tuple[RemoteVerificationResult, tuple[ListingPromotionResult, ...]]:
     """Verify remote archive GET body, then idempotently prepend approved rows on R1/R2 listings."""
-    lock = OFFICIAL_MECH_RELEASE
+    lock = PROTECTED_MECH_RELEASE
     prefixes = _validate_listing_prefixes(listing_prefixes)
 
     # Stream-verify the remote archive body against the pin before reading or writing any listing.
@@ -718,7 +659,7 @@ def publish_protected_release(
     temp_dir: Path | str | None = None,
 ) -> ProtectedReleaseResult:
     """End-to-end fail-closed publication: snapshot verify, immutable upload, remote GET, listings."""
-    lock = OFFICIAL_MECH_RELEASE
+    lock = PROTECTED_MECH_RELEASE
     prefixes = _validate_listing_prefixes(listing_prefixes)
     archive_etag = _stage_and_upload_archive(client, Path(source_path), lock, temp_dir=temp_dir)
     remote_verification, listing_results = promote_protected_listings(
@@ -761,11 +702,22 @@ def _reject_official_namespace_reuse(entry: Mapping[str, Any], lock: MechRelease
     if not isinstance(archive, Mapping):
         return
 
+    reserved_prefixes = (
+        lock.release_prefix.casefold(),
+        PROTECTED_MECH_RELEASE.release_prefix.casefold(),
+    )
+    reserved_sha256s = (
+        lock.sha256.casefold(),
+        PROTECTED_MECH_RELEASE.sha256.casefold(),
+    )
+
     filename = archive.get("filename")
     if isinstance(filename, str):
         folded_name = filename.strip().casefold()
-        if folded_name == lock.filename.casefold() or folded_name.startswith(
-            OFFICIAL_ARCHIVE_NAME_PREFIX
+        if (
+            folded_name == lock.filename.casefold()
+            or folded_name == PROTECTED_MECH_RELEASE.filename.casefold()
+            or folded_name.startswith(OFFICIAL_ARCHIVE_NAME_PREFIX)
         ):
             raise CatalogDriftError(
                 f"Unrelated entry {entry.get('id')!r} reuses official mech filename {filename!r}"
@@ -776,21 +728,23 @@ def _reject_official_namespace_reuse(entry: Mapping[str, Any], lock: MechRelease
         parsed_path = urlsplit(url).path
         for candidate in (parsed_path, unquote(parsed_path)):
             norm_path = candidate.lstrip("/").casefold()
-            release_prefix = lock.release_prefix.casefold()
-            if norm_path == release_prefix or norm_path.startswith(f"{release_prefix}/"):
-                raise CatalogDriftError(
-                    f"Unrelated entry {entry.get('id')!r} reuses official release path {url!r}"
-                )
+            for release_prefix in reserved_prefixes:
+                if norm_path == release_prefix or norm_path.startswith(f"{release_prefix}/"):
+                    raise CatalogDriftError(
+                        f"Unrelated entry {entry.get('id')!r} reuses official release path {url!r}"
+                    )
             basename = norm_path.rsplit("/", 1)[-1]
-            if basename == lock.filename.casefold() or basename.startswith(
-                OFFICIAL_ARCHIVE_NAME_PREFIX
+            if (
+                basename == lock.filename.casefold()
+                or basename == PROTECTED_MECH_RELEASE.filename.casefold()
+                or basename.startswith(OFFICIAL_ARCHIVE_NAME_PREFIX)
             ):
                 raise CatalogDriftError(
                     f"Unrelated entry {entry.get('id')!r} reuses official mech archive URL {url!r}"
                 )
 
     sha256 = archive.get("sha256")
-    if isinstance(sha256, str) and sha256.casefold() == lock.sha256.casefold():
+    if isinstance(sha256, str) and sha256.casefold() in reserved_sha256s:
         raise CatalogDriftError(
             f"Unrelated entry {entry.get('id')!r} reuses official mech archive SHA-256"
         )

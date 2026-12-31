@@ -51,6 +51,7 @@ MAX_PENDING_BYTES = 512 * 1024 * 1024
 # Update only after comparing all 87 lamps and both full R4 torso, collar, and lowered hip guards at both LODs
 # with the independent authoring sources.
 MODEL_RELEASE_SHA256 = "8c368f74077b292a81888ef24c5b7e567fd8189f99e019e99a49de78acb996aa"
+MODEL_RELEASE_1_5_7_SHA256 = "bef9464ad2288549e2a27dd81ed56bfd056d3dbe67cf6a39667fefc5e8325203"
 
 
 def _check_model_release(manifest: dict) -> None:
@@ -70,16 +71,30 @@ def _check_model_release(manifest: dict) -> None:
         raise ValueError("Version parts must not have leading zeros")
 
     version_tuple = tuple(map(int, parts))
+    manifest_data = {k: v for k, v in manifest.items() if k not in ("version", "description")}
+    manifest_json = json.dumps(manifest_data, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(manifest_json.encode()).hexdigest()
+
+    if version_tuple == (1, 5, 7):
+        if digest != MODEL_RELEASE_1_5_7_SHA256:
+            raise ValueError(
+                "MW3 model pack 1.5.7 requires MODEL_RELEASE_1_5_7_SHA256. "
+                "Verify lamp placements and Orion geometry before updating release pins."
+            )
+        return
+
+    if digest == MODEL_RELEASE_1_5_7_SHA256:
+        raise ValueError(
+            "MW3 model pack digest MODEL_RELEASE_1_5_7_SHA256 is only allowed for version 1.5.7."
+        )
+
     if version_tuple <= (1, 5, 4):
         return
 
-    manifest_data = {k: v for k, v in manifest.items() if k not in ("version", "description")}
-    manifest_json = json.dumps(manifest_data, sort_keys=True, separators=(",", ":"))
-    manifest_bytes = manifest_json.encode()
-    digest = hashlib.sha256(manifest_bytes).hexdigest()
-
     if digest != MODEL_RELEASE_SHA256:
-        raise ValueError("MW3 model pack changed. Verify lamp placements and Orion geometry before updating MODEL_RELEASE_SHA256.")
+        raise ValueError(
+            "MW3 model pack changed. Verify lamp placements and Orion geometry before updating MODEL_RELEASE_SHA256."
+        )
 
 
 def _require_manifest_schema_2(manifest: dict) -> None:

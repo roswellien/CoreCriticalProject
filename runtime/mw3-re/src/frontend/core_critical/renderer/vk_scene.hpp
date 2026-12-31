@@ -72,6 +72,7 @@
 #include "native_geometry_vert.h"
 #include "native_texture_identity.hpp"
 #include "native_transparent_vert.h"
+#include "night_visibility_frag.h"
 #include "normal_storage.hpp"
 #include "performance_monitor.hpp"
 #include "platform/rgb565.hpp"
@@ -1879,6 +1880,8 @@ public:
                                    std::uint64_t(remaster_height()) * 4;
   }
   bool fxaa_enabled() const { return quality_settings.fxaa; }
+  bool night_visibility_enabled() const { return bridge_config.night_visibility_gain != 1.f; }
+  bool world_filter_enabled() const { return fxaa_enabled() || night_visibility_enabled(); }
   unsigned anisotropy() const { return quality_settings.anisotropy; }
   mw34::display::Samples sample_grid() const {
     return {quality_settings.samples_x, quality_settings.samples_y};
@@ -1886,6 +1889,8 @@ public:
   enum class WorldPromotionReason { world_phase, other };
   void begin_gameplay_world(bool temporal_active = false) {
     world_start_target_allocs_ = target_allocation_count_;
+    gameplay_world_open_ = true;
+    gameplay_world_drawn_ = false;
     zoom_captured_this_frame_ = false;
     if (bridge_config.temporal_inputs) {
       // Photo rendering has a world boundary but no drawn-camera frame.
@@ -1926,12 +1931,15 @@ public:
       finish_world(WorldPromotionReason::world_phase);
       reduced_world_phase_ = ReducedWorldPhase::after;
     }
-    if (gameplay_phase_ != GameplayPhase::world)
-      return;
-    gameplay_phase_ = GameplayPhase::hud;
-    finish_world();
+    gameplay_world_open_ = false;
+    if (gameplay_phase_ == GameplayPhase::world) {
+      gameplay_phase_ = GameplayPhase::hud;
+      finish_world();
+    }
+    apply_night_visibility();
   }
   void reset_gameplay_world() noexcept {
+    gameplay_world_open_ = gameplay_world_drawn_ = false;
     temporal_world_open_ = false;
     // A discarded 100% frame leaves its partly drawn output in place. Use the
     // ordinary promotion to do the same at reduced scale, with no separate
@@ -1981,6 +1989,10 @@ public:
     if (gameplay_phase_ == GameplayPhase::world ||
         !fxaa_enabled() || !quality_world_dirty || !colorImage.image)
       return;
+    submit_world_filter([this] { record_fxaa(); });
+  }
+  // Records and submits one full-screen world pass in a submission of its own.
+  template <typename Record> void submit_world_filter(Record &&record) {
     if (can_overlap_scenes())
       advance_scene_slot();
     else
@@ -1994,7 +2006,7 @@ public:
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin quality");
     quality_trace.on_cmd_began(cmd);
     record_wait_for_earlier_scenes();
-    record_fxaa();
+    record();
     quality_trace.on_before_cmd_end(cmd);
     const VkResult end_r = f.vkEndCommandBuffer(cmd);
     quality_trace.on_cmd_ended(end_r);
@@ -2011,6 +2023,7 @@ public:
     scene_pending = true;
   }
   std::uint64_t fxaa_passes{}, af_samplers{}, mip_levels_uploaded{}, menu_ripple_passes{};
+  std::uint64_t night_visibility_passes{};
   std::uint64_t soft_depth_copy_count{}; // depth copies for soft sprite edges (#892)
   std::uint64_t scene_color_copy_count{}; // colour copies for the world rain's glass (#997)
   // Ours (#1003, prototype): terrain that casts sun shadows. The game draws
@@ -4513,6 +4526,8 @@ private:
     const bool writes_color =
         std::any_of(s.draws.begin(), s.draws.end(),
                     [](const Draw &draw) { return !draw.depth_only; });
+    if (!recording_backdrop && writes_color && gameplay_world_open_)
+      gameplay_world_drawn_ = true;
     // Tint and weather can be tagged as HUD by legacy draw state. The native
     // gameplay boundary includes them and excludes even depth-tested HUD panels.
     if (!recording_backdrop && writes_color &&
@@ -5599,7 +5614,10 @@ private:
   // pixels draw white. The flag keeps the common case to one atomic load.
   std::mutex freed_texture_mutex_;
   std::vector<std::uint64_t> freed_texture_keys_;
-  std::atomic<bool> freed_textures_waiting_{false};
+  // On its own cache line: the game thread reads it for every texture it binds, and must
+  // not wait each time the render worker writes a neighbouring member.
+  alignas(64) std::atomic<bool> freed_textures_waiting_{false};
+  alignas(64) char after_freed_textures_waiting_{};
   // Play-time video memory figures (#496), logged once and then at most once a minute.
   std::chrono::steady_clock::time_point video_memory_full_logged_at_{};
   std::size_t video_memory_full_log_count_{};
@@ -5697,9 +5715,11 @@ private:
   VkDescriptorPool qualityPool{};
   VkDescriptorSet qualitySet{};
   VkPipelineLayout qualityLayout{};
-  VkPipeline qualityPipeline{};
-  VkShaderModule qualityVert{}, qualityFrag{};
+  VkPipeline qualityPipeline{}, nightVisibilityPipeline{};
+  VkShaderModule qualityVert{}, qualityFrag{}, nightVisibilityFrag{};
   bool quality_world_dirty{};
+  // Between begin_gameplay_world and end_gameplay_world, in every lighting mode.
+  bool gameplay_world_open_{}, gameplay_world_drawn_{};
   enum class GameplayPhase { implicit, world, hud };
   GameplayPhase gameplay_phase_{GameplayPhase::implicit};
   // Keep reduced targets separate: gameplay_phase_ is gated on the lens flare
@@ -7322,6 +7342,9 @@ public:
   // Keys of textures freed since the last call, for the frontend to drop their
   // upload receipts (#496). Safe to call from the game thread while render()
   // runs on the render worker.
+  bool freed_textures_waiting() const {
+    return freed_textures_waiting_.load(std::memory_order_acquire);
+  }
   std::vector<std::uint64_t> take_freed_texture_keys() {
     if (!freed_textures_waiting_.load(std::memory_order_acquire))
       return {};
@@ -7383,24 +7406,32 @@ private:
       ici.ppEnabledLayerNames = &layer;
     }
     std::vector<const char *> instanceExtensions;
+    auto enumerate = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+        get(nullptr, "vkEnumerateInstanceExtensionProperties"));
+    unsigned available_count = 0;
+    std::vector<VkExtensionProperties> available;
+    if (enumerate && enumerate(nullptr, &available_count, nullptr) == VK_SUCCESS) {
+      available.resize(available_count);
+      enumerate(nullptr, &available_count, available.data());
+    }
+    auto has = [&](const char *e) {
+      for (const auto &p : available)
+        if (!std::strcmp(p.extensionName, e))
+          return true;
+      return false;
+    };
+    // VK_EXT_full_screen_exclusive may only be enabled on a device whose instance has this one.
+    bool surface_capabilities2_enabled = false;
     if (surface_source.create) {
       instanceExtensions = surface_source.extensions;
+      const char *capabilities2 = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
+      const bool already_listed =
+          std::any_of(instanceExtensions.begin(), instanceExtensions.end(),
+                      [&](const char *name) { return !std::strcmp(name, capabilities2); });
+      if (!already_listed && has(capabilities2))
+        instanceExtensions.push_back(capabilities2);
+      surface_capabilities2_enabled = already_listed || has(capabilities2);
     } else {
-      auto enumerate =
-          reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
-              get(nullptr, "vkEnumerateInstanceExtensionProperties"));
-      unsigned n = 0;
-      std::vector<VkExtensionProperties> props;
-      if (enumerate && enumerate(nullptr, &n, nullptr) == VK_SUCCESS) {
-        props.resize(n);
-        enumerate(nullptr, &n, props.data());
-      }
-      auto has = [&](const char *e) {
-        for (const auto &p : props)
-          if (!std::strcmp(p.extensionName, e))
-            return true;
-        return false;
-      };
       const char *plat_surface_ext =
           cc_mw3_re::platform::get_platform_surface_extension_name();
       if (plat_surface_ext && has(VK_KHR_SURFACE_EXTENSION_NAME) &&
@@ -7594,7 +7625,7 @@ private:
       dci.pEnabledFeatures = &enabled;
     }
     probe_pack16_formats();
-    if (fxaa_enabled()) {
+    if (world_filter_enabled()) {
       VkFormatProperties src{}, dst{};
       f.vkGetPhysicalDeviceFormatProperties(
           gpu, rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16,
@@ -7608,7 +7639,7 @@ private:
               (VK_FORMAT_FEATURE_BLIT_DST_BIT |
                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
         throw std::runtime_error(
-            "GPU cannot provide the FXAA color-copy/sampling contract");
+            "GPU cannot provide the world filter color-copy/sampling contract");
     }
     const char *swapExt = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     const char *trace_calibrated_ext = nullptr;
@@ -7668,6 +7699,9 @@ private:
         if (exclusiveRequested() &&
             exclusive_fullscreen_.is_extension(p.extensionName))
           exclusive_fullscreen_.set_device_exclusive(true);
+        if (!exclusiveRequested() && surface_capabilities2_enabled &&
+            exclusive_fullscreen_.is_extension(p.extensionName))
+          exclusive_fullscreen_.allow_driver_opt_out();
       }
       if (bridge_requested) {
         for (const auto *required :
@@ -7688,7 +7722,8 @@ private:
     }
     if (presentable) {
       deviceExtensions.push_back(swapExt);
-      if (exclusive_fullscreen_.is_device_exclusive())
+      if (exclusive_fullscreen_.is_device_exclusive() ||
+          exclusive_fullscreen_.can_opt_out_of_driver_exclusive())
         deviceExtensions.push_back(exclusive_fullscreen_.extension_name());
     }
     dci.enabledExtensionCount = unsigned(deviceExtensions.size());
@@ -8089,7 +8124,7 @@ private:
           sun.haze_manual ? sun.haze_color[1] : sun.haze_scale[1],
           sun.haze_manual ? sun.haze_color[2] : sun.haze_scale[2]);
     }
-    if (fxaa_enabled())
+    if (world_filter_enabled())
       init_quality();
     if (bridge_config.canopy_drops)
       init_canopy();
@@ -9255,6 +9290,8 @@ private:
         throw std::runtime_error("Exclusive fullscreen is not supported for "
                                  "this window and monitor");
       sc.pNext = exclusive_fullscreen_.swapchain_pnext();
+    } else if (exclusive_fullscreen_.can_opt_out_of_driver_exclusive()) {
+      sc.pNext = exclusive_fullscreen_.driver_opt_out_pnext();
     }
     sc.minImageCount = std::max(caps.minImageCount, 2u);
     if (caps.maxImageCount)
@@ -9320,6 +9357,16 @@ private:
           "swapchain");
     ++swapchain_generation;
     swapchain_mode = sc.presentMode;
+    static bool fullscreen_policy_told = false;
+    if (!fullscreen_policy_told) {
+      fullscreen_policy_told = true;
+      const char *policy = "left to the driver";
+      if (exclusive_fullscreen_.is_device_exclusive())
+        policy = "controlled by the game";
+      else if (exclusive_fullscreen_.can_opt_out_of_driver_exclusive())
+        policy = "refused (borderless and windowed)";
+      MW3_LOG(I, "Exclusive fullscreen: %s\n", policy);
+    }
     check(f.vkGetSwapchainImagesKHR(device, swapchain, &n, nullptr),
           "swapchain images");
     swapImages.resize(n);
@@ -9417,6 +9464,10 @@ private:
     destroy_temporal();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
+    if (nightVisibilityPipeline)
+      f.vkDestroyPipeline(device, nightVisibilityPipeline, nullptr);
+    if (nightVisibilityFrag)
+      f.vkDestroyShaderModule(device, nightVisibilityFrag, nullptr);
     if (qualityLayout)
       f.vkDestroyPipelineLayout(device, qualityLayout, nullptr);
     if (qualityPool)
@@ -9789,7 +9840,7 @@ private:
   }
   void commit_target_descriptors() noexcept {
     update_soft_edge_set();
-    if (fxaa_enabled() && qualitySet && qualitySource.view) {
+    if (world_filter_enabled() && qualitySet && qualitySource.view) {
       const auto linear_it = samplers.find(3U | (3U << 4) | (3U << 8));
       if (linear_it == samplers.end())
         return;
@@ -9982,7 +10033,7 @@ private:
     fi.height = next_rh;
     fi.layers = 1;
     create_target_framebuffer(fi, dst.framebuffer, "framebuffer");
-    if (config.fxaa) {
+    if (config.fxaa || night_visibility_enabled()) {
       image(dst.qualitySource.image, dst.qualitySource.memory,
             dst.qualitySource.view, next_rw, next_rh, VK_FORMAT_R8G8B8A8_UNORM,
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,

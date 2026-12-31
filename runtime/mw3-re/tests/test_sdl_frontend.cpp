@@ -4883,8 +4883,7 @@ TEST(sdl_program_clock_default_and_what_names_it) {
 }
 
 // BT-50 (docs/fixed-clock.md): the aim preview draws the mouse's motion since the last step (the reticle in mouse
-// mode 2, the torso and camera in mode 0 with PRECISE MOUSE) and never takes it: --step-state's script moves the mouse
-// in both modes, and the state after 600 steps is the same with the preview on and off, at 4 and at 2 drawings a step.
+// mode 2) and never takes it: --step-state's script moves the mouse in modes 2 and 0, and the state after 600 steps is the same with the preview on and off, at 4 and at 2 drawings a step.
 TEST(sdl_program_aim_preview_never_changes_the_step) {
   if (!have_fonts()) return;
   const auto run = [](const char* ms, bool preview, std::string* digest, long* previews) {
@@ -8227,6 +8226,42 @@ TEST(sdl_program_restarts_into_and_out_of_an_entry) {
   const std::string b((std::istreambuf_iterator<char>(g)), std::istreambuf_iterator<char>());
   EXPECT(b.find("mw3: entry nosuch: there is no such campaign") != std::string::npos &&
          b.find("mw3: the main menu opens on MODS") != std::string::npos);
+  fs::remove_all(dir, ec);
+}
+
+// #1315: a launcher run with Instant Action's mod mounted. CAMPAIGN takes the mod out and INSTANT ACTION puts it
+// back, each in the same process: one install line and one renderer, no start again, and the last session drawn to
+// its last frame (a quit left over from the one before would end it at its first).
+TEST(sdl_program_launcher_switches_mods_without_a_new_start) {
+  namespace fs = std::filesystem;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/mods switch";  // a space in the path
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir + "/wd/mods/weps", ec);
+  fs::create_directories(dir + "/wd/campaigns/ia", ec);
+  std::ofstream(dir + "/wd/mods/weps/mod.txt") << "name=Weps\nweapon=GAUSS2 ammo=yes tech=sphere\n";
+  std::ofstream(dir + "/wd/campaigns/ia/mw3-campaign.txt") << "ours\n";
+  std::ofstream(dir + "/wd/campaigns/ia/mods.txt") << "mod=weps\n";
+  const std::string log = dir + "/run.log", shot = dir + "/shot.png";
+  int status = 0;
+  const pid_t pid = spawn_mw3({"--install", MW3_GAME_DIR, "--write-dir", dir + "/wd", "--hidden", "--nosound", "--frame-ms", "33",
+                               "--seed", "1", "--launcher-ticks", "-nofmv", "--shot", shot, "--shot-frame", "300",
+                               "--click-at", "70,60@150",                                   // CAMPAIGN
+                               "--then", "--click-at", "495,407@150", "--click-at", "70,210@270"},  // CANCEL, INSTANT ACTION
+                              log);
+  EXPECT(waited(pid, &status, 240) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  std::ifstream file(log);
+  const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+  const auto count = [&](const char* what) {
+    int found = 0;
+    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) ++found;
+    return found;
+  };
+  EXPECT(count("mw3: entry ia (Instant Action): 1 mods") == 2);
+  EXPECT(count("mw3: mods switched without a new start: 0 mounted") == 1);
+  EXPECT(count("mw3: mods switched without a new start: 1 mounted") == 1);
+  EXPECT(count("mw3: install ") == 1 && count("starting again") == 0);
+  EXPECT(fs::is_regular_file(shot));
   fs::remove_all(dir, ec);
 }
 

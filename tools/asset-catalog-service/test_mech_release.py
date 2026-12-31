@@ -10,7 +10,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any
 from unittest import mock
 
@@ -42,6 +41,8 @@ class FakeR2Client:
         *,
         bucket: str,
         initial_objects: dict[str, bytes] | None = None,
+        initial_etags: dict[str, str] | None = None,
+        completed_etag: str | None = None,
         fail_on_upload_part: int | None = None,
         corrupt_completed_bytes: bytes | None = None,
         race_insert_before_complete: bytes | None = None,
@@ -57,19 +58,21 @@ class FakeR2Client:
         self.active_uploads: dict[str, tuple[str, dict[int, bytes]]] = {}
         self._etag_counter = 0
         self._upload_counter = 0
+        self._completed_etag = completed_etag
         self._fail_on_upload_part = fail_on_upload_part
         self._corrupt_completed_bytes = corrupt_completed_bytes
         self._race_insert_before_complete = race_insert_before_complete
 
         for key, data in (initial_objects or {}).items():
-            self._store(key, data)
+            custom_etag = (initial_etags or {}).get(key)
+            self._store(key, data, etag=custom_etag)
 
-    def _store(self, key: str, data: bytes) -> str:
+    def _store(self, key: str, data: bytes, *, etag: str | None = None) -> str:
         self._etag_counter += 1
-        etag = f'"etag-{self._etag_counter}"'
+        stored_etag = etag if etag is not None else f'"etag-{self._etag_counter}"'
         self.objects[key] = data
-        self.etags[key] = etag
-        return etag
+        self.etags[key] = stored_etag
+        return stored_etag
 
     def _check_bucket(self, bucket: str) -> None:
         if bucket != self.bucket:
@@ -125,7 +128,7 @@ class FakeR2Client:
             if self._corrupt_completed_bytes is not None
             else assembled
         )
-        etag = self._store(key, final_bytes)
+        etag = self._store(key, final_bytes, etag=self._completed_etag)
         return {"ETag": etag}
 
     def abort_multipart_upload(self, **kwargs: Any) -> dict[str, Any]:
@@ -211,7 +214,9 @@ def _make_old_153_rows() -> tuple[list[dict[str, Any]], list[str], list[str]]:
 
 def _make_live_listings(
     *,
-    include_published_lock: mech_release.MechReleaseLock | None = None,
+    include_published_lock: (
+        mech_release.ProtectedMechReleaseLock | mech_release.MechReleaseLock | None
+    ) = None,
 ) -> dict[str, bytes]:
     old_json_rows, old_html_rows, old_sum_lines = _make_old_153_rows()
     other_url = (
@@ -343,9 +348,13 @@ def _wrap_catalog_envelope(payload_obj: dict[str, Any]) -> str:
     return json.dumps(envelope, indent=2) + "\n"
 
 
-def _make_fixture_lock(payload: bytes) -> mech_release.MechReleaseLock:
-    real = mech_release.OFFICIAL_MECH_RELEASE
-    return mech_release.MechReleaseLock(
+def _make_fixture_lock(
+    payload: bytes,
+    *,
+    etag: str | None = "fixture-etag-28",
+) -> mech_release.ProtectedMechReleaseLock:
+    real = mech_release.PROTECTED_MECH_RELEASE
+    return mech_release.ProtectedMechReleaseLock(
         pack_id=real.pack_id,
         game_id=real.game_id,
         version=real.version,
@@ -359,9 +368,8 @@ def _make_fixture_lock(payload: bytes) -> mech_release.MechReleaseLock:
         filename=real.filename,
         bytes=len(payload),
         sha256=hashlib.sha256(payload).hexdigest(),
-        catalog_origin=real.catalog_origin,
+        etag=etag,
         protected_site_origin=real.protected_site_origin,
-        bundled_runtime_capabilities=MappingProxyType(dict(real.bundled_runtime_capabilities)),
     )
 
 
@@ -436,16 +444,86 @@ class TestOfficialLockPin(unittest.TestCase):
             "packs/2026-12-23-mechs-r1/mw3-remastered-models-1.5.6.mw3pack",
         )
 
+    def test_exact_reviewed_protected_only_1_5_7_lock_and_rows(self) -> None:
+        lock = mech_release.PROTECTED_MECH_RELEASE
+        self.assertEqual(lock.pack_id, "com.mw3remaster.mw5-mechs")
+        self.assertEqual(lock.game_id, "mw3")
+        self.assertEqual(lock.version, "1.5.7")
+        self.assertEqual(lock.name, "MW3 Remastered Models")
+        self.assertEqual(lock.bucket, "core-critical-playtests")
+        self.assertEqual(lock.release_prefix, "packs/2026-12-31-mechs-r1")
+        self.assertEqual(lock.filename, "mw3-remastered-models-1.5.7.mw3pack")
+        self.assertEqual(
+            lock.key,
+            "packs/2026-12-31-mechs-r1/mw3-remastered-models-1.5.7.mw3pack",
+        )
+        self.assertEqual(lock.bytes, 1824114650)
+        self.assertEqual(
+            lock.sha256,
+            "5f408eda1b3cb20ba4343c4b035ccce827e8c58eeb502c97a766df2c7c1a113a",
+        )
+        self.assertEqual(lock.etag, "89bd10a60b897bcd1431236e2942848f-28")
+        # Protected-only lock must not expose public catalog metadata fields.
+        self.assertFalse(hasattr(lock, "catalog_origin"))
+        self.assertFalse(hasattr(lock, "signed_catalog_url"))
+        self.assertFalse(hasattr(lock, "bundled_runtime_capabilities"))
+        self.assertNotIn("Tested with", lock.install_note)
+        self.assertNotIn("Mods & Packs", lock.install_note)
+
+        expected_note = (
+            "Includes 87 headlights across 18 mechs, the full R4 Orion torso, collar and "
+            "lowered hip guards, and corrected Thor arm and barrel alignment. Manual download "
+            "only from the protected playtest site; not published in the public signed catalog. "
+            "Enable headlights in the launcher and press L in game with the default controls. "
+            "Requires a compatible 1.0.78-preview launcher and runtime with pack store support, "
+            "mech headlights v2, and thor-visual-muzzle v1."
+        )
+        self.assertEqual(
+            lock.protected_listing_json_row(),
+            {
+                "id": "com.mw3remaster.mw5-mechs",
+                "file": "mw3-remastered-models-1.5.7.mw3pack",
+                "name": "MW3 Remastered Models",
+                "version": "1.5.7",
+                "bytes": 1824114650,
+                "sha256": "5f408eda1b3cb20ba4343c4b035ccce827e8c58eeb502c97a766df2c7c1a113a",
+                "key": "packs/2026-12-31-mechs-r1/mw3-remastered-models-1.5.7.mw3pack",
+                "url": (
+                    "https://playtest.corecritical.dev/"
+                    "packs/2026-12-31-mechs-r1/mw3-remastered-models-1.5.7.mw3pack"
+                ),
+                "category": "models",
+                "description": (
+                    "18 upgraded mechs with 87 headlights, the R4 Orion, and corrected Thor arm "
+                    "and barrel alignment."
+                ),
+                "install_note": expected_note,
+            },
+        )
+        self.assertEqual(
+            lock.protected_listing_html_table_row(),
+            '<tr data-category="models"><td>'
+            '<a href="https://playtest.corecritical.dev/'
+            'packs/2026-12-31-mechs-r1/mw3-remastered-models-1.5.7.mw3pack">'
+            f"MW3 Remastered Models</a><br><small>Version 1.5.7 &middot; {expected_note}"
+            "</small></td><td>1.82 GB</td></tr>",
+        )
+        self.assertEqual(
+            lock.protected_listing_checksum_line(),
+            "5f408eda1b3cb20ba4343c4b035ccce827e8c58eeb502c97a766df2c7c1a113a  "
+            "packs/2026-12-31-mechs-r1/mw3-remastered-models-1.5.7.mw3pack",
+        )
+
 
 class TestProtectedPublication(unittest.TestCase):
     def test_tampered_archive_performs_no_remote_write(self) -> None:
         client = FakeR2Client(
-            bucket=mech_release.OFFICIAL_MECH_RELEASE.bucket,
+            bucket=mech_release.PROTECTED_MECH_RELEASE.bucket,
             initial_objects=_make_live_listings(),
         )
         with tempfile.TemporaryDirectory() as tmp:
-            tampered_file = Path(tmp) / "mw3-remastered-models-1.5.6.mw3pack"
-            tampered_file.write_bytes(b"tampered-not-1.5.6-archive")
+            tampered_file = Path(tmp) / "mw3-remastered-models-1.5.7.mw3pack"
+            tampered_file.write_bytes(b"tampered-not-1.5.7-archive")
             with self.assertRaises(mech_release.ReleaseVerificationError):
                 mech_release.publish_protected_release(client, tampered_file)
 
@@ -460,9 +538,10 @@ class TestProtectedPublication(unittest.TestCase):
         client = FakeR2Client(
             bucket=fixture_lock.bucket,
             initial_objects=_make_live_listings(),
+            completed_etag=f'"{fixture_lock.etag}"',
         )
         with (
-            mock.patch.object(mech_release, "OFFICIAL_MECH_RELEASE", fixture_lock),
+            mock.patch.object(mech_release, "PROTECTED_MECH_RELEASE", fixture_lock),
             mock.patch.object(mech_release, "MULTIPART_PART_SIZE", 64),
             tempfile.TemporaryDirectory() as tmp,
         ):
@@ -476,6 +555,7 @@ class TestProtectedPublication(unittest.TestCase):
             self.assertEqual(client.abort_calls, [])
             self.assertEqual(result.remote_verification.bytes, len(fixture_bytes))
             self.assertEqual(result.remote_verification.sha256, fixture_lock.sha256)
+            self.assertEqual(result.remote_verification.etag, f'"{fixture_lock.etag}"')
             self.assertEqual(len(client.put_calls), 6)  # 3 files x 2 prefixes (R1, R2)
 
             for prefix in mech_release.ALLOWED_LISTING_PREFIXES:
@@ -519,7 +599,7 @@ class TestProtectedPublication(unittest.TestCase):
                 self.assertEqual(item.updated_keys, ())
                 self.assertEqual(len(item.unchanged_keys), 3)
 
-    def test_already_published_real_1_5_6_listings_are_noop(self) -> None:
+    def test_already_published_protected_listings_are_noop(self) -> None:
         fixture_bytes = b"already-published-fixture" * 4
         fixture_lock = _make_fixture_lock(fixture_bytes)
         client = FakeR2Client(
@@ -528,8 +608,9 @@ class TestProtectedPublication(unittest.TestCase):
                 fixture_lock.key: fixture_bytes,
                 **_make_live_listings(include_published_lock=fixture_lock),
             },
+            initial_etags={fixture_lock.key: f'"{fixture_lock.etag}"'},
         )
-        with mock.patch.object(mech_release, "OFFICIAL_MECH_RELEASE", fixture_lock):
+        with mock.patch.object(mech_release, "PROTECTED_MECH_RELEASE", fixture_lock):
             _, results = mech_release.promote_protected_listings(client)
         self.assertEqual(client.put_calls, [])
         for item in results:
@@ -541,30 +622,30 @@ class TestProtectedPublication(unittest.TestCase):
         fixture_lock = _make_fixture_lock(fixture_bytes)
         base_listings = _make_live_listings(include_published_lock=fixture_lock)
 
-        # Case 1: Correct 1.5.6 row AND conflicting 1.5.6 row in packs.json.
+        # Case 1: Correct 1.5.7 row AND conflicting 1.5.7 row in packs.json.
         bad_packs = json.loads(base_listings["packs/2026-10-21-r1/packs.json"].decode("utf-8"))
         conflict_row = dict(fixture_lock.protected_listing_json_row(), bytes=999)
         bad_packs["packs"].append(conflict_row)
         with self.assertRaises(mech_release.ReleaseVerificationError):
             mech_release._update_packs_json(json.dumps(bad_packs), fixture_lock)
 
-        # Case 2: Duplicate exact 1.5.6 row in packs.json.
+        # Case 2: Duplicate exact 1.5.7 row in packs.json.
         dup_packs = json.loads(base_listings["packs/2026-10-21-r1/packs.json"].decode("utf-8"))
         dup_packs["packs"].append(fixture_lock.protected_listing_json_row())
         with self.assertRaises(mech_release.ReleaseVerificationError):
             mech_release._update_packs_json(json.dumps(dup_packs), fixture_lock)
 
-        # Case 3: Correct 1.5.6 row AND conflicting 1.5.6 row in index.html.
+        # Case 3: Correct 1.5.7 row AND conflicting 1.5.7 row in index.html.
         bad_html = base_listings["packs/2026-10-21-r1/index.html"].decode("utf-8").replace(
             "</tbody>",
             '<tr data-category="models"><td>'
             f'<a href="{fixture_lock.protected_site_url}">MW3 Remastered Models</a>'
-            "<br><small>Version 1.5.6</small></td><td>9.99 GB</td></tr>\n</tbody>",
+            "<br><small>Version 1.5.7</small></td><td>9.99 GB</td></tr>\n</tbody>",
         )
         with self.assertRaises(mech_release.ReleaseVerificationError):
             mech_release._update_index_html(bad_html, fixture_lock)
 
-        # Case 4: Correct 1.5.6 line AND conflicting line in 6th listing (R2 SHA256SUMS.txt)
+        # Case 4: Correct 1.5.7 line AND conflicting line in 6th listing (R2 SHA256SUMS.txt)
         # must block ALL writes, even when the first 5 listings need updates.
         fresh_listings = _make_live_listings()
         r2_sums_key = "packs/2026-10-21-r2/SHA256SUMS.txt"
@@ -576,9 +657,10 @@ class TestProtectedPublication(unittest.TestCase):
         client = FakeR2Client(
             bucket=fixture_lock.bucket,
             initial_objects={fixture_lock.key: fixture_bytes, **fresh_listings},
+            initial_etags={fixture_lock.key: f'"{fixture_lock.etag}"'},
         )
         with (
-            mock.patch.object(mech_release, "OFFICIAL_MECH_RELEASE", fixture_lock),
+            mock.patch.object(mech_release, "PROTECTED_MECH_RELEASE", fixture_lock),
             self.assertRaises(mech_release.ReleaseVerificationError),
         ):
             mech_release.promote_protected_listings(client)
@@ -590,10 +672,11 @@ class TestProtectedPublication(unittest.TestCase):
         client = FakeR2Client(
             bucket=fixture_lock.bucket,
             initial_objects=_make_live_listings(),
+            completed_etag=f'"{fixture_lock.etag}"',
             corrupt_completed_bytes=b"corrupted-remote-bytes",
         )
         with (
-            mock.patch.object(mech_release, "OFFICIAL_MECH_RELEASE", fixture_lock),
+            mock.patch.object(mech_release, "PROTECTED_MECH_RELEASE", fixture_lock),
             mock.patch.object(mech_release, "MULTIPART_PART_SIZE", 32),
             tempfile.TemporaryDirectory() as tmp,
         ):
@@ -603,6 +686,26 @@ class TestProtectedPublication(unittest.TestCase):
                 mech_release.publish_protected_release(client, source_file)
 
         self.assertEqual(client.put_calls, [])
+
+    def test_remote_etag_mismatch_blocks_all_listing_writes(self) -> None:
+        fixture_bytes = b"valid-local-archive-bytes" * 4
+        fixture_lock = _make_fixture_lock(fixture_bytes)
+        for bad_etag in ('"wrong-etag-28"', f'W/"{fixture_lock.etag}"'):
+            client = FakeR2Client(
+                bucket=fixture_lock.bucket,
+                initial_objects=_make_live_listings(),
+                completed_etag=bad_etag,
+            )
+            with (
+                mock.patch.object(mech_release, "PROTECTED_MECH_RELEASE", fixture_lock),
+                mock.patch.object(mech_release, "MULTIPART_PART_SIZE", 32),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                source_file = Path(tmp) / fixture_lock.filename
+                source_file.write_bytes(fixture_bytes)
+                with self.assertRaises(mech_release.ReleaseVerificationError):
+                    mech_release.publish_protected_release(client, source_file)
+            self.assertEqual(client.put_calls, [])
 
     def test_existing_key_never_overwritten_and_race_aborts_multipart(self) -> None:
         fixture_bytes = b"fixture-archive-body" * 4
@@ -614,7 +717,7 @@ class TestProtectedPublication(unittest.TestCase):
             initial_objects={fixture_lock.key: b"original-immutable-bytes"},
         )
         with (
-            mock.patch.object(mech_release, "OFFICIAL_MECH_RELEASE", fixture_lock),
+            mock.patch.object(mech_release, "PROTECTED_MECH_RELEASE", fixture_lock),
             tempfile.TemporaryDirectory() as tmp,
         ):
             source_file = Path(tmp) / fixture_lock.filename
@@ -630,7 +733,7 @@ class TestProtectedPublication(unittest.TestCase):
             race_insert_before_complete=b"raced-existing-bytes",
         )
         with (
-            mock.patch.object(mech_release, "OFFICIAL_MECH_RELEASE", fixture_lock),
+            mock.patch.object(mech_release, "PROTECTED_MECH_RELEASE", fixture_lock),
             mock.patch.object(mech_release, "MULTIPART_PART_SIZE", 32),
             tempfile.TemporaryDirectory() as tmp,
         ):
@@ -649,7 +752,7 @@ class TestProtectedPublication(unittest.TestCase):
             fail_on_upload_part=2,
         )
         with (
-            mock.patch.object(mech_release, "OFFICIAL_MECH_RELEASE", fixture_lock),
+            mock.patch.object(mech_release, "PROTECTED_MECH_RELEASE", fixture_lock),
             mock.patch.object(mech_release, "MULTIPART_PART_SIZE", 64),
             tempfile.TemporaryDirectory() as tmp,
         ):
@@ -668,9 +771,10 @@ class TestProtectedPublication(unittest.TestCase):
         client = FakeR2Client(
             bucket=fixture_lock.bucket,
             initial_objects={fixture_lock.key: fixture_bytes, **_make_live_listings()},
+            initial_etags={fixture_lock.key: f'"{fixture_lock.etag}"'},
         )
         with (
-            mock.patch.object(mech_release, "OFFICIAL_MECH_RELEASE", fixture_lock),
+            mock.patch.object(mech_release, "PROTECTED_MECH_RELEASE", fixture_lock),
             self.assertRaises(mech_release.ReleaseVerificationError),
         ):
             mech_release.promote_protected_listings(
@@ -800,6 +904,43 @@ class TestCatalogDeployGate(unittest.TestCase):
                 _wrap_catalog_envelope(
                     {"packs": [_make_official_catalog_entry(), hijack_filename]}
                 )
+            )
+
+    def test_public_catalog_gate_stays_on_1_5_6_and_rejects_protected_1_5_7(self) -> None:
+        protected = mech_release.PROTECTED_MECH_RELEASE
+
+        # Substituting 1.5.7 into the official catalog entry must fail.
+        substituted = _make_official_catalog_entry()
+        substituted["version"] = protected.version
+        substituted["archive"] = {
+            "url": (
+                f"{mech_release.OFFICIAL_MECH_RELEASE.catalog_origin}/{protected.key}"
+            ),
+            "filename": protected.filename,
+            "bytes": protected.bytes,
+            "sha256": protected.sha256,
+        }
+        with self.assertRaises(mech_release.CatalogDriftError):
+            mech_release.verify_catalog_envelope_text(
+                _wrap_catalog_envelope({"packs": [substituted]})
+            )
+
+        # Unrelated entries cannot reuse the protected 1.5.7 release prefix or SHA-256.
+        hijack_prefix = _make_unrelated_catalog_entries()[0]
+        hijack_prefix["archive"]["url"] = (
+            f"{mech_release.OFFICIAL_MECH_RELEASE.catalog_origin}/"
+            f"{protected.release_prefix}/sneaky.mw3pack"
+        )
+        with self.assertRaises(mech_release.CatalogDriftError):
+            mech_release.verify_catalog_envelope_text(
+                _wrap_catalog_envelope({"packs": [_make_official_catalog_entry(), hijack_prefix]})
+            )
+
+        hijack_sha = _make_unrelated_catalog_entries()[0]
+        hijack_sha["archive"]["sha256"] = protected.sha256
+        with self.assertRaises(mech_release.CatalogDriftError):
+            mech_release.verify_catalog_envelope_text(
+                _wrap_catalog_envelope({"packs": [_make_official_catalog_entry(), hijack_sha]})
             )
 
     def test_cli_returns_nonzero_when_catalog_missing(self) -> None:

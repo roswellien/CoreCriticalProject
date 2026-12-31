@@ -265,12 +265,13 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
     return WorldResult::kInvalidScratchDir;
   }
 
+  const mech3::StockMpMap& map = config.map->map;
   if (!has_nonempty_game_file(config.game_dir, {"Mech3Msg.dll"}) ||
       !has_nonempty_game_file(config.game_dir, {"zbd", "reader.zbd"}) ||
-      !has_nonempty_game_file(config.game_dir, {"zbd", "c1", "reader.zbd"}) ||
-      !has_nonempty_game_file(config.game_dir, {"zbd", "c1", "readermp1.zbd"})) {
+      !has_nonempty_game_file(config.game_dir, {"zbd", map.folder, "reader.zbd"}) ||
+      !has_nonempty_game_file(config.game_dir, {"zbd", map.folder, map.reader_file})) {
     impl_->last_error =
-        "game directory is missing or has empty required MW3 c1mp1 content";
+        std::string("game directory is missing or has empty required content of ") + map.id;
     return WorldResult::kMissingContent;
   }
 
@@ -345,9 +346,9 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
   impl_->multi_game->x70 = 0x7fffffff;  // Unlimited kills, as in the stock lobby.
 
   mech3::GameEngine::Launch launch;
-  launch.index = 0;   // c1
-  launch.number = 1;  // mp1 (c1mp1)
-  launch.type = 3;    // multiplayer stock free-for-all
+  launch.index = map.folder_index;
+  launch.number = map.map_number;
+  launch.type = 3;  // multiplayer stock free-for-all
   launch.multi = impl_->multi_game.get();
   launch.auto_launch = false;
   impl_->engine->set_launch(launch);
@@ -366,8 +367,8 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
 
   if (aborted() || mech3::missions().failed || !mech3::missions().loaded) {
     return fail(WorldResult::kMissionLoadFailed,
-                aborted() ? "c1mp1 mission load aborted: " + impl_->alert.last_message
-                          : "c1mp1 mission load failed");
+                std::string(map.id) + (aborted() ? " load aborted: " + impl_->alert.last_message
+                                                 : std::string(" load failed")));
   }
 
   if (!detail::verify_no_local_player_mech() || mech3::program_net_running()) {
@@ -378,7 +379,7 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
   // Who leaves it is destroyed. The original finds it through the map's scripts
   // (objectives.zrd's mp1 and the player's orders in aiv.zrd), which know only one
   // player and do not run here.
-  impl_->arena = mech3::ai::region_find("reg_outside_c1m1");
+  impl_->arena = mech3::ai::region_find(config.map->outer_region);
   if (impl_->arena == nullptr) {
     return fail(WorldResult::kMissingContent, "the arena has no boundary");
   }

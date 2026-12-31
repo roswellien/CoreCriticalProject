@@ -2368,7 +2368,9 @@ void check_sorted_model_alpha(SDL_Window *window, sdlfe::RendererBackend backend
                         renderer->begin_scene();
                         renderer->clear(true, 0, 0, 255);
                         const uint8_t texel[]{255, 0, 0, uint8_t(alpha)};
+                        mw34::materials::set_active_surface_key({1, 1, 0, 0x598a8});
                         const auto handle = renderer->create_texture(1, 1, texel, 0);
+                        mw34::materials::clear_active_surface_key();
                         const float positions[]{-1, -1, 2, 1, -1, 2, 1, 1, 2, -1, 1, 2};
                         const uint32_t indices[]{3, 2, 1, 0};
                         const float uv[]{0, 0, 1, 0, 1, 1, 0, 1};
@@ -2472,6 +2474,23 @@ void check_sorted_model_alpha(SDL_Window *window, sdlfe::RendererBackend backend
                             int w{}, h{};
                             require(renderer->read_back(&interim, &w, &h),
                                     "Alpha lifetime fixture could not flush");
+                            if (lighting_on) {
+                                using Hook = cc_mw3_re::testing::RigidCaptureTestHook;
+                                auto opaque_material = material;
+                                opaque_material.transparent = false;
+                                (void)Hook::native_geometry_admissions(
+                                    *renderer, resource, context, {opaque_material});
+                                require(Hook::texture_cache_state(*renderer, handle) ==
+                                            std::array<bool, 2>{true, true},
+                                        "Sorted snapshot and remembered surface were not both live");
+                                // The queued draw must retain the old red texture while a real
+                                // update discards both caches of the slot's published content.
+                                const uint8_t updated[]{0, 255, 0, uint8_t(alpha)};
+                                renderer->update_texture(handle, 1, 1, updated);
+                                require(Hook::texture_cache_state(*renderer, handle) ==
+                                            std::array<bool, 2>{false, false},
+                                        "Texture update retained a surface answer or sorted snapshot");
+                            }
                             renderer->release_texture(handle);
                             resource.reset();
                             renderer->flush();

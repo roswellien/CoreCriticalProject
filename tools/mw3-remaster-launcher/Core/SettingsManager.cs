@@ -47,6 +47,10 @@ namespace MW3RemasterLauncher.Core
         public bool EnhancedExplosions { get; set; } = false;
         // Opt-in world weather (rain, puddles and reflections) (#1039, #1049). Default off.
         public bool WorldRain { get; set; } = false;
+        /// <summary>#1283: brightens dark missions for players who struggle to see them.</summary>
+        public string NightVisibility { get; set; } = "off";
+        /// <summary>#1287: lights every mission as daytime, indoors with near-daylight fill. Needs Dynamic Lighting.</summary>
+        public bool DaytimeLighting { get; set; }
         // Opt-in cockpit canopy raindrops when world weather is enabled (#1039, #1049). Default off.
         public bool CanopyDrops { get; set; } = false;
         // Remembers full environment pack hashes under the profile's cache folder so the next

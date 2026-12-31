@@ -145,7 +145,7 @@ public partial class MainWindow
         ShowBenchmarkReport(history.Count > 0 ? history[0] : null);
     }
 
-    // The card must show the newest saved run whenever the settings page is opened. Hooking the
+    // The card must show the newest saved run whenever the Benchmark tab is shown. Hooking the
     // panel's own visibility keeps this out of the shared tab-switching code.
     private void BenchmarkPanel_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
     {

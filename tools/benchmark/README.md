@@ -76,7 +76,7 @@ Dynamic Lighting setting; there is no separate flare override in benchmark runs.
 
 ## Launcher Run benchmark button
 
-The launcher's Settings & Steam page has a **Run Benchmark** button for players. It runs
+The launcher's Settings page has a Benchmark tab with a **Run Benchmark** button for players. It runs
 `player.py` with the bundled planner Python (`Tools/PlannerPython`), the installed
 `Planner` folder and the installed `NativePreview` runtime. The installer copies
 `player.py`, `run.py`, `freeze.py` and the suite and recipe fixtures into a `Benchmark`

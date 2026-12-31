@@ -49,7 +49,9 @@ struct Platform {
   platform::Window* window = nullptr;
   platform::Alert* alert = nullptr;
   platform::Clock* clock = nullptr;
-  platform::Clock* movie_clock = nullptr;  // zFMV's timeGetTime (ours: the tests' fast one); none: `clock`
+  // zFMV's timeGetTime when it isn't `clock` in real time (ours: the tests' fast one, a debug run's stepped
+  // one); none: `clock`, which HD movies then also run on between the sound's steps (#1303).
+  platform::Clock* movie_clock = nullptr;
   platform::Input* input = nullptr;
   platform::ForceDevice* force = nullptr;  // FIX (A): IFORCE2's effects (none: no force feedback)
   platform::VideoForWindows* vfw = nullptr;  // FIX (A): the movies' AVIFile and Indeo 5 (none: the imported files)
@@ -682,13 +684,20 @@ class GameEngine : public Engine {
   // while one plays its frames are shown instead of the 16-bit buffer.
   void hd_movie_started();
   void hd_movie_ended();
-  // The HD frame for the sound played, shown when it is newer than the last
-  // one shown; `counted` for a flip (frames_presented, on_present), not for
-  // the extra shows between the script's 15 fps flips. False when nothing
-  // could be shown (the 16-bit buffer is shown instead).
+  // The HD frame for the sound played, drawn when it is newer than the last
+  // one drawn (the same one again each quarter second, or once when
+  // hd_movie_redraw_ asks); `counted` for one of the script's 15 fps flips
+  // (frames_presented, on_present, also when nothing new was due), not for the
+  // passes between them. False when nothing could be shown (the 16-bit buffer
+  // is shown instead).
   bool present_hd_movie(bool counted);
   bool hd_movie_active_ = false;
-  uint64_t hd_movie_serial_shown_ = 0;
+  struct HdMovieShown {  // the picture drawn last, its rows and when
+    uint64_t serial = 0;
+    int src_top = -1, src_bottom = -1;
+    uint32_t at_ms = 0;
+  } hd_movie_shown_;
+  bool hd_movie_redraw_ = false;  // the next flip draws even the same picture (a capture waits for a draw)
   bool hd_movie_no_presenter_logged_ = false;
   // The Direct3D frame: zvid's lock (0x00576d00 / 0x00576d60), scene nesting
   // (0x00579af0 / 0x00579b10), the quad ([0x0072f3ec]) and the finish (0x00558610).
@@ -702,9 +711,7 @@ class GameEngine : public Engine {
   void hud_step(float dt) override;  // ours (BT-47): program_hud_step
   void view_settle() override;
   void aim_preview() override;
-  void aim_step() override;
   void aim_preview_end() override;
-  void aim_preview_blend(float alpha) override;
   Handle interp_console_new(Handle script) override;  // 0x005960a0 on the interp ([0x006040b0])
   void hud_draw_begin(float alpha) override;
   void hud_draw_end() override;

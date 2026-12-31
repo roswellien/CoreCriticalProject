@@ -136,28 +136,6 @@ void blend_restore() {
 
 bool blend_applied() { return g_on; }
 
-float* blend_hold(zcls::Node* n) {
-  if (!g_on || !n) return nullptr;
-  const Pose p = pose_of(n);
-  if (!p.at) return nullptr;
-  for (const Applied& a : g_applied)
-    if (a.node == n) return p.at;
-  Applied a{n, p.count(), {}, {}};
-  const size_t bytes = sizeof(float) * static_cast<size_t>(a.count);
-  std::memcpy(a.cur, p.at, bytes);
-  std::memcpy(a.drawn, p.at, bytes);
-  g_applied.push_back(a);
-  return p.at;
-}
-
-void blend_held(zcls::Node* n) {
-  const Pose p = pose_of(n);
-  if (!p.at) return;
-  for (Applied& a : g_applied)
-    if (a.node == n) std::memcpy(a.drawn, p.at, sizeof(float) * static_cast<size_t>(a.count));
-  zcls::node_mark_unk25(n);
-}
-
 void blend_forget() {
   g_slots.clear();
   g_applied.clear();

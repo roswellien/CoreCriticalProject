@@ -26,6 +26,7 @@
 #include "prepared_models.hpp"
 #include "scenery_placeholder.hpp"
 #include "render_worker.hpp"
+#include "thor_shot.hpp"
 
 #include "frontend/sdl/arena_benchmark.h"
 #include "renderer/campaign_sun_settings.hpp"
@@ -33,6 +34,7 @@
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/flame_brightness.hpp"
+#include "renderer/night_visibility.hpp"
 #include "renderer/lens_flare.hpp"
 #include "renderer/missile_exhaust.hpp"
 #include "renderer/blast_tracker.hpp"
@@ -436,6 +438,25 @@ struct SortedTextureSnapshot : vk::TextureRef {
   }
 };
 
+// What the material catalogs answered for one texture (#1326). Every world surface asks
+// each frame, and the answer only changes with the facts listed first or with the catalogs
+// themselves, so it is kept with the texture until then (see remembered_surface and
+// forget_surface_answers).
+struct SurfaceAnswers {
+  std::uint64_t texture_version{};
+  std::uint64_t group_epoch{};
+  mw34::materials::SurfaceKey key{};
+
+  bool normal_known{};
+  int normal_index{-1};
+
+  // The relief of a region's material catalog also depends on the region and the world.
+  bool height_known{};
+  std::uint64_t region_generation{};
+  std::uint64_t world_epoch{};
+  std::shared_ptr<const mw34::materials::HeightBinding> height;
+};
+
 struct Texture {
   unsigned width{}, height{};
   std::uint64_t version{};
@@ -464,6 +485,12 @@ struct Texture {
   mw34::materials::SurfaceKey surface_key{};
   std::optional<mw34::materials::SurfaceKey> fixture_visual_key;
   std::uint64_t group_load_epoch{0};
+  SurfaceAnswers surface_answers;
+  // Both caches describe the same published content or material catalog.
+  void forget_derived_bindings() {
+    surface_answers = {};
+    sorted_model_pixels.reset();
+  }
   // What the texture holds; set when the slot is allocated and sent with every
   // upload, so the renderer can count memory by it and pick a storage format (#518).
   vk::TextureSource source{vk::TextureSource::guest};
@@ -741,6 +768,7 @@ public:
       if (auto *renderer = dynamic_cast<FrameRenderer *>(zvid::render3d()))
         renderer->draw_pending_lens_flares();
     };
+    if (assets.thor_socket) thor_shot_observer_.emplace(prepared_);
   }
 
   bool ok() const override { return true; }
@@ -1354,7 +1382,7 @@ public:
         int(norm_img.width), int(norm_img.height),
         reinterpret_cast<const uint8_t *>(norm_img.pixels32.data()), vk::TextureSource::normal);
     // The copy just made is given up once it has been sent (upload_pixels).
-    textures_.at(std::size_t(handle)).sorted_model_pixels.reset();
+    textures_.at(std::size_t(handle)).forget_derived_bindings();
     textures_.at(std::size_t(handle)).world_normal = normal_index;
     surface_normal_textures_.emplace(normal_index, handle);
     return handle;
@@ -1619,7 +1647,8 @@ public:
     log_blast_state_if_changed();
   }
   void sync_freed_texture_receipts() {
-    if (!renderer_)
+    // Every texture bind asks, so the usual "nothing was freed" must cost one read.
+    if (!renderer_ || !renderer_->freed_textures_waiting())
       return;
     bool blast_receipt_lost = false;
     for (const auto freed_key : renderer_->take_freed_texture_keys()) {
@@ -2266,8 +2295,8 @@ public:
     // chosen time of day. Only the lighting uses the borrowed id: the mission
     // identity (terrain materials, effect lights) stays the arena map's own.
     const std::string &arena_lighting = ::platform::arena_lighting_mission();
-    const std::string lighting_id =
-        arena_lighting.empty() ? id : arena_lighting;
+    const std::string lighting_id = mw34::campaign::lighting_mission_id(
+        id, arena_lighting, bridge_config_.daytime_lighting);
     mw34::campaign::ResolvedMissionLighting resolved{};
     if (!lighting_id.empty())
       resolved = mw34::campaign::resolve_mission_lighting(lighting_id);
@@ -2276,6 +2305,9 @@ public:
         environment_.get(), lighting_id);
     const bool profile_active =
         campaign_enabled_ && resolved.has_profile && resolved.environment;
+    if (bridge_config_.daytime_lighting && arena_lighting.empty() &&
+        profile_active && resolved.policy.inside)
+      mw34::campaign::apply_daytime_interior(lighting_);
     // Ours (#997): every mission starts dry, with no water on the glass.
     world_wetness_ = 0.0f;
     world_puddles_ = 0.0f;
@@ -2287,8 +2319,15 @@ public:
     // Ours (#997): the campaign table's rain for an outdoor mission. The world
     // rain's own switch is the opt-in; Settings::weather_enabled is not used
     // here, because this runtime's base settings always leave it off.
-    campaign_rain_intensity_ =
-        profile_active && !resolved.environment->is_interior ? resolved.environment->rain_intensity : 0.0f;
+    // Daytime Lighting (#1287) replaces only the light, so the rain stays the
+    // loaded mission's own. An arena match keeps its borrowed mission's rain.
+    const auto rain_source = arena_lighting.empty()
+                                 ? mw34::campaign::resolve_mission_lighting(id)
+                                 : resolved;
+    campaign_rain_intensity_ = profile_active && rain_source.environment &&
+                                       !rain_source.environment->is_interior
+                                   ? rain_source.environment->rain_intensity
+                                   : 0.0f;
     const bool sun_test_applied = mw34::sun::apply_test_override(
         lighting_, sun_test_, lighting_id, profile_active);
     lighting_.hemisphere = mw34::sun::hemisphere_mission_requested(
@@ -2348,7 +2387,9 @@ public:
         identity.world_index != current_mission_identity_.world_index ||
         identity.number != current_mission_identity_.number;
     current_mission_identity_ = identity;
-    configure_lens_flare_mission(!id.empty() && lighting_id == id, resolved);
+    // Only an arena's borrowed time of day goes without sun glare. Daytime Lighting
+    // (#1287) also borrows a profile, but its sun belongs to the loaded mission.
+    configure_lens_flare_mission(!id.empty() && arena_lighting.empty(), resolved);
     if (id != current_mission_id_ || identity_changed) {
       streamed_height_cache_.reset();
       streamed_height_cell_.reset();
@@ -2458,6 +2499,20 @@ public:
       return std::nullopt;
     return shown.ground_albedo;
   }
+  void select_prepared_assets(const sdlfe::CoreCriticalAssets &assets) override {
+    drain();
+    // The ended session's scene, skins and poses refer to the models about to change.
+    reset_scene_resources();
+    const auto selected = sanitize_prepared_assets(assets);
+    prepared_.select(selected, assets.materials);
+    // The models kept aside use part of the picture memory allowed, so one can be left out that would
+    // have fitted in a new process.
+    if (!prepared_.holds_all(selected))
+      throw std::runtime_error("not every prepared model could be loaded beside the earlier ones");
+    // A renderer made without models has no pipelines for them, and cannot get them later.
+    if (renderer_ && !prepared_.empty() && !renderer_->gpu_models())
+      throw std::runtime_error("this renderer was started without prepared models");
+  }
   void reset_scene_resources() override {
     forget_hud();
     // Clear pending preload before the empty mission callback so scene teardown
@@ -2483,6 +2538,8 @@ public:
     reset_pending_ = true;
     invalidate_blast_sheets_readiness("renderer-reset");
     prepared_.clear_skin_cache();
+    if (thor_shot_observer_)
+      thor_shot_observer_->reset();
     retire_skin_textures();
     release_cockpit_picture_textures();
     ++group_load_epoch_;
@@ -2493,6 +2550,7 @@ public:
     surface_normal_textures_.clear();
     retired_page_loads_ += surface_normals_.cache.page_loads;  // the health line's session total
     surface_normals_ = SurfaceNormalState{};
+    forget_surface_answers();
     deferred_material_binding_.reset();
     native_context_ = {};
     logged_first_normal_trace_ = false;
@@ -2506,6 +2564,7 @@ public:
   }
 
   ~FrameRenderer() override {
+    thor_shot_observer_.reset();
     frame_trace::ScopedEvent teardown_ev(frame_trace::EventKind::Scope, false,
                                          frame_trace::active_recorder(),
                                          frame_trace::kScopeTerminalTeardown, 0u);
@@ -3106,11 +3165,11 @@ public:
   void begin_gameplay_world() override {
     if (mission_targets_unusable_)
       return;
-    // Reduced world rendering and temporal inputs need the gameplay boundary
-    // in every lighting mode. At 100% with temporal off, only flare composition
-    // defers implicit FXAA past the tint.
+    // Reduced world rendering, temporal inputs and Night Visibility need the
+    // gameplay boundary in every lighting mode. At 100% with temporal off, only
+    // flare composition defers implicit FXAA past the tint.
     if (!bridge_config_.lens_flare && bridge_config_.world_scale_percent >= 100 &&
-        !bridge_config_.temporal_inputs)
+        !bridge_config_.temporal_inputs && bridge_config_.night_visibility_gain == 1.f)
       return;
     require_producer_live();
     // A scene reset retires the backend at the next extent check.
@@ -4617,7 +4676,7 @@ private:
 
   void publish_texture_update(int32_t handle, const mw34::materials::SurfaceKey &source_key) {
     auto &entry = textures_.at(handle);
-    entry.sorted_model_pixels.reset();
+    entry.forget_derived_bindings();
     entry.surface_key = source_key;
     entry.group_load_epoch = group_load_epoch_;
     entry.version = ++texture_version_;
@@ -5909,6 +5968,7 @@ private:
   ::platform::MissionIdentity current_mission_identity_{};
   std::string current_mission_id_;
   std::string mission_region_, region_mission_id_; // See mission_region().
+  std::uint64_t mission_region_generation_{};      // Counts changes of mission_region().
   bool mission_world_loaded_{};
   mw34::campaign::ResolvedMissionLighting current_mission_lighting_{};
   mw34::flare::LampSlots flare_slots_;
@@ -6057,6 +6117,7 @@ private:
   const bool prepared_cache_enabled_;
   const std::size_t local_staging_budget_;
   PreparedDrawCache prepared_draw_cache_;
+  std::optional<ThorShotObserver> thor_shot_observer_;
 };
 
 } // namespace
@@ -6143,6 +6204,8 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.missile_exhaust = !assets.missile_exhaust_explicit || assets.missile_exhaust;
   config.enhanced_explosions_catalog = assets.enhanced_explosions_catalog;
   config.blast_sheets = assets.blast_sheets;
+  config.night_visibility_gain = mw34::night_visibility::shadow_gain(assets.night_visibility);
+  config.daytime_lighting = assets.daytime_lighting;
   config.world_rain = assets.world_rain_explicit && assets.world_rain;
   config.canopy_drops = config.world_rain && assets.canopy_drops;
   if (assets.environment) {
@@ -6599,12 +6662,14 @@ struct RigidCaptureTestAccess {
         const int idx = int(r.surface_normals_.cache.textures.size());
         r.surface_normals_.cache.textures.push_back(std::move(record));
         r.surface_normals_.cache.register_authored(key, idx);
+        r.forget_surface_answers();
     }
     static void seed_authored_no_normal(VulkanFrameRenderer &renderer,
                                         const mw34::materials::SurfaceKey &key) {
         auto &r = impl(renderer);
         r.surface_normals_.loaded = true;
         r.surface_normals_.cache.register_authored(key, -1);
+        r.forget_surface_answers();
     }
     static void mutate_normal_record(VulkanFrameRenderer &renderer, int index,
                                      std::uint32_t width, std::uint32_t height,
@@ -6624,21 +6689,31 @@ struct RigidCaptureTestAccess {
     }
     static void set_slot_surface_key(VulkanFrameRenderer &renderer, int handle,
                                      const mw34::materials::SurfaceKey &key) {
-        impl(renderer).textures_.at(std::size_t(handle)).surface_key = key;
+        auto &slot = impl(renderer).textures_.at(std::size_t(handle));
+        slot.forget_derived_bindings();
+        slot.surface_key = key;
     }
     static void set_slot_version(VulkanFrameRenderer &renderer, int handle,
                                  std::uint64_t version) {
-        impl(renderer).textures_.at(std::size_t(handle)).version = version;
+        auto &slot = impl(renderer).textures_.at(std::size_t(handle));
+        slot.forget_derived_bindings();
+        slot.version = version;
     }
     static void set_slot_group_epoch(VulkanFrameRenderer &renderer, int handle,
                                      std::uint64_t epoch) {
-        impl(renderer).textures_.at(std::size_t(handle)).group_load_epoch = epoch;
+        auto &slot = impl(renderer).textures_.at(std::size_t(handle));
+        slot.forget_derived_bindings();
+        slot.group_load_epoch = epoch;
+    }
+    static std::array<bool, 2> texture_cache_state(VulkanFrameRenderer &renderer, int handle) {
+        const auto &slot = impl(renderer).textures_.at(std::size_t(handle));
+        return {bool(slot.sorted_model_pixels), slot.surface_answers.normal_known};
     }
     static void set_slot_pixels(VulkanFrameRenderer &renderer, int handle,
                                 unsigned width, unsigned height,
                                 std::vector<std::uint32_t> pixels) {
         auto &slot = impl(renderer).textures_.at(std::size_t(handle));
-        slot.sorted_model_pixels.reset();
+        slot.forget_derived_bindings();
         slot.prepared_image = nullptr;
         slot.prepared_normal = nullptr;
         slot.world_normal = -1;
@@ -6720,6 +6795,11 @@ void RigidCaptureTestHook::set_slot_version(
 void RigidCaptureTestHook::set_slot_group_epoch(
     VulkanFrameRenderer &renderer, int handle, std::uint64_t epoch) {
     RigidCaptureTestAccess::set_slot_group_epoch(renderer, handle, epoch);
+}
+
+std::array<bool, 2> RigidCaptureTestHook::texture_cache_state(
+    VulkanFrameRenderer &renderer, int handle) {
+    return RigidCaptureTestAccess::texture_cache_state(renderer, handle);
 }
 
 void RigidCaptureTestHook::set_slot_pixels(

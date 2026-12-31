@@ -62,7 +62,7 @@ TEST(dedicated_round_lobby_action_table) {
   EXPECT(mech3::choose_lobby_round_action(status, 4, false) ==
          LobbyRoundAction::kAnswerAlreadyStarted);
   EXPECT(mech3::choose_lobby_round_action(status, 0, true) == LobbyRoundAction::kAnswerModsActive);
-  status.load.map_key = kC2mp1;
+  status.load.map_key = kNoSuchMap;
   EXPECT(mech3::choose_lobby_round_action(status, 0, false) == LobbyRoundAction::kAnswerWrongMap);
   status.phase = DedicatedRoundPhase::kEnded;
   EXPECT(mech3::choose_lobby_round_action(status, 0, false) ==
@@ -133,7 +133,7 @@ TEST(dedicated_round_every_load_is_answered_once) {
   server.end(DedicatedRoundEnd::kPilotLoadFailed);
   EXPECT(mech3::dedicated_round_lobby_line() == "Turn off gameplay mods to play on this server.");
   mech3::mods_identity().mp_hash = 0;
-  server.begin(3, kC2mp1);
+  server.begin(3, kNoSuchMap);
   refused(DedicatedLoadOutcome::kWrongMap);
   EXPECT(mech3::dedicated_round_lobby_line().find("This map could not be loaded: ") == 0);
   server.begin(4);

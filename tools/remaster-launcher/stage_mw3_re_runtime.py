@@ -643,6 +643,20 @@ def _source_capabilities(source, *, executable=None, generated_files=()):
             and _file_contains_bytes(renderer_source, b"config.performance_monitor = ")
             and _file_contains_bytes(scene_source, b"draw_performance_monitor(swap_target);")):
         caps.append(("performance-monitor", (1,)))
+    # The launcher's Night Visibility setting passes --cc-night-visibility only when the runtime
+    # parses it, hands it to the renderer and draws the pass (#1283).
+    if (_file_contains_bytes(main_source, b"--cc-night-visibility")
+            and _file_contains_bytes(main_source, b"a.cc_assets.night_visibility =")
+            and _file_contains_bytes(renderer_source, b"config.night_visibility_gain = ")
+            and _file_contains_bytes(scene_source, b"apply_night_visibility();")):
+        caps.append(("night-visibility", (1,)))
+    # The launcher's Daytime Lighting setting passes --cc-daytime-lighting only when the runtime
+    # parses it, hands it to the renderer and uses it to pick a mission's lighting (#1287).
+    if (_file_contains_bytes(main_source, b"--cc-daytime-lighting")
+            and _file_contains_bytes(main_source, b"a.cc_assets.daytime_lighting =")
+            and _file_contains_bytes(renderer_source, b"config.daytime_lighting = ")
+            and _file_contains_bytes(renderer_source, b"bridge_config_.daytime_lighting")):
+        caps.append(("daytime-lighting", (1,)))
     # The launcher maps the whole prepared-ui-v1 profile to "ui-artwork" v1. That covers HUD sprite
     # packs, passed as --cc-hud-artwork roots, and menu packs, whose HD background is passed as
     # --cc-menu-background. Declare it only when main parses both into the HUD options and the
@@ -658,6 +672,21 @@ def _source_capabilities(source, *, executable=None, generated_files=()):
             and _file_contains_bytes(platform_source,
                                      b"platform::load_menu_background(options.menu_background)")):
         caps.append(("ui-artwork", (1,)))
+    thor_shot_source = source / "runtime/mw3-re/src/frontend/core_critical/thor_shot.hpp"
+    camera_source = source / "runtime/mw3-re/src/gamez/zclass/camera.cpp"
+    weapon_source = source / "runtime/mw3-re/src/mech3/weapon.cpp"
+    if (_file_contains_bytes(main_source, b'"--cc-thor-socket"')
+            and _file_contains_bytes(main_source, b"cc_mw3_re::thor_socket::parse_cli_option(")
+            and _file_contains_bytes(renderer_source, b'#include "thor_shot.hpp"')
+            and _file_contains_bytes(renderer_source, b"thor_shot_observer_.emplace(prepared_);")
+            and _file_contains_bytes(thor_shot_source,
+                                     b"class ThorShotObserver final : public mech3::shot_presentation::Observer")
+            and _file_contains_bytes(binding, b"PreparedModels::thor_muzzle(")
+            and _file_contains_bytes(binding, b"validate_thor_lod_layout(")
+            and _file_contains_bytes(camera_source,
+                                     b"mech3::shot_presentation::resolve_render_offset(")
+            and _file_contains_bytes(weapon_source, b"shot_presentation::ScopedFire")):
+        caps.append(("thor-visual-muzzle", (1,)))
     # Declare enhanced-explosions v1 only when the complete explosion bundle is
     # staged and both the selected source and built executable carry the opt-in
     # --cc-enhanced-explosions and --cc-blast-sheets support.

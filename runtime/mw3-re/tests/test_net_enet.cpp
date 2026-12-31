@@ -2059,11 +2059,13 @@ TEST(net_enet_dedicated_lobby_shows_who_is_ready_and_the_time_left) {
   state.min_players = 2;
   state.is_timer_running = true;
   state.ms_left = 200;
+  state.next_map_key = 0x302;
   state.players = server.t->lobby_players();
   server.t->send_lobby_state(state);
   EXPECT(pump(all, [&] { return a.t->lobby_state().min_players == 2; }));
   const znet::DedicatedLobbyState heard = a.t->lobby_state();
   EXPECT(heard.is_timer_running && heard.ms_left <= 200 && heard.players == state.players);
+  EXPECT(heard.next_map_key == 0x302);
   std::this_thread::sleep_for(std::chrono::milliseconds(250));
   EXPECT(a.t->lobby_state().ms_left == 0);  // it counts by itself, and not below 0
 
@@ -2203,8 +2205,8 @@ TEST(net_enet_dedicated_lobby_client_ignores_bad_messages) {
   server.link.send_reliable({19, 1, kRounds, 0});
   server.settle(&client);
 
-  // One player: number 1, ready.
-  const std::vector<uint8_t> good = {29, 1, 2, 1, 0x88, 0x13, 0, 0, 1, 1, 0, 0, 0, 1};
+  // The next map is 0x100. One player: number 1, ready.
+  const std::vector<uint8_t> good = {29, 1, 2, 1, 0x88, 0x13, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 1};
   const auto with = [&](size_t at, uint8_t value) {
     std::vector<uint8_t> frame = good;
     frame[at] = value;
@@ -2213,17 +2215,17 @@ TEST(net_enet_dedicated_lobby_client_ignores_bad_messages) {
   std::vector<uint8_t> too_long = good;
   too_long.push_back(0);
   std::vector<uint8_t> too_many = good;
-  too_many[8] = 65;
+  too_many[12] = 65;
   for (int i = 1; i < 65; ++i) too_many.insert(too_many.end(), good.end() - 5, good.end());
   const std::vector<std::vector<uint8_t>> bad_states = {
       {29}, {29, 1}, {good.begin(), good.end() - 1}, too_long,
       with(1, 2),    // version
       with(3, 2),    // timer running
-      with(8, 2),    // more players than there are
-      with(8, 0),    // fewer
+      with(12, 2),   // more players than there are
+      with(12, 0),   // fewer
       too_many,      // each of them complete
-      with(9, 0),    // pilot 0
-      with(13, 3),   // no known activity
+      with(13, 0),   // pilot 0
+      with(17, 3),   // no known activity
   };
   for (const std::vector<uint8_t>& frame : bad_states) {
     server.link.send_reliable(frame);

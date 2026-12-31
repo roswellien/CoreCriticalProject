@@ -11,8 +11,8 @@
 //   Access-protected origin without touching Access tokens or following redirects.
 // - Unrelated paths (installers, tools, Access endpoints, queries, etc.) pass through unchanged.
 // - Under /packs/, only directory indexes, one-level release listings (index.html, packs.json,
-//   SHA256SUMS.txt), exact approved pack keys, and the two existing pinned private setup
-//   objects are allowed; approved binary downloads verify
+//   SHA256SUMS.txt), exact approved pack keys, reviewed protected-only pack pins, and the two
+//   existing pinned private setup objects are allowed; approved binary downloads verify
 //   the actual origin ETag and byte size (200 Content-Length, 206 Content-Range total) without
 //   buffering the response body.
 //
@@ -49,6 +49,18 @@ const PROTECTED_SETUP_PINS = new Map([
         },
     ],
 ]);
+// Protected-only pack archives that may pass only through the Access-protected host.
+// Their immutable R2 identity is reviewed independently of approved-packs.json and they are
+// explicitly denied on the public host even if accidentally added to approved-packs.json.
+const PROTECTED_PACK_PINS = new Map([
+    [
+        "/packs/2026-12-31-mechs-r1/mw3-remastered-models-1.5.7.mw3pack",
+        {
+            size: 1824114650,
+            etag: "89bd10a60b897bcd1431236e2942848f-28",
+        },
+    ],
+]);
 const NO_STORE_HEADERS = { "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store" };
 const CONTENT_RANGE_PATTERN = /^bytes (\d+)-(\d+)\/(\d+)$/;
 
@@ -58,6 +70,7 @@ function parseApprovedPacks(entries) {
     for (const [key, value] of Object.entries(entries)) {
         if (
             PACK_PATH.test("/" + key) &&
+            !PROTECTED_PACK_PINS.has("/" + key) &&
             Array.isArray(value) &&
             value.length === 2 &&
             Number.isSafeInteger(value[0]) &&
@@ -187,9 +200,10 @@ async function handleProtected(request, path, approved, originFetch) {
 
     const packMatch = PACK_PATH.exec(path);
     const setupPin = PROTECTED_SETUP_PINS.get(path);
+    const protectedPackPin = PROTECTED_PACK_PINS.get(path);
     if (packMatch || setupPin) {
         const key = path.slice(1);
-        const pin = setupPin ?? approved.get(key);
+        const pin = setupPin ?? protectedPackPin ?? approved.get(key);
         if (!pin) return new Response("Pack not found", { status: 404, headers: NO_STORE_HEADERS });
         if (!["GET", "HEAD"].includes(request.method)) {
             return new Response("Read-only pack delivery", {
@@ -239,6 +253,9 @@ async function handlePublic(request, path, env, approved) {
     }
     const match = PACK_PATH.exec(path);
     if (!match) return new Response("Pack not found", { status: 404, headers: NO_STORE_HEADERS });
+    if (PROTECTED_PACK_PINS.has(path)) {
+        return new Response("Pack not found", { status: 404, headers: NO_STORE_HEADERS });
+    }
     const filename = match[2];
     const key = path.slice(1);
     const pin = approved.get(key);

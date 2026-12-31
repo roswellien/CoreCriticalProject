@@ -2,107 +2,140 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <StackPanel>
-                                    <!-- Display Window Mode -->
-                                    <TextBlock Text="Display Window Mode:" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                    <ComboBox x:Name="ComboWindowMode" Margin="0,0,0,16" SelectionChanged="ControlChanged">
-                                        <ComboBoxItem Content="Fullscreen Windowed / Borderless (Seamless Alt-Tab, Recommended)" Tag="fullscreen_windowed" />
-                                        <ComboBoxItem Content="Fullscreen Exclusive" Tag="fullscreen" />
-                                        <ComboBoxItem Content="Windowed (Movable Window with Title Bar)" Tag="windowed" />
-                                    </ComboBox>
+        <!-- First-run setup shows these tabs. The Settings page hides them and uses its own. -->
+        <WrapPanel x:Name="SectionTabs" Margin="0,0,0,16">
+            <RadioButton x:Name="TabDisplay" Content="DISPLAY" Style="{StaticResource SettingsTabStyle}" IsChecked="True" Checked="SectionTab_Checked" />
+            <RadioButton x:Name="TabGraphics" Content="GRAPHICS" Style="{StaticResource SettingsTabStyle}" Checked="SectionTab_Checked" />
+            <RadioButton x:Name="TabEffects" Content="EFFECTS" Style="{StaticResource SettingsTabStyle}" Checked="SectionTab_Checked" />
+            <RadioButton x:Name="TabGameplay" Content="GAMEPLAY" Style="{StaticResource SettingsTabStyle}" Checked="SectionTab_Checked" />
+            <RadioButton x:Name="TabAccessibility" Content="ACCESSIBILITY" Style="{StaticResource SettingsTabStyle}" Checked="SectionTab_Checked" />
+        </WrapPanel>
+        <TextBlock Text="Changes apply the next time you launch the game." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
 
-                                    <!-- Resolution -->
-                                    <TextBlock Text="Target Resolution:" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                    <ComboBox x:Name="ComboResolution" Margin="0,0,0,16" SelectionChanged="ControlChanged">
-                                        <ComboBoxItem Content="1280x720 (720p 16:9 Windowed / Compact)" Tag="1280x720" />
-                                        <ComboBoxItem Content="1600x900 (900p 16:9 Windowed)" Tag="1600x900" />
-                                        <ComboBoxItem Content="1920x1080 (1080p 16:9 Full HD)" Tag="1920x1080" />
-                                        <ComboBoxItem Content="2560x1440 (1440p 16:9 QHD)" Tag="2560x1440" />
-                                        <ComboBoxItem Content="3440x1440 (Ultrawide 21:9 UWQHD)" Tag="3440x1440" />
-                                        <ComboBoxItem Content="3840x2160 (4K UHD 16:9)" Tag="3840x2160" />
-                                        <ComboBoxItem Content="5120x1440 (Super Ultrawide 32:9)" Tag="5120x1440" />
-                                        <ComboBoxItem Content="1920x1440 (1440p 4:3 CRT Equivalent)" Tag="1920x1440" />
-                                    </ComboBox>
+        <StackPanel x:Name="SectionDisplay">
+            <TextBlock Text="Display Window Mode:" FontWeight="SemiBold" Margin="0,0,0,6" />
+            <ComboBox x:Name="ComboWindowMode" Margin="0,0,0,16" SelectionChanged="ControlChanged">
+                <ComboBoxItem Content="Fullscreen Windowed / Borderless (Seamless Alt-Tab, Recommended)" Tag="fullscreen_windowed" />
+                <ComboBoxItem Content="Fullscreen Exclusive" Tag="fullscreen" />
+                <ComboBoxItem Content="Windowed (Movable Window with Title Bar)" Tag="windowed" />
+            </ComboBox>
+            <TextBlock Text="Target Resolution:" FontWeight="SemiBold" Margin="0,0,0,6" />
+            <ComboBox x:Name="ComboResolution" Margin="0,0,0,16" SelectionChanged="ControlChanged">
+                <ComboBoxItem Content="1280x720 (720p 16:9 Windowed / Compact)" Tag="1280x720" />
+                <ComboBoxItem Content="1600x900 (900p 16:9 Windowed)" Tag="1600x900" />
+                <ComboBoxItem Content="1920x1080 (1080p 16:9 Full HD)" Tag="1920x1080" />
+                <ComboBoxItem Content="2560x1440 (1440p 16:9 QHD)" Tag="2560x1440" />
+                <ComboBoxItem Content="3440x1440 (Ultrawide 21:9 UWQHD)" Tag="3440x1440" />
+                <ComboBoxItem Content="3840x2160 (4K UHD 16:9)" Tag="3840x2160" />
+                <ComboBoxItem Content="5120x1440 (Super Ultrawide 32:9)" Tag="5120x1440" />
+                <ComboBoxItem Content="1920x1440 (1440p 4:3 CRT Equivalent)" Tag="1920x1440" />
+            </ComboBox>
+            <CheckBox x:Name="ChkVsync" Content="VSync" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
+                      ToolTip="Limits frame rate to the monitor refresh rate and prevents tearing. Off: uncapped frame rate." />
+            <TextBlock Text="Limits frame rate to the monitor refresh rate and prevents tearing. Off: uncapped frame rate." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+        </StackPanel>
 
-                                    <!-- Anti-Aliasing -->
-                                    <TextBlock Text="Anti-Aliasing (AA):" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                    <ComboBox x:Name="ComboAA" Margin="0,0,0,16" SelectionChanged="ControlChanged">
-                                        <ComboBoxItem Content="FXAA (Fast Approximate Anti-Aliasing)" Tag="fxaa" />
-                                        <ComboBoxItem Content="2x Supersampling (2x SSAA)" Tag="2" />
-                                        <ComboBoxItem Content="4x Supersampling (4x SSAA)" Tag="4" />
-                                        <ComboBoxItem Content="Off (Pure 1:1 Pixels)" Tag="off" />
-                                    </ComboBox>
+        <StackPanel x:Name="SectionGraphics" Visibility="Collapsed">
+            <TextBlock Text="IMAGE QUALITY" Style="{StaticResource SettingsGroupHeading}" />
+            <TextBlock Text="Anti-Aliasing (AA):" FontWeight="SemiBold" Margin="0,0,0,6" />
+            <ComboBox x:Name="ComboAA" Margin="0,0,0,16" SelectionChanged="ControlChanged">
+                <ComboBoxItem Content="FXAA (Fast Approximate Anti-Aliasing)" Tag="fxaa" />
+                <ComboBoxItem Content="2x Supersampling (2x SSAA)" Tag="2" />
+                <ComboBoxItem Content="4x Supersampling (4x SSAA)" Tag="4" />
+                <ComboBoxItem Content="Off (Pure 1:1 Pixels)" Tag="off" />
+            </ComboBox>
+            <TextBlock Text="Anisotropic Texture Filtering (AF):" FontWeight="SemiBold" Margin="0,0,0,6" />
+            <ComboBox x:Name="ComboAF" Margin="0,0,0,16" SelectionChanged="ControlChanged">
+                <ComboBoxItem Content="16x Anisotropic (Ultra Sharp Ground Textures)" Tag="16" />
+                <ComboBoxItem Content="8x Anisotropic" Tag="8" />
+                <ComboBoxItem Content="4x Anisotropic" Tag="4" />
+                <ComboBoxItem Content="Off (1x Trilinear)" Tag="1" />
+            </ComboBox>
+            <TextBlock Text="Scenery Draw Distance:" FontWeight="SemiBold" Margin="0,0,0,6" />
+            <ComboBox x:Name="ComboDrawDist" Margin="0,0,0,16" SelectionChanged="ControlChanged">
+                <ComboBoxItem Content="3200m - Maximum" Tag="3200" />
+                <ComboBoxItem Content="2400m - Very High" Tag="2400" />
+                <ComboBoxItem Content="1600m - Extended" Tag="1600" />
+                <ComboBoxItem Content="1200m - High" Tag="1200" />
+                <ComboBoxItem Content="800m - Original (Default)" Tag="800" />
+            </ComboBox>
+            <TextBlock Text="2400m and 3200m cost much more GPU time."
+                       FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+            <TextBlock Text="LIGHTING" Style="{StaticResource SettingsGroupHeading}" />
+            <CheckBox x:Name="ChkDynamicLighting" Content="Dynamic Lighting" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
+            <TextBlock Text="Adds lighting from weapons and scene fixtures, sun glare and lamp glows. Works with stock assets or enabled packs. Off retains original lighting." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+            <CheckBox x:Name="ChkShadows" Content="Shadows" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
+            <TextBlock Text="Adds shadows from supported lights. Requires Dynamic Lighting; your choice is kept when lighting is off." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+            <TextBlock Text="SURFACE DETAIL" Style="{StaticResource SettingsGroupHeading}" />
+            <TextBlock Text="Parallax Occlusion Mapping (POM):" FontWeight="SemiBold" Margin="0,0,0,6" />
+            <ComboBox x:Name="ComboPomQuality" Margin="0,0,0,6" SelectionChanged="ControlChanged">
+                <ComboBoxItem Content="Off (Default)" Tag="off" />
+                <ComboBoxItem Content="Low (Shorter range, faster)" Tag="low" />
+                <ComboBoxItem Content="High (Full detail and range)" Tag="high" />
+            </ComboBox>
+            <TextBlock Text="Adds surface depth relief on terrain, rocks, buildings and mechs when an enabled pack provides BWSFM1 height maps. Off is bit-identical to normal mapping." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+            <TextBlock Text="Mech normal maps:" FontWeight="SemiBold" Margin="0,0,0,6" />
+            <ComboBox x:Name="ComboMechNormalMaps" Margin="0,0,0,6" SelectionChanged="ControlChanged">
+                <ComboBoxItem Content="Off" Tag="off" />
+                <ComboBoxItem Content="Light (2x) (Default)" Tag="light" />
+                <ComboBoxItem Content="Normal (4x)" Tag="normal" />
+                <ComboBoxItem Content="Strong (8x)" Tag="strong" />
+                <ComboBoxItem Content="Ultra Strong (12x)" Tag="ultra" />
+            </ComboBox>
+            <TextBlock Text="How strongly panel lines and surface relief show on the replacement mechs. Needs Normal lighting. Off turns the mech normal maps off; parallax relief, when on, still shows." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+            <TextBlock Text="PERFORMANCE" Style="{StaticResource SettingsGroupHeading}" />
+            <CheckBox x:Name="ChkLoadCache" Content="Load Cache" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
+            <TextBlock Text="Remembers which environment pack files were already fully checked, so later launches skip re-hashing unchanged packs (about 90 seconds with all campaign packs). A file is checked again whenever it changes or the game updates." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+        </StackPanel>
 
-                                    <!-- Anisotropic Filtering -->
-                                    <TextBlock Text="Anisotropic Texture Filtering (AF):" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                    <ComboBox x:Name="ComboAF" Margin="0,0,0,16" SelectionChanged="ControlChanged">
-                                        <ComboBoxItem Content="16x Anisotropic (Ultra Sharp Ground Textures)" Tag="16" />
-                                        <ComboBoxItem Content="8x Anisotropic" Tag="8" />
-                                        <ComboBoxItem Content="4x Anisotropic" Tag="4" />
-                                        <ComboBoxItem Content="Off (1x Trilinear)" Tag="1" />
-                                    </ComboBox>
+        <StackPanel x:Name="SectionEffects" Visibility="Collapsed">
+            <TextBlock Text="COMBAT" Style="{StaticResource SettingsGroupHeading}" />
+            <CheckBox x:Name="ChkEnhancedExplosions" Content="Enhanced Explosions" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
+                      ToolTip="Replaces stock explosion sprites with flipbook fireballs, smoke and dust bursts. Works with stock assets or enabled packs, independently of Dynamic Lighting." />
+            <TextBlock Text="Replaces stock explosion sprites with flipbook fireballs, smoke and dust bursts. Works with stock assets or enabled packs, independently of Dynamic Lighting." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,4" />
+            <TextBlock x:Name="TxtEnhancedExplosionsStatus" Visibility="Collapsed" FontSize="11" Foreground="#EFA348" TextWrapping="Wrap" Margin="0,0,0,12" />
+            <CheckBox x:Name="ChkMissileExhaust" Content="Missile exhaust" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
+                      ToolTip="Adds flames and sun-shaded smoke trails to flying missiles. The orange glow they cast on the ground needs Dynamic Lighting." />
+            <TextBlock Text="Adds flames and sun-shaded smoke trails to flying missiles. The orange glow they cast on the ground needs Dynamic Lighting on the Graphics tab. Off keeps the original missile look." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+            <TextBlock Text="WEATHER" Style="{StaticResource SettingsGroupHeading}" />
+            <CheckBox x:Name="ChkWorldRain" Content="Enhanced Weather" Margin="0,4,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
+                      ToolTip="Adds falling rain, accumulated ground puddles and full-resolution reflections on rainy missions. Independent of Water Detail." />
+            <TextBlock Text="Adds falling rain, accumulated ground puddles and reflections on rainy missions. Independent of Water Detail. Off keeps the original weather." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,4" />
+            <TextBlock x:Name="TxtWorldRainStatus" Visibility="Collapsed" FontSize="11" Foreground="#EFA348" TextWrapping="Wrap" Margin="0,0,0,12" />
+            <CheckBox x:Name="ChkCanopyDrops" Content="Cockpit Raindrops" Margin="0,4,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
+                      ToolTip="Adds raindrops on the mech cockpit glass during rainy missions. Requires Enhanced Weather; your choice is kept when Enhanced Weather is off." />
+            <TextBlock Text="Adds raindrops on the mech cockpit glass during rainy missions. Requires Enhanced Weather; your choice is kept when Enhanced Weather is off." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,4" />
+            <TextBlock x:Name="TxtCanopyDropsStatus" Visibility="Collapsed" FontSize="11" Foreground="#EFA348" TextWrapping="Wrap" Margin="0,0,0,16" />
+            <TextBlock Text="ENVIRONMENT" Style="{StaticResource SettingsGroupHeading}" />
+            <CheckBox x:Name="ChkWaterDetail" Content="Water Detail" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
+            <TextBlock Text="MW3-RE adds animated water and shoreline surface detail when an enabled environment pack provides the maps. Off keeps the original surface shading." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+            <CheckBox x:Name="ChkCloudDetail" Content="Cloud Detail" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
+            <TextBlock Text="MW3-RE adds cloud surface detail when an enabled environment pack provides the map. Off keeps the original cloud shading." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+        </StackPanel>
 
-                                    <!-- Scenery Draw Distance -->
-                                    <TextBlock Text="Scenery Draw Distance:" FontWeight="SemiBold" Margin="0,0,0,6" />
-                                    <ComboBox x:Name="ComboDrawDist" Margin="0,0,0,16" SelectionChanged="ControlChanged">
-                                        <ComboBoxItem Content="3200m - Maximum" Tag="3200" />
-                                        <ComboBoxItem Content="2400m - Very High" Tag="2400" />
-                                        <ComboBoxItem Content="1600m - Extended" Tag="1600" />
-                                        <ComboBoxItem Content="1200m - High" Tag="1200" />
-                                        <ComboBoxItem Content="800m - Original (Default)" Tag="800" />
-                                    </ComboBox>
-        <TextBlock Text="2400m and 3200m cost much more GPU time."
-                   FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+        <StackPanel x:Name="SectionGameplay" Visibility="Collapsed">
+            <CheckBox x:Name="ChkHeadlights" Content="Headlights" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
+            <TextBlock Text="Enables headlights on equipped mechs. Assign the toggle in Controls. Requires Dynamic Lighting on the Graphics tab; your choice is kept when lighting is off." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+            <CheckBox x:Name="ChkUpscaledCutscenes" Content="Upscaled cutscenes" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
+                      ToolTip="Plays HD cutscenes from an enabled cinematics pack in place of the originals, where the pack has a clip." />
+            <TextBlock Text="Plays the intro, campaign, mission and ending cutscenes in HD wherever an enabled cinematics pack has a verified clip for them. Cutscenes without one, or with the setting off, play the originals." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+        </StackPanel>
 
-        <CheckBox x:Name="ChkDynamicLighting" Content="Dynamic Lighting" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
-        <TextBlock Text="Adds lighting from weapons and scene fixtures, sun glare and lamp glows. Works with stock assets or enabled packs. Off retains original lighting. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
-        <CheckBox x:Name="ChkHeadlights" Content="Headlights" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
-        <TextBlock Text="Enables headlights on equipped mechs. Assign the toggle in Controls. Requires Dynamic Lighting; your choice is kept when lighting is off. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
-        <CheckBox x:Name="ChkMissileExhaust" Content="Missile exhaust" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
-                  ToolTip="Adds flames and sun-shaded smoke trails to flying missiles. The orange glow they cast on the ground needs Dynamic Lighting." />
-        <TextBlock Text="Adds flames and sun-shaded smoke trails to flying missiles. The orange glow they cast on the ground needs Dynamic Lighting. Off keeps the original missile look. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
-        <CheckBox x:Name="ChkEnhancedExplosions" Content="Enhanced Explosions" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
-                  ToolTip="Replaces stock explosion sprites with flipbook fireballs, smoke and dust bursts. Works with stock assets or enabled packs, independently of Dynamic Lighting." />
-        <TextBlock Text="Replaces stock explosion sprites with flipbook fireballs, smoke and dust bursts. Works with stock assets or enabled packs, independently of Dynamic Lighting. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,4" />
-        <TextBlock x:Name="TxtEnhancedExplosionsStatus" Visibility="Collapsed" FontSize="11" Foreground="#EFA348" TextWrapping="Wrap" Margin="0,0,0,12" />
-        <CheckBox x:Name="ChkWorldRain" Content="Enhanced Weather" Margin="0,4,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
-                  ToolTip="Adds falling rain, accumulated ground puddles and full-resolution reflections on rainy missions. Independent of Water Detail." />
-        <TextBlock Text="Adds falling rain, accumulated ground puddles and reflections on rainy missions. Independent of Water Detail. Off keeps the original weather. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,4" />
-        <TextBlock x:Name="TxtWorldRainStatus" Visibility="Collapsed" FontSize="11" Foreground="#EFA348" TextWrapping="Wrap" Margin="0,0,0,12" />
-        <CheckBox x:Name="ChkCanopyDrops" Content="Cockpit Raindrops" Margin="0,4,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
-                  ToolTip="Adds raindrops on the mech cockpit glass during rainy missions. Requires Enhanced Weather; your choice is kept when Enhanced Weather is off." />
-        <TextBlock Text="Adds raindrops on the mech cockpit glass during rainy missions. Requires Enhanced Weather; your choice is kept when Enhanced Weather is off. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,4" />
-        <TextBlock x:Name="TxtCanopyDropsStatus" Visibility="Collapsed" FontSize="11" Foreground="#EFA348" TextWrapping="Wrap" Margin="0,0,0,16" />
-        <CheckBox x:Name="ChkShadows" Content="Shadows" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
-        <TextBlock Text="Adds shadows from supported lights. Requires Dynamic Lighting; your choice is kept when lighting is off." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
-        <CheckBox x:Name="ChkWaterDetail" Content="Water Detail" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
-        <TextBlock Text="MW3-RE adds animated water and shoreline surface detail when an enabled environment pack provides the maps. Off keeps the original surface shading." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
-        <CheckBox x:Name="ChkCloudDetail" Content="Cloud Detail" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
-        <TextBlock Text="MW3-RE adds cloud surface detail when an enabled environment pack provides the map. Off keeps the original cloud shading." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
-
-        <TextBlock Text="Parallax Occlusion Mapping (POM):" FontWeight="SemiBold" Margin="0,0,0,6" />
-        <ComboBox x:Name="ComboPomQuality" Margin="0,0,0,6" SelectionChanged="ControlChanged">
-            <ComboBoxItem Content="Off (Default)" Tag="off" />
-            <ComboBoxItem Content="Low (Shorter range, faster)" Tag="low" />
-            <ComboBoxItem Content="High (Full detail and range)" Tag="high" />
-        </ComboBox>
-        <TextBlock Text="Adds surface depth relief on terrain, rocks, buildings and mechs when an enabled pack provides BWSFM1 height maps. Off is bit-identical to normal mapping." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
-
-        <TextBlock Text="Mech normal maps:" FontWeight="SemiBold" Margin="0,0,0,6" />
-        <ComboBox x:Name="ComboMechNormalMaps" Margin="0,0,0,6" SelectionChanged="ControlChanged">
-            <ComboBoxItem Content="Off" Tag="off" />
-            <ComboBoxItem Content="Light (2x) (Default)" Tag="light" />
-            <ComboBoxItem Content="Normal (4x)" Tag="normal" />
-            <ComboBoxItem Content="Strong (8x)" Tag="strong" />
-            <ComboBoxItem Content="Ultra Strong (12x)" Tag="ultra" />
-        </ComboBox>
-        <TextBlock Text="How strongly panel lines and surface relief show on the replacement mechs. Needs Normal lighting. Off turns the mech normal maps off; parallax relief, when on, still shows." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
-        <CheckBox x:Name="ChkLoadCache" Content="Load Cache" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
-        <TextBlock Text="Remembers which environment pack files were already fully checked, so later launches skip re-hashing unchanged packs (about 90 seconds with all campaign packs). A file is checked again whenever it changes or the game updates. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
-        <CheckBox x:Name="ChkVsync" Content="VSync" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
-                  ToolTip="Limits frame rate to the monitor refresh rate and prevents tearing. Off: uncapped frame rate." />
-        <TextBlock Text="Limits frame rate to the monitor refresh rate and prevents tearing. Off: uncapped frame rate." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
-        <CheckBox x:Name="ChkUpscaledCutscenes" Content="Upscaled cutscenes" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
-                  ToolTip="Plays HD cutscenes from an enabled cinematics pack in place of the originals, where the pack has a clip." />
-        <TextBlock Text="Plays the intro, campaign, mission and ending cutscenes in HD wherever an enabled cinematics pack has a verified clip for them. Cutscenes without one, or with the setting off, play the originals." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+        <StackPanel x:Name="SectionAccessibility" Visibility="Collapsed">
+            <TextBlock Text="DARK MISSIONS" Style="{StaticResource SettingsGroupHeading}" />
+            <TextBlock Text="Night Visibility:" FontWeight="SemiBold" Margin="0,4,0,6" />
+            <ComboBox x:Name="ComboNightVisibility" Margin="0,0,0,6" SelectionChanged="ControlChanged"
+                      AutomationProperties.Name="Night Visibility">
+                <ComboBoxItem Content="Off (Default)" Tag="off" />
+                <ComboBoxItem Content="Low" Tag="low" />
+                <ComboBoxItem Content="Medium" Tag="medium" />
+                <ComboBoxItem Content="High" Tag="high" />
+            </ComboBox>
+            <TextBlock Text="Brightens the world and cockpit for players who find dark missions hard to see. Mission text and HUD gauges keep their own brightness. Works with or without Dynamic Lighting and HDR." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,4" />
+            <TextBlock x:Name="TxtNightVisibilityStatus" Visibility="Collapsed" FontSize="11" Foreground="#EFA348" TextWrapping="Wrap" Margin="0,0,0,12" />
+            <CheckBox x:Name="ChkDaytimeLighting" Content="Daytime Lighting" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
+            <TextBlock Text="Plays every outdoor campaign and Training mission in clear daylight instead of its own time of day, and brightens indoor missions to near daylight. Weather and gameplay stay the same. Needs Dynamic Lighting on the Graphics tab." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,6" />
+            <TextBlock x:Name="TxtDaytimeLightingStatus" Visibility="Collapsed" FontSize="11" Foreground="#EFA348" TextWrapping="Wrap" Margin="0,0,0,12" />
+        </StackPanel>
     </StackPanel>
 </UserControl>

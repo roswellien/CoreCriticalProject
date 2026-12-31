@@ -14,7 +14,7 @@
     <ApplicationIcon>Assets\app-icon.ico</ApplicationIcon>
     <AssemblyName>Core Critical Launcher</AssemblyName>
     <RootNamespace>MW3RemasterLauncher</RootNamespace>
-    <Version>1.0.76-preview</Version>
+    <Version>1.0.78-preview</Version>
     <Authors>MW3 Remaster Team</Authors>
   </PropertyGroup>
 
