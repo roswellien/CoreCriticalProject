@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_alpha_profile.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -95,6 +96,9 @@ enum Header : unsigned {
     clip3d_used,
     native_inputs,
     cache_commit, // 1: stamp-only (all two-sided); 2: constant-one CPU payload.
+    total_words,  // Device extent; zero retains the full diagnostic-vector ABI.
+    input_words,
+    point_offset, // 64 native point slots; record scratch itself is GPU-only.
 };
 enum PolygonWord : unsigned {
     flags,
@@ -112,10 +116,30 @@ enum PolygonWord : unsigned {
     skip_native,
 };
 
+inline std::size_t packet_words(const std::vector<std::uint32_t> &words) {
+    return words.size() >= header_words && words[version] == 5984 && words[total_words]
+               ? words[total_words]
+               : words.size();
+}
+inline std::size_t uploaded_words(const std::vector<std::uint32_t> &words) {
+    return words.size() >= header_words && words[version] == 5984 && words[total_words]
+               ? words[input_words]
+               : words.size();
+}
+// Only diagnostics need a host image of writable scratch and unwritten tails.
+inline void materialize_diagnostic_words(std::vector<std::uint32_t> &words) {
+    if (words.size() >= header_words && words[version] == 5984 && words[total_words]) {
+        words.resize(packet_words(words), 0);
+        std::fill(words.begin() + words[input_words], words.end(), 0);
+        for (unsigned i = 0; i < 64; ++i)
+            words[words[record_offset] + 8 * i + 1] = words[words[point_offset] + i];
+    }
+}
 inline void validate_words(const std::vector<std::uint32_t> &words) {
     profile::Scope timer(profile::validate);
+    const auto total = packet_words(words);
     const auto span = [&](std::uint32_t offset, std::uint64_t count) {
-        if (offset < header_words || offset > words.size() || count > words.size() - offset)
+        if (offset < header_words || offset > total || count > total - offset)
             throw std::invalid_argument("Native alpha range outside owned words");
     };
     if (words.size() < 4 || words.size() > 16 * 1024 * 1024)
@@ -130,6 +154,20 @@ inline void validate_words(const std::vector<std::uint32_t> &words) {
         words[polygons] > 6000 || words[refresh_cache] > 1 ||
         (words[refresh_cache] && (!words[cache] || !words[stateful])))
         throw std::invalid_argument("Native alpha raw model outside diagnostic contract");
+    const auto input_size = uploaded_words(words);
+    if (total > 16 * 1024 * 1024 || input_size < header_words || input_size > total ||
+        input_size > words.size() || (words.size() != input_size && words.size() != total))
+        throw std::invalid_argument("Native alpha word count outside contract");
+    const auto input_span = [&](unsigned offset, std::uint64_t count) {
+        span(offset, count);
+        if (offset > input_size || count > input_size - offset)
+            throw std::invalid_argument("Native alpha range outside owned words");
+    };
+    const auto output_span = [&](unsigned offset, std::uint64_t count) {
+        span(offset, count);
+        if (words[total_words] && offset < input_size)
+            throw std::invalid_argument("Native alpha writable/source alias");
+    };
     if (words[cache_commit] > 2)
         throw std::invalid_argument("Native alpha constant cache commit outside contract");
     if (words[native_inputs] > 1 || (words[native_inputs] && !words[stateful]))
@@ -148,13 +186,19 @@ inline void validate_words(const std::vector<std::uint32_t> &words) {
         if (count)
             ranges.emplace_back(offset, offset + count);
     };
-    span(words[position_offset], 3 * std::uint64_t(words[vertices]));
-    span(words[normal_offset], 3 * std::uint64_t(words[normals]));
-    span(words[camera_offset], 3 * std::uint64_t(words[vertices]));
-    span(words[rotated_offset], 3 * std::uint64_t(words[normals]));
-    span(words[factor_offset], words[vertices]);
-    span(words[record_offset], capacity * 8);
-    span(words[polygon_offset], polygon_words * std::uint64_t(words[polygons]));
+    reads.reserve(3 + 5 * words[polygons]);
+    writes.reserve(5 + 3 * words[polygons]);
+    input_span(words[position_offset], 3 * std::uint64_t(words[vertices]));
+    input_span(words[normal_offset], 3 * std::uint64_t(words[normals]));
+    input_span(words[camera_offset], 3 * std::uint64_t(words[vertices]));
+    input_span(words[rotated_offset], 3 * std::uint64_t(words[normals]));
+    input_span(words[factor_offset], words[vertices]);
+    output_span(words[record_offset], capacity * 8);
+    input_span(words[polygon_offset], polygon_words * std::uint64_t(words[polygons]));
+    if (words[total_words]) {
+        input_span(words[point_offset], 64);
+        range(reads, words[point_offset], 64);
+    }
     range(reads, words[position_offset], 3 * std::uint64_t(words[vertices]));
     range(reads, words[normal_offset], 3 * std::uint64_t(words[normals]));
     range(writes, words[polygon_offset], polygon_words * std::uint64_t(words[polygons]));
@@ -169,11 +213,14 @@ inline void validate_words(const std::vector<std::uint32_t> &words) {
             throw std::invalid_argument("Native alpha omission flag outside contract");
         if (n < 3 || n > 64 || (words[p + flags] & 1024))
             throw std::invalid_argument("Native alpha diagnostic requires a polygon, not a strip");
-        span(words[p + indices], n);
-        span(words[p + normal_indices], n);
-        span(words[p + colours], 3 * n);
-        span(words[p + uv], 2 * n);
-        span(words[p + baked], n);
+        input_span(words[p + indices], n);
+        input_span(words[p + normal_indices], n);
+        input_span(words[p + colours], 3 * n);
+        input_span(words[p + uv], 2 * n);
+        input_span(words[p + baked], n);
+        output_span(words[p + output], capacity * 8);
+        if (words[stateful])
+            output_span(words[p + output_indices], (capacity - 2) * 3);
         range(reads, words[p + indices], n);
         range(reads, words[p + normal_indices], n);
         range(reads, words[p + colours], 3 * n);
@@ -195,6 +242,32 @@ inline void validate_words(const std::vector<std::uint32_t> &words) {
     const auto overlaps = [](const Range &a, const Range &b) {
         return a.first < b.second && b.first < a.second;
     };
+    struct AccessRange {
+        std::uint64_t first, end;
+        bool writable;
+    };
+    std::vector<AccessRange> ordered;
+    ordered.reserve(reads.size() + writes.size());
+    for (const auto &read : reads)
+        ordered.push_back({read.first, read.second, false});
+    for (const auto &write : writes)
+        ordered.push_back({write.first, write.second, true});
+    std::sort(ordered.begin(), ordered.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    std::uint64_t read_end = 0, write_end = 0;
+    bool alias = false;
+    for (const auto &range : ordered) {
+        if (range.first < write_end || (range.writable && range.first < read_end)) {
+            alias = true;
+            break;
+        }
+        auto &end = range.writable ? write_end : read_end;
+        end = std::max(end, range.end);
+    }
+    if (!alias)
+        return;
+    // Invalid packets retain the original first-refusal ordering and reasons.
+    // Valid packets avoid the quadratic write/source comparison entirely.
     for (unsigned i = 0; i < writes.size(); ++i) {
         for (const auto &read : reads)
             if (overlaps(writes[i], read))

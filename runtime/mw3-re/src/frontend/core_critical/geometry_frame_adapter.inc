@@ -229,8 +229,10 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     last_model_submission_refusal_ = cc::geometry::CpuReason::backend_invalid_context;
     return cc::geometry::Submission::unsupported;
   }
-  const bool sorted = std::any_of(materials.begin(), materials.end(),
-                                  [](const auto &material) { return material.transparent; });
+  const bool sorted = context.has_sorted_materials
+                          ? *context.has_sorted_materials
+                          : std::any_of(materials.begin(), materials.end(),
+                                        [](const auto &material) { return material.transparent; });
   if (context.native_alpha_words &&
       (viewport_[2] <= 0 || viewport_[3] <= 0 ||
        (producer_view_.canvas_available &&
@@ -238,8 +240,16 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
       last_model_submission_refusal_ = cc::geometry::CpuReason::backend_invalid_context;
       return cc::geometry::Submission::unsupported;
   }
-  std::vector<::platform::QueuedModelGeometry> queued;
+  struct SortedModelStaging {
+      std::vector<::platform::QueuedModelGeometry> queued;
+      std::vector<vk::Draw> immediate;
+      std::map<int, std::shared_ptr<const SortedTextureSnapshot>> owned_textures;
+  };
+  // MSVC's empty map owns a heap sentinel. Opaque models must not construct it.
+  std::optional<SortedModelStaging> staging;
   if (sorted) {
+      staging.emplace();
+      auto &queued = staging->queued;
       if (!supports_sorted_model_geometry() || !context.transparent_pieces) {
           last_model_submission_refusal_ = cc::geometry::CpuReason::backend_invalid_context;
           return cc::geometry::Submission::unsupported;
@@ -335,11 +345,10 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
   for (const auto &material : materials)
     if (material.texture >= 0)
       (void)textures_.at(std::size_t(material.texture));
-  std::map<int, std::shared_ptr<const SortedTextureSnapshot>> owned_textures;
   const auto own_texture = [&](int slot) -> std::shared_ptr<const SortedTextureSnapshot> {
       if (slot < 0)
           return {};
-      auto &owned = owned_textures[slot];
+      auto &owned = staging->owned_textures[slot];
       if (!owned) {
           const auto &binding = scene_.textures.at(slot);
           auto &entry = textures_.at((binding.key - 1) / 2);
@@ -386,8 +395,16 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
           throw std::invalid_argument("Native alpha production input lacks its CPU prelude");
       native_alpha = vk::Renderer::queue_native_alpha_output(std::move(*context.native_alpha_words));
   }
-  std::vector<vk::Draw> immediate;
-  immediate.reserve(source->ranges.size());
+  const auto stage_or_append_draw = [&](vk::Draw &&draw) {
+      if (staging) {
+          staging->immediate.push_back(std::move(draw));
+          ++geometry_statistics_.staged_model_draws;
+      } else {
+          scene_.order.push_back({false, unsigned(scene_.draws.size())});
+          add_draw(std::move(draw));
+          ++geometry_statistics_.direct_model_draws;
+      }
+  };
   // Surfaces of one colour share their description of the model; it never changes again.
   std::shared_ptr<const vk::ModelInstance> material_instance;
   for (std::size_t range_index = 0; range_index < source->ranges.size();
@@ -544,21 +561,38 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
                 if (words[abi::needs] & 1)
                     raw.push.mode[0] |= 16u;
             }
-            queued[index].packet = std::move(packet);
+            staging->queued[index].packet = std::move(packet);
         }
     } else {
-        immediate.push_back(std::move(draw));
+        stage_or_append_draw(std::move(draw));
     }
   }
   // Every range/material/key and the entire native queue budget were checked
   // before committing either opaque draws or deferred pieces of this model.
-  scene_.order.reserve(scene_.order.size() + immediate.size());
-  scene_.draws.reserve(scene_.draws.size() + immediate.size());
-  if (!zvid::queue_model_geometry(queued))
-      throw std::runtime_error("Transparent model queue changed during admission");
-  for (auto &draw : immediate) {
-      scene_.order.push_back({false, unsigned(scene_.draws.size())});
-      add_draw(std::move(draw));
+  if (staging) {
+      auto &immediate = staging->immediate;
+      const auto reserve_geometrically = [](auto &values, std::size_t additional) {
+          if (additional > values.max_size() - values.size())
+              throw std::length_error("Sorted model scene capacity exceeded");
+          const auto required = values.size() + additional;
+          if (required > values.capacity()) {
+              const auto growth = values.capacity() / 2 + 1;
+              const auto grown =
+                  values.capacity() + std::min(growth, values.max_size() - values.capacity());
+              values.reserve(std::max(required, grown));
+          }
+      };
+      // Complete every allocation before publishing to the native queue. Draw
+      // moves cannot allocate, so commit cannot leave half a model in the scene.
+      static_assert(std::is_nothrow_move_constructible_v<vk::Draw>);
+      reserve_geometrically(scene_.order, immediate.size());
+      reserve_geometrically(scene_.draws, immediate.size());
+      if (!zvid::queue_model_geometry(staging->queued))
+          throw std::runtime_error("Transparent model queue changed during admission");
+      for (auto &draw : immediate) {
+          scene_.order.push_back({false, unsigned(scene_.draws.size())});
+          add_draw(std::move(draw));
+      }
   }
   ++geometry_statistics_.submitted_models;
   geometry_statistics_.skipped_vertices += source->source_vertices;

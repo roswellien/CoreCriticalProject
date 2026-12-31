@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <optional>
 #include <utility>
 #include "frontend/core_critical/renderer/geometry/resource.hpp"
 #include "platform/producer_view.h"
@@ -160,6 +161,9 @@ inline const char* fallback_cpu_draw_name(cc::geometry::CpuReason reason,
 // A synchronous model-producer view, valid until end_model_draw(). Matrices use
 // GameZ row vectors. Original polygon/light/cache work still runs within the scope.
 struct ModelDrawContext {
+    // The native eligibility scan already visits every polygon. Other producers
+    // leave this unknown so the adapter checks their material list itself.
+    std::optional<bool> has_sorted_materials;
     // Borrowed only during synchronous admission; deferred packets own their ranges.
     const std::vector<cc::geometry::TransparentPiece> *transparent_pieces = nullptr;
     // Finished raw shade/clip input. Successful synchronous admission may move

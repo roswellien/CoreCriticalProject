@@ -59,6 +59,7 @@ std::size_t pending_native_alpha_retirements_for_test() const {
 std::shared_ptr<NativeAlphaOutput> compute_native_alpha_output(std::vector<std::uint32_t> &words,
                                                                bool retained = true) {
     cc::geometry::alpha::validate_words(words);
+    cc::geometry::alpha::materialize_diagnostic_words(words);
     const bool arithmetic = words[0] == 5985 || words[0] == 5986;
     if (retained && arithmetic)
         throw std::invalid_argument("Arithmetic rows cannot create a native alpha draw lease");
@@ -306,6 +307,7 @@ queue_native_alpha_output(std::vector<std::uint32_t> words) {
     auto output = std::make_shared<NativeAlphaOutput>();
     if (words[cc::geometry::alpha::version] != 5984)
         throw std::invalid_argument("Only raw native alpha packets can be queued");
+    words.resize(cc::geometry::alpha::uploaded_words(words));
     output->input = std::move(words);
     return output;
 }
@@ -328,6 +330,10 @@ std::array<std::uint64_t, 7> native_alpha_parallel_counters_for_test() const {
 }
 std::shared_ptr<NativeAlphaArena> native_alpha_arena_;
 std::vector<NativeAlphaOutput *> native_alpha_pending_;
+std::vector<VkBufferCopy> native_alpha_upload_regions_;
+VkDeviceSize native_alpha_upload_bytes_{};
+std::uint64_t native_alpha_prepare_epoch_{};
+unsigned native_alpha_scene_draws_{};
 VkDeviceSize native_alpha_batch_bytes_{}, native_alpha_max_arena_bytes_{};
 VkDeviceSize native_alpha_packet_bytes_{}, native_alpha_table_offset_{}, native_alpha_table_bytes_{};
 VkDeviceSize native_alpha_storage_alignment_{1};
@@ -444,11 +450,10 @@ void collect_native_alpha_queries() {
     ++native_alpha_query_scenes_;
     native_alpha_query_count_ = 0;
 }
-void prepare_native_alpha_queries(const Scene &scene) {
+void prepare_native_alpha_queries(unsigned alpha_draws) {
     if (!cc::geometry::alpha::profile::enabled())
         return;
-    const unsigned needed = 10 + 2 * unsigned(std::count_if(scene.draws.begin(), scene.draws.end(),
-        [](const Draw &draw) { return bool(draw.native_alpha); }));
+    const unsigned needed = 10 + 2 * alpha_draws;
     if (needed <= native_alpha_query_capacity_)
         return;
     if (!native_alpha_timestamp_bits_) {
@@ -608,11 +613,25 @@ void prepare_native_alpha_batch(const Scene &scene) {
     } scope(native_alpha_recording_);
     native_alpha_pending_.clear();
     native_alpha_batch_bytes_ = 0;
-    for (const auto &draw : scene.draws)
-        if (draw.native_alpha && !draw.native_alpha->buffer &&
-            std::find(native_alpha_pending_.begin(), native_alpha_pending_.end(),
-                      draw.native_alpha.get()) == native_alpha_pending_.end())
-            native_alpha_pending_.push_back(const_cast<NativeAlphaOutput *>(draw.native_alpha.get()));
+    native_alpha_upload_regions_.clear();
+    native_alpha_upload_bytes_ = 0;
+    native_alpha_scene_draws_ = 0;
+    if (++native_alpha_prepare_epoch_ == 0)
+        throw std::overflow_error("Native alpha preparation epoch exhausted");
+    for (const auto &draw : scene.draws) {
+        if (!draw.native_alpha)
+            continue;
+        ++native_alpha_scene_draws_;
+        auto *output = const_cast<NativeAlphaOutput *>(draw.native_alpha.get());
+        if (output->buffer ||
+            (output->prepare_owner == this && output->prepare_epoch == native_alpha_prepare_epoch_))
+            continue;
+        native_alpha_pending_.push_back(output);
+        native_alpha_outputs_.push_back(
+            std::const_pointer_cast<NativeAlphaOutput>(draw.native_alpha));
+        output->prepare_owner = this;
+        output->prepare_epoch = native_alpha_prepare_epoch_;
+    }
     // First appearance fixes arena offsets independently of host allocation
     // addresses. Neither packet deduplication nor dispatch changes draw order.
     if (native_alpha_pending_.empty())
@@ -624,10 +643,16 @@ void prepare_native_alpha_batch(const Scene &scene) {
     cc::geometry::alpha::profile::Scope table_timer(cc::geometry::alpha::profile::table_build);
     native_alpha_work_.clear();
     for (auto *output : native_alpha_pending_) {
-        const VkDeviceSize bytes = output->input.size() * sizeof(std::uint32_t);
+        const VkDeviceSize bytes =
+            cc::geometry::alpha::packet_words(output->input) * sizeof(std::uint32_t);
         if (bytes > native_alpha_max_arena_bytes_ - native_alpha_batch_bytes_)
             throw std::length_error("Native alpha batch exceeds storage buffer range");
         output->buffer_offset = native_alpha_batch_bytes_;
+        output->input_upload_offset = native_alpha_upload_bytes_;
+        const auto input_bytes = VkDeviceSize(output->input.size()) * sizeof(std::uint32_t);
+        native_alpha_upload_regions_.push_back(
+            {native_alpha_upload_bytes_, native_alpha_batch_bytes_, input_bytes});
+        native_alpha_upload_bytes_ += input_bytes;
         native_alpha_work_.append(output->input, std::uint32_t(native_alpha_batch_bytes_ / 4));
         native_alpha_batch_bytes_ += bytes;
     }
@@ -639,8 +664,9 @@ void prepare_native_alpha_batch(const Scene &scene) {
         (native_alpha_packet_bytes_ + native_alpha_storage_alignment_ - 1) /
         native_alpha_storage_alignment_ * native_alpha_storage_alignment_;
     native_alpha_batch_bytes_ = native_alpha_table_offset_ + native_alpha_table_bytes_;
+    native_alpha_upload_regions_.push_back(
+        {native_alpha_upload_bytes_, native_alpha_table_offset_, native_alpha_table_bytes_});
     }
-    native_alpha_outputs_.reserve(native_alpha_outputs_.size() + scene.draws.size());
     // A completed fence releases the slot's GPU holds. An external packet can
     // still outlive that fence, so retained generations must be detached too.
     const bool leased = native_alpha_arena_ && native_alpha_arena_.use_count() != 1;
@@ -671,28 +697,29 @@ void prepare_native_alpha_batch(const Scene &scene) {
         writes[binding].pBufferInfo = &ranges[binding];
     }
     f.vkUpdateDescriptorSets(device, unsigned(writes.size()), writes.data(), 0, nullptr);
-    for (const auto &draw : scene.draws) {
-        if (!draw.native_alpha || draw.native_alpha->buffer)
-            continue;
-        auto *output = const_cast<NativeAlphaOutput *>(draw.native_alpha.get());
-        native_alpha_outputs_.push_back(std::const_pointer_cast<NativeAlphaOutput>(draw.native_alpha));
-        cc::geometry::alpha::profile::Scope upload_timer(cc::geometry::alpha::profile::upload);
-        const VkDeviceSize bytes = output->input.size() * sizeof(std::uint32_t);
-        std::memcpy(static_cast<std::byte *>(native_alpha_arena_->mapped) + output->buffer_offset,
-                    output->input.data(), std::size_t(bytes));
+    const bool profiling_enabled = cc::geometry::alpha::profile::enabled();
+    for (auto *output : native_alpha_pending_) {
+        cc::geometry::alpha::profile::Scope upload_timer(cc::geometry::alpha::profile::upload, true,
+                                                         profiling_enabled);
+        const VkDeviceSize input_bytes = output->input.size() * sizeof(std::uint32_t);
+        std::memcpy(static_cast<std::byte *>(native_alpha_arena_->mapped) +
+                        output->input_upload_offset,
+                    output->input.data(), std::size_t(input_bytes));
         output->arena = native_alpha_arena_;
         output->buffer = native_alpha_arena_->buffer;
         output->upload = native_alpha_arena_->upload;
         output->compute_set = native_alpha_arena_->compute_set;
-        output->size = bytes;
+        output->size = cc::geometry::alpha::packet_words(output->input) * sizeof(std::uint32_t);
         output->device_local = true;
     }
     for (unsigned pass = 0; pass < native_alpha_work_.passes.size(); ++pass) {
         const auto &work = native_alpha_work_.passes[pass];
         if (!work.empty()) {
-            cc::geometry::alpha::profile::Scope upload_timer(cc::geometry::alpha::profile::upload);
+            cc::geometry::alpha::profile::Scope upload_timer(cc::geometry::alpha::profile::upload,
+                                                             true, profiling_enabled);
             std::memcpy(static_cast<std::byte *>(native_alpha_arena_->mapped) +
-                            native_alpha_table_offset_ + VkDeviceSize(native_alpha_work_.offsets[pass]) * 4,
+                            native_alpha_upload_bytes_ +
+                            VkDeviceSize(native_alpha_work_.offsets[pass]) * 4,
                         work.data(), work.size() * sizeof(work[0]));
         }
     }
@@ -710,8 +737,11 @@ void record_native_alpha_batch(const Scene &) {
         explicit Scope(bool &value) : active(value) { active = true; }
         ~Scope() { active = false; }
     } scope(native_alpha_recording_);
-    const VkBufferCopy copy{0, 0, native_alpha_batch_bytes_};
-    f.vkCmdCopyBuffer(cmd, native_alpha_arena_->upload, native_alpha_arena_->buffer, 1, &copy);
+    // One transfer call with disjoint input regions; no GPU-only output or
+    // record scratch crosses either upload copy, even on a reused generation.
+    f.vkCmdCopyBuffer(cmd, native_alpha_arena_->upload, native_alpha_arena_->buffer,
+                      unsigned(native_alpha_upload_regions_.size()),
+                      native_alpha_upload_regions_.data());
     ++native_alpha_batch_copies_;
     VkMemoryBarrier uploaded{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     uploaded.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -766,7 +796,8 @@ void record_native_alpha_batch(const Scene &) {
 // Explicit offline readback witness. It executes the same work-table builder,
 // arena, pipelines and recording path as production, then reads the completed
 // batch only for comparison with the serial state oracle.
-bool compute_native_alpha_parallel_for_test(std::vector<std::vector<std::uint32_t>> &models) {
+bool compute_native_alpha_parallel_for_test(std::vector<std::vector<std::uint32_t>> &models,
+                                            bool dirty_arena = false) {
     namespace abi = cc::geometry::alpha;
     if (abi::profile::enabled())
         throw std::logic_error("Parallel oracle requires profiling off");
@@ -787,7 +818,7 @@ bool compute_native_alpha_parallel_for_test(std::vector<std::vector<std::uint32_
     if (outputs.empty())
         throw std::invalid_argument("Parallel oracle needs at least one model");
     prepare_native_alpha_batch(scene);
-    Buffer readback;
+    Buffer readback, poison;
     try {
         ensure(readback, native_alpha_batch_bytes_, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         check(f.vkResetCommandPool(device, commandPool, 0), "reset parallel alpha oracle");
@@ -796,6 +827,18 @@ bool compute_native_alpha_parallel_for_test(std::vector<std::vector<std::uint32_
                                                     trace::SubmissionKind::AuxSkinProbe);
         check(f.vkBeginCommandBuffer(cmd, &begin), "begin parallel alpha oracle");
         aux_trace.on_cmd_began(cmd);
+        if (dirty_arena) {
+            ensure(poison, native_alpha_batch_bytes_, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            std::memset(poison.mapped, 0xa5, std::size_t(native_alpha_batch_bytes_));
+            const VkBufferCopy dirty{0, 0, native_alpha_batch_bytes_};
+            f.vkCmdCopyBuffer(cmd, poison.buffer, native_alpha_arena_->buffer, 1, &dirty);
+            VkMemoryBarrier filled{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            filled.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            filled.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            f.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &filled, 0, nullptr, 0,
+                                   nullptr);
+        }
         record_native_alpha_batch(scene);
         VkMemoryBarrier transfer{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         transfer.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -822,18 +865,21 @@ bool compute_native_alpha_parallel_for_test(std::vector<std::vector<std::uint32_
         settle();
         bool accepted = true;
         for (unsigned i = 0; i < outputs.size(); ++i) {
+            models[i].resize(abi::packet_words(models[i]));
             std::memcpy(models[i].data(),
                         static_cast<const std::byte *>(readback.mapped) + outputs[i]->buffer_offset,
                         models[i].size() * sizeof(std::uint32_t));
             accepted = accepted && models[i][abi::status] == 0;
         }
         release_finished_buffer(readback);
+        release_finished_buffer(poison);
         return accepted;
     } catch (...) {
         // If a submit succeeded, the ordinary fence must retire the diagnostic
         // transfer before its host-visible buffer is released.
         settle();
         release_finished_buffer(readback);
+        release_finished_buffer(poison);
         throw;
     }
 }
@@ -849,7 +895,8 @@ static void compare_native_alpha_draw_words(const std::vector<std::uint32_t> &so
     for (auto header : {abi::needs, abi::fog_any, abi::fog_computed, abi::clip3d_used})
         equal(header, 1);
     const auto work = source[abi::record_offset];
-    if (!std::equal(source.begin() + work, source.begin() + work + abi::capacity * 8,
+    if (!source[abi::total_words] &&
+        !std::equal(source.begin() + work, source.begin() + work + abi::capacity * 8,
                     parallel.begin() + work))
         throw std::runtime_error("Parallel polygons wrote shared native work slots");
     for (unsigned polygon = 0; polygon < source[abi::polygons]; ++polygon) {

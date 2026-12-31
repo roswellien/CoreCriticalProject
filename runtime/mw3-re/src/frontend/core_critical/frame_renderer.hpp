@@ -54,6 +54,7 @@ struct AssetStatistics {
 struct SceneBindingStatistics {
   bool supported{};
   std::uint64_t textures{}, commands{}, draws{}, recycled_scenes{};
+  std::size_t draw_capacity{}, order_capacity{};
 };
 
 class VulkanFrameRenderer : public sdlfe::FrameRenderer {

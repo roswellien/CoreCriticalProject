@@ -1213,7 +1213,8 @@ public:
       worker_->drain();
     std::lock_guard<std::mutex> lock(recycle_mutex_);
     return {true, scene_.textures.size(), scene_.order.size(),
-            scene_.draws.size(), recycled_scenes_.size()};
+            scene_.draws.size(), recycled_scenes_.size(), scene_.draws.capacity(),
+            scene_.order.capacity()};
   }
   QualityStatistics quality_statistics() const override {
     if (worker_)

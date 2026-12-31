@@ -126,6 +126,7 @@ struct Statistics {
     // Native sorted type-4 queue pieces emitted into a Scene, not source claims.
     std::uint64_t transparent_gpu_pieces{};
     std::uint64_t transparent_texture_snapshots{};
+    std::uint64_t direct_model_draws{}, staged_model_draws{};
     std::uint64_t alpha_fence_waits{}, alpha_host_readbacks{}, alpha_models{}, alpha_batches{},
         alpha_scenes{};
     std::uint64_t cpu_draw_calls{};

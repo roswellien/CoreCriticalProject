@@ -181,6 +181,9 @@ struct NativeAlphaOutput {
     VkBuffer buffer{};
     VkDeviceSize size{};
     VkDeviceSize buffer_offset{};
+    VkDeviceSize input_upload_offset{};
+    std::uint64_t prepare_epoch{};
+    const void *prepare_owner{};
     std::shared_ptr<const NativeAlphaArena> arena;
     bool device_local{};
     // Producer-owned immutable input; Vulkan resources are made only by the
@@ -192,6 +195,8 @@ struct NativeAlphaOutput {
     std::function<void()> release;
     void reset() noexcept {
         buffer = {};
+        prepare_owner = nullptr;
+        prepare_epoch = 0;
         arena.reset();
         if (release) {
             auto owned = std::move(release);
@@ -3653,7 +3658,7 @@ private:
     }
     ++native_alpha_scenes_;
     prepare_native_alpha_batch(s);
-    prepare_native_alpha_queries(s);
+    prepare_native_alpha_queries(native_alpha_scene_draws_);
     trace::VkFrameTrace::ScopedRecord scene_trace(
         vk_trace_, trace::Stream::Scene, trace::SubmissionKind::Scene);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
@@ -4130,6 +4135,7 @@ private:
     // Draw and clear indices refer to separate arrays, but their ordering is
     // shared.
     std::array<float, 2> current_vp_jitter{0.f, 0.f};
+    const bool alpha_profiling_enabled = cc::geometry::alpha::profile::enabled();
     for (size_t orderAt = 0; orderAt < s.order.size(); ++orderAt) {
       const auto &o = s.order[orderAt];
       if (o.clear) {
@@ -4163,7 +4169,8 @@ private:
         continue;
       cc::geometry::alpha::profile::Scope draw_record_timer(
           d.native_alpha ? cc::geometry::alpha::profile::draw_record_alpha
-                         : cc::geometry::alpha::profile::draw_record_other);
+                         : cc::geometry::alpha::profile::draw_record_other,
+          true, alpha_profiling_enabled);
       unsigned vertexCount = d.count, logicalDraws = 1;
       if (combine && !d.model && !d.native_alpha && !d.screen_2d && !d.key.points &&
           d.count % 3 == 0) {

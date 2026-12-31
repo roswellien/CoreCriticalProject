@@ -28,7 +28,10 @@ struct Scope {
     Stage stage;
     bool active;
     std::chrono::steady_clock::time_point start;
-    explicit Scope(Stage value, bool relevant = true) : stage(value), active(relevant && enabled()) {
+    explicit Scope(Stage value, bool relevant = true)
+        : Scope(value, relevant, relevant && enabled()) {}
+    Scope(Stage value, bool relevant, bool enabled_for_scene)
+        : stage(value), active(relevant && enabled_for_scene) {
         if (active)
             start = std::chrono::steady_clock::now();
     }

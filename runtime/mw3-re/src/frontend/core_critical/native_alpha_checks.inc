@@ -5,6 +5,57 @@ void check_native_alpha_zoom_overlap(const std::vector<std::uint32_t> &input);
 #include "renderer/geometry/native_alpha.hpp"
 #include "renderer/geometry/native_alpha_math.hpp"
 
+// Repack the existing oracle corpus rather than manufacturing a smaller domain.
+std::vector<std::uint32_t> compact_native_alpha_fixture(const std::vector<std::uint32_t> &source) {
+    namespace abi = cc::geometry::alpha;
+    abi::validate_words(source);
+    std::vector<std::uint32_t> words(source.begin(), source.begin() + abi::header_words);
+    const auto append = [&](unsigned at, unsigned count) {
+        const auto offset = unsigned(words.size());
+        words.insert(words.end(), source.begin() + at, source.begin() + at + count);
+        return offset;
+    };
+    for (auto field : {abi::position_offset, abi::camera_offset})
+        words[field] = append(source[field], 3 * source[abi::vertices]);
+    for (auto field : {abi::normal_offset, abi::rotated_offset})
+        words[field] = append(source[field], 3 * source[abi::normals]);
+    words[abi::factor_offset] = append(source[abi::factor_offset], source[abi::vertices]);
+    words[abi::polygon_offset] =
+        append(source[abi::polygon_offset], abi::polygon_words * source[abi::polygons]);
+    constexpr std::array<std::pair<abi::PolygonWord, unsigned>, 5> source_fields{{
+        {abi::indices, 1},
+        {abi::normal_indices, 1},
+        {abi::colours, 3},
+        {abi::uv, 2},
+        {abi::baked, 1},
+    }};
+    for (unsigned i = 0; i < source[abi::polygons]; ++i) {
+        const auto before = source[abi::polygon_offset] + i * abi::polygon_words;
+        const auto after = words[abi::polygon_offset] + i * abi::polygon_words;
+        const auto count = source[before + abi::flags] & 255u;
+        for (const auto &[field, width] : source_fields) {
+            words[after + field] = append(source[before + field], count * width);
+        }
+    }
+    words[abi::point_offset] = unsigned(words.size());
+    for (unsigned i = 0; i < 64; ++i)
+        words.push_back(source[source[abi::record_offset] + 8 * i + 1]);
+    words[abi::input_words] = unsigned(words.size());
+    auto output = unsigned(words.size());
+    words[abi::record_offset] = output;
+    output += abi::capacity * 8;
+    for (unsigned i = 0; i < source[abi::polygons]; ++i) {
+        const auto polygon = words[abi::polygon_offset] + i * abi::polygon_words;
+        words[polygon + abi::output] = output;
+        output += abi::capacity * 8;
+        words[polygon + abi::output_indices] = output;
+        output += (abi::capacity - 2) * 3;
+    }
+    words[abi::total_words] = output;
+    abi::validate_words(words);
+    return words;
+}
+
 // Serial/parallel comparison uses the actual queued arena path. The deterministic
 // corpus fills lanes across model boundaries, including a partial last group.
 void check_native_alpha_parallel_batches(const std::vector<std::uint32_t> &seed) {
@@ -204,6 +255,63 @@ void check_native_alpha_parallel_batches(const std::vector<std::uint32_t> &seed)
     require(used > 32 && launched > used && launched - used <= 4 * 31 &&
                 after[6] == before[6] + 2,
             "Parallel witness missed dense lanes, a partial group or a required pass barrier");
+    std::vector<std::vector<std::uint32_t>> compact;
+    for (const auto &source : sources)
+        compact.push_back(compact_native_alpha_fixture(source));
+    auto compact_serial = compact;
+    for (unsigned i = 0; i < compact.size(); ++i) {
+        renderer.compute_native_alpha_output(compact_serial[i], false);
+        const auto &before = serial[i];
+        const auto &after = compact_serial[i];
+        require(before[abi::status] == after[abi::status], "Compact packet changed serial refusal");
+        for (unsigned polygon = 0; polygon < before[abi::polygons]; ++polygon) {
+            const auto old_at = before[abi::polygon_offset] + polygon * abi::polygon_words;
+            const auto new_at = after[abi::polygon_offset] + polygon * abi::polygon_words;
+            require(std::equal(before.begin() + old_at + abi::output_count,
+                               before.begin() + old_at + abi::output_count + 4,
+                               after.begin() + new_at + abi::output_count),
+                    "Compact serial packet changed draw metadata");
+            const auto count = before[old_at + abi::output_count];
+            require(std::equal(before.begin() + before[old_at + abi::output],
+                               before.begin() + before[old_at + abi::output] + 8 * count,
+                               after.begin() + after[new_at + abi::output]),
+                    "Compact serial packet changed a consumed vertex word");
+        }
+    }
+    const auto reuse_before = renderer.native_alpha_arena_counters_for_test()[1];
+    for (bool dirty : {false, true}) {
+        auto result = compact;
+        renderer.compute_native_alpha_parallel_for_test(result, dirty);
+        for (unsigned i = 0; i < compact.size(); ++i) {
+            renderer.compare_native_alpha_draw_words(compact[i], compact_serial[i], result[i]);
+            const auto first = compact[i][abi::record_offset];
+            if (dirty)
+                require(std::all_of(result[i].begin() + first,
+                                    result[i].begin() + first + abi::capacity * 8,
+                                    [](auto word) { return word == 0xa5a5a5a5u; }),
+                        "Parallel compact packet touched or uploaded GPU-only record scratch");
+        }
+        require(renderer.native_alpha_upload_regions_.size() == compact.size() + 1,
+                "Compact packet upload did not retain one copy region per input");
+        for (unsigned i = 0; i < compact.size(); ++i)
+            require(renderer.native_alpha_upload_regions_[i].size == compact[i].size() * 4,
+                    "GPU-only output words were uploaded");
+    }
+    require(renderer.native_alpha_arena_counters_for_test()[1] >= reuse_before + 2,
+            "Dirty arena witness did not reuse its completed generation");
+    {
+        auto aliased = compact.front();
+        aliased[aliased[abi::polygon_offset] + abi::output] = aliased[abi::position_offset];
+        bool refused = false;
+        try {
+            abi::validate_words(aliased);
+        } catch (const std::invalid_argument &) {
+            refused = true;
+        }
+        require(refused, "Compact validator admitted an output overlapping uploaded input");
+    }
+    std::puts(
+        "Native alpha compact: input-only uploads; dirty reused arena; serial draw-word equality");
     std::puts("Native alpha parallel: serial consumed-word equality; 12 branches; mixed 1/33/65/129 polygon batches; both clip capacities; failed even screen pass; dense lanes and partial groups");
 }
 
@@ -1544,8 +1652,11 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                 }
                                 if (!scenarios)
                                     check_native_alpha_parallel_batches(words);
+                                auto compact_case = compact_native_alpha_fixture(words);
                                 require(renderer->compute_native_alpha(words),
                                         "Native alpha polygon kernel unavailable");
+                                require(renderer->compute_native_alpha(compact_case),
+                                        "Compact raw-case serial/parallel oracle unavailable");
                                 if (!scenarios) {
                                     auto prelude = words;
                                     prelude[abi::native_inputs] = 1;

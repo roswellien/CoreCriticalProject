@@ -1245,6 +1245,31 @@ std::vector<std::vector<std::uint32_t>> check_native_geometry(SDL_Window *window
     }
     context.damage_tint_rgb[1] = 0.f;
     context.damage_tint_weight = 0.f;
+    if (!cpu_reference) {
+        auto growth_renderer = make_check_renderer(window, backend, {}, options);
+        growth_renderer->set_viewport(0, 0, 32, 32);
+        growth_renderer->begin_scene();
+        const auto before = growth_renderer->geometry_statistics();
+        auto storage = growth_renderer->scene_binding_statistics();
+        unsigned draw_reallocations = 0, order_reallocations = 0;
+        for (unsigned i = 0; i < 1024; ++i) {
+            require(growth_renderer->submit_model_geometry(source, context, {material}, {}) ==
+                        cc::geometry::Submission::submitted,
+                    "Opaque repeated submission refused");
+            const auto next = growth_renderer->scene_binding_statistics();
+            draw_reallocations += next.draw_capacity != storage.draw_capacity;
+            order_reallocations += next.order_capacity != storage.order_capacity;
+            storage = next;
+        }
+        const auto after = growth_renderer->geometry_statistics();
+        require(after.direct_model_draws == before.direct_model_draws + 1024 &&
+                    after.staged_model_draws == before.staged_model_draws &&
+                    draw_reallocations <= 24 && order_reallocations <= 24,
+                "Opaque models staged draws or grew scene storage linearly");
+        growth_renderer->end_scene();
+        std::printf("Opaque direct path: 1024 submissions, %u/%u draw/order reallocations\n",
+                    draw_reallocations, order_reallocations);
+    }
     const auto frame = [&](const cc::geometry::Fog &fog = cc::geometry::Fog{}) {
         renderer->begin_scene();
         renderer->clear(true, 0, 0, 0);
@@ -2387,6 +2412,28 @@ void check_sorted_model_alpha(SDL_Window *window, sdlfe::RendererBackend backend
                                 "Native colour cut escaped backend atomic refusal");
                             queue.count = zvid::TransparentQueue::kMaxPolys;
                             const auto before = renderer->scene_binding_statistics();
+                            auto mixed_resource = cc::geometry::register_resource(
+                                positions, 4, nullptr, 0,
+                                {{4, indices, nullptr, uv, false, true},
+                                 {4, indices, nullptr, uv, false, true}});
+                            auto mixed_pieces = pieces;
+                            mixed_pieces.front().polygon = 1;
+                            mixed_pieces.front().first = mixed_resource->ranges.back().first;
+                            auto mixed_context = context;
+                            mixed_context.transparent_pieces = &mixed_pieces;
+                            auto opaque_material = material;
+                            opaque_material.transparent = false;
+                            require(
+                                renderer->submit_model_geometry(mixed_resource, mixed_context,
+                                                                {opaque_material, material}, {}) ==
+                                        cc::geometry::Submission::unsupported &&
+                                    renderer->last_model_submission_refusal() ==
+                                        cc::geometry::CpuReason::transparent_queue_capacity &&
+                                    renderer->scene_binding_statistics().draws == before.draws &&
+                                    renderer->scene_binding_statistics().commands ==
+                                        before.commands &&
+                                    queue.count == zvid::TransparentQueue::kMaxPolys,
+                                "Full sorted queue committed the opaque part of a mixed model");
                             require(renderer->submit_model_geometry(resource, context, {material},
                                                                     {}) ==
                                             cc::geometry::Submission::unsupported &&

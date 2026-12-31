@@ -235,11 +235,28 @@ cc::geometry::CpuReason native_alpha_words(zcls::Node &node, uint32_t mask,
         else
             return Reason::transparent_native_cache;
     }
-    words.assign(abi::header_words, 0);
+    // Inputs are laid out once; GPU-only ranges follow them without host backing.
+    std::uint64_t input_size = abi::header_words + 64 + 7 * std::uint64_t(model.count(0x14)) +
+                               6 * std::uint64_t(model.count(0x18)) +
+                               abi::polygon_words * std::uint64_t(model.count(0x10));
+    for (unsigned i = 0; i < model.count(0x10); ++i)
+        input_size += 8 * std::uint64_t(model.polygons[i].flags & 255);
+    const auto total_size =
+        input_size + abi::capacity * 8 +
+        std::uint64_t(model.count(0x10)) * (abi::capacity * 8 + (abi::capacity - 2) * 3);
+    if (total_size > 16 * 1024 * 1024)
+        throw std::invalid_argument("Native alpha word count outside contract");
+    words.assign(std::size_t(input_size), 0);
+    unsigned input_cursor = abi::header_words;
+    unsigned output_cursor = unsigned(input_size);
+    words[abi::input_words] = unsigned(input_size);
+    words[abi::total_words] = unsigned(total_size);
     const auto f = [&](unsigned at, float value) { words[at] = float_bits(value); };
     const auto append = [&](const void *data, unsigned count) {
-        const auto at = unsigned(words.size());
-        words.resize(at + count);
+        const auto at = input_cursor;
+        if (count > words.size() - input_cursor)
+            throw std::logic_error("Native alpha packet size mismatch");
+        input_cursor += count;
         if (data && count)
             std::memcpy(words.data() + at, data, count * 4);
         return at;
@@ -314,11 +331,13 @@ cc::geometry::CpuReason native_alpha_words(zcls::Node &node, uint32_t mask,
     words[abi::camera_offset] = append(draw_buffers().cam, model.count(0x14) * 3);
     words[abi::rotated_offset] = append(draw_buffers().normals, model.count(0x18) * 3);
     words[abi::factor_offset] = append(fog_calc().factor, model.count(0x14));
-    words[abi::record_offset] = append(nullptr, abi::capacity * 8);
+    words[abi::record_offset] = output_cursor;
+    output_cursor += abi::capacity * 8;
+    words[abi::point_offset] = append(nullptr, 64);
     // Only point slots survive into a later model's multi-source fog mix.
     // Darkness/fog/colour scratch is dead and is never continued or seeded.
     for (unsigned i = 0; i < 64; ++i)
-        words[words[abi::record_offset] + 8 * i + 1] = float_bits(clip2d().work[i].light[1]);
+        words[words[abi::point_offset] + i] = float_bits(clip2d().work[i].light[1]);
     for (unsigned i = 0; i < model.count(0x10); ++i) {
         const auto &poly = model.polygons[i];
         const auto p = words[abi::polygon_offset] + i * abi::polygon_words;
@@ -334,9 +353,13 @@ cc::geometry::CpuReason native_alpha_words(zcls::Node &node, uint32_t mask,
             append(cache && !cache_commit && !(poly.flags & 256) ? poly.scratch : nullptr, n);
         if (cache_commit == 2 && !(poly.flags & 256))
             std::fill_n(words.data() + words[p + abi::baked], n, 0x3f800000u);
-        words[p + abi::output] = append(nullptr, abi::capacity * 8);
-        words[p + abi::output_indices] = append(nullptr, (abi::capacity - 2) * 3);
+        words[p + abi::output] = output_cursor;
+        output_cursor += abi::capacity * 8;
+        words[p + abi::output_indices] = output_cursor;
+        output_cursor += (abi::capacity - 2) * 3;
     }
+    if (input_cursor != words.size() || output_cursor != total_size)
+        throw std::logic_error("Native alpha packet size mismatch");
     // Measurement and the native prelude consume indices before renderer
     // publication. Keep this check and the final trust-boundary check until
     // packet metadata has an enforced immutable ownership type.
@@ -423,7 +446,8 @@ bool model_has_cycling_material(const Model &model) noexcept {
     return false;
 }
 
-cc::geometry::CpuReason source_supported_reason(Model &model, bool sorted) {
+cc::geometry::CpuReason source_supported_reason(Model &model, bool sorted,
+                                                bool &has_sorted_materials) {
     const RigidGeometryEligibility eligibility{
         draw_state().overlay != 0, draw_state().second_pass != 0, draw_state().opacity};
     if (const auto reason = classify_raw_model_header(model, eligibility);
@@ -438,6 +462,9 @@ cc::geometry::CpuReason source_supported_reason(Model &model, bool sorted) {
         if (const auto reason = classify_raw_polygon(polygon, sorted);
             reason != cc::geometry::CpuReason::none)
             return reason;
+        has_sorted_materials |=
+            (material->flags & 1) &&
+            static_cast<const zvid::D3DTexture *>(material->texture->surface)->type == 4;
     }
     return cc::geometry::CpuReason::none;
 }
@@ -915,18 +942,15 @@ bool submit_geometry(zcls::Node &node, platform::CpuDrawDiagnostic *cpu_diagnost
             throw std::runtime_error("Legacy model draw buffer capacity exceeded");
         return unsupported(cc::geometry::CpuReason::native_sky);
     }
+    bool has_sorted_materials = false;
     if (const auto reason = source_supported_reason(
             model, renderer->supports_sorted_model_geometry() &&
-                       renderer->geometry_mode() != cc::geometry::Mode::cpu_reference);
+                       renderer->geometry_mode() != cc::geometry::Mode::cpu_reference,
+            has_sorted_materials);
         reason != cc::geometry::CpuReason::none)
         return unsupported(reason);
-    const bool raw_alpha =
-        renderer->supports_native_alpha() &&
-        std::any_of(model.polygons, model.polygons + model.count(0x10), [](const auto &polygon) {
-            return (polygon.material->flags & 1) &&
-                   static_cast<const zvid::D3DTexture *>(polygon.material->texture->surface)
-                           ->type == 4;
-        });
+    context.has_sorted_materials = has_sorted_materials;
+    const bool raw_alpha = has_sorted_materials && renderer->supports_native_alpha();
     std::vector<uint32_t> raw_words;
     if (raw_alpha) {
         if (const auto reason = native_alpha_words(node, mask, raw_words);
@@ -937,7 +961,8 @@ bool submit_geometry(zcls::Node &node, platform::CpuDrawDiagnostic *cpu_diagnost
         // perspective check below, before the original native prelude.
         if (!alpha_model_wait_free(model, mask))
             return unsupported(cc::geometry::CpuReason::transparent_native_state);
-    } else if (const auto reason = transparent_colour_reason(model);
+    } else if (const auto reason = has_sorted_materials ? transparent_colour_reason(model)
+                                                        : cc::geometry::CpuReason::none;
                reason != cc::geometry::CpuReason::none) {
         return unsupported(reason);
     }
@@ -955,8 +980,7 @@ bool submit_geometry(zcls::Node &node, platform::CpuDrawDiagnostic *cpu_diagnost
     }
     const auto materials = copy_rigid_materials(model, *model.render_geometry, raw_alpha);
     std::vector<cc::geometry::TransparentPiece> pieces;
-    if (std::any_of(materials.begin(), materials.end(),
-                    [](const auto &m) { return m.transparent; })) {
+    if (has_sorted_materials) {
         static const bool cross_check = [] {
             const char *value = std::getenv("MW34_DEBUG_ALPHA_KEYS");
             return value && std::strcmp(value, "1") == 0;
