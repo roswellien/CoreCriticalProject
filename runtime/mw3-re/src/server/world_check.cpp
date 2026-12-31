@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <ostream>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -199,6 +200,18 @@ bool PipeCommandReader::refill_buffer() {
 #endif
 }
 
+CommandPollResult PipeCommandReader::parse_line() {
+  constexpr std::string_view kMapCommand = "map ";
+  if (line_buf_ == "load") return CommandPollResult::kLoad;
+  if (line_buf_ == "unload") return CommandPollResult::kUnload;
+  if (line_buf_ == "maps") return CommandPollResult::kShowMaps;
+  if (line_buf_.rfind(kMapCommand, 0) == 0) {
+    argument_ = line_buf_.substr(kMapCommand.size());
+    return CommandPollResult::kNextMap;
+  }
+  return CommandPollResult::kInvalid;
+}
+
 CommandPollResult PipeCommandReader::poll() {
   if (eof_) {
     return CommandPollResult::kEof;
@@ -216,12 +229,7 @@ CommandPollResult PipeCommandReader::poll() {
         if (!line_buf_.empty() && line_buf_.back() == '\r') {
           line_buf_.pop_back();
         }
-        CommandPollResult command = CommandPollResult::kInvalid;
-        if (line_buf_ == "load") {
-          command = CommandPollResult::kLoad;
-        } else if (line_buf_ == "unload") {
-          command = CommandPollResult::kUnload;
-        }
+        const CommandPollResult command = parse_line();
         line_buf_.clear();
         return command;
       }
@@ -258,7 +266,11 @@ CommandPollResult PipeCommandReader::poll() {
 }
 
 WorldCheckSupervisor::WorldCheckSupervisor(const ServerSettings& settings)
-    : settings_(settings), round_host_(settings.load_patience), lobby_start_(settings.start) {}
+    : settings_(settings),
+      round_host_(settings.load_patience),
+      lobby_start_(settings.start),
+      rotation_(settings.rotation, std::random_device{}()),
+      reported_map_(&rotation_.next()) {}
 
 std::unique_ptr<WorldCheckSupervisor> WorldCheckSupervisor::create(
     const std::string& root_dir, const ServerSettings& settings, std::string* error) {
@@ -269,9 +281,16 @@ std::unique_ptr<WorldCheckSupervisor> WorldCheckSupervisor::create(
   }
 
   const ContentInspectionResult inspection = inspect_stock_content(root_dir);
-  if (!inspection.root_valid || !inspection.complete) {
+  if (!inspection.root_valid) {
     if (error != nullptr) {
-      *error = "Invalid or incomplete stock content root for --world-check";
+      *error = "Invalid stock content root for --world-check";
+    }
+    return nullptr;
+  }
+  for (const mech3::DedicatedMap* map : settings.rotation.maps) {
+    if (has_map_files(root_dir, map->map)) continue;
+    if (error != nullptr) {
+      *error = std::string("The files of the map ") + map->map.id + " are not in " + root_dir;
     }
     return nullptr;
   }
@@ -458,8 +477,7 @@ void WorldCheckSupervisor::check_world(sdlfe::EnetTransport& transport, std::ost
   const uint64_t generation = match.generation();
   if (has_failed) {
     const char* detail = world_process_.start_failed() ? "start_failed" : "child_failed";
-    end_round(transport, out, generation, "Failed", detail,
-              znet::DedicatedRoundEnd::kServerWorldFailed);
+    end_failed_round(transport, out, generation, detail);
     return;
   }
   if (match.world_ready()) {
@@ -468,16 +486,14 @@ void WorldCheckSupervisor::check_world(sdlfe::EnetTransport& transport, std::ost
 
   const WorldReadyReply* reply = world_process_.ready_reply();
   if (reply == nullptr || reply->generation != generation) {
-    end_round(transport, out, generation, "Failed", "ready_mismatch",
-              znet::DedicatedRoundEnd::kServerWorldFailed);
+    end_failed_round(transport, out, generation, "ready_mismatch");
     return;
   }
   // Not the round's present pilots: one may have been replaced since the start.
   const bool pilots_match = reply->pilots[0].pilot_id == known_pilots_[0] &&
                             reply->pilots[1].pilot_id == known_pilots_[1];
   if (!pilots_match) {
-    end_round(transport, out, generation, "Failed", "ready_rejected",
-              znet::DedicatedRoundEnd::kServerWorldFailed);
+    end_failed_round(transport, out, generation, "ready_rejected");
     return;
   }
   const HostResult ready_result =
@@ -557,6 +573,7 @@ void WorldCheckSupervisor::announce_active_round(sdlfe::EnetTransport& transport
     return;
   }
   announced_generation_ = generation;
+  rotation_.note_played(*round_map_);
   world_process_.start_steps();
   transport.send_round_active(generation);
   emit_line(out, "Round Active " + std::to_string(generation));
@@ -643,8 +660,17 @@ void WorldCheckSupervisor::end_round(sdlfe::EnetTransport& transport, std::ostre
 
 void WorldCheckSupervisor::end_aborted_round(sdlfe::EnetTransport& transport, std::ostream& out,
                                              uint64_t generation, HostResult result) {
+  if (result == HostResult::kLoadDeadlineExpired) rotation_.note_failure(*round_map_);
   end_round(transport, out, generation, "Aborted", abort_reason_text(result),
             abort_round_end(result));
+}
+
+void WorldCheckSupervisor::end_failed_round(sdlfe::EnetTransport& transport, std::ostream& out,
+                                            uint64_t generation, std::string_view detail) {
+  const bool has_begun = generation == announced_generation_;
+  if (!has_begun) rotation_.note_failure(*round_map_);
+  end_round(transport, out, generation, "Failed", detail,
+            znet::DedicatedRoundEnd::kServerWorldFailed);
 }
 
 bool WorldCheckSupervisor::handle_commands(sdlfe::EnetTransport& transport, std::ostream& out) {
@@ -677,9 +703,14 @@ bool WorldCheckSupervisor::handle_commands(sdlfe::EnetTransport& transport, std:
       continue;
     }
     if (cmd == CommandPollResult::kLoad) {
+      rotation_.forget_failures();
       start_round(transport, out);
     } else if (cmd == CommandPollResult::kUnload) {
       handle_unload_command(transport, out);
+    } else if (cmd == CommandPollResult::kShowMaps) {
+      show_maps(out);
+    } else if (cmd == CommandPollResult::kNextMap) {
+      choose_next_map(out, command_reader_.argument());
     }
   }
 
@@ -719,7 +750,8 @@ void WorldCheckSupervisor::run_lobby(sdlfe::EnetTransport& transport, std::ostre
   }
   const bool may_still_answer = lobby_start_.is_timer_running() && unsupported_since_ &&
                                 now - *unsupported_since_ < kProtocolAnswerTime;
-  const bool can_run = settings_.starts_automatically && can_start_round(transport) &&
+  const bool can_run = settings_.starts_automatically && !rotation_.has_given_up() &&
+                       can_start_round(transport) &&
                        (all_support_rounds || may_still_answer);
   if (can_run) {
     const bool is_everyone_ready =
@@ -729,6 +761,7 @@ void WorldCheckSupervisor::run_lobby(sdlfe::EnetTransport& transport, std::ostre
   } else {
     lobby_start_.stop();
   }
+  report_rotation(out);
   report_timer(out, now);
   if (is_round_running()) return;
 
@@ -757,13 +790,16 @@ void WorldCheckSupervisor::send_lobby_state(sdlfe::EnetTransport& transport,
                                             LobbyStart::TimePoint now) {
   znet::DedicatedLobbyState state;
   // Without a timer READY would do nothing, and 0 tells the clients so.
-  const size_t min_players = settings_.starts_automatically ? settings_.start.min_players : 0;
+  const bool has_timer = settings_.starts_automatically && !rotation_.has_given_up();
+  const size_t min_players = has_timer ? settings_.start.min_players : 0;
   state.min_players = static_cast<uint8_t>(min_players);
   state.is_timer_running = lobby_start_.is_timer_running();
   state.ms_left = static_cast<uint32_t>(lobby_start_.time_left(now).count());
+  state.next_map_key = static_cast<uint32_t>(rotation_.next().map.world_key);
   state.players = transport.lobby_players();
   // The time that passes is no change: the clients count it themselves.
   const bool has_changed = state.is_timer_running != sent_lobby_.is_timer_running ||
+                           state.next_map_key != sent_lobby_.next_map_key ||
                            state.players != sent_lobby_.players;
   const auto interval =
       has_changed ? kChangeInterval : std::chrono::milliseconds(kRepeatInterval);
@@ -799,7 +835,9 @@ void WorldCheckSupervisor::start_round(sdlfe::EnetTransport& transport, std::ost
   znet::DedicatedMechWishes mechs;
   mechs.rules = settings_.mech_rules;
   for (size_t i = 0; i < pilots.size(); ++i) mechs.choices[i] = transport.mech_choice(pilots[i]);
-  if (!world_process_.start(game_root_, generation, pilots, settings_.rules, mechs)) {
+  round_map_ = &rotation_.next();
+  if (!world_process_.start(game_root_, generation, pilots, *round_map_, settings_.rules, mechs)) {
+    rotation_.note_failure(*round_map_);
     round_host_.fail_loading(generation);
     world_process_.cancel();
     emit_line(out, "World Failed " + std::to_string(generation) + " start_failed");
@@ -821,7 +859,7 @@ void WorldCheckSupervisor::start_round(sdlfe::EnetTransport& transport, std::ost
 
   znet::DedicatedRoundLoad load;
   load.generation = generation;
-  load.map_key = static_cast<uint32_t>(mech3::kStockMpMaps[0].world_key);  // kFixedWorldMap
+  load.map_key = static_cast<uint32_t>(round_map_->map.world_key);
   load.pilot_ids = pilots;
   load.rules = settings_.rules;
   if (!transport.send_round_load(load)) {
@@ -838,6 +876,40 @@ void WorldCheckSupervisor::handle_unload_command(sdlfe::EnetTransport& transport
   }
   end_round(transport, out, round_host_.match().generation(), "Ended", "operator",
             znet::DedicatedRoundEnd::kOperator);
+}
+
+void WorldCheckSupervisor::choose_next_map(std::ostream& out, const std::string& id) {
+  const mech3::DedicatedMap* const map = mech3::find_dedicated_map(id);
+  if (map == nullptr) {
+    emit_line(out, "World Rejected unknown_map");
+    return;
+  }
+  // It need not be in the rotation, whose files were looked for at the start.
+  if (!has_map_files(game_root_.u8string(), map->map)) {
+    emit_line(out, "World Rejected missing_map");
+    return;
+  }
+  rotation_.choose_next(*map);
+  reported_map_ = map;
+  emit_line(out, "Next Map " + id);
+}
+
+void WorldCheckSupervisor::show_maps(std::ostream& out) const {
+  std::string line = rotation_.settings().is_random ? "Maps random" : "Maps sequential";
+  for (const mech3::DedicatedMap* map : rotation_.settings().maps) {
+    line.append(" ").append(map->map.id);
+  }
+  emit_line(out, line);
+  emit_line(out, std::string("Next Map ") + rotation_.next().map.id);
+}
+
+void WorldCheckSupervisor::report_rotation(std::ostream& out) {
+  const bool has_given_up = rotation_.has_given_up();
+  if (has_given_up && !was_given_up_) emit_line(out, "Map Rotation Stopped");
+  was_given_up_ = has_given_up;
+  if (reported_map_ == &rotation_.next()) return;
+  reported_map_ = &rotation_.next();
+  emit_line(out, std::string("Next Map ") + reported_map_->map.id);
 }
 
 void WorldCheckSupervisor::emit_idle_if_ready(std::ostream& out) {

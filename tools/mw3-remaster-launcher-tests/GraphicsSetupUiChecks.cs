@@ -26,6 +26,7 @@ static class GraphicsSetupUiChecks
         PackLibraryChecks.ExecuteFolderUi(packFolderRoot);
         ExecuteModsLayout(Path.Combine(packFolderRoot, "layout"), null);
         ExecuteSettingsTabs(Path.Combine(packFolderRoot, "tabs"), null);
+        MoviePlayerChecks.ExecuteUi();
     });
 
     public static void RunModsLayout(string capturePath) => RunWithWpfApp(app =>

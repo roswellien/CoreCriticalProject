@@ -40,6 +40,10 @@ const MECH_156_PATH = "/packs/2026-12-23-mechs-r1/mw3-remastered-models-1.5.6.mw
 const MECH_156_KEY = MECH_156_PATH.slice(1);
 const MECH_156_SIZE = 1824115632;
 const MECH_156_ETAG = "b4994e39e8c37e9a12e97d4bc12c28f8-28";
+const MECH_157_PATH = "/packs/2026-12-31-mechs-r1/mw3-remastered-models-1.5.7.mw3pack";
+const MECH_157_KEY = MECH_157_PATH.slice(1);
+const MECH_157_SIZE = 1824114650;
+const MECH_157_ETAG = "89bd10a60b897bcd1431236e2942848f-28";
 
 test("the signed catalog and other paths still come from static assets", async () => {
     const catalog = await fixtureWorker.fetch(request("/channels/playtest/catalog.json"), env);
@@ -748,4 +752,234 @@ test("protected setup downloads admit only the two exact pinned objects", async 
         assert.equal((await call(path)).status, 404, path);
     }
     assert.equal(calls, before);
+});
+
+test("public host denies protected-only 1.5.7 on GET, HEAD, and query requests even if added to approved-packs.json", async () => {
+    assert.equal(Object.keys(approvedPacks).length, 38);
+    assert.equal(MECH_157_KEY in approvedPacks, false);
+
+    let assetFetches = 0;
+    let headCalls = 0;
+    let getCalls = 0;
+    const publicEnv = {
+        ASSETS: {
+            async fetch() {
+                assetFetches++;
+                return new Response("unexpected static");
+            },
+        },
+        PACKS: {
+            async head() {
+                headCalls++;
+                return {
+                    size: MECH_157_SIZE,
+                    etag: MECH_157_ETAG,
+                    httpEtag: `"${MECH_157_ETAG}"`,
+                };
+            },
+            async get() {
+                getCalls++;
+                return { body: new Uint8Array([1, 2, 3]) };
+            },
+        },
+    };
+
+    const accidentallyPinnedWorker = createWorker(
+        {
+            ...approvedPacks,
+            [MECH_157_KEY]: [MECH_157_SIZE, MECH_157_ETAG],
+        },
+        () => {
+            throw new Error("public host must never call protected origin fetch");
+        },
+    );
+
+    for (const worker of [defaultWorker, accidentallyPinnedWorker]) {
+        for (const target of [MECH_157_PATH, `${MECH_157_PATH}?dl=1`, `${MECH_157_PATH}?v=1.5.7`]) {
+            for (const method of ["GET", "HEAD"]) {
+                const res = await worker.fetch(request(target, { method }), publicEnv);
+                assert.equal(res.status, 404, `${method} ${target}`);
+                assert.equal(res.headers.get("Cache-Control"), "no-store", `${method} ${target}`);
+            }
+        }
+    }
+    assert.equal(assetFetches, 0);
+    assert.equal(headCalls, 0);
+    assert.equal(getCalls, 0);
+});
+
+test("protected host serves pinned 1.5.7 with Access origin checks and rejects tampered ETag or size", async () => {
+    let seenRedirectMode = null;
+    let seenCookie = null;
+    let nextResponse = null;
+    const protectedWorker = createWorker(approvedPacks, async (req) => {
+        seenRedirectMode = req.redirect;
+        seenCookie = req.headers.get("Cookie");
+        return nextResponse();
+    });
+    const forbiddenEnv = {
+        ASSETS: {
+            fetch() {
+                throw new Error("protected host must never touch ASSETS");
+            },
+        },
+        PACKS: {
+            head() {
+                throw new Error("protected host must never touch PACKS");
+            },
+            get() {
+                throw new Error("protected host must never touch PACKS");
+            },
+        },
+    };
+    const call157 = (opts = {}, suffix = MECH_157_PATH) =>
+        protectedWorker.fetch(
+            protectedRequest(suffix, {
+                ...opts,
+                headers: { Cookie: "CF_Authorization=token", ...opts.headers },
+            }),
+            forbiddenEnv,
+        );
+
+    nextResponse = () =>
+        new Response("streamed-157", {
+            status: 200,
+            headers: {
+                ETag: `"${MECH_157_ETAG}"`,
+                "Content-Length": String(MECH_157_SIZE),
+                "Content-Disposition": 'attachment; filename="mw3-remastered-models-1.5.7.mw3pack"',
+            },
+        });
+    const okGet = await call157();
+    assert.equal(okGet.status, 200);
+    assert.equal(seenRedirectMode, "manual");
+    assert.equal(seenCookie, "CF_Authorization=token");
+    assert.equal(await okGet.text(), "streamed-157");
+
+    nextResponse = () =>
+        new Response(null, {
+            status: 200,
+            headers: {
+                ETag: `"${MECH_157_ETAG}"`,
+                "Content-Length": String(MECH_157_SIZE),
+            },
+        });
+    const okHead = await call157({ method: "HEAD" });
+    assert.equal(okHead.status, 200);
+    assert.equal(okHead.headers.get("Content-Length"), String(MECH_157_SIZE));
+
+    nextResponse = () =>
+        new Response("part", {
+            status: 206,
+            headers: {
+                ETag: `"${MECH_157_ETAG}"`,
+                "Content-Range": `bytes 0-3/${MECH_157_SIZE}`,
+                "Content-Length": "4",
+            },
+        });
+    const okRange = await call157({ headers: { Range: "bytes=0-3" } });
+    assert.equal(okRange.status, 206);
+    assert.equal(await okRange.text(), "part");
+
+    // Access redirect and origin errors remain untouched.
+    nextResponse = () =>
+        new Response(null, {
+            status: 302,
+            headers: { Location: "https://corecritical.cloudflareaccess.com/cdn-cgi/access/login" },
+        });
+    const redirectRes = await call157();
+    assert.equal(redirectRes.status, 302);
+
+    for (const status of [401, 403, 404, 416]) {
+        nextResponse = () => new Response("err", { status });
+        const errRes = await call157();
+        assert.equal(errRes.status, status);
+    }
+
+    // Non-GET/HEAD methods are denied before origin.
+    let originCalled = false;
+    const methodCheckWorker = createWorker(approvedPacks, async () => {
+        originCalled = true;
+        return new Response("unexpected");
+    });
+    for (const method of ["PUT", "POST", "DELETE", "PATCH"]) {
+        const res = await methodCheckWorker.fetch(
+            protectedRequest(MECH_157_PATH, { method }),
+            forbiddenEnv,
+        );
+        assert.equal(res.status, 405, method);
+        assert.equal(res.headers.get("Allow"), "GET, HEAD");
+    }
+    assert.equal(originCalled, false);
+
+    // Tampered ETag/size responses are rejected 503 without pulling/buffering the body.
+    const badSpecs = [
+        { status: 200, headers: { ETag: '"wrong-etag"', "Content-Length": String(MECH_157_SIZE) } },
+        {
+            status: 200,
+            headers: { ETag: `W/"${MECH_157_ETAG}"`, "Content-Length": String(MECH_157_SIZE) },
+        },
+        {
+            status: 200,
+            headers: { ETag: `"${MECH_157_ETAG}"`, "Content-Length": String(MECH_157_SIZE + 1) },
+        },
+        { status: 200, headers: { ETag: `"${MECH_157_ETAG}"` } },
+        {
+            status: 206,
+            headers: {
+                ETag: `"${MECH_157_ETAG}"`,
+                "Content-Range": `bytes 0-3/${MECH_157_SIZE - 1}`,
+                "Content-Length": "4",
+            },
+        },
+        {
+            status: 206,
+            headers: {
+                ETag: '"wrong-etag"',
+                "Content-Range": `bytes 0-3/${MECH_157_SIZE}`,
+                "Content-Length": "4",
+            },
+        },
+    ];
+    for (const spec of badSpecs) {
+        let pulled = false;
+        let cancelled = false;
+        nextResponse = () =>
+            new Response(
+                new ReadableStream(
+                    {
+                        pull() {
+                            pulled = true;
+                        },
+                        cancel() {
+                            cancelled = true;
+                        },
+                    },
+                    { highWaterMark: 0 },
+                ),
+                spec,
+            );
+        const rejected = await call157();
+        assert.equal(rejected.status, 503);
+        assert.equal(rejected.headers.get("Cache-Control"), "no-store");
+        assert.equal(pulled, false);
+        assert.equal(cancelled, true);
+    }
+
+    // Even if a stale or mismatched entry were added to approved-packs.json, the reviewed
+    // protected-only pin still governs protected delivery.
+    const overridingWorker = createWorker(
+        { ...approvedPacks, [MECH_157_KEY]: [123, "bogus-etag"] },
+        async () =>
+            new Response("wrong", {
+                status: 200,
+                headers: { ETag: '"bogus-etag"', "Content-Length": "123" },
+            }),
+    );
+    const refusedOverride = await overridingWorker.fetch(
+        protectedRequest(MECH_157_PATH),
+        forbiddenEnv,
+    );
+    assert.equal(refusedOverride.status, 503);
+    assert.equal(refusedOverride.headers.get("Cache-Control"), "no-store");
 });

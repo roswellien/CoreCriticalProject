@@ -320,6 +320,20 @@ public:
 
   void *swapchain_pnext() { return &exclusive_info_; }
 
+  // A window that covers the whole monitor looks like fullscreen to a display driver. Unless the
+  // swapchain says otherwise, the driver may take the monitor over by itself, and leaving that
+  // state can stall Alt+Tab (issue 1313). Borderless and windowed games ask it not to.
+  void allow_driver_opt_out() { driver_opt_out_ = true; }
+
+  bool can_opt_out_of_driver_exclusive() const { return driver_opt_out_; }
+
+  void *driver_opt_out_pnext() {
+    driver_opt_out_info_ = {};
+    driver_opt_out_info_.sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT;
+    driver_opt_out_info_.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
+    return &driver_opt_out_info_;
+  }
+
   bool validate_swapchain_support(VkPhysicalDevice gpu, VkSurfaceKHR surface) {
     if (!supported_)
       return true;
@@ -384,6 +398,7 @@ public:
     held_ = false;
     supported_ = false;
     requested_ = false;
+    driver_opt_out_ = false;
     surfaceCaps2 = nullptr;
     acquireExclusive = nullptr;
     releaseExclusive = nullptr;
@@ -398,6 +413,8 @@ private:
   PFN_vkReleaseFullScreenExclusiveModeEXT releaseExclusive{nullptr};
   VkSurfaceFullScreenExclusiveWin32InfoEXT win32_info_{};
   VkSurfaceFullScreenExclusiveInfoEXT exclusive_info_{};
+  bool driver_opt_out_{false};
+  VkSurfaceFullScreenExclusiveInfoEXT driver_opt_out_info_{};
 };
 
 } // namespace cc_mw3_re::platform
@@ -580,6 +597,9 @@ public:
   void setup_device(bool, bool) {}
   void set_device_exclusive(bool) {}
   bool is_device_exclusive() const { return false; }
+  void allow_driver_opt_out() {}
+  bool can_opt_out_of_driver_exclusive() const { return false; }
+  void *driver_opt_out_pnext() { return nullptr; }
   template <typename F1, typename F2>
   void init_device(VkInstance, VkDevice, F1, F2) {}
   template <typename F1, typename F2>

@@ -282,7 +282,8 @@ void ConnectScreen::update(float dt) {
   t.hinted = over;
   const char* note = launcher_run().enabled && !launcher_run().mounted.empty()
       ? "Play multiplayer with mods. These mods are on now. Everyone needs the same mods."
-      : "Play multiplayer with mods. The game starts again to load them. Everyone needs the same mods.";
+      : launcher_run().enabled ? "Play multiplayer with mods. Loading them takes a few seconds. Everyone needs the same mods."
+                               : "Play multiplayer with mods. The game starts again to load them. Everyone needs the same mods.";
   const auto lines = over ? mods_note_lines(note,
                                             [&](const std::string& s) { return mods_text_fits(s, &t.hint, 420, 90); })
                           : std::pair<std::string, std::string>{};

@@ -7264,24 +7264,32 @@ private:
       ici.ppEnabledLayerNames = &layer;
     }
     std::vector<const char *> instanceExtensions;
+    auto enumerate = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+        get(nullptr, "vkEnumerateInstanceExtensionProperties"));
+    unsigned available_count = 0;
+    std::vector<VkExtensionProperties> available;
+    if (enumerate && enumerate(nullptr, &available_count, nullptr) == VK_SUCCESS) {
+      available.resize(available_count);
+      enumerate(nullptr, &available_count, available.data());
+    }
+    auto has = [&](const char *e) {
+      for (const auto &p : available)
+        if (!std::strcmp(p.extensionName, e))
+          return true;
+      return false;
+    };
+    // VK_EXT_full_screen_exclusive may only be enabled on a device whose instance has this one.
+    bool surface_capabilities2_enabled = false;
     if (surface_source.create) {
       instanceExtensions = surface_source.extensions;
+      const char *capabilities2 = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
+      const bool already_listed =
+          std::any_of(instanceExtensions.begin(), instanceExtensions.end(),
+                      [&](const char *name) { return !std::strcmp(name, capabilities2); });
+      if (!already_listed && has(capabilities2))
+        instanceExtensions.push_back(capabilities2);
+      surface_capabilities2_enabled = already_listed || has(capabilities2);
     } else {
-      auto enumerate =
-          reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
-              get(nullptr, "vkEnumerateInstanceExtensionProperties"));
-      unsigned n = 0;
-      std::vector<VkExtensionProperties> props;
-      if (enumerate && enumerate(nullptr, &n, nullptr) == VK_SUCCESS) {
-        props.resize(n);
-        enumerate(nullptr, &n, props.data());
-      }
-      auto has = [&](const char *e) {
-        for (const auto &p : props)
-          if (!std::strcmp(p.extensionName, e))
-            return true;
-        return false;
-      };
       const char *plat_surface_ext =
           cc_mw3_re::platform::get_platform_surface_extension_name();
       if (plat_surface_ext && has(VK_KHR_SURFACE_EXTENSION_NAME) &&
@@ -7547,6 +7555,9 @@ private:
         if (exclusiveRequested() &&
             exclusive_fullscreen_.is_extension(p.extensionName))
           exclusive_fullscreen_.set_device_exclusive(true);
+        if (!exclusiveRequested() && surface_capabilities2_enabled &&
+            exclusive_fullscreen_.is_extension(p.extensionName))
+          exclusive_fullscreen_.allow_driver_opt_out();
       }
       if (bridge_requested) {
         for (const auto *required :
@@ -7567,7 +7578,8 @@ private:
     }
     if (presentable) {
       deviceExtensions.push_back(swapExt);
-      if (exclusive_fullscreen_.is_device_exclusive())
+      if (exclusive_fullscreen_.is_device_exclusive() ||
+          exclusive_fullscreen_.can_opt_out_of_driver_exclusive())
         deviceExtensions.push_back(exclusive_fullscreen_.extension_name());
     }
     dci.enabledExtensionCount = unsigned(deviceExtensions.size());
@@ -9122,6 +9134,8 @@ private:
         throw std::runtime_error("Exclusive fullscreen is not supported for "
                                  "this window and monitor");
       sc.pNext = exclusive_fullscreen_.swapchain_pnext();
+    } else if (exclusive_fullscreen_.can_opt_out_of_driver_exclusive()) {
+      sc.pNext = exclusive_fullscreen_.driver_opt_out_pnext();
     }
     sc.minImageCount = std::max(caps.minImageCount, 2u);
     if (caps.maxImageCount)
@@ -9187,6 +9201,16 @@ private:
           "swapchain");
     ++swapchain_generation;
     swapchain_mode = sc.presentMode;
+    static bool fullscreen_policy_told = false;
+    if (!fullscreen_policy_told) {
+      fullscreen_policy_told = true;
+      const char *policy = "left to the driver";
+      if (exclusive_fullscreen_.is_device_exclusive())
+        policy = "controlled by the game";
+      else if (exclusive_fullscreen_.can_opt_out_of_driver_exclusive())
+        policy = "refused (borderless and windowed)";
+      MW3_LOG(I, "Exclusive fullscreen: %s\n", policy);
+    }
     check(f.vkGetSwapchainImagesKHR(device, swapchain, &n, nullptr),
           "swapchain images");
     swapImages.resize(n);

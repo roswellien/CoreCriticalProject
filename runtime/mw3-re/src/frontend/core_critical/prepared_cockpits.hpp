@@ -11,6 +11,8 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -128,10 +130,26 @@ struct CockpitOwner {
 };
 std::optional<CockpitOwner> cockpit_owner(const zcls::Node *cockpit_root);
 
+// The files one prepared model or cockpit was loaded from. Two selections that name the
+// same files, unchanged since, can share the loaded one.
+struct PreparedFiles {
+    std::string pack;
+    std::vector<std::string> paths; // one per role, in a fixed order; "" for a role without a file
+    std::map<std::string, std::uint64_t> sizes; // of a pack's files, as admitted
+    std::vector<std::filesystem::file_time_type> written; // when each of `paths` was last changed
+    bool operator==(const PreparedFiles &other) const {
+        return pack == other.pack && paths == other.paths && sizes == other.sizes &&
+               written == other.written;
+    }
+};
+PreparedFiles prepared_files(std::vector<std::string> paths,
+                             const ::platform::prepared::PackModelSource *source);
+
 class PreparedCockpits {
   public:
     struct Cockpit {
         std::string model, pack;
+        PreparedFiles files;
         ::platform::prepared::Mesh mesh;
         ::platform::prepared::Textures textures;
         ::platform::prepared::Normals normals;
@@ -162,6 +180,12 @@ class PreparedCockpits {
     PreparedCockpits(const std::vector<sdlfe::PreparedCockpitBinding> &bindings,
                      const std::shared_ptr<::mw34::materials::SurfaceDecodedBudget> &budget);
 
+    // Make exactly `bindings` active. A cockpit that is no longer selected is kept aside,
+    // because the renderer finds its GPU copies by the address of these pictures; selecting it
+    // again needs no loading.
+    void select(const std::vector<sdlfe::PreparedCockpitBinding> &bindings,
+                const std::shared_ptr<::mw34::materials::SurfaceDecodedBudget> &budget);
+
     // Loaded cockpits only; dropped bindings never count.
     bool empty() const { return cockpits_.empty(); }
     std::size_t size() const { return cockpits_.size(); }
@@ -180,6 +204,8 @@ class PreparedCockpits {
 
   private:
     std::vector<Cockpit> cockpits_;
+    // A list never moves its elements when it grows, so the pictures keep their addresses.
+    std::list<Cockpit> unselected_;
     mutable std::set<std::string> noted_root_names_;
 };
 

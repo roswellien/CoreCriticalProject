@@ -41,6 +41,21 @@ inline void run_platform_checks() {
     throw std::runtime_error("Platform check failed: exclusive fullscreen "
                              "chain returned null pNext");
   }
+  // Borderless play must ask the driver not to take the monitor over (issue 1313).
+  if (handler.can_opt_out_of_driver_exclusive())
+    throw std::runtime_error("Platform check failed: fullscreen opt-out offered without the "
+                             "driver's support");
+  handler.allow_driver_opt_out();
+  const auto *opt_out =
+      static_cast<const VkSurfaceFullScreenExclusiveInfoEXT *>(handler.driver_opt_out_pnext());
+  const bool refuses_exclusive =
+      handler.can_opt_out_of_driver_exclusive() && !handler.is_device_exclusive() &&
+      opt_out->sType == VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT &&
+      opt_out->fullScreenExclusive == VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT &&
+      opt_out->pNext == nullptr;
+  if (!refuses_exclusive)
+    throw std::runtime_error("Platform check failed: borderless swapchain does not refuse "
+                             "exclusive fullscreen");
 #endif
 
   // 4. Platform surface extension query contract

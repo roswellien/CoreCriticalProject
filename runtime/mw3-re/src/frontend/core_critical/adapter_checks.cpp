@@ -1,5 +1,6 @@
 #include "frame_renderer.hpp"
 #include "prepared_models.hpp"
+#include "thor_shot.hpp"
 #include "scenery_placeholder.hpp"
 #include "renderer/device_diagnostics.hpp"
 
@@ -200,6 +201,7 @@ namespace {
 #include "world_rain_checks.inc"
 #include "native_fixture_checks.inc"
 #include "owned_rigid_capture_checks.inc"
+#include "thor_socket_checks.inc"
 
 void quad(platform::Render3D &renderer, float low, float high, float depth,
           uint32_t color, const platform::DrawState &state = {}) {
@@ -8469,6 +8471,7 @@ int main(int argc, char **argv) {
     check_renderer_bridge_config();
     check_mech_normal_levels();
     check_shadow_anchor();
+    check_thor_socket();
     cc_mw3_re::platform::run_platform_checks();
     require(window != nullptr, SDL_GetError());
     check_display_lighting_mode(window);
