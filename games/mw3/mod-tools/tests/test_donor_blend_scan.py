@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gzip
-import os
 import struct
 import sys
 import tempfile
@@ -24,12 +23,30 @@ def _pad4(buf: bytearray) -> None:
 
 
 def _build_sdna(endian: str = "<") -> bytes:
-    """Build a minimal valid DNA1 block defining Library and Image structs."""
-    names = [b"filepath[256]", b"*packedfile"]
-    types = [b"char", b"void", b"Library", b"Image"]
-    tlen = [1, 8, 256, 264]
-    # Struct 0: Library { char filepath[256]; }
-    # Struct 1: Image { char filepath[256]; void *packedfile; }
+    """Build a minimal valid DNA1 block defining Library, ListBase, PackedFile, ImagePackedFile and Image."""
+    names = [
+        b"filepath[256]",
+        b"*packedfile",
+        b"*first",
+        b"*last",
+        b"size",
+        b"pad",
+        b"*data",
+        b"*next",
+        b"*prev",
+        b"packedfiles",
+    ]
+    types = [
+        b"char",
+        b"void",
+        b"int",
+        b"Library",
+        b"ListBase",
+        b"PackedFile",
+        b"ImagePackedFile",
+        b"Image",
+    ]
+    tlen = [1, 8, 4, 256, 16, 16, 280, 280]
     out = bytearray(b"SDNA")
     out.extend(b"NAME")
     out.extend(struct.pack(f"{endian}I", len(names)))
@@ -45,11 +62,17 @@ def _build_sdna(endian: str = "<") -> bytes:
     out.extend(struct.pack(f"{endian}{len(tlen)}H", *tlen))
     _pad4(out)
     out.extend(b"STRC")
-    out.extend(struct.pack(f"{endian}I", 2))
-    # Library: type_idx=2, 1 field: (char=0, filepath[256]=0)
-    out.extend(struct.pack(f"{endian}HHHH", 2, 1, 0, 0))
-    # Image: type_idx=3, 2 fields: (char=0, filepath[256]=0), (void=1, *packedfile=1)
-    out.extend(struct.pack(f"{endian}HHHHHH", 3, 2, 0, 0, 1, 1))
+    out.extend(struct.pack(f"{endian}I", 5))
+    # Struct 0: Library { char filepath[256]; }
+    out.extend(struct.pack(f"{endian}HHHH", 3, 1, 0, 0))
+    # Struct 1: ListBase { void *first; void *last; }
+    out.extend(struct.pack(f"{endian}HHHHHH", 4, 2, 1, 2, 1, 3))
+    # Struct 2: PackedFile { int size; int pad; void *data; }
+    out.extend(struct.pack(f"{endian}HHHHHHHH", 5, 3, 2, 4, 2, 5, 1, 6))
+    # Struct 3: ImagePackedFile { void *next; void *prev; void *packedfile; char filepath[256]; }
+    out.extend(struct.pack(f"{endian}HHHHHHHHHH", 6, 4, 1, 7, 1, 8, 1, 1, 0, 0))
+    # Struct 4: Image { char filepath[256]; void *packedfile; ListBase packedfiles; }
+    out.extend(struct.pack(f"{endian}HHHHHHHH", 7, 3, 0, 0, 1, 1, 4, 9))
     return bytes(out)
 
 
@@ -57,10 +80,12 @@ def _build_blend_bytes(
     *,
     libraries: list[str] = (),
     images: list[tuple[str, bool]] = (),
+    modern_packed_images: list[str] = (),
+    dangling_packed_images: list[tuple[str, str]] = (),
     large_header: bool = False,
     version: str = "402",
 ) -> bytes:
-    """Construct an authored synthetic .blend binary with classic or 5.x header."""
+    """Construct an authored synthetic .blend binary with unique addresses and real PackedFile blocks."""
     endian = "<"
     out = bytearray()
     if large_header:
@@ -70,12 +95,24 @@ def _build_blend_bytes(
         ver3 = version.rjust(3, "0")[:3].encode("ascii")
         out.extend(b"BLENDER-v" + ver3)
 
-    def add_block(code: bytes, sdna_index: int, payload: bytes, count: int = 1) -> None:
+    next_ptr = 0x10000
+
+    def alloc_ptr() -> int:
+        nonlocal next_ptr
+        ptr = next_ptr
+        next_ptr += 0x100
+        return ptr
+
+    def add_block(
+        code: bytes, sdna_index: int, payload: bytes, count: int = 1, old_ptr: int | None = None
+    ) -> int:
+        ptr = alloc_ptr() if old_ptr is None else old_ptr
         if large_header:
-            out.extend(struct.pack(f"{endian}4sIQQQ", code, sdna_index, 0x1000, len(payload), count))
+            out.extend(struct.pack(f"{endian}4sIQQQ", code, sdna_index, ptr, len(payload), count))
         else:
-            out.extend(struct.pack(f"{endian}4sIQII", code, len(payload), 0x1000, sdna_index, count))
+            out.extend(struct.pack(f"{endian}4sIQII", code, len(payload), ptr, sdna_index, count))
         out.extend(payload)
+        return ptr
 
     for lib_path in libraries:
         raw = lib_path.encode("utf-8")[:255].ljust(256, b"\x00")
@@ -83,11 +120,45 @@ def _build_blend_bytes(
 
     for img_path, is_packed in images:
         raw_path = img_path.encode("utf-8")[:255].ljust(256, b"\x00")
-        packed_ptr = struct.pack(f"{endian}Q", 0xDEADBEEF if is_packed else 0)
-        add_block(b"IM\x00\x00", 1, raw_path + packed_ptr)
+        if is_packed:
+            data_ptr = add_block(b"DATA", 0, b"\x89PNG\r\n\x1a\n")
+            pf_payload = struct.pack(f"{endian}iiQ", 8, 0, data_ptr)
+            pf_ptr = add_block(b"DATA", 2, pf_payload)
+        else:
+            pf_ptr = 0
+        img_payload = raw_path + struct.pack(f"{endian}QQQ", pf_ptr, 0, 0)
+        add_block(b"IM\x00\x00", 4, img_payload)
+
+    for img_path in modern_packed_images:
+        raw_path = img_path.encode("utf-8")[:255].ljust(256, b"\x00")
+        data_ptr = add_block(b"DATA", 0, b"\x89PNG\r\n\x1a\n")
+        pf_payload = struct.pack(f"{endian}iiQ", 8, 0, data_ptr)
+        pf_ptr = add_block(b"DATA", 2, pf_payload)
+        ipf_payload = struct.pack(f"{endian}QQQ", 0, 0, pf_ptr) + raw_path
+        ipf_ptr = add_block(b"DATA", 3, ipf_payload)
+        img_payload = raw_path + struct.pack(f"{endian}QQQ", 0, ipf_ptr, ipf_ptr)
+        add_block(b"IM\x00\x00", 4, img_payload)
+
+    for img_path, mode in dangling_packed_images:
+        raw_path = img_path.encode("utf-8")[:255].ljust(256, b"\x00")
+        if mode == "legacy":
+            img_payload = raw_path + struct.pack(f"{endian}QQQ", 0xDEAD0001, 0, 0)
+        elif mode == "modern":
+            img_payload = raw_path + struct.pack(f"{endian}QQQ", 0, 0xDEAD0002, 0xDEAD0002)
+        elif mode == "null_ipf_pf":
+            ipf_payload = struct.pack(f"{endian}QQQ", 0, 0, 0) + raw_path
+            ipf_ptr = add_block(b"DATA", 3, ipf_payload)
+            img_payload = raw_path + struct.pack(f"{endian}QQQ", 0, ipf_ptr, ipf_ptr)
+        elif mode == "dangling_data":
+            pf_payload = struct.pack(f"{endian}iiQ", 8, 0, 0xDEAD0003)
+            pf_ptr = add_block(b"DATA", 2, pf_payload)
+            img_payload = raw_path + struct.pack(f"{endian}QQQ", pf_ptr, 0, 0)
+        else:
+            raise ValueError(f"Unknown mode: {mode}")
+        add_block(b"IM\x00\x00", 4, img_payload)
 
     add_block(b"DNA1", 0, _build_sdna(endian))
-    add_block(b"ENDB", 0, b"", count=0)
+    add_block(b"ENDB", 0, b"", count=0, old_ptr=0)
     return bytes(out)
 
 
@@ -104,8 +175,6 @@ class DonorBlendScanTests(unittest.TestCase):
 
         sub_blend = self.root / "parts" / "arm.blend"
         sub_blend.parent.mkdir()
-        sub_blend.write_bytes(_build_blend_bytes(images=[("//../textures/armor.png", False)]))
-
         # Direct relative inside approved root: nested library references its own subdir texture.
         nested_tex = self.root / "parts" / "arm_albedo.png"
         nested_tex.write_bytes(b"PNG-arm")
@@ -124,7 +193,9 @@ class DonorBlendScanTests(unittest.TestCase):
                 )
                 result = scan_blend_dependencies(main_blend)
                 rels = sorted(dep.relative_path for dep in result.dependencies)
-                self.assertEqual(rels, ["parts/arm.blend", "parts/arm_albedo.png", "textures/armor.png"])
+                self.assertEqual(
+                    rels, ["parts/arm.blend", "parts/arm_albedo.png", "textures/armor.png"]
+                )
                 self.assertEqual(result.packed_image_count, 1)
                 self.assertEqual(result.compression, "none")
 
@@ -192,9 +263,7 @@ class DonorBlendScanTests(unittest.TestCase):
         (tex_dir / "Armor.png").write_bytes(b"PNG-case")
         colliding_blend = self.root / "case_collide.blend"
         colliding_blend.write_bytes(
-            _build_blend_bytes(
-                images=[("//tex/Armor.png", False), ("//tex/armor.png", False)]
-            )
+            _build_blend_bytes(images=[("//tex/Armor.png", False), ("//tex/armor.png", False)])
         )
         with self.assertRaisesRegex(BlendScanError, "Case collision"):
             scan_blend_dependencies(colliding_blend)
@@ -216,6 +285,53 @@ class DonorBlendScanTests(unittest.TestCase):
         fixture.write_bytes(_build_blend_bytes().replace(b"402", b"999", 1))
         with self.assertRaisesRegex(BlendScanError, "Unsupported.*version"):
             scan_blend_dependencies(fixture)
+
+    def test_packed_images_legacy_and_modern_valid(self) -> None:
+        # G1: valid legacy Image.packedfile and modern Image.packedfiles ListBase
+        # with author-local absolute filepath succeed because real PackedFile blocks resolve.
+        for large, ver in ((False, "402"), (True, "0502")):
+            with self.subTest(large_header=large):
+                valid_packed = self.root / f"valid_packed_{ver}.blend"
+                valid_packed.write_bytes(
+                    _build_blend_bytes(
+                        images=[("C:/author/orig_legacy.png", True)],
+                        modern_packed_images=["C:/author/orig_modern.png"],
+                        large_header=large,
+                        version=ver,
+                    )
+                )
+                result = scan_blend_dependencies(valid_packed)
+                self.assertEqual(result.packed_image_count, 2)
+                self.assertEqual(result.dependencies, ())
+
+    def test_packed_images_dangling_pointer_refusal(self) -> None:
+        # G1: dangling packed pointers with UNC/absolute filepath MUST fail closed
+        # independently of valid packed-image acceptance.
+        for mode in ("legacy", "modern", "null_ipf_pf", "dangling_data"):
+            with self.subTest(dangling_mode=mode):
+                bad = self.root / f"dangling_{mode}.blend"
+                bad.write_bytes(
+                    _build_blend_bytes(dangling_packed_images=[(r"\\attacker\share\pwn.png", mode)])
+                )
+                with self.assertRaisesRegex(BlendScanError, "Dangling|dangling|null"):
+                    scan_blend_dependencies(bad)
+
+    def test_packed_image_requires_data_pointer_field(self) -> None:
+        blend = self.root / "missing_packed_data.blend"
+        payload = _build_blend_bytes(images=[("C:/author/original.png", True)])
+        # Blender cannot reconstruct PackedFile.data from this schema, even though
+        # the block itself and an unrelated pointer resolve to existing DATA blocks.
+        blend.write_bytes(payload.replace(b"*data\x00", b"*skip\x00"))
+        with self.assertRaisesRegex(BlendScanError, "PackedFile.data"):
+            scan_blend_dependencies(blend)
+
+    def test_refuses_windows_trailing_dots_spaces_and_reserved_device_names(self) -> None:
+        for bad_ref in ("//tex/a.png.", "//tex/a.png ", "//CON.png", "//NUL"):
+            with self.subTest(ref=bad_ref):
+                blend = self.root / "bad_win.blend"
+                blend.write_bytes(_build_blend_bytes(images=[(bad_ref, False)]))
+                with self.assertRaisesRegex(BlendScanError, "reserved Windows"):
+                    scan_blend_dependencies(blend)
 
 
 if __name__ == "__main__":

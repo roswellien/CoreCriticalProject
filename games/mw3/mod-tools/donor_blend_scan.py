@@ -9,7 +9,10 @@ with cycle detection and depth/count bounds.
 Unsupported compression (for example zstd when no local decoder is present),
 malformed headers, missing DNA1/ENDB blocks, path escapes, absolute external
 paths, UNC/network paths, symlinks/reparse points and case collisions all fail
-closed before Blender is ever launched.
+closed before Blender is ever launched. Script and driver execution safety
+relies on launching Blender with `--disable-autoexec --factory-startup
+--offline-mode`; the known-modifier/driver struct check below is additional
+defense in depth.
 """
 
 from __future__ import annotations
@@ -21,7 +24,6 @@ import re
 import stat
 import struct
 from pathlib import Path
-from typing import Any
 
 from mech_model_converter.data import Budget, ConversionError
 
@@ -40,6 +42,11 @@ BLEND_MAGIC = b"BLENDER"
 
 URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{index}" for index in range(1, 10)}
+    | {f"LPT{index}" for index in range(1, 10)}
+)
 
 # Structs and their string fields that can reference external files on disk.
 EXTERNAL_PATH_STRUCTS: dict[str, tuple[str, ...]] = {
@@ -247,14 +254,14 @@ def _parse_header(data: bytes, context: str) -> _BlendHeader:
     if len(data) >= 17 and data[7:9].isdigit():
         header_size = int(data[7:9].decode("ascii"))
         if header_size != 17 or len(data) < header_size:
-            raise BlendScanError(context, f"Unsupported .blend extended header size: {header_size}.")
+            raise BlendScanError(
+                context, f"Unsupported .blend extended header size: {header_size}."
+            )
         if data[9:10] != b"-":
             raise BlendScanError(context, "Unsupported .blend extended pointer size.")
         format_version = data[10:12]
         if format_version != b"01":
-            raise BlendScanError(
-                context, f"Unsupported .blend format version: {format_version!r}."
-            )
+            raise BlendScanError(context, f"Unsupported .blend format version: {format_version!r}.")
         endian_byte = data[12:13]
         if endian_byte not in (b"v", b"V"):
             raise BlendScanError(context, "Invalid .blend endianness flag.")
@@ -330,7 +337,9 @@ def _align4(value: int) -> int:
     return (value + 3) & ~3
 
 
-def _parse_field_decl(raw_name: str, type_size: int, pointer_size: int) -> tuple[str, bool, int, int]:
+def _parse_field_decl(
+    raw_name: str, type_size: int, pointer_size: int
+) -> tuple[str, bool, int, int]:
     """Parse a C-style DNA field declaration like '*packedfile' or 'filepath[1024]'."""
     is_pointer = raw_name.startswith("*") or "(*" in raw_name
     cleaned = raw_name.lstrip("*")
@@ -501,6 +510,14 @@ def _resolve_approved_reference(
     segments = normalized.split("/")
     if any(seg in ("", ".", "..") for seg in segments):
         raise BlendScanError(context, f"Path traversal refused in .blend reference: {raw_ref}")
+    for seg in segments:
+        if (
+            seg.endswith((".", " "))
+            or seg.split(".", 1)[0].upper() in WINDOWS_RESERVED_DEVICE_NAMES
+        ):
+            raise BlendScanError(
+                context, f"Unsafe or reserved Windows path segment refused: {raw_ref}"
+            )
 
     candidate = owner_blend.parent.joinpath(*segments)
     require_ordinary_local_file(candidate, context)
@@ -563,6 +580,128 @@ def scan_blend_dependencies(blend_path: Path) -> BlendScanResult:
             if dna_block is None:
                 raise BlendScanError(context, "Missing DNA1 schema block in .blend file.")
             structs = _parse_dna1(data, dna_block, header, context, budget)
+            data_blocks_by_ptr: dict[int, _Block] = {
+                blk.old_ptr: blk for blk in blocks if blk.code == b"DATA" and blk.old_ptr != 0
+            }
+
+            def verify_packed_file_block(ptr: int) -> None:
+                pf_blk = data_blocks_by_ptr.get(ptr)
+                if pf_blk is None or pf_blk.count < 1:
+                    raise BlendScanError(context, "Dangling or invalid PackedFile pointer.")
+                pf_info = structs.get(pf_blk.sdna_index)
+                if pf_info is None or pf_info[0] != "PackedFile":
+                    raise BlendScanError(
+                        context, "PackedFile pointer does not target a PackedFile block."
+                    )
+                pf_fields = pf_info[1]
+                data_field = pf_fields.get("data")
+                if data_field is None:
+                    raise BlendScanError(context, "PackedFile.data field is missing.")
+                if (
+                    not data_field.is_pointer
+                    or data_field.offset + header.pointer_size > pf_blk.size
+                ):
+                    raise BlendScanError(context, "Malformed PackedFile.data field.")
+                data_ptr = _extract_pointer(data, pf_blk.data_offset + data_field.offset, header)
+                if data_ptr == 0 or data_ptr not in data_blocks_by_ptr:
+                    raise BlendScanError(context, "PackedFile.data pointer is null or dangling.")
+
+            def is_valid_packed_image(blk: _Block, field_map: dict[str, _DnaField]) -> bool:
+                legacy_ptr = 0
+                packed_field = field_map.get("packedfile")
+                if packed_field is not None:
+                    if (
+                        not packed_field.is_pointer
+                        or packed_field.offset + header.pointer_size > blk.size
+                    ):
+                        raise BlendScanError(context, "Malformed Image.packedfile field.")
+                    legacy_ptr = _extract_pointer(
+                        data, blk.data_offset + packed_field.offset, header
+                    )
+                    if legacy_ptr != 0:
+                        verify_packed_file_block(legacy_ptr)
+
+                has_modern_packed = False
+                packedfiles_field = field_map.get("packedfiles")
+                if packedfiles_field is not None:
+                    if (
+                        packedfiles_field.is_pointer
+                        or packedfiles_field.byte_size < 2 * header.pointer_size
+                        or packedfiles_field.offset + 2 * header.pointer_size > blk.size
+                    ):
+                        raise BlendScanError(context, "Malformed Image.packedfiles ListBase field.")
+                    first_ptr = _extract_pointer(
+                        data, blk.data_offset + packedfiles_field.offset, header
+                    )
+                    last_ptr = _extract_pointer(
+                        data,
+                        blk.data_offset + packedfiles_field.offset + header.pointer_size,
+                        header,
+                    )
+                    if (first_ptr == 0) != (last_ptr == 0):
+                        raise BlendScanError(
+                            context, "Corrupt Image.packedfiles ListBase pointers."
+                        )
+                    if first_ptr != 0:
+                        visited_nodes: set[int] = set()
+                        cur_ptr = first_ptr
+                        last_seen = 0
+                        while cur_ptr != 0:
+                            if cur_ptr in visited_nodes or len(visited_nodes) >= 1024:
+                                raise BlendScanError(
+                                    context, "Cyclic or oversized Image.packedfiles list."
+                                )
+                            visited_nodes.add(cur_ptr)
+                            ipf_blk = data_blocks_by_ptr.get(cur_ptr)
+                            if ipf_blk is None or ipf_blk.count != 1:
+                                raise BlendScanError(
+                                    context, "Dangling Image.packedfiles entry pointer."
+                                )
+                            ipf_info = structs.get(ipf_blk.sdna_index)
+                            if ipf_info is None or ipf_info[0] != "ImagePackedFile":
+                                raise BlendScanError(
+                                    context, "Image.packedfiles entry is not ImagePackedFile."
+                                )
+                            ipf_fields = ipf_info[1]
+                            ipf_pf = ipf_fields.get("packedfile")
+                            if (
+                                ipf_pf is None
+                                or not ipf_pf.is_pointer
+                                or ipf_pf.offset + header.pointer_size > ipf_blk.size
+                            ):
+                                raise BlendScanError(
+                                    context, "ImagePackedFile missing packedfile pointer."
+                                )
+                            ipf_pf_ptr = _extract_pointer(
+                                data, ipf_blk.data_offset + ipf_pf.offset, header
+                            )
+                            if ipf_pf_ptr == 0:
+                                raise BlendScanError(
+                                    context, "ImagePackedFile has null packedfile pointer."
+                                )
+                            verify_packed_file_block(ipf_pf_ptr)
+                            last_seen = cur_ptr
+                            next_field = ipf_fields.get("next")
+                            if next_field is not None:
+                                if (
+                                    not next_field.is_pointer
+                                    or next_field.offset + header.pointer_size > ipf_blk.size
+                                ):
+                                    raise BlendScanError(
+                                        context, "Malformed ImagePackedFile.next pointer."
+                                    )
+                                cur_ptr = _extract_pointer(
+                                    data, ipf_blk.data_offset + next_field.offset, header
+                                )
+                            else:
+                                cur_ptr = 0
+                        if last_seen != last_ptr:
+                            raise BlendScanError(
+                                context, "Image.packedfiles ListBase last pointer mismatch."
+                            )
+                        has_modern_packed = True
+
+                return legacy_ptr != 0 or has_modern_packed
 
             for blk in blocks:
                 if blk.code in (b"DNA1", b"ENDB", b"REND", b"TEST", b"GLOB"):
@@ -571,31 +710,33 @@ def scan_blend_dependencies(blend_path: Path) -> BlendScanResult:
                 if struct_info is None:
                     continue
                 struct_name, field_map = struct_info
-                if struct_name in {"NodesModifierData", "MeshCacheModifierData", "MeshSeqCacheModifierData",
-                                   "FluidModifierData", "ClothModifierData", "ParticleSystemModifierData",
-                                   "ChannelDriver", "bPythonConstraint"}:
-                    raise BlendScanError(context, f"Unsupported file/cache-capable modifier: {struct_name}.")
+                if struct_name in {
+                    "NodesModifierData",
+                    "MeshCacheModifierData",
+                    "MeshSeqCacheModifierData",
+                    "FluidModifierData",
+                    "ClothModifierData",
+                    "ParticleSystemModifierData",
+                    "ChannelDriver",
+                    "bPythonConstraint",
+                }:
+                    raise BlendScanError(
+                        context, f"Unsupported file/cache-capable modifier: {struct_name}."
+                    )
+                # Raw untyped payloads (sdna_index=0) and sub-allocations (PackedFile, etc.)
+                # use DATA blocks; external file references live only on top-level ID blocks.
+                if blk.code == b"DATA":
+                    continue
                 path_fields = EXTERNAL_PATH_STRUCTS.get(struct_name)
                 if path_fields is None:
                     continue
                 if blk.count != 1:
                     raise BlendScanError(context, "Unsupported dependency block array.")
 
-                # Check packed image flag on Image structs.
-                if struct_name == "Image":
-                    packed_field = field_map.get("packedfile")
-                    if (
-                        packed_field is not None
-                        and packed_field.is_pointer
-                        and blk.data_offset + packed_field.offset + header.pointer_size
-                        <= blk.data_offset + blk.size
-                    ):
-                        ptr_val = _extract_pointer(
-                            data, blk.data_offset + packed_field.offset, header
-                        )
-                        if ptr_val != 0:
-                            packed_image_count += 1
-                            continue
+                # Verify packed image pointers resolve to real PackedFile data blocks.
+                if struct_name == "Image" and is_valid_packed_image(blk, field_map):
+                    packed_image_count += 1
+                    continue
 
                 raw_ref = ""
                 for fname in path_fields:
@@ -606,7 +747,9 @@ def scan_blend_dependencies(blend_path: Path) -> BlendScanResult:
                         raise BlendScanError(context, "Truncated dependency field.")
                     if field.is_pointer:
                         if _extract_pointer(data, blk.data_offset + field.offset, header) != 0:
-                            raise BlendScanError(context, "Unsupported pointer-based dependency path.")
+                            raise BlendScanError(
+                                context, "Unsupported pointer-based dependency path."
+                            )
                         continue
                     if field.type_name != "char":
                         raise BlendScanError(context, "Unsupported dependency path field type.")
