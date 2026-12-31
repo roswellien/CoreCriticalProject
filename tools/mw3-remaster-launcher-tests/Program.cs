@@ -65,6 +65,7 @@ if (args.Length == 3 && args[0] == "--check-photo-page")
     return;
 }
 
+if (args.Length == 1 && args[0] == "--movie-player-only") { MoviePlayerChecks.Run(); return; }
 if(args.Length==1 && args[0]=="--steam-only") { SteamShortcutChecks.Run(); return; }
 if(args.Length==4 && args[0]=="--add-steam-shortcut")
 {
