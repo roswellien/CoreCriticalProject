@@ -51,6 +51,13 @@ struct DedicatedStatusState {
 };
 DedicatedStatusState g_dedicated_status;
 
+// Kept because looking for a map's files takes too long to do it in every frame.
+struct NextMapText {
+  uint32_t map_key = 0;
+  std::vector<std::string> lines;
+};
+NextMapText g_next_map_text;
+
 // Where a dedicated round's start is shown, in the 640x480 screen: under the chat,
 // in the place of the team chat's box, which such a lobby hides.
 constexpr int32_t kStartTextX = 207, kStartTextY = 374;
@@ -81,9 +88,13 @@ std::string dedicated_status_text() {
 }
 
 // Each begins a new line in the chat.
-std::vector<std::string> dedicated_status_paragraphs() {
-  std::vector<std::string> paragraphs = next_map_lines(znet::dedicated_lobby_state().next_map_key);
-  paragraphs.insert(paragraphs.begin(), dedicated_status_text());
+std::vector<std::string> dedicated_status_paragraphs(bool looks_for_files_again) {
+  const uint32_t map_key = znet::dedicated_lobby_state().next_map_key;
+  if (looks_for_files_again || map_key != g_next_map_text.map_key) {
+    g_next_map_text = NextMapText{map_key, next_map_lines(map_key)};
+  }
+  std::vector<std::string> paragraphs = {dedicated_status_text()};
+  paragraphs.insert(paragraphs.end(), g_next_map_text.lines.begin(), g_next_map_text.lines.end());
   return paragraphs;
 }
 
@@ -124,7 +135,7 @@ void add_wrapped(ChatLog& log, std::string text) {
 
 void refresh_dedicated_status(LobbyScreen& lobby, bool force = false) {
   if (!znet::is_dedicated_session()) return;
-  const std::vector<std::string> current = dedicated_status_paragraphs();
+  const std::vector<std::string> current = dedicated_status_paragraphs(force);
   const bool same_screen = g_dedicated_status.screen == &lobby;
   const bool unchanged = same_screen && g_dedicated_status.shown == current;
   if (!force && unchanged) return;

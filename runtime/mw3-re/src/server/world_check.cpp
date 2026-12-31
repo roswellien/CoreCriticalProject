@@ -402,6 +402,14 @@ void WorldCheckSupervisor::take_place_changes(sdlfe::EnetTransport& transport,
         break;
     }
     if (result == HostResult::kOk) emit_line(out, line);
+
+    // Tells a pilot who still loads that the server's world is running: if it fails now,
+    // that is not because the map could not be loaded.
+    const bool has_joined = change.event == znet::DedicatedPlaceEvent::kPilotReturned ||
+                            change.event == znet::DedicatedPlaceEvent::kPlaceTaken;
+    if (has_joined && result == HostResult::kOk && change.generation == announced_generation_) {
+      transport.send_round_active(change.generation);
+    }
   }
 }
 

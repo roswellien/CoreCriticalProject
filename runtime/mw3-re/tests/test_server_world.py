@@ -560,6 +560,8 @@ def test_round_outlives_connections(dev_srv: Path, peer_bin: Path, game_root: Pa
             now = tuple(id3 if pilot == id1 else pilot for pilot in pilots)
             assert p3.read_line() == f"Round Load {gen} {MAP_KEY} {now[0]} {now[1]}"
             assert srv.wait_prefix("Place ") == f"Place Taken {gen} {id1} {id3}"
+            # Known while it still loads, so that it can tell a later failure from one of the load.
+            wait_answer(p3, "begun", lambda begun: begun == [1])
             p3.send("loaded")
             assert p3.read_line() == f"Round Active {gen}"
 
@@ -993,7 +995,12 @@ def wait_for_mechs(peer: ManagedProcess, pilots: tuple[int, int]) -> dict[int, t
 def test_mech_choice(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
     """Each pilot has the chosen mech if the server allows it, and everybody knows of it."""
     port, env = free_port(), isolated_env(work_dir / "mechs_tmp")
-    settings = write_settings(work_dir / "mechs.toml", '[mechs]\nstock_variants = ["Thor: Primary", "Mad Cat: Primary"]\n[maps]\nrotation = ["c1mp1"]\n')
+    settings = write_settings(work_dir / "mechs.toml", '''
+[mechs]
+stock_variants = ["Thor: Primary", "Mad Cat: Primary"]
+[maps]
+rotation = ["c1mp1"]
+''')
 
     def join(name: str, *key_or_mech: str) -> ManagedProcess:
         return ManagedProcess(peer_bin, [str(port), name, *key_or_mech], work_dir)

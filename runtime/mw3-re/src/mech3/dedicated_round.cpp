@@ -228,7 +228,7 @@ const StockMpMap* dedicated_round_poll_lobby() {
       answer_load(generation, DedicatedLoadOutcome::kModsActive);
       return nullptr;
     case LobbyRoundAction::kAnswerWrongMap:
-      keep_own_reason(generation, load_failure_line(map_name_of(status.load.map_key),
+      keep_own_reason(generation, load_failure_line("This map",
                                                     "this game cannot play it on a server yet"));
       answer_load(generation, DedicatedLoadOutcome::kWrongMap);
       return nullptr;

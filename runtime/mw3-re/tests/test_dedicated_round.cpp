@@ -179,6 +179,11 @@ TEST(dedicated_round_tells_a_failed_load_of_the_server_from_a_later_failure) {
   server.status.phase = DedicatedRoundPhase::kActive;
   server.end(DedicatedRoundEnd::kServerWorldFailed);
   EXPECT(mech3::dedicated_round_lobby_line() == "Round ended. The server's world failed.");
+  // This client joined a running round and was still loading.
+  session.load_and_finish(3);
+  server.status.has_begun = true;
+  server.end(DedicatedRoundEnd::kServerWorldFailed);
+  EXPECT(mech3::dedicated_round_lobby_line() == "Round ended. The server's world failed.");
 }
 
 TEST(dedicated_round_returns_when_its_round_is_gone) {
