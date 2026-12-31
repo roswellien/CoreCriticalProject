@@ -16,9 +16,14 @@
 #include "mech3/app_mech.h"
 #include "mech3/app_states.h"
 #include "mech3/briefing.h"
+#include "mech3/dedicated_loadout.h"
 #include "mech3/dedicated_return_file.h"
 #include "mech3/dedicated_round.h"
+#include "mech3/lab_screen.h"
 #include "mech3/mainmenu.h"
+#include "mech3/mech_config.h"
+#include "mech3/mech_names.h"
+#include "mech3/mech_reader.h"
 #include "mech3/mods_menu.h"
 #include "mech3/mp_lobby.h"
 #include "mech3/mp_version.h"
@@ -109,6 +114,333 @@ TEST(dedicated_round_game_two_rounds_and_a_load_ended_early) {
   });
   game.run();
   EXPECT(game.boxes.empty() && server.game_messages_sent == 0);
+}
+
+namespace {
+bool is_shown(const ztwod::Text& text) { return (text.flags & ztwod::kHidden) == 0; }
+
+std::string player_line(const mech3::LobbyScreen& lobby, size_t index) {
+  const bool has_line = index < lobby.players_list.items.size();
+  return has_line ? std::string(lobby.players_list.items[index]->text) : "";
+}
+}  // namespace
+
+TEST(dedicated_round_game_lobby_shows_ready_the_timer_and_the_loads) {
+  if (!have_game()) return;
+  RoundProgram game("dedicated_lobby_start");
+  FakeRoundServer& server = game.server;
+  server.roster = {{1, "Alpha", "Alpha"}, {2, "Beta", "Beta"}};
+  constexpr int32_t kReadyButton = 0x15;
+  const auto press_ready = [&game](bool is_wanted) {
+    game.lobby()->ready_box.set_checked(is_wanted ? 1 : 0);
+    game.lobby()->on_button(kReadyButton, 0, 0);
+  };
+  game.then_join_from_the_main_menu();
+  game.then("no timer yet", game.lobby_says(kIdleLine), [&] {
+    EXPECT(!game.lobby()->ready_box.enabled && !is_shown(game.lobby()->round_start.line));
+    press_ready(true);
+    EXPECT(server.ready_presses.empty() && !game.lobby()->ready_box.checked);
+    server.lobby.min_players = 2;
+    server.lobby.players = {{2, {}}};
+  });
+  const auto start_line_is = [&game](const std::string& text) {
+    return [&game, text] {
+      const mech3::LobbyScreen* lobby = game.lobby();
+      return lobby && is_shown(lobby->round_start.line) && text == lobby->round_start.line.text;
+    };
+  };
+  const auto warning_is = [&game](const std::string& text) {
+    return [&game, text] {
+      const mech3::LobbyScreen* lobby = game.lobby();
+      if (!lobby || !is_shown(lobby->round_start.warning)) return false;
+      return text == lobby->round_start.warning.text;
+    };
+  };
+  game.then("one missing", start_line_is("Waiting for 1 more player"), [&] {
+    EXPECT(game.lobby()->ready_box.enabled);
+    EXPECT(game.lobby_line() == "The round starts sooner if all are READY.");
+    server.lobby.players = {{1, znet::DedicatedLobbyActivity::kReady}, {2, {}}};
+    server.lobby.is_timer_running = true;
+    server.lobby.ms_left = 42500;
+  });
+  game.then("timer", start_line_is("Round starts in 43 s"), [&] {
+    EXPECT(player_line(*game.lobby(), 0) == "Alpha Ready!");
+    EXPECT(player_line(*game.lobby(), 1) == "Beta");
+    EXPECT(!is_shown(game.lobby()->round_start.warning));
+    EXPECT(game.lobby()->round_start.warned_second() == 0);
+    press_ready(true);
+    server.lobby.ms_left = 4800;
+  });
+  game.then("warning", warning_is("Starts in 5"), [&] {
+    EXPECT(server.ready_presses == std::vector<bool>{true});
+    EXPECT(game.engine->sound_find("menu_select") != 0);  // the warning is not silent
+    EXPECT(game.lobby()->ready_box.checked && game.lobby()->round_start.warned_second() == 5);
+    EXPECT(player_line(*game.lobby(), 1) == "Beta Ready!");
+    EXPECT(!is_shown(game.lobby()->round_start.line));
+    server.lobby.ms_left = 3900;
+  });
+  game.then("next second", warning_is("Starts in 4"), [&] {
+    EXPECT(game.lobby()->round_start.warned_second() == 4);
+    // Taken back, but the server does not hear of it: the box follows it again.
+    server.takes_ready = false;
+    press_ready(false);
+    game.lobby()->update(0.1f);
+    EXPECT(!game.lobby()->ready_box.checked);
+    game.lobby()->update(5.0f);
+    EXPECT(game.lobby()->ready_box.checked);
+    server.takes_ready = true;
+    press_ready(false);
+    server.lobby.ms_left = 30000;
+  });
+  game.then("taken back", start_line_is("Round starts in 30 s"), [&] {
+    EXPECT(!game.lobby()->ready_box.checked && game.lobby()->round_start.warned_second() == 0);
+    EXPECT(!is_shown(game.lobby()->round_start.warning));
+    server.lobby = {};
+    server.begin(1);
+    using Stage = znet::DedicatedLoadStage;
+    server.status.pilot_loads = {{1, Stage::kLoading, 40}, {2, Stage::kLoaded, 100}};
+  });
+  game.then("other still loads", game.briefing_says("1 of 2 players loaded."), [&] {
+    server.status.pilot_loads[0].stage = znet::DedicatedLoadStage::kNotAwaited;
+  });
+  game.then("other given up", game.briefing_says(kWaitingLine),
+            [&] { server.end(DedicatedRoundEnd::kOperator); });
+  game.then("back", game.lobby_says("Round ended by the server."), [&] {
+    EXPECT(!game.lobby()->ready_box.enabled && !game.lobby()->ready_box.checked);
+    EXPECT(!is_shown(game.lobby()->round_start.line));
+    EXPECT(!is_shown(game.lobby()->round_start.warning));
+  });
+  game.run();
+  EXPECT(game.boxes.empty() && server.game_messages_sent == 0);
+}
+
+namespace {
+constexpr int32_t kMechLabButton = 10;
+constexpr int32_t kBlackHawk = 2, kNewPilotsMech = 3, kMadCat = 9, kStrider = 14;
+
+// The lab as a player uses it: a chassis from its list, and ACCEPT.
+struct LabUser {
+  RoundProgram& game;
+
+  void open() const { game.lobby()->on_button(kMechLabButton, 0, 0); }
+  std::function<bool()> is_open() const {
+    return [this] { return game.app->current() == &mech3::states().lab && screen() != nullptr; };
+  }
+  mech3::LabScreen* screen() const {
+    return game.engine->lab_screen(mech3::states().lab.lab_screen_);
+  }
+  void choose_chassis(int32_t roster) const {
+    mech3::states().lab.set_mech(roster);
+    screen()->refresh();
+  }
+  void press_accept() const {
+    constexpr int32_t kAcceptPage = 6;
+    screen()->on_button(kAcceptPage, 0, 0);
+  }
+  size_t chassis_count() const { return screen()->chassis.items.size(); }
+  size_t variant_count() const { return screen()->configs.items.size(); }
+  const mech3::GameSlot& slot() const { return mech3::current_pilot()->multiplayer()->slot; }
+};
+}  // namespace
+
+TEST(dedicated_round_game_lab_changes_the_mech) {
+  if (!have_game()) return;
+  RoundProgram game("dedicated_lab");
+  FakeRoundServer& server = game.server;
+  const LabUser lab{game};
+  server.roster = {{1, "Alpha", "Alpha"}, {2, "Beta", "Beta"}};
+  server.lobby.min_players = 2;
+  server.lobby.players = {{1, {}}, {2, {}}};
+  game.then_join_from_the_main_menu();
+  const auto lab_can_be_used = [&] {
+    return game.lobby() != nullptr && game.lobby()->mechlab_btn.enabled != 0;
+  };
+  game.then("lobby", lab_can_be_used, [&] {
+    EXPECT(server.mech_choices.back() == *mech3::stock_loadout(kNewPilotsMech, 0));
+    EXPECT(std::string(game.lobby()->own_mech_line.text).rfind("Your mech: Bushwacker", 0) == 0);
+    game.lobby()->ready_box.set_checked(1);
+    game.lobby()->on_button(0x15, 0, 0);
+  });
+  game.then("ready", [&] { return !lab_can_be_used(); }, [&] {
+    lab.open();  // too late: whoever is ready has chosen
+    game.lobby()->ready_box.set_checked(0);
+    game.lobby()->on_button(0x15, 0, 0);
+  });
+  game.then("not ready", lab_can_be_used, [&] {
+    server.lobby.players[0].activity = znet::DedicatedLobbyActivity::kInMechLab;
+  });
+  const auto other_is_in_lab = [&] {
+    return player_line(*game.lobby(), 0) == "Alpha In MechLab";
+  };
+  game.then("the other is in the lab", other_is_in_lab, [&] { lab.open(); });
+  game.then("lab", lab.is_open(), [&] {
+    EXPECT(server.lobby.players[1].activity == znet::DedicatedLobbyActivity::kInMechLab);
+    EXPECT(mech3::states().lab.flag_ == 0);
+    constexpr size_t kAllChassis = 18;  // without the Elemental
+    EXPECT(lab.chassis_count() == kAllChassis);
+    lab.choose_chassis(kBlackHawk);
+    EXPECT(lab.variant_count() > 1);
+    lab.press_accept();
+  });
+  game.then("lobby again", lab_can_be_used, [&] {
+    EXPECT(server.mech_choices.back() == *mech3::stock_loadout(kBlackHawk, 0));
+    EXPECT(server.lobby.players[1].activity == znet::DedicatedLobbyActivity::kNotReady);
+  });
+  // The lobby is first drawn before it has heard that the lab is closed.
+  game.then("a frame later", lab_can_be_used, [&] { lab.open(); });
+  // A round takes the pilot out of the lab, with the mech that was accepted last.
+  const auto choices_before = std::make_shared<size_t>(0);
+  game.then("lab again", lab.is_open(), [&, choices_before] {
+    *choices_before = server.mech_choices.size();
+    lab.choose_chassis(kStrider);
+    EXPECT(lab.slot().mech == kStrider);
+    server.begin(1);
+  });
+  game.then("loaded", game.briefing_says(kWaitingLine), [&, choices_before] {
+    EXPECT(server.mech_choices.size() == *choices_before);
+    EXPECT(lab.slot().mech == kBlackHawk && lab.slot().config != nullptr);
+    server.end(DedicatedRoundEnd::kOperator);
+  });
+  game.then("after the round", lab_can_be_used, [&] { lab.open(); });
+  game.then("connection lost in the lab", lab.is_open(), [&] {
+    server.can_return = false;
+    server.lose_server();
+  });
+  game.then("told", [&] { return !game.boxes.empty(); }, [&] {
+    EXPECT(game.boxes[0] == "Connection to the dedicated server was lost.");
+    EXPECT(!mech3::dedicated_lab_is_open());
+    EXPECT(mech3::lobby_screen() == nullptr || !mech3::lobby_screen()->chat_edit.focus);
+  });
+  game.run();
+  EXPECT(server.game_messages_sent == 0);
+}
+
+TEST(dedicated_round_game_lab_keeps_the_servers_rules) {
+  if (!have_game()) return;
+  RoundProgram game("dedicated_lab_rules");
+  FakeRoundServer& server = game.server;
+  const LabUser lab{game};
+  server.rules_for_mechs->max_tons = 60;
+  server.rules_for_mechs->allows_custom = false;
+  server.rules_for_mechs->stock_variants = {{kBlackHawk, 1}, {kStrider, 0}, {kStrider, 2},
+                                            {kMadCat, 0}};
+  game.then_open_the_lobby([&] {
+    mech3::current_pilot()->multi->slot.mech = kMadCat;
+    game.join();
+  });
+  const auto lab_can_be_used = [&] {
+    return game.lobby() != nullptr && game.lobby()->mechlab_btn.enabled != 0;
+  };
+  game.then("lobby", lab_can_be_used, [&] {
+    EXPECT(lab.slot().mech == kBlackHawk);  // instead of the Mad Cat, which is too heavy
+    EXPECT(server.mech_choices.back() == *mech3::stock_loadout(kBlackHawk, 1));
+  });
+  const std::string told = std::string(kIdleLine) + " Your mech was changed, because it is " +
+                           "heavier than this server allows.";
+  game.then("told", game.lobby_says(told), [&] { lab.open(); });
+  game.then("lab", lab.is_open(), [&] {
+    EXPECT(mech3::states().lab.flag_ == 1 && lab.chassis_count() == 2);
+    EXPECT(lab.variant_count() == 1);
+    lab.choose_chassis(kStrider);
+    EXPECT(lab.variant_count() == 2);
+    // As if the lab had let through a change.
+    mech3::GameSlot& slot = mech3::current_pilot()->multiplayer()->slot;
+    slot.config->armor_tons += 1.0f;
+    lab.press_accept();
+    const std::string message = lab.screen()->message.text;
+    EXPECT(message.rfind("Not allowed: ", 0) == 0);
+    lab.choose_chassis(kBlackHawk);
+    lab.choose_chassis(kStrider);
+    lab.press_accept();
+  });
+  game.then("accepted", game.lobby_says(kIdleLine), [&] {
+    EXPECT(server.mech_choices.back() == *mech3::stock_loadout(kStrider, 0));
+    // As after a restart of the server.
+    server.rules_for_mechs->stock_variants = {{kBlackHawk, 1}};
+  });
+  const std::string told_again = std::string(kIdleLine) +
+                                 " Your mech was changed, because this server does not allow " +
+                                 "this variant.";
+  game.then("other rules", game.lobby_says(told_again), [&] {
+    EXPECT(server.mech_choices.back() == *mech3::stock_loadout(kBlackHawk, 1));
+  });
+  game.run();
+  EXPECT(game.boxes.empty());
+}
+
+TEST(dedicated_round_game_lab_saves_a_variant) {
+  if (!have_game()) return;
+  RoundProgram game("dedicated_lab_save");
+  FakeRoundServer& server = game.server;
+  const LabUser lab{game};
+  constexpr int32_t kSaveButton = 16;
+  // Name and owner of each variant that the game knows for the new pilot's chassis.
+  const auto variants = [] {
+    std::vector<std::pair<std::string, bool>> all;
+    for (const mech3::Config* variant : mech3::mech_dfn(kNewPilotsMech)->configs->configs) {
+      all.emplace_back(variant->name, variant->player_made != 0);
+    }
+    return all;
+  };
+  std::vector<std::pair<std::string, bool>> stock_only;
+  // A weapon in no group, as a click on it in the lab makes it.
+  const auto change_and_save = [&] {
+    mech3::Config* config = mech3::current_pilot()->multiplayer()->slot.config;
+    for (mech3::ConfigItem* item : config->items) {
+      if (item->kind() == 1) item->group = -1;
+    }
+    config->modified = 1;
+    lab.screen()->on_button(kSaveButton, 0, 0);
+    EXPECT(lab.screen()->config_edit.x38c != 0 && variants().size() == stock_only.size() + 1);
+  };
+  game.then_join_from_the_main_menu();
+  const auto lab_can_be_used = [&] {
+    return game.lobby() != nullptr && game.lobby()->mechlab_btn.enabled != 0;
+  };
+  game.then("lobby", lab_can_be_used, [&] {
+    stock_only = variants();
+    lab.open();
+  });
+  game.then("lab", lab.is_open(), [&] {
+    EXPECT(mech3::weapon_weight(0, mech3::kInnerSphere) > 0.0f);  // before any map was loaded
+    change_and_save();
+    server.begin(1);  // while the copy still waits for its name
+  });
+  game.then("loaded", game.briefing_says(kWaitingLine), [&] {
+    EXPECT(variants() == stock_only);
+    EXPECT(server.mech_choices.back() == *mech3::stock_loadout(kNewPilotsMech, 0));
+    server.end(DedicatedRoundEnd::kOperator);
+  });
+  game.then("lobby again", lab_can_be_used, [&] { lab.open(); });
+  game.then("lab again", lab.is_open(), [&] {
+    change_and_save();
+    lab.screen()->config_edit.set_text("Mine");
+    EXPECT(lab.screen()->config_edit.finish(false));
+    auto with_mine = stock_only;
+    with_mine.emplace_back("Mine", true);
+    EXPECT(variants() == with_mine);
+    lab.press_accept();
+  });
+  game.then("out of the lab", lab_can_be_used, [&] {
+    const znet::DedicatedLoadout& chosen = server.mech_choices.back();
+    EXPECT(chosen.roster == kNewPilotsMech && mech3::find_stock_variant(chosen) < 0);
+    EXPECT(mech3::find_rule_fault(chosen, *server.rules_for_mechs).empty());
+  });
+  // The lobby is first drawn before it has heard that the lab is closed.
+  game.then("a frame later", lab_can_be_used, [&] { lab.open(); });
+  // Without a loaded map the lab must still know what the weapons weigh.
+  game.then("lab for a heavy one", lab.is_open(), [&] {
+    mech3::Config* config = mech3::current_pilot()->multiplayer()->slot.config;
+    const auto weight_with_weapons = static_cast<float>(config->weight(-1));
+    EXPECT(mech3::weapon_weight(0, mech3::kInnerSphere) > 0.0f);
+    const float room = mech3::max_mass(kNewPilotsMech) - weight_with_weapons;
+    config->armor_tons += room + 1.0f;
+    config->modified = 1;
+    lab.press_accept();
+    EXPECT(std::string(lab.screen()->message.text) == "Not allowed: it is too heavy.");
+  });
+  game.run();
+  EXPECT(game.boxes.empty());
 }
 
 TEST(dedicated_round_game_failed_loads_then_a_good_one) {

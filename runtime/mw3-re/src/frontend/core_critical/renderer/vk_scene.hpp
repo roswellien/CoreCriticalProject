@@ -48,6 +48,7 @@
 #include "frontend_canvas.hpp"
 #include "fxaa_frag.h"
 #include "fxaa_vert.h"
+#include "night_visibility_frag.h"
 #include "lens_flare.hpp"
 #include "lens_flare_frag.h"
 #include "lens_flare_vert.h"
@@ -65,6 +66,8 @@
 #include "model_scene_vert.h"
 #include "native_geometry_vert.h"
 #include "native_texture_identity.hpp"
+#include "normal_storage.hpp"
+#include "performance_monitor.hpp"
 #include "platform/rgb565.hpp"
 #include "platform/vk_loader.hpp"
 #include "platform/wsi_surface.hpp"
@@ -940,6 +943,7 @@ public:
     if (editor_frame)
       editor_finish_composition(swap_target);
 #endif
+    draw_performance_monitor(swap_target);
     if (dxgi.active())
       dxgi.release_image(presentCmd, f.vkCmdPipelineBarrier);
     else
@@ -1073,6 +1077,53 @@ public:
     if (child) {
       cc_mw3_re::platform::sync_present_child_size(hwnd, child);
     }
+  }
+  // The window was hidden or minimized since the last present (#1262).
+  void performance_monitor_interrupted() { performance_monitor_.interrupted(); }
+
+  // Ours (#1262): copies the performance monitor's panel onto the finished output
+  // image, so it is over menus and missions alike and never in a screenshot,
+  // which reads the resident target. The image must be in TRANSFER_DST layout.
+  // The caller has waited for the previous present, so the buffer is free.
+  void draw_performance_monitor(VkImage output) {
+    if (!bridge_config.performance_monitor)
+      return;
+    const VkFormat format = dxgi.active() ? VK_FORMAT_B8G8R8A8_UNORM : swapFormat;
+    // A raw copy needs the panel's own layout: one byte per channel.
+    if (format != VK_FORMAT_B8G8R8A8_UNORM && format != VK_FORMAT_B8G8R8A8_SRGB &&
+        format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB) {
+      if (!std::exchange(performance_monitor_refused_, true))
+        MW3_LOG(W, "Performance monitor: this display's format %d is not supported\n", int(format));
+      return;
+    }
+    const double now = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool repainted = performance_monitor_.frame(now, swapExtent.width, swapExtent.height);
+    const auto &panel = performance_monitor_.panel();
+    if (panel.pixels.empty())
+      return;
+    if (repainted) {
+      const VkDeviceSize bytes = panel.pixels.size() * sizeof(panel.pixels[0]);
+      ensure(performanceUpload, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+      std::memcpy(performanceUpload.mapped, panel.pixels.data(), std::size_t(bytes));
+    }
+    // The panel must land after the picture that was just copied here.
+    VkImageMemoryBarrier after_picture{};
+    after_picture.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    after_picture.srcAccessMask = after_picture.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    after_picture.oldLayout = after_picture.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    after_picture.srcQueueFamilyIndex = after_picture.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    after_picture.image = output;
+    after_picture.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    f.vkCmdPipelineBarrier(presentCmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                           &after_picture);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageOffset = {int32_t(panel.x), int32_t(panel.y), 0};
+    copy.imageExtent = {panel.width, panel.height, 1};
+    f.vkCmdCopyBufferToImage(presentCmd, performanceUpload.buffer, output,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
   }
   bool present_resident(cc_mw3_re::platform::NativeWindowHandle hwnd,
                         unsigned w, unsigned h, bool manage_window = true
@@ -1259,6 +1310,7 @@ public:
     if (editor_frame)
       editor_finish_composition(swap_target);
 #endif
+    draw_performance_monitor(swap_target);
     if (dxgi.active())
       dxgi.release_image(presentCmd, f.vkCmdPipelineBarrier);
     else if (read_strict_pixels) {
@@ -1753,6 +1805,8 @@ public:
                                    std::uint64_t(remaster_height()) * 4;
   }
   bool fxaa_enabled() const { return quality_settings.fxaa; }
+  bool night_visibility_enabled() const { return bridge_config.night_visibility_gain != 1.f; }
+  bool world_filter_enabled() const { return fxaa_enabled() || night_visibility_enabled(); }
   unsigned anisotropy() const { return quality_settings.anisotropy; }
   mw34::display::Samples sample_grid() const {
     return {quality_settings.samples_x, quality_settings.samples_y};
@@ -1760,6 +1814,8 @@ public:
   enum class WorldPromotionReason { world_phase, other };
   void begin_gameplay_world(bool temporal_active = false) {
     world_start_target_allocs_ = target_allocation_count_;
+    gameplay_world_open_ = true;
+    gameplay_world_drawn_ = false;
     zoom_captured_this_frame_ = false;
     if (bridge_config.temporal_inputs) {
       // Photo rendering has a world boundary but no drawn-camera frame.
@@ -1800,12 +1856,15 @@ public:
       finish_world(WorldPromotionReason::world_phase);
       reduced_world_phase_ = ReducedWorldPhase::after;
     }
-    if (gameplay_phase_ != GameplayPhase::world)
-      return;
-    gameplay_phase_ = GameplayPhase::hud;
-    finish_world();
+    gameplay_world_open_ = false;
+    if (gameplay_phase_ == GameplayPhase::world) {
+      gameplay_phase_ = GameplayPhase::hud;
+      finish_world();
+    }
+    apply_night_visibility();
   }
   void reset_gameplay_world() noexcept {
+    gameplay_world_open_ = gameplay_world_drawn_ = false;
     temporal_world_open_ = false;
     // A discarded 100% frame leaves its partly drawn output in place. Use the
     // ordinary promotion to do the same at reduced scale, with no separate
@@ -1855,6 +1914,10 @@ public:
     if (gameplay_phase_ == GameplayPhase::world ||
         !fxaa_enabled() || !quality_world_dirty || !colorImage.image)
       return;
+    submit_world_filter([this] { record_fxaa(); });
+  }
+  // Records and submits one full-screen world pass in a submission of its own.
+  template <typename Record> void submit_world_filter(Record &&record) {
     if (can_overlap_scenes())
       advance_scene_slot();
     else
@@ -1868,7 +1931,7 @@ public:
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin quality");
     quality_trace.on_cmd_began(cmd);
     record_wait_for_earlier_scenes();
-    record_fxaa();
+    record();
     quality_trace.on_before_cmd_end(cmd);
     const VkResult end_r = f.vkEndCommandBuffer(cmd);
     quality_trace.on_cmd_ended(end_r);
@@ -1885,6 +1948,7 @@ public:
     scene_pending = true;
   }
   std::uint64_t fxaa_passes{}, af_samplers{}, mip_levels_uploaded{}, menu_ripple_passes{};
+  std::uint64_t night_visibility_passes{};
   std::uint64_t soft_depth_copy_count{}; // depth copies for soft sprite edges (#892)
   std::uint64_t scene_color_copy_count{}; // colour copies for the world rain's glass (#997)
   // Ours (#1003, prototype): terrain that casts sun shadows. The game draws
@@ -3281,6 +3345,12 @@ private:
                                   s.detail_time);
           u.detail_motion[3] =
               draw.key.blend ? -1.f : environment.night_world_gain;
+          // Tells the shader to work out the normal's blue, which this image lacks (#1008).
+          const Tex *normal_map =
+              bound_normal_map(draw, bound, stand_in_slots, environment, s.detail_settings);
+          u.detail_motion[1] =
+              normal_map && normal_map->pack == mw34::texture_staging::Pack16::r8g8_normal ? 1.f
+                                                                                          : 0.f;
           s.emissions.apply(draw.emission_index, u);
           if (tiledDrawViews[at] == allEffectLights) {
             u.tiled_lights = {0, 0, 0, 2};
@@ -3378,25 +3448,15 @@ private:
     if (lighting_settings.enabled) {
       for (size_t i = 0; i < s.draws.size(); ++i) {
         const auto &d = s.draws[i];
-        const auto &normal_settings = environment;
-        const float normal_strength = uses_mech_normals(d)
-                                          ? normal_settings.normal_strength
-                                          : normal_settings.ground_normal_strength;
-        const bool normal_active =
-            (normal_strength > 0 ||
-             mw34::detail::enabled(d.detail_role, s.detail_settings));
-        if (normal_active && d.normal_texture >= 0 &&
+        if (normal_map_active(d, environment, s.detail_settings) && d.normal_texture >= 0 &&
             size_t(d.normal_texture) >= bound.size())
           throw std::runtime_error(
               "Scene normal texture slot out of range: draw=" +
               std::to_string(i) + " slot=" + std::to_string(d.normal_texture) +
               " textures=" + std::to_string(bound.size()));
-        // A normal map waiting for its pixels shades flat rather than white (#496).
-        const bool normal_bound = normal_active && d.normal_texture >= 0 &&
-                                  !stand_in_slots[size_t(d.normal_texture)];
-        Tex *t = normal_bound
-                     ? bound[size_t(d.normal_texture)]
-                     : &flatNormal;
+        Tex *normal_map =
+            bound_normal_map(d, bound, stand_in_slots, environment, s.detail_settings);
+        Tex *t = normal_map ? normal_map : &flatNormal;
         const unsigned normal_sampler =
             d.detail_role > 0 && d.detail_role < 3 ? 0x10113U : d.sampler;
         // A normal texture's cache hash is its immutable upload version. Height
@@ -4331,6 +4391,8 @@ private:
     const bool writes_color =
         std::any_of(s.draws.begin(), s.draws.end(),
                     [](const Draw &draw) { return !draw.depth_only; });
+    if (!recording_backdrop && writes_color && gameplay_world_open_)
+      gameplay_world_drawn_ = true;
     // Tint and weather can be tagged as HUD by legacy draw state. The native
     // gameplay boundary includes them and excludes even depth-tested HUD panels.
     if (!recording_backdrop && writes_color &&
@@ -4749,7 +4811,8 @@ private:
     std::uint64_t last_used_frame{};
     // Set when the image is made; the texture memory line sums by it (#518).
     TextureSource source{};
-    // How the image stores texels: RGBA8, or one of the 16-bit formats (#518).
+    // How the image stores texels: RGBA8, one of the 16-bit formats (#518), or
+    // a normal map's red and green (#1008).
     mw34::texture_staging::Pack16 pack{};
   };
   // One texture a frame uploads: the format it was staged in and where its
@@ -5513,9 +5576,11 @@ private:
   VkDescriptorPool qualityPool{};
   VkDescriptorSet qualitySet{};
   VkPipelineLayout qualityLayout{};
-  VkPipeline qualityPipeline{};
-  VkShaderModule qualityVert{}, qualityFrag{};
+  VkPipeline qualityPipeline{}, nightVisibilityPipeline{};
+  VkShaderModule qualityVert{}, qualityFrag{}, nightVisibilityFrag{};
   bool quality_world_dirty{};
+  // Between begin_gameplay_world and end_gameplay_world, in every lighting mode.
+  bool gameplay_world_open_{}, gameplay_world_drawn_{};
   enum class GameplayPhase { implicit, world, hud };
   GameplayPhase gameplay_phase_{GameplayPhase::implicit};
   // Keep reduced targets separate: gameplay_phase_ is gated on the lens flare
@@ -5566,6 +5631,10 @@ private:
   Image srcImage;
   unsigned srcWidth{}, srcHeight{};
   Buffer presentUpload;
+  // Ours (#1262): the player's performance monitor and its uploaded panel.
+  mw34::performance::Monitor performance_monitor_;
+  Buffer performanceUpload;
+  bool performance_monitor_refused_{};
 #if defined(_WIN32)
 #include "editor_overlay.inc"
 #endif
@@ -7404,7 +7473,7 @@ private:
       dci.pEnabledFeatures = &enabled;
     }
     probe_pack16_formats();
-    if (fxaa_enabled()) {
+    if (world_filter_enabled()) {
       VkFormatProperties src{}, dst{};
       f.vkGetPhysicalDeviceFormatProperties(
           gpu, rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16,
@@ -7418,7 +7487,7 @@ private:
               (VK_FORMAT_FEATURE_BLIT_DST_BIT |
                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
         throw std::runtime_error(
-            "GPU cannot provide the FXAA color-copy/sampling contract");
+            "GPU cannot provide the world filter color-copy/sampling contract");
     }
     const char *swapExt = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     const char *trace_calibrated_ext = nullptr;
@@ -7890,7 +7959,7 @@ private:
           sun.haze_manual ? sun.haze_color[1] : sun.haze_scale[1],
           sun.haze_manual ? sun.haze_color[2] : sun.haze_scale[2]);
     }
-    if (fxaa_enabled())
+    if (world_filter_enabled())
       init_quality();
     if (bridge_config.canopy_drops)
       init_canopy();
@@ -9214,6 +9283,10 @@ private:
     destroy_temporal();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
+    if (nightVisibilityPipeline)
+      f.vkDestroyPipeline(device, nightVisibilityPipeline, nullptr);
+    if (nightVisibilityFrag)
+      f.vkDestroyShaderModule(device, nightVisibilityFrag, nullptr);
     if (qualityLayout)
       f.vkDestroyPipelineLayout(device, qualityLayout, nullptr);
     if (qualityPool)
@@ -9271,7 +9344,7 @@ private:
     if (presentPool)
       f.vkDestroyCommandPool(device, presentPool, nullptr);
     for (Buffer *b : {&upload, &readback, &vertexBuffer, &screen2dBuffer,
-                      &normalBuffer, &fogBuffer, &texUpload, &presentUpload,
+                      &normalBuffer, &fogBuffer, &texUpload, &presentUpload, &performanceUpload,
                       &sunBuffer, &skinBuffer, &effectBuffer, &height_upload})
       if (b->buffer) {
         f.vkDestroyBuffer(device, b->buffer, nullptr);
@@ -9580,7 +9653,7 @@ private:
   }
   void commit_target_descriptors() noexcept {
     update_soft_edge_set();
-    if (fxaa_enabled() && qualitySet && qualitySource.view) {
+    if (world_filter_enabled() && qualitySet && qualitySource.view) {
       const auto linear_it = samplers.find(3U | (3U << 4) | (3U << 8));
       if (linear_it == samplers.end())
         return;
@@ -9773,7 +9846,7 @@ private:
     fi.height = next_rh;
     fi.layers = 1;
     create_target_framebuffer(fi, dst.framebuffer, "framebuffer");
-    if (config.fxaa) {
+    if (config.fxaa || night_visibility_enabled()) {
       image(dst.qualitySource.image, dst.qualitySource.memory,
             dst.qualitySource.view, next_rw, next_rh, VK_FORMAT_R8G8B8A8_UNORM,
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,

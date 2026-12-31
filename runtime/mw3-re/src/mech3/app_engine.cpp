@@ -21,6 +21,7 @@
 #include "mech3/app.h"
 #include "mech3/app_states.h"
 #include "mech3/dedicated_drive.h"
+#include "mech3/dedicated_mech_lab.h"
 #include "mech3/dedicated_round.h"
 #include "mech3/fixed_step.h"
 #include "mech3/hud.h"
@@ -518,7 +519,12 @@ uint32_t GameEngine::game_message_box(int32_t style, int32_t caption, const std:
 // FIX (A): the box's loop (0x005a7280) polls zInput only; the program's input
 // arrives through the window's events, so the loop pumps them. A quit ends
 // the box (no answer) and is posted again for the app's loop.
+// Ours (#1151): a question in the MechLab must not hold up a dedicated server's round.
 void GameEngine::pump_events() {
+  if (dedicated_lab_is_open()) {
+    znet::poll(-1);
+    if (dedicated_lab_must_close() && box_) box_->frames = 0;
+  }
   zgame::App* a = app_if_any();
   platform::MessagePump* p = a ? a->message_pump() : nullptr;
   if (!p) return;
@@ -1202,9 +1208,7 @@ void GameEngine::step_sync() { sync_frame_step(ztimer::state().dt, ztimer::state
 void GameEngine::hud_step(float dt) { program_hud_step(dt); }
 void GameEngine::view_settle() { program_view_settle(); }
 void GameEngine::aim_preview() { program_aim_preview(); }
-void GameEngine::aim_step() { program_aim_step(); }
 void GameEngine::aim_preview_end() { program_aim_preview_end(); }
-void GameEngine::aim_preview_blend(float alpha) { program_aim_preview_blend(alpha); }
 void GameEngine::hud_draw() {
   mods_edit_frame();  // ours: MODS's EDIT opens the editor on the mission's first frame
   editor_frame();

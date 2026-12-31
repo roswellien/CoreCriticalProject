@@ -84,6 +84,13 @@ void check_lens_flare_policy() {
                                     mission.policy.sky_source),
             "Campaign lighting off enabled a sun glare");
   }
+  // Daytime Lighting (#1287) puts a sun in every outdoor sky, night missions included.
+  for (const std::string id : {"c1m1", "c2m1", "c4m3", "c1m2", "c1m3", "c4m1", "c4m2"}) {
+    const auto daytime =
+        resolve_mission_lighting(mw34::campaign::lighting_mission_id(id, "", true));
+    require(flare::mission_sun_glare(true, daytime.has_profile, true, daytime.policy.sky_source),
+            "Daytime Lighting lost the sun glare");
+  }
   require(!flare::mission_sun_glare(true, true, true, mw34::campaign::SkySource::ClearNight),
           "A night sky enabled sun glare even with a governed sun light");
 
@@ -535,16 +542,18 @@ void check_lens_flare_host(SDL_Window *window, sdlfe::RendererBackend backend) {
     require(read_world() == 3, "Gameplay world did not finish after renderer replacement");
   }
   struct FlareCase {
-    bool dynamic_lighting, override_explicit, override_value, enabled;
+    bool dynamic_lighting, override_explicit, override_value, enabled, daytime;
   };
-  constexpr FlareCase cases[] = {{true, false, false, true},
-                                {false, false, false, false},
-                                {true, true, false, false},
-                                {false, true, true, true}};
+  constexpr FlareCase cases[] = {{true, false, false, true, false},
+                                {true, false, false, true, true},
+                                {false, false, false, false, false},
+                                {true, true, false, false, false},
+                                {false, true, true, true, false}};
   for (const auto &test : cases) {
     sdlfe::CoreCriticalAssets assets;
     assets.dynamic_lighting_explicit = true;
     assets.dynamic_lighting = test.dynamic_lighting;
+    assets.daytime_lighting = test.daytime;
     assets.lens_flare_explicit = test.override_explicit;
     assets.lens_flare = test.override_value;
     const bool check_sun = test.dynamic_lighting && !test.override_explicit;
@@ -624,8 +633,10 @@ void check_lens_flare_host(SDL_Window *window, sdlfe::RendererBackend backend) {
         const char *name;
         bool has_horizon, visible;
       };
+      // Mission 2 of the first world is a night mission: its sun shows only when
+      // Daytime Lighting (#1287) lights it as day.
       const SunCase sun_cases[] = {{1, "sunpoly", true, true}, {1, "sunpoly", false, false},
-                                  {1, "other", true, false}, {2, "sunpoly", true, false}};
+                                  {1, "other", true, false}, {2, "sunpoly", true, test.daytime}};
       for (const auto &sun : sun_cases) {
         std::memcpy(lamp.raw, sun.name, std::strlen(sun.name) + 1);
         lamp.put<int32_t>(0x54, sun.has_horizon ? 1 : 0);

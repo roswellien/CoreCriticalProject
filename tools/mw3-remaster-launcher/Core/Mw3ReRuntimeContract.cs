@@ -76,6 +76,15 @@ public sealed class Mw3ReRuntimeContract
     /// <summary>The runtime takes <c>--cc-canopy-drops 0|1</c> (#1039, #1049).</summary>
     public bool SupportsCanopyDrops => Capabilities.TryGetValue("canopy-drops", out var versions) &&
         versions.Contains(1);
+    /// <summary>The runtime takes <c>--cc-performance-monitor 0|1</c> (#1262).</summary>
+    public bool SupportsPerformanceMonitor => Capabilities.TryGetValue("performance-monitor", out var versions) &&
+        versions.Contains(1);
+    /// <summary>The runtime takes <c>--cc-daytime-lighting 0|1</c> (#1287).</summary>
+    public bool SupportsDaytimeLighting => Capabilities.TryGetValue("daytime-lighting", out var versions) &&
+        versions.Contains(1);
+    /// <summary>The runtime takes <c>--cc-night-visibility LEVEL</c> (#1283).</summary>
+    public bool SupportsNightVisibility => Capabilities.TryGetValue("night-visibility", out var versions) &&
+        versions.Contains(1);
     public string? StockEffectCatalogPath => FindDeclaredFile(StockEffectCatalogRelativePath);
 
     /// <summary>

@@ -636,6 +636,27 @@ def _source_capabilities(source, *, executable=None, generated_files=()):
             and _file_contains_bytes(main_source, b"a.cc_assets.missile_exhaust =")
             and _file_contains_bytes(renderer_source, b"config.missile_exhaust = ")):
         caps.append(("missile-exhaust", (1,)))
+    # The launcher's performance monitor setting passes --cc-performance-monitor only when the
+    # runtime parses it, hands it to the renderer and draws the panel (#1262).
+    if (_file_contains_bytes(main_source, b"--cc-performance-monitor")
+            and _file_contains_bytes(main_source, b"a.cc_assets.performance_monitor =")
+            and _file_contains_bytes(renderer_source, b"config.performance_monitor = ")
+            and _file_contains_bytes(scene_source, b"draw_performance_monitor(swap_target);")):
+        caps.append(("performance-monitor", (1,)))
+    # The launcher's Night Visibility setting passes --cc-night-visibility only when the runtime
+    # parses it, hands it to the renderer and draws the pass (#1283).
+    if (_file_contains_bytes(main_source, b"--cc-night-visibility")
+            and _file_contains_bytes(main_source, b"a.cc_assets.night_visibility =")
+            and _file_contains_bytes(renderer_source, b"config.night_visibility_gain = ")
+            and _file_contains_bytes(scene_source, b"apply_night_visibility();")):
+        caps.append(("night-visibility", (1,)))
+    # The launcher's Daytime Lighting setting passes --cc-daytime-lighting only when the runtime
+    # parses it, hands it to the renderer and uses it to pick a mission's lighting (#1287).
+    if (_file_contains_bytes(main_source, b"--cc-daytime-lighting")
+            and _file_contains_bytes(main_source, b"a.cc_assets.daytime_lighting =")
+            and _file_contains_bytes(renderer_source, b"config.daytime_lighting = ")
+            and _file_contains_bytes(renderer_source, b"bridge_config_.daytime_lighting")):
+        caps.append(("daytime-lighting", (1,)))
     # The launcher maps the whole prepared-ui-v1 profile to "ui-artwork" v1. That covers HUD sprite
     # packs, passed as --cc-hud-artwork roots, and menu packs, whose HD background is passed as
     # --cc-menu-background. Declare it only when main parses both into the HUD options and the

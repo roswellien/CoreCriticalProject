@@ -4,7 +4,7 @@
 #   mw3server --config FILE [options]  options on the command line take precedence
 #
 # Anything unknown or out of range stops the start, with the line and the reason.
-# Rounds are still in development: [start] and [rules] need a build with
+# Rounds are still in development: [start], [rules] and [mechs] need a build with
 # MW3_DEDICATED_WORLD_DEV and the option --world-check.
 
 [server]
@@ -26,3 +26,15 @@ game_type = "free-for-all"
 kill_limit = 5              # 1, 5, 10, 20, 40 or "unlimited"
 time_limit_minutes = 10     # 5, 10, 20, 30 or "unlimited"
 respawn = true
+
+[mechs]
+max_tons = 100              # 30 to 100 in steps of 5; heavier mechs are not allowed
+custom_variants = true      # whether pilots may bring variants of their own
+# Which of the game's own variants are allowed: "all", or a list like
+# ["Mad Cat: Primary", "Thor: Alternate B"]. A chassis without one here is not allowed at
+# all, not even as a pilot's own variant. "Primary" of every chassis, and of these also:
+#   Alternate A to D: Blackhawk, Mad Cat, Owens, Puma, Strider, Thor
+#   Alternate A to C: Avatar, Cauldron Born, Vulture
+#   Alternate A to B: Daishi, Shadowcat, Sunder
+# The others: Annihilator, Bushwacker, Champion, Firefly, Orion, Supernova
+stock_variants = "all"

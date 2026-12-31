@@ -10,6 +10,7 @@
 #include "gamez/zdeclient/zdec_crater.h"
 #include "gamez/zmath/zmth_vector.h"
 #include "gamez/znetwork/znet_dplay.h"
+#include "gamez/znetwork/znet_session.h"
 #include "mech3/condition_correction.h"
 #include "mech3/dedicated_damage.h"
 #include "mech3/dedicated_mech.h"
@@ -21,6 +22,7 @@
 #include "mech3/mech_dead.h"
 #include "mech3/mech_net.h"
 #include "mech3/mech_parts.h"
+#include "mech3/message_panel.h"
 #include "mech3/mission_launch.h"
 #include "mech3/pose_correction.h"
 #include "mech3/weapon.h"
@@ -65,6 +67,7 @@ struct Drive {
   bool is_watching = false;  // from outside, after the own mech's end without a new one
   uint8_t own_respawns = 0;  // DedicatedMechState::respawns of the mech shown here
   DedicatedOpponent opponent;
+  bool has_told_replacement = false;
   int steps_since_report = 0;
 };
 Drive g_drive;
@@ -326,7 +329,8 @@ void take_own_state(Mech& mech, const znet::DedicatedMechState& server) {
   if (server.respawns != g_drive.own_respawns) begin_new_life(mech, server);
   const bool is_first = !g_drive.has_condition;
   Mech* killer = destroyer_of(server) == znet::local_id() ? &mech : g_drive.opponent.mech();
-  if (take_dedicated_damage(mech, server, killer) && !is_first) {
+  const bool is_kill = server.destroyed_by != znet::kByServer;
+  if (take_dedicated_damage(mech, server, killer) && !is_first && is_kill) {
     show_kill(server.pilot_id, destroyer_of(server));
   }
   g_drive.correction.compare(server.controls_step, pose_of(server));
@@ -350,10 +354,11 @@ void show_opponent(Mech& own_mech) {
   // done that step.
   const bool is_known = own->controls_step != 0 && own->controls_step < g_drive.step;
   const uint32_t steps_ahead = is_known ? g_drive.step - own->controls_step : 0;
-  const bool is_kill =
+  const bool is_destroyed =
       g_drive.opponent.show(*state, g_drive.world_state.step,
                             static_cast<float>(steps_ahead) / kStepsPerSecond, &own_mech,
                             destroyer_of(*state) == own->pilot_id ? &own_mech : nullptr);
+  const bool is_kill = is_destroyed && state->destroyed_by != znet::kByServer;
   if (is_kill) show_kill(state->pilot_id, destroyer_of(*state));
 }
 
@@ -456,6 +461,17 @@ void follow_wreck(Mech& mech) {
   note_step(znet::send_dedicated_controls(at_rest));
   if (g_drive.step != 0) g_drive.correction.remember(g_drive.step, pose_of(mech));
 }
+// The lobby has checked this pilot's mech by the same rules, so this is rare.
+void tell_replacement() {
+  if (g_drive.has_told_replacement || message_panel() == nullptr) return;
+  const auto mech = znet::dedicated_mech_of(znet::local_id());
+  if (!mech.has_value()) return;
+  g_drive.has_told_replacement = true;
+  constexpr float kSeconds = 10.0f;
+  if (!mech->is_own_choice) {
+    message_panel_add_for(kSeconds, "%s", "The server does not allow your mech. You have another.");
+  }
+}
 }  // namespace
 
 void dedicated_drive_receive() {
@@ -471,18 +487,21 @@ void dedicated_drive_receive() {
   if (const znet::DedicatedMechState* own = own_state()) take_own_state(*mech, *own);
   show_opponent(*mech);
   show_dedicated_score(g_drive.world_state);
+  tell_replacement();
 }
 
 bool dedicated_drive_can_launch() {
   const bool is_active = znet::dedicated_round_status().phase == znet::DedicatedRoundPhase::kActive;
-  return is_active && !g_drive.is_running && own_state() != nullptr;
+  return is_active && !g_drive.is_running && own_state() != nullptr &&
+         znet::dedicated_mech_of(znet::local_id()).has_value();
 }
 
 void dedicated_drive_prepare_launch() {
   const znet::DedicatedMechState* own = own_state();
-  if (own == nullptr) return;
+  const auto mech = znet::dedicated_mech_of(znet::local_id());
+  if (own == nullptr || !mech.has_value()) return;
   DedicatedSpawn spawn;
-  spawn.roster = kDedicatedMechRoster;
+  spawn.mech = mech->loadout;
   std::memcpy(spawn.position, own->position.data(), sizeof spawn.position);
   spawn.yaw = yaw_of(own->facing_w, own->facing_y);
   set_dedicated_spawn(spawn);

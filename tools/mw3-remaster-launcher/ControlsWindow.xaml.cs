@@ -357,22 +357,17 @@ public partial class ControlsWindow : Window
     }
     private async Task ReadRuntimeSupportAsync()
     {
-        var reads = await Task.Run(BundledRuntimeSupport); // resumes on the UI thread
+        var reads = await Task.Run(() => ReadRuntimeSupport(dataRoot)); // resumes on the UI thread
         if (closed || (reads.Lancemates == runtimeReadsLancemateKeys && reads.Photo == runtimeReadsPhotoHotkeys)) return;
         runtimeReadsLancemateKeys = reads.Lancemates;
         runtimeReadsPhotoHotkeys = reads.Photo;
         if (captureMode != CaptureMode.None) runtimeRowsStale = true;
         else RefreshRows();
     }
-    private static (bool Lancemates, bool Photo) BundledRuntimeSupport()
+    private static (bool Lancemates, bool Photo) ReadRuntimeSupport(string dataRoot)
     {
-        try
-        {
-            var root = new NativeGameRunner(AppContext.BaseDirectory).FindRuntimeRoot();
-            var contract = root == null ? null : Mw3ReRuntimeContract.ReadStructure(root);
-            return (contract?.SupportsInputKeyRows == true, contract?.SupportsPhotoHotkeys == true);
-        }
-        catch (Exception) { return (false, false); } // an unreadable runtime is reported at launch
+        var contract = NativeGameRunner.TryReadSelectedContract(AppContext.BaseDirectory, dataRoot);
+        return (contract?.SupportsInputKeyRows == true, contract?.SupportsPhotoHotkeys == true);
     }
     // A lancemate row has no combos: the column shows its joystick button (copied from the throttle preset)
     // and whether the runtime reads its keys.

@@ -36,7 +36,10 @@ _PREVIEW_FIELDS = frozenset({"draw_distance", "fog_distance", "hud", "hud_text",
                              "stock_headlight_catalog", "replacement_headlights",
                              "enhanced_explosions", "supports_enhanced_explosions", "blast_sheets",
                              "world_rain", "supports_world_rain",
-                             "canopy_drops", "supports_canopy_drops"})
+                             "canopy_drops", "supports_canopy_drops",
+                             "performance_monitor", "supports_performance_monitor",
+                             "night_visibility", "supports_night_visibility",
+                             "daytime_lighting", "supports_daytime_lighting"})
 _BLAST_SHEET_FILES = (
     "dust_burst.mw3h",
     "fireball_dome.mw3h",
@@ -48,6 +51,8 @@ _BLAST_SHEET_FILES = (
 )
 _MAX_BLAST_SHEETS_DECODED_BYTES = 256 * 1024 * 1024
 _MWFX1_MIN_LIFETIME = struct.unpack("<f", struct.pack("<f", 0.01))[0]
+# The runtime's --cc-night-visibility levels (#1283); keep in step with night_visibility.hpp.
+_PREVIEW_NIGHT_VISIBILITY = ("off", "low", "medium", "high")
 # The runtime's --cc-mech-normals levels (#771); keep in step with mech_normal_strength().
 _PREVIEW_MECH_NORMAL_MAPS = ("off", "light", "normal", "strong", "ultra")
 # Keep the planner in step with kViewDistanceOptions; 800 is the original scenery range.
@@ -1059,6 +1064,12 @@ def _preview_choices(preview):
         "supports_world_rain": False,
         "canopy_drops": False,
         "supports_canopy_drops": False,
+        "performance_monitor": False,
+        "supports_performance_monitor": False,
+        "night_visibility": "off",
+        "supports_night_visibility": False,
+        "daytime_lighting": False,
+        "supports_daytime_lighting": False,
     }
     choices.update(preview)
     distance = choices["draw_distance"]
@@ -1082,7 +1093,9 @@ def _preview_choices(preview):
             raise ValueError(f"Invalid native preview {field}")
     for field in ("dynamic_lighting", "shadows", "headlights", "water_detail", "cloud_detail",
                   "replacement_headlights", "enhanced_explosions", "supports_enhanced_explosions",
-                  "world_rain", "supports_world_rain", "canopy_drops", "supports_canopy_drops"):
+                  "world_rain", "supports_world_rain", "canopy_drops", "supports_canopy_drops",
+                  "performance_monitor", "supports_performance_monitor",
+                  "supports_night_visibility", "daytime_lighting", "supports_daytime_lighting"):
         if type(choices[field]) is not bool:
             raise ValueError(f"Native preview {field} selection must be Boolean")
     if choices["headlights"] and not choices["dynamic_lighting"]:
@@ -1090,6 +1103,10 @@ def _preview_choices(preview):
     mech_normals = choices["mech_normal_maps"]
     if mech_normals is not None and mech_normals not in _PREVIEW_MECH_NORMAL_MAPS:
         raise ValueError("Native mech normal maps must be off, light, normal, strong or ultra")
+    if choices["daytime_lighting"] and not choices["dynamic_lighting"]:
+        raise ValueError("Native daytime lighting requires dynamic lighting")
+    if choices["night_visibility"] not in _PREVIEW_NIGHT_VISIBILITY:
+        raise ValueError("Native night visibility must be off, low, medium or high")
     missile_exhaust = choices["missile_exhaust"]
     if missile_exhaust is not None and type(missile_exhaust) is not bool:
         raise ValueError("Native preview missile_exhaust selection must be Boolean")
@@ -1609,6 +1626,27 @@ def plan_launch(request):
             skipped_features.append({
                 "feature": "canopy_drops",
                 "reason": "The selected MW3-RE runtime does not advertise support for canopy raindrops.",
+            })
+        if preview["supports_performance_monitor"]:
+            argv.extend(("--cc-performance-monitor", "1" if preview["performance_monitor"] else "0"))
+        elif preview["performance_monitor"]:
+            skipped_features.append({
+                "feature": "performance_monitor",
+                "reason": "The installed game version has no performance monitor. Update the game.",
+            })
+        if preview["supports_night_visibility"]:
+            argv.extend(("--cc-night-visibility", preview["night_visibility"]))
+        elif preview["night_visibility"] != "off":
+            skipped_features.append({
+                "feature": "night_visibility",
+                "reason": "The installed game version has no Night Visibility setting. Update the game.",
+            })
+        if preview["supports_daytime_lighting"]:
+            argv.extend(("--cc-daytime-lighting", "1" if preview["daytime_lighting"] else "0"))
+        elif preview["daytime_lighting"]:
+            skipped_features.append({
+                "feature": "daytime_lighting",
+                "reason": "The installed game version has no Daytime Lighting setting. Update the game.",
             })
     for asset in request["assets"]:
         argv.extend(("--assets", asset))

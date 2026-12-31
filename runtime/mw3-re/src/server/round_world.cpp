@@ -29,30 +29,8 @@
 #include "mech3/zainet_region.h"
 #include "platform/platform.h"
 #include "platform/silent_sound.h"
+#include "server/round_world_mech.h"
 #include "server/round_world_weapons.h"
-
-namespace mw3server::detail {
-
-struct SpawnOutcome {
-  mech3::Mech* mech = nullptr;
-  mech3::MechControls* controls = nullptr;
-  bool ok = false;
-};
-
-bool read_stock_spawn_point(const char* name, float pos[3], float* yaw);
-bool verify_stock_mech_config0(int32_t roster);
-SpawnOutcome spawn_local_mech(int32_t roster, const char* name, const float spawn_pos[3],
-                              float spawn_yaw);
-bool respawn_local_mech(mech3::Mech* mech, mech3::Mech* opponent, const char* name, int32_t slot,
-                        float* spawn_yaw);
-bool is_wreck_at_rest(const mech3::Mech& mech);
-void destroy_outside_arena(mech3::Mech* mech);
-void apply_controls(mech3::Mech* mech, const znet::DedicatedControls& wanted);
-znet::DedicatedMechState read_mech_state(const mech3::Mech& mech);
-bool verify_no_local_player_mech();
-void reset_mech_globals_and_hooks();
-
-}  // namespace mw3server::detail
 
 namespace mw3server {
 
@@ -246,6 +224,10 @@ struct RoundWorld::Impl {
   // controller after missions().cleanup(true) frees the mechs.
   std::vector<mech3::MechControls*> owned_controls;
   std::vector<SpawnedPilot> pilots;
+  // What each place's present mech is made of, and what its next one will be made of.
+  std::array<detail::PreparedMech, znet::kDedicatedPlaces> mechs;
+  std::array<detail::PreparedMech, znet::kDedicatedPlaces> next_mechs;
+  znet::DedicatedMechRules mech_rules;
   mech3::ai::Region* arena = nullptr;  // the game's, for as long as the map is loaded
   std::string last_error;
 
@@ -413,15 +395,21 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
     return fail(WorldResult::kSpawnPointMissing, "stock spawn points are not distinct");
   }
 
-  if (!detail::verify_stock_mech_config0(config.mech_roster)) {
-    return fail(WorldResult::kInvalidMechData,
-                "stock mech roster index or config 0 could not be verified");
+  if (config.wishes) impl_->mech_rules = config.wishes->rules;
+  for (size_t i = 0; i < impl_->mechs.size(); ++i) {
+    detail::PreparedMech& mech = impl_->mechs[i];
+    const bool is_prepared =
+        config.wishes
+            ? detail::prepare_chosen_mech(config.wishes->choices[i], impl_->mech_rules, &mech)
+            : detail::prepare_stock_mech(config.stock_mechs[i], &mech);
+    if (!is_prepared) return fail(WorldResult::kInvalidMechData, "the game has no such mech");
+    impl_->next_mechs[i] = mech;
   }
 
   for (int i = 0; i < 2; ++i) {
     const std::string mech_name = name_of_mech(config.pilot_ids[i]);
     const detail::SpawnOutcome spawned =
-        detail::spawn_local_mech(config.mech_roster, mech_name.c_str(), spawn_pos[i], spawn_yaw[i]);
+        detail::spawn_local_mech(impl_->mechs[i], mech_name.c_str(), spawn_pos[i], spawn_yaw[i]);
     if (spawned.controls != nullptr) {
       impl_->owned_controls.push_back(spawned.controls);
     }
@@ -441,7 +429,8 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
 
     SpawnedPilot record;
     record.pilot_id = config.pilot_ids[i];
-    record.mech_roster = config.mech_roster;
+    record.loadout = impl_->mechs[i].loadout;
+    record.is_own_choice = impl_->mechs[i].is_own_choice;
     record.spawn_position = {actual_pos[0], actual_pos[1], actual_pos[2]};
     record.spawn_yaw = spawn_yaw[i];
     record.mech = spawned.mech;
@@ -492,6 +481,9 @@ void RoundWorld::unload() {
     delete controls;
   }
   impl_->owned_controls.clear();
+  impl_->mechs = {};
+  impl_->next_mechs = {};
+  impl_->mech_rules = {};
 
   if (impl_->game_started) {
     impl_->app->stop_game();
@@ -585,7 +577,7 @@ void RoundWorld::step(
   for (const SpawnedPilot& pilot : impl_->pilots) {
     float position[3] = {};
     const bool is_known = mech3::mech_world_position(pilot.mech, position);
-    if (is_known && !impl_->arena->inside(position)) detail::destroy_outside_arena(pilot.mech);
+    if (is_known && !impl_->arena->inside(position)) detail::destroy_mech(pilot.mech);
   }
   zcls::interp::settle_world_caches();
   detail::finish_weapon_step();
@@ -615,12 +607,41 @@ bool RoundWorld::respawn(size_t place) {
   if (!is_loaded() || place >= impl_->pilots.size()) return false;
   SpawnedPilot& pilot = impl_->pilots[place];
   const SpawnedPilot& opponent = impl_->pilots[1 - place];
+  float position[3] = {};
+  return detail::find_respawn_place(opponent.mech, static_cast<int32_t>(place), position,
+                                    &pilot.spawn_yaw) &&
+         remake_mech(place, position);
+}
+
+bool RoundWorld::set_new_pilot(size_t place, uint32_t pilot_id,
+                               const std::optional<znet::DedicatedLoadout>& choice,
+                               bool is_round_begun) {
+  if (!is_loaded() || place >= impl_->pilots.size()) return false;
+  SpawnedPilot& pilot = impl_->pilots[place];
+  set_pilot(place, pilot_id);
+  if (!detail::prepare_chosen_mech(choice, impl_->mech_rules, &impl_->next_mechs[place])) {
+    return false;
+  }
+  pilot.loadout = impl_->next_mechs[place].loadout;
+  pilot.is_own_choice = impl_->next_mechs[place].is_own_choice;
+  if (is_round_begun) {
+    detail::take_out(place);
+    return true;
+  }
+  const std::array<float, 3> spawn_position = pilot.spawn_position;
+  return remake_mech(place, spawn_position.data());
+}
+
+bool RoundWorld::remake_mech(size_t place, const float position[3]) {
+  SpawnedPilot& pilot = impl_->pilots[place];
   const std::string name = name_of_mech(pilot.pilot_id);
   const bool is_made =
-      detail::respawn_local_mech(pilot.mech, opponent.mech, name.c_str(),
-                                 static_cast<int32_t>(place), &pilot.spawn_yaw) &&
+      detail::remake_local_mech(pilot.mech, impl_->next_mechs[place], name.c_str(), position,
+                                pilot.spawn_yaw) &&
       make_opponent_of_all(pilot.mech, static_cast<uint32_t>(place)) &&
       mech3::mech_world_position(pilot.mech, pilot.spawn_position.data());
+  // Not sooner: the old mech needed what it was made of until now.
+  impl_->mechs[place] = impl_->next_mechs[place];
   detail::begin_new_life(place);
   return is_made;
 }

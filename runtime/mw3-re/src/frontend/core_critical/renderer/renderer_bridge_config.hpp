@@ -20,6 +20,8 @@ struct RendererBridgeConfig {
   bool vsync{true};
   bool require_immediate_present{false};
   bool strict_swapchain_readback{false};
+  // The player's performance monitor (#1262), off unless the launch asks.
+  bool performance_monitor{false};
   std::string present_mode;
 
   // Output / Resolution
@@ -85,6 +87,12 @@ struct RendererBridgeConfig {
 
   // Missile exhaust (#895): on unless the launch turned it off.
   bool missile_exhaust{true};
+  // Night Visibility (#1283): how much brighter near-black world pixels become;
+  // 1 draws no pass.
+  float night_visibility_gain{1.f};
+  // Daytime Lighting (#1287): outdoor missions use the daytime profile and
+  // interiors get a near-daylight fill.
+  bool daytime_lighting{false};
   // World rain (#997): an optional layer, off unless the launch turns it on
   // (the effects pack); off, the original rain is drawn exactly as before.
   bool world_rain{false};

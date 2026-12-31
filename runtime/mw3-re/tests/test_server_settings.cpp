@@ -46,6 +46,8 @@ TEST(server_settings_an_empty_file_changes_nothing) {
   EXPECT(settings.load_patience.limit == std::chrono::minutes(5));
   EXPECT(settings.rules.kill_limit == 5 && settings.rules.minutes == 10);
   EXPECT(settings.rules.has_respawn);
+  EXPECT(settings.mech_rules == znet::DedicatedMechRules{});
+  EXPECT(settings.mech_rules.max_tons == 100 && settings.mech_rules.allows_custom);
   EXPECT(!settings.has_address && !settings.has_max_players && !settings.has_round_settings);
 }
 
@@ -70,6 +72,11 @@ game_type = "free-for-all"
 kill_limit = "unlimited"
 time_limit_minutes = 30
 respawn = false
+
+[mechs]
+max_tons = 75
+custom_variants = false
+stock_variants = ["Mad Cat: Primary", "thor: alternate b", "Madcat:Primary"]
 )";
   ServerSettings settings;
   std::string error;
@@ -84,6 +91,9 @@ respawn = false
   EXPECT(settings.load_patience.limit == std::chrono::minutes(7));
   EXPECT(settings.rules.kill_limit == znet::kDedicatedNoLimit);
   EXPECT(settings.rules.minutes == 30 && !settings.rules.has_respawn);
+  EXPECT(settings.mech_rules.max_tons == 75 && !settings.mech_rules.allows_custom);
+  const std::vector<znet::DedicatedStockVariant> wanted = {{9, 0}, {17, 2}};
+  EXPECT(settings.mech_rules.stock_variants == wanted);
 }
 
 TEST(server_settings_wrong_values_are_errors_with_their_line) {
@@ -100,6 +110,9 @@ TEST(server_settings_wrong_values_are_errors_with_their_line) {
       "[rules]\nkill_limit = 2",               "[rules]\nkill_limit = 100",
       "[rules]\nkill_limit = \"5\"",           "[rules]\ntime_limit_minutes = 1",
       "[rules]\ntime_limit_minutes = 4294967306", "[rules]\nrespawn = \"yes\"",
+      "[mechs]\nmax_tons = 25",                "[mechs]\nmax_tons = 105",
+      "[mechs]\nmax_tons = 72",                "[mechs]\ncustom_variants = 1",
+      "[mechs]\nstock_variants = []",          "[mechs]\nstock_variants = \"none\"",
   };
   for (const std::string& text : wrong_lines) {
     const size_t key_begin = text.find('\n') + 1;
@@ -109,7 +122,8 @@ TEST(server_settings_wrong_values_are_errors_with_their_line) {
 }
 
 TEST(server_settings_nothing_unknown_goes_unnoticed) {
-  EXPECT(mentions(error_of("[mechs]\nmax_tons = 100"), {"line 1", "unknown setting mechs"}));
+  EXPECT(mentions(error_of("[mech]\nmax_tons = 100"), {"line 1", "unknown setting mech"}));
+  EXPECT(mentions(error_of("[mechs]\nmax_ton = 100"), {"line 2", "max_ton", "[mechs]"}));
   EXPECT(mentions(error_of("port = 5"), {"line 1", "unknown setting port"}));
   EXPECT(mentions(error_of("[server]\nport = 5\nprot = 6"), {"line 3", "prot", "[server]"}));
   EXPECT(mentions(error_of("[Rules]\nrespawn = true"), {"line 1", "Rules"}));
@@ -133,6 +147,23 @@ TEST(server_settings_that_contradict_each_other_are_errors) {
                   {"ready_seconds", "timer_seconds"}));
   EXPECT(mentions(error_of("[start]\nload_stall_seconds = 61\nload_limit_minutes = 1"),
                   {"load_stall_seconds", "load_limit_minutes"}));
+}
+
+TEST(server_settings_mechs_must_be_the_games_and_light_enough) {
+  const auto error_with = [](const std::string& settings) {
+    return error_of("[mechs]\n" + settings);
+  };
+  const std::vector<std::string> unknown_names = {"Mad Cat: Alternate E", "Mad Cat",
+                                                  "Elemental: Primary", "", "Atlas: Primary"};
+  for (const std::string& name : unknown_names) {
+    EXPECT(mentions(error_with("stock_variants = [\"Thor: Primary\",\n \"" + name + "\"]"),
+                    {"line 3", "stock_variants", "\"" + name + "\"", "none of the game's"}));
+  }
+  EXPECT(mentions(error_with("stock_variants = [5]"), {"line 2", "none of the game's"}));
+  EXPECT(mentions(error_with("max_tons = 70\n"
+                             "stock_variants = [\"Thor: Primary\", \"Daishi: Primary\"]"),
+                  {"Daishi: Primary", "100 tons", "max_tons"}));
+  EXPECT(error_with("max_tons = 70\nstock_variants = [\"Thor: Primary\"]").empty());
 }
 
 TEST(server_settings_a_missing_file_is_an_error) {

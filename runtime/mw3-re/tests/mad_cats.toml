@@ -1,0 +1,3 @@
+# For test_server_world.py, whose scripted players choose no mech: all of them get this one.
+[mechs]
+stock_variants = ["Mad Cat: Primary"]

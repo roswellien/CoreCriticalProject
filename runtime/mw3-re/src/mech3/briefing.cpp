@@ -402,7 +402,7 @@ void BriefingScreen::update(float dt) {
       launch_dedicated_round();
       return;
     }
-    round_text.set_text("%s", dedicated_round_waiting_text());
+    round_text.set_text("%s", dedicated_round_waiting_text().c_str());
     round_text.show_for(-1.0f);
   }
   Window::update(dt);

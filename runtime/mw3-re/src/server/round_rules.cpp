@@ -23,7 +23,7 @@ void RoundRules::finish_step(const std::array<MechFate, znet::kDedicatedPlaces>&
       place.is_destroyed = true;
       place.steps_destroyed = 0;
       place.steps_at_rest = 0;
-      count_kill(i, fates[i].destroyed_by);
+      if (fates[i].destroyed_by != znet::kByServer) count_kill(i, fates[i].destroyed_by);
     }
     if (place.is_destroyed) ++place.steps_destroyed;
     if (is_wreck && fates[i].is_at_rest) ++place.steps_at_rest;

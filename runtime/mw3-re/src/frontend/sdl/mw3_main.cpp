@@ -532,6 +532,7 @@ void usage() {
 #endif
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
       "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1] [--cc-missile-exhaust 0|1] [--cc-world-rain 0|1] [--cc-canopy-drops 0|1]\n"
+      "    [--cc-night-visibility off|low|medium|high] [--cc-daytime-lighting 0|1]\n"
       "    [--cc-enhanced-explosions CATALOG] [--cc-blast-sheets DIR]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
       "    [--cc-mech-headlights STOCK-CATALOG BINDINGS]\n"
@@ -545,7 +546,7 @@ void usage() {
       "    [--cc-lens-flare 0|1 (development override; default follows dynamic lighting)]\n"
       "    [--cc-flare-style VALUE (deprecated, ignored)]\n"
       "    [--cc-mech-normals off|light|normal|strong|ultra (default light)]\n"
-      "    [--cc-vsync 0|1 (default 1)]\n"
+      "    [--cc-vsync 0|1 (default 1)] [--cc-performance-monitor 0|1 (default 0)]\n"
       "    [--cc-controller FILE] (launcher-exported controller profile)\n"
       "    [--cc-input FILE] (launcher-exported extended mouse and combo bindings)\n"
       "    [--pack-library DIR] (the library's visuals.txt selects the packs' visuals, first listed wins)\n"
@@ -977,6 +978,14 @@ bool parse(int argc, char** argv, Args& a) {
       }
       a.cc_assets.missile_exhaust_explicit = true;
       a.cc_assets.missile_exhaust = value == "1";
+    } else if (s == "--cc-performance-monitor" && next(1)) {
+      const std::string value = argv[++i];
+      if (value != "0" && value != "1") {
+        std::fprintf(stderr, "--cc-performance-monitor supports 0 or 1\n");
+        return false;
+      }
+      a.cc_assets.performance_monitor_explicit = true;
+      a.cc_assets.performance_monitor = value == "1";
     } else if (s == "--cc-enhanced-explosions") {
       if (!a.cc_assets.enhanced_explosions_catalog.empty()) {
         std::fprintf(stderr, "--cc-enhanced-explosions may only be specified once\n");
@@ -989,6 +998,20 @@ bool parse(int argc, char** argv, Args& a) {
       a.cc_assets.enhanced_explosions_catalog = argv[++i];
     } else if (s == "--cc-blast-sheets" && next(1)) {
       a.cc_assets.blast_sheets = argv[++i];
+    } else if (s == "--cc-night-visibility" && next(1)) {
+      const std::string value = argv[++i];
+      if (value != "off" && value != "low" && value != "medium" && value != "high") {
+        std::fprintf(stderr, "--cc-night-visibility supports off, low, medium or high\n");
+        return false;
+      }
+      a.cc_assets.night_visibility = value;
+    } else if (s == "--cc-daytime-lighting" && next(1)) {
+      const std::string value = argv[++i];
+      if (value != "0" && value != "1") {
+        std::fprintf(stderr, "--cc-daytime-lighting requires 0 or 1\n");
+        return false;
+      }
+      a.cc_assets.daytime_lighting = value == "1";
     } else if (s == "--cc-world-rain" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {

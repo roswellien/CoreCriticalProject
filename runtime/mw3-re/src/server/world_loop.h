@@ -50,6 +50,7 @@ class WorldLoop {
   std::vector<uint8_t> unread_order_;    // the beginning of a frame that is still coming
   std::vector<uint8_t> unsent_report_;   // the rest of a frame that the pipe took only partly
   uint32_t craters_sent_ = 0;
+  std::array<bool, znet::kDedicatedPlaces> has_new_mech_ = {};  // and nobody was told yet
 };
 
 }  // namespace mw3server

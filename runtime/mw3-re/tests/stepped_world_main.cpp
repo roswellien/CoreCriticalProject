@@ -106,8 +106,14 @@ int main() {
   config.game_dir = std::filesystem::u8path(start.game_dir);
   config.scratch_dir = std::filesystem::u8path(start.scratch_dir);
   config.pilot_ids = {start.pilot_ids[0], start.pilot_ids[1]};
+  config.wishes = znet::DedicatedMechWishes{};
+  for (size_t i = 0; i < start.mechs.size(); ++i) config.wishes->choices[i] = start.mechs[i];
   mw3server::RoundWorld world;
   if (world.load(config) != mw3server::WorldResult::kOk) return 1;
+  // Not the replacement for a mech that has a fault.
+  for (const mw3server::SpawnedPilot& pilot : world.pilots()) {
+    if (!pilot.is_own_choice) return 1;
+  }
   if (start.duel_distance > 0) begin_duel(&world, start.duel_distance);
 
   SteppedWorldAnswer answer;
@@ -137,6 +143,9 @@ int main() {
       for (size_t i = 0; i < answer.state.mechs.size(); ++i) {
         answer.state.mechs[i].respawns = rules.respawns(i);
       }
+    }
+    for (size_t i = 0; i < answer.jet_fuel.size(); ++i) {
+      answer.jet_fuel[i] = world.pilots()[i].mech->jet_fuel;
     }
     const std::vector<znet::DedicatedCrater>& craters = world.craters();
     answer.new_craters.assign(craters.begin() + static_cast<std::ptrdiff_t>(craters_sent),

@@ -31,6 +31,23 @@ independent targets is intentionally ineligible, even in dry run. Use a
 first paragraph with short public, player-facing changes and no private
 download references. The bot adds only the canonical GitHub release link.
 
+## What the announcement says
+
+The message opens with the first two sentences of the notes. It then repeats
+the top-level bullets of two sections, when the notes have them:
+
+| Heading in the notes | Heading in Discord |
+| --- | --- |
+| `### What's new` | What changed |
+| `### Performance…` | Performance |
+
+Start each bullet with a short bold lead-in, such as `**Aiming:**`. Links and
+other formatting are removed. Discord allows 2,000 characters per message, so
+bullets that don't fit are left out whole, and the message says how many more
+are in the full notes. A bullet with a bare web address is left out too.
+Performance figures must be measured, with the PC they come from named in the
+notes.
+
 ## Verify and activate
 
 Run **Announce CoreCritical release** on develop with a public numeric

@@ -1474,9 +1474,13 @@ bool local_lights_observe(const TLVertex *vertices, int count,
     // A fire's or explosion's light follows how bright the frame now showing
     // is (#921). The slot holds that frame's pixels; its key names the frame.
     double flame_share = 1.0;
-    if (light_emitter->kind == mw34::effects::kFlameCatalogKind)
-      flame_share = local_flame_brightness_.share(slot.surface_key, *light_emitter,
-                                                  slot.pixels);
+    if (light_emitter->kind == mw34::effects::kFlameCatalogKind) {
+      // Unpacking the texels costs a copy, and only a frame's first draw reads them.
+      std::vector<std::uint32_t> texels;
+      if (local_flame_brightness_.needs_pixels(slot.surface_key))
+        texels = slot.pixels.expand();
+      flame_share = local_flame_brightness_.share(slot.surface_key, *light_emitter, texels);
+    }
     local_observed_.observe(*light_emitter, points, local_time_, flame_share);
     ++local_observations_;
   }

@@ -31,7 +31,7 @@ class RoundRules {
 
   // A place's mech after a step of the world.
   struct MechFate {
-    // The place whose mech has destroyed it, or kNoPlace. Its own: a suicide.
+    // The place whose mech has destroyed it, kByServer, or kNoPlace. Its own: a suicide.
     uint8_t destroyed_by = znet::kNoPlace;
     bool is_at_rest = false;  // destroyed, and the wreck has finished its fall
   };

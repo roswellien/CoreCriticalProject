@@ -18,6 +18,8 @@
 #include "mech3/weapon.h"
 #include "mech3/zai_target.h"
 
+#include "server/round_world_mech.h"
+
 namespace mech3 {
 void hit_globals_init(bool network);
 }  // namespace mech3
@@ -38,6 +40,7 @@ constexpr int kMaxStepsOutOfRange = 4 * znet::kDedicatedStepsPerSecond;
 
 struct PlaceWeapons {
   Mech* mech = nullptr;
+  bool is_taken_out = false;  // the server has destroyed it, and nobody else
   // Of the pilot's presses, those that the mech has carried out.
   std::array<uint8_t, znet::kPilotCommandCount> presses_done = {};
   int steps_out_of_lock_range = kMaxStepsOutOfRange;  // nothing was in range yet
@@ -277,8 +280,16 @@ void forget_pilot_presses(size_t place_index) {
   if (has_masc_on) place.mech->masc(false);
 }
 
+void take_out(size_t place_index) {
+  PlaceWeapons& place = g_state.places[place_index];
+  if (place.mech->anim_state == kDestroyed) return;  // somebody has the kill already
+  place.is_taken_out = true;
+  destroy_mech(place.mech);
+}
+
 void begin_new_life(size_t place_index) {
   PlaceWeapons& place = g_state.places[place_index];
+  place.is_taken_out = false;
   place.steps_out_of_lock_range = kMaxStepsOutOfRange;
   place.is_beam_counted = {};
 }
@@ -291,7 +302,9 @@ void read_weapons_and_damage(size_t place_index, znet::DedicatedMechState* state
   if (mech.anim_state == kDestroyed) {
     const Mech* opponent = g_state.places[1 - place_index].mech;
     const bool was_shot = mech.attacker == opponent;  // else its own heat or missiles
-    state->destroyed_by = static_cast<uint8_t>(was_shot ? 1 - place_index : place_index);
+    const size_t destroyer = was_shot ? 1 - place_index : place_index;
+    state->destroyed_by =
+        place.is_taken_out ? znet::kByServer : static_cast<uint8_t>(destroyer);
   }
 
   const WeaponManager& weapons = weapons_of(mech);
