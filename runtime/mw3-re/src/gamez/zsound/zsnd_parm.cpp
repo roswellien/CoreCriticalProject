@@ -213,8 +213,9 @@ Object* find_stock(const char* name) {
   return nullptr;
 }
 
-bool read_stock_wave(const Sound& sound, Wave& wave) {
+bool read_stock_wave(const Sound& sound, Wave& wave, StockWaveEvidence* evidence) {
   mech3::StockReadScope scope;
+  if (evidence) *evidence = {};
   // Use the definition's actual file and stock banks; never a mounted WAV or
   // alias hook. The same native wave reader validates admission and playback.
   for (const char* bank : {"zbd/soundsH.zbd", "zbd/soundsM.zbd", "zbd/soundsL.zbd"}) {
@@ -223,18 +224,46 @@ bool read_stock_wave(const Sound& sound, Wave& wave) {
     wave = {};
     wave.path = sound.file ? sound.file : "";
     const auto path = mech3::stock_file(bank);
-    bool ok = !path.empty() && zutl_zar::open_resolved(archive, path) && wave_read_archive(wave, archive);
+    const bool opened = !path.empty() && zutl_zar::open_resolved(archive, path);
+    const int member = opened ? zutl_zar::find(archive, wave.path.c_str()) : -1;
+    const bool present = member >= 0;
+    const bool bounded = !evidence || !present || archive.entries[member].length <= 64u * 1024 * 1024;
+    const bool ok = opened && bounded && wave_read_archive(wave, archive);
+    const bool valid = ok && wave.valid && wave.has_format && !wave_broken(wave);
+    if (evidence && ((!path.empty() && !opened) || (present && !valid)))
+      evidence->error = std::string("corrupt stock WAV or bank: ") + bank + "/" + wave.path;
+    if (evidence && valid) {
+      evidence->container = bank;
+      evidence->member = wave.path;
+    }
     zutl_zar::destroy(archive);
-    if (ok && wave.valid && wave.has_format && !wave_broken(wave)) return true;
+    if (evidence && !evidence->error.empty()) return false;
+    if (valid) return true;
   }
   for (const std::string prefix : {std::string("zbd/"), std::string()}) {
     wave = {};
     const auto logical = prefix + (sound.file ? sound.file : "");
-    if (mech3::stock_file(logical.c_str()).empty()) continue;
+    const auto resolved = mech3::stock_file(logical.c_str());
+    if (resolved.empty()) continue;
+    if (evidence) {
+      std::error_code error;
+      const auto size = std::filesystem::file_size(std::filesystem::u8path(resolved), error);
+      if (error || size > 64u * 1024 * 1024) {
+        evidence->error = "stock WAV byte limit: " + logical;
+        return false;
+      }
+    }
     // wave_read_file resolves through zutl::open again. Keep that lookup logical:
     // stock-only scopes deliberately refuse absolute host paths.
     wave.path = logical;
-    if (wave_read_file(wave) && wave.valid && wave.has_format && !wave_broken(wave)) return true;
+    if (wave_read_file(wave) && wave.valid && wave.has_format && !wave_broken(wave)) {
+      if (evidence) evidence->member = logical;
+      return true;
+    }
+    if (evidence) {
+      evidence->error = "corrupt stock WAV: " + logical;
+      return false;
+    }
   }
   return false;
 }

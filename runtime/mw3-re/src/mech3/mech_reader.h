@@ -77,8 +77,8 @@ void free_dfns();                            // 0x004844b0's loop: each deleted 
 // loaded after the file's own loadouts, written by the dtor. A test can
 // replace them (nullptr skips the call).
 using LoadSaved = void (*)(ConfigList* configs);
-void set_load_saved(LoadSaved fn);
+LoadSaved set_load_saved(LoadSaved fn);
 using SaveAll = void (*)(ConfigList* configs);
-void set_save_all(SaveAll fn);
+SaveAll set_save_all(SaveAll fn);
 
 }  // namespace mech3

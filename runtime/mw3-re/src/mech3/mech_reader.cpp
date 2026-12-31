@@ -309,8 +309,16 @@ LoadSaved g_load_saved = [](ConfigList* c) { c->load_saved(); };
 SaveAll g_save_all = [](ConfigList* c) { c->save_all(); };
 }  // namespace
 
-void set_load_saved(LoadSaved fn) { g_load_saved = fn; }
-void set_save_all(SaveAll fn) { g_save_all = fn; }
+LoadSaved set_load_saved(LoadSaved fn) {
+  const auto saved = g_load_saved;
+  g_load_saved = fn;
+  return saved;
+}
+SaveAll set_save_all(SaveAll fn) {
+  const auto saved = g_save_all;
+  g_save_all = fn;
+  return saved;
+}
 
 // Mech3.exe 1.2 @ 0x0046b9b0. Every cached definition is destroyed at shutdown,
 // which is when the player's loadouts are written. FIX (bug): the exe saves

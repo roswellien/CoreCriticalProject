@@ -158,6 +158,7 @@ add_library(mw3core STATIC
   src/upgrades/mods/mech_stock_shares.cpp
   src/upgrades/mods/mech_source.cpp
   src/upgrades/mods/mech_donor_export.cpp
+  src/upgrades/mods/mech_donor_command.cpp
   src/gamez/zsave/zsave.cpp
   src/gamez/zclass/camera.cpp
   src/gamez/zclass/class.cpp
@@ -1040,6 +1041,7 @@ add_executable(mw3tests
   tests/test_mech_stock_shares.cpp
   tests/test_complete_mech.cpp
   tests/test_mech_donor_export.cpp
+  tests/test_mech_source_inventory.cpp
   src/upgrades/mods/tests/test_pack_library.cpp
   src/upgrades/mods/tests/test_content_report.cpp
   src/upgrades/hud/test_hud_records.cpp

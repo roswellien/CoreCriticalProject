@@ -938,9 +938,17 @@ Node* parse_text(std::FILE* file) {
 // zutl::open, the write dir then the mounts, for the original's _access and
 // search path, and read with stdio.
 LoadHook g_load_hook = nullptr;
-void set_load_hook(LoadHook hook) { g_load_hook = hook; }
+LoadHook set_load_hook(LoadHook hook) {
+  const auto saved = g_load_hook;
+  g_load_hook = hook;
+  return saved;
+}
 MissingHook g_missing_hook = nullptr;
-void set_missing_hook(MissingHook hook) { g_missing_hook = hook; }
+MissingHook set_missing_hook(MissingHook hook) {
+  const auto saved = g_missing_hook;
+  g_missing_hook = hook;
+  return saved;
+}
 
 // Ours (docs/modding.md, Readable files read directly): a mod's own copy of
 // an archive's entry, at the archive's own folder (zbd\\c1\\ for the c1
