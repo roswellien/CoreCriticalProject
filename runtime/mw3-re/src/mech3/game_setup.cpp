@@ -1,4 +1,8 @@
 #include "mech3/game_setup.h"
+
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+#include "mech3/linux_retail.h"
+#endif
 #include "mech3/compact.h"
 #include "rekit/files.h"
 #include "rekit/manifest.h"
@@ -112,6 +116,12 @@ Result install_from_disc(const std::string& source, const std::string& out_dir, 
   if (d.ok && d.version == "unknown" && !pirates_moon) r.version = version_of(out_dir, "");  // not the 1.0 disc's: by size and CRC
   r.files = d.files, r.movies = d.movies, r.music_tracks = d.music, r.bytes = d.bytes;
   for (const std::string& l : d.log) r.detail += l + "\n";
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  if (!r.ok) {
+      r.summary = d.error;
+      return r;
+  }
+#endif
   if (d.ok) {
     // Ours: the record of the files the in-game menu's CHECK MY FILES reads (rekit/manifest.h), written once as the
     // kit's own installs write it (its setup_ops.cpp install(): the whole folder, nothing left out). --install-from is
@@ -200,6 +210,15 @@ Result install_from_source(const source::Found& found, const std::string& out_di
     r.summary = found.summary.empty() ? source::game_words(found) : found.summary;
     return r;
   }
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  if (pm || !found.on_disk) {
+      r.summary = "Pick a mounted U.S. retail disc, ISO, CUE, or an existing MW3 1.2 install.";
+      return r;
+  }
+  if (found.kind == Found::kInstall)
+      return check_install(found.path, write_dir);
+  return install_from_disc(found.path, out_dir, patch, music_dir, progress);
+#endif
   const std::string patch_for = pm ? std::string() : patch;
   const fs::path out(out_dir), staging = fs::path(write_dir) / "setup-staging";
   std::error_code ec;
@@ -839,6 +858,18 @@ std::vector<std::string> own_check(const std::string& dir, const std::string& wr
 Result check_install(const std::string& dir, const std::string& write_dir, bool pirates_moon) {
   Result r;
   r.install_dir = dir, r.pirates_moon = pirates_moon;
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  if (pirates_moon) {
+      r.summary = "This Linux preview supports only MechWarrior 3.";
+      return r;
+  }
+  r.ok = linux_retail::verify_install(dir, &r.summary);
+  if (r.ok) {
+      r.version = "1.2";
+      r.summary = "Verified the U.S. retail MechWarrior 3 1.2 installation.";
+  }
+  return r;
+#endif
   std::error_code ec;
   rekit::finish_fill(dir);  // a put in place stopped part way (its stage was whole): finished
   if (rekit::filling(dir)) {

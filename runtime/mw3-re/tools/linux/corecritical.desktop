@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CoreCritical
+Comment=MechWarrior 3 rebuilt, with your own game files
+Exec=mw3
+Icon=mw3
+Categories=Game;ActionGame;
+Keywords=CoreCritical;MechWarrior;MechWarrior 3;MW3;BattleTech;
+Terminal=false

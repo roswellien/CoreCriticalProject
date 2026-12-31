@@ -19,8 +19,22 @@
 #   MW3_PKG_KEEP_BUILD=1                reuse build-linux-pkg's build (a second package from it)
 #   MW3_PKG_LAUNCHER_ONLY=1             the launcher alone, no game in it: the combined package since the launcher
 #                                       downloads each game (2026-11-22; docs/launcher.md, Games on demand)
+#   MW3_PKG_CORECRITICAL=1              standalone CoreCritical development preview, with no upstream updates
 set -e
 cd "$(dirname "$0")/../.."
+CORECRITICAL="${MW3_PKG_CORECRITICAL:-}"
+BUILD_DIR=build-linux-pkg
+if [ -n "$CORECRITICAL" ]; then
+  if [ "$CORECRITICAL" != 1 ] || [ -n "${MW3_PKG_PM_BIN:-}${MW3_PKG_MW1_DIR:-}${MW3_PKG_LAUNCHER_ONLY:-}${MW3_PKG_NO_IMPORT:-}${MW3_PKG_KEEP_BUILD:-}" ]; then
+    echo "MW3_PKG_CORECRITICAL=1 requires a fresh standalone build with the movie importer." >&2
+    exit 1
+  fi
+  if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
+    echo "CoreCritical.AppImage requires a Linux x86-64 builder." >&2
+    exit 1
+  fi
+  BUILD_DIR=build-linux-corecritical-pkg
+fi
 PREFIX=$(cd "${1:-../prefix}" && pwd)
 TOOLS="${2:-../deps}"; mkdir -p "$TOOLS"; TOOLS=$(cd "$TOOLS" && pwd)
 TOOLS="$TOOLS/appimage-tools"  # pinned by checksum; downloaded here when missing
@@ -46,18 +60,26 @@ if [ -z "${MW3_PKG_NO_IMPORT:-}" ]; then
     fi
   done
 fi
-if [ -z "${MW3_PKG_KEEP_BUILD:-}" ]; then rm -rf build-linux-pkg; else rm -rf build-linux-pkg/AppDir; fi
-cmake -S . -B build-linux-pkg -G Ninja -DCMAKE_BUILD_TYPE=Release -DMW3_PACKAGE=ON -DCMAKE_PREFIX_PATH="$PREFIX"
-cmake --build build-linux-pkg --target mw3 mw3launcher
+if [ -z "${MW3_PKG_KEEP_BUILD:-}" ]; then rm -rf "$BUILD_DIR"; else rm -rf "$BUILD_DIR/AppDir"; fi
+set -- -DMW3_PACKAGE=ON
+if [ -n "$CORECRITICAL" ]; then
+  set -- "$@" -DMW3_CORE_CRITICAL_LINUX_PREVIEW=ON -DMW3_CORE_CRITICAL_VULKAN=OFF -DMW3_CORE_CRITICAL_NO_UPSTREAM_UPDATES=ON
+fi
+cmake -S . -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PREFIX" "$@"
+if [ -n "$CORECRITICAL" ]; then
+  cmake --build "$BUILD_DIR" --target mw3
+else
+  cmake --build "$BUILD_DIR" --target mw3 mw3launcher
+fi
 if [ -z "${MW3_PKG_NO_IMPORT:-}" ]; then
-  cmake --build build-linux-pkg --target mw3import
-  [ -x build-linux-pkg/mw3import ] || { echo "make-appimage.sh: mw3import was not built" >&2; exit 1; }
+  cmake --build "$BUILD_DIR" --target mw3import
+  [ -x "$BUILD_DIR/mw3import" ] || { echo "make-appimage.sh: mw3import was not built" >&2; exit 1; }
 else
   echo "MW3_PKG_NO_IMPORT: the package has no movie importer (not for release)"
 fi
 
 VER=$(git describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || echo dev)
-APPDIR=build-linux-pkg/AppDir
+APPDIR="$BUILD_DIR/AppDir"
 mkdir -p "$APPDIR/usr/bin/assets/launcher/ui" "$APPDIR/usr/share/doc/mw3/licenses"
 # The launcher is the AppImage's entry (mw3.desktop's Exec); the game beside it.
 LAUNCHER_ONLY="${MW3_PKG_LAUNCHER_ONLY:-}"
@@ -68,19 +90,20 @@ fi
 # launcher is its own package since the split; 2026-11-28).
 ALONE=""
 if [ "${MW3_PKG_STEM:-}" = "Mech3" ] || [ "${MW3_PKG_STEM:-}" = "MW3-alone" ] && [ -z "${MW3_PKG_PM_BIN:-}${MW3_PKG_MW1_DIR:-}$LAUNCHER_ONLY" ]; then ALONE=1; fi
+if [ -n "$CORECRITICAL" ]; then ALONE=1; fi
 MAIN=mw3launcher
 if [ -n "$ALONE" ]; then MAIN=mw3; fi
 EXES=""
 if [ -z "$ALONE" ]; then
-  cp build-linux-pkg/mw3launcher "$APPDIR/usr/bin/"
+  cp "$BUILD_DIR/mw3launcher" "$APPDIR/usr/bin/"
   EXES="-e $APPDIR/usr/bin/mw3launcher"
 fi
 if [ -z "$LAUNCHER_ONLY" ]; then
-  cp build-linux-pkg/mw3 "$APPDIR/usr/bin/"
+  cp "$BUILD_DIR/mw3" "$APPDIR/usr/bin/"
   EXES="$EXES -e $APPDIR/usr/bin/mw3"
 fi
-if [ -x build-linux-pkg/mw3import ] && [ -z "$LAUNCHER_ONLY" ]; then
-  cp build-linux-pkg/mw3import "$APPDIR/usr/bin/"
+if [ -x "$BUILD_DIR/mw3import" ] && [ -z "$LAUNCHER_ONLY" ]; then
+  cp "$BUILD_DIR/mw3import" "$APPDIR/usr/bin/"
   EXES="$EXES -e $APPDIR/usr/bin/mw3import"
 fi
 # The combined package: Pirate's Moon beside it (the launcher finds it there, launcher.md).
@@ -137,11 +160,13 @@ cp -R tools/linux/appimage-runtime "$APPDIR/usr/share/doc/mw3/licenses/appimage-
 # The combined package is named BattleTech in menus (it holds more than MW3; 2026-11-20), found by its
 # games' names too (Keywords).
 DESKTOP=tools/linux/mw3.desktop
-if [ -n "${MW3_PKG_PM_BIN:-}" ] || [ -n "$LAUNCHER_ONLY" ]; then
-  mkdir -p build-linux-pkg/desktop && DESKTOP=build-linux-pkg/desktop/mw3.desktop
+if [ -n "$CORECRITICAL" ]; then
+  DESKTOP=tools/linux/corecritical.desktop
+elif [ -n "${MW3_PKG_PM_BIN:-}" ] || [ -n "$LAUNCHER_ONLY" ]; then
+  mkdir -p "$BUILD_DIR/desktop" && DESKTOP="$BUILD_DIR/desktop/mw3.desktop"
   sed -e 's/^Name=.*/Name=BattleTech/' -e "s/^Comment=.*/Comment=MechWarrior 3, Pirate's Moon and MechWarrior 1 rebuilt, with your own game files/" tools/linux/mw3.desktop > "$DESKTOP"
 elif [ -n "$ALONE" ]; then
-  mkdir -p build-linux-pkg/desktop && DESKTOP=build-linux-pkg/desktop/mw3.desktop
+  mkdir -p "$BUILD_DIR/desktop" && DESKTOP="$BUILD_DIR/desktop/mw3.desktop"
   sed -e 's/^Exec=.*/Exec=mw3/' -e 's/^Keywords=.*/Keywords=MechWarrior;MechWarrior 3;MW3;BattleTech;/' tools/linux/mw3.desktop > "$DESKTOP"
 fi
 # The libraries they load (SDL's from PREFIX), the desktop entry and icon.
@@ -180,7 +205,17 @@ fi
 if [ -z "$LAUNCHER_ONLY" ] && ! grep -q '  badge_mw3.png$' "$APPDIR/rebuild-files.sha256"; then
   echo "the record does not list badge_mw3.png" >&2; exit 1
 fi
-mkdir -p build-linux-pkg/dist
-OUT="build-linux-pkg/dist/${MW3_PKG_STEM:-MW3-Rebuild}-$VER-x86_64.AppImage"
+mkdir -p "$BUILD_DIR/dist"
+OUT="$BUILD_DIR/dist/${MW3_PKG_STEM:-MW3-Rebuild}-$VER-x86_64.AppImage"
+if [ -n "$CORECRITICAL" ]; then
+  OUT="$BUILD_DIR/dist/CoreCritical.AppImage"
+fi
 ARCH=x86_64 "$TOOLS/appimagetool-x86_64.AppImage" --runtime-file "$TOOLS/runtime-x86_64" "$APPDIR" "$OUT"
+if [ -n "$CORECRITICAL" ]; then
+  (cd "$BUILD_DIR/dist"
+    git describe --always --dirty > CoreCritical.AppImage.revision
+    git rev-parse HEAD >> CoreCritical.AppImage.revision
+    sha256sum CoreCritical.AppImage > CoreCritical.AppImage.sha256
+  )
+fi
 echo "$OUT"

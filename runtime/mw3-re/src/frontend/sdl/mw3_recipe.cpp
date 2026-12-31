@@ -150,6 +150,10 @@ StatusFind mw3_status_find(const RecipePlaces& at) {
   if (const std::string mine = own_game_files("mw3"); !mine.empty()) tries.push_back(mine), ++own_count;
   const bool has_own = own_count > 0;
   if (!at.cfg_install.empty()) tries.push_back(at.cfg_install);
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+  if (!at.write_dir.empty())
+      tries.push_back(mw3_default_out(at.write_dir));
+#endif
   if (!at.write_dir.empty()) tries.push_back((fs::path(at.write_dir) / "install").string());
   const size_t searched_from = tries.size();
   for (const std::string& c : install_candidates()) tries.push_back(c);
@@ -168,6 +172,9 @@ StatusFind mw3_status_find(const RecipePlaces& at) {
     // installed copy is read where it is (read_in_place, 2026-11-28), only a rebuild's own copy is copied in.
     out.offered = ((i >= searched_from && i < searched_to) || (has_own && i >= own_count && i < searched_to)) &&
                   !read_in_place(out.dir);
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+    out.offered = false; // an admitted existing install is always read in place
+#endif
     out.own = i < own_count;
     return out;
   }
@@ -318,9 +325,16 @@ rekit::GameLocation mw3_game_location(const std::string& program) {
 }
 
 std::string mw3_default_out(const std::string& write_dir, const std::string& program) {
-  const std::string l = mw3_game_location(program).folder;
-  if (!l.empty()) return (fs::path(l) / "install").make_preferred().string();
-  return write_dir.empty() ? std::string() : (fs::path(write_dir) / "install").make_preferred().string();
+#if defined(MW3_CORE_CRITICAL_LINUX_PREVIEW)
+    (void)program;
+    return write_dir.empty() ? std::string{} : (fs::path(write_dir) / "install-retail-12").string();
+#else
+    const std::string l = mw3_game_location(program).folder;
+    if (!l.empty())
+        return (fs::path(l) / "install").make_preferred().string();
+    return write_dir.empty() ? std::string()
+                             : (fs::path(write_dir) / "install").make_preferred().string();
+#endif
 }
 
 namespace {

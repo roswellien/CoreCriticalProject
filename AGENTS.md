@@ -61,6 +61,9 @@ Current private-repository plan restrictions prevent GitHub branch-protection
 enforcement; this workflow still applies, and the limitation doesn't authorize
 making the repository public.
 
+Rebuild and test the Linux AppImage for every MW3 runtime release from the
+same commit and version. See `docs/github-workflow.md`.
+
 ## Where to find more
 
 - `docs/github-workflow.md`: the full PR, issue, project board and release workflow.
