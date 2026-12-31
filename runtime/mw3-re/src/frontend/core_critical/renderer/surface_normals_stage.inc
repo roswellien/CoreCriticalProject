@@ -642,6 +642,13 @@ native_height_binding(const mw34::materials::SurfaceKey &key, int texture) {
           return resolved;
         }
       }
+      // Most surfaces have no relief, which is an answer worth keeping too. Without a known
+      // normal map answer it may still change: the map's page can be read later.
+      if (native_texture) {
+        const auto *answers = remembered_surface(key, texture);
+        if (!catalog || (answers && answers->normal_known))
+          remember_region_height(key, texture, {});
+      }
     } catch (const std::runtime_error &error) {
       reject_surface_binding(error.what());
       throw;
