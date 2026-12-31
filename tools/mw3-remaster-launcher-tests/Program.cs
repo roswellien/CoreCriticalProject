@@ -53,6 +53,26 @@ if (args.Length == 2 && args[0] == "--check-settings-tabs")
     return;
 }
 
+// The default run's window checks alone. The default run stops before them while Steam is open.
+if (args.Length == 1 && args[0] == "--windows-only") { RunSharedWindowChecks(); return; }
+
+static void RunSharedWindowChecks()
+{
+    // Short names: the pack folder checks build folder paths that must stay within
+    // PackLibrary.MaxRootLength even when the Windows user name is long.
+    var tempUi = Directory.CreateTempSubdirectory("LUi-");
+    try
+    {
+        var tempHeadlights = tempUi.CreateSubdirectory("headlights");
+        var tempControls = tempUi.CreateSubdirectory("controls");
+        var tempPackFolder = tempUi.CreateSubdirectory("pf");
+        var tempPhotos = tempUi.CreateSubdirectory("photos");
+        GraphicsSetupUiChecks.RunDefaultUi(tempHeadlights.FullName, tempControls.FullName,
+            tempPhotos.FullName, tempPackFolder.FullName);
+    }
+    finally { tempUi.Delete(recursive: true); }
+}
+
 if(args.Length==1 && args[0]=="--benchmark-only") { BenchmarkRunnerChecks.Run(); BenchmarkUiChecks.Run(); return; }
 if (args.Length == 1 && args[0] == "--photo-only")
 {
@@ -572,19 +592,7 @@ OriginalSupportChecks.Run();
 PlayerRegistryChecks.Run();
 ControlProfileChecks.Run();
 NativeControlChecks.Run();
-// Short names: the pack folder checks build folder paths that must stay within
-// PackLibrary.MaxRootLength even when the Windows user name is long.
-var tempUi = Directory.CreateTempSubdirectory("LUi-");
-try
-{
-    var tempHeadlights = tempUi.CreateSubdirectory("headlights");
-    var tempControls = tempUi.CreateSubdirectory("controls");
-    var tempPackFolder = tempUi.CreateSubdirectory("pf");
-    var tempPhotos = tempUi.CreateSubdirectory("photos");
-    GraphicsSetupUiChecks.RunDefaultUi(tempHeadlights.FullName, tempControls.FullName,
-        tempPhotos.FullName, tempPackFolder.FullName);
-}
-finally { tempUi.Delete(recursive: true); }
+RunSharedWindowChecks();
 ControllerChecks.Run();
 JoystickSelectionChecks.Run();
 SaveBackupChecks.Run();
