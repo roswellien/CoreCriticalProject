@@ -411,7 +411,8 @@ static class PackLibraryChecks
     private static void CheckReportRoots(string root)
     {
         var packFolder = Path.Combine(root, "report-packs");
-        var settings = new LauncherSettings { PackFolder = packFolder, NightVisibility = "high" };
+        var settings = new LauncherSettings { PackFolder = packFolder, NightVisibility = "high",
+            DynamicLighting = !new LauncherSettings().DynamicLighting, DaytimeLighting = true };
         var applicationRoot = Path.Combine(root, "report-app");
         Assert(PlaytestDiagnostics.ReportRoots(settings, applicationRoot).Contains(packFolder),
             "Reports do not remove the custom pack folder path.");
@@ -426,6 +427,9 @@ static class PackLibraryChecks
             "The report settings snapshot dropped the custom pack folder.");
         Assert(snapshot.NightVisibility == "high",
             "The report settings snapshot dropped the Night Visibility level.");
+        // Daytime Lighting only takes effect with Dynamic Lighting, so a report needs both.
+        Assert(snapshot.DaytimeLighting && snapshot.DynamicLighting == settings.DynamicLighting,
+            "The report settings snapshot dropped Daytime Lighting or Dynamic Lighting.");
 
         // The redaction itself, not only the list of roots: the path must leave the text.
         var logLine = "Loaded " + Path.Combine(packFolder, "mods", "example", "pack.json");

@@ -16,6 +16,7 @@
 #include "gamez/zclass/light.h"
 #include "gamez/zclass/list.h"
 #include "gamez/zclass/object3d.h"
+#include "mech3/arena_setup.h"
 #include "mech3/mech.h"
 #include "gamez/zmodel/gmod_init.h"
 #include "gamez/zmodel/gmod_matl.h"
@@ -2455,6 +2456,56 @@ void check_sealed_environment(SDL_Window *window,
     renderer->end_scene();
     auto px = read();
     require(px_at(px, 30, 2) == 0xFF25598F, "reset clear");
+  }
+}
+
+// Daytime Lighting (#1287) through the renderer: a night mission is drawn with the
+// daytime profile's sky, and every mission keeps its own rain.
+void check_daytime_lighting(SDL_Window *window, sdlfe::RendererBackend backend) {
+  struct RestoreView {
+    zmth::Projection projection = zmth::projection();
+    zmth::View view = zmth::view();
+    ~RestoreView() {
+      zmth::projection() = projection;
+      zmth::view() = view;
+    }
+  } restore_view;
+  zmth::projection() = {};
+  zmth::view().camera = {{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}};
+  require(SDL_SetWindowSize(window, 32, 32) && SDL_SyncWindow(window), SDL_GetError());
+
+  struct Look {
+    uint32_t sky;
+    float rain;
+  };
+  const auto look_at = [&](platform::MissionIdentity mission, bool daytime) {
+    sdlfe::CoreCriticalAssets assets;
+    assets.lighting = "flat";
+    assets.daytime_lighting = daytime;
+    auto renderer = make_check_renderer(window, backend, {}, assets);
+    renderer->set_viewport(0, 0, 32, 32);
+    renderer->mission_changed(mission);
+    renderer->clear(true, 37, 89, 143);
+    renderer->begin_scene();
+    platform::DrawState sky_state;
+    sky_state.native_sky = true;
+    quad(*renderer, 0.0f, 32.0f, 0.0001f, 0xFFFF0000, sky_state);
+    renderer->end_scene();
+    std::vector<uint32_t> pixels;
+    int width = 0, height = 0;
+    require(renderer->read_back(&pixels, &width, &height) && width == 32 && height == 32,
+            "Daytime Lighting readback failed");
+    return Look{pixels[2 * 32 + 30], renderer->campaign_rain_intensity()};
+  };
+  const platform::MissionIdentity canyon_noon{2, 1}, comm_array_night{2, 6}, fortress_night{3, 2};
+  const auto noon = look_at(canyon_noon, false);
+  for (const auto mission : {comm_array_night, fortress_night}) {
+    const auto own = look_at(mission, false);
+    const auto daytime = look_at(mission, true);
+    require(own.sky != noon.sky && daytime.sky == noon.sky,
+            "Daytime Lighting did not reach the renderer's sky");
+    require(own.rain > 0.f && daytime.rain == own.rain,
+            "Daytime Lighting changed a mission's rain");
   }
 }
 
@@ -5571,6 +5622,35 @@ void check_campaign_lighting_and_policy() {
   const auto daytime = mission_sun_settings(base, resolve_mission_lighting("c3m1"), true, false);
   require(mw34::sun::display_ambient(daytime, true, false).ambient == daytime.ambient * 1.2f,
           "Extra SDR ambient reached a daytime mission");
+  // Daytime Lighting (#1287): outdoor missions borrow the daytime profile, the same
+  // one an arena match's "day" uses. Interiors and maps without a profile do not.
+  for (const auto &time : mech3::arena::kTimesOfDay)
+    if (std::string_view(time.name) == "day")
+      require(time.lighting_mission == mw34::campaign::daytime_lighting_mission,
+              "Arena day and Daytime Lighting use different profiles");
+  for (const std::string id : {"c1m1", "c1m2", "c1m3", "c3m5", "c3m6", "c4m1", "c4m2", "t1m4"}) {
+    require(mw34::campaign::lighting_mission_id(id, "", true) == "c3m1",
+            "Daytime Lighting did not reach an outdoor mission");
+    require(mw34::campaign::lighting_mission_id(id, "", false) == id,
+            "A mission changed lighting with Daytime Lighting off");
+  }
+  for (const std::string id : {"c2m2", "c2m4", ""})
+    require(mw34::campaign::lighting_mission_id(id, "", true) == id,
+            "Daytime Lighting gave an interior or a map without a profile the outdoor daylight");
+  for (const std::string id : {"c2m2", "c2m4"}) {
+    const auto interior = mission_sun_settings(base, resolve_mission_lighting(id), true, false);
+    auto daytime_interior = interior;
+    mw34::campaign::apply_daytime_interior(daytime_interior);
+    const auto own_sdr = mw34::sun::display_ambient(interior, true, false);
+    const auto daytime_sdr = mw34::sun::display_ambient(daytime_interior, true, false);
+    require(daytime_interior.ambient == 2.f && std::abs(daytime_sdr.ambient - 1.2f) < 1e-6f &&
+                daytime_sdr.ambient > own_sdr.ambient,
+            "Daytime Lighting did not raise an interior's fill to near daylight");
+    require(daytime_interior.strength == 0.f && daytime_interior.suppress_sky,
+            "Daytime Lighting let the sun or sky into an interior");
+  }
+  require(mw34::campaign::lighting_mission_id("c1m2", "t1m1", true) == "t1m1",
+          "Daytime Lighting replaced an arena match's own time of day");
   platform::prepared::EnvironmentSelection low_light_pack{};
   low_light_pack.mission_ambient.emplace(
       "c2m4", platform::prepared::MissionAmbientOverride{{.2f, .3f, .4f}, .25f});
@@ -8476,9 +8556,10 @@ int main(int argc, char **argv) {
       check_night_visibility(window, backend);
     else if (scene_overlap_check)
       check_scene_overlap(window, backend);
-    else if (native_sky_check)
+    else if (native_sky_check) {
       check_native_sky_unlit(window, backend);
-    else if (menu_ripple_check)
+      check_daytime_lighting(window, backend);
+    } else if (menu_ripple_check)
         check_menu_ripple_gpu(window, backend);
     else if (producer_view_check)
         check_producer_views(window, backend);

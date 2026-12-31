@@ -1525,6 +1525,33 @@ class NativePreviewPlanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must be Boolean"):
             self.plan(self.request(supports_night_visibility=1))
 
+    def test_daytime_lighting_needs_a_runtime_that_has_it(self):
+        # #1287: like Night Visibility, an older runtime gets a reason instead of the flag.
+        def skipped(result):
+            return [item["feature"] for item in result["skipped_features"]]
+
+        for daytime in (True, False):
+            with self.subTest(daytime=daytime):
+                result = self.plan(self.request(daytime_lighting=daytime, dynamic_lighting=True,
+                                                supports_daytime_lighting=True))
+                argv = result["argv"]
+                self.assertEqual(argv[argv.index("--cc-daytime-lighting") + 1],
+                                 "1" if daytime else "0")
+                self.assertNotIn("daytime_lighting", skipped(result))
+        older = self.plan(self.request(daytime_lighting=True, dynamic_lighting=True))
+        self.assertNotIn("--cc-daytime-lighting", older["argv"])
+        self.assertIn("daytime_lighting", skipped(older))
+        untouched = self.plan(self.request())
+        self.assertNotIn("--cc-daytime-lighting", untouched["argv"])
+        self.assertNotIn("daytime_lighting", skipped(untouched))
+        with self.assertRaisesRegex(ValueError, "requires dynamic lighting"):
+            self.plan(self.request(daytime_lighting=True, dynamic_lighting=False,
+                                   supports_daytime_lighting=True))
+        for field in ("daytime_lighting", "supports_daytime_lighting"):
+            with (self.subTest(field=field),
+                  self.assertRaisesRegex(ValueError, "must be Boolean")):
+                self.plan(self.request(**{field: 1}))
+
     def test_performance_monitor_choice_needs_a_runtime_that_has_it(self):
         # #1262: a runtime without the monitor would refuse the flag, so it gets a reason instead.
         def skipped(result):

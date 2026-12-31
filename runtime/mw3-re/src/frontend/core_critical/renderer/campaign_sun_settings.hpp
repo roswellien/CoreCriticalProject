@@ -12,6 +12,36 @@ inline std::string canonical_mission_id(int world, int number) {
     return {};
   return std::string(worlds[world]) + "m" + std::to_string(number);
 }
+// The campaign mission whose profile is the game's daytime look. An AI arena
+// match's "day" (kTimesOfDay in mech3/arena_setup.h) borrows the same one.
+inline constexpr std::string_view daytime_lighting_mission = "c3m1";
+// The mission whose lighting profile to use for the loaded mission. An arena
+// match's own time of day wins over the player's Daytime Lighting (#1287).
+// Sealed interiors keep their own profile (see apply_daytime_interior), and maps
+// without a profile have nothing to replace.
+inline std::string lighting_mission_id(const std::string &mission_id,
+                                       const std::string &arena_lighting,
+                                       bool daytime_lighting) {
+  if (!arena_lighting.empty())
+    return arena_lighting;
+  if (!daytime_lighting || sealed_mission(mission_id) ||
+      !resolve_mission_lighting(mission_id).has_profile)
+    return mission_id;
+  return std::string(daytime_lighting_mission);
+}
+// Daytime Lighting in a sealed interior (#1287): there is no sky or sun to let in,
+// so its own fill rises to near daylight instead. It replaces the mission's or
+// the pack's fill and the extra SDR boost that went with it. SDR output also gets
+// a shadow lift that HDR does not, so HDR needs twice the fill to look as bright.
+inline void apply_daytime_interior(sun::Settings &settings) {
+  if (!settings.enabled)
+    return;
+  settings.ambient_color = {1.f, .97f, .92f};
+  constexpr float sdr_fill = 1.f;
+  constexpr float hdr_fill = 2.f;
+  settings.ambient = hdr_fill;
+  settings.sdr_ambient_multiplier = sdr_fill / hdr_fill;
+}
 // Start from immutable configuration on every transition. Unknown/failure/reset
 // must never inherit the preceding mission's colour or directional intensity.
 inline sun::Settings

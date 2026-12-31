@@ -80,6 +80,13 @@ static class GraphicsPreferencesChecks
             File.WriteAllText(savedSettingsPath, withoutNightVisibility.ToJsonString());
             if (new SettingsManager(root, root).Current.NightVisibility != "off")
                 throw new Exception("Settings saved before Night Visibility must load as off.");
+            // #1287: Daytime Lighting defaults to off and persists.
+            if (choice.DaytimeLighting || new LauncherSettings().DaytimeLighting)
+                throw new Exception("Daytime Lighting must default to off.");
+            (choice with { DaytimeLighting = true }).ApplyTo(settings.Current);
+            settings.Save();
+            if (!GraphicsPreferences.From(new SettingsManager(root, root).Current).DaytimeLighting)
+                throw new Exception("Daytime Lighting did not persist.");
             var rejectedNightVisibility = false;
             try { (choice with { NightVisibility = "bright" }).Validate(); }
             catch (InvalidOperationException) { rejectedNightVisibility = true; }

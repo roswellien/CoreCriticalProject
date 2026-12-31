@@ -38,7 +38,8 @@ _PREVIEW_FIELDS = frozenset({"draw_distance", "fog_distance", "hud", "hud_text",
                              "world_rain", "supports_world_rain",
                              "canopy_drops", "supports_canopy_drops",
                              "performance_monitor", "supports_performance_monitor",
-                             "night_visibility", "supports_night_visibility"})
+                             "night_visibility", "supports_night_visibility",
+                             "daytime_lighting", "supports_daytime_lighting"})
 _BLAST_SHEET_FILES = (
     "dust_burst.mw3h",
     "fireball_dome.mw3h",
@@ -1067,6 +1068,8 @@ def _preview_choices(preview):
         "supports_performance_monitor": False,
         "night_visibility": "off",
         "supports_night_visibility": False,
+        "daytime_lighting": False,
+        "supports_daytime_lighting": False,
     }
     choices.update(preview)
     distance = choices["draw_distance"]
@@ -1092,7 +1095,7 @@ def _preview_choices(preview):
                   "replacement_headlights", "enhanced_explosions", "supports_enhanced_explosions",
                   "world_rain", "supports_world_rain", "canopy_drops", "supports_canopy_drops",
                   "performance_monitor", "supports_performance_monitor",
-                  "supports_night_visibility"):
+                  "supports_night_visibility", "daytime_lighting", "supports_daytime_lighting"):
         if type(choices[field]) is not bool:
             raise ValueError(f"Native preview {field} selection must be Boolean")
     if choices["headlights"] and not choices["dynamic_lighting"]:
@@ -1100,6 +1103,8 @@ def _preview_choices(preview):
     mech_normals = choices["mech_normal_maps"]
     if mech_normals is not None and mech_normals not in _PREVIEW_MECH_NORMAL_MAPS:
         raise ValueError("Native mech normal maps must be off, light, normal, strong or ultra")
+    if choices["daytime_lighting"] and not choices["dynamic_lighting"]:
+        raise ValueError("Native daytime lighting requires dynamic lighting")
     if choices["night_visibility"] not in _PREVIEW_NIGHT_VISIBILITY:
         raise ValueError("Native night visibility must be off, low, medium or high")
     missile_exhaust = choices["missile_exhaust"]
@@ -1635,6 +1640,13 @@ def plan_launch(request):
             skipped_features.append({
                 "feature": "night_visibility",
                 "reason": "The installed game version has no Night Visibility setting. Update the game.",
+            })
+        if preview["supports_daytime_lighting"]:
+            argv.extend(("--cc-daytime-lighting", "1" if preview["daytime_lighting"] else "0"))
+        elif preview["daytime_lighting"]:
+            skipped_features.append({
+                "feature": "daytime_lighting",
+                "reason": "The installed game version has no Daytime Lighting setting. Update the game.",
             })
     for asset in request["assets"]:
         argv.extend(("--assets", asset))

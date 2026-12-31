@@ -226,7 +226,7 @@ static class GraphicsSetupUiChecks
     private static void CheckOptionalEffectsUi(GraphicsPreferencesPanel panel, string root)
     {
         var supportedRoot = CreateEffectsRuntimeFixture(Path.Combine(root, "rt-supported"),
-            explosions: true, rain: true, canopy: true, nightVisibility: true);
+            explosions: true, rain: true, canopy: true, nightVisibility: true, daytimeLighting: true);
         var unsupportedRoot = CreateEffectsRuntimeFixture(Path.Combine(root, "rt-unsupported"),
             explosions: false, rain: false, canopy: false);
         var rainOnlyRoot = CreateEffectsRuntimeFixture(Path.Combine(root, "rt-rain-only"),
@@ -322,6 +322,33 @@ static class GraphicsSetupUiChecks
               GameSetupWindow.NightVisibilityReviewText("medium", false) == "Night Visibility: Saved (unavailable)" &&
               GameSetupWindow.NightVisibilityReviewText("off", false) == "Night Visibility: Off",
               "Unexpected Night Visibility review text.");
+
+        // #1287: Daytime Lighting defaults off, needs Dynamic Lighting and a runtime that has it,
+        // and keeps the player's choice whenever it is unavailable.
+        var dynamicLighting = (CheckBox)panel.FindName("ChkDynamicLighting");
+        var daytime = (CheckBox)panel.FindName("ChkDaytimeLighting");
+        var daytimeStatus = (TextBlock)panel.FindName("TxtDaytimeLightingStatus");
+        var dynamicLightingBefore = dynamicLighting.IsChecked;
+        dynamicLighting.IsChecked = true;
+        Check(daytime.IsEnabled && !panel.Read().DaytimeLighting && daytimeStatus.Visibility == Visibility.Collapsed,
+              "Daytime Lighting should be available and default off with Dynamic Lighting on.");
+        daytime.IsChecked = true;
+        Check(panel.Read().DaytimeLighting, "Daytime Lighting did not reach GraphicsPreferences.");
+        dynamicLighting.IsChecked = false;
+        Check(!daytime.IsEnabled && panel.Read().DaytimeLighting && daytimeStatus.Visibility == Visibility.Visible &&
+              daytimeStatus.Text.Contains("Night Visibility"),
+              "Turning Dynamic Lighting off lost the Daytime Lighting choice or did not explain it.");
+        dynamicLighting.IsChecked = true;
+        panel.SetRuntimeSupport(rainOnly);
+        Check(!daytime.IsEnabled && panel.Read().DaytimeLighting && daytimeStatus.Visibility == Visibility.Visible,
+              "An older runtime lost the Daytime Lighting choice or did not explain why it is unavailable.");
+        panel.SetRuntimeSupport(supported);
+        daytime.IsChecked = false;
+        dynamicLighting.IsChecked = dynamicLightingBefore;
+        Check(GameSetupWindow.DaytimeLightingReviewText(true, true) == "Daytime Lighting: On" &&
+              GameSetupWindow.DaytimeLightingReviewText(true, false) == "Daytime Lighting: Saved (unavailable)" &&
+              GameSetupWindow.DaytimeLightingReviewText(false, false) == "Daytime Lighting: Off",
+              "Unexpected Daytime Lighting review text.");
 
         // Review summary formatting: approved names, unsupported saved selections, and parent-masked drops.
         var allOn = new GraphicsPreferences(1920, 1080, "fullscreen_windowed", "fxaa", 16, 800,
@@ -445,7 +472,7 @@ static class GraphicsSetupUiChecks
     }
 
     private static string CreateEffectsRuntimeFixture(string runtimeRoot, bool explosions, bool rain, bool canopy,
-        bool nightVisibility = false)
+        bool nightVisibility = false, bool daytimeLighting = false)
     {
         Directory.CreateDirectory(Path.Combine(runtimeRoot, "bin"));
         File.Copy(Path.Combine(AppContext.BaseDirectory, "LauncherChecks.exe"),
@@ -514,6 +541,7 @@ static class GraphicsSetupUiChecks
         if (rain) capabilities["world-rain"] = new System.Text.Json.Nodes.JsonArray(1);
         if (canopy) capabilities["canopy-drops"] = new System.Text.Json.Nodes.JsonArray(1);
         if (nightVisibility) capabilities["night-visibility"] = new System.Text.Json.Nodes.JsonArray(1);
+        if (daytimeLighting) capabilities["daytime-lighting"] = new System.Text.Json.Nodes.JsonArray(1);
         var descriptor = new System.Text.Json.Nodes.JsonObject
         {
             ["schema_version"] = 2,
