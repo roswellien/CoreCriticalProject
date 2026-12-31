@@ -539,6 +539,18 @@ ContentInspectionResult inspect_stock_content(const std::string& root_dir) {
   return result;
 }
 
+bool has_map_files(const std::string& root_dir, const mech3::StockMpMap& map) {
+  constexpr ReaderStatus kThere = ReaderStatus::kPresentUnverified;
+  std::filesystem::path root, zbd, folder;
+  if (resolve_and_validate_root_dir(root_dir, &root) != kThere) return false;
+  if (find_direct_child_ci(root, "zbd", true, &zbd) != kThere) return false;
+  if (find_direct_child_ci(zbd, map.folder, true, &folder) != kThere) return false;
+  for (const char* file : {"gamez.zbd", "anim.zbd", "reader.zbd", map.reader_file}) {
+    if (find_direct_child_ci(folder, file, false, nullptr) != kThere) return false;
+  }
+  return true;
+}
+
 const char* reader_status_text(ReaderStatus status) {
   switch (status) {
     case ReaderStatus::kPresentUnverified:

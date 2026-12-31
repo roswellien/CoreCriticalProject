@@ -36,6 +36,7 @@
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
 #include "mech3/options.h"
+#include "mech3/shot_presentation.h"
 
 namespace zcls {
 
@@ -43,6 +44,37 @@ namespace {
 const char kFile[] = "C:\\zipper\\GameZMech3\\zClass\\Camera.c";
 SceneWalk g_walk;
 WorldRenderHooks g_hooks;
+struct ShotPresentationOffset {
+  bool active = false;
+  float delta[3] = {0.0f, 0.0f, 0.0f};
+};
+ShotPresentationOffset g_shot_offset;
+
+const float* offset_sphere_center(const float* native_center, float local_copy[3]) {
+  if (!g_shot_offset.active) return native_center;
+  local_copy[0] = native_center[0] + g_shot_offset.delta[0];
+  local_copy[1] = native_center[1] + g_shot_offset.delta[1];
+  local_copy[2] = native_center[2] + g_shot_offset.delta[2];
+  return local_copy;
+}
+
+class ShotOffsetScope {
+ public:
+  explicit ShotOffsetScope(const Node* node) : previous_(g_shot_offset) {
+    if (g_shot_offset.active || !node || !mech3::shot_presentation::has_observer()) return;
+    float offset[3] = {0.0f, 0.0f, 0.0f};
+    if (mech3::shot_presentation::resolve_render_offset(node, node->fixture_life, offset)) {
+      g_shot_offset.active = true;
+      std::memcpy(g_shot_offset.delta, offset, sizeof offset);
+    }
+  }
+  ~ShotOffsetScope() { g_shot_offset = previous_; }
+  ShotOffsetScope(const ShotOffsetScope&) = delete;
+  ShotOffsetScope& operator=(const ShotOffsetScope&) = delete;
+
+ private:
+  ShotPresentationOffset previous_;
+};
 // These render-scope and log-deduplication globals are game-thread state:
 // render_world is called by GameEngine::vcall and app_hud's zview_render;
 // FrameRenderer submission serializes the scene before RenderWorker::run.
@@ -326,7 +358,26 @@ void draw_model_of(Node* node, uint32_t mask) {
     std::memcpy(h + 8, &f, 4);
     std::memcpy(h + 0x24, &g_walk.morph_factor, 4);
   }
-  if (zmod::walk_state().draw) zmod::walk_state().draw(node, mask);
+  if (!zmod::walk_state().draw) return;
+  if (!g_shot_offset.active) {
+    zmod::walk_state().draw(node, mask);
+    return;
+  }
+  zmth::Mat34 translated;
+  zmth::push_copy(&translated);
+  auto& stack = zmth::matrix_stack();
+  if (!stack.overflow) {
+    if (stack.is_identity()) zmth::load_identity();
+    zmth::Mat34& top = stack.matrix();
+    top.m[9] += g_shot_offset.delta[0];
+    top.m[10] += g_shot_offset.delta[1];
+    top.m[11] += g_shot_offset.delta[2];
+    stack.is_identity() = 0;
+  }
+  struct PopGuard {
+    ~PopGuard() { zmth::pop(); }
+  } pop_guard;
+  zmod::walk_state().draw(node, mask);
 }
 
 void draw_children(Node* node, uint32_t mask) {
@@ -358,7 +409,9 @@ int32_t render_posed(Node* node, int32_t mode, float* slot, const float* rot, co
       if (node->flags() & kTreeValid) set_nu(node, 0x2c, nu(node, 0x2c) & ~1u);
       if (!g_walk.recompute) recomputed = 1, g_walk.recompute = 1;
     }
-    result = static_cast<int32_t>(zmod::cull_sphere(nf(node, 0x64), &mask, *nf(node, 0x70)));
+    float sphere_center_copy[3];
+    result = static_cast<int32_t>(
+        zmod::cull_sphere(offset_sphere_center(nf(node, 0x64), sphere_center_copy), &mask, *nf(node, 0x70)));
     if (node->raw[0x24] & 0x80) {
       if (result == 0x20) result = 0;
       mask &= ~0x20u;
@@ -422,7 +475,9 @@ int32_t render_object3d(Node* node, int32_t mode) {
       if (node->flags() & kTreeValid) set_nu(node, 0x2c, nu(node, 0x2c) & ~1u);
       if (!g_walk.recompute) recomputed = 1, g_walk.recompute = 1;
     }
-    result = static_cast<int32_t>(zmod::cull_sphere(nf(node, 0x64), &mask, *nf(node, 0x70)));
+    float cull_center_copy[3];
+    result = static_cast<int32_t>(
+        zmod::cull_sphere(offset_sphere_center(nf(node, 0x64), cull_center_copy), &mask, *nf(node, 0x70)));
     flags = node->flags();
     if (flags & 0x80) {
       if (result == 0x20) result = 0;
@@ -479,8 +534,10 @@ int32_t render_object3d(Node* node, int32_t mode) {
     }
     int32_t visible = 1;
     if (g_walk.hidden_surface && g_walk.ring > 0 && mode != 1 && !g_walk.overlay &&
-        (!node->model || static_cast<int32_t>(node->model->count(0x20)) <= 0))
-      visible = zmod::hidden_surface(nf(node, 0x64), *nf(node, 0x70));
+        (!node->model || static_cast<int32_t>(node->model->count(0x20)) <= 0)) {
+      float hidden_center_copy[3];
+      visible = zmod::hidden_surface(offset_sphere_center(nf(node, 0x64), hidden_center_copy), *nf(node, 0x70));
+    }
     if (visible) {
       node->set_flags(node->flags() | kDrawn);
       // Ours (#971): a pack's HD cockpit replaces the whole native cockpit
@@ -525,7 +582,9 @@ int32_t render_animate(Node* node, int32_t mode) {
       if (node->flags() & kTreeValid) set_nu(node, 0x2c, nu(node, 0x2c) & ~1u);
       if (!g_walk.recompute) recomputed = 1, g_walk.recompute = 1;
     }
-    result = static_cast<int32_t>(zmod::cull_sphere(nf(node, 0x64), &mask, *nf(node, 0x70)));
+    float sphere_center_copy[3];
+    result = static_cast<int32_t>(
+        zmod::cull_sphere(offset_sphere_center(nf(node, 0x64), sphere_center_copy), &mask, *nf(node, 0x70)));
     if (node->raw[0x24] & 0x80) {
       if (result == 0x20) result = 0;
       mask &= ~0x20u;
@@ -626,7 +685,9 @@ int32_t render_lod(Node* node, int32_t mode) {
   uint32_t mask = zmod::mask_top();
   int32_t result = 0;
   if (mask != 0 && mode > 1) {
-    result = static_cast<int32_t>(zmod::cull_sphere(nf(node, 0x64), &mask, *nf(node, 0x70)));
+    float lod_center_copy[3];
+    result = static_cast<int32_t>(
+        zmod::cull_sphere(offset_sphere_center(nf(node, 0x64), lod_center_copy), &mask, *nf(node, 0x70)));
     if (node->raw[0x24] & 0x80) {
       if (result == 0x20) result = 0;
       mask &= ~0x20u;
@@ -703,7 +764,9 @@ int32_t render_sequence(Node* node, int32_t mode) {
       set_nu(node, 0x2c, nu(node, 0x2c) & ~1u);
       if (!g_walk.recompute) recomputed = 1, g_walk.recompute = 1;
     }
-    result = static_cast<int32_t>(zmod::cull_sphere(nf(node, 0x64), &mask, *nf(node, 0x70)));
+    float sphere_center_copy[3];
+    result = static_cast<int32_t>(
+        zmod::cull_sphere(offset_sphere_center(nf(node, 0x64), sphere_center_copy), &mask, *nf(node, 0x70)));
     if (node->raw[0x24] & 0x80) {
       if (result == 0x20) result = 0;
       mask &= ~0x20u;
@@ -738,7 +801,9 @@ int32_t render_switch(Node* node, int32_t mode) {
       set_nu(node, 0x2c, nu(node, 0x2c) & ~1u);
       if (!g_walk.recompute) recomputed = 1, g_walk.recompute = 1;
     }
-    result = static_cast<int32_t>(zmod::cull_sphere(nf(node, 0x64), &mask, *nf(node, 0x70)));
+    float sphere_center_copy[3];
+    result = static_cast<int32_t>(
+        zmod::cull_sphere(offset_sphere_center(nf(node, 0x64), sphere_center_copy), &mask, *nf(node, 0x70)));
     if (node->raw[0x24] & 0x80) {
       if (result == 0x20) result = 0;
       mask &= ~0x20u;
@@ -1265,6 +1330,7 @@ static bool is_walk_sky_node(const Node* node) {
 void render_node(Node* node, int32_t siblings) {
   FixtureWalkScope fixture_scope(node);
   if (!zmod::zone_visible(node->raw[0x30])) return;
+  ShotOffsetScope shot_offset_scope(node);
   if ((nu(node, 0x2c) & 0x20) && g_walk.pre) g_walk.pre(node);
   const bool horizon = !zvid::draw_state().native_sky && is_walk_sky_node(node);
   const bool previous_sky = horizon && zvid::set_native_sky(true);

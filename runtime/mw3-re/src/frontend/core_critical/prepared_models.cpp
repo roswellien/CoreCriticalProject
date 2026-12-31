@@ -13,11 +13,14 @@
 #include "frontend/sdl/log.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <sstream>
 #include <string_view>
 
 namespace cc_mw3_re {
@@ -37,6 +40,124 @@ std::ifstream open(const std::string &path) {
         throw std::runtime_error("Cannot open prepared visual payload: " + path);
     return input;
 }
+
+std::pair<std::string, std::shared_ptr<std::istream>>
+read_bounded_mesh_payload(const std::string &path) {
+    constexpr std::uint64_t kMaxMeshBytes = 512ULL * 1024 * 1024;
+    auto input = open(path);
+    platform::integrity::Sha256 sha;
+    std::string bytes;
+    std::array<char, 64 * 1024> buffer{};
+    std::uint64_t total = 0;
+    while (input) {
+        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        const std::streamsize got = input.gcount();
+        if (got > 0) {
+            const auto chunk = static_cast<std::uint64_t>(got);
+            if (chunk > kMaxMeshBytes - total)
+                throw std::runtime_error("Prepared visuals: invalid payload size");
+            total += chunk;
+            sha.update(buffer.data(), static_cast<std::size_t>(got));
+            bytes.append(buffer.data(), static_cast<std::size_t>(got));
+        }
+    }
+    if (input.bad() || (!input.eof() && input.fail()))
+        throw std::runtime_error("Cannot read prepared visual payload: " + path);
+    return {sha.hex(), std::make_shared<std::istringstream>(std::move(bytes), std::ios::binary)};
+}
+
+bool validate_thor_lod_layout(const platform::prepared::Mesh &mesh, bool distance_lod) {
+    if (mesh.version != 6)
+        return false;
+    const auto &weapon_indices = distance_lod ? thor_socket::kFarWeaponBatchIndices
+                                              : thor_socket::kCloseWeaponBatchIndices;
+    const std::size_t required_count =
+        std::max({thor_socket::kForearmBatchIndex, weapon_indices[0], weapon_indices[1]}) + 1;
+    if (mesh.batches.size() < required_count)
+        return false;
+    for (std::size_t i = 0; i < mesh.batches.size(); ++i) {
+        const auto &batch = mesh.batches[i];
+        const bool is_bound_lhand =
+            i == thor_socket::kForearmBatchIndex || i == weapon_indices[0] || i == weapon_indices[1];
+        if (is_bound_lhand) {
+            if (batch.owner != "lhand" || batch.visibility != "lhand")
+                return false;
+        } else {
+            if (batch.owner == "lhand" || batch.visibility == "lhand")
+                return false;
+        }
+    }
+    if (mesh.batches[thor_socket::kForearmBatchIndex].vertices.empty())
+        return false;
+    return mesh.batches[weapon_indices[0]].vertices.size() == thor_socket::kWeaponBatchVertexCounts[0] &&
+           mesh.batches[weapon_indices[1]].vertices.size() == thor_socket::kWeaponBatchVertexCounts[1];
+}
+
+bool node_is_active_and_healthy(const Node *node) {
+    constexpr std::uint32_t kNodeActiveFlag = 4u;
+    if (!node || (node->flags() & kNodeActiveFlag) == 0 || !node->data)
+        return false;
+    const auto cls = node->cls();
+    if (cls != 5 && cls != 6)
+        return false;
+    if (std::strcmp(node->name(), "destroyed") == 0)
+        return false;
+    if (cls == 5) {
+        const auto *object = static_cast<const zcls::Object3d *>(node->data);
+        if ((object->get<std::uint32_t>(0) & 2u) != 0 && !(object->get<float>(4) > 0.f))
+            return false;
+    }
+    if (node->fixture_life != 0) {
+        const auto proof = zcls::fixture_source_proof(node->fixture_life);
+        if (!proof || !proof->active || proof->destroyed_path || proof->destroyed_branch)
+            return false;
+    }
+    return true;
+}
+
+bool has_active_ancestry_to_root(const Node *node, const Node *root) {
+    if (!node || !root)
+        return false;
+    const Node *current = node;
+    for (unsigned depth = 0; depth < 64; ++depth) {
+        if (!node_is_active_and_healthy(current))
+            return false;
+        if (current == root)
+            return true;
+        if (current->parent_count() != 1 || !current->parents || !current->parents[0] ||
+            current->parents[0]->source_asset != root->source_asset)
+            return false;
+        current = current->parents[0];
+    }
+    return false;
+}
+
+// Preserves caller floating-point control and sticky exception flags across
+// read-only observation paths that may touch broken live poses.
+struct ScopedFloatState {
+    std::fenv_t env{};
+    bool has_env{};
+#if defined(__SSE__) || defined(_M_X64)
+    unsigned mxcsr{};
+#endif
+
+    ScopedFloatState() noexcept : has_env(std::fegetenv(&env) == 0) {
+#if defined(__SSE__) || defined(_M_X64)
+        mxcsr = _mm_getcsr();
+#endif
+    }
+
+    ~ScopedFloatState() noexcept {
+        if (has_env)
+            std::fesetenv(&env);
+#if defined(__SSE__) || defined(_M_X64)
+        _mm_setcsr(mxcsr);
+#endif
+    }
+
+    ScopedFloatState(const ScopedFloatState &) = delete;
+    ScopedFloatState &operator=(const ScopedFloatState &) = delete;
+};
 
 using live_hierarchy::Hierarchy;
 using live_hierarchy::Poses;
@@ -424,10 +545,18 @@ void PreparedModels::select(const sdlfe::CoreCriticalAssets &options,
             models_.push_back(std::move(model));
             return;
         }
-        if (options.mech_headlights || mat != surface_materials.end())
-            model.mesh_sha256 = hash_payload(binding.mesh, source != nullptr);
+        const bool declared_thor_socket = options.thor_socket.has_value() && binding.chassis == "thor";
+        std::shared_ptr<std::istream> geometry;
+        if (declared_thor_socket && source == nullptr) {
+            auto [digest, stream] = read_bounded_mesh_payload(binding.mesh);
+            model.mesh_sha256 = std::move(digest);
+            geometry = std::move(stream);
+        } else {
+            if (declared_thor_socket || options.mech_headlights || mat != surface_materials.end())
+                model.mesh_sha256 = hash_payload(binding.mesh, source != nullptr);
+            geometry = open_payload(binding.mesh, source != nullptr);
+        }
         const auto &source_sha = model.mesh_sha256;
-        auto geometry = open_payload(binding.mesh, source != nullptr);
         auto &shared_textures = loaded_textures[{active_files.get(), binding.textures}];
         std::shared_ptr<std::istream> textures;
         if (!shared_textures)
@@ -552,6 +681,39 @@ void PreparedModels::select(const sdlfe::CoreCriticalAssets &options,
             throw std::runtime_error("Normal lighting requires --cc-model-normals");
         if (!has_explicit_models && options.normals.empty())
             MW3_LOG(I, "Pack visuals: no model normal maps; default uses model vertex normals\n");
+    }
+    thor_socket_.reset(); // checked again below, against the models now selected
+    if (options.thor_socket) {
+        const auto reject = [](const char *reason) {
+            MW3_LOG(W, "Prepared Thor socket rejected: %s\n", reason);
+        };
+        if (!thor_socket::is_valid(*options.thor_socket)) {
+            reject("invalid socket configuration");
+        } else {
+            const Model *close_thor = nullptr;
+            const Model *far_thor = nullptr;
+            for (const auto &model : models_) {
+                if (model.disabled)
+                    continue;
+                if (model.source_asset == "mech_thor.flt")
+                    close_thor = &model;
+                else if (model.source_asset == "mech_thor_1.flt")
+                    far_thor = &model;
+            }
+            if (!close_thor || !far_thor) {
+                reject("requires both Thor LOD 0 and LOD 1");
+            } else if (close_thor->mesh.version != 6 || far_thor->mesh.version != 6) {
+                reject("requires BWMESH6 for both Thor LODs");
+            } else if (close_thor->mesh_sha256 != options.thor_socket->sha256_lod0 ||
+                       far_thor->mesh_sha256 != options.thor_socket->sha256_lod1) {
+                reject("mesh SHA-256 mismatch");
+            } else if (!validate_thor_lod_layout(close_thor->mesh, false) ||
+                       !validate_thor_lod_layout(far_thor->mesh, true)) {
+                reject("unexpected Thor lhand batch layout");
+            } else {
+                thor_socket_ = *options.thor_socket;
+            }
+        }
     }
 }
 
@@ -1091,43 +1253,60 @@ std::string_view PreparedModels::headlight_mesh_identity(const std::string &sour
     return {};
 }
 
-std::optional<Matrix> PreparedModels::batch_headlight_socket(const platform::ModelDrawContext &context, std::size_t batch_index, std::vector<std::uintptr_t> *ancestry) const {
-    if (ancestry) ancestry->clear();
+std::optional<Matrix>
+PreparedModels::batch_socket_lookup(const platform::ModelDrawContext &context,
+                                    std::size_t batch_index,
+                                    BatchSocketFailurePolicy failure_policy,
+                                    std::vector<std::uintptr_t> *ancestry) const {
+    if (ancestry)
+        ancestry->clear();
     const auto *node = static_cast<const Node *>(context.node);
-    if (!node || !node->source_asset || !context.model_to_world || !context.ordinary || context.morphing || context.overlay || context.opacity != 1) {
+    if (!node || !node->source_asset || !context.model_to_world || !context.ordinary ||
+        context.morphing || context.overlay || context.opacity != 1) {
         return std::nullopt;
     }
 
     const auto *root = source_root(node);
-    if (!root) return std::nullopt;
+    if (!root)
+        return std::nullopt;
     const auto *selected = model_for_asset(node->source_asset->name);
-    if (!selected || selected->source_asset != node->source_asset->name || selected->mesh.version == 4 || batch_index >= selected->mesh.batches.size()) {
+    if (!selected || selected->source_asset != node->source_asset->name ||
+        selected->mesh.version == 4 || batch_index >= selected->mesh.batches.size()) {
         return std::nullopt;
     }
 
     try {
         const auto live = live_hierarchy::build(root);
         const auto node_pose = live.nodes.find(node);
-        if (node_pose == live.nodes.end()) return std::nullopt;
-        if (mw34::sun::is_flattened(node_pose->second)) return std::nullopt; // As in original_headlight_socket.
+        if (node_pose == live.nodes.end())
+            return std::nullopt;
+        if (mw34::sun::is_flattened(node_pose->second))
+            return std::nullopt; // As in original_headlight_socket.
         const auto &batch = selected->mesh.batches[batch_index];
-        if (!batch_frames_present(batch, live.poses)) return std::nullopt;
+        if (!batch_frames_present(batch, live.poses))
+            return std::nullopt;
 
-        const auto receiver = live.targets.find(batch.visibility.empty() ? batch.owner : batch.visibility);
-        if (receiver == live.targets.end()) return std::nullopt;
+        const auto receiver =
+            live.targets.find(batch.visibility.empty() ? batch.owner : batch.visibility);
+        if (receiver == live.targets.end())
+            return std::nullopt;
         const Node *current = receiver->second;
         std::vector<std::uintptr_t> chain;
         while (current && chain.size() < 64) {
             chain.push_back(reinterpret_cast<std::uintptr_t>(current));
-            if (current == root) break;
-            if (current->parent_count() != 1 || !current->parents || !current->parents[0] || current->parents[0]->source_asset != root->source_asset) {
+            if (current == root)
+                break;
+            if (current->parent_count() != 1 || !current->parents || !current->parents[0] ||
+                current->parents[0]->source_asset != root->source_asset) {
                 return std::nullopt;
             }
             current = current->parents[0];
         }
-        if (!current || current != root) return std::nullopt;
+        if (!current || current != root)
+            return std::nullopt;
 
-        const auto root_world = math::product(from_native(context.model_to_world), math::inverse(node_pose->second));
+        const auto root_world =
+            math::product(from_native(context.model_to_world), math::inverse(node_pose->second));
         auto world = placed(root_world, live.poses, batch);
         if (selected->mesh.guard_fit && batch.guard_side) {
             const auto side = batch.guard_side - 1;
@@ -1135,13 +1314,97 @@ std::optional<Matrix> PreparedModels::batch_headlight_socket(const platform::Mod
             const auto weights = orion_guard_weights(live, fit);
             shift_orion_guard(world, fit.shifts[side], weights[side]);
         }
-        if (ancestry) *ancestry = std::move(chain);
+        if (ancestry)
+            *ancestry = std::move(chain);
         return world;
     } catch (const std::exception &error) {
-        if (selected->pack.empty()) throw;
+        if (failure_policy == BatchSocketFailurePolicy::ReadOnly) {
+            if (ancestry)
+                ancestry->clear();
+            return std::nullopt;
+        }
+        if (selected->pack.empty())
+            throw;
         disable_pack_model(*selected, error);
+        if (ancestry)
+            ancestry->clear();
         return std::nullopt;
+    } catch (...) {
+        if (failure_policy == BatchSocketFailurePolicy::ReadOnly) {
+            if (ancestry)
+                ancestry->clear();
+            return std::nullopt;
+        }
+        throw;
     }
+}
+
+std::optional<Matrix>
+PreparedModels::batch_headlight_socket(const platform::ModelDrawContext &context,
+                                       std::size_t batch_index,
+                                       std::vector<std::uintptr_t> *ancestry) const {
+    return batch_socket_lookup(context, batch_index, BatchSocketFailurePolicy::OrdinaryHeadlight,
+                               ancestry);
+}
+
+std::optional<std::array<float, 3>>
+PreparedModels::thor_muzzle(const platform::ModelDrawContext &context) const {
+    if (!thor_socket_)
+        return std::nullopt;
+    ScopedFloatState float_state;
+    const auto *node = static_cast<const Node *>(context.node);
+    if (!node || !node->source_asset || !context.model_to_world || !context.ordinary ||
+        context.morphing || context.overlay || context.opacity != 1.f)
+        return std::nullopt;
+    const bool is_close_thor = node->source_asset->name == "mech_thor.flt";
+    const bool is_far_thor = node->source_asset->name == "mech_thor_1.flt";
+    if (!is_close_thor && !is_far_thor)
+        return std::nullopt;
+    if (!node->model || node->source_model_vertices == 0 ||
+        node->model->count(0x14) != node->source_model_vertices)
+        return std::nullopt;
+    for (int i = 0; i < 12; ++i)
+        if (!std::isfinite(context.model_to_world[i]))
+            return std::nullopt;
+
+    const Model *selected = model_for_asset(node->source_asset->name);
+    if (!selected || selected->disabled || selected->source_asset != node->source_asset->name ||
+        selected->mesh.version != 6)
+        return std::nullopt;
+    const std::string &expected_sha =
+        is_far_thor ? thor_socket_->sha256_lod1 : thor_socket_->sha256_lod0;
+    if (selected->mesh_sha256 != expected_sha)
+        return std::nullopt;
+
+    const auto *root = source_root(node);
+    if (!root || source_node_name(node, root) != "lhand" ||
+        !has_active_ancestry_to_root(node, root))
+        return std::nullopt;
+
+    const auto &weapon_indices =
+        is_far_thor ? thor_socket::kFarWeaponBatchIndices : thor_socket::kCloseWeaponBatchIndices;
+    std::vector<std::uintptr_t> ancestry;
+    const auto socket_world = batch_socket_lookup(
+        context, weapon_indices[0], BatchSocketFailurePolicy::ReadOnly, &ancestry);
+    if (!socket_world || ancestry.empty() ||
+        ancestry.front() != reinterpret_cast<std::uintptr_t>(node) ||
+        ancestry.back() != reinterpret_cast<std::uintptr_t>(root))
+        return std::nullopt;
+    for (const std::uintptr_t address : ancestry) {
+        if (!node_is_active_and_healthy(reinterpret_cast<const Node *>(address)))
+            return std::nullopt;
+    }
+
+    const auto &local = thor_socket_->local_offset;
+    const auto world = math::point(*socket_world, {static_cast<double>(local[0]),
+                                                   static_cast<double>(local[1]),
+                                                   static_cast<double>(local[2])});
+    const std::array<float, 3> result{static_cast<float>(world[0]), static_cast<float>(world[1]),
+                                      static_cast<float>(world[2])};
+    for (const float coordinate : result)
+        if (!std::isfinite(coordinate))
+            return std::nullopt;
+    return result;
 }
 
 } // namespace cc_mw3_re

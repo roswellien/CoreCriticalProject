@@ -9,6 +9,7 @@
 #include "gamez/znetwork/dedicated_loadout.h"
 #include "gamez/znetwork/dedicated_rules.h"
 #include "server/lobby_start.h"
+#include "server/map_rotation.h"
 #include "server/round_host.h"
 
 namespace mw3server {
@@ -30,11 +31,12 @@ struct ServerSettings {
   LoadPatience load_patience;
   znet::DedicatedRules rules;
   znet::DedicatedMechRules mech_rules;
+  RotationSettings rotation;
 
   // What was named and not left at its default.
   bool has_address = false;
   bool has_max_players = false;
-  bool has_round_settings = false;  // anything in [start], [rules] or [mechs]
+  bool has_round_settings = false;  // anything in [start], [rules], [mechs] or [maps]
 };
 
 // Reads a settings file's text. What it does not name keeps its value. Anything
