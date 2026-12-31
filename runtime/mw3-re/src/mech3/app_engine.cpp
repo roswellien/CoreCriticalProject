@@ -1208,9 +1208,7 @@ void GameEngine::step_sync() { sync_frame_step(ztimer::state().dt, ztimer::state
 void GameEngine::hud_step(float dt) { program_hud_step(dt); }
 void GameEngine::view_settle() { program_view_settle(); }
 void GameEngine::aim_preview() { program_aim_preview(); }
-void GameEngine::aim_step() { program_aim_step(); }
 void GameEngine::aim_preview_end() { program_aim_preview_end(); }
-void GameEngine::aim_preview_blend(float alpha) { program_aim_preview_blend(alpha); }
 void GameEngine::hud_draw() {
   mods_edit_frame();  // ours: MODS's EDIT opens the editor on the mission's first frame
   editor_frame();

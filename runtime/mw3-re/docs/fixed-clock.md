@@ -125,27 +125,16 @@ off.
   places it (`preview_pointer`, the axes' value as `read_axes` takes it), only the sprite and its zoom window,
   nothing aimed (`HudReticle::preview_at`); after the drawing it goes back (`preview_end`). The aim and the lock
   stay the step's.
-- Modes 0 and 3 (the mouse's rates turn the torso) with PRECISE MOUSE: the torso's yaw and pitch the next step
-  reaches (`preview_turn`, `Torso::preview_angles`: the mouse's motion x `kMouseYaw` / `kMousePitch`, the slow
-  factor, the def's limits at +0x174..+0x17c; the torso's `max_yaw` ends each update as the free look's limit).
-  The torso is drawn at the last step's angles plus that, not between the last two steps: its node (rot x the turn
-  x the rest, 0x004659c0) and the cockpit camera (the mech's orientation x the turn, its place swung round the
-  torso's with it, 0x00421e40) are turned from the blended angles to the previewed ones (`program_aim_preview`;
-  `program_aim_step` keeps the torso's angles after each step), held by the blend (`blend_hold`, `blend_held`)
-  and put back with it. Drawing at the step's angles plus the motion keeps it continuous across a step: the step
-  lands where the last drawing showed it. With the eased mouse, a stick or a held twist key the torso eases, and
-  the blend draws that smooth; the free look (mode 1) is not previewed.
-- The mech's own state can keep the next step from taking the motion; previewed then, the view would turn between
-  steps and snap back at each one (#1265). So neither the pointer nor the torso is previewed while the mech is shut
-  down, shutting down or dead (`Mech::reads_aim_input`), nor the torso while the mech falls, lies down or gets up
-  (`Mech::takes_torso_input`).
+- Modes 0, 1 and 3 (the mouse turns the torso or the free look) are not previewed: the torso eases and the camera
+  follows it, and the blend draws both smooth. Until 1.0.76 PRECISE MOUSE drew the torso and the camera turned by the
+  motion at once; the step's camera follows slowly, so the view changed speed at every step.
+- While the mech is shut down, shutting down or dead (`Mech::reads_aim_input`) the next step leaves the pointer where
+  it is; drawn then, it would move between steps and snap back at each one (#1265). So it is not previewed.
 - `--no-aim-preview` draws without it.
 
 Checked: `sdl_program_aim_preview_never_changes_the_step` (`--step-state`'s mouse moves the pointer, then the torso
-in mode 0, 1,242 drawings previewed: the same state after 600 steps on and off, at 7 and 17 ms frames). Shots at
-`--blend-at 1`: the torso's previewed yaw equals the next step's to 5 digits; a previewed frame is within 2 px of
-the next step's (17 px a step), the cockpit with it; the reticle in mode 2 is drawn at the next step's place. The
-same-state digest now has the torso's yaw and pitch and the pointer's place.
+in mode 0: the same state after 600 steps on and off, at 7 and 17 ms frames). The reticle in mode 2 is drawn at the
+next step's place. The same-state digest has the torso's yaw and pitch and the reticle's place.
 
 ## The AI (BT-51)
 

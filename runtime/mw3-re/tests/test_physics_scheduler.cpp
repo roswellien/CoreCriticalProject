@@ -44,7 +44,6 @@ struct StepRecorder : mech3::Engine {
   void spectator_camera() override { calls.push_back("spectator"); }
   void arena_tick() override { calls.push_back("arena"); }
   void hud_step() override { calls.push_back("hud"); }
-  void aim_step() override { calls.push_back("aim"); }
 };
 
 // fclock's step hooks are plain functions, so they reach the recorder this way.
@@ -106,7 +105,7 @@ TEST(physics_scheduler_clock_step_calls_keep_their_order) {
   const std::vector<std::string> one_step = {"step begins", "input",      "lists",
                                              "sensors",     "missions",   "pilot",
                                              "camera",      "spectator",  "arena",
-                                             "hud",         "after step", "aim",
+                                             "hud",         "after step",
                                              "step ends"};
   fixture.draw_frame_after(34);
   EXPECT(calls == one_step);
