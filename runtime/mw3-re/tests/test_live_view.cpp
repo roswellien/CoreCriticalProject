@@ -187,7 +187,7 @@ TEST(live_view_next_look_is_the_steps_own_result) {
         player.controls.twist = 0.3f, player.controls.pitch = -0.2f;
         player.controls.axis_30 = 0.1f, player.controls.axis_2c = 0.05f;
         for (int n = 1; n <= 2; ++n) {
-            const mech3::LookStep next = 
+            const mech3::LookStep next =
                 mech3::next_look(player.state(), c.targets, c.ease, mech3::MouseTurn{}, kStep);
             player.step(c.targets, c.ease);
             const mech3::Torso &t = player.torso;
