@@ -35,8 +35,11 @@ aliases, and `.mw3pack` paths (or disguised suffixes) outside `/packs/` on the
 protected host are denied `404` with `Cache-Control: no-store` before any
 backend request.
 
-- **Historical URLs preserved:** the 38 existing immutable release archives are
-  pinned in `approved-packs.json` so historical URLs continue working.
+- **Reviewed historical identities:** historical immutable release archives
+  remain pinned in approved-packs.json. The retention gate preserves objects
+  still referenced by current or valid signed catalogs; superseded objects may
+  be archived to HEL and retired after verification. Do not remove or
+  regenerate reviewed pins automatically.
 - **Independent reviewed admission:** adding any future archive requires a
   reviewed code change updating `approved-packs.json` before delivery. Do
   **not** generate or auto-import `approved-packs.json` from the live R2 bucket.
@@ -78,11 +81,12 @@ authoring baseline.
   completion and abort-on-failure, stream-verifies the remote `GET` body against
   the pin, and only then prepends the fixed approved row onto
   `packs/2026-10-21-r1` and `packs/2026-10-21-r2` (`index.html`, `packs.json`,
-  `SHA256SUMS.txt`) using `IfMatch` ETags while preserving old rows and
-  unrelated data.
+  `SHA256SUMS.txt`) using IfMatch ETags while preserving unrelated data. This upload-time stage
+  must not decide which signed generation is current; finalize latest-only
+  rows after successful signed catalog promotion with the retention gate below.
 - **Signed catalog deploy gate:** `wrangler.json` configures
-  `"build": { "command": "python mech_release.py" }` so every Wrangler dry run
-  and deploy fails closed if `assets/channels/playtest/catalog.json` drifts from
+  `python mech_release.py && python validate_asset_promotion.py` as its build
+  command so every Wrangler dry run and deploy fails closed if `assets/channels/playtest/catalog.json` drifts from
   the pinned `com.mw3remaster.mw5-mechs` 1.5.6 entry, has duplicate/case-aliased
   JSON keys, or lets another entry reuse the official archive namespace.
 - **Prohibited practices:** Do **not** perform ad hoc raw uploads to R2
@@ -92,7 +96,7 @@ authoring baseline.
   files without ETag preconditions, and do **not** deploy prior `wrangler.json`
   configs or unguarded deployments that omit `approved-packs.json`,
   `run_worker_first: true`, the `playtest.corecritical.dev/*` route, or the
-  `python mech_release.py` build hook. Keep all private assets and staged
+  dual catalog validation build hook. Keep all private assets and staged
   catalogs outside Git.
 
 ## Publish
@@ -102,7 +106,11 @@ maintainer's authenticated Wrangler session and a private staging folder
 outside Git.
 
 1. **Stage.** Make a folder outside Git with `worker.mjs`,
-   `approved-packs.json`, `mech_release.py`, this `wrangler.json` (add the
+   `approved-packs.json`, `mech_release.py`, `validate_asset_promotion.py`,
+   `release_retention.py`, `reconcile_playtest.py`, `retention_listings.py`,
+   `retention_storage.py`, exact repository `tools/github/verify_discord_release_catalog.ps1`
+   and `tools/mw3-remaster-launcher/update-trust.json` copied beside the scripts,
+   and this `wrangler.json` (add the
    account's `account_id`, keeping `routes`, `run_worker_first: true`, and the
    `build.command` hook intact), and `assets/` holding the current live
    `assets/_headers` and `assets/channels/playtest/catalog.json`. Check that the
@@ -139,7 +147,7 @@ outside Git.
    is except `archive.url`, which changes host to
    `core-critical-asset-catalog.jcblackwell84.workers.dev`. Keep the same path,
    so the filename, byte count and SHA-256 stay the same. Use a new, higher
-   `sequence`, a fresh `issued_utc` and an `expires_utc` no more than 31 days
+   `sequence`, a fresh `issued_utc` and an `expires_utc` no more than seven days
    later, and sign with the installed trusted key. Verify the signature against
    the shipped `update-trust.json`. Run the launcher acceptance probe against
    the released launcher, the same way the 1.3.0 environment pack staging did:
@@ -147,9 +155,105 @@ outside Git.
 
 5. **Promote the catalog.** Put the signed file at
    `assets/channels/playtest/catalog.json` in the staging folder, run the dry
-   run again, then deploy. Read the live catalog back and compare its SHA-256.
+   run again, then deploy. The build command verifies both signatures against
+   the shipped trust, compares the actual live sequence and enforces seven days
+   for a newly issued catalog. A byte-identical still-valid legacy envelope is
+   allowed until its original expiry. Read the live catalog back and compare
+   its SHA-256. Before any quiet week crosses the expiry, the maintainer must
+   refresh the unchanged entries using the existing approved signing and
+   deployment workflow (start at least 48 hours before expiry). Use the next
+   higher sequence and identical archive hashes/URLs. An hourly retention
+   warning at 48 hours is a backstop, not automatic signing. Downloads started
+   near expiry may need a fresh catalog before installation; do not revoke an
+   already signed catalog or remove its referenced archives early.
 
 6. **Roll back** with `npx wrangler@4.151.0 rollback <previous-version-id>` if
    any check fails. Archives are immutable: never overwrite an existing R2 key
    with different bytes. A new pack version always gets a new `packs/<release>/`
    folder.
+## Playtest retention
+
+After a successful signed catalog promotion, run the common maintainer
+reconciliation described in [the release process](../../docs/launcher-and-website-release.md#post-promotion-playtest-storage-retention).
+The command is read-only by default:
+
+    python tools/asset-catalog-service/reconcile_playtest.py --config <private-config.json>
+
+The configuration is private publication evidence, outside the checkout. It
+must contain schema_version 1, the exact authorized R2 S3 HTTPS account endpoint,
+routes (verified public URL to exact R2 object-key mapping from publication
+receipts/Worker configuration), artifacts (verified publication receipts for
+manual installer/update and optional pack rows), archive_host (existing SSH
+alias), asset_archive_root and release_archive_root (distinct existing absolute
+private mode-0700 directories), and
+all_publishers_coordinated (false until every writer participates in the
+shared lock), and signed_history_complete (false until the maintainer has
+verified that the sequence-addressed catalog archive contains every previously
+issued envelope that could still be valid, including both update routes and the
+static asset Worker catalog). A missing archival object is not proof that an
+envelope was never published. Recover and verify missing signed envelopes from
+authorized publication receipts or staged releases before enabling this flag;
+if recovery is impossible, keep apply disabled until the original maximum
+validity window passes with no unarchived publication. No credential belongs
+in this file. Each artifact receipt is
+an object with key, bytes, sha256, etag (unquoted), modified (timestamp),
+family (["pack", canonical_pack_id] or ["release", product, os, architecture]),
+version (numeric three-part version, optionally -preview), role (pack,
+metadata, payload, installer, manual, instructions, checksums), and sequence
+(positive verified promotion sequence). Optional rollback_keys are explicit
+additional exact keys. asset_archive_indexes and release_archive_indexes are
+lists of root-relative historical HEL archive receipt files; exact original
+key, size, ETag, expected SHA and verified destination readback are required
+before adopting an existing archive copy. canonical_pack_keys selects the
+exact reviewed current encoding for a manually promoted pack when more than
+one approved key shares its newest version; defer ambiguous candidates rather
+than guessing.
+
+Both signed launcher routes and the signed asset catalog must be verified
+against the shipped trust keys. An absent separate native route is **not**
+retirement proof by itself. If the maintainer has verified the shipped current
+launcher package uses the bundled runtime with no separate route, its reviewed
+bundled_native_receipt may record catalog_sequence, launcher_payload_sha256,
+verified_packaged_online_updates (the exact verified installed configuration),
+and packaged_config_verified true. The receipt must match the current signed
+launcher payload and sequence, and the installed configuration must omit
+mw3_re_catalog_url. Every archived signed catalog must still be checked.
+
+Use the maintainer's authenticated boto3-compatible client (standard credential
+provider; dependency supplied by maintainer). For actual served listing readback,
+provide a separately authorized Cloudflare Access service credential in process
+as CORECRITICAL_PLAYTEST_ACCESS_CLIENT_ID and
+CORECRITICAL_PLAYTEST_ACCESS_CLIENT_SECRET. Do not use the playtester-management
+API token for R2 or site authentication. Without authorized readback, pruning
+defers.
+
+After approval of guarded live operation, wrap the complete maintainer
+publication command (including recording exact newly promoted receipts into
+the private configuration):
+
+    python tools/asset-catalog-service/reconcile_playtest.py --config <private-config.json> --apply --publish-command <publisher-executable> <args>
+
+The driver automatically reconciles after the command succeeds. It performs a
+scoped conditional create/write/delete scratch probe, acquires the shared
+publication lock, cryptographically verifies and conditionally archives the
+exact current signed envelopes under their sequence-addressed R2 history keys,
+runs the selected publisher without shell evaluation, archives the promoted
+signed envelopes, then re-reads evidence, reconciles the six protected listing objects with IfMatch
+and exact readback, archives all superseded asset and release bytes to their separate HEL roots, verifies served
+listings and exact still-eligible objects under the lock, and conditionally
+deletes only those objects. A separate invocation with --apply and no publish
+command retries a deferred cleanup. Never pass --apply when the publisher
+coordination flag is unverified, or the endpoint's conditional operations are
+unsupported or signed catalog history coverage is not established. Do not
+replace it with a prefix/age lifecycle rule, manually
+delete a lock held by another writer, or ignore a partial write/rollback
+error. A stale lock must be investigated by the maintainer; no automatic steal.
+
+A dry-run or branch test is not evidence that live deletion has been enabled.
+The initial apply requires the owner's explicit rollout approval; if HEL,
+signed catalog, listing, credential or lock verification fails, retain the R2
+source and record the deferred reason. The hourly retention check remains a
+retry/backstop until the post-promotion hook has been verified. Test with the
+synthetic client and archive fixtures:
+
+    python -m unittest tools/asset-catalog-service/test_mech_release.py tools/asset-catalog-service/test_release_retention.py

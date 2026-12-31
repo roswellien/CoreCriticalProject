@@ -187,7 +187,8 @@ TEST(live_view_next_look_is_the_steps_own_result) {
         player.controls.twist = 0.3f, player.controls.pitch = -0.2f;
         player.controls.axis_30 = 0.1f, player.controls.axis_2c = 0.05f;
         for (int n = 1; n <= 2; ++n) {
-            const mech3::LookStep next = mech3::next_look(player.state(), c.targets, c.ease, kStep);
+            const mech3::LookStep next = 
+                mech3::next_look(player.state(), c.targets, c.ease, mech3::MouseTurn{}, kStep);
             player.step(c.targets, c.ease);
             const mech3::Torso &t = player.torso;
             const bool same_angles = same_bits(next.angles.yaw, t.yaw) &&
@@ -372,29 +373,90 @@ TEST(live_view_ease_follows_the_options_view_and_keys) {
     zfix::options().fixed = true;
     zfix::options().precise_mouse = false;
     zfix::options().mouse_vector = false;
-    mech3::LookEase ease = mech3::controls_look_ease(0, false, false);
+    mech3::LookEase ease = mech3::controls_look_ease(0, false, false, false);
     EXPECT(!ease.is_pitch_straight && !ease.is_twist_straight && !ease.is_look_straight &&
            !ease.is_vector);
 
     zfix::options().mouse_vector = true;
-    EXPECT(mech3::controls_look_ease(0, false, false).is_vector);
-    EXPECT(!mech3::controls_look_ease(0, true, false).is_vector);
+    EXPECT(mech3::controls_look_ease(0, false, false, false).is_vector);
+    EXPECT(!mech3::controls_look_ease(0, true, false, false).is_vector);
 
     zfix::options().precise_mouse = true;
     for (const int32_t view : {0, 1, 3}) {
-        ease = mech3::controls_look_ease(view, false, false);
-        EXPECT(ease.is_pitch_straight && ease.is_twist_straight && ease.is_look_straight &&
-               !ease.is_vector);
+        // The torso keeps its weight; only with TORSO AUTO RETURN does it take the mouse's places.
+        ease = mech3::controls_look_ease(view, false, false, view != 1);
+        EXPECT(!ease.is_pitch_straight && !ease.is_twist_straight && ease.is_look_straight &&
+               !ease.is_vector && ease.is_turned_by_mouse == (view != 1));
     }
-    ease = mech3::controls_look_ease(0, false, true);
+    ease = mech3::controls_look_ease(0, false, true, false);
     EXPECT(ease.is_pitch_straight && !ease.is_twist_straight && ease.is_look_straight);
-    EXPECT(!mech3::controls_look_ease(2, false, false).is_twist_straight);
+    EXPECT(!mech3::controls_look_ease(2, false, false, false).is_twist_straight);
 
     axes[2].source = 2; // the pitch on a stick
-    ease = mech3::controls_look_ease(0, false, false);
+    ease = mech3::controls_look_ease(0, false, false, false);
     EXPECT(!ease.is_pitch_straight && !ease.is_twist_straight && !ease.is_vector);
     axes[1].source = kept_yaw_source, axes[2].source = kept_pitch_source;
     zfix::options() = kept;
+}
+
+// With PRECISE MOUSE the torso owes the hand's turn and makes it with the
+// original's easing. A drawn frame has to foresee that turn exactly, or the
+// picture jumps when the step comes. Played through the player's own controls.
+TEST(live_view_foresees_the_turn_the_torso_owes_the_mouse) {
+    const zfix::Options kept_options = zfix::options();
+    const mech3::ControlsCalls kept_calls = mech3::controls_calls();
+    const mech3::AxisTable kept_axes = mech3::axis_table();
+    zfix::options().fixed = zfix::options().precise_mouse = true;
+    mech3::axis_table().axes[1] = {9, 1.0f, 0, 0}, mech3::axis_table().axes[2] = {10, 1.0f, 0, 0};
+    constexpr int kTwistLeftKey = 8;
+    static bool is_twist_key_held;
+    static zin::MouseInfo motion;
+    mech3::controls_calls().command = [](int command) {
+        return is_twist_key_held && command == kTwistLeftKey ? 2u : 0u;
+    };
+    mech3::controls_calls().joy_present = [] { return false; };
+    mech3::controls_calls().mouse_info = [] { return static_cast<const void *>(&motion); };
+
+    PlayerTorso player;
+    mech3::PlayerControls controls;
+    controls.owner = &player.mech;
+    player.mech.controls = &controls;
+    mech3::Torso &torso = player.torso;
+    float furthest_yaw = 0.0f;
+    bool has_foreseen_all = true;
+    for (int step = 0; step < 240; ++step) {
+        const bool is_stroke = step % 40 < 12;
+        const float direction = step < 120 ? -1.0f : 1.0f;
+        motion = zin::MouseInfo{};
+        motion.fdx = is_stroke ? direction * 0.12f * static_cast<float>(1 + step % 3) : 0.0f;
+        motion.fdy = is_stroke ? 0.05f : 0.0f;
+        is_twist_key_held = step >= 60 && step < 70;
+        g_zoomed_in = step >= 85 && step < 95;
+        // Strokes cut short by the free look (1) and the pointer (2).
+        controls.view = step >= 128 && step < 140 ? 1 : step >= 168 && step < 180 ? 2 : 0;
+        if (step == 215 || step == 230)
+            torso.centring = 1; // CENTER TORSO, the first with a turn still owed
+        const mech3::LookState state = mech3::newest_look(player.mech);
+        const mech3::LookStep next = mech3::look_after_motion(player.mech, state, motion);
+        controls.update(kStep);
+        torso.set_twist(controls.twist, controls.axis_30);
+        torso.set_pitch(controls.pitch, controls.axis_2c);
+        torso.update(kStep);
+        const bool is_foreseen = same_bits(next.angles.yaw, torso.yaw) &&
+                                 same_bits(next.angles.pitch, torso.pitch) &&
+                                 same_bits(next.angles.look_yaw, torso.look_yaw_angle) &&
+                                 same_bits(next.angles.look_pitch, torso.look_pitch_angle);
+        if (!is_foreseen)
+            std::printf("  step %d: yaw %g foreseen %g\n", step, torso.yaw, next.angles.yaw);
+        has_foreseen_all = has_foreseen_all && is_foreseen;
+        furthest_yaw = std::fmax(furthest_yaw, std::fabs(torso.yaw));
+    }
+    EXPECT(has_foreseen_all);
+    EXPECT(furthest_yaw > 0.3f); // the strokes did turn it
+    g_zoomed_in = false;
+    mech3::axis_table() = kept_axes;
+    mech3::controls_calls() = kept_calls;
+    zfix::options() = kept_options;
 }
 
 TEST(live_view_is_on_by_default) { EXPECT(mech3::live_view_enabled()); }

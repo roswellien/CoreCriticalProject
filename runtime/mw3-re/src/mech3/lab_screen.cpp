@@ -2,6 +2,7 @@
 // its own controls, the page and slot switches. Original file unknown
 // (0x00448830..0x004561ff, between mech_data.cpp and mech_map.cpp).
 #include "mech3/lab_screen.h"
+#include "mech3/dedicated_mech_lab.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,6 +10,7 @@
 #include <iterator>
 #include <string>
 
+#include "gamez/znetwork/znet_session.h"
 #include "gamez/zreader/zreader.h"
 #include "gamez/zinput/zinput.h"
 #include "gamez/zutil/zfix.h"
@@ -32,6 +34,13 @@ int32_t g_none = -1;  // the tabs' and mech buttons' id until bound
 
 // Mech3.exe 1.2 @ 0x00484670: a mech's name from Mech3Msg.dll, "notmech"
 // out of range; CString::Format's "%s" gives "(null)" for none.
+// Ours (#1151): a dedicated server can allow only some of the variants.
+bool is_offered_by_server(Engine& e, Handle config) {
+  if (!dedicated_lab_is_open()) return true;
+  const Config* variant = e.lab_config_of(config);
+  return variant && dedicated_lab_offers(*variant);
+}
+
 std::string display_name(Engine& e, int32_t mech) {
   if (const char* t = mech_title(mech)) return t;  // ours: a mod's row
   if (mech < 0 || mech >= 19) return "notmech";
@@ -437,6 +446,7 @@ void LabConfigList::fill() {
   const Handle cur = e.lab_slot_cfg(slot);
   for (Handle c : e.lab_list_configs(list)) {
     if (!c || e.lab_config_byte(c, 0x1e) || (lab.flag_ && e.lab_config_byte(c, 0x1c))) continue;
+    if (!is_offered_by_server(e, c)) continue;
     std::string text = e.lab_config_name(c);
     if (!e.lab_store_full(store) && !e.lab_store_has_config(store, mech, cur, c)) {
       const char* m = e.message(0x23e);
@@ -2442,6 +2452,11 @@ void LabScreen::switch_page(int32_t p) {
   Engine& e = engine();
   LabState& lab = states().lab;
   if (p == 6) {
+    const std::string fault = accept_in_dedicated_lab();  // ours; empty in any other game
+    if (!fault.empty()) {
+      message.set_text("%s", fault.c_str());
+      return;
+    }
     const int32_t mech = e.lab_slot_mech(e.lab_slot(lab.pilot_, lab.slot_));
     e.lab_store_remove(lab.store_, mech);
     lab.accept();
@@ -2579,11 +2594,24 @@ void LabScreen::default_config(Handle slot, Handle store) {
   for (size_t i = 0; i < list.size() && !done; ++i) {
     const Handle c = list[i];
     if (!c || e.lab_config_byte(c, 0x1e) || (lab.flag_ && e.lab_config_byte(c, 0x1c))) continue;
+    if (!is_offered_by_server(e, c)) continue;
     if (!e.lab_store_has_config(store, mech, 0, c)) continue;
     e.lab_slot_set_config(slot, c, store);
     done = e.lab_slot_cfg(slot);
   }
   if (!done) e.lab_slot_set_config(slot, list.empty() ? 0 : list[0], store);
+}
+
+void LabScreen::draw_dedicated_start(float seconds_passed) {
+  if (!dedicated_start_) {
+    // Under the message line, the only place that is free on every page.
+    constexpr int32_t kLeft = 335, kTop = 450;
+    dedicated_start_ = std::make_unique<DedicatedStartDisplay>();
+    dedicated_start_->load(kLeft, kTop);
+  }
+  dedicated_start_->update(znet::dedicated_lobby_state());
+  dedicated_start_->line.update(seconds_passed);
+  dedicated_start_->warning.update(seconds_passed);
 }
 
 // Mech3.exe 1.2 @ 0x0044ca20

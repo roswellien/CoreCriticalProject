@@ -65,6 +65,8 @@
 #include "model_scene_vert.h"
 #include "native_geometry_vert.h"
 #include "native_texture_identity.hpp"
+#include "normal_storage.hpp"
+#include "performance_monitor.hpp"
 #include "platform/rgb565.hpp"
 #include "platform/vk_loader.hpp"
 #include "platform/wsi_surface.hpp"
@@ -940,6 +942,7 @@ public:
     if (editor_frame)
       editor_finish_composition(swap_target);
 #endif
+    draw_performance_monitor(swap_target);
     if (dxgi.active())
       dxgi.release_image(presentCmd, f.vkCmdPipelineBarrier);
     else
@@ -1073,6 +1076,53 @@ public:
     if (child) {
       cc_mw3_re::platform::sync_present_child_size(hwnd, child);
     }
+  }
+  // The window was hidden or minimized since the last present (#1262).
+  void performance_monitor_interrupted() { performance_monitor_.interrupted(); }
+
+  // Ours (#1262): copies the performance monitor's panel onto the finished output
+  // image, so it is over menus and missions alike and never in a screenshot,
+  // which reads the resident target. The image must be in TRANSFER_DST layout.
+  // The caller has waited for the previous present, so the buffer is free.
+  void draw_performance_monitor(VkImage output) {
+    if (!bridge_config.performance_monitor)
+      return;
+    const VkFormat format = dxgi.active() ? VK_FORMAT_B8G8R8A8_UNORM : swapFormat;
+    // A raw copy needs the panel's own layout: one byte per channel.
+    if (format != VK_FORMAT_B8G8R8A8_UNORM && format != VK_FORMAT_B8G8R8A8_SRGB &&
+        format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB) {
+      if (!std::exchange(performance_monitor_refused_, true))
+        MW3_LOG(W, "Performance monitor: this display's format %d is not supported\n", int(format));
+      return;
+    }
+    const double now = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool repainted = performance_monitor_.frame(now, swapExtent.width, swapExtent.height);
+    const auto &panel = performance_monitor_.panel();
+    if (panel.pixels.empty())
+      return;
+    if (repainted) {
+      const VkDeviceSize bytes = panel.pixels.size() * sizeof(panel.pixels[0]);
+      ensure(performanceUpload, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+      std::memcpy(performanceUpload.mapped, panel.pixels.data(), std::size_t(bytes));
+    }
+    // The panel must land after the picture that was just copied here.
+    VkImageMemoryBarrier after_picture{};
+    after_picture.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    after_picture.srcAccessMask = after_picture.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    after_picture.oldLayout = after_picture.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    after_picture.srcQueueFamilyIndex = after_picture.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    after_picture.image = output;
+    after_picture.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    f.vkCmdPipelineBarrier(presentCmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                           &after_picture);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageOffset = {int32_t(panel.x), int32_t(panel.y), 0};
+    copy.imageExtent = {panel.width, panel.height, 1};
+    f.vkCmdCopyBufferToImage(presentCmd, performanceUpload.buffer, output,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
   }
   bool present_resident(cc_mw3_re::platform::NativeWindowHandle hwnd,
                         unsigned w, unsigned h, bool manage_window = true
@@ -1259,6 +1309,7 @@ public:
     if (editor_frame)
       editor_finish_composition(swap_target);
 #endif
+    draw_performance_monitor(swap_target);
     if (dxgi.active())
       dxgi.release_image(presentCmd, f.vkCmdPipelineBarrier);
     else if (read_strict_pixels) {
@@ -3281,6 +3332,12 @@ private:
                                   s.detail_time);
           u.detail_motion[3] =
               draw.key.blend ? -1.f : environment.night_world_gain;
+          // Tells the shader to work out the normal's blue, which this image lacks (#1008).
+          const Tex *normal_map =
+              bound_normal_map(draw, bound, stand_in_slots, environment, s.detail_settings);
+          u.detail_motion[1] =
+              normal_map && normal_map->pack == mw34::texture_staging::Pack16::r8g8_normal ? 1.f
+                                                                                          : 0.f;
           s.emissions.apply(draw.emission_index, u);
           if (tiledDrawViews[at] == allEffectLights) {
             u.tiled_lights = {0, 0, 0, 2};
@@ -3378,25 +3435,15 @@ private:
     if (lighting_settings.enabled) {
       for (size_t i = 0; i < s.draws.size(); ++i) {
         const auto &d = s.draws[i];
-        const auto &normal_settings = environment;
-        const float normal_strength = uses_mech_normals(d)
-                                          ? normal_settings.normal_strength
-                                          : normal_settings.ground_normal_strength;
-        const bool normal_active =
-            (normal_strength > 0 ||
-             mw34::detail::enabled(d.detail_role, s.detail_settings));
-        if (normal_active && d.normal_texture >= 0 &&
+        if (normal_map_active(d, environment, s.detail_settings) && d.normal_texture >= 0 &&
             size_t(d.normal_texture) >= bound.size())
           throw std::runtime_error(
               "Scene normal texture slot out of range: draw=" +
               std::to_string(i) + " slot=" + std::to_string(d.normal_texture) +
               " textures=" + std::to_string(bound.size()));
-        // A normal map waiting for its pixels shades flat rather than white (#496).
-        const bool normal_bound = normal_active && d.normal_texture >= 0 &&
-                                  !stand_in_slots[size_t(d.normal_texture)];
-        Tex *t = normal_bound
-                     ? bound[size_t(d.normal_texture)]
-                     : &flatNormal;
+        Tex *normal_map =
+            bound_normal_map(d, bound, stand_in_slots, environment, s.detail_settings);
+        Tex *t = normal_map ? normal_map : &flatNormal;
         const unsigned normal_sampler =
             d.detail_role > 0 && d.detail_role < 3 ? 0x10113U : d.sampler;
         // A normal texture's cache hash is its immutable upload version. Height
@@ -4749,7 +4796,8 @@ private:
     std::uint64_t last_used_frame{};
     // Set when the image is made; the texture memory line sums by it (#518).
     TextureSource source{};
-    // How the image stores texels: RGBA8, or one of the 16-bit formats (#518).
+    // How the image stores texels: RGBA8, one of the 16-bit formats (#518), or
+    // a normal map's red and green (#1008).
     mw34::texture_staging::Pack16 pack{};
   };
   // One texture a frame uploads: the format it was staged in and where its
@@ -5566,6 +5614,10 @@ private:
   Image srcImage;
   unsigned srcWidth{}, srcHeight{};
   Buffer presentUpload;
+  // Ours (#1262): the player's performance monitor and its uploaded panel.
+  mw34::performance::Monitor performance_monitor_;
+  Buffer performanceUpload;
+  bool performance_monitor_refused_{};
 #if defined(_WIN32)
 #include "editor_overlay.inc"
 #endif
@@ -9271,7 +9323,7 @@ private:
     if (presentPool)
       f.vkDestroyCommandPool(device, presentPool, nullptr);
     for (Buffer *b : {&upload, &readback, &vertexBuffer, &screen2dBuffer,
-                      &normalBuffer, &fogBuffer, &texUpload, &presentUpload,
+                      &normalBuffer, &fogBuffer, &texUpload, &presentUpload, &performanceUpload,
                       &sunBuffer, &skinBuffer, &effectBuffer, &height_upload})
       if (b->buffer) {
         f.vkDestroyBuffer(device, b->buffer, nullptr);

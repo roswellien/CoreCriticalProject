@@ -58,6 +58,9 @@ void dedicated_round_leave();
 // Called by the lobby each frame. Answers a load that will not start. Returns
 // the map to load when one should: the round then counts as started.
 const StockMpMap* dedicated_round_poll_lobby();
+// The lobby has something to do about a round, or about a lost connection, and the
+// MechLab must give way to it.
+bool dedicated_round_needs_lobby();
 // The lobby's line about rounds, empty when this server runs none.
 std::string dedicated_round_lobby_line();
 
@@ -78,7 +81,7 @@ bool dedicated_round_take_return();
 // The connection is lost, and the round goes on without this pilot meanwhile.
 bool dedicated_round_is_reconnecting();
 // The waiting screen's line.
-const char* dedicated_round_waiting_text();
+std::string dedicated_round_waiting_text();
 // What the lobby tells the player whose connection was lost for good.
 const char* dedicated_round_lost_text();
 

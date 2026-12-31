@@ -3,10 +3,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <optional>
+#include <utility>
 
 #include "gamez/zmath/zmth_vector.h"
 #include "gamez/znetwork/znet_dplay.h"
+#include "gamez/znetwork/znet_session.h"
 #include "mech3/dedicated_damage.h"
+#include "mech3/dedicated_loadout.h"
 #include "mech3/dedicated_mech.h"
 #include "mech3/mech_build.h"
 #include "mech3/mech_net.h"
@@ -40,17 +44,15 @@ float yaw_of(const DedicatedMechState& state) {
 
 WeaponManager& weapons_of(const Mech& mech) { return *static_cast<WeaponManager*>(mech.ammo); }
 
-NetMech* make_mech(uint32_t pilot_id) {
-  MechData* data = mech_build_hooks().mech_data(kDedicatedMechRoster, 1);
+NetMech* make_mech(uint32_t pilot_id, Config* config) {
+  MechData* data = mech_build_hooks().mech_data(config->mech, 1);
   if (data == nullptr) return nullptr;
   auto* controls = new NetControls();
   controls->init();
   const char* name = znet::player_name(pilot_id);
-  NetMech* mech = net_mech_new(pilot_id, data, controls, mech_data_config(*data, 0),
+  NetMech* mech = net_mech_new(pilot_id, data, controls, config,
                                name != nullptr ? name : "Pilot");
-  mech->set_team(kOtherTeam);
-  mech->is_hurt_by_server_only = true;
-  const MechDfn* definition = mech_dfn(kDedicatedMechRoster);
+  const MechDfn* definition = mech_dfn(config->mech);
   if (definition != nullptr && definition->skins != nullptr) {
     mech_set_skin(*mech, definition->skins->resolve_selection({}));
   }
@@ -145,6 +147,9 @@ void apply_state(NetMech& mech, const DedicatedMechState& state, const Predictio
 
   net_state_apply(mech, reinterpret_cast<const uint8_t*>(&message), sizeof message);
   if (is_first) net_reckon(mech, 0);
+  // This mech slides down slopes by itself too. Drawn towards the server's place at the
+  // same time, it could stay on one, and its own push would then grow in every step.
+  mech.push = {state.push[0], 0, state.push[1]};
   if (mech.max_speed != state.top_speed) mech.set_max_speed(state.top_speed);
   if (state.has_aim) {
     const Vec3f aim_point{state.aim[0], state.aim[1], state.aim[2]};
@@ -156,11 +161,11 @@ void apply_state(NetMech& mech, const DedicatedMechState& state, const Predictio
 bool DedicatedOpponent::show(const DedicatedMechState& state, uint32_t world_step,
                              float seconds_ahead, Mech* own_mech, Mech* destroyer) {
   const bool is_new_here = mech_ == nullptr;
-  if (is_new_here) mech_ = make_mech(state.pilot_id);
-  if (mech_ == nullptr) return false;
-  mech_->owner = state.pilot_id;  // a new pilot can take over the place
   const bool has_come_back = !is_new_here && state.respawns != last_respawns_;
-  if (has_come_back) begin_new_life();
+  if ((is_new_here || has_come_back) && !begin_life(state.pilot_id)) return false;
+  // A new pilot can take over the place. The wreck of the old one's mech stays until the
+  // new one's comes.
+  mech_->owner = state.pilot_id;
   last_respawns_ = state.respawns;
   const bool is_first = is_new_here || has_come_back;  // of this life
 
@@ -191,13 +196,33 @@ bool DedicatedOpponent::show(const DedicatedMechState& state, uint32_t world_ste
   return take_dedicated_damage(*mech_, state, killer) && !is_first;
 }
 
-// The original's way (net_respawn_in): made again in its own memory, so that every
-// pointer to the mech stays valid. That also takes it off the list of wrecks.
-void DedicatedOpponent::begin_new_life() {
-  end_effects_of_old_mech(*mech_);
-  net_mech_rebuild(*mech_);
+bool DedicatedOpponent::begin_life(uint32_t pilot_id) {
+  const std::optional<znet::DedicatedPlaceMech> wanted = znet::dedicated_mech_of(pilot_id);
+  if (!wanted.has_value()) return false;
+  const bool is_same_mech = mech_ != nullptr && wanted->loadout == loadout_;
+  if (!is_same_mech) {
+    std::unique_ptr<Config> made;
+    Config* config = config_for(wanted->loadout, &made);
+    if (config == nullptr) return false;
+    if (mech_ == nullptr) {
+      mech_ = make_mech(pilot_id, config);
+      if (mech_ == nullptr) return false;
+    } else {
+      mech_->owner = pilot_id;  // whose name the new one gets
+      end_effects_of_old_mech(*mech_);
+      net_mech_rebuild(*mech_, config);
+    }
+    loadout_ = wanted->loadout;
+    own_config_ = std::move(made);  // the old mech used the old one until now
+  } else {
+    // The original's way (net_respawn_in): made again in its own memory, so that every
+    // pointer to the mech stays valid. That also takes it off the list of wrecks.
+    end_effects_of_old_mech(*mech_);
+    net_mech_rebuild(*mech_);
+  }
   mech_->set_team(kOtherTeam);
   mech_->is_hurt_by_server_only = true;
+  return true;
 }
 
 void DedicatedOpponent::show_shots(const DedicatedMechState& state, bool may_have_missed_some) {

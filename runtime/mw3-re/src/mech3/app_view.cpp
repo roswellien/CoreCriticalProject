@@ -24,7 +24,6 @@
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zeffect/zeff_anim_run.h"
 #include "mech3/app_mech.h"
-#include "mech3/live_view.h"
 #include "mech3/mech.h"
 #include "mech3/mech_control.h"
 #include "mech3/mech_parts.h"
@@ -338,54 +337,15 @@ void turn_rows(float m[9], const float d[4]) {
 }
 }  // namespace
 
-// Ours (BT-50, docs/fixed-clock.md): the player's torso angles after the last two steps, for the aim preview.
-struct AimSteps {
-  const Mech* mech = nullptr;
-  uint64_t step = 0;
-  float yaw[2] = {}, pitch[2] = {};  // the step before, the last
-};
-AimSteps g_aim;
-
-void program_aim_step() {
-  const Mech* m = program_view_mech();
-  if (!m || !m->torso) return void(g_aim.mech = nullptr);
-  const uint64_t s = fclock::state().steps;
-  const bool next = g_aim.mech == m && g_aim.step + 1 == s;
-  g_aim.yaw[0] = next ? g_aim.yaw[1] : m->torso->yaw, g_aim.pitch[0] = next ? g_aim.pitch[1] : m->torso->pitch;
-  g_aim.yaw[1] = m->torso->yaw, g_aim.pitch[1] = m->torso->pitch;
-  g_aim.mech = m, g_aim.step = s;
-}
-
-// Ours (BT-50, docs/fixed-clock.md): in the cockpit with PRECISE MOUSE, the torso drawn at the last step's angles
-// plus what the mouse has moved since (the next step's turn), not between the last two steps: its node and the
-// camera turned from the blended angles to those, for this drawing only (fclock's blend puts both back).
-Mech* g_pointer_previewed = nullptr;
-
-// Ours (#766): the preview runs on Core Critical's fixed step and its interp
-// blend; upstream's fixed clock (forced off in Core Critical) kept as the other
-// source so its code still runs if that clock is ever on. -1: no blended draw.
-float g_step_draw_alpha = -1.0f;
-void program_aim_preview_blend(float alpha) { g_step_draw_alpha = alpha; }
-
-namespace {
-float preview_alpha() { return fclock::on() ? fclock::draw_alpha() : g_step_draw_alpha; }
-bool preview_blended() { return fclock::on() ? fclock::blend_applied() : g_step_draw_alpha >= 0.0f; }
-float* preview_hold(zcls::Node* n) { return fclock::on() ? fclock::blend_hold(n) : zcls::interp::hold(n); }
-void preview_held(zcls::Node* n) {
-  if (fclock::on()) fclock::blend_held(n);
-  else zcls::interp::held(n);
-}
-}  // namespace
-
 bool program_turn_drawn_torso(Mech& m, const float turn[4]) {
   zcls::Node* torso = zn(m.torso->node);
   if (!torso || torso->cls() != 5) return false;
-  float* place = preview_hold(torso);
+  float* place = zcls::interp::hold(torso);
   if (!place) return false;
   float in_pose[4];
   conjugated(m.torso->rot, turn, in_pose);  // the node is rot x the turn x the rest (0x004659c0)
   turn_rows(place, in_pose);
-  preview_held(torso);
+  zcls::interp::held(torso);
   return true;
 }
 
@@ -393,7 +353,7 @@ bool program_turn_drawn_camera(Mech& m, const float torso_turn[4], const float l
   zcls::Node* cam = zn(g_view->camera);
   if (!cam || cam->cls() != 1 || !cam->data) return false;
   if (static_cast<zcls::Camera*>(cam->data)->get<uint32_t>(0x10) & 2) return false;  // its own matrix
-  float* place = preview_hold(cam);
+  float* place = zcls::interp::hold(cam);
   if (!place) return false;
   float torso_in_world[4], look_in_world[4];
   conjugated(m.orientation, torso_turn, torso_in_world);
@@ -415,48 +375,23 @@ bool program_turn_drawn_camera(Mech& m, const float torso_turn[4], const float l
   zmth::pop();
   turn_rows(e.m, look_in_world);
   zmth::matrix_to_euler(e, place + 3);
-  preview_held(cam);
+  zcls::interp::held(cam);
   return true;
 }
 
+Mech* g_pointer_previewed = nullptr;
+
+// Ours (BT-50, docs/fixed-clock.md): the reticle drawn where the mouse has moved it since the last step.
 void program_aim_preview() {
   Mech* m = program_view_mech();
   const auto* pc = m ? dynamic_cast<const PlayerControls*>(m->controls) : nullptr;
   if (!pc) return;
   float px = 0.0f, py = 0.0f;
-  if (pc->preview_pointer(&px, &py)) {  // view 2: the reticle where the pointer will be
-    hud_preview_pointer(*m, px, py);
-    g_pointer_previewed = m;
-    const float* at = m->controls->look_position();
-    if (at && (at[0] != px || at[1] != py)) ++fclock::state().previewed;
-    return;
-  }
-  if (live_view_placed()) return;  // ours (#751): the motion is in the live view's torso and camera
-  if (!m->torso || !m->torso->node || !g_view || !g_view->mode || g_view->mode->id != 1) return;
-  const float alpha = preview_alpha();
-  if (g_aim.mech != m || g_aim.step != fclock::state().steps || alpha < 0.0f || !preview_blended()) return;
-  float dyaw = 0.0f, dpitch = 0.0f, y = 0.0f, p = 0.0f;
-  if (!pc->preview_turn(&dyaw, &dpitch) || !m->torso->preview_angles(*m, dyaw, dpitch, &y, &p)) return;
-  const float by = g_aim.yaw[0] + (g_aim.yaw[1] - g_aim.yaw[0]) * alpha;
-  const float bp = g_aim.pitch[0] + (g_aim.pitch[1] - g_aim.pitch[0]) * alpha;
-  if (y == by && p == bp) return;
-  ++fclock::state().previewed;
-  const auto angles = [](float yaw, float pitch) {  // as the torso's turn (0x00464e80's end)
-    zmth::Quat a, b, c, n;
-    zmth::quat_yaw(yaw, a);
-    zmth::quat_pitch(pitch, b);
-    zmth::quat_mul(a, b, c);
-    zmth::quat_normalize(c, n);
-    return n;
-  };
-  zmth::Quat back, dq;
-  zmth::quat_conjugate(angles(by, bp), back);
-  zmth::quat_mul(angles(y, p), back, dq);  // the turn from the drawn angles to the previewed
-  const float d[4] = {dq.w, dq.x, dq.y, dq.z};
-  program_turn_drawn_torso(*m, d);
-  // The camera, at the torso looking along it (0x00421e40): the mech's orientation x the turn x the rest.
-  const auto* cc = dynamic_cast<const CockpitCamera*>(g_view->mode);
-  if (cc && !cc->fixed && cc->torso_look) program_turn_drawn_camera(*m, d, d);
+  if (!pc->preview_pointer(&px, &py)) return;  // view 2: the reticle where the pointer will be
+  hud_preview_pointer(*m, px, py);
+  g_pointer_previewed = m;
+  const float* at = m->controls->look_position();
+  if (at && (at[0] != px || at[1] != py)) ++fclock::state().previewed;
 }
 
 void program_controls_view(int32_t v) {

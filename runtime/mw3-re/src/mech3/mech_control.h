@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "mech3/controls_cfg.h"
+#include "mech3/mouse_torso.h"
 #include "mech3/zai_brain.h"
 
 // The shared part of a mech's controls (docs/controls.md): the commanded
@@ -33,11 +34,20 @@ struct LookEase {
   // PRECISE MOUSE (issue #10): taken as they are.
   bool is_pitch_straight = false, is_twist_straight = false, is_look_straight = false;
   bool is_vector = false;  // MOUSE VECTOR (BT-61): eased as pairs, which keeps a diagonal's direction
+  // PRECISE MOUSE: twist and pitch are controls_turn_by_mouse's, so this easing leaves them alone.
+  bool is_turned_by_mouse = false;
 };
-LookEase controls_look_ease(int32_t view, bool is_pitch_key_held, bool is_twist_key_held);
+LookEase controls_look_ease(int32_t view, bool is_pitch_key_held, bool is_twist_key_held, bool is_turned_by_mouse);
 // PlayerControls::update's easing (0x00427d60), one step of it. The live view
 // (live_view.h) uses it too, so what it draws eases exactly as the step does.
 void controls_ease_look(const LookInputs& targets, const LookEase& ease, float dt, LookInputs* inputs);
+// PRECISE MOUSE (input.md section 15): what one step gives the torso's turn by the mouse.
+struct MouseTurn {
+  MouseTorsoStep yaw, pitch;
+  bool drops_owed = false;  // CENTER TORSO: what is left of an earlier stroke is not made
+};
+// The step's twist and pitch from it, and what the torso then still owes.
+void controls_turn_by_mouse(const MouseTurn& turn, MouseTorsoAxis* yaw, MouseTorsoAxis* pitch, LookInputs* inputs);
 // The mouse's part of read_axes (0x00427870): its motion in a read of `dt`
 // seconds, as rates. Views 0 and 3 turn the torso, 1 the free look, 2 neither.
 void mouse_look_targets(int32_t view, float yaw_motion, float pitch_motion, float dt, LookInputs* targets);
@@ -162,8 +172,15 @@ struct PlayerControls : MechControls {
   // 0x00427870: the joystick and mouse axes into the frame's inputs.
   void read_axes(float dt, float* throttle, float* turn, float* pitch, float* twist, float* look_pitch,
                  float* look_yaw);
-  bool preview_turn(float* yaw, float* pitch) const;  // ours (BT-50): the next step's turn from the mouse so far
-  bool preview_pointer(float* x, float* y) const;     // ours (BT-50): and the pointer's place
+  bool preview_pointer(float* x, float* y) const;  // ours (BT-50): the pointer's place from the mouse so far
+  // Ours (PRECISE MOUSE, input.md section 15): the torso's yaw and pitch from the mouse.
+  MouseTorsoAxis mouse_yaw, mouse_pitch;
+  bool mouse_turns_torso() const;
+  bool mouse_turn_unfinished() const;
+  bool is_turned_by_mouse() const;  // either of those: controls_turn_by_mouse makes twist and pitch
+  // The motions are the mouse axes' (AxisBinding::delta) and `asked` holds the keys' rates. `is_centring`: the torso
+  // is on CENTER TORSO as the step begins.
+  MouseTurn mouse_turn(float dt, float yaw_motion, float pitch_motion, const LookInputs& asked, bool is_centring) const;
   // Ours (GYRO AIM, BT-26; input.md section 17): the gyro's rates added over the eased inputs, and taken off them
   // again before the next frame's easing, so the gyro's part is never eased.
   float gyro_in[4] = {};   // what the gyro added: twist, pitch, the free look's pitch and yaw

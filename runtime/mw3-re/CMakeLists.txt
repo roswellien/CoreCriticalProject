@@ -264,6 +264,7 @@ add_library(mw3core STATIC
   src/mech3/controls_cfg.cpp
   src/mech3/mech_config.cpp
   src/mech3/mech_control.cpp
+  src/mech3/mouse_torso.cpp
   src/mech3/mech_damage.cpp
   src/mech3/mech_repair.cpp
   src/mech3/mech_repair_store.cpp
@@ -364,8 +365,13 @@ add_library(mw3core STATIC
   src/mech3/mp_connect.cpp
   src/mech3/mp_lobby.cpp
   src/mech3/dedicated_return_file.cpp
+  src/mech3/dedicated_lobby_view.cpp
   src/mech3/dedicated_round.cpp
   src/mech3/dedicated_mech.cpp
+  src/mech3/dedicated_loadout.cpp
+  src/mech3/dedicated_mech_lab.cpp
+  src/mech3/dedicated_start_display.cpp
+  src/mech3/lab_weapon_data.cpp
   src/mech3/dedicated_damage.cpp
   src/mech3/dedicated_weapons.cpp
   src/mech3/dedicated_opponent.cpp
@@ -549,7 +555,8 @@ if(NOT EMSCRIPTEN)
     src/server/lobby_start.cpp
     src/server/match.cpp
     src/server/round_host.cpp
-    src/server/server_settings.cpp)
+    src/server/server_settings.cpp
+    src/server/stock_variants.cpp)
   target_include_directories(mw3server_core PUBLIC src)
   target_include_directories(mw3server_core SYSTEM PRIVATE third_party/tomlplusplus)
   target_link_libraries(mw3server_core PUBLIC mw3net)
@@ -935,6 +942,10 @@ if(MSVC)
 endif()
 add_test(NAME mw3derived_cache_checks COMMAND mw3derived_cache_checks)
 set_tests_properties(mw3derived_cache_checks PROPERTIES TIMEOUT 30)
+add_executable(mw3performance_monitor_checks tests/test_performance_monitor.cpp)
+target_include_directories(mw3performance_monitor_checks PRIVATE src)
+target_compile_features(mw3performance_monitor_checks PRIVATE cxx_std_20)
+add_test(NAME mw3performance_monitor_checks COMMAND mw3performance_monitor_checks)
 add_executable(mw3prepared_checks tests/test_prepared_visuals.cpp)
 target_include_directories(mw3prepared_checks PRIVATE third_party)
 target_link_libraries(mw3prepared_checks PRIVATE mw3core)
@@ -1089,6 +1100,7 @@ if(NOT EMSCRIPTEN)
     tests/test_round_host.cpp
     tests/scripted_pilot.cpp
     tests/mech_misfortunes.cpp
+    tests/test_dedicated_lobby_view.cpp
     tests/test_dedicated_round.cpp
     tests/test_dedicated_drive.cpp
     tests/test_condition_correction.cpp
@@ -1100,6 +1112,9 @@ if(NOT EMSCRIPTEN)
       tests/test_control_queue.cpp
       tests/test_dedicated_compare.cpp
       tests/test_dedicated_fight.cpp
+      tests/test_dedicated_loadout.cpp
+      tests/test_dedicated_mechs.cpp
+      tests/test_new_pilots.cpp
       tests/test_dedicated_scoring.cpp
       tests/stepped_world.cpp
       tests/test_round_rules.cpp

@@ -431,7 +431,9 @@ public sealed class NativeGameRunner
                 WorldRain = settings.WorldRain,
                 SupportsWorldRain = contract.SupportsWorldRain,
                 CanopyDrops = settings.CanopyDrops,
-                SupportsCanopyDrops = contract.SupportsCanopyDrops
+                SupportsCanopyDrops = contract.SupportsCanopyDrops,
+                PerformanceMonitor = settings.PerformanceMonitor,
+                SupportsPerformanceMonitor = contract.SupportsPerformanceMonitor
             }
         };
     }

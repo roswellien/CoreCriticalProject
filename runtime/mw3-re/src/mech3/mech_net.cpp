@@ -668,9 +668,10 @@ void net_respawn_in(NetMech& m, const float pos[3]) {
 // player, controls and loadout, the type's data and name again; then its
 // sensors, its selected skin, its team, the state's snap bit
 // off. Without controls or a loadout it is not made again.
-void net_mech_rebuild(NetMech& m) {
+void net_mech_rebuild(NetMech& m, Config* loadout) {
   const NetCalls& c = g_calls;
-  const int32_t roster = m.pilot ? m.pilot->roster : 0;
+  const int32_t own_roster = m.pilot ? m.pilot->roster : 0;
+  const int32_t roster = loadout ? loadout->mech : own_roster;
   MechData* data = c.data ? c.data(roster) : mech_build_hooks().mech_data(roster, 1);  // 0x00430d10
   if (!data) return;
   NetControls* ctl = static_cast<NetControls*>(m.controls);
@@ -679,7 +680,7 @@ void net_mech_rebuild(NetMech& m) {
   if (const char* n = c.mech_name ? c.mech_name(m) : znet::player_name(m.owner)) std::snprintf(name, sizeof name, "%s", n);
   const std::string skin_choice = m.skin_choice;
   const uint32_t owner = m.owner;
-  Config* cfg = m.config;
+  Config* cfg = loadout ? loadout : m.config;
   NetMech* self = &m;
   if (ctl && cfg) {
     net_mech_unlist(self);

@@ -85,11 +85,13 @@ public sealed class BenchmarkRunner
     {
         var scenery = new List<string>();
         var (models, environments) = NativeGameRunner.SelectPreviewPacks(activePacks, scenery);
-        return NativeGameRunner.PlanningOptionsForSettings(settings, contract,
+        var play = NativeGameRunner.PlanningOptionsForSettings(settings, contract,
             NativeGameRunner.PreviewDrawDistance(settings.DrawDistance, out _), models, environments,
             Path.Combine(dataRoot, "mw3-re/profiles/native-preview/mw3-headlights.txt"),
-            NativeGameRunner.SelectUiPacks(activePacks), NativeGameRunner.SelectSkinPacks(activePacks), scenery)
-            with { RenderThread = true, Vsync = false, DiskCache = false };
+            NativeGameRunner.SelectUiPacks(activePacks), NativeGameRunner.SelectSkinPacks(activePacks), scenery);
+        // The benchmark measures the game itself, so the monitor stays off whatever Play uses (#1262).
+        return play with { RenderThread = true, Vsync = false, DiskCache = false,
+            Preview = play.Preview! with { PerformanceMonitor = false } };
     }
 
     public async Task<BenchmarkEvent> RunAsync(string mode, LauncherSettings settings,

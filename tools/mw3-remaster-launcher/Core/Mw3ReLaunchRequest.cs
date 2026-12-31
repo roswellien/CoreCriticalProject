@@ -71,6 +71,8 @@ public sealed record Mw3RePreviewOptions
     public bool SupportsWorldRain { get; init; }
     public bool CanopyDrops { get; init; }
     public bool SupportsCanopyDrops { get; init; }
+    public bool PerformanceMonitor { get; init; }
+    public bool SupportsPerformanceMonitor { get; init; }
 }
 
 /// <summary>Project an integrity snapshot into wire data; only Python translates it into argv.</summary>
@@ -204,6 +206,11 @@ public static class Mw3ReLaunchRequest
         {
             previewNode["canopy_drops"] = preview.CanopyDrops;
             previewNode["supports_canopy_drops"] = preview.SupportsCanopyDrops;
+        }
+        if (preview.PerformanceMonitor || preview.SupportsPerformanceMonitor)
+        {
+            previewNode["performance_monitor"] = preview.PerformanceMonitor;
+            previewNode["supports_performance_monitor"] = preview.SupportsPerformanceMonitor;
         }
         var visuals = BuildVisuals(options);
         if (visuals != null) request["visuals"] = visuals;

@@ -27,8 +27,6 @@ void live_view_after_step();
 // Before a frame is drawn, between zcls::interp::apply and restore. `alpha` is
 // how far the frame is from the newest step to the next, 0 to 1.
 void live_view_place(float alpha);
-// Whether live_view_place moved this frame's torso; if not, it is the blend's.
-bool live_view_placed();
 uint64_t live_view_frames_placed(); // since the program started, for the tests
 
 } // namespace mech3

@@ -38,7 +38,7 @@ constexpr int kMaxPacketsPerTick = 64;
 constexpr std::chrono::seconds kMaxPeerLifetime{400};
 constexpr std::chrono::seconds kMaxAnswerWait{5};
 constexpr std::chrono::seconds kMaxStallLifetime{90};
-constexpr size_t kMaxCommandLineBytes = 64;
+constexpr size_t kMaxCommandLineBytes = 1024;  // the largest mech takes 932
 constexpr size_t kMaxCommandReadBytesPerTick = 256;
 
 volatile std::sig_atomic_t g_stop_requested = 0;
@@ -390,12 +390,13 @@ void print_final_scores(const znet::DedicatedFinalScores& scores) {
   std::fflush(stdout);
 }
 
-// "Lobby MIN_PLAYERS TIMER_RUNS MS_LEFT", then pilot and ready of each player
+// "Lobby MIN_PLAYERS TIMER_RUNS MS_LEFT", then pilot and activity of each player
 void print_lobby(const znet::DedicatedLobbyState& lobby) {
   std::printf("Lobby %u %d %u", static_cast<unsigned>(lobby.min_players),
               lobby.is_timer_running ? 1 : 0, static_cast<unsigned>(lobby.ms_left));
   for (const znet::DedicatedLobbyPlayer& player : lobby.players) {
-    std::printf(" %u %d", static_cast<unsigned>(player.pilot_id), player.is_ready ? 1 : 0);
+    std::printf(" %u %d", static_cast<unsigned>(player.pilot_id),
+                static_cast<int>(player.activity));
   }
   std::printf("\n");
   std::fflush(stdout);
@@ -412,9 +413,10 @@ void print_pilot_loads(const std::vector<znet::DedicatedPilotLoad>& loads) {
   std::fflush(stdout);
 }
 
-std::string to_hex(const znet::DedicatedReturnKey& key) {
+template <typename Bytes>
+std::string to_hex(const Bytes& bytes) {
   std::string text;
-  for (const uint8_t byte : key) {
+  for (const uint8_t byte : bytes) {
     char digits[3] = {};
     std::snprintf(digits, sizeof(digits), "%02x", static_cast<unsigned>(byte));
     text += digits;
@@ -422,14 +424,37 @@ std::string to_hex(const znet::DedicatedReturnKey& key) {
   return text;
 }
 
-bool parse_return_key(std::string_view text, znet::DedicatedReturnKey* out) {
-  if (text.size() != out->size() * 2) return false;
-  for (size_t i = 0; i < out->size(); ++i) {
+bool parse_hex(std::string_view text, uint8_t* out, size_t size) {
+  if (text.size() != size * 2) return false;
+  for (size_t i = 0; i < size; ++i) {
     const char* begin = text.data() + i * 2;
-    const auto [end, error] = std::from_chars(begin, begin + 2, (*out)[i], 16);
+    const auto [end, error] = std::from_chars(begin, begin + 2, out[i], 16);
     if (error != std::errc() || end != begin + 2) return false;
   }
   return true;
+}
+
+bool parse_loadout(std::string_view text, znet::DedicatedLoadout* out) {
+  std::vector<uint8_t> bytes(text.size() / 2);
+  if (!parse_hex(text, bytes.data(), bytes.size())) return false;
+  znet::WireReader reader(bytes.data(), bytes.size());
+  return znet::read_loadout(&reader, out) && reader.remaining() == 0;
+}
+
+// For each place its pilot, whether the mech is the pilot's own choice, and the mech.
+void print_mechs(const sdlfe::EnetTransport& client) {
+  std::cout << "Mechs";
+  for (uint8_t place = 0; place < znet::kDedicatedPlaces; ++place) {
+    const auto mech = client.place_mech(place);
+    if (!mech) {
+      std::cout << " 0 0 -";
+      continue;
+    }
+    znet::WireWriter bytes;
+    znet::write_loadout(&bytes, mech->loadout);
+    std::cout << " " << mech->pilot_id << " " << mech->is_own_choice << " " << to_hex(bytes.b);
+  }
+  std::cout << "\n" << std::flush;
 }
 
 // Runs one scripted command; false to leave. "loaded" and "failed" are only
@@ -443,6 +468,15 @@ bool run_command(const std::string& command, sdlfe::EnetTransport* client,
     std::_Exit(3);
   } else if (command == "key") {
     std::cout << "Key " << to_hex(client->round_status().load.return_key) << "\n" << std::flush;
+  } else if (command == "mechs") {
+    print_mechs(*client);
+  } else if (command.rfind("choose ", 0) == 0) {
+    znet::DedicatedLoadout loadout;
+    if (!parse_loadout(command.substr(7), &loadout)) {
+      std::cout << "Bad mech\n" << std::flush;
+      return true;
+    }
+    client->set_mech_choice(loadout);
   } else if (command == "state") {
     print_state(newest_state);
   } else if (command == "combat") {
@@ -494,18 +528,21 @@ bool run_command(const std::string& command, sdlfe::EnetTransport* client,
 }  // namespace
 
 int main(int argc, char* argv[]) {
-  if (argc == 2 && argv[1] != nullptr && std::string_view(argv[1]) == "--pipe-v5") {
+  if (argc == 2 && argv[1] != nullptr && std::string_view(argv[1]) == "--pipe-v6") {
     return run_stall_fixture();
   }
 
   // "v1" makes this a released client, which knows no round messages.
-  // A return key instead puts the pilot back into the running round.
+  // A return key instead puts the pilot back into the running round, and a mech is the
+  // one that the pilot brings.
   const bool is_old_client = argc == 4 && std::string_view(argv[3]) == "v1";
   znet::DedicatedReturnKey return_key = {};
-  const bool is_returning = argc == 4 && parse_return_key(argv[3], &return_key);
-  const bool has_good_arguments = argc == 3 || is_old_client || is_returning;
+  const bool is_returning = argc == 4 && parse_hex(argv[3], return_key.data(), return_key.size());
+  znet::DedicatedLoadout own_mech;
+  const bool has_own_mech = argc == 4 && !is_returning && parse_loadout(argv[3], &own_mech);
+  const bool has_good_arguments = argc == 3 || is_old_client || is_returning || has_own_mech;
   if (!has_good_arguments || argv[1] == nullptr || argv[2] == nullptr) {
-    std::cerr << "Usage: server_world_peer PORT NAME [v1 | RETURN_KEY]\n";
+    std::cerr << "Usage: server_world_peer PORT NAME [v1 | RETURN_KEY | MECH]\n";
     return 1;
   }
 
@@ -535,6 +572,8 @@ int main(int argc, char* argv[]) {
     std::cerr << "Failed to initialize loopback client transport\n";
     return 1;
   }
+
+  if (has_own_mech) client.set_mech_choice(own_mech);
 
   const std::string address = "127.0.0.1:" + std::to_string(port);
   const bool has_joined = is_returning ? client.rejoin(address, return_key) : client.join(address);

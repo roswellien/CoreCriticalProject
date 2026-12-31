@@ -17,7 +17,7 @@ struct MechControls;
 
 // Called each frame while the round is loaded: takes what the server sent.
 void dedicated_drive_receive();
-// The server has said where this pilot's mech is.
+// The server has said which mech this pilot has, and where it is.
 bool dedicated_drive_can_launch();
 // The next mission launch makes that mech, there. After a launch that worked,
 // the two calls below do their part in every step.

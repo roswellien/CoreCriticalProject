@@ -50,12 +50,19 @@ enum Kind : uint8_t {
   kDedicatedLoadProgress = 26, // pilot -> dedicated host: percent u8
   kDedicatedPilotLoads = 27,   // dedicated host -> the round's pilots: write_pilot_loads()
   // About the lobby, so without a generation:
-  kDedicatedReady = 28,        // client -> dedicated host: [28, version=1, ready u8]
+  // client -> dedicated host: [28, version=1, DedicatedLobbyActivity u8]
+  kDedicatedReady = 28,
   kDedicatedLobbyState = 29,   // dedicated host -> clients: [29, version=1], write_lobby_state()
+  kDedicatedMechChoice = 30,   // client -> dedicated host: [30, version=1], write_loadout()
+  // About the round: [31, version=1, generation u64, place u8], write_place_mech()
+  kDedicatedPlaceMech = 31,    // dedicated host -> the round's pilots
+  // Before the answer that agrees to rounds: [32, version=1], write_mech_rules()
+  kDedicatedMechRules = 32,    // dedicated host -> client
 };
 constexpr uint8_t kRoundMessageVersion = 1;
 constexpr size_t kRoundLoadBytes = 38 + znet::kDedicatedRulesBytes;
 constexpr size_t kLoadResultBytes = 11;
+constexpr size_t kPlaceMechFrameBytes = 11 + znet::kDedicatedPlaceMechBytes;
 constexpr size_t kLoadProgressBytes = 11;
 constexpr size_t kReadyBytes = 3;
 constexpr uint32_t kLoadProgressIntervalMs = 250;
@@ -267,6 +274,8 @@ struct EnetTransport::Impl {
     uint32_t progress_sent_at_ms = 0;
     znet::DedicatedLobbyState lobby;
     uint32_t lobby_heard_at_ms = 0;
+    std::optional<znet::DedicatedMechRules> mech_rules;
+    std::array<std::optional<znet::DedicatedPlaceMech>, 2> place_mechs;  // since this load
   };
   // A client's way back into its round, one attempt after the other.
   struct WayBack {
@@ -302,6 +311,7 @@ struct EnetTransport::Impl {
   bool match_query_sent = false;
   znet::MatchAvailability match_availability;
   RoundLink rounds;
+  znet::DedicatedLoadoutChoice own_mech_choice;  // the client's; outlives its sessions
   znet::DedicatedReturnKey join_key = {};  // shown to the server when joining
   WayBack way_back;
   bool lost_running_round = false;  // what start_return() needs to know of the last session
@@ -355,6 +365,10 @@ struct EnetTransport::Impl {
   void on_load_progress(ENetPeer* from, const uint8_t* d, size_t n);
   void on_pilot_loads(const uint8_t* d, size_t n);
   void on_lobby_state(const uint8_t* d, size_t n);
+  void on_mech_rules(const uint8_t* d, size_t n);
+  void on_place_mech(const uint8_t* d, size_t n);
+  void send_mech_choice();
+  bool send_activity(znet::DedicatedLobbyActivity activity);
   void send_round_load_to(ENetPeer* peer);
   void send_round_state(uint64_t generation, uint8_t state, znet::DedicatedRoundEnd reason,
                         const znet::DedicatedFinalScores& final_scores);
@@ -782,7 +796,16 @@ void EnetTransport::Impl::send_registration(const std::string& short_name,
   put(to_host, 0, w.b);
 }
 
+void EnetTransport::Impl::send_mech_choice() {
+  if (!o.dedicated_rounds || !own_mech_choice.has_value()) return;
+  Writer w;
+  w.u8(kDedicatedMechChoice), w.u8(kRoundMessageVersion);
+  znet::write_loadout(&w, *own_mech_choice);
+  put(to_host, 0, w.b);
+}
+
 void EnetTransport::Impl::send_match_query() {
+  send_mech_choice();  // first: the answer can put this pilot into a running round
   match_query_sent = true;
   match_availability = znet::MatchAvailability{};
   Writer query;
@@ -1042,6 +1065,41 @@ bool EnetTransport::send_load_result(uint64_t generation, znet::DedicatedLoadOut
   return true;
 }
 
+znet::DedicatedLoadoutChoice EnetTransport::mech_choice(uint32_t pilot_id) const {
+  return impl_->dedicated.mech_choice(pilot_id);
+}
+
+void EnetTransport::send_place_mech(uint64_t generation, uint8_t place,
+                                    const znet::DedicatedPlaceMech& mech) {
+  Impl& m = *impl_;
+  if (!m.is_dedicated_host() || place >= znet::kDedicatedPlaces) return;
+  Writer w;
+  w.u8(kDedicatedPlaceMech), w.u8(kRoundMessageVersion), w.u64(generation), w.u8(place);
+  znet::write_place_mech(&w, mech);
+  for (void* raw_peer : m.dedicated.round_peers(generation)) {
+    if (!m.dedicated.note_mech_sent(raw_peer, place, mech.pilot_id)) continue;
+    m.put(static_cast<ENetPeer*>(raw_peer), 0, w.b);
+  }
+}
+
+void EnetTransport::set_mech_choice(const znet::DedicatedLoadoutChoice& choice) {
+  Impl& m = *impl_;
+  m.own_mech_choice = choice;
+  // Else it goes out with the match query.
+  if (m.is_dedicated_client() && m.to_host && m.match_query_sent) m.send_mech_choice();
+}
+
+std::optional<znet::DedicatedMechRules> EnetTransport::mech_rules() const {
+  const bool has_rounds = impl_->is_dedicated_client() && impl_->match_availability.answered &&
+                          impl_->match_availability.supported_protocol != 0;
+  return has_rounds ? impl_->rounds.mech_rules : std::nullopt;
+}
+
+std::optional<znet::DedicatedPlaceMech> EnetTransport::place_mech(size_t place) const {
+  const auto& mechs = impl_->rounds.place_mechs;
+  return place < mechs.size() ? mechs[place] : std::nullopt;
+}
+
 std::vector<znet::DedicatedLobbyPlayer> EnetTransport::lobby_players() const {
   return impl_->is_dedicated_host() ? impl_->dedicated.lobby_players()
                                     : std::vector<znet::DedicatedLobbyPlayer>{};
@@ -1091,14 +1149,24 @@ znet::DedicatedLobbyState EnetTransport::lobby_state() const {
 }
 
 bool EnetTransport::set_ready(bool is_ready) {
-  Impl& m = *impl_;
+  using Activity = znet::DedicatedLobbyActivity;
+  return impl_->send_activity(is_ready ? Activity::kReady : Activity::kNotReady);
+}
+
+bool EnetTransport::set_in_mech_lab(bool is_there) {
+  using Activity = znet::DedicatedLobbyActivity;
+  return impl_->send_activity(is_there ? Activity::kInMechLab : Activity::kNotReady);
+}
+
+bool EnetTransport::Impl::send_activity(znet::DedicatedLobbyActivity activity) {
+  Impl& m = *this;
   const bool agreed = m.match_availability.supported_protocol == kDedicatedRoundProtocolVersion;
   const znet::DedicatedRoundPhase phase = m.rounds.status.phase;
   const bool is_in_round = phase == znet::DedicatedRoundPhase::kLoading ||
                            phase == znet::DedicatedRoundPhase::kActive;
   if (!m.is_dedicated_client() || !m.to_host || !agreed || is_in_round) return false;
   Writer w;
-  w.u8(kDedicatedReady), w.u8(kRoundMessageVersion), w.u8(is_ready ? 1 : 0);
+  w.u8(kDedicatedReady), w.u8(kRoundMessageVersion), w.u8(static_cast<uint8_t>(activity));
   m.put(m.to_host, 0, w.b);
   enet_host_flush(m.host);
   return true;
@@ -1483,6 +1551,12 @@ void EnetTransport::Impl::on_dedicated_host_frame(ENetPeer* from, uint8_t channe
                           ? znet::MatchAvailabilityReason::kIncompatibleProtocol
                           : sanitize_host_match_reason(o.dedicated_match_reason);
     }
+    if (accepts_rounds) {
+      Writer rules;
+      rules.u8(kDedicatedMechRules), rules.u8(kRoundMessageVersion);
+      znet::write_mech_rules(&rules, o.dedicated_mech_rules);
+      put(from, 0, rules.b);
+    }
     Writer w;
     w.u8(kDedicatedMatchAnswer);
     w.u8(kDedicatedMatchQueryVersion);
@@ -1495,8 +1569,16 @@ void EnetTransport::Impl::on_dedicated_host_frame(ENetPeer* from, uint8_t channe
   if (kind == kDedicatedLoadResult) on_load_result(from, d, n);
   if (kind == kDedicatedLoadProgress) on_load_progress(from, d, n);
   if (kind == kDedicatedReady) {
-    const bool is_valid = n == kReadyBytes && d[1] == kRoundMessageVersion && d[2] <= 1;
-    if (is_valid) dedicated.set_ready(from, d[2] == 1);
+    const bool is_valid =
+        n == kReadyBytes && d[1] == kRoundMessageVersion && znet::is_known_activity(d[2]);
+    if (is_valid) dedicated.set_activity(from, static_cast<znet::DedicatedLobbyActivity>(d[2]));
+  }
+  if (kind == kDedicatedMechChoice && o.dedicated_rounds) {
+    // Only its form is checked here. The world knows whether there can be such a mech.
+    znet::DedicatedLoadout choice;
+    const bool is_valid = r.u8() == kRoundMessageVersion && znet::read_loadout(&r, &choice) &&
+                          r.remaining() == 0;
+    if (is_valid) dedicated.set_mech_choice(from, choice);
   }
 }
 
@@ -1591,6 +1673,28 @@ void EnetTransport::Impl::on_craters(const uint8_t* d, size_t n) {
   rounds.craters.insert(rounds.craters.end(), received.begin(), received.end());
 }
 
+void EnetTransport::Impl::on_mech_rules(const uint8_t* d, size_t n) {
+  const bool is_awaited = o.dedicated_rounds && match_query_sent && !match_availability.answered;
+  if (!is_awaited || n < 2 || d[1] != kRoundMessageVersion) return;
+  Reader r(d + 2, n - 2);
+  znet::DedicatedMechRules rules;
+  if (znet::read_mech_rules(&r, &rules) && r.remaining() == 0) rounds.mech_rules = rules;
+}
+
+void EnetTransport::Impl::on_place_mech(const uint8_t* d, size_t n) {
+  if (n != kPlaceMechFrameBytes || d[1] != kRoundMessageVersion) return;
+  Reader r(d + 2, n - 2);
+  const uint64_t generation = r.u64();
+  const size_t place = r.u8();
+  const znet::DedicatedRoundPhase phase = rounds.status.phase;
+  const bool is_current = (phase == znet::DedicatedRoundPhase::kLoading ||
+                           phase == znet::DedicatedRoundPhase::kActive) &&
+                          rounds.status.load.generation == generation;
+  znet::DedicatedPlaceMech mech;
+  if (!is_current || place >= rounds.place_mechs.size()) return;
+  if (znet::read_place_mech(&r, &mech)) rounds.place_mechs[place] = mech;
+}
+
 void EnetTransport::Impl::on_pilot_loads(const uint8_t* d, size_t n) {
   if (n < kRoundHeaderBytes || d[1] != kRoundMessageVersion) return;
   Reader r(d + 2, n - 2);
@@ -1639,6 +1743,7 @@ void EnetTransport::Impl::on_round_load(const uint8_t* d, size_t n) {
   rounds.has_new_world_state = false;
   rounds.craters.clear();
   rounds.craters_taken = 0;
+  rounds.place_mechs = {};
   rounds.has_sent_progress = false;
   rounds.lobby = znet::DedicatedLobbyState{};  // the round takes the lobby's place
   watch_for_silence(to_host);
@@ -1748,6 +1853,12 @@ void EnetTransport::Impl::on_dedicated_client_frame(ENetPeer* from, uint8_t chan
       return;
     case kDedicatedCraters:
       on_craters(d, n);
+      return;
+    case kDedicatedMechRules:
+      on_mech_rules(d, n);
+      return;
+    case kDedicatedPlaceMech:
+      on_place_mech(d, n);
       return;
     case kDedicatedPilotLoads:
       on_pilot_loads(d, n);

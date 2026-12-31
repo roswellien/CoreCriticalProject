@@ -233,7 +233,8 @@ their own torso and view. So those two are drawn ahead of the blend
 (`mech3/live_view.h`): from the newest step toward the next one, with the mouse
 as read so far. The next step's easing and limits are worked out with the
 step's own functions, so the mech keeps the original's weight; the same motion
-is only shown sooner. `interp::hold` and `restore` undo it after the draw, and
+is only shown sooner. With PRECISE MOUSE that includes the turn the torso still
+owes the mouse (`mech3/mouse_torso.h`). `interp::hold` and `restore` undo it after the draw, and
 no step sees it.
 
 The cockpit camera eases after the torso, the mech's turning, recoil and shake
@@ -354,12 +355,10 @@ in his was moved into this one:
   `--pin-start` also sets `frames().step` and restarts our step totals.
 - **Aim preview (BT-50).** In a blended draw, what the mouse has moved since
   the last step is drawn as the next step will take it: the reticle in mouse
-  mode 2, and the torso and cockpit camera in modes 0 and 3 with PRECISE
-  MOUSE. The torso node and camera are changed through `interp::hold` and
-  `interp::held`, so `restore` puts the step's own transforms back after the
+  mode 2. It is put back after the
   draw; the motion stays in the input for the next step, so no step's result
-  changes. Off with `--no-aim-preview`. With the live view on (above), the torso
-  and the camera are its part, and the preview only moves the reticle.
+  changes. Off with `--no-aim-preview`. The torso and the camera are the live
+  view's (above).
 - **Per-second fixes.** `zfix::step_fixes()` holds under this step, so the
   FIX (B) forms (lava heat, puff drag, turret turns by clock) apply; skis use
   FIX (B) on the exact step and the capped catch-up under `--variable-step`.

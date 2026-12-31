@@ -764,13 +764,16 @@ bool Torso::aim_view(Vec3* out, float* p, float* y) {
 // jolt's spin and the shake spring's position, as one rotation.
 void Torso::shake_q(float out[4]) const { torso_shake_q(turn_q, kick_twist, jolt_q, jolt_pos, out); }
 
-bool Torso::preview_angles(Mech& m, float dyaw, float dpitch, float* y, float* p) const {
-  if (mode != 1 || absolute || centring != 0 || view_aim) return false;
-  const float f = slow_turn(m) ? kSlow : 1.0f;
+bool Torso::room_to_turn(Mech& m, Room* room) const {
+  if (mode != 1 || absolute || !m.takes_torso_input()) return false;
   const MechDfn* d = mech_def(m);  // the torso's limits (max_yaw and the rest end each update as the look's)
-  const float top = d->get<float>(0x174), up = d->get<float>(0x178), down = d->get<float>(0x17c);
-  *y = std::clamp(dyaw * f + yaw, -top, top);
-  *p = pitch_lock ? pitch : std::clamp(dpitch * f + pitch, down, up);
+  const float most_yaw = d->get<float>(0x174), most_up = d->get<float>(0x178), most_down = d->get<float>(0x17c);
+  room->turn_scale = slow_turn(m) ? kSlow : 1.0f;
+  // Something else can hold the torso past a limit; there is then no room that way, not a turn back.
+  room->yaw_low = std::min(-most_yaw - yaw, 0.0f);
+  room->yaw_high = std::max(most_yaw - yaw, 0.0f);
+  room->pitch_low = pitch_lock ? 0.0f : std::min(most_down - pitch, 0.0f);
+  room->pitch_high = pitch_lock ? 0.0f : std::max(most_up - pitch, 0.0f);
   return true;
 }
 

@@ -24,6 +24,8 @@ struct TextureMemoryRow {
   unsigned width{}, height{};
   std::uint64_t bytes{};
   bool sixteen_bit{};
+  // A normal map stored as red and green only (#1008).
+  bool two_channel{};
 };
 
 // The driver's own figures for device-local memory (VK_EXT_memory_budget),
@@ -55,6 +57,7 @@ inline std::string texture_memory_line(const char *reason,
   constexpr std::size_t kLargestSizes = 8;
   std::array<std::uint64_t, kSourceCount> source_bytes{};
   std::uint64_t total_bytes = 0, sixteen_bit_bytes = 0;
+  std::uint64_t two_channel_bytes = 0;
   std::size_t image_count = 0;
   struct SizeTotal {
     std::size_t count{};
@@ -66,6 +69,8 @@ inline std::string texture_memory_line(const char *reason,
     total_bytes += row.bytes;
     if (row.sixteen_bit)
       sixteen_bit_bytes += row.bytes;
+    if (row.source == TextureSource::normal && row.two_channel)
+      two_channel_bytes += row.bytes;
     if (row.width == 0)
       continue;
     ++image_count;
@@ -106,6 +111,9 @@ inline std::string texture_memory_line(const char *reason,
             std::to_string(size.second) + " n=" + std::to_string(size_total.count) + " " +
             mib_tenths(size_total.bytes) + " MiB";
   }
+  const std::uint64_t normal_bytes = source_bytes.at(std::size_t(TextureSource::normal));
+  line += "; normal two-channel " + mib_tenths(two_channel_bytes) + " MiB, four-channel " +
+          mib_tenths(normal_bytes - two_channel_bytes) + " MiB";
   return line;
 }
 

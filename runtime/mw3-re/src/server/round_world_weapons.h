@@ -31,6 +31,9 @@ void finish_weapon_step();
 // stays as it is, but does nothing more on its own.
 void forget_pilot_presses(size_t place);
 
+// The place's mech leaves the round, and nobody gets a kill for it.
+void take_out(size_t place);
+
 // The place's mech was made anew. What its pilot pressed before that is over.
 void begin_new_life(size_t place);
 

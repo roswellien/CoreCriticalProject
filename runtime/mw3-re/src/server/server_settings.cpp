@@ -8,9 +8,11 @@
 #include <iterator>
 #include <optional>
 #include <set>
+#include <vector>
 
 #include "frontend/sdl/dedicated_session.h"
 #include "mech3/mp_stock.h"
+#include "server/stock_variants.h"
 
 #define TOML_EXCEPTIONS 0
 #define TOML_ENABLE_FORMATTERS 0
@@ -47,6 +49,15 @@ class TableReader {
     return std::nullopt;
   }
 
+  std::optional<int64_t> whole_number_in_steps(const char* key, int64_t low, int64_t high,
+                                               int64_t step) {
+    toml::node* node = table_ != nullptr ? table_->get(key) : nullptr;
+    const std::optional<int64_t> value = whole_number(key, low, high);
+    if (!value || *value % step == 0) return value;
+    refuse(*node, key, "a multiple of " + std::to_string(step));
+    return std::nullopt;
+  }
+
   std::optional<std::chrono::seconds> seconds(const char* key, int64_t low, int64_t high) {
     const std::optional<int64_t> value = whole_number(key, low, high);
     if (!value) return std::nullopt;
@@ -70,6 +81,33 @@ class TableReader {
     if (value && is_allowed(*value)) return value;
     refuse(*node, key, wanted);
     return std::nullopt;
+  }
+
+  // "all" (an empty list), or the names of some of the game's own variants.
+  std::optional<std::vector<StockVariant>> stock_variants(const char* key) {
+    toml::node* node = take(key);
+    if (node == nullptr) return std::nullopt;
+    std::vector<StockVariant> variants;
+    if (node->value_exact<std::string>() == "all") return variants;
+    const toml::array* names = node->as_array();
+    if (names == nullptr || names->empty()) {
+      refuse(*node, key, "\"all\" or a list like [\"Mad Cat: Primary\"]");
+      return std::nullopt;
+    }
+    for (const toml::node& item : *names) {
+      const std::string name = item.value_exact<std::string>().value_or("");
+      const std::optional<StockVariant> variant = find_stock_variant_by_name(name);
+      if (!variant) {
+        fail(item, std::string(key) + " in [" + name_ + "] has \"" + name +
+                       "\", which is none of the game's variants");
+        return std::nullopt;
+      }
+      const bool is_repeated =
+          std::any_of(variants.begin(), variants.end(),
+                      [&](const StockVariant& other) { return other.id == variant->id; });
+      if (!is_repeated) variants.push_back(*variant);
+    }
+    return variants;
   }
 
   // One of the values in the original's lobby, or "unlimited".
@@ -175,10 +213,35 @@ void read_rules_table(toml::table& file, ServerSettings* settings, std::string* 
   table.finish(error);
 }
 
+void read_mechs_table(toml::table& file, ServerSettings* settings, std::string* error) {
+  using Rules = znet::DedicatedMechRules;
+  TableReader table(file, "mechs");
+  if (table.is_present()) settings->has_round_settings = true;
+  Rules& rules = settings->mech_rules;
+  set_if_given(table.whole_number_in_steps("max_tons", Rules::kLeastTons, Rules::kMostTons,
+                                           Rules::kTonsStep),
+               &rules.max_tons);
+  set_if_given(table.yes_or_no("custom_variants"), &rules.allows_custom);
+  const auto variants = table.stock_variants("stock_variants");
+  if (variants) {
+    rules.stock_variants.clear();
+    for (const StockVariant& variant : *variants) {
+      rules.stock_variants.push_back(variant.id);
+      // It would never be offered, and the operator would wonder why.
+      if (error->empty() && variant.tons > rules.max_tons) {
+        *error = "\"" + variant.name + "\" in [mechs] weighs " + std::to_string(variant.tons) +
+                 " tons, more than max_tons";
+      }
+    }
+  }
+  table.finish(error);
+}
+
 std::string find_unknown_table(const toml::table& file) {
   for (const auto& [key, node] : file) {
     const std::string name(key.str());
-    const bool is_known = name == "server" || name == "start" || name == "rules";
+    const bool is_known =
+        name == "server" || name == "start" || name == "rules" || name == "mechs";
     if (!is_known) return at_line(node.source(), "unknown setting " + name);
   }
   return "";
@@ -209,6 +272,7 @@ bool parse_settings(std::string_view toml_text, ServerSettings* settings, std::s
   read_server_table(file, &next, &first_error);
   read_start_table(file, &next, &first_error);
   read_rules_table(file, &next, &first_error);
+  read_mechs_table(file, &next, &first_error);
   if (first_error.empty()) first_error = find_conflict(next);
   if (!first_error.empty()) {
     *error = first_error;

@@ -548,7 +548,7 @@ void usage() {
       "    [--cc-lens-flare 0|1 (development override; default follows dynamic lighting)]\n"
       "    [--cc-flare-style VALUE (deprecated, ignored)]\n"
       "    [--cc-mech-normals off|light|normal|strong|ultra (default light)]\n"
-      "    [--cc-vsync 0|1 (default 1)]\n"
+      "    [--cc-vsync 0|1 (default 1)] [--cc-performance-monitor 0|1 (default 0)]\n"
       "    [--cc-controller FILE] (launcher-exported controller profile)\n"
       "    [--cc-input FILE] (launcher-exported extended mouse and combo bindings)\n"
       "    [--pack-library DIR] (the library's visuals.txt selects the packs' visuals, first listed wins)\n"
@@ -980,6 +980,14 @@ bool parse(int argc, char** argv, Args& a) {
       }
       a.cc_assets.missile_exhaust_explicit = true;
       a.cc_assets.missile_exhaust = value == "1";
+    } else if (s == "--cc-performance-monitor" && next(1)) {
+      const std::string value = argv[++i];
+      if (value != "0" && value != "1") {
+        std::fprintf(stderr, "--cc-performance-monitor supports 0 or 1\n");
+        return false;
+      }
+      a.cc_assets.performance_monitor_explicit = true;
+      a.cc_assets.performance_monitor = value == "1";
     } else if (s == "--cc-enhanced-explosions") {
       if (!a.cc_assets.enhanced_explosions_catalog.empty()) {
         std::fprintf(stderr, "--cc-enhanced-explosions may only be specified once\n");

@@ -109,12 +109,12 @@ bool check_final_settings(const ServerSettings& settings, std::string* error) {
   if (settings.has_round_settings) {
 #ifdef MW3_DEDICATED_WORLD_DEV
     if (settings.address != "127.0.0.1" || settings.max_players != 2) {
-      *error = "Rounds, and so [start] and [rules], only work with address 127.0.0.1 and "
+      *error = "Rounds, and so [start], [rules] and [mechs], only work with address 127.0.0.1 and "
                "max_players 2 yet";
       return false;
     }
 #else
-    *error = "This server cannot run rounds, so [start] and [rules] have no effect";
+    *error = "This server cannot run rounds, so [start], [rules] and [mechs] have no effect";
     return false;
 #endif
   }
@@ -309,7 +309,7 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
     return false;
   }
   if (settings.has_round_settings && !config->world_check) {
-    *error = "[start] and [rules] in the settings file require --world-check";
+    *error = "[start], [rules] and [mechs] in the settings file require --world-check";
     return false;
   }
   if (config->world_check) {
@@ -384,6 +384,7 @@ int main(int argc, char* argv[]) {
   options.dedicated_match_reason = map_eligibility_to_wire_reason(host_decision.cause);
 #ifdef MW3_DEDICATED_WORLD_DEV
   options.dedicated_rounds = config.world_check;
+  options.dedicated_mech_rules = settings.mech_rules;
 #endif
 
   sdlfe::EnetTransport server(options);

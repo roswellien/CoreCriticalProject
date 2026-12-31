@@ -271,7 +271,7 @@ PreparedModels::LoadedAssets PreparedModels::loaded_assets() const {
     result.lods = models_.size();
     for (const auto& model : models_) {
         result.pack_lods += !model.pack.empty();
-        result.normals += !model.normals.images.empty();
+        result.normals += !model.normals->images.empty();
         result.materials += bool(model.surface_materials);
         result.skins += model.skins.size();
     }
@@ -333,6 +333,15 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
             return snapshot(path).sha256;
         return platform::integrity::sha256_file(std::filesystem::u8path(path));
     };
+    // Decoded files by pack and path. The near and distant models of a mech
+    // usually name the same texture and normal map files, which are most of what
+    // the prepared models keep in memory, so each file is decoded once (#1277).
+    using FileKey = std::pair<const platform::prepared::PackFileSet *, std::string>;
+    std::map<FileKey, std::shared_ptr<const platform::prepared::Textures>> loaded_textures;
+    // A normal file is checked against the texture set it is read with.
+    std::map<std::pair<FileKey, const platform::prepared::Textures *>,
+             std::shared_ptr<const platform::prepared::Normals>>
+        loaded_normals;
     const auto load_binding = [&](const auto &binding,
                                   const platform::prepared::PackModelSource *source) {
         optional_pack_failure = source != nullptr;
@@ -378,27 +387,41 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
             model.mesh_sha256 = hash_payload(binding.mesh, source != nullptr);
         const auto &source_sha = model.mesh_sha256;
         auto geometry = open_payload(binding.mesh, source != nullptr);
-        auto textures = open_payload(binding.textures, source != nullptr);
+        auto &shared_textures = loaded_textures[{active_files.get(), binding.textures}];
+        std::shared_ptr<std::istream> textures;
+        if (!shared_textures)
+            textures = open_payload(binding.textures, source != nullptr);
         model.mesh = platform::prepared::read_mesh(*geometry);
         if (model.mesh.guard_fit && binding.chassis != "orion")
             throw std::runtime_error("Orion guard fit requires the stock Orion chassis");
-        model.textures = platform::prepared::read_textures(*textures);
-        platform::prepared::validate_bindings(model.mesh, model.textures);
+        if (!shared_textures)
+            shared_textures = std::make_shared<const platform::prepared::Textures>(
+                platform::prepared::read_textures(*textures));
+        model.textures = shared_textures;
+        platform::prepared::validate_bindings(model.mesh, *model.textures);
         if (source && source->emission) {
             if (source->files->files.at(*source->emission) > mw34::emission::maximum_bytes)
                 throw std::runtime_error("Prepared model emission exceeds its byte limit");
             auto emission = open_payload(*source->emission, true);
             for (auto &record : platform::prepared::read_model_emission(*emission, model.mesh,
-                                                                        model.textures))
+                                                                        *model.textures))
                 model.emissions.emplace(record.batch, std::move(record));
         }
         const auto normal = normals.find({binding.chassis, binding.lod});
         if (normal != normals.end()) {
-            auto input = open_payload(normal->second, source && source->normals && *source->normals == normal->second);
-            model.normals = platform::prepared::read_normals(*input, model.textures);
+            const bool from_pack = source && source->normals && *source->normals == normal->second;
+            const FileKey file{from_pack ? active_files.get() : nullptr, normal->second};
+            optional_pack_failure = from_pack;
+            auto &shared_normals = loaded_normals[{file, model.textures.get()}];
+            if (!shared_normals) {
+                auto input = open_payload(normal->second, from_pack);
+                shared_normals = std::make_shared<const platform::prepared::Normals>(
+                    platform::prepared::read_normals(*input, *model.textures));
+            }
+            model.normals = shared_normals;
             normals.erase(normal);
             MW3_LOG(I, "Prepared normals loaded: %s, %zu images\n",
-                         model.source_asset.c_str(), model.normals.images.size());
+                         model.source_asset.c_str(), model.normals->images.size());
         }
         if (mat != surface_materials.end()) {
             const bool from_pack = source && source->materials && *source->materials == mat->second;
@@ -411,7 +434,7 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
             auto input = open_payload(mat->second, from_pack);
             const std::string expected_asset_id =
                 binding.chassis + (binding.lod == "1" ? ":distance" : ":close");
-            auto loaded = load_surface_materials(model.mesh, model.textures, model.normals, *input,
+            auto loaded = load_surface_materials(model.mesh, *model.textures, *model.normals, *input,
                                                  sidecar_bytes, expected_asset_id, source_sha,
                                                  sidecar_sha, surface_budget_);
             model.surface_materials = std::move(loaded.pack);
@@ -432,7 +455,7 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         platform::prepared::validate_mech_rig(model.mesh);
         MW3_LOG(I, "Prepared model loaded: %s, BWMESH%u, %zu batches, %zu materials\n",
                      model.source_asset.c_str(), model.mesh.version, model.mesh.batches.size(),
-                     model.textures.images.size());
+                     model.textures->images.size());
         models_.push_back(std::move(model));
     };
     bool has_pack_models = false;
@@ -615,15 +638,15 @@ PreparedModels::resources_for_assets(const std::vector<std::string> &source_asse
 
         for (std::size_t batch_index = 0; batch_index < selected->mesh.batches.size();
              ++batch_index) {
-            const auto texture_index = selected->textures.bindings.at(batch_index);
-            const auto *texture = &selected->textures.images.at(texture_index);
+            const auto texture_index = selected->textures->bindings.at(batch_index);
+            const auto *texture = &selected->textures->images.at(texture_index);
             if (seen_textures.insert(texture).second)
                 resources.textures.push_back(texture);
 
-            if (!selected->normals.bindings.empty()) {
-                const auto normal_index = selected->normals.bindings.at(batch_index);
+            if (!selected->normals->bindings.empty()) {
+                const auto normal_index = selected->normals->bindings.at(batch_index);
                 if (normal_index != platform::prepared::no_normal) {
-                    const auto *normal = &selected->normals.images.at(normal_index);
+                    const auto *normal = &selected->normals->images.at(normal_index);
                     if (seen_normals.insert(normal).second)
                         resources.normals.push_back(normal);
                 }
@@ -847,9 +870,9 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
     const auto skin = resolve_skin_visual(selected->source_asset, node->prepared_skin_index);
     const std::shared_ptr<const platform::prepared::Textures> skin_owner =
         skin ? std::shared_ptr<const platform::prepared::Textures>(skin, &skin->textures) : nullptr;
-    const auto &textures = skin ? skin->textures : selected->textures;
+    const auto &textures = skin ? skin->textures : *selected->textures;
     const auto &normals =
-        skin && !skin->normals.bindings.empty() ? skin->normals : selected->normals;
+        skin && !skin->normals.bindings.empty() ? skin->normals : *selected->normals;
     const std::set<size_t> *skin_emissions = nullptr;
     if (skin && !selected->emissions.empty()) {
         auto &entry = selected->skin_emissions[node->prepared_skin_index];
@@ -859,7 +882,7 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
             std::set<size_t> matches;
             for (const auto &emission : selected->emissions) {
                 const auto index = emission.first;
-                const auto &base = selected->textures.images.at(selected->textures.bindings.at(index));
+                const auto &base = selected->textures->images.at(selected->textures->bindings.at(index));
                 const auto &paint = textures.images.at(textures.bindings.at(index));
                 if (base.name == paint.name && base.width == paint.width &&
                     base.height == paint.height && base.pixels == paint.pixels)

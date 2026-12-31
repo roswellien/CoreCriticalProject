@@ -11,7 +11,7 @@
     }
   ],
   "build": {
-    "command": "python mech_release.py"
+    "command": "python mech_release.py && python validate_asset_promotion.py"
   },
   "assets": {
     "directory": "./assets",

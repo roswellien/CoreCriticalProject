@@ -26,9 +26,13 @@
 namespace mech3 {
 
 LookStep next_look(const LookState &state, const LookInputs &targets, const LookEase &ease,
-                   float dt) {
+                   const MouseTurn &mouse_turn, float dt) {
     LookInputs eased = state.inputs;
     controls_ease_look(targets, ease, dt, &eased);
+    if (ease.is_turned_by_mouse) {
+        MouseTorsoAxis mouse_yaw = state.mouse_yaw, mouse_pitch = state.mouse_pitch;
+        controls_turn_by_mouse(mouse_turn, &mouse_yaw, &mouse_pitch, &eased);
+    }
     LookStep next;
     next.inputs = {eased.twist, eased.pitch, eased.look_yaw, eased.look_pitch};
     next.angles = state.angles;
@@ -132,9 +136,8 @@ namespace {
 
 // The commands that turn the torso (docs/controls.md), as PlayerControls::update reads them.
 constexpr int kPitchUp = 4, kPitchDown = 5, kTwistLeft = 8, kTwistRight = 9;
-constexpr float kTwistKey = 1.5f;                              // a twist key's target
-constexpr int kDead = 10, kFallenBack = 12, kFallenFront = 13; // Mech::anim_state
-constexpr int kCockpitCamera = 1;                              // CameraMode::id
+constexpr float kTwistKey = 1.5f; // a twist key's target
+constexpr int kCockpitCamera = 1; // CameraMode::id
 constexpr int kPointerView = 2; // the mouse moves the reticle, and the torso turns by the keys
 constexpr float kPlacedDistance = 50.0f; // metres in one step: interp draws such a mech where it is
 constexpr float kStepSeconds = static_cast<float>(FixedStep::kStepSeconds);
@@ -151,7 +154,6 @@ struct AimRecord {
 };
 
 bool g_enabled = true;
-bool g_placed = false;
 uint64_t g_frames_placed = 0;
 AimRecord g_previous, g_newest;
 
@@ -177,9 +179,7 @@ bool can_place(const Mech *mech, const PlayerView *view) {
         return false;
     if (g_previous.mech != mech || g_newest.mech != mech || was_placed_elsewhere())
         return false;
-    const bool is_down = mech->anim_state == kDead || mech->anim_state == kFallenBack ||
-                         mech->anim_state == kFallenFront;
-    if (is_down || !mech->actions.empty() || mech->is_powered_down())
+    if (!mech->takes_torso_input())
         return false;
     constexpr int kLegsCentring = 2; // the legs turn under the torso, which turns back on them
     if (mech->torso->mode != 1 || mech->torso->centring == kLegsCentring)
@@ -194,26 +194,6 @@ bool can_place(const Mech *mech, const PlayerView *view) {
 bool is_zoomed_in(Mech &mech) {
     void *screen = heat_calls().screen ? heat_calls().screen(mech) : nullptr;
     return screen && part_calls().screen_flags && !(part_calls().screen_flags(screen) & 0x10);
-}
-
-LookState newest_look(Mech &mech) {
-    const MechControls &controls = *mech.controls;
-    const Torso &torso = *mech.torso;
-    LookState state;
-    state.inputs = {controls.pitch, controls.twist, controls.axis_2c, controls.axis_30};
-    state.angles = {torso.yaw, torso.pitch, torso.look_yaw_angle, torso.look_pitch_angle};
-    state.pitch_lock = torso.pitch_lock;
-    state.slow = is_zoomed_in(mech);
-    state.absolute = torso.absolute;
-    state.is_centring = torso.centring != 0;
-    const MechDfn *dfn =
-        update_calls().dfn ? update_calls().dfn(mech) : mech_dfn(mech.pilot->roster);
-    state.torso = {dfn->get<float>(0x174), dfn->get<float>(0x178), dfn->get<float>(0x17c)};
-    state.look = state.torso;
-    if (part_calls().look_limits)
-        part_calls().look_limits(mech, &state.look.max_yaw, &state.look.max_pitch,
-                                 &state.look.min_pitch);
-    return state;
 }
 
 bool is_held(int command) {
@@ -294,15 +274,55 @@ bool is_same(const TorsoAngles &a, const TorsoAngles &b) {
 
 } // namespace
 
+LookState newest_look(Mech &mech) {
+    const MechControls &controls = *mech.controls;
+    const Torso &torso = *mech.torso;
+    LookState state;
+    state.inputs = {controls.pitch, controls.twist, controls.axis_2c, controls.axis_30};
+    state.angles = {torso.yaw, torso.pitch, torso.look_yaw_angle, torso.look_pitch_angle};
+    state.pitch_lock = torso.pitch_lock;
+    state.slow = is_zoomed_in(mech);
+    state.absolute = torso.absolute;
+    state.is_centring = torso.centring != 0;
+    if (const auto *player = dynamic_cast<const PlayerControls *>(mech.controls)) {
+        state.mouse_yaw = player->mouse_yaw;
+        state.mouse_pitch = player->mouse_pitch;
+    }
+    const MechDfn *dfn =
+        update_calls().dfn ? update_calls().dfn(mech) : mech_dfn(mech.pilot->roster);
+    state.torso = {dfn->get<float>(0x174), dfn->get<float>(0x178), dfn->get<float>(0x17c)};
+    state.look = state.torso;
+    if (part_calls().look_limits)
+        part_calls().look_limits(mech, &state.look.max_yaw, &state.look.max_pitch,
+                                 &state.look.min_pitch);
+    return state;
+}
+
+LookStep look_after_motion(const Mech &mech, const LookState &state, const zin::MouseInfo &motion) {
+    const int32_t view = mech.controls->view;
+    const auto *controls = dynamic_cast<const PlayerControls *>(mech.controls);
+    const bool is_turned_by_mouse = controls && controls->is_turned_by_mouse();
+    const bool is_pitch_key_held = is_held(kPitchUp) || is_held(kPitchDown);
+    const bool is_twist_key_held = is_held(kTwistLeft) || is_held(kTwistRight);
+    const LookEase ease =
+        controls_look_ease(view, is_pitch_key_held, is_twist_key_held, is_turned_by_mouse);
+    const LookInputs targets = next_targets(view, motion);
+    MouseTurn turn;
+    if (is_turned_by_mouse) {
+        const AxisBinding *axes = axis_bindings();
+        turn = controls->mouse_turn(kStepSeconds, axes[1].delta(nullptr, &motion),
+                                    axes[2].delta(nullptr, &motion), targets, state.is_centring);
+    }
+    return next_look(state, targets, ease, turn, kStepSeconds);
+}
+
 void live_view_set_enabled(bool on) { g_enabled = on; }
 bool live_view_enabled() { return g_enabled; }
-bool live_view_placed() { return g_placed; }
 uint64_t live_view_frames_placed() { return g_frames_placed; }
 
 void live_view_reset() {
     g_previous = {};
     g_newest = {};
-    g_placed = false;
 }
 
 void live_view_after_step() {
@@ -341,7 +361,6 @@ void live_view_after_step() {
 }
 
 void live_view_place(float alpha) {
-    g_placed = false;
     if (!g_enabled)
         return;
     Mech *player = world().player;
@@ -360,19 +379,12 @@ void live_view_place(float alpha) {
     zin::MouseInfo motion{};
     // --no-aim-preview: the mouse shows only once a step has read it.
     const bool has_motion = fclock::state().preview && zin::mouse_preview(&motion);
-    const int32_t controls_view = mech.controls->view;
     LookState state = newest_look(mech);
-    const bool is_pitch_key_held = is_held(kPitchUp) || is_held(kPitchDown);
-    const bool is_twist_key_held = is_held(kTwistLeft) || is_held(kTwistRight);
-    const LookEase ease = controls_look_ease(controls_view, is_pitch_key_held, is_twist_key_held);
-    LookStep moved = next_look(state, next_targets(controls_view, no_motion), ease, kStepSeconds);
-    if (has_motion)
-        moved = next_look(state, next_targets(controls_view, motion), ease, kStepSeconds);
+    const LookStep moved = look_after_motion(mech, state, has_motion ? motion : no_motion);
     // The motion ends CENTER TORSO; without this, the centring it calls off would count as its own.
     if (moved.has_ended_centring)
         state.is_centring = false;
-    const LookStep still =
-        next_look(state, next_targets(controls_view, no_motion), ease, kStepSeconds);
+    const LookStep still = look_after_motion(mech, state, no_motion);
 
     // The torso, from where the blend has it. Its pose, recoil and shake stay the blend's.
     const float yaw = live_angle(state.angles.yaw, still.angles.yaw, moved.angles.yaw, alpha,
@@ -386,7 +398,6 @@ void live_view_place(float alpha) {
     turn_between(blended, live, torso_turn);
     if (!program_turn_drawn_torso(mech, torso_turn))
         return;
-    g_placed = true;
     ++g_frames_placed;
     if (!is_same(still.angles, moved.angles))
         ++fclock::state().previewed;

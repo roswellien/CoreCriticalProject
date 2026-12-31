@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gamez/zinput/zinput.h"
 #include "mech3/mech_control.h"
 #include "mech3/mech_parts.h"
 #include "mech3/player_view.h"
@@ -10,8 +11,8 @@
 // For each angle, `newest` is the newest step's, `next_still` the next step's
 // with no new mouse motion, `next_moved` the next step's with the motion so far:
 //     drawn = newest + alpha * (next_still - newest) + (next_moved - next_still)
-// Keys, a stick and what the torso is already doing come in over the step; the
-// mouse counts at once. At alpha = 1 this is the next step's own value, so the
+// Keys, a stick and what the torso is already doing come in over the step; what
+// the step will make of the mouse's motion counts at once. At alpha = 1 this is the next step's own value, so the
 // picture does not jump when that step comes.
 namespace mech3 {
 
@@ -24,6 +25,7 @@ struct LookState {
     bool absolute = false;    // the inputs are positions, not rates
     bool is_centring = false; // CENTER TORSO: until the player turns it again
     TorsoLimits torso, look;
+    MouseTorsoAxis mouse_yaw, mouse_pitch; // PRECISE MOUSE: the turn the torso still owes the hand
 };
 
 struct LookStep {
@@ -34,9 +36,13 @@ struct LookStep {
 
 // The look after the next step, as PlayerControls::update (0x00427d60) and
 // Torso::update (0x00464e80, mode 1) work it out. Not while the legs centre
-// under the torso.
+// under the torso. `mouse_turn` counts only with ease.is_turned_by_mouse.
 LookStep next_look(const LookState &state, const LookInputs &targets, const LookEase &ease,
-                   float dt);
+                   const MouseTurn &mouse_turn, float dt);
+// The player's look now, and after the next step if the mouse moves by `motion`
+// until then. The player's controls, torso and held keys are read as they are.
+LookState newest_look(Mech &mech);
+LookStep look_after_motion(const Mech &mech, const LookState &state, const zin::MouseInfo &motion);
 
 // What of the cockpit camera's look comes from the player's aiming alone, in
 // the mech's frame: the original's easing (CockpitCamera::update,

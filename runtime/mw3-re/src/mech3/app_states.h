@@ -282,6 +282,7 @@ class LabState : public ShellState {
   void resume(uint32_t) override {}   // 0x004bf620
   uint32_t message(uint32_t, uint32_t) override { return 1; }  // 0x0042a130
   void escape() override {}           // 0x0049bfd0
+  void close();                       // ours: what ACCEPT does, for any reason
   bool accept();                      // 0x00448870: ACCEPT, the slots let go and the state popped
   bool model_valid(int32_t i) const;  // 0x00448e20
   int32_t model_index(int32_t mech);  // 0x004507c0: the entry of `mech`, or -1

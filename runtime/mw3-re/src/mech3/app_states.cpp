@@ -596,7 +596,6 @@ void CoreState::run_fixed_steps() {
     }
     if (after_each_step()) after_each_step()();  // the tests' look at each step
     ++counted.steps;
-    en.aim_step();  // ours (BT-50): the torso's angles the aim preview starts from
     if (fclock::step_end_hook()) fclock::step_end_hook()(counted.steps);
   }
   timer.dt = frame_clock.dt, timer.raw_dt = frame_clock.raw_dt;
@@ -702,12 +701,9 @@ bool CoreState::frame() {
       bool previewed = false;
       ~BlendedDrawScope() {
         if (!engine) return;
-        if (previewed) {  // the reticle back before the HUD's blend is undone
-          engine->aim_preview_end();
-          engine->aim_preview_blend(-1.0f);
-        }
+        if (previewed) engine->aim_preview_end();  // the reticle back before the HUD's blend is undone
         engine->hud_draw_end();
-        zcls::interp::restore();  // the held torso and camera back with the rest
+        zcls::interp::restore();
       }
     };
     if (blend) zcls::interp::apply(alpha);
@@ -730,17 +726,15 @@ bool CoreState::frame() {
               (std::uint32_t(program_view_look_state()) << 16));
     if (blend) en.hud_draw_begin(alpha);  // ours (#715): the zoom window's size, as apply did the cameras
     // Ours (#751): the player's torso and cockpit view as the next step is
-    // bringing them. Before the aim preview, which then leaves them alone.
+    // bringing them.
     if (blend) live_view_place(alpha);
     // Ours (#766, upstream's BT-50 aim preview on our step): what the mouse has
-    // moved since the last step, drawn as the next step will take it (the
-    // reticle in mouse mode 2; the torso and cockpit camera in modes 0 and 3
-    // with PRECISE MOUSE), held through the blend and put back after the draw.
+    // moved since the last step, drawn as the next step will take it: the
+    // reticle in mouse mode 2, put back after the draw.
     // The motion stays in the input for that step, so no step's result changes.
     // Off with --no-aim-preview (fclock's switch, shared by both clocks).
     if (blend && fclock::state().preview) {
       blended_draw.previewed = true;
-      en.aim_preview_blend(alpha);
       en.aim_preview();
     }
     {
@@ -800,7 +794,6 @@ bool CoreState::frame_stepped() {
     en.pilot_update(en.pilot(), dt);
     en.hud_step(dt);
     fclock::end_step();
-    en.aim_step();  // ours (BT-50)
   }
   fclock::begin_draw();
   fclock::blend_apply(fclock::draw_alpha());  // ours (BT-49): the world between its last two steps
@@ -851,7 +844,7 @@ bool update_dedicated_round(Mech3App& game, Engine& en) {
   constexpr float kUntilReplaced = 3600.0f;
   if (is_lost && !was_lost) {
     message_panel_clear();
-    message_panel_add_for(kUntilReplaced, "%s", dedicated_round_waiting_text());
+    message_panel_add_for(kUntilReplaced, "%s", dedicated_round_waiting_text().c_str());
   } else if (was_lost && !is_lost) {
     message_panel_clear();
     message_panel_add_for(3.0f, "Connected again.");

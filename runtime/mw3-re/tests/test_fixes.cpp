@@ -62,6 +62,7 @@
 #include "gamez/zinput/zinput.h"
 #include "mech3/controls_cfg.h"
 #include "mech3/mech_control.h"
+#include "mech3/mouse_torso.h"
 #include "mech3/mech_build.h"
 #include "platform/platform.h"
 #include "mech3/mech_fieldbase.h"
@@ -1492,6 +1493,158 @@ TEST(fix_throttle_easing_same_at_any_rate) {
   c.throttle = 0.5f, c.throttle_target = 0.508f;
   c.MechControls::update(1.0f / 15);
   EXPECT(c.throttle == 0.508f);
+}
+
+// #1265: the mouse moves the torso's aim only while the next step will take its motion. Otherwise the reticle would
+// move between steps and snap back at each one, as the view did while the mech was shut down.
+TEST(mouse_leaves_a_torso_that_takes_no_input) {
+  static mech3::Mech m;
+  static mech3::MechDfn limits(0, nullptr);
+  const float one_radian = 1.0f;
+  std::memcpy(limits.raw + 0x174, &one_radian, sizeof one_radian);  // the most yaw
+  const auto saved_calls = mech3::update_calls();
+  mech3::update_calls().dfn = [](mech3::Mech&) -> const mech3::MechDfn* { return &limits; };
+  mech3::Torso torso;
+  torso.mode = 1;  // the player's
+  torso.yaw = 0.25f;
+  constexpr int kStanding = 1, kDead = 10, kFallenBack = 12, kFallenFront = 13, kSuspended = 14;
+  const auto turns = [&] {
+    mech3::Torso::Room room;
+    return torso.room_to_turn(m, &room) && room.yaw_low == -1.25f && room.yaw_high == 0.75f;
+  };
+  m = mech3::Mech{};
+  m.anim_state = kStanding;
+  EXPECT(turns());
+  m.power_down_pending = true;  // walking to a stop
+  EXPECT(!turns());
+  m.power_down_pending = false, m.powered_down = true;
+  EXPECT(!turns());
+  m.powered_down = false;
+  EXPECT(turns());  // powered up again
+  m.actions.push_back(1);  // falling
+  EXPECT(!turns());
+  m.actions.clear();
+  for (const int state : {kDead, kFallenBack, kFallenFront, kSuspended}) {
+    m.anim_state = state;
+    EXPECT(!turns());
+  }
+  mech3::update_calls() = saved_calls;
+}
+
+namespace {
+constexpr float kStep = 1.0f / 30;
+mech3::MouseTorsoStep mouse_step(float motion) {
+  mech3::MouseTorsoStep s;
+  s.dt = kStep, s.motion = motion, s.room_low = -10.0f, s.room_high = 10.0f;
+  return s;
+}
+}  // namespace
+
+// PRECISE MOUSE keeps the torso's weight: its turn follows the original's easing (0x00426780, 6 a second), and unlike
+// the original, whose snap cuts a stroke's end short or long, it ends exactly as far as the mouse went.
+TEST(precise_mouse_torso_keeps_the_original_easing) {
+  mech3::MouseTorsoAxis axis;
+  float original_rate = 0.0f, original_yaw = 0.0f, yaw = 0.0f, hand = 0.0f, furthest_apart = 0.0f;
+  for (int i = 0; i < 90; ++i) {
+    const float motion = i < 15 ? 0.02f * static_cast<float>(1 + i % 3) : 0.0f;
+    hand += motion;
+    original_rate += (motion / kStep - original_rate) * 6.0f * kStep;  // without its snap
+    original_yaw += original_rate * kStep;
+    yaw += axis.step(mouse_step(motion), axis.rate) * kStep;
+    furthest_apart = std::max(furthest_apart, std::fabs(yaw - original_yaw));
+  }
+  std::printf("  hand %.5f, torso %.5f, furthest from the original's curve %.6f\n", hand, yaw, furthest_apart);
+  EXPECT(furthest_apart < 6e-4f);  // the last 0.03 degrees are turned at once
+  EXPECT(std::fabs(yaw - hand) < 1e-5f && axis.rate == 0.0f);
+}
+
+// The zoom slows the motion made while zoomed, not a turn still owed when it starts or ends.
+TEST(precise_mouse_zoom_in_mid_stroke_loses_nothing) {
+  mech3::MouseTorsoAxis axis;
+  float torso = 0.0f, hand = 0.0f;
+  for (int i = 0; i < 90; ++i) {
+    const float motion = i < 10 ? 0.05f : i < 20 ? -0.03f : 0.0f;
+    hand += motion;
+    mech3::MouseTorsoStep s = mouse_step(motion);
+    s.turn_scale = i >= 5 && i < 15 ? 0.3f : 1.0f;
+    torso += axis.step(s, axis.rate) * kStep * s.turn_scale;
+  }
+  EXPECT(std::fabs(torso - hand) < 1e-5f);
+}
+
+// At the torso's limit the hand's motion past it is dropped, so turning back answers at once.
+TEST(precise_mouse_drops_motion_past_the_torso_limit) {
+  mech3::MouseTorsoAxis axis;
+  constexpr float kLimit = 0.5f;
+  float yaw = 0.0f;
+  const auto turn = [&](float motion) {
+    mech3::MouseTorsoStep s = mouse_step(motion);
+    s.room_low = -kLimit - yaw, s.room_high = kLimit - yaw;
+    yaw += axis.step(s, axis.rate) * kStep;
+  };
+  for (int i = 0; i < 60; ++i) turn(0.1f);
+  EXPECT(yaw <= kLimit + 1e-5f && yaw > kLimit - 1e-3f);
+  turn(-0.1f);
+  EXPECT(axis.rate < 0.0f);
+}
+
+// A stroke made just before the free look or the pointer is finished to its end.
+TEST(precise_mouse_stroke_finishes_after_the_view_changes) {
+  static mech3::Mech m;
+  static mech3::Torso torso;
+  static mech3::PlayerControls c;
+  static mech3::MechDfn limits(0, nullptr);
+  m = mech3::Mech{}, torso = mech3::Torso{}, c = mech3::PlayerControls{};
+  const float most = 1.0f;
+  std::memcpy(limits.raw + 0x174, &most, sizeof most);
+  const auto saved_calls = mech3::update_calls();
+  const auto saved_controls = mech3::controls_calls();
+  const mech3::AxisTable saved_axes = mech3::axis_table();
+  const zfix::Options saved_options = zfix::options();
+  zfix::options().fixed = zfix::options().precise_mouse = true;
+  mech3::update_calls().dfn = [](mech3::Mech&) -> const mech3::MechDfn* { return &limits; };
+  mech3::axis_table().axes[1] = {9, 1.0f, 0, 0}, mech3::axis_table().axes[2] = {10, 1.0f, 0, 0};
+  auto& k = mech3::controls_calls();
+  k.command = [](int) { return 0u; };
+  k.joy_present = [] { return false; };
+  static zin::MouseInfo motion;
+  k.mouse_info = [] { return static_cast<const void*>(&motion); };
+  torso.mode = 1;  // the player's
+  m.torso = &torso, m.controls = &c, c.owner = &m;
+  for (const int32_t next_view : {1, 2}) {
+    torso.yaw = 0.0f, c.view = 0, c.twist = 0.0f, c.mouse_yaw = {};
+    motion = zin::MouseInfo{};
+    motion.fdx = -0.4f;
+    for (int i = 0; i < 90; ++i) {
+      c.update(kStep);
+      torso.yaw += c.twist * kStep;  // the torso's steer
+      // The reticle stays with the view, so the weapons and the arms do not aim ahead of the torso.
+      if (i == 0) EXPECT(c.mouse_yaw.owed > 0.0f && c.look_position()[0] == 0.0f && c.look_position()[1] == 0.0f);
+      motion.fdx = 0.0f, c.view = next_view;
+    }
+    std::printf("  view %d: torso %.5f of %.5f\n", next_view, torso.yaw, 0.4f * 0.26f);
+    EXPECT(std::fabs(torso.yaw - 0.4f * 0.26f) < 1e-4f && c.twist == 0.0f);
+  }
+  zfix::options() = saved_options;
+  mech3::axis_table() = saved_axes;
+  mech3::controls_calls() = saved_controls;
+  mech3::update_calls() = saved_calls;
+}
+
+// A held key adds its own eased rate; a rate set by something else (a power-down) drops what was owed.
+TEST(precise_mouse_with_keys_and_a_halt) {
+  mech3::MouseTorsoAxis axis;
+  mech3::MouseTorsoStep key = mouse_step(0.0f);
+  key.key_rate = 1.5f;
+  EXPECT(std::fabs(axis.step(key, 0.0f) - 1.5f * 0.2f) < 1e-6f);
+  for (int i = 0; i < 60; ++i) axis.step(key, axis.rate);
+  EXPECT(axis.rate == 1.5f && axis.owed == 0.0f);
+  const float let_go = axis.step(mouse_step(0.0f), axis.rate);
+  EXPECT(std::fabs(let_go - 1.5f * 0.8f) < 1e-6f);  // eases to a stop
+  for (int i = 0; i < 60; ++i) axis.step(mouse_step(0.0f), axis.rate);
+  axis.step(mouse_step(0.3f), axis.rate);
+  EXPECT(axis.owed > 0.2f);
+  EXPECT(axis.step(mouse_step(0.0f), 0.0f) == 0.0f && axis.owed == 0.0f);
 }
 
 TEST(fix_action_momentum_per_second) {
@@ -3903,9 +4056,9 @@ TEST(menu_sounds_holds_are_counted_between_screens) {
   st.sets = sets_was, st.open = open_was, st.archives_on = archives_was;
 }
 
-// PRECISE MOUSE (issue #10, the Upgrades page; input.md section 15): the mouse's twist, pitch and free look are taken
-// as the mouse gives them, not eased toward it at 6/s, so the aim goes exactly as far as the mouse. Off, and on the
-// probes' path (`fixed` off), the original's easing; a stick's twist and a held twist key are eased with it on.
+// PRECISE MOUSE (issue #10, the Upgrades page; input.md section 15): the free look is taken as the mouse gives it, not
+// eased toward it at 6/s. The torso's twist and pitch start with the original's easing with it on and off, on the
+// probes' path (`fixed` off), and for a stick and a held twist key.
 namespace {
 zin::MouseInfo g_precise_mouse;
 platform::JoyState g_precise_joy;
@@ -3925,6 +4078,16 @@ PreciseAim precise_aim(bool precise, bool fixed, bool stick, int32_t view, bool 
   c = mech3::PlayerControls{};
   c.owner = &m;
   m.controls = &c;
+  static mech3::Torso torso;
+  torso = mech3::Torso{};
+  torso.mode = 1;  // the player's
+  m.torso = &torso;
+  static mech3::MechDfn limits(0, nullptr);
+  const float most = 1.0f, least = -1.0f;
+  std::memcpy(limits.raw + 0x174, &most, sizeof most), std::memcpy(limits.raw + 0x178, &most, sizeof most);
+  std::memcpy(limits.raw + 0x17c, &least, sizeof least);
+  const auto calls_were = mech3::update_calls();
+  mech3::update_calls().dfn = [](mech3::Mech&) -> const mech3::MechDfn* { return &limits; };
   c.view = view;
   mech3::AxisTable& t = mech3::axis_table();
   if (stick) t.axes[1] = {6, -1.0f, 0, 0}, t.axes[2] = {2, 1.0f, 0, 0};
@@ -3944,13 +4107,14 @@ PreciseAim precise_aim(bool precise, bool fixed, bool stick, int32_t view, bool 
   c.update(1.0f / 30);
   const PreciseAim r{c.twist, c.pitch, c.axis_30, c.axis_2c};
   k = mech3::ControlsCalls{};
+  mech3::update_calls() = calls_were;
   t = axes_was;
   zfix::options() = fix_was;
   return r;
 }
 }  // namespace
 
-TEST(fix_precise_mouse_aim_unsmoothed) {
+TEST(fix_precise_mouse_free_look_unsmoothed_torso_eased) {
   const float tw = 0.01f * 30 * -0.26f, p = 0.02f * 30 * -0.16f;  // the rates read_axes makes (0x00427870)
   const float ease = 6.0f / 30;                                    // one frame of the 6/s easing from 0
   for (const int32_t view : {0, 3}) {
@@ -3958,7 +4122,7 @@ TEST(fix_precise_mouse_aim_unsmoothed) {
     const PreciseAim probe = precise_aim(true, false, false, view);
     std::printf("  view %d: twist on %.4f off %.4f probe %.4f; pitch on %.4f off %.4f\n", view, on.twist, off.twist,
                 probe.twist, on.pitch, off.pitch);
-    EXPECT(std::fabs(on.twist - tw) < 1e-6f && std::fabs(on.pitch - p) < 1e-6f);               // straight in
+    EXPECT(std::fabs(on.twist - off.twist) < 1e-6f && std::fabs(on.pitch - off.pitch) < 1e-6f);  // the torso's weight
     EXPECT(std::fabs(off.twist - tw * ease) < 1e-6f && std::fabs(off.pitch - p * ease) < 1e-6f);  // the original's
     EXPECT(probe.twist == off.twist && probe.pitch == off.pitch);                                // never on the probes
   }
@@ -3976,7 +4140,7 @@ TEST(fix_precise_mouse_aim_unsmoothed) {
   g_precise_key = true;
   const PreciseAim key_on = precise_aim(true, true, false, 0);
   g_precise_key = false;
-  EXPECT(std::fabs(key_on.twist - 1.5f * ease) < 1e-6f && std::fabs(key_on.pitch - p) < 1e-6f);
+  EXPECT(std::fabs(key_on.twist - 1.5f * ease) < 1e-6f && std::fabs(key_on.pitch - p * ease) < 1e-6f);
 }
 
 // GYRO AIM (BT-26; input.md section 17): the filter alone. Samples at 200 Hz integrated by their own clock; a pad lying

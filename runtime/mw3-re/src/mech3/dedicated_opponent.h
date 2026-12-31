@@ -1,9 +1,12 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <memory>
 
+#include "gamez/znetwork/dedicated_loadout.h"
 #include "gamez/znetwork/dedicated_motion.h"
 #include "mech3/mech.h"
+#include "mech3/mech_config.h"
 
 // Ours (#1151): the other pilot's mech in a client of a dedicated round. It is the
 // game's own network mech, moved, fired and hurt only by the server's states.
@@ -18,7 +21,7 @@ class DedicatedOpponent {
   // than this would be too much of a guess.
   static constexpr float kMaxSecondsAhead = 0.3f;
 
-  // Null until the first state, and if the mech could not be made.
+  // Null until the server has told which mech it is, and if that could not be made.
   NetMech* mech() const { return mech_; }
 
   // Shows the server's next state. `seconds_ahead` is how long a shot of this pilot
@@ -32,11 +35,14 @@ class DedicatedOpponent {
   void remove();
 
  private:
-  void begin_new_life();
+  // The mech of this life's pilot. False if it is not known yet or could not be made.
+  bool begin_life(uint32_t pilot_id);
   void show_shots(const znet::DedicatedMechState& state, bool may_have_missed_some);
   void show_falls(const znet::DedicatedMechState& state);
 
   NetMech* mech_ = nullptr;
+  znet::DedicatedLoadout loadout_;
+  std::unique_ptr<Config> own_config_;  // of a mech that is not one of the game's own
   uint32_t last_world_step_ = 0;
   float last_yaw_ = 0;
   uint8_t last_action_ = 0;
