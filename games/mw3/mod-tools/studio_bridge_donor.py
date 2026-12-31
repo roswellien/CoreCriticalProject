@@ -1,4 +1,4 @@
-"""Default-off donor bridge contracts. No import, decoding, fitting or export handlers yet.
+"""Default-off donor bridge contracts and the native MW3 snapshot handler.
 
 The flag is resolved once from the process environment. Requests and projects cannot
 enable it. Later donor modules extend these fixed sibling entry points.
@@ -25,14 +25,14 @@ RESULT_FIELDS = {
 
 
 def capabilities() -> dict[str, str]:
-    """A test opt-in cannot advertise handlers that have not been implemented."""
-    return {operation: "unavailable" if ENABLED else "guarded" for operation in OPERATIONS}
+    return {operation: ("available" if operation == "mw3-read-controller" else "unavailable")
+            if ENABLED else "guarded" for operation in OPERATIONS}
 
 
 def register_commands(subparsers: Any) -> None:
     """Keep executable selection on the CLI, outside request/project data."""
     for operation in OPERATIONS:
-        parser = subparsers.add_parser(operation, help="donor operation (not available yet)")
+        parser = subparsers.add_parser(operation, help="guarded donor operation")
         parser.add_argument("--request", type=Path, required=True)
         if operation in ("mw3-read-controller", "prepare-export"):
             parser.add_argument("--runtime", type=Path, required=True)
@@ -55,6 +55,15 @@ def dispatch(arguments: Any) -> dict[str, Any]:
     elif getattr(arguments, "blender", None) is not None and not _absolute_local(arguments.blender):
         message = "--blender must name an absolute local machine-setting path."
     else:
+        if operation == "mw3-read-controller":
+            # The dispatcher installs only fixed sibling import paths, including
+            # packaged pack tools. Executable paths are never read from JSON.
+            from mw3_donor import read_controller
+
+            try:
+                return read_controller(arguments.request, arguments.runtime, arguments.install)
+            except Exception as error:
+                return {"ok": False, "context": operation, "message": str(error)}
         message = "This donor operation is unavailable in this build. No files were read or written."
     return {"ok": False, "context": operation, "message": message}
 

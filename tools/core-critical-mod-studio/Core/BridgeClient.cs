@@ -72,6 +72,10 @@ public sealed class BridgeClient
         {
             var inputs = resolveDonorInputs?.Invoke()
                 ?? throw new InvalidOperationException("Open launcher setup to select the runtime and stock installation.");
+            if (string.IsNullOrWhiteSpace(inputs.RuntimeExecutable) || string.IsNullOrWhiteSpace(inputs.StockRoot))
+                throw new InvalidOperationException("Open launcher setup to select the runtime and stock installation.");
+            RequireLocalMachinePath(inputs.RuntimeExecutable, nameof(inputs.RuntimeExecutable));
+            RequireLocalMachinePath(inputs.StockRoot, nameof(inputs.StockRoot));
             arguments.AddRange(["--runtime", Path.GetFullPath(inputs.RuntimeExecutable),
                 "--install", Path.GetFullPath(inputs.StockRoot)]);
         }

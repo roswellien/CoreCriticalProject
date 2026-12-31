@@ -1,4 +1,4 @@
-"""Asset-free contract tests; every donor operation remains a visible refusal."""
+"""Asset-free guard and command contracts; only the native MW3 reader is available."""
 
 from __future__ import annotations
 
@@ -52,13 +52,19 @@ class DonorBridgeTests(unittest.TestCase):
             with self.subTest(flag=flag):
                 version = self.run_bridge("version", flag=flag)
                 state = "unavailable" if flag == "1" else "guarded"
-                self.assertEqual(version["capabilities"], dict.fromkeys(OPERATIONS, state))
+                expected = dict.fromkeys(OPERATIONS, state)
+                if flag == "1":
+                    expected["mw3-read-controller"] = "available"
+                self.assertEqual(version["capabilities"], expected)
                 self.assertIn("numpy", version)
                 for operation in OPERATIONS:
                     payload = self.run_bridge(*self.arguments(operation), flag=flag)
                     self.assertEqual(set(payload), {"ok", "context", "message"})
                     self.assertEqual(payload["context"], operation)
-                    self.assertIn("unavailable" if flag == "1" else "disabled", payload["message"])
+                    if flag == "1" and operation == "mw3-read-controller":
+                        self.assertIn("Request", payload["message"])
+                    else:
+                        self.assertIn("unavailable" if flag == "1" else "disabled", payload["message"])
                 self.assertEqual(list(self.root.iterdir()), [])
 
     def test_required_machine_arguments_and_absolute_request(self):
@@ -135,7 +141,9 @@ class DonorBridgeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(result.stdout)
         self.assertTrue(payload["enabled"])
-        self.assertEqual(payload["capabilities"], dict.fromkeys(OPERATIONS, "unavailable"))
+        expected = dict.fromkeys(OPERATIONS, "unavailable")
+        expected["mw3-read-controller"] = "available"
+        self.assertEqual(payload["capabilities"], expected)
         self.assertEqual(payload["fields"]["mw3-read-controller"],
                          ["definition", "controllers", "motions", "summary"])
         self.assertEqual(payload["fields"]["prepare-export"],
