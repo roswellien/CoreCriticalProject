@@ -1,3 +1,5 @@
+void check_native_alpha_zoom_overlap(const std::vector<std::uint32_t> &input);
+
 #include "gamez/zmodel/gmod_bake.h"
 #include "gamez/zrender/zrndr_fog.h"
 #include "renderer/geometry/native_alpha.hpp"
@@ -550,6 +552,7 @@ void check_native_alpha_batch(const std::vector<uint32_t> &input) {
 // Keep an old native draw alive across ring wraps and arena growth. Then release
 // every lease and prove steady-state reuse, rather than only testing allocation.
 void check_native_alpha_arena_reuse(const std::vector<uint32_t> &input) {
+    check_native_alpha_zoom_overlap(input);
     namespace abi = cc::geometry::alpha;
     namespace vk = mw34::vkscene;
     const auto p = input[abi::polygon_offset];
@@ -609,10 +612,15 @@ void check_native_alpha_arena_reuse(const std::vector<uint32_t> &input) {
         const auto before = renderer->native_alpha_counters();
         renderer->render(original_scene, false, false);
         require(original->arena && !original->release, "Arena fixture has a per-model release");
+        const auto memory = renderer->native_alpha_arena_memory();
+        require(original->arena->allocated_bytes >= 2 * original->arena->capacity &&
+                    memory[0] >= original->arena->allocated_bytes && memory[1] >= memory[0] &&
+                    memory[2] >= original->arena->allocated_bytes && memory[2] <= memory[0],
+                "Arena memory accounting omitted its upload/output ranges or scene slots");
         renderer->capture_fullres_bgra(actual, width, height);
         require(actual == expected, "Arena initial image differs from its native canvas reference");
         renderer->render(original_scene, false, false);
-        for (unsigned i = 0; i < 18; ++i) {
+        for (unsigned i = 0; i < 2 * vk::Renderer::scene_slot_count() + 2; ++i) {
             auto changed = input;
             for (unsigned j = 0; j < 9; ++j)
                 changed[changed[p + abi::colours] + j] = std::bit_cast<uint32_t>(j % 3 ? 220.f : 8.f);
@@ -652,7 +660,7 @@ void check_native_alpha_arena_reuse(const std::vector<uint32_t> &input) {
                 "Finished unleased scene-slot arenas were not reused across frames");
         renderer->settle();
         const auto retired = renderer->native_alpha_arena_counters_for_test();
-        require(retired[6] != 0 && retired[0] - retired[6] <= 6,
+        require(retired[6] != 0 && retired[0] - retired[6] <= vk::Renderer::scene_slot_count(),
                 "Unleased old arena generations were not reclaimed by the renderer");
         const auto after = renderer->native_alpha_counters();
         require(before[0] == after[0] && before[1] == after[1],

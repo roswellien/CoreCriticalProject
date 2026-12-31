@@ -668,9 +668,10 @@ void net_respawn_in(NetMech& m, const float pos[3]) {
 // player, controls and loadout, the type's data and name again; then its
 // sensors, its selected skin, its team, the state's snap bit
 // off. Without controls or a loadout it is not made again.
-void net_mech_rebuild(NetMech& m) {
+void net_mech_rebuild(NetMech& m, Config* loadout) {
   const NetCalls& c = g_calls;
-  const int32_t roster = m.pilot ? m.pilot->roster : 0;
+  const int32_t own_roster = m.pilot ? m.pilot->roster : 0;
+  const int32_t roster = loadout ? loadout->mech : own_roster;
   MechData* data = c.data ? c.data(roster) : mech_build_hooks().mech_data(roster, 1);  // 0x00430d10
   if (!data) return;
   NetControls* ctl = static_cast<NetControls*>(m.controls);
@@ -679,7 +680,7 @@ void net_mech_rebuild(NetMech& m) {
   if (const char* n = c.mech_name ? c.mech_name(m) : znet::player_name(m.owner)) std::snprintf(name, sizeof name, "%s", n);
   const std::string skin_choice = m.skin_choice;
   const uint32_t owner = m.owner;
-  Config* cfg = m.config;
+  Config* cfg = loadout ? loadout : m.config;
   NetMech* self = &m;
   if (ctl && cfg) {
     net_mech_unlist(self);
@@ -1077,6 +1078,28 @@ bool net_launch_player(Mech& m, const std::vector<uint32_t>& p, int32_t skin, bo
   return true;
 }
 
+// The search within 0x0046dde0, apart from it for the dedicated server.
+bool net_farthest_start(const std::vector<Mech*>& others, float pos[3], float* yaw) {
+  const NetCalls& c = g_calls;
+  float best = 0;
+  for (int32_t i = 0; i < 0x10; ++i) {
+    char name[0x20];
+    std::snprintf(name, sizeof name, "remote_%d", i);  // [0x005e56e0]
+    float at[3], at_yaw = 0;
+    if (!c.spawn_point || !c.spawn_point(name, at, &at_yaw)) continue;  // 0x004e0680
+    float d = 1.0e8f;  // 0x0046e030: the nearest remote mech, squared flat
+    for (Mech* o : others) {
+      float q[3] = {0, 0, 0};
+      if (c.position) c.position(*o, q);
+      const float dx = at[0] - q[0], dz = at[2] - q[2];
+      const float dd = dz * dz + dx * dx;
+      if (dd < d) d = dd;
+    }
+    if (d > best) best = d, std::memcpy(pos, at, sizeof at), *yaw = at_yaw;
+  }
+  return best > 0;
+}
+
 // Mech3.exe 1.2 @ 0x0046dde0 (ECX the pilot, its mech `m`), from the dead
 // list once the pilot has been dead 7.1 s: with respawn off (+0x8c) the
 // player watches (+0x8e cleared, the view's camera 4) and stays dead.
@@ -1104,23 +1127,9 @@ bool net_pilot_respawn(Mech& m) {
   if (m.pilot && m.pilot->cockpit_explosion && m.pilot->cockpit_model)  // the exe reads +0x228 unchecked
     mech_data_hooks().anim_restart(m.pilot->cockpit_explosion, m.pilot->cockpit_model->node);  // 0x00508460
   const int32_t slot = c.start_of ? c.start_of(local) : 0;  // the lobby's record +0x20 (0x00495b10)
-  float pos[3] = {0, 0, 0}, yaw = 0, best = 0;
+  float pos[3] = {0, 0, 0}, yaw = 0;
   if (c.position) c.position(m, pos);  // 0x005a85e0: where it lay, without a start
-  for (int32_t i = 0; i < 0x10; ++i) {
-    char name[0x20];
-    std::snprintf(name, sizeof name, "remote_%d", i);  // [0x005e56e0]
-    float at[3], at_yaw = 0;
-    if (!c.spawn_point || !c.spawn_point(name, at, &at_yaw)) continue;  // 0x004e0680
-    float d = 1.0e8f;  // 0x0046e030: the nearest remote mech, squared flat
-    for (NetMech* o : g_net.mechs) {
-      float q[3] = {0, 0, 0};
-      if (c.position) c.position(*o, q);
-      const float dx = at[0] - q[0], dz = at[2] - q[2];
-      const float dd = dz * dz + dx * dx;
-      if (dd < d) d = dd;
-    }
-    if (d > best) best = d, std::memcpy(pos, at, sizeof pos), yaw = at_yaw;
-  }
+  net_farthest_start({g_net.mechs.begin(), g_net.mechs.end()}, pos, &yaw);
   net_spawn_offset(pos, slot);  // 0x0046e0a0
   c.place ? c.place(m, pos, yaw) : m.set_place(pos, yaw);  // vtable +0xdc
   net_send_event(m, 0x12, 0);  // vtable +0x168

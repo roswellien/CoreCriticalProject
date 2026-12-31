@@ -169,6 +169,9 @@ bool same_item(const ConfigItem* in, const ConfigItem* probe);
 // 0x00471460 on the item list: the item itself, else one like it (0x004714c0).
 ConfigItem* find_item(const std::list<ConfigItem*>& items, const ConfigItem* item);
 
+// The most armour points of a section (Config::armor): twice its structure, the head 9.
+int32_t section_most(int32_t mech, int32_t section);
+
 // The item list of the loadouts' and the stores' shared base (0x00470ce0):
 // 0x004717a0 writes it (none when `base_flag`), 0x00471540 reads it.
 uint32_t save_item_list(const std::list<ConfigItem*>& items, uint8_t base_flag, std::FILE* f);

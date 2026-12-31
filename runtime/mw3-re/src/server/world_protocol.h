@@ -9,37 +9,42 @@
 #include <string_view>
 #include <vector>
 
+#include "gamez/znetwork/dedicated_loadout.h"
 #include "gamez/znetwork/dedicated_motion.h"
+#include "gamez/znetwork/dedicated_rules.h"
 
 namespace mw3server {
 
 // Versioned 4-byte wire magics for the supervised mw3world pipe protocol. A change
 // of what follows them changes kWorldPipeFlag.
-inline constexpr std::array<uint8_t, 4> kWorldRequestMagic = {'M', 'W', 'R', 3};
-inline constexpr std::array<uint8_t, 4> kWorldReadyMagic = {'M', 'W', 'O', 3};
-inline constexpr std::array<uint8_t, 4> kWorldStateMagic = {'M', 'W', 'S', 3};
+inline constexpr std::array<uint8_t, 4> kWorldRequestMagic = {'M', 'W', 'R', 5};
+inline constexpr std::array<uint8_t, 4> kWorldReadyMagic = {'M', 'W', 'O', 5};
+inline constexpr std::array<uint8_t, 4> kWorldStateMagic = {'M', 'W', 'S', 5};
 
 // The only argument mw3world takes.
-inline constexpr const char* kWorldPipeFlag = "--pipe-v4";
+inline constexpr const char* kWorldPipeFlag = "--pipe-v6";
 
 // Fixed stock multiplayer map supported by the supervised world child.
 inline constexpr std::string_view kFixedWorldMap = "c1mp1";
 
 // Request framing bounds: 4-byte little-endian payload length prefix plus payload,
-// capped at 2048 bytes total on the wire.
+// capped at 4096 bytes total on the wire.
 inline constexpr size_t kWorldRequestPrefixBytes = 4;
-inline constexpr size_t kMaxWorldRequestFrameBytes = 2048;
+inline constexpr size_t kMaxWorldRequestFrameBytes = 4096;
 inline constexpr size_t kMaxWorldRequestPayloadBytes =
     kMaxWorldRequestFrameBytes - kWorldRequestPrefixBytes;
 
 // Minimum valid request payload:
 // magic(4) + generation(8) + pilot_ids(8) + map_len(4) + "c1mp1"(5) +
-// game_root_len(4) + min_root(1) + scratch_dir_len(4) + min_scratch(1) = 39.
-inline constexpr size_t kMinWorldRequestPayloadBytes = 4 + 8 + 8 + 4 + 5 + 4 + 1 + 4 + 1;
+// game_root_len(4) + min_root(1) + scratch_dir_len(4) + min_scratch(1) + rules(3) +
+// mech rules without variants(3) + 2 * no_choice(1) = 47.
+inline constexpr size_t kMinWorldRequestPayloadBytes =
+    4 + 8 + 8 + 4 + 5 + 4 + 1 + 4 + 1 + znet::kDedicatedRulesBytes + 3 + 2 * 1;
 
 // Fixed-size success reply frame:
-// magic(4) + generation(8) + 2 * (pilot_id(4) + spawn_xyz(12)) = 44 bytes.
-inline constexpr size_t kWorldReadyFrameBytes = 4 + 8 + 2 * (4 + 3 * 4);
+// magic(4) + generation(8) + 2 * (pilot_id(4) + spawn_xyz(12) + the place's mech).
+inline constexpr size_t kWorldReadyFrameBytes =
+    4 + 8 + 2 * (4 + 3 * 4 + znet::kDedicatedPlaceMechBytes);
 
 struct WorldLoadRequest {
   uint64_t generation = 0;
@@ -47,11 +52,14 @@ struct WorldLoadRequest {
   std::string map_name = std::string(kFixedWorldMap);
   std::string game_root;
   std::string scratch_dir;
+  znet::DedicatedRules rules;
+  znet::DedicatedMechWishes mechs;
 };
 
 struct WorldReadyPilot {
   uint32_t pilot_id = 0;
   std::array<float, 3> spawn_position = {0.0f, 0.0f, 0.0f};
+  znet::DedicatedPlaceMech mech;
 };
 
 struct WorldReadyReply {
@@ -216,6 +224,34 @@ inline void append_length_prefixed_string(std::vector<uint8_t>& out, std::string
   std::memcpy(out.data() + pos, value.data(), value.size());
 }
 
+inline void write_mech_choice(znet::WireWriter* out, const znet::DedicatedLoadoutChoice& choice) {
+  out->u8(choice.has_value() ? 1 : 0);
+  if (choice.has_value()) znet::write_loadout(out, *choice);
+}
+
+inline bool read_mech_choice(znet::WireReader* in, znet::DedicatedLoadoutChoice* out) {
+  const uint8_t has_choice = in->u8();
+  out->reset();
+  if (in->bad || has_choice > 1) return false;
+  return has_choice == 0 || znet::read_loadout(in, &out->emplace());
+}
+
+// Everything in a load request after the paths.
+inline std::vector<uint8_t> encode_request_settings(const WorldLoadRequest& request) {
+  znet::WireWriter out;
+  znet::write_rules(&out, request.rules);
+  znet::write_mech_rules(&out, request.mechs.rules);
+  for (const znet::DedicatedLoadoutChoice& choice : request.mechs.choices) {
+    write_mech_choice(&out, choice);
+  }
+  return out.b;
+}
+
+inline size_t request_payload_bytes(const WorldLoadRequest& request) {
+  return 4 + 8 + 8 + 4 + request.map_name.size() + 4 + request.game_root.size() + 4 +
+         request.scratch_dir.size() + encode_request_settings(request).size();
+}
+
 }  // namespace detail
 
 inline bool validate_world_request(const WorldLoadRequest& request) {
@@ -224,9 +260,9 @@ inline bool validate_world_request(const WorldLoadRequest& request) {
   if (request.map_name != kFixedWorldMap) return false;
   if (!detail::is_valid_wire_path(request.game_root)) return false;
   if (!detail::is_valid_wire_path(request.scratch_dir)) return false;
+  if (!request.rules.is_valid() || !request.mechs.rules.is_valid()) return false;
 
-  const size_t payload_bytes = 4 + 8 + 8 + 4 + request.map_name.size() + 4 +
-                               request.game_root.size() + 4 + request.scratch_dir.size();
+  const size_t payload_bytes = detail::request_payload_bytes(request);
   return payload_bytes >= kMinWorldRequestPayloadBytes &&
          payload_bytes <= kMaxWorldRequestPayloadBytes;
 }
@@ -246,9 +282,7 @@ inline bool read_world_request_length_prefix(const uint8_t prefix[kWorldRequestP
 inline bool encode_world_request(const WorldLoadRequest& request, std::vector<uint8_t>* out) {
   if (out == nullptr || !validate_world_request(request)) return false;
 
-  const size_t payload_bytes = 4 + 8 + 8 + 4 + request.map_name.size() + 4 +
-                               request.game_root.size() + 4 + request.scratch_dir.size();
-  if (payload_bytes > kMaxWorldRequestPayloadBytes) return false;
+  const size_t payload_bytes = detail::request_payload_bytes(request);
 
   std::vector<uint8_t> encoded;
   encoded.reserve(kWorldRequestPrefixBytes + payload_bytes);
@@ -261,6 +295,8 @@ inline bool encode_world_request(const WorldLoadRequest& request, std::vector<ui
   detail::append_length_prefixed_string(encoded, request.map_name);
   detail::append_length_prefixed_string(encoded, request.game_root);
   detail::append_length_prefixed_string(encoded, request.scratch_dir);
+  const std::vector<uint8_t> settings = detail::encode_request_settings(request);
+  encoded.insert(encoded.end(), settings.begin(), settings.end());
 
   if (encoded.size() != kWorldRequestPrefixBytes + payload_bytes ||
       encoded.size() > kMaxWorldRequestFrameBytes) {
@@ -291,7 +327,13 @@ inline bool decode_world_request_payload(const uint8_t* data, size_t size,
   if (!detail::read_length_prefixed_string(data, size, &offset, &parsed.game_root)) return false;
   if (!detail::read_length_prefixed_string(data, size, &offset, &parsed.scratch_dir)) return false;
 
-  if (offset != size) return false;
+  znet::WireReader settings(data + offset, size - offset);
+  if (!znet::read_rules(&settings, &parsed.rules)) return false;
+  if (!znet::read_mech_rules(&settings, &parsed.mechs.rules)) return false;
+  for (znet::DedicatedLoadoutChoice& choice : parsed.mechs.choices) {
+    if (!detail::read_mech_choice(&settings, &choice)) return false;
+  }
+  if (settings.remaining() != 0) return false;
   if (!validate_world_request(parsed)) return false;
 
   *out = std::move(parsed);
@@ -316,6 +358,9 @@ inline bool validate_world_ready(const WorldReadyReply& reply) {
   if (!detail::is_finite_position(reply.pilots[0].spawn_position) ||
       !detail::is_finite_position(reply.pilots[1].spawn_position)) {
     return false;
+  }
+  for (const WorldReadyPilot& pilot : reply.pilots) {
+    if (pilot.mech.pilot_id != pilot.pilot_id) return false;
   }
   return detail::positions_are_distinct(reply.pilots[0].spawn_position,
                                         reply.pilots[1].spawn_position);
@@ -348,6 +393,10 @@ inline bool encode_world_ready(const WorldReadyReply& reply,
       detail::write_f32_le(encoded.data() + offset, reply.pilots[i].spawn_position[axis]);
       offset += 4;
     }
+    znet::WireWriter mech;
+    znet::write_place_mech(&mech, reply.pilots[i].mech);
+    std::memcpy(encoded.data() + offset, mech.b.data(), mech.b.size());
+    offset += mech.b.size();
   }
 
   *out = encoded;
@@ -370,6 +419,9 @@ inline bool decode_world_ready(const uint8_t* data, size_t size, WorldReadyReply
       parsed.pilots[i].spawn_position[axis] = detail::read_f32_le(data + offset);
       offset += 4;
     }
+    znet::WireReader mech(data + offset, znet::kDedicatedPlaceMechBytes);
+    if (!znet::read_place_mech(&mech, &parsed.pilots[i].mech)) return false;
+    offset += znet::kDedicatedPlaceMechBytes;
   }
 
   if (!validate_world_ready(parsed)) return false;
@@ -383,11 +435,14 @@ inline bool decode_world_ready(const uint8_t* data, size_t size, WorldReadyReply
 enum class WorldOrderKind : uint8_t {
   // The round is active: begin to step.
   kStart = 1,
-  // The place's mech belongs to `number` (a pilot id) from now on. It stops, and
-  // the pilot's step numbers begin again. Also sent when the pilot goes away.
+  // The place's pilot, `number` (a pilot id), has gone away or come back. The mech
+  // stops, and the pilot's step numbers begin again.
   kPilot = 2,
   // One step of the place's pilot; `number` counts that pilot's steps from 1.
   kControls = 3,
+  // The place belongs to `number` from now on, a new pilot, who gets a mech of their
+  // own: the one chosen, if this server allows it. Only these have a `choice`.
+  kNewPilot = 4,
 };
 
 struct WorldOrder {
@@ -395,21 +450,35 @@ struct WorldOrder {
   uint8_t place = 0;
   uint32_t number = 0;
   znet::DedicatedControls controls;
+  znet::DedicatedLoadoutChoice choice;
 };
 
 // What the world reports after a step. A state that finds no room in the pipe is
-// left out, but no crater may be: each report has room for one, and the world
-// goes on to the next only when the pipe has taken the report.
+// left out, but no crater and no mech may be: each report has room for one of
+// each, and the world goes on to the next only when the pipe has taken the report.
+// Before the round starts there are reports about new mechs only; their step is 0.
 struct WorldReport {
   znet::DedicatedWorldState state;
   uint32_t crater_number = 0;  // counted from 1 in each round; 0: none in this report
   znet::DedicatedCrater crater;
+  uint8_t mech_place = znet::kNoPlace;  // whose mech `mech` is; kNoPlace: none
+  znet::DedicatedPlaceMech mech;
 };
 
-// Both frames have a fixed size, small enough for a pipe to take or refuse whole.
+// An order's length depends only on its kind, its first byte. All frames are small
+// enough for a pipe to take or refuse whole.
 inline constexpr size_t kWorldOrderFrameBytes = 1 + 1 + 4 + znet::kDedicatedControlsBytes;
-inline constexpr size_t kWorldReportFrameBytes =
-    4 + znet::kDedicatedWorldStateBytes + 4 + znet::kDedicatedCraterBytes;
+// With zeros after the choice.
+inline constexpr size_t kNewPilotOrderFrameBytes =
+    kWorldOrderFrameBytes + 1 + znet::kMostDedicatedLoadoutBytes;
+inline constexpr size_t kWorldReportFrameBytes = 4 + znet::kDedicatedWorldStateBytes + 4 +
+                                                 znet::kDedicatedCraterBytes + 1 +
+                                                 znet::kDedicatedPlaceMechBytes;
+
+inline size_t world_order_frame_bytes(uint8_t kind) {
+  const bool is_new_pilot = kind == static_cast<uint8_t>(WorldOrderKind::kNewPilot);
+  return is_new_pilot ? kNewPilotOrderFrameBytes : kWorldOrderFrameBytes;
+}
 
 inline void append_world_order(const WorldOrder& order, std::vector<uint8_t>* out) {
   znet::WireWriter writer;
@@ -417,20 +486,26 @@ inline void append_world_order(const WorldOrder& order, std::vector<uint8_t>* ou
   writer.u8(order.place);
   writer.u32(order.number);
   znet::write_controls(&writer, order.controls);
+  if (order.kind == WorldOrderKind::kNewPilot) detail::write_mech_choice(&writer, order.choice);
+  writer.b.resize(world_order_frame_bytes(static_cast<uint8_t>(order.kind)));
   out->insert(out->end(), writer.b.begin(), writer.b.end());
 }
 
 inline bool decode_world_order(const uint8_t* data, size_t size, WorldOrder* out) {
-  if (size != kWorldOrderFrameBytes) return false;
+  if (size == 0 || size != world_order_frame_bytes(data[0])) return false;
   znet::WireReader reader(data, size);
   const uint8_t kind = reader.u8();
   const bool is_known = kind >= static_cast<uint8_t>(WorldOrderKind::kStart) &&
-                        kind <= static_cast<uint8_t>(WorldOrderKind::kControls);
+                        kind <= static_cast<uint8_t>(WorldOrderKind::kNewPilot);
   if (!is_known) return false;
   out->kind = static_cast<WorldOrderKind>(kind);
   out->place = reader.u8();
   out->number = reader.u32();
   if (!znet::read_controls(&reader, &out->controls)) return false;
+  out->choice.reset();
+  if (out->kind == WorldOrderKind::kNewPilot && !detail::read_mech_choice(&reader, &out->choice)) {
+    return false;
+  }
   const bool needs_number = out->kind != WorldOrderKind::kStart;
   return out->place < znet::kDedicatedPlaces && (out->number != 0) == needs_number;
 }
@@ -441,6 +516,9 @@ inline std::vector<uint8_t> encode_world_report(const WorldReport& report) {
   znet::write_world_state(&writer, report.state);
   writer.u32(report.crater_number);
   znet::write_crater(&writer, report.crater);
+  writer.u8(report.mech_place);
+  if (report.mech_place != znet::kNoPlace) znet::write_place_mech(&writer, report.mech);
+  writer.b.resize(kWorldReportFrameBytes);
   return writer.b;
 }
 
@@ -451,7 +529,10 @@ inline bool decode_world_report(const uint8_t* data, size_t size, WorldReport* o
   if (!znet::read_world_state(&reader, &out->state)) return false;
   out->crater_number = reader.u32();
   const bool is_valid_crater = znet::read_crater(&reader, &out->crater);
-  return is_valid_crater || out->crater_number == 0;
+  if (!is_valid_crater && out->crater_number != 0) return false;
+  out->mech_place = reader.u8();
+  if (out->mech_place == znet::kNoPlace) return out->state.step != 0;  // else no news at all
+  return out->mech_place < znet::kDedicatedPlaces && znet::read_place_mech(&reader, &out->mech);
 }
 
 }  // namespace mw3server

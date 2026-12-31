@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <initializer_list>
 
+#include "gamez/znetwork/dedicated_rules.h"
 #include "gamez/znetwork/wire_bytes.h"
 
 // How mechs move and fight in a dedicated round (ours, development servers only).
@@ -136,6 +137,9 @@ struct DedicatedDamage {
 };
 
 constexpr uint8_t kNoPlace = 255;
+// Instead of a place: the server has taken the mech out, because its place has a new
+// pilot, who gets a mech of their own. Nobody's kill.
+constexpr uint8_t kByServer = 254;
 constexpr uint8_t kMechActions = 9;  // Mech::action_objects, without the empty first one
 
 // One mech as the server has it after a step.
@@ -175,8 +179,11 @@ struct DedicatedMechState {
   bool has_masc_on = false;
   bool has_ams_on = false;
   bool has_narc = false;  // a NARC beacon is stuck to it
-  // The place whose mech destroyed this one, or kNoPlace while it still stands.
+  // The place whose mech destroyed this one, kByServer, or kNoPlace while it stands.
   uint8_t destroyed_by = kNoPlace;
+  // How often the place's mech has come back, modulo 256. When it changes, this is a
+  // new mech in a new place, and nothing before that says anything about it.
+  uint8_t respawns = 0;
 
   bool has_aim = false;
   std::array<float, 3> aim = {};
@@ -188,7 +195,7 @@ struct DedicatedMechState {
   uint16_t firing_beams = 0;
   std::array<uint8_t, kDedicatedMaxWeapons> shots = {};
 };
-constexpr size_t kDedicatedMechStateBytes = 2 * 4 + 16 * 4 + 3 + 19 + 2 + 3 * 4 + 2 * 2 +
+constexpr size_t kDedicatedMechStateBytes = 2 * 4 + 16 * 4 + 3 + 19 + 3 + 3 * 4 + 2 * 2 +
                                             kDedicatedMaxWeapons;
 
 // What only the mech's own pilot may know.
@@ -230,11 +237,14 @@ struct DedicatedWorldState {
   std::array<DedicatedMechState, kDedicatedPlaces> mechs = {};
   // In a pilot's own game only that pilot's is filled in.
   std::array<DedicatedCockpitState, kDedicatedPlaces> cockpits = {};
+  DedicatedScoreboard board;
 };
 constexpr size_t kDedicatedWorldStateBytes =
-    4 + kDedicatedPlaces * (kDedicatedMechStateBytes + kDedicatedCockpitStateBytes);
-constexpr size_t kDedicatedPilotViewBytes =
-    4 + kDedicatedPlaces * kDedicatedMechStateBytes + kDedicatedCockpitStateBytes;
+    4 + kDedicatedPlaces * (kDedicatedMechStateBytes + kDedicatedCockpitStateBytes) +
+    kDedicatedScoreboardBytes;
+constexpr size_t kDedicatedPilotViewBytes = 4 + kDedicatedPlaces * kDedicatedMechStateBytes +
+                                            kDedicatedCockpitStateBytes +
+                                            kDedicatedScoreboardBytes;
 
 inline void write_controls(WireWriter* out, const DedicatedControls& controls) {
   for (int16_t value : {controls.throttle, controls.turn, controls.jump, controls.jets_sideways,
@@ -310,6 +320,7 @@ inline void write_mech_state(WireWriter* out, const DedicatedMechState& mech) {
   for (uint8_t value : mech.damage.structure) out->u8(value);
   out->u8(static_cast<uint8_t>(mech.limping_leg));
   out->u8(mech.destroyed_by);
+  out->u8(mech.respawns);
   for (float value : mech.aim) out->f32(value);
   out->u16(mech.lost_weapons);
   out->u16(mech.firing_beams);
@@ -346,12 +357,14 @@ inline bool read_mech_state(WireReader* in, DedicatedMechState* out) {
   for (uint8_t& value : out->damage.structure) value = in->u8();
   out->limping_leg = static_cast<int8_t>(in->u8());
   out->destroyed_by = in->u8();
+  out->respawns = in->u8();
   for (float& value : out->aim) read_number(&value);
   out->lost_weapons = in->u16();
   out->firing_beams = in->u16();
   for (uint8_t& count : out->shots) count = in->u8();
   const bool is_known_leg = out->limping_leg >= -1 && out->limping_leg <= 1;
-  const bool is_known_place = out->destroyed_by < kDedicatedPlaces || out->destroyed_by == kNoPlace;
+  const bool is_known_place = out->destroyed_by < kDedicatedPlaces ||
+                              out->destroyed_by == kNoPlace || out->destroyed_by == kByServer;
   return is_valid && !in->bad && out->pilot_id != 0 && out->top_speed >= 0 &&
          out->stride >= 0 && out->stride <= 1 &&
          out->action <= kMechActions && flags < 128 && is_known_leg && is_known_place;
@@ -379,16 +392,17 @@ inline void write_world_state(WireWriter* out, const DedicatedWorldState& state)
   out->u32(state.step);
   for (const DedicatedMechState& mech : state.mechs) write_mech_state(out, mech);
   for (const DedicatedCockpitState& cockpit : state.cockpits) write_cockpit_state(out, cockpit);
+  write_scoreboard(out, state.board);
 }
 
 inline bool read_world_state(WireReader* in, DedicatedWorldState* out) {
-  out->step = in->u32();
-  bool is_valid = out->step != 0;
+  out->step = in->u32();  // 0: the round has not begun
+  bool is_valid = true;
   for (DedicatedMechState& mech : out->mechs) is_valid = read_mech_state(in, &mech) && is_valid;
   for (DedicatedCockpitState& cockpit : out->cockpits) {
     is_valid = read_cockpit_state(in, &cockpit) && is_valid;
   }
-  return is_valid;
+  return read_scoreboard(in, &out->board) && is_valid;
 }
 
 // The place of this pilot's mech, or kNoPlace.
@@ -408,6 +422,7 @@ inline bool write_pilot_view(WireWriter* out, const DedicatedWorldState& state,
   out->u32(state.step);
   for (const DedicatedMechState& mech : state.mechs) write_mech_state(out, mech);
   write_cockpit_state(out, state.cockpits[own_place]);
+  write_scoreboard(out, state.board);
   return true;
 }
 
@@ -416,7 +431,8 @@ inline bool read_pilot_view(WireReader* in, uint32_t pilot_id, DedicatedWorldSta
   bool is_valid = out->step != 0;
   for (DedicatedMechState& mech : out->mechs) is_valid = read_mech_state(in, &mech) && is_valid;
   const uint8_t own_place = place_of_pilot(*out, pilot_id);
-  return is_valid && own_place != kNoPlace && read_cockpit_state(in, &out->cockpits[own_place]);
+  return is_valid && own_place != kNoPlace &&
+         read_cockpit_state(in, &out->cockpits[own_place]) && read_scoreboard(in, &out->board);
 }
 
 inline void write_crater(WireWriter* out, const DedicatedCrater& crater) {

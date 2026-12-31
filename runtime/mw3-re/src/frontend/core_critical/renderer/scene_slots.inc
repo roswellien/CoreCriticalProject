@@ -20,7 +20,7 @@ struct SceneSlot {
   std::shared_ptr<NativeAlphaArena> native_alpha_arena;
   VkDescriptorPool descriptors{};
   unsigned descriptor_capacity{};
-  Buffer vertices, normals, fog, texture_upload, sun, skin, effects, height, fixture_vertices;
+  Buffer vertices, screen_2d, normals, fog, texture_upload, sun, skin, effects, height, fixture_vertices;
   Buffer tiled_views;
   VkDescriptorPool tiled_pool{};
   std::vector<VkDescriptorSet> tiled_sets;
@@ -29,9 +29,10 @@ struct SceneSlot {
   VkDescriptorPool flare_descriptors{};
   VkDescriptorSet flare_set{};
 };
-// A frame submits its sky backdrop, world, lens flare and HUD separately. Six sets
-// let the next frame's world start while those four are still queued.
-static constexpr std::size_t kSpareSceneSlots = 5;
+// A frame submits its sky backdrop, world, FXAA, lens flare and HUD separately, and an open
+// zoom window adds two depth copies, a picture copy and its own scene. Ten sets let the
+// next frame start while those nine are still queued.
+static constexpr std::size_t kSpareSceneSlots = 9;
 std::array<SceneSlot, kSpareSceneSlots> spare_slots_{};
 std::size_t oldest_spare_{};
 bool overlap_scene_{};
@@ -39,18 +40,22 @@ bool overlap_scene_{};
 // allocation during play whichever set it gets.
 VkDeviceSize reserved_hud_upload_{};
 std::uint64_t overlapped_scenes_{};
+std::uint64_t full_waits_{};
 bool overlap_requested_ = [] {
   const char *value = std::getenv("MW3_CC_SCENE_OVERLAP");
   return value && *value == '1';
 }();
 
 public:
+static constexpr std::size_t scene_slot_count() { return kSpareSceneSlots + 1; }
 bool scene_overlap() const { return overlap_requested_; }
 // Chosen by the renderer's owner before the first scene. Off, every scene waits for
 // the one before it, as it always did.
 void set_scene_overlap(bool on) { overlap_requested_ = on; }
 // Scenes prepared while the GPU was still drawing the one before.
 std::uint64_t overlapped_scenes() const { return overlapped_scenes_; }
+// How often the CPU waited for every scene, finished or not.
+std::uint64_t full_waits() const { return full_waits_; }
 
 private:
 
@@ -64,6 +69,7 @@ void swap_scene_slot(SceneSlot &slot) {
   std::swap(descriptorPool, slot.descriptors);
   std::swap(descriptorCapacity, slot.descriptor_capacity);
   std::swap(vertexBuffer, slot.vertices);
+  std::swap(screen2dBuffer, slot.screen_2d);
   std::swap(normalBuffer, slot.normals);
   std::swap(fogBuffer, slot.fog);
   std::swap(texUpload, slot.texture_upload);
@@ -102,6 +108,8 @@ void wait_spare_slots() {
 // Every destroy of something a scene may use calls this first. Destroying is
 // noexcept: a lost device is reported by the next submission instead.
 void wait_spare_slots_before_destroy() noexcept {
+  full_waits_ += std::any_of(spare_slots_.begin(), spare_slots_.end(),
+                             [](const SceneSlot &slot) { return slot.pending; });
   try {
     wait_spare_slots();
   } catch (const std::exception &error) {
@@ -212,10 +220,10 @@ void destroy_spare_slots() {
     slot.pending = false;
   VkDeviceSize spare_bytes = 0;
   for (auto &slot : spare_slots_) {
-    for (Buffer *buffer : {&slot.vertices, &slot.normals, &slot.fog, &slot.texture_upload,
-                           &slot.sun, &slot.skin, &slot.effects, &slot.height,
-                           &slot.fixture_vertices, &slot.tiled_views, &slot.flare_sources,
-                           &slot.flare_sprites}) {
+    for (Buffer *buffer : {&slot.vertices, &slot.screen_2d, &slot.normals, &slot.fog,
+                           &slot.texture_upload, &slot.sun, &slot.skin, &slot.effects,
+                           &slot.height, &slot.fixture_vertices, &slot.tiled_views,
+                           &slot.flare_sources, &slot.flare_sprites}) {
       spare_bytes += buffer->size;
       destroy_buffer(*buffer);
     }

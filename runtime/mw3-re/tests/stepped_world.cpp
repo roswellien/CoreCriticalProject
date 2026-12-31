@@ -12,7 +12,10 @@ void write_start(znet::WireWriter* out, const SteppedWorldStart& start) {
   out->str(start.game_dir);
   out->str(start.scratch_dir);
   for (uint32_t id : start.pilot_ids) out->u32(id);
+  for (const znet::DedicatedLoadout& mech : start.mechs) write_loadout(out, mech);
   out->f32(start.duel_distance);
+  out->u8(start.has_rules ? 1 : 0);
+  write_rules(out, start.rules);
 }
 
 bool read_start(znet::WireReader* in, SteppedWorldStart* out) {
@@ -23,8 +26,11 @@ bool read_start(znet::WireReader* in, SteppedWorldStart* out) {
   out->game_dir = read_text();
   out->scratch_dir = read_text();
   for (uint32_t& id : out->pilot_ids) id = in->u32();
+  bool is_valid = true;
+  for (znet::DedicatedLoadout& mech : out->mechs) is_valid = read_loadout(in, &mech) && is_valid;
   out->duel_distance = in->f32();
-  return !in->bad;
+  out->has_rules = in->u8() != 0;
+  return read_rules(in, &out->rules) && is_valid && !in->bad;
 }
 
 void write_order(znet::WireWriter* out, const SteppedWorldOrder& order) {
@@ -56,6 +62,7 @@ void write_answer(znet::WireWriter* out, const SteppedWorldAnswer& answer) {
   write_world_state(out, answer.state);
   out->u8(static_cast<uint8_t>(answer.new_craters.size()));
   for (const znet::DedicatedCrater& crater : answer.new_craters) write_crater(out, crater);
+  for (float fuel : answer.jet_fuel) out->f32(fuel);
 }
 
 bool read_answer(znet::WireReader* in, SteppedWorldAnswer* out) {
@@ -64,6 +71,7 @@ bool read_answer(znet::WireReader* in, SteppedWorldAnswer* out) {
   for (znet::DedicatedCrater& crater : out->new_craters) {
     is_valid = read_crater(in, &crater) && is_valid;
   }
+  for (float& fuel : out->jet_fuel) fuel = in->f32();
   return is_valid && !in->bad;
 }
 

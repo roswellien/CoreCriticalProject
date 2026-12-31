@@ -46,6 +46,19 @@ void Mech::animate_torso_hip(float dt) {
   hip->update(dt);
 }
 
+// Ours (#1265): update() below, or its controls' update, does not read the aim in each of these. Drawing the
+// mouse's motion then would move the aim between steps and the next step would put it back.
+bool Mech::reads_aim_input() const {
+  return !is_powered_down() && anim_state != kSuspended && anim_state != kDead;
+}
+
+// Ours (#1265): while the mech falls, lies down or gets up, update() reads the aim but leaves the torso alone.
+bool Mech::takes_torso_input() const {
+  const bool lying_down = anim_state == kFallenBack || anim_state == kFallenFront;
+  const bool falling_or_getting_up = !actions.empty();
+  return reads_aim_input() && !lying_down && !falling_or_getting_up;
+}
+
 // Ours (#289): Update's leg and arm poses.
 void Mech::animate_limbs(float dt) {
   legs[0]->update(dt);

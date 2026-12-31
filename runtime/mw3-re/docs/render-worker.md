@@ -51,7 +51,7 @@ fence/resource retirement rules after host submission completes.
 ### Overlapping scenes on the GPU
 
 A scene's commands, descriptors and mapped buffers may not change until the GPU has
-finished with them. With the worker on, each scene therefore takes the next of six sets
+finished with them. With the worker on, each scene therefore takes the next of ten sets
 (`renderer/scene_slots.inc`, #1150), so the worker prepares a scene while the GPU still
 draws the ones before it. Scenes still run on the GPU one after another: each begins with
 a barrier that waits for all earlier work.

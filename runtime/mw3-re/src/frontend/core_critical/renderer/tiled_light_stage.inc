@@ -14,6 +14,12 @@
 namespace mw34::tiled {
 
 inline constexpr std::size_t tile_size = 16;
+// light_cull_tiled.comp culls a block of this many tiles per side in one work group.
+inline constexpr std::uint32_t group_tiles = 8;
+// Work groups needed to cover `tiles` tiles along one axis.
+inline constexpr std::uint32_t groups_for(std::uint32_t tiles) {
+  return (tiles + group_tiles - 1) / group_tiles;
+}
 // Largest raster (render target, in pixels) a tiled view may cover. The raster is the
 // window size times the supersampling grid, so it is larger than any monitor: 3440x1440
 // with 2x1 SSAA is 6880x1440. The largest raster the renderer makes is the 7680x4320

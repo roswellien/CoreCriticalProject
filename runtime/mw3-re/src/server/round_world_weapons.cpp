@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "gamez/zclass/cls_node.h"
+#include "gamez/zclass/object3d.h"
 #include "gamez/zdeclient/zdec_crater.h"
 #include "gamez/zweapon/zweapon.h"
 #include "mech3/dedicated_damage.h"
@@ -15,6 +17,8 @@
 #include "mech3/mech_parts.h"
 #include "mech3/weapon.h"
 #include "mech3/zai_target.h"
+
+#include "server/round_world_mech.h"
 
 namespace mech3 {
 void hit_globals_init(bool network);
@@ -28,12 +32,15 @@ using mech3::Weapon;
 using mech3::WeaponManager;
 using NetEvent = void (*)(mech3::Handle owner, int32_t kind, Weapon* weapon);
 
+constexpr int kDestroyed = 10;  // Mech::anim_state
+
 // The reticle keeps a lock for 3.5 s after the target has left the range. The
 // half second more is for the way from the pilot to here.
 constexpr int kMaxStepsOutOfRange = 4 * znet::kDedicatedStepsPerSecond;
 
 struct PlaceWeapons {
   Mech* mech = nullptr;
+  bool is_taken_out = false;  // the server has destroyed it, and nobody else
   // Of the pilot's presses, those that the mech has carried out.
   std::array<uint8_t, znet::kPilotCommandCount> presses_done = {};
   int steps_out_of_lock_range = kMaxStepsOutOfRange;  // nothing was in range yet
@@ -47,10 +54,32 @@ struct WeaponsState {
   NetEvent game_net_event = nullptr;  // what our count_shot() replaced
   std::vector<znet::DedicatedCrater> craters;
   size_t history_read = 0;  // of the game's own list of craters
+  zcls::Node* after_mechs = nullptr;  // runs forget_attackers() in each step
 };
 WeaponsState g_state;
 
 WeaponManager& weapons_of(const Mech& mech) { return *static_cast<WeaponManager*>(mech.ammo); }
+
+// The original forgets who has hit the player's mech at the end of each player tick
+// (0x0041aba0). That is after the mechs have moved and before this step's shots land.
+// So a mech that falls or overheats counts as a kill only right after a hit, and not
+// because of one from minutes ago.
+void forget_attackers(zcls::Node*) {
+  for (PlaceWeapons& place : g_state.places) {
+    const bool is_wreck = place.mech->anim_state == kDestroyed;  // it keeps its destroyer
+    if (!is_wreck) place.mech->attacker = nullptr;
+  }
+}
+
+// The mechs are updated by the game's list 2 and the shots by its list 3. Here a new
+// node goes to the front of its list, so before the shots.
+zcls::Node* run_between_mechs_and_shots(zcls::NodeAction action) {
+  constexpr int32_t kListOfShots = 3;
+  zcls::Node* node = zcls::object3d_create();
+  zcls::node_set_priority(node, kListOfShots);
+  zcls::node_set_action(node, action);
+  return node;
+}
 
 // The game calls this for each projectile, and for a beam when it starts, in
 // every step that it lasts, and when it ends.
@@ -107,7 +136,6 @@ int may_make_crater(const zwep::CraterOrder* order) {
   return 1;
 }
 
-constexpr int kDestroyed = 10;  // Mech::anim_state
 
 uint32_t bit_of(uint32_t slot) { return 1u << slot; }
 
@@ -215,10 +243,13 @@ void begin_weapons(const std::array<Mech*, znet::kDedicatedPlaces>& mechs) {
   // Those that belong to the map are the same for everyone.
   g_state.history_read = zdec::craters().history.size();
   zdec::craters().veto = may_make_crater;
+  g_state.after_mechs = run_between_mechs_and_shots(forget_attackers);
 }
 
 void end_weapons() {
   if (!g_state.is_begun) return;
+  zcls::node_set_action(g_state.after_mechs, nullptr);
+  zcls::node_delete(g_state.after_mechs);
   mech3::weapon_calls().net_event = g_state.game_net_event;
   zdec::craters().veto = nullptr;
   mech3::hit_globals_reset();
@@ -229,6 +260,7 @@ void apply_weapon_controls(size_t place_index, const znet::DedicatedControls& wa
   PlaceWeapons& place = g_state.places[place_index];
   if (!place.mech->active) {
     place.mech->controls->fire = 0;
+    place.presses_done = wanted.presses;  // a wreck obeys none, nor does the next mech
     return;
   }
   WeaponManager& weapons = weapons_of(*place.mech);
@@ -248,6 +280,20 @@ void forget_pilot_presses(size_t place_index) {
   if (has_masc_on) place.mech->masc(false);
 }
 
+void take_out(size_t place_index) {
+  PlaceWeapons& place = g_state.places[place_index];
+  if (place.mech->anim_state == kDestroyed) return;  // somebody has the kill already
+  place.is_taken_out = true;
+  destroy_mech(place.mech);
+}
+
+void begin_new_life(size_t place_index) {
+  PlaceWeapons& place = g_state.places[place_index];
+  place.is_taken_out = false;
+  place.steps_out_of_lock_range = kMaxStepsOutOfRange;
+  place.is_beam_counted = {};
+}
+
 void read_weapons_and_damage(size_t place_index, znet::DedicatedMechState* state,
                              znet::DedicatedCockpitState* cockpit) {
   const PlaceWeapons& place = g_state.places[place_index];
@@ -256,7 +302,9 @@ void read_weapons_and_damage(size_t place_index, znet::DedicatedMechState* state
   if (mech.anim_state == kDestroyed) {
     const Mech* opponent = g_state.places[1 - place_index].mech;
     const bool was_shot = mech.attacker == opponent;  // else its own heat or missiles
-    state->destroyed_by = static_cast<uint8_t>(was_shot ? 1 - place_index : place_index);
+    const size_t destroyer = was_shot ? 1 - place_index : place_index;
+    state->destroyed_by =
+        place.is_taken_out ? znet::kByServer : static_cast<uint8_t>(destroyer);
   }
 
   const WeaponManager& weapons = weapons_of(mech);

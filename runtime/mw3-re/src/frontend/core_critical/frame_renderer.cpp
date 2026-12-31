@@ -29,6 +29,7 @@
 
 #include "frontend/sdl/arena_benchmark.h"
 #include "renderer/campaign_sun_settings.hpp"
+#include "renderer/kept_pixels.hpp"
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/flame_brightness.hpp"
@@ -414,6 +415,27 @@ sdl_surface(SDL_Window *window,
 
 constexpr unsigned no_binding = std::numeric_limits<unsigned>::max();
 
+// Snapshot accounting survives any deferred packet retained past its producer.
+struct SortedTextureMemory {
+  std::atomic<std::size_t> live{}, peak{};
+};
+struct SortedTextureSnapshot : vk::TextureRef {
+  mw34::texture_staging::KeptPixels kept;
+  std::shared_ptr<SortedTextureMemory> memory;
+  std::size_t bytes{};
+  void account(const std::shared_ptr<SortedTextureMemory> &owner) {
+    memory = owner;
+    bytes = kept.bytes() + pixels.capacity() * sizeof(std::uint16_t);
+    const auto total = memory->live.fetch_add(bytes) + bytes;
+    auto peak = memory->peak.load();
+    while (peak < total && !memory->peak.compare_exchange_weak(peak, total)) {}
+  }
+  ~SortedTextureSnapshot() {
+    if (memory)
+      memory->live.fetch_sub(bytes);
+  }
+};
+
 struct Texture {
   unsigned width{}, height{};
   std::uint64_t version{};
@@ -422,10 +444,22 @@ struct Texture {
   bool held_copy{};
   const ::platform::prepared::Image *replacement{};
   unsigned source_width{}, source_height{};
-  std::vector<std::uint32_t> pixels;
-  // Retain one immutable version across frames. Updates replace this cache;
-  // queued packets keep the old version until their own lifetime ends.
-  std::shared_ptr<const vk::TextureRef> sorted_model_pixels;
+  // What to send the graphics card. Exactly one source is used (#1277): the
+  // prepared image or normal map a loaded model owns for this renderer's whole
+  // life, a world normal map that can be read from its pack again, or `pixels`.
+  const ::platform::prepared::Image *prepared_image{};
+  const ::platform::prepared::NormalImage *prepared_normal{};
+  int world_normal = -1;
+  // The card has already lost this world normal map once, so it is kept in
+  // `pixels` from now on instead of being read from disk every time.
+  bool world_normal_reloaded{};
+  mw34::texture_staging::KeptPixels pixels;
+  // Whether the slot holds a texture; a released slot has no source at all.
+  bool has_content() const {
+    return prepared_image || prepared_normal || world_normal >= 0 || !pixels.empty();
+  }
+  // Retain one immutable version across frames; queued packets keep old versions.
+  std::shared_ptr<const SortedTextureSnapshot> sorted_model_pixels;
   std::string name;
   mw34::materials::SurfaceKey surface_key{};
   std::optional<mw34::materials::SurfaceKey> fixture_visual_key;
@@ -1233,11 +1267,10 @@ public:
             recycled_scene_count_for_test(), retained_scene_capacity_bytes(),
             staging_oversized_packets_, staging_oversized_log_lines_};
   }
-  testing::NamedTextureTestState named_texture_state_for_test(
-      int32_t handle) const {
+  testing::NamedTextureTestState named_texture_state_for_test(int32_t handle) {
     const auto &entry = textures_.at(std::size_t(handle));
     return {entry.width,         entry.height,         entry.source_width,
-            entry.source_height, entry.pixels,
+            entry.source_height, upload_pixels(handle),
             entry.pack16};
   }
   // #521 test switches that act inside a mission. They live on the Renderer,
@@ -1319,6 +1352,9 @@ public:
     const auto handle = create_sourced_texture(
         int(norm_img.width), int(norm_img.height),
         reinterpret_cast<const uint8_t *>(norm_img.pixels32.data()), vk::TextureSource::normal);
+    // The copy just made is given up once it has been sent (upload_pixels).
+    textures_.at(std::size_t(handle)).sorted_model_pixels.reset();
+    textures_.at(std::size_t(handle)).world_normal = normal_index;
     surface_normal_textures_.emplace(normal_index, handle);
     return handle;
   }
@@ -1523,7 +1559,7 @@ public:
       if (handle < 0 || std::size_t(handle) >= textures_.size())
         return false;
       const auto &entry = textures_[std::size_t(handle)];
-      if (entry.pixels.empty() || entry.width == 0 || entry.height == 0)
+      if (!entry.has_content() || entry.width == 0 || entry.height == 0)
         return false;
       const std::uint64_t key = std::uint64_t(handle) * 2 + 1;
       const auto found = submitted_textures_.find(key);
@@ -1675,7 +1711,7 @@ public:
             create_texture(int(image.width), int(image.height),
                            reinterpret_cast<const uint8_t *>(image.pixels.data()), 1);
         if (handle < 0 || std::size_t(handle) >= textures_.size() ||
-            textures_[std::size_t(handle)].pixels.empty())
+            !textures_[std::size_t(handle)].has_content())
           throw std::runtime_error("invalid blast sheet texture handle");
         blast_sheet_textures_[index] = handle;
       }
@@ -2564,6 +2600,12 @@ public:
           (unsigned long long)geometry_statistics_.cpu_draw_calls);
       MW3_LOG(I, "[GPU_TRANSPARENT] pieces=%llu\n",
               (unsigned long long)geometry_statistics_.transparent_gpu_pieces);
+      const auto memory = renderer_->native_alpha_arena_memory();
+      MW3_LOG(I, "[GPU_ALPHA_MEMORY] snapshot_bytes=%zu snapshot_peak_bytes=%zu "
+                 "arena_live_bytes=%llu arena_peak_bytes=%llu arena_slot_bytes=%llu slots=%zu\n",
+              sorted_texture_memory_->live.load(), sorted_texture_memory_->peak.load(),
+              (unsigned long long)memory[0], (unsigned long long)memory[1],
+              (unsigned long long)memory[2], renderer_->scene_slot_count());
       const auto alpha = renderer_->native_alpha_counters();
       MW3_LOG(I, "[GPU_ALPHA] fence_waits=%llu host_readbacks=%llu models=%llu batches=%llu\n",
               (unsigned long long)alpha[0], (unsigned long long)alpha[1],
@@ -2845,7 +2887,7 @@ public:
       // The HUD and menus draw into these every frame, so they are counted
       // apart and never stored at 16 bits (#518).
       entry.source = vk::TextureSource::canvas;
-      if (entry.pixels.empty() || !entry.width || !entry.height)
+      if (!entry.has_content() || !entry.width || !entry.height)
         hud = false;
       references.push_back({std::uint64_t(handle) * 2 + 2,
                             entry.version,
@@ -2927,16 +2969,19 @@ public:
     if (entry.scene_index != no_binding || entry.sharp_index != no_binding) {
       flush();
     }
-    entry.pixels.resize(std::size_t(width) * height);
-    std::memcpy(entry.pixels.data(), rgba,
-                entry.pixels.size() * sizeof(std::uint32_t));
     // The 16-bit storage format comes from the upload key around this call.
     // Only zvid's create_texture and reload_texture set one, keyed by
     // zvid::upload_format; the HUD, movies, menu images and the held frame
     // upload with none and stay RGBA8. Anything that sets a key promises that
     // the texels are exactly its format widened, since the card keeps only
     // that format's bits.
+    entry.prepared_image = nullptr;
+    entry.prepared_normal = nullptr;
+    entry.world_normal = -1;
+    entry.world_normal_reloaded = false;
     entry.pack16 = content_pack16(entry, source_key);
+    entry.pixels.store(reinterpret_cast<const std::uint32_t *>(rgba),
+                       std::size_t(width) * height, entry.pack16);
     publish_texture_update(handle, source_key);
   }
 
@@ -3881,9 +3926,16 @@ private:
     }
     if (found != prepared_normals_.end())
       return found->second;
-    const auto handle = create_sourced_texture(
-        int(image.width), int(image.height),
-        reinterpret_cast<const uint8_t *>(image.pixels.data()), vk::TextureSource::normal);
+    int32_t handle;
+    if (owner) {
+      // As in prepared_texture: a skin's normal map can be evicted under this slot.
+      handle = create_sourced_texture(int(image.width), int(image.height),
+                                      reinterpret_cast<const uint8_t *>(image.pixels.data()),
+                                      vk::TextureSource::normal);
+    } else {
+      handle = create_model_texture(image.width, image.height, vk::TextureSource::normal,
+                                    [&](Texture &entry) { entry.prepared_normal = &image; });
+    }
     prepared_normals_.emplace(&image, handle);
     if (owner) prepared_skin_normal_owners_.emplace(&image, owner);
     return handle;
@@ -4545,7 +4597,7 @@ private:
     }
     const auto free =
         std::find_if(textures_.begin(), textures_.end(),
-                     [](const Texture &entry) { return entry.pixels.empty(); });
+                     [](const Texture &entry) { return !entry.has_content(); });
     const auto handle = int32_t(free - textures_.begin());
     if (free == textures_.end()) {
       textures_.emplace_back();
@@ -4580,6 +4632,41 @@ private:
     }
   }
 
+  // Makes a texture slot whose texels stay in an image a loaded model owns.
+  // PreparedModels keeps those images unchanged for as long as this renderer
+  // exists, so the slot needs no copy (#1277). `set_source` points it at the image.
+  template <class SetSource>
+  int32_t create_model_texture(unsigned width, unsigned height, vk::TextureSource source,
+                               SetSource set_source) {
+    const auto handle = allocate_texture_slot(int(width), int(height), source);
+    mw34::materials::SurfaceKey source_key{};
+    mw34::materials::get_active_surface_key(&source_key);
+    set_source(textures_.at(std::size_t(handle)));
+    publish_texture_update(handle, source_key);
+    return handle;
+  }
+
+  // The RGBA8 texels to send to the graphics card for a texture.
+  std::vector<std::uint32_t> upload_pixels(int32_t handle) {
+    auto &entry = textures_.at(std::size_t(handle));
+    if (entry.prepared_image)
+      return image_pixels(*entry.prepared_image);
+    if (entry.prepared_normal)
+      return entry.prepared_normal->pixels;
+    if (entry.world_normal < 0 || entry.world_normal_reloaded)
+      return entry.pixels.expand();
+    // A world normal map is sent once and then only again if the card ran out of
+    // memory and freed it (#496) or the send failed. Its first send gives up the
+    // copy. If it is needed again, a card this short of memory may ask often, so
+    // it is read once more and kept.
+    if (!entry.pixels.empty())
+      return entry.pixels.take();
+    const auto &image = surface_normal_image(entry.world_normal);
+    entry.pixels.store(image.pixels32.data(), image.pixels32.size(), entry.pack16);
+    entry.world_normal_reloaded = true;
+    return entry.pixels.expand();
+  }
+
   int32_t create_owned_texture(int width, int height, std::vector<std::uint32_t> pixels,
                                vk::TextureSource source, mw34::texture_staging::Pack16 pack16) {
     const auto handle = allocate_texture_slot(width, height, source);
@@ -4591,9 +4678,9 @@ private:
     if (entry.scene_index != no_binding || entry.sharp_index != no_binding) {
       flush();
     }
-    // Prepared albedo conversion already owns this complete RGBA plane. Keep
-    // that allocation instead of zeroing and copying a second full image.
-    entry.pixels = std::move(pixels);
+    // The caller already owns this complete RGBA plane. Keep that allocation
+    // instead of copying a second full image, unless it fits in 16 bits.
+    entry.pixels.store(std::move(pixels), pack16);
     entry.pack16 = pack16;
     publish_texture_update(handle, source_key);
     return handle;
@@ -4658,12 +4745,21 @@ private:
       textures_.at(found->second).group_load_epoch = group_load_epoch_;
       return found->second;
     }
-    auto pixels = image_pixels(image);
-    const auto handle =
-        create_owned_texture(int(image.width), int(image.height), std::move(pixels),
-                             vk::TextureSource::prepared_skin,
-                             // image_pixels widened the prepared RGB565 plane, alpha 255 (#518).
-                             mw34::texture_staging::Pack16::r5g6b5);
+    // image_pixels widens the prepared RGB565 plane, alpha 255 (#518).
+    constexpr auto pack16 = mw34::texture_staging::Pack16::r5g6b5;
+    int32_t handle;
+    if (owner) {
+      // An alternate skin can be dropped from its cache while this slot is still
+      // drawn, so the slot needs its own copy.
+      handle = create_owned_texture(int(image.width), int(image.height), image_pixels(image),
+                                    vk::TextureSource::prepared_skin, pack16);
+    } else {
+      handle = create_model_texture(image.width, image.height, vk::TextureSource::prepared_skin,
+                                    [&](Texture &entry) {
+                                      entry.prepared_image = &image;
+                                      entry.pack16 = pack16;
+                                    });
+    }
     // The prepared reader preserves a declared hash without checking it. This
     // immutable slot gets an exact key from its complete visible RGB565 plane.
     textures_.at(handle).surface_key = prepared_fixture_key(image);
@@ -4792,7 +4888,14 @@ private:
       return;
     }
     VisualFloatScope float_scope;
-    if (!terrain_albedo_.freeze([&](int handle) -> const Texture & { return textures_.at(handle); }))
+    struct GroundTexels {
+      std::uint64_t version;
+      std::vector<std::uint32_t> pixels;
+    };
+    const auto ground_texels = [&](int handle) {
+      return GroundTexels{textures_.at(handle).version, upload_pixels(handle)};
+    };
+    if (!terrain_albedo_.freeze(ground_texels))
       return;
     // The backend reads mutable lighting settings when it renders packets.
     // Finish all posted work before changing them.
@@ -5263,7 +5366,7 @@ private:
       if (handle < 0 || std::size_t(handle) >= textures_.size())
         return;
       const auto &slot = textures_[std::size_t(handle)];
-      if (!slot.pixels.empty() && slot.group_load_epoch == group_load_epoch_ &&
+      if (slot.has_content() && slot.group_load_epoch == group_load_epoch_ &&
           slot.surface_key.hash && seen.insert(handle).second)
         handles.push_back(handle);
     };
@@ -5324,18 +5427,23 @@ private:
     if (pending.size() == pending.capacity())
       pending.reserve(std::max<std::size_t>(16, pending.size() * 2));
     const std::uint64_t staged_bytes =
-        std::uint64_t(entry.pixels.size()) * sizeof(std::uint32_t);
+        std::uint64_t(texture_width) * texture_height * sizeof(std::uint32_t);
     vk::TextureRef texture_ref{texture_key,
                                texture_version,
                                texture_width,
                                texture_height,
                                vk::TexFormat::rgba8888,
                                {},
-                               entry.pixels,
+                               upload_pixels(handle),
                                entry.source,
                                entry.pack16};
     if (!renderer_->preload_texture(texture_ref)) {
       preload_test_state_.failed_texture_handle = handle;
+      // Not sent: a world normal map that gave up its copy gets it back, so its
+      // first draw does not have to read the pack again.
+      auto &unsent = textures_.at(std::size_t(handle));
+      if (unsent.world_normal >= 0 && unsent.pixels.empty())
+        unsent.pixels.store(std::move(texture_ref.pixels32), unsent.pack16);
       return;
     }
     pending.push_back({texture_key, receipt_stamp, staged_bytes, stage});
@@ -5455,7 +5563,7 @@ private:
         const auto source_count = textures_.size();
         for (std::size_t index = 0; index < source_count; ++index) {
           const auto &slot = textures_[index];
-          if (!slot.pixels.empty() && slot.group_load_epoch == group_load_epoch_ &&
+          if (slot.has_content() && slot.group_load_epoch == group_load_epoch_ &&
               slot.surface_key.hash && seen.insert(int32_t(index)).second)
             normal_handles.push_back(int32_t(index));
         }
@@ -5605,7 +5713,7 @@ private:
           if (renderer_->preload_stopped())
             break;
           if (handle < 0 || std::size_t(handle) >= textures_.size() ||
-              textures_[std::size_t(handle)].pixels.empty())
+              !textures_[std::size_t(handle)].has_content())
             break;
           preload_texture_handle(handle, PreloadTextureStage::effects, pending_receipts);
         }
@@ -5670,12 +5778,12 @@ private:
   unsigned bind_texture(int handle, bool sharp) {
     // #496: the renderer frees textures when video memory runs out during play.
     // Dropping their receipts makes the next frame that draws one send its
-    // pixels again, which this frontend keeps for every live texture. The
+    // pixels again, which upload_pixels() can produce for every live texture. The
     // receipt comes back once they are sent, so later frames don't copy them
     // again; if that upload fails too, the renderer reports the key again.
     sync_freed_texture_receipts();
     auto &entry = textures_.at(handle);
-    if (entry.pixels.empty()) {
+    if (!entry.has_content()) {
       throw std::runtime_error("mw3-re draw references a released texture");
     }
     const auto key = std::uint64_t(handle) * 2 + unsigned(sharp) + 1;
@@ -5704,7 +5812,7 @@ private:
         current->second != std::array<std::uint64_t, 3>{ref.hash, w, h}) {
       // Held readback is already straight RGBA at the output extent. Its
       // nearest SSAA sampling must preserve alpha-zero RGB as well.
-      ref.pixels32 = entry.pixels;
+      ref.pixels32 = upload_pixels(handle);
       if (receipts_to_restore_.erase(ref.key))
         submitted_textures_[ref.key] = {ref.hash, w, h};
     }
@@ -5868,6 +5976,7 @@ private:
   testing::ProducerViewObserver* producer_observer_{};
   std::array<int, 4> viewport_{0, 0, 640, 480};
   std::array<float, 3> fog_{};
+  std::shared_ptr<SortedTextureMemory> sorted_texture_memory_ = std::make_shared<SortedTextureMemory>();
   std::vector<Texture> textures_;
   std::vector<uint32_t> held_;
   std::string capture_path_;
@@ -5931,6 +6040,7 @@ private:
   int held_width_{}, held_height_{};
   int32_t present_window_width_{}, present_window_height_{};
   bool window_bound_{}, presented_{}, reported_resident_{}, reset_pending_{};
+  bool window_was_hidden_{};
   const bool cpu_profile_ = cpu_profile_requested();
   mw34::timing::ProducerResourceTiming producer_resource_timing_{};
   std::uint64_t render_ticks_{}, transport_ticks_{};
@@ -6055,6 +6165,8 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   // above stays verbatim: stage_mw3_re_runtime.py detects the vsync capability
   // from it.
   if (assets.benchmark_run) config.vsync = false;
+  // A benchmark compares the presented pixels and must not pay for the monitor.
+  config.performance_monitor = assets.performance_monitor && !assets.benchmark_run;
   config.require_immediate_present = assets.benchmark_run != nullptr;
   config.strict_swapchain_readback = assets.benchmark_run && assets.benchmark_run->strict();
 #ifndef MW3_PACKAGE_BUILD
@@ -6525,9 +6637,14 @@ struct RigidCaptureTestAccess {
                                 unsigned width, unsigned height,
                                 std::vector<std::uint32_t> pixels) {
         auto &slot = impl(renderer).textures_.at(std::size_t(handle));
+        slot.sorted_model_pixels.reset();
+        slot.prepared_image = nullptr;
+        slot.prepared_normal = nullptr;
+        slot.world_normal = -1;
+        slot.world_normal_reloaded = false;
         slot.width = width;
         slot.height = height;
-        slot.pixels = std::move(pixels);
+        slot.pixels.store(std::move(pixels), mw34::texture_staging::Pack16::none);
     }
 };
 

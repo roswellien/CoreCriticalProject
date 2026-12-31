@@ -309,6 +309,10 @@ struct Mech : Vehicle {
   void begin_action(MechAction* act, int kind);
   void animate_action(float dt, MechAction* act, int kind);
   void animate_torso_hip(float dt);
+  // Ours (#1265), for the aim preview: whether the next update would read the player's aim, and whether it would
+  // also turn the torso by it.
+  bool reads_aim_input() const;
+  bool takes_torso_input() const;
   void animate_limbs(float dt);
   void jet_effects(bool firing);  // JumpJets' sound, flame and force feedback
   // The pose on the parts (mech_pose.cpp, docs/movement-pose.md).

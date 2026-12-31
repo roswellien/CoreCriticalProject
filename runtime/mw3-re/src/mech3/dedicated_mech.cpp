@@ -2,9 +2,14 @@
 
 #include <cmath>
 
+#include "mech3/app_mech.h"
+#include "mech3/blast.h"
 #include "mech3/mech_anim.h"
+#include "mech3/mech_build.h"
+#include "mech3/mech_config.h"
 #include "mech3/mech_control.h"
 #include "mech3/mech_move.h"
+#include "mech3/mech_reader.h"
 
 namespace mech3 {
 
@@ -15,6 +20,13 @@ MechAnim* playing_gait(const Mech& mech) {
   return mech.anims[mech.limp_playing >= 0 ? kLimp : mech.anim_index];
 }
 }  // namespace
+
+Config* stock_variant(MechData& data, int32_t variant) {
+  if (variant < 0) return nullptr;
+  Config* config = mech_data_config(data, variant);
+  const bool is_stock = config != nullptr && !config->player_made && !config->training;
+  return is_stock ? config : nullptr;
+}
 
 void place_dedicated_mech(Mech& mech, const float position[3], float yaw) {
   // place() puts the mech's node into the world. Outside it, the node's matrix is
@@ -27,6 +39,13 @@ void place_dedicated_mech(Mech& mech, const float position[3], float yaw) {
   // game once it follows the server.
   mech.invincible = true;
   mech.in_dedicated_round = true;
+}
+
+void end_effects_of_old_mech(Mech& mech) {
+  mech_stop_effects(mech);
+  for (const MechPart* part : mech.parts) {
+    if (part != nullptr) blasts_let_go_of(part->node);
+  }
 }
 
 void apply_dedicated_controls(Mech& mech, const znet::DedicatedControls& wanted) {

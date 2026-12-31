@@ -53,19 +53,21 @@ void init_tiled() {
   f.vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, families.data());
   VkPhysicalDeviceProperties p{};
   f.vkGetPhysicalDeviceProperties(gpu, &p);
-  // One compute work group culls one tile, so the largest view needs this many groups
-  // per axis. Vulkan guarantees at least 65535, far above these.
-  const auto most_tiles_across = (mw34::tiled::max_width + mw34::tiled::tile_size - 1) /
-                                 mw34::tiled::tile_size;
-  const auto most_tiles_down = (mw34::tiled::max_height + mw34::tiled::tile_size - 1) /
-                               mw34::tiled::tile_size;
+  // The largest view needs this many work groups per axis. Vulkan guarantees at least
+  // 65535, far above these.
+  const auto most_groups_across = mw34::tiled::groups_for(std::uint32_t(
+      (mw34::tiled::max_width + mw34::tiled::tile_size - 1) / mw34::tiled::tile_size));
+  const auto most_groups_down = mw34::tiled::groups_for(std::uint32_t(
+      (mw34::tiled::max_height + mw34::tiled::tile_size - 1) / mw34::tiled::tile_size));
+  constexpr auto group_side = mw34::tiled::group_tiles;
   // 11232000 bytes is the light list of one 5120x2160 view; a device must hold at least
   // that. Larger views are admitted against the real range by ViewBudget.
   if (!(families.at(family).queueFlags & VK_QUEUE_COMPUTE_BIT) ||
-      p.limits.maxComputeWorkGroupInvocations < 64 || p.limits.maxComputeWorkGroupSize[0] < 64 ||
-      p.limits.maxComputeSharedMemorySize < 256 ||
-      p.limits.maxComputeWorkGroupCount[0] < most_tiles_across ||
-      p.limits.maxComputeWorkGroupCount[1] < most_tiles_down ||
+      p.limits.maxComputeWorkGroupInvocations < group_side * group_side ||
+      p.limits.maxComputeWorkGroupSize[0] < group_side ||
+      p.limits.maxComputeWorkGroupSize[1] < group_side ||
+      p.limits.maxComputeWorkGroupCount[0] < most_groups_across ||
+      p.limits.maxComputeWorkGroupCount[1] < most_groups_down ||
       p.limits.maxStorageBufferRange < 11232000)
     throw std::runtime_error("Tiled light compute device limits unavailable");
   const auto alignment = p.limits.minUniformBufferOffsetAlignment;
@@ -210,7 +212,8 @@ void record_tiled(const std::vector<mw34::tiled::View> &views) {
   for (size_t i = 0; i < views.size(); ++i) {
     f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tiledLayout, 0, 1, &tiledSets[i],
                               0, nullptr);
-    f.vkCmdDispatch(cmd, views[i].extent[2], views[i].extent[3], 1);
+    f.vkCmdDispatch(cmd, mw34::tiled::groups_for(views[i].extent[2]),
+                    mw34::tiled::groups_for(views[i].extent[3]), 1);
   }
   VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
   barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;

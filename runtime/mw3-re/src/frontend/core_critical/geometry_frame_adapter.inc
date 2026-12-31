@@ -4,7 +4,7 @@ bool compute_native_alpha(std::vector<std::uint32_t> &words) override {
 }
 struct NativeTransparentPacket final : ::platform::DeferredModelGeometry {
     vk::Draw draw;
-    std::shared_ptr<const vk::TextureRef> texture, normal;
+    std::shared_ptr<const SortedTextureSnapshot> texture, normal;
     std::array<float, 4> projection_plane{};
 };
 bool supports_sorted_model_geometry() const noexcept override {
@@ -68,7 +68,9 @@ void draw_deferred_model_geometry(
         if (found != scene_.textures.end())
             return int(found - scene_.textures.begin());
         const auto slot = int(scene_.textures.size());
-        scene_.textures.push_back(*texture);
+        auto binding = static_cast<const vk::TextureRef &>(*texture);
+        binding.pixels32 = texture->kept.expand();
+        scene_.textures.push_back(std::move(binding));
         return slot;
     };
     draw.texture = bind_owned(owned->texture);
@@ -333,8 +335,8 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
   for (const auto &material : materials)
     if (material.texture >= 0)
       (void)textures_.at(std::size_t(material.texture));
-  std::map<int, std::shared_ptr<const vk::TextureRef>> owned_textures;
-  const auto own_texture = [&](int slot) -> std::shared_ptr<const vk::TextureRef> {
+  std::map<int, std::shared_ptr<const SortedTextureSnapshot>> owned_textures;
+  const auto own_texture = [&](int slot) -> std::shared_ptr<const SortedTextureSnapshot> {
       if (slot < 0)
           return {};
       auto &owned = owned_textures[slot];
@@ -348,9 +350,29 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
               // A Scene binding may omit an already-uploaded payload. Share one
               // complete immutable version across frames and queued pieces.
               // Construct it once rather than copying a Scene payload first.
-              auto copy = std::make_shared<vk::TextureRef>(vk::TextureRef{
+              auto copy = std::make_shared<SortedTextureSnapshot>();
+              static_cast<vk::TextureRef &>(*copy) = vk::TextureRef{
                   binding.key, binding.hash, binding.width, binding.height, binding.format,
-                  binding.pixels, entry.pixels, binding.source, binding.pack16});
+                  binding.pixels, {}, binding.source, binding.pack16};
+              // Copy the compact source directly whenever it is retained. A world
+              // normal's upload path consumes its copy, so it is never an accessor.
+              if (!entry.pixels.empty()) {
+                  copy->kept = entry.pixels;
+              } else if (!binding.pixels32.empty()) {
+                  copy->kept.store(binding.pixels32.data(), binding.pixels32.size(), binding.pack16);
+              } else if (entry.prepared_image) {
+                  copy->kept.store(image_pixels(*entry.prepared_image), binding.pack16);
+              } else if (entry.prepared_normal) {
+                  const auto &pixels = entry.prepared_normal->pixels;
+                  copy->kept.store(pixels.data(), pixels.size(), binding.pack16);
+              } else if (entry.world_normal >= 0) {
+                  const auto &pixels = surface_normal_image(entry.world_normal).pixels32;
+                  copy->kept.store(pixels.data(), pixels.size(), binding.pack16);
+              }
+              if (binding.format == vk::TexFormat::rgba8888 &&
+                  copy->kept.size() != std::size_t(binding.width) * binding.height)
+                  throw std::runtime_error("Sorted texture snapshot has no complete source");
+              copy->account(sorted_texture_memory_);
               ++geometry_statistics_.transparent_texture_snapshots;
               owned = std::move(copy);
               entry.sorted_model_pixels = owned;

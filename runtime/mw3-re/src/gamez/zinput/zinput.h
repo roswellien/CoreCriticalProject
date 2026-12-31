@@ -148,6 +148,10 @@ struct State {
   float exact_x = 0, exact_y = 0;      // ours (PRECISE MOUSE): this read's motion unrounded, from the host (mouse_exact)
   bool exact = false;                  // ours: the host gave it, and PRECISE MOUSE is on
   float pos_frac_x = 0, pos_frac_y = 0;  // ours: the position's part past its whole pixel (PRECISE MOUSE)
+  // Ours (#1156): what the carried fractions (frac_x and the host's) add up to
+  // where the pointer was last put somewhere (mouse_set and its like), in
+  // pixels. They belong to the motion before, so they are not part of the new place.
+  float place_from_x = 0, place_from_y = 0;
   double moved = 0;                    // ours: |dx| + |dy| after the sensitivity, summed (sdl_input's mission line)
   uint32_t mode = 5;                   // 0x005ece50 the mouse's cooperative level
   int32_t mouse_result = 1;            // 0x005ece54

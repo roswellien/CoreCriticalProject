@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "gamez/znetwork/dedicated_loadout.h"
 #include "gamez/znetwork/dedicated_motion.h"
 #include "gamez/znetwork/wire_bytes.h"
 #include "mech_misfortunes.h"
@@ -18,9 +19,13 @@ struct SteppedWorldStart {
   std::string game_dir;
   std::string scratch_dir;
   std::array<uint32_t, znet::kDedicatedPlaces> pilot_ids = {};
+  std::array<znet::DedicatedLoadout, znet::kDedicatedPlaces> mechs;
   // Above 0, the mechs stand this far apart on dry ground, face to face. Else they
   // stand where a round begins.
   float duel_distance = 0;
+  // With them, mechs come back and the round is scored as in mw3world.
+  bool has_rules = false;
+  znet::DedicatedRules rules;
 };
 
 struct SteppedWorldOrder {
@@ -37,6 +42,7 @@ struct SteppedWorldOrder {
 struct SteppedWorldAnswer {
   znet::DedicatedWorldState state;
   std::vector<znet::DedicatedCrater> new_craters;
+  std::array<float, znet::kDedicatedPlaces> jet_fuel = {};  // not in the state so far
 };
 
 // The messages between the two processes, each with its length before it.

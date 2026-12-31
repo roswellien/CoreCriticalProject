@@ -334,6 +334,14 @@ VkDeviceSize native_alpha_storage_alignment_{1};
 std::uint64_t native_alpha_arena_allocations_{}, native_alpha_arena_reuses_{},
     native_alpha_arena_detaches_{}, native_alpha_batch_copies_{},
     native_alpha_upload_barriers_{}, native_alpha_dispatches_{}, native_alpha_arena_reclaims_{};
+VkDeviceSize native_alpha_live_bytes_{}, native_alpha_peak_bytes_{};
+std::array<std::uint64_t, 3> native_alpha_arena_memory() const {
+    VkDeviceSize slots = native_alpha_arena_ ? native_alpha_arena_->allocated_bytes : 0;
+    for (const auto &slot : spare_slots_)
+        if (slot.native_alpha_arena)
+            slots += slot.native_alpha_arena->allocated_bytes;
+    return {native_alpha_live_bytes_, native_alpha_peak_bytes_, slots};
+}
 std::array<std::uint64_t, 7> native_alpha_arena_counters_for_test() const {
     return {native_alpha_arena_allocations_, native_alpha_arena_reuses_,
             native_alpha_arena_detaches_, native_alpha_batch_copies_,
@@ -544,6 +552,12 @@ std::shared_ptr<NativeAlphaArena> make_native_alpha_arena(VkDeviceSize bytes) {
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         if (!storage.device_local)
             throw std::runtime_error("Native alpha arena is not device local");
+        // Buffer::memory_size describes pooled suballocations only. These
+        // dedicated buffers keep it zero, so query their actual reserved ranges.
+        VkMemoryRequirements upload_memory{}, storage_memory{};
+        f.vkGetBufferMemoryRequirements(device, upload.buffer, &upload_memory);
+        f.vkGetBufferMemoryRequirements(device, storage.buffer, &storage_memory);
+        const VkDeviceSize allocated_bytes = upload_memory.size + storage_memory.size;
         const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pi.maxSets = 1;
@@ -557,8 +571,9 @@ std::shared_ptr<NativeAlphaArena> make_native_alpha_arena(VkDeviceSize bytes) {
         check(f.vkAllocateDescriptorSets(device, &ai, &arena->compute_set), "native alpha arena set");
         // Both ranges are installed once per batch after the slot fence and
         // retained-lease check. One set survives every reuse of this generation.
-        retirement->free = [this, upload, storage, pool]() mutable {
+        retirement->free = [this, upload, storage, pool, allocated_bytes]() mutable {
             ++native_alpha_arena_reclaims_;
+            native_alpha_live_bytes_ -= allocated_bytes;
             f.vkDestroyDescriptorPool(device, pool, nullptr);
             release_finished_buffer(upload);
             release_finished_buffer(storage);
@@ -571,6 +586,9 @@ std::shared_ptr<NativeAlphaArena> make_native_alpha_arena(VkDeviceSize bytes) {
         arena->buffer = storage.buffer;
         arena->mapped = upload.mapped;
         arena->capacity = bytes;
+        arena->allocated_bytes = allocated_bytes;
+        native_alpha_live_bytes_ += arena->allocated_bytes;
+        native_alpha_peak_bytes_ = std::max(native_alpha_peak_bytes_, native_alpha_live_bytes_);
         ++native_alpha_arena_allocations_;
         return arena;
     } catch (...) {

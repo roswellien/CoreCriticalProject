@@ -1494,6 +1494,42 @@ TEST(fix_throttle_easing_same_at_any_rate) {
   EXPECT(c.throttle == 0.508f);
 }
 
+// #1265: the aim is drawn ahead of the step only while the next step will take the mouse's motion. Otherwise the
+// view turns between steps and snaps back at each one: it shook with the mouse while the mech was shut down.
+TEST(aim_preview_stops_while_the_torso_takes_no_input) {
+  static mech3::Mech m;
+  static mech3::MechDfn limits(0, nullptr);
+  const float one_radian = 1.0f;
+  std::memcpy(limits.raw + 0x174, &one_radian, sizeof one_radian);  // the most yaw
+  const auto saved_calls = mech3::update_calls();
+  mech3::update_calls().dfn = [](mech3::Mech&) -> const mech3::MechDfn* { return &limits; };
+  mech3::Torso torso;
+  torso.mode = 1;  // the player's
+  constexpr float kMouseTurn = 0.25f;
+  constexpr int kStanding = 1, kDead = 10, kFallenBack = 12, kFallenFront = 13, kSuspended = 14;
+  const auto turns = [&] {
+    float yaw = 0.0f, pitch = 0.0f;
+    return torso.preview_angles(m, kMouseTurn, 0.0f, &yaw, &pitch) && yaw == kMouseTurn;
+  };
+  m = mech3::Mech{};
+  m.anim_state = kStanding;
+  EXPECT(turns());
+  m.power_down_pending = true;  // walking to a stop
+  EXPECT(!turns());
+  m.power_down_pending = false, m.powered_down = true;
+  EXPECT(!turns());
+  m.powered_down = false;
+  EXPECT(turns());  // powered up again
+  m.actions.push_back(1);  // falling
+  EXPECT(!turns());
+  m.actions.clear();
+  for (const int state : {kDead, kFallenBack, kFallenFront, kSuspended}) {
+    m.anim_state = state;
+    EXPECT(!turns());
+  }
+  mech3::update_calls() = saved_calls;
+}
+
 TEST(fix_action_momentum_per_second) {
   const float want = 10.0f * std::pow(0.6f, 30.0f);
   EXPECT(std::fabs(carried_momentum(30, true) - want) < want * 1e-3f);

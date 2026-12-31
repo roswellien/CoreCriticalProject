@@ -701,6 +701,9 @@ void shadeScene() {
         vec3 normalTexel = displacedMaterial ? textureGrad(normalMap, uv, duv1, duv2).xyz
                                             : texture(normalMap, uv).xyz;
         vec3 map = max((normalTexel * 255.0 - 128.0) / 127.0, vec3(-1.0));
+        // detailMotion.y: this image holds only red and green, so blue follows
+        // from the normal's unit length (#1008, normal_storage.hpp).
+        if (sun.detailMotion.y > 0.5) map.z = sqrt(max(0.0, 1.0 - dot(map.xy, map.xy)));
         float strength = max(sun.extra.y, 0.0);
         vec3 perturbation = vec3(map.xy * strength, map.z);
         vec3 n_tan = dot(perturbation,perturbation)>1e-8 ? normalize(perturbation) : vec3(0,0,1);

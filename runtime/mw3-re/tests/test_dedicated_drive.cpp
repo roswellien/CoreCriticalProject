@@ -7,6 +7,7 @@
 #include "mech3/app_view.h"
 #include "mech3/dedicated_return_file.h"
 #include "mech3/fixed_step.h"
+#include "mech3/message_panel.h"
 #include "mech_misfortunes.h"
 #include "round_program.h"
 #include "scripted_pilot.h"
@@ -43,6 +44,20 @@ DedicatedWorldState first_state() {
 
 float distance(const std::array<float, 3>& a, const std::array<float, 3>& b) {
   return std::hypot(a[0] - b[0], a[2] - b[2]);
+}
+
+// What the arena's message panel says now, its lines joined again.
+std::string arena_messages() {
+  std::string text;
+  mech3::MessagePanel* panel = mech3::message_panel();
+  if (panel == nullptr) return text;
+  for (size_t i = 0; i < panel->lines.size(); ++i) {
+    const char* line = panel->lines[i].text;
+    if (line[0] == '\0') continue;
+    if (!text.empty()) text += ' ';
+    text += line;
+  }
+  return text;
 }
 
 struct DriveGame {
@@ -343,11 +358,13 @@ void destroy(DedicatedMechState* mech, uint8_t by) {
 }
 }  // namespace
 
-// A pilot without a mech watches the round, and does so again after a lost connection.
+// Without respawn, a pilot without a mech watches the round, and does so again after a
+// lost connection.
 TEST(dedicated_drive_a_destroyed_pilot_watches) {
   if (!have_game()) return;
   DriveGame game("dedicated_drive_destroyed");
   FakeRoundServer& server = game.server;
+  server.rules.has_respawn = false;
   constexpr int kWatchingCamera = 4;
   const auto is_watching = [&] {
     return game.own_mech().motion == kDead &&
@@ -393,6 +410,204 @@ TEST(dedicated_drive_a_destroyed_pilot_watches) {
   game.program.then("back", game.program.lobby_says("Round ended by the server."), [] {});
   game.program.run();
   EXPECT(game.program.boxes.empty());
+}
+
+// The mech comes back on the server while this pilot's connection is lost.
+TEST(dedicated_drive_comes_back_after_a_lost_connection) {
+  if (!have_game()) return;
+  DriveGame game("dedicated_drive_comes_back");
+  FakeRoundServer& server = game.server;
+  DedicatedWorldState state = first_state();
+  const DedicatedWorldState at_start = state;
+  state.step = 100;
+  destroy(&state.mechs[0], 0);
+  state.board.scores[0].suicides = 1;
+  int camera = -1;
+  game.then_enter_the_arena();
+  game.program.then("alive", game.has_sent(40), [&] {
+    camera = mech3::program_view_camera_id();
+    server.next_world_state = state;
+  });
+  // Long enough for the original to ask for a new mech, which only the server gives.
+  game.program.then("still a wreck", game.has_sent(500), [&] {
+    EXPECT(game.own_mech().motion == kDead);
+    EXPECT(mech3::current_pilot()->multiplayer()->deaths_of(2) == 1);
+    server.lose_server();
+  });
+  constexpr float kMovedBy = 30.0f;
+  game.program.then(
+      "lost", [] { return mech3::dedicated_round_is_reconnecting(); },
+      [&] {
+        server.controls_sent.clear();
+        server.take_back(1);
+        server.on_answer = [&] {
+          server.status.phase = DedicatedRoundPhase::kActive;
+          const uint32_t step = state.step + 1;
+          state.mechs = at_start.mechs;
+          state.step = step;
+          state.mechs[0].position[0] += kMovedBy;
+          state.mechs[0].respawns = 1;
+          server.next_world_state = state;
+        };
+      });
+  game.program.then("back", game.has_sent(30), [&] {
+    const DedicatedMechState own = game.own_mech();
+    EXPECT(own.motion != kDead);
+    EXPECT(std::fabs(own.position[0] - at_start.mechs[0].position[0] - kMovedBy) < 0.1f);
+    EXPECT(mech3::program_view_camera_id() == camera);
+    server.end(DedicatedRoundEnd::kOperator);
+  });
+  game.program.then("lobby", game.program.lobby_says("Round ended by the server."), [] {});
+  game.program.run();
+  EXPECT(game.program.boxes.empty());
+}
+
+// After a lost connection the first that a client hears of a death can be a moment before
+// the new mech comes. The old one's limbs are still flying then, and its effects run.
+TEST(dedicated_drive_comes_back_in_the_middle_of_a_death) {
+  if (!have_game()) return;
+  DriveGame game("dedicated_drive_early_return");
+  FakeRoundServer& server = game.server;
+  DedicatedWorldState state = first_state();
+  const DedicatedWorldState at_start = state;
+  game.then_enter_the_arena();
+  constexpr int kLives = 4;
+  size_t steps = 0;
+  for (int life = 1; life <= kLives; ++life) {
+    steps += 40;
+    game.program.then("alive", game.has_sent(steps), [&] {
+      EXPECT(game.own_mech().motion != kDead);
+      state.step += 40;
+      destroy(&state.mechs[0], 1);
+      destroy(&state.mechs[1], 0);
+      server.next_world_state = state;
+    });
+    steps += 3 * life;  // another moment of the death each time
+    game.program.then("comes back", game.has_sent(steps), [&, life] {
+      EXPECT(game.own_mech().motion == kDead);
+      state.step += 3;
+      state.mechs = at_start.mechs;
+      state.mechs[0].respawns = state.mechs[1].respawns = static_cast<uint8_t>(life);
+      server.next_world_state = state;
+    });
+  }
+  // Long enough for the effects of all the deaths to end.
+  game.program.then("in the arena for a while", game.has_sent(steps + 400), [&] {
+    DedicatedMechState other;
+    EXPECT(game.pilot.read_other_mech(kOtherId, &other) && other.motion != kDead);
+    EXPECT(game.own_mech().motion != kDead);
+    server.end(DedicatedRoundEnd::kOperator);
+  });
+  game.program.then("lobby", game.program.lobby_says("Round ended by the server."), [] {});
+  game.program.run();
+  EXPECT(game.program.boxes.empty());
+}
+
+// The one who takes over a place gets a line of their own, and the old one is gone.
+TEST(dedicated_drive_scores_a_new_pilot) {
+  if (!have_game()) return;
+  DriveGame game("dedicated_drive_new_pilot");
+  FakeRoundServer& server = game.server;
+  DedicatedWorldState state = first_state();
+  const uint32_t old_pilot = state.mechs[1].pilot_id;
+  constexpr uint32_t kNewPilot = 77;
+  state.board.scores[1].kills = 3;
+  game.then_enter_the_arena(state);
+  game.program.then("three kills", game.has_sent(10), [&] {
+    EXPECT(mech3::current_pilot()->multiplayer()->kills_of(old_pilot) == 3);
+    ++state.step;
+    state.mechs[1].pilot_id = kNewPilot;
+    state.board.scores[1] = {};
+    server.next_world_state = state;
+  });
+  game.program.then("taken over", game.has_sent(20), [&] {
+    mech3::MultiplayerGame* rules = mech3::current_pilot()->multiplayer();
+    EXPECT(rules->kills_of(kNewPilot) == 0 && rules->kills_of(old_pilot) == -1);
+    EXPECT(rules->lobby_players.size() == 2 && rules->score_lines.size() == 2);
+    server.end(DedicatedRoundEnd::kOperator);
+  });
+  game.program.then("lobby", game.program.lobby_says("Round ended by the server."), [] {});
+  game.program.run();
+}
+
+// Each place has the mech that the server says, and a new pilot brings another one. It
+// comes when the server's does; until then the old pilot's wreck lies there.
+TEST(dedicated_drive_shows_the_mech_that_each_pilot_has) {
+  if (!have_game()) return;
+  DriveGame game("dedicated_drive_each_mech");
+  FakeRoundServer& server = game.server;
+  constexpr int32_t kAnnihilator = 0, kBlackHawk = 2, kStrider = 14;
+  constexpr uint32_t kNewPilot = 77;
+  server.place_mechs = {mech3::stock_loadout(kBlackHawk, 0), mech3::stock_loadout(kStrider, 0)};
+  server.gave_client_another_mech = true;
+  server.has_told_mechs = false;
+  DedicatedWorldState state = first_state();
+  const auto send = [&] {
+    ++state.step;
+    server.next_world_state = state;
+  };
+  game.program.then("loaded", game.program.briefing_says("Loaded. Waiting for the server."), [&] {
+    server.status.phase = DedicatedRoundPhase::kActive;
+    server.next_world_state = state;
+  });
+  int passes = 0;
+  constexpr int kPassesToWait = 20;
+  game.program.then("not without its mech", [&] { return ++passes > kPassesToWait; }, [&] {
+    EXPECT(!game.is_in_arena());
+    server.has_told_mechs = true;
+  });
+  game.program.then("in the arena", game.has_sent(10), [&] {
+    EXPECT(game.pilot.read_roster() == kBlackHawk);
+    EXPECT(game.pilot.read_other_roster(kOtherId) == kStrider);
+    const std::string told = "The server does not allow your mech.";
+    EXPECT(arena_messages().find(told) != std::string::npos);
+    destroy(&state.mechs[1], 0);
+    send();
+  });
+  game.program.then("destroyed", game.has_sent(20), [&] {
+    server.place_mechs[1] = mech3::stock_loadout(kAnnihilator, 0);
+    server.place_mechs[1]->armour[0] = 1;  // one of the new pilot's own variants
+    state.mechs[1].pilot_id = kNewPilot;
+    send();
+  });
+  game.program.then("taken over", game.has_sent(30), [&] {
+    EXPECT(game.pilot.read_other_roster(kNewPilot) == kStrider);
+    const uint8_t respawns = static_cast<uint8_t>(state.mechs[1].respawns + 1);
+    state.mechs[1] = standing_at(kNewPilot, kOtherPlace);
+    state.mechs[1].respawns = respawns;
+    server.has_told_mechs = false;
+    send();
+  });
+  game.program.then("not told yet", game.has_sent(40), [&] {
+    EXPECT(game.pilot.read_other_roster(kNewPilot) == kStrider);
+    server.has_told_mechs = true;
+    send();
+  });
+  game.program.then("the new mech", game.has_sent(50), [&] {
+    EXPECT(game.pilot.read_other_roster(kNewPilot) == kAnnihilator);
+    DedicatedMechState other;
+    EXPECT(game.pilot.read_other_mech(kNewPilot, &other) && other.motion != kDead);
+    EXPECT(distance(other.position, kOtherPlace) < 0.05f);
+    // Its next life is the same mech.
+    ++state.mechs[1].respawns;
+    send();
+  });
+  game.program.then("again", game.has_sent(60), [&] {
+    EXPECT(game.pilot.read_other_roster(kNewPilot) == kAnnihilator);
+    destroy(&state.mechs[0], 1);
+    send();
+  });
+  game.program.then("destroyed too", game.has_sent(70), [&] {
+    state.mechs[0] = standing_at(kOwnId, kOwnPlace);
+    state.mechs[0].respawns = 1;
+    send();
+  });
+  game.program.then("own mech again", game.has_sent(80), [&] {
+    EXPECT(game.pilot.read_roster() == kBlackHawk && game.own_mech().motion != kDead);
+    server.end(DedicatedRoundEnd::kOperator);
+  });
+  game.program.then("lobby", game.program.lobby_says("Round ended by the server."), [] {});
+  game.program.run();
 }
 
 // The server says step 0 while it hears nothing from this pilot. That does not make

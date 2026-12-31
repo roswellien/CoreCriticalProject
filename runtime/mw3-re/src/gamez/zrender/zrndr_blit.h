@@ -102,6 +102,30 @@ class GeometryScope {
     bool saved_;
 };
 void set_draw_observer(DrawObserver*);
+
+// Ours (#1156): how far past its whole canvas pixels the next image, line or
+// circle really lies, in canvas pixels. The HUD's canvas is 480 lines high, so
+// one of its pixels is 3 screen pixels at 1440 lines: a reticle or a target
+// bracket placed on whole canvas pixels moves in visible hops. The native
+// 16-bit canvas can only hold whole pixels and ignores this; the GPU HUD, which
+// draws at the output's resolution, adds it.
+struct DrawOffset {
+  float x = 0.0f, y = 0.0f;          // the image's or circle's place, a line's start
+  float end_x = 0.0f, end_y = 0.0f;  // a line's end
+};
+const DrawOffset& draw_offset();
+class ScopedDrawOffset {
+ public:
+  explicit ScopedDrawOffset(const DrawOffset& offset);
+  // The whole shape moved by one amount.
+  ScopedDrawOffset(float x, float y) : ScopedDrawOffset(DrawOffset{x, y, x, y}) {}
+  ~ScopedDrawOffset();
+  ScopedDrawOffset(const ScopedDrawOffset&) = delete;
+  ScopedDrawOffset& operator=(const ScopedDrawOffset&) = delete;
+
+ private:
+  DrawOffset saved_;
+};
 void observe_framebuffer_write(const void* target, const char* operation);
 void observe_resolved_region(const uint16_t* destination, uint32_t width, uint32_t height,
                              uint32_t pitch_bytes, const char* operation);

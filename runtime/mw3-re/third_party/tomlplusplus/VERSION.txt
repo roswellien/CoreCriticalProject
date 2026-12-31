@@ -1,0 +1,5 @@
+toml++ v3.4.0, https://github.com/marzer/tomlplusplus
+
+Copied unchanged: the release's single header (toml.hpp, here toml++/toml.hpp) and LICENSE (MIT).
+Used only by the dedicated server's settings file (src/server/server_settings.cpp).
+SHA-256 of toml.hpp: 6b5172ad4dd6519aec67b919181fa7a38a2234131e5b2afa232dfe444819783e

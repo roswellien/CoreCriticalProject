@@ -205,7 +205,9 @@ TEST(round_host_requires_dedicated_two_slot_explicit_request_with_pending_and_fu
 }
 
 TEST(round_host_world_ready_stale_completions_failure_and_cancel) {
-  RoundHost host;
+  mw3server::LoadPatience patience;
+  patience.stall = std::chrono::seconds(60);  // this test is about the world alone
+  RoundHost host(patience);
   LoopbackNode server;
   EXPECT(server.transport->ok());
   EXPECT(server.transport->host_dedicated(dedicated_desc(2, "Ready And Stale")));
@@ -230,7 +232,8 @@ TEST(round_host_world_ready_stale_completions_failure_and_cancel) {
          HostResult::kStaleGeneration);
   EXPECT(!host.match().world_ready());
 
-  // Matching generation strictly before the 60-second deadline is accepted.
+  // Matching generation strictly before the 60-second deadline is accepted. The
+  // pilots have not loaded, so the round waits.
   EXPECT(host.mark_world_ready(*server.transport, 1, t0 + std::chrono::seconds(59)) ==
          HostResult::kOk);
   EXPECT(host.match().world_ready());
@@ -354,15 +357,17 @@ TEST(round_host_goes_on_whoever_is_connected) {
   beta.transport->close();
   EXPECT(pump_until({&server}, [&] { return roster_count(*server.transport) == 0; }));
   EXPECT(host.sync_session(*server.transport, soon) == HostResult::kOk);
-  EXPECT(host.pilot_departed(round, alpha_id) == HostResult::kOk);
-  EXPECT(host.pilot_departed(round, alpha_id) == HostResult::kPilotAway);
-  EXPECT(host.pilot_departed(round, beta_id) == HostResult::kOk);
+  EXPECT(host.pilot_departed(round, alpha_id, soon) == HostResult::kOk);
+  EXPECT(host.pilot_departed(round, alpha_id, soon) == HostResult::kPilotAway);
+  EXPECT(host.pilot_departed(round, beta_id, soon) == HostResult::kOk);
   EXPECT(host.mark_world_ready(*server.transport, round, soon) == HostResult::kOk);
+  const auto just_before = soon + RoundHost::kReturnGrace - std::chrono::milliseconds(1);
+  EXPECT(host.sync_session(*server.transport, just_before) == HostResult::kOk);
   EXPECT(host.match().phase() == Phase::kLoading && host.has_load_deadline());
 
-  // The time to load ends for the pilots, not for the round.
-  const RoundHost::TimePoint deadline = start + RoundHost::kLoadTimeout;
-  EXPECT(host.sync_session(*server.transport, deadline) == HostResult::kOk);
+  // They do not come back at once. The round starts, and waits for its pilots.
+  EXPECT(host.sync_session(*server.transport, soon + RoundHost::kReturnGrace) == HostResult::kOk);
+  EXPECT(host.take_stuck_pilot() == 0);
   EXPECT(host.match().phase() == Phase::kActive && !host.has_load_deadline());
   EXPECT(host.match().generation() == round);
 
@@ -373,9 +378,9 @@ TEST(round_host_goes_on_whoever_is_connected) {
     return host.acknowledge_pilot_loaded(*server.transport, round, pilot_id, later);
   };
   EXPECT(acknowledge(alpha_id) == HostResult::kPilotAway);
-  EXPECT(host.pilot_returned(round, alpha_id) == HostResult::kOk);
+  EXPECT(host.pilot_returned(round, alpha_id, later) == HostResult::kOk);
   EXPECT(acknowledge(alpha_id) == HostResult::kOk);
-  EXPECT(host.pilot_replaced(round, beta_id, new_id) == HostResult::kOk);
+  EXPECT(host.pilot_replaced(round, beta_id, new_id, later) == HostResult::kOk);
   EXPECT(acknowledge(beta_id) == HostResult::kInvalidRoster);
   EXPECT(acknowledge(new_id) == HostResult::kOk);
   EXPECT(host.match().loaded_pilot_count() == 2);
@@ -493,7 +498,7 @@ TEST(round_host_generation_exhaustion_refuses_new_load_without_mutating_state) {
   server.transport->close();
 }
 
-TEST(round_host_activates_only_when_the_world_and_a_pilot_are_ready) {
+TEST(round_host_activates_only_when_the_world_and_all_pilots_are_ready) {
   LoopbackNode server;
   EXPECT(server.transport->ok());
   EXPECT(server.transport->host_dedicated(dedicated_desc(2, "Activation")));
@@ -508,7 +513,7 @@ TEST(round_host_activates_only_when_the_world_and_a_pilot_are_ready) {
 
   RoundHost host;
   RoundHost::TimePoint start = RoundHost::Clock::now();
-  const auto just_in_time = [&] { return start + std::chrono::seconds(59); };
+  const auto just_in_time = [&] { return start + std::chrono::seconds(29); };
   const auto acknowledge = [&](uint64_t generation, uint32_t pilot_id) {
     return host.acknowledge_pilot_loaded(*server.transport, generation, pilot_id, just_in_time());
   };
@@ -517,8 +522,7 @@ TEST(round_host_activates_only_when_the_world_and_a_pilot_are_ready) {
   };
   EXPECT(acknowledge(1, alpha_id) == HostResult::kInvalidPhase);
 
-  // Every order of the three signals: the round starts with the world and the
-  // first pilot, and the other pilot may still follow.
+  // Every order of the three signals: the round starts with the last one.
   const uint32_t kWorld = 0;
   const std::vector<std::vector<uint32_t>> orders = {
       {kWorld, alpha_id, beta_id}, {alpha_id, kWorld, beta_id}, {beta_id, alpha_id, kWorld}};
@@ -534,7 +538,7 @@ TEST(round_host_activates_only_when_the_world_and_a_pilot_are_ready) {
       const bool is_world = signal == kWorld;
       EXPECT((is_world ? world_ready(generation) : acknowledge(generation, signal)) ==
              HostResult::kOk);
-      const bool can_start = host.match().world_ready() && host.match().loaded_pilot_count() > 0;
+      const bool can_start = host.match().world_ready() && host.match().loaded_pilot_count() == 2;
       EXPECT(host.match().phase() == (can_start ? Phase::kActive : Phase::kLoading));
       EXPECT(host.has_load_deadline() == !can_start);
       if (!is_world) {
@@ -559,4 +563,77 @@ TEST(round_host_activates_only_when_the_world_and_a_pilot_are_ready) {
                                        start + RoundHost::kLoadTimeout) ==
          HostResult::kLoadDeadlineExpired);
   EXPECT(host.match().phase() == Phase::kLobby);
+}
+
+TEST(round_host_waits_for_a_slow_load_and_not_for_a_stuck_one) {
+  using std::chrono::seconds;
+  LoopbackNode server;
+  EXPECT(server.transport->ok());
+  EXPECT(server.transport->host_dedicated(dedicated_desc(2, "Patience")));
+  LoopbackNode alpha(dedicated_client_options(&server));
+  LoopbackNode beta(dedicated_client_options(&server));
+  EXPECT(alpha.transport->join(loopback_address(*server.transport)));
+  const uint32_t alpha_id = alpha.transport->create_player("Alpha", "Alpha");
+  EXPECT(beta.transport->join(loopback_address(*server.transport)));
+  const uint32_t beta_id = beta.transport->create_player("Beta", "Beta");
+  EXPECT(pump_until({&server, &alpha, &beta},
+                    [&] { return roster_count(*server.transport) == 2; }));
+
+  mw3server::LoadPatience patience;
+  patience.stall = seconds(30);
+  patience.limit = seconds(300);
+  RoundHost host(patience);
+  const RoundHost::TimePoint start = RoundHost::Clock::now();
+  const auto is_loading_after = [&](int elapsed) {
+    EXPECT(host.sync_session(*server.transport, start + seconds(elapsed)) == HostResult::kOk);
+    return host.match().phase() == Phase::kLoading;
+  };
+  const auto begin_with_alpha_loaded = [&] {
+    EXPECT(host.request_load(*server.transport, start) == HostResult::kOk);
+    const uint64_t round = host.match().generation();
+    EXPECT(host.mark_world_ready(*server.transport, round, start + seconds(1)) == HostResult::kOk);
+    EXPECT(host.acknowledge_pilot_loaded(*server.transport, round, alpha_id, start + seconds(1)) ==
+           HostResult::kOk);
+    return round;
+  };
+
+  // No news at all: stuck after 30 seconds.
+  uint64_t round = begin_with_alpha_loaded();
+  EXPECT(is_loading_after(29));
+  EXPECT(host.take_stuck_pilot() == 0);
+  EXPECT(!is_loading_after(30));
+  EXPECT(host.take_stuck_pilot() == beta_id && host.take_stuck_pilot() == 0);
+  EXPECT(!host.has_load_deadline());
+  EXPECT(host.acknowledge_pilot_loaded(*server.transport, round, beta_id, start + seconds(31)) ==
+         HostResult::kOk);  // it got through after all, and joins
+  EXPECT(host.cancel_round(round) == HostResult::kOk);
+
+  // Slow, but getting on: waited for, up to the limit in total.
+  round = begin_with_alpha_loaded();
+  for (int elapsed = 20; elapsed < 300; elapsed += 20) {
+    host.note_load_progress(round, beta_id, start + seconds(elapsed));
+    EXPECT(is_loading_after(elapsed + 19));
+  }
+  EXPECT(!is_loading_after(300));
+  EXPECT(host.take_stuck_pilot() == beta_id);
+  EXPECT(host.cancel_round(round) == HostResult::kOk);
+
+  // News about another round, or of another pilot, does not help.
+  round = begin_with_alpha_loaded();
+  host.note_load_progress(round - 1, beta_id, start + seconds(20));
+  host.note_load_progress(round, alpha_id, start + seconds(20));
+  host.note_load_progress(round, beta_id + 1, start + seconds(20));
+  EXPECT(!is_loading_after(30));
+  EXPECT(host.cancel_round(round) == HostResult::kOk);
+
+  // A pilot that cannot load is not waited for, and one that returns is again.
+  round = begin_with_alpha_loaded();
+  EXPECT(host.pilot_departed(round, beta_id, start + seconds(24)) == HostResult::kOk);
+  EXPECT(is_loading_after(25));
+  EXPECT(host.pilot_returned(round, beta_id, start + seconds(25)) == HostResult::kOk);
+  EXPECT(is_loading_after(54));
+  EXPECT(host.pilot_failed_to_load(round, beta_id) == HostResult::kOk);
+  EXPECT(host.match().phase() == Phase::kActive && !host.has_load_deadline());
+  EXPECT(host.take_stuck_pilot() == 0);
+  EXPECT(host.cancel_round(round) == HostResult::kOk);
 }

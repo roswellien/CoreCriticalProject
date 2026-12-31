@@ -5,6 +5,8 @@
 #include <vector>
 
 #include "mech3/controls_menu.h"
+#include "mech3/dedicated_lobby_view.h"
+#include "mech3/dedicated_start_display.h"
 #include "mech3/menu_widgets.h"
 #include "mech3/mp_connect.h"
 #include "mech3/mp_stock.h"
@@ -203,10 +205,18 @@ class LobbyScreen : public MenuScreen {
   Handle pilot = 0;                  // +0x15058
   CopyLine internet_line, lan_line;  // ours (piece 9c)
   float reach_timer = 0;
+  // Ours: a dedicated server's lobby.
+  void update_dedicated_start(float dt);
+  void hide_dedicated_start();
+  void open_dedicated_mech_lab();
+  DedicatedStartDisplay round_start;
+  ztwod::Text own_mech_line;
   std::vector<std::string> shown_scores;  // ours: SCORES_LIST's lines as last filled (the tests)
 
  private:
   bool handlers_on_ = false;
+  DedicatedReadyBox dedicated_ready_;
+  std::vector<znet::DedicatedLobbyPlayer> listed_players_;  // as PLAYERS_LIST shows them
 };
 
 // MULTIPLAYER_NEW_TEAM_DIALOG (0x0049bd80, vtable 0x005c7cd0), 0x11f3c

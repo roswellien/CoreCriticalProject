@@ -71,7 +71,9 @@ bool WorldProcess::running() const {
 }
 
 bool WorldProcess::start(const std::filesystem::path& game_root, uint64_t generation,
-                         const std::array<uint32_t, 2>& pilot_ids) {
+                         const std::array<uint32_t, 2>& pilot_ids,
+                         const znet::DedicatedRules& rules,
+                         const znet::DedicatedMechWishes& mechs) {
   if (running()) {
     return false;
   }
@@ -88,6 +90,8 @@ bool WorldProcess::start(const std::filesystem::path& game_root, uint64_t genera
   request.pilot_ids = pilot_ids;
   request.map_name = std::string(kFixedWorldMap);
   request.game_root = game_root.u8string();
+  request.rules = rules;
+  request.mechs = mechs;
   const bool is_valid = generation != 0 && detail::has_distinct_valid_pilots(pilot_ids) &&
                         game_root.is_absolute() && detail::is_valid_wire_path(request.game_root);
   if (!is_valid || !starter_->begin(request)) {
@@ -219,6 +223,7 @@ WorldProcessState WorldProcess::poll() {
 
   ready_reply_ = reply_stream_.reply();
   has_ready_reply_ = true;
+  for (size_t i = 0; i < place_mechs_.size(); ++i) place_mechs_[i] = ready_reply_.pilots[i].mech;
   state_ = WorldProcessState::kReady;
   return state_;
 }
@@ -336,17 +341,25 @@ void WorldProcess::clear_ready_state() {
   unread_report_.clear();
   has_new_state_ = false;
   craters_.clear();
+  place_mechs_ = {};
 }
 
-void WorldProcess::start_steps(const std::array<uint32_t, 2>& pilot_ids) {
-  for (uint8_t place = 0; place < pilot_ids.size(); ++place) set_pilot(place, pilot_ids[place]);
+void WorldProcess::start_steps() {
   if (state_ != WorldProcessState::kReady) return;
-  append_world_order(WorldOrder{WorldOrderKind::kStart, 0, 0, {}}, &waiting_orders_);
+  append_world_order(WorldOrder{WorldOrderKind::kStart, 0, 0, {}, {}}, &waiting_orders_);
 }
 
-void WorldProcess::set_pilot(uint8_t place, uint32_t pilot_id) {
+void WorldProcess::restart_controls(uint8_t place, uint32_t pilot_id) {
   if (state_ != WorldProcessState::kReady) return;
-  append_world_order(WorldOrder{WorldOrderKind::kPilot, place, pilot_id, {}}, &waiting_orders_);
+  append_world_order(WorldOrder{WorldOrderKind::kPilot, place, pilot_id, {}, {}},
+                     &waiting_orders_);
+}
+
+void WorldProcess::set_new_pilot(uint8_t place, uint32_t pilot_id,
+                                 const znet::DedicatedLoadoutChoice& choice) {
+  if (state_ != WorldProcessState::kReady) return;
+  append_world_order(WorldOrder{WorldOrderKind::kNewPilot, place, pilot_id, {}, choice},
+                     &waiting_orders_);
 }
 
 void WorldProcess::send_controls(uint8_t place, uint32_t step,
@@ -355,7 +368,7 @@ void WorldProcess::send_controls(uint8_t place, uint32_t step,
   constexpr size_t kMaxWaitingBytes = 8192;
   const bool is_stuck = waiting_orders_.size() >= kMaxWaitingBytes;
   if (state_ != WorldProcessState::kReady || is_stuck) return;
-  append_world_order(WorldOrder{WorldOrderKind::kControls, place, step, controls},
+  append_world_order(WorldOrder{WorldOrderKind::kControls, place, step, controls, {}},
                      &waiting_orders_);
 }
 
@@ -405,6 +418,9 @@ bool WorldProcess::read_reports() {
       if (!decode_world_report(unread_report_.data() + used, kWorldReportFrameBytes, &report)) {
         return false;
       }
+      if (report.mech_place != znet::kNoPlace) place_mechs_[report.mech_place] = report.mech;
+      const bool has_started = report.state.step != 0;
+      if (!has_started) continue;
       newest_state_ = report.state;
       has_new_state_ = true;
       if (report.crater_number == 0) continue;

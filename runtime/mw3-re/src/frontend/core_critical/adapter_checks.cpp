@@ -195,6 +195,7 @@ namespace {
 #include "local_light_checks.inc"
 #include "soft_edge_checks.inc"
 #include "missile_exhaust_checks.inc"
+#include "performance_monitor_checks.inc"
 #include "world_rain_checks.inc"
 #include "native_fixture_checks.inc"
 #include "owned_rigid_capture_checks.inc"
@@ -1378,6 +1379,31 @@ void check_terrain_surface_normals(SDL_Window *window,
   require(renderer->asset_statistics().normal_draws > base_draws,
           "authenticated update accepted");
   require(pixels == normal_pixels, "pixels equal normal_pixels");
+
+  // #1277: the terrain texture and its normal map are no longer kept as full
+  // copies in RAM. When the card frees them (#496) they must still come back
+  // the same: first from the normal map's page, then from the copy kept once
+  // the card has lost it. They are compared with the first picture: a fresh image
+  // is stored at 16 bits again, as it was then, and some cards draw 16-bit and
+  // 32-bit storage one level apart.
+  for (unsigned loss = 0; loss < 2; ++loss) {
+    std::vector<uint32_t> ignored;
+    for (unsigned blank_frame = 0; blank_frame < 2; ++blank_frame) {
+      renderer->clear(true, 0, 0, 0);
+      quad(*renderer, 0, 64, .5f, 0xffffffff);
+      require(renderer->read_back(&ignored, &width, &height),
+              "Could not read back a frame without the terrain texture");
+    }
+    cc_mw3_re::testing::free_unused_textures(*renderer, 0);
+    require(!cc_mw3_re::testing::is_texture_gpu_resident(*renderer, tex),
+            "The unused terrain texture was not freed from the card");
+    const auto draws_before_loss = renderer->asset_statistics().normal_draws;
+    renderer->clear(true, 0, 0, 0);
+    quad(*renderer, 0, 64, .5f, 0xffffffff, state);
+    require(renderer->read_back(&pixels, &width, &height) && pixels == normal_pixels &&
+                renderer->asset_statistics().normal_draws > draws_before_loss,
+            "A terrain texture and normal map the card freed did not come back the same");
+  }
 
   stats = renderer->asset_statistics();
 
@@ -3041,6 +3067,11 @@ void check_prepared(SDL_Window *window, sdlfe::RendererBackend backend,
                 mixed_resources.textures.size() == 1 &&
                 mixed_resources.normals.size() == 1,
             "Mixed-bone geometry warmup changed authored image selection");
+    // #1277: models that name the same files share one decoded copy, as a mech's
+    // near and distant models do.
+    require(mixed_resources.textures == authored_exact.textures &&
+                mixed_resources.normals == authored_exact.normals,
+            "Two models naming the same files decoded their own copies");
 
     const auto other_fallback =
         selection_models.resources_for_assets({"mech_other.flt"});
@@ -4679,6 +4710,7 @@ void check_terrain_tile_indices() {
 #include "scene_binding_checks.inc"
 #include "producer_view_checks.inc"
 #include "parallax_checks.inc"
+#include "normal_storage_checks.inc"
 #include "platform_checks.inc"
 #include "prepared_gpu_checks.inc"
 #include "prepared_cockpit_checks.inc"
@@ -8355,6 +8387,7 @@ int main(int argc, char **argv) {
     check_soft_sprite_edges();
     check_missile_exhaust();
     check_missile_exhaust_policy();
+    check_performance_monitor_policy();
     check_world_rain();
     check_world_rain_policy();
     check_native_fixture_core();
@@ -8515,18 +8548,19 @@ int main(int argc, char **argv) {
         check_gpu_prepared_cockpit(window, backend);
         check_gpu_prepared_skin_eviction(window, backend);
     } else if (prepared_check) {
-        if (material_check && threaded_checks) {
-            check_sealed_environment(window, backend);
-            check_lab_preview_lighting(window, backend);
-        }
-        check_16bit_texture_staging();
-        check_upload_format_matches_decode();
-        check_upload_key_formats(window, backend);
-        check_16bit_texture_storage();
-        check_texture_memory_line(window, backend);
-        check_mission_target_transaction();
-        check_frame_renderer_menu_handoff(backend);
-        check_prepared(window, backend, quality, material_check);
+      if (material_check && threaded_checks) {
+        check_sealed_environment(window, backend);
+        check_lab_preview_lighting(window, backend);
+      }
+      check_16bit_texture_staging();
+      check_upload_format_matches_decode();
+      check_upload_key_formats(window, backend);
+      check_16bit_texture_storage();
+      check_two_channel_normals();
+      check_texture_memory_line(window, backend);
+      check_mission_target_transaction();
+      check_frame_renderer_menu_handoff(backend);
+      check_prepared(window, backend, quality, material_check);
     } else if (quality_check)
         check_quality(window, backend, quality);
     else {
@@ -8536,6 +8570,7 @@ int main(int argc, char **argv) {
       check_native_fixture_gpu(window, backend);
       check_stock_annihilator_headlight_lens_gpu(window, backend);
       check_scene(window, backend);
+      if (native_wsi) check_performance_monitor_gpu(window);
       check_menu_background_gpu(window, backend);
       check_menu_ripple_gpu(window, backend);
       check_canopy_drops_gpu(window, backend);
