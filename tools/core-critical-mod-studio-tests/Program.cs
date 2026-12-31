@@ -16,6 +16,8 @@ if (args.Contains("__donor_env_1__") || args.Contains("__donor_env_0__"))
 if (args.Contains("--donor-contract-probe")) return await DonorFeatureChecks.ProbeAsync();
 if (args.Length == 2 && args[0] == "--donor-window-probe")
     return await DonorFeatureChecks.WindowProbeAsync(args[1]);
+if (args.Length == 2 && args[0] == DonorFileImportChecks.ProbeArgument)
+    return await DonorFileImportChecks.ProbeAsync(args[1]);
 if (args.Contains("--donor-review-check"))
 {
     int failed = 0;
@@ -88,6 +90,8 @@ try
     await CheckAsync("donor guard resolves once and propagates explicit child environments", DonorFeatureChecks.ProcessesAsync);
     await CheckAsync("New project choices and pending UI block unavailable operations",
         () => wpf.RunAsync("Pending donor UI", _ => DonorFeatureChecks.WindowAsync(root), TimeSpan.FromSeconds(30)));
+    await CheckAsync("ordinary-file donor import stages immutable runs, previews and reports behind the guard",
+        () => DonorFileImportChecks.RunAsync(Folder("donor-file-import")));
     Check("new project template and non-empty folder refusal", NewProject);
     Check("projects refuse launcher install folders before reading or copying", ProjectInstallLocation);
     await CheckAsync("WPF checked exports, read-only input guards and installation lifecycle", WindowExportLifecycle);

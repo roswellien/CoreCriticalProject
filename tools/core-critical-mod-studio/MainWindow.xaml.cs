@@ -64,8 +64,10 @@ public partial class MainWindow : Window
         if (MechEditor.IsBusy || !ConfirmDiscard()) return;
         var options = AskNewProject();
         if (options is null) return;
-        await ReplaceProjectAsync("Choose an empty folder for the new project",
+        bool opened = await ReplaceProjectAsync("Choose an empty folder for the new project",
             (folder, layout) => options.Create(folder, layout), askToSave: false);
+        if (opened && options.Choice == NewProjectChoice.ImportDonor && DonorImportFeature.Enabled)
+            await MechEditor.PromptAndImportDonorAsync();
     }
 
     private async void OpenProject(object sender, RoutedEventArgs e) =>
@@ -74,19 +76,24 @@ public partial class MainWindow : Window
 
     // The current project stays open, with its edits, until its replacement has been read.
     // Changes are offered for saving first because the user may reopen the same folder.
-    private async Task ReplaceProjectAsync(
+    private async Task<bool> ReplaceProjectAsync(
         string pickerTitle, Func<string, ModStudioLayout, MechProject> readProject, bool askToSave = true)
     {
-        if (MechEditor.IsBusy || (askToSave && !ConfirmDiscard())) return;
+        if (MechEditor.IsBusy || (askToSave && !ConfirmDiscard())) return false;
         var folder = PickFolder(pickerTitle);
-        if (folder is null) return;
+        if (folder is null) return false;
         try
         {
             MechEditor.Layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
             var replacement = readProject(folder, MechEditor.Layout);
             await MechEditor.UseProjectAsync(replacement);
+            return true;
         }
-        catch (Exception error) { MechEditor.ShowError(error); }
+        catch (Exception error)
+        {
+            MechEditor.ShowError(error);
+            return false;
+        }
     }
 
     private void SaveProject(object sender, RoutedEventArgs e) => MechEditor.SaveProject();

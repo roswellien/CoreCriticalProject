@@ -19,10 +19,11 @@ namespace CoreCriticalModStudio.Sections;
 public partial class MechSection : UserControl
 {
     // Per-machine settings (the Blender path), stored outside any project folder.
-    private readonly ModStudioSettings studioSettings = new();
+    private ModStudioSettings studioSettings = new();
     private readonly List<ObjectRow>[] objects = [[], []];
     private readonly CancellationTokenSource lifetime = new();
     private ConversionRuns? conversions;
+    private DonorImportSummary? donorSummary;
     private CancellationTokenSource? operationCancellation;
     private bool installationInProgress;
     private bool launchStarting;
@@ -33,6 +34,12 @@ public partial class MechSection : UserControl
     public MechSection()
     {
         InitializeComponent();
+        ImportDonorButton.Visibility = DonorImportFeature.Enabled ? Visibility.Visible : Visibility.Collapsed;
+        AskDonorImport = () =>
+        {
+            var dialog = new DonorImportWindow(studioSettings) { Owner = OwnerWindow };
+            return dialog.ShowDialog() == true ? dialog.Options : null;
+        };
         SceneView.ItemPicked += item => ObjectList.SelectedItem = item;
         SceneView.RenderingFailed += ShowError;
     }
@@ -43,6 +50,13 @@ public partial class MechSection : UserControl
     internal event Action<MechProject>? ProjectOpened;
 
     internal MechProject? Project { get; private set; }
+    internal DonorImportSummary? DonorSummary => donorSummary;
+    internal ModStudioSettings StudioSettings
+    {
+        get => studioSettings;
+        set => studioSettings = value ?? throw new ArgumentNullException(nameof(value));
+    }
+    internal Func<DonorImportOptions?> AskDonorImport { get; set; }
     internal bool HasUnsavedChanges { get; set; }
     internal bool IsBusy { get; private set; }
     internal bool IsClosed { get; private set; }
@@ -84,6 +98,7 @@ public partial class MechSection : UserControl
 
         ClearCheckedExport();
         conversions = openedConversions;
+        donorSummary = null;
         Project = opened;
         HasUnsavedChanges = false;
         ClearFeedback();
@@ -92,11 +107,26 @@ public partial class MechSection : UserControl
         objects[1].Clear();
         ProjectOpened?.Invoke(opened);
         RestoreView();
+        if (opened.IsPending)
+        {
+            var existingDonor = DonorImportFlow.LoadExisting(opened);
+            if (existingDonor is not null)
+            {
+                ApplyDonorPreview(existingDonor);
+                SetBusy(false);
+                Status.Text = $"Donor import {existingDonor.Summary.RunId} loaded. {existingDonor.Summary.RoutingHint}";
+                return;
+            }
+            RefreshLod();
+            SetBusy(false);
+            Status.Text = DonorImportFeature.Enabled
+                ? "Pending project opened. Use Import donor… to import a local model file."
+                : "Pending project opened. Save your settings; donor import and fitting are unavailable in this build.";
+            return;
+        }
         RefreshLod();
         SetBusy(false);
-        Status.Text = opened.IsPending
-            ? "Pending project opened. Save your settings; donor import and fitting are unavailable in this build."
-            : "Project opened. Import a GLB or Blender source for each LOD.";
+        Status.Text = "Project opened. Import a GLB or Blender source for each LOD.";
         if (Layout is null) return;
         for (int lod = 0; lod < 2; lod++)
         {
@@ -215,7 +245,7 @@ public partial class MechSection : UserControl
         // project and is saved immediately, never into the project's studio.json.
         var picker = new OpenFileDialog
         {
-            Title = "Select Blender 4.2–5.x",
+            Title = "Select Blender executable",
             Filter = "Blender|*.exe"
         };
         if (picker.ShowDialog(OwnerWindow) != true) return;
@@ -226,6 +256,82 @@ public partial class MechSection : UserControl
             Status.Text = "Blender saved for this computer.";
         }
         catch (Exception error) { ShowError(error); }
+    }
+
+    private async void ImportDonor(object sender, RoutedEventArgs e) =>
+        await PromptAndImportDonorAsync();
+
+    internal async Task PromptAndImportDonorAsync()
+    {
+        if (!DonorImportFeature.Enabled || Project is not { IsPending: true } || IsBusy) return;
+        var options = AskDonorImport();
+        if (options is null) return;
+        await ImportDonorAsync(options);
+    }
+
+    internal async Task ImportDonorAsync(DonorImportOptions options)
+    {
+        if (!DonorImportFeature.Enabled)
+        {
+            Status.Text = "Donor import is disabled in this Studio process.";
+            return;
+        }
+        if (Project is not { IsPending: true } || IsBusy) return;
+        var current = Project;
+        bool StillCurrent() => !IsClosed && ReferenceEquals(Project, current);
+
+        if (DonorImportFlow.RequiresBlender(options.SourcePath, options.UvGeneration)
+            && (string.IsNullOrWhiteSpace(studioSettings.Blender) || !File.Exists(studioSettings.Blender)))
+        {
+            Status.Text = DonorImportFlow.SetBlenderMessage;
+            Details.Text = DonorImportFlow.SetBlenderMessage;
+            return;
+        }
+
+        using var cancellation = BeginOperation();
+        Status.Text = $"Importing donor model {Path.GetFileName(options.SourcePath)}…";
+        try
+        {
+            Layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
+            var client = CreateBridge(Layout);
+            var loaded = await Task.Run(() => DonorImportFlow.ImportAsync(
+                current, client, studioSettings, options, cancellation.Token), cancellation.Token);
+            if (!StillCurrent()) return;
+            ApplyDonorPreview(loaded);
+            HasUnsavedChanges = false;
+            Status.Text = $"Imported {loaded.Summary.RunId}: {loaded.Summary.TriangleCount:N0} triangles. {loaded.Summary.RoutingHint}";
+        }
+        catch (OperationCanceledException)
+        {
+            if (!StillCurrent()) return;
+            Status.Text = cancellation.IsCancellationRequested
+                ? "Donor import cancelled. Previous runs remain intact."
+                : "Donor import exceeded its deadline. Previous runs remain intact.";
+        }
+        catch (Exception error)
+        {
+            if (!StillCurrent()) return;
+            ShowError(error);
+        }
+        finally
+        {
+            if (ReferenceEquals(operationCancellation, cancellation)) EndOperation();
+        }
+    }
+
+    private void ApplyDonorPreview(DonorImportLoaded loaded)
+    {
+        donorSummary = loaded.Summary;
+        objects[0] = loaded.PreviewParts.Select(part => new ObjectRow(
+            part.Name, part.Triangles, part.Materials, part.Geometry.ToList())
+        {
+            Mapping = loaded.Summary.RoutingHint
+        }).ToList();
+        objects[1].Clear();
+        LodTabs.SelectedIndex = 0;
+        RefreshLod();
+        SourceLabel.Text = loaded.Summary.RunRelativePath;
+        Details.Text = loaded.Summary.FormatReport();
     }
 
     private async void ImportSource(object sender, RoutedEventArgs e)
@@ -352,6 +458,8 @@ public partial class MechSection : UserControl
     private void SetBusy(bool value)
     {
         IsBusy = value;
+        ImportDonorButton.Visibility = DonorImportFeature.Enabled ? Visibility.Visible : Visibility.Collapsed;
+        ImportDonorButton.IsEnabled = DonorImportFeature.Enabled && !value && Project is { IsPending: true };
         ImportButton.IsEnabled = !value && Project is { IsPending: false };
         LodTabs.IsEnabled = !value;
         ProjectFields.IsEnabled = !value && Project is not null;
@@ -379,10 +487,15 @@ public partial class MechSection : UserControl
     {
         var lod = Math.Clamp(LodTabs.SelectedIndex, 0, 1);
         var selectedName = (ObjectList.SelectedItem as ObjectRow)?.Name;
-        foreach (var row in objects[lod]) row.Mapping = MappingFor(lod, row.Name);
+        if (Project is { IsPending: false })
+        {
+            foreach (var row in objects[lod]) row.Mapping = MappingFor(lod, row.Name);
+        }
         ObjectList.ItemsSource = objects[lod];
         ObjectList.SelectedItem = objects[lod].FirstOrDefault(row => row.Name == selectedName);
-        SourceLabel.Text = (Project is null ? null : SourceOf(Project, lod)) ?? "No source selected";
+        SourceLabel.Text = Project is { IsPending: true }
+            ? (donorSummary?.RunRelativePath ?? "No donor imported yet")
+            : ((Project is null ? null : SourceOf(Project, lod)) ?? "No source selected");
         SceneView.ShowScene(objects[lod].SelectMany(row =>
             row.Geometry.Select(geometry => new ViewerMesh(geometry, row))));
         RefreshSelection();
@@ -394,6 +507,18 @@ public partial class MechSection : UserControl
     {
         var selected = ObjectList.SelectedItem as ObjectRow;
         SceneView.SelectItem(selected);
+        if (Project is { IsPending: true })
+        {
+            Details.Text = errorDetails ?? (donorSummary is null
+                ? ""
+                : (selected is null
+                    ? donorSummary.FormatReport()
+                    : $"{selected.Name}\n{selected.Description}\n\n{donorSummary.FormatReport()}"));
+            if (selected is not null) ObjectList.ScrollIntoView(selected);
+            BonePicker.SelectedItem = null;
+            UpdateBoneButton();
+            return;
+        }
         Details.Text = errorDetails ?? (selected is null ? "" :
             $"{selected.Name}\n{selected.Description}\n{selected.Mapping}");
         if (selected is not null) ObjectList.ScrollIntoView(selected);

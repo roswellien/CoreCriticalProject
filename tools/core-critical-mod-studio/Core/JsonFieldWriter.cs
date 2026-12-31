@@ -161,8 +161,18 @@ internal sealed class JsonFieldWriter
     {
         ValueKind currentKind = GetNodeKind(current);
         if (currentKind != span.Kind)
+        {
+            // Nullable object fields in fit.json (such as donor_import, stock_summary and
+            // accepted) transition cleanly between null and a JSON object record.
+            if ((saved is null && current is JsonObject)
+                || (saved is JsonObject && current is null))
+            {
+                edits.Add(new ByteEdit(span.Start, span.End, SerializeValue(current)));
+                return;
+            }
             throw new InvalidDataException(
                 $"Changing a JSON {span.Kind} value to {currentKind} is not supported.");
+        }
 
         switch (span.Kind)
         {

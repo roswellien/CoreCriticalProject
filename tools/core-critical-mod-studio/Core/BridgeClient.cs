@@ -45,8 +45,9 @@ public sealed class BridgeClient
     // Executable and stock paths come exclusively from the launcher settings resolver.
     // Request JSON can never choose either executable or enable the feature.
     public Task<JsonObject> ImportDonorAsync(string request, string? blender = null,
-        CancellationToken cancellation = default) =>
-        SendDonorAsync("donor-import", request, false, blender, cancellation);
+        CancellationToken cancellation = default, string? plainColor = null,
+        string? uvGeneration = null) =>
+        SendDonorAsync("donor-import", request, false, blender, cancellation, plainColor, uvGeneration);
 
     public Task<JsonObject> ReadControllerAsync(string request,
         CancellationToken cancellation = default) =>
@@ -61,7 +62,8 @@ public sealed class BridgeClient
         SendDonorAsync("prepare-export", request, true, blender, cancellation);
 
     private Task<JsonObject> SendDonorAsync(string operation, string request,
-        bool needsStock, string? blender, CancellationToken cancellation)
+        bool needsStock, string? blender, CancellationToken cancellation,
+        string? plainColor = null, string? uvGeneration = null)
     {
         DonorImportFeature.RequireEnabled();
         RequireLocalMachinePath(request, nameof(request));
@@ -76,6 +78,13 @@ public sealed class BridgeClient
                 "--install", Path.GetFullPath(inputs.StockRoot)]);
         }
         if (!string.IsNullOrWhiteSpace(blender)) arguments.AddRange(["--blender", blender]);
+        if (operation == "donor-import")
+        {
+            if (!string.IsNullOrWhiteSpace(plainColor))
+                arguments.AddRange(["--plain-color", plainColor]);
+            if (!string.IsNullOrWhiteSpace(uvGeneration))
+                arguments.AddRange(["--uv-generation", uvGeneration]);
+        }
         return SendPackAsync(arguments, BuildTimeout, cancellation);
     }
 
