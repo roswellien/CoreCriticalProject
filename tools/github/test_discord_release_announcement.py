@@ -128,9 +128,59 @@ class AnnouncementTests(unittest.TestCase):
         with self.assertRaises(da.ChangelogError):
             da.public_blurb("Click www.example.com for a copy of the installer.")
 
+    def announce(self, notes):
+        _, payload = da.qualify(
+            release(notes + "\n\n" + BUNDLED.split("\n\n")[1]), HINT, catalog(), ACTIVATION, NOW
+        )
+        return payload["content"]
+
+    def test_changes_and_performance_are_listed(self):
+        content = self.announce(
+            "This release fixes aiming. It is also faster.\n\n### What's new\n\nIntro line.\n\n"
+            "- **Aiming:** the torso turns\n  with its `weight` again @everyone.\n"
+            "- See [the guide](https://example.com/a) for details.\n\n"
+            "### Performance compared with 1.0.58\n\n- C4M2: 165 to 185 fps.\n\n"
+            "### Known limits\n\n- Not in the announcement."
+        )
+        self.assertIn(
+            "\n\n**What changed**\n- **Aiming:** the torso turns with its weight again everyone.\n"
+            "- See the guide for details.\n\n**Performance**\n- C4M2: 165 to 185 fps.\n\nOpen the",
+            content,
+        )
+        self.assertNotIn("Not in the announcement", content)
+        self.assertNotIn("Intro line", content)
+        self.assertNotIn("more in the full notes", content)
+        self.assertIn(f"[Full release notes]({release()['html_url']})", content)
+
+    def test_unsafe_and_overlong_bullets_are_left_out_and_counted(self):
+        content = self.announce(
+            "This release fixes aiming.\n\n## What’s new\n- Kept change.\n"
+            "- Download from www.example.com today.\n- **Bold** https://example.com/b"
+        )
+        self.assertIn("- Kept change.\n- …and 2 more in the full notes.", content)
+        self.assertNotIn("example.com", content)
+
+        # An emoji counts as two units for Discord, but as one Python character.
+        long_notes = "This release fixes aiming.\n\n### What's new\n" + "\n".join(
+            f"- Change {number} " + "\N{ROCKET}" * 90 for number in range(30)
+        )
+        content = self.announce(long_notes + "\n\n### Performance\n- Faster.")
+        self.assertLessEqual(da.units(content), da.MESSAGE_LIMIT)
+        self.assertGreater(da.units(content), da.MESSAGE_LIMIT - 300)
+        self.assertRegex(content, r"\n- …and \d+ more in the full notes\.\n\nOpen the launcher")
+        self.assertIn("[Full release notes](", content)
+
+    def test_notes_without_lists_keep_the_short_announcement(self):
+        content = self.announce("This release fixes aiming.\n\n### What's new\n\nJust text.")
+        self.assertNotIn("What changed", content)
+        self.assertNotIn("more in the full notes", content)
+
     def test_release_read_sends_the_workflow_token_when_there_is_one(self):
         hint = {"id": 531, "tag": ""}
-        for token, expected_authorization in (("fixture-token", "Bearer fixture-token"), ("", None)):
+        for token, expected_authorization in (
+            ("fixture-token", "Bearer fixture-token"),
+            ("", None),
+        ):
             with (
                 patch.object(
                     da, "read_json", side_effect=[release(), {"signed": "fixture"}]

@@ -19,6 +19,7 @@ from discord_changelog import (
     check_webhook,
     read_json,
     reservations,
+    units,
 )
 
 ORIGIN = "https://core-critical-updates.jcblackwell84.workers.dev"
@@ -35,6 +36,10 @@ TARGETS = {
 MARKER = re.compile(
     rf"<!-- corecritical-discord-targets: ((?:corecritical|mw3)={VERSION}(?:,(?:corecritical|mw3)={VERSION})?) -->"
 )
+# Release-note sections whose bullets are repeated in the announcement, in this order.
+DETAIL_SECTIONS = (("what's new", "What changed"), ("performance", "Performance"))
+# Discord refuses a message with more UTF-16 units than this.
+MESSAGE_LIMIT = 2000
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -150,20 +155,26 @@ def catalog_versions(catalog, now):
     return current
 
 
+def public_text(text):
+    """Return one line of plain public text, or None if it still holds a link or control character."""
+    # Remove links and HTML; a leftover URL makes the text unusable instead of being forwarded.
+    text = re.sub(r"\[([^\]\n]{1,150})\]\([^) \n]{1,800}\)", r"\1", text)
+    text = re.sub(r"<[^>\n]{1,500}>", "", text)
+    text = " ".join(text.split())
+    has_url = re.search(r"://|www\.|discord\.gg|playtest\.corecritical", text, re.IGNORECASE)
+    has_control = any(
+        ord(c) < 32 or 127 <= ord(c) <= 159 or 0xD800 <= ord(c) <= 0xDFFF for c in text
+    )
+    if not text or has_url or has_control:
+        return None
+    return re.sub(r"[\x60*_~|#@<>\[\]\\]", "", text).strip()
+
+
 def public_blurb(notes):
     notes = MARKER.sub("", notes).strip()
-    paragraph = re.split(r"\n[ \t]*\n", notes, maxsplit=1)[0]
-    # Remove links and HTML; block leftover URLs rather than forwarding them.
-    paragraph = re.sub(r"\[([^\]\n]{1,150})\]\([^) \n]{1,800}\)", r"\1", paragraph)
-    paragraph = re.sub(r"<[^>\n]{1,500}>", "", paragraph)
-    paragraph = " ".join(paragraph.split())
-    if (
-        not paragraph
-        or re.search(r"://|www\.|discord\.gg|playtest\.corecritical", paragraph, re.IGNORECASE)
-        or any(ord(c) < 32 or 127 <= ord(c) <= 159 or 0xD800 <= ord(c) <= 0xDFFF for c in paragraph)
-    ):
+    paragraph = public_text(re.split(r"\n[ \t]*\n", notes, maxsplit=1)[0])
+    if paragraph is None:
         raise ChangelogError("First public release-note paragraph is missing or unsafe")
-    paragraph = re.sub(r"[\x60*_~|#@<>\[\]\\]", "", paragraph)
     # Shorten at a whole sentence or word; don't cut a multi-byte character.
     sentences = re.split(r"(?<=[.!?])\s+", paragraph)
     compact = " ".join(sentences[:2])
@@ -172,6 +183,63 @@ def public_blurb(notes):
     if len(compact.strip()) < 12:
         raise ChangelogError("No usable release-note change summary")
     return compact
+
+
+def section_bullets(notes, heading_start):
+    """Return the top-level bullets under the first heading that starts with heading_start."""
+    bullets = []
+    in_section = False
+    for line in notes.replace("’", "'").splitlines():
+        heading = re.fullmatch(r"#{2,4}\s+(.+?)\s*", line)
+        if heading:
+            if in_section:
+                break
+            in_section = heading[1].lower().startswith(heading_start)
+        elif in_section and re.match(r"[-*]\s+", line):
+            bullets.append(line[1:].strip())
+        elif in_section and bullets and re.match(r"\s+[^\s*-]", line):
+            # An indented line continues the bullet above it.
+            bullets[-1] += " " + line.strip()
+    return bullets
+
+
+def public_bullet(bullet):
+    """Return a safe announcement line that keeps a bold lead-in, or None if it is unusable."""
+    lead = re.match(r"\*\*(.+?)\*\*\s*(.*)", bullet)
+    if not lead:
+        text = public_text(bullet)
+        return f"- {text}" if text else None
+    title, rest = public_text(lead[1]), public_text(lead[2]) if lead[2] else ""
+    if not title or rest is None:
+        return None
+    return f"- **{title}** {rest}".rstrip()
+
+
+def public_details(notes, room):
+    """Return the announcement's change and performance lists, using at most room UTF-16 units.
+
+    Bullets that don't fit or aren't safe to repeat are left out whole and counted, because
+    the announcement links to the full notes anyway.
+    """
+    left_out_line = "\n- …and {} more in the full notes."
+    room -= units(left_out_line.format(999))
+    details = ""
+    left_out = 0
+    for heading_start, title in DETAIL_SECTIONS:
+        block = f"\n\n**{title}**"
+        has_bullet = False
+        for bullet in section_bullets(notes, heading_start):
+            line = public_bullet(bullet)
+            if line is None or units(details + block + "\n" + line) > room:
+                left_out += 1
+                continue
+            block += "\n" + line
+            has_bullet = True
+        if has_bullet:
+            details += block
+    if details and left_out:
+        details += left_out_line.format(left_out)
+    return details
 
 
 def affected_targets(notes, tag_version, current):
@@ -244,11 +312,13 @@ def qualify(release, hint, catalog, activation, now, dry=False):
     if any(current.get(key) != version for key, version in targets.items()):
         raise FeedPending("Affected versions have not matched the signed live feed")
     version = numeric + (" Preview" if preview else "")
+    opening = f"**CoreCritical {version} is live.** {public_blurb(notes)}"
+    closing = (
+        f"\n\nOpen the launcher and choose **Check for Updates**. [Full release notes]({link})"
+    )
+    details = public_details(notes, MESSAGE_LIMIT - units(opening + closing))
     payload = {
-        "content": (
-            f"**CoreCritical {version} is live.** {public_blurb(notes)}\n"
-            f"Open the launcher and choose **Check for Updates**. [What changed]({link})"
-        ),
+        "content": opening + details + closing,
         "flags": 4096 | 4,
         "allowed_mentions": {"parse": []},
     }
@@ -357,9 +427,7 @@ def release_request_headers(token):
 
 def get_announcement(hint, activation, *, dry=False, attempts=1, token=""):
     for attempt in range(attempts):
-        release = read_json(
-            f"{API}/releases/{hint['id']}", headers=release_request_headers(token)
-        )
+        release = read_json(f"{API}/releases/{hint['id']}", headers=release_request_headers(token))
         if not hint.get("tag"):
             tag = release.get("tag_name")
             if not isinstance(tag, str) or not TAG.fullmatch(tag):
