@@ -40,11 +40,12 @@ custom_variants = true      # whether pilots may bring variants of their own
 stock_variants = "all"
 
 [maps]
-# "all", or a list like ["c1mp1", "c3mp3"]. A map that is in it twice is played twice as often.
+# "all", which needs the files of all ten, or a list like ["c1mp1", "c3mp3"]. A map that is
+# in the list twice is played twice as often.
 # With the recommended number of players:
 #   Medium (8):  c1mp1 Beachhead, c1mp2 River Valley, c2mp1 Lake Bed, c2mp2 The Villa,
 #                c3mp2 Pyramids, c3mp3 Durgan City
 #   Large (16):  c3mp1 Dropship, c3mp4 Spaceport, c4mp1 Train Station
 #   XL (24):     c4mp2 The Gorge
-rotation = ["c1mp1"]
+rotation = "all"
 order = "sequential"        # or "random": every entry once before any comes again

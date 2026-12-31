@@ -17,6 +17,7 @@
 #include "mech3/app_states.h"
 #include "mech3/briefing.h"
 #include "mech3/dedicated_loadout.h"
+#include "mech3/dedicated_map_text.h"
 #include "mech3/dedicated_return_file.h"
 #include "mech3/dedicated_round.h"
 #include "mech3/lab_screen.h"
@@ -52,6 +53,8 @@ bool has_hosting_rules() {
 
 constexpr const char* kIdleLine = "Waiting for the server to start a round.";
 constexpr const char* kWaitingLine = "Loaded. Waiting for the server.";
+
+std::string first_map_name() { return mech3::dedicated_map_name(mech3::kDedicatedMaps[0]); }
 }  // namespace
 
 TEST(dedicated_round_game_two_rounds_and_a_load_ended_early) {
@@ -114,6 +117,54 @@ TEST(dedicated_round_game_two_rounds_and_a_load_ended_early) {
   });
   game.run();
   EXPECT(game.boxes.empty() && server.game_messages_sent == 0);
+}
+
+TEST(dedicated_round_game_lobby_names_every_next_map) {
+  if (!have_game()) return;
+  struct MapLine {
+    uint32_t key;
+    std::string text;
+  };
+  const std::vector<MapLine> maps = {
+      {0x100, "BEACHHEAD Medium, recommended for 8"},
+      {0x200, "RIVER VALLEY Medium, recommended for 8"},
+      {0x101, "LAKE BED Medium, recommended for 8"},
+      {0x201, "THE VILLA Medium, recommended for 8"},
+      {0x102, "DROPSHIP Large, recommended for 16"},
+      {0x202, "PYRAMIDS Medium, recommended for 8"},
+      {0x302, "DURGAN CITY Medium, recommended for 8"},
+      {0x402, "SPACEPORT Large, recommended for 16"},
+      {0x103, "TRAIN STATION Large, recommended for 16"},
+      {0x203, "THE GORGE XL, recommended for 24"},
+  };
+  RoundProgram game("dedicated_next_maps");
+  FakeRoundServer& server = game.server;
+  game.then_join_from_the_main_menu();
+  game.then("no map yet", game.lobby_says(kIdleLine),
+            [&] { server.lobby.next_map_key = maps[0].key; });
+  for (size_t i = 0; i < maps.size(); ++i) {
+    const std::string line = std::string(kIdleLine) + " Next map: " + maps[i].text;
+    game.then(maps[i].text.c_str(), game.lobby_says(line), [&server, &maps, i] {
+      const bool is_last = i + 1 == maps.size();
+      server.lobby.next_map_key = is_last ? maps[0].key : maps[i + 1].key;
+    });
+  }
+  // A round on one of the maps whose own files the lobby has read for its name.
+  game.then("first again", game.lobby_says(std::string(kIdleLine) + " Next map: " + maps[0].text),
+            [&] {
+              server.lobby = {};
+              server.begin(1, 0x302);
+            });
+  game.then("loaded", game.briefing_says(kWaitingLine), [&] {
+    game.expect_held(1);
+    server.end(DedicatedRoundEnd::kServerWorldFailed);
+    server.lobby.next_map_key = maps[7].key;
+  });
+  game.then("back",
+            game.lobby_says("The server could not load DURGAN CITY. Next map: " + maps[7].text),
+            [] {});
+  game.run();
+  EXPECT(game.boxes.empty());
 }
 
 namespace {
@@ -458,9 +509,10 @@ TEST(dedicated_round_game_failed_loads_then_a_good_one) {
     server.begin(1);
   });
   const auto says_missing = [&](const std::string& what) {
-    return [&game, what] {
+    const std::string start = first_map_name() + " could not be loaded: its " + what;
+    return [&game, start] {
       const std::string line = game.lobby_line();
-      return line.find("This map could not be loaded: its " + what) == 0;
+      return line.find(start) == 0;
     };
   };
   game.then("no script", says_missing("script"), [&] {
@@ -506,7 +558,8 @@ TEST(dedicated_round_game_not_enough_video_memory_then_a_good_load) {
     }
     game.then_join_from_the_main_menu();
     game.then("lobby", game.lobby_says(kIdleLine), [&] { server.begin(1); });
-    const std::string refusal = "This map could not be loaded: there is not enough video memory.";
+    const std::string refusal =
+        first_map_name() + " could not be loaded: there is not enough video memory.";
     game.then("refused", game.lobby_says(refusal), [&] {
       EXPECT(server.answers.size() == 1);
       EXPECT(server.answers.back() == DedicatedLoadOutcome::kLoadFailed);

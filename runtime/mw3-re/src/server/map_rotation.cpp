@@ -36,6 +36,12 @@ const mech3::DedicatedMap* take_one(Maps* left, const mech3::DedicatedMap* previ
 
 }  // namespace
 
+std::vector<const mech3::DedicatedMap*> all_dedicated_maps() {
+  Maps maps;
+  for (const mech3::DedicatedMap& map : mech3::kDedicatedMaps) maps.push_back(&map);
+  return maps;
+}
+
 MapRotation::MapRotation(const RotationSettings& settings, uint32_t random_seed)
     : settings_(settings), random_(random_seed) {
   refill();

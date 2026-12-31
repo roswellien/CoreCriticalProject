@@ -244,7 +244,10 @@ struct RoundProgram {
     pump.limit = max_passes;
     pump.stop = [&] { return next == steps.size(); };
     app->run(pump);
-    if (next < steps.size()) std::printf("  stuck before: %s\n", steps[next].name);
+    if (next < steps.size()) {
+      std::printf("  stuck before: %s; the lobby says: %s\n", steps[next].name,
+                  lobby_line().c_str());
+    }
     EXPECT(next == steps.size());
     engine->on_present = nullptr;
   }
