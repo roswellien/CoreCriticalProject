@@ -4,7 +4,7 @@
 #   mw3server --config FILE [options]  options on the command line take precedence
 #
 # Anything unknown or out of range stops the start, with the line and the reason.
-# Rounds are still in development: [start], [rules] and [mechs] need a build with
+# Rounds are still in development: [start], [rules], [mechs] and [maps] need a build with
 # MW3_DEDICATED_WORLD_DEV and the option --world-check.
 
 [server]
@@ -38,3 +38,13 @@ custom_variants = true      # whether pilots may bring variants of their own
 #   Alternate A to B: Daishi, Shadowcat, Sunder
 # The others: Annihilator, Bushwacker, Champion, Firefly, Orion, Supernova
 stock_variants = "all"
+
+[maps]
+# "all", or a list like ["c1mp1", "c3mp3"]. A map that is in it twice is played twice as often.
+# With the recommended number of players:
+#   Medium (8):  c1mp1 Beachhead, c1mp2 River Valley, c2mp1 Lake Bed, c2mp2 The Villa,
+#                c3mp2 Pyramids, c3mp3 Durgan City
+#   Large (16):  c3mp1 Dropship, c3mp4 Spaceport, c4mp1 Train Station
+#   XL (24):     c4mp2 The Gorge
+rotation = ["c1mp1"]
+order = "sequential"        # or "random": every entry once before any comes again

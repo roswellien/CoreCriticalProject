@@ -110,6 +110,33 @@ class TableReader {
     return variants;
   }
 
+  // "all", or the ids of some of the game's maps. One may be there more than once.
+  std::optional<std::vector<const mech3::DedicatedMap*>> maps(const char* key) {
+    toml::node* node = take(key);
+    if (node == nullptr) return std::nullopt;
+    std::vector<const mech3::DedicatedMap*> maps;
+    if (node->value_exact<std::string>() == "all") {
+      for (const mech3::DedicatedMap& map : mech3::kDedicatedMaps) maps.push_back(&map);
+      return maps;
+    }
+    const toml::array* ids = node->as_array();
+    if (ids == nullptr || ids->empty()) {
+      refuse(*node, key, "\"all\" or a list like [\"c1mp1\", \"c2mp2\"]");
+      return std::nullopt;
+    }
+    for (const toml::node& item : *ids) {
+      const std::string id = item.value_exact<std::string>().value_or("");
+      const mech3::DedicatedMap* const map = mech3::find_dedicated_map(id);
+      if (map == nullptr) {
+        fail(item, std::string(key) + " in [" + name_ + "] has \"" + id +
+                       "\", which is none of the game's multiplayer maps");
+        return std::nullopt;
+      }
+      maps.push_back(map);
+    }
+    return maps;
+  }
+
   // One of the values in the original's lobby, or "unlimited".
   template <size_t kCount>
   std::optional<uint8_t> stock_limit(const char* key, const char* wanted,
@@ -237,11 +264,23 @@ void read_mechs_table(toml::table& file, ServerSettings* settings, std::string* 
   table.finish(error);
 }
 
+void read_maps_table(toml::table& file, ServerSettings* settings, std::string* error) {
+  TableReader table(file, "maps");
+  if (table.is_present()) settings->has_round_settings = true;
+  set_if_given(table.maps("rotation"), &settings->rotation.maps);
+  const auto order =
+      table.text("order", "\"sequential\" or \"random\"", [](const std::string& text) {
+        return text == "sequential" || text == "random";
+      });
+  if (order) settings->rotation.is_random = *order == "random";
+  table.finish(error);
+}
+
 std::string find_unknown_table(const toml::table& file) {
   for (const auto& [key, node] : file) {
     const std::string name(key.str());
-    const bool is_known =
-        name == "server" || name == "start" || name == "rules" || name == "mechs";
+    const bool is_known = name == "server" || name == "start" || name == "rules" ||
+                          name == "mechs" || name == "maps";
     if (!is_known) return at_line(node.source(), "unknown setting " + name);
   }
   return "";
@@ -273,6 +312,7 @@ bool parse_settings(std::string_view toml_text, ServerSettings* settings, std::s
   read_start_table(file, &next, &first_error);
   read_rules_table(file, &next, &first_error);
   read_mechs_table(file, &next, &first_error);
+  read_maps_table(file, &next, &first_error);
   if (first_error.empty()) first_error = find_conflict(next);
   if (!first_error.empty()) {
     *error = first_error;

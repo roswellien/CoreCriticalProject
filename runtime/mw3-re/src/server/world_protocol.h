@@ -12,6 +12,7 @@
 #include "gamez/znetwork/dedicated_loadout.h"
 #include "gamez/znetwork/dedicated_motion.h"
 #include "gamez/znetwork/dedicated_rules.h"
+#include "mech3/dedicated_maps.h"
 
 namespace mw3server {
 
@@ -24,9 +25,6 @@ inline constexpr std::array<uint8_t, 4> kWorldStateMagic = {'M', 'W', 'S', 5};
 // The only argument mw3world takes.
 inline constexpr const char* kWorldPipeFlag = "--pipe-v6";
 
-// Fixed stock multiplayer map supported by the supervised world child.
-inline constexpr std::string_view kFixedWorldMap = "c1mp1";
-
 // Request framing bounds: 4-byte little-endian payload length prefix plus payload,
 // capped at 4096 bytes total on the wire.
 inline constexpr size_t kWorldRequestPrefixBytes = 4;
@@ -35,7 +33,7 @@ inline constexpr size_t kMaxWorldRequestPayloadBytes =
     kMaxWorldRequestFrameBytes - kWorldRequestPrefixBytes;
 
 // Minimum valid request payload:
-// magic(4) + generation(8) + pilot_ids(8) + map_len(4) + "c1mp1"(5) +
+// magic(4) + generation(8) + pilot_ids(8) + map_len(4) + map such as "c1mp1"(5) +
 // game_root_len(4) + min_root(1) + scratch_dir_len(4) + min_scratch(1) + rules(3) +
 // mech rules without variants(3) + 2 * no_choice(1) = 47.
 inline constexpr size_t kMinWorldRequestPayloadBytes =
@@ -49,7 +47,7 @@ inline constexpr size_t kWorldReadyFrameBytes =
 struct WorldLoadRequest {
   uint64_t generation = 0;
   std::array<uint32_t, 2> pilot_ids = {0, 0};
-  std::string map_name = std::string(kFixedWorldMap);
+  std::string map_name;  // a DedicatedMap's id
   std::string game_root;
   std::string scratch_dir;
   znet::DedicatedRules rules;
@@ -257,7 +255,7 @@ inline size_t request_payload_bytes(const WorldLoadRequest& request) {
 inline bool validate_world_request(const WorldLoadRequest& request) {
   if (request.generation == 0) return false;
   if (!detail::has_distinct_valid_pilots(request.pilot_ids)) return false;
-  if (request.map_name != kFixedWorldMap) return false;
+  if (mech3::find_dedicated_map(request.map_name) == nullptr) return false;
   if (!detail::is_valid_wire_path(request.game_root)) return false;
   if (!detail::is_valid_wire_path(request.scratch_dir)) return false;
   if (!request.rules.is_valid() || !request.mechs.rules.is_valid()) return false;
