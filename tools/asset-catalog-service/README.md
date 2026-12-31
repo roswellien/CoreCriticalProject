@@ -16,11 +16,12 @@ front of static assets (`run_worker_first: true`) on two hosts:
   bindings. Unrelated protected paths (installers, tools, queries, Access
   endpoints) and one-level `/packs/` directory indexes and release listings
   (`index.html`, `packs.json`, `SHA256SUMS.txt`) pass through unchanged. The
-  two existing private setup objects are pinned separately in the protected
-  handler and are never exposed on the public host. Binary downloads must match
-  their reviewed pin and have their origin `ETag` and
-  byte count (`200` `Content-Length` or `206` `Content-Range` total) verified
-  before streaming.
+  two existing private setup objects and any reviewed protected-only pack
+  archives (such as `mw3-remastered-models-1.5.7.mw3pack`) are pinned
+  separately in the protected handler and are never exposed on the public host.
+  Binary downloads must match their reviewed pin and have their origin `ETag`
+  and byte count (`200` `Content-Length` or `206` `Content-Range` total)
+  verified before streaming.
 
 The Worker's ETag and byte-count checks enforce storage identity at delivery
 time; the launcher still verifies every archive's size and SHA-256 against the
@@ -29,7 +30,10 @@ signed catalog before installing anything.
 ## Delivery allowlist and what is reachable
 
 Only exact R2 keys pinned in `approved-packs.json` (`[byte_count, unquoted_etag]`)
-are deliverable as `.mw3pack` archives on either host. Unlisted archives,
+are deliverable as public `.mw3pack` archives; protected-only archives pinned
+in `worker.mjs` (`PROTECTED_PACK_PINS`) are deliverable only on
+`playtest.corecritical.dev` and are explicitly denied `404` on the public host
+even if accidentally added to `approved-packs.json`. Unlisted archives,
 arbitrary names under `/packs/`, case or percent-encoded aliases, traversal
 aliases, and `.mw3pack` paths (or disguised suffixes) outside `/packs/` on the
 protected host are denied `404` with `Cache-Control: no-store` before any
@@ -64,31 +68,39 @@ python -m unittest tools/asset-catalog-service/test_mech_release.py
 
 ## MW3 Remastered Models release path (fail-closed)
 
-The official full-roster MW3 Remastered Models pack (`com.mw3remaster.mw5-mechs`
-1.5.6) is governed by the independent reviewed exact archive lock in
-`mech_release.py` (whole store file, exact byte count and SHA-256). There is no
-automatic lock regeneration, bypass, version exception or trust in archive
-metadata; any future archive change requires a deliberate code review replacing
-the lock after comparing `#1144` `pack_store.verify` against the independent R4
-authoring baseline.
+The official full-roster MW3 Remastered Models pack (`com.mw3remaster.mw5-mechs`)
+uses two independent reviewed exact archive locks in `mech_release_locks.py`
+(re-exported by `mech_release.py`):
 
-- **Protected website upload and R1/R2 listings (`playtest.corecritical.dev`):**
-  Use `mech_release.publish_protected_release` (or `publish_mech_archive` then
-  `promote_protected_listings`) with an authenticated boto3-compatible client
-  against bucket `core-critical-playtests`. It copies the source into a private
+- **Public signed catalog lock (`OFFICIAL_MECH_RELEASE`, 1.5.6):** remains the
+  official public catalog lock validated by `wrangler.json`'s build command
+  (`python mech_release.py && python validate_asset_promotion.py`). Every
+  Wrangler dry run and deploy fails closed if
+  `assets/channels/playtest/catalog.json` drifts from the pinned 1.5.6 entry,
+  has duplicate/case-aliased JSON keys, or lets another entry reuse the
+  official or protected archive namespace.
+- **Protected-only archive lock (`PROTECTED_MECH_RELEASE`, 1.5.7):** governs
+  manual-download-only publication on `playtest.corecritical.dev`
+  (`/packs/2026-12-31-mechs-r1/mw3-remastered-models-1.5.7.mw3pack`) via
+  `mech_release.publish_protected_release` (or `publish_mech_archive` then
+  `promote_protected_listings`) against bucket `core-critical-playtests`. It
+  carries no public catalog metadata, copies the source into a private
   temporary snapshot and verifies exact bytes and SHA-256 before any remote
   write, uploads via immutable multipart with `IfNoneMatch="*"` conditional
-  completion and abort-on-failure, stream-verifies the remote `GET` body against
-  the pin, and only then prepends the fixed approved row onto
-  `packs/2026-10-21-r1` and `packs/2026-10-21-r2` (`index.html`, `packs.json`,
-  `SHA256SUMS.txt`) using IfMatch ETags while preserving unrelated data. This upload-time stage
-  must not decide which signed generation is current; finalize latest-only
-  rows after successful signed catalog promotion with the retention gate below.
-- **Signed catalog deploy gate:** `wrangler.json` configures
-  `python mech_release.py && python validate_asset_promotion.py` as its build
-  command so every Wrangler dry run and deploy fails closed if `assets/channels/playtest/catalog.json` drifts from
-  the pinned `com.mw3remaster.mw5-mechs` 1.5.6 entry, has duplicate/case-aliased
-  JSON keys, or lets another entry reuse the official archive namespace.
+  completion and abort-on-failure, stream-verifies the remote `GET` body and
+  strong multipart `ETag` against the pin, and only then prepends the fixed
+  approved row onto `packs/2026-10-21-r1` and `packs/2026-10-21-r2`
+  (`index.html`, `packs.json`, `SHA256SUMS.txt`) using `IfMatch` ETags while
+  preserving unrelated data.
+- **Separate protected-only 1.5.7 publication steps:**
+  1. Deploy the updated Worker with the unchanged public 1.5.6 catalog and
+     unchanged `approved-packs.json` (never auto-generate pins).
+  2. Run `mech_release.publish_protected_release` with an authenticated
+     boto3-compatible client to upload, stream-verify, and update R1/R2
+     protected listings.
+  3. Verify `GET`, `HEAD`, and `Range` through `playtest.corecritical.dev` with
+     Access auth, confirm `404` on the public host (including query requests),
+     and confirm the live public 1.5.6 catalog bytes are unchanged.
 - **Prohibited practices:** Do **not** perform ad hoc raw uploads to R2
   (`wrangler r2 object put`, manual R2 dashboard uploads, raw `aws s3 cp` or
   unverified `put_object` calls), do **not** auto-generate or import
@@ -106,8 +118,9 @@ maintainer's authenticated Wrangler session and a private staging folder
 outside Git.
 
 1. **Stage.** Make a folder outside Git with `worker.mjs`,
-   `approved-packs.json`, `mech_release.py`, `validate_asset_promotion.py`,
-   `release_retention.py`, `reconcile_playtest.py`, `retention_listings.py`,
+   `approved-packs.json`, `mech_release.py`, `mech_release_locks.py`,
+   `validate_asset_promotion.py`, `release_retention.py`,
+   `reconcile_playtest.py`, `retention_listings.py`,
    `retention_storage.py`, exact repository `tools/github/verify_discord_release_catalog.ps1`
    and `tools/mw3-remaster-launcher/update-trust.json` copied beside the scripts,
    and this `wrangler.json` (add the
@@ -172,6 +185,14 @@ outside Git.
    with different bytes. A new pack version always gets a new `packs/<release>/`
    folder.
 ## Playtest retention
+
+**Protected-only 1.5.7 retention:** Private 1.5.7
+(`packs/2026-12-31-mechs-r1/mw3-remastered-models-1.5.7.mw3pack`) is served
+only via Access-protected `playtest.corecritical.dev` listings
+(`packs/2026-10-21-r1` and `packs/2026-10-21-r2`). Never record it as a public
+pack promotion in the signed catalog, `approved-packs.json`, or public pack
+promotion receipts, never prune it during retention reconciliation, and retain
+all existing old public pins in `approved-packs.json`.
 
 After a successful signed catalog promotion, run the common maintainer
 reconciliation described in [the release process](../../docs/launcher-and-website-release.md#post-promotion-playtest-storage-retention).
