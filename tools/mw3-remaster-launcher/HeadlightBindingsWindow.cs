@@ -27,7 +27,7 @@ public sealed class HeadlightBindingsWindow : Window
 
         var panel = new StackPanel { Margin = new Thickness(24) };
         Content = panel;
-        panel.Children.Add(new TextBlock { Text = "Toggle all headlights on your mech. Requires Headlights and Dynamic Lighting in Display, and a mech equipped with lights. Applies on the next launch.", TextWrapping = TextWrapping.Wrap });
+        panel.Children.Add(new TextBlock { Text = "Toggle all headlights on your mech. In Settings, turn on Headlights (Gameplay tab) and Dynamic Lighting (Graphics tab). Your mech must be equipped with lights. Applies on the next launch.", TextWrapping = TextWrapping.Wrap });
         var key = new Button { Content = ControlKeys.Label(binding.Key), Margin = new Thickness(0, 16, 0, 8) };
         System.Windows.Automation.AutomationProperties.SetName(key, "Headlight keyboard binding");
         var mouseButton = new Button { Content = ControlKeys.MouseLabel(binding.Mouse), Margin = new Thickness(0, 0, 0, 8) };
