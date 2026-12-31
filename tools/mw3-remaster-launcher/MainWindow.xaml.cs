@@ -96,6 +96,7 @@ namespace MW3RemasterLauncher
             _nativeGameRunner = new NativeGameRunner(_basePath, _dataRoot);
             _d7vkRunner = new D7VkRunner(_basePath, _dataRoot);
             InitializePackFolderPrompts();
+            PhotoGallery.Connect(_dataRoot, ReadPhotoKeys, _photoActions);
             BuildPackManagers();
             CmbPackGame.ItemsSource = GameCatalog.Games;
             CmbPackGame.SelectedValue = GameCatalog.Mw3;
@@ -1363,11 +1364,6 @@ namespace MW3RemasterLauncher
             }
             catch { inputDevices = new List<string>(); }
             return ReportHeader.ForSession(settings, packs, launchLog, basePath, inputDevices);
-        }
-
-        private void BtnOpenScreenshots_Click(object sender, RoutedEventArgs e)
-        {
-            OpenSubFolder("screenshots");
         }
 
         private void BtnOpenReplays_Click(object sender, RoutedEventArgs e)

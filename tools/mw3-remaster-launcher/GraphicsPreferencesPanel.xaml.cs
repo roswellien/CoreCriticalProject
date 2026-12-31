@@ -1,6 +1,3 @@
-using System.IO;
-using System.Security.Cryptography;
-using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using MW3RemasterLauncher.Core;
@@ -23,7 +20,8 @@ public partial class GraphicsPreferencesPanel : UserControl
     private int _runtimeSupportGeneration;
     private bool _refreshInFlight;
     private bool _refreshPending;
-    private Func<string, string?, Mw3ReRuntimeContract?> _runtimeContractReader = TryReadSelectedRuntimeContract;
+    private Func<string, string?, Mw3ReRuntimeContract?> _runtimeContractReader =
+        NativeGameRunner.TryReadSelectedContract;
 
     public bool SupportsEnhancedExplosions => _supportsEnhancedExplosions;
     public bool SupportsWorldRain => _supportsWorldRain;
@@ -244,21 +242,6 @@ public partial class GraphicsPreferencesPanel : UserControl
         {
             TxtCanopyDropsStatus.Visibility = Visibility.Collapsed;
             TxtCanopyDropsStatus.Text = "";
-        }
-    }
-
-    private static Mw3ReRuntimeContract? TryReadSelectedRuntimeContract(string basePath, string? dataRoot)
-    {
-        try
-        {
-            var root = Mw3ReUpdateLayout.ResolveRuntimeRoot(basePath, dataRoot, gateHeld: false);
-            if (string.IsNullOrEmpty(root)) return null;
-            return Mw3ReRuntimeContract.ReadStructure(root);
-        }
-        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or
-            JsonException or CryptographicException or FormatException)
-        {
-            return null;
         }
     }
 

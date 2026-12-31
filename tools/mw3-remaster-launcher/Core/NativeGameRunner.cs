@@ -86,6 +86,12 @@ public sealed class NativeGameRunner
     public static string StandardWriteDirectory(string dataRoot) =>
         Path.GetFullPath(Path.Combine(ProfilesRoot(dataRoot), ProfileId));
 
+    /// <summary>The save folder of the game the player's current settings would launch.</summary>
+    public static string NextLaunchWriteDirectory(LauncherSettings settings, string dataRoot) =>
+        string.IsNullOrWhiteSpace(settings.ModularContentProfile)
+            ? StandardWriteDirectory(dataRoot)
+            : ModProfiles.WriteDirectory(dataRoot, settings.ModularContentProfile);
+
     public ProcessStartInfo ContentReportCommand(string gameDirectory, string packLibrary)
     {
         var root = FindRuntimeRoot() ?? throw new FileNotFoundException("The bundled runtime is missing.");
@@ -146,6 +152,24 @@ public sealed class NativeGameRunner
         "fullscreen_windowed" => Mw3ReWindowMode.Borderless,
         _ => throw new InvalidOperationException("Choose a supported window mode.")
     };
+
+    /// <summary>
+    /// The contract of the runtime the next launch would use, or null when it is missing or
+    /// unreadable: launching reports that, so a screen that only asks what the runtime supports
+    /// need not. Hashes every runtime file, so call it off the UI thread.
+    /// </summary>
+    public static Mw3ReRuntimeContract? TryReadSelectedContract(string basePath, string? dataRoot)
+    {
+        try
+        {
+            var root = Mw3ReUpdateLayout.ResolveRuntimeRoot(basePath, dataRoot, gateHeld: false);
+            return string.IsNullOrEmpty(root) ? null : Mw3ReRuntimeContract.ReadStructure(root);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
 
     /// <summary>The active verified MW3-RE runtime folder, or the bundled one when no update is active.</summary>
     public string? FindRuntimeRoot() => Mw3ReUpdateLayout.ResolveRuntimeRoot(_basePath, _dataRoot, gateHeld: false);
