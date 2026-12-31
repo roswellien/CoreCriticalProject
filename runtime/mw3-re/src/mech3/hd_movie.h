@@ -87,6 +87,23 @@ class HdFrameQueue {
   bool stopped_ = false;
 };
 
+// The playing movie's time for its pictures (#1303). The sound's play cursor
+// is what the pictures must stay with, but it stands still until the audio
+// device takes its next block and then jumps by that block (commonly 10 ms,
+// more on some devices). Pictures timed by it directly come at uneven gaps.
+// This runs on the game's clock between those jumps and is drawn slowly to
+// the cursor, so it moves evenly and still can't drift away from the sound.
+class HdMovieClock {
+ public:
+  // The movie's time now, from the cursor's and the game clock's seconds.
+  double follow(double sound_seconds, double now_seconds);
+
+ private:
+  bool started_ = false;
+  double last_now_ = 0;
+  double movie_seconds_ = 0;
+};
+
 // The movie name the option and the shape table use for an AVI path:
 // "./video\INTRO.AVI" -> "intro" (movie_shape_key's name part).
 std::string hd_movie_name(const char* avi_path);

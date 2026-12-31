@@ -82,6 +82,25 @@ void HdFrameQueue::stop() {
   space_.notify_all();
 }
 
+double HdMovieClock::follow(double sound_seconds, double now_seconds) {
+  // Further than this from the sound isn't a device's step but a real break
+  // (the window was away, the device stopped): the sound's time is taken.
+  constexpr double kLargestDifference = 0.1;
+  // How long a small difference takes to close. Much longer than a device's
+  // block, so its steps don't show, and short enough to follow a device whose
+  // rate is slightly off.
+  constexpr double kCatchUpSeconds = 0.5;
+  const double elapsed = started_ ? std::max(0.0, now_seconds - last_now_) : 0.0;
+  last_now_ = now_seconds;
+  const double expected = movie_seconds_ + elapsed;
+  const double difference = sound_seconds - expected;
+  const bool take_sound = !started_ || std::fabs(difference) > kLargestDifference;
+  started_ = true;
+  if (take_sound) movie_seconds_ = sound_seconds;
+  else movie_seconds_ = expected + difference * std::min(1.0, elapsed / kCatchUpSeconds);
+  return movie_seconds_;
+}
+
 std::string hd_movie_name(const char* avi_path) {
   MovieShapeKeyParts parts;
   movie_shape_key_parts(movie_shape_key(avi_path ? avi_path : "", 0, 0, 0), &parts);

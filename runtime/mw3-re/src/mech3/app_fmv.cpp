@@ -282,13 +282,25 @@ class GameFmvHost : public zfmv::Host {
     return static_cast<double>(static_cast<float>(ms) * 0.001f);
   }
 
+  // Ours (#1303): the seconds of sound played, smoothed between the audio
+  // device's steps (HdMovieClock). A debug movie clock (--movie with
+  // --nosound, the tests) moves on each time it is read and has no device
+  // steps, so there the sound's own seconds are used.
+  double hd_movie_seconds(double sound_seconds) {
+    const mech3::Platform& p = e_->platform_parts();
+    const uint64_t now_ns = p.movie_clock || !p.clock ? 0 : p.clock->ticks_ns();
+    if (!now_ns) return sound_seconds;
+    return hd_clock_.follow(sound_seconds, static_cast<double>(now_ns) * 1e-9);
+  }
+
   // Ours (#559): the playing HD movie's picture for the sound played so far,
   // and the movie's shape (movie_shape.h) as rows of the clip: the shape
   // table's rows are the original's 480, so 79..400 become 158..801 of 960.
   bool hd_frame(HdPresentFrame* out) {
     if (!hd_ || !hd_stream_) return false;
-    const double seconds = hd_stream_->sound_seconds();
-    if (seconds < 0) return false;
+    const double sound_seconds = hd_stream_->sound_seconds();
+    if (sound_seconds < 0) return false;
+    const double seconds = hd_movie_seconds(sound_seconds);
     if (!hd_->frame_at(seconds, &out->frame)) return false;
     out->src_top = out->src_bottom = -1;
     int32_t top = -1, bottom = -1;
@@ -359,6 +371,7 @@ class GameFmvHost : public zfmv::Host {
         return false;
       }
       hd_ = std::move(stand_in);
+      hd_clock_ = {};
       e_->hd_movie_started();
     }
     o.hd = hd_;
@@ -477,6 +490,7 @@ class GameFmvHost : public zfmv::Host {
   // stand-in (shared by its two streams) and the player's stream showing it.
   std::map<std::string, bool> hd_valid_;
   std::shared_ptr<HdMovieStandIn> hd_;
+  HdMovieClock hd_clock_;  // ours (#1303): the playing stand-in's time
   zfmv::Stream* hd_stream_ = nullptr;
   std::unique_ptr<MovieShapeStore> shapes_;  // last: its thread uses the members above
 };
@@ -561,11 +575,11 @@ void GameEngine::movie_delete(Handle m) {
 // of the 16-bit buffer while it plays; its texture let go at its end.
 void GameEngine::hd_movie_started() {
   hd_movie_active_ = true;
-  hd_movie_serial_shown_ = 0;
+  hd_movie_shown_ = {};
 }
 void GameEngine::hd_movie_ended() {
   hd_movie_active_ = false;
-  hd_movie_serial_shown_ = 0;
+  hd_movie_shown_ = {};
   if (p_.screen) p_.screen->release_frame_rgba();
 }
 bool GameEngine::present_hd_movie(bool counted) {
@@ -573,17 +587,28 @@ bool GameEngine::present_hd_movie(bool counted) {
   HdPresentFrame shown;
   if (!hd_movie_frame(&shown) || !shown.frame.rgba) return false;  // none decoded yet
   const HdFrame& frame = shown.frame;
-  const bool already_shown = frame.serial == hd_movie_serial_shown_;
-  if (!counted && already_shown) return true;
-  if (!p_.screen->present_frame_rgba(frame.rgba->data(), frame.width, frame.height, frame.pitch, frame.serial,
-                                     shown.src_top, shown.src_bottom)) {
-    if (!hd_movie_no_presenter_logged_) {
-      hd_movie_no_presenter_logged_ = true;
-      std::fprintf(stderr, "mw3: hd movie: no frame presenter; the movie plays without its picture\n");
+  // Ours (#1303): each picture goes to the display once. The script's flips
+  // keep the original's 15 a second; drawn again at each of them, 24 pictures
+  // a second became some 35 unevenly spaced presents, which shows as stutter.
+  // A picture that stays (the last one, held to the end) is still drawn again
+  // now and then, so a resized or uncovered window isn't left stale.
+  constexpr uint32_t kRedrawMs = 250;
+  const uint32_t now_ms = p_.clock ? p_.clock->ticks_ms() : 0;
+  const bool same_picture = frame.serial == hd_movie_shown_.serial && shown.src_top == hd_movie_shown_.src_top &&
+                            shown.src_bottom == hd_movie_shown_.src_bottom;
+  const bool redraw_due = now_ms - hd_movie_shown_.at_ms >= kRedrawMs || hd_movie_redraw_;
+  if (!same_picture || redraw_due) {
+    if (!p_.screen->present_frame_rgba(frame.rgba->data(), frame.width, frame.height, frame.pitch, frame.serial,
+                                       shown.src_top, shown.src_bottom)) {
+      if (!hd_movie_no_presenter_logged_) {
+        hd_movie_no_presenter_logged_ = true;
+        std::fprintf(stderr, "mw3: hd movie: no frame presenter; the movie plays without its picture\n");
+      }
+      return false;
     }
-    return false;
+    hd_movie_shown_ = {frame.serial, shown.src_top, shown.src_bottom, now_ms};
+    hd_movie_redraw_ = false;
   }
-  hd_movie_serial_shown_ = frame.serial;
   if (counted) {
     ++frames_presented;
     if (on_present) on_present(frames_presented);
