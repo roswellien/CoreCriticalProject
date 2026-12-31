@@ -2,16 +2,23 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <nlohmann-json/json.hpp>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "gamez/zclass/cls_mechlib_json.h"
 #include "gamez/zreader/zreader.h"
@@ -20,6 +27,7 @@
 #include "gamez/zutil/zutl_zar.h"
 #include "mech3/patch_import.h"
 #include "upgrades/mods/mech_donor_export.h"
+#include "upgrades/mods/content_io.h"
 
 namespace {
 namespace fs = std::filesystem;
@@ -311,7 +319,7 @@ std::string authored_dfn_bytes() {
     //  "animations" ("canned" ("eject" ("ej_fx"))
     //                "motion" ("walk" ("anim" "thor_walk_override"))))
     Bytes b;
-    b.zlist(12)
+    b.zlist(14)
         .zstr("version").zlist(1).zint(2)
         .zstr("chicken").zlist(1).zint(0)
         .zstr("camera").zlist(2).zstr("attach").zlist(2).zstr("desired_pos").zlist(3).zflt(0.0f).zflt(1.5f).zflt(0.25f)
@@ -319,7 +327,8 @@ std::string authored_dfn_bytes() {
         .zstr("configurations").zlist(2).zstr("Prime").zlist(0)
         .zstr("animations").zlist(4)
             .zstr("canned").zlist(2).zstr("eject").zlist(1).zstr("ej_fx")
-            .zstr("motion").zlist(2).zstr("walk").zlist(2).zstr("anim").zstr("thor_walk_override");
+            .zstr("motion").zlist(2).zstr("walk").zlist(2).zstr("anim").zstr("thor_walk_override")
+        .zstr("firepoints").zlist(2).zstr("MuzzleA").zlist(0);
     return b.data;
 }
 
@@ -340,9 +349,13 @@ struct FixtureStock {
         std::vector<uint8_t> ctrl0;
         std::vector<uint8_t> ctrl1;
         std::string why;
-        EXPECT(zcls::mechlib_model_from_json(authored_controller_json("mech_thor", 0.0f), &ctrl0,
+        auto close = Json::parse(authored_controller_json("mech_thor", 0.0f));
+        auto distant = Json::parse(authored_controller_json("mech_thor_1", 1.5f));
+        close["nodes"][2]["name"] = "MuzzleA";
+        distant["nodes"][2]["name"] = "MuzzleA";
+        EXPECT(zcls::mechlib_model_from_json(close.dump(), &ctrl0,
                                              &why));
-        EXPECT(zcls::mechlib_model_from_json(authored_controller_json("mech_thor_1", 1.5f), &ctrl1,
+        EXPECT(zcls::mechlib_model_from_json(distant.dump(), &ctrl1,
                                              &why));
 
         const std::string reader_zbd = build_zbd({
@@ -517,6 +530,8 @@ TEST(mech_donor_export_authored_archives_end_to_end) {
     EXPECT(zrdr::state().archives.size() == reader_archives_before);
 
     const Json summary = Json::parse(result);
+    if (const auto *folder = std::getenv("MW3_DONOR_TEST_CONTRACT_DIR"))
+        write_file_bytes(fs::u8path(folder) / "stock-summary.json", result);
     EXPECT(summary.at("version") == 1);
     EXPECT(summary.at("motion_donor") == "thor");
     EXPECT(summary.at("stock_build") == "content-hashed");
@@ -566,6 +581,13 @@ TEST(mech_donor_export_authored_archives_end_to_end) {
         const Json ctrl_doc = Json::parse(ctrl_disk);
         EXPECT(ctrl_doc.is_object() && ctrl_doc.at("version") == 1 && ctrl_doc.contains("nodes") &&
                ctrl_doc.contains("models"));
+        const std::set<std::string> expected = {"version", "lod", "basis", "nodes", "models", "controls", "emitters", "references"};
+        std::set<std::string> actual;
+        for (const auto &item : ctrl_doc.items()) actual.insert(item.key());
+        EXPECT(actual == expected);
+        EXPECT(ctrl_doc.at("emitters") == Json::array({"MuzzleA"}));
+        if (const auto *folder = std::getenv("MW3_DONOR_TEST_CONTRACT_DIR"))
+            write_file_bytes(fs::u8path(folder) / file, ctrl_disk);
         std::vector<uint8_t> recompiled;
         EXPECT(zcls::mechlib_model_from_json(ctrl_disk, &recompiled, &why));
     }
@@ -636,4 +658,96 @@ TEST(mech_donor_export_refuses_bad_roster_overwrite_stock_output_and_rolls_back)
         EXPECT(!fs::exists(good_out));
     }
     write_file_bytes(reader_path, original_reader);
+
+    // Fail after definition.json is really on disk, preserving the existing parent.
+    const auto owned_parent = fixture.root / "existing-parent";
+    write_file_bytes(owned_parent / "keep.txt", "preserved");
+    const auto failing_output = owned_parent / "new-parent/snapshot";
+    {
+        mech3::mech_donor_export_detail::ScopedWriteHook fail_after_definition([](const fs::path &path) {
+            if (path.filename() == "controller-0.json") {
+                EXPECT(fs::is_regular_file(path.parent_path() / "definition.json"));
+                throw std::runtime_error("authored mid-write failure");
+            }
+        });
+        std::string error;
+        EXPECT(throws_runtime_error([&] {
+            mech3::export_mech_donor("thor", fixture.stock, failing_output, fixture.runtime_exe);
+        }, &error));
+        EXPECT(error == "authored mid-write failure");
+    }
+    EXPECT(!fs::exists(owned_parent / "new-parent"));
+    EXPECT(read_file_bytes(owned_parent / "keep.txt") == "preserved");
+}
+
+TEST(mech_donor_export_trailing_separator_and_unsafe_paths) {
+    FixtureStock fixture("paths");
+    const auto output = fixture.root / "trailing" / "";
+    EXPECT(!mech3::export_mech_donor("thor", fixture.stock, output, fixture.runtime_exe).empty());
+    EXPECT(fs::is_regular_file(output / "controller-0.json"));
+    for (const auto &bad : {fixture.root / "child/../escape", fixture.root / "stream:alias",
+                            fs::u8path("//server/share/out"), fs::u8path("\\\\?\\C:\\device"),
+                            fixture.root / std::string("control\x01")}) {
+        std::string error;
+        EXPECT(throws_runtime_error([&] {
+            mech3::export_mech_donor("thor", fixture.stock, bad, fixture.runtime_exe);
+        }, &error));
+        EXPECT(error.find("output directory") != std::string::npos);
+    }
+    std::string error;
+    EXPECT(throws_runtime_error([&] {
+        mech3::export_mech_donor("thor", fixture.stock / "../stock", fixture.root / "never-created", fixture.runtime_exe);
+    }, &error));
+    EXPECT(error.find("'..'") != std::string::npos);
+    EXPECT(!fs::exists(fixture.root / "never-created"));
+}
+
+TEST(mech_donor_export_command_dispatch_runtime_identity_and_error_json) {
+    FixtureStock fixture("command");
+    const auto run = [&](std::vector<std::string> args) {
+        std::vector<char *> argv;
+        for (auto &arg : args) argv.push_back(arg.data());
+        FILE *capture = std::tmpfile();
+        EXPECT(capture != nullptr);
+        if (!capture) return std::make_pair(-2, std::string());
+        std::fflush(stdout);
+#if defined(_WIN32)
+        const int saved = _dup(_fileno(stdout));
+        _dup2(_fileno(capture), _fileno(stdout));
+#else
+        const int saved = dup(fileno(stdout));
+        dup2(fileno(capture), fileno(stdout));
+#endif
+        int status = -2;
+        try { status = mech3::donor_command(static_cast<int>(argv.size()), argv.data()); }
+        catch (const std::exception &) { EXPECT(false); }
+        std::fflush(stdout);
+#if defined(_WIN32)
+        _dup2(saved, _fileno(stdout)); _close(saved);
+#else
+        dup2(saved, fileno(stdout)); close(saved);
+#endif
+        std::rewind(capture);
+        std::string text;
+        char buffer[4096];
+        while (const auto count = std::fread(buffer, 1, sizeof buffer, capture)) text.append(buffer, count);
+        std::fclose(capture);
+        return std::make_pair(status, text);
+    };
+    for (const char *value : {"--export-mech-donor", "--inventory-mech-source"}) {
+        const auto result = run({"not-on-disk", "--patch", value});
+        EXPECT(result.first == -1 && result.second.empty());
+    }
+    const auto output = fixture.root / fs::u8path("unicode-\xc3\xa9");
+    const auto success = run({"not-on-disk", "--export-mech-donor", "thor", "--install",
+                              mech3::content_io::utf8(fixture.stock), "--output", mech3::content_io::utf8(output)});
+    EXPECT(success.first == 0);
+    if (success.first == 0) {
+        const auto summary = Json::parse(success.second);
+        EXPECT(summary.at("runtime").at("path") != "not-on-disk");
+        EXPECT(summary.at("runtime").at("bytes").get<uint64_t>() > 0);
+    }
+    const auto invalid = run({"not-on-disk", "--export-mech-donor", "thor", std::string("--bad-\xff"), "unused"});
+    EXPECT(invalid.first == 1);
+    if (!invalid.second.empty()) EXPECT(Json::parse(invalid.second).at("ok") == false);
 }

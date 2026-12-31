@@ -632,9 +632,12 @@ struct ModelDocumentReader {
     need((node_flags & ~(known_mask(kNodeFlags) | 3u)) == 0, "unsupported controller node flags");
     const auto children = word(at + 92);
     need(children <= 4096, "controller child count limit");
+    const char* active_bbox = "Node";
+    if (node_flags & 0x400) active_bbox = "Child";
+    else if (node_flags & 0x200) active_bbox = "Model";
     Document node = {{"name", name}, {"flags", flags(node_flags, kNodeFlags)}, {"update_flags", word(at + 44)},
                      {"zone_id", static_cast<int8_t>(word(at + 48))}, {"model_index", nullptr},
-                     {"area_partition", nullptr}, {"virtual_partition", nullptr}, {"active_bbox", (node_flags & 0x400) ? "Child" : (node_flags & 0x200) ? "Model" : "Node"},
+                     {"area_partition", nullptr}, {"virtual_partition", nullptr}, {"active_bbox", active_bbox},
                      {"parent_indices", parent < 0 ? Document::array() : Document::array({parent})}, {"child_indices", Document::array()},
                      {"node_bbox", box(at + 116)}, {"model_bbox", box(at + 140)}, {"child_bbox", box(at + 164)},
                      {"field192", integer(at + 192)}, {"field196", integer(at + 196)}, {"field200", integer(at + 200)}, {"field204", integer(at + 204)},

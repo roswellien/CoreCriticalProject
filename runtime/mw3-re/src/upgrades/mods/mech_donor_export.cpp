@@ -11,6 +11,7 @@
 #include <fstream>
 #include <map>
 #include <nlohmann-json/json.hpp>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -43,6 +44,7 @@ constexpr uint64_t kSchemaMaxFileBytes = 536870912ull;
 constexpr uint64_t kSchemaMaxArchiveBytes = 9007199254740991ull;
 constexpr uint32_t kMechLibVersion = 27;
 constexpr uint32_t kMechLibFormat = 1;
+thread_local mech_donor_export_detail::WriteFileHook g_write_file_hook = nullptr;
 std::string text_hash(const std::string &text) {
     return sha256_hex(reinterpret_cast<const uint8_t *>(text.data()), text.size());
 }
@@ -134,23 +136,95 @@ bool is_valid_relative_path(const std::string &path) {
     return true;
 }
 
-// Reject symlinks/reparse points on `path` itself and on every existing ancestor.
+// Reject unsafe paths (`..`, UNC/device prefixes, control chars, non-drive `:`)
+// BEFORE any normalization, then check every path component for links/reparse.
 void reject_linked_path_and_ancestors(const fs::path &path, const char *label) {
-    const fs::path normalized = fs::absolute(path).lexically_normal();
-    const fs::path root_name = normalized.root_name();
-    const fs::path root = normalized.root_path();
-    fs::path current;
-    for (const auto &part : normalized) {
-        current /= part;
-        if (current == root_name || current == root)
-            continue;
-        std::error_code ec;
-        const fs::file_status st = fs::symlink_status(current, ec);
-        if (content_io::is_link(current))
-            throw std::runtime_error(std::string(label) + " or an ancestor is a link");
-        if (ec || st.type() == fs::file_type::not_found)
-            continue;
+    require(!path.empty(), std::string(label) + " path is empty");
+    std::string raw_utf8;
+    require(content_io::utf8(path, &raw_utf8) && !raw_utf8.empty(),
+            std::string(label) + " path cannot be represented as UTF-8");
+    for (unsigned char c : raw_utf8) {
+        require(c >= 0x20, std::string(label) + " path contains control characters");
     }
+    const auto &native = path.native();
+    const bool unc_or_device =
+        (raw_utf8.size() >= 2 && raw_utf8[0] == '/' && raw_utf8[1] == '/') ||
+        (native.size() >= 2 && (native[0] == '/' || native[0] == '\\') &&
+         (native[1] == '/' || native[1] == '\\'));
+    require(!unc_or_device, std::string(label) + " must not be a UNC or device path");
+
+    // Check raw slash-delimited segments for `..` before any normalization.
+    size_t seg_start = 0;
+    while (seg_start <= raw_utf8.size()) {
+        const size_t slash = raw_utf8.find('/', seg_start);
+        const size_t seg_len =
+            (slash == std::string::npos ? raw_utf8.size() : slash) - seg_start;
+        require(!(seg_len == 2 && raw_utf8[seg_start] == '.' && raw_utf8[seg_start + 1] == '.'),
+                std::string(label) + " must not contain '..' path components");
+        if (slash == std::string::npos)
+            break;
+        seg_start = slash + 1;
+    }
+
+    const fs::path root_name = path.root_name();
+#if defined(_WIN32)
+    if (path.has_root_name()) {
+        std::string root_utf8;
+        require(content_io::utf8(root_name, &root_utf8) && root_utf8.size() == 2 &&
+                    ((root_utf8[0] >= 'A' && root_utf8[0] <= 'Z') ||
+                     (root_utf8[0] >= 'a' && root_utf8[0] <= 'z')) &&
+                    root_utf8[1] == ':' && path.has_root_directory(),
+                std::string(label) + " has an unsupported drive or device prefix");
+    }
+#endif
+    bool first_part = true;
+    for (const auto &part : path) {
+        require(part != "..", std::string(label) + " must not contain '..' path components");
+        std::string part_utf8;
+        require(content_io::utf8(part, &part_utf8),
+                std::string(label) + " path component cannot be represented as UTF-8");
+        const bool is_drive_root =
+#if defined(_WIN32)
+            first_part && path.has_root_name() && part == root_name;
+#else
+            false;
+#endif
+        if (!is_drive_root) {
+            require(part_utf8.find(':') == std::string::npos,
+                    std::string(label) + " must not contain stream or alias ':' components");
+        }
+        first_part = false;
+    }
+
+    auto check_components = [&](const fs::path &target, fs::path prefix) {
+        const fs::path target_root_name = prefix.empty() ? target.root_name() : prefix.root_name();
+        const fs::path target_root_path = prefix.empty() ? target.root_path() : prefix.root_path();
+        fs::path current = std::move(prefix);
+        for (const auto &part : target) {
+            if (part.empty() || part == ".")
+                continue;
+            current /= part;
+            if (current == target_root_name || current == target_root_path)
+                continue;
+            if (content_io::is_link(current))
+                throw std::runtime_error(std::string(label) + " or an ancestor is a link");
+        }
+    };
+    if (!path.is_absolute()) {
+        std::error_code cwd_ec;
+        const fs::path cwd = fs::current_path(cwd_ec);
+        require(!cwd_ec, std::string(label) + ": cannot read current working directory");
+        check_components(cwd, {});
+        check_components(path, cwd);
+    } else {
+        check_components(path, {});
+    }
+}
+
+fs::path strip_trailing_separators(fs::path path) {
+    while (!path.empty() && path.filename().empty() && path != path.root_path())
+        path = path.parent_path();
+    return path;
 }
 
 std::string normalize_component_for_compare(const fs::path &part) {
@@ -166,7 +240,7 @@ std::string normalize_component_for_compare(const fs::path &part) {
 // Resolve `output` against its nearest existing canonical ancestor so we can
 // reliably check whether `output` equals or sits inside `stock_canonical`.
 fs::path resolve_nonexistent_path(const fs::path &path) {
-    const fs::path normalized = fs::absolute(path).lexically_normal();
+    const fs::path normalized = strip_trailing_separators(fs::absolute(path).lexically_normal());
     std::vector<fs::path> missing_tail;
     fs::path cursor = normalized;
     std::error_code ec;
@@ -240,7 +314,8 @@ class OutputRollback {
     }
 
     void create_new_tree(const fs::path &dir) {
-        const fs::path normalized = fs::absolute(dir).lexically_normal();
+        const fs::path normalized =
+            strip_trailing_separators(fs::absolute(dir).lexically_normal());
         std::vector<fs::path> to_create;
         fs::path cursor = normalized;
         std::error_code ec;
@@ -263,6 +338,8 @@ class OutputRollback {
     }
 
     void write_new_file(const fs::path &path, const std::string &bytes) {
+        if (g_write_file_hook)
+            g_write_file_hook(path);
         std::error_code ec;
         const fs::file_status st = fs::symlink_status(path, ec);
         require(!content_io::is_link(path) && st.type() == fs::file_type::not_found,
@@ -528,16 +605,17 @@ std::string export_mech_donor(const std::string &roster, const std::filesystem::
     reject_linked_path_and_ancestors(runtime, "runtime executable");
     reject_linked_path_and_ancestors(output, "output directory");
 
+    const fs::path clean_output = strip_trailing_separators(output);
     std::error_code ec;
     require(fs::is_directory(stock, ec) && !ec, "stock path is not an existing directory");
     require(fs::is_regular_file(runtime, ec) && !ec, "runtime path is not a regular file");
-    const fs::file_status output_status = fs::symlink_status(output, ec);
-    require(!content_io::is_link(output) && output_status.type() == fs::file_type::not_found,
+    const fs::file_status output_status = fs::symlink_status(clean_output, ec);
+    require(!content_io::is_link(clean_output) && output_status.type() == fs::file_type::not_found,
             "output directory already exists");
 
     const fs::path stock_canonical = fs::weakly_canonical(stock, ec);
     require(!ec, "cannot resolve stock directory");
-    const fs::path output_resolved = resolve_nonexistent_path(output);
+    const fs::path output_resolved = resolve_nonexistent_path(clean_output);
     require(!is_same_or_within(output_resolved, stock_canonical),
             "output directory must not be inside stock directory");
 
@@ -627,10 +705,23 @@ std::string export_mech_donor(const std::string &roster, const std::filesystem::
             ctrl1_member_name + ": " + why);
     require(ctrl1_json.size() <= kMaxMemberBytes, "controller-1 JSON exceeds 64 MiB limit");
     budget.take_decoded(ctrl1_json.size());
+    // Collect DFN-declared firepoints (case-insensitive match) alongside the
+    // firepoint* naming fallback so non-prefix and mixed-case emitters survive.
+    std::set<std::string> declared_firepoints;
+    if (zrdr::Node *firepoints = zrdr::find(dfn_tree.root, "firepoints");
+        firepoints && firepoints->type == zrdr::List && firepoints->list) {
+        for (int32_t i = 1; i + 1 < firepoints->list[0].i; i += 2) {
+            if (firepoints->list[i].type == zrdr::String && firepoints->list[i].s &&
+                firepoints->list[i].s[0] != '\0') {
+                declared_firepoints.insert(content_io::lower(firepoints->list[i].s));
+            }
+        }
+    }
+
     // The native node records keep their named row-vector Mat34 fields. The
     // versioned basis applies to the column-vector reference matrices fitted
     // later by the authoring tools; decoding does not invent fitted references.
-    const auto version_controller = [](const std::string &text, int lod) {
+    const auto version_controller = [&](const std::string &text, int lod) {
         auto doc = Json::parse(text);
         doc["version"] = 1;
         doc["lod"] = lod;
@@ -644,7 +735,9 @@ std::string export_mech_donor(const std::string &roster, const std::filesystem::
         for (const auto &node : doc.at("nodes")) {
             const std::string name = node.at("name");
             if (std::find(controls.begin(), controls.end(), name) != controls.end()) doc["controls"].push_back(name);
-            if (name.rfind("firepoint", 0) == 0) doc["emitters"].push_back(name);
+            const std::string lower_name = content_io::lower(name);
+            if (declared_firepoints.count(lower_name) != 0 || lower_name.rfind("firepoint", 0) == 0)
+                doc["emitters"].push_back(name);
         }
         const auto result = doc.dump();
         require(result.size() <= kMaxMemberBytes, "versioned controller JSON byte limit");
@@ -701,12 +794,12 @@ std::string export_mech_donor(const std::string &roster, const std::filesystem::
 
     // 4. Write snapshot outputs into the new directory with rollback on failure.
     OutputRollback rollback;
-    rollback.create_new_tree(output);
-    rollback.create_new_tree(output / "motions");
+    rollback.create_new_tree(clean_output);
+    rollback.create_new_tree(clean_output / "motions");
 
-    rollback.write_new_file(output / "definition.json", definition_json);
-    rollback.write_new_file(output / "controller-0.json", ctrl0_json);
-    rollback.write_new_file(output / "controller-1.json", ctrl1_json);
+    rollback.write_new_file(clean_output / "definition.json", definition_json);
+    rollback.write_new_file(clean_output / "controller-0.json", ctrl0_json);
+    rollback.write_new_file(clean_output / "controller-1.json", ctrl1_json);
 
     Json motions_summary = Json::object();
     Json members_summary = Json::object();
@@ -722,7 +815,7 @@ std::string export_mech_donor(const std::string &roster, const std::filesystem::
         const std::string &motion_name = resolved_motions[i];
         const auto &decoded = decoded_motions.at(content_io::lower(motion_name));
         const std::string rel_out = "motions/" + gait + ".json";
-        rollback.write_new_file(output / "motions" / (gait + ".json"), decoded.json);
+        rollback.write_new_file(clean_output / "motions" / (gait + ".json"), decoded.json);
         motions_summary[gait] = make_file_record(
             rel_out, text_hash(decoded.json), decoded.json.size());
         members_summary["motion_" + gait] =
@@ -775,5 +868,15 @@ std::string export_mech_donor(const std::string &roster, const std::filesystem::
     rollback.commit();
     return summary.dump();
 }
+
+namespace mech_donor_export_detail {
+void validate_local_path(const fs::path &path, const char *label) {
+    reject_linked_path_and_ancestors(path, label);
+}
+ScopedWriteHook::ScopedWriteHook(WriteFileHook hook) : previous_(g_write_file_hook) {
+    g_write_file_hook = hook;
+}
+ScopedWriteHook::~ScopedWriteHook() { g_write_file_hook = previous_; }
+} // namespace mech_donor_export_detail
 
 } // namespace mech3
