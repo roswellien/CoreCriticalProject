@@ -14,7 +14,8 @@ using MW3RemasterLauncher.Core;
 if (args.Contains("__donor_env_1__") || args.Contains("__donor_env_0__"))
     return DonorFeatureChecks.EnvironmentProbe(args);
 if (args.Contains("--donor-contract-probe")) return await DonorFeatureChecks.ProbeAsync();
-if (args.Contains("--donor-window-probe")) return await DonorFeatureChecks.WindowProbeAsync();
+if (args.Length == 2 && args[0] == "--donor-window-probe")
+    return await DonorFeatureChecks.WindowProbeAsync(args[1]);
 if (args.Contains("--donor-review-check"))
 {
     int failed = 0;

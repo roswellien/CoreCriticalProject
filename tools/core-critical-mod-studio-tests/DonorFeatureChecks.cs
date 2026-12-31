@@ -120,7 +120,9 @@ internal static class DonorFeatureChecks
             Require(Environment.GetEnvironmentVariable(DonorImportFeature.EnvironmentVariable) == inherited,
                 "Child environment override changed the parent process.");
         }
-        await client.RunAsync(["--donor-window-probe"], timeout: TimeSpan.FromSeconds(30),
+        // ContentToolClient starts children in the executable folder, which CI places outside the
+        // checkout (--artifacts-path). Pass the checkout so the probe discovers the same Mod Tools.
+        await client.RunAsync(["--donor-window-probe", Directory.GetCurrentDirectory()], timeout: TimeSpan.FromSeconds(30),
             environment: new Dictionary<string, string?> { [DonorImportFeature.EnvironmentVariable] = "1" });
         try
         {
@@ -135,8 +137,9 @@ internal static class DonorFeatureChecks
         finally { Environment.SetEnvironmentVariable(DonorImportFeature.EnvironmentVariable, inherited); }
     }
 
-    public static async Task<int> WindowProbeAsync()
+    public static async Task<int> WindowProbeAsync(string checkout)
     {
+        Directory.SetCurrentDirectory(checkout);
         string root = Path.Combine(Path.GetTempPath(), "DonorWindow-" + Guid.NewGuid().ToString("N"));
         var application = await WpfTestApplication.StartAsync();
         try
@@ -144,6 +147,15 @@ internal static class DonorFeatureChecks
             await application.RunAsync("Enabled donor UI", _ => WindowAsync(root), TimeSpan.FromSeconds(25));
             Console.WriteLine("{\"ok\":true}");
             return 0;
+        }
+        catch (Exception error)
+        {
+            // The parent reads exactly one JSON object from stdout. Without this, a failure here
+            // leaves stdout empty and the parent reports a JSON parse error instead of the cause.
+            var diagnostic = new JsonObject { ["code"] = "window_probe_failed", ["message"] = error.ToString() };
+            Console.WriteLine(new JsonObject { ["ok"] = false, ["diagnostics"] = new JsonArray(diagnostic) }
+                .ToJsonString());
+            return 1;
         }
         finally { application.Shutdown(); if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
     }
