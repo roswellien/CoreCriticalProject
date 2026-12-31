@@ -993,7 +993,7 @@ def wait_for_mechs(peer: ManagedProcess, pilots: tuple[int, int]) -> dict[int, t
 def test_mech_choice(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
     """Each pilot has the chosen mech if the server allows it, and everybody knows of it."""
     port, env = free_port(), isolated_env(work_dir / "mechs_tmp")
-    settings = write_settings(work_dir / "mechs.toml", '[mechs]\nstock_variants = ["Thor: Primary", "Mad Cat: Primary"]\n')
+    settings = write_settings(work_dir / "mechs.toml", '[mechs]\nstock_variants = ["Thor: Primary", "Mad Cat: Primary"]\n[maps]\nrotation = ["c1mp1"]\n')
 
     def join(name: str, *key_or_mech: str) -> ManagedProcess:
         return ManagedProcess(peer_bin, [str(port), name, *key_or_mech], work_dir)
@@ -1154,6 +1154,8 @@ ready_seconds = 2
 load_stall_seconds = 10
 [mechs]
 stock_variants = ["Mad Cat: Primary"]
+[maps]
+rotation = ["c1mp1"]
 """)  # fmt: skip
     with ManagedProcess(dev_srv, ["--config", str(settings), "--port", str(port), "--world-check", str(game_root)], work_dir, env) as srv:
         assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"

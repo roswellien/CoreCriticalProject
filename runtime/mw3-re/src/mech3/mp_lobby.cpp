@@ -1,4 +1,5 @@
 #include "mech3/mp_lobby.h"
+#include "mech3/dedicated_map_text.h"
 #include "mech3/dedicated_mech_lab.h"
 #include "mech3/dedicated_round.h"
 #include "mech3/dedicated_score.h"
@@ -46,7 +47,7 @@ int32_t g_order_next = 1;        // [0x005e7920]
 
 struct DedicatedStatusState {
   const LobbyScreen* screen = nullptr;
-  std::string shown;  // the status line on the screen, empty when none is
+  std::vector<std::string> shown;  // what is on the screen, empty when nothing is
 };
 DedicatedStatusState g_dedicated_status;
 
@@ -77,6 +78,13 @@ std::string dedicated_status_text() {
       break;
   }
   return "Lobby only. Status unknown.";
+}
+
+// Each begins a new line in the chat.
+std::vector<std::string> dedicated_status_paragraphs() {
+  std::vector<std::string> paragraphs = next_map_lines(znet::dedicated_lobby_state().next_map_key);
+  paragraphs.insert(paragraphs.begin(), dedicated_status_text());
+  return paragraphs;
 }
 
 // After a round, the table in the lobby shows its result, also for a pilot who has
@@ -116,12 +124,12 @@ void add_wrapped(ChatLog& log, std::string text) {
 
 void refresh_dedicated_status(LobbyScreen& lobby, bool force = false) {
   if (!znet::is_dedicated_session()) return;
-  const std::string current = dedicated_status_text();
+  const std::vector<std::string> current = dedicated_status_paragraphs();
   const bool same_screen = g_dedicated_status.screen == &lobby;
   const bool unchanged = same_screen && g_dedicated_status.shown == current;
   if (!force && unchanged) return;
   clear_dedicated_status(lobby);
-  add_wrapped(lobby.chat_log, current);
+  for (const std::string& paragraph : current) add_wrapped(lobby.chat_log, paragraph);
   g_dedicated_status.screen = &lobby;
   g_dedicated_status.shown = current;
 }

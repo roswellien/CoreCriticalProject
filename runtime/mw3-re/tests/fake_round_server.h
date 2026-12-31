@@ -57,6 +57,7 @@ struct FakeRoundServer : znet::Transport {
     status.load.return_key = {static_cast<uint8_t>(generation), 0xab};
   }
   void end(znet::DedicatedRoundEnd reason) {
+    status.has_begun = status.phase == znet::DedicatedRoundPhase::kActive;
     status.phase = znet::DedicatedRoundPhase::kEnded;
     status.end_reason = reason;
   }

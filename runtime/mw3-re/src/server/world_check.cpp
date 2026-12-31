@@ -290,7 +290,8 @@ std::unique_ptr<WorldCheckSupervisor> WorldCheckSupervisor::create(
   for (const mech3::DedicatedMap* map : settings.rotation.maps) {
     if (has_map_files(root_dir, map->map)) continue;
     if (error != nullptr) {
-      *error = std::string("The files of the map ") + map->map.id + " are not in " + root_dir;
+      *error = std::string("The files of the map ") + map->map.id + " are not in " + root_dir +
+               ". Add them, or name the maps to play as rotation in [maps] of the settings file.";
     }
     return nullptr;
   }
