@@ -139,9 +139,12 @@ def _run(runtime: Path, roster: str, install: Path, output: Path, *,
             while True:
                 _require(cancellation is None or not cancellation.is_set(), "Donor reading cancelled.")
                 _require(time.monotonic() < deadline, "Native donor reader timed out.")
+                # Check sizes after polling: an exited child has finished its
+                # final writes, which must satisfy the same bounds as live output.
+                process_finished = process.poll() is not None
                 _require(os.fstat(stdout.fileno()).st_size <= MAX_JSON and
                          os.fstat(stderr.fileno()).st_size <= MAX_LOG, "Native reader output limit exceeded.")
-                if process.poll() is not None:
+                if process_finished:
                     break
                 time.sleep(0.05)
             stdout.seek(0)

@@ -235,23 +235,32 @@ class Mw3DonorTests(unittest.TestCase):
         self.assertFalse(self.output.parent.exists())
 
     def test_subprocess_stdout_and_stderr_byte_limits_kill_and_wait(self):
-        for stream in ('stdout', 'stderr'):
+        for stream, on_exit in (('stdout', False), ('stderr', False), ('stdout', True), ('stderr', True)):
             class Process:
                 returncode = None
                 killed = False
                 waited = False
-                def poll(self): return 1 if self.killed else None
+                output = None
+                def poll(self):
+                    if on_exit:
+                        self.output.truncate(33)
+                        self.returncode = 0
+                        return 0
+                    return 1 if self.killed else None
                 def kill(self): self.killed = True
                 def wait(self): self.waited = True
             process = Process()
             def start(*args, **kwargs):
-                kwargs[stream].truncate(33)
+                process.output = kwargs[stream]
+                if not on_exit:
+                    process.output.truncate(33)
                 return process
-            with self.subTest(stream=stream), patch.object(mw3_donor, 'MAX_JSON', 32), patch.object(mw3_donor, 'MAX_LOG', 32):
+            with self.subTest(stream=stream, on_exit=on_exit), patch.object(mw3_donor, 'MAX_JSON', 32), patch.object(mw3_donor, 'MAX_LOG', 32):
                 with patch.object(mw3_donor.subprocess, 'Popen', side_effect=start):
                     with self.assertRaisesRegex(ValueError, 'output limit'):
                         mw3_donor._run(self.runtime, 'orion', self.install, self.output, timeout=0.1)
-            self.assertTrue(process.killed and process.waited)
+            self.assertEqual(process.killed, not on_exit)
+            self.assertTrue(process.waited)
 
     def test_native_authored_output_matches_p01_schemas(self):
         executable = ROOT / 'build/p02' / ('mw3tests.exe' if os.name == 'nt' else 'mw3tests')
