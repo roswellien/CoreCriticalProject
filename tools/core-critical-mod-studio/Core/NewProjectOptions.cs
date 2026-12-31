@@ -21,7 +21,7 @@ public sealed record NewProjectOptions(ProjectKind Kind, string Model, NewProjec
         if (Choice != NewProjectChoice.HatamotoExample)
             throw new ArgumentOutOfRangeException(nameof(Choice));
         // Validate the name before creating any template files.
-        if (!System.Text.RegularExpressions.Regex.IsMatch(Model, "^[a-z][a-z0-9_]{0,14}$")
+        if (!System.Text.RegularExpressions.Regex.IsMatch(Model, @"\A[a-z][a-z0-9_]{0,14}\z")
             || Model is "soil" or "icon")
             throw new InvalidDataException("Choose a valid model name before creating the project.");
         var project = MechProject.Create(folder, layout.TemplatePath, layout.InstallRoot);

@@ -63,10 +63,13 @@ public abstract class StudioProject
         if (hasStudio)
         {
             var studio = ParseObjectHandle(studioHandle!, "studio.json");
+            var state = DonorProjectStateReader.Read(studio);
             if (studio.TryGetPropertyValue("type", out var typeNode))
             {
                 var declared = ParseDeclaredKind(typeNode);
                 ValidateDeclaredKind(declared, projectHandle, campaignHandle, studio);
+                if (state == DonorProjectState.Pending)
+                    MechProject.ValidatePendingDocuments(pinnedFolder, hooks);
                 return declared;
             }
         }

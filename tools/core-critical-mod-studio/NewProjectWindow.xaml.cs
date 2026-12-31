@@ -18,7 +18,7 @@ public partial class NewProjectWindow : Window
 
     private void CreateProject(object sender, RoutedEventArgs e)
     {
-        if (!Regex.IsMatch(ModelName.Text, "^[a-z][a-z0-9_]{0,14}$")
+        if (!Regex.IsMatch(ModelName.Text, @"\A[a-z][a-z0-9_]{0,14}\z")
             || ModelName.Text is "soil" or "icon")
         {
             ValidationMessage.Text = "Enter a model name beginning with a lowercase letter, using letters, digits or underscores. soil and icon are reserved.";

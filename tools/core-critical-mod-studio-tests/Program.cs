@@ -14,6 +14,20 @@ using MW3RemasterLauncher.Core;
 if (args.Contains("__donor_env_1__") || args.Contains("__donor_env_0__"))
     return DonorFeatureChecks.EnvironmentProbe(args);
 if (args.Contains("--donor-contract-probe")) return await DonorFeatureChecks.ProbeAsync();
+if (args.Contains("--donor-window-probe")) return await DonorFeatureChecks.WindowProbeAsync();
+if (args.Contains("--donor-review-check"))
+{
+    int failed = 0;
+    foreach (string name in DonorReviewChecks.Cases)
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "DonorReview-" + Guid.NewGuid().ToString("N"));
+        try { DonorReviewChecks.Run(name, folder); Console.WriteLine("PASS " + name); }
+        catch (Exception error) { failed++; Console.WriteLine($"FAIL {name}: {error.GetType().Name}: {error.Message}"); }
+        finally { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); }
+    }
+    Console.WriteLine($"Donor review checks: {DonorReviewChecks.Cases.Length - failed} passed, {failed} failed.");
+    return failed == 0 ? 0 : 1;
+}
 if (args.Contains("--donor-storage-check"))
 {
     var name = args[Array.IndexOf(args, "--donor-storage-check") + 1];
@@ -65,6 +79,8 @@ try
     Check("project storage and directory creation", () => ProjectKindChecks.RunStorage(Folder("project-storage")));
     Check("project kinds and durable JSON edits", () => ProjectKindChecks.Run(Folder("project-kind-checks")));
     Check("pending donor storage saves and reopens without converter input", () => DonorProjectChecks.Storage(Folder("donor-storage")));
+    foreach (string name in DonorReviewChecks.Cases)
+        Check("donor review regression: " + name, () => DonorReviewChecks.Run(name, Folder("review-" + name)));
     Check("pending state rejects malformed and contradictory projects", () => DonorProjectChecks.Refusals(Folder("donor-refusals")));
     Check("pending transactions preserve bytes, conflicts and writer locks", () => DonorProjectChecks.Transactions(Folder("donor-transactions")));
     Check("array insertions and removals preserve nested bytes, BOM and newlines", () => DonorProjectChecks.Arrays(Folder("donor-arrays")));

@@ -253,7 +253,29 @@
           "exclusiveMinimum": 0,
           "maximum": 1000000000000.0
         }
-      }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "forward": {
+              "const": "+X"
+            },
+            "up": {
+              "const": "+Z"
+            }
+          }
+        },
+        {
+          "properties": {
+            "forward": {
+              "const": "-Z"
+            },
+            "up": {
+              "const": "+Y"
+            }
+          }
+        }
+      ]
     },
     "file": {
       "type": "object",

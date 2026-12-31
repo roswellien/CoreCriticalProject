@@ -71,7 +71,7 @@
         "$ref": "#/$defs/stable_id"
       },
       "additionalProperties": {
-        "$ref": "#/$defs/file"
+        "$ref": "#/$defs/archive_file"
       },
       "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
     },
@@ -192,7 +192,8 @@
         "name": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 1024
+          "maxLength": 63,
+          "pattern": "^[a-z0-9_.-]+$"
         },
         "source": {
           "enum": [
@@ -215,7 +216,7 @@
           "minItems": 0,
           "maxItems": 4096,
           "items": {
-            "$ref": "#/$defs/file"
+            "$ref": "#/$defs/lookup_evidence"
           }
         }
       }
@@ -284,6 +285,64 @@
           "maxLength": 1024
         }
       }
+    },
+    "archive_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "description": "Hashed source/archive byte length, not a decoded per-LOD allocation; JSON-safe integer bound."
+    },
+    "lookup_evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "bytes",
+        "lookup_name"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 536870912
+        },
+        "lookup_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "container": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "member": {
+          "$ref": "#/$defs/relative_path"
+        }
+      },
+      "description": "Original-case native lookup name and hashed lookup evidence; archive and member identities may be recorded separately."
     }
   }
 }

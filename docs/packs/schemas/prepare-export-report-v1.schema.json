@@ -64,7 +64,7 @@
         "$ref": "#/$defs/stable_id"
       },
       "additionalProperties": {
-        "$ref": "#/$defs/file"
+        "$ref": "#/$defs/archive_file"
       },
       "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
     },
@@ -187,6 +187,29 @@
           "$ref": "#/$defs/sha256"
         }
       }
+    },
+    "archive_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "description": "Hashed source/archive byte length, not a decoded per-LOD allocation; JSON-safe integer bound."
     }
   }
 }

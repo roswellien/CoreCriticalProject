@@ -25,7 +25,7 @@
       "maximum": 1
     },
     "basis": {
-      "$ref": "#/$defs/basis"
+      "$ref": "#/$defs/native_basis"
     },
     "nodes": {
       "type": "array",
@@ -62,28 +62,62 @@
           "name": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 31
+            "maxLength": 35
           },
           "flags": {
             "type": "object",
             "additionalProperties": false,
-            "required": [
-              "active",
-              "bbox_child",
-              "bbox_node",
-              "tree_valid"
-            ],
+            "required": [],
             "properties": {
               "active": {
                 "type": "boolean"
               },
-              "bbox_child": {
+              "altitude_surface": {
+                "type": "boolean"
+              },
+              "intersect_surface": {
+                "type": "boolean"
+              },
+              "intersect_bbox": {
+                "type": "boolean"
+              },
+              "proximity": {
+                "type": "boolean"
+              },
+              "landmark": {
                 "type": "boolean"
               },
               "bbox_node": {
                 "type": "boolean"
               },
+              "bbox_model": {
+                "type": "boolean"
+              },
+              "bbox_child": {
+                "type": "boolean"
+              },
+              "terrain": {
+                "type": "boolean"
+              },
+              "can_modify": {
+                "type": "boolean"
+              },
+              "clip_to": {
+                "type": "boolean"
+              },
               "tree_valid": {
+                "type": "boolean"
+              },
+              "override": {
+                "type": "boolean"
+              },
+              "id_zone_check": {
+                "type": "boolean"
+              },
+              "unk25": {
+                "type": "boolean"
+              },
+              "unk28": {
                 "type": "boolean"
               }
             }
@@ -91,12 +125,12 @@
           "update_flags": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 536870912
+            "maximum": 4294967295
           },
           "zone_id": {
             "type": "integer",
-            "minimum": -1,
-            "maximum": 65535
+            "minimum": -128,
+            "maximum": 127
           },
           "model_index": {
             "anyOf": [
@@ -113,9 +147,24 @@
           "area_partition": {
             "anyOf": [
               {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 536870912
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "x",
+                  "z"
+                ],
+                "properties": {
+                  "x": {
+                    "type": "integer",
+                    "minimum": -2147483648,
+                    "maximum": 2147483647
+                  },
+                  "z": {
+                    "type": "integer",
+                    "minimum": -2147483648,
+                    "maximum": 2147483647
+                  }
+                }
               },
               {
                 "type": "null"
@@ -135,26 +184,38 @@
             ]
           },
           "parent_indices": {
-            "type": "array",
-            "minItems": 0,
-            "maxItems": 4096,
-            "items": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 536870912
-            },
-            "uniqueItems": true
+            "anyOf": [
+              {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 1,
+                "items": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "child_indices": {
-            "type": "array",
-            "minItems": 0,
-            "maxItems": 4096,
-            "items": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 536870912
-            },
-            "uniqueItems": true
+            "anyOf": [
+              {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 1048576,
+                "items": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "active_bbox": {
             "enum": [
@@ -172,56 +233,10 @@
             ],
             "properties": {
               "a": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "x",
-                  "y",
-                  "z"
-                ],
-                "properties": {
-                  "x": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  },
-                  "y": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  },
-                  "z": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  }
-                }
+                "$ref": "#/$defs/native_xyz"
               },
               "b": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "x",
-                  "y",
-                  "z"
-                ],
-                "properties": {
-                  "x": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  },
-                  "y": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  },
-                  "z": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  }
-                }
+                "$ref": "#/$defs/native_xyz"
               }
             }
           },
@@ -234,56 +249,10 @@
             ],
             "properties": {
               "a": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "x",
-                  "y",
-                  "z"
-                ],
-                "properties": {
-                  "x": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  },
-                  "y": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  },
-                  "z": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  }
-                }
+                "$ref": "#/$defs/native_xyz"
               },
               "b": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "x",
-                  "y",
-                  "z"
-                ],
-                "properties": {
-                  "x": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  },
-                  "y": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  },
-                  "z": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  }
-                }
+                "$ref": "#/$defs/native_xyz"
               }
             }
           },
@@ -296,78 +265,32 @@
             ],
             "properties": {
               "a": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "x",
-                  "y",
-                  "z"
-                ],
-                "properties": {
-                  "x": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  },
-                  "y": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  },
-                  "z": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  }
-                }
+                "$ref": "#/$defs/native_xyz"
               },
               "b": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "x",
-                  "y",
-                  "z"
-                ],
-                "properties": {
-                  "x": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  },
-                  "y": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  },
-                  "z": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
-                  }
-                }
+                "$ref": "#/$defs/native_xyz"
               }
             }
           },
           "field192": {
             "type": "integer",
-            "minimum": 0,
-            "maximum": 536870912
+            "minimum": -2147483648,
+            "maximum": 2147483647
           },
           "field196": {
             "type": "integer",
-            "minimum": 0,
-            "maximum": 536870912
+            "minimum": -2147483648,
+            "maximum": 2147483647
           },
           "field200": {
             "type": "integer",
-            "minimum": 0,
-            "maximum": 536870912
+            "minimum": -2147483648,
+            "maximum": 2147483647
           },
           "field204": {
             "type": "integer",
-            "minimum": 0,
-            "maximum": 536870912
+            "minimum": -2147483648,
+            "maximum": 2147483647
           },
           "data": {
             "type": "object",
@@ -390,9 +313,7 @@
                   "opacity": {
                     "anyOf": [
                       {
-                        "type": "number",
-                        "minimum": -1000000000000.0,
-                        "maximum": 1000000000000.0
+                        "$ref": "#/$defs/native_float"
                       },
                       {
                         "type": "null"
@@ -402,30 +323,7 @@
                   "color": {
                     "anyOf": [
                       {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": [
-                          "x",
-                          "y",
-                          "z"
-                        ],
-                        "properties": {
-                          "x": {
-                            "type": "number",
-                            "minimum": -1000000000000.0,
-                            "maximum": 1000000000000.0
-                          },
-                          "y": {
-                            "type": "number",
-                            "minimum": -1000000000000.0,
-                            "maximum": 1000000000000.0
-                          },
-                          "z": {
-                            "type": "number",
-                            "minimum": -1000000000000.0,
-                            "maximum": 1000000000000.0
-                          }
-                        }
+                        "$ref": "#/$defs/native_rgb"
                       },
                       {
                         "type": "null"
@@ -433,17 +331,15 @@
                     ]
                   },
                   "unk": {
-                    "type": "number",
-                    "minimum": -1000000000000.0,
-                    "maximum": 1000000000000.0
+                    "$ref": "#/$defs/native_float"
                   },
                   "signs": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": 536870912
+                    "maximum": 4294967295
                   },
                   "transform": {
-                    "anyOf": [
+                    "oneOf": [
                       {
                         "const": "Initial"
                       },
@@ -464,84 +360,37 @@
                             ],
                             "properties": {
                               "rotate": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": [
-                                  "x",
-                                  "y",
-                                  "z"
-                                ],
-                                "properties": {
-                                  "x": {
-                                    "type": "number",
-                                    "minimum": -1000000000000.0,
-                                    "maximum": 1000000000000.0
-                                  },
-                                  "y": {
-                                    "type": "number",
-                                    "minimum": -1000000000000.0,
-                                    "maximum": 1000000000000.0
-                                  },
-                                  "z": {
-                                    "type": "number",
-                                    "minimum": -1000000000000.0,
-                                    "maximum": 1000000000000.0
-                                  }
-                                }
+                                "$ref": "#/$defs/native_xyz"
                               },
                               "translate": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": [
-                                  "x",
-                                  "y",
-                                  "z"
-                                ],
-                                "properties": {
-                                  "x": {
-                                    "type": "number",
-                                    "minimum": -1000000000000.0,
-                                    "maximum": 1000000000000.0
-                                  },
-                                  "y": {
-                                    "type": "number",
-                                    "minimum": -1000000000000.0,
-                                    "maximum": 1000000000000.0
-                                  },
-                                  "z": {
-                                    "type": "number",
-                                    "minimum": -1000000000000.0,
-                                    "maximum": 1000000000000.0
-                                  }
-                                }
+                                "$ref": "#/$defs/native_xyz"
                               },
                               "scale": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": [
-                                  "x",
-                                  "y",
-                                  "z"
-                                ],
-                                "properties": {
-                                  "x": {
-                                    "type": "number",
-                                    "minimum": -1000000000000.0,
-                                    "maximum": 1000000000000.0
+                                "$ref": "#/$defs/native_xyz"
+                              },
+                              "original": {
+                                "anyOf": [
+                                  {
+                                    "$ref": "#/$defs/native_matrix"
                                   },
-                                  "y": {
-                                    "type": "number",
-                                    "minimum": -1000000000000.0,
-                                    "maximum": 1000000000000.0
-                                  },
-                                  "z": {
-                                    "type": "number",
-                                    "minimum": -1000000000000.0,
-                                    "maximum": 1000000000000.0
+                                  {
+                                    "type": "null"
                                   }
-                                }
+                                ]
                               }
                             }
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "Matrix"
+                        ],
+                        "properties": {
+                          "Matrix": {
+                            "$ref": "#/$defs/native_matrix"
                           }
                         }
                       }
@@ -554,22 +403,22 @@
           "data_ptr": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 536870912
+            "maximum": 4294967295
           },
           "parent_array_ptr": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 536870912
+            "maximum": 4294967295
           },
           "child_array_ptr": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 536870912
+            "maximum": 4294967295
           },
           "index": {
             "type": "integer",
-            "minimum": 0,
-            "maximum": 536870912
+            "minimum": -2147483648,
+            "maximum": 2147483647
           }
         }
       },
@@ -578,12 +427,196 @@
     "models": {
       "type": "array",
       "minItems": 0,
-      "maxItems": 0,
+      "maxItems": 4096,
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": [],
-        "properties": {}
+        "required": [
+          "model_type",
+          "facade_mode",
+          "flags",
+          "parent_count",
+          "vertices",
+          "normals",
+          "morphs",
+          "lights",
+          "polygons",
+          "texture_scroll",
+          "bbox_mid",
+          "bbox_diag",
+          "polygons_ptr",
+          "vertices_ptr",
+          "normals_ptr",
+          "lights_ptr",
+          "morphs_ptr"
+        ],
+        "properties": {
+          "model_type": {
+            "enum": [
+              "Default",
+              "Facade",
+              "Points"
+            ]
+          },
+          "facade_mode": {
+            "enum": [
+              "CylindricalY",
+              "SphericalY",
+              "CylindricalX",
+              "CylindricalZ"
+            ]
+          },
+          "flags": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [],
+            "properties": {
+              "lighting": {
+                "type": "boolean"
+              },
+              "fog": {
+                "type": "boolean"
+              },
+              "texture_registered": {
+                "type": "boolean"
+              },
+              "morph": {
+                "type": "boolean"
+              },
+              "texture_scroll": {
+                "type": "boolean"
+              },
+              "clouds": {
+                "type": "boolean"
+              },
+              "facade_centroid": {
+                "type": "boolean"
+              }
+            }
+          },
+          "parent_count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "vertices": {
+            "anyOf": [
+              {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 1048576,
+                "items": {
+                  "$ref": "#/$defs/native_xyz"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "normals": {
+            "anyOf": [
+              {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 1048576,
+                "items": {
+                  "$ref": "#/$defs/native_xyz"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "morphs": {
+            "anyOf": [
+              {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 1048576,
+                "items": {
+                  "$ref": "#/$defs/native_xyz"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lights": {
+            "anyOf": [
+              {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 0,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [],
+                  "properties": {}
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "polygons": {
+            "anyOf": [
+              {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 1048576,
+                "items": {
+                  "$ref": "#/$defs/native_polygon"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "texture_scroll": {
+            "$ref": "#/$defs/native_uv"
+          },
+          "bbox_mid": {
+            "$ref": "#/$defs/native_xyz"
+          },
+          "bbox_diag": {
+            "$ref": "#/$defs/native_float"
+          },
+          "polygons_ptr": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "vertices_ptr": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "normals_ptr": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "lights_ptr": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "morphs_ptr": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
+          "material_refs_ptr": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          }
+        }
       }
     },
     "controls": {
@@ -621,44 +654,8 @@
       "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
     }
   },
-  "description": "Versioned geometry-free native controller for build_mech_base. Native node order is retained. Consumers must validate unique names, node indices, hierarchy, applicable constructor subtree, controls and emitter membership before use.",
+  "description": "Versioned native controller for build_mech_base, including populated models. Native node order is retained. Consumers must validate model and node references, unique names, hierarchy, applicable constructor subtree, controls and emitter membership before use.",
   "$defs": {
-    "basis": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "forward",
-        "up",
-        "storage",
-        "vectors",
-        "units"
-      ],
-      "properties": {
-        "forward": {
-          "enum": [
-            "+X",
-            "-Z"
-          ]
-        },
-        "up": {
-          "enum": [
-            "+Z",
-            "+Y"
-          ]
-        },
-        "storage": {
-          "const": "row-major"
-        },
-        "vectors": {
-          "const": "column"
-        },
-        "units": {
-          "type": "number",
-          "exclusiveMinimum": 0,
-          "maximum": 1000000000000.0
-        }
-      }
-    },
     "stable_id": {
       "type": "string",
       "minLength": 1,
@@ -673,6 +670,328 @@
         "type": "number",
         "minimum": -1000000000000.0,
         "maximum": 1000000000000.0
+      }
+    },
+    "native_float": {
+      "type": "number",
+      "minimum": -3.4028234663852886e+38,
+      "maximum": 3.4028234663852886e+38
+    },
+    "native_xyz": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y",
+        "z"
+      ],
+      "properties": {
+        "x": {
+          "$ref": "#/$defs/native_float"
+        },
+        "y": {
+          "$ref": "#/$defs/native_float"
+        },
+        "z": {
+          "$ref": "#/$defs/native_float"
+        }
+      }
+    },
+    "native_rgb": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "r",
+        "g",
+        "b"
+      ],
+      "properties": {
+        "r": {
+          "$ref": "#/$defs/native_float"
+        },
+        "g": {
+          "$ref": "#/$defs/native_float"
+        },
+        "b": {
+          "$ref": "#/$defs/native_float"
+        }
+      }
+    },
+    "native_uv": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "u",
+        "v"
+      ],
+      "properties": {
+        "u": {
+          "$ref": "#/$defs/native_float"
+        },
+        "v": {
+          "$ref": "#/$defs/native_float"
+        }
+      }
+    },
+    "native_matrix": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "r00",
+        "r01",
+        "r02",
+        "r10",
+        "r11",
+        "r12",
+        "r20",
+        "r21",
+        "r22",
+        "r30",
+        "r31",
+        "r32"
+      ],
+      "properties": {
+        "r00": {
+          "$ref": "#/$defs/native_float"
+        },
+        "r01": {
+          "$ref": "#/$defs/native_float"
+        },
+        "r02": {
+          "$ref": "#/$defs/native_float"
+        },
+        "r10": {
+          "$ref": "#/$defs/native_float"
+        },
+        "r11": {
+          "$ref": "#/$defs/native_float"
+        },
+        "r12": {
+          "$ref": "#/$defs/native_float"
+        },
+        "r20": {
+          "$ref": "#/$defs/native_float"
+        },
+        "r21": {
+          "$ref": "#/$defs/native_float"
+        },
+        "r22": {
+          "$ref": "#/$defs/native_float"
+        },
+        "r30": {
+          "$ref": "#/$defs/native_float"
+        },
+        "r31": {
+          "$ref": "#/$defs/native_float"
+        },
+        "r32": {
+          "$ref": "#/$defs/native_float"
+        }
+      }
+    },
+    "native_polygon": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "flags",
+        "priority",
+        "zone_set",
+        "vertex_indices",
+        "normal_indices",
+        "vertex_colors",
+        "materials",
+        "vertex_indices_ptr",
+        "normal_indices_ptr",
+        "uvs_ptr",
+        "vertex_colors_ptr",
+        "matl_refs_ptr"
+      ],
+      "properties": {
+        "flags": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [],
+          "properties": {
+            "show_backface": {
+              "type": "boolean"
+            },
+            "unk3": {
+              "type": "boolean"
+            },
+            "tri_strip": {
+              "type": "boolean"
+            },
+            "in_out": {
+              "type": "boolean"
+            }
+          }
+        },
+        "priority": {
+          "type": "integer",
+          "minimum": -50,
+          "maximum": 50
+        },
+        "zone_set": {
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 0,
+              "maxItems": 3,
+              "items": {
+                "type": "integer",
+                "minimum": -1,
+                "maximum": 127
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "vertex_indices": {
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 0,
+              "maxItems": 255,
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4294967295
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "normal_indices": {
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 0,
+              "maxItems": 255,
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4294967295
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "vertex_colors": {
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 0,
+              "maxItems": 255,
+              "items": {
+                "$ref": "#/$defs/native_rgb"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "materials": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "material_index",
+              "uv_coords"
+            ],
+            "properties": {
+              "material_index": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 65535
+              },
+              "uv_coords": {
+                "anyOf": [
+                  {
+                    "type": "array",
+                    "minItems": 0,
+                    "maxItems": 255,
+                    "items": {
+                      "$ref": "#/$defs/native_uv"
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "vertex_indices_ptr": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "normal_indices_ptr": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "uvs_ptr": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "vertex_colors_ptr": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "matl_refs_ptr": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "materials_ptr": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      }
+    },
+    "native_basis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "forward",
+        "up",
+        "storage",
+        "vectors",
+        "units"
+      ],
+      "properties": {
+        "forward": {
+          "const": "-Z"
+        },
+        "up": {
+          "const": "+Y"
+        },
+        "storage": {
+          "const": "row-major"
+        },
+        "vectors": {
+          "const": "column"
+        },
+        "units": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000000000.0
+        }
       }
     }
   }

@@ -92,7 +92,7 @@
         "$ref": "#/$defs/stable_id"
       },
       "additionalProperties": {
-        "$ref": "#/$defs/file"
+        "$ref": "#/$defs/archive_file"
       },
       "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
     },
@@ -115,6 +115,156 @@
         "$ref": "#/$defs/omission"
       },
       "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "game",
+        "build",
+        "edition"
+      ],
+      "properties": {
+        "game": {
+          "enum": [
+            "file",
+            "mw3",
+            "mw4-mercenaries",
+            "mw4-vengeance",
+            "mw4-black-knight",
+            "mw5",
+            "mwo"
+          ]
+        },
+        "build": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "edition": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "containers": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/archive_file"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "indices": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/archive_file"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "members": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "sha256",
+          "bytes",
+          "container",
+          "index"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "#/$defs/relative_path"
+          },
+          "sha256": {
+            "$ref": "#/$defs/sha256"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 536870912
+          },
+          "container": {
+            "$ref": "#/$defs/stable_id"
+          },
+          "index": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/stable_id"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "import_settings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "plain_color",
+        "uv_generation",
+        "settings_sha256"
+      ],
+      "properties": {
+        "plain_color": {
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "uv_generation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/stable_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settings_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
     }
   },
   "$defs": {
@@ -158,7 +308,29 @@
           "exclusiveMinimum": 0,
           "maximum": 1000000000000.0
         }
-      }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "forward": {
+              "const": "+X"
+            },
+            "up": {
+              "const": "+Z"
+            }
+          }
+        },
+        {
+          "properties": {
+            "forward": {
+              "const": "-Z"
+            },
+            "up": {
+              "const": "+Y"
+            }
+          }
+        }
+      ]
     },
     "file": {
       "type": "object",
@@ -303,6 +475,29 @@
           "maxLength": 1024
         }
       }
+    },
+    "archive_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "description": "Hashed source/archive byte length, not a decoded per-LOD allocation; JSON-safe integer bound."
     }
   }
 }

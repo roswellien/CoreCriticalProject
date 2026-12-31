@@ -22,7 +22,7 @@ class DonorBridgeTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
 
-    def run_bridge(self, *arguments, flag=None, script=None, pythonpath=None):
+    def run_bridge(self, *arguments, flag=None, script=None, pythonpath=None, isolated=True):
         environment = dict(os.environ)
         environment.pop(FLAG, None)
         if flag is not None:
@@ -30,7 +30,8 @@ class DonorBridgeTests(unittest.TestCase):
         if pythonpath is not None:
             environment["PYTHONPATH"] = str(pythonpath)
         result = subprocess.run(
-            [sys.executable, "-I", "-B", str(script or TOOLS / "studio_bridge.py"), *arguments],
+            [sys.executable, *(["-I"] if isolated else []), "-B",
+             str(script or TOOLS / "studio_bridge.py"), *arguments],
             env=environment, cwd=self.root, capture_output=True, text=True, timeout=15,
         )
         self.assertEqual(len(result.stdout.splitlines()), 1, result.stdout + result.stderr)
@@ -75,6 +76,17 @@ class DonorBridgeTests(unittest.TestCase):
         arguments[arguments.index("--runtime") + 1] = "relative.exe"
         self.assertIn("absolute", self.run_bridge(*arguments, flag="1")["message"])
 
+    def test_ordinary_machine_paths(self):
+        for request in (r"\\server\share\request.json", r"\\?\C:\request.json"):
+            with self.subTest(request=request):
+                payload = self.run_bridge("donor-import", "--request", request, flag="1")
+                self.assertIn("absolute", payload["message"])
+        for blender in ("relative/blender.exe", r"\\server\share\blender.exe"):
+            with self.subTest(blender=blender):
+                payload = self.run_bridge(*self.arguments("donor-import"), "--blender", blender, flag="1")
+                self.assertIn("--blender", payload["message"])
+                self.assertIn("absolute", payload["message"])
+
     def test_fixed_sibling_loader_ignores_search_path_and_preloaded_names(self):
         copied = self.root / "copied"
         copied.mkdir()
@@ -83,13 +95,17 @@ class DonorBridgeTests(unittest.TestCase):
         fake = self.root / "search"
         fake.mkdir()
         (fake / "studio_bridge_donor.py").write_text("raise RuntimeError('search hijacked')")
-        payload = self.run_bridge(*self.arguments("donor-import"), script=script, pythonpath=fake)
-        self.assertEqual(payload["context"], "bridge")
-        self.assertIn("missing local sibling studio_bridge_donor.py", payload["message"])
+        for isolated in (False, True):
+            payload = self.run_bridge(*self.arguments("donor-import"), script=script,
+                                      pythonpath=fake, isolated=isolated)
+            self.assertEqual(payload["context"], "bridge")
+            self.assertIn("missing local sibling studio_bridge_donor.py", payload["message"])
         shutil.copyfile(TOOLS / "studio_bridge_donor.py", copied / "studio_bridge_donor.py")
-        payload = self.run_bridge(*self.arguments("donor-import"), script=script, pythonpath=fake)
-        self.assertEqual(payload["context"], "donor-import")
-        self.assertIn("disabled", payload["message"])
+        for isolated in (False, True):
+            payload = self.run_bridge(*self.arguments("donor-import"), script=script,
+                                      pythonpath=fake, isolated=isolated)
+            self.assertEqual(payload["context"], "donor-import")
+            self.assertIn("disabled", payload["message"])
 
         # The dispatcher must replace a cached module from a different path as well.
         probe = (

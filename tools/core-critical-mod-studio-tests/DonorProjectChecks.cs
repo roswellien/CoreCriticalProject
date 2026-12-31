@@ -64,12 +64,21 @@ internal static class DonorProjectChecks
             File.WriteAllText(Path.Combine(folder, "studio.json"), studio);
             Expect<InvalidDataException>(() => MechProject.Open(folder));
         }
-        foreach (string json in new[] { "{", "{}", "{\"version\":1,\"lods\":[{},{}]}" })
+        string conflict = Path.Combine(root, "pending-conflict");
+        MechProject.CreatePending(conflict, "newmech");
+        File.WriteAllText(Path.Combine(conflict, "project.json"), "{}");
+        Expect<InvalidDataException>(() => MechProject.Open(conflict));
+        foreach (string json in new[] { "{", "{}", "{\"version\":1,\"lods\":[{},null]}" })
         {
             string folder = Path.Combine(root, "active-file-" + index++);
             MechProject.CreatePending(folder, "newmech");
+            File.WriteAllText(Path.Combine(folder, "studio.json"),
+                "{\"version\":1,\"type\":\"mech\",\"state\":\"active\"}");
             File.WriteAllText(Path.Combine(folder, "project.json"), json);
             Expect<InvalidDataException>(() => MechProject.Open(folder));
+            Expect<InvalidDataException>(() => StudioProject.Detect(folder));
+            using var pinned = ProjectFileAccess.PinDirectory(folder);
+            Expect<InvalidDataException>(() => MechProject.OpenDetected(pinned));
         }
     }
 

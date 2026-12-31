@@ -1,5 +1,6 @@
 """Asset-free checks for source packaging, configured paths and Studio boundaries."""
 
+import copy
 import hashlib
 import http.client
 import http.server
@@ -16,6 +17,8 @@ import threading
 import unittest
 from unittest.mock import patch
 import zipfile
+
+from donor_schema_instances import contract_instances, require_instance
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "games/mw3/mod-tools"))
@@ -375,7 +378,7 @@ class ReleaseToolsTests(unittest.TestCase):
             if node.get("type") == "array":
                 self.assertIn("items", node, path)
                 self.assertIn("maxItems", node, path)
-            if node.get("type") == "number":
+            if node.get("type") in ("number", "integer") and "const" not in node:
                 self.assertTrue("minimum" in node or "exclusiveMinimum" in node, path)
                 self.assertIn("maximum", node, path)
             for key, child in node.items():
@@ -453,6 +456,128 @@ class ReleaseToolsTests(unittest.TestCase):
             for text in invalid:
                 with self.subTest(definition=name, invalid=text):
                     self.assertIsNone(re.search(pattern, text))
+
+    @staticmethod
+    def donor_schema(name):
+        return json.loads((ROOT / f"docs/packs/schemas/{name}-v1.schema.json").read_text())
+
+    def test_donor_schema_instances_accept_positive_and_reject_negative_records(self):
+        instances = contract_instances(ROOT)
+        self.assertEqual(set(instances), set(self.donor_schema_names))
+        for name, instance in instances.items():
+            with self.subTest(schema=name):
+                schema = self.donor_schema(name)
+                require_instance(instance, schema)
+                for invalid in (dict(instance, version=2), dict(instance, unexpected=True),
+                                {key: value for key, value in instance.items() if key != "version"}):
+                    with self.assertRaises(AssertionError):
+                        require_instance(invalid, schema)
+                if "model" in schema.get("$defs", {}):
+                    for model in ("soil", "icon", "INVALID", "../mech"):
+                        with self.assertRaises(AssertionError):
+                            require_instance(model, schema["$defs"]["model"], schema)
+
+    def test_donor_controller_native_nodes_and_populated_models(self):
+        controller = contract_instances(ROOT)["mw3-controller"]
+        schema = self.donor_schema("mw3-controller")
+        self.assertGreater(len(controller["models"]), 0)
+        require_instance(controller, schema)
+        node_contract = schema["properties"]["nodes"]["items"]
+        node = controller["nodes"][0]
+        matrix = {f"r{row}{column}": int(row == column) for row in range(4) for column in range(3)}
+        for transform in ("Initial", {"Matrix": matrix},
+                          {"RotateTranslateScale": dict(rotate={"x": 0, "y": 0, "z": 0},
+                           translate={"x": 0, "y": 0, "z": 0}, scale={"x": 1, "y": 1, "z": 1}, original=matrix)}):
+            candidate = copy.deepcopy(node)
+            candidate.update(name="a" * 35, flags={"can_modify": True, "bbox_model": True},
+                             zone_id=-128, area_partition={"x": -1, "z": 2147483647},
+                             data_ptr=0xDEFA0175, update_flags=4294967295,
+                             parent_array_ptr=4294967295, child_array_ptr=4294967295,
+                             field192=-2147483648, field196=2147483647, field200=-1, field204=-1)
+            candidate["data"]["Object3d"].update(transform=transform, color={"r": 255, "g": 0, "b": 128}, signs=4294967295)
+            require_instance(candidate, node_contract, schema)
+        for changes in ({"flags": {"unknown": True}}, {"flags": {"active": 1}},
+                        {"zone_id": 128}, {"zone_id": -129}, {"parent_indices": [0, 1]},
+                        {"area_partition": 1}, {"data_ptr": 4294967296}, {"data_ptr": -1},
+                        {"field192": -2147483649}, {"name": "a" * 36}):
+            with self.subTest(invalid=changes), self.assertRaises(AssertionError):
+                require_instance(dict(node, **changes), node_contract, schema)
+        model = controller["models"][0]
+        model_contract = schema["properties"]["models"]["items"]
+        require_instance(model, model_contract, schema)
+        for changes in ({"model_type": "Unknown"}, {"parent_count": -1},
+                        {"vertices_ptr": 4294967296}, {"extra": True}):
+            with self.subTest(invalid=changes), self.assertRaises(AssertionError):
+                require_instance(dict(model, **changes), model_contract, schema)
+        polygon_contract = schema["$defs"]["native_polygon"]
+        polygon = model["polygons"][0]
+        for changes in ({"priority": 51}, {"materials": []}, {"zone_set": [128]},
+                        {"flags": {"unknown": True}}, {"vertex_indices": [-1]}):
+            with self.subTest(invalid=changes), self.assertRaises(AssertionError):
+                require_instance(dict(polygon, **changes), polygon_contract, schema)
+
+    def test_donor_inventory_lookup_case(self):
+        schema = self.donor_schema("stock-inventory")
+        evidence = dict(path="effects/ExplodeLarge", sha256="a" * 64, bytes=12, lookup_name="ExplodeLarge")
+        resource = dict(kind="effect", name="explodelarge", source="stock", worlds=["world0"], evidence=[evidence])
+        require_instance(resource, schema["$defs"]["resource"], schema)
+        for invalid in (dict(resource, name="ExplodeLarge"), dict(resource, name="x" * 64),
+                        dict(resource, evidence=[dict(evidence, extra=True)])):
+            with self.assertRaises(AssertionError):
+                require_instance(invalid, schema["$defs"]["resource"], schema)
+
+    def test_donor_archive_sizes(self):
+        instances = contract_instances(ROOT)
+        large = dict(path="Content/Paks/MW5.pak", sha256="a" * 64, bytes=40 * 1024**3)
+        for name, fields in (("donor-provenance", ("inputs", "containers", "indices")),
+                             ("stock-summary", ("stock_inputs", "containers")),
+                             ("stock-inventory", ("stock_inputs",)),
+                             ("prepare-export-report", ("stock_inputs",))):
+            schema = self.donor_schema(name)
+            for field in fields:
+                with self.subTest(schema=name, field=field):
+                    instance = dict(instances[name], **{field: {"archive": large}})
+                    require_instance(instance, schema)
+                    instance[field]["archive"] = dict(large, bytes=9007199254740992)
+                    with self.assertRaises(AssertionError):
+                        require_instance(instance, schema)
+            bounded_file = schema["$defs"]["file"]
+            with self.assertRaises(AssertionError):
+                require_instance(large, bounded_file, schema)
+
+    def test_donor_basis_pairs_and_import_identity_settings(self):
+        instances = contract_instances(ROOT)
+        for name in ("donor-import", "donor-skeleton", "donor-fit-report", "mw3-controller"):
+            schema = self.donor_schema(name)
+            basis = instances[name]["basis"]
+            for forward, up in (("-Z", "+Z"), ("+X", "+Y")):
+                with self.subTest(schema=name, forward=forward, up=up), self.assertRaises(AssertionError):
+                    definition = schema["$defs"].get("native_basis", schema["$defs"].get("basis"))
+                    require_instance(dict(basis, forward=forward, up=up), definition, schema)
+        imported = copy.deepcopy(instances["donor-import"])
+        imported.update(source_kind="mw5", identity=dict(game="mw5", build="fixture-build", edition=None),
+                        containers={"pak": dict(path="Content/Paks/base.pak", sha256="b" * 64, bytes=1024**3)},
+                        indices={}, members={"mesh": dict(path="Mechs/Body", sha256="c" * 64, bytes=12, container="pak", index=None)},
+                        import_settings=dict(plain_color=[0.2, 0.4, 0.6], uv_generation="box", settings_sha256="d" * 64))
+        schema = self.donor_schema("donor-import")
+        require_instance(imported, schema)
+        for changes in ({"settings_sha256": "bad"}, {"plain_color": [0, 0, 2]}, {"extra": True}):
+            invalid = copy.deepcopy(imported)
+            invalid["import_settings"].update(changes)
+            with self.assertRaises(AssertionError):
+                require_instance(invalid, schema)
+        invalid = copy.deepcopy(imported)
+        invalid["identity"]["build"] = ""
+        with self.assertRaises(AssertionError):
+            require_instance(invalid, schema)
+    def test_donor_provenance_member_without_separate_index(self):
+        provenance = contract_instances(ROOT)["donor-provenance"]
+        provenance["members"] = {"mesh": dict(path="Body", sha256="a" * 64, bytes=12,
+                                              container="pak", index=None)}
+        require_instance(provenance, self.donor_schema("donor-provenance"))
+        provenance["members"]["mesh"]["index"] = "invalid:index"
+        with self.assertRaises(AssertionError):
+            require_instance(provenance, self.donor_schema("donor-provenance"))
 
     def test_package_exact_inventory_and_reproducibility(self):
         with tempfile.TemporaryDirectory() as temporary:

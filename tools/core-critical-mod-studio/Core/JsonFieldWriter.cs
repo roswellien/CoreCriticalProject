@@ -190,8 +190,9 @@ internal sealed class JsonFieldWriter
         List<ByteEdit> edits)
     {
         // Track surviving editable nodes by identity, so an insertion before an edited bone
-        // cannot respell the untouched fields of that bone. Exact-value anchors also support
-        // callers that replace a whole array with a clone. Work stays linear in array size.
+        // cannot respell the untouched fields of that bone. Resolve identity anchors first;
+        // a new duplicate must never consume a later original ahead of those anchors.
+        // Exact-value matches within each gap also support whole-array clones.
         var oldIndices = new Dictionary<ValueSpan, int>();
         var equalItems = new Dictionary<string, Queue<int>>(StringComparer.Ordinal);
         for (int i = 0; i < saved.Count; i++)
@@ -202,24 +203,35 @@ internal sealed class JsonFieldWriter
                 equalItems[key] = indices = new Queue<int>();
             indices.Enqueue(i);
         }
-        var matches = new List<(int Old, int Current)>();
+        var anchors = new List<(int Old, int Current)>();
         int previous = -1;
         for (int i = 0; i < current.Count; i++)
         {
-            int old = -1;
             if (current[i] is { } node && editableSpans.TryGetValue(node, out var itemSpan)
-                && oldIndices.TryGetValue(itemSpan, out int originalIndex))
-                old = originalIndex;
-            else if (equalItems.TryGetValue(current[i]?.ToJsonString() ?? "null", out var indices))
+                && oldIndices.TryGetValue(itemSpan, out int originalIndex) && originalIndex > previous)
             {
-                while (indices.Count > 0 && indices.Peek() <= previous) indices.Dequeue();
-                if (indices.Count > 0) old = indices.Dequeue();
+                anchors.Add((originalIndex, i));
+                previous = originalIndex;
             }
-            if (old <= previous) continue;
-            matches.Add((old, i));
-            previous = old;
         }
-        matches.Add((saved.Count, current.Count));
+        anchors.Add((saved.Count, current.Count));
+        var matches = new List<(int Old, int Current)>();
+        previous = -1;
+        int nextCurrent = 0;
+        foreach (var anchor in anchors)
+        {
+            for (int i = nextCurrent; i < anchor.Current; i++)
+            {
+                if (!equalItems.TryGetValue(current[i]?.ToJsonString() ?? "null", out var indices)) continue;
+                while (indices.Count > 0 && indices.Peek() <= previous) indices.Dequeue();
+                if (indices.Count == 0 || indices.Peek() >= anchor.Old) continue;
+                previous = indices.Dequeue();
+                matches.Add((previous, i));
+            }
+            matches.Add(anchor);
+            previous = anchor.Old;
+            nextCurrent = anchor.Current + 1;
+        }
         var survives = new bool[saved.Count];
         var additions = new List<(int BeforeOld, JsonNode?[] Values)>();
         int oldStart = 0, currentStart = 0;
@@ -435,13 +447,13 @@ internal sealed class JsonFieldWriter
             if (bytes[i] == (byte)',')
             {
                 if (commaIndex >= 0)
-                    throw new InvalidDataException("Found multiple commas between object members.");
+                    throw new InvalidDataException("Found multiple commas between JSON items.");
                 commaIndex = i;
             }
         }
 
         if (commaIndex < 0)
-            throw new InvalidDataException("Missing comma between object members.");
+            throw new InvalidDataException("Missing comma between JSON items.");
 
         return commaIndex;
     }

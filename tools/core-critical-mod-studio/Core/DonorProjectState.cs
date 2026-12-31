@@ -14,6 +14,9 @@ internal static class DonorProjectStateReader
 {
     public static DonorProjectState Read(JsonObject studio)
     {
+        if (studio.ContainsKey("version") && (studio["version"] is not JsonValue declaredVersion
+            || !declaredVersion.TryGetValue<int>(out int declaredNumber) || declaredNumber != 1))
+            throw new InvalidDataException("Unsupported studio.json version; expected version 1.");
         if (!studio.ContainsKey("state")) return DonorProjectState.Active;
         if (studio["version"] is not JsonValue version || !version.TryGetValue<int>(out var number)
             || number != 1 || studio["type"] is not JsonValue type

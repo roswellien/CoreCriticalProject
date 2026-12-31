@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace CoreCriticalModStudio.Core;
@@ -59,6 +60,21 @@ public sealed partial class MechProject
         return OpenDetected(target, hooks);
     }
 
+    internal static void ValidatePendingDocuments(ProjectFileAccess.PinnedDirectory folder,
+        ProjectFileAccess.FileAccessHooks? hooks)
+    {
+        foreach (string name in new[] { "fit.json", "loadout.json" })
+        {
+            using var handle = ProjectFileAccess.TryOpenRegularFileForRead(folder, name, name, hooks);
+            if (handle is null) throw new InvalidDataException($"Required project file {name} is missing.");
+            JsonObject model;
+            try { model = JsonFieldWriter.Parse(ProjectFileAccess.ReadAllBytes(handle), name).Model; }
+            catch (JsonException error) { throw new InvalidDataException($"Malformed {name}: {error.Message}", error); }
+            if (name == "fit.json") ValidatePendingFit(model);
+            else DonorLoadout.Validate(model);
+        }
+    }
+
     private static void ValidatePendingFit(JsonObject fit)
     {
         string[] required = ["version", "model", "motion_donor", "target_height", "donor_import",
@@ -79,6 +95,7 @@ public sealed partial class MechProject
             if (fit[field] is null) continue;
             if (fit[field] is not JsonObject reference || reference.Count != 2
                 || reference["path"] is not JsonValue path || !path.TryGetValue<string>(out var name)
+                || name.Length is < 1 or > 1024 || name.Any(character => character < ' ')
                 || name.Contains('\\') || name.Contains(':') || name.StartsWith('/')
                 || name.Split('/').Any(segment => segment is "" or "." or "..")
                 || !IsDigest(reference["sha256"]))
@@ -86,6 +103,18 @@ public sealed partial class MechProject
         }
         if (fit["loadout_sha256"] is not null && !IsDigest(fit["loadout_sha256"]))
             throw new InvalidDataException("fit.json has an invalid loadout digest.");
+        if (fit.ContainsKey("joint_mappings"))
+            DonorLoadout.ValidateMap(fit["joint_mappings"], 4096, node =>
+            {
+                if (!DonorLoadout.IsStableId(node)) throw new InvalidDataException("Invalid mapped joint ID.");
+            });
+        if (fit.ContainsKey("part_assignments"))
+            DonorLoadout.ValidateMap(fit["part_assignments"], 4096, node =>
+            {
+                var part = DonorLoadout.ValidateRecord(node, ["joint", "faces"], []);
+                if (!DonorLoadout.IsStableId(part["joint"])) throw new InvalidDataException("Invalid part joint ID.");
+                DonorLoadout.ValidateIds(part["faces"], 139810);
+            });
     }
 
     private static bool IsIdentifier(JsonNode? node) => node is JsonValue value
@@ -94,9 +123,30 @@ public sealed partial class MechProject
 
     private static bool IsDigest(JsonNode? node) => node is JsonValue value
         && value.TryGetValue<string>(out var digest)
-        && System.Text.RegularExpressions.Regex.IsMatch(digest, "^[0-9a-f]{64}$");
+        && System.Text.RegularExpressions.Regex.IsMatch(digest, @"\A[0-9a-f]{64}\z");
 
     private void SavePending(ProjectFileAccess.PinnedDirectory folder,
+        ProjectFileAccess.FileAccessHooks? hooks)
+    {
+        RequirePendingState(folder, hooks);
+        ValidatePendingFit(Fit!);
+        DonorLoadout.Validate(Loadout!);
+        foreach (var document in documents) document.CheckUnchangedOnDisk(hooks);
+        var prepared = documents.Select(document => (Document: document, Candidate: document.PrepareSave()))
+            .Where(item => item.Candidate is not null).ToArray();
+        // Verify unchanged documents in the same transaction without requesting write access.
+        var writes = documents.Select(document =>
+        {
+            var candidate = prepared.FirstOrDefault(item => item.Document == document).Candidate;
+            return new ProjectFileAccess.DocumentWrite(document.RelativePath,
+                candidate?.Bytes ?? document.Snapshot!.Bytes, document.Snapshot, Write: candidate is not null);
+        }).ToArray();
+        if (prepared.Length > 0) ProjectFileAccess.WritePendingTransaction(folder, writes, hooks);
+        foreach (var item in prepared) item.Document.Accept(item.Candidate!);
+        pendingDirty = false;
+    }
+
+    private void RequirePendingState(ProjectFileAccess.PinnedDirectory folder,
         ProjectFileAccess.FileAccessHooks? hooks)
     {
         using var activeFile = ProjectFileAccess.TryOpenRegularFileForRead(
@@ -105,18 +155,5 @@ public sealed partial class MechProject
             throw new IOException("project.json appeared on disk. Reopen the project before saving.");
         if (DonorProjectStateReader.Read(Studio) != DonorProjectState.Pending)
             throw new InvalidDataException("A pending project cannot activate itself by editing studio.json.");
-        ValidatePendingFit(Fit!);
-        DonorLoadout.Validate(Loadout!);
-        foreach (var document in documents) document.CheckUnchangedOnDisk(hooks);
-        var prepared = documents.Select(document => (Document: document, Candidate: document.PrepareSave()))
-            .Where(item => item.Candidate is not null).ToArray();
-        // Include unchanged pending metadata in the transaction's read set as well: an
-        // external edit after preflight must conflict instead of producing mixed generations.
-        var writes = documents.Select(document => new ProjectFileAccess.DocumentWrite(document.RelativePath,
-                prepared.FirstOrDefault(item => item.Document == document).Candidate?.Bytes
-                    ?? document.Snapshot!.Bytes, document.Snapshot)).ToArray();
-        if (prepared.Length > 0) ProjectFileAccess.WritePendingTransaction(folder, writes, hooks);
-        foreach (var item in prepared) item.Document.Accept(item.Candidate!);
-        pendingDirty = false;
     }
 }

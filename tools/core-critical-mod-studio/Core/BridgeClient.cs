@@ -64,8 +64,8 @@ public sealed class BridgeClient
         bool needsStock, string? blender, CancellationToken cancellation)
     {
         DonorImportFeature.RequireEnabled();
-        if (!Path.IsPathFullyQualified(request))
-            throw new ArgumentException("Donor requests require an absolute file path.", nameof(request));
+        RequireLocalMachinePath(request, nameof(request));
+        if (!string.IsNullOrWhiteSpace(blender)) RequireLocalMachinePath(blender, nameof(blender));
         var arguments = new List<string> { "-I", "-B", bridgePath, operation,
             "--request", Path.GetFullPath(request) };
         if (needsStock)
@@ -77,6 +77,13 @@ public sealed class BridgeClient
         }
         if (!string.IsNullOrWhiteSpace(blender)) arguments.AddRange(["--blender", blender]);
         return SendPackAsync(arguments, BuildTimeout, cancellation);
+    }
+
+    private static void RequireLocalMachinePath(string path, string parameter)
+    {
+        PackLibrary.RequireOrdinaryPath(path);
+        if (!Path.IsPathFullyQualified(path) || Path.GetPathRoot(path)!.StartsWith(@"\\", StringComparison.Ordinal))
+            throw new ArgumentException("Donor machine paths require an absolute local path.", parameter);
     }
 
     public async Task<SourceInspection> InspectAsync(string projectPath, int lod,

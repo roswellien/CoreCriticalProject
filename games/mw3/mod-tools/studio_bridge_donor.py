@@ -46,12 +46,18 @@ def dispatch(arguments: Any) -> dict[str, Any]:
     operation = arguments.command
     if not ENABLED:
         message = "Donor import is disabled in this bridge process."
-    elif not arguments.request.is_absolute():
-        message = "--request must name an absolute JSON file."
+    elif not _absolute_local(arguments.request):
+        message = "--request must name an absolute local JSON file."
     elif operation in ("mw3-read-controller", "prepare-export") and (
-        not arguments.runtime.is_absolute() or not arguments.install.is_absolute()
+        not _absolute_local(arguments.runtime) or not _absolute_local(arguments.install)
     ):
         message = "--runtime and --install must be absolute machine-setting paths."
+    elif getattr(arguments, "blender", None) is not None and not _absolute_local(arguments.blender):
+        message = "--blender must name an absolute local machine-setting path."
     else:
         message = "This donor operation is unavailable in this build. No files were read or written."
     return {"ok": False, "context": operation, "message": message}
+
+
+def _absolute_local(path: Path) -> bool:
+    return path.is_absolute() and not str(path).replace("\\", "/").startswith("//")

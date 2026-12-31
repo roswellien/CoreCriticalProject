@@ -10,12 +10,11 @@ internal static class DonorFeatureChecks
 {
     public static int EnvironmentProbe(string[] arguments)
     {
-        string expected = arguments.Contains("__donor_env_1__") ? "1" : "0";
-        Require(Environment.GetEnvironmentVariable(DonorImportFeature.EnvironmentVariable) == expected,
-            "Production BridgeClient did not override the inherited flag.");
+        string actual = Environment.GetEnvironmentVariable(DonorImportFeature.EnvironmentVariable) ?? "unset";
         string geometry = arguments[Array.IndexOf(arguments, "--geometry-out") + 1];
         Console.WriteLine(new JsonObject { ["ok"] = true, ["lod"] = 0,
-            ["geometry"] = geometry, ["objects"] = new JsonArray() }.ToJsonString());
+            ["geometry"] = geometry, ["objects"] = new JsonArray(new JsonObject {
+                ["name"] = actual, ["material"] = "probe", ["triangles"] = 0 }) }.ToJsonString());
         return 0;
     }
 
@@ -28,6 +27,12 @@ internal static class DonorFeatureChecks
         Require(DonorImportFeature.Enabled == enabled
             && DonorImportFeature.ChildEnvironment[DonorImportFeature.EnvironmentVariable] == expected,
             "Feature resolution changed after process initialization.");
+        var executable = Environment.ProcessPath ?? throw new Exception("Missing check executable.");
+        var processLayout = new ModStudioLayout(Path.GetTempPath(), Path.GetTempPath(), executable, IsInstalled: false);
+        var inspection = await new BridgeClient(processLayout).InspectAsync(Path.GetFullPath("unused-project.json"), 0,
+            Path.GetFullPath("unused-geometry.json"), enabled ? "__donor_env_1__" : "__donor_env_0__");
+        Require(inspection.Objects.Single().Name == expected,
+            "Production BridgeClient did not override the inherited flag.");
         string projectRoot = Path.Combine(Path.GetTempPath(), "DonorChoice-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(projectRoot);
         try
@@ -62,6 +67,13 @@ internal static class DonorFeatureChecks
             resolutions++;
             return new LauncherInputs(new LauncherSettings(), stock, runtime);
         });
+        if (enabled)
+        {
+            Expect<ArgumentException>(() => bridge.ImportDonorAsync(@"\\server\share\request.json"));
+            Expect<IOException>(() => bridge.ImportDonorAsync(@"\\?\C:\request.json"));
+            foreach (string invalid in new[] { "relative/blender.exe", @"\\server\share\blender.exe" })
+                Expect<ArgumentException>(() => bridge.ImportDonorAsync(request, invalid));
+        }
         foreach (var operation in new Func<Task<JsonObject>>[]
         {
             () => bridge.ImportDonorAsync(request), () => bridge.ReadControllerAsync(request),
@@ -108,15 +120,32 @@ internal static class DonorFeatureChecks
             Require(Environment.GetEnvironmentVariable(DonorImportFeature.EnvironmentVariable) == inherited,
                 "Child environment override changed the parent process.");
         }
+        await client.RunAsync(["--donor-window-probe"], timeout: TimeSpan.FromSeconds(30),
+            environment: new Dictionary<string, string?> { [DonorImportFeature.EnvironmentVariable] = "1" });
         try
         {
             Environment.SetEnvironmentVariable(DonorImportFeature.EnvironmentVariable, resolved ? "0" : "1");
             string root = Path.GetTempPath();
             var layout = new ModStudioLayout(root, root, executable, IsInstalled: false);
-            await new BridgeClient(layout).InspectAsync(Path.Combine(root, "unused-project.json"), 0,
+            var inspection = await new BridgeClient(layout).InspectAsync(Path.Combine(root, "unused-project.json"), 0,
                 Path.Combine(root, "unused-geometry.json"), resolved ? "__donor_env_1__" : "__donor_env_0__");
+            Require(inspection.Objects.Single().Name == (resolved ? "1" : "0"),
+                "Production BridgeClient did not override the inherited flag.");
         }
         finally { Environment.SetEnvironmentVariable(DonorImportFeature.EnvironmentVariable, inherited); }
+    }
+
+    public static async Task<int> WindowProbeAsync()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "DonorWindow-" + Guid.NewGuid().ToString("N"));
+        var application = await WpfTestApplication.StartAsync();
+        try
+        {
+            await application.RunAsync("Enabled donor UI", _ => WindowAsync(root), TimeSpan.FromSeconds(25));
+            Console.WriteLine("{\"ok\":true}");
+            return 0;
+        }
+        finally { application.Shutdown(); if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
     }
 
     public static async Task WindowAsync(string root)
@@ -152,7 +181,8 @@ internal static class DonorFeatureChecks
 
             var editor = window.MechEditor;
             editor.Layout = layout;
-            editor.CreateBridge = _ => throw new Exception("Pending project constructed a bridge.");
+            int bridgeCalls = 0;
+            editor.CreateBridge = _ => { bridgeCalls++; throw new Exception("Pending project constructed a bridge."); };
             await editor.UseProjectAsync(empty);
             Require(!editor.ConvertButton.IsEnabled && !editor.ExportButton.IsEnabled
                 && !editor.InstallButton.IsEnabled && !editor.ImportButton.IsEnabled,
@@ -160,10 +190,30 @@ internal static class DonorFeatureChecks
             editor.ModelEditor.Text = "savedpending";
             Require(editor.SaveProject() && MechProject.Open(empty.Folder).Fit!["model"]!.GetValue<string>() == "savedpending",
                 "Pending UI could not save model settings.");
+            void Refused(string operation)
+            {
+                Require(editor.Status.Text.Contains("Confirm a donor fit before converting, exporting or installing")
+                    && bridgeCalls == 0, operation + " did not refuse at the pending guard.");
+            }
+            editor.Status.Text = "not refused";
             editor.ConvertButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            Refused("Convert");
+            editor.Status.Text = "not refused";
             await editor.ExportCurrentAsync();
+            Refused("Export");
             editor.AcceptCheckedExport(new ExportRun("forged", "forged.mw3pack", "forged"));
+            editor.Status.Text = "not refused";
             await editor.InstallCurrentAsync();
+            Refused("Install");
+            editor.Status.Text = "not refused";
+            await editor.InspectSourceAsync(Path.Combine(root, "unused.glb"), 0, true);
+            Refused("Import LOD");
+            var bridge = new BridgeClient("bridge.py", (_, _, _) => throw new Exception("Pending conversion reached bridge."));
+            var conversions = new ConversionRuns(empty, bridge, new ModStudioSettings());
+            try { await conversions.ConvertAsync(); throw new Exception("Pending conversion was admitted."); }
+            catch (InvalidOperationException) { }
+            Expect<InvalidOperationException>(() => new ExportSource(empty, conversions).Stage(root));
             Require(editor.CheckedExport is null && !editor.IsBusy
                 && !Directory.Exists(Path.Combine(empty.Folder, "build")),
                 "Pending command bypassed button admission or wrote build output.");

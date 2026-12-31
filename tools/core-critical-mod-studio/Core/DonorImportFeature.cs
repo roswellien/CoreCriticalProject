@@ -15,7 +15,8 @@ public static class DonorImportFeature
     };
 
     public static IReadOnlyDictionary<string, string?> ChildEnvironment { get; } =
-        new Dictionary<string, string?> { [EnvironmentVariable] = Enabled ? "1" : "0" };
+        new System.Collections.ObjectModel.ReadOnlyDictionary<string, string?>(
+            new Dictionary<string, string?> { [EnvironmentVariable] = Enabled ? "1" : "0" });
 
     public static void RequireEnabled()
     {
