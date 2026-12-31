@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "frontend/core_critical/thor_socket.hpp"
 #include "frontend/sdl/game_health.h"
 #include "frontend/sdl/sdl_fit.h"
 #include "platform/render3d.h"
@@ -148,6 +149,7 @@ struct CoreCriticalAssets {
   bool canopy_drops = false;
   bool effect_lights = false, fixture_lights = false, mech_headlights = false;
   std::string effect_light_catalog, stock_headlights, headlight_bindings;
+  std::optional<cc_mw3_re::thor_socket::Config> thor_socket;
   // Ours (#1262): the frame rate panel over the presented picture, off unless a
   // launcher passes --cc-performance-monitor 1.
   bool performance_monitor_explicit = false, performance_monitor = false;
@@ -167,6 +169,7 @@ struct CoreCriticalAssets {
            enhanced_explosions_catalog.empty() && blast_sheets.empty() && !effect_lights && !fixture_lights &&
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&
+           !thor_socket.has_value() &&
            !render_thread && !pom && pom_quality == 0 && geometry == "legacy" && !geometry_debug_normals &&
            terrain_detail.empty() &&
            !lens_flare_explicit && mech_normals == "light" &&

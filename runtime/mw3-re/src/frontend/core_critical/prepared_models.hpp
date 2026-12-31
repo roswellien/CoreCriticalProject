@@ -7,6 +7,7 @@
 #include "live_hierarchy.hpp"
 #include "prepared_cockpits.hpp"
 #include "prepared_skin_cache.hpp"
+#include "thor_socket.hpp"
 
 #include "renderer/prepared_skinning.hpp"
 
@@ -228,6 +229,8 @@ class PreparedModels {
     std::optional<::platform::prepared::Matrix>
     batch_headlight_socket(const ::platform::ModelDrawContext &context, std::size_t batch_index,
                            std::vector<std::uintptr_t> *ancestry = nullptr) const;
+    std::optional<std::array<float, 3>>
+    thor_muzzle(const ::platform::ModelDrawContext &context) const;
 
   private:
     struct SkinEmission {
@@ -258,6 +261,10 @@ class PreparedModels {
         std::shared_ptr<::mw34::materials::SurfaceMaterialPack> surface_materials;
         std::vector<std::shared_ptr<const ::mw34::materials::HeightBinding>> height_bindings;
     };
+    enum class BatchSocketFailurePolicy {
+        OrdinaryHeadlight,
+        ReadOnly,
+    };
     void disable_pack_model(const Model &, const std::exception &) const;
     static live_hierarchy::Cache::Entry::ModelCheck &
     model_check(live_hierarchy::Cache::Entry &hierarchy, const Model &selected);
@@ -266,6 +273,10 @@ class PreparedModels {
     std::optional<::platform::prepared::Matrix> donor_headlight_socket_impl(
         const ::platform::ModelDrawContext &, const std::string &,
         std::vector<std::uintptr_t> *) const;
+    std::optional<::platform::prepared::Matrix>
+    batch_socket_lookup(const ::platform::ModelDrawContext &context, std::size_t batch_index,
+                        BatchSocketFailurePolicy failure_policy,
+                        std::vector<std::uintptr_t> *ancestry = nullptr) const;
     const Model *model_for_asset(const std::string &source_asset) const;
     ::platform::prepared::Textures named_;
     std::vector<Model> models_;
@@ -278,6 +289,7 @@ class PreparedModels {
     const bool cpu_profile_ = sdlfe::cpu_profile_requested();
     mutable CpuStatistics cpu_statistics_;
     std::shared_ptr<::mw34::materials::SurfaceDecodedBudget> surface_budget_;
+    std::optional<thor_socket::Config> thor_socket_;
 };
 
 } // namespace cc_mw3_re

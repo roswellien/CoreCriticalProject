@@ -26,6 +26,7 @@
 #include "prepared_models.hpp"
 #include "scenery_placeholder.hpp"
 #include "render_worker.hpp"
+#include "thor_shot.hpp"
 
 #include "frontend/sdl/arena_benchmark.h"
 #include "renderer/campaign_sun_settings.hpp"
@@ -719,6 +720,7 @@ public:
       if (auto *renderer = dynamic_cast<FrameRenderer *>(zvid::render3d()))
         renderer->draw_pending_lens_flares();
     };
+    if (assets.thor_socket) thor_shot_observer_.emplace(prepared_);
   }
 
   bool ok() const override { return true; }
@@ -2471,6 +2473,8 @@ public:
     reset_pending_ = true;
     invalidate_blast_sheets_readiness("renderer-reset");
     prepared_.clear_skin_cache();
+    if (thor_shot_observer_)
+      thor_shot_observer_->reset();
     retire_skin_textures();
     release_cockpit_picture_textures();
     ++group_load_epoch_;
@@ -2494,6 +2498,7 @@ public:
   }
 
   ~FrameRenderer() override {
+    thor_shot_observer_.reset();
     frame_trace::ScopedEvent teardown_ev(frame_trace::EventKind::Scope, false,
                                          frame_trace::active_recorder(),
                                          frame_trace::kScopeTerminalTeardown, 0u);
@@ -6032,6 +6037,7 @@ private:
   const bool prepared_cache_enabled_;
   const std::size_t local_staging_budget_;
   PreparedDrawCache prepared_draw_cache_;
+  std::optional<ThorShotObserver> thor_shot_observer_;
 };
 
 } // namespace
