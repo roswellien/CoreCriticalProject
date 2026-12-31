@@ -2334,7 +2334,9 @@ public:
         identity.world_index != current_mission_identity_.world_index ||
         identity.number != current_mission_identity_.number;
     current_mission_identity_ = identity;
-    configure_lens_flare_mission(!id.empty() && lighting_id == id, resolved);
+    // Only an arena's borrowed time of day goes without sun glare. Daytime Lighting
+    // (#1287) also borrows a profile, but its sun belongs to the loaded mission.
+    configure_lens_flare_mission(!id.empty() && arena_lighting.empty(), resolved);
     if (id != current_mission_id_ || identity_changed) {
       streamed_height_cache_.reset();
       streamed_height_cell_.reset();
