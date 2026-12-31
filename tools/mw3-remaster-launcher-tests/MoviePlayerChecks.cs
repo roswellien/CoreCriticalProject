@@ -49,7 +49,6 @@ static class MoviePlayerChecks
                 CheckFailure(new CountingPlayer(), missing, "could not open");
                 CheckLateFailureIsDropped(broken, missing);
             }
-            else Console.WriteLine("Movie player: no Media Foundation here, so its own errors were not checked.");
         }
         finally { Directory.Delete(folder, recursive: true); }
         Console.WriteLine("Movie player failure checks passed.");
@@ -61,7 +60,9 @@ static class MoviePlayerChecks
         WithWindow(new CountingPlayer(), reported =>
         {
             WaitUntil(() => reported.Count > 0);
-            starts = reported.Count > 0 && !reported[0].Contains(EngineDidNotStart);
+            if (reported.Count == 0) throw new Exception("A movie that can't be played was not reported.");
+            starts = !reported[0].Contains(EngineDidNotStart);
+            if (!starts) Console.WriteLine("SKIPPED the movie engine's own errors: " + reported[0]);
         }, movie);
         return starts;
     }
@@ -82,14 +83,29 @@ static class MoviePlayerChecks
     // second one's may be told.
     private static void CheckLateFailureIsDropped(string first, string second)
     {
-        var player = new CountingPlayer();
-        WithWindow(player, reported =>
+        using var firstErrorQueued = new ManualResetEventSlim();
+        var uiThread = Environment.CurrentManagedThreadId;
+        DispatcherHookEventHandler noteEngineCall = (_, _) =>
         {
-            Thread.Sleep(1000); // the UI thread is kept busy while the first error arrives
-            player.Open(second);
-            WaitUntil(() => reported.Count > 0);
-            CheckText(reported, 1, second, "could not open");
-        }, first);
+            if (Environment.CurrentManagedThreadId != uiThread) firstErrorQueued.Set();
+        };
+        var hooks = Dispatcher.CurrentDispatcher.Hooks;
+        hooks.OperationPosted += noteEngineCall;
+        try
+        {
+            var player = new CountingPlayer();
+            WithWindow(player, reported =>
+            {
+                // Waits without running the window's messages, so the error stays queued.
+                if (!firstErrorQueued.Wait(TimeSpan.FromSeconds(20)))
+                    throw new Exception("The engine reported nothing for a broken movie.");
+                if (reported.Count > 0) throw new Exception("The first error was told too early for this check.");
+                player.Open(second);
+                WaitUntil(() => reported.Count > 0);
+                CheckText(reported, 1, second, "could not open");
+            }, first);
+        }
+        finally { hooks.OperationPosted -= noteEngineCall; }
     }
 
     private static void WithWindow(MoviePlayer player, Action<List<string>> check, string movie)

@@ -27,20 +27,20 @@ public class MoviePlayer : HwndHost
     private nint window;
     private string? movie;
     // Each opened movie gets an engine of its own, so an error that arrives late still belongs to
-    // the movie it came from. These events also tell the current engine from an earlier one.
+    // the movie it came from.
     private IMFMediaEngineEx? engine;
-    private EngineEvents? events;
+    private int openCount; // tells the current movie's errors from an earlier one's
     private bool mediaFoundationStarted;
-    private bool failed; // the current movie; its engine is of no more use
+    private bool failed; // the current movie; its engine has been stopped
 
     /// <summary>Loads the movie and starts playing it, now or once the window is up.</summary>
     public void Open(string path)
     {
         movie = path;
         failed = false;
+        openCount++;
         if (window == 0) return;
         StopEngine();
-        events = new EngineEvents(this);
         try
         {
             StartEngine(window);
@@ -50,7 +50,7 @@ public class MoviePlayer : HwndHost
         // stop the window, so all are caught and told to the user.
         catch (Exception error)
         {
-            ReportLater(EngineStartFailureText(path, error.Message));
+            Fail(EngineStartFailureText(path, error.Message));
             return;
         }
         Run(() => engine?.SetSource(path));
@@ -97,8 +97,8 @@ public class MoviePlayer : HwndHost
         // Windows' errors for a file or folder not found, no access, and a file in use or locked.
         var fileCannotBeRead = result is 0x80070002 or 0x80070003 or 0x80070005 or 0x80070020 or 0x80070021;
         if (fileCannotBeRead)
-            return "Windows could not open this movie's file. It may be missing or in use by another " +
-                "program.\n\n" + path + "\n\nDetails: " + details;
+            return "Windows could not open this movie's file. It may be missing, in use by another " +
+                "program, or blocked by its permissions.\n\n" + path + "\n\nDetails: " + details;
         return "Windows could not play this movie. The file may be damaged, or this copy of Windows " +
             "may lack H.264 and AAC support, as stripped-down copies and Windows N do. On Windows N, " +
             "add the Media Feature Pack in Windows' optional features.\n\n" +
@@ -120,6 +120,7 @@ public class MoviePlayer : HwndHost
     protected override void DestroyWindowCore(HandleRef built)
     {
         window = 0;
+        openCount++; // nobody is left to tell of an error still on its way
         StopEngine();
         DestroyWindow(built.Handle);
     }
@@ -139,7 +140,7 @@ public class MoviePlayer : HwndHost
         MFStartup(MediaFoundationVersion, StartupLite);
         mediaFoundationStarted = true;
         MFCreateAttributes(out var attributes, 2);
-        attributes.SetUnknown(CallbackAttribute, events!);
+        attributes.SetUnknown(CallbackAttribute, new EngineEvents(this));
         attributes.SetUINT64(PlaybackWindowAttribute, (ulong)target);
         var factoryType = Type.GetTypeFromCLSID(MediaEngineFactoryClass, throwOnError: true)!;
         var factory = (IMFMediaEngineClassFactory)Activator.CreateInstance(factoryType)!;
@@ -156,33 +157,36 @@ public class MoviePlayer : HwndHost
             Marshal.FinalReleaseComObject(engine);
             engine = null;
         }
-        events = null;
         if (mediaFoundationStarted) MFShutdown();
         mediaFoundationStarted = false;
     }
 
-    // Later, so a failure found while the window is being built is shown once it is up.
-    private void ReportLater(string message)
+    private void EngineFailed(int failedOpen, string message)
     {
-        var failedEngine = events;
-        Dispatcher.BeginInvoke(() => Report(failedEngine, message));
+        var alreadyTold = failed;
+        if (failedOpen == openCount && !alreadyTold) Fail(message);
     }
 
-    private void Report(EngineEvents? failedEngine, string message)
+    // Stops the current movie and tells the user why.
+    private void Fail(string message)
     {
-        // Nobody to tell once the window closed, and no news once another movie was opened.
-        if (failedEngine == null || failedEngine != events) return;
         failed = true;
-        Failed?.Invoke(message);
+        StopEngine();
+        // Later, so a failure found while the window is being built is shown once it is up.
+        var failedOpen = openCount;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (failedOpen == openCount) Failed?.Invoke(message);
+        });
     }
 
     private void Run(Action action)
     {
-        if (engine == null || movie == null || failed) return;
+        if (engine == null || movie == null) return;
         try { action(); }
         catch (Exception error)
         {
-            ReportLater(MovieFailureText(movie, 0, (uint)error.HResult));
+            Fail(MovieFailureText(movie, 0, (uint)error.HResult));
         }
     }
 
@@ -191,11 +195,13 @@ public class MoviePlayer : HwndHost
     private sealed class EngineEvents(MoviePlayer player) : IMFMediaEngineNotify
     {
         private readonly string movie = player.movie!;
+        private readonly int open = player.openCount;
 
         public void EventNotify(uint kind, nint code, uint result)
         {
             if (kind != ErrorEvent) return;
-            player.Dispatcher.BeginInvoke(() => player.Report(this, MovieFailureText(movie, code, result)));
+            player.Dispatcher.BeginInvoke(
+                () => player.EngineFailed(open, MovieFailureText(movie, code, result)));
         }
     }
 
