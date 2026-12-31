@@ -202,6 +202,15 @@ void EngineSound::release() {
   if (entry) entry->release();
 }
 
+// Mech3.exe 1.2 @ 0x004adb40 only clears the pointer.
+// FIX (bug): the voice was left claimed at the wreck, and the wreck no longer has the
+// entry the per-frame release needs, so the engine kept running there. Only this
+// vehicle's own claim is released: another one may be playing the shared voice.
+void EngineSound::drop() {
+  if (entry && entry->owner == this) entry->release();
+  entry = nullptr;
+}
+
 // Mech3.exe 1.2 @ 0x004adce0
 int32_t EngineSound::play(const float* pos, const float* vel, uint8_t doppler) {
   return entry ? entry->claim(this, pos, vel, doppler) : -1;
@@ -426,7 +435,7 @@ float vehicle_turn_share(const BasicVehicle& v, float a, float b) {
 // Mech3.exe 1.2 @ 0x004ac650.
 void vehicle_destroy(BasicVehicle& v) {
   VehBasicHooks& h = *g_hooks;
-  if (v.engine.entry) v.engine.entry = nullptr;  // 0x004adb40
+  v.engine.drop();
   if (v.controls) h.controls_delete(v.controls);
   const Handle node = v.node;
   v.controls = nullptr;
@@ -535,7 +544,7 @@ int32_t vehicle_damage(BasicVehicle& v, Handle weapon, uint32_t unused, float am
   if (h.controls_destroyed(c)) {
     v.active = false;
     zcls::fixture_vehicle_state(static_cast<zcls::Node*>(v.node), false);
-    v.engine.entry = nullptr;  // 0x004adb40
+    v.engine.drop();
     return 0;
   }
   const uint32_t flags = weapon ? h.weapon_flags(weapon) : 0;
@@ -599,7 +608,7 @@ void vehicle_die(BasicVehicle& v) {
   VehicleControls& c = *v.controls;
   v.active = false;
   zcls::fixture_vehicle_state(static_cast<zcls::Node*>(v.node), false);
-  v.engine.entry = nullptr;  // 0x004adb40
+  v.engine.drop();
   c.health = 0.0f;
   c.state = 4;
   h.controls_died(c);
