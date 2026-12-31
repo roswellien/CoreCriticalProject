@@ -575,10 +575,9 @@ TTF_Font* SdlTwodHost::open_ttf(Font& f) {
 }
 
 Handle SdlTwodHost::GetStockObject(int32_t which) {
-  static Handle stock = 0;
   if (which != 10 && which != 13 && which != 17) return 0;  // OEM_FIXED, SYSTEM, DEFAULT_GUI fonts
-  if (!stock) stock = CreateFontA(12, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 1, 0, "Lucida Console");
-  return stock;
+  if (!stock_font_) stock_font_ = CreateFontA(12, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 1, 0, "Lucida Console");
+  return stock_font_;
 }
 
 Handle SdlTwodHost::CreateFontA(int32_t height, int32_t, int32_t, int32_t, int32_t weight, uint32_t italic, uint32_t,

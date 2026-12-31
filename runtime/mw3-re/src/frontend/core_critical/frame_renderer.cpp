@@ -2446,6 +2446,20 @@ public:
       return std::nullopt;
     return shown.ground_albedo;
   }
+  void select_prepared_assets(const sdlfe::CoreCriticalAssets &assets) override {
+    drain();
+    // The ended session's scene, skins and poses refer to the models about to change.
+    reset_scene_resources();
+    const auto selected = sanitize_prepared_assets(assets);
+    prepared_.select(selected, assets.materials);
+    // The models kept aside use part of the picture memory allowed, so one can be left out that would
+    // have fitted in a new process.
+    if (!prepared_.holds_all(selected))
+      throw std::runtime_error("not every prepared model could be loaded beside the earlier ones");
+    // A renderer made without models has no pipelines for them, and cannot get them later.
+    if (renderer_ && !prepared_.empty() && !renderer_->gpu_models())
+      throw std::runtime_error("this renderer was started without prepared models");
+  }
   void reset_scene_resources() override {
     forget_hud();
     // Clear pending preload before the empty mission callback so scene teardown

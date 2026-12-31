@@ -1421,6 +1421,48 @@ static void check_pack_visuals(const std::string &rework_case = "") {
     require(bare_model.loaded_assets().lods == 1,
             "A pack without optional normals stopped normal-lighting startup");
 
+    // #1315: the mods change inside one process. The renderer finds its GPU copies by address,
+    // so a model must keep its addresses while it is not selected, and must not be read again.
+    {
+        sdlfe::CoreCriticalAssets nothing_selected;
+        cc_mw3_re::PreparedModels switched(per_lod, per_lod.materials);
+        const std::vector<std::string> both_assets{"mech_authored.flt", "mech_authored_1.flt"};
+        const auto before = switched.resources_for_assets(both_assets);
+        require(before.matched_source_assets == 2 && !before.rigid_batches.empty() &&
+                    !before.textures.empty(),
+                "Mod switch fixture has no prepared resources");
+        std::vector<std::size_t> reads;
+        for (const auto &binding : per_lod.models)
+            reads.push_back(binding.pack_source->files->payload_reads);
+
+        switched.select(nothing_selected, {});
+        require(switched.empty() && !switched.has_binding(context) &&
+                    switched.resources_for_assets(both_assets).matched_source_assets == 0,
+                "A model stayed active after its mod was taken out");
+
+        // Back again with another model in front, so the order and the count differ too.
+        auto more = hyphen_options;
+        more.models.insert(more.models.end(), per_lod.models.begin(), per_lod.models.end());
+        more.normals.insert(more.normals.end(), per_lod.normals.begin(), per_lod.normals.end());
+        switched.select(more, per_lod.materials);
+        const auto after = switched.resources_for_assets(both_assets);
+        require(switched.loaded_assets().lods == 3 && after.rigid_batches == before.rigid_batches &&
+                    after.textures == before.textures && after.normals == before.normals,
+                "A model selected again changed its addresses");
+        for (std::size_t index = 0; index < reads.size(); ++index)
+            require(per_lod.models[index].pack_source->files->payload_reads == reads[index],
+                    "A model selected again was read from its files again");
+
+        // The same names from another pack are other files.
+        sdlfe::CoreCriticalAssets other_pack;
+        register_selected_pack_visuals(directory.string(), {"second"}, {}, other_pack, log);
+        switched.select(other_pack, other_pack.materials);
+        const auto replaced = switched.resources_for_assets({"mech_authored.flt"});
+        require(switched.loaded_assets().lods == 1 && replaced.textures != before.textures,
+                "Another pack's model reused the first pack's files");
+        std::puts("ok pack_visuals_selected_again_after_mod_switch");
+    }
+
     model["needs_gameplay"] = true;
     write_pack("gated", Json::array({model}));
     sdlfe::CoreCriticalAssets gated;

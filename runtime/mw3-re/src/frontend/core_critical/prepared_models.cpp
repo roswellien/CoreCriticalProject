@@ -285,9 +285,6 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         auto input = open(options.textures);
         named_ = platform::prepared::read_textures(input);
     }
-    std::set<std::string> selected;
-    std::map<std::pair<std::string, std::string>, std::string> normals;
-    std::map<std::pair<std::string, std::string>, std::string> surface_materials;
     surface_budget_ = options.environment && options.environment->surface_budget
                           ? options.environment->surface_budget
                           : std::make_shared<mw34::materials::SurfaceDecodedBudget>();
@@ -298,6 +295,21 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
                                     target.pack->decoded_reservation->budget() != surface_budget_))
                     throw std::runtime_error("Foreign decoded target ownership domain");
     }
+    select(options, materials);
+}
+
+void PreparedModels::select(const sdlfe::CoreCriticalAssets &options,
+                            const std::vector<PreparedMaterialBinding> &materials) {
+    // Cached skins are found by their pack admission's address, which the kept models give up.
+    clear_skin_cache();
+    hierarchies_->clear();
+    std::move(models_.begin(), models_.end(), std::back_inserter(unselected_));
+    models_.clear();
+    // Growing would copy the models already chosen, and so change their addresses.
+    models_.reserve(options.models.size());
+    std::set<std::string> selected;
+    std::map<std::pair<std::string, std::string>, std::string> normals;
+    std::map<std::pair<std::string, std::string>, std::string> surface_materials;
     for (const auto &binding : materials)
         if (!surface_materials.emplace(std::make_pair(binding.chassis, binding.lod), binding.path)
                  .second)
@@ -383,6 +395,35 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         if (!selected.insert(model.source_asset).second)
             throw std::runtime_error("Duplicate prepared model selection");
         const auto mat = surface_materials.find({binding.chassis, binding.lod});
+        const auto normal = normals.find({binding.chassis, binding.lod});
+        model.files =
+            prepared_files({binding.mesh, binding.textures,
+                            normal == normals.end() ? std::string{} : normal->second,
+                            mat == surface_materials.end() ? std::string{} : mat->second,
+                            source && source->emission ? *source->emission : std::string{}},
+                           source);
+        const auto kept =
+            std::find_if(unselected_.begin(), unselected_.end(), [&](const Model &candidate) {
+                return candidate.source_asset == model.source_asset &&
+                       candidate.files == model.files;
+            });
+        if (kept != unselected_.end()) {
+            // The skins come from this selection's catalog; everything read from files stays.
+            model.mesh_sha256 = std::move(kept->mesh_sha256);
+            model.mesh = std::move(kept->mesh);
+            model.textures = std::move(kept->textures);
+            model.normals = std::move(kept->normals);
+            model.emissions = std::move(kept->emissions);
+            model.surface_materials = std::move(kept->surface_materials);
+            model.height_bindings = std::move(kept->height_bindings);
+            unselected_.erase(kept);
+            if (normal != normals.end())
+                normals.erase(normal);
+            if (mat != surface_materials.end())
+                surface_materials.erase(mat);
+            models_.push_back(std::move(model));
+            return;
+        }
         if (options.mech_headlights || mat != surface_materials.end())
             model.mesh_sha256 = hash_payload(binding.mesh, source != nullptr);
         const auto &source_sha = model.mesh_sha256;
@@ -407,7 +448,6 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
                                                                         *model.textures))
                 model.emissions.emplace(record.batch, std::move(record));
         }
-        const auto normal = normals.find({binding.chassis, binding.lod});
         if (normal != normals.end()) {
             const bool from_pack = source && source->normals && *source->normals == normal->second;
             const FileKey file{from_pack ? active_files.get() : nullptr, normal->second};
@@ -491,7 +531,7 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         throw std::runtime_error("A prepared surface-material selection has no matching model/LOD");
     if (!normals.empty())
         throw std::runtime_error("A prepared normal-map selection has no matching model/LOD");
-    cockpits_ = PreparedCockpits(options.cockpits, surface_budget_);
+    cockpits_.select(options.cockpits, surface_budget_);
     // Cockpits come only from packs (there is no --cc-cockpit), so a pack with
     // only a cockpit counts as pack visuals for the lighting checks.
     const bool has_pack_visuals = has_pack_models || !options.cockpits.empty();
@@ -513,6 +553,10 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         if (!has_explicit_models && options.normals.empty())
             MW3_LOG(I, "Pack visuals: no model normal maps; default uses model vertex normals\n");
     }
+}
+
+bool PreparedModels::holds_all(const sdlfe::CoreCriticalAssets &options) const {
+    return models_.size() == options.models.size() && cockpits_.size() == options.cockpits.size();
 }
 
 const platform::prepared::Image *PreparedModels::named_texture(const char *name) const {

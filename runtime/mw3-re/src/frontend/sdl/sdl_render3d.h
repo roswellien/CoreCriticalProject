@@ -196,6 +196,11 @@ class FrameRenderer : public platform::Render3D {
     if (source) throw std::invalid_argument("renderer: editor attachment unsupported");
   }
   virtual void detach_editor() { attach_editor(nullptr); }
+  // Ours (#1315): the mech models and cockpits the next game session draws, when the mods change
+  // without closing the program. Only between sessions, with no scene open. Throws when they
+  // cannot be used; the program must then start again instead. A renderer without prepared
+  // models has nothing to change.
+  virtual void select_prepared_assets(const CoreCriticalAssets&) {}
   // Frontend canvases can be presented before a mission has a world camera.
   // Backends without world-light snapshots retain their existing scene behavior.
   virtual void begin_canvas_scene() { begin_scene(); }

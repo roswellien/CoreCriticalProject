@@ -177,7 +177,10 @@ class SdlTwodHost : public ztwod::Host {
   mech3::GameEngine* engine_;
   SdlInput* input_;
   platform::Window* window_;
-  Handle next_ = 0x00300000;
+  // Never used twice in a process: a text of an earlier session (mw3_main.cpp, switch_mods) can still hold a handle
+  // of its own host, and must not reach another font of this one.
+  static inline Handle next_ = 0x00300000;
+  Handle stock_font_ = 0;  // GetStockObject's
   std::map<Handle, Font> fonts_;
   std::map<Handle, Dc> dcs_;
   std::map<std::string, Handle> named_by_name_;
