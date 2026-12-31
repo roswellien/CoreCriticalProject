@@ -9,7 +9,7 @@ namespace MW3RemasterLauncher;
 /// WPF's own MediaElement needs the old Windows Media Player, which some Windows installs
 /// don't have (#1304). The picture is drawn into a child window, fitted with black bars.
 /// </summary>
-public sealed class MoviePlayer : HwndHost
+public class MoviePlayer : HwndHost
 {
     /// <summary>Raised on the UI thread with text for the user when a movie can't be played.</summary>
     public event Action<string>? Failed;
@@ -29,31 +29,67 @@ public sealed class MoviePlayer : HwndHost
     private bool mediaFoundationStarted;
     private string? movie;
     private string? startFailure;
+    private bool failed; // the current movie: the engine won't play it until it is loaded again
 
     /// <summary>Loads the movie and starts playing it, now or once the window is up.</summary>
     public void Open(string path)
     {
         movie = path;
-        if (startFailure != null) ReportLater(path, startFailure);
+        failed = false;
+        if (startFailure != null) Report(path, NoVideoSupportText(path, startFailure));
         else if (engine != null) Run(() => engine.SetSource(path));
     }
 
-    public void Play() => Run(() => engine?.Play());
+    public void Play()
+    {
+        if (!ReloadedAfterFailure()) Run(() => engine?.Play());
+    }
 
     public void Pause() => Run(() => engine?.Pause());
 
-    public void Restart() => Run(() =>
+    public void Restart()
     {
-        engine?.SetCurrentTime(0);
-        engine?.Play();
-    });
+        if (ReloadedAfterFailure()) return;
+        Run(() =>
+        {
+            engine?.SetCurrentTime(0);
+            engine?.Play();
+        });
+    }
 
-    /// <summary>What to tell the user when <paramref name="path"/> can't be played.</summary>
-    public static string FailureText(string path, string details) =>
-        "Windows could not play this movie.\n\n" +
-        "Its built-in video support (H.264 and AAC) may be missing. Stripped-down copies of Windows " +
-        "and Windows N leave it out. On Windows N, add the Media Feature Pack in Windows' optional features.\n\n" +
-        "The movie is an MP4 file, so another video player may also play it:\n" + path + "\n\nDetails: " + details;
+    // Lets the user try again, for example once a file in use is free.
+    private bool ReloadedAfterFailure()
+    {
+        if (!failed || movie == null) return false;
+        Open(movie);
+        return true;
+    }
+
+    /// <summary>For the user: this Windows has no video support at all.</summary>
+    private static string NoVideoSupportText(string path, string details) =>
+        "This copy of Windows can't play movies: its built-in video support (Media Foundation) " +
+        "is missing or damaged. Stripped-down copies of Windows and Windows N leave it out. " +
+        "On Windows N, add the Media Feature Pack in Windows' optional features.\n\n" +
+        OtherPlayerText(path, details);
+
+    /// <summary>For the user: Windows tried this movie and reported <paramref name="result"/>.</summary>
+    private static string MovieFailureText(string path, nint code, uint result)
+    {
+        var details = $"media error {code}, 0x{result:X8}";
+        // 0x8007xxxx are Windows' ordinary file errors: missing, in use, no access.
+        var fileCannotBeRead = result >> 16 == 0x8007;
+        if (fileCannotBeRead)
+            return "Windows could not open this movie's file. It may be missing or in use by another " +
+                "program.\n\n" + path + "\n\nDetails: " + details;
+        return "Windows could not play this movie. The file may be damaged, or this copy of Windows " +
+            "may lack H.264 and AAC support, as stripped-down copies and Windows N do. On Windows N, " +
+            "add the Media Feature Pack in Windows' optional features.\n\n" +
+            OtherPlayerText(path, details);
+    }
+
+    private static string OtherPlayerText(string path, string details) =>
+        "The movie is an MP4 file, so another video player may play it:\n" + path +
+        "\n\nDetails: " + details;
 
     protected override HandleRef BuildWindowCore(HandleRef parent)
     {
@@ -63,9 +99,10 @@ public sealed class MoviePlayer : HwndHost
         {
             StartEngine(window);
         }
-        // A Windows without Media Foundation has no mfplat.dll, or not its media engine.
-        catch (Exception error) when (error is DllNotFoundException or EntryPointNotFoundException or
-            COMException or InvalidCastException)
+        // A Windows without Media Foundation fails in many ways, each its own exception type: no
+        // mfplat.dll, "not implemented" (Windows N), a class whose file is gone. None of them may
+        // stop the window, so all are caught and told to the user.
+        catch (Exception error)
         {
             StopEngine();
             startFailure = error.Message;
@@ -89,7 +126,8 @@ public sealed class MoviePlayer : HwndHost
         _ = engine.UpdateVideoStream(0, area, 0);
     }
 
-    private void StartEngine(nint window)
+    /// <summary>Creates the engine that draws into <paramref name="window"/>; throws when Windows can't.</summary>
+    protected virtual void StartEngine(nint window)
     {
         MFStartup(MediaFoundationVersion, StartupLite);
         mediaFoundationStarted = true;
@@ -97,7 +135,9 @@ public sealed class MoviePlayer : HwndHost
         // The engine reports from its own threads; the player belongs to the UI thread.
         events = new EngineEvents((kind, code, result) =>
         {
-            if (kind == ErrorEvent) Dispatcher.BeginInvoke(() => ReportEngineError(code, result));
+            if (kind != ErrorEvent) return;
+            var failedMovie = movie;
+            Dispatcher.BeginInvoke(() => ReportEngineError(failedMovie, code, result));
         });
         attributes.SetUnknown(CallbackAttribute, events);
         attributes.SetUINT64(PlaybackWindowAttribute, (ulong)window);
@@ -121,21 +161,27 @@ public sealed class MoviePlayer : HwndHost
         mediaFoundationStarted = false;
     }
 
-    private void ReportEngineError(nint code, uint result)
+    private void ReportEngineError(string? failedMovie, nint code, uint result)
     {
-        // An error still queued when the window closed has nobody to tell.
-        if (engine == null || movie == null) return;
-        Failed?.Invoke(FailureText(movie, $"media error {code}, 0x{result:X8}"));
+        // Nobody to tell once the window closed, and no news once another movie was chosen.
+        if (engine == null || failedMovie == null || failedMovie != movie) return;
+        Report(failedMovie, MovieFailureText(failedMovie, code, result));
     }
 
-    // Later, so a failure found while the window is being built is shown once it is up.
-    private void ReportLater(string path, string details) =>
-        Dispatcher.BeginInvoke(() => Failed?.Invoke(FailureText(path, details)));
+    // Shown later, so a failure found while the window is being built comes once it is up.
+    private void Report(string path, string message)
+    {
+        failed = path == movie;
+        Dispatcher.BeginInvoke(() => Failed?.Invoke(message));
+    }
 
     private void Run(Action action)
     {
         try { action(); }
-        catch (COMException error) { ReportLater(movie ?? "", error.Message); }
+        catch (Exception error) when (movie != null)
+        {
+            Report(movie, MovieFailureText(movie, 0, (uint)error.HResult));
+        }
     }
 
     private sealed class EngineEvents(Action<uint, nint, uint> received) : IMFMediaEngineNotify
