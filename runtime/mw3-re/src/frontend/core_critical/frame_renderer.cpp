@@ -33,6 +33,7 @@
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/flame_brightness.hpp"
+#include "renderer/night_visibility.hpp"
 #include "renderer/lens_flare.hpp"
 #include "renderer/missile_exhaust.hpp"
 #include "renderer/blast_tracker.hpp"
@@ -2241,8 +2242,8 @@ public:
     // chosen time of day. Only the lighting uses the borrowed id: the mission
     // identity (terrain materials, effect lights) stays the arena map's own.
     const std::string &arena_lighting = ::platform::arena_lighting_mission();
-    const std::string lighting_id =
-        arena_lighting.empty() ? id : arena_lighting;
+    const std::string lighting_id = mw34::campaign::lighting_mission_id(
+        id, arena_lighting, bridge_config_.daytime_lighting);
     mw34::campaign::ResolvedMissionLighting resolved{};
     if (!lighting_id.empty())
       resolved = mw34::campaign::resolve_mission_lighting(lighting_id);
@@ -2251,6 +2252,9 @@ public:
         environment_.get(), lighting_id);
     const bool profile_active =
         campaign_enabled_ && resolved.has_profile && resolved.environment;
+    if (bridge_config_.daytime_lighting && arena_lighting.empty() &&
+        profile_active && resolved.policy.inside)
+      mw34::campaign::apply_daytime_interior(lighting_);
     // Ours (#997): every mission starts dry, with no water on the glass.
     world_wetness_ = 0.0f;
     world_puddles_ = 0.0f;
@@ -2262,8 +2266,15 @@ public:
     // Ours (#997): the campaign table's rain for an outdoor mission. The world
     // rain's own switch is the opt-in; Settings::weather_enabled is not used
     // here, because this runtime's base settings always leave it off.
-    campaign_rain_intensity_ =
-        profile_active && !resolved.environment->is_interior ? resolved.environment->rain_intensity : 0.0f;
+    // Daytime Lighting (#1287) replaces only the light, so the rain stays the
+    // loaded mission's own. An arena match keeps its borrowed mission's rain.
+    const auto rain_source = arena_lighting.empty()
+                                 ? mw34::campaign::resolve_mission_lighting(id)
+                                 : resolved;
+    campaign_rain_intensity_ = profile_active && rain_source.environment &&
+                                       !rain_source.environment->is_interior
+                                   ? rain_source.environment->rain_intensity
+                                   : 0.0f;
     const bool sun_test_applied = mw34::sun::apply_test_override(
         lighting_, sun_test_, lighting_id, profile_active);
     lighting_.hemisphere = mw34::sun::hemisphere_mission_requested(
@@ -2323,7 +2334,9 @@ public:
         identity.world_index != current_mission_identity_.world_index ||
         identity.number != current_mission_identity_.number;
     current_mission_identity_ = identity;
-    configure_lens_flare_mission(!id.empty() && lighting_id == id, resolved);
+    // Only an arena's borrowed time of day goes without sun glare. Daytime Lighting
+    // (#1287) also borrows a profile, but its sun belongs to the loaded mission.
+    configure_lens_flare_mission(!id.empty() && arena_lighting.empty(), resolved);
     if (id != current_mission_id_ || identity_changed) {
       streamed_height_cache_.reset();
       streamed_height_cell_.reset();
@@ -3065,11 +3078,11 @@ public:
   void begin_gameplay_world() override {
     if (mission_targets_unusable_)
       return;
-    // Reduced world rendering and temporal inputs need the gameplay boundary
-    // in every lighting mode. At 100% with temporal off, only flare composition
-    // defers implicit FXAA past the tint.
+    // Reduced world rendering, temporal inputs and Night Visibility need the
+    // gameplay boundary in every lighting mode. At 100% with temporal off, only
+    // flare composition defers implicit FXAA past the tint.
     if (!bridge_config_.lens_flare && bridge_config_.world_scale_percent >= 100 &&
-        !bridge_config_.temporal_inputs)
+        !bridge_config_.temporal_inputs && bridge_config_.night_visibility_gain == 1.f)
       return;
     require_producer_live();
     // A scene reset retires the backend at the next extent check.
@@ -6105,6 +6118,8 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.missile_exhaust = !assets.missile_exhaust_explicit || assets.missile_exhaust;
   config.enhanced_explosions_catalog = assets.enhanced_explosions_catalog;
   config.blast_sheets = assets.blast_sheets;
+  config.night_visibility_gain = mw34::night_visibility::shadow_gain(assets.night_visibility);
+  config.daytime_lighting = assets.daytime_lighting;
   config.world_rain = assets.world_rain_explicit && assets.world_rain;
   config.canopy_drops = config.world_rain && assets.canopy_drops;
   if (assets.environment) {

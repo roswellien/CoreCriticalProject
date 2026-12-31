@@ -264,6 +264,7 @@ add_library(mw3core STATIC
   src/mech3/controls_cfg.cpp
   src/mech3/mech_config.cpp
   src/mech3/mech_control.cpp
+  src/mech3/mouse_torso.cpp
   src/mech3/mech_damage.cpp
   src/mech3/mech_repair.cpp
   src/mech3/mech_repair_store.cpp

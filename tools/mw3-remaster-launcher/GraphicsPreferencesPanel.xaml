@@ -60,6 +60,19 @@
         <CheckBox x:Name="ChkMissileExhaust" Content="Missile exhaust" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
                   ToolTip="Adds flames and sun-shaded smoke trails to flying missiles. The orange glow they cast on the ground needs Dynamic Lighting." />
         <TextBlock Text="Adds flames and sun-shaded smoke trails to flying missiles. The orange glow they cast on the ground needs Dynamic Lighting. Off keeps the original missile look. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,16" />
+        <CheckBox x:Name="ChkDaytimeLighting" Content="Daytime Lighting" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged" />
+        <TextBlock Text="Plays every outdoor campaign and Training mission in clear daylight instead of its own time of day, and brightens indoor missions to near daylight. Weather and gameplay stay the same. Needs Dynamic Lighting. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,6" />
+        <TextBlock x:Name="TxtDaytimeLightingStatus" Visibility="Collapsed" FontSize="11" Foreground="#EFA348" TextWrapping="Wrap" Margin="0,0,0,12" />
+        <TextBlock Text="Night Visibility:" FontWeight="SemiBold" Margin="0,4,0,6" />
+        <ComboBox x:Name="ComboNightVisibility" Margin="0,0,0,6" SelectionChanged="ControlChanged"
+                  AutomationProperties.Name="Night Visibility">
+            <ComboBoxItem Content="Off (Default)" Tag="off" />
+            <ComboBoxItem Content="Low" Tag="low" />
+            <ComboBoxItem Content="Medium" Tag="medium" />
+            <ComboBoxItem Content="High" Tag="high" />
+        </ComboBox>
+        <TextBlock Text="Brightens the world and cockpit for players who find dark missions hard to see. Mission text and HUD gauges keep their own brightness. Works with or without Dynamic Lighting and HDR. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,4" />
+        <TextBlock x:Name="TxtNightVisibilityStatus" Visibility="Collapsed" FontSize="11" Foreground="#EFA348" TextWrapping="Wrap" Margin="0,0,0,12" />
         <CheckBox x:Name="ChkEnhancedExplosions" Content="Enhanced Explosions" Margin="0,0,0,6" Checked="ControlChanged" Unchecked="ControlChanged"
                   ToolTip="Replaces stock explosion sprites with flipbook fireballs, smoke and dust bursts. Works with stock assets or enabled packs, independently of Dynamic Lighting." />
         <TextBlock Text="Replaces stock explosion sprites with flipbook fireballs, smoke and dust bursts. Works with stock assets or enabled packs, independently of Dynamic Lighting. Applies on the next launch." FontSize="11" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,4" />

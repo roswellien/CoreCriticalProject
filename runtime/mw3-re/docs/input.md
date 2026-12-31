@@ -782,24 +782,45 @@ of the five switches the network host sends) takes both away:
   that keeps its fraction past the whole pixel (`pos_frac_x`, `pos_frac_y`;
   `mouse_set`, `mouse_from_cursor` and `mouse_centre` clear it), the pointer's
   `fx`, `fy` from that. The whole counts `dx`, `dy` stay the original's.
-- With twist and pitch both on the mouse in views 0, 1 and 3, the controls
-  take the rates straight (`pitch`, `twist`, the free look's axes), no
-  easing. A held twist or pitch key, a stick, and view 2 (the pointer) are
-  eased as before. Zoom's 0.3x turn (mech_part_update's slow_turn) and the
-  per-view factors (-0.26, -0.16, 1.5 in view 1) stay.
-- Under the fixed clock (fixed-clock.md, BT-50) the motion since the last
-  step is drawn before the step takes it: the reticle in view 2 always, the
-  torso and the cockpit camera in views 0 and 3 only with PRECISE MOUSE (the
-  eased torso the blend draws smooth).
+- With twist and pitch both on the mouse in views 0 and 3, the torso keeps
+  the original's easing, which is its weight (`mech3/mouse_torso`). Easing
+  the rate at 6/s is the same curve as turning, each step, a fixed part of
+  the angle still to go, so the controls keep that angle: no motion is lost
+  to the snap, and the torso ends exactly as far round as the mouse asked.
+- The reticle stays with the view and the arms stay locked to the torso, as
+  in the original, so a shot in mid-turn goes where the mech points then.
+  A reticle that ran ahead to where the hand points was tried and dropped:
+  the weapons and the arms aim at the reticle's point (hud.md section 10), so
+  the arms swung off the torso and shots left without waiting for its weight.
+- Motion past the torso's limit is dropped, so turning back answers at once.
+  The zoom's 0.3x slows the motion made while zoomed, not a turn still owed.
+  A held twist or pitch key is eased on its own.
+- In view 1 the free look takes the mouse's rates straight, with no easing. A
+  stick and view 2 (the pointer) are as before. Zoom's 0.3x turn
+  (mech_part_update's slow_turn) and the per-view factors (-0.26, -0.16, 1.5
+  in view 1) stay. With TORSO AUTO RETURN the inputs are places the torso
+  eases to by itself and are taken straight.
+- Under the fixed clock (fixed-clock.md, BT-50) the reticle in view 2 is drawn
+  with the motion since the last step, before the step takes it. The torso
+  and the cockpit camera are only blended between steps.
+
+From 1.0.76 until this change views 0 and 3 took the rates straight: the torso
+turned and stopped at once, without its weight. The drawing between steps
+turned the camera with the torso, though the step's camera follows it slowly,
+so the view changed speed at every step.
 
 Tests: `sdl_issue10_precise_mouse_slow_diagonal` (SdlInput to zInput, 400
 reads of 0.3 by 0.1 px on a 1280-wide window: on, every read along the
 diagonal, the reads summing to the whole motion, the pointer moving each
 read; off, the original's floats from the whole counts, the same counts on
-and off; the probes' path the same as off), `fix_precise_mouse_aim_unsmoothed`
-(views 0 and 3 the rates straight, view 1 the free look; off and on the
-probes' path one frame of easing; a stick's twist and a held twist key eased
-with the switch on), `options_mouse_sensitivity_slider_headless` (the row
+and off; the probes' path the same as off), `fix_precise_mouse_free_look_unsmoothed_torso_eased`
+(view 1 the free look straight; views 0 and 3 one frame of easing on, off and
+on the probes' path; a stick's twist and a held twist key eased with the
+switch on), `precise_mouse_torso_keeps_the_original_easing`,
+`precise_mouse_drops_motion_past_the_torso_limit`,
+`precise_mouse_stroke_finishes_after_the_view_changes`,
+`precise_mouse_zoom_in_mid_stroke_loses_nothing`,
+`precise_mouse_with_keys_and_a_halt`, `options_mouse_sensitivity_slider_headless` (the row
 on at first, under WIDE MENUS, taken and saved by ACCEPT as
 `precise_mouse=0`), `options_our_records_take_the_dialogs_font` (its record
 and box). Breaks, each caught: no exact motion from the host, the pointer
