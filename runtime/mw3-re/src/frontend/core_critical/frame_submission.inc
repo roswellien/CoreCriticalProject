@@ -415,18 +415,6 @@ void add_draw(vk::Draw &&draw) {
     draws.reserve(most_scene_draws_);
   draws.push_back(std::move(draw));
   most_scene_draws_ = std::max(most_scene_draws_, draws.size());
-  // The list is megabytes long and was last written frames ago, so the place of the next
-  // draw is not in the processor's cache. Ask for it now; it arrives while that draw is
-  // being built (#1326). Building draws directly in the list instead was slower: every
-  // field then waited for that memory.
-  if (draws.size() < draws.capacity())
-    prefetch_for_writing(draws.data() + draws.size(), sizeof(vk::Draw));
-}
-static void prefetch_for_writing(const void *memory, std::size_t bytes) {
-  constexpr std::size_t cache_line = 64;
-  const auto *first = static_cast<const char *>(memory);
-  for (std::size_t offset = 0; offset < bytes; offset += cache_line)
-    __builtin_prefetch(first + offset, 1);
 }
 void store_recycled_scene(vk::Scene &&scene) {
   if (recycled_scenes_.size() < recycled_scene_limit)
