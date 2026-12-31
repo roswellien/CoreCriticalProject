@@ -422,19 +422,81 @@ class InstalledPreparationTests(unittest.TestCase):
     def test_source_capabilities_for_current_repository(self):
         import stage_mw3_re_runtime as producer
 
-        repo_caps = producer._source_capabilities(Path(__file__).resolve().parents[2])
+        repo = Path(__file__).resolve().parents[2]
+        repo_caps = producer._source_capabilities(repo)
         # This repo reads lancemate rows and wires the photo controller (#781).
         repo_defaults = tuple(
             (name, (1, 2, 3) if name == "input-bindings" else versions)
             for name, versions in producer._DEFAULT_CAPABILITIES)
-        self.assertEqual(repo_caps, repo_defaults + (
+        # Thor visual muzzle wiring lands across separate renderer and observer PRs; expect v1
+        # only once both components' headers are present in the checkout.
+        thor_renderer_present = (
+            repo / "runtime/mw3-re/src/frontend/core_critical/thor_shot.hpp"
+        ).is_file()
+        thor_observer_present = (
+            repo / "runtime/mw3-re/src/gamez/zweapon/zwep_presentation.h"
+        ).is_file()
+        expect_thor_visual_muzzle = thor_renderer_present and thor_observer_present
+        expected_caps = repo_defaults + (
             ("prepared-mechs", (1,)), ("mesh-payload", (1, 2, 3, 4, 5, 6, 7)),
             ("normal-map", (1, 2, 3)), ("surface-materials", (1,)),
-            ("mech-headlights", (2,)), ("environment-resources", (1,)), ("c1-height-stream", (1,)), ("hd-movie", (1,)),
+            ("mech-headlights", (2,)), ("environment-resources", (1,)),
+            ("c1-height-stream", (1,)), ("hd-movie", (1,)),
             ("mech-normal-maps", (1,)), ("missile-exhaust", (1,)),
             ("performance-monitor", (1,)), ("night-visibility", (1,)),
             ("daytime-lighting", (1,)), ("ui-artwork", (1,)),
-        ))
+        )
+        if expect_thor_visual_muzzle:
+            expected_caps += (("thor-visual-muzzle", (1,)),)
+        self.assertEqual(repo_caps, expected_caps)
+
+    def test_thor_visual_muzzle_capability_requires_all_six_source_files(self):
+        import stage_mw3_re_runtime as producer
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            files = {
+                "runtime/mw3-re/src/frontend/sdl/mw3_main.cpp": (
+                    '"--cc-thor-socket"\n'
+                    "cc_mw3_re::thor_socket::parse_cli_option(\n"
+                ),
+                "runtime/mw3-re/src/frontend/core_critical/frame_renderer.cpp": (
+                    '#include "thor_shot.hpp"\n'
+                    "thor_shot_observer_.emplace(prepared_);\n"
+                ),
+                "runtime/mw3-re/src/frontend/core_critical/thor_shot.hpp": (
+                    "class ThorShotObserver final : public mech3::shot_presentation::Observer\n"
+                ),
+                "runtime/mw3-re/src/frontend/core_critical/prepared_models.cpp": (
+                    "PreparedModels::thor_muzzle(\n"
+                    "validate_thor_lod_layout(\n"
+                ),
+                "runtime/mw3-re/src/gamez/zclass/camera.cpp": (
+                    "mech3::shot_presentation::resolve_render_offset(\n"
+                ),
+                "runtime/mw3-re/src/mech3/weapon.cpp": (
+                    "shot_presentation::ScopedFire\n"
+                ),
+            }
+            for relative, text in files.items():
+                path = source / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+
+            self.assertIn(("thor-visual-muzzle", (1,)), producer._source_capabilities(source))
+            for relative, text in files.items():
+                path = source / relative
+                for marker in text.splitlines():
+                    with self.subTest(file=relative, missing=marker):
+                        path.write_text(text.replace(marker, ""), encoding="utf-8")
+                        self.assertNotIn(("thor-visual-muzzle", (1,)),
+                                         producer._source_capabilities(source))
+                        path.write_text(text, encoding="utf-8")
+                with self.subTest(removed=relative):
+                    path.unlink()
+                    self.assertNotIn(("thor-visual-muzzle", (1,)),
+                                     producer._source_capabilities(source))
+                    path.write_text(text, encoding="utf-8")
 
     def test_headlight_capability_requires_all_three_markers(self):
         import stage_mw3_re_runtime as producer
