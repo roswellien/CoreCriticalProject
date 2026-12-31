@@ -25,8 +25,15 @@ RESULT_FIELDS = {
 
 
 def capabilities() -> dict[str, str]:
-    return {operation: ("available" if operation == "mw3-read-controller" else "unavailable")
-            if ENABLED else "guarded" for operation in OPERATIONS}
+    result: dict[str, str] = {}
+    for operation in OPERATIONS:
+        if not ENABLED:
+            result[operation] = "guarded"
+        elif operation == "mw3-read-controller":
+            result[operation] = "available"
+        else:
+            result[operation] = "unavailable"
+    return result
 
 
 def register_commands(subparsers: Any) -> None:

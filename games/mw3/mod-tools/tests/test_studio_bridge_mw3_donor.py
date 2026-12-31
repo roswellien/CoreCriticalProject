@@ -15,6 +15,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -92,7 +93,7 @@ class Mw3DonorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mw3_donor.decode(data, mw3_donor.MAX_REQUEST)
             self.request.write_bytes(data)
-            with self.assertRaises((ValueError, RecursionError)):
+            with self.assertRaises(ValueError):
                 mw3_donor.read_controller(self.request, self.runtime, self.install)
         self.request.write_text(json.dumps(valid))
         for missing in (self.root / "missing.exe",):
@@ -145,6 +146,146 @@ class Mw3DonorTests(unittest.TestCase):
                 self.assertEqual(argv, [str(self.runtime), "--export-mech-donor", "orion",
                                         "--install", str(self.install), "--output", str(self.output)])
             self.assertTrue(process.killed)
+
+    def test_absolute_output_boundaries_refuse_before_any_creation(self):
+        for output in (self.root.parent / (self.root.name + '-escape'), self.install / 'nested/output'):
+            with self.subTest(output=output):
+                self.request.write_text(json.dumps({'version': 1, 'motion_donor': 'orion', 'output': str(output)}))
+                before = sorted(str(path.relative_to(self.root)) for path in self.root.rglob('*'))
+                with patch.object(mw3_donor, '_run') as native:
+                    with self.assertRaises(ValueError):
+                        mw3_donor.read_controller(self.request, self.runtime, self.install)
+                    native.assert_not_called()
+                self.assertEqual(before, sorted(str(path.relative_to(self.root)) for path in self.root.rglob('*')))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows 8.3 aliases')
+    def test_existing_ancestor_short_names_compare_as_one_directory(self):
+        import ctypes
+        def short_name(path):
+            buffer = ctypes.create_unicode_buffer(32768)
+            count = ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, len(buffer))
+            if not count or Path(buffer.value) == path:
+                self.skipTest('8.3 aliases unavailable on this volume')
+            return Path(buffer.value)
+        self.install = self.root / 'long stock installation'
+        self.install.mkdir()
+        alias = short_name(self.install)
+        output = self.install / 'new-parent/output'
+        self.request.write_text(json.dumps({'version': 1, 'motion_donor': 'orion', 'output': str(output)}))
+        before = list(self.install.iterdir())
+        with patch.object(mw3_donor, '_run') as native:
+            with self.assertRaisesRegex(ValueError, 'stock installation'):
+                mw3_donor.read_controller(self.request, self.runtime, alias)
+            native.assert_not_called()
+        self.assertEqual(before, list(self.install.iterdir()))
+        self.request.write_text(json.dumps({'version': 1, 'motion_donor': 'orion', 'output': str(self.output)}))
+        request_alias = short_name(self.root) / self.request.name
+        with patch.object(mw3_donor, '_run', side_effect=self.native_fixture):
+            result = mw3_donor.read_controller(request_alias, self.runtime, alias)
+        self.assertTrue(Path(result['summary']).is_file())
+
+    def test_dangling_output_and_linked_ancestor_refuse_before_launch(self):
+        try:
+            self.output.symlink_to(self.root / 'missing', target_is_directory=True)
+        except OSError as error:
+            self.skipTest('symlink privilege unavailable: ' + str(error))
+        with patch.object(mw3_donor, '_run') as native:
+            with self.assertRaisesRegex(ValueError, 'Linked|Reparse'):
+                mw3_donor.read_controller(self.request, self.runtime, self.install)
+            native.assert_not_called()
+        self.output.unlink()
+        self.output.symlink_to(self.install, target_is_directory=True)
+        self.request.write_text(json.dumps({'version': 1, 'motion_donor': 'orion', 'output': str(self.output / 'child')}))
+        with patch.object(mw3_donor, '_run') as native:
+            with self.assertRaisesRegex(ValueError, 'Linked|Reparse'):
+                mw3_donor.read_controller(self.request, self.runtime, self.install)
+            native.assert_not_called()
+
+    def test_summary_name_and_motions_directory_are_reserved(self):
+        for mutation in ('summary', 'motions'):
+            def native(*args, **kwargs):
+                summary = self.native_fixture(*args, **kwargs)
+                output = args[3]
+                if mutation == 'summary':
+                    row = summary['definition']
+                    (output / row['path']).rename(output / 'stock-summary.json')
+                    row['path'] = 'stock-summary.json'
+                else:
+                    (output / 'motions').rename(output / 'elsewhere')
+                    for row in summary['motions'].values():
+                        row['path'] = row['path'].replace('motions/', 'elsewhere/')
+                return summary
+            with self.subTest(mutation=mutation), patch.object(mw3_donor, '_run', side_effect=native):
+                with self.assertRaises(ValueError):
+                    mw3_donor.read_controller(self.request, self.runtime, self.install)
+            self.assertFalse(self.output.exists())
+            self.assertEqual([], list(self.root.glob('.mw3-donor-*')))
+
+    def test_cleanup_preserves_primary_error_and_attempts_owned_parents(self):
+        self.output = self.root / 'new-parent/output'
+        self.request.write_text(json.dumps({'version': 1, 'motion_donor': 'orion', 'output': str(self.output)}))
+        remove = mw3_donor.shutil.rmtree
+        def cleanup_then_error(path):
+            remove(path)
+            raise OSError('secondary cleanup error')
+        with patch.object(mw3_donor, '_run', side_effect=ValueError('primary native failure')):
+            with patch.object(mw3_donor.shutil, 'rmtree', side_effect=cleanup_then_error):
+                with self.assertRaisesRegex(ValueError, 'primary native failure'):
+                    mw3_donor.read_controller(self.request, self.runtime, self.install)
+        self.assertFalse(self.output.parent.exists())
+
+    def test_subprocess_stdout_and_stderr_byte_limits_kill_and_wait(self):
+        for stream in ('stdout', 'stderr'):
+            class Process:
+                returncode = None
+                killed = False
+                waited = False
+                def poll(self): return 1 if self.killed else None
+                def kill(self): self.killed = True
+                def wait(self): self.waited = True
+            process = Process()
+            def start(*args, **kwargs):
+                kwargs[stream].truncate(33)
+                return process
+            with self.subTest(stream=stream), patch.object(mw3_donor, 'MAX_JSON', 32), patch.object(mw3_donor, 'MAX_LOG', 32):
+                with patch.object(mw3_donor.subprocess, 'Popen', side_effect=start):
+                    with self.assertRaisesRegex(ValueError, 'output limit'):
+                        mw3_donor._run(self.runtime, 'orion', self.install, self.output, timeout=0.1)
+            self.assertTrue(process.killed and process.waited)
+
+    def test_native_authored_output_matches_p01_schemas(self):
+        executable = ROOT / 'build/p02' / ('mw3tests.exe' if os.name == 'nt' else 'mw3tests')
+        if not executable.is_file():
+            self.skipTest('build/p02 mw3tests is required for native fixture schema validation')
+        if os.name == 'nt':
+            deadline = time.monotonic() + 45
+            while True:
+                tasks = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq mw3.exe', '/NH'], capture_output=True, check=True)
+                if b'mw3.exe' not in tasks.stdout.lower():
+                    break
+                self.assertLess(time.monotonic(), deadline, 'mw3.exe is running; native tests were not started')
+                time.sleep(1)
+        folder = self.root / 'native-contracts'
+        folder.mkdir()
+        environment = dict(os.environ, MW3_TEST='mech_donor_export_authored_archives_end_to_end,mech_source_inventory',
+                           MW3_DONOR_TEST_CONTRACT_DIR=str(folder))
+        environment.pop('MW3_SKIP', None)
+        result = subprocess.run([str(executable)], cwd=ROOT, env=environment, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((folder / 'controller-0.json').is_file())
+        self.assertTrue((folder / 'controller-1.json').is_file())
+        self.assertTrue(list(folder.glob('inventory-*.json')))
+        for path in folder.glob('*.json'):
+            name = 'stock-inventory'
+            if path.name.startswith('controller-'):
+                name = 'mw3-controller'
+            elif path.name == 'stock-summary.json':
+                name = 'stock-summary'
+            with self.subTest(path=path.name):
+                value = mw3_donor.decode(path.read_bytes())
+                schema = json.loads((mw3_donor.SCHEMAS / f'{name}-v1.schema.json').read_text())
+                require_instance(value, schema)
+                mw3_donor._schema(value, name)
 
 
 @unittest.skipUnless(os.environ.get("MW3_DONOR_CLI_RUNTIME"), "not run, pending the PC: explicit attended CLI opt-in")
