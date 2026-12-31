@@ -352,7 +352,8 @@ void ActionScreen::update(float dt) {
   t.hinted = over;
   const char* note = launcher_run().enabled && !launcher_run().mounted.empty()
       ? "Play Instant Action with mods. These mods are on now."
-      : "Play Instant Action with mods. The game starts again to load them.";
+      : launcher_run().enabled ? "Play Instant Action with mods. Loading them takes a few seconds."
+                               : "Play Instant Action with mods. The game starts again to load them.";
   const auto lines = over ? mods_note_lines(note,
                                             [&](const std::string& s) { return mods_text_fits(s, &t.hint, 210, 50); })
                           : std::pair<std::string, std::string>{};

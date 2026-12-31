@@ -296,7 +296,8 @@ the session list; the line under it says "MODS: off" or "MODS: 2 on"). Its
 screen is Instant Action's: tick the mods, ACCEPT, and the game starts again
 inside multiplayer's own entry (`mp`, `--entry mp --entry-mp`) with those
 mods mounted and the same pilot, on the multiplayer screen again. ALL OFF and
-ACCEPT starts it again plain. The ticks are remembered
+ACCEPT starts it again plain. In a launcher run the mods change in the same
+window instead (`switch_mods`). The ticks are remembered
 (`campaigns/mp/mods.txt`). Launcher PLAY uses these ticks automatically. A
 direct start without the launcher policy still mounts nothing. The host hosts with what it has on; a joiner needs the
 same mods with the same files and is otherwise turned back to the multiplayer
@@ -901,13 +902,19 @@ Action's entry, CANCEL, MODS), `campaign_entry_keeps_its_own_saved_loadouts`.
 - **Launcher PLAY** passes `--launcher-ticks`. It mounts IA's saved ticks at
   startup, or MP's if IA is empty, and opens the normal main menu. No ticks means
   a plain start. IA and MP keep separate pilot and loadout folders even when
-  their equal ordered mounts share one process. Different mounts switch with a
-  quiet restart on mode selection. Main-menu campaign and Training use no
-  gameplay mods: `--launcher-stock` skips automatic startup mounts in the new
-  process, and `--open-campaign` or `--open-training` opens the chosen screen.
+  their equal ordered mounts are kept. Different mounts are switched on mode
+  selection without closing the program (`switch_mods`, issue 1315): the game
+  session ends as on QUIT, the mods are mounted anew, and a new session starts in
+  the same window (`play_session`). The renderer keeps the mech models it has
+  loaded, also those of mods that are now off, so switching back reads nothing
+  again. The new session's options come from the arguments a restart would have
+  had, so both ways open the same screen; if a switch fails, the program starts
+  again as before. Main-menu campaign and Training use no
+  gameplay mods: `--launcher-stock` skips the automatic mounts,
+  and `--open-campaign` or `--open-training` opens the chosen screen.
   Leaving either returns to a plain main menu; selecting IA or MP there loads
   its ticks when needed. These internal destinations are removed on the next
-  restart, while `--launcher-ticks` is retained. Explicit campaigns from MODS
+  switch or restart, while `--launcher-ticks` is retained. Explicit campaigns from MODS
   keep their existing entry behavior.
 - **The run's entry** (`current_entry`, campaign_entries.h): `--entry`'s,
   else the game's own campaign. Everything that used to turn a mod on through
@@ -1167,7 +1174,8 @@ Action takes mods from its own screen, not from MODS's list.
   the entry: unchanged goes back, changed starts again with the new set, none
   left starts again plain on Instant Action (`--open-ia`: the main menu
   presses INSTANT ACTION at once, the app's reopen flag). ALL OFF is ALL OFF
-  then ACCEPT.
+  then ACCEPT. A launcher run does the same without closing the window
+  (`switch_mods`).
 - **Leaving a direct entry start's** modded Instant Action by its pilot screen's CANCEL starts again
   on the main menu of a plain run (no `--open-mods`: the player came from the
   main menu).
@@ -1189,19 +1197,20 @@ Action takes mods from its own screen, not from MODS's list.
   Open INSTANT ACTION or MULTIPLAYER to use their mechs immediately. There is no
   MODS -> ACCEPT step. The two modes keep their own ordered ticks; a different
   list switches automatically on entering that mode. Equal lists reuse the
-  mounts. Choosing the stock campaign or Training starts a plain process
-  when needed, so installed gameplay packs cannot change them. Leaving them
-  returns to a plain main menu.
+  mounts. Choosing the stock campaign or Training takes every gameplay pack out
+  when needed, so installed packs cannot change them. Leaving them
+  returns to a plain main menu. The window stays open while the mods change.
   The earlier W9 rule (2026-11-11) applies only to direct starts without the
   launcher policy: ticks are remembered but must be accepted there. The in-game
   MODS screens still edit the same tick files as the launcher. Unchanged ticks
-  already mounted need no restart; changed ticks may require one. A missing mod
-  opens that mode plain (restarting plain if necessary), so its own MODS screen
+  already mounted need nothing; changed ticks are mounted in the same window. A missing mod
+  opens that mode plain (taking the other mods out if necessary), so its own MODS screen
   remains reachable. The missing mod stays listed and must be unticked or installed again.
 - **The tab's hover line** (`ActionScreen::update`, ours): with the mouse
   over MODS, two rows under the mission's box say "Play Instant Action with
-  mods. The game starts again to load them." In a launcher run with mods already
-  mounted, it says "Play Instant Action with mods. These mods are on now."
+  mods. The game starts again to load them." A launcher run says "Loading them
+  takes a few seconds." instead, and with mods already mounted "Play Instant
+  Action with mods. These mods are on now."
   Multiplayer's tab follows the same rule and adds "Everyone needs the same mods."
 - **No mods at all** (playtest W6): ALL OFF is not shown (it was a second
   way out of the screen) and the note says "No mods yet. Get one on the
