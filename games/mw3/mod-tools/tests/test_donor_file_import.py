@@ -1158,6 +1158,164 @@ class DonorFileImportTests(unittest.TestCase):
             (out_dir / "textures" / "tex" / "hull.png").read_bytes(), b"PNG-refreshed-fbx"
         )
 
+    def test_fbx_provenance_and_media_relations_are_not_file_dependencies(self) -> None:
+        texture = self.root / "authored.png"
+        texture.write_bytes(b"authored-texture")
+        provenance_name = "Original|ApplicationNativeFile"
+        source_path = "C:/authoring/source.blend"
+
+        def property_node(name, value, *, shifted=False):
+            values = [name, "KString", "", ""]
+            if shifted:
+                values.append("")
+            values.append(value)
+            return ("P", [("S", value) for value in values], [])
+
+        def header(properties):
+            return (
+                "FBXHeaderExtension",
+                [],
+                [("SceneInfo", [], [("Properties70", [], properties)])],
+            )
+
+        def ascii_header(properties):
+            return (
+                "; FBX 7.4.0\nFBXHeaderExtension: {\nSceneInfo: {\nProperties70: {\n"
+                + properties
+                + "}\n}\n}\n"
+            )
+
+        safe_properties = [property_node(provenance_name, source_path)]
+        safe_ascii_properties = f'P: "{provenance_name}", "KString", "", "", "{source_path}"\n'
+        safe_binary = _build_fbx_binary(
+            [
+                header(safe_properties),
+                (
+                    "Objects",
+                    [],
+                    [
+                        (
+                            "Texture",
+                            [],
+                            [
+                                ("Media", [("S", "AuthoredPixels\x00\x01Video")], []),
+                                ("RelativeFilename", [("S", "authored.png")], []),
+                            ],
+                        )
+                    ],
+                ),
+            ]
+        )
+        safe_ascii = (
+            ascii_header(safe_ascii_properties)
+            + 'Objects: {\nTexture: 1, "Texture::paint", "" {\n'
+            + 'Media: "Video::AuthoredPixels"\nRelativeFilename: "authored.png"\n}\n}\n'
+        ).encode()
+        for label, payload in (("binary", safe_binary), ("ascii", safe_ascii)):
+            with self.subTest(safe=label):
+                path = self.root / f"safe-{label}.fbx"
+                path.write_bytes(payload)
+                dependencies, references = _discover_fbx_dependencies(path)
+                self.assertEqual(
+                    [relative for _, relative in dependencies], [path.name, "authored.png"]
+                )
+                self.assertEqual(references, [("authored.png", "base-color", "fbx_material")])
+                self.assertEqual(path.read_bytes(), payload)
+
+        refusal_cases = []
+        for name, shifted in (
+            (provenance_name, True),
+            ("UnknownProperty", False),
+            ("FileName", False),
+        ):
+            node = property_node(name, source_path, shifted=shifted)
+            line = (
+                f'P: "{name}", "KString", "", "", '
+                + ('"", ' if shifted else "")
+                + f'"{source_path}"\n'
+            )
+            refusal_cases.extend(
+                [
+                    (
+                        f"header-{name}-{shifted}-binary",
+                        _build_fbx_binary([header([*safe_properties, node])]),
+                    ),
+                    (
+                        f"header-{name}-{shifted}-ascii",
+                        ascii_header(safe_ascii_properties + line).encode(),
+                    ),
+                ]
+            )
+        wrong_context = ("Objects", [], [("Texture", [], [("Properties70", [], safe_properties)])])
+        refusal_cases.extend(
+            [
+                (
+                    "wrong-provenance-context-binary",
+                    _build_fbx_binary([header(safe_properties), wrong_context]),
+                ),
+                (
+                    "wrong-provenance-context-ascii",
+                    (
+                        ascii_header(safe_ascii_properties)
+                        + "Objects: {\nTexture: {\nProperties70: {\n"
+                        + "; A quoted or commented brace must not change scope: }\n"
+                        + 'P: "Comment", "KString", "", "", "}"\n'
+                        + safe_ascii_properties
+                        + "}\n}\n}\n"
+                    ).encode(),
+                ),
+            ]
+        )
+        for field, value in (
+            ("FileName", source_path),
+            ("Filename", "../outside.png"),
+            ("Media", source_path),
+        ):
+            refusal_cases.extend(
+                [
+                    (
+                        f"image-{field}-binary",
+                        _build_fbx_binary(
+                            [
+                                header(safe_properties),
+                                (
+                                    "Objects",
+                                    [],
+                                    [
+                                        (
+                                            "Video" if field == "Filename" else "Texture",
+                                            [],
+                                            [
+                                                (field, [("S", value)], []),
+                                            ],
+                                        )
+                                    ],
+                                ),
+                            ]
+                        ),
+                    ),
+                    (
+                        f"image-{field}-ascii",
+                        (
+                            ascii_header(safe_ascii_properties)
+                            + f'Objects: {{\nTexture: {{\n{field}: "{value}"\n}}\n}}\n'
+                        ).encode(),
+                    ),
+                ]
+            )
+        fake_blender = self.root / "blender.exe"
+        fake_blender.write_bytes(b"fake-blender")
+        for index, (label, payload) in enumerate(refusal_cases):
+            with self.subTest(refused=label):
+                path = self.root / f"refused-{index}.fbx"
+                path.write_bytes(payload)
+                output = self.root / "donor" / f"refused-{index}"
+                with mock.patch("donor_blender_import.subprocess.run") as run_mock:
+                    with self.assertRaises(DonorFileImportError):
+                        import_donor_file(path, output, blender=fake_blender)
+                    run_mock.assert_not_called()
+                self.assertFalse(output.exists())
+
     def test_fbx_shifted_property_paths_and_blender_env_scrubbing(self) -> None:
         # M1: shifted P property positions in binary and ASCII FBX must fail closed before Blender.
         fake_blender = self.root / "blender.exe"

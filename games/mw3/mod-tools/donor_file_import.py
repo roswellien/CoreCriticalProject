@@ -1737,18 +1737,62 @@ FBX_ARRAY_SIZES: dict[int, int] = {
     ord("i"): 4,
     ord("b"): 1,
 }
-FBX_PATH_NODE_NAMES = frozenset({"FileName", "RelativeFilename", "Media"})
+FBX_PATH_NODE_NAMES = frozenset({"FileName", "Filename", "RelativeFilename", "Media"})
 FBX_PATH_PROP_NAMES = frozenset(
-    {"FileName", "RelativeFilename", "Path", "ExternalFile", "TextureFile", "Media"}
+    {"FileName", "Filename", "RelativeFilename", "Path", "ExternalFile", "TextureFile", "Media"}
 )
 FBX_BENIGN_PROP_TOKENS = frozenset(
     {"", "KString", "Url", "XRefUrl", "A", "A+", "U", "N", "H", "L", "C"}
 )
 FBX_FORBIDDEN_REF_NODES = frozenset({"XRef", "FileReference", "ExternalReference"})
-FBX_ASCII_DIRECT_PATH_RE = re.compile(r'^\s*(FileName|RelativeFilename|Media)\s*:\s*"([^"]*)"')
+FBX_ASCII_DIRECT_PATH_RE = re.compile(
+    r'^\s*(FileName|Filename|RelativeFilename|Media)\s*:\s*"([^"]*)"'
+)
 FBX_ASCII_PROP_LINE_RE = re.compile(r"^\s*P\s*:")
 FBX_ASCII_QUOTED_RE = re.compile(r'"([^"]*)"')
 FBX_ASCII_FORBIDDEN_RE = re.compile(r"^\s*(XRef|FileReference|ExternalReference)\s*:")
+FBX_ASCII_STRUCTURE_RE = re.compile(r'"(?:\\.|[^"\\])*"|;.*|[A-Za-z_][A-Za-z_0-9]*\s*:|[{}]')
+
+
+def _fbx_is_source_provenance(parents: tuple[str, ...], property_name: str) -> bool:
+    # Blender writes its source .blend here. The FBX importer does not open it;
+    # texture paths and arbitrary properties must still pass dependency checks.
+    return parents == ("FBXHeaderExtension", "SceneInfo", "Properties70") and property_name in {
+        "Original|ApplicationNativeFile",
+        "LastSaved|ApplicationNativeFile",
+    }
+
+
+def _fbx_is_media_relation(parents: tuple[str, ...], value: str, *, binary: bool) -> bool:
+    # Texture.Media names a Video object, not a file. Only recognize the actual
+    # FBX object-reference encoding; a Media field elsewhere remains a path.
+    if parents != ("Objects", "Texture"):
+        return False
+    if binary:
+        return value.endswith("\x00\x01Video") and value.count("\x00\x01") == 1
+    return value.startswith("Video::")
+
+
+def _fbx_ascii_update_parents(line: str, parents: list[str], context: str) -> None:
+    """Track node scopes without counting braces in quoted strings or comments."""
+    pending_name = ""
+    for match in FBX_ASCII_STRUCTURE_RE.finditer(line):
+        token = match.group()
+        if token.startswith(";"):
+            break
+        if token.startswith('"'):
+            continue
+        if token.endswith(":"):
+            pending_name = token[:-1].strip()
+        elif token == "{":
+            parents.append(pending_name)
+            pending_name = ""
+            if len(parents) > MAX_FBX_DEPTH:
+                raise DonorFileImportError(context, "FBX node nesting exceeds safety limit.")
+        elif token == "}":
+            if not parents:
+                raise DonorFileImportError(context, "Unbalanced ASCII FBX node scope.")
+            parents.pop()
 
 
 def _extract_fbx_binary_paths(data: bytes, context: str) -> list[tuple[str, str]]:
@@ -1857,7 +1901,7 @@ def _extract_fbx_binary_paths(data: bytes, context: str) -> list[tuple[str, str]
             )
         return props
 
-    def walk_nodes(start: int, limit: int, depth: int) -> None:
+    def walk_nodes(start: int, limit: int, depth: int, parents: tuple[str, ...]) -> None:
         nonlocal node_count
         if depth > MAX_FBX_DEPTH:
             raise DonorFileImportError(
@@ -1889,7 +1933,10 @@ def _extract_fbx_binary_paths(data: bytes, context: str) -> list[tuple[str, str]
             if node_name in FBX_PATH_NODE_NAMES:
                 for pcode, pval in props:
                     if pcode == ord("S") and isinstance(pval, str) and pval.strip():
-                        extracted.append((node_name, pval))
+                        if node_name != "Media" or not _fbx_is_media_relation(
+                            parents, pval, binary=True
+                        ):
+                            extracted.append((node_name, pval))
             elif node_name == "P" and len(props) >= 2:
                 pname = props[0][1]
                 is_path_prop = isinstance(pname, str) and pname in FBX_PATH_PROP_NAMES
@@ -1901,7 +1948,12 @@ def _extract_fbx_binary_paths(data: bytes, context: str) -> list[tuple[str, str]
                         continue
                     if is_path_prop and (prop_idx >= 4 or stripped not in FBX_BENIGN_PROP_TOKENS):
                         extracted.append((f"P:{pname}", pval))
-                    elif FBX_UNSAFE_URI_RE.match(stripped):
+                    elif FBX_UNSAFE_URI_RE.match(stripped) and not (
+                        prop_idx == 4
+                        and len(props) == 5
+                        and _fbx_is_source_provenance(parents, pname)
+                        and [value for _, value in props[1:4]] == ["KString", "", ""]
+                    ):
                         raise DonorFileImportError(
                             context, f"Absolute or network FBX property value refused: {pval}"
                         )
@@ -1911,13 +1963,13 @@ def _extract_fbx_binary_paths(data: bytes, context: str) -> list[tuple[str, str]
                     raise DonorFileImportError(
                         context, f"Malformed nested FBX block in '{node_name}'."
                     )
-                walk_nodes(prop_end, end_offset, depth + 1)
+                walk_nodes(prop_end, end_offset, depth + 1, (*parents, node_name))
             pos = end_offset
         raise DonorFileImportError(
             context, "Truncated binary FBX: missing terminating null record."
         )
 
-    walk_nodes(27, total_len, 0)
+    walk_nodes(27, total_len, 0, ())
     return extracted
 
 
@@ -1936,6 +1988,7 @@ def _extract_fbx_ascii_paths(data: bytes, context: str) -> list[tuple[str, str]]
         raise DonorFileImportError(context, "Unrecognized FBX header or unsupported compression.")
 
     extracted: list[tuple[str, str]] = []
+    parents: list[str] = []
     lines = io.StringIO(text)
     while True:
         raw_line = lines.readline(MAX_TEXT_LINE_BYTES + 1)
@@ -1952,10 +2005,12 @@ def _extract_fbx_ascii_paths(data: bytes, context: str) -> list[tuple[str, str]]
         direct_match = FBX_ASCII_DIRECT_PATH_RE.match(raw_line)
         if direct_match is not None:
             field_name, value = direct_match.group(1), direct_match.group(2)
-            if value.strip():
+            if value.strip() and (
+                field_name != "Media"
+                or not _fbx_is_media_relation(tuple(parents), value, binary=False)
+            ):
                 extracted.append((field_name, value))
-            continue
-        if FBX_ASCII_PROP_LINE_RE.match(raw_line):
+        elif FBX_ASCII_PROP_LINE_RE.match(raw_line):
             quoted = FBX_ASCII_QUOTED_RE.findall(raw_line)
             if len(quoted) >= 2:
                 prop_name = quoted[0]
@@ -1966,10 +2021,18 @@ def _extract_fbx_ascii_paths(data: bytes, context: str) -> list[tuple[str, str]]
                         continue
                     if is_path_prop and (q_idx >= 4 or stripped not in FBX_BENIGN_PROP_TOKENS):
                         extracted.append((f"P:{prop_name}", q_val))
-                    elif FBX_UNSAFE_URI_RE.match(stripped):
+                    elif FBX_UNSAFE_URI_RE.match(stripped) and not (
+                        q_idx == 4
+                        and len(quoted) == 5
+                        and _fbx_is_source_provenance(tuple(parents), prop_name)
+                        and quoted[1:4] == ["KString", "", ""]
+                    ):
                         raise DonorFileImportError(
                             context, f"Absolute or network FBX property value refused: {q_val}"
                         )
+        _fbx_ascii_update_parents(raw_line, parents, context)
+    if parents:
+        raise DonorFileImportError(context, "Unbalanced ASCII FBX node scope.")
     return extracted
 
 
