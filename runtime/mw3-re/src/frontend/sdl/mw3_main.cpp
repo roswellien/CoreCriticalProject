@@ -536,6 +536,7 @@ void usage() {
       "    [--cc-enhanced-explosions CATALOG] [--cc-blast-sheets DIR]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
       "    [--cc-mech-headlights STOCK-CATALOG BINDINGS]\n"
+      "    [--cc-thor-socket SHA256_LOD0 SHA256_LOD1 X Y Z]\n"
       "    [--cc-hud original|core-critical] [--cc-hud-artwork PACK-ROOT]... [--cc-hud-text 0|1]\n"
       "    [--cc-menu-background FILE] [--cc-menu-background-renderer cpu|gpu (default gpu)]\n"
       "    [--cc-menu-observe]\n"
@@ -1049,6 +1050,12 @@ bool parse(int argc, char** argv, Args& a) {
       a.cc_assets.mech_headlights = true;
       a.cc_assets.stock_headlights = argv[++i];
       a.cc_assets.headlight_bindings = argv[++i];
+    } else if (s == "--cc-thor-socket") {
+      std::string error;
+      if (!cc_mw3_re::thor_socket::parse_cli_option(argc, argv, &i, a.cc_assets.thor_socket, &error)) {
+        std::fprintf(stderr, "mw3: %s\n", error.c_str());
+        return false;
+      }
     } else if (s == "--cc-environment-pack" && next(1)) {
       a.cc_assets.environment_packs.push_back(argv[++i]);
     } else if (s == "--cc-environment-packs-explicit") {

@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 #include "check.h"
 #include "mech3/mp_stock.h"
@@ -290,4 +291,20 @@ TEST(server_preflight_mounted_install_offline_inspection) {
   const std::string report = mw3server::format_content_inspection_report(res);
   EXPECT(report.find(MW3_GAME_DIR) == std::string::npos);
   EXPECT(report.find("complete (unverified)") != std::string::npos);
+}
+
+TEST(server_preflight_a_map_needs_all_its_files) {
+  const std::filesystem::path root = make_scratch_dir("preflight_map_files");
+  const mech3::StockMpMap& map = mech3::kStockMpMaps[1];  // c1mp2
+  const std::filesystem::path folder = root / "zbd" / "C1";
+  const std::vector<std::string> files = {"gamez.zbd", "ANIM.zbd", "reader.zbd", "ReaderMP2.zbd"};
+  for (const std::string& file : files) write_bytes(folder / file, "x");
+  EXPECT(mw3server::has_map_files(root.u8string(), map));
+  EXPECT(!mw3server::has_map_files(root.u8string(), mech3::kStockMpMaps[0]));
+  EXPECT(!mw3server::has_map_files(root.u8string(), mech3::kStockMpMaps[2]));
+  for (const std::string& file : files) {
+    std::filesystem::remove(folder / file);
+    EXPECT(!mw3server::has_map_files(root.u8string(), map));
+    write_bytes(folder / file, "x");
+  }
 }

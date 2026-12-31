@@ -181,6 +181,42 @@ static class PackStorageChecks
             manager.RefreshPacks(new());
             if (manager.GetActivePackIds().Count != 0)
                 throw new Exception("Disabled scenery pack stayed active.");
+
+            // Thor visual muzzle capability: version 1 for prepared-native-v1 with explicit host support only.
+            var thorPayload = new NativePackPayload
+            {
+                Profile = "prepared-native-v1",
+                RequiredCapabilities = new Dictionary<string, int>(StringComparer.Ordinal)
+                {
+                    ["thor-visual-muzzle"] = 1,
+                },
+            };
+            var thorHost = System.Text.Json.Nodes.JsonNode.Parse(
+                """{"content_capabilities":{"prepared-mechs":[1],"thor-visual-muzzle":[1]}}""")!.AsObject();
+            RuntimeContentCapabilities.Require(thorHost, thorPayload, "test.thor");
+            foreach (var badHostJson in new[]
+            {
+                "{}",
+                """{"content_capabilities":{}}""",
+                """{"content_capabilities":{"prepared-mechs":[1]}}""",
+                """{"content_capabilities":{"prepared-mechs":[1],"thor-visual-muzzle":[2]}}""",
+                """{"content_capabilities":{"prepared-mechs":[1],"thor-visual-muzzle":[true]}}""",
+            })
+            {
+                var badHost = System.Text.Json.Nodes.JsonNode.Parse(badHostJson)!.AsObject();
+                Reject(() => RuntimeContentCapabilities.Require(badHost, thorPayload, "test.thor"));
+            }
+            var broadHost = System.Text.Json.Nodes.JsonNode.Parse(
+                """{"content_capabilities":{"prepared-mechs":[1],"ui-artwork":[1],"thor-visual-muzzle":[1,2]}}""")!.AsObject();
+            foreach (var badPayload in new[]
+            {
+                new NativePackPayload { Profile = "prepared-ui-v1", RequiredCapabilities = new() { ["thor-visual-muzzle"] = 1 } },
+                new NativePackPayload { Profile = "prepared-native-v1", RequiredCapabilities = new() { ["thor-visual-muzzle"] = 2 } },
+                new NativePackPayload { Profile = "prepared-native-v1", RequiredCapabilities = new() { ["thor-visual-muzzle"] = 0 } },
+                new NativePackPayload { Profile = "prepared-native-v1", RequiredCapabilities = new() { ["unknown-capability"] = 1 } },
+            })
+                Reject(() => RuntimeContentCapabilities.Require(broadHost, badPayload, "test.thor.bad"));
+
             Console.WriteLine("Pack install, online upgrade, rejection, preservation, disable, uninstall and recovery checks passed.");
         }
         finally { PackStorage.DeleteOwnedTree(root); }

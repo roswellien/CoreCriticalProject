@@ -238,6 +238,7 @@ int main(int argc, char* argv[]) {
   }
 
   mw3server::RoundWorldConfig config;
+  config.map = mech3::find_dedicated_map(request.map_name);  // known, or no valid request
   config.game_dir = std::filesystem::u8path(request.game_root);
   config.scratch_dir = std::filesystem::u8path(request.scratch_dir);
   config.pilot_ids = {request.pilot_ids[0], request.pilot_ids[1]};
@@ -246,8 +247,8 @@ int main(int argc, char* argv[]) {
   mw3server::RoundWorld world;
   const mw3server::WorldResult load_result = world.load(config);
   if (load_result != mw3server::WorldResult::kOk) {
-    std::fprintf(stderr, "mw3world: world load failed (%u)\n",
-                 static_cast<unsigned>(load_result));
+    std::fprintf(stderr, "mw3world: %s could not be loaded (%u): %s\n", request.map_name.c_str(),
+                 static_cast<unsigned>(load_result), world.last_error().c_str());
     return 1;
   }
 

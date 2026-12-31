@@ -11,6 +11,9 @@ constexpr std::chrono::seconds kLongestAnswer{60};  // the load reads the whole 
 void write_start(znet::WireWriter* out, const SteppedWorldStart& start) {
   out->str(start.game_dir);
   out->str(start.scratch_dir);
+  out->u32(start.map_key);
+  out->u8(start.start_point.has_value() ? 1 : 0);
+  out->u8(start.start_point.value_or(0));
   for (uint32_t id : start.pilot_ids) out->u32(id);
   for (const znet::DedicatedLoadout& mech : start.mechs) write_loadout(out, mech);
   out->f32(start.duel_distance);
@@ -25,6 +28,10 @@ bool read_start(znet::WireReader* in, SteppedWorldStart* out) {
   };
   out->game_dir = read_text();
   out->scratch_dir = read_text();
+  out->map_key = in->u32();
+  const bool has_start_point = in->u8() != 0;
+  const uint8_t start_point = in->u8();
+  if (has_start_point) out->start_point = start_point;
   for (uint32_t& id : out->pilot_ids) id = in->u32();
   bool is_valid = true;
   for (znet::DedicatedLoadout& mech : out->mechs) is_valid = read_loadout(in, &mech) && is_valid;

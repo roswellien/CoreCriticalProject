@@ -16,6 +16,7 @@
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zrender/zrndr_fog.h"
+#include "mech3/shot_presentation.h"
 
 namespace zeff {
 
@@ -259,10 +260,12 @@ int32_t ev_object_active(AnimDef& d, uint8_t* e) {
 // Mech3.exe 1.2 @ 0x00504380. Node +0x1c to +0x10, relative to node +0x1e's
 // frame (-200 the start node with its offset); flag 1 adds.
 int32_t ev_object_translate(AnimDef& d, uint8_t* e) {
+  const int16_t ref_id = get<int16_t>(e, 0x1e);
   float p[3] = {0, 0, 0};
-  Node* at = ref_or_at(d, get<int16_t>(e, 0x1e), p);
+  Node* at = ref_or_at(d, ref_id, p);
   if (at) zcls::node_world_point(at, p);
-  p[0] = f32(e, 0x10) + p[0], p[1] = f32(e, 0x14) + p[1], p[2] = f32(e, 0x18) + p[2];
+  const float ev_off[3] = {f32(e, 0x10), f32(e, 0x14), f32(e, 0x18)};
+  p[0] = ev_off[0] + p[0], p[1] = ev_off[1] + p[1], p[2] = ev_off[2] + p[2];
   Node* n = ref(d, get<int16_t>(e, 0x1c));
   if (!n) return 2;
   const bool add = get<uint32_t>(e, 0xc) & 1;
@@ -270,6 +273,19 @@ int32_t ev_object_translate(AnimDef& d, uint8_t* e) {
     add ? zcls::camera_add_position(n, p[0], p[1], p[2]) : zcls::camera_set_position(n, p[0], p[1], p[2]);
   } else if (n->cls() == 5) {
     add ? zcls::object3d_add_translation(n, p[0], p[1], p[2]) : zcls::object3d_set_translation(n, p[0], p[1], p[2]);
+    if (!add && mech3::shot_presentation::has_observer()) {
+      mech3::shot_presentation::AnimTranslateEvent ev{};
+      ev.anim_instance = reinterpret_cast<mech3::shot_presentation::OpaqueHandle>(&d);
+      ev.ref_id = ref_id;
+      ev.attach_node = at;
+      ev.attach_node_life = at ? at->fixture_life : 0;
+      ev.target_node = n;
+      ev.target_node_life = n->fixture_life;
+      ev.target_node_name = n->name();
+      std::memcpy(ev.event_offset, ev_off, sizeof ev.event_offset);
+      std::memcpy(ev.native_translation, p, sizeof ev.native_translation);
+      mech3::shot_presentation::observe_anim_translate(ev);
+    }
   }
   return 2;
 }
