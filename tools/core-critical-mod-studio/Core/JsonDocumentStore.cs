@@ -59,7 +59,7 @@ public sealed class JsonDocumentStore
         if (!IsDirty)
             return;
 
-        var candidate = JsonFieldWriter.CreateNew(Root, documentName);
+        var candidate = savedSnapshot.Prepare(Root, documentName)!;
         WriteAtomically(FilePath, candidate, savedSnapshot, hooks);
         savedSnapshot = candidate;
     }

@@ -53,6 +53,7 @@ internal static partial class ProjectFileAccess
         public Action<string>? OnDirectoryPinned { get; set; }
         public Action<string>? BeforeLeafOpen { get; set; }
         public Action<string, string>? AfterTempWriteBeforePublish { get; set; }
+        public Action? BeforeTransactionCommit { get; set; }
     }
 
     internal sealed class PinnedDirectory(string fullPath, List<SafeFileHandle> handles) : IDisposable
@@ -245,6 +246,83 @@ internal static partial class ProjectFileAccess
         {
             if (!tempPublishedAsTarget) TryMarkDeleteByHandle(tempHandle);
             tempHandle.Dispose();
+        }
+    }
+
+    // The persistent lock file is opened without sharing: another writer fails immediately.
+    // Opening relative to a pinned parent avoids following a substituted lock-file link.
+    internal static SafeFileHandle AcquireWriterLock(PinnedDirectory folder)
+    {
+        const string leaf = ".studio-write.lock";
+        var handle = OpenRelativeHandle(folder.Handle, leaf,
+            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            0, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT
+                | FILE_SYNCHRONOUS_IO_NONALERT, out int status, FILE_ATTRIBUTE_NORMAL);
+        if (status < 0 || handle is null)
+            throw ExceptionFromNtStatus(status, Path.Combine(folder.FullPath, leaf), false);
+        try
+        {
+            VerifyTransactedTargetHandle(folder, leaf, Path.Combine(folder.FullPath, leaf), handle);
+            return handle;
+        }
+        catch { handle.Dispose(); throw; }
+    }
+
+    internal sealed record DocumentWrite(
+        string Name, byte[] Bytes, JsonFieldWriter? Expected);
+
+    // Pending metadata must become visible together. A TxF failure leaves every previous
+    // document intact; unsupported filesystems fail visibly instead of using partial writes.
+    internal static void WritePendingTransaction(
+        PinnedDirectory folder, IReadOnlyList<DocumentWrite> writes, FileAccessHooks? hooks = null)
+    {
+        using var transaction = CreateTransaction(
+            IntPtr.Zero, IntPtr.Zero, 0, 0, 0, 0, "CoreCriticalModStudio pending project");
+        if (transaction.IsInvalid)
+            throw ExceptionFromTxFError(Marshal.GetLastWin32Error(), folder.FullPath);
+        bool committed = false;
+        var parents = new List<PinnedDirectory>();
+        try
+        {
+            foreach (var write in writes)
+            {
+                var segments = write.Name.Split(Path.DirectorySeparatorChar);
+                foreach (var segment in segments) ValidateLeafName(segment);
+                var parent = folder;
+                if (segments.Length > 1)
+                {
+                    parent = TryPinSubdirectory(folder, segments[..^1], allowMissing: false, hooks)!;
+                    parents.Add(parent);
+                }
+                string leaf = segments[^1];
+                var fullPath = Path.Combine(parent.FullPath, leaf);
+                hooks?.BeforeLeafOpen?.Invoke(fullPath);
+                using var handle = CreateFileTransactedW(fullPath,
+                    FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    FILE_SHARE_READ, IntPtr.Zero,
+                    write.Expected is null ? 1u : OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                    IntPtr.Zero, transaction, IntPtr.Zero, IntPtr.Zero);
+                if (handle.IsInvalid)
+                    throw ExceptionFromTxFError(Marshal.GetLastWin32Error(), fullPath);
+                VerifyTransactedTargetHandle(parent, leaf, fullPath, handle);
+                if (write.Expected is not null && !write.Expected.Matches(ReadAllBytes(handle)))
+                    throw new IOException($"{fullPath} changed on disk. Reopen the project before saving.");
+                if (!SetFilePointerEx(handle, 0, out _, FILE_BEGIN) || !SetEndOfFile(handle))
+                    throw new IOException(new Win32Exception(Marshal.GetLastWin32Error()).Message);
+                WriteAllBytes(handle, write.Bytes);
+                if (!FlushFileBuffers(handle))
+                    throw new IOException(new Win32Exception(Marshal.GetLastWin32Error()).Message);
+            }
+            hooks?.BeforeTransactionCommit?.Invoke();
+            if (!CommitTransaction(transaction))
+                throw ExceptionFromTxFError(Marshal.GetLastWin32Error(), folder.FullPath);
+            committed = true;
+        }
+        finally
+        {
+            if (!committed) RollbackTransaction(transaction);
+            foreach (var parent in parents) parent.Dispose();
         }
     }
 

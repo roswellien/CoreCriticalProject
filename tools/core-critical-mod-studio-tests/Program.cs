@@ -41,6 +41,10 @@ try
     Check("project file handles and concurrent creation", () => ProjectFileAccessChecks.Run(Folder("file-access")));
     Check("project storage and directory creation", () => ProjectKindChecks.RunStorage(Folder("project-storage")));
     Check("project kinds and durable JSON edits", () => ProjectKindChecks.Run(Folder("project-kind-checks")));
+    Check("pending donor storage saves and reopens without converter input", () => DonorProjectChecks.Storage(Folder("donor-storage")));
+    Check("pending state rejects malformed and contradictory projects", () => DonorProjectChecks.Refusals(Folder("donor-refusals")));
+    Check("pending transactions preserve bytes, conflicts and writer locks", () => DonorProjectChecks.Transactions(Folder("donor-transactions")));
+    Check("array insertions and removals preserve nested bytes, BOM and newlines", () => DonorProjectChecks.Arrays(Folder("donor-arrays")));
     Check("new project template and non-empty folder refusal", NewProject);
     Check("projects refuse launcher install folders before reading or copying", ProjectInstallLocation);
     await CheckAsync("WPF checked exports, read-only input guards and installation lifecycle", WindowExportLifecycle);
@@ -241,6 +245,10 @@ void ProjectRoundTrip()
         }));
     cases.Add(("array-entry", authored, authored.Replace("[1, 2]", "[1, 3]"),
         project => project.Lod(0)["parts"]!["Torso"]!["visibility"]![1] = 3));
+    cases.Add(("array-growth", authored, authored.Replace("[1, 2]", "[1, 2,3]"),
+        project => project.Lod(0)["parts"]!["Torso"]!["visibility"]!.AsArray().Add(3)));
+    cases.Add(("array-shrink", authored, authored.Replace("[1, 2]", "[ 2]"),
+        project => project.Lod(0)["parts"]!["Torso"]!["visibility"]!.AsArray().RemoveAt(0)));
     cases.Add(("relaxed-string", authored, authored.Replace("\"authored\"", "\"+Y\""),
         project => project.Project["model"] = "+Y"));
     cases.Add(("escaped-name", authored,
@@ -340,8 +348,6 @@ void ProjectRoundTrip()
         ("array-scalar", project => project.Lod(0)["parts"]!["Torso"]!["visibility"] = null),
         ("scalar-object", project => project.Project["model"] = new JsonObject()),
         ("scalar-array", project => project.Project["model"] = new JsonArray()),
-        ("array-growth", project => ((JsonArray)project.Lod(0)["parts"]!["Torso"]!["visibility"]!).Add(3)),
-        ("array-shrink", project => ((JsonArray)project.Lod(0)["parts"]!["Torso"]!["visibility"]!).RemoveAt(0)),
         // A later invalid document must prevent an earlier valid edit being written.
         ("later-document", project => project.Studio["camera"] = new JsonArray())
     })

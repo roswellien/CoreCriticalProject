@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 namespace CoreCriticalModStudio.Core;
 
 /// <summary>Owns editable JSON while preserving untouched bytes across saves.</summary>
-public sealed class MechProject : StudioProject
+public sealed partial class MechProject : StudioProject
 {
     private readonly List<ProjectDocument> documents;
     private readonly ProjectDocument studioDocument;
@@ -30,10 +30,6 @@ public sealed class MechProject : StudioProject
         : base(pinnedFolder.FullPath)
     {
         documents = new List<ProjectDocument>();
-        Project = Load(pinnedFolder, [], "project.json", required: true, hooks)!;
-        if (!IsMechProjectDocument(Project))
-            throw new InvalidDataException(
-                "project.json must be a version 1 project with two LODs.");
         MechSource = Load(pinnedFolder, ["source"], "mech-source.json", required: false, hooks);
         Pack = Load(pinnedFolder, ["source", "payload"], "pack.json", required: false, hooks);
         // A "blender" key in an existing studio.json is deliberately ignored and left
@@ -45,6 +41,24 @@ public sealed class MechProject : StudioProject
             ["camera"] = new JsonObject(),
             ["layout"] = new JsonObject()
         };
+        State = DonorProjectStateReader.Read(Studio);
+        Fit = Load(pinnedFolder, [], "fit.json", required: IsPending, hooks);
+        Loadout = Load(pinnedFolder, [], "loadout.json", required: IsPending, hooks);
+        NormalMaps = Load(pinnedFolder, [], "normal-maps.json", required: false, hooks);
+        if (IsPending)
+        {
+            ValidatePendingFit(Fit!);
+            DonorLoadout.Validate(Loadout!);
+            // Pending editor values live in fit.json; this is never a converter document.
+            Project = Fit!;
+        }
+        else
+        {
+            Project = Load(pinnedFolder, [], "project.json", required: true, hooks)!;
+            if (!IsMechProjectDocument(Project))
+                throw new InvalidDataException(
+                    "project.json must be a version 1 project with two LODs.");
+        }
         var studioPath = Path.Combine(Folder, "studio.json");
         var existingStudio = documents.FirstOrDefault(document => document.Path == studioPath);
         if (existingStudio is null)
@@ -293,6 +307,7 @@ public sealed class MechProject : StudioProject
 
     public JsonObject Lod(int index)
     {
+        RequireActive();
         if (index is < 0 or > 1) throw new ArgumentOutOfRangeException(nameof(index));
         return (JsonObject)Project["lods"]![index]!;
     }
@@ -326,7 +341,11 @@ public sealed class MechProject : StudioProject
 
     public void SetTargetHeight(double height) => SetPositiveNumberField("target_height", height);
 
-    public void SetDonorHeight(double height) => SetPositiveNumberField("donor_height", height);
+    public void SetDonorHeight(double height)
+    {
+        RequireActive();
+        SetPositiveNumberField("donor_height", height);
+    }
 
     private void SetIdentifierField(string field, string value)
     {
@@ -463,8 +482,17 @@ public sealed class MechProject : StudioProject
         return snapshot;
     }
 
-    public override void Save()
+    public override void Save() => SaveInternal(hooks: null);
+
+    internal void SaveInternal(ProjectFileAccess.FileAccessHooks? hooks)
     {
+        using var pinned = ProjectFileAccess.PinDirectory(Folder, hooks);
+        using var writer = ProjectFileAccess.AcquireWriterLock(pinned);
+        if (IsPending)
+        {
+            SavePending(pinned, hooks);
+            return;
+        }
         // Check every document on disk and prepare every candidate before writing any file,
         // so an external edit or unsupported structural change in a later document cannot
         // leave an earlier document partially written.
@@ -492,6 +520,13 @@ public sealed class MechProject : StudioProject
 
     internal void SaveStudioInternal(ProjectFileAccess.FileAccessHooks? hooks)
     {
+        using var pinned = ProjectFileAccess.PinDirectory(Folder, hooks);
+        using var writer = ProjectFileAccess.AcquireWriterLock(pinned);
+        if (IsPending)
+        {
+            SavePending(pinned, hooks);
+            return;
+        }
         studioDocument.CheckUnchangedOnDisk(hooks);
         var candidate = studioDocument.PrepareSave();
         if (candidate is not null)
@@ -561,6 +596,10 @@ public sealed class MechProject : StudioProject
         // Holds the immutable on-disk bytes, spans and baseline model; null until a new
         // studio.json is written for the first time.
         private JsonFieldWriter? savedSnapshot = snapshot;
+
+        public JsonFieldWriter? Snapshot => savedSnapshot;
+        public string RelativePath => relativePath;
+        public void Accept(JsonFieldWriter candidate) => savedSnapshot = candidate;
 
         public bool HasUnsavedChanges =>
             savedSnapshot is not null && !JsonNode.DeepEquals(savedSnapshot.Model, model);
