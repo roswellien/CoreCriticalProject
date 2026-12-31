@@ -417,6 +417,25 @@ sdl_surface(SDL_Window *window,
 
 constexpr unsigned no_binding = std::numeric_limits<unsigned>::max();
 
+// What the material catalogs answered for one texture (#1326). Every world surface asks
+// each frame, and the answer only changes with the facts listed first or with the catalogs
+// themselves, so it is kept with the texture until then (see remembered_surface and
+// forget_surface_answers).
+struct SurfaceAnswers {
+  std::uint64_t texture_version{};
+  std::uint64_t group_epoch{};
+  mw34::materials::SurfaceKey key{};
+
+  bool normal_known{};
+  int normal_index{-1};
+
+  // The relief of a region's material catalog also depends on the region and the world.
+  bool height_known{};
+  std::uint64_t region_generation{};
+  std::uint64_t world_epoch{};
+  std::shared_ptr<const mw34::materials::HeightBinding> height;
+};
+
 struct Texture {
   unsigned width{}, height{};
   std::uint64_t version{};
@@ -443,6 +462,7 @@ struct Texture {
   mw34::materials::SurfaceKey surface_key{};
   std::optional<mw34::materials::SurfaceKey> fixture_visual_key;
   std::uint64_t group_load_epoch{0};
+  SurfaceAnswers surface_answers;
   // What the texture holds; set when the slot is allocated and sent with every
   // upload, so the renderer can count memory by it and pick a storage format (#518).
   vk::TextureSource source{vk::TextureSource::guest};
@@ -1597,7 +1617,8 @@ public:
     log_blast_state_if_changed();
   }
   void sync_freed_texture_receipts() {
-    if (!renderer_)
+    // Every texture bind asks, so the usual "nothing was freed" must cost one read.
+    if (!renderer_ || !renderer_->freed_textures_waiting())
       return;
     bool blast_receipt_lost = false;
     for (const auto freed_key : renderer_->take_freed_texture_keys()) {
@@ -2485,6 +2506,7 @@ public:
     surface_normal_textures_.clear();
     retired_page_loads_ += surface_normals_.cache.page_loads;  // the health line's session total
     surface_normals_ = SurfaceNormalState{};
+    forget_surface_answers();
     deferred_material_binding_.reset();
     native_context_ = {};
     logged_first_normal_trace_ = false;
@@ -5890,6 +5912,7 @@ private:
   ::platform::MissionIdentity current_mission_identity_{};
   std::string current_mission_id_;
   std::string mission_region_, region_mission_id_; // See mission_region().
+  std::uint64_t mission_region_generation_{};      // Counts changes of mission_region().
   bool mission_world_loaded_{};
   mw34::campaign::ResolvedMissionLighting current_mission_lighting_{};
   mw34::flare::LampSlots flare_slots_;
@@ -6582,12 +6605,14 @@ struct RigidCaptureTestAccess {
         const int idx = int(r.surface_normals_.cache.textures.size());
         r.surface_normals_.cache.textures.push_back(std::move(record));
         r.surface_normals_.cache.register_authored(key, idx);
+        r.forget_surface_answers();
     }
     static void seed_authored_no_normal(VulkanFrameRenderer &renderer,
                                         const mw34::materials::SurfaceKey &key) {
         auto &r = impl(renderer);
         r.surface_normals_.loaded = true;
         r.surface_normals_.cache.register_authored(key, -1);
+        r.forget_surface_answers();
     }
     static void mutate_normal_record(VulkanFrameRenderer &renderer, int index,
                                      std::uint32_t width, std::uint32_t height,

@@ -407,15 +407,50 @@ static constexpr std::size_t recycled_scene_limit = 8;
 // A world scene can start with the short list left by a HUD scene. Growing it by
 // steps moved every draw several times a frame, so grow straight to the size the
 // largest scene needed.
-void add_draw(vk::Draw &&draw) {
+void grow_draw_list() {
   constexpr std::size_t largest_small_scene = 64; // HUD scenes stay below this.
   auto &draws = scene_.draws;
   if (draws.size() == draws.capacity() && draws.size() >= largest_small_scene &&
       most_scene_draws_ > draws.size())
     draws.reserve(most_scene_draws_);
-  draws.push_back(std::move(draw));
-  most_scene_draws_ = std::max(most_scene_draws_, draws.size());
 }
+void add_draw(vk::Draw &&draw) {
+  grow_draw_list();
+  scene_.draws.push_back(std::move(draw));
+  most_scene_draws_ = std::max(most_scene_draws_, scene_.draws.size());
+}
+// A draw that is filled in at its final place in the scene. A record is several hundred
+// bytes, and copying a finished one into the list was the largest single cost of handing
+// over a world model (#1326).
+//
+// Resolve every texture before opening one: uploading a new texture can submit the scene,
+// and a submitted scene must not contain a half-built draw. If filling it in throws, the
+// draw is taken back, as if it had never been started.
+class DrawInPlace {
+public:
+  explicit DrawInPlace(FrameRenderer &owner) : owner_(owner) {
+    owner_.grow_draw_list();
+    owner_.scene_.draws.emplace_back();
+  }
+  ~DrawInPlace() {
+    if (!finished_)
+      owner_.scene_.draws.pop_back();
+  }
+  DrawInPlace(const DrawInPlace &) = delete;
+  DrawInPlace &operator=(const DrawInPlace &) = delete;
+
+  vk::Draw &draw() { return owner_.scene_.draws.back(); }
+  void finish() {
+    auto &scene = owner_.scene_;
+    scene.order.push_back({false, unsigned(scene.draws.size() - 1)});
+    owner_.most_scene_draws_ = std::max(owner_.most_scene_draws_, scene.draws.size());
+    finished_ = true;
+  }
+
+private:
+  FrameRenderer &owner_;
+  bool finished_{};
+};
 void store_recycled_scene(vk::Scene &&scene) {
   if (recycled_scenes_.size() < recycled_scene_limit)
     recycled_scenes_.push_back(std::move(scene));

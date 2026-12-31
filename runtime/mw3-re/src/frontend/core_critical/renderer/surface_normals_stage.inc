@@ -45,7 +45,9 @@ struct SurfaceNormalState {
       traced_sources;
 } surface_normals_;
 
-struct NativeBindingContext {
+// The part of the binding context that deciding a model's materials changes. It is saved and
+// restored for every model, so it is kept apart from the much larger light state below.
+struct NativeMaterialScope {
   const zcls::Node *node{};
   const zmod::Model *model{};
   ::platform::MaterialDrawContext material{};
@@ -54,6 +56,8 @@ struct NativeBindingContext {
   bool material_active{};
   bool fingerprint_computed{};
   std::optional<std::uint64_t> fingerprint;
+};
+struct NativeBindingContext : NativeMaterialScope {
   // Borrowed source scope ends at end_model_draw; deferred fixture receipts
   // retain only the completed values, never these native pointers.
   ::platform::prepared::Matrix fixture_world{};
@@ -250,6 +254,33 @@ void surface_normals_load() {
   surface_normals_.region_surface_materials.clear();
   surface_normals_.region_height_cache.clear();
   surface_normals_.loaded = true;
+  forget_surface_answers();
+}
+
+// Call whenever a material catalog is loaded, replaced or dropped. This empties the answers
+// at once rather than marking them old: a kept relief image would hold on to its share of
+// the decoded-image budget, which the next region's catalog needs.
+void forget_surface_answers() {
+  for (auto &texture : textures_)
+    texture.surface_answers = {};
+}
+
+// What is remembered about this texture's material, emptied first if it was worked out for
+// another content or mission. Null when the handle names no texture.
+SurfaceAnswers *remembered_surface(const mw34::materials::SurfaceKey &key, int texture) {
+  if (texture < 0 || std::size_t(texture) >= textures_.size())
+    return nullptr;
+  auto &slot = textures_[std::size_t(texture)];
+  auto &answers = slot.surface_answers;
+  const bool current = answers.texture_version == slot.version &&
+                       answers.group_epoch == group_load_epoch_ && answers.key == key;
+  if (!current) {
+    answers = {};
+    answers.texture_version = slot.version;
+    answers.group_epoch = group_load_epoch_;
+    answers.key = key;
+  }
+  return &answers;
 }
 
 const RegionSurfaceMaterialCatalog *
@@ -292,6 +323,7 @@ ensure_region_surface_materials(const std::string &region) {
   // 512 MiB SurfaceDecodedBudget across multi-region campaign packs.
   surface_normals_.region_surface_materials.clear();
   surface_normals_.region_height_cache.clear();
+  forget_surface_answers();
   std::istringstream stream(raw, std::ios::binary);
   auto parsed = mw34::materials::read_surface_material_catalog(
       stream, region, mw34::materials::max_surface_sidecar_bytes,
@@ -458,8 +490,47 @@ const std::string &mission_region() {
   if (region_mission_id_ != current_mission_id_) {
     mission_region_ = ::platform::prepared::environment_region(current_mission_id_);
     region_mission_id_ = current_mission_id_;
+    ++mission_region_generation_;
   }
   return mission_region_;
+}
+
+// Whether this is an unreplaced texture of the current mission, with an opaque original
+// format: the only kind a region's material catalog describes.
+bool region_height_texture(const mw34::materials::SurfaceKey &key, int texture) const {
+  if (texture < 0 || std::size_t(texture) >= textures_.size())
+    return false;
+  if (key.width == 0 || key.height == 0 || key.format != 1U || key.hash == 0)
+    return false;
+  const auto &slot = textures_[std::size_t(texture)];
+  return !slot.replacement && slot.width == key.width && slot.height == key.height &&
+         slot.group_load_epoch == group_load_epoch_ && slot.surface_key == key;
+}
+// Diagnostics and a strict sidecar check the producer of every draw: the answer then also
+// depends on the model, so nothing remembered for a texture may be used.
+bool checks_surface_producer() const {
+  return bridge_config_.trace_native_bindings || !bridge_config_.native_material_sidecar.empty();
+}
+// Call mission_region() first: it notices a change of mission.
+const SurfaceAnswers *remembered_region_height(const mw34::materials::SurfaceKey &key,
+                                               int texture) {
+  if (checks_surface_producer())
+    return nullptr;
+  const auto *answers = remembered_surface(key, texture);
+  const bool current = answers && answers->height_known &&
+                       answers->region_generation == mission_region_generation_ &&
+                       answers->world_epoch == zcls::world_source_epoch();
+  return current ? answers : nullptr;
+}
+void remember_region_height(const mw34::materials::SurfaceKey &key, int texture,
+                            const std::shared_ptr<const mw34::materials::HeightBinding> &height) {
+  auto *answers = remembered_surface(key, texture);
+  if (!answers)
+    return;
+  answers->height_known = true;
+  answers->region_generation = mission_region_generation_;
+  answers->world_epoch = zcls::world_source_epoch();
+  answers->height = height;
 }
 
 std::shared_ptr<const mw34::materials::HeightBinding>
@@ -521,50 +592,54 @@ native_height_binding(const mw34::materials::SurfaceKey &key, int texture) {
     // through the authenticated SurfaceKey -> BWSNR normal image hash/name.
     try {
       surface_normals_load();
+      const bool native_texture = region_height_texture(key, texture);
+      if (native_texture) {
+        if (const auto *known = remembered_region_height(key, texture))
+          return known->height;
+      }
       const auto *catalog = ensure_region_surface_materials(region);
-      if (catalog && texture >= 0 && std::size_t(texture) < textures_.size() &&
-          key.width > 0 && key.height > 0 && key.format == 1U && key.hash != 0) {
+      if (catalog && native_texture) {
         const auto &slot = textures_[std::size_t(texture)];
-        if (!slot.replacement && slot.width == key.width && slot.height == key.height &&
-            slot.group_load_epoch == group_load_epoch_ && slot.surface_key == key) {
-          const int normal_idx = surface_normal_index(key, true, texture);
-          if (normal_idx >= 0) {
-            const auto source_epoch = zcls::world_source_epoch();
-            RegionHeightCacheKey cache_key{
-                region, source_epoch, group_load_epoch_, texture, slot.version, key, normal_idx};
-            auto cached = surface_normals_.region_height_cache.find(cache_key);
-            if (cached != surface_normals_.region_height_cache.end())
-              return cached->second;
-            const auto &normal = surface_normal_image(normal_idx);
-            std::shared_ptr<const mw34::materials::HeightBinding> resolved;
-            auto rec_it = catalog->by_material_name.end();
-            if (normal.hash != 0) {
-              char hash_name[24];
-              std::snprintf(hash_name, sizeof(hash_name), "n_%016llx",
-                            static_cast<unsigned long long>(normal.hash));
-              rec_it = catalog->by_material_name.find(hash_name);
-            }
-            if (rec_it == catalog->by_material_name.end())
-              rec_it = catalog->by_material_name.find(normal.name);
-            if (rec_it != catalog->by_material_name.end()) {
-              auto binding = mw34::materials::resolve_catalog_height_binding(
-                  catalog->pack, rec_it->second, catalog->sha256, key,
-                  normal.width, normal.height, normal.hash);
-              if (binding) {
-                auto owned = std::make_shared<mw34::materials::HeightBinding>(*binding);
-                owned->sidecar_path = catalog->path;
-                owned->producer_epoch = group_load_epoch_;
-                owned->texture_version = slot.version;
-                owned->world_source = mw34::materials::HeightWorldSource{
-                    "env-surface-bwsfm1", catalog->path, catalog->bytes, source_epoch, 0};
-                resolved = std::move(owned);
-              }
-            }
-            if (surface_normals_.region_height_cache.size() >= 4096)
-              surface_normals_.region_height_cache.clear();
-            surface_normals_.region_height_cache.emplace(std::move(cache_key), resolved);
-            return resolved;
+        const int normal_idx = surface_normal_index(key, true, texture);
+        if (normal_idx >= 0) {
+          const auto source_epoch = zcls::world_source_epoch();
+          RegionHeightCacheKey cache_key{
+              region, source_epoch, group_load_epoch_, texture, slot.version, key, normal_idx};
+          auto cached = surface_normals_.region_height_cache.find(cache_key);
+          if (cached != surface_normals_.region_height_cache.end()) {
+            remember_region_height(key, texture, cached->second);
+            return cached->second;
           }
+          const auto &normal = surface_normal_image(normal_idx);
+          std::shared_ptr<const mw34::materials::HeightBinding> resolved;
+          auto rec_it = catalog->by_material_name.end();
+          if (normal.hash != 0) {
+            char hash_name[24];
+            std::snprintf(hash_name, sizeof(hash_name), "n_%016llx",
+                          static_cast<unsigned long long>(normal.hash));
+            rec_it = catalog->by_material_name.find(hash_name);
+          }
+          if (rec_it == catalog->by_material_name.end())
+            rec_it = catalog->by_material_name.find(normal.name);
+          if (rec_it != catalog->by_material_name.end()) {
+            auto binding = mw34::materials::resolve_catalog_height_binding(
+                catalog->pack, rec_it->second, catalog->sha256, key,
+                normal.width, normal.height, normal.hash);
+            if (binding) {
+              auto owned = std::make_shared<mw34::materials::HeightBinding>(*binding);
+              owned->sidecar_path = catalog->path;
+              owned->producer_epoch = group_load_epoch_;
+              owned->texture_version = slot.version;
+              owned->world_source = mw34::materials::HeightWorldSource{
+                  "env-surface-bwsfm1", catalog->path, catalog->bytes, source_epoch, 0};
+              resolved = std::move(owned);
+            }
+          }
+          if (surface_normals_.region_height_cache.size() >= 4096)
+            surface_normals_.region_height_cache.clear();
+          surface_normals_.region_height_cache.emplace(std::move(cache_key), resolved);
+          remember_region_height(key, texture, resolved);
+          return resolved;
         }
       }
     } catch (const std::runtime_error &error) {
@@ -598,14 +673,25 @@ int surface_normal_index(const mw34::materials::SurfaceKey &input_key,
   surface_normals_load();
   mw34::materials::SurfaceKey key = input_key;
   // [R10 / V2-02 FAULT INJECTION TARGET: key.hash ^= 1ULL;]
+  const bool checks_source = checks_surface_producer();
+  auto *const answers = checks_source ? nullptr : remembered_surface(key, texture_handle);
+  if (answers && answers->normal_known)
+    return answers->normal_index;
+  const auto remember = [&](int normal_index) {
+    if (answers) {
+      answers->normal_known = true;
+      answers->normal_index = normal_index;
+    }
+    return normal_index;
+  };
   const auto &cache = surface_normals_.cache;
   const auto authored = cache.bindings.find(key);
-  if (authored != cache.bindings.end() && authored->second < 0)
-    return -1;
-  const bool checks_source =
-      bridge_config_.trace_native_bindings || !bridge_config_.native_material_sidecar.empty();
-  if (!checks_source && authored != cache.bindings.end())
-    return authored->second; // Already loaded: this is every surface on nearly every draw.
+  if (authored != cache.bindings.end() && (authored->second < 0 || !checks_source))
+    return remember(authored->second);
+  // No catalog knows this content. A key whose page is not read yet is not remembered here;
+  // the next request finds its binding above.
+  if (!checks_source && !cache.world_bindings.count(key))
+    return remember(-1);
   const bool candidate =
       cache.bindings.count(key) || cache.world_bindings.count(key);
   if (bridge_config_.trace_native_bindings && !candidate &&
@@ -756,15 +842,16 @@ std::vector<NativeGroundRangeAdmission> native_geometry_admissions(
   // This scope is synchronous even when submit_model_geometry precedes the
   // normal begin_model_draw callback. Restore the caller's existing scope.
   struct Restore {
-    NativeBindingContext &destination;
-    NativeBindingContext saved;
+    NativeMaterialScope &destination;
+    NativeMaterialScope saved;
     ~Restore() { destination = std::move(saved); }
   } restore{native_context_, native_context_};
-  native_context_ = {};
+  static_cast<NativeMaterialScope &>(native_context_) = {};
   native_context_.node = static_cast<const zcls::Node *>(context.node);
   native_context_.model = native_context_.node ? native_context_.node->model : nullptr;
   native_context_.epoch = group_load_epoch_;
-  native_context_.height_eligible = native_ground_eligible(context) && !geometry_debug_;
+  const bool model_height_eligible = native_ground_eligible(context) && !geometry_debug_;
+  native_context_.height_eligible = model_height_eligible;
   const auto *model = native_context_.model;
   const ::platform::prepared::MaterialTarget *target{};
   if (bridge_config_.parallax_materials && lighting_.normals &&
@@ -784,8 +871,7 @@ std::vector<NativeGroundRangeAdmission> native_geometry_admissions(
       [&](std::size_t index, std::uint32_t polygon) {
         const auto &range = resource->ranges[index];
         const auto &material = materials[index];
-        native_context_.height_eligible = native_ground_eligible(context) && !geometry_debug_ &&
-                                          (material.color >> 24) == 255;
+        native_context_.height_eligible = model_height_eligible && (material.color >> 24) == 255;
         native_context_.material = {};
         native_context_.material_active = false;
         if (model && model->polygons && polygon < model->count(0x10)) {
@@ -813,21 +899,24 @@ std::vector<NativeGroundRangeAdmission> native_geometry_admissions(
       });
 }
 
+// The scene slot of a surface's normal map, or -1 without one.
+int bind_admitted_normal(const NativeGroundRangeAdmission &admission) {
+  if (admission.normal_index < 0)
+    return -1;
+  // Only a normal map's first use sends its pixels, so only that is timed.
+  const auto known = surface_normal_textures_.find(admission.normal_index);
+  if (known != surface_normal_textures_.end())
+    return int(bind_texture(known->second, false));
+  const int32_t normal_handle = surface_normal_texture(admission.normal_index);
+  mw34::timing::ScopedDuration upload_timer(producer_resource_timing_.page_upload_target());
+  return int(bind_texture(normal_handle, false));
+}
+
 void apply_native_geometry_admission(vk::Draw &draw,
                                      const NativeGroundRangeAdmission &admission) {
   draw.height_binding = admission.height_binding;
   draw.surface_parameters = admission.surface_parameters;
-  if (admission.normal_index >= 0) {
-    const bool first_normal_handle =
-        surface_normal_textures_.find(admission.normal_index) ==
-        surface_normal_textures_.end();
-    const int32_t normal_handle =
-        surface_normal_texture(admission.normal_index);
-    mw34::timing::ScopedDuration upload_timer(
-        first_normal_handle ? producer_resource_timing_.page_upload_target()
-                            : nullptr);
-    draw.normal_texture = int(bind_texture(normal_handle, false));
-  }
+  draw.normal_texture = bind_admitted_normal(admission);
 }
 
 private:
