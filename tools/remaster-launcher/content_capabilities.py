@@ -41,8 +41,9 @@ def require(host, payload, ident):
     extra = payload.get('required_capabilities', {})
     if (not isinstance(extra, dict) or len(extra) > 32 or any(
             name not in {*PROFILES.values(), 'mech-headlights', 'legacy-mech-skins',
-                         'mech-appearances', 'surface-materials'}
+                         'mech-appearances', 'surface-materials', 'thor-visual-muzzle'}
             or type(version) is not int or version < 1
+            or (name == 'thor-visual-muzzle' and (profile != 'prepared-native-v1' or version != 1))
             for name, version in extra.items())):
         raise ValueError('Invalid content capability requirements')
     table = advertised(host)

@@ -85,5 +85,42 @@ class ContentCapabilityTests(unittest.TestCase):
             self.assertIn('training', select([str(root)], fixture.host() | {'executable_sha256': 'b' * 64}))
 
 
+    def test_thor_visual_muzzle_requires_prepared_native_v1_and_explicit_host_support(self):
+        payload = {'profile': 'prepared-native-v1',
+                   'required_capabilities': {'thor-visual-muzzle': 1}}
+        compatible = {'content_capabilities': {'prepared-mechs': [1], 'thor-visual-muzzle': [1]}}
+        require(compatible, payload, 'thor.socket')
+
+        legacy = {'executable_sha256': 'dee5e15e02ae18539a3f5b7a89f1e1abac55a2afd964717c28fb900351f85f0a'}
+        for host in (
+            legacy,
+            {'content_capabilities': {}},
+            {'content_capabilities': {'prepared-mechs': [1]}},
+            {'content_capabilities': {'prepared-mechs': [1], 'thor-visual-muzzle': [2]}},
+            {'content_capabilities': {'prepared-mechs': [1], 'thor-visual-muzzle': [True]}},
+        ):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                require(host, payload, 'thor.socket')
+
+        # Pack-supplied content_capabilities never authorizes itself.
+        self_auth = dict(payload, content_capabilities={'prepared-mechs': [1], 'thor-visual-muzzle': [1]})
+        with self.assertRaises(ValueError):
+            require({'content_capabilities': {'prepared-mechs': [1]}}, self_auth, 'thor.socket')
+
+        # Wrong profile, wrong version, bool masquerading as int, and unknown names fail closed.
+        for bad_payload in (
+            {'profile': 'prepared-ui-v1', 'required_capabilities': {'thor-visual-muzzle': 1}},
+            {'profile': 'prepared-native-v1', 'required_capabilities': {'thor-visual-muzzle': 2}},
+            {'profile': 'prepared-native-v1', 'required_capabilities': {'thor-visual-muzzle': 0}},
+            {'profile': 'prepared-native-v1', 'required_capabilities': {'thor-visual-muzzle': True}},
+            {'profile': 'prepared-native-v1', 'required_capabilities': {'thor-visual-muzzle': '1'}},
+            {'profile': 'prepared-native-v1', 'required_capabilities': {'unknown-thor-cap': 1}},
+        ):
+            with self.subTest(bad_payload=bad_payload), self.assertRaises(ValueError):
+                require({'content_capabilities': {'prepared-mechs': [1], 'ui-artwork': [1],
+                                                  'thor-visual-muzzle': [1, 2]}},
+                        bad_payload, 'thor.bad')
+
+
 if __name__ == '__main__':
     unittest.main()
