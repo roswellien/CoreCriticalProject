@@ -73,6 +73,11 @@ void check_world_rain() {
   require(half_filled > 0.45f && half_filled < 0.55f,
           "Heavy rain does not fill puddles in about six minutes");
   require(fill_puddles(0.0f, 1.0f, 900.0f) == 1.0f, "Puddles do not stop at full");
+  const float light_rain_depth = fill_puddles(0.0f, 0.35f, 900.0f);
+  require(light_rain_depth < 0.65f &&
+              fill_puddles(0.0f, 0.35f, 300.0f) < light_rain_depth &&
+              fill_puddles(0.0f, 0.35f, 400.0f) == light_rain_depth,
+          "Light rain does not reach its shallower puddles in about six minutes");
   // Porosity: painted metal holds a film, ground soaks.
   require(kMechPorosity < kGroundPorosity, "Mechs soak more than the ground");
   require(material_porosity(1.0f, 0.0f) == 0.9f && material_porosity(0.2f, 1.0f) == 0.1f,
