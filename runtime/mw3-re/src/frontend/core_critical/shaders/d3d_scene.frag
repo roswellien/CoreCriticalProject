@@ -187,6 +187,18 @@ vec2 wetRipples(vec2 p, float time, float rain) {
 // reflected ray). texelFetch avoids linear filtering mixing Light/empty alpha
 // with Fire depth.
 bool wetEffects = false;
+// How far the outline level falls as the puddles fill. More lets the pools join
+// up: 0.22 put water over about 18% of flat ground and a third of low ground,
+// which read as a lake. 0.17 keeps full puddles near 8% and 18%.
+const float kPuddleSpread = 0.17;
+// The share of the mirror a puddle shows; the darkened ground shows through the rest.
+const float kPuddleMirrorShare = 0.5;
+// How much of a puddle's colour is reflection. Still water reads as a mirror at
+// the low angles a pilot sees it from (a raw Fresnel term alone would leave the
+// near puddles a faint stain).
+float wetPuddleReflection(float fresnel, float depthIn) {
+    return kPuddleMirrorShare * mix(0.6, 1.0, fresnel) * mix(0.75, 0.97, depthIn);
+}
 vec3 wetReceiverP = vec3(0.0);
 vec3 wetReceiverR = vec3(0.0, 0.0, 1.0);
 const float kFireDepthMin = 1.0;
@@ -298,7 +310,7 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
     // puddles' edges along the triangles' edges: the outlines come from the
     // noise alone.
     float level_ground = smoothstep(0.70, 0.82, nWorld.y);
-    float threshold = 0.80 - 0.22 * puddles;
+    float threshold = 0.80 - kPuddleSpread * puddles;
     float field = 0.0;
     float lowness = 0.0;
     // Nothing below matters where no puddle can form (level_ground and puddles
@@ -476,7 +488,7 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
         const float kEffectsWaterGain = 2.5;
         vec3 added = vec3(0.0);
         if (water > 0.0) {
-            float reflectAmount = mix(0.6, 1.0, fresnel) * mix(0.75, 0.97, depthIn);
+            float reflectAmount = wetPuddleReflection(fresnel, depthIn);
             vec3 mirror = max(along, mix(skyColour, hitColour, hit));
             added += mirror * reflectAmount * water * kEffectsWaterGain;
         }
@@ -525,9 +537,7 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
         // Through shallow water the ground shows darker; deeper, the mirror wins.
         vec3 under = scene * mix(0.85, 0.65, depthIn);
         vec3 mirror = mix(skyColour, hitColour, hit);
-        // Still water reads as a mirror at the low angles a pilot sees it from
-        // (a raw Fresnel term alone would leave the near puddles a faint stain).
-        float reflectAmount = mix(0.6, 1.0, fresnel) * mix(0.75, 0.97, depthIn);
+        float reflectAmount = wetPuddleReflection(fresnel, depthIn);
         vec3 still = mix(under, mirror, reflectAmount);
         rgb = mix(rgb, still, water);
     }

@@ -79,10 +79,10 @@ inline float next_wetness(float wetness, float intensity, float seconds) {
 }
 
 // Puddles (0 none .. 1 full): water collecting in low spots and on flat
-// ground. Slower than the wetness: a downpour fills them over about three
-// minutes, light rain over six and less deep; once the rain stops they
+// ground. Slower than the wetness: a downpour fills them over about six
+// minutes, light rain over twelve and less deep; once the rain stops they
 // shrink away over about seven minutes.
-inline constexpr float kPuddleSecondsLight = 360.0f, kPuddleSecondsHeavy = 180.0f;
+inline constexpr float kPuddleSecondsLight = 720.0f, kPuddleSecondsHeavy = 360.0f;
 inline constexpr float kPuddleDrySeconds = 420.0f;
 inline float next_puddles(float puddles, float intensity, float seconds) {
   const float step = std::clamp(seconds, 0.0f, kLongestStep);

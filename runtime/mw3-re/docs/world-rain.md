@@ -127,7 +127,10 @@ world rain off the field is zero and the shader skips the layer. The older
 
 ## Puddles and reflections
 
-Puddles build over several minutes of game time. A screen pass uses the
+Puddles fill over about six minutes of heavy rain, or twelve of light rain
+and less deeply, then stop. Full puddles cover about 8% of flat ground and 18%
+of low ground, so they stay separate pools. About half of a puddle's colour is
+reflection; the darkened ground shows through the rest. A screen pass uses the
 scene colour and depth to reflect the sky and visible scenery. A second
 copy after the effects have drawn adds reflections of flashes and blasts.
 Without a usable depth copy, the renderer skips the reflection pass.

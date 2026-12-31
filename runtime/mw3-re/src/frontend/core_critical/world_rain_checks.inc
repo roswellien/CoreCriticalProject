@@ -63,6 +63,16 @@ void check_world_rain() {
   require(run(1.0f, 0.0f, 200.0f) == 0.0f, "The world does not dry fully");
   require(next_wetness(0.0f, 1.0f, 100.0f) == next_wetness(0.0f, 1.0f, kLongestStep), "A long pause soaks at once");
   require(next_wetness(0.3f, 1.0f, -1.0f) == 0.3f, "A clock running backwards changes the wetness");
+  // Puddles: a downpour fills them in about six minutes, and they never pass full.
+  auto fill_puddles = [](float puddles, float intensity, float seconds) {
+    for (int frame = 0; frame < int(seconds * 60.0f); ++frame)
+      puddles = next_puddles(puddles, intensity, 1.0f / 60.0f);
+    return puddles;
+  };
+  const float half_filled = fill_puddles(0.0f, 1.0f, 180.0f);
+  require(half_filled > 0.45f && half_filled < 0.55f,
+          "Heavy rain does not fill puddles in about six minutes");
+  require(fill_puddles(0.0f, 1.0f, 900.0f) == 1.0f, "Puddles do not stop at full");
   // Porosity: painted metal holds a film, ground soaks.
   require(kMechPorosity < kGroundPorosity, "Mechs soak more than the ground");
   require(material_porosity(1.0f, 0.0f) == 0.9f && material_porosity(0.2f, 1.0f) == 0.1f,
