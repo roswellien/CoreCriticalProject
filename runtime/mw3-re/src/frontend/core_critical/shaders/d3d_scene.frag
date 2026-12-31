@@ -632,6 +632,8 @@ void shadeScene() {
     if (onGlass && (flags & 1024u) != 0u && draw.softEdge.x > 0.0) {
         float sceneDepth = texelFetch(softEdgeDepth, ivec2(gl_FragCoord.xy), 0).r;
         if (sceneDepth > 0.0) throughGlass = smoothstep(2.0, 2.5, draw.softEdge.x / sceneDepth);
+        // The cockpit covers much of the screen: no water is worked out behind it.
+        if (throughGlass <= 0.0) discard;
     }
 #endif
     if (glass) {
@@ -698,7 +700,10 @@ void shadeScene() {
             float soft = min(defocus / radiusOnScreen, 0.9);                      // in radii
             inBead = 1.0 - smoothstep(1.0 - soft, 1.0 + soft, fromCentre);
             film *= 1.0 - inBead;
-            if (max(inBead, film * 0.55) < 0.003) discard;
+            // Film this thin moves what is behind it by less than half a pixel at a
+            // few percent: nobody can see it, but it covers much of the glass.
+            const float kThinnestFilmSeen = 0.04;
+            if (inBead < 0.003 && film * 0.55 < kThinnestFilmSeen) discard;
             vec2 here = gl_FragCoord.xy;
             const vec2 taps[6] = vec2[](vec2(0.8, 0.2), vec2(-0.7, 0.4), vec2(0.1, -0.9),
                                         vec2(-0.4, -0.6), vec2(0.5, 0.7), vec2(-0.9, -0.2));
@@ -707,29 +712,33 @@ void shadeScene() {
             float filmBlur = film * 3.0 * screen.y / 1440.0;
             for (int k = 0; k < 6; ++k) behind += textureLod(sceneColor, (here + taps[k] * filmBlur) / screen, 0.0).rgb;
             behind /= 7.0;
-            // A bead is a low dome: through its middle the view is barely
-            // moved (a little magnified); only toward the edge, where the
-            // water curves down to the glass, is it bent hard.
-            float r = min(fromCentre, 1.0);
-            float bend = 0.25 + 2.6 * r * r * r;
-            vec2 through = clamp(here - place * radiusOnScreen * bend, vec2(0.5), screen - 0.5);
-            float lensBlur = defocus + radiusOnScreen * 0.04;
-            vec3 lens = textureLod(sceneColor, through / screen, 0.0).rgb;
-            for (int k = 0; k < 6; ++k) lens += textureLod(sceneColor, (through + taps[k] * lensBlur) / screen, 0.0).rgb;
-            lens /= 7.0;
-            // Barely any change in brightness inside; a faint, thin, soft rim.
-            lens = mix(behind, lens, 0.85);
-            float rim = smoothstep(0.88 - soft, 1.0, fromCentre) * (1.0 - smoothstep(1.0, 1.0 + soft, fromCentre));
-            lens *= 1.0 - 0.18 * rim;
-            // A small, dim highlight, on only some of the beads (picked by
-            // where the bead sits), softened with the rest.
-            vec2 beadCentre = floor(texelAt - place * beadRadius + 0.5);
-            float picked = step(0.65, fract(sin(dot(beadCentre, vec2(12.9898, 78.233))) * 43758.5453));
-            vec2 glintAt = place - vec2(-0.35, -0.4);
-            float glintSize = 0.004 + soft * soft * 0.25;
-            float glint = exp(-dot(glintAt, glintAt) / glintSize) * 0.004 / glintSize;
-            lens += sky * glint * 0.5 * picked * smoothstep(3.0, 7.0, radiusOnScreen);
-            seen = mix(behind, lens, inBead);
+            seen = behind;
+            // Most wet glass is film between the beads and needs no lens.
+            if (inBead > 0.0) {
+                // A bead is a low dome: through its middle the view is barely
+                // moved (a little magnified); only toward the edge, where the
+                // water curves down to the glass, is it bent hard.
+                float r = min(fromCentre, 1.0);
+                float bend = 0.25 + 2.6 * r * r * r;
+                vec2 through = clamp(here - place * radiusOnScreen * bend, vec2(0.5), screen - 0.5);
+                float lensBlur = defocus + radiusOnScreen * 0.04;
+                vec3 lens = textureLod(sceneColor, through / screen, 0.0).rgb;
+                for (int k = 0; k < 6; ++k) lens += textureLod(sceneColor, (through + taps[k] * lensBlur) / screen, 0.0).rgb;
+                lens /= 7.0;
+                // Barely any change in brightness inside; a faint, thin, soft rim.
+                lens = mix(behind, lens, 0.85);
+                float rim = smoothstep(0.88 - soft, 1.0, fromCentre) * (1.0 - smoothstep(1.0, 1.0 + soft, fromCentre));
+                lens *= 1.0 - 0.18 * rim;
+                // A small, dim highlight, on only some of the beads (picked by
+                // where the bead sits), softened with the rest.
+                vec2 beadCentre = floor(texelAt - place * beadRadius + 0.5);
+                float picked = step(0.65, fract(sin(dot(beadCentre, vec2(12.9898, 78.233))) * 43758.5453));
+                vec2 glintAt = place - vec2(-0.35, -0.4);
+                float glintSize = 0.004 + soft * soft * 0.25;
+                float glint = exp(-dot(glintAt, glintAt) / glintSize) * 0.004 / glintSize;
+                lens += sky * glint * 0.5 * picked * smoothstep(3.0, 7.0, radiusOnScreen);
+                seen = mix(behind, lens, inBead);
+            }
         } else {
             inBead = fromCentre < 1.0 ? 1.0 : 0.0;
             film *= 1.0 - inBead;
