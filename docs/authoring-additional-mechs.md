@@ -440,8 +440,8 @@ and is tried again until the mount returns. Each change is logged once to the
 host's `native/stderr.txt`. Reconstructed visual bones alone cannot keep a
 removed component's lamp alive.
 
-Build, import and enable the pack normally. Enable Dynamic Lighting and Headlights
-in Display, then assign a key or enabled-controller button in Controls → Headlight
+Build, import and enable the pack normally. In Settings, enable Dynamic Lighting
+(Graphics tab) and Headlights (Gameplay tab), then assign a key or enabled-controller button in Controls → Headlight
 controls. Both bindings start unassigned; avoid conflicts with existing actions.
 One press toggles all player lamps; another reverses a fade immediately. The
 roughly 0.8-second fade uses simulation time, so pause/photo mode holds it.

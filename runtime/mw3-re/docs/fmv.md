@@ -587,8 +587,18 @@ before it, from 0. Measured against ffmpeg's decode of INTRO, the sound
 lines up with no offset at 5, 60, 150 and 180 s (the two AAC decoders'
 sample values differ slightly) and picture *n* is ffmpeg's picture *n*, so
 neither leads the other. `zfmv::Stream::sound_seconds()` gives the sound's
-position between the 15 fps frames. Each pass, and at each of the script's
-flips, the newest picture at or before it is drawn over the whole window
+position between the 15 fps frames. That position moves in the audio
+device's steps, commonly 10 ms, so `HdMovieClock` runs on the game's clock
+between them and is eased toward it (#1303); when the sound jumps
+more than 0.1 s away, its own position is taken. The pictures never go back
+unless the sound does, and while the sound stands still for longer than
+0.1 s, so do they. Each pass, and at each of the script's flips,
+the newest picture at or before that time is drawn, once: a flip with nothing
+new still counts as a frame but presents nothing, so the display gets the
+clip's even 24 pictures a second. A picture that stays is drawn again every
+quarter second, for a window resized meanwhile, at once when the shape's
+rows change, and at the next of the script's flips when a debug capture waits
+for it. It is drawn over the whole window
 (`SdlScreen2D::present_frame_rgba`) at its own resolution, not through the
 16-bit buffer. On a window wider than 4:3, the picture keeps the shape's
 rows as `fmv_stretch` keeps a 16-bit movie's: INTRO's rows 79-400 of 480 are
@@ -609,7 +619,8 @@ A decoding failure part way through holds the last picture to the end, with
 one `decoding stopped` line.
 
 Tests: `test_hd_movie.cpp` (the stand-in's streams, its sound in order then
-silence, the picture queue, each refusal's line, the source closed once,
+silence, the picture queue, the clock's evenness over the device's steps, each
+refusal's line, the source closed once,
 the sound's edit list read from MP4s built in memory),
 `fmv_sound_seconds_matches_the_sound_frame` (`test_fmv_stream.cpp`),
 `resolution_hd_movie_frame_keeps_the_movies_shape` (`test_resolution.cpp`)

@@ -36,10 +36,10 @@ The owner made these on 2026-11-27. Treat them as settled.
 Owner update, 2026-12-01 (issue 761): launcher PLAY loads the ticked packs before
 Instant Action or multiplayer is played. There is no in-game ACCEPT step. The normal
 main menu opens. Each mode keeps its own ordered ticks; equal lists reuse the mounts,
-and different lists switch automatically with a quiet restart when entering that mode.
+and different lists switch automatically, in the same window, when entering that mode.
 PLAY passes `--launcher-ticks`: it mounts IA's saved ticks first, or MP's when IA is
 empty. With both empty, startup stays plain. Starting the stock campaign or Training
-uses a plain process when needed; leaving them returns to a plain main menu. Choosing
+takes every gameplay pack out first; leaving them returns to a plain main menu. Choosing
 IA or MP there loads its ticks again when needed. No gameplay ticks are combined or changed.
 
 1. **One pack, two possible payloads.** The asset pack is the only thing a player
