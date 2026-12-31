@@ -188,9 +188,10 @@ vec2 wetRipples(vec2 p, float time, float rain) {
 // with Fire depth.
 bool wetEffects = false;
 // How far the outline level falls as the puddles fill. More lets the pools join
-// up: 0.22 put water over about 18% of flat ground and a third of low ground,
-// which read as a lake. 0.17 keeps full puddles near 8% and 18%.
-const float kPuddleSpread = 0.17;
+// up: 0.22 put water over about 17% of flat ground and a third of low ground,
+// which read as a lake. 0.195 keeps full puddles near 12% and 24%; at 0.17 they
+// all but vanished from gentle hills.
+const float kPuddleSpread = 0.195;
 // The share of the mirror a puddle shows; the darkened ground shows through the rest.
 const float kPuddleMirrorShare = 0.5;
 // How much of a puddle's colour is reflection. Still water reads as a mirror at
