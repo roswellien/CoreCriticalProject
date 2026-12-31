@@ -40,6 +40,9 @@ layout(set=1,binding=0) uniform sampler2D softEdgeDepth;
 // or log-encoded view-space depth for Fire).
 layout(set=1,binding=1) uniform sampler2D sceneColor;
 layout(set=1,binding=2) uniform sampler2D effectsColor;
+#define WET_FRAME_SET 1
+#define WET_FRAME_ACCESS readonly
+#include "wet_frame.glsl"
 #else
 layout(push_constant) uniform Push { vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; } draw;
 #endif
@@ -230,21 +233,46 @@ vec3 wetSampleSky(vec2 at) {
     if (!wetEffects) return textureLod(sceneColor, at, 0.0).rgb;
     return wetSampleEffects(at, false);
 }
-// The sky's colour as the screen shows it: the average of a few points in
-// the upper part of the screen that see the sky (no surface there), for a
-// reflected ray that leaves the screen. The rain colour, dimmed, if none do.
-vec3 wetSkyColour(vec2 screen, vec3 fallback) {
-    vec3 total = vec3(0.0);
-    float found = 0.0;
-    for (int y = 0; y < 3; ++y)
-        for (int x = 0; x < 5; ++x) {
-            vec2 pixel = screen * vec2((float(x) + 0.5) / 5.0, 0.06 + 0.12 * float(y));
-            if (wetSceneZ(pixel) <= 0.0) {
-                total += wetSampleSky(pixel / screen);
-                found += 1.0;
-            }
-        }
-    return found > 0.0 ? total / found : fallback;
+// The sky's colour as the screen shows it, averaged once per frame
+// (wet_prepare.comp), for a reflected ray that leaves the screen. The rain
+// colour, dimmed, if no sky was in view.
+vec3 wetSkyColour(vec3 fallback) {
+    vec4 average = wetEffects ? wetFrame.effectsSky : wetFrame.sceneSky;
+    return average.w > 0.0 ? average.rgb : fallback;
+}
+// Whether any effect light lies in this pixel's tile or the tiles beside it.
+bool wetNearLight(vec2 pixel) {
+    ivec2 size = textureSize(effectsColor, 0);
+    ivec2 tile = ivec2(clamp(pixel, vec2(0.0), vec2(size - 1)) / float(wetTileSize(size)));
+    return wetTileLit(tile);
+}
+// The reflection trace: where it starts and how each step grows.
+const int kTraceSteps = 40;
+const float kTraceStart = 0.4;
+// No trace gets further than this: kTraceSteps steps of t * 1.18 + 0.25.
+const float kTraceReach = 1400.0;
+// Whether the reflected ray passes near any effect light on its way across the
+// screen. It looks along the whole path the trace could take, one tile's width
+// at a time. A marked tile reaches one tile beyond the light in it, further
+// than the trace's blur (9 pixels) or the light search's width, so a path
+// without a marked tile cannot find light.
+bool wetPathNearLight(vec3 P, vec3 R, vec2 screen) {
+    float reach = R.z < 0.0 ? min(kTraceReach, (1.0 - P.z) / R.z) : kTraceReach;
+    vec3 A = P + R * kTraceStart, B = P + R * max(reach, kTraceStart);
+    if (A.z < 1.0) return true;  // too near the eye to follow; let the trace decide
+    vec2 a = wetPixelOf(A.xy / A.z), b = wetPixelOf(B.xy / max(B.z, 1.0));
+    vec2 path = b - a;
+    float pathLength = length(path);
+    float tileSize = float(wetTileSize(ivec2(screen)));
+    int steps = int(ceil(min(pathLength, 16384.0) / tileSize));
+    vec2 stride = path / max(pathLength, 1e-3) * tileSize;
+    for (int i = 0; i <= steps; ++i) {
+        vec2 pixel = a + stride * float(i);
+        if (wetNearLight(pixel)) return true;
+        // The trace stops where the path leaves the screen.
+        if (any(lessThan(pixel, vec2(0.0))) || any(greaterThanEqual(pixel, screen))) break;
+    }
+    return false;
 }
 vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
     vec2 here = gl_FragCoord.xy;
@@ -375,13 +403,44 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
     if (wetEffects && water <= 0.0 && sheenAmount < 0.0019) discard;
     wetReceiverP = P;
     wetReceiverR = R;
+    float covered = 0.0;  // how much effect light already lies over this pixel
+    if (wetEffects) {
+        // Effects write no depth, so the path walk cannot tell an effect beyond
+        // the puddle (which the water mirrors) from one in front of it (which
+        // it cannot: the reflected ray heads away from the eye). A fire or
+        // beam in front of a puddle covers the puddle itself on screen: a
+        // fire on nearer ground rises from lower on the screen through it. So
+        // where effect light already lies over this pixel, the water is seen
+        // through an effect, and what the walk found is most likely that same
+        // effect: the reflection fades out there, and a fire is no longer
+        // mirrored inside its own flames.
+        if (wetNearLight(here)) {
+            ivec2 maskSize = textureSize(effectsColor, 0);
+            const vec2 near4[5] = vec2[](vec2(0.0), vec2(3.0, 0.0), vec2(-3.0, 0.0), vec2(0.0, 3.0), vec2(0.0, -3.0));
+            for (int k = 0; k < 5; ++k) {
+                ivec2 coord = clamp(ivec2(here + near4[k] * screen.y / 1440.0), ivec2(0), maskSize - 1);
+                vec3 over = texelFetch(effectsColor, coord, 0).rgb;
+                covered = max(covered, max(over.r, max(over.g, over.b)));
+            }
+        }
+        if (covered >= 0.2) discard;
+        // Most frames have light in only a small part of the screen. Where the
+        // ray passes none and the sky it would mirror holds none, there is
+        // nothing to add: stop before the trace.
+        bool lightInSky = false;
+        if (water > 0.0) {
+            lightInSky = wetFrame.effectsSky.w > 0.0 && any(greaterThan(wetFrame.effectsSky.rgb, vec3(0.0)));
+            if (R.z > 0.05) lightInSky = lightInSky || wetNearLight(wetPixelOf(R.xy / R.z));
+        }
+        if (!lightInSky && !wetPathNearLight(P, R, screen)) discard;
+    }
     // Trace the reflected ray through the depth copy.
     vec3 hitColour = vec3(0.0);
     float hit = 0.0;
-    float t = 0.4;
+    float t = kTraceStart;
     float previousT = 0.0;
-    float traceEnd = 0.4;  // how far along the ray stays on screen and in front of the scene
-    for (int step = 0; step < 40; ++step) {
+    float traceEnd = kTraceStart;  // how far along the ray stays on screen and in front of the scene
+    for (int step = 0; step < kTraceSteps; ++step) {
         vec3 Q = P + R * t;
         if (Q.z < 1.0) break;
         vec2 pixel = wetPixelOf(Q.xy / Q.z);
@@ -430,9 +489,8 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
             seenOnScreen = towardsZ <= 0.0 || towardsZ > 150.0;
             if (seenOnScreen) skyColour = wetSampleSky(towards / screen);
         }
-        // The average reads 15 points for each pixel, so it is the last resort.
         if (!seenOnScreen)
-            skyColour = wetSkyColour(screen, wetEffects ? vec3(0.0) : min(rainColour.rgb, vec3(1.0)) * 0.45);
+            skyColour = wetSkyColour(wetEffects ? vec3(0.0) : min(rainColour.rgb, vec3(1.0)) * 0.45);
     }
     if (wetEffects) {
         // Effects float in the air and write no depth, so the surface the ray
@@ -444,7 +502,7 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
         // Ripples bend the rays, so a beam shows as a streak in the water.
         vec3 along = vec3(0.0);
         if (water > 0.0) {
-            vec3 A = P + R * 0.4, B = P + R * traceEnd;
+            vec3 A = P + R * kTraceStart, B = P + R * traceEnd;
             if (A.z >= 1.0 && B.z >= 1.0) {
                 vec2 a = wetPixelOf(A.xy / A.z), b = wetPixelOf(B.xy / B.z);
                 vec2 path = b - a;
@@ -459,6 +517,7 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
                     float rayZ = 1.0 / mix(1.0 / A.z, 1.0 / B.z, f);
                     float sceneZ = wetSceneZ(pixel);
                     if (sceneZ > 0.0 && rayZ > sceneZ + max(1.0, 0.1 * rayZ)) break;  // behind the scene
+                    if (!wetNearLight(pixel)) continue;
                     vec3 light = wetSample(pixel / screen);
                     light = max(light, wetSample((pixel + across * width) / screen));
                     light = max(light, wetSample((pixel - across * width) / screen));
@@ -482,25 +541,6 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
         }
         if (sheen > 0.0 && hit > 0.0)
             added += hitColour * sheenAmount * hit;
-        // Effects write no depth, so the path walk cannot tell an effect beyond
-        // the puddle (which the water mirrors) from one in front of it (which
-        // it cannot: the reflected ray heads away from the eye). A fire or
-        // beam in front of a puddle covers the puddle itself on screen: a
-        // fire on nearer ground rises from lower on the screen through it. So
-        // where effect light already lies over this pixel, the water is seen
-        // through an effect, and what the walk found is most likely that same
-        // effect: the reflection fades out there, and a fire is no longer
-        // mirrored inside its own flames.
-        float covered = 0.0;
-        {
-            ivec2 maskSize = textureSize(effectsColor, 0);
-            const vec2 near4[5] = vec2[](vec2(0.0), vec2(3.0, 0.0), vec2(-3.0, 0.0), vec2(0.0, 3.0), vec2(0.0, -3.0));
-            for (int k = 0; k < 5; ++k) {
-                ivec2 coord = clamp(ivec2(here + near4[k] * screen.y / 1440.0), ivec2(0), maskSize - 1);
-                vec3 over = texelFetch(effectsColor, coord, 0).rgb;
-                covered = max(covered, max(over.r, max(over.g, over.b)));
-            }
-        }
         added *= 1.0 - smoothstep(0.02, 0.2, covered);
         // A blast's light, raised for still water, can pass full white: added to
         // the puddle as it is, every channel would clip and the reflection

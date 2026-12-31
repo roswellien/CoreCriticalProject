@@ -57,6 +57,7 @@
 #include "geometry/terrain_detail.hpp"
 #include "launcher_display.hpp"
 #include "light_cull_tiled_comp.h"
+#include "wet_prepare_comp.h"
 #include "canopy_film_comp.h"
 #include "canopy_sim_comp.h"
 #include "canopy_render_comp.h"
@@ -80,6 +81,7 @@
 #include "shadow_anchor.hpp"
 #include "status_model_fit.hpp"
 #include "sun_lighting.hpp"
+#include "wet_light_tiles.hpp"
 #include "world_rain.hpp"
 #include "sun_model_vert.h"
 #include "sun_shadow_vert.h"
@@ -3861,7 +3863,8 @@ private:
                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_IMAGE_ASPECT_DEPTH_BIT);
     };
-    const auto copy_color_into = [&](Image &target, VkImageLayout &layout) {
+    // wet_near: the near plane when the copy is for the wet pass, else 0.
+    const auto copy_color_into = [&](Image &target, VkImageLayout &layout, float wet_near) {
       f.vkCmdEndRenderPass(cmd);
       barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -3887,12 +3890,14 @@ private:
               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      if (wet_near > 0.0f)
+        record_wet_prepare(wet_near, nullptr);
       sync_depth_across_split();
       f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
       f.vkCmdSetViewport(cmd, 0, 1, &vp);
     };
-    const auto copy_scene_color = [&] {
-      copy_color_into(sceneColorImage, sceneColorLayout);
+    const auto copy_scene_color = [&](float wet_near = 0.0f) {
+      copy_color_into(sceneColorImage, sceneColorLayout, wet_near);
       scene_color_copied = true;
       ++scene_color_copy_count;
     };
@@ -3931,8 +3936,10 @@ private:
           (pass_view.projection.near_z > 0.0f && std::isfinite(pass_view.projection.near_z))
               ? pass_view.projection.near_z
               : 0.0f;
+      WetLightTiles light_tiles{int(rw), int(rh)};
       for (const auto &item : effects_reflection_draws) {
         const auto &src_draw = s.draws[item.draw_index];
+        mark_wet_light(light_tiles, s, src_draw.first, item.vertex_count, item.push.base);
         // Only re-set the viewport under jitter, so the default command stream
         // stays exactly as it is on develop.
         if (bridge_config.temporal_jitter) {
@@ -3988,6 +3995,7 @@ private:
               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       effectsColorLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      record_wet_prepare(fallback_near, &light_tiles);
 
       // Restore the exact original scene from sceneColorImage back into colorImage.
       barrier(sceneColorImage.image, sceneColorLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -4139,7 +4147,7 @@ private:
       // copy (no soft edges possible) its shader shows only a faint film.
       // The wet pass sampled the scene before the rain. Refresh it for the glass.
       if (d.scene_color && soft_edge && sceneColorImage.image && (!scene_color_copied || !d.wet_pass)) {
-        copy_scene_color();
+        copy_scene_color(d.wet_pass ? view.projection.near_z : 0.0f);
         current_vp_jitter = {0.f, 0.f};
       }
       if (d.effects_color) {
@@ -4316,7 +4324,7 @@ private:
           tl.base.target[3] = 0;
           // Where the sky dome begins (an untextured rain draw has no fog,
           // so its fog colour slot is free).
-          tl.base.fog[0] = float(std::max(bridge_config.draw_distance, 400u)) * 1.1f;
+          tl.base.fog[0] = wet_sky_start();
           tl.base.mode[0] &= ~((1U << 14) | (1U << 15));
           tl.wet_camera1 = {c[3], c[4], c[5], c[10]};
           tl.wet_camera2 = {c[6], c[7], c[8], c[11]};
@@ -4766,7 +4774,7 @@ private:
     X(vkCreateImage) X(vkDestroyImage) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler) X(vkCreateDescriptorSetLayout) \
     X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) \
     X(vkUpdateDescriptorSets) X(vkCreateRenderPass) X(vkDestroyRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer) X(vkCreateShaderModule) \
-    X(vkDestroyShaderModule) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkDestroyPipeline) X(vkCreateCommandPool) \
+    X(vkDestroyShaderModule) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdUpdateBuffer) X(vkDestroyPipeline) X(vkCreateCommandPool) \
     X(vkDestroyCommandPool) X(vkResetCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdPipelineBarrier) \
     X(vkCmdCopyBuffer) X(vkCmdCopyImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
     X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdClearAttachments) X(vkCmdBindVertexBuffers) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCreateFence) \
@@ -5508,22 +5516,27 @@ private:
   VkDescriptorPool softDepthPool{};
   VkDescriptorSet softDepthSet{};
   void create_soft_edge_set() {
-    const VkDescriptorSetLayoutBinding bindings[3] = {
-        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    // The wet ground's compute step (wet_ground_stage.inc) uses the same set.
+    constexpr VkShaderStageFlags stages =
+        VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+    const VkDescriptorSetLayoutBinding bindings[4] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stages, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stages, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stages, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr}};
     VkDescriptorSetLayoutCreateInfo li{};
     li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    li.bindingCount = 3;
+    li.bindingCount = 4;
     li.pBindings = bindings;
     check(f.vkCreateDescriptorSetLayout(device, &li, nullptr, &softDepthSetLayout),
           "soft edge descriptor layout");
-    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3};
+    const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3},
+                                           {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
     VkDescriptorPoolCreateInfo pi{};
     pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pi.maxSets = 1;
-    pi.poolSizeCount = 1;
-    pi.pPoolSizes = &size;
+    pi.poolSizeCount = 2;
+    pi.pPoolSizes = sizes;
     check(f.vkCreateDescriptorPool(device, &pi, nullptr, &softDepthPool),
           "soft edge descriptor pool");
     VkDescriptorSetAllocateInfo ai{};
@@ -5532,6 +5545,18 @@ private:
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &softDepthSetLayout;
     check(f.vkAllocateDescriptorSets(device, &ai, &softDepthSet), "soft edge descriptor set");
+    ensure_device_buffer(wet_frame_, kWetFrameBytes,
+                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const VkDescriptorBufferInfo wet_frame{wet_frame_.buffer, 0, kWetFrameBytes};
+    VkWriteDescriptorSet write{};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = softDepthSet;
+    write.dstBinding = 3;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &wet_frame;
+    f.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+    create_wet_prepare();
     update_soft_edge_set();
   }
   void update_soft_edge_set() noexcept {
@@ -9310,6 +9335,7 @@ private:
     destroy_menu_ripple_pipeline();
     destroy_lens_flare();
     destroy_canopy();
+    destroy_wet_prepare();
     destroy_temporal();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
@@ -9485,6 +9511,7 @@ private:
 #include "range_backdrop.inc"
 #include "lens_flare_stage.inc"
 #include "canopy_drops_stage.inc"
+#include "wet_ground_stage.inc"
 #include "texture_formats.inc"
 #include "world_resolution_stage.inc"
 #include "temporal_stage.inc"
