@@ -67,6 +67,31 @@ static class GraphicsPreferencesChecks
             File.WriteAllText(savedSettingsPath, withoutExhaust.ToJsonString());
             if (!new SettingsManager(root, root).Current.MissileExhaust)
                 throw new Exception("Settings saved before the missile exhaust option must load as on.");
+            // #1283: Night Visibility defaults to off, persists, and old settings load as off.
+            if (choice.NightVisibility != "off" || new LauncherSettings().NightVisibility != "off")
+                throw new Exception("Night Visibility must default to off.");
+            (choice with { NightVisibility = "high" }).ApplyTo(settings.Current);
+            settings.Save();
+            if (GraphicsPreferences.From(new SettingsManager(root, root).Current).NightVisibility != "high")
+                throw new Exception("The Night Visibility level did not persist.");
+            var withoutNightVisibility = JsonNode.Parse(File.ReadAllText(savedSettingsPath))!.AsObject();
+            if (!withoutNightVisibility.Remove("NightVisibility"))
+                throw new Exception("The saved settings file has no NightVisibility entry.");
+            File.WriteAllText(savedSettingsPath, withoutNightVisibility.ToJsonString());
+            if (new SettingsManager(root, root).Current.NightVisibility != "off")
+                throw new Exception("Settings saved before Night Visibility must load as off.");
+            // #1287: Daytime Lighting defaults to off and persists.
+            if (choice.DaytimeLighting || new LauncherSettings().DaytimeLighting)
+                throw new Exception("Daytime Lighting must default to off.");
+            (choice with { DaytimeLighting = true }).ApplyTo(settings.Current);
+            settings.Save();
+            if (!GraphicsPreferences.From(new SettingsManager(root, root).Current).DaytimeLighting)
+                throw new Exception("Daytime Lighting did not persist.");
+            var rejectedNightVisibility = false;
+            try { (choice with { NightVisibility = "bright" }).Validate(); }
+            catch (InvalidOperationException) { rejectedNightVisibility = true; }
+            if (!rejectedNightVisibility)
+                throw new Exception("An unknown Night Visibility level passed validation.");
             // #1049: enhanced explosions, world weather and canopy raindrops default off, persist
             // across restart, preserve canopy drops while weather is off, and load off from legacy files.
             if (choice.EnhancedExplosions || choice.WorldRain || choice.CanopyDrops ||

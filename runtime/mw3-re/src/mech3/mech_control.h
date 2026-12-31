@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "mech3/controls_cfg.h"
+#include "mech3/mouse_torso.h"
 #include "mech3/zai_brain.h"
 
 // The shared part of a mech's controls (docs/controls.md): the commanded
@@ -142,8 +143,12 @@ struct PlayerControls : MechControls {
   // 0x00427870: the joystick and mouse axes into the frame's inputs.
   void read_axes(float dt, float* throttle, float* turn, float* pitch, float* twist, float* look_pitch,
                  float* look_yaw);
-  bool preview_turn(float* yaw, float* pitch) const;  // ours (BT-50): the next step's turn from the mouse so far
-  bool preview_pointer(float* x, float* y) const;     // ours (BT-50): and the pointer's place
+  bool preview_pointer(float* x, float* y) const;  // ours (BT-50): the pointer's place from the mouse so far
+  // Ours (PRECISE MOUSE, input.md section 15): the torso's yaw and pitch from the mouse.
+  MouseTorsoAxis mouse_yaw, mouse_pitch;
+  bool mouse_turns_torso() const;
+  bool mouse_turn_unfinished() const;
+  void turn_torso_by_mouse(float dt, float key_twist, float key_pitch);
   // Ours (GYRO AIM, BT-26; input.md section 17): the gyro's rates added over the eased inputs, and taken off them
   // again before the next frame's easing, so the gyro's part is never eased.
   float gyro_in[4] = {};   // what the gyro added: twist, pitch, the free look's pitch and yaw

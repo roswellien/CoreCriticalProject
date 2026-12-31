@@ -69,7 +69,10 @@ struct Scenario {
   bool has_answers = false;
   int delay = 0;
   std::function<bool(int step)> is_lost;  // the answer to this step never gets there
-  float duel_distance = 0;  // SteppedWorldStart's
+  // SteppedWorldStart's
+  uint32_t map_key = kC1mp1;
+  std::optional<uint8_t> start_point;
+  float duel_distance = 0;
   MechsOfPilots mechs;
   // Without rules, a destroyed mech stays destroyed and nothing is counted.
   std::optional<znet::DedicatedRules> rules;
@@ -96,6 +99,8 @@ inline Comparison compare(const Scenario& scenario) {
   SteppedWorldStart start;
   start.game_dir = MW3_GAME_DIR;
   start.pilot_ids = {kOwnId, kOtherId};
+  start.map_key = scenario.map_key;
+  start.start_point = scenario.start_point;
   start.duel_distance = scenario.duel_distance;
   start.has_rules = scenario.rules.has_value();
   start.rules = scenario.rules.value_or(znet::DedicatedRules{});
@@ -157,7 +162,8 @@ inline Comparison compare(const Scenario& scenario) {
                                arriving.new_craters.end());
   };
   game.then_join_from_the_main_menu();
-  game.then("lobby", [&] { return game.lobby() != nullptr; }, [&] { server.begin(1); });
+  game.then("lobby", [&] { return game.lobby() != nullptr; },
+            [&] { server.begin(1, scenario.map_key); });
   game.then(
       "loaded", [&] { return server.answers.size() == 1; },
       [&] {

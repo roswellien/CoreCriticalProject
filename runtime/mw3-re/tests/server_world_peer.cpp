@@ -487,6 +487,8 @@ bool run_command(const std::string& command, sdlfe::EnetTransport* client,
     print_final_scores(client->round_status().final_scores);
   } else if (command == "ready" || command == "not ready") {
     client->set_ready(command == "ready");
+  } else if (command == "map") {
+    std::cout << "Map " << client->lobby_state().next_map_key << "\n" << std::flush;
   } else if (command == "lobby") {
     print_lobby(client->lobby_state());
   } else if (command == "loads") {

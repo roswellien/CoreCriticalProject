@@ -15,6 +15,7 @@
 #include "gamez/znetwork/znet_session.h"
 #include "server/control_limiter.h"
 #include "server/lobby_start.h"
+#include "server/map_rotation.h"
 #include "server/round_host.h"
 #include "server/server_settings.h"
 #include "server/world_process.h"
@@ -29,12 +30,14 @@ enum class CommandPollResult : uint8_t {
   kNone = 0,
   kLoad,
   kUnload,
+  kShowMaps,
+  kNextMap,  // with argument()
   kInvalid,
   kEof,
 };
 
 // Nonblocking line reader for a redirected stdin pipe. Accepts only exact
-// "load" and "unload" lines (LF or CRLF), caps work per tick, discards oversized
+// "load", "unload", "maps" and "map ID" lines (LF or CRLF), caps work per tick, discards oversized
 // lines without unbounded allocation, and reports EOF without stalling ENet.
 class PipeCommandReader {
  public:
@@ -57,17 +60,22 @@ class PipeCommandReader {
   // tick's budget, or kEof when the pipe closes or errors.
   CommandPollResult poll();
 
+  // What came after the last command that has one.
+  const std::string& argument() const { return argument_; }
+
   bool eof() const { return eof_; }
   bool budget_exhausted() const { return tick_bytes_read_ >= kMaxBytesPerTick; }
 
  private:
   bool refill_buffer();
+  CommandPollResult parse_line();
 
   char pending_[256] = {};
   size_t pending_pos_ = 0;
   size_t pending_len_ = 0;
   size_t tick_bytes_read_ = 0;
   std::string line_buf_;
+  std::string argument_;
   bool discarding_oversized_ = false;
   bool pipe_eof_ = false;
   bool eof_ = false;
@@ -141,6 +149,14 @@ class WorldCheckSupervisor {
   void send_lobby_state(sdlfe::EnetTransport& transport, LobbyStart::TimePoint now);
   void start_round(sdlfe::EnetTransport& transport, std::ostream& out);
   void handle_unload_command(sdlfe::EnetTransport& transport, std::ostream& out);
+  void choose_next_map(std::ostream& out, const std::string& id);
+  void show_maps(std::ostream& out) const;
+  // Tells the operator when another map is next, and when none is left that can be loaded.
+  void report_rotation(std::ostream& out);
+  // The round's world could not be loaded, so another map gets its turn. Not for a world
+  // that fails when the round has begun.
+  void end_failed_round(sdlfe::EnetTransport& transport, std::ostream& out, uint64_t generation,
+                        std::string_view detail);
   void emit_idle_if_ready(std::ostream& out);
 
   // Whoever has the places now, with the scores of the world's last state.
@@ -150,6 +166,10 @@ class WorldCheckSupervisor {
   ServerSettings settings_;
   RoundHost round_host_;
   LobbyStart lobby_start_;
+  MapRotation rotation_;
+  const mech3::DedicatedMap* round_map_ = nullptr;  // of the latest round
+  const mech3::DedicatedMap* reported_map_ = nullptr;
+  bool was_given_up_ = false;
   // Since when a load of a round that is over holds up the next one.
   std::optional<RoundHost::TimePoint> past_load_since_;
   // Since when somebody is in the lobby whose game cannot take part in rounds.

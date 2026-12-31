@@ -5,6 +5,7 @@
 
 #include "gamez/znetwork/znet_dplay.h"
 #include "mech3/dedicated_lobby_view.h"
+#include "mech3/dedicated_maps.h"
 #include "mech3/dedicated_return_file.h"
 #include "mech3/dedicated_score.h"
 #include "mech3/mods.h"
@@ -14,9 +15,6 @@ namespace mech3 {
 namespace {
 using znet::DedicatedLoadOutcome;
 using znet::DedicatedRoundPhase;
-
-// The one map a dedicated round can load so far (c1mp1).
-constexpr uint32_t kRoundMapKey = 0x100;
 
 enum class Step : uint8_t {
   kIdle,       // in the lobby, or in no dedicated session
@@ -160,15 +158,15 @@ LobbyRoundAction choose_lobby_round_action(const znet::DedicatedRoundStatus& sta
   if (status.phase == DedicatedRoundPhase::kEnded) return LobbyRoundAction::kAnswerAlreadyEnded;
   if (status.load.generation == started_generation) return LobbyRoundAction::kAnswerAlreadyStarted;
   if (has_gameplay_mods) return LobbyRoundAction::kAnswerModsActive;
-  if (status.load.map_key != kRoundMapKey) return LobbyRoundAction::kAnswerWrongMap;
+  if (!find_dedicated_map(status.load.map_key)) return LobbyRoundAction::kAnswerWrongMap;
   return LobbyRoundAction::kStartLoading;
 }
 
 DedicatedLoadOutcome judge_round_load(const RoundLoadCheck& check, uint32_t requested_map_key) {
   if (!check.is_loaded || check.has_failed) return DedicatedLoadOutcome::kLoadFailed;
-  const StockMpMap* requested = find_stock_mp_map(static_cast<int32_t>(requested_map_key));
-  const bool is_requested_map = requested && check.folder_index == requested->folder_index &&
-                                check.map_number == requested->map_number;
+  const DedicatedMap* requested = find_dedicated_map(requested_map_key);
+  const bool is_requested_map = requested && check.folder_index == requested->map.folder_index &&
+                                check.map_number == requested->map.map_number;
   return is_requested_map ? DedicatedLoadOutcome::kLoaded : DedicatedLoadOutcome::kWrongMap;
 }
 
@@ -239,7 +237,7 @@ const StockMpMap* dedicated_round_poll_lobby() {
   std::printf("mw3: dedicated round %llu: loading map 0x%x\n",
               static_cast<unsigned long long>(generation), status.load.map_key);
   std::fflush(stdout);
-  return find_stock_mp_map(static_cast<int32_t>(status.load.map_key));
+  return &find_dedicated_map(status.load.map_key)->map;
 }
 
 bool dedicated_round_needs_lobby() {
