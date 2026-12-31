@@ -32,7 +32,10 @@ public sealed class CinematicWindow : Window
         AddButton("Close", Close);
 
         player.Failed += message => MessageBox.Show(this, message, "Movie playback failed");
-        choices.SelectionChanged += (_, _) => player.Open(((CinematicPack.Clip)choices.SelectedItem).Source);
+        choices.SelectionChanged += (_, _) =>
+        {
+            if (choices.SelectedItem is CinematicPack.Clip clip) player.Open(clip.Source);
+        };
         Closed += (_, _) => player.Dispose();
         panel.Children.Add(player);
         Content = panel;
