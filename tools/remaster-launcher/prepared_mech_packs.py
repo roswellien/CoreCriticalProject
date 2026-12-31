@@ -5,8 +5,10 @@ launch profile, never a content pack. This module does not execute pack code.
 """
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
+import struct
 
 CHASSIS = "bushwacker madcat vulture thor orion daishi shadowcat puma annihilator cauldron sunder supernova blackhawk champion strider avatar owens firefly".split()
 MODEL_KEYS = {}
@@ -27,6 +29,183 @@ for chassis in CHASSIS:
 ALL_MODEL_KEYS = set().union(*MODEL_KEYS.values())
 MAX_BYTES = 16 * 1024**3
 MAX_JSON = 2 * 1024**2
+THOR_SOCKET_CAPABILITY = "thor-visual-muzzle"
+_THOR_SOCKET_KEYS = frozenset({"version", "weapon", "firepoint", "owner", "visibility", "offset", "lods"})
+_THOR_SOCKET_LOD_KEYS = frozenset({"sha256", "batches"})
+_THOR_SOCKET_LOD_BATCHES = ((15, 16), (5, 6))
+_THOR_SOCKET_LHAND_INDICES = ((4, 15, 16), (4, 5, 6))
+_THOR_SOCKET_FOREARM_INDEX = 4
+_THOR_SOCKET_WEAPON_VERTEX_COUNTS = (234, 2817)
+_THOR_SOCKET_MAX_MESH_BYTES = 512 * 1024 * 1024
+_THOR_SOCKET_MAX_BATCHES = 256
+_SHA256_LOWER = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _reject_links(path):
+    for item in (path, *path.parents):
+        if item.is_symlink() or (hasattr(item, "is_junction") and item.is_junction()):
+            raise ValueError("Links are not supported in installed packs")
+
+
+def _decode_nul_ascii(raw, label):
+    trimmed = raw.split(b"\x00", 1)[0]
+    try:
+        return trimmed.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"Non-ASCII bytes in {label}") from error
+
+
+def _validate_thor_bwmesh6_file(path, expected_size, expected_sha, lod_index):
+    mesh_path = Path(path)
+    _reject_links(mesh_path)
+    if not mesh_path.is_file() or mesh_path.stat().st_size != expected_size:
+        raise ValueError("Thor socket mesh missing or size mismatch")
+    hasher = hashlib.sha256()
+    total_read = 0
+
+    def take(stream, size):
+        nonlocal total_read
+        if size < 0 or total_read + size > expected_size:
+            raise ValueError("Truncated BWMESH6 payload for thor_socket")
+        chunk = stream.read(size)
+        if len(chunk) != size:
+            raise ValueError("Truncated BWMESH6 payload for thor_socket")
+        hasher.update(chunk)
+        total_read += size
+        return chunk
+
+    with mesh_path.open("rb") as stream:
+        magic, batch_count = struct.unpack("<8sI", take(stream, 12))
+        if magic != b"BWMESH6\x00" or not 1 <= batch_count <= _THOR_SOCKET_MAX_BATCHES:
+            raise ValueError("Invalid BWMESH6 header for thor_socket")
+        batches = []
+        for batch_index in range(batch_count):
+            prefix = take(stream, 64)
+            owner = _decode_nul_ascii(prefix[:32], f"batch[{batch_index}].owner")
+            visibility = _decode_nul_ascii(prefix[32:], f"batch[{batch_index}].visibility")
+            for record_index in range(3):
+                frame = take(stream, 44)
+                _decode_nul_ascii(frame[:32], f"batch[{batch_index}].frame[{record_index}].name")
+                ox, oy, oz = struct.unpack_from("<3f", frame, 32)
+                if not (math.isfinite(ox) and math.isfinite(oy) and math.isfinite(oz)):
+                    raise ValueError("Non-finite BWMESH6 frame offset for thor_socket")
+            vertex_count, _color = struct.unpack("<II", take(stream, 8))
+            if vertex_count > 65535:
+                raise ValueError("Invalid BWMESH6 vertex count for thor_socket")
+            remaining = vertex_count * 32
+            while remaining:
+                chunk_size = min(remaining, 65536)
+                take(stream, chunk_size)
+                remaining -= chunk_size
+            batches.append((owner, visibility, vertex_count))
+        if stream.read(1) or total_read != expected_size:
+            raise ValueError("Trailing BWMESH6 data for thor_socket")
+    if hasher.hexdigest() != expected_sha:
+        raise ValueError("Thor socket mesh SHA-256 mismatch")
+
+    expected_lhand = _THOR_SOCKET_LHAND_INDICES[lod_index]
+    expected_weapon = _THOR_SOCKET_LOD_BATCHES[lod_index]
+    owner_lhand = tuple(i for i, (own, _, _) in enumerate(batches) if own == "lhand")
+    vis_lhand = tuple(i for i, (_, vis, _) in enumerate(batches) if vis == "lhand")
+    if owner_lhand != expected_lhand or vis_lhand != expected_lhand:
+        raise ValueError("Thor socket BWMESH6 lhand batch layout mismatch")
+    if batches[_THOR_SOCKET_FOREARM_INDEX][2] <= 0:
+        raise ValueError("Thor socket BWMESH6 forearm batch has no vertices")
+    weapon_counts = tuple(batches[i][2] for i in expected_weapon)
+    if weapon_counts != _THOR_SOCKET_WEAPON_VERTEX_COUNTS:
+        raise ValueError("Thor socket BWMESH6 weapon batch vertex counts mismatch")
+
+
+def validate_thor_socket(manifest, payload, model, mesh_members, mesh_paths=None, *, pack_root=None):
+    """Validate optional thor_socket metadata against pack pins and bounded BWMESH6 bytes."""
+    if model.get("id") != "thor":
+        raise ValueError("thor_socket is only supported on the thor model")
+    socket = model.get("thor_socket")
+    if type(socket) is not dict or set(socket) != _THOR_SOCKET_KEYS:
+        raise ValueError("Invalid thor_socket fields")
+    if type(socket["version"]) is not int or socket["version"] != 1:
+        raise ValueError("Unsupported thor_socket version")
+    if (socket["weapon"] != "LB10XAC" or socket["firepoint"] != "firepoint03" or
+            socket["owner"] != "lhand" or socket["visibility"] != "lhand"):
+        raise ValueError("Unsupported thor_socket binding metadata")
+    offset = socket["offset"]
+    if (type(offset) is not list or len(offset) != 3 or
+            any(type(c) not in (int, float) for c in offset)):
+        raise ValueError("Invalid thor_socket offset")
+    try:
+        coords = tuple(0.0 if float(c) == 0.0 else float(c) for c in offset)
+    except OverflowError as error:
+        raise ValueError("Out-of-range thor_socket offset") from error
+    if any(not math.isfinite(c) for c in coords):
+        raise ValueError("Invalid thor_socket offset")
+    norm = math.sqrt(sum(c * c for c in coords))
+    if not math.isfinite(norm) or not 0.0 < norm <= 10.0:
+        raise ValueError("Out-of-range thor_socket offset norm")
+    try:
+        f32 = tuple(struct.unpack("<f", struct.pack("<f", c))[0] for c in coords)
+    except OverflowError as error:
+        raise ValueError("Out-of-range thor_socket offset") from error
+    if any(c != 0.0 and v == 0.0 for c, v in zip(coords, f32)):
+        raise ValueError("Underflowing thor_socket offset component")
+    norm32 = math.sqrt(sum(v * v for v in f32))
+    if any(not math.isfinite(v) for v in f32) or not math.isfinite(norm32) or not 0.0 < norm32 <= 10.0:
+        raise ValueError("Out-of-range thor_socket offset norm")
+    lods = socket["lods"]
+    if type(lods) is not list or len(lods) != 2:
+        raise ValueError("Invalid thor_socket lods")
+    digests = []
+    for index, entry in enumerate(lods):
+        if type(entry) is not dict or set(entry) != _THOR_SOCKET_LOD_KEYS:
+            raise ValueError("Invalid thor_socket LOD entry")
+        sha = entry["sha256"]
+        batches = entry["batches"]
+        if type(sha) is not str or _SHA256_LOWER.fullmatch(sha) is None:
+            raise ValueError("Invalid thor_socket LOD sha256")
+        if (type(batches) is not list or len(batches) != 2 or
+                any(type(b) is not int for b in batches) or
+                tuple(batches) != _THOR_SOCKET_LOD_BATCHES[index]):
+            raise ValueError("Invalid thor_socket LOD batches")
+        digests.append(sha)
+    if digests[0] == digests[1]:
+        raise ValueError("thor_socket LOD digests must be distinct")
+
+    req_caps = payload.get("required_capabilities")
+    cap_version = req_caps.get(THOR_SOCKET_CAPABILITY) if type(req_caps) is dict else None
+    if type(cap_version) is not int or cap_version != 1:
+        raise ValueError("thor_socket requires thor-visual-muzzle capability version 1")
+
+    if (not isinstance(mesh_members, (tuple, list)) or len(mesh_members) != 2 or
+            any(type(m) is not str or not m for m in mesh_members)):
+        raise ValueError("thor_socket requires both Thor LOD0 and LOD1 mesh bindings")
+    files = manifest.get("files")
+    if type(files) is not dict:
+        raise ValueError("Missing pack file table for thor_socket")
+
+    for lod_index in (0, 1):
+        member = mesh_members[lod_index]
+        pin = files.get(member)
+        if type(pin) is not dict:
+            raise ValueError("Undeclared Thor mesh member for thor_socket")
+        size = pin.get("bytes")
+        pin_sha = pin.get("sha256")
+        if (pin.get("format") != "BWMESH6" or type(size) is not int or
+                not 0 < size <= _THOR_SOCKET_MAX_MESH_BYTES or
+                type(pin_sha) is not str or pin_sha.lower() != digests[lod_index]):
+            raise ValueError("Thor socket mesh pin mismatch")
+        if pack_root is not None:
+            mesh_path = resolve(pack_root, member)
+        else:
+            if mesh_paths is None or not mesh_paths[lod_index]:
+                raise ValueError("Missing resolved Thor mesh path for thor_socket")
+            mesh_path = Path(mesh_paths[lod_index])
+        _validate_thor_bwmesh6_file(mesh_path, size, digests[lod_index], lod_index)
+
+    return {
+        "sha256_lod0": digests[0],
+        "sha256_lod1": digests[1],
+        "offset": coords,
+        "cli_args": ["--cc-thor-socket", digests[0], digests[1], *(repr(c) for c in coords)],
+    }
 
 
 def read_json(path):
@@ -165,6 +344,7 @@ def compose(roots, host, verification=None, chassis_records=None):
         if registry.get("schema_version") != 2 or registry.get("payload_profile") != "prepared-native-v1":
             raise ValueError("Unsupported prepared model registry")
         ids = set()
+        has_thor_socket = False
         for model in registry.get("models", []):
             ident = model.get("id")
             if ident not in MODEL_KEYS or ident in ids or ident not in host.get("model_ids", []):
@@ -219,11 +399,23 @@ def compose(roots, host, verification=None, chassis_records=None):
                     expected_mesh_uv_hash=mesh_uv_identity_file(Path(resolved[mesh_key])),
                     expected_batch_materials=texture_batch_materials_file(Path(resolved[tex_key])),
                 )
+            if "thor_socket" in model:
+                validate_thor_socket(
+                    manifest,
+                    payload,
+                    model,
+                    (bindings.get("MW34_THOR_MESH"), bindings.get("MW34_THOR_LOD1_MESH")),
+                    (resolved.get("MW34_THOR_MESH"), resolved.get("MW34_THOR_LOD1_MESH")),
+                )
+                has_thor_socket = True
             if ident not in selected:
                 selected[ident] = dict(id=ident, name=model["name"], status=model["status"], backend="native",
                     environment=resolved, required_files=list(resolved.values()),
                     skins=[{"id": skin} for skin in skins],
                     required_native_mesh_format=max(int(f[6:]) for f in model["required_formats"] if f.startswith("BWMESH")))
+        req_caps = payload.get("required_capabilities", {})
+        if isinstance(req_caps, dict) and THOR_SOCKET_CAPABILITY in req_caps and not has_thor_socket:
+            raise ValueError("thor-visual-muzzle capability requires a Thor model thor_socket declaration")
         if set(manifest.get("provides", {}).get("mechs", [])) != ids:
             raise ValueError("Pack chassis declaration differs from registry")
     for model in selected.values():
