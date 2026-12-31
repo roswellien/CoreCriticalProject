@@ -7,6 +7,7 @@
 #include "gamez/zsound/zsnd.h"
 #include "gamez/zutil/zutl_path.h"
 #include "gamez/zutil/zutl_zar.h"
+#include "upgrades/mods/content_io.h"
 #include "upgrades/mods/named_overlays.h"
 #include "upgrades/mods/mech_stock_shares.h"
 
@@ -234,7 +235,7 @@ bool read_stock_wave(const Sound& sound, Wave& wave, StockWaveEvidence* evidence
       evidence->error = std::string("corrupt stock WAV or bank: ") + bank + "/" + wave.path;
     if (evidence && valid) {
       evidence->container = bank;
-      evidence->member = wave.path;
+      evidence->member = zutl::host(wave.path.c_str());
     }
     zutl_zar::destroy(archive);
     if (evidence && !evidence->error.empty()) return false;
@@ -242,12 +243,18 @@ bool read_stock_wave(const Sound& sound, Wave& wave, StockWaveEvidence* evidence
   }
   for (const std::string prefix : {std::string("zbd/"), std::string()}) {
     wave = {};
-    const auto logical = prefix + (sound.file ? sound.file : "");
+    const auto logical = zutl::host((prefix + (sound.file ? sound.file : "")).c_str());
     const auto resolved = mech3::stock_file(logical.c_str());
     if (resolved.empty()) continue;
     if (evidence) {
+      const auto host_path = std::filesystem::u8path(resolved);
       std::error_code error;
-      const auto size = std::filesystem::file_size(std::filesystem::u8path(resolved), error);
+      if (mech3::content_io::is_link(host_path) ||
+          !std::filesystem::is_regular_file(host_path, error) || error) {
+        evidence->error = "unsafe or linked stock WAV: " + logical;
+        return false;
+      }
+      const auto size = std::filesystem::file_size(host_path, error);
       if (error || size > 64u * 1024 * 1024) {
         evidence->error = "stock WAV byte limit: " + logical;
         return false;

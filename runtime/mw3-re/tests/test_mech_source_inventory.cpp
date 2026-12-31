@@ -1,16 +1,23 @@
 #include "check.h"
 #include "named_resource_fixture.h"
 #include "gamez/zclass/cls_zbd.h"
+#include "gamez/zclass/cls_world.h"
 #include "gamez/zclass/cls_util.h"
 #include "gamez/zclass/object3d.h"
 #include "gamez/zclass/list.h"
 #include "gamez/zmodel/gmod_const.h"
+#include "gamez/zmodel/gmod_fog.h"
+#include "gamez/zrender/zrndr_fog.h"
 #include "gamez/zimage/zimg_texture.h"
 #include "gamez/zutil/zutl_zip.h"
+#include "gamez/zutil/zutl_zar.h"
 #include "gamez/zeffect/zeff_anim_json.h"
 #include "upgrades/mods/mech_donor_export.h"
 #include "mech3/mech_names.h"
 #include "mech3/mech_reader.h"
+#include "upgrades/mods/content_io.h"
+#include <cstdlib>
+#include <cstring>
 #include <nlohmann-json/json.hpp>
 
 using namespace named_resource_fixture;
@@ -61,7 +68,7 @@ struct Fixture {
         put(stock / "zbd/weapons.zrd", "\"VERSION\" (2) \"BALLISTICS\" (" + entries + ")");
     }
     void world(const std::string &world_name, const std::string &animation = "",
-               const std::string &animation_node = "share_box") {
+               const std::string &animation_node = "share_box", bool with_fog = false) {
         const std::vector<std::string> names = {"StockEject", "mech_splash", "nuke_splash",
                                                "cpit_effects_explosion", "soilDefault"};
         auto all = names;
@@ -86,12 +93,25 @@ struct Fixture {
             auto *node = zcls::object3d_create();
             zcls::node_set_name(node, name);
         }
+        if (with_fog) {
+            auto *world = zcls::world_create();
+            zcls::node_set_name(world, "AuthoredWorld");
+            zcls::world_set_fog_color(world, 0.2f, 0.4f, 0.6f);
+            zcls::world_set_fog_range(world, 20.0f, 400.0f);
+        }
         EXPECT(zcls::write_zbd(("zbd/" + world_name + "/gamez.zbd").c_str()) == 0);
         zcls::classes_reset(); zmod::reset_pool();
         zutl::mounts() = saved_mounts;
     }
     Json collect() {
-        return Json::parse(mech3::inventory_mech_source(source, {stock.generic_string()}, runtime));
+        const auto result = Json::parse(mech3::inventory_mech_source(source, {stock.generic_string()}, runtime));
+        // The Python contract test consumes real native fixture output, never a
+        // hand-maintained approximation of the inventory writer's JSON.
+        if (const auto *folder = std::getenv("MW3_DONOR_TEST_CONTRACT_DIR")) {
+            static size_t index = 0;
+            put(fs::u8path(folder) / ("inventory-" + std::to_string(index++) + ".json"), result.dump());
+        }
+        return result;
     }
     std::string refusal() {
         try { collect(); } catch (const std::exception &error) { return error.what(); }
@@ -119,6 +139,8 @@ TEST(mech_source_inventory_final_inputs_soils_case_worlds_and_state) {
     EXPECT(services.at("node.tracer").at("evidence")[0].at("lookup_name") == "Tracer");
     EXPECT(services.at("effect.stockeject").at("evidence")[0].at("lookup_name") == "StockEject");
     EXPECT(services.at("sound.mech_engine").at("source") == "absent");
+    EXPECT(services.at("weapon.mgun").at("evidence").size() == 1);
+    EXPECT(services.at("weapon.mgun").at("evidence")[0].at("lookup_name") == "MGUN");
     EXPECT(snapshot(fixture.source) == before && snapshot(fixture.stock) == stock_before);
     EXPECT(mech3::mech_count() == mech3::kBuiltinMechs && zcls::node_live() == 0);
     EXPECT(zutl::mounts().write == mounts.write && zutl::mounts().read == mounts.read);
@@ -207,11 +229,26 @@ TEST(mech_source_inventory_own_effect_dependencies_cycles_and_omission_conflicts
     doc["static_sounds"] = Json::array({{{"name", "OptionalSound"}, {"pad", nullptr}}});
     fixture.own_effect("forge_eject", doc);
     fixture.definition.replace(fixture.definition.find("StockEject"), 10, "forge_eject"); fixture.publish();
+    const auto canned_at = fixture.definition.find("\"forge_eject\"");
+    fixture.definition.insert(canned_at + std::string("\"forge_eject\"").size(),
+                              " \"node\" (\"forge_print.flt\")");
+    fixture.publish();
+    const auto own_node_path = fixture.mod / "zbd/anim/forge_print.flt.json";
+    auto own_node = Json::parse(read(own_node_path));
+    own_node["nodes"][0]["name"] = "forge_different_json_root";
+    put(own_node_path, own_node.dump());
     const auto own_error = fixture.refusal();
     if (!own_error.empty()) std::printf("own effect inventory: %s\n", own_error.c_str());
     EXPECT(own_error.empty());
     if (!own_error.empty()) return;
     EXPECT(fixture.collect().at("stock_services").at("sound.optionalsound").at("source") == "absent");
+    const auto own_services = fixture.collect().at("stock_services");
+    EXPECT(own_services.contains("node.forge_print.flt"));
+    if (own_services.contains("node.forge_print.flt")) {
+        EXPECT(own_services.at("node.forge_print.flt").at("source") == "own");
+        EXPECT(own_services.at("node.forge_print.flt").at("evidence")[0].at("lookup_name") == "forge_print.flt");
+    }
+    EXPECT(!own_services.contains("node.forge_different_json_root"));
     doc["puffers"] = Json::array({Json::object()}); fixture.own_effect("forge_eject", doc);
     EXPECT(fixture.refusal().find("puffers") != std::string::npos);
     doc["puffers"] = nullptr;
@@ -250,20 +287,136 @@ TEST(mech_source_inventory_native_sound_groups_10_12_shapes_and_corrupt_wav) {
     fixture.weapons("\"MGUN\" (\"MASS\" (\"clan\" (1.0 1.0)) \"FIRE\" (\"SOUND\" (\"CaseGroup\")))");
     // Authored versions of the file naming used by the two stock definitions.
     // These tests do not impersonate the recognized original reader-bank hash.
-    for (const char *file : {"soil_step.wav", "soil_step_2s.wav"}) {
+    for (const char *file : {"soil_step.wav", "soil_step_2s.wav", "nested\\SoilStep.WAV"}) {
         put(fixture.stock / "zbd/sounds.zrd",
             std::string("\"SYNTAX\" (2) \"SETS\" (\"mech\" () \"common\" ((\"CaseSound\" \"") +
             file + "\"))) \"SOUND_GROUPS\" ((\"CaseGroup\" (\"CaseSound\")))");
-        put(fixture.stock / (std::string("zbd/") + file), overlay_wave(7));
+        const auto wave_path = fixture.stock / zutl::host((std::string("zbd/") + file).c_str());
+        put(wave_path, overlay_wave(7));
         const auto result = fixture.collect();
         EXPECT(result.at("stock_services").at("sound.casegroup").at("source") == "stock");
-        fs::remove(fixture.stock / (std::string("zbd/") + file));
+        const auto &evidence = result.at("stock_services").at("sound.casegroup").at("evidence");
+        EXPECT(evidence[0].at("lookup_name") == "CaseGroup");
+        bool member = false;
+        for (const auto &row : evidence) {
+            EXPECT(row.at("path").get<std::string>().find('\\') == std::string::npos);
+            member |= row.at("lookup_name") == "CaseSound";
+        }
+        EXPECT(member);
+        fs::remove(wave_path);
         EXPECT(fixture.collect().at("stock_services").at("sound.casegroup").at("source") == "absent");
-        put(fixture.stock / (std::string("zbd/") + file), "corrupt WAV");
+        put(wave_path, "corrupt WAV");
         EXPECT(fixture.refusal().find("corrupt stock WAV") != std::string::npos);
-        fs::remove(fixture.stock / (std::string("zbd/") + file));
+        fs::remove(wave_path);
+        // Exercise container/member evidence as well as the loose-file fallback.
+        auto bank = overlay_wave(7);
+        zutl_zar::Entry entry{};
+        entry.length = static_cast<uint32_t>(bank.size());
+        std::memcpy(entry.name, file, std::strlen(file) + 1);
+        bank.append(reinterpret_cast<const char *>(&entry), sizeof entry);
+        overlay_word(bank, 1);
+        overlay_word(bank, 1);
+        put(fixture.stock / "zbd/soundsH.zbd", bank);
+        const auto archived = fixture.collect();
+        bool archived_wave = false;
+        for (const auto &row : archived.at("stock_services").at("sound.casegroup").at("evidence")) {
+            if (!row.contains("container")) continue;
+            EXPECT(row.at("container") == "zbd/soundsH.zbd");
+            EXPECT(row.at("path") == zutl::host(file) && row.at("member") == zutl::host(file));
+            archived_wave = true;
+        }
+        EXPECT(archived_wave);
+        fs::remove(fixture.stock / "zbd/soundsH.zbd");
     }
     put(fixture.stock / "zbd/sounds.zrd", "\"SYNTAX\" (2) \"SETS\" (\"mech\" () \"common\" ()) "
                                          "\"SOUND_GROUPS\" ((\"CaseGroup\" (\"CaseGroup\")))");
     EXPECT(fixture.refusal().find("cyclic") != std::string::npos);
+}
+
+TEST(mech_source_inventory_sorted_nested_wavs_and_case_resolved_root) {
+    Fixture fixture;
+    for (const char *name : {"nested/Root.WAV", "zbd/nested/Other.WAV", "zbd/Upper.WAV"})
+        put(fixture.stock / name, overlay_wave(9));
+    const auto result = fixture.collect();
+    std::vector<std::string> paths;
+    const auto &inputs = result.at("stock_inputs");
+    for (size_t i = 0; i < inputs.size(); ++i)
+        paths.push_back(inputs.at("root0.input" + std::to_string(i)).at("path"));
+    EXPECT(std::is_sorted(paths.begin(), paths.end()));
+    for (const char *name : {"nested/Root.WAV", "zbd/nested/Other.WAV", "zbd/Upper.WAV"})
+        EXPECT(std::find(paths.begin(), paths.end(), name) != paths.end());
+    const auto mixed_root = fixture.test.root / "StOcK";
+    EXPECT(Json::parse(mech3::inventory_mech_source(fixture.source, {mixed_root.generic_string()}, fixture.runtime)) == result);
+    // The fallback outside zbd must be in the initial snapshot too.
+    fixture.weapons("\"MGUN\" (\"MASS\" (\"clan\" (1.0 1.0)) \"FIRE\" (\"SOUND\" (\"RootSound\")))");
+    put(fixture.stock / "zbd/sounds.zrd", "\"SYNTAX\" (2) \"SETS\" (\"mech\" () \"common\" ((\"RootSound\" \"nested/Root.WAV\")))");
+    EXPECT(fixture.collect().at("stock_services").at("sound.rootsound").at("source") == "stock");
+    fs::resize_file(fixture.stock / "zbd/Upper.WAV", 64ull * 1024 * 1024 + 1);
+    EXPECT(fixture.refusal().find("oversized loose stock WAV") != std::string::npos);
+}
+
+TEST(mech_source_inventory_rejects_unsafe_paths_before_traversal) {
+    Fixture fixture;
+    for (const auto &bad : {fixture.source / "child/../", fixture.source / "unused:stream",
+                            fs::u8path("//server/share"), fs::u8path("\\\\?\\C:\\device"),
+                            fixture.source / std::string("control\x01")}) {
+        std::string error;
+        try { mech3::inventory_mech_source(bad, {fixture.stock.generic_string()}, fixture.runtime); }
+        catch (const std::exception &failure) { error = failure.what(); }
+        EXPECT(error.find("inventory path") != std::string::npos);
+    }
+    const auto stock_before = snapshot(fixture.stock);
+    try {
+        mech3::inventory_mech_source(fixture.source, {(fixture.stock / "../stock").generic_string()}, fixture.runtime);
+        EXPECT(false);
+    } catch (const std::exception &error) { EXPECT(std::string(error.what()).find("'..'") != std::string::npos); }
+    EXPECT(snapshot(fixture.stock) == stock_before);
+}
+
+TEST(mech_source_inventory_restores_notes_hooks_and_fog_on_success_and_failure) {
+    Fixture fixture;
+    fixture.world("t1", "", "share_box", true);
+    const auto notes_before = zrdr::swap_load_notes({{"prior", "prior", "prior", "prior", ""}});
+    const auto model_before = zmod::fog();
+    const auto renderer_before = zrndr::fog_color();
+    const auto device_before = zrndr::device_fog();
+    const auto hook_before = zcls::open_hook();
+    static int hook_calls = 0;
+    hook_calls = 0;
+    zcls::set_open_hook([](const char *, FILE *file) { ++hook_calls; return file; });
+    zmod::fog().near_range = 123.0f;
+    zrndr::fog_color().rgb[0] = 0.73f;
+    zrndr::device_fog().color[0] = 98.0f;
+    const auto expected_model = zmod::fog();
+    const auto expected_renderer = zrndr::fog_color();
+    const auto expected_device = zrndr::device_fog();
+    const auto expected_hook = zcls::open_hook();
+    const auto valid_sounds = read(fixture.stock / "zbd/sounds.zrd");
+    const auto valid_weapons = read(fixture.stock / "zbd/weapons.zrd");
+    const auto valid_definition = fixture.definition;
+    for (const std::string corruption : {"", "sounds", "weapons", "definition"}) {
+        put(fixture.stock / "zbd/sounds.zrd", valid_sounds);
+        put(fixture.stock / "zbd/weapons.zrd", valid_weapons);
+        fixture.definition = valid_definition;
+        if (corruption == "sounds" || corruption == "weapons")
+            put(fixture.stock / ("zbd/" + corruption + ".zrd"), "\"unterminated");
+        // A source-definition refusal happens after the world has changed fog.
+        if (corruption == "definition") fixture.definition = "\"unterminated";
+        fixture.publish();
+        const auto error = fixture.refusal();
+        if (corruption.empty()) EXPECT(error.empty());
+        else if (corruption == "definition")
+            EXPECT(error.find("definition failed native text read") != std::string::npos);
+        else EXPECT(error.find("corrupt loose native reader") != std::string::npos);
+        EXPECT(zrdr::load_notes().size() == 1 && zrdr::load_notes()[0].wrong == "prior");
+        EXPECT(zcls::open_hook() == expected_hook && hook_calls == 0);
+        EXPECT(std::memcmp(&zmod::fog(), &expected_model, sizeof expected_model) == 0);
+        EXPECT(std::memcmp(&zrndr::fog_color(), &expected_renderer, sizeof expected_renderer) == 0);
+        EXPECT(std::memcmp(&zrndr::device_fog(), &expected_device, sizeof expected_device) == 0);
+    }
+    zrdr::swap_load_notes(notes_before);
+    zcls::set_open_hook(hook_before);
+    zmod::fog() = model_before;
+    zrndr::fog_color() = renderer_before;
+    zrndr::device_fog() = device_before;
 }

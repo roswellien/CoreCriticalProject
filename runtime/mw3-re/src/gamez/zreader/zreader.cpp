@@ -260,6 +260,11 @@ void make_notes(bool none) {
 }  // namespace
 
 const std::vector<mech3::ModWarning>& load_notes() { return g_notes; }
+std::vector<mech3::ModWarning> swap_load_notes(std::vector<mech3::ModWarning> notes) {
+  std::vector<mech3::ModWarning> previous = std::move(g_notes);
+  g_notes = std::move(notes);
+  return previous;
+}
 
 // Mech3.exe 1.2 @ 0x00557180. Returns the bytes read.
 // The exe reads nodes from the file until every list's count is met and knows no end: an entry whose list

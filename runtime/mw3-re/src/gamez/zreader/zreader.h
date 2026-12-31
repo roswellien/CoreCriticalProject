@@ -123,6 +123,7 @@ Node* load(const char* path);
 // (upgrades/mods/mod_warning.h: what is wrong and where, what was done, what the original does); empty for a
 // well-formed entry.
 const std::vector<mech3::ModWarning>& load_notes();
+std::vector<mech3::ModWarning> swap_load_notes(std::vector<mech3::ModWarning> notes);
 
 // Ours, not the original's: called by load() with each tree read from an
 // archive, the archive's path as opened and the entry's name, before the

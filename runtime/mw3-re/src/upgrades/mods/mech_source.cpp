@@ -30,8 +30,10 @@
 #include "gamez/zimage/zimg_texture.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_draw.h"
+#include "gamez/zmodel/gmod_fog.h"
 #include "gamez/zmodel/gmod_light.h"
 #include "gamez/zreader/zreader.h"
+#include "gamez/zrender/zrndr_fog.h"
 #include "gamez/zsiscript/si_script_json.h"
 #include "gamez/zsound/zsnd.h"
 #include "gamez/zutil/zutl_zar.h"
@@ -140,11 +142,13 @@ Json digest_file(const fs::path &file, const std::string &logical) {
 }
 struct ReaderLease {
     zrdr::State saved = std::move(zrdr::state());
+    std::vector<mech3::ModWarning> notes = zrdr::swap_load_notes({});
     zrdr::LoadHook load_hook = zrdr::set_load_hook(nullptr);
     zrdr::MissingHook missing_hook = zrdr::set_missing_hook(nullptr);
     ReaderLease() { zrdr::state() = {}; zrdr::init(); }
     ~ReaderLease() {
         zrdr::shutdown(); zrdr::state() = std::move(saved);
+        zrdr::swap_load_notes(std::move(notes));
         zrdr::set_load_hook(load_hook); zrdr::set_missing_hook(missing_hook);
     }
 };
@@ -219,9 +223,17 @@ struct CollectionLease {
     std::unique_ptr<zcls::SceneWalk> scene_walk = std::make_unique<zcls::SceneWalk>(zcls::scene_walk());
     zcls::ListWalk list_walk = zcls::list_walk();
     zmod::LightList lights = zmod::light_list();
+    zcls::OpenHook open_hook = zcls::open_hook();
+    zmod::Fog model_fog = zmod::fog();
+    zrndr::FogColor render_fog_color = zrndr::fog_color();
+    zrndr::DeviceFog device_fog = zrndr::device_fog();
     CollectionLease() {
         zcls::nodes() = {}; zcls::lists() = {}; zmod::models() = {};
         zmod::materials() = {}; zimg::textures() = {};
+        zcls::set_open_hook(nullptr);
+        zmod::fog() = {};
+        zrndr::fog_color() = {};
+        zrndr::device_fog() = {};
         zmod::reset_pool();
     }
     ~CollectionLease() {
@@ -237,6 +249,11 @@ struct CollectionLease {
         zcls::scene_walk() = *scene_walk;
         zcls::list_walk() = list_walk;
         zmod::light_list() = lights;
+        zcls::set_open_hook(open_hook);
+        zmod::fog() = model_fog;
+        zmod::fog_set_on(model_fog.on);
+        zrndr::fog_color() = render_fog_color;
+        zrndr::device_fog() = device_fog;
     }
 };
 // StrictExport owns its raw allocations itself. Detach its pool containers
@@ -614,6 +631,7 @@ struct Context {
     std::map<std::string, Json> own_effect_evidence;
     std::map<std::string, Json> own_node_evidence;
     std::map<std::string, Json> world_evidence;
+    std::map<std::string, Json> opened_stock_wavs;
     std::set<std::string> active_weapons;
     size_t stock_animation_bytes = 0;
     size_t evidence_rows = 0;
@@ -668,6 +686,16 @@ struct Context {
                 row["lookup_name"] = name;
                 evidence.push_back(row);
             }
+        }
+        for (const auto &row : evidence) {
+            require(pack_relative_path_valid(row.at("path").get<std::string>()),
+                    "unsafe evidence path: " + row.at("path").get<std::string>());
+            if (row.contains("container"))
+                require(pack_relative_path_valid(row.at("container").get<std::string>()),
+                        "unsafe evidence container path");
+            if (row.contains("member"))
+                require(pack_relative_path_valid(row.at("member").get<std::string>()),
+                        "unsafe evidence member path");
         }
         if (collected.contains(key)) {
             require(collected.at(key).at("source") == origin,
@@ -798,11 +826,24 @@ struct Context {
                             definition["lookup_name"] = key;
                             rows.push_back(definition);
                             if (found) {
-                                auto row = digest_bytes(evidence.member, wave.bytes.data(), wave.bytes.size());
+                                const std::string member = zutl::host(evidence.member.c_str());
+                                require(pack_relative_path_valid(member),
+                                        "unsafe stock WAV evidence path: " + member);
+                                auto row = digest_bytes(member, wave.bytes.data(), wave.bytes.size());
                                 row["lookup_name"] = key;
                                 if (!evidence.container.empty()) {
-                                    row["container"] = evidence.container;
-                                    row["member"] = evidence.member;
+                                    const std::string container = zutl::host(evidence.container.c_str());
+                                    require(pack_relative_path_valid(container),
+                                            "unsafe stock WAV container path: " + container);
+                                    row["container"] = container;
+                                    row["member"] = member;
+                                } else {
+                                    const auto resolved_stock = zutl::any_case(stocks.front(), "");
+                                    require(!resolved_stock.empty() &&
+                                                content_io::metadata_file(fs::u8path(resolved_stock), member),
+                                            "unsafe or linked loose stock WAV: " + member);
+                                    opened_stock_wavs[content_io::lower(member)] =
+                                        digest_bytes(member, wave.bytes.data(), wave.bytes.size());
                                 }
                                 rows.push_back(row);
                             }
@@ -812,15 +853,23 @@ struct Context {
                         return checked_sounds[key] = found;
                     }
             if (const auto *group = zsnd::find_group(key.c_str())) {
+                if (collecting) {
+                    auto definition = reader_evidence.at("zbd/sounds.zrd");
+                    definition["lookup_name"] = key;
+                    sound_evidence[key] = Json::array({definition});
+                }
                 found = !group->entries.empty();
                 for (const auto &entry : group->entries)
                     for (const auto *step = &entry; step; step = step->next)
                         if (step->name && std::string(step->name) != "NULL")
                         {
                             found = self(self, step->name) && found;
-                            if (collecting && sound_evidence.count(step->name))
+                            if (collecting && sound_evidence.count(step->name)) {
+                                auto &group_rows = sound_evidence[key];
                                 for (const auto &row : sound_evidence.at(step->name))
-                                    sound_evidence[key].push_back(row);
+                                    if (std::find(group_rows.begin(), group_rows.end(), row) == group_rows.end())
+                                        group_rows.push_back(row);
+                            }
                         }
             }
             active.erase(key);
@@ -899,6 +948,19 @@ struct Context {
         const auto bank = stock_file("zbd/reader.zbd");
         if (!bank.empty())
             require(zrdr::open_archive("zbd/reader.zbd", false), "stock reader bank corrupt");
+        if (collecting &&
+            (bank.empty() || !zrdr::find_in_archives(fs::path(name).filename().string().c_str()))) {
+            const auto loose = stock_file(name);
+            if (!loose.empty()) {
+                std::string text, why;
+                reader_result(content_io::read_text(fs::u8path(loose), 16 * 1024 * 1024, &text, &why),
+                              std::string(name) + ": ", why);
+                zutl_zip::ScratchFile scratch(text.data(), text.size());
+                require(scratch.file != nullptr, std::string(name) + ": cannot create reader stream");
+                why = zrdr::text_error(scratch.file);
+                require(why.empty(), std::string(name) + ": corrupt loose native reader: " + why);
+            }
+        }
         std::shared_ptr<zrdr::Node> result(zrdr::load(name), zrdr::free_node);
         require(!collecting || zrdr::load_notes().empty(), std::string(name) + ": corrupt native reader entry");
         if (result && !bank.empty())
@@ -1058,15 +1120,9 @@ struct Context {
         lab.ammo_weight = type.tons_per_round;
         require_fitted_mass(lab);
         weapons.emplace(key, lab);
-        if (collecting) {
-            auto row = reader_evidence.at("zbd/weapons.zrd");
-            row["lookup_name"] = name;
-            record("weapon", name, "stock");
-            collected["weapon." + key]["evidence"] = Json::array({row});
-        }
         for (const auto &[kind, target] : dependencies)
             note("weapon reference", target, "native " + kind + " lookup (validation follows)");
-        service("weapon", key);
+        service("weapon", name);
         for (const auto &[kind, target] : dependencies) {
             require(kind != "procedural-effect",
                     "complete v1 cannot validate procedural weapon effect " + target);
@@ -1202,7 +1258,7 @@ void load_stock_worlds(Context &c) {
 }
 
 void load_own_effects(Context &c) {
-    std::string why;
+        std::string why;
         const auto anim_folder = c.root / "zbd/anim";
         if (fs::is_directory(anim_folder))
             for (const auto &entry : fs::directory_iterator(anim_folder)) {
@@ -1213,8 +1269,10 @@ void load_own_effects(Context &c) {
                     const auto node_text = read(c.root, "zbd/anim/" + name);
                     const auto node_doc = document(node_text);
                     if (c.collecting)
-                        for (const auto &node : node_doc.at("nodes")) {
-                            const auto node_name = node.at("name").get<std::string>();
+                        for (size_t i = 0; i < node_doc.at("nodes").size(); ++i) {
+                            const auto &node = node_doc.at("nodes").at(i);
+                            const auto node_name = i == 0 ? name.substr(0, name.size() - 5)
+                                                         : node.at("name").get<std::string>();
                             require(node_name.rfind(c.model_name + "_", 0) == 0,
                                     "own effect node conflicts with stock/global namespace: " + node_name);
                             require(c.own_node_evidence.emplace(node_name,
@@ -1345,7 +1403,7 @@ void collect_canned(Context &c, const MechDfn &dfn, zrdr::Node *animations,
             if (!c.effects.count(target))
                 c.service("effect", target);
             if (const char *node = zrdr::get_string(body, "node"))
-                if (!zcls::list_find_by_name(zcls::kAllNodes, node))
+                if (c.collecting || !zcls::list_find_by_name(zcls::kAllNodes, node))
                     c.service("node", node);
             c.note("canned", slot, target);
         }
@@ -1459,12 +1517,7 @@ void mech_source_detail::check_stock_weapon_closure(
 
 namespace {
 void safe_tree(const fs::path &root) {
-    for (auto at = fs::absolute(root).lexically_normal(); !at.empty();) {
-        require(!content_io::is_link(at), "inventory path has a linked ancestor");
-        const auto parent = at.parent_path();
-        if (parent == at) break;
-        at = parent;
-    }
+    mech_donor_export_detail::validate_local_path(root, "inventory path");
 }
 void stock_archive_bounds(const fs::path &path) {
     std::ifstream footer(path, std::ios::binary | std::ios::ate);
@@ -1478,7 +1531,7 @@ void stock_archive_bounds(const fs::path &path) {
         zutl_zar::Archive value{};
         ~ArchiveLease() { zutl_zar::destroy(value); }
     } archive;
-    require(zutl_zar::open_resolved(archive.value, path.u8string()), "stock archive is corrupt");
+    require(zutl_zar::open_resolved(archive.value, content_io::utf8(path)), "stock archive is corrupt");
     const auto end = zutl_zar::data_end(archive.value);
     std::set<std::string> names;
     for (int i = 0; i < archive.value.count; ++i) {
@@ -1520,49 +1573,63 @@ std::map<std::string, Json> inventory_files(const fs::path &source) {
 Json stock_inputs(const std::vector<std::string> &stocks) {
     Json inputs = Json::object();
     for (size_t i = 0; i < stocks.size(); ++i) {
-        const auto root = fs::u8path(stocks[i]);
+        safe_tree(fs::u8path(stocks[i]));
+        const auto resolved_stock = zutl::any_case(stocks[i], "");
+        require(!resolved_stock.empty(), "missing stock root");
+        const auto root = fs::u8path(resolved_stock);
         safe_tree(root);
         require(fs::is_directory(root), "missing stock root");
-        const auto folder = fs::u8path(zutl::any_case(stocks[i], "zbd"));
+        const auto folder = fs::u8path(zutl::any_case(resolved_stock, "zbd"));
+        safe_tree(folder);
         require(fs::is_directory(folder), "missing stock zbd directory");
+        std::map<std::string, fs::path> candidates;
+        std::set<std::string> identities;
+        const auto candidate = [&](const fs::path &file) {
+            const auto logical = content_io::utf8(file.lexically_relative(root));
+            require(pack_relative_path_valid(logical) && content_io::metadata_file(root, logical),
+                    "unsafe stock input: " + logical);
+            require(candidates.size() < 4096 && identities.insert(content_io::lower(logical)).second,
+                    "stock input count or ambiguous case limit");
+            candidates.emplace(logical, file);
+        };
         size_t count = 0;
         for (const auto &entry : fs::directory_iterator(folder)) {
+            check_collection_time();
             require(++count <= 4096 && !content_io::is_link(entry.path()), "stock entry/link limit");
             const auto name = content_io::lower(entry.path().filename().string());
-            std::vector<fs::path> candidates;
             if (entry.is_directory()) {
-                const auto anim = zutl::any_case(entry.path().u8string(), "anim.zbd");
+                const auto anim = zutl::any_case(content_io::utf8(entry.path()), "anim.zbd");
                 if (!anim.empty()) {
-                    candidates.push_back(fs::u8path(anim));
-                    const auto gamez = zutl::any_case(entry.path().u8string(), "gamez.zbd");
+                    candidate(fs::u8path(anim));
+                    const auto gamez = zutl::any_case(content_io::utf8(entry.path()), "gamez.zbd");
                     require(!gamez.empty(), "stock animation world has no gamez.zbd");
-                    candidates.push_back(fs::u8path(gamez));
+                    candidate(fs::u8path(gamez));
                 }
             } else if (name == "reader.zbd" || name == "motion.zbd" || name == "mechlib.zbd" || name == "rimage.zbd" ||
                        name == "image.zbd" || name == "sounds.zrd" || name == "weapons.zrd" ||
-                       name == "soundsh.zbd" || name == "soundsm.zbd" || name == "soundsl.zbd" ||
-                       entry.path().extension() == ".wav") {
-                candidates.push_back(entry.path());
-            }
-            for (const auto &file : candidates) {
-                const auto logical = file.lexically_relative(root).generic_u8string();
-                require(content_io::metadata_file(root, logical), "unsafe stock input: " + logical);
-                require(inputs.size() < 4096, "stock input count limit");
-                const auto bank = content_io::lower(file.filename().string());
-                if (bank == "reader.zbd" || bank == "motion.zbd" || bank == "mechlib.zbd" || bank == "soundsh.zbd" ||
-                    bank == "soundsm.zbd" || bank == "soundsl.zbd")
-                    stock_archive_bounds(file);
-                inputs["root" + std::to_string(i) + ".input" + std::to_string(inputs.size())] = digest_file(file, logical);
+                       name == "soundsh.zbd" || name == "soundsm.zbd" || name == "soundsl.zbd") {
+                candidate(entry.path());
             }
         }
-        size_t root_entries = 0;
-        for (const auto &entry : fs::directory_iterator(root)) {
-            require(++root_entries <= 4096, "stock root entry limit");
-            if (content_io::lower(entry.path().extension().string()) != ".wav") continue;
-            const auto logical = entry.path().filename().generic_u8string();
-            require(content_io::metadata_file(root, logical) && entry.file_size() <= 64ull * 1024 * 1024,
+        // Native WAV lookup permits subdirectories under both zbd and the root.
+        // Snapshot them before reading, then compare the exact consumed bytes below.
+        size_t entries = 0;
+        for (fs::recursive_directory_iterator it(root), end; it != end; ++it) {
+            check_collection_time();
+            require(++entries <= 65536 && it.depth() < 64 && !content_io::is_link(it->path()),
+                    "stock WAV traversal entry/depth/link limit");
+            if (content_io::lower(content_io::utf8(it->path().extension())) != ".wav") continue;
+            require(it->is_regular_file() && it->file_size() <= 64ull * 1024 * 1024,
                     "unsafe or oversized loose stock WAV");
-            inputs["root" + std::to_string(i) + ".input" + std::to_string(inputs.size())] = digest_file(entry.path(), logical);
+            candidate(it->path());
+        }
+        for (const auto &[logical, file] : candidates) {
+            const auto bank = content_io::lower(content_io::utf8(file.filename()));
+            if (bank == "reader.zbd" || bank == "motion.zbd" || bank == "mechlib.zbd" || bank == "soundsh.zbd" ||
+                bank == "soundsm.zbd" || bank == "soundsl.zbd")
+                stock_archive_bounds(file);
+            require(inputs.size() < 4096, "stock input count limit");
+            inputs["root" + std::to_string(i) + ".input" + std::to_string(inputs.size())] = digest_file(file, logical);
         }
     }
     return inputs;
@@ -1745,6 +1812,14 @@ std::string inventory_mech_source(const fs::path &source, const std::vector<std:
                 "unexpected or untraversed inventory input: " + path);
         if (path != "inventory-input.json" && path != "payload/mod/mod.txt" && path != "payload/mod/" + definition_path)
             own["resource" + std::to_string(own.size())] = evidence;
+    }
+    for (const auto &[name, consumed] : c.opened_stock_wavs) {
+        bool matched = false;
+        for (const auto &before : stock_before)
+            if (content_io::lower(before.at("path").get<std::string>()) == name)
+                matched = before.at("sha256") == consumed.at("sha256") &&
+                          before.at("bytes") == consumed.at("bytes");
+        require(matched, "loose stock WAV was not in the original inventory or changed during reading: " + name);
     }
     require(initial == inventory_files(source) && stock_before == stock_inputs(stocks) &&
                 runtime_before == digest_file(runtime, runtime.filename().generic_u8string()),
