@@ -97,3 +97,8 @@ compile_commands.json
 
 # Exact authored Hatamoto gameplay recipe; no donor/media data.
 !/games/mw3/mod-tools/templates/hatamoto-26t/source/payload/mod/zbd/dfn_hatamoto.zrd
+
+# Exact project-authored P03 model fixtures, not game assets or build objects.
+!/tests/fixtures/donor-import/files/rigid.bin
+!/tests/fixtures/donor-import/files/skinned.bin
+!/tests/fixtures/donor-import/files/material.obj
