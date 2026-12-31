@@ -69,14 +69,15 @@ internal static class BenchmarkRunnerChecks
         {
             var settings = new LauncherSettings { FogDistance = fog, DrawDistance = 1600,
                 PomQuality = "high", MechNormalMaps = "ultra", RenderThread = false, Vsync = true,
-                PerformanceMonitor = true };
+                PerformanceMonitor = true, NightVisibility = "high" };
             var play = NativeGameRunner.PlanningOptionsForSettings(settings, contract, 1600,
                 Array.Empty<string>(), Array.Empty<string>(),
                 Path.Combine(root, "mw3-re/profiles/native-preview/mw3-headlights.txt"), packs);
             var benchmark = BenchmarkRunner.PlanningOptions(settings, contract, packs, root);
             var expected = Mw3ReLaunchRequest.Create(contract,
                 play with { RenderThread = true, Vsync = false, DiskCache = false,
-                    Preview = play.Preview! with { PerformanceMonitor = false } }, root, root, "native-preview");
+                    Preview = play.Preview! with { PerformanceMonitor = false, NightVisibility = "off" } },
+                root, root, "native-preview");
             var actual = Mw3ReLaunchRequest.Create(contract, benchmark, root, root, "native-preview");
             Check(JsonNode.DeepEquals(JsonNode.Parse(expected), JsonNode.Parse(actual)), "Current request differs from Play");
             var preview = JsonNode.Parse(actual)!["preview"]!.AsObject();
@@ -85,6 +86,9 @@ internal static class BenchmarkRunnerChecks
                 "UI packs must preserve Play HUD text");
             Check(preview["missile_exhaust"]!.GetValue<bool>(), "Current mode lost Play's missile exhaust choice");
             Check(!preview["performance_monitor"]!.GetValue<bool>(), "The benchmark would show the performance monitor");
+            // The request leaves the level out when it is Off and the runtime lacks the feature.
+            var nightVisibility = preview["night_visibility"]?.GetValue<string>() ?? "off";
+            Check(nightVisibility == "off", "The benchmark would measure the Night Visibility pass");
         }
     }
 

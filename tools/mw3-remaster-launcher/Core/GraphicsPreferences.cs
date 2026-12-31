@@ -7,13 +7,15 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
     bool WaterDetail = true, bool CloudDetail = true,
     bool LoadCache = true, bool Vsync = false, string PomQuality = "off",
     bool UpscaledCutscenes = true, string MechNormalMaps = "light", bool MissileExhaust = true,
-    bool EnhancedExplosions = false, bool WorldRain = false, bool CanopyDrops = false)
+    bool EnhancedExplosions = false, bool WorldRain = false, bool CanopyDrops = false,
+    string NightVisibility = "off")
 {
     public static GraphicsPreferences From(LauncherSettings s) => new(s.Width, s.Height,
         s.WindowMode, s.AntiAliasing, s.AnisotropicFiltering, s.DrawDistance,
         s.DynamicLighting, s.Shadows, s.Headlights, s.WaterDetail, s.CloudDetail,
         s.LoadCache, s.Vsync, s.PomQuality, s.UpscaledCutscenes, s.MechNormalMaps,
-        s.MissileExhaust, s.EnhancedExplosions, s.WorldRain, s.CanopyDrops);
+        s.MissileExhaust, s.EnhancedExplosions, s.WorldRain, s.CanopyDrops,
+        s.NightVisibility);
 
     public void Validate()
     {
@@ -31,6 +33,8 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
             throw new InvalidOperationException("Choose a supported parallax occlusion mapping quality.");
         if (MechNormalMaps is not ("off" or "light" or "normal" or "strong" or "ultra"))
             throw new InvalidOperationException("Choose a supported mech normal map level.");
+        if (NightVisibility is not ("off" or "low" or "medium" or "high"))
+            throw new InvalidOperationException("Choose a supported night visibility level.");
     }
 
     public void ApplyTo(LauncherSettings s)
@@ -48,6 +52,7 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
         s.EnhancedExplosions=EnhancedExplosions;
         s.WorldRain=WorldRain;
         s.CanopyDrops=CanopyDrops;
+        s.NightVisibility=NightVisibility;
         s.LoadCache=LoadCache;
         s.Vsync=Vsync;
         s.UpscaledCutscenes=UpscaledCutscenes;

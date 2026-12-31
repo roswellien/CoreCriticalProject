@@ -169,7 +169,7 @@ public partial class GameSetupWindow : Window
             SetupGraphics.SupportsEnhancedExplosions,
             SetupGraphics.SupportsWorldRain,
             SetupGraphics.SupportsCanopyDrops);
-        ReviewGraphics.Text = $"{g.Width} × {g.Height} · {windowMode}\nAA: {aa} · AF: {g.AnisotropicFiltering}x\nDraw distance: {g.DrawDistance}m\nDynamic Lighting: {(g.DynamicLighting ? "On" : "Off")} · Headlights: {(g.Headlights && g.DynamicLighting ? "On" : "Off")} · Shadows: {(g.Shadows && g.DynamicLighting ? "On" : "Off")}\nWater Detail: {(g.WaterDetail ? "On" : "Off")} · Cloud Detail: {(g.CloudDetail ? "On" : "Off")} · POM: {pom}\n{MechNormalMapsReviewText(g.MechNormalMaps)} · Missile exhaust: {(g.MissileExhaust ? "On" : "Off")}\n{optionalEffects}";
+        ReviewGraphics.Text = $"{g.Width} × {g.Height} · {windowMode}\nAA: {aa} · AF: {g.AnisotropicFiltering}x\nDraw distance: {g.DrawDistance}m\nDynamic Lighting: {(g.DynamicLighting ? "On" : "Off")} · Headlights: {(g.Headlights && g.DynamicLighting ? "On" : "Off")} · Shadows: {(g.Shadows && g.DynamicLighting ? "On" : "Off")}\nWater Detail: {(g.WaterDetail ? "On" : "Off")} · Cloud Detail: {(g.CloudDetail ? "On" : "Off")} · POM: {pom}\n{MechNormalMapsReviewText(g.MechNormalMaps)} · Missile exhaust: {(g.MissileExhaust ? "On" : "Off")}\n{NightVisibilityReviewText(g.NightVisibility, SetupGraphics.SupportsNightVisibility)}\n{optionalEffects}";
         ReviewPacks.Text = SelectedPacks.Length == 0 ? "None — start with stock content." : string.Join(Environment.NewLine, SelectedPacks.Select(Path.GetFileName));
         ReviewPacks.Text += Environment.NewLine + "Pack folder: " + PackFolderPath.Text.Trim();
         ContinueButton.Content = fromMedia ? "Install game" : "Verify and finish setup";
@@ -186,6 +186,13 @@ public partial class GameSetupWindow : Window
             : (!supportsDrops || !supportsWeather) ? "Saved (unavailable)"
             : g.WorldRain ? "On" : "Saved (off while Enhanced Weather is off)";
         return $"Enhanced Explosions: {explosions} · Enhanced Weather: {weather} · Cockpit Raindrops: {drops}";
+    }
+
+    public static string NightVisibilityReviewText(string level, bool supported)
+    {
+        var levelName = level switch { "low" => "Low", "medium" => "Medium", "high" => "High", _ => "Off" };
+        var unavailable = level != "off" && !supported;
+        return "Night Visibility: " + (unavailable ? "Saved (unavailable)" : levelName);
     }
 
     public static string MechNormalMapsReviewText(string level) => "Mech normal maps: " + (level switch

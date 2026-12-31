@@ -226,7 +226,7 @@ static class GraphicsSetupUiChecks
     private static void CheckOptionalEffectsUi(GraphicsPreferencesPanel panel, string root)
     {
         var supportedRoot = CreateEffectsRuntimeFixture(Path.Combine(root, "rt-supported"),
-            explosions: true, rain: true, canopy: true);
+            explosions: true, rain: true, canopy: true, nightVisibility: true);
         var unsupportedRoot = CreateEffectsRuntimeFixture(Path.Combine(root, "rt-unsupported"),
             explosions: false, rain: false, canopy: false);
         var rainOnlyRoot = CreateEffectsRuntimeFixture(Path.Combine(root, "rt-rain-only"),
@@ -302,6 +302,26 @@ static class GraphicsSetupUiChecks
         panel.SetRuntimeSupport(supported);
         Check(chkExplosions.IsEnabled && chkRain.IsEnabled && chkCanopy.IsEnabled,
               "Switching back to a supported runtime did not re-enable optional effect controls.");
+
+        // #1283: Night Visibility defaults off, keeps its level on a runtime without it, and explains why.
+        var nightVisibility = (ComboBox)panel.FindName("ComboNightVisibility");
+        var nightVisibilityStatus = (TextBlock)panel.FindName("TxtNightVisibilityStatus");
+        Check(nightVisibility.IsEnabled && panel.Read().NightVisibility == "off" &&
+              nightVisibilityStatus.Visibility == Visibility.Collapsed,
+              "Night Visibility should be enabled and default off on a supported runtime.");
+        nightVisibility.SelectedItem = nightVisibility.Items.OfType<ComboBoxItem>()
+            .Single(item => (string)item.Tag == "medium");
+        Check(panel.Read().NightVisibility == "medium", "The Night Visibility level did not reach GraphicsPreferences.");
+        panel.SetRuntimeSupport(rainOnly);
+        Check(!nightVisibility.IsEnabled && panel.Read().NightVisibility == "medium" &&
+              nightVisibilityStatus.Visibility == Visibility.Visible &&
+              !string.IsNullOrWhiteSpace(nightVisibilityStatus.Text),
+              "An older runtime lost the Night Visibility level or did not explain why it is unavailable.");
+        panel.SetRuntimeSupport(supported);
+        Check(GameSetupWindow.NightVisibilityReviewText("medium", true) == "Night Visibility: Medium" &&
+              GameSetupWindow.NightVisibilityReviewText("medium", false) == "Night Visibility: Saved (unavailable)" &&
+              GameSetupWindow.NightVisibilityReviewText("off", false) == "Night Visibility: Off",
+              "Unexpected Night Visibility review text.");
 
         // Review summary formatting: approved names, unsupported saved selections, and parent-masked drops.
         var allOn = new GraphicsPreferences(1920, 1080, "fullscreen_windowed", "fxaa", 16, 800,
@@ -424,7 +444,8 @@ static class GraphicsSetupUiChecks
         }
     }
 
-    private static string CreateEffectsRuntimeFixture(string runtimeRoot, bool explosions, bool rain, bool canopy)
+    private static string CreateEffectsRuntimeFixture(string runtimeRoot, bool explosions, bool rain, bool canopy,
+        bool nightVisibility = false)
     {
         Directory.CreateDirectory(Path.Combine(runtimeRoot, "bin"));
         File.Copy(Path.Combine(AppContext.BaseDirectory, "LauncherChecks.exe"),
@@ -492,6 +513,7 @@ static class GraphicsSetupUiChecks
         }
         if (rain) capabilities["world-rain"] = new System.Text.Json.Nodes.JsonArray(1);
         if (canopy) capabilities["canopy-drops"] = new System.Text.Json.Nodes.JsonArray(1);
+        if (nightVisibility) capabilities["night-visibility"] = new System.Text.Json.Nodes.JsonArray(1);
         var descriptor = new System.Text.Json.Nodes.JsonObject
         {
             ["schema_version"] = 2,

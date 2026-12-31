@@ -1324,6 +1324,7 @@ namespace MW3RemasterLauncher
                 LocalCdAudio = settings.LocalCdAudio,
                 InstantReplay = settings.InstantReplay,
                 PerformanceMonitor = settings.PerformanceMonitor,
+                NightVisibility = settings.NightVisibility,
                 RenderThread = settings.RenderThread,
                 Vsync = settings.Vsync,
                 UpscaledCutscenes = settings.UpscaledCutscenes,

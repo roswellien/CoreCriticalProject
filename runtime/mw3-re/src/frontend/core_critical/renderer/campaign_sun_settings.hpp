@@ -36,20 +36,15 @@ mission_sun_settings(const sun::Settings &base,
   result.night_world_gain = profile.night_world_gain;
   const std::string_view id = profile.id;
   result.sdr_extra_shadow_lift = mission_id == "c1m2" ? .9f : 0.f;
-  result.sdr_ambient_multiplier = mission.policy.inside ? 1.4f : 1.f;
-  // Baseline camera at frame 450 (960x720), central mean luma on a 0-255 scale.
-  if (id == "c1m2" || id == "c1m3" || id == "c3m5" || id == "c3m6") {
-    // HDR references are 11.914 (Beachhead), 9.932 (Bridgehead), and 24.007 (Comm Array).
-    // Shadow lift overshot these references at zero fill. Preserve HDR fill by canceling
-    // the base SDR ambient gain and bypass both stages of the SDR shadow curve.
-    result.sdr_ambient_multiplier = 1.f / sun::sdr_base_ambient_gain;
-    result.sdr_shadow_lift_enabled = false;
-  } else if (id == "c4m1") {
-    // Caldera's HDR mean luma was 9.212.
-    result.sdr_ambient_multiplier = .2717f;
-  } else if (id == "c4m2") {
-    // Fortress's HDR mean luma was 11.130.
-    result.sdr_ambient_multiplier = .1237f;
+  // Night and sealed missions are too dark to play on an SDR display without
+  // extra fill (#549, #1283). HDR output never uses this multiplier.
+  const bool night = id == "c1m2" || id == "c1m3" || id == "c3m5" || id == "c3m6" ||
+                     id == "c4m1" || id == "c4m2";
+  result.sdr_ambient_multiplier = mission.policy.inside || night ? 1.4f : 1.f;
+  if (id == "c1m3") {
+    // Keeps the fill the owner picked for #551: 0.10 * 1.2 * 11.023497. The
+    // mission's own ambient has since risen from 0.10 to 0.45.
+    result.sdr_ambient_multiplier = 2.4496660f;
   }
   result.suppress_sky = mission.policy.suppress_sky;
   result.sky_source = static_cast<float>(mission.policy.sky_source);

@@ -33,6 +33,7 @@
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/flame_brightness.hpp"
+#include "renderer/night_visibility.hpp"
 #include "renderer/lens_flare.hpp"
 #include "renderer/missile_exhaust.hpp"
 #include "renderer/blast_tracker.hpp"
@@ -3065,11 +3066,11 @@ public:
   void begin_gameplay_world() override {
     if (mission_targets_unusable_)
       return;
-    // Reduced world rendering and temporal inputs need the gameplay boundary
-    // in every lighting mode. At 100% with temporal off, only flare composition
-    // defers implicit FXAA past the tint.
+    // Reduced world rendering, temporal inputs and Night Visibility need the
+    // gameplay boundary in every lighting mode. At 100% with temporal off, only
+    // flare composition defers implicit FXAA past the tint.
     if (!bridge_config_.lens_flare && bridge_config_.world_scale_percent >= 100 &&
-        !bridge_config_.temporal_inputs)
+        !bridge_config_.temporal_inputs && bridge_config_.night_visibility_gain == 1.f)
       return;
     require_producer_live();
     // A scene reset retires the backend at the next extent check.
@@ -6105,6 +6106,7 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.missile_exhaust = !assets.missile_exhaust_explicit || assets.missile_exhaust;
   config.enhanced_explosions_catalog = assets.enhanced_explosions_catalog;
   config.blast_sheets = assets.blast_sheets;
+  config.night_visibility_gain = mw34::night_visibility::shadow_gain(assets.night_visibility);
   config.world_rain = assets.world_rain_explicit && assets.world_rain;
   config.canopy_drops = config.world_rain && assets.canopy_drops;
   if (assets.environment) {

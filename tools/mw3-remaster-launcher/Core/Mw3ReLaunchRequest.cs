@@ -73,6 +73,8 @@ public sealed record Mw3RePreviewOptions
     public bool SupportsCanopyDrops { get; init; }
     public bool PerformanceMonitor { get; init; }
     public bool SupportsPerformanceMonitor { get; init; }
+    public string NightVisibility { get; init; } = "off";
+    public bool SupportsNightVisibility { get; init; }
 }
 
 /// <summary>Project an integrity snapshot into wire data; only Python translates it into argv.</summary>
@@ -211,6 +213,11 @@ public static class Mw3ReLaunchRequest
         {
             previewNode["performance_monitor"] = preview.PerformanceMonitor;
             previewNode["supports_performance_monitor"] = preview.SupportsPerformanceMonitor;
+        }
+        if (preview.NightVisibility != "off" || preview.SupportsNightVisibility)
+        {
+            previewNode["night_visibility"] = preview.NightVisibility;
+            previewNode["supports_night_visibility"] = preview.SupportsNightVisibility;
         }
         var visuals = BuildVisuals(options);
         if (visuals != null) request["visuals"] = visuals;
