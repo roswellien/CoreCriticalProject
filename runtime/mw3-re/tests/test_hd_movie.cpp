@@ -186,7 +186,7 @@ TEST(hd_movie_clock_is_even_over_the_sound_devices_steps) {
   for (const double step : {0.010, 0.0213, 0.0464}) {
     mech3::HdMovieClock clock;
     double last_seconds = -1, last_change = -1, shortest = 1, longest = 0, furthest = 0;
-    int picture = -1;
+    int picture = -1, gaps = 0;
     bool backwards = false;
     for (int pass = 0; pass < 30000; ++pass) {
       const double now = pass * kPass;
@@ -198,12 +198,17 @@ TEST(hd_movie_clock_is_even_over_the_sound_devices_steps) {
       if (due == picture) continue;
       // The first two seconds settle on the cursor's average.
       if (now > 2.0) {
-        shortest = std::min(shortest, now - last_change), longest = std::max(longest, now - last_change);
+        const double gap = now - last_change;
+        shortest = std::min(shortest, gap);
+        longest = std::max(longest, gap);
+        ++gaps;
         furthest = std::max(furthest, std::fabs(seconds - (now - step / 2)));
       }
-      picture = due, last_change = now;
+      picture = due;
+      last_change = now;
     }
     EXPECT(!backwards);
+    EXPECT(gaps >= 670 && gaps <= 673);  // 28 s of 24 a second
     EXPECT(shortest > kPicture - 0.004 && longest < kPicture + 0.004);
     EXPECT(furthest < 0.005);
   }
@@ -214,6 +219,33 @@ TEST(hd_movie_clock_takes_the_sounds_time_after_a_break) {
   EXPECT(clock.follow(3.0, 50.0) == 3.0);  // whatever the movie's time at the first call
   EXPECT(clock.follow(3.0, 58.0) == 3.0);  // the sound stood still for eight seconds
   EXPECT(clock.follow(9.0, 58.1) == 9.0);  // and jumped on
+}
+
+// The game's loop goes on while the sound has stopped: the picture must stand
+// still, not run ahead and be pulled back again and again.
+TEST(hd_movie_clock_stands_still_while_the_sound_does) {
+  constexpr double kStep = 0.010;
+  constexpr double kStopsAt = 3.0, kGoesOnAt = 5.0;
+  mech3::HdMovieClock clock;
+  double last_seconds = -1, held = -1, furthest = 0;
+  bool backwards = false, moved_while_held = false;
+  for (int pass = 0; pass < 8000; ++pass) {
+    const double now = pass * 0.001;
+    double played = now;
+    if (now > kStopsAt) played = std::max(kStopsAt, now - (kGoesOnAt - kStopsAt));
+    const double cursor = std::floor(played / kStep + 1e-6) * kStep;
+    const double seconds = clock.follow(cursor, now);
+    backwards = backwards || seconds < last_seconds;
+    last_seconds = seconds;
+    furthest = std::max(furthest, std::fabs(seconds - cursor));
+    if (now > kStopsAt + 0.2 && now < kGoesOnAt) {
+      if (held < 0) held = seconds;
+      moved_while_held = moved_while_held || seconds != held;
+    }
+  }
+  EXPECT(!backwards && held > 0 && !moved_while_held);
+  EXPECT(furthest <= 0.1);
+  EXPECT(last_seconds > 5.98 && last_seconds < 6.01);  // back with the sound
 }
 
 TEST(hd_movie_stand_in_holds_the_last_picture_and_logs_a_failure_once) {
@@ -566,6 +598,8 @@ TEST(hd_movie_host_plays_a_mapped_movie_through_the_player) {
       EXPECT(engine.present_hd_movie(true));
       EXPECT(screen.shown.size() == 1 && engine.frames_presented == counted_before + 1);
       engine.hd_movie_redraw_ = true;
+      EXPECT(engine.present_hd_movie(false));  // the passes before the flip don't use it up
+      EXPECT(screen.shown.size() == 1);
       EXPECT(engine.present_hd_movie(true));
       EXPECT(screen.shown.size() == 2 && !engine.hd_movie_redraw_);
 
@@ -581,7 +615,7 @@ TEST(hd_movie_host_plays_a_mapped_movie_through_the_player) {
       }
       EXPECT(second_seen_at >= 1.0 && second_seen_at < 1.0 + 0.067);
       // 22 flips for two pictures: each once, then again every quarter second.
-      EXPECT(screen.shown.size() <= 8);
+      EXPECT(screen.shown.size() >= 6 && screen.shown.size() <= 8);
       const HdScreen::Shown& last = screen.shown.back();
       EXPECT(last.serial == 2 && last.width == 1280 && last.height == 960);
       // INTRO's rows 79..400 of the original's 480 as rows of the 960-row clip.

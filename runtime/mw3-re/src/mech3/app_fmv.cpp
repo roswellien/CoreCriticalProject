@@ -553,7 +553,8 @@ uint32_t GameEngine::movie_playing(Handle m) {
   else movies_running_.erase(m);
   if (!on) movie_cd_resume(m);
   // Ours (#559): an HD movie's 24 frames a second shown between the
-  // script's 15 fps flips, each pass, when a newer one is due.
+  // script's 15 fps flips, each pass, when a newer one is due (#1303: once
+  // each, so a flip with nothing new only counts as a frame).
   if (on && hd_movie_active_) present_hd_movie(false);
   return on;
 }
@@ -575,10 +576,12 @@ void GameEngine::movie_delete(Handle m) {
 void GameEngine::hd_movie_started() {
   hd_movie_active_ = true;
   hd_movie_shown_ = {};
+  hd_movie_redraw_ = false;
 }
 void GameEngine::hd_movie_ended() {
   hd_movie_active_ = false;
   hd_movie_shown_ = {};
+  hd_movie_redraw_ = false;
   if (p_.screen) p_.screen->release_frame_rgba();
 }
 bool GameEngine::present_hd_movie(bool counted) {
@@ -595,7 +598,7 @@ bool GameEngine::present_hd_movie(bool counted) {
   const uint32_t now_ms = p_.clock ? p_.clock->ticks_ms() : 0;
   const bool same_picture = frame.serial == hd_movie_shown_.serial && shown.src_top == hd_movie_shown_.src_top &&
                             shown.src_bottom == hd_movie_shown_.src_bottom;
-  const bool redraw_due = now_ms - hd_movie_shown_.at_ms >= kRedrawMs || hd_movie_redraw_;
+  const bool redraw_due = now_ms - hd_movie_shown_.at_ms >= kRedrawMs || (counted && hd_movie_redraw_);
   if (!same_picture || redraw_due) {
     if (!p_.screen->present_frame_rgba(frame.rgba->data(), frame.width, frame.height, frame.pitch, frame.serial,
                                        shown.src_top, shown.src_bottom)) {
@@ -606,9 +609,9 @@ bool GameEngine::present_hd_movie(bool counted) {
       return false;
     }
     hd_movie_shown_ = {frame.serial, shown.src_top, shown.src_bottom, now_ms};
-    hd_movie_redraw_ = false;
   }
   if (counted) {
+    hd_movie_redraw_ = false;  // before on_present, which may ask for the next flip
     ++frames_presented;
     if (on_present) on_present(frames_presented);
   }

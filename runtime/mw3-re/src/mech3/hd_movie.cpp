@@ -83,22 +83,33 @@ void HdFrameQueue::stop() {
 }
 
 double HdMovieClock::follow(double sound_seconds, double now_seconds) {
-  // Further than this from the sound is a real break (the window was away,
-  // the device stopped), or a device with very large blocks: the sound's time
-  // is taken.
+  // The most this may be from the sound, and the longest the sound may stand
+  // still before it has stopped (the device stopped, the window was away)
+  // instead of being between two of the device's steps.
   constexpr double kLargestDifference = 0.1;
-  // How long a small difference takes to close. Much longer than a device's
-  // block, so its steps don't show, and short enough to follow a device whose
-  // rate is slightly off.
-  constexpr double kCatchUpSeconds = 0.5;
-  const double elapsed = started_ ? std::max(0.0, now_seconds - last_now_) : 0.0;
+  // How strongly a small difference is eased away: about two thirds of it in
+  // this time. Much longer than a device's step, so its steps don't show, and
+  // short enough to follow a device whose rate is slightly off.
+  constexpr double kEaseSeconds = 0.5;
+  const double elapsed = std::max(0.0, now_seconds - last_now_);
+  const bool sound_moved = started_ && sound_seconds != last_sound_;
   last_now_ = now_seconds;
+  last_sound_ = sound_seconds;
+  if (!started_) {
+    started_ = true;
+    sound_still_for_ = kLargestDifference;  // wait for the sound to start moving
+    movie_seconds_ = sound_seconds;
+    return movie_seconds_;
+  }
+  sound_still_for_ = sound_moved ? 0.0 : sound_still_for_ + elapsed;
+  const bool sound_stopped = sound_still_for_ > kLargestDifference;
+  if (sound_stopped) return movie_seconds_;
+
   const double expected = movie_seconds_ + elapsed;
   const double difference = sound_seconds - expected;
-  const bool take_sound = !started_ || std::fabs(difference) > kLargestDifference;
-  started_ = true;
-  if (take_sound) movie_seconds_ = sound_seconds;
-  else movie_seconds_ = expected + difference * std::min(1.0, elapsed / kCatchUpSeconds);
+  const bool sound_jumped = std::fabs(difference) > kLargestDifference;
+  if (sound_jumped) movie_seconds_ = sound_seconds;
+  else movie_seconds_ = expected + difference * std::min(1.0, elapsed / kEaseSeconds);
   return movie_seconds_;
 }
 

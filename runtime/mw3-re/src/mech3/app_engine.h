@@ -685,7 +685,8 @@ class GameEngine : public Engine {
   void hd_movie_started();
   void hd_movie_ended();
   // The HD frame for the sound played, drawn when it is newer than the last
-  // one drawn; `counted` for one of the script's 15 fps flips
+  // one drawn (the same one again each quarter second, or once when
+  // hd_movie_redraw_ asks); `counted` for one of the script's 15 fps flips
   // (frames_presented, on_present, also when nothing new was due), not for the
   // passes between them. False when nothing could be shown (the 16-bit buffer
   // is shown instead).
@@ -696,7 +697,7 @@ class GameEngine : public Engine {
     int src_top = -1, src_bottom = -1;
     uint32_t at_ms = 0;
   } hd_movie_shown_;
-  bool hd_movie_redraw_ = false;  // the next pass draws even the same picture (a capture waits for a draw)
+  bool hd_movie_redraw_ = false;  // the next flip draws even the same picture (a capture waits for a draw)
   bool hd_movie_no_presenter_logged_ = false;
   // The Direct3D frame: zvid's lock (0x00576d00 / 0x00576d60), scene nesting
   // (0x00579af0 / 0x00579b10), the quad ([0x0072f3ec]) and the finish (0x00558610).

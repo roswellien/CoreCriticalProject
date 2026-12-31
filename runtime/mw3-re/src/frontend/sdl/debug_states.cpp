@@ -217,7 +217,7 @@ bool DebugMovieState::update() {
   const int shown = engine_->frames_presented - shown_at_start_;
   if (!shot_.empty() && shown == shot_frame_ - 1) {
     render_->capture_next(shot_.c_str());
-    engine_->hd_movie_redraw_ = true;  // an HD picture already shown isn't drawn again by itself
+    engine_->hd_movie_redraw_ = true;  // the capture needs that flip to draw, also with nothing new
   }
   const bool playing = movie_ && engine_->movie_playing(movie_);
   if (!shot_.empty() && engine_->frames_presented - shown_at_start_ >= shot_frame_) {

@@ -3181,8 +3181,8 @@ int run(const Args& a, platform::VideoForWindows* vfw) {
   int result = 1;
   {
     mech3::GameEngine engine(p, "mech3.exe" + a.original);
-    // Ours: write the next frame drawn. An HD movie's picture already shown
-    // isn't drawn again by itself (#1303), so a draw is asked for as well.
+    // Ours: write the next frame drawn. An HD movie's flip with nothing new
+    // draws nothing (#1303), so a draw is asked for as well.
     const auto capture_next_frame = [&engine, &window](const char* path) {
       window.render()->capture_next(path);
       engine.hd_movie_redraw_ = true;

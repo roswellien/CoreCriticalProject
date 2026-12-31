@@ -589,8 +589,9 @@ sample values differ slightly) and picture *n* is ffmpeg's picture *n*, so
 neither leads the other. `zfmv::Stream::sound_seconds()` gives the sound's
 position between the 15 fps frames. That position moves in the audio
 device's steps, commonly 10 ms, so `HdMovieClock` runs on the game's clock
-between them and is drawn slowly to it (#1303); more than 0.1 s apart, the
-sound's own position is taken. Each pass, and at each of the script's flips,
+between them and is eased toward it (#1303); more than 0.1 s apart, the
+sound's own position is taken, and while the sound stands still for longer
+than that, so does the picture. Each pass, and at each of the script's flips,
 the newest picture at or before that time is drawn, once: a flip with nothing
 new still counts as a frame but presents nothing, so the display gets the
 clip's even 24 pictures a second. A picture that stays is drawn again every
