@@ -1,0 +1,358 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "donor-provenance-v1.schema.json",
+  "title": "donor-provenance v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "identity",
+    "inputs",
+    "containers",
+    "indices",
+    "members",
+    "outputs",
+    "tools",
+    "transformations",
+    "licences",
+    "omissions"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "game",
+        "build",
+        "edition"
+      ],
+      "properties": {
+        "game": {
+          "enum": [
+            "file",
+            "mw3",
+            "mw4-mercenaries",
+            "mw4-vengeance",
+            "mw4-black-knight",
+            "mw5",
+            "mwo"
+          ]
+        },
+        "build": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "edition": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "inputs": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/file"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "containers": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/file"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "indices": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/file"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "members": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "sha256",
+          "bytes",
+          "container",
+          "index"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "#/$defs/relative_path"
+          },
+          "sha256": {
+            "$ref": "#/$defs/sha256"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 536870912
+          },
+          "container": {
+            "$ref": "#/$defs/stable_id"
+          },
+          "index": {
+            "$ref": "#/$defs/stable_id"
+          }
+        }
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "outputs": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/output"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "tools": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/tool"
+      }
+    },
+    "transformations": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 1024,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation",
+          "inputs",
+          "outputs",
+          "settings_sha256"
+        ],
+        "properties": {
+          "operation": {
+            "$ref": "#/$defs/stable_id"
+          },
+          "inputs": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 4096,
+            "items": {
+              "$ref": "#/$defs/sha256"
+            }
+          },
+          "outputs": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 4096,
+            "items": {
+              "$ref": "#/$defs/sha256"
+            }
+          },
+          "settings_sha256": {
+            "$ref": "#/$defs/sha256"
+          }
+        }
+      }
+    },
+    "licences": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 256,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "text",
+          "scope"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "text": {
+            "$ref": "#/$defs/relative_path"
+          },
+          "scope": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 4096,
+            "items": {
+              "$ref": "#/$defs/stable_id"
+            },
+            "uniqueItems": true
+          }
+        }
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "omissions": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 256,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/omission"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    }
+  },
+  "description": "Build-only provenance beside the recipe. Inventory paths are game-relative identities, never machine installation paths. Container, index, member and output digests are separate.",
+  "$defs": {
+    "stable_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
+    },
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 536870912
+        }
+      }
+    },
+    "relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^(?!/)(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|$))[^\\\\:\\x00-\\x1f]+(?<!/)$",
+      "description": "Project/game-relative, forward-slash path; consumers also reject links, escapes and aliases."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "role",
+        "bytes",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "role": {
+          "$ref": "#/$defs/stable_id"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 536870912
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "tool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version",
+        "sha256"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/stable_id"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "omission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reason",
+        "context"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "context": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      }
+    }
+  }
+}

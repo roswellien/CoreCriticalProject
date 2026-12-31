@@ -349,6 +349,111 @@ foreach ($expected in @($true, $false)) {
 
 
 class ReleaseToolsTests(unittest.TestCase):
+    donor_schema_names = (
+        "donor-import", "donor-skeleton", "donor-fit", "donor-fit-report", "mw3-controller",
+        "donor-provenance", "donor-loadout", "stock-summary", "stock-inventory-input",
+        "stock-inventory", "prepare-export-report", "donor-import-request",
+        "mw3-read-controller-request", "donor-fit-request", "prepare-export-request",
+    )
+
+    def test_donor_schema_inventory_and_closed_contracts(self):
+        bundled = json.loads(builder.MANIFEST.read_text(encoding="utf-8"))["files"]
+
+        def check_contract(node, schema, path):
+            if not isinstance(node, dict):
+                return
+            if "$ref" in node:
+                self.assertIn(node["$ref"].removeprefix("#/$defs/"), schema["$defs"], path)
+            if node.get("type") == "object":
+                self.assertIn("additionalProperties", node, path)
+                if node["additionalProperties"] is not False:
+                    # Dynamic collections use unique JSON keys as stable IDs; their
+                    # values are still closed records and their size is bounded.
+                    self.assertIsInstance(node["additionalProperties"], dict, path)
+                    self.assertIn("propertyNames", node, path)
+                    self.assertIn("maxProperties", node, path)
+            if node.get("type") == "array":
+                self.assertIn("items", node, path)
+                self.assertIn("maxItems", node, path)
+            if node.get("type") == "number":
+                self.assertTrue("minimum" in node or "exclusiveMinimum" in node, path)
+                self.assertIn("maximum", node, path)
+            for key, child in node.items():
+                if isinstance(child, dict):
+                    check_contract(child, schema, f"{path}/{key}")
+                elif isinstance(child, list):
+                    for index, value in enumerate(child):
+                        check_contract(value, schema, f"{path}/{key}/{index}")
+
+        for name in self.donor_schema_names:
+            with self.subTest(schema=name):
+                path = f"docs/packs/schemas/{name}-v1.schema.json"
+                self.assertEqual(bundled.count(path), 1)
+                schema = json.loads((ROOT / path).read_text(encoding="utf-8"))
+                self.assertEqual(schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
+                self.assertIs(schema["additionalProperties"], False)
+                self.assertIn("version", schema["required"])
+                self.assertEqual(schema["properties"]["version"], {"type": "integer", "const": 1})
+                check_contract(schema, schema, name)
+
+    def test_donor_request_and_inventory_fields(self):
+        def schema(name):
+            path = ROOT / f"docs/packs/schemas/{name}-v1.schema.json"
+            return json.loads(path.read_text(encoding="utf-8"))
+
+        requests = {
+            "donor-import-request": {"version", "source_kind", "input", "output"},
+            "mw3-read-controller-request": {"version", "motion_donor", "output"},
+            "donor-fit-request": {"version", "import", "summary", "settings", "output"},
+            "prepare-export-request": {"version", "project", "source", "summary", "definition",
+                                       "loadout", "settings", "conversion", "normal_recipe",
+                                       "markers", "engine_mode", "output"},
+            "stock-inventory-input": {"version", "roster", "model", "omissions"},
+        }
+        for name, fields in requests.items():
+            with self.subTest(schema=name):
+                contract = schema(name)
+                self.assertEqual(set(contract["properties"]), fields)
+                self.assertEqual(set(contract["required"]), fields)
+                self.assertNotIn("runtime", contract["properties"])
+                self.assertNotIn("install", contract["properties"])
+                self.assertNotIn("blender", contract["properties"])
+        prepare = schema("prepare-export-request")
+        for name in ("source", "normal_recipe", "markers"):
+            self.assertEqual(prepare["properties"][name]["anyOf"],
+                             [{"$ref": "#/$defs/absolute_path"}, {"type": "null"}])
+        omissions = schema("stock-inventory-input")["properties"]["omissions"]
+        self.assertEqual(omissions["maxItems"], 2)
+        self.assertTrue(omissions["uniqueItems"])
+        self.assertEqual(omissions["items"]["enum"], ["narc_visual", "chassis_voice"])
+
+    def test_donor_schema_identity_and_path_boundaries(self):
+        cases = {
+            "model": (["orion", "my_mech2"], ["Mech", "mech-name", "../mech", "a" * 16]),
+            "sha256": (["0" * 64, "abcdef01" * 8], ["0" * 63, "A" * 64, "z" * 64]),
+            "relative_path": (["donor/import-001/exterior.glb", "textures/paint.png"],
+                              ["../paint.png", "textures/../paint.png", "/paint.png",
+                               "C:/paint.png", r"textures\paint.png", "a//paint.png"]),
+            "absolute_path": (["D:/Art/mech.glb", "/home/modder/mech.glb"],
+                              ["mech.glb", "../mech.glb", "D:/../mech.glb",
+                               "//server/share/mech.glb", r"\\server\share\mech.glb"]),
+        }
+        definitions = {}
+        for name in self.donor_schema_names:
+            path = ROOT / f"docs/packs/schemas/{name}-v1.schema.json"
+            for key, value in json.loads(path.read_text(encoding="utf-8")).get("$defs", {}).items():
+                if key in definitions:
+                    self.assertEqual(value, definitions[key], f"Inconsistent shared {key} in {name}")
+                definitions[key] = value
+        for name, (valid, invalid) in cases.items():
+            pattern = definitions[name]["pattern"]
+            for text in valid:
+                with self.subTest(definition=name, valid=text):
+                    self.assertIsNotNone(re.search(pattern, text))
+            for text in invalid:
+                with self.subTest(definition=name, invalid=text):
+                    self.assertIsNone(re.search(pattern, text))
+
     def test_package_exact_inventory_and_reproducibility(self):
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary)
@@ -361,6 +466,8 @@ class ReleaseToolsTests(unittest.TestCase):
                 self.assertEqual(names, set(manifest["files"]) | {"PACKAGE-CONTENTS.json"})
                 self.assertIn("games/mw3/mod-tools/studio_bridge.py", names)
                 self.assertIn("games/mw3/mod-tools/studio_bridge_mech.py", names)
+                for name in self.donor_schema_names:
+                    self.assertIn(f"docs/packs/schemas/{name}-v1.schema.json", names)
                 self.assertFalse(any(name.startswith(("local/", "MW3/", "reports/", "mods/"))
                                      or name.endswith((".exe", ".dll", ".zbd", "game_assets_3d.json"))
                                      for name in names))

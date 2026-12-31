@@ -1,0 +1,679 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "mw3-controller-v1.schema.json",
+  "title": "mw3-controller v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "lod",
+    "basis",
+    "nodes",
+    "models",
+    "controls",
+    "emitters",
+    "references"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "lod": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "basis": {
+      "$ref": "#/$defs/basis"
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4096,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "flags",
+          "update_flags",
+          "zone_id",
+          "model_index",
+          "area_partition",
+          "virtual_partition",
+          "parent_indices",
+          "child_indices",
+          "active_bbox",
+          "node_bbox",
+          "model_bbox",
+          "child_bbox",
+          "field192",
+          "field196",
+          "field200",
+          "field204",
+          "data",
+          "data_ptr",
+          "parent_array_ptr",
+          "child_array_ptr",
+          "index"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 31
+          },
+          "flags": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "active",
+              "bbox_child",
+              "bbox_node",
+              "tree_valid"
+            ],
+            "properties": {
+              "active": {
+                "type": "boolean"
+              },
+              "bbox_child": {
+                "type": "boolean"
+              },
+              "bbox_node": {
+                "type": "boolean"
+              },
+              "tree_valid": {
+                "type": "boolean"
+              }
+            }
+          },
+          "update_flags": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 536870912
+          },
+          "zone_id": {
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 65535
+          },
+          "model_index": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": -1,
+                "maximum": 4095
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "area_partition": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 536870912
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "virtual_partition": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 536870912
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parent_indices": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 4096,
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 536870912
+            },
+            "uniqueItems": true
+          },
+          "child_indices": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 4096,
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 536870912
+            },
+            "uniqueItems": true
+          },
+          "active_bbox": {
+            "enum": [
+              "Node",
+              "Model",
+              "Child"
+            ]
+          },
+          "node_bbox": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "a",
+              "b"
+            ],
+            "properties": {
+              "a": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "x",
+                  "y",
+                  "z"
+                ],
+                "properties": {
+                  "x": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  },
+                  "y": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  },
+                  "z": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  }
+                }
+              },
+              "b": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "x",
+                  "y",
+                  "z"
+                ],
+                "properties": {
+                  "x": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  },
+                  "y": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  },
+                  "z": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  }
+                }
+              }
+            }
+          },
+          "model_bbox": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "a",
+              "b"
+            ],
+            "properties": {
+              "a": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "x",
+                  "y",
+                  "z"
+                ],
+                "properties": {
+                  "x": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  },
+                  "y": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  },
+                  "z": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  }
+                }
+              },
+              "b": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "x",
+                  "y",
+                  "z"
+                ],
+                "properties": {
+                  "x": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  },
+                  "y": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  },
+                  "z": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  }
+                }
+              }
+            }
+          },
+          "child_bbox": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "a",
+              "b"
+            ],
+            "properties": {
+              "a": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "x",
+                  "y",
+                  "z"
+                ],
+                "properties": {
+                  "x": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  },
+                  "y": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  },
+                  "z": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  }
+                }
+              },
+              "b": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "x",
+                  "y",
+                  "z"
+                ],
+                "properties": {
+                  "x": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  },
+                  "y": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  },
+                  "z": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  }
+                }
+              }
+            }
+          },
+          "field192": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 536870912
+          },
+          "field196": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 536870912
+          },
+          "field200": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 536870912
+          },
+          "field204": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 536870912
+          },
+          "data": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "Object3d"
+            ],
+            "properties": {
+              "Object3d": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "opacity",
+                  "color",
+                  "unk",
+                  "signs",
+                  "transform"
+                ],
+                "properties": {
+                  "opacity": {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "minimum": -1000000000000.0,
+                        "maximum": 1000000000000.0
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "color": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "x",
+                          "y",
+                          "z"
+                        ],
+                        "properties": {
+                          "x": {
+                            "type": "number",
+                            "minimum": -1000000000000.0,
+                            "maximum": 1000000000000.0
+                          },
+                          "y": {
+                            "type": "number",
+                            "minimum": -1000000000000.0,
+                            "maximum": 1000000000000.0
+                          },
+                          "z": {
+                            "type": "number",
+                            "minimum": -1000000000000.0,
+                            "maximum": 1000000000000.0
+                          }
+                        }
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "unk": {
+                    "type": "number",
+                    "minimum": -1000000000000.0,
+                    "maximum": 1000000000000.0
+                  },
+                  "signs": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 536870912
+                  },
+                  "transform": {
+                    "anyOf": [
+                      {
+                        "const": "Initial"
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "RotateTranslateScale"
+                        ],
+                        "properties": {
+                          "RotateTranslateScale": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "rotate",
+                              "translate",
+                              "scale"
+                            ],
+                            "properties": {
+                              "rotate": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "x",
+                                  "y",
+                                  "z"
+                                ],
+                                "properties": {
+                                  "x": {
+                                    "type": "number",
+                                    "minimum": -1000000000000.0,
+                                    "maximum": 1000000000000.0
+                                  },
+                                  "y": {
+                                    "type": "number",
+                                    "minimum": -1000000000000.0,
+                                    "maximum": 1000000000000.0
+                                  },
+                                  "z": {
+                                    "type": "number",
+                                    "minimum": -1000000000000.0,
+                                    "maximum": 1000000000000.0
+                                  }
+                                }
+                              },
+                              "translate": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "x",
+                                  "y",
+                                  "z"
+                                ],
+                                "properties": {
+                                  "x": {
+                                    "type": "number",
+                                    "minimum": -1000000000000.0,
+                                    "maximum": 1000000000000.0
+                                  },
+                                  "y": {
+                                    "type": "number",
+                                    "minimum": -1000000000000.0,
+                                    "maximum": 1000000000000.0
+                                  },
+                                  "z": {
+                                    "type": "number",
+                                    "minimum": -1000000000000.0,
+                                    "maximum": 1000000000000.0
+                                  }
+                                }
+                              },
+                              "scale": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "x",
+                                  "y",
+                                  "z"
+                                ],
+                                "properties": {
+                                  "x": {
+                                    "type": "number",
+                                    "minimum": -1000000000000.0,
+                                    "maximum": 1000000000000.0
+                                  },
+                                  "y": {
+                                    "type": "number",
+                                    "minimum": -1000000000000.0,
+                                    "maximum": 1000000000000.0
+                                  },
+                                  "z": {
+                                    "type": "number",
+                                    "minimum": -1000000000000.0,
+                                    "maximum": 1000000000000.0
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "data_ptr": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 536870912
+          },
+          "parent_array_ptr": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 536870912
+          },
+          "child_array_ptr": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 536870912
+          },
+          "index": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 536870912
+          }
+        }
+      },
+      "uniqueItems": true
+    },
+    "models": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 0,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {}
+      }
+    },
+    "controls": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 4096,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1024
+      },
+      "uniqueItems": true
+    },
+    "emitters": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 4096,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1024
+      },
+      "uniqueItems": true
+    },
+    "references": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 128,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/matrix"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    }
+  },
+  "description": "Versioned geometry-free native controller for build_mech_base. Native node order is retained. Consumers must validate unique names, node indices, hierarchy, applicable constructor subtree, controls and emitter membership before use.",
+  "$defs": {
+    "basis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "forward",
+        "up",
+        "storage",
+        "vectors",
+        "units"
+      ],
+      "properties": {
+        "forward": {
+          "enum": [
+            "+X",
+            "-Z"
+          ]
+        },
+        "up": {
+          "enum": [
+            "+Z",
+            "+Y"
+          ]
+        },
+        "storage": {
+          "const": "row-major"
+        },
+        "vectors": {
+          "const": "column"
+        },
+        "units": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000000000.0
+        }
+      }
+    },
+    "stable_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
+    },
+    "matrix": {
+      "type": "array",
+      "minItems": 16,
+      "maxItems": 16,
+      "items": {
+        "type": "number",
+        "minimum": -1000000000000.0,
+        "maximum": 1000000000000.0
+      }
+    }
+  }
+}

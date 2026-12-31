@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "prepare-export-request-v1.schema.json",
+  "title": "prepare-export-request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "project",
+    "source",
+    "summary",
+    "definition",
+    "loadout",
+    "settings",
+    "conversion",
+    "normal_recipe",
+    "markers",
+    "engine_mode",
+    "output"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "project": {
+      "$ref": "#/$defs/absolute_path"
+    },
+    "source": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/absolute_path"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "summary": {
+      "$ref": "#/$defs/absolute_path"
+    },
+    "definition": {
+      "$ref": "#/$defs/absolute_path"
+    },
+    "loadout": {
+      "$ref": "#/$defs/absolute_path"
+    },
+    "settings": {
+      "$ref": "#/$defs/absolute_path"
+    },
+    "conversion": {
+      "$ref": "#/$defs/absolute_path"
+    },
+    "normal_recipe": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/absolute_path"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "markers": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/absolute_path"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "engine_mode": {
+      "enum": [
+        "development",
+        "release"
+      ]
+    },
+    "output": {
+      "$ref": "#/$defs/absolute_path"
+    }
+  },
+  "$defs": {
+    "absolute_path": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 32767,
+      "pattern": "^(?!.*(?:^|[\\\\/])\\.{1,2}(?:[\\\\/]|$))(?:[A-Za-z]:[\\\\/]|/(?!/))[^\\x00-\\x1f]+$",
+      "description": "Local absolute path. A consumer must verify ownership and refuse UNC, reparse points and changing inputs."
+    }
+  }
+}
