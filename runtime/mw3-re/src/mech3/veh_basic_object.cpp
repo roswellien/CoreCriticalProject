@@ -435,7 +435,8 @@ float vehicle_turn_share(const BasicVehicle& v, float a, float b) {
 // Mech3.exe 1.2 @ 0x004ac650.
 void vehicle_destroy(BasicVehicle& v) {
   VehBasicHooks& h = *g_hooks;
-  v.engine.drop();
+  // Not drop(): a mission clears the shared entries before it frees its last vehicle.
+  v.engine.entry = nullptr;
   if (v.controls) h.controls_delete(v.controls);
   const Handle node = v.node;
   v.controls = nullptr;
