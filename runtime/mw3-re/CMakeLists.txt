@@ -1007,6 +1007,7 @@ add_executable(mw3tests
   tests/test_visual_distance.cpp
   tests/test_camera_visual_far.cpp
   tests/test_cockpit_hook.cpp  # Ours (#971): the HD cockpit scene-walk hook
+  tests/test_thor_shot.cpp  # Ours (#1231): Thor LB10X shot presentation hooks
   tests/test_lance.cpp
   tests/test_nav.cpp
   tests/test_hunt.cpp
