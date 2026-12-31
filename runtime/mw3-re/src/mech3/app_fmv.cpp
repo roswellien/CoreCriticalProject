@@ -287,7 +287,8 @@ class GameFmvHost : public zfmv::Host {
   // a debug run's or a test's movie clock the sound's own seconds are used.
   double hd_movie_seconds(double sound_seconds) {
     const mech3::Platform& p = e_->platform_parts();
-    const uint64_t now_ns = p.movie_clock || !p.clock ? 0 : p.clock->ticks_ns();
+    const bool real_time = p.clock && !p.movie_clock;
+    const uint64_t now_ns = real_time ? p.clock->ticks_ns() : 0;
     if (!now_ns) return sound_seconds;
     return hd_clock_.follow(sound_seconds, static_cast<double>(now_ns) * 1e-9);
   }

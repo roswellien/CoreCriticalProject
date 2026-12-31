@@ -595,7 +595,8 @@ than that, so does the picture. Each pass, and at each of the script's flips,
 the newest picture at or before that time is drawn, once: a flip with nothing
 new still counts as a frame but presents nothing, so the display gets the
 clip's even 24 pictures a second. A picture that stays is drawn again every
-quarter second, for a window resized meanwhile. It is drawn over the whole window
+quarter second, for a window resized meanwhile, and at once when the shape's
+rows change or a debug capture waits for it. It is drawn over the whole window
 (`SdlScreen2D::present_frame_rgba`) at its own resolution, not through the
 16-bit buffer. On a window wider than 4:3, the picture keeps the shape's
 rows as `fmv_stretch` keeps a 16-bit movie's: INTRO's rows 79-400 of 480 are

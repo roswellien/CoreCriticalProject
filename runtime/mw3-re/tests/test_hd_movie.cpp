@@ -248,6 +248,21 @@ TEST(hd_movie_clock_stands_still_while_the_sound_does) {
   EXPECT(last_seconds > 5.98 && last_seconds < 6.01);  // back with the sound
 }
 
+// The loop itself was held up just as the sound went on: the time it missed
+// isn't the movie's.
+TEST(hd_movie_clock_does_not_go_back_when_the_sound_goes_on) {
+  mech3::HdMovieClock clock;
+  double sound = 0, now = 0;
+  for (; now < 3.0; now += 0.001) {
+    sound = std::floor(now / 0.010) * 0.010;
+    clock.follow(sound, now);
+  }
+  for (; now < 4.0; now += 0.001) clock.follow(sound, now);  // the sound has stopped
+  const double held = clock.follow(sound, now);
+  const double after = clock.follow(sound + 0.010, now + 0.2);
+  EXPECT(after == held);
+}
+
 TEST(hd_movie_stand_in_holds_the_last_picture_and_logs_a_failure_once) {
   Built b;
   build(b, "intro", [](FakeSource& f) {
@@ -604,8 +619,8 @@ TEST(hd_movie_host_plays_a_mapped_movie_through_the_player) {
       EXPECT(screen.shown.size() == 2 && !engine.hd_movie_redraw_);
 
       // The script's passes, one each 1/15 s (the player refills the half of
-      // its sound buffer the cursor has left), each flip showing the picture
-      // due: the first until 1 s of sound has played, then the second.
+      // its sound buffer the cursor has left). The picture due is the first
+      // until 1 s of sound has played, then the second.
       double second_seen_at = -1;
       for (uint32_t ms = 66; ms <= 1500; ms += 66) {
         clock.ms = ms;
