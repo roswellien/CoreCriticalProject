@@ -261,6 +261,15 @@ TEST(hd_movie_clock_does_not_go_back_when_the_sound_goes_on) {
   const double held = clock.follow(sound, now);
   const double after = clock.follow(sound + 0.010, now + 0.2);
   EXPECT(after == held);
+
+  // The same when the loop was held up before the stop could be noticed.
+  mech3::HdMovieClock early;
+  early.follow(0.000, 0.000);
+  early.follow(0.010, 0.010);
+  const double before = early.follow(0.010, 0.100);
+  EXPECT(early.follow(0.020, 0.300) == before);
+  // But a sound that really goes back takes the pictures with it.
+  EXPECT(clock.follow(1.0, now + 0.201) == 1.0);
 }
 
 TEST(hd_movie_stand_in_holds_the_last_picture_and_logs_a_failure_once) {

@@ -91,8 +91,9 @@ double HdMovieClock::follow(double sound_seconds, double now_seconds) {
   // this time. Much longer than a device's step, so its steps don't show, and
   // short enough to follow a device whose rate is slightly off.
   constexpr double kEaseSeconds = 0.5;
-  double elapsed = std::max(0.0, now_seconds - last_now_);
+  const double elapsed = std::max(0.0, now_seconds - last_now_);
   const bool sound_moved = started_ && sound_seconds != last_sound_;
+  const bool sound_went_back = started_ && sound_seconds < last_sound_;
   last_now_ = now_seconds;
   last_sound_ = sound_seconds;
   if (!started_) {
@@ -101,8 +102,6 @@ double HdMovieClock::follow(double sound_seconds, double now_seconds) {
     movie_seconds_ = sound_seconds;
     return movie_seconds_;
   }
-  const bool sound_goes_on = sound_moved && sound_still_for_ > kLargestDifference;
-  if (sound_goes_on) elapsed = 0.0;  // the time since the last call was still part of the stop
   sound_still_for_ = sound_moved ? 0.0 : sound_still_for_ + elapsed;
   const bool sound_stopped = sound_still_for_ > kLargestDifference;
   if (sound_stopped) return movie_seconds_;
@@ -110,6 +109,10 @@ double HdMovieClock::follow(double sound_seconds, double now_seconds) {
   const double expected = movie_seconds_ + elapsed;
   const double difference = sound_seconds - expected;
   const bool sound_jumped = std::fabs(difference) > kLargestDifference;
+  // The loop was held up and the sound with it: `expected` counts time that
+  // wasn't played. The pictures wait for the sound instead of going back.
+  const bool sound_is_behind = !sound_went_back && sound_seconds < movie_seconds_;
+  if (sound_jumped && sound_is_behind) return movie_seconds_;
   if (sound_jumped) movie_seconds_ = sound_seconds;
   else movie_seconds_ = expected + difference * std::min(1.0, elapsed / kEaseSeconds);
   return movie_seconds_;
