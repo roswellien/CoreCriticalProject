@@ -6,22 +6,28 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "gamez/znetwork/dedicated_loadout.h"
 #include "gamez/znetwork/dedicated_motion.h"
 #include "gamez/znetwork/wire_bytes.h"
+#include "mech3/dedicated_maps.h"
 #include "mech_misfortunes.h"
 #include "server/world_process.h"
 
 struct SteppedWorldStart {
   std::string game_dir;
   std::string scratch_dir;
+  uint32_t map_key = static_cast<uint32_t>(mech3::kDedicatedMaps[0].map.world_key);
   std::array<uint32_t, znet::kDedicatedPlaces> pilot_ids = {};
   std::array<znet::DedicatedLoadout, znet::kDedicatedPlaces> mechs;
-  // Above 0, the mechs stand this far apart on dry ground, face to face. Else they
-  // stand where a round begins.
+  // Of the map's 16: the first mech stands there, and the second one at the one after next.
+  // Without it, they stand where a round begins.
+  std::optional<uint8_t> start_point;
+  // Above 0, the mechs stand this far apart, face to face: at the start point, or without
+  // one on dry ground of the first map.
   float duel_distance = 0;
   // With them, mechs come back and the round is scored as in mw3world.
   bool has_rules = false;

@@ -65,7 +65,7 @@ TEST(dedicated_round_game_two_rounds_and_a_load_ended_early) {
     znet::dispatch(3, start_message, sizeof start_message);
     EXPECT(game.lobby()->start_pending == 0);
     // A map this client does not play is refused from the lobby.
-    server.begin(1, kC2mp1);
+    server.begin(1, kNoSuchMap);
     choose_hosting_rules();
   });
   game.then("refused map", [&] { return server.answers.size() == 1; }, [&] {

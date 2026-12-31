@@ -1,0 +1,114 @@
+<UserControl x:Class="MW3RemasterLauncher.PhotoGalleryPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <UserControl.Resources>
+        <BooleanToVisibilityConverter x:Key="VisibleWhenTrue" />
+        <Style x:Key="ActionButton" TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
+            <Setter Property="Margin" Value="8,0,0,0" />
+            <Style.Triggers>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Opacity" Value="0.35" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="TileButton" TargetType="Button">
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Margin" Value="0,0,12,12" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Frame" Background="#1C2220" BorderBrush="{StaticResource BrushRule}"
+                                BorderThickness="1" CornerRadius="4" Padding="5">
+                            <ContentPresenter />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource BrushAmber}" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource BrushAmber}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Grid x:Name="TilesView">
+            <ScrollViewer x:Name="TileScroll" VerticalScrollBarVisibility="Auto" ScrollChanged="TileScroll_ScrollChanged">
+                <ItemsControl x:Name="Tiles" Focusable="False">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <WrapPanel />
+                        </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Button Style="{StaticResource TileButton}" Click="Tile_Click"
+                                    AutomationProperties.Name="{Binding Description}">
+                                <StackPanel>
+                                    <Grid Width="208" Height="117" Background="{StaticResource BrushGroundDark}">
+                                        <Image Source="{Binding Preview}" Stretch="Uniform" />
+                                        <TextBlock Text="Can't show this photo" FontSize="12" HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center" Foreground="{StaticResource BrushMuted}"
+                                                   Visibility="{Binding IsUnreadable, Converter={StaticResource VisibleWhenTrue}}" />
+                                    </Grid>
+                                    <TextBlock Text="{Binding SavedText}" FontSize="12" Margin="2,5,0,0"
+                                               Foreground="{StaticResource BrushMuted}" />
+                                </StackPanel>
+                            </Button>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ScrollViewer>
+            <TextBlock x:Name="TxtEmpty" Visibility="Collapsed" FontSize="14" TextWrapping="Wrap" TextAlignment="Center"
+                       HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{StaticResource BrushMuted}" />
+        </Grid>
+
+        <!-- Takes the keyboard focus itself: a button would lose it, and the arrow keys, once disabled. -->
+        <Grid x:Name="Carousel" Visibility="Collapsed" Focusable="True" FocusVisualStyle="{x:Null}"
+              PreviewKeyDown="Carousel_PreviewKeyDown">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <DockPanel Margin="0,0,0,12">
+                <Button x:Name="BtnBack" Content="Back" DockPanel.Dock="Left" Style="{StaticResource ActionButton}"
+                        Margin="0" Click="BtnBack_Click" />
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <Button x:Name="BtnCopy" Content="Copy image" Style="{StaticResource ActionButton}" Click="BtnCopy_Click" />
+                    <Button x:Name="BtnShowInFolder" Content="Show in folder" Style="{StaticResource ActionButton}"
+                            Click="BtnShowInFolder_Click" />
+                    <Button x:Name="BtnDelete" Content="Delete" Style="{StaticResource ActionButton}" Click="BtnDelete_Click" />
+                </StackPanel>
+                <TextBlock x:Name="TxtPosition" FontSize="13" Margin="16,0,0,0" VerticalAlignment="Center"
+                           TextTrimming="CharacterEllipsis" Foreground="{StaticResource BrushMuted}" />
+            </DockPanel>
+            <Grid Grid.Row="1">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Button x:Name="BtnPrevious" Content="&#x25C0;" AutomationProperties.Name="Previous photo" Margin="0,0,12,0"
+                        VerticalAlignment="Center" Style="{StaticResource ActionButton}" Click="BtnPrevious_Click" />
+                <Image x:Name="FullImage" Grid.Column="1" Stretch="Uniform" />
+                <TextBlock x:Name="TxtUnreadable" Grid.Column="1" Text="Can't show this photo" Visibility="Collapsed"
+                           FontSize="14" HorizontalAlignment="Center" VerticalAlignment="Center"
+                           Foreground="{StaticResource BrushMuted}" />
+                <Button x:Name="BtnNext" Grid.Column="2" Content="&#x25B6;" AutomationProperties.Name="Next photo"
+                        Margin="12,0,0,0" VerticalAlignment="Center" Style="{StaticResource ActionButton}" Click="BtnNext_Click" />
+            </Grid>
+        </Grid>
+
+        <TextBlock x:Name="TxtStatus" Grid.Row="1" Visibility="Collapsed" FontSize="13" Margin="0,10,0,0" TextWrapping="Wrap"
+                   Foreground="{StaticResource BrushAmber}" AutomationProperties.LiveSetting="Polite" />
+    </Grid>
+</UserControl>

@@ -10,7 +10,7 @@
 #include "mech3/dedicated_loadout.h"
 
 constexpr uint32_t kC1mp1 = 0x100;
-constexpr uint32_t kC2mp1 = 0x101;
+constexpr uint32_t kNoSuchMap = 0x501;
 
 // A server's side of a dedicated session, driven by the test.
 struct FakeRoundServer : znet::Transport {

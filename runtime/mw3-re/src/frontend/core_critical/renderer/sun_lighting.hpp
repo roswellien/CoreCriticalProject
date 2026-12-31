@@ -52,7 +52,6 @@ struct Settings {
   float sdr_shadow_lift{0.f};
   float sdr_extra_shadow_lift{0.f};
   float sdr_ambient_multiplier{1.f};
-  bool sdr_shadow_lift_enabled{true};
   // Opt-in sun/moon disc angular diameter in degrees; 0 disables the disc and
   // keeps the legacy 3x3 shadow filter.
   float disc_width{0.f};
@@ -127,7 +126,7 @@ inline Settings display_ambient(Settings settings, bool lighting_mode_enabled, b
                     (settings.hemisphere_sky[channel] - original_sky);
             }
         }
-        settings.sdr_shadow_lift = settings.sdr_shadow_lift_enabled ? .78f : 0.f;
+        settings.sdr_shadow_lift = .78f;
     }
     return settings;
 }
