@@ -53,6 +53,7 @@
     "games/mw3/mod-tools/studio_bridge.py",
     "games/mw3/mod-tools/studio_bridge_mech.py",
     "games/mw3/mod-tools/studio_bridge_donor.py",
+    "games/mw3/mod-tools/mw3_donor.py",
     "tools/packs/check_pack.py",
     "tools/packs/fill_file_table.py",
     "tools/packs/json_schema_subset.py",

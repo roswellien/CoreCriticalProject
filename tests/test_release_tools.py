@@ -592,6 +592,7 @@ class ReleaseToolsTests(unittest.TestCase):
                 self.assertIn("games/mw3/mod-tools/studio_bridge.py", names)
                 self.assertIn("games/mw3/mod-tools/studio_bridge_mech.py", names)
                 self.assertIn("games/mw3/mod-tools/studio_bridge_donor.py", names)
+                self.assertIn("games/mw3/mod-tools/mw3_donor.py", names)
                 for name in self.donor_schema_names:
                     self.assertIn(f"docs/packs/schemas/{name}-v1.schema.json", names)
                 self.assertFalse(any(name.startswith(("local/", "MW3/", "reports/", "mods/"))
@@ -617,6 +618,18 @@ class ReleaseToolsTests(unittest.TestCase):
                 self.assertIs(payload["ok"], False)
                 self.assertEqual(payload["context"], "donor-import")
                 self.assertIn("unavailable" if enabled else "disabled", payload["message"])
+            # Exercise the packaged reader handler and schema imports under -I
+            # outside the checkout, without starting an executable or reading stock.
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", str(bridge), "mw3-read-controller", "--request",
+                 str(output / "missing-request.json"), "--runtime", str(output / "unused.exe"),
+                 "--install", str(output / "unused-stock")], cwd=output, env=environment,
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertEqual(len(result.stdout.splitlines()), 1)
+            reader_error = json.loads(result.stdout)
+            self.assertEqual(reader_error["context"], "mw3-read-controller")
+            self.assertIn("Request", reader_error["message"])
             with self.assertRaisesRegex(ValueError, "already exist"):
                 builder.build(output / "first")
 
