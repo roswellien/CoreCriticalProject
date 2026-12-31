@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <string>
+#include <vector>
 
 #include "mech3/menu_widgets.h"
 
@@ -59,6 +61,9 @@ constexpr uint32_t kUpgradesStateCtor = 0xf0000002;
 bool& options_upgrades_page();
 Handle& options_upgrades_state();  // its menu object, made beside the option menus
 std::function<void(const char* key, bool on)>& options_upgrades_saver();
+// Ours (BT-26): a mw3.cfg line with a value of its own (gyrospeed=); the program sets it.
+std::function<void(const char* key, const std::string& value)>& options_text_saver();
+std::string gyro_speed_text(float speed);  // "0.25", "1", "1.5"
 
 class GameOptionsScreen : public MenuScreen {
  public:
@@ -119,6 +124,22 @@ class GameOptionsScreen : public MenuScreen {
 // switches (upgrades/settings, docs/upgrades-sort.md) and wide menus, applied
 // on ACCEPT and saved, with the Small fixes list to read. In a network game a
 // joiner's show the host's, greyed (upgrades::hosts()).
+// Ours (BT-26): GYRO SPEED's steps, the gyro's turn per turn of the pad (zfix gyro_speed).
+const std::vector<float>& gyro_speeds();
+int32_t gyro_speed_step(float speed);  // the step nearest
+// Ours (BT-167): GYRO AIM's OFF, ON and WHILE HELD (zfix gyro_aim 0, 1, 2).
+class GyroAimCycle : public CycleButton {
+ public:
+  explicit GyroAimCycle(Engine& e) : CycleButton(e, -1) {}
+  void after_bind() override;
+};
+
+class GyroSpeedCycle : public CycleButton {
+ public:
+  explicit GyroSpeedCycle(Engine& e) : CycleButton(e, -1) {}
+  void after_bind() override;
+};
+
 class UpgradesScreen : public MenuScreen {
  public:
   UpgradesScreen(Engine& e, Handle state);
@@ -128,6 +149,20 @@ class UpgradesScreen : public MenuScreen {
     explicit AcceptButton(Engine& e) : SlideButton(e, -1) {}
     void on_left_up() override;
   };
+  // Ours (BT-154): SWITCH_UP, SWITCH_DOWN
+  class SwitchArrow : public ShellButton {
+   public:
+    SwitchArrow(Engine& e, UpgradesScreen* s, int32_t step) : ShellButton(e, -1), screen(s), by(step) {}
+    void on_left_up() override;
+    void after_bind() override { flags &= ztwod::kHidden; }
+    UpgradesScreen* screen;
+    int32_t by;
+  };
+  // Ours (BT-154; docs/menus.md)
+  static constexpr int32_t kShown = 7;
+  static constexpr int32_t kRows = 11;  // the switches (rows)
+  void scroll_switches(int32_t by);
+  void update(float dt) override;
   // The list: read only, no row lit or picked.
   class ReadList : public FileList {
    public:
@@ -140,13 +175,24 @@ class UpgradesScreen : public MenuScreen {
   OnOffCycle water, mfb_regroup, improved_ai, artemis, small_fixes;  // the five, upgrades::switches()' order
   OnOffCycle wide_menus;             // WIDE_MENUS
   OnOffCycle precise_mouse;          // PRECISE_MOUSE (issue #10): local, like WIDE_MENUS
+  OnOffCycle mouse_vector;           // MOUSE_VECTOR (BT-61): local too
+  OnOffCycle lab_drag;               // LAB_DRAG (BT-60): local too
+  GyroAimCycle gyro_aim;             // GYRO_AIM (BT-26, BT-167): local too
+  GyroSpeedCycle gyro_speed;         // GYRO_SPEED (BT-26): gyro_speeds()' steps
   ReadList small_list;               // SMALL_LIST: upgrades::small_fixes_list()
   ztwod::Image lines{0};             // LINES
   ztwod::Image lines1{0};            // LINES1
-  ztwod::Image box[7] = {ztwod::Image{0}, ztwod::Image{0}, ztwod::Image{0}, ztwod::Image{0},
-                         ztwod::Image{0}, ztwod::Image{0}, ztwod::Image{0}};  // BOX1..BOX7: each switch's box
+  ztwod::Image box[9] = {ztwod::Image{0}, ztwod::Image{0}, ztwod::Image{0}, ztwod::Image{0}, ztwod::Image{0},
+                         ztwod::Image{0}, ztwod::Image{0}, ztwod::Image{0}, ztwod::Image{0}};  // BOX1..BOX9: each switch's box
   ztwod::Text note;                  // what off means, or that they are the host's
   OnOffCycle* five[5] = {&water, &mfb_regroup, &improved_ai, &artemis, &small_fixes};
+  CycleButton* rows[kRows] = {&water, &mfb_regroup, &improved_ai, &artemis, &small_fixes, &wide_menus,
+                              &precise_mouse, &mouse_vector, &lab_drag, &gyro_aim, &gyro_speed};  // top to bottom
+  SwitchArrow switch_up, switch_down;  // SWITCH_UP, SWITCH_DOWN
+  int32_t row_y[kRows] = {};           // each row's y as bound: the slots (the first kShown used)
+  int32_t top = 0;                     // the first switch shown
+  int32_t wheel_z = 0;                 // platform::list_wheel_notch's
+  bool wheel_read = false;
 };
 
 // MUSICSLIDER and SFXSLIDER (vtables 0x005bffb0, 0x005bff20), 0x18c bytes: a

@@ -941,6 +941,188 @@ void check_world_normals_lru_and_precedence() {
                 mixed, [](int) {}, [&] { return stopped.page_loads >= 1; }, one_page_budget);
             require(stopped.page_loads == 1, "Stopped grouped preload kept reading pages");
         }
+
+        // H) Issue 617: a page decodes only the images that were asked for, plus
+        // the images those take their colour data from.
+        {
+            struct PageImage {
+                std::string name;
+                std::uint32_t reference;
+                std::array<unsigned char, 4> pixel;  // the finished RGBA pixel
+            };
+            const std::vector<PageImage> page_images{
+                {"Base", no_normal, {130, 120, 250, 255}},
+                {"Shared", 0U, {130, 120, 250, 90}},
+                {"SharedAgain", 1U, {130, 120, 250, 40}},
+                {"Other", no_normal, {100, 140, 240, 255}},
+            };
+            constexpr std::uint64_t first_key_hash = 0x5000ULL;
+            const auto key_of = [&](std::size_t image) {
+                return SurfaceKey{1, 1, 1, first_key_hash + image};
+            };
+            const auto write_name = [](std::string &stream, std::string name) {
+                name.resize(32, '\0');
+                stream.append(name);
+            };
+
+            std::string shared_page("BWSNR4\0\0", 8);
+            write_u32(shared_page, std::uint32_t(page_images.size()));
+            for (std::size_t i = 0; i < page_images.size(); ++i) {
+                write_u32(shared_page, 1U);  // width
+                write_u32(shared_page, 1U);  // height
+                write_u32(shared_page, 1U);  // format RGB565
+                write_u64(shared_page, first_key_hash + i);
+                write_name(shared_page, page_images[i].name);
+            }
+            shared_page.append("BWNRM4\0\0", 8);
+            write_u32(shared_page, std::uint32_t(page_images.size()));
+            write_u32(shared_page, std::uint32_t(page_images.size()));
+            for (std::size_t i = 0; i < page_images.size(); ++i)
+                write_u32(shared_page, std::uint32_t(i));
+            std::size_t other_payload_offset = 0;
+            for (const auto &image : page_images) {
+                write_name(shared_page, image.name);
+                write_u32(shared_page, 1U);
+                write_u32(shared_page, 1U);
+                write_u64(shared_page, normal_hash(image.pixel.data(), image.pixel.size()));
+                write_u32(shared_page, image.reference);
+                // Literal token 3 (count 4), then one delta per channel. An image
+                // with a reference stores zero colour and only its own alpha.
+                std::array<unsigned char, 5> encoded{3, 0, 0, 0, image.pixel[3]};
+                if (image.reference == no_normal)
+                    std::copy(image.pixel.begin(), image.pixel.end(), encoded.begin() + 1);
+                write_u64(shared_page, encoded.size());
+                other_payload_offset = shared_page.size();
+                shared_page.append(reinterpret_cast<const char *>(encoded.data()), encoded.size());
+            }
+
+            const auto partial_dir = temp_dir / "partial_page";
+            std::filesystem::create_directories(partial_dir);
+            const auto shared_path = partial_dir / "shared.bin";
+            const auto single_path = partial_dir / "single.bin";
+            const auto partial_manifest = partial_dir / "world.txt";
+            const auto write_shared_page = [&](const std::string &contents) {
+                std::ofstream(shared_path, std::ios::binary) << contents;
+            };
+            write_shared_page(shared_page);
+            std::ofstream(single_path, std::ios::binary) << make_page(0x1000ULL);
+            std::ofstream(partial_manifest, std::ios::binary)
+                << "MW34SNP1\nshared.bin\nsingle.bin\n";
+
+            const auto pixel_matches = [&](const WorldNormalCache &cache, std::size_t image) {
+                const auto &pixels = cache.textures.at(image).pixels32;
+                return pixels.size() == 1 &&
+                       !std::memcmp(pixels.data(), page_images[image].pixel.data(), 4);
+            };
+            const auto resident_images = [&](const WorldNormalCache &cache) {
+                std::set<std::size_t> resident;
+                for (std::size_t i = 0; i < page_images.size(); ++i)
+                    if (!cache.textures.at(i).pixels32.empty())
+                        resident.insert(i);
+                return resident;
+            };
+
+            const auto preload_image = [&](WorldNormalCache &cache, std::size_t image,
+                                           std::uint64_t budget) {
+                std::vector<int> resolved;
+                cache.preload_keys_grouped(
+                    {key_of(image)}, [&](int index) { resolved.push_back(index); },
+                    [] { return false; }, budget);
+                return resolved;
+            };
+            constexpr std::uint64_t whole_page_budget = 16;
+
+            WorldNormalCache cache(true);
+            cache.load_world_manifest(partial_manifest);
+            require(preload_image(cache, 1, whole_page_budget) == std::vector<int>{1} &&
+                        pixel_matches(cache, 1),
+                    "Partial page decode changed the requested image");
+            require(resident_images(cache) == std::set<std::size_t>{0, 1} &&
+                        cache.world_bytes == 8,
+                    "Partial page decode did not stop at the requested image and its reference");
+            cache.require_image(1);
+            require(preload_image(cache, 0, whole_page_budget) == std::vector<int>{0} &&
+                        cache.page_loads == 1,
+                    "Resident images of a partly decoded page needed another page read");
+
+            // Every key's index is known after the first read, without its pixels.
+            require(cache.resident_normal_index(key_of(3)) == 3 && cache.page_loads == 1,
+                    "Index of an image that was not decoded needed another page read");
+
+            // An image first needed by a draw completes the page, so the draws
+            // that follow don't read the same file again for each image.
+            cache.require_image(3);
+            require(cache.page_loads == 2 && cache.world_bytes == whole_page_budget,
+                    "Image needed later did not complete its page");
+            for (std::size_t i = 0; i < page_images.size(); ++i) {
+                cache.require_image(int(i));
+                require(cache.surface_normal_index(key_of(i)) == int(i) && pixel_matches(cache, i),
+                        "Completed page has a wrong image");
+            }
+            require(cache.page_loads == 2, "Completed page was read again");
+
+            WorldNormalCache chained(true);
+            chained.load_world_manifest(partial_manifest);
+            preload_image(chained, 2, whole_page_budget);
+            require(pixel_matches(chained, 2) &&
+                        resident_images(chained) == std::set<std::size_t>{0, 1, 2},
+                    "Reference of a reference was not decoded");
+
+            // Evicting a partly decoded page frees exactly what it held.
+            const std::uint64_t two_image_budget = 8;
+            WorldNormalCache evicted(true);
+            evicted.load_world_manifest(partial_manifest);
+            preload_image(evicted, 1, two_image_budget);
+            evicted.preload_surface(key0, true, two_image_budget);
+            require(!evicted.pages[0].loaded && resident_images(evicted).empty() &&
+                        evicted.world_bytes == 4,
+                    "Evicting a partly decoded page left wrong byte accounting");
+            preload_image(evicted, 3, two_image_budget);
+            require(evicted.pages[0].loaded && pixel_matches(evicted, 3) &&
+                        evicted.world_bytes == 8,
+                    "Partly decoded page did not come back after eviction");
+
+            // Every image header is still compared when a page is read again.
+            auto changed_page = shared_page;
+            const std::size_t other_hash_offset = other_payload_offset - 8 - 4 - 8;
+            changed_page[other_hash_offset] ^= 1;
+            write_shared_page(changed_page);
+            bool rejected = false;
+            try {
+                preload_image(evicted, 0, whole_page_budget);
+            } catch (const std::runtime_error &) {
+                rejected = true;
+            }
+            require(rejected, "Changed header of an image that was not asked for was accepted");
+
+            // A damaged image that nothing asked for stays unused, and is refused
+            // as soon as something needs it. Truncated pages are always refused.
+            auto damaged_page = shared_page;
+            damaged_page[other_payload_offset + 1] ^= 1;
+            write_shared_page(damaged_page);
+            WorldNormalCache damaged(true);
+            damaged.load_world_manifest(partial_manifest);
+            preload_image(damaged, 0, whole_page_budget);
+            require(pixel_matches(damaged, 0), "Undamaged image was not decoded");
+            rejected = false;
+            try {
+                preload_image(damaged, 3, whole_page_budget);
+            } catch (const std::runtime_error &) {
+                rejected = true;
+            }
+            require(rejected, "Damaged image was accepted when it was needed");
+
+            write_shared_page(shared_page.substr(0, shared_page.size() - 1));
+            WorldNormalCache truncated(true);
+            truncated.load_world_manifest(partial_manifest);
+            rejected = false;
+            try {
+                preload_image(truncated, 0, whole_page_budget);
+            } catch (const std::runtime_error &) {
+                rejected = true;
+            }
+            require(rejected, "Truncated page was accepted by a partial decode");
+        }
     }
 }
 

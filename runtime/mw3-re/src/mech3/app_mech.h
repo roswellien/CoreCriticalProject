@@ -1,9 +1,11 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <initializer_list>
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "gamez/zgame/unported.h"
@@ -218,6 +220,7 @@ bool program_net_wreck_fades();  // the dead list's net_fade: ALLOW RESPAWN's (t
 int32_t program_mech_anim_state(const void* mech);
 void* program_mech_part(void* mech, int32_t id);
 void program_part_set_internal(void* part, float v, int32_t section);
+bool program_is_hurt_by_server_only();  // the player's mech, see Mech::is_hurt_by_server_only
 void program_hud_scores_refill();
 std::string program_hud_objectives_text();  // app_hud.cpp: the shown objectives box's lines, " | " between ("" hidden)  // app_hud.cpp: net_score_kill's 0x00446ad0 on the view's mech's open box
 int32_t program_net_mech_count();  // [0x00605f88]: the remote mechs in the network game
@@ -323,6 +326,10 @@ void mission_win();  // Missions::complete 0x0048f740 (the cheats')
 void mission_controls_free(void* controls);  // app_mission.cpp: an AI mech's controls (and brain) deleted
 // A mech (one on zEntity's list) deleted (vtable +0 with 1); false for anything else.
 bool mech_free(void* obj);
+// Ours: every effect a part or the torso still runs (blow_off, explode) is stopped and
+// forgotten. Before Mech::release() in play: it frees the flown-off limbs before the
+// parts stop the effects that ride on them.
+void mech_stop_effects(struct Mech& mech);
 void mech_free_in_play(void* mech);  // ours (#289): the sensors drop it first, as a wreck's fade does
 void mech_dead_tick(float dt);  // 0x0041e3f0, the player tick's: the dead mechs' frame
 void mech_dead_clear();         // 0x00414000's list: emptied at the mission's cleanup
@@ -361,6 +368,8 @@ struct LaunchedMech {
   bool powering_down = false;  // asked to power down (0x0041cc30), or down
   bool powered_down = false;   // +0xde
   float pos[3] = {};       // the node's translation
+  float thigh_len[2] = {}, calf_len[2] = {}, hip_x[2] = {};  // each leg's, from the model (0x004637b0)
+  std::vector<std::pair<std::string, std::array<float, 3>>> firepoints;  // each weapon's firepoint and its place (0x0046cb80)
   float yaw_sin = 0;       // the orientation's y (sin of half the yaw)
   float torso_yaw = 0, torso_max_yaw = 0, torso_twist_in = 0;  // the torso's twist, its limit, its input (issue #10)
   bool in_world = false;   // the node's parent is the world node

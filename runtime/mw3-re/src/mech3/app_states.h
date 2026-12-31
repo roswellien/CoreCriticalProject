@@ -139,6 +139,7 @@ class CoreState : public State {
   void resume(uint32_t arg) override;   // 0x00481170
 
   bool frame();                       // 0x00481e70
+  bool frame_stepped();               // ours (BT-47): the same under the fixed clock (upgrades/clock)
   void pick_renderer();               // 0x00480bf0
   void start_mission();               // 0x00480df0
   bool draw_software(Handle veh, bool flag);  // 0x00481290
@@ -281,6 +282,7 @@ class LabState : public ShellState {
   void resume(uint32_t) override {}   // 0x004bf620
   uint32_t message(uint32_t, uint32_t) override { return 1; }  // 0x0042a130
   void escape() override {}           // 0x0049bfd0
+  void close();                       // ours: what ACCEPT does, for any reason
   bool accept();                      // 0x00448870: ACCEPT, the slots let go and the state popped
   bool model_valid(int32_t i) const;  // 0x00448e20
   int32_t model_index(int32_t mech);  // 0x004507c0: the entry of `mech`, or -1

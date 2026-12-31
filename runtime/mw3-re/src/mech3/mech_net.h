@@ -293,9 +293,13 @@ void net_send_done(const uint8_t* msg, size_t size);
 
 // The events (piece 7a): the receivers' defaults.
 void net_posture_in(NetMech& m, const uint8_t* msg, size_t size);   // 0x0046ed10: the action queued
+// The "remote_N" whose nearest of the other mechs is the farthest away. False,
+// and nothing changed, if there is none.
+bool net_farthest_start(const std::vector<Mech*>& others, float pos[3], float* yaw);
 bool net_pilot_respawn(Mech& m);                                     // 0x0046dde0: the pilot's mech made again at a start
 void net_respawn_in(NetMech& m, const float pos[3]);                // 0x0046ed30: a dead mech made again there
-void net_mech_rebuild(NetMech& m);                                  // 0x0046e0f0: its fresh mech, in place
+// 0x0046e0f0: its fresh mech, in place. Ours: with a `loadout`, that one instead.
+void net_mech_rebuild(NetMech& m, Config* loadout = nullptr);
 void net_kill_in(const uint8_t* msg, size_t size);                  // 0x0046eba0: the HUD's line; the host scores
 void net_score_kill(uint32_t victim, uint32_t killer);              // 0x00470170: the host's count and 0x14
 void net_scores_in(const uint8_t* msg, size_t size);                // 0x004708e0

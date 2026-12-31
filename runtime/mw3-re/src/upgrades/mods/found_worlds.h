@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,10 @@ struct FoundWorld {
 bool game_world_name(const std::string& name);
 // A name the mount takes for a world (no slash, dot or space; not empty).
 bool world_name_ok(const std::string& name);
+// The mission a campaign mission's archive holds, from its bare file name: readerm<n>.zbd in any case, n from 1
+// to 99 in ASCII digits with no leading zero (docs/packs/contracts.md, contract 3, Missions). Nothing for any
+// other name. IMPORT's found_worlds takes more names than this on purpose.
+std::optional<int> mission_file_number(const std::string& file);
 // The scripts interp.zbd's directory names ("c1.gs", "Support\\c1.gw"); empty when it is not one.
 std::vector<std::string> interp_archive_names(const std::string& file);
 // One script of interp.zbd as its lines' words (each line's words as the archive keeps them); empty when the

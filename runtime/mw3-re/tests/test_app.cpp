@@ -11,6 +11,7 @@
 #include "mech3/app_states.h"
 #include "mech3/fixed_step.h"
 #include "mech3/options.h"
+#include "platform/platform.h"
 
 namespace {
 // An engine that remembers the calls it gets, by key.
@@ -99,6 +100,45 @@ TEST(app_mission_music_can_pick_the_data_track) {
   mech3::states().core.start_mission();
   const std::vector<uint32_t> want9 = {9, 6};
   EXPECT(f.engine.last("music") == want9);
+}
+
+// #1164: through the mission's own frame, each step runs on the drawn frame it
+// did at 207f15029. At 16.75 ms a frame the timer reads 16, 17, 17 and 17 ms, so
+// the first step is on frame 3. Counted in nanoseconds it came on frame 2.
+TEST(app_mission_steps_run_on_the_reference_drawn_frames) {
+  if (!mech3::fixed_step_enabled()) return;
+  struct Clock : platform::Clock {
+    uint64_t now_ns = 1000000000u;
+    uint32_t ticks_ms() override { return static_cast<uint32_t>(now_ns / 1000000u); }
+    uint64_t ticks_ns() override { return now_ns; }
+  } clock;
+  const ztimer::State saved_timer = ztimer::state();
+  const mech3::FixedStep saved_step = mech3::mission_fixed_step();
+  const auto saved_hook = mech3::after_each_step();
+  {
+    Fixture f;
+    ztimer::state() = ztimer::State{};
+    ztimer::set_clock(&clock);
+    ztimer::init();
+    mech3::mission_fixed_step().reset();
+    int drawn_frame = 0;
+    std::vector<int> frames_with_a_step;
+    mech3::after_each_step() = [&] { frames_with_a_step.push_back(drawn_frame); };
+    for (drawn_frame = 1; drawn_frame <= 4; ++drawn_frame) {
+      clock.now_ns += 16750000u;
+      ztimer::update();
+      mech3::states().core.frame();
+    }
+    EXPECT(frames_with_a_step == (std::vector<int>{3, 4}));
+    const float alpha = mech3::mission_fixed_step().alpha();
+    uint32_t alpha_bits = 0;
+    std::memcpy(&alpha_bits, &alpha, sizeof alpha_bits);
+    EXPECT(alpha_bits == 0x3c23e370u);  // measured at 207f15029
+  }
+  mech3::after_each_step() = saved_hook;
+  mech3::mission_fixed_step() = saved_step;
+  ztimer::set_clock(nullptr);
+  ztimer::state() = saved_timer;
 }
 
 TEST(app_mission_dummy_draw_freezes_the_scaled_step_only_in_strict_mode) {

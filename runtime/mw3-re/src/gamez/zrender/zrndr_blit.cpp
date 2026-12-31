@@ -113,6 +113,12 @@ GeometryScope::GeometryScope(bool accepted) : saved_(g_geometry_active) {
 }
 GeometryScope::~GeometryScope() { g_geometry_active = saved_; }
 void set_draw_observer(DrawObserver* value) { g_observer = value; }
+namespace {
+DrawOffset g_draw_offset;
+}  // namespace
+const DrawOffset& draw_offset() { return g_draw_offset; }
+ScopedDrawOffset::ScopedDrawOffset(const DrawOffset& offset) : saved_(g_draw_offset) { g_draw_offset = offset; }
+ScopedDrawOffset::~ScopedDrawOffset() { g_draw_offset = saved_; }
 void observe_framebuffer_write(const void* target, const char* operation) {
   if (g_observer) g_observer->framebuffer_write(target, operation);
 }

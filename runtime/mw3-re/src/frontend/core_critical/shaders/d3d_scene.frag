@@ -262,6 +262,10 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
     float z = wetSceneZ(here);
     // The sky, and the cockpit's own inside and frame (under the canopy).
     if (z <= 0.0 || z < 4.0) discard;
+    // Far puddles thin out rather than shimmer, and the sheen fades with them.
+    // Past the end of the fade the pass adds nothing, so stop before the costly part.
+    float fade = 1.0 - smoothstep(180.0, 320.0, z);
+    if (fade <= 0.0) discard;
     vec3 P = wetViewPoint(here, z);
     // The surface's normal from the depth around it, taking the nearer side
     // in each direction so edges do not smear.
@@ -294,44 +298,50 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
     // puddles' edges along the triangles' edges: the outlines come from the
     // noise alone.
     float level_ground = smoothstep(0.70, 0.82, nWorld.y);
-    // Rounded, irregular shapes: the noise's own coordinates are bent by a
-    // second noise so the outlines meander.
-    vec2 local = world.xz;
-    vec2 warp = vec2(wetSmoothNoise(local / 7.0 + 3.1), wetSmoothNoise(local / 7.0 + 8.7)) * 3.5;
-    vec2 at = local + warp;
-    float field = wetSmoothNoise(at / 8.0) * 0.62 + wetSmoothNoise(at / 3.0) * 0.28 + wetSmoothNoise(at / 1.2) * 0.10;
-    // A low spot: lower than the ground several metres around it. Only a
-    // nudge: the terrain's facets meet in straight creases, and a strong pull
-    // toward them would line the puddles up along the triangles.
-    float lowness = 0.0;
-    if (level_ground > 0.0 && puddles > 0.0) {
-        vec3 upV = wetUpView();
-        vec3 refAxis = abs(upV.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
-        vec3 sideV = normalize(cross(upV, refAxis));
-        vec3 frontV = normalize(cross(sideV, upV));
-        float around = 0.0, counted = 0.0;
-        for (int k = 0; k < 4; ++k) {
-            vec3 offset = (k == 0 ? sideV : k == 1 ? -sideV : k == 2 ? frontV : -frontV) * 6.0;
-            vec3 Q = P + offset;
-            if (Q.z < 1.0) continue;
-            vec2 pixel = wetPixelOf(Q.xy / Q.z);
-            if (any(lessThan(pixel, vec2(0.0))) || any(greaterThanEqual(pixel, screen))) continue;
-            float qz = wetSceneZ(pixel);
-            if (qz <= 0.0) continue;
-            float height = dot(wetViewPoint(pixel, qz) - P, upV);
-            if (abs(height) < 3.0) around += height, counted += 1.0;
-        }
-        if (counted > 0.0) lowness = clamp(around / counted / 0.8, -1.0, 1.0);
-    }
     float threshold = 0.80 - 0.22 * puddles;
+    float field = 0.0;
+    float lowness = 0.0;
+    // Nothing below matters where no puddle can form (level_ground and puddles
+    // multiply both the water and its margin).
+    bool canHoldWater = level_ground > 0.0 && puddles > 0.0;
+    if (canHoldWater) {
+        // Rounded, irregular shapes: the noise's own coordinates are bent by a
+        // second noise so the outlines meander.
+        vec2 local = world.xz;
+        vec2 warp = vec2(wetSmoothNoise(local / 7.0 + 3.1), wetSmoothNoise(local / 7.0 + 8.7)) * 3.5;
+        vec2 at = local + warp;
+        field = wetSmoothNoise(at / 8.0) * 0.62 + wetSmoothNoise(at / 3.0) * 0.28 + wetSmoothNoise(at / 1.2) * 0.10;
+        // A low spot: lower than the ground several metres around it. Only a
+        // nudge: the terrain's facets meet in straight creases, and a strong pull
+        // toward them would line the puddles up along the triangles.
+        // The nudge is at most 0.05, so where the noise is further than that below
+        // the margin's start it cannot bring water here: skip the depth reads.
+        if (field + 0.051 > threshold - 0.07) {
+            vec3 upV = wetUpView();
+            vec3 refAxis = abs(upV.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+            vec3 sideV = normalize(cross(upV, refAxis));
+            vec3 frontV = normalize(cross(sideV, upV));
+            float around = 0.0, counted = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                vec3 offset = (k == 0 ? sideV : k == 1 ? -sideV : k == 2 ? frontV : -frontV) * 6.0;
+                vec3 Q = P + offset;
+                if (Q.z < 1.0) continue;
+                vec2 pixel = wetPixelOf(Q.xy / Q.z);
+                if (any(lessThan(pixel, vec2(0.0))) || any(greaterThanEqual(pixel, screen))) continue;
+                float qz = wetSceneZ(pixel);
+                if (qz <= 0.0) continue;
+                float height = dot(wetViewPoint(pixel, qz) - P, upV);
+                if (abs(height) < 3.0) around += height, counted += 1.0;
+            }
+            if (counted > 0.0) lowness = clamp(around / counted / 0.8, -1.0, 1.0);
+        }
+    }
     float level = field + 0.05 * lowness;
     float edgeSoft = 0.035 + 0.5 * footprint / 9.0;
     float water = level_ground * smoothstep(threshold, threshold + edgeSoft, level) * step(0.001, puddles);
     // The damp margin around a puddle, darker than the wet ground.
     float margin = level_ground * smoothstep(threshold - 0.07, threshold, level) * (1.0 - water) * puddles;
     float depthIn = smoothstep(threshold, threshold + 0.12, level);
-    // Far puddles thin out rather than shimmer.
-    float fade = 1.0 - smoothstep(180.0, 320.0, z);
     water *= fade;
     margin *= fade;
 
@@ -344,7 +354,9 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
     vec3 upV = wetUpView();
     vec3 nReflect = nView;
     if (water > 0.0) {
-        vec2 slope = wetRipples(world.xz, time, rain) * (1.0 - smoothstep(0.02, 0.08, footprint));
+        // Drop rings are too fine to see far away; skip them once faded out.
+        float ringFade = 1.0 - smoothstep(0.02, 0.08, footprint);
+        vec2 slope = ringFade > 0.0 ? wetRipples(world.xz, time, rain) * ringFade : vec2(0.0);
         slope += vec2(wetNoise(world.xz * 3.0 + time * 0.3), wetNoise(world.xz * 3.0 - time * 0.3 + 9.0)) * 0.02 - 0.01;
         // World x and z in view space are rows 0 and 2 of the rotation.
         vec3 nWater = normalize(upV - draw.factor.xyz * slope.x - draw.wetCamera2.xyz * slope.y);
@@ -354,6 +366,13 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
     }
     vec3 V = normalize(P);
     vec3 R = reflect(V, nReflect);
+    float NoV = clamp(dot(nReflect, -V), 0.0, 1.0);
+    float fresnel = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
+    float sheenAmount = min(fresnel, 0.45) * sheen * 0.6;
+    // The effects reflection drops anything dimmer than 0.002 (below). Without
+    // water the sheen is all it adds, and the light it reflects is at most 1,
+    // so a weaker sheen cannot show: do not trace for it.
+    if (wetEffects && water <= 0.0 && sheenAmount < 0.0019) discard;
     wetReceiverP = P;
     wetReceiverR = R;
     // Trace the reflected ray through the depth copy.
@@ -402,16 +421,19 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
     // it, so this is mostly the bright sky and land near the horizon, not the
     // dark clouds overhead. Off the top of the screen: the top edge there.
     vec3 skyColour = vec3(0.0);
-    if (water > 0.0) {
-        skyColour = wetSkyColour(screen, wetEffects ? vec3(0.0) : min(rainColour.rgb, vec3(1.0)) * 0.45);
+    // Only water shows it, and only where the ray did not fully hit the scene.
+    if (water > 0.0 && hit < 1.0) {
+        bool seenOnScreen = false;
         if (R.z > 0.05) {
             vec2 towards = clamp(wetPixelOf(R.xy / R.z), vec2(0.5), screen - 0.5);
-            if (wetSceneZ(towards) <= 0.0 || wetSceneZ(towards) > 150.0)
-                skyColour = wetSampleSky(towards / screen);
+            float towardsZ = wetSceneZ(towards);
+            seenOnScreen = towardsZ <= 0.0 || towardsZ > 150.0;
+            if (seenOnScreen) skyColour = wetSampleSky(towards / screen);
         }
+        // The average reads 15 points for each pixel, so it is the last resort.
+        if (!seenOnScreen)
+            skyColour = wetSkyColour(screen, wetEffects ? vec3(0.0) : min(rainColour.rgb, vec3(1.0)) * 0.45);
     }
-    float NoV = clamp(dot(nReflect, -V), 0.0, 1.0);
-    float fresnel = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
     if (wetEffects) {
         // Effects float in the air and write no depth, so the surface the ray
         // finally meets is behind them: a beam or a fireball is found along
@@ -459,7 +481,7 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
             added += mirror * reflectAmount * water * kEffectsWaterGain;
         }
         if (sheen > 0.0 && hit > 0.0)
-            added += hitColour * min(fresnel, 0.45) * sheen * 0.6 * hit;
+            added += hitColour * sheenAmount * hit;
         // Effects write no depth, so the path walk cannot tell an effect beyond
         // the puddle (which the water mirrors) from one in front of it (which
         // it cannot: the reflected ray heads away from the eye). A fire or
@@ -510,7 +532,7 @@ vec4 wetScreen(vec2 uv, vec4 rainColour, vec2 rayScale) {
         rgb = mix(rgb, still, water);
     }
     if (sheen > 0.0 && hit > 0.0) {
-        float amount = min(fresnel, 0.45) * sheen * 0.6 * hit;
+        float amount = sheenAmount * hit;
         rgb = mix(rgb, hitColour, amount);
     }
     return vec4(rgb, 1.0);

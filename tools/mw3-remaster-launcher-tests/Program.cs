@@ -48,6 +48,23 @@ if (args.Length == 2 && args[0] == "--check-mods-layout")
 }
 
 if(args.Length==1 && args[0]=="--benchmark-only") { BenchmarkRunnerChecks.Run(); BenchmarkUiChecks.Run(); return; }
+if (args.Length == 1 && args[0] == "--photo-only")
+{
+    PhotoLibraryChecks.Run();
+    var photoRoot = Directory.CreateTempSubdirectory("MW3PhotoUi-");
+    try { GraphicsSetupUiChecks.RunWithWpfApp(app => PhotoPageUiChecks.ExecuteUi(app, photoRoot.FullName)); }
+    finally { photoRoot.Delete(recursive: true); }
+    return;
+}
+
+// Manual check (#1282): save pictures of the photo page on a data folder.
+// Usage: --check-photo-page DATA_ROOT OUTPUT_DIR
+if (args.Length == 3 && args[0] == "--check-photo-page")
+{
+    GraphicsSetupUiChecks.RunWithWpfApp(app => PhotoPageUiChecks.CapturePage(app, args[1], args[2]));
+    return;
+}
+
 if(args.Length==1 && args[0]=="--steam-only") { SteamShortcutChecks.Run(); return; }
 if(args.Length==4 && args[0]=="--add-steam-shortcut")
 {
@@ -557,13 +574,15 @@ try
     var tempHeadlights = tempUi.CreateSubdirectory("headlights");
     var tempControls = tempUi.CreateSubdirectory("controls");
     var tempPackFolder = tempUi.CreateSubdirectory("pf");
-    GraphicsSetupUiChecks.RunControlsHeadlightsAndPackFolder(tempHeadlights.FullName, tempControls.FullName,
-        tempPackFolder.FullName);
+    var tempPhotos = tempUi.CreateSubdirectory("photos");
+    GraphicsSetupUiChecks.RunDefaultUi(tempHeadlights.FullName, tempControls.FullName,
+        tempPhotos.FullName, tempPackFolder.FullName);
 }
 finally { tempUi.Delete(recursive: true); }
 ControllerChecks.Run();
 JoystickSelectionChecks.Run();
 SaveBackupChecks.Run();
+PhotoLibraryChecks.Run();
 BenchmarkRunnerChecks.Run();
 ArenaSetupChecks.Run();
 NativeRuntimeLayoutChecks.Run();
@@ -608,8 +627,8 @@ if (JsonNode.Parse(serializedProfile)!["native"]!["prepared_pack_roots"]![0]!.Ge
     throw new Exception("Serialized installed-pack root changed");
 void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
 Check(profile["native"]!["runtime_environment"]!["MW34_PERF_OVERLAY"]!.GetValue<string>() == "0", "Monitor must default off");
-Check(!new LauncherSettings().RenderThread, "New installations must default to the render thread off");
-Check(profile["native"]!["runtime_environment"]!["MW34_RENDER_THREAD"]!.GetValue<string>() == "0", "Render thread must default off");
+Check(new LauncherSettings().RenderThread, "New installations must default to the render thread on");
+Check(profile["native"]!["runtime_environment"]!["MW34_RENDER_THREAD"]!.GetValue<string>() == "1", "Render thread must default on");
 Check(!new LauncherSettings().DynamicLighting, "New installations must default to stock lighting");
 Check(!profile["native"]!["presentation"]!["dynamic_lighting"]!.GetValue<bool>(), "Stock lighting choice missing");
 settings.DynamicLighting = true;
@@ -669,6 +688,11 @@ try {
     monitorSettings.Save();
     Check(!new SettingsManager(monitorSettingsRoot, monitorSettingsRoot).Current.DynamicLighting, "Lighting off setting did not persist");
     Check(!new SettingsManager(monitorSettingsRoot, monitorSettingsRoot).Current.RenderThread, "Render thread off setting did not persist");
+    // Settings saved while the render thread was off by default have no version for it.
+    var settingsBeforeDefault = JsonNode.Parse(File.ReadAllText(monitorSettings.SettingsPath))!.AsObject();
+    settingsBeforeDefault.Remove(nameof(LauncherSettings.RenderThreadSettingsVersion));
+    File.WriteAllText(monitorSettings.SettingsPath, settingsBeforeDefault.ToJsonString());
+    Check(new SettingsManager(monitorSettingsRoot, monitorSettingsRoot).Current.RenderThread, "Older settings did not turn the render thread on");
 } finally { if (Directory.Exists(monitorSettingsRoot)) Directory.Delete(monitorSettingsRoot, true); }
 Check(profile["graphics"]!["width"]!.GetValue<int>() == 3440, "Lost requested width");
 Check(profile["graphics"]!["window_mode"]!.GetValue<string>() == "fullscreen_windowed", "Borderless choice was not preserved");

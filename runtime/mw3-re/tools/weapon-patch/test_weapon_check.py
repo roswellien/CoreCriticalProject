@@ -165,9 +165,9 @@ def reader_zbd(text):
 def cases():
     out = []
 
-    def case(name, weapons, rows, dll, expected, names=None, sounds=None, soils=None):
+    def case(name, weapons, rows, dll, expected, names=None, sounds=None, soils=None, says=None):
         out.append({'name': name, 'weapons': weapons, 'rows': rows, 'dll': dll, 'expected': expected, 'names': names,
-                    'sounds': sounds, 'soils': soils})
+                    'sounds': sounds, 'soils': soils, 'says': says})
 
     case('good, all three', GOOD, GOOD_ROWS, DLL, [])
     case('good, the list alone', GOOD, None, None, [])
@@ -307,6 +307,24 @@ def cases():
     t = with_fields('TestLaser', ['IMPACT', ['HEAT', hot, 'default', ['KILL_ANIMATION', ['boom'], 'SOUND', ['snd_a']]]])
     case('F5 a field only inside a block below', t, None, None,
          [('F5', line_of(t, '"KILL_ANIMATION"'), 'TestLaser'), ('F5', line_of(t, '"HEAT"'), 'TestLaser')])
+    # A modder's real case: DAMAGE_ANIMATION in "default" and again in "mech". IMPACT reads the first one anywhere in
+    # it, for every hit; the one in "mech" is never read.
+    t = with_fields('TestLaser', ['IMPACT', ['default', ['DAMAGE_ANIMATION', ['sparkpuffs'], 'SOUND', ['snd_a']],
+                                             'mech', ['DAMAGE_ANIMATION', ['exp_flash_small'], 'SOUND', ['snd_a']],
+                                             'dirt', ['DAMAGE_ANIMATION', ['sparkpuffs']]]])
+    first = line_of(t, '"DAMAGE_ANIMATION"')
+    case('F6 a DAMAGE_ANIMATION after the first one in IMPACT', t, None, None,
+         [('F6', line_of(t, '"DAMAGE_ANIMATION"', 2), 'TestLaser'), ('F6', line_of(t, '"DAMAGE_ANIMATION"', 3), 'TestLaser'),
+          ('F5', first, 'TestLaser')],
+         says=[['only the first DAMAGE_ANIMATION in IMPACT', f'"default" (line {first})', 'every hit, on anything',
+                'never read', 'plays sparkpuffs, not exp_flash_small', f'change the DAMAGE_ANIMATION at line {first}',
+                'IMPACT\'s own level'],
+               ['only the first DAMAGE_ANIMATION in IMPACT', 'says the same'],
+               ['in "default"', 'every hit, on anything, not just on "default" ground']])
+    t = with_fields('TestLaser', ['IMPACT', ['default', ['DAMAGE_ANIMATION', ['sparkpuffs'], 'SOUND', ['snd_a']]]])
+    case('F5 a lone DAMAGE_ANIMATION in a ground type counts for every hit', t, None, None,
+         [('F5', line_of(t, '"DAMAGE_ANIMATION"'), 'TestLaser')],
+         says=[['the DAMAGE_ANIMATION in "default"', 'every hit, on anything, not just on "default" ground']])
 
     t = with_fields('TestLaser', ['IMPACT', ['default', ['SOUND', ['snd_a']], 'ice', ['SOUND', ['snd_b']],
                                              'Mech', ['SOUND', ['snd_b']]]])
@@ -394,6 +412,10 @@ def judge(all_cases, py, js):
             bad.append(f'{c["name"]}: python gave {got}, wanted {c["expected"]}')
         if p != j:
             bad.append(f'{c["name"]}: python and the page differ')
+        for x, words in zip(p['problems'], c['says'] or []):
+            missing = [w for w in words if w not in x['text']]
+            if missing:
+                bad.append(f'{c["name"]}: {x["code"]} line {x["line"]} doesn\'t say {missing}: {x["text"]}')
         if c['names'] is not None:
             s3 = [x for x in p['problems'] if x['code'] == 'S3']
             if not s3 or s3[0].get('names') != c['names']:

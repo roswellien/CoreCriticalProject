@@ -718,6 +718,19 @@ void Torso::shake_q(float out[4]) const {
   store(out, n);
 }
 
+bool Torso::room_to_turn(Mech& m, Room* room) const {
+  if (mode != 1 || absolute || !m.takes_torso_input()) return false;
+  const MechDfn* d = mech_def(m);  // the torso's limits (max_yaw and the rest end each update as the look's)
+  const float most_yaw = d->get<float>(0x174), most_up = d->get<float>(0x178), most_down = d->get<float>(0x17c);
+  room->turn_scale = slow_turn(m) ? kSlow : 1.0f;
+  // Something else can hold the torso past a limit; there is then no room that way, not a turn back.
+  room->yaw_low = std::min(-most_yaw - yaw, 0.0f);
+  room->yaw_high = std::max(most_yaw - yaw, 0.0f);
+  room->pitch_low = pitch_lock ? 0.0f : std::min(most_down - pitch, 0.0f);
+  room->pitch_high = pitch_lock ? 0.0f : std::max(most_up - pitch, 0.0f);
+  return true;
+}
+
 // Mech3.exe 1.2 @ 0x004659c0: the pose's rotation, then the turn and shake.
 void Torso::node_changed() {
   float r[4];

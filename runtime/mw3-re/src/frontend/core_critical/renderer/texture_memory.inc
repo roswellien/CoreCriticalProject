@@ -28,13 +28,15 @@ std::optional<DriverFigures> device_local_budget() const {
 // stopping a mission over a report.
 void log_texture_memory(const char *reason) noexcept {
   try {
+    using mw34::texture_staging::Pack16;
     std::vector<TextureMemoryRow> rows;
     rows.reserve(textures.size() + 1);
     for (const auto &[key, texture] : textures) {
       if (!texture.image)
         continue;
+      const bool two_channel = texture.pack == Pack16::r8g8_normal;
       rows.push_back({texture.source, texture.width, texture.height, texture.memory_size,
-                      texture.pack != mw34::texture_staging::Pack16::none});
+                      texture.pack != Pack16::none && !two_channel, two_channel});
     }
     rows.push_back({TextureSource::height, 0, 0, height_resident_bytes, false});
     const auto line =

@@ -227,7 +227,17 @@ column in the frame at y 64 to 214; ACCEPT saves them to mw3.cfg
 read only: no row lit or picked, 14 rows, the arrows scroll) lists the small
 fixes in plain words (`upgrades::small_fixes_list`), and a line under the
 frame says what off means, or, for a joiner in a network game, that the five
-are the host's (greyed, not saved). On a
+are the host's (greyed, not saved). The frame holds seven switches
+(BT-154, 2026-12-18): with nine since PRECISE MOUSE, MOUSE VECTOR and LAB
+DRAG (eleven since GYRO AIM and GYRO SPEED, BT-26, whose speed row cycles
+through 0.25X to 4X; GYRO AIM's through OFF, ON and WHILE HELD since BT-167), the switches scroll inside it a row at a time, by SWITCH_UP and
+SWITCH_DOWN (the arrows inside the frame's right edge, between the buttons
+and its line; SMALL FIXES' own arrows now sit right of its text) and by the
+wheel over the frame. The
+seven rows' places are fixed (`row_y`, as bound); a row scrolled in moves to
+its place with its name, a row scrolled out is hidden with its arrows and
+name, and the boxes stay seven. WATER's third label is the page's title and
+never scrolls. On a
 wide canvas it has its own groups (its frame starts left of x 0, so it would
 count as the middle). Our records' small font is the dialog's own (CONTROLS'
 label): ia_small_green in MW3, ia_small_amber in Pirate's Moon. The release

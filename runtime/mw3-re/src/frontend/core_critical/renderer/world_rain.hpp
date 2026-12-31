@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <string_view>
 
+#include "canopy_drops.hpp"
 #include "platform/blast_sheets.h"
 #include "platform/producer_view.h"
 #include "platform/render3d.h"

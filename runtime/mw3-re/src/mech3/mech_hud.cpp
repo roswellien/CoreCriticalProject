@@ -7,6 +7,7 @@
 #include "mech3/mech.h"
 #include "mech3/mech_control.h"
 #include "gamez/ztwod/twod.h"
+#include "upgrades/clock/fixed_clock.h"
 
 namespace mech3 {
 
@@ -45,6 +46,13 @@ void player_frame(Mech& m) {
   h->reticle.place(look[0], look[1]);
   if (!(h->reticle.zoom.flags & ztwod::kHidden) && h->reticle.zoom.x174 == 0 && g_calls.zoom_camera)
     g_calls.zoom_camera(m, 0x14);
+}
+
+void hud_preview_pointer(Mech& m, float x, float y) {
+  if (Hud* h = viewed_hud(m)) h->reticle.preview_at(x, y);
+}
+void hud_preview_end(Mech& m) {
+  if (Hud* h = viewed_hud(m)) h->reticle.preview_end();
 }
 
 // Mech3.exe 1.2 @ 0x0041cd40: the HUD's frame, then the weapons aimed at the

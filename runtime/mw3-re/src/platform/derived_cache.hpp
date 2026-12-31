@@ -103,15 +103,24 @@ inline void configure_producer_identity(std::string identity) {
       std::make_shared<const std::string>(std::move(identity)));
 }
 
+// Which game builds may reuse a cached result.
+enum class KeyScope {
+  this_build,  // The decoder may change with the game, so another build must not reuse it.
+  any_build,   // The result depends only on the input, such as a file's SHA-256.
+};
+
 // Streaming key builder that frames domain and source without huge intermediate buffers.
 class KeyBuilder {
 public:
-  explicit KeyBuilder(std::string_view domain) {
+  explicit KeyBuilder(std::string_view domain, KeyScope scope = KeyScope::this_build) {
     sha_.update(&kEntryVersion, sizeof(kEntryVersion));
-    const auto producer = std::atomic_load(&producer_identity_holder());
-    const uint64_t producer_length = producer->size();
+    std::string producer;
+    if (scope == KeyScope::this_build) {
+      producer = *std::atomic_load(&producer_identity_holder());
+    }
+    const uint64_t producer_length = producer.size();
     sha_.update(&producer_length, sizeof(producer_length));
-    sha_.update(producer->data(), producer->size());
+    sha_.update(producer.data(), producer.size());
     const uint64_t domain_length = static_cast<uint64_t>(domain.size());
     sha_.update(&domain_length, sizeof(domain_length));
     if (!domain.empty()) {

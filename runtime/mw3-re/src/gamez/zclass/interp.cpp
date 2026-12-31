@@ -1,8 +1,10 @@
 #include "gamez/zclass/interp.h"
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -12,6 +14,7 @@
 #include "gamez/zclass/cls_di.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/list.h"
+#include "gamez/zclass/object3d.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_cull.h"
@@ -111,6 +114,9 @@ struct CameraPose {
   float angles[3];
 };
 struct CameraRecord {
+  // Host-only provenance: skipped blends are cuts even if several monitor
+  // frames are drawn before the next simulation record.
+  std::uint64_t history_epoch = 1;
   CameraPose previous;
   CameraPose current;
   CameraPose applied;  // what apply set; restore puts back only what still holds it
@@ -120,6 +126,22 @@ struct CameraRecord {
 };
 std::unordered_map<const Node*, CameraRecord> g_cameras;
 std::vector<Node*> g_blended_cameras;
+bool g_camera_history_enabled = false;
+// Process-wide monotonic epoch for enabled camera history incarnations and cuts.
+// Never reset in clear()/forget() so reused node/data slots cannot collide.
+std::uint64_t g_next_camera_history_epoch = 1;
+
+std::uint64_t next_camera_history_epoch() noexcept {
+  return ++g_next_camera_history_epoch;
+}
+
+#if defined(_MSC_VER)
+#define MW3_INTERP_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define MW3_INTERP_NOINLINE __attribute__((noinline))
+#else
+#define MW3_INTERP_NOINLINE
+#endif
 
 bool is_live_camera(const Node* node) { return node && node->cls() == 1 && node->data; }
 
@@ -147,16 +169,68 @@ float angle_step(float from, float to) {
   return std::remainder(to - from, kTurn);
 }
 
+#if defined(_MSC_VER)
+#pragma fenv_access(on)
+#elif defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#endif
+
+// Non-inlined so host cut arithmetic cannot be reordered past feholdexcept/fesetenv.
+MW3_INTERP_NOINLINE bool camera_cut_arithmetic(const CameraPose& from,
+                                               const CameraPose& to) noexcept {
+  constexpr float kTurn = 6.2831853f;
+  const float dx = to.position[0] - from.position[0];
+  const float dy = to.position[1] - from.position[1];
+  const float dz = to.position[2] - from.position[2];
+  const float moved = std::sqrt(dx * dx + dy * dy + dz * dz);
+  if (moved > kSnapDistance) return true;
+  for (int i = 0; i < 3; ++i) {
+    if (std::fabs(std::remainder(to.angles[i] - from.angles[i], kTurn)) > kCameraSnapAngle)
+      return true;
+  }
+  return false;
+}
+
+// Host-only cut detection matching apply_camera's snap thresholds. Checked once
+// per simulation step in record_camera so high-refresh redraws of a cut step do
+// not bump history_epoch on every draw, and undrawn intermediate cut steps are
+// never missed.
+bool is_camera_cut(const CameraPose& from, const CameraPose& to) noexcept {
+  if (same_pose(from, to)) return false;
+  // Recording runs on the simulation thread. Hold exceptions and restore the
+  // saved environment so host cut arithmetic never alters guest FP flags,
+  // masks, or rounding mode; if saving fails, never call fesetenv on
+  // uninitialized state and report a conservative cut without throwing.
+  std::fenv_t saved;
+  if (std::feholdexcept(&saved) != 0) return true;
+  const bool cut = camera_cut_arithmetic(from, to);
+  std::fesetenv(&saved);
+  return cut;
+}
+
+#if defined(_MSC_VER)
+#pragma fenv_access(off)
+#elif defined(__clang__)
+#pragma STDC FENV_ACCESS OFF
+#endif
+
 void record_camera(Node* node) {
   CameraPose now;
   if (!read_camera(node, &now)) {
     g_cameras.erase(node);
     return;
   }
-  CameraRecord& r = g_cameras[node];
+  // try_emplace avoids per-frame node allocation on existing keys (unlike
+  // emplace, which may allocate and discard a node before checking presence).
+  auto [it, inserted] = g_cameras.try_emplace(node);
+  CameraRecord& r = it->second;
+  if (inserted && g_camera_history_enabled)
+    r.history_epoch = next_camera_history_epoch();
   r.pass = g_pass;
   r.previous = (r.blended || !r.has_previous) ? now : r.current;
   r.current = now;
+  if (g_camera_history_enabled && is_camera_cut(r.previous, r.current))
+    r.history_epoch = next_camera_history_epoch();
   r.has_previous = true;
   r.blended = false;
 }
@@ -168,6 +242,11 @@ void apply_camera(Node* node, float alpha) {
   CameraPose now;
   if (!r.has_previous || !read_camera(node, &now)) return;
   if (!same_pose(now, r.current)) {  // moved outside a step: drawn as it is
+    // Debug and arena cameras moved during a draw keep their pose across
+    // restore_cameras(), so the next draw hits this mismatch and performs a
+    // conservative once-per-step history reset until the following record().
+    if (g_camera_history_enabled)
+      r.history_epoch = next_camera_history_epoch();
     r.has_previous = false;
     return;
   }
@@ -484,6 +563,25 @@ void settle_world_caches() {
 
 void set_step_camera(StepCamera step_camera) { g_step_camera = step_camera; }
 
+void set_camera_history_enabled(bool enabled) {
+#ifdef MW3_PACKAGE_BUILD
+  (void)enabled;
+  const bool effective_enabled = false;
+#else
+  const bool effective_enabled = enabled;
+#endif
+  if (effective_enabled != g_camera_history_enabled)
+    fixture_motion_source_reset();
+  g_camera_history_enabled = effective_enabled;
+}
+
+bool camera_history_enabled() { return g_camera_history_enabled; }
+
+std::uint64_t camera_history_epoch(const Node* node) {
+  const auto found = g_cameras.find(node);
+  return found == g_cameras.end() ? 0 : found->second.history_epoch;
+}
+
 void prepare_cameras() {
   Node* const steps_place = step_camera();
   std::vector<Node*> cameras;
@@ -526,7 +624,12 @@ void prepare_cameras() {
   const bool just_opened = placed && g_step_camera_placed_last != steps_place;
   if (just_opened) {
     auto found = g_cameras.find(steps_place);
-    if (found != g_cameras.end()) found->second.has_previous = false;  // this step's `record` takes both ends
+    if (found != g_cameras.end()) {
+      found->second.has_previous = false;  // this step's `record` takes both ends
+      // Several simulation steps may close and reopen zoom without a draw.
+      if (g_camera_history_enabled)
+        found->second.history_epoch = next_camera_history_epoch();
+    }
   }
   g_step_camera_placed_last = placed ? steps_place : nullptr;
 }
@@ -684,6 +787,7 @@ struct SavedCameraRecordFlags {
     CameraPose applied{};
     bool has_previous = false;
     bool blended = false;
+    std::uint64_t history_epoch{};
 };
 
 // The bytes of a node's class data that a draw can change, and how many there
@@ -809,7 +913,7 @@ PhotoDrawScope::PhotoDrawScope(float entry_alpha) : saved_(std::make_unique<Save
     for (auto &[node_key, rec] : g_cameras) {
         (void)node_key;
         saved_state.camera_record_flags.push_back(
-            {&rec, rec.applied, rec.has_previous, rec.blended});
+            {&rec, rec.applied, rec.has_previous, rec.blended, rec.history_epoch});
     }
 
     // Sized before filling: growing these a step at a time copied the records
@@ -977,6 +1081,7 @@ void PhotoDrawScope::restore_state() noexcept {
         rec.record->applied = rec.applied;
         rec.record->has_previous = rec.has_previous;
         rec.record->blended = rec.blended;
+        rec.record->history_epoch = rec.history_epoch;
     }
     // Swap vectors in noexcept restore so no allocation can occur during unwind.
     g_before_draw.swap(saved_state.before_draw);

@@ -16,6 +16,7 @@
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmath/zmth_vector.h"
 #include "mech3/mech.h"
+#include "mech3/fixed_step.h"
 #include "mech3/mech_build.h"
 #include "mech3/mission_world.h"
 
@@ -209,8 +210,17 @@ bool Skis::integrate(float* y, float* vy, float dt, float ground, float gravity,
   const X gap = -(X(*y) - ground);
   const X floored = gap / X(span);
   const float v = floored.f();
-  if (zfix::options().per_second) {
-    const float catch_up = capped_catch_up(gap, dt, floored).f();
+  if (zfix::step_fixes()) {
+    // Ours (#766): which catch-up speed. Under Core Critical's fixed step every
+    // step is exactly 1/30 s, so upstream's FIX (B) applies: there in this step,
+    // as at 30 fps (the 1/30 s floor left the probes under rising ground, eating
+    // the jets' climb, fixes.md). With --variable-step a step can be any length,
+    // so Core Critical's capped catch-up keeps a short frame from launching the
+    // mech. The hard landing keeps the floor's speed either way. Keyed on the
+    // pass being one whole step, not only on the switch, so any other length
+    // (a test's 1/240 s, a stalled frame) still gets the capped catch-up.
+    const bool whole_step = zfix::core_critical_fixed_step() && dt == static_cast<float>(FixedStep::kStepSeconds);
+    const float catch_up = whole_step ? -(*y - ground) / dt : capped_catch_up(gap, dt, floored).f();
     // Keep active thrust so jets can lift uphill (W31).
     if (jet_climb) *jet_climb = jetting && *vy > catch_up;
     *vy = jetting ? std::max(catch_up, *vy) : catch_up;
@@ -275,7 +285,8 @@ bool Skis::update(float dt) {
   // mech in another zone (a lancemate in c2m4's tunnel) lost its own floor and
   // read the land over it as a wall ahead (fixes.md). Its own feet read them all.
   const int32_t zone_mode = zmod::zones().mode;
-  if (zfix::options().improved_ai && &m != mech3::world().mission_player) zmod::zones().mode = 0;
+  const bool reads_all_zones = m.in_dedicated_round || &m != mech3::world().mission_player;
+  if (zfix::options().improved_ai && reads_all_zones) zmod::zones().mode = 0;
   if (g_calls.query) {
     g_calls.query(&world[start], count, matrix[10] - kQueryTop, &hits[start]);
   } else if (Node* w = world_hooks().world) {

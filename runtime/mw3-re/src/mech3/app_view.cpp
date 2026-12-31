@@ -15,8 +15,10 @@
 #include "gamez/zclass/cls_di.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/cls_world.h"
+#include "gamez/zclass/interp.h"
 #include "gamez/zclass/list.h"
 #include "gamez/zmath/zmth_matrix.h"
+#include "gamez/zmath/zmth_vector.h"
 #include "gamez/zreader/zreader.h"
 #include "gamez/zeffect/zeff_anim_init.h"
 #include "gamez/zmodel/gmod_cull.h"
@@ -27,6 +29,8 @@
 #include "mech3/mech_parts.h"
 #include "mech3/mech_reader.h"
 #include "mech3/player_view.h"
+#include "upgrades/clock/blend.h"
+#include "upgrades/clock/fixed_clock.h"
 #include "mech3/app_vehicle.h"
 #include "mech3/veh_basic.h"
 #include "mech3/veh_basic_object.h"
@@ -312,6 +316,32 @@ int32_t program_view_mode(bool* fixed) {
   if (auto* c = dynamic_cast<const CockpitCamera*>(g_view->mode)) *fixed = c->fixed != 0;
   return g_view->mode->id;
 }
+Mech* g_pointer_previewed = nullptr;
+
+// Ours (BT-50, docs/fixed-clock.md): the reticle drawn where the mouse has moved it since the last step.
+void program_aim_preview() {
+  Mech* m = program_view_mech();
+  const auto* pc = m ? dynamic_cast<const PlayerControls*>(m->controls) : nullptr;
+  if (!pc) return;
+  float px = 0.0f, py = 0.0f;
+  if (!pc->preview_pointer(&px, &py)) return;  // view 2: the reticle where the pointer will be
+  hud_preview_pointer(*m, px, py);
+  g_pointer_previewed = m;
+  const float* at = m->controls->look_position();
+  if (at && (at[0] != px || at[1] != py)) ++fclock::state().previewed;
+}
+
+void program_controls_view(int32_t v) {
+  if (Mech* m = program_view_mech(); m && m->controls) m->controls->set_view(v);
+}
+
+void program_aim_preview_end() {
+  if (Mech* m = g_pointer_previewed) {
+    g_pointer_previewed = nullptr;
+    if (m == program_view_mech()) hud_preview_end(*m);
+  }
+}
+
 const uint8_t* program_view_camera_zones() {
   const zcls::Node* c = g_view ? zn(g_view->camera) : nullptr;
   if (!c || !c->data || c->cls() != 1) return nullptr;

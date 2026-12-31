@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 
 #include "crt/msvc_math.h"
@@ -22,6 +23,7 @@
 #include "gamez/zmodel/gmod_fogcalc.h"
 #include "gamez/zmodel/gmod_light.h"
 #include "gamez/zrender/zrndr_flare.h"
+#include "gamez/zutil/zfix.h"
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
 
@@ -570,6 +572,37 @@ void draw_textured(const Polygon& p, bool receiver, bool strip, int32_t count, f
   } while (split);
 }
 
+// Ours, behind fixed (#859): a shape filed in a map cell is never tested against
+// a clip plane its cell is clear of. The original files a shape by where it is,
+// so it can reach at most an eighth of a cell outside; but between two steps we
+// draw a blended place (interp.h) without filing it again. A laser beam that has just got shorter is
+// filed by its new length and drawn partly at the old one, so it could reach
+// behind the camera with no near cut: those corners came out mirrored, with a
+// negative depth. A polygon with such a corner shows its planes can't be
+// trusted, so it is cut at the near plane and the screen's four edges (a strip
+// then drops its triangles that face away, as any strip that is cut does).
+// The planes go back afterwards: the model's other polygons may not need them.
+class NearCutScope {
+ public:
+  NearCutScope(ClipPlanes& clip, const float (*camera_space)[3], int32_t count)
+      : clip_(clip), saved_mask_(clip.mask) {
+    constexpr uint32_t kNearPlane = 0x10, kScreenEdges = 0xf;
+    if (!zfix::options().fixed || (clip.mask & kNearPlane)) return;
+    for (int32_t i = 0; i < count; ++i) {
+      if (camera_space[i][2] >= clip.near_z) continue;
+      clip.mask |= kNearPlane | kScreenEdges;
+      return;
+    }
+  }
+  ~NearCutScope() { clip_.mask = saved_mask_; }
+  NearCutScope(const NearCutScope&) = delete;
+  NearCutScope& operator=(const NearCutScope&) = delete;
+
+ private:
+  ClipPlanes& clip_;
+  uint32_t saved_mask_;
+};
+
 // n is the draw's local [ebp-0x24]: strips skip the backface test and pass the
 // previous polygon's normal on to the lighting.
 void draw_polygon(Model& m, Polygon& p, uint32_t needs, bool receiver, int32_t projected, bool cache,
@@ -583,6 +616,7 @@ void draw_polygon(Model& m, Polygon& p, uint32_t needs, bool receiver, int32_t p
   if (count == 0 || count > kPolyVerts) return;
   float(*cam)[3] = clip3d_buffers().cam;
   for (int32_t j = 0; j < count; ++j) copy3(cam[j], b.cam[p.vertex_indices[count - 1 - j]]);
+  const NearCutScope near_cut(s.clip, cam, count);
   const bool strip = (p.flags >> 10) & 1;
   if (!strip) {
     const float dist = backface(n);
@@ -934,7 +968,7 @@ void material_cycle(Material& mat) {
                                  : "Material Cycle Pointer is NULL: flag is (FALSE)");
     return;
   }
-  const uint32_t frame = zcls::frames().frame;
+  const uint32_t frame = zcls::draw_frame();  // ours (BT-47): the flips under the fixed clock
   if (c->frame == frame) return;
   const int32_t at = crt::msvc_ftol(c->index);
   mat.texture = c->textures[at % static_cast<int32_t>(c->texture_count)];
@@ -988,11 +1022,22 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
   l.normals = g_buf.poly_normal;
   const int32_t type = field<int32_t>(m, 0);
   if (type == 2) {
+    std::optional<zvid::CpuDrawDiagnosticScope> cpu_diag_scope;
     if (auto* renderer = zvid::render3d(); renderer &&
         renderer->geometry_mode() != cc::geometry::Mode::legacy) {
-      renderer->note_cpu_model_geometry();
+      const char* node_name = node->name();
+      const platform::CpuModelIdentity identity{
+          reinterpret_cast<std::uintptr_t>(node),
+          node->serial,
+          reinterpret_cast<std::uintptr_t>(&m),
+      };
+      const std::uint32_t name_id = renderer->note_cpu_model_geometry(
+          cc::geometry::CpuReason::point_model, node_name, identity);
       if (renderer->geometry_mode() == cc::geometry::Mode::gpu)
-        throw std::runtime_error("Strict GPU geometry: point model is not implemented");
+        throw std::runtime_error(
+            cc::geometry::strict_model_error(cc::geometry::CpuReason::point_model, node_name));
+      cpu_diag_scope.emplace(
+          platform::CpuDrawDiagnostic{cc::geometry::CpuReason::point_model, name_id});
     }
     draw_points(m);
     s.default_model = 0;
@@ -1011,11 +1056,42 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
   // draws the model's other polygons below, so the whole-model handoff is
   // skipped for it.
   const std::vector<uint8_t>* carved = draw_detail_walls_on_gpu(*node);
-  if (!carved && submit_geometry(*node)) {
+  platform::CpuDrawDiagnostic cpu_diag{};
+  if (!carved && submit_geometry(*node, &cpu_diag)) {
     s.clip.mask = mask;
     zvid::device_state().primitive = 6;
     return 0;
   }
+  if (carved) {
+    if (auto* renderer = zvid::render3d(); renderer &&
+        renderer->geometry_mode() != cc::geometry::Mode::legacy) {
+      const int32_t poly_count = field<int32_t>(m, 0x10);
+      bool has_remainder = false;
+      for (int32_t i = 0; i < poly_count; ++i) {
+        if (i >= static_cast<int32_t>(carved->size()) || !(*carved)[i]) {
+          has_remainder = true;
+          break;
+        }
+      }
+      if (has_remainder) {
+        const char* node_name = node->name();
+        const platform::CpuModelIdentity identity{
+            reinterpret_cast<std::uintptr_t>(node),
+            node->serial,
+            reinterpret_cast<std::uintptr_t>(&m),
+        };
+        const std::uint32_t name_id = renderer->note_cpu_model_geometry(
+            cc::geometry::CpuReason::carved_detail_remainder, node_name, identity);
+        if (renderer->geometry_mode() == cc::geometry::Mode::gpu)
+          throw std::runtime_error(cc::geometry::strict_model_error(
+              cc::geometry::CpuReason::carved_detail_remainder, node_name));
+        cpu_diag = {cc::geometry::CpuReason::carved_detail_remainder, name_id};
+      }
+    }
+  }
+  std::optional<zvid::CpuDrawDiagnosticScope> cpu_diag_scope;
+  if (cpu_diag.reason != cc::geometry::CpuReason::none)
+    cpu_diag_scope.emplace(cpu_diag);
   uint32_t needs = 0;  // uninitialised stack in the original when there are no polygons
   if (field<int32_t>(m, 0x10) > 0) {
     needs = model_needs(field<uint32_t>(m, 8), reinterpret_cast<const float*>(m.header + 0x48), field<float>(m, 0x54));
@@ -1059,6 +1135,15 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
       cache = true;
     }
   }
+  // Short-circuits on s.static_world_walk (false whenever temporal inputs are
+  // disabled) before any floating-point comparison (morphing/opacity).
+  const bool static_scenery = s.static_world_walk && node->temporal_static_scenery &&
+                              !zvid::draw_state().native_sky && type == 0 &&
+                              m.count(0x1c) == 0 && !(m.header[8] & 8U) &&
+                              m.count(0x20) == 0 &&
+                              field<float>(m, 0x28) == 0.f && field<float>(m, 0x2c) == 0.f &&
+                              s.overlay == 0 && s.second_pass == 0 && s.opacity == 1.0f &&
+                              !zcls::interp::photo_drawing();
   const int32_t polys = field<int32_t>(m, 0x10);
   struct ModelScope {
     platform::Render3D* renderer = nullptr;
@@ -1087,13 +1172,34 @@ int32_t draw_model(zcls::Node* node, uint32_t mask) {
       context.morphing = morphing(m);
       context.overlay = s.overlay != 0;
       context.second_pass = s.second_pass != 0;
+      context.static_scenery = static_scenery;
+      context.cpu_diagnostic = cpu_diag;
       const zvid::ProducerBindingScope producer_view(renderer);
       scope.renderer = renderer;
       renderer->begin_model_draw(context);
     }
   }
+  struct StaticDrawStateScope {
+    bool active;
+    bool previous;
+    explicit StaticDrawStateScope(bool value)
+        : active(value || zvid::draw_state().static_scenery),
+          previous(zvid::draw_state().static_scenery) {
+      if (active) zvid::draw_state().static_scenery = value;
+    }
+    ~StaticDrawStateScope() {
+      if (active) zvid::draw_state().static_scenery = previous;
+    }
+  } static_draw_scope(static_scenery);
   for (int32_t i = 0; i < polys; ++i) {
     if (carved && (*carved)[i]) continue;  // ours (#1003): drawn on the GPU path
+    const auto& polygon = m.polygons[i];
+    // Cycling/scrolling shading and priority-biased depth cannot use the
+    // rigid surface's camera-only motion. Scope each polygon independently.
+    const bool polygon_static = static_scenery && polygon.priority == 0 &&
+                                (!polygon.material ||
+                                 (!(polygon.material->flags & 4U) && !polygon.material->cycle));
+    StaticDrawStateScope polygon_scope(polygon_static);
     draw_polygon(m, m.polygons[i], needs, receiver, projected, cache, n);
   }
   zvid::device_state().primitive = 6;

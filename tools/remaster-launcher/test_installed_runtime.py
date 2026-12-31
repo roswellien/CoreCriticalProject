@@ -396,14 +396,14 @@ class InstalledPreparationTests(unittest.TestCase):
                 "third_party/stb/stb_image.h": "/* stb_image - v2.34 - public domain\n",
             }
             for relative, text in kit_files.items():
-                path = copy / "extern/re-setup-kit" / relative
+                path = copy / "extern/re-kit" / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text, encoding="utf-8")
 
             components = producer._vendored_components(copy)
             names = [name for name, _, _ in components]
             # Everything mw3.exe compiles in from the tree, the setup kit and its libraries included (#766).
-            self.assertEqual(names, ["pl_mpeg", "enet", "miniupnpc", "imgui", "rmlui", "re-setup-kit", "miniz",
+            self.assertEqual(names, ["pl_mpeg", "enet", "miniupnpc", "imgui", "rmlui", "re-kit", "miniz",
                                      "monocypher", "stb", "saira-condensed"])
             for name, _, files in components:
                 for path in files.values():
@@ -411,10 +411,10 @@ class InstalledPreparationTests(unittest.TestCase):
                         self.assertTrue(path.is_file())
             # miniz moved into the setup kit with the merge; the old copy must not be what gets staged.
             miniz = dict((name, files) for name, _, files in components)["miniz"]
-            self.assertIn("extern/re-setup-kit", miniz["LICENSE"].as_posix())
+            self.assertIn("extern/re-kit", miniz["LICENSE"].as_posix())
 
             # A different stb_truetype than the pinned one is refused.
-            header = copy / "extern/re-setup-kit/third_party/stb/stb_truetype.h"
+            header = copy / "extern/re-kit/third_party/stb/stb_truetype.h"
             header.write_text("// stb_truetype.h - v1.29 - public domain\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Unexpected vendored static component version"):
                 producer._vendored_components(copy)
@@ -431,7 +431,9 @@ class InstalledPreparationTests(unittest.TestCase):
             ("prepared-mechs", (1,)), ("mesh-payload", (1, 2, 3, 4, 5, 6, 7)),
             ("normal-map", (1, 2, 3)), ("surface-materials", (1,)),
             ("mech-headlights", (2,)), ("environment-resources", (1,)), ("c1-height-stream", (1,)), ("hd-movie", (1,)),
-            ("mech-normal-maps", (1,)), ("missile-exhaust", (1,)), ("ui-artwork", (1,)),
+            ("mech-normal-maps", (1,)), ("missile-exhaust", (1,)),
+            ("performance-monitor", (1,)), ("night-visibility", (1,)),
+            ("daytime-lighting", (1,)), ("ui-artwork", (1,)),
         ))
 
     def test_headlight_capability_requires_all_three_markers(self):
@@ -527,6 +529,37 @@ class InstalledPreparationTests(unittest.TestCase):
             renderer.write_text(renderer.read_text(encoding="utf-8")
                                 + "config.missile_exhaust = true;\n", encoding="utf-8")
             self.assertIn(("missile-exhaust", (1,)), producer._source_capabilities(capable_source))
+            # The performance monitor also needs the drawing step in the renderer (#1262).
+            main_source.write_text(main_source.read_text(encoding="utf-8")
+                                   + "--cc-performance-monitor\na.cc_assets.performance_monitor =\n",
+                                   encoding="utf-8")
+            renderer.write_text(renderer.read_text(encoding="utf-8")
+                                + "config.performance_monitor = true;\n", encoding="utf-8")
+            self.assertNotIn(("performance-monitor", (1,)), producer._source_capabilities(capable_source))
+            scene = core_critical / "renderer/vk_scene.hpp"
+            scene.write_text(scene.read_text(encoding="utf-8")
+                             + "draw_performance_monitor(swap_target);\n", encoding="utf-8")
+            self.assertIn(("performance-monitor", (1,)), producer._source_capabilities(capable_source))
+            # Night Visibility likewise needs the option, the renderer copy and the pass (#1283).
+            main_source.write_text(main_source.read_text(encoding="utf-8")
+                                   + "--cc-night-visibility\na.cc_assets.night_visibility =\n",
+                                   encoding="utf-8")
+            renderer.write_text(renderer.read_text(encoding="utf-8")
+                                + "config.night_visibility_gain = 1;\n", encoding="utf-8")
+            self.assertNotIn(("night-visibility", (1,)), producer._source_capabilities(capable_source))
+            scene.write_text(scene.read_text(encoding="utf-8")
+                             + "apply_night_visibility();\n", encoding="utf-8")
+            self.assertIn(("night-visibility", (1,)), producer._source_capabilities(capable_source))
+            # Daytime Lighting needs the option, the renderer copy and its use (#1287).
+            main_source.write_text(main_source.read_text(encoding="utf-8")
+                                   + "--cc-daytime-lighting\na.cc_assets.daytime_lighting =\n",
+                                   encoding="utf-8")
+            renderer.write_text(renderer.read_text(encoding="utf-8")
+                                + "config.daytime_lighting = 1;\n", encoding="utf-8")
+            self.assertNotIn(("daytime-lighting", (1,)), producer._source_capabilities(capable_source))
+            renderer.write_text(renderer.read_text(encoding="utf-8")
+                                + "bridge_config_.daytime_lighting\n", encoding="utf-8")
+            self.assertIn(("daytime-lighting", (1,)), producer._source_capabilities(capable_source))
 
     def test_ui_artwork_capability_requires_every_hud_and_menu_link(self):
         import stage_mw3_re_runtime as producer

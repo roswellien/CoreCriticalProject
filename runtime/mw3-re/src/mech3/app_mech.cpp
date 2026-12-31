@@ -13,6 +13,7 @@
 #include "mech3/app_vehicle.h"
 #include "mech3/chat_panel.h"
 #include "mech3/cheats.h"
+#include "mech3/dedicated_drive.h"
 #include "mech3/app_turret.h"
 #include "mech3/turret.h"
 #include "platform/render3d.h"
@@ -1082,6 +1083,8 @@ void wire_net(bool on) {
   const auto net_update = [](Mech& m, float dt) {
     // Ours (#287): an arena bot's tick would spend the host's state send.
     if (m.arena_bot) return;
+    // Ours (#1151): a dedicated round sends its own messages, not these.
+    if (!m.remote && dedicated_drive_is_running()) return dedicated_drive_after_step(m);
     if (!m.remote) return net_mech_tick(m);
     auto& n = *static_cast<NetMech*>(&m);
     net_calls().reckon ? net_calls().reckon(n, dt) : net_reckon(n, dt);
@@ -1115,6 +1118,7 @@ void wire_net(bool on) {
     return o && entity_is_mech(o) ? static_cast<Mech*>(o) : nullptr;
   };
   collide_calls().net_shove = [](Mech&, Mech& other, float damage, float vx, float vz) {
+    if (dedicated_drive_is_running()) return;  // ours (#1151): the server's mechs collide
     net_send_shove(other, damage, vx, vz);
   };
   nc.pilot_mech = [] { return world().mission_player; };
@@ -1302,6 +1306,10 @@ void* program_mech_part(void* mech, int32_t id) {
 }
 void program_part_set_internal(void* part, float v, int32_t section) {
   if (part) static_cast<MechPart*>(part)->set_internal(v, section);
+}
+bool program_is_hurt_by_server_only() {
+  const Mech* mech = launched_mech();
+  return mech != nullptr && mech->is_hurt_by_server_only;
 }
 int32_t program_net_mech_count() { return static_cast<int32_t>(net_game().mechs.size()); }
 bool program_pilot_fire_probe(int32_t* trigger, float* reload_sum) {
@@ -2077,6 +2085,26 @@ void mech_free_in_play(void* mech) {
   ai::entities_forget(g_w.handle_of(g_w.engine, mech));
   mech_free(mech);
 }
+void mech_stop_effects(Mech& mech) {
+  const FreeCalls& calls = free_calls();
+  const auto forget = [&](Handle& effect) {
+    if (!effect) return;
+    // The end callback is cleared first: a stopped effect can stay held, and a later
+    // stop (the mission's end) would call back into the freed part.
+    zeff::anim_set_callback(static_cast<zeff::AnimDef*>(effect), nullptr, nullptr);
+    if (calls.stop_effect) calls.stop_effect(effect);
+    effect = nullptr;
+  };
+  for (MechPart* part : mech.parts) {
+    if (!part) continue;
+    forget(part->debris_effect);
+    forget(part->trail_effect);
+  }
+  if (mech.torso) {
+    forget(mech.torso->death_effect);
+    forget(mech.torso->death_effect2);
+  }
+}
 void mech_kill(void* mech, void* killer) {
   auto* m = static_cast<Mech*>(mech);
   if (killer) m->attacker = killer;
@@ -2135,6 +2163,12 @@ bool describe_mech(const void* mech, LaunchedMech* out) {
   s.debris_in_world = !m->x6d0.empty();
   for (Handle d : m->x6d0)
     if (!(zn(d)->parent_count() > 0 && zn(d)->parents[0] == world_hooks().world)) s.debris_in_world = false;
+  for (int i = 0; i < 2; ++i)
+    if (const Leg* l = m->legs[i]) s.thigh_len[i] = l->thigh_len, s.calf_len[i] = l->calf_len, s.hip_x[i] = l->hip_x;
+  if (const auto* wm = static_cast<const WeaponManager*>(m->ammo))
+    for (uint32_t i = 0; i < wm->count; ++i)
+      if (const Weapon* w = wm->weapons[i]; w && w->firepoint && w->firepoint->name)
+        s.firepoints.push_back({w->firepoint->name, {w->firepoint->position[0], w->firepoint->position[1], w->firepoint->position[2]}});
   s.sinks = m->heat_sinks.count;
   s.height = m->height;
   s.max_speed = m->max_speed;

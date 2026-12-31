@@ -452,7 +452,7 @@ void shader_layout(const std::uint32_t *words, std::size_t count, unsigned membe
     at += length;
   }
   require(block != 0, "POM production shader has no SunLighting block");
-  std::array<unsigned, 37> offsets;
+  std::array<unsigned, 38> offsets;
   offsets.fill(UINT32_MAX);
   for (std::size_t at = 5; at < count;) {
     const auto length = words[at] >> 16, opcode = words[at] & 65535;
@@ -475,14 +475,16 @@ void uniform_layout_and_rgba16_roundtrip() {
       offsetof(mw34::sun::Uniform, pom_atlas) == 1024 &&
       offsetof(mw34::sun::Uniform, pom_policy) == 1040 &&
       offsetof(mw34::sun::Uniform, hemisphere) == 1056 &&
-      offsetof(mw34::sun::Uniform, skin) == 1072,
+      offsetof(mw34::sun::Uniform, skin) == 1072 &&
+      offsetof(mw34::sun::Uniform, wet) == 1088,
       "POM host uniform layout changed");
-  for (const auto module : {std::pair{effect_scene_frag_spv, std::size(effect_scene_frag_spv)},
-      std::pair{sun_model_vert_spv, std::size(sun_model_vert_spv)},
+  for (const auto module : {std::pair{sun_model_vert_spv, std::size(sun_model_vert_spv)},
       std::pair{sun_world_vert_spv, std::size(sun_world_vert_spv)},
       std::pair{sun_tl_vert_spv, std::size(sun_tl_vert_spv)}})
     shader_layout(module.first, module.second);
-  // Only native geometry appends skin; the other modules retain the shared prefix.
+  // Vertex modules retain the shared prefix; native geometry appends skin,
+  // while the fragment shader also appends the world-rain wet parameters.
+  shader_layout(effect_scene_frag_spv, std::size(effect_scene_frag_spv), 38);
   shader_layout(native_geometry_vert_spv, std::size(native_geometry_vert_spv), 37);
   for (unsigned value = 0; value <= 65535; ++value) {
     const double input = double(value) / 65535;
@@ -998,6 +1000,55 @@ void height_staging_allocation_fallback(vk::Renderer &renderer) {
   renderer.set_preload_fault({});
   std::printf("pom_streamed_height_staging_allocation_fallback pass\n");
 }
+// #1214: a full card ended the game when a required (not streamed) height image,
+// or the buffer that uploads it, didn't fit. The surface is now drawn without
+// parallax, and gets it back once there is room again.
+void required_height_waits_for_video_memory(vk::Renderer &renderer) {
+  auto with_height = fixture(Route::tl, Height::ramp_u, .08f, .1f, .7);
+  require(!with_height.scene.draws[0].height_binding->streamed_image,
+          "POM memory fixture is not a required height image");
+  auto without_height = with_height.scene;
+  without_height.draws[0].height_binding.reset();
+  renderer.render(without_height);
+  const auto uploads = renderer.height_uploads;
+  const auto drawn_without_parallax = [&](const vk::Scene &scene) {
+    return scene.pom_rgba8 == without_height.pom_rgba8 &&
+           scene.pom_depth32 == without_height.pom_depth32 && renderer.height_uploads == uploads;
+  };
+  // Whatever didn't fit waits 30 render() calls before it is tried again.
+  const auto stays_without_parallax_while_waiting = [&] {
+    for (int call = 0; call < 29; ++call) {
+      auto waiting = with_height.scene;
+      renderer.render(waiting);
+      require(drawn_without_parallax(waiting), "POM height was tried again too early");
+    }
+  };
+
+  vk::PreloadFaultInjection fault{};
+  fault.fail_next_height_staging_allocations = 1;
+  renderer.set_preload_fault(fault);
+  auto no_upload_buffer = with_height.scene;
+  renderer.render(no_upload_buffer);
+  require(drawn_without_parallax(no_upload_buffer),
+          "POM required height was not left out when its upload buffer didn't fit");
+  stays_without_parallax_while_waiting();
+
+  fault = {};
+  fault.fail_next_height_image_allocations = 1;
+  renderer.set_preload_fault(fault);
+  auto no_image = with_height.scene;
+  renderer.render(no_image);
+  require(drawn_without_parallax(no_image),
+          "POM required height was not left out when its image didn't fit");
+  renderer.set_preload_fault({});
+  stays_without_parallax_while_waiting();
+  auto returned = with_height.scene;
+  renderer.render(returned);
+  require(renderer.height_uploads == uploads + 1 &&
+              returned.pom_rgba8 != without_height.pom_rgba8,
+          "POM did not return once the height image fit again");
+  std::printf("pom_required_height_waits_for_video_memory pass\n");
+}
 void height_replacement_and_queued_retirement(vk::Renderer &renderer) {
   auto old = fixture(Route::tl, Height::constant, .04f, 0, .3);
   auto replacement = fixture(Route::tl, Height::ramp_u, .04f, 0, .3);
@@ -1288,6 +1339,7 @@ void check_parallax(SDL_Window *window, sdlfe::RendererBackend backend) {
     immutable_height_reuse_across_admission_stamps(renderer);
     height_replacement_and_queued_retirement(renderer);
     height_staging_allocation_fallback(renderer);
+    required_height_waits_for_video_memory(renderer);
     parallax_stand_in_while_texture_waits(renderer);
     require(mech_off.max_texture_dimension(native) >= 32 &&
                 ground_off.max_texture_dimension(native) >= 32,

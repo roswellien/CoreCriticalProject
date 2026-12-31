@@ -125,6 +125,13 @@ struct CoreCriticalAssets {
   // Ours (#895): rocket flames, nozzle lights and shaded trails; on unless a
   // launcher passes --cc-missile-exhaust 0.
   bool missile_exhaust_explicit = false, missile_exhaust = true;
+  // Ours (#1283): brightens the 3D world for players who struggle with dark
+  // scenes: "off", "low", "medium" or "high" (--cc-night-visibility).
+  std::string night_visibility = "off";
+  // Ours (#1287): lights every outdoor campaign and Training mission as daytime
+  // and raises interiors to near daylight (--cc-daytime-lighting 1). Needs
+  // dynamic lighting; visual only.
+  bool daytime_lighting = false;
   // Ours (#1049): opt-in catalog for enhanced explosions (--cc-enhanced-explosions);
   // nonempty is the sole opt-in, independent of dynamic lighting.
   std::string enhanced_explosions_catalog;
@@ -141,6 +148,9 @@ struct CoreCriticalAssets {
   bool canopy_drops = false;
   bool effect_lights = false, fixture_lights = false, mech_headlights = false;
   std::string effect_light_catalog, stock_headlights, headlight_bindings;
+  // Ours (#1262): the frame rate panel over the presented picture, off unless a
+  // launcher passes --cc-performance-monitor 1.
+  bool performance_monitor_explicit = false, performance_monitor = false;
   bool vsync_explicit = false, vsync = true;
   // vsync and vsync_explicit are intentionally excluded from empty() because plain SDL
   // supports vertical synchronization without requiring a Core Critical Vulkan backend.
@@ -153,6 +163,7 @@ struct CoreCriticalAssets {
            hemisphere_sky_gain == 1.f && hemisphere_ground_gain == 1.f &&
            !sun_shadows_explicit && !dynamic_lighting_explicit && !water_detail_explicit &&
            !cloud_detail_explicit && !missile_exhaust_explicit && !world_rain_explicit &&
+           !performance_monitor_explicit && night_visibility == "off" && !daytime_lighting &&
            enhanced_explosions_catalog.empty() && blast_sheets.empty() && !effect_lights && !fixture_lights &&
            !mech_headlights && effect_light_catalog.empty() &&
            stock_headlights.empty() && headlight_bindings.empty() &&
@@ -268,6 +279,11 @@ class SdlRender3D : public FrameRenderer {
   std::function<void(SDL_GPUCommandBuffer*, SDL_GPUTexture*, Uint32, Uint32)> overlay;
   // Ours: run first in present(), before the frame is put on the window (the in-game setup menu's frame()).
   std::function<void()> before_present;
+  // FIX (A), BT-53: the graphics device lost (docs/fixes.md); nothing is drawn after it. Called once, with the reason.
+  std::function<void(const std::string& reason)> on_gpu_lost;
+  bool gpu_lost() const { return lost_; }
+  // The device probe's fence query (SDL_QueryGPUFence); the test's seam.
+  bool (*query_fence)(SDL_GPUDevice*, SDL_GPUFence*) = SDL_QueryGPUFence;
   // Ours: a picture over the whole window, one to one, blended by its straight alpha (the in-game setup menu,
   // rekit/sdl/game_menu.h). Kept until clear_layer(); uploaded again only when `serial` changes. In a capture too.
   void set_layer(const void* rgba, int width, int height, int pitch, uint64_t serial);
@@ -293,6 +309,11 @@ class SdlRender3D : public FrameRenderer {
   void ensure_depth(uint32_t w, uint32_t h);
   void ensure_buffer(uint32_t bytes);
   bool ensure_frame();
+  bool alive();                     // false once the device is lost (BT-53)
+  void lose(const char* seen);
+  void submit(SDL_GPUCommandBuffer* cmd);  // SDL_SubmitGPUCommandBuffer, a failure checked against alive()
+  SDL_GPUFence* alive_fence_ = nullptr;   // signalled once at the start; a lost device's reads otherwise
+  bool lost_ = false;
 
   // The main attachment guard clears this borrow before destroying its source.
   EditorUiSource* editor_source_ = nullptr;

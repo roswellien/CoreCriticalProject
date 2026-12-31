@@ -4,7 +4,7 @@ void flush() override {
     if (producer_failed_) return;
     if (scene_.order.empty()) {
         if (!scene_.draws.empty() || !scene_.clears.empty() ||
-            !scene_.vertices.empty())
+            !scene_.vertices.empty() || !scene_.screen_2d_records.empty())
           throw std::runtime_error(
               "Command-empty producer Scene retains draw or clear work");
         // A wholly clipped producer may bind resources without emitting a
@@ -22,6 +22,12 @@ void flush() override {
         static_cast<std::uint32_t>(scene_.draws.size()));
     if (!local_active_)
       local_lights_attach(scene_);
+    // Ours (#1148): attach a pending GPU canopy update once to one immutable
+    // world scene packet so it dispatches exactly once for its intended step.
+    if (pending_canopy_update_.active && !scene_.hud && !scene_.frontend_canvas) {
+      scene_.canopy_update = pending_canopy_update_;
+      pending_canopy_update_ = {};
+    }
     CpuInterval interval(cpu_profile_ ? &render_ticks_ : nullptr);
     if (cpu_profile_)
         ++render_calls_;
@@ -278,7 +284,7 @@ private:
       std::lock_guard<std::mutex> lock(recycle_mutex_);
       if (!recycled_scenes_.empty()) {
         if (!scene_.draws.empty() || !scene_.clears.empty() ||
-            !scene_.vertices.empty())
+            !scene_.vertices.empty() || !scene_.screen_2d_records.empty())
           throw std::runtime_error(
               "Command-empty producer Scene retains draw or clear work");
         // Adopt capacity, not the recycled packet's reset view. A clipped
@@ -286,6 +292,7 @@ private:
         auto &recycled = recycled_scenes_.back();
         scene_.textures.clear();
         scene_.vertices.swap(recycled.vertices);
+        scene_.screen_2d_records.swap(recycled.screen_2d_records);
         scene_.draws.swap(recycled.draws);
         scene_.textures.swap(recycled.textures);
         scene_.order.swap(recycled.order);
@@ -299,13 +306,13 @@ private:
   // Vector terms count CAPACITY, not size: a recycled Scene keeps its grown capacity, which is
   // real retained memory but can outlast the packet that grew it.
   struct PacketByteTerms {
-    std::size_t scene{}, vertices{}, color_depth{}, draws{}, order{}, textures{}, texture_pixels{},
-        emissions{}, geometry{}, lit_normals{}, raw_fog{}, height_metadata{}, clears{},
-        height_packet{};
+    std::size_t scene{}, vertices{}, screen_2d{}, color_depth{}, draws{}, order{}, textures{},
+        texture_pixels{}, emissions{}, geometry{}, lit_normals{}, raw_fog{}, height_metadata{},
+        clears{}, height_packet{};
     std::size_t total() const {
-      return scene + vertices + color_depth + draws + order + textures + texture_pixels +
-             emissions + geometry + lit_normals + raw_fog + height_metadata + clears +
-             height_packet;
+      return scene + vertices + screen_2d + color_depth + draws + order + textures +
+             texture_pixels + emissions + geometry + lit_normals + raw_fog + height_metadata +
+             clears + height_packet;
     }
   };
 static PacketByteTerms packet_byte_terms(const vk::Scene &scene) {
@@ -313,12 +320,13 @@ static PacketByteTerms packet_byte_terms(const vk::Scene &scene) {
   // sizeof(scene) includes the owned fixed local-light Uniform.
   terms.scene = sizeof(scene);
   terms.vertices = scene.vertices.capacity();
+  terms.screen_2d = scene.screen_2d_records.capacity() * sizeof(cc::geometry::Screen2DRecord);
   terms.color_depth = (scene.color.capacity() + scene.depth.capacity()) * sizeof(uint16_t);
   terms.draws = scene.draws.capacity() * sizeof(vk::Draw);
   terms.order = scene.order.capacity() * sizeof(vk::Command);
   terms.textures = scene.textures.capacity() * sizeof(vk::TextureRef);
-  std::size_t running = terms.scene + terms.vertices + terms.color_depth + terms.draws +
-                        terms.order + terms.textures;
+  std::size_t running = terms.scene + terms.vertices + terms.screen_2d + terms.color_depth +
+                        terms.draws + terms.order + terms.textures;
   const auto emission_bytes = scene.emissions.allocated_bytes();
   if (emission_bytes > std::numeric_limits<std::size_t>::max() - running)
     throw std::runtime_error("Emission packet byte count overflow");
@@ -372,9 +380,9 @@ static PacketByteTerms packet_byte_terms(const vk::Scene &scene) {
 static std::size_t checked_packet_total(const PacketByteTerms &terms) {
   std::size_t total = 0;
   for (const std::size_t term :
-       {terms.scene, terms.vertices, terms.color_depth, terms.draws, terms.order, terms.textures,
-        terms.texture_pixels, terms.emissions, terms.geometry, terms.lit_normals, terms.raw_fog,
-        terms.height_metadata, terms.clears, terms.height_packet}) {
+       {terms.scene, terms.vertices, terms.screen_2d, terms.color_depth, terms.draws, terms.order,
+        terms.textures, terms.texture_pixels, terms.emissions, terms.geometry, terms.lit_normals,
+        terms.raw_fog, terms.height_metadata, terms.clears, terms.height_packet}) {
     if (term > std::numeric_limits<std::size_t>::max() - total)
       throw std::runtime_error("Packet byte count overflow");
     total += term;
@@ -396,6 +404,18 @@ static std::uint64_t packet_height_bytes(const vk::Scene &scene) {
 // would carry the largest earlier frames into every later packet (packet_bytes charges capacity).
 // Callers hold recycle_mutex_.
 static constexpr std::size_t recycled_scene_limit = 8;
+// A world scene can start with the short list left by a HUD scene. Growing it by
+// steps moved every draw several times a frame, so grow straight to the size the
+// largest scene needed.
+void add_draw(vk::Draw &&draw) {
+  constexpr std::size_t largest_small_scene = 64; // HUD scenes stay below this.
+  auto &draws = scene_.draws;
+  if (draws.size() == draws.capacity() && draws.size() >= largest_small_scene &&
+      most_scene_draws_ > draws.size())
+    draws.reserve(most_scene_draws_);
+  draws.push_back(std::move(draw));
+  most_scene_draws_ = std::max(most_scene_draws_, draws.size());
+}
 void store_recycled_scene(vk::Scene &&scene) {
   if (recycled_scenes_.size() < recycled_scene_limit)
     recycled_scenes_.push_back(std::move(scene));
@@ -411,6 +431,7 @@ void release_recycled_scenes() {
   std::lock_guard<std::mutex> lock(recycle_mutex_);
   recycled_scenes_.clear();
   recycled_scenes_.shrink_to_fit();
+  most_scene_draws_ = 0;
 }
 static void recycle_scene(vk::Scene &scene) {
     // Reuse hot submission storage, like the SDL renderer. Reset every
@@ -418,6 +439,8 @@ static void recycle_scene(vk::Scene &scene) {
     vk::Scene next{};
     next.vertices.swap(scene.vertices);
     next.vertices.clear();
+    next.screen_2d_records.swap(scene.screen_2d_records);
+    next.screen_2d_records.clear();
     next.draws.swap(scene.draws);
     next.draws.clear();
     next.textures.swap(scene.textures);

@@ -28,7 +28,7 @@ pulled, and the next pull conflicts on everything again.
 
 ## Setup
 
-- Upstream's setup kit is a submodule at `extern/re-setup-kit`. Run `git submodule update --init` once per clone;
+- Upstream's setup kit is a submodule at `extern/re-kit`. Run `git submodule update --init` once per clone;
   each pull may move it.
 - The runtime needs a static FreeType 2.14.3 (RmlUi draws the game's find screen with it).
   `tools/windows/build_deps_ttf.cmd` builds it into `deps\ttf`; pass that folder as `Freetype_ROOT`.

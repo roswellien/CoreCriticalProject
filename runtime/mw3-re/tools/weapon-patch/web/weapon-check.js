@@ -471,9 +471,51 @@
 
   function own(obj, key) { return Object.prototype.hasOwnProperty.call(obj, key); }
 
-  function checkBlock(who, ctx, where, block, out, names, above) {  // above: the blocks holding it, as [table, block]
+  function plainValues(values) {  // a field's values as a modder wrote them: sparkpuffs, or 0.1, 0.2
+    return values.value.map(function (x) { return x.kind === 'list' ? '[' + plainValues(x) + ']' : String(x.value); })
+      .join(', ');
+  }
+
+  // A field a block above reads (with the reader's find), here but not the first one there: which one the game uses
+  // instead, and how to get this one. False when no block above reads a field of this name.
+  function unreadCopy(who, where, key, values, above, out) {
+    var name = key.value, owner = null, i;
+    for (i = above.length - 1; i >= 0 && !owner; i--) if (own(above[i][0], name)) owner = above[i];
+    if (!owner) return false;
+    var table = owner[0], block = owner[1], ctx = owner[2], found = gameFind(block, name);
+    var label = ctx === 'top' ? 'the file' : ctx === 'weapon' ? who : ctx;
+    var holder = null, pairs = directPairs(block);
+    for (i = 0; i < pairs.length && !holder; i++) {
+      var h = gameFind(pairs[i][1], name);
+      if (h && h[0] === found[0]) holder = pairs[i][0];
+    }
+    var place, scope;
+    if (!holder) { place = 'the one at ' + label + '\'s own level (line ' + found[0].line + ')'; scope = ''; }
+    else if (ctx === 'IMPACT' && !own(table, holder.value)) {
+      place = 'the one in "' + holder.value + '" (line ' + found[0].line + ')';
+      scope = ', not just on "' + holder.value + '" ground';
+    } else {
+      place = 'the one inside ' + holder.value + ' (line ' + found[0].line + ')';
+      scope = ', not just in ' + holder.value;
+    }
+    var use = found[1] !== null ? plainValues(found[1]) : '', mine = plainValues(values);
+    var plays = (table[name].v || [])[0] === 'anim' ? 'plays' : 'uses', then;
+    if (use === mine) then = '; it says the same, so nothing is lost.';
+    else {
+      then = ', so the game ' + plays + ' ' + use + ', not ' + mine + '. To get ' + mine + ', change the ' + name +
+        ' at line ' + found[0].line + ' to it, or put one ' + name + ' at ' + label + '\'s own level, above ' +
+        (ctx === 'IMPACT' ? 'the ground-type blocks' : 'the blocks in it') + ', and remove the others.';
+    }
+    problem(out, 'F6', 'weapons.json', key.line, who,  // rule:F6
+      where + ': the game reads only the first ' + name + ' in ' + label + ', ' + place + ', and uses it ' +
+      (ctx === 'IMPACT' ? 'for every hit, on anything' : 'for all of it') + scope + '. This one is never read' + then,
+      use === mine ? 'note' : 'error');
+    return true;
+  }
+
+  function checkBlock(who, ctx, where, block, out, names, above) {  // above: the blocks holding it, as [table, block, ctx]
     above = above || [];
-    var table = FIELDS.contexts[ctx], inside = above.concat([[table, block]]);
+    var table = FIELDS.contexts[ctx], inside = above.concat([[table, block, ctx]]);
     var pairs = directPairs(block), direct = new Set(), here = new Set();
     pairs.forEach(function (kv) { direct.add(kv[0]); here.add(kv[0].value); });
     pairs.forEach(function (kv) {
@@ -493,6 +535,7 @@
         var right = own(FIELDS.misnamed, ctx) && own(FIELDS.misnamed[ctx], name) ? FIELDS.misnamed[ctx][name] : null;
         if (right && values.value.every(function (x) { return x.kind === 'num' && parseFloat(x.value) === 0; })) return;
         if (above.some(function (tb) { return own(tb[0], name) && gameFind(tb[1], name)[0] === key; })) return;
+        if (unreadCopy(who, where, key, values, above, out)) return;
         if (name.indexOf('off') !== 0 && (ctx !== 'top' || who !== null)) {
           problem(out, 'F3', 'weapons.json', key.line, who,  // rule:F3
             where + ': the game never reads a field called ' + name + ' here, so it does nothing.' +
@@ -537,11 +580,15 @@
       var inner = soil ? 'effect' : own(table, outer[0].value) ? table[outer[0].value].block : undefined;
       var mine = inner !== undefined && own(FIELDS.contexts[inner], name);
       var blockName = soil ? '"' + outer[0].value + '"' : outer[0].value;
-      problem(out, 'F5', 'weapons.json', found[0].line, who,  // rule:F5
+      var text = soil ?  // a ground type's block: the first one anywhere in IMPACT is the weapon's
+        where + ' has no ' + name + ' of its own, so the game uses the ' + name + ' in ' + blockName + ' (line ' +
+        found[0].line + '), the first one in ' + ctx + ', for every hit, on anything, not just on ' + blockName +
+        ' ground.' :
         where + ' has no ' + name + ' of its own, so the game takes the ' + name + ' inside ' + blockName + ' (line ' +
         found[0].line + ') as its own' +
         (mine ? ', as well as ' + blockName + '\'s. Give it its own ' + name + ', above ' + blockName + '.' :
-          ': it counts everywhere, not only in ' + blockName + '.'),
+          ': it counts everywhere, not only in ' + blockName + '.');
+      problem(out, 'F5', 'weapons.json', found[0].line, who, text,  // rule:F5
         mine ? 'error' : 'note');
     });
     if (ctx === 'effect') {
@@ -948,6 +995,36 @@
   ];
   var FILE_KEYS = { 'weapons.json': 'weapons', 'weapon-rows.txt': 'rows', 'sounds.zrd.json': 'sounds', 'soils.zrd.json': 'soils' };
 
+  // What in the given files is already changed from the game's (stock-diff.js, when it is on the page):
+  // weapons.json's weapons, sounds.zrd.json and soils.zrd.json as files, and Mech3Msg.dll.
+  function stockGroups(state) {
+    var sd = root.StockDiff, out = [];
+    if (!sd) return out;
+    if (state.weapons !== null) {
+      var tree = null;
+      try { tree = sd.fromJson(state.weapons); } catch (e) { tree = null; }
+      if (tree) {
+        var w = sd.entries('weapons', tree), f = sd.zrdFile('weapons.zrd.json', tree);
+        if (f.state === 'stock') out.push({ head: 'weapons.json is as in ' + sd.baseText(f.version) + ': no weapon has been changed yet.', items: [] });
+        else {
+          out.push({ head: 'weapons.json: ' + w.same.length + ' of the game\'s weapons as they were.', items: [] });
+          out = out.concat(sd.entryGroups('weapons', w));
+        }
+      }
+    }
+    [['sounds', 'sounds.zrd.json'], ['soils', 'soils.zrd.json']].forEach(function (k) {
+      if (state[k[0]] === null) return;
+      var r = sd.zrdFile(k[1], state[k[0]]);
+      out.push({ head: k[1] + (r.state === 'stock' ? ' is as in ' + sd.baseText(r.version) + '.' : r.state === 'changed' ?
+        ' is changed from the game\'s.' : ' couldn\'t be read to compare.'), items: [] });
+    });
+    if (state.dll !== null) {
+      var v = sd.dll(state.dll);
+      out.push({ head: 'Mech3Msg.dll is ' + (v ? 'the ' + v + ' game\'s own.' : 'not the 1.0 or 1.2 game\'s own (changed, or another language\'s).'), items: [] });
+    }
+    return out;
+  }
+
   function slotFor(name) {  // a dropped file's slot, by its name
     var n = name.toLowerCase(), key = /\.dll$/.test(n) ? 'dll' : /\.txt$/.test(n) ? 'rows' :
       /^sounds.*\.json$/.test(n) ? 'sounds' : /^soils.*\.json$/.test(n) ? 'soils' : /\.json$/.test(n) ? 'weapons' : null;
@@ -1111,6 +1188,8 @@
       sum.appendChild(el('strong', 'display', errors ? errors + ' ' + plural(errors, 'problem', 'problems') : 'No problems found'));
       if (parts.length) sum.appendChild(el('span', '', parts.join(' · ')));
       results.appendChild(sum);
+      var already = stockGroups(state);
+      if (already.length) results.appendChild(root.StockDiff.panel(already));
 
       var early = ps.filter(function (p) { return p.code === 'S3'; })[0];
       if (early) {

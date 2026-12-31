@@ -1,11 +1,13 @@
 #include "gamez/zmodel/gmod_geometry.h"
 
 #include "gamez/zclass/cls_node.h"
+#include "gamez/zclass/interp.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_const.h"
 #include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zmodel/gmod_fog.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "platform/float_state.hpp"
 #include "platform/render3d.h"
 
 #include <algorithm>
@@ -19,63 +21,111 @@
 
 namespace zmod {
 namespace {
-class PreserveFloat {
-  public:
-    PreserveFloat() {
-        if (std::fegetenv(&saved_) != 0)
-            throw std::runtime_error("Cannot preserve geometry FP state");
-    }
-    ~PreserveFloat() { std::fesetenv(&saved_); }
+using PreserveFloat = ::platform::FloatStateScope;
 
-  private:
-    std::fenv_t saved_;
-};
-
-bool raw_model_header_supported(const Model &model,
-                                const RigidGeometryEligibility &eligibility) noexcept {
+cc::geometry::CpuReason classify_raw_model_header(
+    const Model &model, const RigidGeometryEligibility &eligibility) noexcept {
     // Light-bearing/morph/facade producers still have independent effect contracts.
-    if (model.count(0) != 0 || model.count(0x1c) || model.count(0x20) || !model.count(0x10) ||
-        !model.vertices || !model.polygons || eligibility.overlay || eligibility.second_pass ||
-        eligibility.opacity != 1.f)
-        return false;
+    const std::uint32_t type = model.count(0);
+    if (type != 0) {
+        if (type == 1)
+            return cc::geometry::CpuReason::billboard_model;
+        if (type == 2)
+            return cc::geometry::CpuReason::point_model;
+        return cc::geometry::CpuReason::other_model_type;
+    }
+    if (model.count(0x1c) != 0)
+        return cc::geometry::CpuReason::morph_model;
+    if (model.count(0x20) != 0)
+        return cc::geometry::CpuReason::model_lights;
+    if (!model.count(0x10) || !model.vertices || !model.polygons)
+        return cc::geometry::CpuReason::missing_geometry;
+    if (eligibility.overlay)
+        return cc::geometry::CpuReason::overlay_model;
+    if (eligibility.second_pass)
+        return cc::geometry::CpuReason::second_pass_model;
+    if (eligibility.opacity != 1.f)
+        return cc::geometry::CpuReason::model_opacity;
     float scroll_u{}, scroll_v{};
     std::memcpy(&scroll_u, model.header + 0x28, 4);
     std::memcpy(&scroll_v, model.header + 0x2c, 4);
-    return scroll_u == 0 && scroll_v == 0;
+    if (!(scroll_u == 0 && scroll_v == 0))
+        return cc::geometry::CpuReason::uv_scroll;
+    return cc::geometry::CpuReason::none;
+}
+
+bool raw_model_header_supported(const Model &model,
+                                const RigidGeometryEligibility &eligibility) noexcept {
+    return classify_raw_model_header(model, eligibility) == cc::geometry::CpuReason::none;
+}
+
+cc::geometry::CpuReason classify_raw_polygon(const Polygon &polygon) noexcept {
+    const auto *material = polygon.material;
+    if (!material)
+        return cc::geometry::CpuReason::missing_material;
+    if (material->alpha != 255)
+        return cc::geometry::CpuReason::material_alpha;
+    if (material->flags & 4)
+        return cc::geometry::CpuReason::texture_cycle;
+    if (polygon.priority)
+        return cc::geometry::CpuReason::material_priority;
+    const std::uint32_t arity = polygon.flags & 255;
+    if (arity < 3 || arity > 64)
+        return cc::geometry::CpuReason::polygon_arity;
+    if (material->flags & 1) {
+        if (!material->texture || !material->texture->surface)
+            return cc::geometry::CpuReason::missing_texture;
+        if (!polygon.uvs)
+            return cc::geometry::CpuReason::missing_uvs;
+        const auto *texture = static_cast<const zvid::D3DTexture *>(material->texture->surface);
+        if (texture->type != 1)
+            return cc::geometry::CpuReason::texture_alpha_type;
+        if (texture->handle < 0)
+            return cc::geometry::CpuReason::invalid_texture_handle;
+        if ((texture->address_u != 1 && texture->address_u != 3) ||
+            (texture->address_v != 1 && texture->address_v != 3))
+            return cc::geometry::CpuReason::unsupported_texture_addressing;
+    }
+    return cc::geometry::CpuReason::none;
 }
 
 bool raw_polygon_supported(const Polygon &polygon) noexcept {
-    const auto *material = polygon.material;
-    if (!material || material->alpha != 255 || (material->flags & 4) || polygon.priority ||
-        (polygon.flags & 255) < 3 || (polygon.flags & 255) > 64)
-        return false;
-    if (material->flags & 1) {
-        if (!material->texture || !material->texture->surface || !polygon.uvs)
-            return false;
-        const auto *texture = static_cast<const zvid::D3DTexture *>(material->texture->surface);
-        if (texture->type != 1 || texture->handle < 0 ||
-            (texture->address_u != 1 && texture->address_u != 3) ||
-            (texture->address_v != 1 && texture->address_v != 3))
-            return false;
-    }
-    return true;
+    return classify_raw_polygon(polygon) == cc::geometry::CpuReason::none;
 }
 
-bool source_supported(Model &model) {
+// Temporal-only conservative whole-model check: animated/cycling materials
+// (flags & 4 or a live cycle pointer) cannot claim camera-only static or rigid
+// moving motion. Called only when temporal static analysis or camera history is
+// active, never on the temporal-off path, without altering raw_polygon_supported().
+bool model_has_cycling_material(const Model &model) noexcept {
+    if (!model.polygons)
+        return false;
+    const std::uint32_t polygon_count = model.count(0x10);
+    for (std::uint32_t index = 0; index < polygon_count; ++index) {
+        const auto *material = model.polygons[index].material;
+        if (material && ((material->flags & 4u) != 0 || material->cycle != nullptr))
+            return true;
+    }
+    return false;
+}
+
+cc::geometry::CpuReason source_supported_reason(Model &model) {
     const RigidGeometryEligibility eligibility{
         draw_state().overlay != 0, draw_state().second_pass != 0, draw_state().opacity};
-    if (!raw_model_header_supported(model, eligibility))
-        return false;
+    if (const auto reason = classify_raw_model_header(model, eligibility);
+        reason != cc::geometry::CpuReason::none)
+        return reason;
     for (std::uint32_t index = 0; index < model.count(0x10); ++index) {
         const auto &polygon = model.polygons[index];
         const auto *material = polygon.material;
         if (model.render_geometry && (model.render_materials.size() != model.count(0x10) ||
                                       model.render_materials[index] != material))
             model.invalidate_render_geometry();
-        if (!raw_polygon_supported(polygon))
-            return false;
+        if (const auto reason = classify_raw_polygon(polygon);
+            reason != cc::geometry::CpuReason::none)
+            return reason;
     }
-    return true;
+    return cc::geometry::CpuReason::none;
 }
 
 void add_checked_bytes(std::size_t &total, std::size_t count, std::size_t elem_size,
@@ -419,6 +469,71 @@ platform::ModelDrawContext current_model_context(zcls::Node &node, const Model *
     context.second_pass = draw_state().second_pass != 0;
     context.source_vertices = model ? model->count(0x14) : 0;
     context.source_polygons = model ? model->count(0x10) : 0;
+    context.static_scenery = draw_state().static_world_walk && node.temporal_static_scenery &&
+                             !zvid::draw_state().native_sky && context.ordinary &&
+                             !context.morphing && !context.overlay && !context.second_pass &&
+                             context.opacity == 1.0f;
+    if (context.static_scenery && model) {
+        // Model lights have animated effect contracts; scrolling surfaces need
+        // reactive coverage rather than camera-only motion. Keep the off path
+        // free of these additional floating-point reads/comparisons.
+        float scroll_u{}, scroll_v{};
+        std::memcpy(&scroll_u, model->header + 0x28, sizeof(scroll_u));
+        std::memcpy(&scroll_v, model->header + 0x2c, sizeof(scroll_v));
+        // Morph capability is tested here rather than in context.morphing, which
+        // the default renderer reads and must keep its develop meaning. A model
+        // with morph vertices (+0x1c) or the morph flag is unsafe even at factor 0.
+        const bool morph_capable = model->count(0x1c) != 0 || (model->header[8] & 8U) != 0;
+        context.static_scenery = !morph_capable && model->count(0x20) == 0 && scroll_u == 0.f &&
+                                 scroll_v == 0.f && !model_has_cycling_material(*model);
+    }
+    if (zcls::interp::camera_history_enabled()) {
+        // FidelityFX P3a (#1199): capture stable monotonic node/source identity
+        // only when temporal inputs are enabled so off-path rendering incurs
+        // zero extra map lookups or floating-point reads.
+        using Reject = platform::ModelDrawContext::TemporalRejectReason;
+        context.temporal.node_name = node.name();
+        context.temporal.model_ptr = reinterpret_cast<std::uintptr_t>(model);
+        context.temporal.cockpit = node.loaded_as_cockpit;
+        Reject reject_reason = Reject::None;
+        if (zvid::draw_state().native_sky) {
+            reject_reason = Reject::Sky;
+        } else if (context.opacity != 1.0f) {
+            reject_reason = Reject::Blended;
+        } else if (context.morphing) {
+            reject_reason = Reject::Morphing;
+        } else if (context.overlay || context.second_pass) {
+            reject_reason = Reject::Overlay;
+        } else if (model) {
+            float scroll_u{}, scroll_v{};
+            std::memcpy(&scroll_u, model->header + 0x28, sizeof(scroll_u));
+            std::memcpy(&scroll_v, model->header + 0x2c, sizeof(scroll_v));
+            const bool morph_capable = model->count(0x1c) != 0 || (model->header[8] & 8U) != 0;
+            if (morph_capable || model->count(0x20) != 0)
+                reject_reason = Reject::Morphing;
+            else if (scroll_u != 0.f || scroll_v != 0.f || model_has_cycling_material(*model))
+                reject_reason = Reject::Cycling;
+        }
+        if (reject_reason == Reject::None && node.fixture_life == 0 && node.serial == 0)
+            reject_reason = Reject::NoLifetime;
+        context.temporal.reject_reason = reject_reason;
+        if (reject_reason == Reject::None) {
+            context.temporal.node_life = node.fixture_life;
+            context.temporal.node_serial = node.serial;
+            context.temporal.prepared_skin = node.prepared_skin_index;
+            if (const auto proof = zcls::fixture_source_proof(node.fixture_life)) {
+                // Appearance-only mutations (opacity/blend tint) advance proof.source_revision
+                // without changing vertex correspondence; fractional opacity is still rejected
+                // above and colour reactivity remains P3b.
+                context.temporal.source_revision =
+                    zcls::fixture_motion_source_revision(node.fixture_life)
+                        .value_or(proof->source_revision);
+                context.temporal.load_epoch =
+                    proof->load_epoch ^ (proof->pool_epoch * 0x9e3779b97f4a7c15ULL);
+            }
+            context.temporal.valid = true;
+        }
+    }
     return context;
 }
 
@@ -437,19 +552,31 @@ cc::geometry::Fog current_geometry_fog() {
     return fog_state;
 }
 
-bool submit_geometry(zcls::Node &node) {
+bool submit_geometry(zcls::Node &node, platform::CpuDrawDiagnostic *cpu_diagnostic) {
+    if (cpu_diagnostic)
+        *cpu_diagnostic = {};
     auto *renderer = zvid::render3d();
     if (!renderer || renderer->geometry_mode() == cc::geometry::Mode::legacy)
         return false;
     PreserveFloat preserve;
     auto &model = *node.model;
-    const auto unsupported = [&] {
-        renderer->note_cpu_model_geometry();
+    const char *node_name = node.name();
+    const platform::CpuModelIdentity identity{
+        reinterpret_cast<std::uintptr_t>(&node),
+        node.serial,
+        reinterpret_cast<std::uintptr_t>(&model),
+    };
+    const auto unsupported = [&](cc::geometry::CpuReason reason) {
+        const std::uint32_t name_id =
+            renderer->note_cpu_model_geometry(reason, node_name, identity);
+        if (cpu_diagnostic)
+            *cpu_diagnostic = {reason, name_id};
         if (renderer->geometry_mode() == cc::geometry::Mode::gpu)
-            throw std::runtime_error("Strict GPU geometry: unsupported model family");
+            throw std::runtime_error(cc::geometry::strict_model_error(reason, node_name));
         return false;
     };
-    if (!zmth::matrix_stack().top) return unsupported();
+    if (!zmth::matrix_stack().top)
+        return unsupported(cc::geometry::CpuReason::no_matrix);
     platform::ModelDrawContext context = current_model_context(node);
     const cc::geometry::Fog fog_state = current_geometry_fog();
     // Prepared assets own their materials. Admit their rigid draw before stock
@@ -468,10 +595,11 @@ bool submit_geometry(zcls::Node &node) {
         if (model.count(0x14) > std::uint32_t(kModelVerts) ||
             model.count(0x18) > std::uint32_t(kModelVerts))
             throw std::runtime_error("Legacy model draw buffer capacity exceeded");
-        return unsupported();
+        return unsupported(cc::geometry::CpuReason::native_sky);
     }
-    if (!source_supported(model))
-        return unsupported();
+    if (const auto reason = source_supported_reason(model);
+        reason != cc::geometry::CpuReason::none)
+        return unsupported(reason);
     if (!model.render_geometry) {
         auto registered = register_rigid_source(model);
         model.render_geometry = std::move(registered.resource);
@@ -482,13 +610,17 @@ bool submit_geometry(zcls::Node &node) {
         if (model.count(0x14) > std::uint32_t(kModelVerts) ||
             model.count(0x18) > std::uint32_t(kModelVerts))
             throw std::runtime_error("Legacy model draw buffer capacity exceeded");
-        return unsupported();
+        return unsupported(cc::geometry::CpuReason::far_plane);
     }
     const auto materials = copy_rigid_materials(model, *model.render_geometry);
     if (zvid::submit_model_geometry_for_current_view(
             renderer, model.render_geometry, context, materials, fog_state) !=
-        cc::geometry::Submission::submitted)
-        return unsupported();
+        cc::geometry::Submission::submitted) {
+        auto reason = renderer->last_model_submission_refusal();
+        if (reason == cc::geometry::CpuReason::none)
+            reason = cc::geometry::CpuReason::backend_refusal;
+        return unsupported(reason);
+    }
     return true;
 }
 bool submit_detail_walls(zcls::Node &node, const Model &walls,

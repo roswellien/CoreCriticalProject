@@ -12,6 +12,7 @@
 #include "prepared_draw_cache.hpp"
 #include "prepared_models.hpp"
 #include "frame_renderer.hpp"
+#include "platform/float_state.hpp"
 #include "platform/prepared_skins.h"
 #include "gamez/zreader/zreader.h"
 #include "mech3/mech_names.h"
@@ -28,6 +29,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -38,6 +40,7 @@
 #include <limits>
 #include <sstream>
 #include <type_traits>
+#include <utility>
 #if defined(_WIN32)
 #include <process.h>
 #else
@@ -635,6 +638,20 @@ void check_prepared_models_surface_materials() {
                 launcher_draw.batches[0].surface_material != nullptr,
             "Core Critical runtime options did not bind the selected surface materials");
 
+    // A part scaled flat is left to the game's own model, and only while flat.
+    const float flat_part[]{1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0};
+    zcls::object3d_set_matrix(panel, flat_part);
+    require(!launcher_selected.draw(context).replace,
+            "A flattened part must fall back to the game's own model");
+    ancestry.push_back(1);
+    require(!cc_mw3_re::original_headlight_socket(context, "control", &ancestry) &&
+                ancestry.empty(),
+            "A flattened part must give no headlight socket");
+    const float ordinary_part[]{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    zcls::object3d_set_matrix(panel, ordinary_part);
+    require(launcher_selected.draw(context).batches.size() == 1,
+            "A part no longer flat must use the pack's model again");
+
     // Skin switching uses the production selection path, including the Lab's
     // independent node instance and distinct close/distance payloads.
     {
@@ -951,6 +968,14 @@ void check_prepared_models_surface_materials() {
                         without_parallax.surface_eye == baseline.surface_eye,
                     "Height data without a normal map changed ordinary material shading");
             cc_mw3_re::apply_surface_material(on, source, true, true, 7, 11);
+            auto flattened = source;
+            for (unsigned row = 0; row < 3; ++row)
+                flattened.camera[4 * row + 1] = 0;
+            mw34::vkscene::Draw flat{};
+            cc_mw3_re::apply_surface_material(flat, flattened, true, true, 7, 11);
+            require(!flat.height_binding && flat.surface_parameters == std::array<float, 4>{} &&
+                        flat.surface_eye == std::array<float, 4>{},
+                    "A flattened model must take plain lighting");
             retained = on.height_binding;
             require(retained && retained->image == source.height_binding->image &&
                         retained->producer_epoch == 7 && retained->texture_version == 11 &&
@@ -2268,6 +2293,7 @@ void check_streamed_height_cache() {
             "Corrupt streamed image was published or leaked its reservation");
 }
 
+#include "live_hierarchy_checks.inc"
 #include "pack_visual_checks.inc"
 
 int main() {
@@ -2275,7 +2301,10 @@ int main() {
         if (const char *name = std::getenv("MW3_TEST"); name && *name) {
             const std::string selected(name);
             if (selected == "pack_visuals") check_pack_visuals();
-            else if (selected == "pack_visuals_explicit") check_pack_visuals("explicit");
+            else if (selected == "live_hierarchy") {
+                check_float_state_scope();
+                check_live_hierarchy_cache();
+            } else if (selected == "pack_visuals_explicit") check_pack_visuals("explicit");
             else if (selected == "pack_visuals_contract") check_pack_visuals("contract");
             else if (selected == "pack_visuals_logs") check_pack_visuals("logs");
             else if (selected == "pack_visuals_limits") check_pack_visuals("limits");
@@ -2286,6 +2315,8 @@ int main() {
             else require(false, "Unknown prepared staging MW3_TEST name");
             return 0;
         }
+        check_float_state_scope();
+        check_live_hierarchy_cache();
         check_pack_visuals();
         checks();
         check_prepared_models_surface_materials();

@@ -13,6 +13,7 @@
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/zutil/zfix.h"
 #include "gamez/ztwod/twod_host.h"
+#include "gamez/zrender/zrndr_blit.h"
 #include "gamez/zvideo/zvid_format.h"
 #include "gamez/zmath/zmth_vector.h"
 #include "gamez/zutil/zutl_msgdll.h"
@@ -20,6 +21,7 @@
 #include "mech3/mech_objective.h"
 #include "mech3/message_panel.h"
 #include "mech3/options.h"
+#include "upgrades/clock/fixed_clock.h"
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -953,6 +955,12 @@ void HudViewWindow::set_area(const ztwod::Rect& r) {
   g_hooks->window_set_pos(node, x, y);
 }
 
+void HudViewWindow::shift_on_frame(float part_x, float part_y) {
+  float x = static_cast<float>(area.left) + part_x, y = static_cast<float>(area.top) + part_y;
+  canvas_point_to_render(&x, &y);
+  g_hooks->window_set_pos(node, static_cast<int32_t>(std::floor(x)), static_cast<int32_t>(std::floor(y)));
+}
+
 // Mech3.exe 1.2 @ 0x004b5150
 HudZView::HudZView(const char* name, HudViewWindow* w, uint32_t wd) {
   HudHooks& k = *g_hooks;
@@ -1410,11 +1418,12 @@ void HudZoomWindow::place_camera() {
   HudHooks& h = *g_hooks;
   Hud* hd = static_cast<Hud*>(source);  // +0x168
   const zwep::HitRecord& hit = hd->reticle.hit;  // 0x00444330
-  // Ours (#715): in a frame drawn between fixed steps (draw_begin), the steps
-  // place this camera (interp::set_step_camera) and interp::apply has already
-  // drawn it at the blend of its last two step poses. Placing it here again
-  // would put the step's pose back and draw the zoom window at 30 Hz.
-  if (!drawing_blended) place_camera_pose();
+  // Ours (#715, #1156): in a frame drawn between fixed steps (draw_begin), the
+  // steps place this camera for the simulation (interp::set_step_camera).
+  // place_camera_pose here would put the step's pose back and draw the zoom
+  // window at 30 Hz, so the frame gets its own, from the drawn reticle.
+  if (drawing_blended) place_drawn_camera();
+  else place_camera_pose();
   text.show_for(-1.0f);
   float distance = hd->reticle.aim_distance;  // 0x00444690
   const char* name = nullptr;
@@ -1448,6 +1457,27 @@ bool HudZoomWindow::place_camera_pose() {
   h.camera_set_angles(view.camera, angles);
   h.camera_set_zone(view.camera, h.player_camera_zone());
   return true;
+}
+
+void HudZoomWindow::place_drawn_camera() {
+  HudHooks& h = *g_hooks;
+  HudReticle& reticle = static_cast<Hud*>(source)->reticle;
+  float screen[3] = {static_cast<float>(reticle.get_x()) + reticle.drawn_part[0],
+                     static_cast<float>(reticle.get_y()) + reticle.drawn_part[1], 0.0f};
+  screen_to_render(screen);
+  float near_z = 0.0f, far_z = 0.0f;
+  h.player_camera_clip(&near_z, &far_z);
+  h.view_prepare();
+  // Any point on the ray will do: this camera stands at the player camera's
+  // place, so it sees the whole ray as one point, the middle of its picture.
+  screen[2] = 1.0f / far_z;
+  float on_ray[3], place[3], angles[3];
+  h.unproject_world(screen, on_ray);
+  h.player_camera_place(place);
+  zmth::direction_angles(place, on_ray, angles);
+  h.camera_set_position(view.camera, place);
+  h.camera_set_angles(view.camera, angles);
+  h.camera_set_zone(view.camera, h.player_camera_zone());
 }
 
 // Mech3.exe 1.2 @ 0x00442f50. The zoom camera placed and the player's own
@@ -1531,12 +1561,19 @@ void HudZoomWindow::set_rect(int32_t px, int32_t py, int32_t w, int32_t h) {
   if (sh < 2) sh = 2;
   px += (w - sw) / 2;
   py += (h - sh) / 2;
+  const int32_t asked_x = px, asked_y = py, asked_w = sw, asked_h = sh;
   const ztwod::Rect r = g_hooks->window_rect();
   if (px < r.left) px = r.left;
   if (px + sw > r.right) px = r.right - sw;
   if (py < r.top) py = r.top;
   if (py + sh > r.bottom) py = r.bottom - sh;
   set_view_rect(&px, &py, &sw, &sh);
+  if (drawing_blended) {
+    // Ours (#1156): held at an edge of the screen, the window stays on it.
+    if (px != asked_x || sw != asked_w) drawn_part[0] = 0.0f;
+    if (py != asked_y || sh != asked_h) drawn_part[1] = 0.0f;
+    if (drawn_part[0] != 0.0f || drawn_part[1] != 0.0f) view.window->shift_on_frame(drawn_part[0], drawn_part[1]);
+  }
   light.set_pos(sw / 2 + px, sh / 2 + py);
   text.set_pos(px - 1, py + sh + 1);
   if (round) {
@@ -1630,14 +1667,95 @@ HudReticle::HudReticle(const char* on, const char* off) : Image(0) {
   hit = zwep::HitRecord{};
 }
 
-// Mech3.exe 1.2 @ 0x004445f0
-void HudReticle::place(float fx, float fy) {
+namespace {
+// Ours (#1156): whether the HUD's pieces may lie between canvas pixels: only on
+// a canvas scaled up to the screen. On one of the screen's own pixels that
+// would blur the images, and with the fixes off the original's whole pixels stay.
+bool draws_between_pixels() { return zfix::options().fixed && canvas_scaled(); }
+
+// Ours (#1156): the canvas place of a pointer at (fx, fy) of the display's half
+// size from its centre. `whole` is the original's whole pixel (0x004445f0).
+// `exact` keeps the fraction on a canvas scaled up to the screen, whose pixels
+// are several of the screen's; elsewhere, and with the fixes off, it is `whole`.
+void pointer_middle(float fx, float fy, int32_t whole[2], float exact[2]) {
   HudHooks& k = *g_hooks;
   const int32_t hw = k.display_w() / 2, hh = k.display_h() / 2;
-  const int32_t py = crt::msvc_ftol(static_cast<float>(hh) * fy) + hh;
-  const int32_t px = crt::msvc_ftol(static_cast<float>(hw) * fx) + hw;
-  Image::set_pos(px, py);
+  const float from_centre_y = static_cast<float>(hh) * fy;
+  const float from_centre_x = static_cast<float>(hw) * fx;
+  whole[1] = crt::msvc_ftol(from_centre_y) + hh;
+  whole[0] = crt::msvc_ftol(from_centre_x) + hw;
+  // Without the fixed step no draw is blended, so the reticle is drawn at the
+  // whole pixel, and the shot must go where it is drawn.
+  const bool keep_fraction = draws_between_pixels() && hud_in_steps();
+  exact[0] = keep_fraction ? from_centre_x + static_cast<float>(hw) : static_cast<float>(whole[0]);
+  exact[1] = keep_fraction ? from_centre_y + static_cast<float>(hh) : static_cast<float>(whole[1]);
+}
+
+// Ours (#1156): a drawn place as its whole canvas pixel and the part past it.
+// The part is drawn only on a scaled canvas; else the nearest pixel alone.
+void split_place(float at, int32_t* whole, float* part) {
+  if (!draws_between_pixels()) {
+    *whole = static_cast<int32_t>(std::lround(at));
+    *part = 0.0f;
+    return;
+  }
+  const float floor_at = std::floor(at);
+  *whole = static_cast<int32_t>(floor_at);
+  *part = at - floor_at;
+}
+
+// Ours (#1156): `exact` while it still belongs to `whole`. Something that moves
+// the image without place (a cutscene's, a test's set_pos) leaves it behind.
+float exact_or_whole(float exact, int32_t whole) {
+  const float whole_f = static_cast<float>(whole);
+  return std::fabs(exact - whole_f) < 1.0f ? exact : whole_f;
+}
+}  // namespace
+
+// Mech3.exe 1.2 @ 0x004445f0
+void HudReticle::place(float fx, float fy) {
+  int32_t whole[2];
+  pointer_middle(fx, fy, whole, exact_middle);
+  Image::set_pos(whole[0], whole[1]);
   aim();
+  for (int i = 0; i < 2; ++i) zoom.step_part[i] = exact_middle[i] - static_cast<float>(whole[i]);
+  zoom.follow(get_x(), get_y());
+}
+
+float HudReticle::middle_x() { return exact_or_whole(exact_middle[0], get_x()); }
+float HudReticle::middle_y() { return exact_or_whole(exact_middle[1], get_y()); }
+
+void HudReticle::draw_middle_at(float at_x, float at_y) {
+  int32_t whole_x, whole_y;
+  split_place(at_x, &whole_x, &drawn_part[0]);
+  split_place(at_y, &whole_y, &drawn_part[1]);
+  // x and y are the image's corner, get_x and get_y its middle.
+  x += whole_x - get_x();
+  y += whole_y - get_y();
+  dirty();
+}
+
+void HudReticle::preview_at(float fx, float fy) {
+  int32_t whole[2];
+  float exact[2];
+  pointer_middle(fx, fy, whole, exact);
+  if (!previewed) {
+    previewed = true;
+    kept_x = x, kept_y = y;
+    kept_part[0] = drawn_part[0], kept_part[1] = drawn_part[1];
+  }
+  draw_middle_at(exact[0], exact[1]);
+  zoom.drawn_part[0] = drawn_part[0], zoom.drawn_part[1] = drawn_part[1];
+  zoom.follow(get_x(), get_y());
+}
+
+void HudReticle::preview_end() {
+  if (!previewed) return;
+  previewed = false;
+  x = kept_x, y = kept_y;
+  drawn_part[0] = kept_part[0], drawn_part[1] = kept_part[1];
+  dirty();
+  zoom.drawn_part[0] = drawn_part[0], zoom.drawn_part[1] = drawn_part[1];
   zoom.follow(get_x(), get_y());
 }
 
@@ -1647,7 +1765,7 @@ void HudReticle::place(float fx, float fy) {
 // hit alone: kept unless so). No hit: the far point (hud.md section 10).
 void HudReticle::aim() {
   HudHooks& k = *g_hooks;
-  float s[3] = {static_cast<float>(get_x()), static_cast<float>(get_y()), 0.0f};
+  float s[3] = {middle_x(), middle_y(), 0.0f};  // ours (#1156): unrounded on a scaled canvas
   screen_to_render(s);
   Mech* m = static_cast<Hud*>(source)->mech;
   static zwep::HitList hits;
@@ -2616,7 +2734,7 @@ void HudRadar::update(float dt) {
   if (light_drawn) light.update(dt);
   if ((xbd4 > 3 || xbd8 > 3) && radius > 0 && !active) {
     float q[4], qc[4], mtx[9];
-    h.mech_orientation(m, q);
+    hd->radar_orientation(q);
     zmth::quat_conjugate(*reinterpret_cast<const zmth::Quat*>(q), *reinterpret_cast<zmth::Quat*>(qc));
     zmth::quat_matrix(qc, mtx);
     const float k = static_cast<float>(radius) / range;
@@ -2690,7 +2808,7 @@ void HudRadar::update_contacts(float dt, float static_px) {
   float mtx[9] = {};
   if (!active) {
     float q[4], qc[4];
-    h.mech_orientation(m, q);
+    hd->radar_orientation(q);
     zmth::quat_conjugate(*reinterpret_cast<const zmth::Quat*>(q), *reinterpret_cast<zmth::Quat*>(qc));
     zmth::quat_matrix(qc, mtx);
   }
@@ -2954,13 +3072,27 @@ int32_t HudTarget::shown_mode() {
 // Mech3.exe 1.2 @ 0x00441490: no title; the fourth text not drawn.
 void HudTarget::update(float dt) {
   if (flags & ztwod::kHidden) return;
-  for (ztwod::Line2D& l : lines) l.update(dt);
+  // Ours (#1156): between fixed steps, this frame's own markers.
+  const bool own_markers = draws_own_markers();
+  const KeptMarkers kept = keep_markers();
+  if (own_markers) place_drawn_markers();
+  for (int i = 0; i < 3; ++i) {
+    const zrndr::ScopedDrawOffset offset(line_offsets[i]);
+    lines[i].update(dt);
+  }
   update_mode(dt);
   texts[0].update(dt);
   texts[1].update(dt);
   texts[2].update(dt);
-  marker.update(dt);
-  frame.update(dt);
+  {
+    const zrndr::ScopedDrawOffset offset(marker_part[0], marker_part[1]);
+    marker.update(dt);
+  }
+  {
+    const zrndr::ScopedDrawOffset offset(frame_part[0], frame_part[1]);
+    frame.update(dt);
+  }
+  if (own_markers) put_back_markers(kept);
 }
 
 // Mech3.exe 1.2 @ 0x00442e30: hidden, the scale shrinks at 7 a second;
@@ -2968,6 +3100,7 @@ void HudTarget::update(float dt) {
 void HudZoomWindow::update(float dt) {
   if (!hud_in_steps()) grow(dt);  // ours (#485): else once a step, Hud::lock_step
   if ((flags & ztwod::kHidden) && zoom == 0.0f) return;
+  const zrndr::ScopedDrawOffset offset(drawn_part[0], drawn_part[1]);  // ours (#1156)
   if (zoom == 1.0f) {
     const HudReticle& r = static_cast<Hud*>(source)->reticle;
     light.select(hud_in_steps() ? r.state_seen : r.state);  // ours (#485): the last step's
@@ -2989,12 +3122,8 @@ void HudZoomWindow::grow(float dt) {
 }
 
 namespace {
-// Ours (#860): a screen place `alpha` of the way from one step's to the
-// next's, to the nearest pixel.
-int32_t blend_place(int32_t from, int32_t to, float alpha) {
-  const float blended = static_cast<float>(from) + static_cast<float>(to - from) * alpha;
-  return static_cast<int32_t>(std::lround(blended));
-}
+// Ours (#860): a screen place `alpha` of the way from one step's to the next's.
+float blend_place(float from, float to, float alpha) { return from + (to - from) * alpha; }
 }  // namespace
 
 void HudZoomWindow::step_done(uint32_t step_number) {
@@ -3013,8 +3142,9 @@ void HudZoomWindow::step_done(uint32_t step_number) {
   // places the window (at scale 0, before grow), so the blend starts there.
   const bool place_continues = stepped_just_before && shown_last_step;
   for (int i = 0; i < 2; ++i) {
-    rect_xy_previous[i] = place_continues ? rect_xy_current[i] : rect_args[i];
-    rect_xy_current[i] = rect_args[i];
+    const float now = static_cast<float>(rect_args[i]) + step_part[i];
+    rect_xy_previous[i] = place_continues ? rect_xy_current[i] : now;
+    rect_xy_current[i] = now;
   }
   shown_last_step = !shut_this_step;
   rect_zoom_previous = stepped_just_before ? rect_zoom_current : this_step;
@@ -3050,12 +3180,13 @@ void HudZoomWindow::draw_begin(float alpha) {
   zoom = drawn_rect_zoom;
   // Ours (#860): at the blend of its last two step places too, so the window
   // follows a mouse-driven reticle at the frame rate.
-  int32_t drawn_x = rect_args[0], drawn_y = rect_args[1];
-  if (current_with_the_steps) {
-    drawn_x = blend_place(rect_xy_previous[0], rect_xy_current[0], alpha);
-    drawn_y = blend_place(rect_xy_previous[1], rect_xy_current[1], alpha);
+  int32_t drawn[2];
+  for (int i = 0; i < 2; ++i) {
+    const float own_place = static_cast<float>(rect_args[i]) + step_part[i];
+    const float at = current_with_the_steps ? blend_place(rect_xy_previous[i], rect_xy_current[i], alpha) : own_place;
+    split_place(at, &drawn[i], &drawn_part[i]);
   }
-  set_rect(drawn_x, drawn_y, rect_args[2], rect_args[3]);
+  set_rect(drawn[0], drawn[1], rect_args[2], rect_args[3]);
   // The draw's other readers of the scale (the light at full size, the early
   // returns while shut) see the blend of grow's two step values.
   zoom = zoom_before_step + (zoom_exact - zoom_before_step) * alpha;
@@ -3066,6 +3197,7 @@ void HudZoomWindow::draw_begin(float alpha) {
 
 void HudZoomWindow::draw_end() {
   if (!drawing_blended) return;
+  drawn_part[0] = drawn_part[1] = 0.0f;
   zoom = rect_zoom_used;  // the scale the last step's set_rect call used: the rect as the step left it
   set_rect(rect_args[0], rect_args[1], rect_args[2], rect_args[3]);
   zoom = zoom_exact;
@@ -3080,7 +3212,7 @@ void HudReticle::step_done(uint32_t step_number) {
   const bool stepped_just_before =
       has_stepped && step_number == last_step_number + 1 && !zoom.left_steps;
   for (int i = 0; i < 2; ++i) {
-    const int32_t now = i == 0 ? x : y;
+    const float now = i == 0 ? middle_x() : middle_y();
     step_xy_previous[i] = stepped_just_before ? step_xy_current[i] : now;
     step_xy_current[i] = now;
   }
@@ -3095,16 +3227,14 @@ void HudReticle::draw_begin(float alpha) {
   if (out_of_date) return;  // drawn where it is
   xy_exact[0] = x, xy_exact[1] = y;
   drawing_blended = true;
-  // The raw corner, not set_pos: set_pos centres on the image, which the
-  // step's place already did.
-  x = blend_place(step_xy_previous[0], step_xy_current[0], alpha);
-  y = blend_place(step_xy_previous[1], step_xy_current[1], alpha);
-  dirty();
+  draw_middle_at(blend_place(step_xy_previous[0], step_xy_current[0], alpha),
+                 blend_place(step_xy_previous[1], step_xy_current[1], alpha));
 }
 
 void HudReticle::draw_end() {
   if (!drawing_blended) return;
   x = xy_exact[0], y = xy_exact[1];
+  drawn_part[0] = drawn_part[1] = 0.0f;
   dirty();
   drawing_blended = false;
 }
@@ -3115,9 +3245,16 @@ void HudReticle::update(float dt) {
   zoom.update(dt);
   Hud* h = static_cast<Hud*>(source);
   if (h && h->mech && hud_hooks().mech_dead(h->mech) && h->active == 0) return;
-  if (zoom.flags & ztwod::kHidden) Image::update(dt);
+  if (zoom.flags & ztwod::kHidden) {
+    const zrndr::ScopedDrawOffset offset(drawn_part[0], drawn_part[1]);  // ours (#1156)
+    Image::update(dt);
+  }
   if (!hud_in_steps()) lock_tick(dt);  // ours (#485): else once a step, Hud::lock_step
 }
+
+// Upstream's name for lock_tick (BT-47), kept so its fixed clock code compiles; that clock is
+// forced off while Core Critical's fixed step runs (zfix::fixed_clock_on, #766).
+void HudReticle::step(float dt) { lock_tick(dt); }
 
 void HudReticle::lock_tick(float dt) {
   Hud* h = static_cast<Hud*>(source);
@@ -3297,6 +3434,56 @@ bool clip_round_f(const ztwod::Rect& r, const float* p0, const float* p1, float*
 }
 }  // namespace
 
+namespace {
+// A target's side: enemy red, ally blue, any other green.
+uint16_t team_colour(int32_t team) {
+  if (team == 0) return zvid::pack_bytes(0xff, 0, 0);
+  if (team == 1) return zvid::pack_bytes(0, 0, 0xff);
+  return zvid::pack_bytes(1, 0xa2, 0x1f);
+}
+
+// A world point on the canvas, through the player's view or the zoom window's.
+void project_on_canvas(const float point[3], bool zoomed, float out[3]) {
+  g_hooks->project(point, out);
+  if (!zoomed) render_to_screen(out);
+  else render_point_to_canvas(&out[0], &out[1]);  // FIX (B): the zoom window's frame pixels onto the canvas
+}
+
+// How high `size` meters up from `centre` is on the canvas.
+float height_on_canvas(const float centre[3], float size, bool zoomed) {
+  float bottom[3];
+  project_on_canvas(centre, zoomed, bottom);
+  float top[3] = {centre[0], size + centre[1], centre[2]};
+  project_on_canvas(top, zoomed, top);
+  return std::fabs(top[1] - bottom[1]);
+}
+
+// The triangle `size` high about `middle`: its apex, then its base's ends.
+void triangle_corners(const float middle[2], float size, float corners[3][2]) {
+  const float third = size * 0.333333f;       // [0x005c0118]
+  const float half_base = size * 0.5773505f;  // [0x005c0114]
+  corners[0][0] = middle[0], corners[0][1] = middle[1] - (third + third);
+  corners[1][0] = middle[0] - half_base, corners[1][1] = third + middle[1];
+  corners[2][0] = half_base + middle[0], corners[2][1] = third + middle[1];
+}
+
+// Ours (#1156): p0..p1 within `r` into o0..o1, as Line2D::draw clips a line,
+// but unrounded; false when none of it is.
+bool clip_box_f(const ztwod::Rect& r, const float* p0, const float* p1, float* o0, float* o1) {
+  float a[3] = {p0[0], p0[1], 0.0f}, b[3] = {p1[0], p1[1], 0.0f};
+  float saved_min[3], saved_max[3];
+  ztwod::host().render_clip(saved_min, saved_max);
+  const float low[3] = {static_cast<float>(r.left), static_cast<float>(r.top), 0.0f};
+  const float high[3] = {static_cast<float>(r.right), static_cast<float>(r.bottom), 0.0f};
+  ztwod::set_line_clip(low, high);
+  const bool inside = ztwod::clip_line(a, b);
+  ztwod::set_line_clip(saved_min, saved_max);
+  o0[0] = a[0], o0[1] = a[1];
+  o1[0] = b[0], o1[1] = b[1];
+  return inside;
+}
+}  // namespace
+
 // Mech3.exe 1.2 @ 0x00440510: a triangle round the target, its height the
 // target's on screen (its centre to its centre plus its size up), in the
 // team's colour (red enemy, blue ally, else green); a new target's starts
@@ -3305,8 +3492,7 @@ bool clip_round_f(const ztwod::Rect& r, const float* p0, const float* p1, float*
 // the window's) rect.
 void HudTarget::triangle(int32_t team, float dt, bool zoomed) {
   HudHooks& h = *g_hooks;
-  const uint16_t c = team == 0 ? zvid::pack_bytes(0xff, 0, 0) : team == 1 ? zvid::pack_bytes(0, 0, 0xff)
-                                                                          : zvid::pack_bytes(1, 0xa2, 0x1f);
+  const uint16_t c = team_colour(team);
   for (ztwod::Line2D& l : lines) l.color = c;
   HudZoomWindow& z = static_cast<Hud*>(hud)->reticle.zoom;
   bool round = false;
@@ -3321,15 +3507,7 @@ void HudTarget::triangle(int32_t team, float dt, bool zoomed) {
   float size = h.contact_size(contact);
   float centre[3];
   h.vehicle_center(h.contact_vehicle(contact), centre);
-  float a[3];
-  h.project(centre, a);
-  if (!zoomed) render_to_screen(a);
-  else render_point_to_canvas(&a[0], &a[1]);  // FIX (B): the zoom window's frame pixels onto the canvas
-  float top[3] = {centre[0], size + centre[1], centre[2]};
-  h.project(top, top);
-  if (!zoomed) render_to_screen(top);
-  else render_point_to_canvas(&top[0], &top[1]);
-  size = std::fabs(top[1] - a[1]);
+  size = height_on_canvas(centre, size, zoomed);
   if (x240c > 0.0f) {
     const float k = x240c * 3.3333333f;  // [0x005c010c]
     const int32_t sh = h.display_h();
@@ -3337,27 +3515,15 @@ void HudTarget::triangle(int32_t team, float dt, bool zoomed) {
     x240c = x240c - dt;
     size = static_cast<float>(sh) * k + size;
   }
-  float pos[3];
+  float pos[3], a[3];
   h.entity_position(h.contact_entity(contact), pos);
-  h.project(pos, a);
-  if (!zoomed) render_to_screen(a);
-  else render_point_to_canvas(&a[0], &a[1]);
+  project_on_canvas(pos, zoomed, a);
   shape1.show_for(-1.0f);
   shape1.set_translation(a);
   shape1.set_scale(size * 1.1547010f);  // [0x005c0110]
-  const float A = size * 0.333333f;     // [0x005c0118]
-  const float B = size * 0.5773505f;    // [0x005c0114]
-  const float p0[2] = {a[0], a[1] - (A + A)};
-  const float p1[2] = {a[0] - B, A + a[1]};
-  const float p2[2] = {B + a[0], A + a[1]};
-  const float* ends[3][2] = {{p0, p1}, {p1, p2}, {p2, p0}};
-  // Ours (#715): kept, so a frame drawn between steps can cut the same
-  // corners to the zoom window at its drawn size (cut_to_drawn_window).
-  triangle_in_zoom = zoomed;
-  triangle_round = round;
-  const float* corners[3] = {p0, p1, p2};
-  for (int i = 0; i < 3; ++i) triangle_corners[i][0] = corners[i][0], triangle_corners[i][1] = corners[i][1];
-  triangle_step_rect = g_triangle_rect;
+  float corners[3][2];
+  triangle_corners(a, size, corners);
+  const float* ends[3][2] = {{corners[0], corners[1]}, {corners[1], corners[2]}, {corners[2], corners[0]}};
   if (round) {
     for (int i = 0; i < 3; ++i) {
       float o0[2], o1[2];
@@ -3379,73 +3545,154 @@ void HudTarget::triangle(int32_t team, float dt, bool zoomed) {
   for (ztwod::Line2D& l : lines) l.show_for(-1.0f);
 }
 
-// Ours (#715): the triangle's cut follows the zoom window as drawn. A box
-// window's lines are cut at draw time through g_triangle_rect, so only the rect
-// changes; a circle's are cut here, in the step, so they are cut again from the
-// kept corners. Not while another cut is open (cut_back first).
-void HudTarget::cut_to_drawn_window(const HudZoomWindow& z) {
-  cut_back();
-  if (!triangle_in_zoom) return;
-  for (int i = 0; i < 3; ++i) {
-    ztwod::Line2D& l = lines[i];  // get_x and get_y aren't const
-    triangle_step_lines[i] = {l.get_x(), l.get_y(), l.end_x, l.end_y, (l.flags & ztwod::kHidden) != 0};
-  }
-  triangle_recut = true;
-  g_triangle_rect = z.rect;
-  if (!triangle_round) return;
-  for (int i = 0; i < 3; ++i) {
-    const float* from = triangle_corners[i];
-    const float* to = triangle_corners[(i + 1) % 3];
-    float o0[2], o1[2];
-    if (clip_round_f(g_triangle_rect, from, to, o0, o1)) {
-      lines[i].set(ftol(o0[0]), ftol(o0[1]), ftol(o1[0]), ftol(o1[1]));
-      lines[i].show_for(-1.0f);
-    } else {
-      lines[i].hide();
-    }
-  }
+// --- The markers in a frame drawn between fixed steps (ours, #1156) ---
+
+namespace {
+// A target that moved farther in one step was placed elsewhere, so its markers
+// are not swept across; zclass/interp.h's kSnapDistance does the same for it.
+constexpr float kMarkerSnapDistance = 50.0f;
+}  // namespace
+
+void HudTarget::step_done(uint32_t step_number) {
+  const bool stepped_just_before = step_number == marker_step_number + 1;
+  marker_previous = stepped_just_before ? marker_current : MarkerStep{};
+  marker_current = marker_running;
+  marker_running = MarkerStep{};
+  marker_step_number = step_number;
 }
 
-void HudTarget::cut_back() {
-  if (!triangle_recut) return;
-  triangle_recut = false;
-  g_triangle_rect = triangle_step_rect;
-  if (!triangle_round) return;
-  for (int i = 0; i < 3; ++i) {
-    const LineState& s = triangle_step_lines[i];
-    lines[i].set(s.x0, s.y0, s.x1, s.y1);
-    if (s.hidden) lines[i].hide();
-    else lines[i].show_for(-1.0f);
-  }
+bool HudTarget::draws_own_markers() const {
+  const bool current_with_the_steps = marker_step_number == hud_step_number();
+  return draw_alpha >= 0.0f && marker_current.on && current_with_the_steps;
 }
 
-// Mech3.exe 1.2 @ 0x00440b00: TARGET's camera behind the target and turned
-// toward it; the target projected (through the zoom window first when it
-// shows); on screen, the targeting computer's lead circle (with ECM it
-// jitters and turns yellow) and the triangle; off it, an arrow at the edge
-// in the team's colour. Then the MFD modes' tails for the target.
-void HudTarget::track(float dt) {
-  since_set += dt;  // ours (the shots' log)
-  triangle_in_zoom = false;  // ours (#715): until this step's triangle says otherwise
-  if (flags & ztwod::kHidden) return;
+HudTarget::MarkerStep HudTarget::blend_markers(const MarkerStep& from, const MarkerStep& to, float alpha) {
+  MarkerStep out = to;
+  if (!from.on || from.target != out.target) return out;
+  float distance_sq = 0.0f;
+  for (int i = 0; i < 3; ++i) {
+    const float moved = out.position[i] - from.position[i];
+    distance_sq += moved * moved;
+  }
+  if (distance_sq > kMarkerSnapDistance * kMarkerSnapDistance) return out;
+  for (int i = 0; i < 3; ++i) {
+    out.position[i] = blend_place(from.position[i], out.position[i], alpha);
+    out.centre[i] = blend_place(from.centre[i], out.centre[i], alpha);
+    if (from.has_lead) out.lead[i] = blend_place(from.lead[i], out.lead[i], alpha);
+  }
+  out.size = blend_place(from.size, out.size, alpha);
+  out.pulse = blend_place(from.pulse, out.pulse, alpha);
+  return out;
+}
+
+HudTarget::KeptMarkers HudTarget::keep_markers() const {
+  KeptMarkers kept;
+  for (int i = 0; i < 3; ++i) {
+    const ztwod::Line2D& l = lines[i];
+    kept.lines[i] = {l.x, l.y, l.end_x, l.end_y, l.clipped, l.flags, l.color};
+  }
+  kept.frame_x = frame.x, kept.frame_y = frame.y;
+  kept.frame_radius = frame.radius, kept.frame_radius_sq = frame.radius_sq;
+  kept.frame_flags = frame.flags, kept.frame_color = frame.color;
+  kept.marker_x = marker.x, kept.marker_y = marker.y;
+  kept.marker_flags = marker.flags, kept.marker_image = marker.image;
+  return kept;
+}
+
+void HudTarget::put_back_markers(const KeptMarkers& kept) {
+  for (int i = 0; i < 3; ++i) {
+    ztwod::Line2D& l = lines[i];
+    const KeptMarkers::Line& k = kept.lines[i];
+    l.x = k.x, l.y = k.y, l.end_x = k.end_x, l.end_y = k.end_y;
+    l.clipped = k.clipped, l.flags = k.flags, l.color = k.color;
+    line_offsets[i] = {};
+  }
+  frame.x = kept.frame_x, frame.y = kept.frame_y;
+  frame.radius = kept.frame_radius, frame.radius_sq = kept.frame_radius_sq;
+  frame.flags = kept.frame_flags, frame.color = kept.frame_color;
+  marker.x = kept.marker_x, marker.y = kept.marker_y;
+  marker.flags = kept.marker_flags, marker.image = kept.marker_image;
+  frame_part[0] = frame_part[1] = 0.0f;
+  marker_part[0] = marker_part[1] = 0.0f;
+}
+
+void HudTarget::place_drawn_markers() {
   HudHooks& h = *g_hooks;
-  if (!h.target_valid(target)) return;
-  void* contact = h.slot_contact(target);
-  h.contact_distance(contact);  // 0x004e7030: works out the direction too
-  float dir[3];
-  h.contact_dir(contact, dir);
-  float tp[3], op[3];
-  h.entity_position(h.contact_entity(contact), tp);
-  Hud* hd = static_cast<Hud*>(hud);
-  h.entity_position(hd->mech, op);
-  const float k = h.contact_size(contact) * 1.2f;  // [0x005c011c]
-  float angles[3];
-  zmth::direction_angles(op, tp, angles);
-  dir[0] = k * dir[0], dir[1] = k * dir[1], dir[2] = k * dir[2];
-  const float cam[3] = {tp[0] - dir[0], tp[1] - dir[1], tp[2] - dir[2]};
-  h.camera_set_position(view->view.camera, cam);
-  h.camera_set_angles(view->view.camera, angles);
-  HudZoomWindow& z = hd->reticle.zoom;
+  const MarkerStep points = blend_markers(marker_previous, marker_current, draw_alpha);
+  const uint16_t lead_colour = static_cast<uint16_t>(frame.color);  // the step's: green, or ECM's yellow
+  Sighting seen = sight(points.position);
+  for (ztwod::Line2D& l : lines) l.hide();
+  marker.hide();
+  frame.hide();
+  if (seen.code == 0) {
+    float at[3];
+    if (points.has_lead && h.project(points.lead, at) == 0) {
+      render_to_screen(at);
+      at[0] += points.lead_jitter[0], at[1] += points.lead_jitter[1];
+      place_lead_circle(at, lead_colour);
+      frame_part[0] = at[0] - static_cast<float>(frame.x);
+      frame_part[1] = at[1] - static_cast<float>(frame.y);
+    }
+    place_drawn_triangle(points, seen.zoomed);
+  } else if (seen.on_main) {
+    // place_edge_arrow measures the arrow shown before, which may be another
+    // edge's or none; here it is this edge's own.
+    const int32_t image = seen.code == 1 ? 0 : seen.code == 2 ? 1 : seen.code == 4 ? 2 : 3;
+    marker.set_image(arrows[points.team * 4 + image]);
+    place_edge_arrow(seen.code, seen.at, points.team);
+    const bool at_side = seen.code == 1 || seen.code == 2;
+    if (at_side) marker_part[1] = seen.at[1] - static_cast<float>(marker.y);
+    else marker_part[0] = seen.at[0] - static_cast<float>(marker.x);
+  }
+  if (seen.zoomed) h.view_prepare();
+  if (!draws_between_pixels()) {
+    for (zrndr::DrawOffset& offset : line_offsets) offset = {};
+    frame_part[0] = frame_part[1] = 0.0f;
+    marker_part[0] = marker_part[1] = 0.0f;
+  }
+}
+
+void HudTarget::place_drawn_triangle(const MarkerStep& points, bool zoomed) {
+  HudHooks& h = *g_hooks;
+  const HudZoomWindow& z = static_cast<Hud*>(hud)->reticle.zoom;
+  if (zoomed) h.zview_prepare(const_cast<HudZView*>(&z.view));
+  const ztwod::Rect cut_rect = zoomed ? z.rect : h.window_rect();
+  const float cut_part[2] = {zoomed ? z.drawn_part[0] : 0.0f, zoomed ? z.drawn_part[1] : 0.0f};
+  const bool round = zoomed && z.round != 0;
+
+  float size = height_on_canvas(points.centre, points.size, zoomed);
+  if (points.pulse > 0.0f) size += static_cast<float>(h.display_h()) * (points.pulse * 3.3333333f);  // as triangle
+  float middle[3], corners[3][2];
+  project_on_canvas(points.position, zoomed, middle);
+  triangle_corners(middle, size, corners);
+  for (float(&corner)[2] : corners) corner[0] -= cut_part[0], corner[1] -= cut_part[1];  // into the cut rect's place
+
+  const uint32_t colour = team_colour(points.team);
+  for (int i = 0; i < 3; ++i) {
+    const float *from = corners[i], *to = corners[(i + 1) % 3];
+    float start[2], end[2];
+    const bool visible = round ? clip_round_f(cut_rect, from, to, start, end) : clip_box_f(cut_rect, from, to, start, end);
+    if (!visible) continue;  // left hidden
+    int32_t whole[4];
+    const float exact[4] = {start[0] + cut_part[0], start[1] + cut_part[1], end[0] + cut_part[0], end[1] + cut_part[1]};
+    float part[4];
+    for (int j = 0; j < 4; ++j) {
+      whole[j] = ftol(exact[j]);
+      part[j] = exact[j] - static_cast<float>(whole[j]);
+    }
+    lines[i].set(whole[0], whole[1], whole[2], whole[3]);
+    lines[i].clipped = 0;  // already cut
+    lines[i].color = colour;
+    lines[i].show_for(-1.0f);
+    line_offsets[i] = {part[0], part[1], part[2], part[3]};
+  }
+}
+
+// Where a world point is seen: through the zoom window first when it shows,
+// else through the player's view (from 0x00440b00).
+HudTarget::Sighting HudTarget::sight(const float tp[3]) {
+  HudHooks& h = *g_hooks;
+  HudZoomWindow& z = static_cast<Hud*>(hud)->reticle.zoom;
   // FIX (bug), ours (issue 467): an empty zoom window can't be projected
   // through (its camera is never set), so the marker takes the main-view path.
   bool zoomed = !(z.flags & ztwod::kHidden) && z.has_view_area();
@@ -3480,54 +3727,37 @@ void HudTarget::track(float dt) {
     render_to_screen(sp);
     on_main = true;
   }
-  for (ztwod::Line2D& l : lines) l.hide();
-  marker.hide();
-  frame.hide();
-  shape1.hide();
-  void* tm = h.contact_mech(contact);
-  const bool ecm = tm && h.mech_3cc(tm) > 0;
-  int32_t team = 2;
-  if (Mech* own = hd->mech) {
-    if (void* seen = h.object_seen(contact)) {
-      if (h.mech_allies(own) & h.object_team(seen)) team = 1;
-      else if (h.mech_enemies(own) & h.object_team(seen)) team = 0;
-    }
-  }
+  Sighting seen;
+  seen.code = code;
+  seen.at[0] = sp[0], seen.at[1] = sp[1], seen.at[2] = sp[2];
+  seen.zoomed = zoomed, seen.on_main = on_main;
+  return seen;
+}
+
+// The targeting computer's lead circle, kept on the canvas (from 0x00440b00).
+void HudTarget::place_lead_circle(float cp[3], uint16_t colour) {
+  HudHooks& h = *g_hooks;
+  frame.color = colour;
+  const float hx = static_cast<float>(h.display_w() - kCircle - 1), lo = static_cast<float>(kCircle + 1);
+  if (cp[0] > hx) cp[0] = hx;
+  else if (cp[0] < lo) cp[0] = lo;
+  const float hy = static_cast<float>(h.display_h() - kCircle - 1);
+  if (cp[1] > hy) cp[1] = hy;
+  else if (cp[1] < lo) cp[1] = lo;
+  frame.show_for(-1.0f);
+  frame.set_pos(ftol(cp[0]), ftol(cp[1]));
+  frame.radius = kCircle;
+  frame.radius_sq = kCircle * kCircle;
+}
+
+// The arrow at the edge a target off the screen lies past, in the team's
+// colour, its other place kept on the canvas (from 0x00440b00).
+void HudTarget::place_edge_arrow(int32_t code, float sp[3], int32_t team) {
+  HudHooks& h = *g_hooks;
   const zimg::Texture* mk = marker.image;
   switch (code) {
-    case 0: {
-      float lp[3], cp[3];
-      if (h.mech_part_count(hd->mech, 14) > 0 && lead_point(hd->mech, lp) && h.project(lp, cp) == 0) {
-        render_to_screen(cp);
-        uint16_t colour;
-        if (ecm) {
-          const float u = (static_cast<float>(crt::msvc_rand()) - 16383.5f) * 6.1037019e-05f;  // [0x005e4008], [0x005e4004]
-          cp[0] = static_cast<float>(kJitter) * u + cp[0];
-          const float v = (static_cast<float>(crt::msvc_rand()) - 16383.5f) * 6.1037019e-05f;
-          cp[1] = static_cast<float>(kJitter) * v + cp[1];
-          colour = zvid::pack_bytes(0xff, 0xe2, 4);
-        } else {
-          colour = zvid::pack_bytes(0, 0xff, 0);
-        }
-        frame.color = colour;
-        const float hx = static_cast<float>(h.display_w() - kCircle - 1), lo = static_cast<float>(kCircle + 1);
-        if (cp[0] > hx) cp[0] = hx;
-        else if (cp[0] < lo) cp[0] = lo;
-        const float hy = static_cast<float>(h.display_h() - kCircle - 1);
-        if (cp[1] > hy) cp[1] = hy;
-        else if (cp[1] < lo) cp[1] = lo;
-        frame.show_for(-1.0f);
-        frame.set_pos(ftol(cp[0]), ftol(cp[1]));
-        frame.radius = kCircle;
-        frame.radius_sq = kCircle * kCircle;
-      }
-      triangle(team, dt, zoomed);
-      if (zoomed) h.view_prepare();
-      break;
-    }
     case 1:
     case 2: {  // left, right: the arrow at that edge, its height kept on screen
-      if (!on_main) break;
       const int32_t mh = mk ? mk->height : 0;
       if (static_cast<float>(h.display_h() - mh) < sp[1]) sp[1] = static_cast<float>(h.display_h() - (mk ? mk->height : 0));
       else if (sp[1] < 0.0f) sp[1] = 0.0f;
@@ -3547,7 +3777,6 @@ void HudTarget::track(float dt) {
     }
     case 4:
     case 8: {  // top, bottom
-      if (!on_main) break;
       const int32_t mw = mk ? mk->width : 0;
       if (static_cast<float>(h.display_w() - mw) < sp[0]) sp[0] = static_cast<float>(h.display_w() - (mk ? mk->width : 0));
       else if (sp[0] < 0.0f) sp[0] = 0.0f;
@@ -3566,6 +3795,91 @@ void HudTarget::track(float dt) {
       break;
     }
     default: break;
+  }
+}
+
+// Mech3.exe 1.2 @ 0x00440b00: TARGET's camera behind the target and turned
+// toward it; the target projected (through the zoom window first when it
+// shows); on screen, the targeting computer's lead circle (with ECM it
+// jitters and turns yellow) and the triangle; off it, an arrow at the edge
+// in the team's colour. Then the MFD modes' tails for the target.
+void HudTarget::track(float dt) {
+  since_set += dt;  // ours (the shots' log)
+  marker_running = MarkerStep{};  // ours (#1156): until this step places markers
+  if (flags & ztwod::kHidden) return;
+  HudHooks& h = *g_hooks;
+  if (!h.target_valid(target)) return;
+  void* contact = h.slot_contact(target);
+  h.contact_distance(contact);  // 0x004e7030: works out the direction too
+  float dir[3];
+  h.contact_dir(contact, dir);
+  float tp[3], op[3];
+  h.entity_position(h.contact_entity(contact), tp);
+  Hud* hd = static_cast<Hud*>(hud);
+  h.entity_position(hd->mech, op);
+  const float k = h.contact_size(contact) * 1.2f;  // [0x005c011c]
+  float angles[3];
+  zmth::direction_angles(op, tp, angles);
+  dir[0] = k * dir[0], dir[1] = k * dir[1], dir[2] = k * dir[2];
+  const float cam[3] = {tp[0] - dir[0], tp[1] - dir[1], tp[2] - dir[2]};
+  h.camera_set_position(view->view.camera, cam);
+  h.camera_set_angles(view->view.camera, angles);
+  Sighting seen = sight(tp);
+  for (ztwod::Line2D& l : lines) l.hide();
+  marker.hide();
+  frame.hide();
+  shape1.hide();
+  void* tm = h.contact_mech(contact);
+  const bool ecm = tm && h.mech_3cc(tm) > 0;
+  int32_t team = 2;
+  if (Mech* own = hd->mech) {
+    if (void* seen_as = h.object_seen(contact)) {
+      if (h.mech_allies(own) & h.object_team(seen_as)) team = 1;
+      else if (h.mech_enemies(own) & h.object_team(seen_as)) team = 0;
+    }
+  }
+  const float pulse_drawn = x240c;  // ours (#1156): triangle shrinks it as it draws
+  switch (seen.code) {
+    case 0: {
+      float lp[3], cp[3];
+      if (h.mech_part_count(hd->mech, 14) > 0 && lead_point(hd->mech, lp) && h.project(lp, cp) == 0) {
+        render_to_screen(cp);
+        uint16_t colour;
+        if (ecm) {
+          const float unthrown[2] = {cp[0], cp[1]};
+          const float u = (static_cast<float>(crt::msvc_rand()) - 16383.5f) * 6.1037019e-05f;  // [0x005e4008], [0x005e4004]
+          cp[0] = static_cast<float>(kJitter) * u + cp[0];
+          const float v = (static_cast<float>(crt::msvc_rand()) - 16383.5f) * 6.1037019e-05f;
+          cp[1] = static_cast<float>(kJitter) * v + cp[1];
+          for (int i = 0; i < 2; ++i) marker_running.lead_jitter[i] = cp[i] - unthrown[i];
+          colour = zvid::pack_bytes(0xff, 0xe2, 4);
+        } else {
+          colour = zvid::pack_bytes(0, 0xff, 0);
+        }
+        place_lead_circle(cp, colour);
+        marker_running.has_lead = true;
+        std::memcpy(marker_running.lead, lp, sizeof lp);
+      }
+      triangle(team, dt, seen.zoomed);
+      if (seen.zoomed) h.view_prepare();
+      break;
+    }
+    case 1:
+    case 2:
+    case 4:
+    case 8:
+      if (seen.on_main) place_edge_arrow(seen.code, seen.at, team);
+      break;
+    default: break;
+  }
+  if (hud_in_steps()) {  // ours (#1156): what a frame drawn between steps projects
+    marker_running.on = true;
+    marker_running.target = target;
+    std::memcpy(marker_running.position, tp, sizeof tp);
+    h.vehicle_center(h.contact_vehicle(contact), marker_running.centre);
+    marker_running.size = h.contact_size(contact);
+    marker_running.pulse = pulse_drawn;
+    marker_running.team = team;
   }
   const int32_t mode = shown_mode();
   if (mode == 2) damage.update_levels();
@@ -3648,13 +3962,19 @@ void Hud::data_update(float dt) {
       float fwd[3];
       h.mech_forward(mech, fwd);  // the mech's +0x24
       radar.set_heading(fwd);
+      std::memcpy(directions_running.radar_heading, fwd, sizeof fwd);
     } else {
       h.mech_radar_dir(mech, v);
       radar.set_dir(v);
     }
     float fwd[3];
     h.mech_forward(mech, fwd);
-    compass.set_heading(std::atan2(fwd[0], -fwd[2]));
+    const float heading = std::atan2(fwd[0], -fwd[2]);
+    compass.set_heading(heading);
+    directions_running.on = true;  // ours (#1156)
+    if (hud_in_steps()) h.mech_orientation(mech, directions_running.orientation);
+    directions_running.compass = heading;
+    std::memcpy(directions_running.radar, v, sizeof v);
     gauges.set_throttle(h.controls_throttle_target(mech));
     const float heat = h.mech_f(mech, 0x554);
     const float level = heat > 1.5f ? 1.0f : heat * 0.6666667f;  // [0x005c0084], [0x005c0088]
@@ -3735,18 +4055,77 @@ void Hud::lock_step(float dt) {
   reticle.zoom.grow(dt);
   reticle.step_done(hud_step_number());  // ours (#860): this step's place, before the window clears left_steps
   reticle.zoom.step_done(hud_step_number());  // ours (#715): this step's size, for drawing between steps
+  target.step_done(hud_step_number());        // ours (#1156): this step's markers
+  const bool stepped_just_before = hud_step_number() == directions_step_number + 1;
+  directions_previous = stepped_just_before ? directions_current : Directions{};
+  directions_current = directions_running;
+  directions_running = Directions{};
+  directions_step_number = hud_step_number();
   reticle.lock_tick(dt);
   reticle.state = 5;
+}
+
+namespace {
+// Ours (#1156): a direction `alpha` of the way from one step's to the next's,
+// as long as the next's. Nearly opposite ones have no way between: the next's.
+void blend_direction(const float from[3], const float to[3], float alpha, float out[3]) {
+  const auto length = [](const float v[3]) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
+  for (int i = 0; i < 3; ++i) out[i] = blend_place(from[i], to[i], alpha);
+  const float wanted = length(to), blended = length(out);
+  const bool has_direction = blended > 0.01f * wanted && blended > 0.0f;
+  const float scale = has_direction ? wanted / blended : 0.0f;
+  for (int i = 0; i < 3; ++i) out[i] = has_direction ? out[i] * scale : to[i];
+}
+
+// Ours (#1156): the same between two orientations (unit quaternions). q and -q
+// are one orientation, so the nearer of the two is taken.
+void blend_orientation(const float from[4], const float to[4], float alpha, float out[4]) {
+  float dot = 0.0f;
+  for (int i = 0; i < 4; ++i) dot += from[i] * to[i];
+  const float sign = dot < 0.0f ? -1.0f : 1.0f;
+  float length_sq = 0.0f;
+  for (int i = 0; i < 4; ++i) {
+    out[i] = blend_place(sign * from[i], to[i], alpha);
+    length_sq += out[i] * out[i];
+  }
+  const float length = std::sqrt(length_sq);
+  for (int i = 0; i < 4; ++i) out[i] = length > 0.0f ? out[i] / length : to[i];
+}
+}  // namespace
+
+void Hud::radar_orientation(float q[4]) {
+  if (directions_blended) std::memcpy(q, drawn_orientation, sizeof drawn_orientation);
+  else hud_hooks().mech_orientation(mech, q);
+}
+
+void Hud::set_directions(const Directions& d) {
+  radar.set_dir(d.radar);
+  if (radar.active) radar.set_heading(d.radar_heading);
+  compass.set_heading(d.compass);
 }
 
 void Hud::draw_begin(float alpha) {
   reticle.draw_begin(alpha);
   reticle.zoom.draw_begin(alpha);
-  target.cut_to_drawn_window(reticle.zoom);
+  target.draw_begin(alpha);
+  const bool current_with_the_steps = directions_step_number == hud_step_number();
+  if (!current_with_the_steps || !directions_previous.on || !directions_current.on) return;
+  Directions drawn;
+  blend_direction(directions_previous.radar, directions_current.radar, alpha, drawn.radar);
+  blend_direction(directions_previous.radar_heading, directions_current.radar_heading, alpha, drawn.radar_heading);
+  // The short way round.
+  constexpr float kFullTurn = 6.2831855f;
+  const float turned = std::remainder(directions_current.compass - directions_previous.compass, kFullTurn);
+  drawn.compass = directions_previous.compass + turned * alpha;
+  set_directions(drawn);
+  blend_orientation(directions_previous.orientation, directions_current.orientation, alpha, drawn_orientation);
+  directions_blended = true;
 }
 
 void Hud::draw_end() {
-  target.cut_back();
+  if (directions_blended) set_directions(directions_current);
+  directions_blended = false;
+  target.draw_end();
   reticle.zoom.draw_end();
   reticle.draw_end();
 }
@@ -4286,5 +4665,9 @@ void Hud::draw_photo() {
         draw_primitive_frozen(reticle);
     }
 }
+
+// Upstream's name (BT-47) for the step's play part; Core Critical's lock_step is the same and more
+// (the zoom window's growth and step marks), so this forwards to it (#766).
+void Hud::step(float dt) { lock_step(dt); }
 
 }  // namespace mech3

@@ -264,6 +264,15 @@ class Torso : public MechPart {
   void set_cockpit(bool on);
   // The look keys' and the controls' calls on the torso (docs/look.md).
   void set_pitch_lock(bool on);          // 0x00464ac0: [0x005e4f28] (1) and on
+  // Ours (PRECISE MOUSE): how far the player's inputs may still turn the torso, as 0x00464e80's steer limits them.
+  struct Room {
+    float turn_scale = 1;              // the part of a rate it turns by: 0.3 while zoomed
+    float yaw_low = 0, yaw_high = 0;   // radians, as it turns
+    float pitch_low = 0, pitch_high = 0;
+  };
+  // False while steer does not take the inputs as rates (the AI's aim, the absolute inputs, or a mech
+  // that is shut down, dead, down or falling: Mech::takes_torso_input).
+  bool room_to_turn(Mech& m, Room* room) const;
   void hold_view(bool on);               // 0x00464c90: on, the view (+0xa4) taken from the turn, the look zeroed
   bool set_aim(const Vec3* dir, Vec3* out, bool local);  // 0x00465ea0: false when clamped; null: the aim off
   void aim_ahead(bool local);            // 0x00465f20 with (0, 0, -1)

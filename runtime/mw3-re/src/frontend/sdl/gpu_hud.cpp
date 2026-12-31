@@ -378,6 +378,11 @@ void GpuHud::begin_frame(const uint16_t* target, int width, int height, int pitc
   density_ = std::max(1.f, float(output_height) / height);
   output_pixel_width_ = 1.f / density_;
   vertices_.clear();
+  screen_2d_records_.clear();
+  if (!observation_only_ && use_gpu_screen_2d())
+    prepare_stroke_scratch();
+  if (!observation_only_ && screen_2d_records_.capacity() == 0)
+    screen_2d_records_.reserve(256);
   commands_.clear();
   menu_ripples_.clear();
   release_transient_resources();  // last frame's static overlays
@@ -395,6 +400,7 @@ void GpuHud::cancel() {
   if (zrndr::draw_observer() == this) zrndr::set_draw_observer(nullptr);
   target_ = nullptr;
   vertices_.clear();
+  screen_2d_records_.clear();
   commands_.clear();
   menu_ripples_.clear();
   observation_only_ = false;
@@ -448,6 +454,7 @@ void GpuHud::record_menu_preflight_failure() {
   ++shadow_layers_;
   frame_stats_.fallback = true;
   vertices_.clear();
+  screen_2d_records_.clear();
   commands_.clear();
   menu_ripples_.clear();
   menu_mode_ = false;
@@ -493,6 +500,24 @@ bool GpuHud::submit_menu(const platform::MenuBackgroundLayerRect* destination, b
     for (auto& vertex : vertices_) {
       vertex.sx = destination->x + vertex.sx * scale_x;
       vertex.sy = destination->y + vertex.sy * scale_y;
+    }
+    for (auto& record : screen_2d_records_) {
+      const auto kind = cc::geometry::screen_2d_kind(record);
+      if (kind == cc::geometry::Screen2DKind::rect) {
+        record.data0[0] = destination->x + record.data0[0] * scale_x;
+        record.data0[1] = destination->y + record.data0[1] * scale_y;
+        record.data0[2] = destination->x + record.data0[2] * scale_x;
+        record.data0[3] = destination->y + record.data0[3] * scale_y;
+      } else if (kind == cc::geometry::Screen2DKind::quad) {
+        record.data0[0] = destination->x + record.data0[0] * scale_x;
+        record.data0[1] = destination->y + record.data0[1] * scale_y;
+        record.data0[2] = destination->x + record.data0[2] * scale_x;
+        record.data0[3] = destination->y + record.data0[3] * scale_y;
+        record.data1[0] = destination->x + record.data1[0] * scale_x;
+        record.data1[1] = destination->y + record.data1[1] * scale_y;
+        record.data1[2] = destination->x + record.data1[2] * scale_x;
+        record.data1[3] = destination->y + record.data1[3] * scale_y;
+      }
     }
   }
   int saved_x = 0, saved_y = 0, saved_width = 0, saved_height = 0;
@@ -552,6 +577,18 @@ bool GpuHud::submit_menu(const platform::MenuBackgroundLayerRect* destination, b
     state.sharp = command.sharp;
     state.filter = command.filter;
     state.address_u = state.address_v = 3;
+    if (renderer_.geometry_mode() != cc::geometry::Mode::legacy &&
+        command.cpu_reason != cc::geometry::CpuReason::none) {
+      state.cpu_diagnostic = {command.cpu_reason};
+    }
+    if (command.is_screen_2d) {
+      const auto* records = screen_2d_records_.data() + command.first;
+      const auto submitted = renderer_.submit_screen_2d(
+          records, command.count, state, command.cpu_reason, command.clip, true);
+      if (submitted != cc::geometry::Screen2DSubmission::submitted)
+        draw_screen_2d_cpu_fallback(records, command.count, state, command.clip);
+      continue;
+    }
     renderer_.draw(command.primitive, vertices_.data() + command.first,
                    static_cast<int>(command.count), state);
   }
@@ -561,6 +598,7 @@ bool GpuHud::submit_menu(const platform::MenuBackgroundLayerRect* destination, b
   }
   ++layers_;
   vertices_.clear();
+  screen_2d_records_.clear();
   commands_.clear();
   menu_ripples_.clear();
   return true;
@@ -628,6 +666,18 @@ bool GpuHud::finish() {
     state.sharp = command.sharp;
     state.filter = command.filter;
     state.address_u = state.address_v = 3;
+    if (renderer_.geometry_mode() != cc::geometry::Mode::legacy &&
+        command.cpu_reason != cc::geometry::CpuReason::none) {
+      state.cpu_diagnostic = {command.cpu_reason};
+    }
+    if (command.is_screen_2d) {
+      const auto* records = screen_2d_records_.data() + command.first;
+      const auto submitted = renderer_.submit_screen_2d(
+          records, command.count, state, command.cpu_reason, command.clip, true);
+      if (submitted != cc::geometry::Screen2DSubmission::submitted)
+        draw_screen_2d_cpu_fallback(records, command.count, state, command.clip);
+      continue;
+    }
     renderer_.draw(command.primitive, vertices_.data() + command.first,
                    static_cast<int>(command.count), state);
   }
@@ -635,6 +685,7 @@ bool GpuHud::finish() {
   renderer_.set_viewport(x, y, width, height);
   ++layers_;
   vertices_.clear();
+  screen_2d_records_.clear();
   commands_.clear();
   menu_ripples_.clear();
   return true;
@@ -655,6 +706,7 @@ void GpuHud::record_shadow_reason(const char* operation) {
   bump_bounded_reason(shadow_reasons_, reason);
   log_first_use_reason(logged_shadow_reasons_, reason);
   vertices_.clear();
+  screen_2d_records_.clear();
   commands_.clear();
   menu_ripples_.clear();
 }
@@ -951,15 +1003,250 @@ int GpuHud::texture(const std::shared_ptr<const platform::HudImage>& image) {
   evict_old_resources();
   return handle;
 }
+bool GpuHud::use_gpu_screen_2d() const {
+  const auto mode = renderer_.geometry_mode();
+  return (mode == cc::geometry::Mode::partial || mode == cc::geometry::Mode::gpu) &&
+         renderer_.supports_gpu_screen_2d();
+}
+void GpuHud::append_screen_2d(const cc::geometry::Screen2DRecord& record,
+                              cc::geometry::CpuReason cpu_reason,
+                              const cc::geometry::Screen2DClip& clip) {
+  const auto kind = cc::geometry::screen_2d_kind(record);
+  const bool can_batch =
+      !commands_.empty() &&
+      commands_.back().is_screen_2d &&
+      commands_.back().ripple_index < 0 &&
+      commands_.back().cpu_reason == cpu_reason &&
+      commands_.back().screen_2d_kind == kind &&
+      (record.kind_flags & cc::geometry::kScreen2DCircleStart) == 0 &&
+      ((record.kind_flags ^ screen_2d_records_.back().kind_flags) &
+       cc::geometry::kScreen2DStrokeUnclipped) == 0 &&
+      commands_.back().clip == clip &&
+      commands_.back().first + commands_.back().count == screen_2d_records_.size();
+  if (can_batch) {
+    screen_2d_records_.push_back(record);
+    ++commands_.back().count;
+    return;
+  }
+  const unsigned first = static_cast<unsigned>(screen_2d_records_.size());
+  screen_2d_records_.push_back(record);
+  commands_.push_back({-1, first, 1u, platform::Primitive::kFan, false,
+                       platform::TextureFilter::kDefault, -1, cpu_reason,
+                       true, kind, clip});
+}
+void GpuHud::draw_screen_2d_cpu_fallback(const cc::geometry::Screen2DRecord* records, size_t count,
+                                         const platform::DrawState& state,
+                                         const cc::geometry::Screen2DClip& clip) {
+  if (!records || count == 0)
+    return;
+  FloatScope scope;
+  const StrokeClip stroke_clip{
+      clip.active ? float(clip.left) : 0.f,
+      clip.active ? float(clip.top) : 0.f,
+      clip.active ? float(clip.right) : float(width_),
+      clip.active ? float(clip.bottom) : float(height_)};
+  for (size_t index = 0; index < count; ++index) {
+    const auto& record = records[index];
+    const auto kind = cc::geometry::screen_2d_kind(record);
+    if (kind == cc::geometry::Screen2DKind::rect &&
+        state.cpu_diagnostic.reason == cc::geometry::CpuReason::screen_2d_canvas_stroke) {
+      std::vector<platform::TLVertex> strip;
+      strip.reserve(4 + (count - index - 1) * 6);
+      for (; index < count; ++index) {
+        const auto &pixel = records[index];
+        const platform::TLVertex upper_left{pixel.data0[0], pixel.data0[1], 0, 1,
+                                            pixel.diffuse, 0, 0, 0};
+        if (!strip.empty()) {
+          const auto last = strip.back();
+          strip.push_back(last);
+          strip.push_back(upper_left);
+        }
+        strip.push_back(upper_left);
+        strip.push_back({pixel.data0[2], pixel.data0[1], 0, 1, pixel.diffuse, 0, 0, 0});
+        strip.push_back({pixel.data0[0], pixel.data0[3], 0, 1, pixel.diffuse, 0, 0, 0});
+        strip.push_back({pixel.data0[2], pixel.data0[3], 0, 1, pixel.diffuse, 0, 0, 0});
+      }
+      renderer_.draw(platform::Primitive::kStrip, strip.data(), int(strip.size()), state);
+      return;
+    }
+    if (kind == cc::geometry::Screen2DKind::rect) {
+      const float x0 = record.data0[0];
+      const float y0 = record.data0[1];
+      const float x1 = record.data0[2];
+      const float y1 = record.data0[3];
+      const float z = record.data1[0];
+      const float rhw = record.data1[1] > 0.f ? record.data1[1] : 1.f;
+      const platform::TLVertex quad[4]{
+          {x0, y0, z, rhw, record.diffuse, record.specular, 0, 0},
+          {x1, y0, z, rhw, record.diffuse, record.specular, 1, 0},
+          {x1, y1, z, rhw, record.diffuse, record.specular, 1, 1},
+          {x0, y1, z, rhw, record.diffuse, record.specular, 0, 1}};
+      renderer_.draw(platform::Primitive::kFan, quad, 4, state);
+    } else if (kind == cc::geometry::Screen2DKind::quad) {
+      const platform::TLVertex quad[4]{
+          {record.data0[0], record.data0[1], record.data2[0],
+           record.data2[0] > 0.f ? record.data2[0] : 1.f, record.diffuse, record.specular, 0, 0},
+          {record.data0[2], record.data0[3], record.data2[1],
+           record.data2[1] > 0.f ? record.data2[1] : 1.f, record.diffuse, record.specular, 0, 0},
+          {record.data1[0], record.data1[1], record.data2[2],
+           record.data2[2] > 0.f ? record.data2[2] : 1.f, record.diffuse, record.specular, 0, 0},
+          {record.data1[2], record.data1[3], record.data2[3],
+           record.data2[3] > 0.f ? record.data2[3] : 1.f, record.diffuse, record.specular, 0, 0}};
+      renderer_.draw(platform::Primitive::kFan, quad, 4, state);
+    } else if (kind == cc::geometry::Screen2DKind::stroke_segment) {
+      // A record run retains the source polyline boundary. Rebuild whole strips,
+      // including their original diagonals and arithmetic, before clipping.
+      const size_t segments = record.segment_count;
+      if (!segments || segments > count - index)
+        throw std::runtime_error("Invalid screen-2D fallback stroke run");
+      std::vector<StrokeVertex> core_pos(segments + 1), core_neg(segments + 1);
+      std::vector<StrokeVertex> outer_pos(segments + 1), outer_neg(segments + 1);
+      const bool closed = (record.kind_flags & cc::geometry::kScreen2DStrokeClosed) != 0;
+      if (segments == 1) {
+        const float direction_x = record.data2[1], direction_y = record.data2[2];
+        const float start_x = record.data0[0] - direction_x * .5f;
+        const float start_y = record.data0[1] - direction_y * .5f;
+        const float core_length = record.data2[3] + 1.f, feather = record.data2[0];
+        const auto corner = [&](float along, float across, float alpha) {
+          return StrokeVertex{start_x + direction_x * along - direction_y * across,
+                              start_y + direction_y * along + direction_x * across, alpha};
+        };
+        core_pos[0] = corner(0, .5f, 255);
+        core_pos[1] = corner(core_length, .5f, 255);
+        core_neg[1] = corner(core_length, -.5f, 255);
+        core_neg[0] = corner(0, -.5f, 255);
+        outer_pos[0] = corner(-feather, .5f + feather, 0);
+        outer_pos[1] = corner(core_length + feather, .5f + feather, 0);
+        outer_neg[1] = corner(core_length + feather, -.5f - feather, 0);
+        outer_neg[0] = corner(-feather, -.5f - feather, 0);
+      } else {
+        for (size_t point = 0; point <= segments; ++point) {
+          const auto &part = records[index + std::min(point, segments - 1)];
+          const bool last = point == segments;
+          const float cx = part.data0[last ? 2 : 0], cy = part.data0[last ? 3 : 1];
+          const float dx = part.data2[1], dy = part.data2[2];
+          const float nx = -dy, ny = dx;
+          const bool start_cap = point == 0 && !closed;
+          const bool end_cap = last && !closed;
+          const float mx = part.data1[last ? 2 : 0], my = part.data1[last ? 3 : 1];
+          const auto pair = [&](float half, float alpha, StrokeVertex &pos, StrokeVertex &neg) {
+            if (start_cap) {
+              pos = {cx - dx * half + nx * half, cy - dy * half + ny * half, alpha};
+              neg = {cx - dx * half - nx * half, cy - dy * half - ny * half, alpha};
+            } else if (end_cap) {
+              pos = {cx + dx * half + nx * half, cy + dy * half + ny * half, alpha};
+              neg = {cx + dx * half - nx * half, cy + dy * half - ny * half, alpha};
+            } else {
+              pos = {cx + mx * half, cy + my * half, alpha};
+              neg = {cx - mx * half, cy - my * half, alpha};
+            }
+          };
+          pair(.5f, 255, core_pos[point], core_neg[point]);
+          pair(.5f + part.data2[0], 0, outer_pos[point], outer_neg[point]);
+        }
+      }
+      StrokeBatch batch;
+      batch.vertex_budget = kMaxFrameStrokeVertices;
+      batch.command_budget = kMaxFrameStrokeCommands;
+      std::vector<StrokeVertex> strip;
+      for (size_t point = 0; point <= segments; ++point) {
+        strip.push_back(core_pos[point]);
+        strip.push_back(core_neg[point]);
+      }
+      clip_stroke_strip(strip, stroke_clip, record.diffuse, batch);
+      strip.clear();
+      for (size_t point = 0; point <= segments; ++point) {
+        strip.push_back(core_pos[point]);
+        strip.push_back(outer_pos[point]);
+      }
+      if (closed) {
+        clip_stroke_strip(strip, stroke_clip, record.diffuse, batch);
+        strip.clear();
+        for (size_t point = 0; point <= segments; ++point) {
+          strip.push_back(core_neg[point]);
+          strip.push_back(outer_neg[point]);
+        }
+      } else {
+        for (size_t point = segments + 1; point-- > 0;) {
+          strip.push_back(core_neg[point]);
+          strip.push_back(outer_neg[point]);
+        }
+        strip.push_back(core_pos[0]);
+        strip.push_back(outer_pos[0]);
+      }
+      clip_stroke_strip(strip, stroke_clip, record.diffuse, batch);
+      for (const auto &cmd : batch.commands)
+        renderer_.draw(cmd.primitive, batch.vertices.data() + cmd.first, int(cmd.count), state);
+      index += segments - 1;
+    } else if (kind == cc::geometry::Screen2DKind::stroke_circle) {
+      const size_t segments = record.segment_count;
+      if (!segments || segments * 3 > count - index)
+        throw std::runtime_error("Invalid screen-2D fallback circle run");
+      const float inner = record.data0[2] - .5f, outer = record.data0[2] + .5f;
+      const float feather = record.data0[3];
+      StrokeBatch batch;
+      batch.vertex_budget = kMaxFrameStrokeVertices;
+      batch.command_budget = kMaxFrameStrokeCommands;
+      for (size_t ring = 0; ring < 3; ++ring) {
+        float r_in = inner, r_out = outer;
+        if (ring == 1) {
+          r_in = std::max(0.f, inner - feather);
+          r_out = inner;
+        } else if (ring == 2) {
+          r_in = outer;
+          r_out = outer + feather;
+        }
+        const float a_in = ring == 1 ? 0.f : 255.f;
+        const float a_out = ring == 2 ? 0.f : 255.f;
+        std::vector<StrokeVertex> strip;
+        for (size_t segment = 0; segment < segments; ++segment) {
+          const auto &part = records[index + ring * segments + segment];
+          strip.push_back({part.data0[0] + part.data1[0] * r_in,
+                           part.data0[1] + part.data1[1] * r_in, a_in});
+          strip.push_back({part.data0[0] + part.data1[0] * r_out,
+                           part.data0[1] + part.data1[1] * r_out, a_out});
+        }
+        const auto first_inner = strip[0], first_outer = strip[1];
+        strip.push_back(first_inner);
+        strip.push_back(first_outer);
+        clip_stroke_strip(strip, stroke_clip, record.diffuse, batch);
+      }
+      for (const auto &cmd : batch.commands)
+        renderer_.draw(cmd.primitive, batch.vertices.data() + cmd.first, int(cmd.count), state);
+      index += segments * 3 - 1;
+    }
+  }
+}
 void GpuHud::append(platform::TLVertex vertex, int image, platform::Primitive primitive,
-                    bool sharp, platform::TextureFilter filter) {
-  commands_.push_back({image, static_cast<unsigned>(vertices_.size()), 0, primitive, sharp, filter});
+                    bool sharp, platform::TextureFilter filter,
+                    cc::geometry::CpuReason cpu_reason) {
+  commands_.push_back({image, static_cast<unsigned>(vertices_.size()), 0, primitive, sharp, filter,
+                       -1, cpu_reason});
   vertices_.push_back(vertex);
   ++commands_.back().count;
 }
 void GpuHud::rectangle(float x0, float y0, float x1, float y1, uint32_t colour, int image, float u0,
                        float v0, float u1, float v1, platform::TextureFilter filter) {
-  append({x0, y0, 0, 1, colour, 0, u0, v0}, image, platform::Primitive::kFan, image >= 0, filter);
+  if (image < 0 && use_gpu_screen_2d()) {
+    cc::geometry::Screen2DRecord record{};
+    record.data0[0] = x0;
+    record.data0[1] = y0;
+    record.data0[2] = x1;
+    record.data0[3] = y1;
+    record.data1[0] = 0.f;
+    record.data1[1] = 1.f;
+    record.diffuse = colour;
+    record.specular = 0u;
+    record.kind_flags = static_cast<uint32_t>(cc::geometry::Screen2DKind::rect);
+    append_screen_2d(record, cc::geometry::CpuReason::screen_2d_canvas_rectangle, {});
+    return;
+  }
+  // Untextured canvas rectangles need attribution without changing sharp's sampling policy.
+  auto cpu_reason = cc::geometry::CpuReason::none;
+  if (image < 0 && renderer_.geometry_mode() != cc::geometry::Mode::legacy)
+    cpu_reason = cc::geometry::CpuReason::screen_2d_canvas_rectangle;
+  append({x0, y0, 0, 1, colour, 0, u0, v0}, image, platform::Primitive::kFan, image >= 0, filter,
+         cpu_reason);
   // One fan must retain its four vertices; subsequent rectangles are separate.
   vertices_.push_back({x1, y0, 0, 1, colour, 0, u1, v0});
   vertices_.push_back({x1, y1, 0, 1, colour, 0, u1, v1});
@@ -977,9 +1264,9 @@ bool GpuHud::position(const uint16_t* pointer, int& x, int& y) const {
   x = int((offset % pitch_) / 2);
   return x < width_;
 }
-bool GpuHud::clip_stroke_strip(const std::vector<StrokeVertex> &strip, const StrokeClip &clip,
+bool GpuHud::clip_stroke_strip(const StrokeVertex *strip, size_t strip_count, const StrokeClip &clip,
                                uint32_t argb, StrokeBatch &batch) {
-    if (strip.size() < 3)
+    if (strip_count < 3)
         return true;
     const auto to_vertex = [&](const StrokeVertex &value) {
         const uint32_t alpha = uint32_t(std::lround(std::clamp(value.alpha, 0.f, 255.f)));
@@ -994,21 +1281,24 @@ bool GpuHud::clip_stroke_strip(const std::vector<StrokeVertex> &strip, const Str
     };
     // Most HUD strokes fit wholly inside their clip; retain their original strip and avoid
     // per-triangle clipping and fan splitting in that common case.
-    if (std::all_of(strip.begin(), strip.end(), [&](const auto &value) {
+    if (std::all_of(strip, strip + strip_count, [&](const auto &value) {
             return value.x >= clip.left && value.x <= clip.right && value.y >= clip.top &&
                    value.y <= clip.bottom;
         })) {
-        const uint64_t expanded = uint64_t(strip.size() - 2) * 3;
-        if (batch.commands.size() >= batch.command_budget ||
+        const uint64_t expanded = uint64_t(strip_count - 2) * 3;
+        if (batch.command_count >= batch.command_budget ||
             expanded > batch.vertex_budget - batch.expanded_vertices) {
             return false;
         }
         const unsigned first = static_cast<unsigned>(batch.vertices.size());
-        batch.vertices.reserve(batch.vertices.size() + strip.size());
-        for (const auto &value : strip)
-            batch.vertices.push_back(to_vertex(value));
-        batch.commands.push_back(
-            {platform::Primitive::kStrip, first, static_cast<unsigned>(strip.size())});
+        if (!batch.measure_only) {
+            batch.vertices.reserve(batch.vertices.size() + strip_count);
+            for (size_t i = 0; i < strip_count; ++i)
+                batch.vertices.push_back(to_vertex(strip[i]));
+            batch.commands.push_back(
+                {platform::Primitive::kStrip, first, static_cast<unsigned>(strip_count)});
+        }
+        ++batch.command_count;
         batch.expanded_vertices += expanded;
         return true;
     }
@@ -1030,7 +1320,7 @@ bool GpuHud::clip_stroke_strip(const std::vector<StrokeVertex> &strip, const Str
     // DrawState has no scissor; clip each triangle on fixed stack buffers (a triangle clipped
     // against 4 half-planes produces at most 7 vertices) and emit surviving convex polygons as
     // separate kFan commands to avoid 6x degenerate-join vertex blowup.
-    for (size_t triangle = 2; triangle < strip.size(); ++triangle) {
+    for (size_t triangle = 2; triangle < strip_count; ++triangle) {
         StrokeVertex buffer_a[8];
         StrokeVertex buffer_b[8];
         buffer_a[0] = strip[triangle - 2];
@@ -1123,18 +1413,35 @@ bool GpuHud::clip_stroke_strip(const std::vector<StrokeVertex> &strip, const Str
             continue;
 
         const uint64_t expanded = uint64_t(poly_count - 2) * 3;
-        if (batch.commands.size() >= batch.command_budget ||
+        if (batch.command_count >= batch.command_budget ||
             expanded > batch.vertex_budget - batch.expanded_vertices) {
             return false;
         }
         const unsigned first = static_cast<unsigned>(batch.vertices.size());
-        for (size_t i = 0; i < poly_count; ++i)
-            batch.vertices.push_back(polygon[i]);
-        batch.commands.push_back(
-            {platform::Primitive::kFan, first, static_cast<unsigned>(poly_count)});
+        if (!batch.measure_only) {
+            for (size_t i = 0; i < poly_count; ++i)
+                batch.vertices.push_back(polygon[i]);
+            batch.commands.push_back(
+                {platform::Primitive::kFan, first, static_cast<unsigned>(poly_count)});
+        }
+        ++batch.command_count;
         batch.expanded_vertices += expanded;
     }
     return true;
+}
+void GpuHud::prepare_stroke_scratch() {
+    // Admission bounds are checked before resizing. Reserve once at the frame
+    // boundary so exact budget measurement never allocates per GPU stroke.
+    const size_t max_points = size_t(kMaxFrameStrokeVertices / 6) + 1;
+    for (auto *values : {&stroke_scratch_.dir_x, &stroke_scratch_.dir_y,
+                         &stroke_scratch_.miter_x, &stroke_scratch_.miter_y})
+        values->reserve(max_points);
+    for (auto *values : {&stroke_scratch_.core_pos, &stroke_scratch_.core_neg,
+                         &stroke_scratch_.outer_pos, &stroke_scratch_.outer_neg})
+        values->reserve(max_points);
+    stroke_scratch_.samples.reserve(kMaxCircleSegments);
+    stroke_scratch_.strip.reserve(std::max((max_points * 2 + 1) * 2,
+                                          size_t(kMaxCircleSegments + 1) * 2));
 }
 GpuHud::StrokeBatch GpuHud::make_stroke_batch() const {
     StrokeBatch batch;
@@ -1144,15 +1451,31 @@ GpuHud::StrokeBatch GpuHud::make_stroke_batch() const {
     batch.command_budget = frame_stroke_commands_ < kMaxFrameStrokeCommands
                                ? kMaxFrameStrokeCommands - frame_stroke_commands_
                                : 0;
+    batch.measure_only = use_gpu_screen_2d();
     return batch;
+}
+bool GpuHud::measure_unclipped_stroke(uint64_t vertices, uint64_t commands, StrokeBatch &batch) {
+    // Whole reference strips bypass per-triangle clipping, even for degenerate
+    // triangles. These are the SAME expanded-vertex and command charges as that
+    // branch of clip_stroke_strip, not the GPU instance/draw counts.
+    if (vertices > batch.vertex_budget || commands > batch.command_budget)
+        return false;
+    batch.expanded_vertices = vertices;
+    batch.command_count = commands;
+    return true;
 }
 void GpuHud::commit_stroke_batch(const StrokeBatch &batch) {
     if (batch.commands.empty())
         return;
+    auto cpu_reason = cc::geometry::CpuReason::none;
+    if (renderer_.geometry_mode() != cc::geometry::Mode::legacy)
+        cpu_reason = cc::geometry::CpuReason::screen_2d_canvas_stroke;
     const unsigned base = static_cast<unsigned>(vertices_.size());
     vertices_.insert(vertices_.end(), batch.vertices.begin(), batch.vertices.end());
     for (const auto &cmd : batch.commands) {
-        commands_.push_back({-1, base + cmd.first, cmd.count, cmd.primitive, false});
+        commands_.push_back({-1, base + cmd.first, cmd.count, cmd.primitive, false,
+                             platform::TextureFilter::kDefault, -1,
+                             cpu_reason});
     }
     frame_stroke_vertices_ += batch.expanded_vertices;
     frame_stroke_commands_ += batch.commands.size();
@@ -1212,12 +1535,19 @@ bool GpuHud::line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colou
         frame_stroke_commands_ >= kMaxFrameStrokeCommands)
         return false;
     FloatScope scope;
-    const float delta_x = float(x1) - float(x0), delta_y = float(y1) - float(y0);
+    // #1156: where the ends really lie between whole canvas pixels.
+    const zrndr::DrawOffset &offset = zrndr::draw_offset();
+    const float from_x = float(x0) + offset.x, from_y = float(y0) + offset.y;
+    const float delta_x = float(x1) + offset.end_x - from_x;
+    const float delta_y = float(y1) + offset.end_y - from_y;
     const float length = std::sqrt(delta_x * delta_x + delta_y * delta_y);
+    constexpr float kShortestLine = 1e-3f;  // a shorter one has no usable direction
+    if (length < kShortestLine)
+        return false;
     const float direction_x = delta_x / length, direction_y = delta_y / length;
     // Native endpoints cover whole pixels, so the centreline extends half a pixel at each end.
-    const float start_x = float(x0) + .5f - direction_x * .5f;
-    const float start_y = float(y0) + .5f - direction_y * .5f;
+    const float start_x = from_x + .5f - direction_x * .5f;
+    const float start_y = from_y + .5f - direction_y * .5f;
     const float core_length = length + 1.f, feather = output_pixel_width_;
     const auto corner = [&](float along, float across, float alpha) {
         return StrokeVertex{start_x + direction_x * along - direction_y * across,
@@ -1232,17 +1562,59 @@ bool GpuHud::line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint16_t colou
     const uint32_t packed = rgb565::to_rgba8(colour);
     const uint32_t argb = (packed & 0xff00ff00) | (packed & 255) << 16 | (packed >> 16 & 255);
     StrokeBatch batch = make_stroke_batch();
-    if (!clip_stroke_strip({core[0], core[3], core[1], core[2]}, stroke_clip, argb, batch) ||
-        batch.commands.empty())
-        return false;
-    std::vector<StrokeVertex> edge;
-    edge.reserve(10);
-    for (int i = 0; i <= 4; ++i) {
-        edge.push_back(core[i % 4]);
-        edge.push_back(outer[i % 4]);
+    const auto inside = [&](const StrokeVertex &v) {
+        return v.x >= stroke_clip.left && v.x <= stroke_clip.right &&
+               v.y >= stroke_clip.top && v.y <= stroke_clip.bottom;
+    };
+    const bool unclipped = batch.measure_only && std::all_of(std::begin(core), std::end(core), inside) &&
+                           std::all_of(std::begin(outer), std::end(outer), inside);
+    if (unclipped) {
+        // Four core strip vertices and ten closed feather strip vertices.
+        if (!measure_unclipped_stroke(30, 2, batch))
+            return false;
+    } else {
+        if (!clip_stroke_strip({core[0], core[3], core[1], core[2]}, stroke_clip, argb, batch) ||
+            batch.command_count == 0)
+            return false;
+        StrokeVertex edge[10];
+        for (int i = 0; i <= 4; ++i) {
+            edge[2 * i] = core[i % 4];
+            edge[2 * i + 1] = outer[i % 4];
+        }
+        if (!clip_stroke_strip(edge, stroke_clip, argb, batch))
+            return false;
     }
-    if (!clip_stroke_strip(edge, stroke_clip, argb, batch))
-        return false;
+    if (use_gpu_screen_2d()) {
+        cc::geometry::Screen2DRecord record{};
+        record.data0[0] = float(x0) + 0.5f;
+        record.data0[1] = float(y0) + 0.5f;
+        record.data0[2] = float(x1) + 0.5f;
+        record.data0[3] = float(y1) + 0.5f;
+        record.data2[0] = feather;
+        record.data2[1] = direction_x;
+        record.data2[2] = direction_y;
+        record.data2[3] = length;
+        record.segment_count = 1;
+        record.diffuse = argb;
+        record.specular = 0u;
+        record.kind_flags = static_cast<uint32_t>(cc::geometry::Screen2DKind::stroke_segment) |
+                            cc::geometry::kScreen2DStrokeStartCap |
+                            cc::geometry::kScreen2DStrokeEndCap;
+        if (unclipped)
+            record.kind_flags |= cc::geometry::kScreen2DStrokeUnclipped;
+        const cc::geometry::Screen2DClip gpu_clip{true,
+                                                  static_cast<int32_t>(pixel_bounds[0]),
+                                                  static_cast<int32_t>(pixel_bounds[1]),
+                                                  static_cast<int32_t>(pixel_bounds[2]) + 1,
+                                                  static_cast<int32_t>(pixel_bounds[3]) + 1};
+        append_screen_2d(record, cc::geometry::CpuReason::screen_2d_canvas_stroke, gpu_clip);
+        frame_stroke_vertices_ += batch.expanded_vertices;
+        frame_stroke_commands_ += batch.command_count;
+        ++lines_;
+        ++frame_stats_.lines;
+        ++observed_draws_;
+        return true;
+    }
     commit_stroke_batch(batch);
     ++lines_;
     ++frame_stats_.lines;
@@ -1284,7 +1656,12 @@ bool GpuHud::line_list(const int32_t *points, int32_t count, const int32_t *clip
     FloatScope scope;
     const size_t segment_count = static_cast<size_t>(count);
     const size_t vertex_count = segment_count + 1;
-    std::vector<float> dir_x(segment_count), dir_y(segment_count);
+    auto &dir_x = stroke_scratch_.dir_x, &dir_y = stroke_scratch_.dir_y;
+    auto &miter_x_values = stroke_scratch_.miter_x, &miter_y_values = stroke_scratch_.miter_y;
+    dir_x.resize(segment_count);
+    dir_y.resize(segment_count);
+    miter_x_values.assign(vertex_count, 0.f);
+    miter_y_values.assign(vertex_count, 0.f);
     for (size_t i = 0; i < segment_count; ++i) {
         const float dx = float(points[2 * (i + 1)]) - float(points[2 * i]);
         const float dy = float(points[2 * (i + 1) + 1]) - float(points[2 * i + 1]);
@@ -1296,8 +1673,12 @@ bool GpuHud::line_list(const int32_t *points, int32_t count, const int32_t *clip
     const float feather = output_pixel_width_;
     const float half_core = 0.5f;
     const float half_outer = 0.5f + feather;
-    std::vector<StrokeVertex> core_pos(vertex_count), core_neg(vertex_count);
-    std::vector<StrokeVertex> outer_pos(vertex_count), outer_neg(vertex_count);
+    auto &core_pos = stroke_scratch_.core_pos, &core_neg = stroke_scratch_.core_neg;
+    auto &outer_pos = stroke_scratch_.outer_pos, &outer_neg = stroke_scratch_.outer_neg;
+    core_pos.resize(vertex_count);
+    core_neg.resize(vertex_count);
+    outer_pos.resize(vertex_count);
+    outer_neg.resize(vertex_count);
 
     const auto compute_miter = [&](size_t prev_seg, size_t next_seg, size_t pt_idx) -> bool {
         const float dot = dir_x[prev_seg] * dir_x[next_seg] + dir_y[prev_seg] * dir_y[next_seg];
@@ -1309,6 +1690,8 @@ bool GpuHud::line_list(const int32_t *points, int32_t count, const int32_t *clip
         const float miter_y = (dir_x[prev_seg] + dir_x[next_seg]) * inv_denom;
         const float cx = float(points[2 * pt_idx]) + 0.5f;
         const float cy = float(points[2 * pt_idx + 1]) + 0.5f;
+        miter_x_values[pt_idx] = miter_x;
+        miter_y_values[pt_idx] = miter_y;
         core_pos[pt_idx] = {cx + miter_x * half_core, cy + miter_y * half_core, 255};
         core_neg[pt_idx] = {cx - miter_x * half_core, cy - miter_y * half_core, 255};
         outer_pos[pt_idx] = {cx + miter_x * half_outer, cy + miter_y * half_outer, 0};
@@ -1342,6 +1725,8 @@ bool GpuHud::line_list(const int32_t *points, int32_t count, const int32_t *clip
     }
     if (closed) {
         const size_t last = segment_count;
+        miter_x_values[last] = miter_x_values[0];
+        miter_y_values[last] = miter_y_values[0];
         core_pos[last] = core_pos[0];
         core_neg[last] = core_neg[0];
         outer_pos[last] = outer_pos[0];
@@ -1379,53 +1764,124 @@ bool GpuHud::line_list(const int32_t *points, int32_t count, const int32_t *clip
             return false;
     }
 
-    std::vector<StrokeVertex> core_strip;
-    core_strip.reserve(vertex_count * 2);
-    for (size_t j = 0; j < vertex_count; ++j) {
-        core_strip.push_back(core_pos[j]);
-        core_strip.push_back(core_neg[j]);
-    }
-
     const StrokeClip stroke_clip{bounds[0], bounds[1], bounds[2], bounds[3]};
     const uint32_t packed = rgb565::to_rgba8(colour);
     const uint32_t argb = (packed & 0xff00ff00) | (packed & 255) << 16 | (packed >> 16 & 255);
     StrokeBatch batch = make_stroke_batch();
-    if (!clip_stroke_strip(core_strip, stroke_clip, argb, batch) || batch.commands.empty())
-        return false;
-    if (closed) {
-        // Closed polylines have no end caps: emit separate closed positive-side and negative-side
-        // feather strips, each closing with its exact first vertex pair reused at segment_count.
-        std::vector<StrokeVertex> pos_feather;
-        pos_feather.reserve(vertex_count * 2);
-        for (size_t j = 0; j < vertex_count; ++j) {
-            pos_feather.push_back(core_pos[j]);
-            pos_feather.push_back(outer_pos[j]);
-        }
-        if (!clip_stroke_strip(pos_feather, stroke_clip, argb, batch))
-            return false;
-        std::vector<StrokeVertex> neg_feather;
-        neg_feather.reserve(vertex_count * 2);
-        for (size_t j = 0; j < vertex_count; ++j) {
-            neg_feather.push_back(core_neg[j]);
-            neg_feather.push_back(outer_neg[j]);
-        }
-        if (!clip_stroke_strip(neg_feather, stroke_clip, argb, batch))
+    const auto inside = [&](const StrokeVertex &v) {
+        return v.x >= stroke_clip.left && v.x <= stroke_clip.right &&
+               v.y >= stroke_clip.top && v.y <= stroke_clip.bottom;
+    };
+    const bool unclipped = batch.measure_only &&
+        std::all_of(core_pos.begin(), core_pos.end(), inside) &&
+        std::all_of(core_neg.begin(), core_neg.end(), inside) &&
+        std::all_of(outer_pos.begin(), outer_pos.end(), inside) &&
+        std::all_of(outer_neg.begin(), outer_neg.end(), inside);
+    if (unclipped) {
+        const uint64_t expanded = closed ? 18 * (vertex_count - 1) : 18 * vertex_count - 6;
+        if (!measure_unclipped_stroke(expanded, closed ? 3 : 2, batch))
             return false;
     } else {
-        std::vector<StrokeVertex> edge;
-        edge.reserve((vertex_count * 2 + 1) * 2);
+        auto &core_strip = stroke_scratch_.strip;
+        core_strip.clear();
+        core_strip.reserve(vertex_count * 2);
         for (size_t j = 0; j < vertex_count; ++j) {
-            edge.push_back(core_pos[j]);
-            edge.push_back(outer_pos[j]);
+            core_strip.push_back(core_pos[j]);
+            core_strip.push_back(core_neg[j]);
         }
-        for (size_t j = vertex_count; j-- > 0;) {
-            edge.push_back(core_neg[j]);
-            edge.push_back(outer_neg[j]);
-        }
-        edge.push_back(core_pos[0]);
-        edge.push_back(outer_pos[0]);
-        if (!clip_stroke_strip(edge, stroke_clip, argb, batch))
+        if (!clip_stroke_strip(core_strip, stroke_clip, argb, batch) || batch.command_count == 0)
             return false;
+        if (closed) {
+            // Closed polylines have no end caps: emit separate closed positive-side and negative-side
+            // feather strips, each closing with its exact first vertex pair reused at segment_count.
+            auto &pos_feather = stroke_scratch_.strip;
+            pos_feather.clear();
+            pos_feather.reserve(vertex_count * 2);
+            for (size_t j = 0; j < vertex_count; ++j) {
+                pos_feather.push_back(core_pos[j]);
+                pos_feather.push_back(outer_pos[j]);
+            }
+            if (!clip_stroke_strip(pos_feather, stroke_clip, argb, batch))
+                return false;
+            auto &neg_feather = stroke_scratch_.strip;
+            neg_feather.clear();
+            neg_feather.reserve(vertex_count * 2);
+            for (size_t j = 0; j < vertex_count; ++j) {
+                neg_feather.push_back(core_neg[j]);
+                neg_feather.push_back(outer_neg[j]);
+            }
+            if (!clip_stroke_strip(neg_feather, stroke_clip, argb, batch))
+                return false;
+        } else {
+            auto &edge = stroke_scratch_.strip;
+            edge.clear();
+            edge.reserve((vertex_count * 2 + 1) * 2);
+            for (size_t j = 0; j < vertex_count; ++j) {
+                edge.push_back(core_pos[j]);
+                edge.push_back(outer_pos[j]);
+            }
+            for (size_t j = vertex_count; j-- > 0;) {
+                edge.push_back(core_neg[j]);
+                edge.push_back(outer_neg[j]);
+            }
+            edge.push_back(core_pos[0]);
+            edge.push_back(outer_pos[0]);
+            if (!clip_stroke_strip(edge, stroke_clip, argb, batch))
+                return false;
+        }
+    }
+    if (use_gpu_screen_2d()) {
+        const cc::geometry::Screen2DClip gpu_clip{true,
+                                                  static_cast<int32_t>(pixel_bounds[0]),
+                                                  static_cast<int32_t>(pixel_bounds[1]),
+                                                  static_cast<int32_t>(pixel_bounds[2]) + 1,
+                                                  static_cast<int32_t>(pixel_bounds[3]) + 1};
+        for (size_t i = 0; i < segment_count; ++i) {
+            const float c0x = float(points[2 * i]) + 0.5f;
+            const float c0y = float(points[2 * i + 1]) + 0.5f;
+            const float c1x = float(points[2 * (i + 1)]) + 0.5f;
+            const float c1y = float(points[2 * (i + 1) + 1]) + 0.5f;
+            const float m0x = miter_x_values[i];
+            const float m0y = miter_y_values[i];
+            const float m1x = miter_x_values[i + 1];
+            const float m1y = miter_y_values[i + 1];
+            // Reference order is whole core, positive feathers, end cap,
+            // reversed negative feathers, start cap. Instances group these per
+            // segment instead. Nonadjacent self-crossings can therefore differ
+            // in UNORM blend rounding; the real-backend crossing fixture reports it.
+            uint32_t flags = static_cast<uint32_t>(cc::geometry::Screen2DKind::stroke_segment);
+            if (unclipped)
+                flags |= cc::geometry::kScreen2DStrokeUnclipped;
+            if (closed)
+                flags |= cc::geometry::kScreen2DStrokeClosed;
+            if (!closed && i == 0)
+                flags |= cc::geometry::kScreen2DStrokeStartCap;
+            if (!closed && i + 1 == segment_count)
+                flags |= cc::geometry::kScreen2DStrokeEndCap;
+            cc::geometry::Screen2DRecord record{};
+            record.data0[0] = c0x;
+            record.data0[1] = c0y;
+            record.data0[2] = c1x;
+            record.data0[3] = c1y;
+            record.data1[0] = m0x;
+            record.data1[1] = m0y;
+            record.data1[2] = m1x;
+            record.data1[3] = m1y;
+            record.data2[0] = feather;
+            record.data2[1] = dir_x[i];
+            record.data2[2] = dir_y[i];
+            record.segment_count = static_cast<uint32_t>(segment_count - i);
+            record.diffuse = argb;
+            record.specular = 0u;
+            record.kind_flags = flags;
+            append_screen_2d(record, cc::geometry::CpuReason::screen_2d_canvas_stroke, gpu_clip);
+        }
+        frame_stroke_vertices_ += batch.expanded_vertices;
+        frame_stroke_commands_ += batch.command_count;
+        lines_ += uint64_t(count);
+        frame_stats_.lines += uint64_t(count);
+        observed_draws_ += uint64_t(count);
+        return true;
     }
     commit_stroke_batch(batch);
     lines_ += uint64_t(count);
@@ -1455,7 +1911,6 @@ bool GpuHud::circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour, con
     FloatScope scope;
     constexpr double circumference_per_radius = 6.2831853071795864769;
     constexpr int kMinCircleSegments = 16;
-    constexpr int kMaxCircleSegments = 16384;
     constexpr int kCircleSegmentMultiple = 4;
     const float feather = output_pixel_width_, inner = float(radius) - .5f;
     const float outer = float(radius) + .5f, feather_outer = outer + feather;
@@ -1471,7 +1926,8 @@ bool GpuHud::circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour, con
         ((raw_segments + kCircleSegmentMultiple - 1) / kCircleSegmentMultiple) *
         kCircleSegmentMultiple;
     const StrokeClip stroke_clip{bounds[0], bounds[1], bounds[2], bounds[3]};
-    const float center_x = float(cx) + .5f, center_y = float(cy) + .5f;
+    const zrndr::DrawOffset &offset = zrndr::draw_offset();  // #1156
+    const float center_x = float(cx) + offset.x + .5f, center_y = float(cy) + offset.y + .5f;
     const bool wholly_inside = center_x - feather_outer >= stroke_clip.left &&
                                center_x + feather_outer <= stroke_clip.right &&
                                center_y - feather_outer >= stroke_clip.top &&
@@ -1483,18 +1939,16 @@ bool GpuHud::circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour, con
             return false;
         }
     }
-    struct CircleSample {
-        float cos_a;
-        float sin_a;
-    };
-    std::vector<CircleSample> samples(static_cast<size_t>(segments));
+    auto &samples = stroke_scratch_.samples;
+    samples.resize(static_cast<size_t>(segments));
     for (int i = 0; i < segments; ++i) {
         const double angle = circumference_per_radius * double(i) / double(segments);
         samples[static_cast<size_t>(i)] = {float(std::cos(angle)), float(std::sin(angle))};
     }
     const uint32_t packed = rgb565::to_rgba8(colour);
     const uint32_t argb = (packed & 0xff00ff00) | (packed & 255) << 16 | (packed >> 16 & 255);
-    std::vector<StrokeVertex> strip;
+    auto &strip = stroke_scratch_.strip;
+    strip.clear();
     strip.reserve(size_t(segments + 1) * 2);
     StrokeBatch batch = make_stroke_batch();
     const auto ring = [&](float inner_radius, float outer_radius, float inner_alpha,
@@ -1514,12 +1968,53 @@ bool GpuHud::circle(int32_t cx, int32_t cy, int32_t radius, uint16_t colour, con
         strip.push_back(first_outer);
         return clip_stroke_strip(strip, stroke_clip, argb, batch);
     };
-    if (!ring(inner, outer, 255, 255) || batch.commands.empty())
-        return false;
-    if (!ring(std::max(0.f, inner - feather), inner, 0, 255))
-        return false;
-    if (!ring(outer, feather_outer, 255, 0))
-        return false;
+    const bool unclipped = batch.measure_only && wholly_inside;
+    if (unclipped) {
+        if (!measure_unclipped_stroke(uint64_t(segments) * 18, 3, batch))
+            return false;
+    } else {
+        if (!ring(inner, outer, 255, 255) || batch.command_count == 0)
+            return false;
+        if (!ring(std::max(0.f, inner - feather), inner, 0, 255))
+            return false;
+        if (!ring(outer, feather_outer, 255, 0))
+            return false;
+    }
+    if (use_gpu_screen_2d()) {
+        const cc::geometry::Screen2DClip gpu_clip{true,
+            static_cast<int32_t>(pixel_bounds[0]), static_cast<int32_t>(pixel_bounds[1]),
+            static_cast<int32_t>(pixel_bounds[2]) + 1, static_cast<int32_t>(pixel_bounds[3]) + 1};
+        for (uint32_t ring_index = 0; ring_index < 3; ++ring_index) {
+            for (int i = 0; i < segments; ++i) {
+                const auto &sample = samples[static_cast<size_t>(i)];
+                const auto &next = samples[static_cast<size_t>((i + 1) % segments)];
+                cc::geometry::Screen2DRecord record{};
+                record.data0[0] = center_x;
+                record.data0[1] = center_y;
+                record.data0[2] = float(radius);
+                record.data0[3] = feather;
+                record.data1[0] = sample.cos_a;
+                record.data1[1] = sample.sin_a;
+                record.data1[2] = next.cos_a;
+                record.data1[3] = next.sin_a;
+                record.data2[0] = float(ring_index);
+                record.diffuse = argb;
+                record.kind_flags = static_cast<uint32_t>(cc::geometry::Screen2DKind::stroke_circle);
+                if (unclipped)
+                    record.kind_flags |= cc::geometry::kScreen2DStrokeUnclipped;
+                if (ring_index == 0 && i == 0)
+                    record.kind_flags |= cc::geometry::kScreen2DCircleStart;
+                record.segment_count = static_cast<uint32_t>(segments);
+                append_screen_2d(record, cc::geometry::CpuReason::screen_2d_canvas_stroke, gpu_clip);
+            }
+        }
+        frame_stroke_vertices_ += batch.expanded_vertices;
+        frame_stroke_commands_ += batch.command_count;
+        ++circles_;
+        ++frame_stats_.circles;
+        ++observed_draws_;
+        return true;
+    }
     commit_stroke_batch(batch);
     ++circles_;
     ++frame_stats_.circles;
@@ -1543,6 +2038,22 @@ void GpuHud::pixel(const uint16_t* destination, uint16_t colour) {
   FloatScope scope;
   const uint32_t packed = rgb565::to_rgba8(colour);
   const uint32_t argb = (packed & 0xff00ff00) | (packed & 255) << 16 | (packed >> 16 & 255);
+  if (use_gpu_screen_2d()) {
+    cc::geometry::Screen2DRecord record{};
+    record.data0[0] = float(x);
+    record.data0[1] = float(y);
+    record.data0[2] = float(x + 1);
+    record.data0[3] = float(y + 1);
+    record.data1[0] = 0.f;
+    record.data1[1] = 1.f;
+    record.diffuse = argb;
+    record.specular = 0u;
+    record.kind_flags = static_cast<uint32_t>(cc::geometry::Screen2DKind::rect);
+    append_screen_2d(record, cc::geometry::CpuReason::screen_2d_canvas_stroke, {});
+    ++points_;
+    ++frame_stats_.points;
+    return;
+  }
   // Each native pixel covers one logical pixel, including after noninteger
   // scaling. Hardware points cover one physical pixel and leave dotted lines.
   const platform::TLVertex upper_left{float(x), float(y), 0, 1, argb, 0, 0, 0};
@@ -1553,7 +2064,11 @@ void GpuHud::pixel(const uint16_t* destination, uint16_t colour) {
     vertices_.push_back(upper_left);
     commands_.back().count += 3;
   } else {
-    append(upper_left, -1, platform::Primitive::kStrip, false);
+    auto cpu_reason = cc::geometry::CpuReason::none;
+    if (renderer_.geometry_mode() != cc::geometry::Mode::legacy)
+      cpu_reason = cc::geometry::CpuReason::screen_2d_canvas_stroke;
+    append(upper_left, -1, platform::Primitive::kStrip, false, platform::TextureFilter::kDefault,
+           cpu_reason);
   }
   vertices_.push_back({float(x + 1), float(y), 0, 1, argb, 0, 0, 0});
   vertices_.push_back({float(x), float(y + 1), 0, 1, argb, 0, 0, 0});
@@ -1799,8 +2314,12 @@ void GpuHud::image(const zimg::Texture* source, int32_t x, int32_t y, uint16_t k
   }
   const float du = (selected->u1 - selected->u0) / source->width,
               dv = (selected->v1 - selected->v0) / source->height;
-  rectangle(float(destination_x), float(destination_y), float(destination_x + right - left),
-            float(destination_y + bottom - top), 0xffffffffu, handle,
+  // #1156: where the image really lies between whole canvas pixels.
+  const zrndr::DrawOffset& offset = zrndr::draw_offset();
+  const float drawn_left = float(destination_x) + offset.x;
+  const float drawn_top = float(destination_y) + offset.y;
+  rectangle(drawn_left, drawn_top, drawn_left + float(right - left),
+            drawn_top + float(bottom - top), 0xffffffffu, handle,
             selected->u0 + left * du, selected->v0 + top * dv, selected->u0 + right * du,
             selected->v0 + bottom * dv);
   ++images_;
