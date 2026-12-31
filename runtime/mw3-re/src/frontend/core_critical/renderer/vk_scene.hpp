@@ -95,6 +95,7 @@
 #include "world_fast_binding.hpp"
 #include "world_scene_vert.h"
 #include "vk_frame_trace.hpp"
+#include "warm_pipelines.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -174,6 +175,12 @@ struct PipelineKey {
            std::uint64_t(dst) << 16 | std::uint64_t(zenable) << 24 |
            std::uint64_t(zfunc) << 32 | std::uint64_t(zwrite) << 40 |
            std::uint64_t(cull) << 48 | std::uint64_t(points) << 56;
+  }
+  // The reverse of packed(); the bits above `points` are not part of this key.
+  static PipelineKey unpacked(std::uint64_t bits) {
+    const auto byte = [bits](unsigned shift) { return std::uint8_t(bits >> shift); };
+    return {byte(0),  byte(8),  byte(16), byte(24),
+            byte(32), byte(40), byte(48), std::uint8_t(byte(56) & 1)};
   }
 };
 // Shader ABI: these arrays and the model extension below must match the
@@ -6789,6 +6796,28 @@ public:
     trim_spare_uploads();
     preload_active_ = true;
   }
+  // Builds the scene pipeline at `index` of kWarmScenePipelines, and returns false past
+  // the end of the list. The first use of a pipeline makes the graphics driver compile
+  // its shaders, which can take 100 ms; done here, that wait is part of mission loading
+  // and not of the first shot fired. Call between begin_preload() and end_preload().
+  bool warm_scene_pipeline(std::size_t index) {
+    if (index >= kWarmScenePipelines.size())
+      return false;
+    if (!preload_active_)
+      throw std::runtime_error("Vulkan scene renderer: pipelines warmed outside preload");
+    const std::uint64_t key = kWarmScenePipelines[index];
+    const auto flag = [key](unsigned bit) { return (key >> bit & 1) != 0; };
+    const bool lit = flag(59);
+    if (lit && !lighting_settings.enabled)
+      return true;
+    warming_scene_pipelines_ = true;
+    struct Finished {
+      bool &warming;
+      ~Finished() { warming = false; }
+    } finished{warming_scene_pipelines_};
+    pipeline(PipelineKey::unpacked(key), flag(57), flag(58), lit, flag(61), flag(62), flag(60));
+    return true;
+  }
   void flush_preload() {
     cc_mw3_re::frame_trace::ScopedEvent aux_scope(
         cc_mw3_re::frame_trace::EventKind::Scope, false,
@@ -8664,6 +8693,8 @@ private:
     }
     return s;
   }
+  // Set while the mission loads: pipelines made then do not interrupt play.
+  bool warming_scene_pipelines_{};
   VkPipeline pipeline(const PipelineKey &k, bool model = false,
                       bool world = false, bool lit = false,
                       bool native_geometry = false,
@@ -8868,6 +8899,9 @@ private:
     check(f.vkCreateGraphicsPipelines(device, pipelineCache, 1, &pi, nullptr,
                                       &p),
           "graphics pipeline");
+    if (gpu_resource_timing_.enabled && !warming_scene_pipelines_)
+      std::fprintf(stderr, "[PIPELINE] not warmed key=0x%016llx\n",
+                   static_cast<unsigned long long>(key));
     return pipelines[key] = p;
   }
   void barrier(VkImage img, VkImageLayout from, VkImageLayout to,

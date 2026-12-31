@@ -3043,6 +3043,7 @@ public:
       if (lighting_.normals)
         surface_normals_.preload_pending = true;
       preload_mission_normal_textures();
+      warm_scene_pipelines();
       log_mission_texture_memory();
       first_world_preload_pending_ = false;
     }
@@ -5385,6 +5386,23 @@ private:
   // events and draws its own loading window; it never touches this renderer.
   // Outside a loading session the call is a no-op.
   static void preload_checkpoint() noexcept { ::platform::loading::checkpoint(); }
+
+  // Has the driver compile the scene's shaders while the mission loads, not when an
+  // effect is first seen in play. Pipelines already built cost nothing here.
+  void warm_scene_pipelines() {
+    if (!renderer_ || producer_failed_)
+      return;
+    VisualFloatScope float_scope;
+    if (worker_)
+      worker_->drain();
+    renderer_->begin_preload();
+    struct PreloadGuard {
+      vk::Renderer &renderer;
+      ~PreloadGuard() { renderer.end_preload(); }
+    } preload_guard{*renderer_};
+    for (std::size_t index = 0; renderer_->warm_scene_pipeline(index); ++index)
+      preload_checkpoint();
+  }
 
   void preload_texture_handle(int32_t handle, PreloadTextureStage stage,
                               std::vector<PendingTextureReceipt> &pending) {
