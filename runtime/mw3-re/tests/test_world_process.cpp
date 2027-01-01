@@ -70,7 +70,8 @@ WorldReadyReply make_valid_reply(uint64_t generation,
     if (pilot_ids[place] == 0) continue;
     mw3server::WorldReadyPilot& pilot = reply.pilots[place];
     pilot.pilot_id = pilot_ids[place];
-    pilot.spawn_position = {10.0f + 100.0f * static_cast<float>(place), 20.0f, 30.0f};
+    const float distance = static_cast<float>(place);
+    pilot.spawn_position = {10.0f + 100.0f * distance, 20.0f, 30.0f - 75.0f * distance};
     pilot.mech.pilot_id = pilot.pilot_id;
   }
   return reply;
@@ -440,7 +441,7 @@ TEST(world_process_rejects_invalid_start_arguments) {
   EXPECT(!proc.running());
   EXPECT(proc.ready_reply() == nullptr);
 
-  EXPECT(!proc.start(valid_dir, 1, {0, 2}));
+  EXPECT(!proc.start(valid_dir, 1, {}));  // nobody
   EXPECT(!proc.running());
 
   EXPECT(!proc.start(valid_dir, 1, {5, 5}));
