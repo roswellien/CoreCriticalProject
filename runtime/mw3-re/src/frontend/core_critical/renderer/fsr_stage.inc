@@ -77,8 +77,17 @@ void destroy_fsr() noexcept {
 // The caller has waited for all submitted work.
 void ensure_fsr(mw34::fsr::Frame &frame) {
   if (!fsr_) {
+    using mw34::fsr::Generation;
+    const int forced = bridge_config.fsr_generation.value_or(0);
+    if (forced == 4 && !fsr4_enabled_)
+      throw std::runtime_error("FSR: this GPU offers no FSR 4, its Vulkan features are missing");
+    Generation generation = fsr4_enabled_ ? Generation::best : Generation::fsr3;
+    if (forced == 4)
+      generation = Generation::fsr4;
+    else if (forced == 3)
+      generation = Generation::fsr3;
     fsr_ = std::make_unique<mw34::fsr::Upscaler>(
-        mw34::fsr::Device{gpu, device, f.vkGetDeviceProcAddr});
+        mw34::fsr::Device{gpu, device, f.vkGetDeviceProcAddr}, generation);
   }
   const auto same = [](VkExtent2D a, VkExtent2D b) {
     return a.width == b.width && a.height == b.height;

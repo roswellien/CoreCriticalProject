@@ -21,9 +21,8 @@
 namespace mw34::fsr {
 namespace {
 
-// FSR 4 (the SDK's default provider) takes no reactive mask, and the game's blended effects
-// have no motion of their own. Only the 3.1 provider can be told about them.
-constexpr std::string_view kRequiredProvider = "3.1.";
+constexpr std::string_view kFsr4 = "4.";
+constexpr std::string_view kFsr3 = "3.1.";
 
 struct LibraryHandle {
     HMODULE handle{};
@@ -121,7 +120,7 @@ struct Upscaler::Implementation {
         return function;
     }
 
-    void select_provider() {
+    void select_provider(Generation generation) {
         ffxQueryDescGetVersions versions{};
         versions.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
         versions.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
@@ -135,20 +134,32 @@ struct Upscaler::Implementation {
         versions.versionNames = names.data();
         if (count)
             check(query(nullptr, &versions.header), "listing providers");
-        for (std::size_t index = 0; index < ids.size() && index < count; ++index) {
-            if (names[index] && std::string_view(names[index]).starts_with(kRequiredProvider)) {
-                provider_id = ids[index];
-                provider_name = names[index];
-                return;
+        const auto choose = [&](std::string_view version_prefix) {
+            for (std::size_t index = 0; index < ids.size() && index < count; ++index) {
+                if (names[index] && std::string_view(names[index]).starts_with(version_prefix)) {
+                    provider_id = ids[index];
+                    provider_name = names[index];
+                    return true;
+                }
             }
-        }
-        throw std::runtime_error("FSR: the SDK offers no FSR 3.1 upscaler on this GPU");
+            return false;
+        };
+        // The SDK lists FSR 4 only on GPUs that can run it.
+        if (generation != Generation::fsr3 && choose(kFsr4))
+            return;
+        if (generation == Generation::fsr4)
+            throw std::runtime_error("FSR: the SDK offers no FSR 4 upscaler on this GPU");
+        if (!choose(kFsr3))
+            throw std::runtime_error("FSR: the SDK offers no FSR 3.1 upscaler on this GPU");
     }
+
+    bool is_fsr4() const noexcept { return provider_name.starts_with(kFsr4); }
 };
 
 bool available() noexcept { return true; }
 
-Upscaler::Upscaler(const Device &device) : implementation_(std::make_unique<Implementation>()) {
+Upscaler::Upscaler(const Device &device, Generation generation)
+    : implementation_(std::make_unique<Implementation>()) {
     auto &self = *implementation_;
     const std::filesystem::path signed_folder =
         std::filesystem::path(MW3_FIDELITYFX_SDK_DIR_CONFIGURED).make_preferred() / "signedbin";
@@ -170,12 +181,14 @@ Upscaler::Upscaler(const Device &device) : implementation_(std::make_unique<Impl
     self.query = self.find_export<PfnFfxQuery>("ffxQuery");
     self.dispatch = self.find_export<PfnFfxDispatch>("ffxDispatch");
     self.device = {device.device, device.physical_device, device.get_device_proc_addr};
-    self.select_provider();
+    self.select_provider(generation);
 }
 
 Upscaler::~Upscaler() = default;
 
 const std::string &Upscaler::version() const noexcept { return implementation_->provider_name; }
+
+bool Upscaler::is_fsr4() const noexcept { return implementation_->is_fsr4(); }
 
 bool Upscaler::prepare(VkExtent2D render_size, VkExtent2D output_size) {
     auto &self = *implementation_;
@@ -205,6 +218,9 @@ bool Upscaler::prepare(VkExtent2D render_size, VkExtent2D output_size) {
     // drawn straight into display (sRGB-coded) values with no exposure, hence no HDR flags.
     upscale.flags = FFX_UPSCALE_ENABLE_DEPTH_INVERTED | FFX_UPSCALE_ENABLE_DEPTH_INFINITE |
                     FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE | FFX_UPSCALE_ENABLE_DEBUG_CHECKING;
+    // FSR 4 refuses to run without an exposure. The game has none to give, so the SDK measures it.
+    if (self.is_fsr4())
+        upscale.flags |= FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
     upscale.maxRenderSize = {render_size.width, render_size.height};
     upscale.maxUpscaleSize = {output_size.width, output_size.height};
     upscale.fpMessage = &log_sdk_message;
@@ -240,6 +256,7 @@ void Upscaler::record(const Frame &frame) {
         describe_image(frame.depth, VK_FORMAT_R32_SFLOAT, frame.render_size, kSampled, kRead);
     upscale.motionVectors =
         describe_image(frame.motion, VK_FORMAT_R32G32_SFLOAT, frame.render_size, kSampled, kRead);
+    // FSR 4 ignores this mask and judges blended effects from the picture itself.
     upscale.reactive =
         describe_image(frame.reactive, VK_FORMAT_R8_UNORM, frame.render_size, kSampled, kRead);
     upscale.output = describe_image(frame.output, VK_FORMAT_R8G8B8A8_UNORM, frame.output_size,
@@ -274,13 +291,14 @@ struct Upscaler::Implementation {
 
 bool available() noexcept { return false; }
 
-Upscaler::Upscaler(const Device &) {
+Upscaler::Upscaler(const Device &, Generation) {
     throw std::runtime_error("This build has no FSR: configure it with MW3_FIDELITYFX_SDK_DIR");
 }
 Upscaler::~Upscaler() = default;
 bool Upscaler::prepare(VkExtent2D, VkExtent2D) { return false; }
 void Upscaler::record(const Frame &) {}
 const std::string &Upscaler::version() const noexcept { return implementation_->version; }
+bool Upscaler::is_fsr4() const noexcept { return false; }
 
 } // namespace mw34::fsr
 

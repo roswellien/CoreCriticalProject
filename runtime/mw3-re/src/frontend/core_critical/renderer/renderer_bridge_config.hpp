@@ -113,6 +113,8 @@ struct RendererBridgeConfig {
   bool fsr{false};
   // 0 off to 1 strongest; unset leaves the choice to mw34::fsr::default_sharpness.
   std::optional<float> fsr_sharpness;
+  // 3 or 4 forces that FSR generation; unset takes FSR 4 where the GPU supports it.
+  std::optional<int> fsr_generation;
   std::vector<std::uint64_t> temporal_dump_frames;
   std::string temporal_dump_dir;
 
@@ -252,6 +254,12 @@ struct RendererBridgeConfig {
       if (!cfg.fsr || !is_a_number || !(value >= 0.f) || value > 1.f)
         throw std::runtime_error("MW34_FSR_SHARPNESS requires MW34_FSR and a value from 0 to 1");
       cfg.fsr_sharpness = value;
+    }
+    if (const char *generation = std::getenv("MW34_FSR_VERSION")) {
+      const std::string value = generation;
+      if (!cfg.fsr || (value != "3" && value != "4"))
+        throw std::runtime_error("MW34_FSR_VERSION requires MW34_FSR and the value 3 or 4");
+      cfg.fsr_generation = value == "4" ? 4 : 3;
     }
     if (cfg.temporal_jitter && !cfg.temporal_inputs)
       throw std::runtime_error(

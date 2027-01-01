@@ -53,7 +53,7 @@ the same inputs (P2-P3) and are out of scope here.
 | P2a | Camera history | Done in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107), merged in [#1117](https://github.com/roswellien/CoreCriticalProject/pull/1117)): each world walk inside `CoreState::frame`'s blended scope copies its effective camera, history completes once per drawn frame, main view and zoom window keep separate history, and transitions, pause, photo mode, Mech Lab and cuts reset it. Off by default, in package builds and in benchmarks. |
 | P2b | Jitter, sampled depth, camera motion for static scenery | Done in development builds behind `MW34_TEMPORAL_INPUTS=1` and optional `MW34_TEMPORAL_JITTER=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107), merged in [#1198](https://github.com/roswellien/CoreCriticalProject/pull/1198)): authored analytic CPU/Vulkan checks pass, and live `c2m1` turn dumps showed 37-53% valid static scenery at ~57 px motion. FSR remains off with no player UI. |
 | P3 | Motion for moving geometry and effect masks | P3a moving GPU-model motion (rigid native, rigid/skinned prepared `BWMESH4` batches, and rigid non-morphing/non-cycling POM under the current UV-only contract on the `native_geometry.vert` path in tracked main/zoom views) implemented in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#1199](https://github.com/roswellien/CoreCriticalProject/issues/1199)); skinned/morph-capable/cycling POM, legacy GPU draws, and CPU-drawn or blended cockpit parts stay invalid. Live gameplay validation for P3a is not yet claimed. P3b: the reactive mask and the labelled resolve of upscaler inputs are implemented in the same development builds; motion for CPU/TL-transformed moving geometry and skinned/morph POM, sky motion and sun glare are not started. |
-| P4 | FSR dispatch before the HUD | First development version behind `MW34_FSR=1`: FSR 3.1.6 upscales or anti-aliases the live world picture on the RX 9070. See [P4 first dispatch](#p4-first-dispatch). |
+| P4 | FSR dispatch before the HUD | First development version behind `MW34_FSR=1`: FSR 4.1.2, or 3.1.6 where FSR 4 is not offered, upscales or anti-aliases the live world picture. See [P4 first dispatch](#p4-first-dispatch). |
 | P5-P6 | Settings and deployment, frame generation | Not started; P5 needs the owner's approval. |
 
 ## SDK choice
@@ -374,10 +374,20 @@ builds and benchmark runs never use it, and a build without the SDK refuses to s
   then replaces the output colour with the FSR result. The HUD is drawn afterwards. The real
   history is still completed after the HUD; if that gives another reset reason, motion is
   resolved again and FSR restarts on the next frame.
-- **Provider.** FSR 3.1.6 is selected by version because FSR 4 lists no reactive input.
+- **Provider.** FSR 4.1.2 runs where the SDK offers it (RX 9070), FSR 3.1.6 everywhere else;
+  the log names the one in use. In matched walking cockpit pictures FSR 4 kept more ground detail.
+  `MW34_FSR_VERSION=3` or `4` forces one, and a forced version that is missing stops the start.
+  FSR 4 needs an exposure, which the SDK measures itself, and takes no reactive mask, so how it
+  treats blended effects has to be judged in combat pictures.
 - **Inputs.** sRGB-coded colour, `near / view depth`, the P3b motion (render pixels, previous
   minus current, Y down) and the P3b reactive mask. FSR's jitter convention equals ours.
-- **Device.** The FSR 3.1.6 shaders declare more than context creation showed in P0:
+- **FSR 4 device.** The SDK offers FSR 4 by GPU and never checks what the device enabled. Its
+  shaders need Vulkan 1.3, 8-bit floats, cooperative matrices and nine smaller features
+  (`fsr4_device_features.hpp`); a GPU that lacks one gets FSR 3.1. What the validation layer
+  still reports comes from the SDK's own shaders: they use `SPV_NV_cooperative_matrix2`, which
+  AMD's driver does not list, store an image handle, and write three components to
+  four-component images.
+- **Device.** The FSR shaders declare more than context creation showed in P0:
   `shaderInt16` and `VK_KHR_compute_shader_derivatives`. Both, and storage images without
   declared formats, are enabled only with `MW34_FSR=1`, which fails visibly without them. The
   validation layer then reports no errors; it still warns that the SDK's own internal images
@@ -391,8 +401,9 @@ builds and benchmark runs never use it, and a build without the SDK refuses to s
   or without FSR. FSR's own sharpening is 0.5 when the world is enlarged and off at 100%;
   `MW34_FSR_SHARPNESS` (0 to 1) overrides both.
 - **Not done.** A check that fails when GPU-drawn geometry loses its filtering, CPU-drawn object
-  motion, a live check of cockpit motion, sky motion, sun flares, the zoom window's own jitter, the integrated GPU, and
-  any speed measurement. Nothing here is a player setting.
+  motion, a live check of cockpit motion, FSR 4 in combat, sky motion, sun flares, the zoom
+  window's own jitter, live play on the integrated GPU, and any speed measurement. Nothing here
+  is a player setting.
 
 ## Ordered implementation PRs
 

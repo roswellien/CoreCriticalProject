@@ -49,6 +49,7 @@
 #include "fixture_shadow_frag.h"
 #include "fixture_shadow_vert.h"
 #include "frontend_canvas.hpp"
+#include "fsr4_device_features.hpp"
 #include "fsr_upscaler.hpp"
 #include "fxaa_frag.h"
 #include "fxaa_vert.h"
@@ -632,6 +633,7 @@ public:
   std::array<std::uint64_t, 3> fsr_totals_for_test() const {
     return {fsr_dispatches_, fsr_resets_, fsr_skipped_frames_};
   }
+  std::string fsr_version_for_test() const { return fsr_ ? fsr_->version() : std::string{}; }
   void (*temporal_dispatch_probe_for_test)(){};
 #ifndef MW3_PACKAGE_BUILD
   struct CommandDispatchTableForTest {
@@ -5018,6 +5020,8 @@ private:
   VkQueue queue{};
   VkPhysicalDeviceFeatures enabled_device_features_{};
   std::uint32_t instance_api_version_{};
+  mw34::fsr::Fsr4DeviceFeatures fsr4_features_;
+  bool fsr4_enabled_{}; // the device was created with everything FSR 4 needs
   std::vector<std::string> enabled_device_extensions_;
   unsigned family{}, width{}, height{}, descriptorCapacity{};
   bool rgba{};
@@ -7485,6 +7489,15 @@ private:
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "MW34 Direct3D scene renderer";
     instance_api_version_ = VK_API_VERSION_1_1;
+    if (bridge_config.fsr && bridge_config.fsr_generation != 3) {
+      // FSR 4 needs a newer Vulkan than the rest of the renderer.
+      const auto get_version = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+          get(nullptr, "vkEnumerateInstanceVersion"));
+      std::uint32_t newest = 0;
+      if (get_version && get_version(&newest) == VK_SUCCESS &&
+          newest >= mw34::fsr::Fsr4DeviceFeatures::kVulkanVersion)
+        instance_api_version_ = mw34::fsr::Fsr4DeviceFeatures::kVulkanVersion;
+    }
     app.apiVersion = instance_api_version_;
     VkInstanceCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -7816,6 +7829,22 @@ private:
         fsr_derivative_features_.computeDerivativeGroupLinear = VK_TRUE;
         fsr_derivative_features_.pNext = const_cast<void *>(dci.pNext);
         dci.pNext = &fsr_derivative_features_;
+
+        VkPhysicalDeviceProperties gpu_properties{};
+        f.vkGetPhysicalDeviceProperties(gpu, &gpu_properties);
+        constexpr auto fsr4_version = mw34::fsr::Fsr4DeviceFeatures::kVulkanVersion;
+        fsr4_enabled_ =
+            instance_api_version_ >= fsr4_version && gpu_properties.apiVersion >= fsr4_version &&
+            mw34::fsr::Fsr4DeviceFeatures::supported(
+                gpu,
+                reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+                    get(instance, "vkGetPhysicalDeviceFeatures2")),
+                props);
+        if (fsr4_enabled_) {
+          const auto &names = mw34::fsr::Fsr4DeviceFeatures::kExtensions;
+          deviceExtensions.insert(deviceExtensions.end(), names.begin(), names.end());
+          dci.pNext = fsr4_features_.enable(dci.pNext);
+        }
       }
       if (bridge_requested) {
         for (const auto *required :

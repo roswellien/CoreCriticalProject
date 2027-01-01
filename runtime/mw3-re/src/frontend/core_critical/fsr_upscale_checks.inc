@@ -31,6 +31,7 @@ struct FsrPicture {
   double error{};    // root mean square against the exact picture, in 8-bit steps
   double contrast{}; // standard deviation of the picture, in 8-bit steps
   std::uint64_t dispatches{}, resets{}, skipped{};
+  std::string version;
 };
 
 // `pan` is how far the picture moves each frame, in output pixels. `cut_at` jumps the camera far
@@ -43,10 +44,12 @@ struct FsrStripeColors {
 
 FsrPicture render_fsr_stripes(bool fsr, unsigned scale_percent, std::array<float, 2> pan,
                               int cut_at = -1, std::optional<float> sharpness = 0.f,
-                              FsrStripeColors colors = {}) {
+                              FsrStripeColors colors = {},
+                              std::optional<int> generation = {}) {
   auto config = cc_mw3_re::RendererBridgeConfig::from_diagnostic_env(false, false);
   config.fsr = config.temporal_inputs = config.temporal_jitter = fsr;
   config.fsr_sharpness = sharpness;
+  config.fsr_generation = generation;
   config.world_scale_percent = scale_percent;
   mw34::vkscene::Renderer renderer(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
                                    {1, 1, 1, false}, false, {}, false, config);
@@ -118,10 +121,12 @@ FsrPicture render_fsr_stripes(bool fsr, unsigned scale_percent, std::array<float
   const auto totals = renderer.fsr_totals_for_test();
   const double mean = brightness / double(count);
   const double variance = squared_brightness / double(count) - mean * mean;
-  return {std::sqrt(sum / double(count)), std::sqrt(variance), totals[0], totals[1], totals[2]};
+  return {std::sqrt(sum / double(count)), std::sqrt(variance), totals[0], totals[1], totals[2],
+          renderer.fsr_version_for_test()};
 }
 
-void check_fsr_upscale() {
+// `generation` is 3, or unset for the best one this GPU offers. Returns the version that ran.
+std::string check_fsr_generation(std::optional<int> generation) {
   struct Case {
     const char *name;
     unsigned scale_percent;
@@ -134,34 +139,40 @@ void check_fsr_upscale() {
       {"100% still", 100, {0.f, 0.f}, .7},
       {"100% panning", 100, {.37f, -.23f}, .8},
   };
+  const auto with_fsr = [&](unsigned scale_percent, std::array<float, 2> pan, int cut_at = -1,
+                            std::optional<float> sharpness = 0.f, FsrStripeColors colors = {}) {
+    return render_fsr_stripes(true, scale_percent, pan, cut_at, sharpness, colors, generation);
+  };
+  std::string version;
   bool passed = true;
   for (const auto &test : cases) {
     const auto plain = render_fsr_stripes(false, test.scale_percent, test.pan);
-    const auto upscaled = render_fsr_stripes(true, test.scale_percent, test.pan);
+    const auto upscaled = with_fsr(test.scale_percent, test.pan);
+    version = upscaled.version;
     const bool good = upscaled.error < plain.error * test.largest_share_of_plain_error &&
                       upscaled.dispatches == kFsrCheckFrames && upscaled.resets == 1 &&
                       upscaled.skipped == 0;
     std::fprintf(stderr,
-                 "fsr-upscale: %s: error %.2f plain, %.2f FSR; %llu frames, %llu resets, "
+                 "fsr-upscale %s: %s: error %.2f plain, %.2f FSR; %llu frames, %llu resets, "
                  "%llu skipped%s\n",
-                 test.name, plain.error, upscaled.error,
+                 version.c_str(), test.name, plain.error, upscaled.error,
                  static_cast<unsigned long long>(upscaled.dispatches),
                  static_cast<unsigned long long>(upscaled.resets),
                  static_cast<unsigned long long>(upscaled.skipped), good ? "" : " FAIL");
     passed = passed && good;
   }
   const auto plain_cut = render_fsr_stripes(false, 67, {}, kFsrCheckFrames / 2);
-  const auto cut = render_fsr_stripes(true, 67, {}, kFsrCheckFrames / 2);
+  const auto cut = with_fsr(67, {}, kFsrCheckFrames / 2);
   std::fprintf(stderr, "fsr-upscale: camera cut: error %.2f plain, %.2f FSR; %llu resets\n",
                plain_cut.error, cut.error, static_cast<unsigned long long>(cut.resets));
 
   // The default must reach the picture when the world is enlarged, and stay off at full size.
   // FSR leaves values already at black or white alone, so these stripes are two greys.
   const FsrStripeColors greys{0xffa0a0a0u, 0xff606060u};
-  const auto unsharpened = render_fsr_stripes(true, 67, {}, -1, 0.f, greys);
-  const auto sharpened = render_fsr_stripes(true, 67, {}, -1, std::nullopt, greys);
-  const auto full_size = render_fsr_stripes(true, 100, {}, -1, 0.f, greys);
-  const auto full_size_default = render_fsr_stripes(true, 100, {}, -1, std::nullopt, greys);
+  const auto unsharpened = with_fsr(67, {}, -1, 0.f, greys);
+  const auto sharpened = with_fsr(67, {}, -1, std::nullopt, greys);
+  const auto full_size = with_fsr(100, {}, -1, 0.f, greys);
+  const auto full_size_default = with_fsr(100, {}, -1, std::nullopt, greys);
   std::fprintf(stderr,
                "fsr-upscale: default sharpening: contrast 67%% %.2f to %.2f, 100%% %.2f to %.2f\n",
                unsharpened.contrast, sharpened.contrast, full_size.contrast,
@@ -173,6 +184,30 @@ void check_fsr_upscale() {
   require(std::abs(full_size_default.contrast - full_size.contrast) < full_size.contrast * .002,
           "FSR sharpened a full-size world by default");
   require(cut.resets == 2, "a camera cut did not reset the FSR history");
+  return version;
+}
+
+void check_fsr_upscale() {
+  const std::string older = check_fsr_generation(3);
+  require(older.starts_with("3.1."), "asking for FSR 3 ran another version");
+  // The best version must be FSR 4 exactly when this GPU can run it.
+  bool offers_fsr4 = true;
+  try {
+    (void)render_fsr_stripes(true, 67, {}, -1, 0.f, {}, 4);
+  } catch (const std::exception &error) {
+    if (std::string_view(error.what()).find("offers no FSR 4") == std::string_view::npos)
+      throw;
+    offers_fsr4 = false;
+  }
+  if (!offers_fsr4) {
+    const auto fallback = render_fsr_stripes(true, 67, {});
+    std::fprintf(stderr, "fsr-upscale: no FSR 4 on this GPU, FSR %s runs instead\n",
+                 fallback.version.c_str());
+    require(fallback.version == older, "FSR did not fall back to version 3.1");
+    return;
+  }
+  const std::string best = check_fsr_generation(std::nullopt);
+  require(best.starts_with("4."), "FSR 4 is offered but was not chosen");
 }
 
 } // namespace
