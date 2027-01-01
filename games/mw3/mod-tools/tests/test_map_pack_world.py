@@ -326,7 +326,11 @@ def _sample_gamez_scene() -> tuple[list[dict], list[dict]]:
         make_terrain_node("g0", 0, terrain_model, cell_x=2, cell_z=0, transform="Initial"),
         make_terrain_node("g_floor", 1, floor_model, cell_x=2, cell_z=1, transform="Initial"),
         make_terrain_node("g_hill", 2, hill_model, cell_x=0, cell_z=0, transform="Initial"),
+        # A destructible object's parts are found by name inside a copy, so the bunker
+        # template has a "healthy" part for its destruction animation to hide.
+        make_object_node("healthy", parent_indices=[1]),
     ]
+    nodes[1]["child_indices"] = [7]
     world["data"]["World"]["partitions"][0][0]["node_indices"] = [1, 2, 6]
     world["data"]["World"]["partitions"][0][1]["node_indices"] = [3]
     world["data"]["World"]["partitions"][0][2]["node_indices"] = [4]
@@ -647,11 +651,13 @@ class MapWorldBuilderTests(unittest.TestCase):
 
         # Ours (#1363): the appended copy moves; the base object remains at its original position.
         c1_nodes, c1_models = self.packed_gamez_payloads[0]
+        copies = [node for node in c1_nodes if node.get("name") == "rbunk02"]
+        self.assertEqual(len(copies), 1)
         self.assertEqual(
-            c1_nodes[-1]["data"]["Object3d"]["transform"]["RotateTranslateScale"]["translate"],
+            copies[0]["data"]["Object3d"]["transform"]["RotateTranslateScale"]["translate"],
             {"x": 25.0, "y": 4.0, "z": -40.0},
         )
-        self.assertEqual(c1_nodes[-1]["area_partition"], {"x": 2, "z": 1})
+        self.assertEqual(copies[0]["area_partition"], {"x": 2, "z": 1})
         self.assertEqual(c1_nodes[1], _sample_gamez_scene()[0][1])
         self.assertEqual(c1_models[0]["vertices"][0]["y"], 18.5)
 

@@ -21,6 +21,12 @@ AUDIO_NAMES = {
 }
 TRIGGER_ACTIONS = {"", "evac_complete", "sound_alarm", "radio_callout", "minefield_detonate"}
 MAX_MINES = 120
+# The HUD draws a message into a fixed 512-byte buffer whose end is not guaranteed a
+# terminator, so authored text stays well inside it.
+MAX_TEXT_CHARS = 255
+# Scenery with no destruction animation of its own: nothing in a mission can watch it
+# break, so a goal on it could never be met.
+UNDESTROYABLE_OBJECTS = frozenset({"repair_station"})
 
 
 def trigger_action(asset: Any) -> str:
@@ -38,6 +44,9 @@ def _text_fault(value: Any, *, empty: bool = False) -> str | None:
     # The stock HUD fonts and reader strings have no Unicode contract.
     if any(not 0x20 <= ord(character) <= 0x7E for character in value):
         return "needs one line of plain ASCII text"
+    # The text is plain ASCII here, so its character count is its length in bytes.
+    if len(value) > MAX_TEXT_CHARS:
+        return f"needs at most {MAX_TEXT_CHARS} characters"
     return None
 
 
@@ -66,6 +75,8 @@ def _resolve_target(project: Any, target: Any) -> Any | None:
         raise ValueError(
             f"target {target!r} is not a supported placed object, trigger or nav point"
         )
+    if kind in UNDESTROYABLE_OBJECTS:
+        raise ValueError(f"target {target!r} can't be destroyed, so it can't be a goal")
     return asset
 
 
@@ -121,8 +132,23 @@ def check_objectives(project: Any) -> list[str]:
     if goals and all(group.startswith("secondary") for group, _ in goals):
         problems.append("Objectives: a map needs a primary goal, or its mission can't be won.")
     objectives = getattr(project, "objectives", {})
-    if isinstance(objectives, dict) and objectives.get("final"):
-        problems.append("Objectives final: isn't read. List these goals as primary ones.")
+    if isinstance(objectives, dict):
+        if objectives.get("final"):
+            problems.append("Objectives final: isn't read. List these goals as primary ones.")
+        if objectives.get("fail"):
+            problems.append(
+                "Objectives fail: isn't read. The mission keeps its own failure conditions."
+            )
+    for asset in project.assets:
+        if not getattr(asset, "is_objective", False):
+            continue
+        kind = asset.asset_type
+        if kind.startswith("trig_") or kind in ("nav", "spawn"):
+            described = {"spawn": "start position", "nav": "nav point"}.get(kind, "trigger")
+            problems.append(
+                f"{map_scenery._asset_label(asset)}: a {described} can't be a goal; "
+                "only placed objects can."
+            )
     for asset in project.assets:
         if not asset.asset_type.startswith("trig_"):
             continue
@@ -144,9 +170,10 @@ def check_objectives(project: Any) -> list[str]:
         audio = getattr(asset, "trigger_audio", "betty_alarm")
         if audio == "custom_file":
             faults.append("custom_file has no field holding an audio file")
-        elif action in ("sound_alarm", "radio_callout"):
-            if not isinstance(audio, str) or audio not in AUDIO_NAMES:
-                faults.append(f"unsupported trigger_audio {audio!r}")
+        elif not isinstance(audio, str) or audio not in AUDIO_NAMES:
+            # Only the alarm and callout actions emit a sound, but a value they would
+            # silently drop is refused on every action, not just those two.
+            faults.append(f"unsupported trigger_audio {audio!r}")
         fault = _text_fault(getattr(asset, "trigger_message", ""), empty=True)
         if fault:
             faults.append(f"trigger_message {fault}")
@@ -170,6 +197,12 @@ def _put(record: list, name: str, value: Any) -> None:
         record[place] = value
 
 
+def _list_value(record: list, name: str) -> Any:
+    """A record value, with null read as the empty list a converted archive writes for ()."""
+    value = _value(record, name, [])
+    return [] if value is None else value
+
+
 def _region(asset: Any, name: str) -> list:
     centre = [float(asset.x), float(asset.y), float(asset.z)]
     corners = map_records._hull([
@@ -184,21 +217,38 @@ def _region(asset: Any, name: str) -> list:
     return document
 
 
-def _refuse_start_inside_goal(project: Any, goals: list[tuple[str, dict]], aiv: Any) -> None:
-    """Refuse a goal trigger around the player's start: entering counts at once."""
+def _refuse_start_inside_goal(
+    project: Any,
+    goals: list[tuple[str, dict]],
+    aiv: Any,
+    ground: Callable[[list[float], str], float],
+) -> None:
+    """Refuse a goal the player's start already meets: entering a trigger counts at once."""
     player = _value(map_records._record(aiv), "player")
     start = player[1] if isinstance(player, list) and len(player) > 1 else None
     if not isinstance(start, list) or len(start) < 3:
         return
     for _, goal in goals:
         asset = _resolve_target(project, goal["target"])
-        if asset is None or not asset.asset_type.startswith("trig_"):
+        if asset is None:
             continue
-        if math.hypot(start[0] - asset.x, start[2] - asset.z) <= asset.trigger_radius:
-            raise map_records.RecordError(
-                f"trigger {map_scenery._asset_label(asset)}: the player starts inside it, so its "
-                "goal is met at once. Move it away from the start or make it smaller"
-            )
+        if asset.asset_type.startswith("trig_"):
+            if math.hypot(start[0] - asset.x, start[2] - asset.z) <= asset.trigger_radius:
+                raise map_records.RecordError(
+                    f"trigger {map_scenery._asset_label(asset)}: the player starts inside it, so its "
+                    "goal is met at once. Move it away from the start or make it smaller"
+                )
+        elif asset.asset_type == "nav":
+            # A nav goal counts as met within 50 m of the player in 3D, so a start that
+            # close wins it at once. The nav point stands on the ground, not at its
+            # authored height.
+            point = [float(asset.x), float(asset.y), float(asset.z)]
+            position = [point[0], float(ground(point, map_scenery._asset_label(asset))), point[2]]
+            if math.dist(start[:3], position) < 50.0:
+                raise map_records.RecordError(
+                    f"nav point {map_scenery._asset_label(asset)}: the player starts within "
+                    "50 metres of it, so its goal is met at once. Move it away from the start"
+                )
 
 
 def _mine_points(asset: Any) -> list[list[float]]:
@@ -257,6 +307,12 @@ def _condition(project: Any, goal: dict, aiv: Any, objects: dict, triggers: dict
     if asset.asset_type.startswith("turret_"):
         return ["destroy_entity", description + [placed["name"]]]
     # The root stays active when its destruction animation hides the healthy subtree.
+    # Without a copied destruction animation, or a healthy part for it to hide, nothing
+    # in the mission could ever meet this goal.
+    if not placed.get("definitions") or not placed.get("has_healthy_subnode"):
+        raise map_records.RecordError(
+            f"Objective target {asset.asset_id!r} can't be destroyed, so its goal can never be met"
+        )
     return ["node_change", description + [
         "node", [placed["name"], "healthy"], "state", ["inactive"],
     ]]
@@ -340,7 +396,9 @@ def plan_edits(
             changed[name] = copy.deepcopy(load(archive, name))
         return changed[name]
 
-    names = set(reserved_names)
+    # Archive entry lookup and Windows file names ignore case, so a reserved name that
+    # differs only in case still collides with a generated one.
+    names = {name.lower() for name in reserved_names}
     triggers: dict[str, str] = {}
     regions: dict[str, str] = {}
     for asset in trigger_assets:
@@ -362,7 +420,7 @@ def plan_edits(
             raise map_records.RecordError(f"{archive}.zbd: player has no placement")
         # The first four items are positional, followed by the tagged values.
         tags = player[4:]
-        watches = _value(tags, "vlist", [])
+        watches = _list_value(tags, "vlist")
         if not isinstance(watches, list):
             raise map_records.RecordError(f"{archive}.zbd: player's vlist is not a list")
         valves = map_records._record(document(archive, "valves.zrd"))
@@ -394,7 +452,7 @@ def plan_edits(
                 points.append(point)
         # Missions::setup always loads m<number>, including Instant Action's m1.
         block = f"m{mission_number}"
-        existing = _value(mines, block, [])
+        existing = _list_value(mines, block)
         if not isinstance(existing, list):
             raise map_records.RecordError(f"landmines.zrd: {block} is not a list")
         _put(mines, block, existing + points)
@@ -407,11 +465,15 @@ def plan_edits(
         valves = result.get(archive, {}).get("valves.zrd")
         if valves is None:
             valves = load(archive, "valves.zrd")
-        _refuse_start_inside_goal(project, goals, aiv)
+        _refuse_start_inside_goal(project, goals, aiv, ground)
         available = _surviving_valves(aiv, valves)
         record = map_records._record(document("reader", "objectives.zrd"))
         block = f"m{mission_number}"
-        previous = _value(record, block, [])
+        previous = _list_value(record, block)
+        if not isinstance(previous, list) or len(previous) % 2 != 0:
+            raise map_records.RecordError(
+                f"objectives.zrd: {block} is not a list of names and values"
+            )
         primary: list = []
         secondary: list = []
         final: list = []
@@ -420,7 +482,7 @@ def plan_edits(
             asset = _resolve_target(project, goal["target"])
             if group.startswith("secondary"):
                 destination = secondary
-            elif asset is not None and asset.asset_type == "trig_evac":
+            elif asset is not None and trigger_action(asset) == "evac_complete":
                 destination = final
             else:
                 destination = primary
