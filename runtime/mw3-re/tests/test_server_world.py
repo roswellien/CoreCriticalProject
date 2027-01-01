@@ -526,6 +526,20 @@ def test_kick(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) ->
                 id3 = parse_joined(p3.read_line())
                 assert id3 not in (id1, id2)  # the old key is worth nothing
                 assert {srv.read_line(), srv.read_line()} == {"Players 2/2", f"Pilot Joined {gen} {id3}"}
+                assert p3.read_line().startswith(f"Round Load {gen} ")
+                # Also one whose connection is lost at the moment.
+                return_key = read_return_key(p3)
+                p3.proc.kill()
+                lost = {f"Pilot Away {gen} {id3}", "Players 1/2"}
+                assert {srv.read_line(timeout_s=30), srv.read_line()} == lost
+                srv.send(f"kick {id3}")
+                assert {srv.read_line(), srv.read_line()} == {f"Pilot Dropped {id3} operator", f"Pilot Left {gen} {id3}"}
+                srv.send(f"kick {id3}")
+                assert srv.read_line() == "World Rejected unknown_pilot"
+            with ManagedProcess(peer_bin, [str(port), "Bravo", return_key], work_dir) as p4:
+                id4 = parse_joined(p4.read_line())
+                assert id4 not in (id1, id2, id3)
+                assert {srv.read_line(), srv.read_line()} == {"Players 2/2", f"Pilot Joined {gen} {id4}"}
                 srv.send("unload")
                 assert srv.read_line() == f"World Ended {gen} operator" and srv.read_line() == "World Idle"
         assert srv.stderr_lines == []

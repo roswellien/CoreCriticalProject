@@ -949,13 +949,14 @@ bool EnetTransport::send_pilot_away(uint32_t pilot_id) {
   for (void* raw_peer : impl_->dedicated.admitted_peers()) {
     if (impl_->dedicated.peer_player_id(raw_peer) != pilot_id) continue;
     ENetPeer* const peer = static_cast<ENetPeer*>(raw_peer);
-    // After this word a game does not try to return. It needs no newer version for it.
-    enet_peer_disconnect_now(peer, kServerClosed);
+    // After this word a game does not try to return. It needs no newer version for it. ENet
+    // repeats it until the game has confirmed it: a game that missed it would come back.
+    enet_peer_disconnect(peer, kServerClosed);
     // For the session it is as if the player had quit, so that the place becomes free.
     impl_->on_disconnect(peer, kPlayerQuit);
     return true;
   }
-  return false;
+  return impl_->dedicated.free_held_place(pilot_id);
 }
 
 bool EnetTransport::send_round_load(const znet::DedicatedRoundLoad& load) {

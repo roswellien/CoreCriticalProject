@@ -81,7 +81,7 @@ lines:
 | `load`, `unload` | Starts a round now; ends the running one |
 | `maps`, `map c1mp1` | Shows the rotation; chooses the next map |
 | `players` | Lists the connected players, as `Player 7 NAME`, then `Players Listed 1` |
-| `kick 7` | Removes pilot 7, whose place becomes free; the player can join again by hand |
+| `kick 7` | Removes pilot 7, whose place becomes free, also while its connection is lost; the player can join again by hand |
 
 **Log.** The server writes one line for each event, among them:
 
