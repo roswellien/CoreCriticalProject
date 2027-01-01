@@ -820,6 +820,14 @@ def run_donor_fit(request_path, *, blender=None):
                      "They don't count when the sizes are matched.")
     fit_transform = np.diag([scale,scale,scale,1.0])
     fit_transform[2,3] = -float(positions[:,2].min())*scale
+    # MW3 moves the hip along the ground itself and expects it to stand at the origin. A
+    # model file may have its own origin elsewhere, which would push the feet off their marks.
+    if "Pelvis" in settings.get("pivots",{}):
+        pelvis = np.array([*settings["pivots"]["Pelvis"],1.0],dtype=float)
+    else:
+        pelvis = posed[selected["Pelvis"]][:,3] if "Pelvis" in selected else None
+    if pelvis is not None:
+        fit_transform[:2,3] = -(basis @ pelvis)[:2]*scale
     _transform_scene(scene,fit_transform)
     source_to_fit = fit_transform @ basis
     bones, canonical_positions = [], {}
