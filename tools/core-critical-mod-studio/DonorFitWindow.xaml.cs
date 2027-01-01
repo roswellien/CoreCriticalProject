@@ -305,6 +305,22 @@ public partial class DonorFitWindow : Window
         if (IsInitialized) UpdateButtons();
     }
 
+    /// <summary>
+    /// How fast the mech steps at the height in the box. Empty when no fit says so: without
+    /// working movements there is nothing to go by.
+    /// </summary>
+    private string DescribeStepRates()
+    {
+        if (run?.StepRates is not { } rates) return "";
+        var choices = ReadChoices(out _);
+        if (choices is null || choices.MotionDonor != run.MotionDonor) return "";
+        double chosenHeight = choices.TargetHeight ?? run.MotionDonorHeights.Body;
+        // The fitter's height can differ from the typed one by a rounding error.
+        bool isFittedHeight = Math.Abs(chosenHeight / run.Heights.Body - 1) < 0.0001;
+        if (!isFittedHeight) rates = rates.AtHeight(run.Heights.Body, chosenHeight);
+        return rates.Describe(BoneNames.Capitalise(run.MotionDonor), isEstimate: !isFittedHeight);
+    }
+
     private bool IsShownFitCurrent() =>
         fittedChoices is not null && ReadChoices(out _) == fittedChoices;
 
@@ -320,6 +336,7 @@ public partial class DonorFitWindow : Window
             LegendText.Text =
                 $"Showing {run.Id}, made with other settings. Press Fit to see the new result.";
         else UpdateLegend();
+        StepRateText.Text = DescribeStepRates();
     }
 
     private void UpdateLegend() => LegendText.Text = run is null

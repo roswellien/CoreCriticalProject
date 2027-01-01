@@ -517,7 +517,10 @@ class DonorFitTests(unittest.TestCase):
             report=json.loads(Path(result['report']).read_text())
             bones={row['name']:np.asarray(row['rest']).reshape(4,4) for row in project['rig']['bones']}
             notes=[note for note in report['notes'] if note.startswith('The model has no joint for: ')]
-            self.assertEqual(len(notes),1);self.assertEqual(report['warnings'],[])
+            self.assertEqual(len(notes),1)
+            # The authored definition has no engine, so its movements can't be checked.
+            self.assertEqual(len(report['warnings']),1)
+            self.assertIn("its movements don't work",report['warnings'][0])
             for side in ('Left','Right'):
                 for part in ('Forearm','Hand'):
                     np.testing.assert_allclose(bones[f'{part}_{side}'][:3,3],bones[f'Upperarm_{side}'][:3,3])

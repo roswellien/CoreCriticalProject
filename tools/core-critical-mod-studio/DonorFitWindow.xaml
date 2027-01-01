@@ -66,8 +66,10 @@
                            Foreground="{StaticResource BrushMuted}" AutomationProperties.LiveSetting="Polite" />
                 <Label Content="Body _height (empty: same as the MW3 mech)" Target="{Binding ElementName=HeightBox}"
                        Style="{StaticResource StudioLabel}" />
-                <TextBox x:Name="HeightBox" TextChanged="ChoicesChanged" Margin="0,0,0,8"
+                <TextBox x:Name="HeightBox" TextChanged="ChoicesChanged" Margin="0,0,0,4"
                          Style="{StaticResource StudioTextBox}" />
+                <TextBlock x:Name="StepRateText" TextWrapping="Wrap" FontSize="11" Margin="0,0,0,8"
+                           Foreground="{StaticResource BrushMuted}" />
                 <Label Content="_Far-away model triangles (empty: automatic)"
                        Target="{Binding ElementName=TrianglesBox}" Style="{StaticResource StudioLabel}" />
                 <TextBox x:Name="TrianglesBox" TextChanged="ChoicesChanged" Margin="0,0,0,8"

@@ -28,6 +28,10 @@
     "boundary_normal_tolerance"
   ],
   "properties": {
+    "gaits": {
+      "$ref": "#/$defs/file",
+      "description": "Build-time movement proposal and per-frame refusals; outside payload."
+    },
     "version": {
       "type": "integer",
       "const": 1

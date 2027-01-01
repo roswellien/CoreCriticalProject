@@ -58,6 +58,7 @@ internal static class DonorFitChecks
             CheckInstalledMechs(fixture);
             CheckStandingMech(fixture);
             CheckBoneNames(fixture);
+            CheckStepRates();
             await CheckWindowAsync(fixture, layout, root);
         }
     });
@@ -141,6 +142,28 @@ internal static class DonorFitChecks
         Require(BoneNames.Describe("Calf_Left") == "Left calf", "Calf_Left needs a plain name.");
     }
 
+    private static void CheckStepRates()
+    {
+        string Words(double walking, double running, bool isEstimate) =>
+            new DonorStepRates(walking, running).Describe("Bastion", isEstimate);
+        Require(Words(1.334, 1.4, isEstimate: false) == "At the same speed as MW3's Bastion, it "
+            + $"steps {1.33:0.00} times as fast when walking, {1.4:0.00} times as fast when running.",
+            "The step rates read: " + Words(1.334, 1.4, isEstimate: false));
+        Require(Words(1.02, 0.8, isEstimate: true) == "At the same speed as MW3's Bastion, it "
+            + $"steps at the same pace when walking, slower (about {0.8:0.0} times as fast) when "
+            + "running.", "The step rates read: " + Words(1.02, 0.8, isEstimate: true));
+        Require(Words(1, 1, isEstimate: false).EndsWith(
+            "steps at the same pace when walking and running."), "Equal rates are said twice.");
+
+        var report = JsonNode.Parse("""
+            {"accepted":true,"movements":{"walk":{"visual":{"cadence_factor":1.5}},
+             "run":{"visual":{"cadence_factor":2}}}}
+            """)!.AsObject();
+        Require(DonorStepRates.Read(report) == new DonorStepRates(1.5, 2), "The rates were misread.");
+        report["accepted"] = false;
+        Require(DonorStepRates.Read(report) is null, "Refused movements must not give a rate.");
+    }
+
     private static async Task CheckWindowAsync(
         DonorFitFixture fixture, ModStudioLayout layout, string root)
     {
@@ -162,6 +185,7 @@ internal static class DonorFitChecks
             await CheckCancelAsync(fixture, project, settings);
 
             // First visit: fit and close without confirming.
+            fixture.StepRates = new DonorStepRates(1.33, 1.4);
             editor.CreateBridge = _ => fixture.CreateBridge();
             await VisitThroughPageAsync(editor, window => CheckFirstFitAsync(window, project.Folder));
             Require(editor.Project is { IsPending: true } && !editor.ConvertButton.IsEnabled,
@@ -331,6 +355,16 @@ internal static class DonorFitChecks
         Require(Directory.Exists(Path.Combine(folder, "mw3", "read-001"))
             && !Directory.Exists(Path.Combine(folder, "mw3", "read-002")),
             "The same MW3 mech must be read from the game only once.");
+
+        string Rate(double rate, string format) => rate.ToString(format) + " times as fast when";
+        Require(window.StepRateText.Text.Contains(Rate(1.33, "0.00") + " walking")
+            && window.StepRateText.Text.Contains(Rate(1.4, "0.00") + " running"),
+            "The fitted step rates are not shown: " + window.StepRateText.Text);
+        window.HeightBox.Text = (window.Run.Heights.Body / 2).ToString("R");
+        Require(window.StepRateText.Text.Contains("about " + Rate(2.66, "0.0") + " walking"),
+            "A mech of half the height steps twice as fast: " + window.StepRateText.Text);
+        window.HeightBox.Text = "tall";
+        Require(window.StepRateText.Text == "", "Without a height there is no step rate.");
 
         window.HeightBox.Text = "3";
         Require(!window.ConfirmButton.IsEnabled
@@ -547,6 +581,7 @@ internal static class DonorFitChecks
                 RequireFitted(window);
                 Console.Error.WriteLine(
                     $"Fitted in {(DateTime.UtcNow - started).TotalSeconds:0} seconds.");
+                Console.Error.WriteLine(window.StepRateText.Text);
                 Console.Error.WriteLine(window.ReportText.Text);
                 parts = window.Run!.Lods[0].Parts.Count;
                 SavePictures(window, Text("pictures"), Text("model"));

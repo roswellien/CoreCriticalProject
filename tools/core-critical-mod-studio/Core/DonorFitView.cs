@@ -34,7 +34,8 @@ public sealed record DonorFitRun(
     IReadOnlyList<DonorFitJoint> Joints,
     IReadOnlyList<string> Warnings,
     IReadOnlyList<string> Notes,
-    bool HasCockpit)
+    bool HasCockpit,
+    DonorStepRates? StepRates)
 {
     public string RelativePath => $"{DonorFitFlow.FitFolder}/{Id}";
 
@@ -123,7 +124,10 @@ internal static class DonorFitView
             report["counts"]!["source_triangles"]!.GetValue<int>(), lods,
             ReadJoints(report["preview"]?[0]?["joints"], candidate),
             ReadTexts(report["warnings"]), ReadTexts(report["notes"]),
-            report["cockpit"] is JsonObject);
+            report["cockpit"] is JsonObject,
+            report["gaits"] is null
+                ? null
+                : DonorStepRates.Read(ReadRecorded(runFolder, report["gaits"], "gait report")));
     }
 
     public static string DescribeLod(int lod) => lod == 0 ? "close-up model" : "far-away model";

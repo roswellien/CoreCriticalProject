@@ -90,8 +90,11 @@ internal sealed class DonorFitFixture
                 return Suggest(JsonNode.Parse(File.ReadAllText(arguments[5]))!);
             if (operation == "donor-fit" && beforeFit is not null)
                 await beforeFit(arguments[5], cancellation);
-            return await client.RunAsync(
+            var answer = await client.RunAsync(
                 arguments, cancellation, timeout, DonorImportFeature.ChildEnvironment);
+            if (operation == "donor-fit" && StepRates is { } rates)
+                WriteStepRates(answer["report"]!.GetValue<string>(), rates);
+            return answer;
         }, () => new LauncherInputs(
             new LauncherSettings(), StockRoot, Path.Combine(StockRoot, "unused.exe")));
     }
@@ -107,6 +110,32 @@ internal sealed class DonorFitFixture
         var extents = Read("standing.json");
         return (Read("stock", "controller-0.json"), Read("stock", "stand.json"),
             Point(extents["minimum"]), Point(extents["maximum"]));
+    }
+
+    /// <summary>
+    /// The authored mech has no engine, so the real fitter can't accept its movements. When
+    /// this is set, its run says that they were accepted with these step rates.
+    /// </summary>
+    public DonorStepRates? StepRates { get; set; }
+
+    private static void WriteStepRates(string reportPath, DonorStepRates rates)
+    {
+        static JsonObject Movement(double rate) =>
+            new() { ["visual"] = new JsonObject { ["cadence_factor"] = rate } };
+        string gaitPath = Path.Combine(Path.GetDirectoryName(reportPath)!, "gaits", "gait-report.json");
+        File.WriteAllText(gaitPath, new JsonObject
+        {
+            ["accepted"] = true,
+            ["movements"] = new JsonObject
+            {
+                ["walk"] = Movement(rates.Walking), ["run"] = Movement(rates.Running)
+            }
+        }.ToJsonString());
+        var report = JsonNode.Parse(File.ReadAllText(reportPath))!;
+        var record = Reference("gaits/gait-report.json", gaitPath);
+        record["bytes"] = new FileInfo(gaitPath).Length;
+        report["gaits"] = record;
+        File.WriteAllText(reportPath, report.ToJsonString());
     }
 
     /// <summary>The last question for a suggestion.</summary>

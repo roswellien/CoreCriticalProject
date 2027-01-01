@@ -165,3 +165,9 @@ def dispatch(arguments: Any) -> dict[str, Any]:
 
 def _absolute_local(path: Path) -> bool:
     return path.is_absolute() and not str(path).replace("\\", "/").startswith("//")
+
+
+def prepare_donor_gaits(*args, **kwargs):
+    """Shared preparation helper; this does not enable the future export handler."""
+    generator = _load_fixed_sibling("donor_gaits", MOD_TOOLS_DIR / "donor_gaits.py")
+    return generator.prepare_gaits(*args, **kwargs)
