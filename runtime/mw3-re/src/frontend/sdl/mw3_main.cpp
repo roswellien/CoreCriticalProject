@@ -150,6 +150,7 @@
 #include "upgrades/mods/mod_report.h"
 #include "upgrades/reference/reference.h"
 #include "upgrades/settings/upgrades.h"
+#include "mech3/ammo_multiplier.h"
 #include "mech3/game_editor.h"
 #include "mech3/mp_connect.h"
 #include "mech3/options.h"
@@ -536,6 +537,7 @@ void usage() {
       "    [--cc-dynamic-lighting 0|1] [--cc-sun-shadows 0|1]\n"
       "    [--cc-water-detail 0|1] [--cc-cloud-detail 0|1] [--cc-missile-exhaust 0|1] [--cc-world-rain 0|1] [--cc-canopy-drops 0|1]\n"
       "    [--cc-night-visibility off|low|medium|high] [--cc-daytime-lighting 0|1]\n"
+      "    [--cc-ammo-multiplier 0.5|1|1.5|2|3]\n"
       "    [--cc-enhanced-explosions CATALOG] [--cc-blast-sheets DIR]\n"
       "    [--cc-effect-lights CATALOG] [--cc-fixture-lights 0|1]\n"
       "    [--cc-mech-headlights STOCK-CATALOG BINDINGS]\n"
@@ -1016,6 +1018,12 @@ bool parse(int argc, char** argv, Args& a) {
         return false;
       }
       a.cc_assets.daytime_lighting = value == "1";
+    } else if (s == "--cc-ammo-multiplier" && next(1)) {
+      // Ours (#1446): the launcher's ammo multiplier for campaign missions.
+      if (!mech3::set_ammo_multiplier(argv[++i])) {
+        std::fprintf(stderr, "--cc-ammo-multiplier supports 0.5, 1, 1.5, 2 or 3\n");
+        return false;
+      }
     } else if (s == "--cc-world-rain" && next(1)) {
       const std::string value = argv[++i];
       if (value != "0" && value != "1") {
