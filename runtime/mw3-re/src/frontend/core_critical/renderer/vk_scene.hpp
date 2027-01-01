@@ -282,7 +282,7 @@ inline std::optional<std::array<float, 12>> model_camera_world(const ModelInstan
 // -0.5 pixel-centre offset that TL coordinates already include, so the TL
 // camera reconstruction needs the exact centre back (as prepared_draw.hpp does).
 inline std::optional<mw34::sun::Tl> model_tl_view(const ModelInstance &model,
-                                                     WorldCameraInverse &inverses) {
+                                                  WorldCameraInverse &inverses) {
   const auto camera_world = model_camera_world(model, inverses);
   if (!camera_world)
     return std::nullopt;

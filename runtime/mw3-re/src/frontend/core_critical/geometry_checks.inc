@@ -181,14 +181,26 @@ void check_model_sky_eye() {
     for (const auto &camera : {world_to_camera, other_camera, world_to_camera})
         require(inverses.of(camera) == mw34::tiled::inverse_affine(camera),
                 "A model draw was given the inverse of another camera");
-    bool refused = false;
-    try {
-        (void)inverses.of({});
-    } catch (const std::invalid_argument &) {
-        refused = true;
+    int refusals = 0;
+    for (int request = 0; request < 2; ++request) {
+        try {
+            (void)inverses.of({});
+        } catch (const std::invalid_argument &) {
+            ++refusals;
+        }
     }
-    require(refused && inverses.of(other_camera) == mw34::tiled::inverse_affine(other_camera),
+    require(refusals == 2 && inverses.of(other_camera) == mw34::tiled::inverse_affine(other_camera),
             "A camera without an inverse was answered, or spoiled the next one");
+    // render_scene works the sun out once and gives each draw its own normal rows.
+    for (bool hemisphere : {false, true}) {
+        mw34::sun::Settings settings;
+        settings.hemisphere = hemisphere;
+        auto shared_sun = mw34::sun::uniform({}, settings);
+        shared_sun.normal = world_to_camera;
+        const auto own_sun = mw34::sun::uniform(world_to_camera, settings);
+        require(std::memcmp(&shared_sun, &own_sun, sizeof own_sun) == 0,
+                "The sun of a scene depends on the draw it was worked out for");
+    }
     model.camera = {};
     model.has_world_to_camera = false;
     require(!vk::model_camera_world(model, inverses).has_value(),
