@@ -36,7 +36,7 @@ public static class MapBases
             Light: "Night map: very dark, volcanic glow", LightName: "night map"),
         // studio.js and index.html have no c4b entry; the title follows the base-world table,
         // whose c4b missions are c4m4 to c4m6.
-        new Base("c4b", "Op 4b: Highland Missions (c4m4-c4m6)", Available: true, Reason: null,
+        new Base("c4b", "Op 4b: Snow and Crater", Available: true, Reason: null,
             Light: "Dawn, low sun", LightName: "low sun"),
         new Base("t1", "Training Grounds", Available: false,
             Reason: "The training grounds have no exportable base world; build on an operation."),
