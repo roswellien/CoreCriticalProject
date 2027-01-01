@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
+from donor_body_height import body_height, controller_triangles, scene_triangles
 from donor_lod import reduce_scene, validate_authored_scene
 from mech_model_converter.data import (
     Budget, MAX_ALLOCATION_BYTES, fields, identity, matrix, normal, point, read_json, require,
@@ -33,6 +34,9 @@ DATA = Path(__file__).with_name("donor_data")
 # once. The reverse conversion is used only when writing native controllers.
 NATIVE_TO_DONOR = np.array([[0, 0, -1, 0], [-1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 1]], float)
 DONOR_BASIS = dict(forward="+X", up="+Z", storage="row-major", vectors="column", units=1)
+
+# Studio mentions thin parts above the body when they add more than this share of the height.
+THIN_PARTS_WORTH_A_NOTE = 0.02
 
 
 class FitError(ValueError):
@@ -52,6 +56,12 @@ def _hash(path):
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _short_list(names, most=5):
+    """Name the first few things, so that one message never fills the window."""
+    shown = ", ".join(names[:most])
+    return shown if len(names) <= most else f"{shown} and {len(names)-most} more"
 
 
 def _file(path, root):
@@ -750,22 +760,32 @@ def run_donor_fit(request_path, *, blender=None):
     references, native_worlds = controller_standing(controllers[0], stand)
     stock_positions = _controller_geometry(controllers[0], native_worlds)
     stock_height = float(np.ptp(stock_positions[:,2]))
-    target_height = settings["target_height"] or stock_height
-    _check(stock_height > 0 and .5 <= target_height/stock_height <= 2, "target_height", "Height must be 0.5–2 times the motion donor standing height.")
+    _check(stock_height > 0, "height", "The MW3 mech has no height.")
+    # Antennas would make the body too small or too large, so the bodies are matched. The
+    # converter and the game compare full heights, which the candidate therefore keeps.
+    stock_body = body_height(controller_triangles(controllers[0], native_worlds, NATIVE_TO_DONOR))
+    target_body = settings["target_height"] or stock_body
+    _check(.5 <= target_body/stock_body <= 2, "target_height",
+           f"The body must be between {stock_body/2:.2f} and {stock_body*2:.2f} units tall: "
+           f"half to twice the body of the MW3 mech, which is {stock_body:.2f}.")
     direct, mapping, names = map_joints(skeleton, table["aliases"], settings.get("joint_mappings",{}))
-    warnings = []
+    # Warnings ask a person to look at or change something. Notes only explain what was done.
+    warnings, notes = [], []
+    labels = {row["name"]: row["label"] for row in canonical["bones"]}
     orientation = settings.get("source_basis",imports["basis"])
     if orientation["forward"] == "unverified":
         known = basis_from_sides(orientation,skeleton,direct)
         if known:
             orientation = known
-            warnings.append(f"The file does not say which way the model faces. Its left and right joints show that it faces {known['forward']}.")
+            notes.append(f"The file does not say which way the model faces. Its left and right joints show "
+                         f"that it faces {known['forward']}, so that was used.")
     basis = source_basis(orientation)
     if skeleton["joints"]:
         selected = select_joints(skeleton,table["aliases"],direct,canonical,settings)
         for key, owner in settings.get("joint_mappings",{}).items():
             if owner in selected and selected[owner] != key:
-                warnings.append(f"{key}: moves with {owner}, which still turns around {selected[owner]}.")
+                notes.append(f"{key} moves with the {labels[owner]}, as you chose. The {labels[owner]} still "
+                             f"turns around {selected[owner]}.")
         originals, posed = pose_source(skeleton,selected,canonical,references,basis,settings)
         chicken = _knee_kind(selected, originals, basis)
         wanted = str(_definition_value(definition,"chicken")).lower() in ("true","1")
@@ -785,13 +805,23 @@ def run_donor_fit(request_path, *, blender=None):
     positions = np.array([corner["position"] for obj in scene["objects"] for corner in obj["vertices"]])
     height = float(np.ptp(positions[:,2]))
     _check(height > 1e-8, "height", "Standing surface has zero height.")
-    scale = target_height/height
+    source_body = body_height(scene_triangles(scene))
+    scale = target_body/source_body
+    target_height = height*scale
+    _check(.5 <= target_height/stock_height <= 2, "target_height",
+           f"With everything that sticks up, such as antennas, the model would be {target_height:.2f} units "
+           f"tall. The game accepts {stock_height/2:.2f} to {stock_height*2:.2f}. Type another height, or "
+           "shorten those parts in your 3D program and import the model again.")
+    if target_height-target_body > THIN_PARTS_WORTH_A_NOTE*target_height:
+        notes.append(f"Thin parts such as antennas stand {target_height-target_body:.2f} units above the body. "
+                     "They don't count when the sizes are matched.")
     fit_transform = np.diag([scale,scale,scale,1.0])
     fit_transform[2,3] = -float(positions[:,2].min())*scale
     _transform_scene(scene,fit_transform)
     source_to_fit = fit_transform @ basis
     bones, canonical_positions = [], {}
     bone_index = {}
+    without_joint = []
     for row in canonical["bones"]:
         name = row["name"]
         if name in settings.get("pivots",{}):
@@ -801,7 +831,7 @@ def run_donor_fit(request_path, *, blender=None):
         elif row["fallback"] in canonical_positions:
             # Missing arms/hands still have valid canonical rest matrices.
             rest = np.linalg.inv(source_to_fit) @ canonical_positions[row["fallback"]]
-            warnings.append(f"{name}: no source joint; placed at nearest {row['fallback']} joint.")
+            without_joint.append(row["label"])
         else:
             raise FitError(name, "Map this required canonical joint or assign its source-space pivot.")
         rest = source_to_fit @ rest
@@ -815,6 +845,9 @@ def run_donor_fit(request_path, *, blender=None):
             control = parent["control"] if parent else "hip"
         bone_index[name] = len(bones)
         bones.append(dict(name=name,control=control,parent=bone_index.get(row["parent"],-1),rest=rest.reshape(-1).tolist()))
+    if without_joint:
+        notes.append(f"The model has no joint for: {', '.join(without_joint)}. They move with the part they "
+                     "hang from, which is fine if the model has no such separate parts.")
     fitted_references = {}
     for name,bone in canonical["references"].items():
         if name in references:
@@ -877,18 +910,20 @@ def run_donor_fit(request_path, *, blender=None):
                                            automatic=typed_target is None)
             if typed_target is None and reduction1["triangles"] < reduction1["source_triangles"]:
                 used = reduction1["target_triangles"]
-                reason = (f"the lowest this model can reach. The usual {target1} is out of its reach" if used > target1
-                          else "the usual number")
-                warnings.append(f"LOD 1: no triangle target was set, so {used} was used, {reason}.")
+                reason = (f"That is the fewest it can have without losing its shape; the usual number is {target1:,}."
+                          if used > target1 else "That is the usual number.")
+                notes.append(f"Studio aimed for {used:,} triangles in the far-away model. {reason}")
             elif typed_target is None and reduction1["source_triangles"] > target1:
-                warnings.append(f"LOD 1: no face could be removed safely, so the distance model keeps all "
-                                f"{reduction1['triangles']} triangles of the full model.")
+                warnings.append(f"The far-away model could not be simplified, so it keeps all {reduction1['triangles']:,} "
+                                "triangles and takes as much work to draw as the close-up one. To change that, make "
+                                "a simpler model in your 3D program and import it again.")
         height_error1 = _check_output_height(lod1,target_height,preset["height_tolerance"],1)
         budget1 = _preflight(lod1,materials,stage)
-        for level,reduction in enumerate((reduction0,reduction1)):
+        for level,reduction in (("close-up",reduction0),("far-away",reduction1)):
             junction_faces = reduction.get("protected_junction_faces",0) if reduction else 0
             if junction_faces:
-                warnings.append(f"LOD {level}: {junction_faces} faces at ambiguous coincident source edges were retained intact as protected islands.")
+                notes.append(f"In the {level} model, {junction_faces:,} triangles share an edge with several others. They were "
+                             "left exactly as they are, so nothing is missing.")
         cockpit_record = None
         if imports["cockpit"]:
             cockpit_path = _verified(import_root,imports["cockpit"])
@@ -917,10 +952,10 @@ def run_donor_fit(request_path, *, blender=None):
                 alignment[:3,:3] = pose_delta[:3,:3] @ rotation.T
                 cockpit_transform = source_to_fit @ alignment
                 cockpit_transform[:3,3] += anchor-(cockpit_transform @ np.append(cockpit_eye,1))[:3]
-                warnings.append("Source cockpit camera frame aligned to fitted forward/up and anchored to the exterior Cockpit joint; interior remains a separate scene.")
             else:
                 cockpit_transform = source_to_fit.copy()
-                warnings.append("No exterior Cockpit joint; source cockpit keeps its supplied world placement.")
+                warnings.append("The model has no joint named Cockpit, so the inside of the cockpit stays where the "
+                                "file puts it. Add a joint named Cockpit where the pilot sits and import the model again.")
             _transform_scene(cockpit_scene,cockpit_transform)
             eye = (cockpit_transform @ np.append(cockpit_eye,1))[:3].tolist()
             cockpit_scene["markers"]={"cockpit_eye":eye}
@@ -956,19 +991,27 @@ def run_donor_fit(request_path, *, blender=None):
         validate_project(project)
         _write(stage/"project.candidate.json",project)
         sockets = {}
+        unmatched_sockets, flat_sockets = [], []
         for key,socket in imports["sockets"].items():
             transform = _array(socket["transform"])
             joint = socket["joint"]
             if joint not in mapping:
-                warnings.append(f"{key}: its source joint has no matching bone, so it is attached to the torso.")
+                unmatched_sockets.append(key)
             if joint in posed:
                 transform = posed[joint] @ np.linalg.inv(originals[joint]) @ transform
             transform = source_to_fit @ transform
             if not _has_direction(transform):
-                warnings.append(f"{key}: left out, because its source frame has no size and so no direction.")
+                flat_sockets.append(key)
                 continue
             transform = _without_scale(transform, key)
             sockets[key] = dict(owner=mapping.get(joint,"Torso_Twist"),kind=socket["kind"],position=_position(transform),transform=transform.reshape(-1).tolist())
+        if unmatched_sockets:
+            warnings.append(f"Nothing in the file says which part carries these attachment points: {_short_list(unmatched_sockets)}. "
+                            "They move with the torso. If one belongs to an arm or a leg, attach it to a joint of that "
+                            "part in your 3D program and import the model again.")
+        if flat_sockets:
+            warnings.append(f"These attachment points were left out, because their size in the file is zero: {_short_list(flat_sockets)}. "
+                            "If you need them, give them a size in your 3D program and import the model again.")
         if cockpit_record:
             # A separate interior's view-local eye is not an exterior socket.
             # Publish the same anchored eye used by the saved cockpit scene.
@@ -998,7 +1041,9 @@ def run_donor_fit(request_path, *, blender=None):
                                            authored_gap=False,sample="articulated-owner-hierarchy-normal-projection")
         if opened_seams:
             # Separate armour pieces may part without harm, so a person decides.
-            warnings.append(f"{opened_seams} points where two parts touched in the imported model are apart in the standing pose, by up to {widest_seam:.3f} units. Check the joints in the preview.")
+            warnings.append(f"Parts that touched in the imported model are apart at {opened_seams:,} places when the mech "
+                            f"stands, by up to {widest_seam:.2f} units. Look for gaps between the coloured parts. If "
+                            "one bothers you, try an MW3 mech that stands more like your model.")
         # Keep report paths project relative; the UI can resolve immutable inputs
         # without leaking machine-specific executable or install paths.
         inputs = {key:{"path":os.path.relpath(paths[key],project_root).replace("\\","/"),"sha256":snapshot[key],"bytes":paths[key].stat().st_size} for key in snapshot}
@@ -1007,11 +1052,13 @@ def run_donor_fit(request_path, *, blender=None):
         preset_copy = stage/"preset.json"
         shutil.copyfile(preset_path,preset_copy)
         report = dict(version=1,run=output.name,basis=DONOR_BASIS,inputs=inputs,preset=_file(preset_copy,stage),
-                      tools=[dict(name=path.stem,version="1",sha256=_hash(path)) for path in (Path(__file__),Path(__file__).with_name("donor_lod.py"),table_path,canonical_path)],
+                      tools=[dict(name=path.stem,version="1",sha256=_hash(path)) for path in (Path(__file__),Path(__file__).with_name("donor_lod.py"),
+                             Path(__file__).with_name("donor_body_height.py"),table_path,canonical_path)],
                       candidate=_file(stage/"project.candidate.json",stage),lods=[_file(stage/f"lod{lod}.json",stage) for lod in (0,1)],cockpit=cockpit_record,
                       counts=dict(source_triangles=source_count,lod0_triangles=budget0["source_corners"]//3,lod1_triangles=budget1["source_corners"]//3,
                                   source_corners=budget0["source_corners"],prepared_corners=budget0["prepared_corners"],reserved_bytes=budget0["reserved_bytes"]),
-                      seams=seams,warnings=warnings,refusals=[],height=target_height,height_error=max(height_error0,height_error1),
+                      seams=seams,warnings=warnings,notes=notes,refusals=[],height=target_height,
+                      body_height=target_body,donor_body_height=stock_body,height_error=max(height_error0,height_error1),
                       boundary_position_tolerance=1e-6*target_height,boundary_uv_tolerance=1e-6,boundary_normal_tolerance=1e-4,
                       preview=previews,sockets=sockets,faces=face_ids,budgets=[budget0,budget1],reductions=[reduction0,reduction1],
                       source_to_fit=source_to_fit.reshape(-1).tolist(),segment_lengths_preserved=True,

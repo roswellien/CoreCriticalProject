@@ -601,6 +601,7 @@ class ReleaseToolsTests(unittest.TestCase):
                 for donor_file in (
                     "games/mw3/mod-tools/donor_import.py",
                     "games/mw3/mod-tools/donor_file_import.py",
+                    "games/mw3/mod-tools/donor_body_height.py",
                     "games/mw3/mod-tools/donor_fit.py",
                     "games/mw3/mod-tools/donor_lod.py",
                     "games/mw3/mod-tools/donor_lod_blender.py",

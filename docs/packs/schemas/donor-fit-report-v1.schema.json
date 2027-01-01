@@ -17,8 +17,11 @@
     "counts",
     "seams",
     "warnings",
+    "notes",
     "refusals",
     "height",
+    "body_height",
+    "donor_body_height",
     "height_error",
     "boundary_position_tolerance",
     "boundary_uv_tolerance",
@@ -194,7 +197,19 @@
         "type": "string",
         "minLength": 1,
         "maxLength": 1024
-      }
+      },
+      "description": "Things a person should look at or change."
+    },
+    "notes": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 4096,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1024
+      },
+      "description": "What the fitter decided. Nothing needs doing."
     },
     "refusals": {
       "type": "array",
@@ -207,7 +222,20 @@
     "height": {
       "type": "number",
       "exclusiveMinimum": 0,
-      "maximum": 1000000000000.0
+      "maximum": 1000000000000.0,
+      "description": "Full height, with antennas and other thin parts on top. The converter checks it."
+    },
+    "body_height": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 1000000000000.0,
+      "description": "Height without the thin parts on top; fits match this."
+    },
+    "donor_body_height": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 1000000000000.0,
+      "description": "The same height of the MW3 mech."
     },
     "height_error": {
       "type": "number",

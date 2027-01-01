@@ -486,10 +486,12 @@ class DonorFitTests(unittest.TestCase):
             validate_project(project)
             report=json.loads(Path(result['report']).read_text())
             bones={row['name']:np.asarray(row['rest']).reshape(4,4) for row in project['rig']['bones']}
+            notes=[note for note in report['notes'] if note.startswith('The model has no joint for: ')]
+            self.assertEqual(len(notes),1);self.assertEqual(report['warnings'],[])
             for side in ('Left','Right'):
                 for part in ('Forearm','Hand'):
                     np.testing.assert_allclose(bones[f'{part}_{side}'][:3,3],bones[f'Upperarm_{side}'][:3,3])
-                    self.assertTrue(any(f'{part}_{side}' in warning and 'nearest' in warning for warning in report['warnings']))
+                    self.assertIn(f'{side} {part}'.lower(),notes[0])
             converted=convert(Path(result['candidate']),root/'converted')
             self.assertEqual([row['triangles'] for row in converted['lods']],[1,1])
 
@@ -525,7 +527,7 @@ class DonorFitTests(unittest.TestCase):
         with self.assertRaisesRegex(FitError,'Choose the direction'): source_basis(unknown)
 
     def test_report_names_an_automatic_distance_target_and_stays_silent_for_a_typed_one(self):
-        for typed,chosen,expected in ((None,25000,'25000 was used, the lowest'),(None,19937,'19937 was used, the usual'),(1,1,None)):
+        for typed,chosen,expected in ((None,25000,'25,000 triangles in the far-away model. That is the fewest'),(None,19937,'19,937 triangles in the far-away model. That is the usual'),(1,1,None)):
             with self.subTest(typed=typed,chosen=chosen),tempfile.TemporaryDirectory() as temporary:
                 root=Path(temporary);request_path,settings=authored_project(root)
                 settings.pop('authored_lod1')
@@ -538,7 +540,7 @@ class DonorFitTests(unittest.TestCase):
                 with mock.patch('donor_fit.reduce_scene',side_effect=reduced):
                     report=json.loads(Path(run_donor_fit(request_path)['report']).read_text())
                 self.assertEqual(asked,[(typed or 19937,typed is None)])
-                lines=[line for line in report['warnings'] if line.startswith('LOD 1: no')]
+                lines=[line for line in report['notes'] if line.startswith('Studio aimed for')]
                 self.assertEqual(len(lines),1 if expected else 0)
                 if expected: self.assertIn(expected,lines[0])
 
