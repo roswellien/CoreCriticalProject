@@ -78,21 +78,26 @@ public partial class MapViewPanel : UserControl
             // A late report must not replace the message of a newer load.
             if (loading == cancellation) ShowMessage(text, canRetry: false, canCancel: true);
         });
+        bool isShowing = false;
         try
         {
             ShowMessage($"Loading {selected.Title}…", canRetry: false, canCancel: true);
             var data = await LoadGround(selected.Id, progress, cancellation.Token);
             if (loading != cancellation) return;
             loading = null;
+            isShowing = true;
             ShowGround(data);
-            if (data.MissingTextures.Count == 0) HideMessage();
+            if (View.PictureProblem is { } problem) ShowMessage(problem, canRetry: true);
+            else if (data.MissingTextures.Count == 0) HideMessage();
             else ShowMessage("Some of the ground has a plain colour, because the game's files don't "
                 + $"have these textures: {string.Join(", ", data.MissingTextures)}.", canRetry: false);
         }
         catch (Exception error)
         {
-            if (loading != cancellation) return;
+            if (loading != cancellation && !isShowing) return;
             loading = null;
+            // Files that were read but can't be drawn must not leave half a map on the screen.
+            if (isShowing) ShowGround(null);
             ShowMessage((error is OperationCanceledException ? "Loading was cancelled." : error.Message)
                 + " The view shows a plain grid, where new objects get height 0.", canRetry: true);
         }
@@ -112,12 +117,19 @@ public partial class MapViewPanel : UserControl
         ModeSelector.SelectedIndex = (int)mode;
         isSelectingMode = false;
         PictureSwitch.IsChecked = View.ShowPicture;
+        ShowPictureProblem();
     }
 
     public void TogglePicture()
     {
         View.ShowPicture = !View.ShowPicture;
         PictureSwitch.IsChecked = View.ShowPicture;
+        ShowPictureProblem();
+    }
+
+    private void ShowPictureProblem()
+    {
+        if (View.PictureProblem is { } problem) ShowMessage(problem, canRetry: true);
     }
 
     public MapViewState CaptureView()
@@ -226,8 +238,11 @@ public partial class MapViewPanel : UserControl
 
     private void FitWholeMap(object sender, RoutedEventArgs e) => View.FitMap();
 
-    private void PictureSwitched(object sender, RoutedEventArgs e) =>
+    private void PictureSwitched(object sender, RoutedEventArgs e)
+    {
         View.ShowPicture = PictureSwitch.IsChecked == true;
+        ShowPictureProblem();
+    }
 
     private void CancelClicked(object sender, RoutedEventArgs e) => loading?.Cancel();
 
@@ -240,9 +255,10 @@ public partial class MapViewPanel : UserControl
         catch (Exception error) { ShowMessage(error.Message, canRetry: true); }
     }
 
-    private static string? ShowMech3AxPicker()
+    private string? ShowMech3AxPicker()
     {
         var picker = new OpenFolderDialog { Title = "Select the folder with Mech3AX's programs" };
-        return picker.ShowDialog() == true ? picker.FolderName : null;
+        // With an owner, Studio can't be closed behind the picker.
+        return picker.ShowDialog(Window.GetWindow(this)) == true ? picker.FolderName : null;
     }
 }

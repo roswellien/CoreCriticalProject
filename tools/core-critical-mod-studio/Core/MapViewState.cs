@@ -22,14 +22,17 @@ public sealed record MapViewState(MapViewMode Mode, StudioCamera? Camera, double
     {
         if (studio?["map_view"] is not JsonObject view)
             return new MapViewState(MapViewMode.Top, null, null);
-        var mode = view["mode"] is JsonValue value && value.TryGetValue<string>(out var name)
+        var savedMode = view["mode"] is JsonValue value && value.TryGetValue<string>(out var name)
             ? name switch
             {
+                "top" => MapViewMode.Top,
                 "free" => MapViewMode.Free,
                 "isometric" => MapViewMode.Isometric,
-                _ => MapViewMode.Top
+                _ => (MapViewMode?)null
             }
-            : MapViewMode.Top;
+            : null;
+        // The camera belongs to a kind of view, so without that the map is fitted from the top.
+        if (savedMode is not { } mode) return new MapViewState(MapViewMode.Top, null, null);
         var camera = view["camera"] is JsonObject saved ? StudioViewSettings.ReadCamera(saved) : null;
         double? width = view["width"] is JsonValue number && number.TryGetValue<double>(out var metres)
             && metres is > 0 and <= MaxWidth ? metres : null;
