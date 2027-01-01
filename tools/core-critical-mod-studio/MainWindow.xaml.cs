@@ -3,7 +3,9 @@ using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows;
+using System.Windows.Controls;
 using CoreCriticalModStudio.Core;
+using CoreCriticalModStudio.Sections;
 using Microsoft.Win32;
 
 namespace CoreCriticalModStudio;
@@ -25,19 +27,33 @@ public partial class MainWindow : Window
         InitializeComponent();
         PickFolder = ShowFolderPicker;
         AskToSaveChanges = ShowSaveQuestion;
-        MechEditor.BusyChanged += UpdateMenuAvailability;
-        CampaignEditor.BusyChanged += UpdateMenuAvailability;
-        MechEditor.ProjectOpened += OnMechProjectOpened;
-        CampaignEditor.ProjectOpened += OnCampaignProjectOpened;
+        sections =
+        [
+            new(MechEditor, MechEditor, MechRailItem),
+            new(CampaignEditor, CampaignEditor, CampaignRailItem)
+        ];
+        foreach (var place in sections)
+        {
+            place.Section.BusyChanged += UpdateMenuAvailability;
+            place.Section.ProjectOpened += opened => ShowOpenedProject(place, opened);
+        }
+        ShowSelectedSection();
     }
+
+    private readonly SectionPlace[] sections;
+    private bool viewsMayStart;
+
+    private sealed record SectionPlace(
+        IStudioSection Section, UIElement Element, RadioButton RailItem);
 
     // Checks replace these two dialogs, which would otherwise wait for a person.
     internal Func<string, string?> PickFolder { get; set; }
     internal Func<MessageBoxResult> AskToSaveChanges { get; set; }
 
-    private bool IsAnyBusy => MechEditor.IsBusy || CampaignEditor.IsBusy;
-    private bool HasUnsavedChanges =>
-        MechEditor.HasUnsavedChanges || CampaignEditor.HasUnsavedChanges;
+    private bool IsAnyBusy => sections.Any(place => place.Section.IsBusy);
+    private bool HasUnsavedChanges => sections.Any(place => place.Section.HasUnsavedChanges);
+    private SectionPlace VisibleSection =>
+        sections.First(place => place.RailItem.IsChecked == true);
 
     private void MinimizeWindow(object sender, RoutedEventArgs e) =>
         WindowState = WindowState.Minimized;
@@ -65,20 +81,29 @@ public partial class MainWindow : Window
         try
         {
             var layout = ModStudioLayout.Discover(AppContext.BaseDirectory);
-            MechEditor.Layout = layout;
-            CampaignEditor.Layout = layout;
+            foreach (var place in sections) place.Section.Layout = layout;
         }
-        catch (Exception error) { ShowErrorInVisibleSection(error); }
-        MechEditor.StartViewer();
+        catch (Exception error) { VisibleSection.Section.ShowError(error); }
+        viewsMayStart = true;
+        ShowSelectedSection();
     }
 
     private void SectionRailChanged(object sender, RoutedEventArgs e)
     {
-        if (MechEditor is null || CampaignEditor is null) return;
-        bool showCampaign = CampaignRailItem.IsChecked == true;
-        // Hide rather than tear down the mech section so its 3D viewer stays alive.
-        MechEditor.Visibility = showCampaign ? Visibility.Collapsed : Visibility.Visible;
-        CampaignEditor.Visibility = showCampaign ? Visibility.Visible : Visibility.Collapsed;
+        // The first rail item is checked while the window's XAML is still loading.
+        if (sections is not null) ShowSelectedSection();
+    }
+
+    private void ShowSelectedSection()
+    {
+        var visible = VisibleSection;
+        foreach (var place in sections)
+            place.Element.Visibility = place == visible ? Visibility.Visible : Visibility.Collapsed;
+        if (!viewsMayStart) return;
+        // Stop the hidden views first, so two sections never hold a graphics device at once.
+        foreach (var place in sections.Where(place => place != visible))
+            place.Section.SetActive(false);
+        visible.Section.SetActive(true);
     }
 
     private async void NewMechProject(object sender, RoutedEventArgs e) =>
@@ -108,15 +133,14 @@ public partial class MainWindow : Window
             var replacement = readProject(folder, layout);
             await OpenInSectionAsync(replacement);
         }
-        catch (Exception error) { ShowErrorInVisibleSection(error); }
+        catch (Exception error) { VisibleSection.Section.ShowError(error); }
     }
 
     private ModStudioLayout EnsureLayout()
     {
-        var layout = MechEditor.Layout ?? CampaignEditor.Layout
-            ?? ModStudioLayout.Discover(AppContext.BaseDirectory);
-        MechEditor.Layout ??= layout;
-        CampaignEditor.Layout ??= layout;
+        var layout = sections.Select(place => place.Section.Layout).FirstOrDefault(
+            known => known is not null) ?? ModStudioLayout.Discover(AppContext.BaseDirectory);
+        foreach (var place in sections) place.Section.Layout ??= layout;
         return layout;
     }
 
@@ -175,17 +199,11 @@ public partial class MainWindow : Window
 
     private bool SaveOpenProject()
     {
-        if (CampaignEditor.Project is not null)
+        foreach (var place in sections.Where(place => place.Section.OpenProject is not null))
         {
-            if (CampaignEditor.SaveProject()) return true;
-            // Switch back to the campaign section so its save or validation error is visible.
-            CampaignRailItem.IsChecked = true;
-            return false;
-        }
-        if (MechEditor.Project is not null)
-        {
-            if (MechEditor.SaveProject()) return true;
-            MechRailItem.IsChecked = true;
+            if (place.Section.SaveProject()) continue;
+            // Show the section whose message says why the save failed.
+            place.RailItem.IsChecked = true;
             return false;
         }
         return true;
@@ -195,17 +213,12 @@ public partial class MainWindow : Window
 
     private void UpdateMenuAvailability() => ProjectMenu.IsEnabled = !IsAnyBusy;
 
-    private void OnMechProjectOpened(MechProject opened)
+    // One project is open at a time, so the other sections let go of theirs.
+    private void ShowOpenedProject(SectionPlace openedIn, StudioProject opened)
     {
-        if (CampaignEditor.Project is not null) CampaignEditor.CloseProject();
-        MechRailItem.IsChecked = true;
-        ShowProjectTitle(opened);
-    }
-
-    private void OnCampaignProjectOpened(CampaignProject opened)
-    {
-        if (MechEditor.Project is not null) MechEditor.CloseProject();
-        CampaignRailItem.IsChecked = true;
+        foreach (var place in sections.Where(place => place != openedIn))
+            if (place.Section.OpenProject is not null) place.Section.CloseProject();
+        openedIn.RailItem.IsChecked = true;
         ShowProjectTitle(opened);
     }
 
@@ -213,12 +226,6 @@ public partial class MainWindow : Window
     {
         var name = Path.GetFileName(Path.TrimEndingDirectorySeparator(opened.Folder));
         Title = $"{name} — Core Critical Mod Studio";
-    }
-
-    private void ShowErrorInVisibleSection(Exception error)
-    {
-        if (CampaignRailItem.IsChecked == true) CampaignEditor.ShowError(error);
-        else MechEditor.ShowError(error);
     }
 
     private string? ShowFolderPicker(string title)
@@ -246,21 +253,12 @@ public partial class MainWindow : Window
         if (IsAnyBusy)
         {
             e.Cancel = true;
-            const string waitMessage = "Wait for the current operation to finish before closing.";
-            if (CampaignEditor.IsBusy)
-            {
-                CampaignRailItem.IsChecked = true;
-                CampaignEditor.Status.Text = waitMessage;
-            }
-            else
-            {
-                MechRailItem.IsChecked = true;
-                MechEditor.Status.Text = waitMessage;
-            }
+            var busy = sections.First(place => place.Section.IsBusy);
+            busy.RailItem.IsChecked = true;
+            busy.Section.ShowStatus("Wait for the current operation to finish before closing.");
             return;
         }
         if (!ConfirmDiscard()) { e.Cancel = true; return; }
-        MechEditor.Shutdown();
-        CampaignEditor.Shutdown();
+        foreach (var place in sections) place.Section.Shutdown();
     }
 }

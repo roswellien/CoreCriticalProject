@@ -15,7 +15,7 @@ namespace CoreCriticalModStudio.Sections;
 /// or closing a changed project; the section tracks pending edits and inline field errors until
 /// saving succeeds.
 /// </summary>
-public partial class CampaignSection : UserControl
+public partial class CampaignSection : UserControl, IStudioSection
 {
     internal const string FromMapProjectMessage =
         "Adding a mission from a map project is not available yet. "
@@ -40,24 +40,28 @@ public partial class CampaignSection : UserControl
         MissionList.ItemsSource = missionRows;
     }
 
-    internal event Action? BusyChanged;
+    public event Action? BusyChanged;
 
     /// <summary>Raised once a project has replaced the previous one.</summary>
-    internal event Action<CampaignProject>? ProjectOpened;
+    public event Action<StudioProject>? ProjectOpened;
 
     internal CampaignProject? Project { get; private set; }
-    internal bool HasUnsavedChanges { get; set; }
-    internal bool IsBusy { get; private set; }
+    public StudioProject? OpenProject => Project;
+    public bool HasUnsavedChanges { get; internal set; }
+    public bool IsBusy { get; private set; }
     internal bool IsClosed { get; private set; }
     internal CampaignExport? CheckedExport { get; private set; }
 
     // The tools behind the buttons. Checks replace them with fakes.
-    internal ModStudioLayout? Layout { get; set; }
+    public ModStudioLayout? Layout { get; set; }
     internal Func<ModStudioLayout, CampaignBridge> CreateBridge { get; set; } =
         tools => new CampaignBridge(tools);
     internal Func<LauncherInputs>? ResolveLauncherInputs { get; set; }
     internal Func<CampaignExport, IProgress<PackInstallProgress>, Action<string>,
         CancellationToken, Task<InstallAndTestResult>>? InstallPack { get; set; }
+
+    // This section has nothing that only runs while it is visible.
+    public void SetActive(bool active) { }
 
     internal IReadOnlyList<MissionRow> Rows => missionRows;
     internal IReadOnlyList<CampaignMap> LoadedMaps => loadedMaps;
@@ -65,7 +69,7 @@ public partial class CampaignSection : UserControl
     /// <summary>
     /// Releases cancellation resources. Called once the window is certain to close.
     /// </summary>
-    internal void Shutdown()
+    public void Shutdown()
     {
         if (IsClosed) return;
         IsClosed = true;
@@ -102,7 +106,7 @@ public partial class CampaignSection : UserControl
     }
 
     /// <summary>Closes the open campaign project and resets the section to its empty state.</summary>
-    internal void CloseProject()
+    public void CloseProject()
     {
         if (Project is null) return;
         CancelBackgroundMapLoad();
@@ -126,7 +130,7 @@ public partial class CampaignSection : UserControl
         SetBusy(IsBusy);
     }
 
-    internal bool SaveProject()
+    public bool SaveProject()
     {
         if (Project is null) return true;
         if (IsBusy) return false;
@@ -153,7 +157,9 @@ public partial class CampaignSection : UserControl
         }
     }
 
-    internal void ShowError(Exception error)
+    public void ShowStatus(string message) => Status.Text = message;
+
+    public void ShowError(Exception error)
     {
         Status.Text = error.Message;
         Details.Text = error.ToString();

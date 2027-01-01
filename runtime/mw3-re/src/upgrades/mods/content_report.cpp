@@ -19,6 +19,7 @@
 #include "mech3/mech_names.h"
 #include "mech3/mod_campaign.h"
 #include "mech3/mods.h"
+#include "mech3/mission.h"
 #include "upgrades/hud/hud_startup.h"
 #include "upgrades/mods/campaign_entries.h"
 #include "upgrades/mods/content_io.h"
@@ -271,6 +272,8 @@ void prepare_rows(ModInfo &mod) {
     for (const auto &[kind, count] :
          std::vector<std::pair<std::string, size_t>>{{"campaign", mod.campaigns.size()},
                                                      {"world", mod.worlds.size()},
+                                                     {"world_base", mod.world_bases.size() +
+                                                                        mod.world_base_warnings.size()},
                                                      {"ia_world", mod.ia_worlds.size()},
                                                      {"mech", mod.mechs.size()},
                                                      {"weapon", mod.weapons.size()},
@@ -775,7 +778,15 @@ void inventory_mod(Source &source, const std::vector<std::string> &roots,
             mod_problem(source, "mod-world-invalid",
                         "A world row has an invalid name or no usable world file.", true);
         add_item(source, "maps", world, "", used, "world");
+        // Ours (#1345): record inherited resources without opening texture or sound archives.
+        const auto base = mod.world_bases.find(content_io::lower(world));
+        if (used && base != mod.world_bases.end())
+            mod_problem(source, "mod-world-base",
+                        "The world " + world + " uses " + mission_dir(base->second) +
+                            "'s textures, sounds and lighting.");
     }
+    for (const auto &warning : mod.world_base_warnings)
+        mod_problem(source, "mod-world-base-invalid", warning);
     for (const auto &[world, title] : mod.ia_worlds) {
         const bool used = game_world_name(world) || source.worlds.count(world);
         add_item(source, "maps", world, title.empty() ? world : title, used, "instant-action");

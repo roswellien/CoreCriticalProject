@@ -41,6 +41,25 @@ try
     Check("project file handles and concurrent creation", () => ProjectFileAccessChecks.Run(Folder("file-access")));
     Check("project storage and directory creation", () => ProjectKindChecks.RunStorage(Folder("project-storage")));
     Check("project kinds and durable JSON edits", () => ProjectKindChecks.Run(Folder("project-kind-checks")));
+    Check("prepared map data", () => MapViewChecks.RunData(Folder("map-data")));
+    Check("map ground, camera and picking", () =>
+    {
+        MapViewChecks.RunGround();
+        MapViewChecks.RunCamera();
+        MapViewChecks.RunSavedView();
+        MapViewChecks.RunPicking();
+    });
+    Check("map palette matches the browser and the builder", () => MapEditorChecks.RunCatalog());
+    Check("placing, moving, copying and deleting map objects",
+        () => MapEditorChecks.RunEditing(Folder("map-editing")));
+    Check("settings shared between sections",
+        () => MapViewChecks.RunSettings(Folder("map-settings")));
+    await CheckAsync("map bridge replies",
+        () => MapViewChecks.RunBridgeAsync(Folder("map-bridge")));
+    await CheckAsync("map view loads, fails, cancels and ignores late answers",
+        () => wpf.RunAsync("Map view", _ => MapViewChecks.RunPanelAsync(Folder("map-view")),
+            TimeSpan.FromSeconds(30)));
+    Check("map project document model, history, rules and import", () => MapProjectChecks.Run(Folder("map-project")));
     Check("new project template and non-empty folder refusal", NewProject);
     Check("projects refuse launcher install folders before reading or copying", ProjectInstallLocation);
     await CheckAsync("WPF checked exports, read-only input guards and installation lifecycle", WindowExportLifecycle);

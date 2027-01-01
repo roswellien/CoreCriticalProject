@@ -19,7 +19,7 @@ from typing import Any
 
 import pack_builder
 
-from . import formats, map_cache, map_scenery
+from . import formats, map_cache, map_records, map_scenery
 from .exporter import compute_sha256
 
 PACK_ID_PATTERN = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,31}\Z")
@@ -30,6 +30,7 @@ MAX_TITLE_LENGTH = 80
 MAX_AUTHOR_LENGTH = 80
 MAX_DESCRIPTION_LENGTH = 2000
 MAX_REPORTED_TERRAIN_ERRORS = 10
+MAX_NAV_NAME_LENGTH = 32
 TEMP_EXPORT_PREFIX = ".map-export-"
 
 
@@ -147,6 +148,42 @@ def _validate_description(raw_description: Any) -> str:
     return description
 
 
+def _nav_name_fault(name: Any) -> str | None:
+    """Why the HUD can't show a nav point's name, or None."""
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= MAX_NAV_NAME_LENGTH:
+        return f"a nav point needs a name of 1-{MAX_NAV_NAME_LENGTH} characters"
+    if any(not 0x20 <= ord(character) <= 0x7E for character in name.strip()):
+        return "a nav point's name can only have plain letters, digits and signs"
+    if name.strip().startswith("MSG_"):
+        # The game reads such a name as the ID of one of its own texts.
+        return "a nav point's name can't start with MSG_"
+    return None
+
+
+def point_problems(assets: list[Any]) -> list[tuple[Any, str]]:
+    """Each start or nav point that can't be exported, with the reason. Needs no game files."""
+    problems: list[tuple[Any, str]] = []
+    starts = nav_points = 0
+    for asset in assets:
+        kind = getattr(asset, "asset_type", None)
+        fault = None
+        if kind == "spawn":
+            if getattr(asset, "faction", "") != "player":
+                fault = "a start position must have the faction player"
+            else:
+                starts += 1
+                if starts > 1:
+                    fault = "a map has one start position, and another object is it already"
+        elif kind == "nav":
+            nav_points += 1
+            fault = _nav_name_fault(getattr(asset, "name", None))
+            if nav_points > map_records.MAX_NAV_POINTS:
+                fault = f"a map has room for {map_records.MAX_NAV_POINTS} nav points"
+        if fault is not None:
+            problems.append((asset, f"{map_scenery._asset_label(asset)}: {fault}."))
+    return problems
+
+
 def _validate_project_inputs(
     project: Any,
     out_path: Path,
@@ -182,7 +219,7 @@ def _validate_project_inputs(
     if not isinstance(assets, list):
         raise MapExportError("object: Project assets must be a list.")
 
-    base_slots = map_scenery.OBJECT_SLOTS.get(base)
+    base_templates = map_scenery.OBJECT_TEMPLATES.get(base)
     for asset in assets:
         asset_type = getattr(asset, "asset_type", None)
         label = map_scenery._asset_label(asset)
@@ -197,17 +234,18 @@ def _validate_project_inputs(
         if asset_type.startswith("trig_"):
             continue
         if asset_type in ("spawn", "nav"):
-            raise MapExportError(
-                f"object: {label}: {asset_type} points can't be exported yet."
-            )
-        if not base_slots:
+            continue  # Records, not scenery: every base has them. Checked below.
+        if not base_templates:
             raise MapExportError(
                 f"object: {label}: base {base!r} does not support object placement."
             )
-        if asset_type not in base_slots:
+        if asset_type not in base_templates:
             raise MapExportError(
                 f"object: {label}: unsupported object type {asset_type!r} for base {base!r}."
             )
+    bad_points = point_problems(assets)
+    if bad_points:
+        raise MapExportError(f"object: {bad_points[0][1]}")
 
     terrain = getattr(project, "terrain", None)
     if terrain is None:
@@ -369,6 +407,7 @@ def generate_world_script(interp_document: Any, base: str, pack_id: str) -> byte
 def _render_mod_txt(
     *,
     pack_id: str,
+    base: str,
     title: str,
     author: str,
     version: str,
@@ -381,6 +420,7 @@ def _render_mod_txt(
         "for=mw3 1.2",
         "kind=assets",
         f"world={pack_id}",
+        f"world_base={pack_id} {base}",  # Ours (#1345): inherit without shipping stock banks.
     ]
     if has_instant_action:
         rows.append(f"ia_world={pack_id} {title}")
@@ -406,6 +446,86 @@ def _copy_and_verify_install_archive(
         )
 
 
+# Ours (#1363): animation files stay local until the builder selects a copied object's defs.
+def _object_animation_data(
+    generations: dict[str, Path], base: str
+) -> tuple[list[dict], dict[str, Any], set[str]]:
+    documents = {}
+    names: set[str] = set()
+    try:
+        for path in sorted(generations[f"{base}_anim"].glob("*.json")):
+            document = json.loads(path.read_text(encoding="utf-8"))
+            documents[path.stem] = document
+            names.add(path.stem)
+            names.update(map_scenery.document_names(document))
+        animation_metadata = documents["metadata"]
+        definitions = [documents[key] for key in animation_metadata["anim_def_names"]]
+        scripts = animation_metadata.get("script_names") or []
+        for name, folder in generations.items():
+            if "reader" not in name:
+                continue
+            for path in sorted(folder.rglob("*.json")):
+                names.add(path.name.removesuffix(".json").removesuffix(".zrd"))
+                names.update(map_scenery.document_names(
+                    json.loads(path.read_text(encoding="utf-8")))
+                )
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise MapExportError(f"object: Could not read cached animation or record names: {error}.")
+
+    # Standalone defs cannot use indices into the base bank's private script table.
+    pending = list(definitions)
+    while pending:
+        value = pending.pop()
+        if isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, dict):
+            motion = value.get("ObjectMotionSiScript")
+            if isinstance(motion, dict) and "index" in motion:
+                index = motion.pop("index")
+                if not map_scenery._is_int(index) or not 0 <= index < len(scripts):
+                    raise MapExportError("object: Cached animation has an invalid script index.")
+                motion["script"] = scripts[index]
+            pending.extend(value.values())
+    return definitions, documents, names
+
+
+def _write_object_animations(records: list[dict], documents: dict, folder: Path) -> None:
+    definitions = [definition for record in records for definition in record["definitions"]]
+    if not definitions:
+        return
+    output = {map_scenery.animation_key(definition): definition for definition in definitions}
+    pending: list[Any] = list(definitions)
+    while pending:
+        value = pending.pop()
+        if isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, dict):
+            motion = value.get("ObjectMotionSiScript")
+            if isinstance(motion, dict) and "script" in motion:
+                name = motion["script"]
+                if not isinstance(name, str) or not re.fullmatch(r"si-script-[A-Za-z0-9_-]+", name):
+                    raise MapExportError("object: Cached animation has an unsafe script name.")
+                if name not in documents:
+                    raise MapExportError(f"object: Cached animation script {name!r} is missing.")
+                output[name] = documents[name]
+            pending.extend(value.values())
+    folder.mkdir()
+    for name, document in output.items():
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+            raise MapExportError(f"object: Unsafe animation key {name!r}.")
+        (folder / f"{name}.json").write_text(
+            json.dumps(document, allow_nan=False), encoding="utf-8"
+        )
+
+
+def _load_reader_document(generation: Path, filename: str, context: str) -> Any:
+    """Read one cached reader document, refusing unreadable or invalid JSON."""
+    try:
+        return json.loads((generation / filename).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise MapExportError(f"{context}: Could not read cached {filename}: {error}.") from error
+
+
 def build_mw3pack(
     project: Any,
     out_path: Path,
@@ -421,7 +541,8 @@ def build_mw3pack(
     (1) Validate project fields, assets, terrain requests, and paths.
     (2) Acquire the cache folder lock.
     (3) Verify all required caches against the current install and check rezbd.exe.
-    (4) Generate the world script and apply object and terrain edits in memory.
+    (4) Generate the world script and apply object, terrain and reader-record
+        edits in memory.
     (5) Acquire the output folder lock (reusing the cache lock when both folders match).
     (6) Stage the pack beside the output, build with pack_builder, and publish atomically.
     """
@@ -471,10 +592,25 @@ def build_mw3pack(
         try:
             nodes = json.loads((gamez_generation / "nodes.json").read_text(encoding="utf-8"))
             models = json.loads((gamez_generation / "models.json").read_text(encoding="utf-8"))
+            materials = json.loads(
+                (gamez_generation / "materials.json").read_text(encoding="utf-8")
+            )
+            metadata = json.loads((gamez_generation / "metadata.json").read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             raise MapExportError(f"gamez: Could not read cached GameZ JSON: {error}.") from error
 
-        map_scenery.place_objects(nodes, project.assets, base)
+        # Spawn and nav assets are records in the reader archives, not
+        # scenery, so place_objects never sees them (it refuses them).
+        placeable_assets = [
+            asset
+            for asset in project.assets
+            if getattr(asset, "asset_type", "") not in ("spawn", "nav")
+        ]
+        definitions, animation_documents, reserved_names = _object_animation_data(generations, base)
+        records = map_scenery.place_objects(
+            nodes, placeable_assets, base, metadata=metadata,
+            definitions=definitions, reserved_names=reserved_names,
+        )
 
         height_modifications = getattr(project.terrain, "height_modifications", None) or {}
         terrain_result = map_scenery.apply_terrain_edits(nodes, models, height_modifications)
@@ -488,6 +624,42 @@ def build_mw3pack(
                 "terrain: Unmatched height modifications: "
                 f"{_format_terrain_list(terrain_result.unmatched)}."
             )
+
+        # A start and nav points stand on the edited ground. Where the map has several
+        # surfaces above each other, they take the one nearest to their own height.
+        water = map_scenery.water_material_indexes(materials)
+        start_position: list[float] | None = None
+        start_yaw = 0.0
+        nav_points: list[map_records.NavPoint] = []
+        for asset in project.assets:
+            if asset.asset_type not in ("spawn", "nav"):
+                continue
+            x, y, z, yaw = (
+                map_scenery._as_finite_float(value)
+                for value in (asset.x, asset.y, asset.z, asset.yaw_deg)
+            )
+            label = map_scenery._asset_label(asset)
+            height = map_scenery.ground_height(nodes, models, x, z, y, label, water)
+            position = [x, height, z]
+            if asset.asset_type == "spawn":
+                start_position, start_yaw = position, yaw
+            else:
+                nav_points.append(map_records.NavPoint(asset.name.strip(), position))
+
+        def load_record(archive: str, name: str) -> Any:
+            return _load_reader_document(generations[f"{base}_{archive}"], f"{name}.json", archive)
+
+        try:
+            reader_edits = map_records.plan_edits(
+                load_record,
+                mission_number=definition.mission_number,
+                has_instant_action=definition.has_instant_action,
+                start=start_position,
+                yaw=start_yaw,
+                points=nav_points,
+            )
+        except map_records.RecordError as error:
+            raise MapExportError(f"records: {error}.") from error
 
         # (5) Lock the output folder, taking the lock only once when it is the cache folder.
         same_lock_folder = cache_root.resolve() == output_folder.resolve()
@@ -530,6 +702,10 @@ def build_mw3pack(
                 (gamez_work / "models.json").write_text(
                     json.dumps(models, allow_nan=False), encoding="utf-8"
                 )
+                (gamez_work / "metadata.json").write_text(
+                    json.dumps(metadata, allow_nan=False), encoding="utf-8"
+                )
+                _write_object_animations(records, animation_documents, world_dir / "anim")
                 try:
                     formats.pack_gamez_zbd(
                         gamez_work, world_dir / "gamez.zbd", mech3ax_dir=mech3ax_dir
@@ -537,26 +713,39 @@ def build_mw3pack(
                 except Exception as error:
                     raise MapExportError(f"gamez: Could not pack gamez.zbd: {error}.") from error
 
-                # Base reader archives are unchanged in this release; copy from the install
-                # and verify each hash against the cache verification above.
-                archives = [
-                    ("reader.zbd", f"zbd/{base}/reader.zbd"),
-                    (
-                        f"readerm{definition.mission_number}.zbd",
-                        f"zbd/{base}/readerm{definition.mission_number}.zbd",
-                    ),
-                ]
+                # An archive with a changed record is packed from its cache. Every other one
+                # is the install's own file, checked against the hash verified above.
+                archives = ["reader", f"readerm{definition.mission_number}"]
                 if definition.has_instant_action:
-                    archives.append(("readeria1.zbd", f"zbd/{base}/readeria1.zbd"))
-                for filename, relative in archives:
-                    _copy_and_verify_install_archive(
-                        relative, source_hashes, world_dir / filename
-                    )
+                    archives.append("readeria1")
+                for archive in archives:
+                    destination = world_dir / f"{archive}.zbd"
+                    edits = reader_edits.get(archive)
+                    if edits is None:
+                        _copy_and_verify_install_archive(
+                            f"zbd/{base}/{archive}.zbd", source_hashes, destination
+                        )
+                        continue
+                    edited_reader = temp_root / "edited-readers" / archive
+                    shutil.copytree(generations[f"{base}_{archive}"], edited_reader)
+                    for name, document in edits.items():
+                        (edited_reader / f"{name}.json").write_text(
+                            json.dumps(document, allow_nan=False), encoding="utf-8"
+                        )
+                    try:
+                        formats.pack_reader_zbd(
+                            edited_reader, destination, mech3ax_dir=mech3ax_dir
+                        )
+                    except Exception as error:
+                        raise MapExportError(
+                            f"reader: Could not pack {archive}.zbd: {error}."
+                        ) from error
 
                 (mod_root / f"{pack_id}.gs").write_bytes(script_bytes)
                 (mod_root / "mod.txt").write_text(
                     _render_mod_txt(
                         pack_id=pack_id,
+                        base=base,
                         title=title,
                         author=author,
                         version=version,

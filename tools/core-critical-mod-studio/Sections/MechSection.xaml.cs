@@ -16,7 +16,7 @@ namespace CoreCriticalModStudio.Sections;
 /// Edits, converts, exports and installs one mech project. The window asks before replacing or
 /// closing a changed project; the section tracks pending edits until saving succeeds.
 /// </summary>
-public partial class MechSection : UserControl
+public partial class MechSection : UserControl, IStudioSection
 {
     // Per-machine settings (the Blender path), stored outside any project folder.
     private readonly ModStudioSettings studioSettings = new();
@@ -37,19 +37,20 @@ public partial class MechSection : UserControl
         SceneView.RenderingFailed += ShowError;
     }
 
-    internal event Action? BusyChanged;
+    public event Action? BusyChanged;
 
     /// <summary>Raised once a project has replaced the previous one.</summary>
-    internal event Action<MechProject>? ProjectOpened;
+    public event Action<StudioProject>? ProjectOpened;
 
     internal MechProject? Project { get; private set; }
-    internal bool HasUnsavedChanges { get; set; }
-    internal bool IsBusy { get; private set; }
+    public StudioProject? OpenProject => Project;
+    public bool HasUnsavedChanges { get; internal set; }
+    public bool IsBusy { get; private set; }
     internal bool IsClosed { get; private set; }
     internal ExportRun? CheckedExport { get; private set; }
 
     // The tools behind the buttons. Checks replace them with fakes.
-    internal ModStudioLayout? Layout { get; set; }
+    public ModStudioLayout? Layout { get; set; }
     internal Func<ModStudioLayout, BridgeClient> CreateBridge { get; set; } =
         tools => new BridgeClient(tools);
     internal Func<LauncherInputs>? ResolveLauncherInputs { get; set; }
@@ -61,10 +62,15 @@ public partial class MechSection : UserControl
 
     internal IReadOnlyList<ObjectRow> Rows(int lod) => objects[lod];
 
-    internal void StartViewer() => SceneView.Start();
+    // A hidden section keeps its scene and camera but frees the graphics device.
+    public void SetActive(bool active)
+    {
+        if (active) SceneView.Start();
+        else SceneView.Stop();
+    }
 
     /// <summary>Releases the viewer. The window calls this once it is certain to close.</summary>
-    internal void Shutdown()
+    public void Shutdown()
     {
         if (IsClosed) return;
         IsClosed = true;
@@ -105,7 +111,7 @@ public partial class MechSection : UserControl
     }
 
     /// <summary>Closes the open mech project without disposing the 3D viewer.</summary>
-    internal void CloseProject()
+    public void CloseProject()
     {
         if (Project is null) return;
         ClearCheckedExport();
@@ -150,7 +156,7 @@ public partial class MechSection : UserControl
         SetBusy(IsBusy);
     }
 
-    internal bool SaveProject()
+    public bool SaveProject()
     {
         if (Project is null) return true;
         if (IsBusy) return false;
@@ -746,7 +752,9 @@ public partial class MechSection : UserControl
         Details.Text = "";
     }
 
-    internal void ShowError(Exception error) => DisplayError(error, conversion: false);
+    public void ShowStatus(string message) => Status.Text = message;
+
+    public void ShowError(Exception error) => DisplayError(error, conversion: false);
 
     internal void ShowConversionError(Exception error) => DisplayError(error, conversion: true);
 

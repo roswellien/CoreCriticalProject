@@ -146,6 +146,13 @@ def unpack_gamez_zbd(zbd_path: Path, output_dir: Path, *,
     return _unpack_archive(zbd_path, output_dir, "gamez", mech3ax_dir)
 
 
+# Ours (#1363): map copies need the owner's definitions without shipping a whole anim bank.
+def unpack_anim_zbd(zbd_path: Path, output_dir: Path, *,
+                    mech3ax_dir: Path | None = None) -> Path:
+    """Extract animation definitions and their script documents transactionally."""
+    return _unpack_archive(zbd_path, output_dir, "anim", mech3ax_dir)
+
+
 def _raise_walk_error(error: OSError) -> None:
     """Stop at a folder that can't be listed; os.walk would leave its files out silently."""
     raise error

@@ -1369,6 +1369,169 @@ TEST(mods_worlds_declared) {
   EXPECT(mech3::mission_dir_count() == 9 && std::string(mech3::mission_dir(9)) == "none");
 }
 
+// Ours (#1345): fixtures never need an installed world to inherit its resource identity.
+namespace {
+struct SavedWorldBases {
+  std::vector<std::string> worlds = mech3::mod_worlds();
+  std::map<std::string, int32_t> bases = mech3::mod_world_bases();
+  ~SavedWorldBases() {
+    mech3::mod_worlds() = worlds;
+    mech3::mod_world_bases() = bases;
+  }
+};
+}  // namespace
+
+TEST(mods_world_bases_validate_whole_rows_and_first_declaration) {
+  mech3::ModInfo valid;
+  EXPECT(mech3::mod_parse("name=Maps\nWORLD_BASE=Coast C1\nworld=coast\n"
+                          "world=ridge\nworld_base=ridge C4B\nworld_base=COAST c2\n", &valid));
+  EXPECT(valid.world_bases.size() == 2);
+  EXPECT(valid.world_bases.at("coast") == 0 && valid.world_bases.at("ridge") == 4);
+  EXPECT(valid.world_base_warnings.size() == 1);
+  for (const std::string& row : {"", "coast", "coast c1 extra", "coast lab", "coast dev1",
+                                 "coast dev2", "coast ridge", "other c1", "../coast c1",
+                                 "c1 c2"}) {
+    mech3::ModInfo invalid;
+    EXPECT(mech3::mod_parse("name=Maps\nworld=coast\nworld=ridge\nworld=c1\nworld=../coast\n"
+                            "world_base=" + row + "\n", &invalid));
+    EXPECT(invalid.world_bases.empty() && invalid.world_base_warnings.size() == 1);
+    EXPECT(invalid.worlds.size() == 4);
+  }
+  mech3::ModInfo first_bad;
+  EXPECT(mech3::mod_parse("name=Maps\nworld=coast\nworld_base=coast lab\n"
+                          "world_base=coast c1\n", &first_bad));
+  EXPECT(first_bad.world_bases.empty() && first_bad.world_base_warnings.size() == 2);
+  for (int32_t index = 0; index < 6; ++index) {
+    mech3::ModInfo stock;
+    EXPECT(mech3::mod_parse("name=Maps\nworld=coast\nworld_base=coast " +
+                            std::string(mech3::mission_dir(index)) + "\n", &stock));
+    EXPECT(stock.world_bases.at("coast") == index);
+  }
+}
+
+TEST(mods_world_base_identity_and_texture_search_order) {
+  SavedWorldBases keep_worlds;
+  mech3::mod_worlds() = {"Coast", "ridge", "unbased"};
+  mech3::mod_world_bases() = {{"coast", 0}, {"ridge", 4}, {"c1", 4}, {"lab", 0}};
+  for (int32_t index = 0; index < 9; ++index) {
+    EXPECT(mech3::mission_base_index(index) == index);
+    EXPECT(std::string(mech3::mission_base_dir(index)) == mech3::mission_dir(index));
+  }
+  EXPECT(mech3::mission_base_index(9) == 0 && mech3::mission_base_index(10) == 4);
+  EXPECT(mech3::mission_base_index(11) == 11 && mech3::mission_base_index(-1) == -1);
+  EXPECT(mech3::mission_base_index(12) == 12);
+  const std::vector<std::pair<int32_t, int32_t>> identities = {{0, 0}, {9, 0}, {10, 4}, {11, 11}};
+  for (const auto& row : identities) {
+    const auto identity = mech3::mission_renderer_identity(1, row.first, 4, true);
+    EXPECT(identity.world_index == row.second && identity.number == 4);
+  }
+  EXPECT(mech3::mission_renderer_identity(2, 9, 1, true).world_index == -1);
+  EXPECT(mech3::mission_renderer_identity(3, 9, 1, true).world_index == -1);
+  EXPECT(mech3::mission_renderer_identity(1, 9, 1, false).world_index == -1);
+  const auto training = mech3::mission_renderer_identity(4, 9, 1, true);
+  EXPECT(training.world_index == 0 && training.number == 1);
+  const std::vector<std::string> roots = {"early", "late"};
+  EXPECT(mech3::mission_texture_folders(roots, "coast", "c1") ==
+         std::vector<std::string>({"early/zbd/coast", "late/zbd/coast", "early/zbd/c1",
+                                   "late/zbd/c1", "early/zbd", "late/zbd"}));
+  for (const std::string& base : {std::string(), std::string("coast")})
+    EXPECT(mech3::mission_texture_folders(roots, "coast", base) ==
+           std::vector<std::string>({"early/zbd/coast", "late/zbd/coast",
+                                     "early/zbd", "late/zbd"}));
+  EXPECT(mech3::mission_texture_folders({}, "coast", "c1").empty());
+}
+
+TEST(mods_world_base_texture_mount_reaches_hd_alias) {
+  SavedMounts keep_mounts;
+  const std::string root = tmp("map_base_hd");
+  const std::string early = root + "/early", late = root + "/late";
+  const std::string hd = root + "/hd-bank.zbd";
+  put(hd, "authored HD bank placeholder");
+  put(early + "/zbd/rtexture.zbd", "common");
+  zutl::mounts() = zutl::Mounts{};
+  // As in a mission, the roots come first: a bank's replacement is found under its root.
+  zutl::mount(early);
+  zutl::mount(late);
+  for (const auto& folder : mech3::mission_texture_folders({early, late}, "coast", "c1"))
+    zutl::mount(folder);
+  const auto previous = zutl::set_bank_overrides(std::make_shared<const zutl::BankOverrides>(
+      zutl::BankOverrides{{"zbd/c1/rtexture.zbd", hd}}));
+  EXPECT(same(zutl::find("rtexture.zbd"), hd));
+  // A map override in the later root still wins before any base alias or common bank.
+  put(late + "/zbd/coast/rtexture.zbd", "map");
+  EXPECT(same(zutl::find("rtexture.zbd"), late + "/zbd/coast/rtexture.zbd"));
+  zutl::set_bank_overrides(previous);
+}
+
+TEST(mods_world_base_mount_clears_a_previous_mapping_and_reports_bad_rows) {
+  SavedMounts keep_mounts;
+  SavedWorldBases keep_worlds;
+  const auto saved_ia = mech3::mod_ia_worlds();
+  const auto saved_campaigns = mech3::mod_campaigns();
+  const std::string write = tmp("map_base_mount"), mod = write + "/mods/maps";
+  put(mod + "/mod.txt", "name=Maps\nworld=coast\nworld_base=coast C1\n"
+                         "world_base=missing lab\n");
+  put(mod + "/zbd/coast/gamez.zbd", "authored placeholder");
+  put(mod + "/coast.gs", "set DB coast\nAnimSetZBDFile %RTIME%\\c1\\anim.zbd\n");
+  mech3::mod_worlds().clear();
+  zutl::mounts() = zutl::Mounts{};
+  std::string log;
+  for (const auto& line : mech3::mods_mount(write, {"maps"}, {})) log += line + "\n";
+  EXPECT(mech3::mission_base_index(9) == 0);
+  EXPECT(log.find("world_base=missing lab") != std::string::npos);
+  int errors = 0;
+  mech3::ModFindings facts;
+  const auto report = mech3::mod_check(mod, "", &errors, &facts);
+  EXPECT(std::any_of(report.begin(), report.end(), [](const std::string& line) {
+    return line.find("world_base=missing lab") != std::string::npos;
+  }));
+  EXPECT(std::find(facts.world_notes.begin(), facts.world_notes.end(),
+                   "The world coast uses c1's textures, sounds and lighting.") !=
+         facts.world_notes.end());
+  put(mod + "/mod.txt", "name=Maps\nworld=coast\n");
+  mech3::mod_worlds().clear();
+  zutl::mounts() = zutl::Mounts{};
+  mech3::mods_mount(write, {"maps"}, {});
+  EXPECT(mech3::mission_base_index(9) == 9 && !mech3::mod_world_bases().count("coast"));
+  mech3::mod_ia_worlds() = saved_ia;
+  mech3::mod_campaigns() = saved_campaigns;
+}
+
+TEST(mods_world_base_pool_order_and_voice_cleanup) {
+  SavedWorldBases keep_worlds;
+  mech3::mod_worlds() = {"coast"};
+  mech3::mod_world_bases() = {{"coast", 0}};
+  struct Hooks : mech3::MissionHooks {
+    std::vector<std::string> scripts, released;
+    uint32_t unported(const char*, std::initializer_list<zgame::Arg>) override { return 0; }
+    int32_t game_type() override { return 1; }
+    uint8_t interp_source(const char* path) override {
+      scripts.emplace_back(path);
+      return 0;  // Missing optional pool scripts must still reach the world's build script.
+    }
+    void voice_release(const char* name) override { released.emplace_back(name); }
+  } hooks;
+  auto* previous = &mech3::mission_hooks();
+  mech3::set_mission_hooks(&hooks);
+  mech3::Missions mission;
+  EXPECT(!mission.load_world(9));
+  EXPECT(hooks.scripts == std::vector<std::string>({"support\\c1size.gw",
+                                                   "support\\coastsize.gw", "coast.gs"}));
+  hooks.scripts.clear();
+  EXPECT(!mission.load_world(0));
+  EXPECT(hooks.scripts == std::vector<std::string>({"support\\c1size.gw", "c1.gs"}));
+  mission.loaded = 1;
+  mission.current = 9;
+  mission.number = 4;
+  EXPECT(mission.cleanup(false));
+  EXPECT(hooks.released == std::vector<std::string>({"coastm4", "c1m4"}));
+  hooks.released.clear();
+  mission.current = 0;
+  EXPECT(mission.cleanup(false));
+  EXPECT(hooks.released == std::vector<std::string>({"c1m4"}));
+  mech3::set_mission_hooks(previous);
+}
+
 // A reader archive's entries, hand-edited ones included (2026-11-11: mods' makers edit these by hand; make
 // them work, and fail gracefully). A list that says more items than its entry holds takes the entries after it
 // as its tail, as the original's 0x00557180 does and the community's mpinfo.zrd and aiv.zrd entries need. At the
@@ -2110,6 +2273,64 @@ TEST(mods_anim_def_files_merge_on_every_world) {
     EXPECT(keys);
   }
   EXPECT(worlds == 6 && good == worlds);
+}
+
+// Ours (#1363): a mounted map's defs and node files are invisible to every stock world.
+TEST(mods_map_animation_folder_is_scoped_and_precedes_its_base) {
+  SavedMounts keep_mounts;
+  SavedWorldBases keep_worlds;
+  const std::string directory = tmp("mods_map_animation_folder");
+  const std::string mod = directory + "/map";
+  const std::string definition = R"({
+    "name": "box02", "anim_name": "hit_box02", "anim_root_name": "healthy",
+    "has_callbacks": false, "auto_reset_node_states": false, "local_nodes_only": false,
+    "proximity_damage": false, "active": true, "activation": "WeaponHit",
+    "execution": "None", "network_log": null, "save_log": null,
+    "reset_time": null, "health": 12, "activ_prereq_min_to_satisfy": 0,
+    "objects": null, "nodes": null, "lights": null, "puffers": null,
+    "dynamic_sounds": null, "static_sounds": null, "effects": null,
+    "activ_prereqs": null, "anim_refs": null, "reset_state": null,
+    "sequences": null, "ptrs": null
+  })";
+  const std::string metadata = R"({"mission": "MwT1V12De", "gravity": -9.8,
+    "anim_def_names": [], "script_names": [], "anim_list": []})";
+  std::vector<uint8_t> base;
+  std::string why;
+  EXPECT(zeff::anim_from_json(
+      [&](const std::string& name) { return name == "metadata.json" ? metadata : std::string(); },
+      &base, nullptr, &why));
+  put(mod + "/zbd/coast/anim/box02-hit_box02-healthy.json", definition);
+  put(mod + "/zbd/coast/anim/probe.flt.json", "{");
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mounts().mods = {mod};
+  mech3::mod_worlds() = {"coast", "unbased"};
+  mech3::mod_world_bases() = {{"coast", 0}};
+  for (int32_t index = 0; index < 9; ++index) {
+    const std::string path = "zbd/" + std::string(mech3::mission_dir(index)) + "/anim.zbd";
+    std::vector<std::string> notes;
+    const auto definitions = mech3::anim_defs::mod_def_files(path.c_str(), base, &notes, index);
+    EXPECT(definitions.empty());
+    EXPECT(mech3::anim_defs::with_defs(base, definitions, &why) == base);
+    mech3::anim_defs::load_mod_node_files(path.c_str(), &notes, index);
+    EXPECT(notes.empty());
+  }
+  std::vector<std::string> notes;
+  const auto definitions =
+      mech3::anim_defs::mod_def_files("zbd/c1/anim.zbd", base, &notes, 9);
+  EXPECT(definitions.size() == 1 && definitions[0].key == "box02-hit_box02-healthy");
+  EXPECT(notes.empty());
+  EXPECT(mech3::anim_defs::with_defs(base, definitions, &why) != base);
+  mech3::anim_defs::load_mod_node_files("zbd/c1/anim.zbd", &notes, 9);
+  EXPECT(notes.size() == 1 && notes[0].find("probe.flt.json") != std::string::npos);
+  EXPECT(mech3::anim_defs::mod_def_files("zbd/c1/anim.zbd", base, nullptr, 10).empty());
+  put(mod + "/zbd/c1/anim/box02-hit_box02-healthy.json",
+      json_with(definition, "health", "99"));
+  notes.clear();
+  const auto preferred =
+      mech3::anim_defs::mod_def_files("zbd/c1/anim.zbd", base, &notes, 9);
+  EXPECT(preferred.size() == 1 && definitions.size() == 1 &&
+         preferred[0].bytes == definitions[0].bytes);
+  EXPECT(notes.size() == 1 && notes[0].find("comes first") != std::string::npos);
 }
 
 // The mods' def files for a world (docs/modding.md, Animations a def at a time), on t1: per key the first mod wins, a

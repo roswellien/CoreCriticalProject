@@ -116,6 +116,7 @@ public abstract class StudioProject
         return kind switch
         {
             ProjectKind.Mech => MechProject.OpenDetected(pinnedFolder),
+            ProjectKind.Map => MapProject.OpenDetected(pinnedFolder),
             ProjectKind.Campaign => CampaignProject.OpenDetected(pinnedFolder),
             _ => throw new NotSupportedException(
                 $"Opening {kind.ToString().ToLowerInvariant()} projects is not supported yet.")
