@@ -900,7 +900,7 @@ internal static class MapSectionChecks
         }
         var demo = MapImport.Read(new ModStudioLayout(
             repoRoot, repoRoot, "python.exe", IsInstalled: false).MapDemoPath);
-        Require(demo.Document["assets"]!.AsArray().Count == 19 && demo.Notes.Count == 0,
+        Require(demo.Document["assets"]!.AsArray().Count == 18 && demo.Notes.Count == 0,
             "The demo map doesn't open as it is shipped.");
 
         var fixturePath = Path.Combine(

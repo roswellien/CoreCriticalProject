@@ -98,6 +98,11 @@ class MapExportTests(unittest.TestCase):
         self.assertEqual(result["missions"], [{"world": "test_map", "number": 1}])
         self.assertEqual(result["not_in_game"], [])
 
+    def test_the_demo_map_can_be_exported_as_it_is_shipped(self) -> None:
+        templates = Path(map_export.__file__).parents[2] / "templates"
+        demo = json.loads((templates / "map-demo" / "project.json").read_text(encoding="utf-8"))
+        self.assertEqual(map_export.check_project(self.write(**demo))["problems"], [])
+
     def test_bad_details_are_named_and_never_skippable(self) -> None:
         self.write(pack_id="c1", pack_title="", version="1", base_operation="t1")
         problems = map_export.check_project(self.folder)["problems"]
