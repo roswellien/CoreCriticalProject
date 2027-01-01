@@ -20,12 +20,18 @@ namespace CoreCriticalModStudio.Sections;
 /// </summary>
 public partial class CampaignSection : UserControl, IStudioSection
 {
+    internal const string CardShownMessage =
+        "The game shows the picture, author and description in its campaign menu.";
+    internal const string CardNotShownMessage =
+        "The installed game can't show the picture, author and description yet, so an export "
+        + "leaves them out. Update the game to use them.";
+
     // Shown under the branch lists when the runtime does not report campaign-branches
     // and the project uses branches or a chosen next mission; the same text the Python
     // check reports as the branches-unsupported problem.
     internal const string BranchesUnsupportedMessage =
         "This campaign uses branches or a chosen next mission, which the installed game "
-        "version cannot play. Update the game, or clear them.";
+        + "version cannot play. Update the game, or clear them.";
 
     private const int MaxPreviewPixelWidth = 312;
 
@@ -53,6 +59,7 @@ public partial class CampaignSection : UserControl, IStudioSection
         AskYesNoQuestion = ShowYesNoQuestion;
         AskChoiceQuestion = ShowChoiceQuestion;
         CreateMapExports = CreateDefaultMapExports;
+        CardMenuNote.Text = CardShownMessage;
     }
 
     public event Action? BusyChanged;
@@ -116,6 +123,7 @@ public partial class CampaignSection : UserControl, IStudioSection
         loadedMaps.Clear();
         branchesSupported = false;
         PopulateMapPickers();
+        CardMenuNote.Text = CardShownMessage;
 
         Project = opened;
         HasUnsavedChanges = false;
@@ -490,6 +498,9 @@ public partial class CampaignSection : UserControl, IStudioSection
         loadedMaps.Clear();
         loadedMaps.AddRange(library.Packs);
         branchesSupported = library.BranchesSupported;
+        // Without an installed map the game isn't asked, so its answer means nothing then.
+        var cardIsLeftOut = loadedMaps.Count > 0 && !library.CardKeysSupported;
+        CardMenuNote.Text = cardIsLeftOut ? CardNotShownMessage : CardShownMessage;
         PopulateMapPickers();
         UpdateMissionButtons();
         RefreshBranchPickers();
@@ -634,7 +645,9 @@ public partial class CampaignSection : UserControl, IStudioSection
                 row is null ? "" : UnknownBranchConditionsMessage(row.Entry);
             BranchesUnsupportedNote.Text = BranchesUnsupportedMessage;
             BranchesUnsupportedNote.Visibility =
-                !branchesSupported && Project is not null && ProjectUsesBranches(Project)
+                // Without an installed map the game isn't asked, so its answer means nothing then.
+                !branchesSupported && loadedMaps.Count > 0
+                    && Project is not null && ProjectUsesBranches(Project)
                     ? Visibility.Visible
                     : Visibility.Collapsed;
         }

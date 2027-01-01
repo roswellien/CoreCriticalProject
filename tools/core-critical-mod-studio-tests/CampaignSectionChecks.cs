@@ -245,6 +245,8 @@ internal static class CampaignSectionChecks
             // Refresh maps loads both usable and unusable packs.
             failMapInputs = false;
             await section.RefreshMapsAsync();
+            Require(section.CardMenuNote.Text == CampaignSection.CardNotShownMessage,
+                "The card note still promised a card that the installed game can't show.");
             var packOptions = section.MapPackPicker.Items.OfType<CampaignSection.MapPackOption>()
                 .ToList();
             Require(packOptions.Count == 2, "Map pack picker did not list both packs.");
@@ -345,7 +347,7 @@ internal static class CampaignSectionChecks
             Require(section.BranchesUnsupportedNote.Visibility == Visibility.Visible
                 && section.BranchesUnsupportedNote.Text == CampaignSection.BranchesUnsupportedMessage,
                 "The unsupported note did not show for a branching project on a runtime without "
-                "the campaign-branches capability.");
+                + "the campaign-branches capability.");
 
             // Renaming a later mission refreshes the lists.
             section.MissionList.SelectedIndex = 1;

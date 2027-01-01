@@ -151,7 +151,6 @@
                             </StackPanel>
                         </Grid>
                         <TextBlock x:Name="CardMenuNote"
-                                   Text="The game shows the picture, author and description in its campaign menu."
                                    Foreground="{StaticResource BrushMuted}" FontSize="11"
                                    TextWrapping="Wrap" Margin="0,6,0,0"
                                    AutomationProperties.Name="Campaign card menu note" />
