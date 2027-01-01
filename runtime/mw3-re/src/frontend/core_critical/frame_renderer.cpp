@@ -3745,7 +3745,7 @@ private:
     hemisphere_scene_submitted_ = false;
     ensure_extent();
     // Cleanup once per scene instead of scanning the preloaded cache per draw.
-    prune_native_geometry();
+    prune_native_geometry_slice();
     const bool hdr_enabled = sdlfe::lighting_uses_hdr(window_, display_mode_);
     if (hdr_enabled != display_hdr_) {
       drain();
@@ -5233,6 +5233,25 @@ private:
     }
   }
 
+  // The once-per-scene cleanup. A mission keeps thousands of preloaded entries, and looking
+  // at every one at each scene start took about 2.5% of the main thread's time. This looks
+  // at the next few entries instead and continues where the last scene stopped, so a dead
+  // entry is still dropped within a few scenes. A cache miss keeps the full scan above.
+  void prune_native_geometry_slice() {
+    ++native_geometry_prune_passes_;
+    constexpr std::size_t entries_per_scene = 64;
+    auto iterator = native_geometry_.lower_bound(native_geometry_prune_cursor_);
+    for (std::size_t checked = 0;
+         checked < entries_per_scene && iterator != native_geometry_.end(); ++checked) {
+      if (iterator->second.source.expired())
+        iterator = native_geometry_.erase(iterator);
+      else
+        ++iterator;
+    }
+    const bool reached_the_end = iterator == native_geometry_.end();
+    native_geometry_prune_cursor_ = reached_the_end ? 0 : iterator->first;
+  }
+
   std::shared_ptr<const vk::ModelGeometry> native_model_geometry(const std::shared_ptr<const cc::geometry::Resource> &source) {
     const auto found = native_geometry_.find(source->identity);
     if (found != native_geometry_.end() &&
@@ -5995,6 +6014,8 @@ private:
   };
   std::map<std::uint64_t, NativeGeometry> native_geometry_;
   std::uint64_t native_geometry_prune_passes_{};
+  // The key prune_native_geometry_slice() continues from at the next scene.
+  std::uint64_t native_geometry_prune_cursor_{};
   // #521: once-per-session report state shared by every Renderer this frame
   // renderer builds; declared before renderer_ so it outlives each of them.
   sdlfe::HealthSession health_session_;
