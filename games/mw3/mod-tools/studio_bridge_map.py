@@ -13,7 +13,7 @@ import io
 from pathlib import Path
 from typing import Any
 
-from editor.core import map_assets, map_cache
+from editor.core import map_assets, map_cache, map_export
 
 
 def map_prepare(
@@ -64,3 +64,33 @@ def map_extract_assets(
         "textures": str(Path(result["textures"]).absolute()),
         "missing_textures": list(result["missing_textures"]),
     }
+
+
+def map_check_project(project: Path) -> dict[str, Any]:
+    """List what stops a map project's export, without reading the game."""
+    return {"ok": True, **map_export.check_project(project)}
+
+
+def map_build_pack(
+    project: Path,
+    output: Path,
+    *,
+    game_root: Path,
+    mech3ax_dir: Path,
+    cache_dir: Path,
+    replace: bool,
+    skip_unsupported: bool,
+) -> dict[str, Any]:
+    """Export a map project as an archive in an existing folder."""
+    diagnostics = io.StringIO()
+    with contextlib.redirect_stdout(diagnostics), contextlib.redirect_stderr(diagnostics):
+        result = map_export.build_project(
+            project,
+            output,
+            game_root=game_root,
+            mech3ax_dir=mech3ax_dir,
+            cache_dir=cache_dir,
+            replace=replace,
+            skip_unsupported=skip_unsupported,
+        )
+    return {"ok": True, **result}
