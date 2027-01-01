@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -31,6 +32,10 @@ struct CampaignEntry {
   std::string mod;       // the mod it is (imported, copy); "" for the game's own and Instant Action
   std::string campaign;  // the mod's campaign= id; "" when the mod plays the game's own campaign over its files
   std::string base;      // the entry it is built on: a copy's base=, a mod over the game's own files "mw3"
+  std::string description;  // campaign file's description=, "" when none
+  std::string picture;      // campaign file's picture= (relative to mod root), "" when none
+  std::string author;       // campaign file's author=, "" when none
+  int32_t mission_count = -1;  // campaign file's mission= count, -1 when none or unreadable
   std::string error;     // why it cannot be played (its campaign file does not read), "" when it can
   bool missing = false;  // its folder is there, its mod is not: listed so its saves stay in reach
 };
@@ -61,6 +66,8 @@ std::vector<CampaignEntry> campaign_entries_for_mod(const ModInfo& mod, size_t t
 // each campaign=, or the mod itself over the game's campaign), then the
 // folders under campaigns\ with our marker whose mod is gone (`missing`).
 std::vector<CampaignEntry> campaign_entries(const std::string& write_dir);
+std::vector<CampaignEntry> campaign_entries_from(const std::string& write_dir,
+                                                 const std::vector<ModInfo>& mods);
 const CampaignEntry* find_entry(const std::vector<CampaignEntry>& all, const std::string& id);
 
 // <write dir>/campaigns/<id>, and the game's pilots folder in it (the
@@ -91,6 +98,9 @@ std::vector<std::string> entry_mount_list(const std::string& write_dir, const Ca
 // ticks, and the mods it is built on. An entry with any does not start until
 // they are unticked or imported again (its pilots are kept).
 std::vector<std::string> entry_missing_mods(const std::string& write_dir, const CampaignEntry& e);
+std::vector<std::string> entry_missing_mods_from(const std::string& write_dir, const CampaignEntry& e,
+                                                 const std::vector<CampaignEntry>& all,
+                                                 const std::vector<ModInfo>& mods);
 
 // The entry plays the game's own campaign: it and everything it is built on
 // (its base= chain) have no campaign= of their own, and it is not Instant

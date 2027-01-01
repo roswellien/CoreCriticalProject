@@ -59,10 +59,10 @@ void MainMenuButton::on_left_up() {
     return;
   }
   if (LauncherRun& run = launcher_run(); run.enabled && run.select) {
-    if (kind == kInstantAction && run.select(LauncherRun::kInstantAction)) return;
-    if (kind == kMultiplayer && run.select(LauncherRun::kMultiplayer)) return;
-    if (kind == kNewCampaign && run.select(LauncherRun::kCampaign)) return;
-    if (kind == kTraining && run.select(LauncherRun::kTraining)) return;
+    if (kind == kInstantAction && run.select(LauncherRun::kInstantAction, false)) return;
+    if (kind == kMultiplayer && run.select(LauncherRun::kMultiplayer, false)) return;
+    if (kind == kNewCampaign && run.select(LauncherRun::kCampaign, false)) return;
+    if (kind == kTraining && run.select(LauncherRun::kTraining, false)) return;
   }
   // Ours (2026-11-11, playtest W9): INSTANT ACTION on a plain run opens unmodded, whatever ticks the
   // last session left: mods are turned on by the player each time, on its MODS screen (ia_mods.h).

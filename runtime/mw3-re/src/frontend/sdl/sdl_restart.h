@@ -20,6 +20,10 @@ struct RestartTo {
   bool open_campaign = false;  // stock campaign's pilot screen (--open-campaign)
   bool open_training = false;  // stock Training screen (--open-training)
   bool launcher_stock = false; // retain launcher policy, skip startup ticks (--launcher-stock)
+  bool open_chooser = false;   // a plain start with the campaign chooser open (--open-chooser ID)
+  std::string chooser_entry;   // with open_chooser: the campaign chosen on the chooser
+  std::string chooser_failed;  // with open_chooser: fixed failure code (--chooser-failed CODE)
+  bool from_chooser = false;   // started from the chooser (--from-chooser; with --entry-play or --open-campaign)
   std::string test_world;  // kTest: the mission played at once (--entry-test WORLD N), then MODS's test mode in the entry;
                            // kEdit: opened in the editor at once (--entry-edit WORLD N)
   int test_number = 0;

@@ -1546,11 +1546,20 @@ bool MainState::update() {
       const ModCampaign* found = nullptr;
       for (const ModCampaign& c : mod_campaigns())
         if (c.mod == run.mod && c.id == run.campaign) found = &c;
-      why = "its campaign is not among the mounted mods'";
-      if (found && campaign_enter(*found, &why)) why.clear();
+      if (!found) {
+        why = "its campaign is not among the mounted mods'";
+        run.chooser_failed = kChooserFailedMountRefused;
+      } else if (!campaign_enter(*found, &why)) {
+        if (why.empty()) why = "its pilot folder could not be opened";
+        run.chooser_failed = kChooserFailedStorage;
+      } else {
+        why.clear();
+        run.chooser_failed.clear();
+      }
       if (!why.empty()) std::printf("mw3: entry %s cannot be played: %s\n", run.id.c_str(), why.c_str());
     }
     if (run.opened || !why.empty()) {
+      if (run.opened) run.chooser_failed.clear();
       run.left = true;
       if (run.leave) run.leave();
     } else {

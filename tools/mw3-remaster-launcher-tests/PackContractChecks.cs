@@ -443,6 +443,214 @@ namespace MW3RemasterLauncherTests
             finally { temporary.Delete(recursive: true); }
         }
 
+        private static void CheckCampaignPictureRules()
+        {
+            static byte[] Mw3h(uint width, uint height, float u0 = 0f, float v0 = 0f,
+                float u1 = 1f, float v1 = 1f, string magic = "MW3H", int bodyDelta = 0)
+            {
+                int pixelBytes = Math.Max(0, (int)(width * height * 4) + bodyDelta);
+                var bytes = new byte[28 + pixelBytes];
+                System.Text.Encoding.ASCII.GetBytes(magic).CopyTo(bytes, 0);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4), width);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(8), height);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(12), u0);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(16), v0);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(20), u1);
+                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(24), v1);
+                return bytes;
+            }
+
+            static string[] CheckPackWith(Dictionary<string, byte[]> payloads,
+                Dictionary<string, string>? formats = null,
+                Dictionary<string, object>? extraFiles = null)
+            {
+                var temporary = Directory.CreateTempSubdirectory("MW3CampaignPic-");
+                try
+                {
+                    var fileTable = new Dictionary<string, object>(StringComparer.Ordinal);
+                    foreach (var (relative, content) in payloads)
+                    {
+                        var full = Path.Combine(temporary.FullName,
+                            relative.Replace('/', Path.DirectorySeparatorChar));
+                        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+                        File.WriteAllBytes(full, content);
+                        var entry = new Dictionary<string, object>
+                        {
+                            ["bytes"] = content.Length,
+                            ["sha256"] = Convert.ToHexString(
+                                System.Security.Cryptography.SHA256.HashData(content)).ToLowerInvariant()
+                        };
+                        if (formats != null && formats.TryGetValue(relative, out var format))
+                            entry["format"] = format;
+                        fileTable[relative] = entry;
+                    }
+                    if (extraFiles != null)
+                        foreach (var (key, value) in extraFiles)
+                            fileTable[key] = value;
+                    var manifest = new Dictionary<string, object>
+                    {
+                        ["schema_version"] = 3,
+                        ["game_id"] = "mw3",
+                        ["id"] = "campaign-pic-test",
+                        ["name"] = "Campaign picture test",
+                        ["version"] = "1.0.0",
+                        ["gameplay"] = new Dictionary<string, object> { ["root"] = "mod" },
+                        ["files"] = fileTable
+                    };
+                    File.WriteAllText(Path.Combine(temporary.FullName, "pack.json"),
+                        JsonSerializer.Serialize(manifest));
+                    return PackCheck.CheckPack(temporary.FullName)
+                        .Select(problem => problem.Code).ToArray();
+                }
+                finally { temporary.Delete(recursive: true); }
+            }
+
+            static byte[] Utf8WithBom(string text)
+            {
+                var bom = new byte[] { 0xEF, 0xBB, 0xBF };
+                var body = System.Text.Encoding.UTF8.GetBytes(text);
+                var result = new byte[bom.Length + body.Length];
+                bom.CopyTo(result, 0);
+                body.CopyTo(result, bom.Length);
+                return result;
+            }
+            var validPayloads = new Dictionary<string, byte[]>
+            {
+                ["mod/mod.txt"] = Utf8WithBom("name=Camp\ncampaign=camp.txt\n"),
+                ["mod/camp.txt"] = Utf8WithBom("name=Long Night\npicture=art/card.rgba\nmission=c1 1\n"),
+                ["mod/art/card.rgba"] = Mw3h(4, 4)
+            };
+            var validFormat = new Dictionary<string, string> { ["mod/art/card.rgba"] = "MW3H-v1" };
+            Assert(CheckPackWith(validPayloads, validFormat).Length == 0,
+                "Valid campaign picture pack with UTF-8 BOM was rejected.");
+
+            // Missing format or wrong format -> campaign-picture-invalid.
+            Assert(CheckPackWith(validPayloads).SequenceEqual(new[] { "campaign-picture-invalid" }),
+                "Campaign picture without format MW3H-v1 was not rejected.");
+            Assert(CheckPackWith(validPayloads, new() { ["mod/art/card.rgba"] = "PNG" })
+                .SequenceEqual(new[] { "campaign-picture-invalid" }),
+                "Campaign picture with wrong format was not rejected.");
+
+            // Declared but missing picture stays file-missing only.
+            var missingPayloads = new Dictionary<string, byte[]>
+            {
+                ["mod/mod.txt"] = System.Text.Encoding.UTF8.GetBytes("name=Camp\ncampaign=camp.txt\n"),
+                ["mod/camp.txt"] = System.Text.Encoding.UTF8.GetBytes("name=Long Night\npicture=art/missing.rgba\nmission=c1 1\n")
+            };
+            var declaredMissing = new Dictionary<string, object>
+            {
+                ["mod/art/missing.rgba"] = new Dictionary<string, object>
+                {
+                    ["bytes"] = 44,
+                    ["sha256"] = new string('0', 64),
+                    ["format"] = "MW3H-v1"
+                }
+            };
+            Assert(CheckPackWith(missingPayloads, extraFiles: declaredMissing)
+                .SequenceEqual(new[] { "file-missing" }),
+                "Declared missing campaign picture did not stay file-missing only.");
+            Assert(CheckPackWith(missingPayloads).SequenceEqual(new[] { "campaign-picture-invalid" }),
+                "Undeclared campaign picture was not rejected.");
+
+            // Bad MW3H headers and >1024 dimensions.
+            foreach (var badImage in new[]
+            {
+                Mw3h(2, 2, magic: "NOPE"),
+                Mw3h(2, 2, bodyDelta: -4),
+                Mw3h(2, 2, u0: 0.8f, u1: 0.2f),
+                Mw3h(1025, 1),
+                Mw3h(1, 1025)
+            })
+            {
+                var payloads = new Dictionary<string, byte[]>(validPayloads)
+                {
+                    ["mod/art/card.rgba"] = badImage
+                };
+                Assert(CheckPackWith(payloads, validFormat)
+                    .SequenceEqual(new[] { "campaign-picture-invalid" }),
+                    "Invalid or oversized MW3H campaign picture was not rejected.");
+            }
+
+            // Bad picture= syntax and duplicate picture=.
+            foreach (var badCampaign in new[]
+            {
+                "name=X\npicture=\nmission=c1 1\n",
+                "name=X\npicture=art/card.rgba\npicture=art/card.rgba\nmission=c1 1\n",
+                "name=X\npicture=../card.rgba\nmission=c1 1\n",
+                "name=X\npicture=art/card.RGBA\nmission=c1 1\n",
+                "name=X\npicture=art/card.png\nmission=c1 1\n",
+                "name=X\npicture=art/.rgba\nmission=c1 1\n",
+                "name=X\npicture=art/card.rgba\nmission=c1 1\n" + new string('#', 1_048_577)
+            })
+            {
+                var payloads = new Dictionary<string, byte[]>(validPayloads)
+                {
+                    ["mod/camp.txt"] = System.Text.Encoding.UTF8.GetBytes(badCampaign)
+                };
+                Assert(CheckPackWith(payloads, validFormat)
+                    .SequenceEqual(new[] { "campaign-picture-invalid" }),
+                    "Invalid campaign file picture= or over-1-MiB campaign file was not rejected.");
+            }
+
+            // Picture reached through a junction is refused.
+            var linkTemp = Directory.CreateTempSubdirectory("MW3CampaignPicLink-");
+            var outside = Directory.CreateTempSubdirectory("MW3CampaignPicOutside-");
+            try
+            {
+                var cardBytes = Mw3h(2, 2);
+                File.WriteAllBytes(Path.Combine(outside.FullName, "card.rgba"), cardBytes);
+                var modDir = Path.Combine(linkTemp.FullName, "mod");
+                Directory.CreateDirectory(modDir);
+                var modTxtBytes = System.Text.Encoding.UTF8.GetBytes("name=Camp\ncampaign=camp.txt\n");
+                var campTxtBytes = System.Text.Encoding.UTF8.GetBytes("name=Long Night\npicture=art/card.rgba\nmission=c1 1\n");
+                File.WriteAllBytes(Path.Combine(modDir, "mod.txt"), modTxtBytes);
+                File.WriteAllBytes(Path.Combine(modDir, "camp.txt"), campTxtBytes);
+                var linkedArt = Path.Combine(modDir, "art");
+                PackEntryTickChecks.CreateJunction(linkedArt, outside.FullName);
+                try
+                {
+                    static Dictionary<string, object> FileEntry(byte[] data, string? format = null)
+                    {
+                        var entry = new Dictionary<string, object>
+                        {
+                            ["bytes"] = data.Length,
+                            ["sha256"] = Convert.ToHexString(
+                                System.Security.Cryptography.SHA256.HashData(data)).ToLowerInvariant()
+                        };
+                        if (format != null) entry["format"] = format;
+                        return entry;
+                    }
+                    var manifest = new Dictionary<string, object>
+                    {
+                        ["schema_version"] = 3,
+                        ["game_id"] = "mw3",
+                        ["id"] = "campaign-pic-link",
+                        ["name"] = "Campaign picture link test",
+                        ["version"] = "1.0.0",
+                        ["gameplay"] = new Dictionary<string, object> { ["root"] = "mod" },
+                        ["files"] = new Dictionary<string, object>
+                        {
+                            ["mod/mod.txt"] = FileEntry(modTxtBytes),
+                            ["mod/camp.txt"] = FileEntry(campTxtBytes),
+                            ["mod/art/card.rgba"] = FileEntry(cardBytes, "MW3H-v1")
+                        }
+                    };
+                    File.WriteAllText(Path.Combine(linkTemp.FullName, "pack.json"),
+                        JsonSerializer.Serialize(manifest));
+                    var codes = PackCheck.CheckPack(linkTemp.FullName)
+                        .Select(problem => problem.Code).ToArray();
+                    Assert(codes.SequenceEqual(new[] { "campaign-picture-invalid" }),
+                        "Campaign picture reached through a junction was not rejected.");
+                }
+                finally { Directory.Delete(linkedArt); }
+            }
+            finally
+            {
+                linkTemp.Delete(recursive: true);
+                outside.Delete(recursive: true);
+            }
+        }
+
         private static void CheckInstallDiagnostics()
         {
             var temporary = Directory.CreateTempSubdirectory("MW3InstallDiagnostics-");
@@ -569,6 +777,7 @@ namespace MW3RemasterLauncherTests
             CheckEmbeddedSchema();
             CheckSchemaSubset();
             CheckVisualKindRules();
+            CheckCampaignPictureRules();
             CheckLegacyManifestBehavior();
             HudArtworkChecks.Run();
             PackVisualsListChecks.Run();

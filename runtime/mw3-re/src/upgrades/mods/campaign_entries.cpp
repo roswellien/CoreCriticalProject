@@ -75,6 +75,10 @@ void mod_entries(const ModInfo& m, std::vector<CampaignEntry>& out, size_t text_
     e.kind = kind, e.mod = m.folder, e.base = m.base;
     if (loader ? loader(file, &c) : campaign_load(m.path, m.folder, file, &c, text_limit)) {
       e.campaign = c.id, e.name = c.name.empty() ? shown : c.name;
+      e.description = c.description;
+      e.picture = c.picture;
+      e.author = c.author;
+      e.mission_count = static_cast<int32_t>(c.missions.size());
     } else {
       e.campaign = c.id.empty() ? (text_limit ? content_io::utf8(fs::u8path(file).stem()) : fs::path(file).stem().string()) : c.id;
       e.name = shown, e.error = c.error;
@@ -118,9 +122,10 @@ std::vector<CampaignEntry> campaign_entries_for_mod(const ModInfo& mod, size_t t
   return out;
 }
 
-std::vector<CampaignEntry> campaign_entries(const std::string& write_dir) {
+std::vector<CampaignEntry> campaign_entries_from(const std::string& write_dir,
+                                                 const std::vector<ModInfo>& mods) {
   std::vector<CampaignEntry> out = official_entries();
-  for (const ModInfo& m : mods_found(write_dir)) {
+  for (const ModInfo& m : mods) {
     const auto entries = campaign_entries_for_mod(m);
     out.insert(out.end(), entries.begin(), entries.end());
   }
@@ -144,6 +149,10 @@ std::vector<CampaignEntry> campaign_entries(const std::string& write_dir) {
     out.push_back(e);
   }
   return out;
+}
+
+std::vector<CampaignEntry> campaign_entries(const std::string& write_dir) {
+  return campaign_entries_from(write_dir, mods_found(write_dir));
 }
 
 const CampaignEntry* find_entry(const std::vector<CampaignEntry>& all, const std::string& id) {
@@ -251,9 +260,9 @@ std::vector<std::string> entry_mount_list(const std::string& write_dir, const Ca
   return out;
 }
 
-std::vector<std::string> entry_missing_mods(const std::string& write_dir, const CampaignEntry& e) {
-  const std::vector<CampaignEntry> all = campaign_entries(write_dir);
-  const std::vector<ModInfo> mods = mods_found(write_dir);
+std::vector<std::string> entry_missing_mods_from(const std::string& write_dir, const CampaignEntry& e,
+                                                 const std::vector<CampaignEntry>& all,
+                                                 const std::vector<ModInfo>& mods) {
   std::vector<std::string> out;
   auto usable = [&](const std::string& f) {
     for (const ModInfo& m : mods)
@@ -272,6 +281,12 @@ std::vector<std::string> entry_missing_mods(const std::string& write_dir, const 
   for (const std::string& t : entry_ticks(write_dir, e.id))
     if (!usable(t)) add_once(out, t);
   return out;
+}
+
+std::vector<std::string> entry_missing_mods(const std::string& write_dir, const CampaignEntry& e) {
+  const std::vector<ModInfo> mods = mods_found(write_dir);
+  const std::vector<CampaignEntry> all = campaign_entries_from(write_dir, mods);
+  return entry_missing_mods_from(write_dir, e, all, mods);
 }
 
 std::vector<std::string> entries_migrate(const std::string& write_dir) {

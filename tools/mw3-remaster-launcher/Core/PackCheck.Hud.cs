@@ -100,23 +100,27 @@ public static partial class PackCheck
         }
     }
 
-    private static long? HudImageBytes(string packFolder, string image)
+    private static long? HudImageBytes(string packFolder, string image,
+        uint maxSide = 8192, string what = "image")
     {
-        RefuseLinkedFiles(packFolder, image, "image");
+        RefuseLinkedFiles(packFolder, image, what);
         var path = Path.Combine(packFolder, image);
         FileAttributes attributes;
         try { attributes = File.GetAttributes(path); }
         catch (FileNotFoundException) { return null; }
         catch (DirectoryNotFoundException) { return null; }
         if ((attributes & (FileAttributes.Directory | FileAttributes.Device)) != 0)
-            throw new InvalidDataException("Replace the image with a regular file.");
+            throw new InvalidDataException($"Replace the {what} with a regular file.");
 
         using var stream = File.OpenRead(path);
-        return ValidateHudImageHeader(stream);
+        return ValidateHudImageHeader(stream, maxSide);
     }
 
     // Kept separate from path access so a bounded stream can verify the read contract.
-    internal static long ValidateHudImageHeader(Stream stream)
+    internal static long ValidateHudImageHeader(Stream stream) =>
+        ValidateHudImageHeader(stream, 8192);
+
+    internal static long ValidateHudImageHeader(Stream stream, uint maxSide)
     {
         long size = stream.Length;
         Span<byte> header = stackalloc byte[28];
@@ -126,8 +130,8 @@ public static partial class PackCheck
             throw new InvalidDataException("Supply an MW3H-v1 image beginning with MW3H.");
         uint width = BinaryPrimitives.ReadUInt32LittleEndian(header[4..]);
         uint height = BinaryPrimitives.ReadUInt32LittleEndian(header[8..]);
-        if (width < 1 || width > 8192 || height < 1 || height > 8192)
-            throw new InvalidDataException("Use image width and height from 1 to 8192.");
+        if (width < 1 || width > maxSide || height < 1 || height > maxSide)
+            throw new InvalidDataException($"Use image width and height from 1 to {maxSide}.");
         float u0 = BinaryPrimitives.ReadSingleLittleEndian(header[12..]);
         float v0 = BinaryPrimitives.ReadSingleLittleEndian(header[16..]);
         float u1 = BinaryPrimitives.ReadSingleLittleEndian(header[20..]);

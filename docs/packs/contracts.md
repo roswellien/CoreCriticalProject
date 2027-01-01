@@ -60,6 +60,7 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `path-unsafe` | A path could leave the pack folder or is not portable | error | Pack check |
 | `payload-executable` | The pack holds a program, script or library | error | Pack check |
 | `gameplay-root-invalid` | `gameplay.root` has no `mod.txt` listed in `files` | error | Pack check |
+| `campaign-picture-invalid` | A campaign's `picture=` is invalid, undeclared, linked, lacks `format: "MW3H-v1"`, fails MW3H-v1 decode, or exceeds 1024 × 1024 | error | Pack check |
 | `stock-share-invalid` | A mech stock registry or its native stock resolution is invalid or unverified | error | Pack check |
 | `named-overlay-invalid` | A gameplay-root named registry or its declared media violates the additive overlay contract | error | Pack check |
 | `visual-target-invalid` | A visual's `target` does not follow the target grammar | error | Pack check |
@@ -393,7 +394,8 @@ Existing whole-bank overrides still replace whole banks.
   runtime then uses it only where the pack's gameplay payload is mounted, and only when
   the pack is listed in `visuals.txt` under [contract 2](#2-installed-layout).
 - A `campaign=` row that names a file the pack does not hold stays a runtime `mod-`
-  warning; the pack check does not read `mod.txt`.
+  warning; the pack check reads `mod.txt`'s `campaign=` lines only to validate each
+  declared campaign's `picture=` entry (`campaign-picture-invalid`).
 
 ## 2. Installed layout
 

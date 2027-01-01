@@ -47,6 +47,7 @@
 #include "mech3/mech_reader.h"
 #include "mech3/mission.h"
 #include "mech3/mod_campaign.h"
+#include "upgrades/mods/campaign_cards.h"
 #include "upgrades/reference/reference.h"
 
 namespace mech3 {
@@ -318,6 +319,12 @@ void find_pack_mods(std::vector<ModInfo>& mods, std::vector<std::string>* log) {
     mod.folder = id->text;
     mod.path = payload.generic_string();
     mod.from_pack = true;
+    if (const auto* pack_author = document.get("author");
+        pack_author && pack_author->kind == zutl_json::Value::String)
+      mod.pack_author = pack_author->text;
+    if (const auto* pack_version = document.get("version");
+        pack_version && pack_version->kind == zutl_json::Value::String)
+      mod.pack_version = pack_version->text;
     std::string mod_text;
     if (mod_status_error) mod.error = "cannot inspect mod.txt: " + mod_status_error.message();
     else if (mod_read_pack_text((payload / "mod.txt").string(), &mod_text, &mod.error)) mod_parse(mod_text, &mod);
@@ -1260,6 +1267,14 @@ std::vector<std::string> mod_check(const std::string& dir, const std::string& in
     ids.push_back(lower(c.id));
     out.push_back("campaign " + file + " \"" + c.name + "\": " + std::to_string(c.missions.size()) + " missions");
     fx.campaigns.push_back(c.name), ++usable_rows;
+    if (!c.picture.empty()) {
+      std::string picture_why;
+      if (!campaign_card_picture_check(dir, c.picture, &picture_why))
+        warn("campaign " + file + ": picture " + c.picture,
+             {picture_why.empty() ? "cannot be read as an MW3H-v1 picture up to 1024 x 1024" : picture_why,
+              "the campaign chooser shows a drawn panel instead; the campaign still plays", kNoModTxt, ""},
+             false);
+    }
     // Each world the mod's own or the game's; another mod's is known only when mounted.
     for (const CampaignMission& cm : c.missions) {
       const bool own = std::find(m.worlds.begin(), m.worlds.end(), cm.world) != m.worlds.end() &&

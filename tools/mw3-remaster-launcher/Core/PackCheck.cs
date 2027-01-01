@@ -274,6 +274,7 @@ namespace MW3RemasterLauncher.Core
                     problems.Add(new PackProblem("gameplay-root-invalid", $"{gpRoot}/mod.txt is not listed in files"));
                 }
             }
+            problems.AddRange(CampaignPictureProblems(packFolder, root, fileTable));
 
             // 4. Visuals payload checks
             bool hasGameplay = root.TryGetProperty("gameplay", out var gp) && gp.ValueKind == JsonValueKind.Object;

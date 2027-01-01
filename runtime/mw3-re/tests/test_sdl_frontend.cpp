@@ -215,6 +215,62 @@ TEST(sdl_restart_launcher_plain_modes_keep_stock_policy) {
   EXPECT(sdlfe::restart_args(mp, plain) == ia);
 }
 
+TEST(sdl_restart_chooser_flag_combinations) {
+  using V = std::vector<std::string>;
+  // Custom PLAY from chooser keeps --launcher-ticks and --pack-library and appends --from-chooser.
+  const V base = {"--launcher-ticks", "--pack-library", "C:/packs", "--open-chooser", "camp~a",
+                  "--chooser-failed", "storage", "--launcher-stock"};
+  sdlfe::RestartTo custom_play;
+  custom_play.entry = "camp~night";
+  custom_play.screen = sdlfe::RestartTo::kPlay;
+  custom_play.from_chooser = true;
+  const V custom = sdlfe::restart_args(base, custom_play);
+  EXPECT((custom == V{"--launcher-ticks", "--pack-library", "C:/packs", "--entry", "camp~night",
+                      "--entry-play", "--from-chooser", "--restarted"}));
+
+  // Leaving a custom entry in a launcher run returns to the chooser with --launcher-stock
+  // and an optional fixed failure code, stripping --entry, --entry-play and --from-chooser.
+  sdlfe::RestartTo leave_failed;
+  leave_failed.open_chooser = true;
+  leave_failed.chooser_entry = "camp~night";
+  leave_failed.chooser_failed = "mount-refused";
+  leave_failed.launcher_stock = true;
+  const V failed_back = sdlfe::restart_args(custom, leave_failed);
+  EXPECT((failed_back == V{"--launcher-ticks", "--pack-library", "C:/packs", "--open-chooser",
+                           "camp~night", "--chooser-failed", "mount-refused", "--launcher-stock",
+                           "--restarted"}));
+
+  // Original PLAY from chooser with differing launcher mounts combines --open-campaign,
+  // --launcher-stock and --from-chooser, stripping prior --open-chooser and --chooser-failed.
+  sdlfe::RestartTo orig_play;
+  orig_play.open_campaign = true;
+  orig_play.launcher_stock = true;
+  orig_play.from_chooser = true;
+  const V orig = sdlfe::restart_args(failed_back, orig_play);
+  EXPECT((orig == V{"--launcher-ticks", "--pack-library", "C:/packs", "--open-campaign",
+                    "--launcher-stock", "--from-chooser", "--restarted"}));
+
+  // Leaving a plain (non-launcher) entry back to the chooser emits no --launcher-stock or failure.
+  sdlfe::RestartTo plain_back;
+  plain_back.open_chooser = true;
+  plain_back.chooser_entry = "camp~night";
+  EXPECT((sdlfe::restart_args({"--entry", "camp~night", "--entry-play", "--from-chooser"},
+                              plain_back) ==
+          V{"--open-chooser", "camp~night", "--restarted"}));
+
+  // Empty chooser_entry defaults to mw3 so --open-chooser always carries an ID.
+  sdlfe::RestartTo empty_id;
+  empty_id.open_chooser = true;
+  EXPECT((sdlfe::restart_args({}, empty_id) == V{"--open-chooser", "mw3", "--restarted"}));
+
+  // --from-chooser does not attach to unrelated destinations (e.g. open_ia, open_mods).
+  sdlfe::RestartTo ia;
+  ia.open_ia = true;
+  ia.from_chooser = true;
+  EXPECT((sdlfe::restart_args(orig, ia) ==
+          V{"--launcher-ticks", "--pack-library", "C:/packs", "--open-ia", "--restarted"}));
+}
+
 // A benchmark scene's look never outlives the scene, also when it ends by an exception.
 TEST(arena_look_scope_restores_previous_look) {
   platform::arena_lighting_mission() = "c3m1";

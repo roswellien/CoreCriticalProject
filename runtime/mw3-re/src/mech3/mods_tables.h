@@ -9,6 +9,8 @@
 // its changes to the order, apart from the screen (mods_menu.h) for the tests.
 namespace mech3 {
 
+struct CampaignEntry;
+
 struct ModsCampaignRow {
   std::string mod, file;    // the mod's folder, campaign= as given
   std::string name;         // the campaign's name=, else its file
@@ -30,6 +32,11 @@ struct ModsTables {
 // cannot be played now: its campaign file, its mod gone, a ticked or
 // built-on mod missing (named).
 std::vector<ModsCampaignRow> mods_entry_rows(const std::string& write_dir);
+// Builds the same rows from a catalog already read, so callers like campaign_cards
+// share one builder without re-reading mods and entries from disk.
+std::vector<ModsCampaignRow> mods_entry_rows_from(const std::string& write_dir,
+                                                  const std::vector<CampaignEntry>& all,
+                                                  const std::vector<ModInfo>& mods);
 
 // A MODS row as shown: "[x] Name" (on) or "[ ] Name", " !" after it when it
 // has a conflict or cannot be used.

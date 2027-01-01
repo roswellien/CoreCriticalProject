@@ -405,6 +405,8 @@ struct Args {
   // the program itself (sdl_restart.h): no intro movies.
   bool entry_play = false, entry_ia = false, entry_mp = false, open_mods = false, open_ia = false, open_mp = false, restarted = false;
   bool launcher_ticks = false, launcher_stock = false, open_campaign = false, open_training = false;
+  bool open_chooser = false, from_chooser = false;
+  std::string chooser_entry, chooser_failed;
   std::string check_stock_shares;
   std::string check_mech_source;
   std::string check_mod;  // --check-mod DIR
@@ -556,7 +558,7 @@ void usage() {
       "    [--pack-library DIR] (the library's visuals.txt selects the packs' visuals, first listed wins)\n"
       "    [--launcher-ticks] (load saved IA/MP gameplay ticks at the normal main menu)\n"
       "    [--content-report --install DIR --write-dir DIR --pack-library DIR [--cc-hud original|core-critical] [--entry ID] [--game-mode single|network] [--cc-hud-artwork DIR]...] (JSON inventory, then exit)\n"
-      "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--status] [--setup] [--launcher-shot F [--launcher-screen S]] [--debug-camera] [--wide-menus | --no-wide-menus] [--raw-mouse | --no-raw-mouse] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-ia] [--check-mod DIR] [--check-stock-shares DIR --install STOCK] [--check-mech-source SOURCE --install STOCK] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
+      "    [--windowed] [--cc-vulkan | --cc-vulkan-wsi] [--cc-aa MODE] [--cc-af LEVEL] [--original] [--import | --no-import] [--no-launcher] [--status] [--setup] [--launcher-shot F [--launcher-screen S]] [--debug-camera] [--wide-menus | --no-wide-menus] [--raw-mouse | --no-raw-mouse] [--mod NAME]... [--no-mods] [--mods] [--entry ID [--entry-play | --entry-ia | --entry-mission WORLD N [--edit]]] [--entry-pilot NAME] [--open-mods [--mods-entry ID] | --open-chooser ID [--chooser-failed CODE] | --open-ia] [--from-chooser] [--check-mod DIR] [--check-stock-shares DIR --install STOCK] [--check-mech-source SOURCE --install STOCK] [--mod-report DIR] [--build-anim DIR] [--make-starter mech|weapon|translation|mission|salvage] [--reference FILE] [--editor-guide FILE] [--pick PATH] [--save-pick PATH] [--patch ZIP|DIR] [--vfw-helper EXE | --no-vfw-helper] [--hd-movie NAME PATH]... [--briefing c1m2] [--click N[:M]] [--click-at X,Y@N]... [--mouse-at X,Y@N[c]]... [--then ...] [--click-players X,Y@N/P]... [--click-sessions X,Y@N/S]... [--click-return X,Y@N]... [--walk] [--tap DIK@N[:M]]... [--frames N] [--frame-ms N] [--variable-step] [--step-log FILE] [--frame-times N] [--seed N] [--window WxH] [--nosound] [--hidden] [--verbose]\n"
       "    [--benchmark DEF.json --benchmark-scene ID --benchmark-out DIR]\n"
       "    [--benchmark-strict [--benchmark-strict-capture TICK]]\n"
       "    [--arena SETUP.json --seed N --frame-ms N [--arena-record-every-update]] [--replay MATCH.jsonl] [--replay3d MATCH.jsonl]\n"
@@ -612,6 +614,9 @@ bool parse(int argc, char** argv, Args& a) {
     else if (s == "--launcher-stock") a.launcher_stock = true;
     else if (s == "--open-campaign") a.open_campaign = true;
     else if (s == "--open-training") a.open_training = true;
+    else if (s == "--open-chooser" && next(1)) a.open_chooser = true, a.chooser_entry = argv[++i];
+    else if (s == "--chooser-failed" && next(1)) a.chooser_failed = argv[++i];
+    else if (s == "--from-chooser") a.from_chooser = true;
     else if (s == "--mods") a.list_mods = true;
     else if (s == "--check-stock-shares" && next(1)) a.check_stock_shares = argv[++i];
     else if (s == "--check-mech-source" && next(1)) a.check_mech_source = argv[++i];
@@ -1898,17 +1903,26 @@ void choose_entry(Args& a) {
       !a.no_mods && !a.mods_given)
     a.entry = mech3::launcher_start_entry(a.write_dir);
   if (!a.entry.empty()) {
-    const std::vector<mech3::CampaignEntry> all = mech3::campaign_entries(a.write_dir);
-    const mech3::CampaignEntry* e = mech3::find_entry(all, a.entry);
-    std::string why = !e ? "there is no such campaign" : e->missing || !e->error.empty() ? e->error : std::string();
-    if (why.empty())
-      for (const std::string& m : mech3::entry_missing_mods(a.write_dir, *e))
-        why += (why.empty() ? "its mods are not all there (untick or import them again): " : ", ") + m;
-    if (why.empty() && !mech3::entry_ensure(a.write_dir, *e, &why)) e = nullptr;
-    if (!why.empty()) {
-      std::printf("mw3: entry %s: %s; the game's own start instead\n", a.entry.c_str(), why.c_str());
+    mech3::CampaignEntry validated;
+    std::string why;
+    const std::string fail_code = mech3::entry_validate_for_start(a.write_dir, a.entry, &validated, &why);
+    if (!fail_code.empty()) {
+      const std::string failed_entry = a.entry;
+      std::printf("mw3: entry %s: %s; the game's own start instead\n", failed_entry.c_str(), why.c_str());
       a.entry.clear();
+      if (a.entry_play && a.from_chooser) {
+        a.entry_play = false;
+        a.from_chooser = false;
+        a.open_chooser = true;
+        a.chooser_entry = failed_entry;
+        a.chooser_failed = fail_code;
+        a.launcher_stock = a.launcher_ticks;
+        // Recompute launcher policy now that entry_play is cleared; launcher_stock keeps
+        // this fallback plain so no Instant Action ticks mount.
+        mech3::launcher_run().enabled = a.launcher_ticks && a.entry_test_world.empty();
+      }
     } else {
+      const mech3::CampaignEntry* e = &validated;
       a.mods = mech3::entry_mount_list(a.write_dir, *e);
       mech3::current_entry() = e->id;  // what the editor's saves and IMPORT turn a mod on for
       // Its own pilots and saved loadouts from the start: the main menu's are never read or written inside an entry.
@@ -1930,6 +1944,8 @@ void choose_entry(Args& a) {
         run.screen = test ? (a.entry_edit ? mech3::EntryRun::kEdit : mech3::EntryRun::kTest) : ia ? mech3::EntryRun::kInstantAction : mp ? mech3::EntryRun::kMultiplayer : mech3::EntryRun::kPlay;
         run.id = e->id, run.mod = e->mod, run.campaign = e->campaign;
         run.world = a.entry_test_world, run.number = a.entry_test_number;
+        run.from_chooser = a.entry_play && a.from_chooser;
+        run.chooser_failed.clear();
       }
     }
     // One that cannot be played: the player back on MODS, where it is listed.
@@ -2089,6 +2105,7 @@ void forget_closed_session() {
   mech3::delete_other_pilots();
   mech3::action_setup() = {};
   // These hold the closed session's objects until the next session sets its own.
+  mech3::chooser_run() = {};
   mech3::launcher_run().select = nullptr;
   mech3::mods_menu_play() = nullptr;
   mech3::mods_menu_test_restart() = nullptr;
@@ -2109,10 +2126,12 @@ void switch_mods(Args& a, const sdlfe::RestartTo& to) {
   for (std::string& argument : g_start_args) argv.push_back(argument.data());
   Args next;
   if (!parse(static_cast<int>(argv.size()), argv.data(), next)) throw std::runtime_error("the next start's options");
-  a.entry = next.entry, a.entry_ia = next.entry_ia, a.entry_mp = next.entry_mp;
+  a.entry = next.entry, a.entry_play = next.entry_play, a.entry_ia = next.entry_ia, a.entry_mp = next.entry_mp;
   a.open_ia = next.open_ia, a.open_mp = next.open_mp;
   a.open_campaign = next.open_campaign, a.open_training = next.open_training;
   a.open_mods = next.open_mods, a.mods_entry = next.mods_entry;
+  a.open_chooser = next.open_chooser, a.chooser_entry = next.chooser_entry, a.chooser_failed = next.chooser_failed;
+  a.from_chooser = next.from_chooser;
   a.launcher_stock = next.launcher_stock, a.entry_pilot = next.entry_pilot, a.restarted = next.restarted;
   a.taps = next.taps, a.clicks_at = next.clicks_at, a.mouse_at = next.mouse_at;
   a.mods.clear(), a.mods_given = false, a.no_mods = false;  // as restart_args: --mod was the first start's
@@ -4151,7 +4170,7 @@ int play_session(const Args& a, sdlfe::SdlWindow& window, platform::VideoForWind
       };
       if (a.restarted) app.lobby_flow_ = 1;  // ours (sdl_restart.h): the program's own start again, no intro movies
       if (mech3::launcher_run().enabled) {
-        mech3::launcher_run().select = [&app, wd = a.write_dir](mech3::LauncherRun::Mode mode) {
+        mech3::launcher_run().select = [&app, wd = a.write_dir](mech3::LauncherRun::Mode mode, bool from_chooser) {
           const bool ia = mode == mech3::LauncherRun::kInstantAction;
           const bool mp = mode == mech3::LauncherRun::kMultiplayer;
           const std::string id = ia ? mech3::kIaEntry : mp ? mech3::kMpEntry : "";
@@ -4177,6 +4196,7 @@ int play_session(const Args& a, sdlfe::SdlWindow& window, platform::VideoForWind
             to.screen = ia ? sdlfe::RestartTo::kInstantAction : sdlfe::RestartTo::kMultiplayer;
           }
           to.open_campaign = mode == mech3::LauncherRun::kCampaign;
+          to.from_chooser = from_chooser && to.open_campaign;
           to.open_training = mode == mech3::LauncherRun::kTraining;
           std::printf("mw3: launcher mode %s: changing to %zu mods\n",
                       id.empty() ? "stock" : id.c_str(), wanted.size());
@@ -4187,14 +4207,37 @@ int play_session(const Args& a, sdlfe::SdlWindow& window, platform::VideoForWind
       }
       if (a.open_training) app.set_reopen_training(1);
       mech3::launcher_run().open_campaign = a.open_campaign;
-      // Ours (upgrades/mods/entry_run.h): the entry left: the game closed as QUIT closes it, then started again on MODS.
+      mech3::chooser_run() = {};
+      if (mech3::entry_run().screen == mech3::EntryRun::kNone) {
+        if (a.open_campaign && a.from_chooser) {
+          mech3::chooser_run().session = true;
+          mech3::chooser_run().entry = mech3::official_entries().front().id;
+        } else if (!a.open_campaign && a.open_chooser) {
+          mech3::chooser_apply_open(a.write_dir, a.chooser_entry, a.chooser_failed);
+          if (mech3::chooser_run().open)
+            std::printf("mw3: the main menu opens on the campaign chooser (%s%s%s)\n",
+                        mech3::chooser_run().entry.c_str(),
+                        mech3::chooser_run().failed.empty() ? "" : ", failed=",
+                        mech3::chooser_run().failed.c_str());
+        }
+      }
+      // Ours (upgrades/mods/entry_run.h): the entry left: the game closed as QUIT closes it, then started again on MODS or the chooser.
       if (mech3::entry_run().screen != mech3::EntryRun::kNone)
-        mech3::entry_run().leave = [&app] {
+        mech3::entry_run().leave = [&app, launcher_ticks = a.launcher_ticks] {
+          const mech3::EntryRun& run = mech3::entry_run();
           sdlfe::RestartTo to;
-          to.open_mods = mech3::entry_run().screen != mech3::EntryRun::kInstantAction &&
-                         mech3::entry_run().screen != mech3::EntryRun::kMultiplayer;  // those two came from the main menu: back to it
-          if (to.open_mods) to.mods_entry = mech3::entry_run().choose.empty() ? mech3::entry_run().id : mech3::entry_run().choose;  // MODS with that campaign (or the copy just made) chosen
-          std::printf("mw3: entry %s left: starting again on %s\n", mech3::entry_run().id.c_str(), to.open_mods ? "MODS" : "the main menu");
+          if (run.from_chooser) {
+            to.open_chooser = true;
+            to.chooser_entry = run.choose.empty() ? run.id : run.choose;
+            to.chooser_failed = run.chooser_failed;
+            to.launcher_stock = launcher_ticks;
+          } else {
+            to.open_mods = run.screen != mech3::EntryRun::kInstantAction &&
+                           run.screen != mech3::EntryRun::kMultiplayer;  // those two came from the main menu: back to it
+            if (to.open_mods) to.mods_entry = run.choose.empty() ? run.id : run.choose;  // MODS with that campaign (or the copy just made) chosen
+          }
+          std::printf("mw3: entry %s left: starting again on %s\n", run.id.c_str(),
+                      to.open_chooser ? "the campaign chooser" : to.open_mods ? "MODS" : "the main menu");
           sdlfe::restart_ask(to);
           app.replace(app.state(4), 0);
         };

@@ -326,9 +326,11 @@ TEST(content_report_all_contract_examples_remain_reportable) {
                                                              it.value()["bytes"].get<uint64_t>();
                     EXPECT(has_code(report["sources"][0], code) == size_mismatch);
                 } else if (code == "cockpit-marks-invalid" ||
-                           code == "cockpit-min-engine-missing") {
-                    // Only the pack checks open the marks file and require
-                    // min_engine_version; the runtime reads neither.
+                           code == "cockpit-min-engine-missing" ||
+                           code == "campaign-picture-invalid") {
+                    // Only the pack checks open the marks file, require
+                    // min_engine_version, or validate campaign card pictures;
+                    // the runtime report emits none of these codes.
                     EXPECT(!has_code(report["sources"][0], code));
                 } else if (code == "visual-field-forbidden") {
                     // A broken cockpit binding is dropped on its own; the pack is used.
