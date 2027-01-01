@@ -405,7 +405,7 @@ public sealed class MapViewport : ContentControl, IDisposable
         double half = PlainGridSize / 2;
         var area = data?.Terrain.Area ?? new MapArea(-half, half, -half, half);
         return MapCamera.Fit(mode, area, 0, ActualHeight > 0 ? ActualWidth / ActualHeight : 1,
-            map?.Recon.IsNorthPositiveZ ?? true);
+            data?.Recon.IsNorthPositiveZ ?? true);
     }
 
     private void ShowPose(MapCameraPose pose)
