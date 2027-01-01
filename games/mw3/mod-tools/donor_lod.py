@@ -269,16 +269,36 @@ def minimum_triangles(part):
     return max(closed_floor, topology_floor)
 
 
-def keep_above_ground(source, reduced):
-    """Lift corners that simplifying pushed below the source's lowest point.
+def _face_direction(vertices, face):
+    """Return the face's normal; its length is twice the face's area."""
+    first, second, third = (vertices[index]["position"] for index in face)
+    one = [b - a for a, b in zip(first, second)]
+    two = [b - a for a, b in zip(first, third)]
+    return [one[1]*two[2] - one[2]*two[1], one[2]*two[0] - one[0]*two[2], one[0]*two[1] - one[1]*two[0]]
 
-    A fitted mech stands on that point, so one such corner puts a foot into the ground.
+
+def lift_to_ground(part, ground):
+    """Return the part with its corners lifted to the ground, or None if that damages a face.
+
+    Simplifying can push a corner below the lowest point of the source. A fitted mech
+    stands on that point, so one such corner would put a foot into the ground.
     """
-    ground = min(vertex["position"][2] for obj in source["objects"] for vertex in obj["vertices"])
-    for obj in reduced["objects"]:
-        for vertex in obj["vertices"]:
-            x, y, z = vertex["position"]
-            vertex["position"] = [x, y, max(z, ground)]
+    low = {index for index, vertex in enumerate(part["vertices"]) if vertex["position"][2] < ground}
+    if not low:
+        return part
+    vertices = [dict(vertex, position=[*vertex["position"][:2], max(vertex["position"][2], ground)])
+                for vertex in part["vertices"]]
+    for face in part["faces"]:
+        if low.isdisjoint(face):
+            continue
+        old, new = _face_direction(part["vertices"], face), _face_direction(vertices, face)
+        old_length, new_length = math.hypot(*old), math.hypot(*new)
+        # Under a thousandth of its area the face is as good as gone.
+        flattened = new_length <= 1e-3 * old_length
+        flipped = sum(a * b for a, b in zip(old, new)) < 0
+        if flattened or flipped:
+            return None
+    return dict(part, vertices=vertices)
 
 
 def reduce_scene(scene, target, height, *, blender=None, temporary_root=None):
@@ -323,17 +343,20 @@ def reduce_scene(scene, target, height, *, blender=None, temporary_root=None):
         from mech_model_converter.data import read_json
         output = read_json(output_path, 512 * 1024 * 1024)
     require(output.get("version") == 1 and len(output.get("partitions", [])) == len(parts), "LOD", "Incomplete partition output.")
+    ground = min(vertex["position"][2] for obj in scene["objects"] for vertex in obj["vertices"])
     accepted, kept = [], 0
     for before, after in zip(parts, output["partitions"]):
         try:
             validate_partition(before, after, height)
+            after = lift_to_ground(after, ground)
         except LeftSourceArea:
+            after = None
+        if after is None:
             # Collapse overshoots on a few small, sharp pieces. Their original
             # faces cost little and look right, so use those instead.
             after, kept = before, kept + 1
         accepted.append(after)
     reduced = _scene(accepted)
-    keep_above_ground(scene, reduced)
     actual = sum(len(obj["vertices"]) // 3 for obj in reduced["objects"])
     require(actual <= target, "lod target", f"Protected boundaries retain {actual} of {count} triangles, above target {target}; choose a higher target or authored LOD 1.")
     return reduced, {"source_triangles": count, "target_triangles": target, "triangles": actual,
