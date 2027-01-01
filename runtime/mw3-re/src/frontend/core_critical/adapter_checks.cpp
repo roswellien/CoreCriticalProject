@@ -38,6 +38,7 @@
 #include "renderer/campaign_environment_policy.hpp"
 #include "renderer/campaign_lighting.hpp"
 #include "renderer/campaign_sun_settings.hpp"
+#include "renderer/map_sun_settings.hpp"  // Ours (#1019).
 #include "platform/terrain_tile.h"
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
@@ -5118,6 +5119,64 @@ void check_campaign_lighting_and_policy() {
   using namespace mw34::campaign;
   mw34::sun::Settings base{};
   base.enabled = true;
+  // Ours (#1019): one map profile must work in IA and on a sealed base without stock overrides.
+  {
+    struct RestoreMapLighting {
+      std::optional<MissionEnvironment> previous = platform::map_lighting();
+      ~RestoreMapLighting() { platform::map_lighting() = previous; }
+    } restore;
+    platform::map_lighting().emplace();
+    auto& map = *platform::map_lighting();
+    map.id = "map";
+    map.azimuth = 115.f;
+    map.elevation = 35.f;
+    map.sun_strength = 1.25f;
+    map.ambient_color = {.1f, .2f, .3f};
+    map.ambient_strength = .35f;
+    map.sky_tint = {.2f, .4f, .6f};
+    map.haze_color = {.3f, .5f, .7f};
+    map.rain_intensity = .65f;
+    platform::prepared::EnvironmentSelection pack;
+    pack.mission_ambient.emplace("c2m2",
+                                 platform::prepared::MissionAmbientOverride{{1.f, 0.f, 0.f}, 1.f});
+    for (const std::string id : {"c1m1", "c2m2", ""}) {
+      const auto selected = map_lighting_mission_id(id, "", false);
+      const auto resolved = resolve_map_mission_lighting(selected);
+      const auto settings = map_mission_sun_settings(base, resolved, true, false, &pack, selected);
+      require(selected == "map" && resolved.has_profile && !resolved.policy.inside &&
+                  !settings.suppress_sky && settings.strength == map.sun_strength &&
+                  settings.azimuth == 115.f && settings.elevation == 35.f &&
+                  settings.ambient == map.ambient_strength &&
+                  settings.ambient_color == map.ambient_color && settings.sky_tint == map.sky_tint &&
+                  settings.haze_color == map.haze_color,
+              "Map profile inherited the base's identity, policy or pack override");
+      require(map_lighting_mission_id(id, "", true) == daytime_lighting_mission,
+              "Daytime Lighting did not replace the outdoor map profile");
+      const auto day = resolve_map_mission_lighting(std::string(daytime_lighting_mission));
+      require(map_rain_lighting(id, "", day).environment->rain_intensity == .65f,
+              "Daytime Lighting replaced the map's rain");
+      require(map_lighting_mission_id(id, "t1m1", true) == "t1m1" &&
+                  map_rain_lighting(id, "t1m1", resolve_mission_lighting("t1m1")).environment ==
+                      find_builtin_environment("t1m1"),
+              "Map profile replaced the arena's lighting or rain");
+      require(map_mission_sun_settings(base, resolved, false, false, &pack, selected).strength ==
+                  base.strength,
+              "A map profile changed Original lighting settings");
+    }
+    map.is_interior = true;
+    const auto interior = resolve_map_mission_lighting(map_lighting_mission_id("", "", true));
+    auto settings = map_mission_sun_settings(base, interior, true, false, &pack, "map");
+    require(interior.policy.inside && settings.strength == 0.f && settings.suppress_sky,
+            "An interior map gained a sun or sky");
+    apply_daytime_interior(settings);
+    require(settings.ambient == 2.f, "Daytime Lighting did not brighten the map interior");
+    platform::map_lighting().reset();
+    require(!resolve_map_mission_lighting("").has_profile &&
+                map_lighting_mission_id("c1m1", "", false) == "c1m1" &&
+                resolve_map_mission_lighting("c1m1").environment ==
+                    find_builtin_environment("c1m1"),
+            "A following stock or unknown mission retained map lighting");
+  }
   // Owner-approved outdoor defaults, tuned with hemisphere gains 1/1 on 2026-12-04.
   const struct {
     const char *id;

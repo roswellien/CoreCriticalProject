@@ -163,24 +163,10 @@ inline std::string lower(std::string text) {
 }
 
 // Like the runtime's case-insensitive lookup, but every fallback enumeration
-// has a ceiling and refuses links. No payload contents are opened.
-inline bool metadata_file(const fs::path &root, const std::string &relative,
-                          Budget *budget = nullptr) {
-    const auto key = std::make_pair(root, relative);
-    if (budget) {
-        if (!budget->cached_queries_only)
-            budget->metadata();
-        const auto known = budget->metadata_results.find(key);
-        if (known != budget->metadata_results.end())
-            return known->second;
-        if (budget->cached_queries_only)
-            throw std::runtime_error("A target lookup was not in its bounded metadata plan.");
-    }
-    const auto finish = [&](bool found) {
-        if (budget)
-            budget->metadata_results.emplace(key, found);
-        return found;
-    };
+// has a ceiling and refuses links. No payload contents are opened. True, with
+// the path as the disk spells it, when something of any kind is there.
+inline bool metadata_path(const fs::path &root, const std::string &relative, Budget *budget,
+                          fs::path *found_path) {
     fs::path at = root;
     if (is_link(at))
         throw std::runtime_error("A content root is a link.");
@@ -188,7 +174,7 @@ inline bool metadata_file(const fs::path &root, const std::string &relative,
         if (budget)
             budget->metadata();
         if (part == ".." || part == "." || part.has_root_path())
-            return finish(false);
+            return false;
         fs::path next = at / part;
         std::error_code error;
         if (!fs::exists(next, error)) {
@@ -210,13 +196,35 @@ inline bool metadata_file(const fs::path &root, const std::string &relative,
                 }
             }
             if (!found)
-                return finish(false);
+                return false;
         }
         if (is_link(next))
             throw std::runtime_error("A content path is a link.");
         at = next;
     }
+    *found_path = at;
+    return true;
+}
+
+// Whether a regular file is there. The budget remembers each answer.
+inline bool metadata_file(const fs::path &root, const std::string &relative,
+                          Budget *budget = nullptr) {
+    const auto key = std::make_pair(root, relative);
+    if (budget) {
+        if (!budget->cached_queries_only)
+            budget->metadata();
+        const auto known = budget->metadata_results.find(key);
+        if (known != budget->metadata_results.end())
+            return known->second;
+        if (budget->cached_queries_only)
+            throw std::runtime_error("A target lookup was not in its bounded metadata plan.");
+    }
+    fs::path at;
     std::error_code error;
-    return finish(fs::is_regular_file(at, error) && !error);
+    const bool found = metadata_path(root, relative, budget, &at) &&
+                       fs::is_regular_file(at, error) && !error;
+    if (budget)
+        budget->metadata_results.emplace(key, found);
+    return found;
 }
 } // namespace mech3::content_io

@@ -25,7 +25,23 @@ constexpr int32_t kKeyL = 0x26, kKeyM = 0x32, kKeySpace = 0x39, kKeyS = 0x1f;
 // Ours: a dedicated round's line, in the 640x480 screen, below the place where
 // the lobby's JOIN leaves the pointer.
 constexpr int32_t kRoundTextX = 200, kRoundTextY = 430;
+// Ours: the map's own briefing record (in an added world's reader.zbd) and its one
+// section; the original never asks for either name.
+constexpr const char* kMapBriefingRecord = "map_briefing.zrd";
+constexpr const char* kMapBriefingSection = "map_briefing";
 }  // namespace
+
+// mech3/mission_launch.h's, declared here because that header cannot sit beside
+// mech3/mission.h (the two Handle types clash): true for a world the game added
+// (index 9 up).
+bool launch_world_is_added(int32_t index);
+
+// Ours: whether the briefing screen looks for the map's own map_briefing.zrd section.
+// Only on an added world, so a stock one never asks for the record; never multiplayer, whose section comes
+// from mpinfo.zrd, and never a campaign line naming its own briefing block.
+bool briefing_allows_map_section(int32_t world_index, int32_t game_kind, bool campaign_names_briefing) {
+  return launch_world_is_added(world_index) && game_kind != kMultiplayer && !campaign_names_briefing;
+}
 
 int32_t& briefing_reached() {
   static int32_t v = -1;  // [0x005e043c]
@@ -284,6 +300,7 @@ BriefingScreen::BriefingScreen(Engine& e, const char* name, bool draw_now)
   const bool mp_info = e.game_multiplayer_kind() > 2;
   tree = zrdr::load("briefing.zrd");
   zrdr::Node* mp_tree = nullptr;
+  zrdr::Node* map_tree = nullptr;
   zrdr::Node* section;
   if (!mp_info) {
     section = zrdr::find(tree, name);
@@ -292,6 +309,16 @@ BriefingScreen::BriefingScreen(Engine& e, const char* name, bool draw_now)
     section = zrdr::find(mp_tree, "briefing");
   }
   if (!section) section = zrdr::find(tree, "default");
+  // Ours: an added world's own map_briefing.zrd record, when it has one, is the
+  // section instead: its lines over the base world's map, no voice. Never a stock
+  // world, multiplayer (mpinfo.zrd's section above) or a campaign line naming its
+  // own briefing block.
+  const int32_t world_index = static_cast<int32_t>(e.pilot_campaign_number(e.pilot()));
+  if (!mp_info && briefing_allows_map_section(world_index, e.game_kind(), e.campaign_briefing() != nullptr)) {
+    map_tree = zrdr::load(kMapBriefingRecord);
+    zrdr::Node* map_section = map_tree ? zrdr::find(map_tree, kMapBriefingSection) : nullptr;
+    if (map_section) section = map_section;
+  }
   e.briefing_map_image(this, section);
   load_node(tree, section, true);
   add(&lines);
@@ -338,6 +365,7 @@ BriefingScreen::BriefingScreen(Engine& e, const char* name, bool draw_now)
   e.set_fast_menu(fast);
   set_active(1);
   if (mp_tree) zrdr::free_node(mp_tree);
+  if (map_tree) zrdr::free_node(map_tree);
   unload();
   loaded = 1;
   set_loaded(false);

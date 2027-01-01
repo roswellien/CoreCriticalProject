@@ -386,8 +386,42 @@ Existing whole-bank overrides still replace whole banks.
 
 ### Settled questions
 
+- A map may carry one `mission-lighting.bin` at
+  `<gameplay.root>/zbd/<world>/mission-lighting.bin` (#1019). Only an added world
+  (runtime index 9 or higher) reads its own folder. The file uses the existing
+  **MW34ENV1** little-endian contract: eight magic bytes, a uint32 entry count
+  of exactly one, a uint32 label length (1..16), the ASCII label, the 47 four-byte
+  field components in `ENV_FIELDS` order (`environment.py`), then a uint32
+  emitter count and that many 48-byte emitters. The label accepts lowercase
+  letters, digits, `_` and `-`; it is metadata, never a stock mission lookup key.
+  Floats are IEEE-754 binary32; the three flags are uint32 0 or 1. There may be
+  0..64 emitters, each three four-float vectors: start (xyz, radius), end and
+  colour (rgb, intensity). Start/end components are -1,000,000..1,000,000, radius
+  is 0..10,000 and colour/intensity 0..64. Every field must be finite and within
+  the bounds in `ENV_FIELDS`; horizon low must be below high, except an interior
+  may use zero for both. The reader caps file size at 4096 bytes and refuses
+  truncation, surplus entries, incorrect vector payload sizes and trailing bytes.
+  A malformed file logs a diagnostic and falls back to the base's lighting.
+  A profile does not change terrain-material identity. Arena lighting and the
+  player's Daytime Lighting retain their precedence; base-mission pack overrides
+  do not recolour a map's own profile. The renderer uses `is_interior` for the map's
+  policy rather than the base mission's identity.
+  A missing/null project `lighting` inherits the base; an explicit object,
+  including defaults, writes this file. The builder also writes the supported
+  Original-lighting subset into `world.zrd`: sun orientation and fog colour/range
+  for all mission/IA blocks, capped to the authored camera far clip before the
+  existing draw-distance scaling. The stored azimuth increases from +X (0) toward
+  +Z (90), not in compass degrees. Only generated presets convert a compass bearing
+  using the base world's `mpp` orientation; typed and saved angles stay unchanged.
+  Supported effects, precedence and saved-only fields are listed under
+  [map packs](../../runtime/mw3-re/docs/modding.md#map-packs).
 - `mod.txt` stays the authored file for gameplay. The runtime, its reference and its
   editor already read and write it, and a second form would have to be kept in step.
+  A map's `world_base=<world> <stock>` row names one of `c1`, `c2`, `c3`, `c4`, `c4b`
+  or `t1` for its own `world=` row (names ignore case; first base row counts). It
+  inherits textures, sounds, renderer lighting identity, pool sizes and the debug map
+  picture without packing stock texture archives. Invalid base rows are warned about
+  and left out while the world stays. See [map world bases](../../runtime/mw3-re/docs/modding.md#a-map-worlds-stock-base-1345).
 - A visual that dresses something its own pack adds sets `needs_gameplay: true`. The
   runtime then uses it only where the pack's gameplay payload is mounted, and only when
   the pack is listed in `visuals.txt` under [contract 2](#2-installed-layout).

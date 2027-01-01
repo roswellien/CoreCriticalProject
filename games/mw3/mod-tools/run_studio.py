@@ -16,7 +16,7 @@ import subprocess
 import sys
 import webbrowser
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 # Setup paths
 TOOLS_ROOT = Path(__file__).resolve().parent
@@ -33,6 +33,7 @@ if str(TOOLS_ROOT) not in sys.path:
 import zipfile
 
 from editor.core.map_pack import MapPackProject, MapPackBuilder, pack_directory
+from editor.core.map_lighting import describe_lighting
 from editor.core.campaign import CampaignProject, CampaignBuilder, campaign_directory
 from editor.core.content_authoring import ContentAuthoring, ContentToolError, configure_content, templates
 from editor.core.mech_emission import read_emission_request
@@ -60,6 +61,8 @@ class StudioRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.handle_list_packs()
         elif self.path == "/api/list-campaigns":
             self.handle_list_campaigns()
+        elif urlsplit(self.path).path == "/api/lighting":
+            self.handle_lighting()
         elif self.path == "/api/content/templates":
             self.send_json_response(200, {"status": "ok", "templates": templates()})
         else:
@@ -492,6 +495,15 @@ class StudioRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json_response(200, {"status": "ok", "campaigns": campaigns})
         except Exception as e:
             self.send_json_response(500, {"status": "error", "message": str(e)})
+
+    def handle_lighting(self):
+        """Send the lighting presets and day of one base world, so the page has no copy of them."""
+        query = parse_qs(urlsplit(self.path).query)
+        base_world = query.get("base", ["c1"])[0]
+        try:
+            self.send_json_response(200, {"status": "ok", **describe_lighting(base_world)})
+        except ValueError as error:
+            self.send_json_response(400, {"status": "error", "message": str(error)})
 
     def send_json_response(self, code: int, data: dict):
         """Send one UTF-8 JSON body with a byte length for browser response framing."""
