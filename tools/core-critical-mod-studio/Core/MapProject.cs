@@ -34,8 +34,8 @@ public static class MapBases
             Light: "Daylight, noon", LightName: "daylight"),
         new Base("c4", "Op 4: Gorge", Available: true, Reason: null,
             Light: "Night map: very dark, volcanic glow", LightName: "night map"),
-        // studio.js and index.html have no c4b entry; the title follows the base-world table,
-        // whose c4b missions are c4m4 to c4m6.
+        // The world of c4m4 to c4m6. Instant Action doesn't offer it, so the game has no name for
+        // it, and this one says what its ground looks like.
         new Base("c4b", "Op 4b: Snow and Crater", Available: true, Reason: null,
             Light: "Dawn, low sun", LightName: "low sun"),
         new Base("t1", "Training Grounds", Available: false,
