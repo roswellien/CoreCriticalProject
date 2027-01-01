@@ -109,27 +109,31 @@ download. Each step needs the owner's go-ahead and the
 3. **Check public delivery** (Publish step 3) of both 1.5.7 and 1.5.6: `HEAD`,
    full `GET` with SHA-256, and a resumed `Range`. The live catalog bytes must be
    unchanged.
-4. **List it on the protected page.** Run
-   `mech_release.promote_protected_listings`, then check `GET`, `HEAD` and
-   `Range` through `playtest.corecritical.dev` with Access sign-in.
-5. **Wait until 1.0.79-preview or newer is the live launcher release.**
+4. **Wait until 1.0.79-preview or newer is the live launcher release.**
+5. **List it on the protected page.** Not earlier: the row tells players to use
+   1.0.79. Run `mech_release.promote_protected_listings`, then check `GET`,
+   `HEAD` and `Range` through `playtest.corecritical.dev` with Access sign-in.
 6. **Sign the new catalog.** Start from the live payload and replace only the
    `com.mw3remaster.mw5-mechs` entry with the values of `OFFICIAL_MECH_RELEASE`:
    version, `minimum_runtime_version`, archive, `installed_manifest_sha256s`
    (every earlier hash plus 1.5.6's own) and `bundled_runtime_capabilities`. Use
    a higher sequence and a lifetime of at most seven days.
-7. **Promote it** (Publish step 5). The build output must say `1.5.7 verified`.
-8. **Read back.** The live catalog's SHA-256 must equal the signed file's. Check
-   that a 1.0.79 launcher with 1.5.6 installed is offered 1.5.7 and installs it,
-   and that a 1.0.77 launcher is not offered it.
+7. **Test the signed catalog before anyone else sees it** (the acceptance probe
+   in Publish step 4). The released 1.0.79 launcher with 1.5.6 installed must be
+   offered 1.5.7, download it and install it. The 1.0.77 launcher must not be
+   offered it and must still accept the other packs.
+8. **Promote it** (Publish step 5). The build output must say `1.5.7 verified`.
+   `1.5.6 verified` here means the wrong catalog is staged: stop.
+9. **Read back.** The live catalog's SHA-256 must equal the signed file's.
 
-**Rollback.** Before step 7, roll the Worker back to the recorded version;
-launchers never saw a change. If step 4 already ran, the protected page link
-returns 404 on a Worker version without the 1.5.7 pin. After step 7, do not
+**Rollback.** Before step 8, roll the Worker back to the recorded version;
+launchers never saw a change. If step 5 already ran, the protected page link
+returns 404 on a Worker version without the 1.5.7 pin. After step 8, do not
 return to the old catalog file: launchers that saw the new sequence refuse an
-older one. Keep the Worker, sign the 1.5.6 entry again with a higher sequence,
-and promote that. Launchers that already installed 1.5.7 keep it. Never delete
-or overwrite either archive.
+older one. Keep the Worker, check that the 1.5.6 archive still downloads
+(Publish step 3), sign the 1.5.6 entry again with a higher sequence, and promote
+that. Launchers that already installed 1.5.7 keep it. Never delete or overwrite
+either archive.
 
 - **Prohibited practices:** Do **not** perform ad hoc raw uploads to R2
   (`wrangler r2 object put`, manual R2 dashboard uploads, raw `aws s3 cp` or
@@ -219,7 +223,12 @@ outside Git.
 **1.5.6 and 1.5.7 retention:** keep the 1.5.6 archive for as long as any signed
 catalog that names it is still valid or a rollback to it is possible. Do not
 prune 1.5.7 between its upload and its catalog promotion, when no signed catalog
-names it yet. Retain all existing pins in `approved-packs.json`.
+names it yet. Retain all existing pins in `approved-packs.json`. Pins do not
+protect an archive from retention, and once the last signed catalog naming 1.5.6
+has expired nothing else does. Before step 8, add
+`packs/2026-12-23-mechs-r1/mw3-remastered-models-1.5.6.mw3pack` to
+`rollback_keys` in the private retention config, and keep it there until the
+previous lock is removed.
 
 After a successful signed catalog promotion, run the common maintainer
 reconciliation described in [the release process](../../docs/launcher-and-website-release.md#post-promotion-playtest-storage-retention).
