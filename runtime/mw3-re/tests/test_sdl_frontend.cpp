@@ -2668,6 +2668,10 @@ TEST(sdl_layer_empty_sees_any_drawn_pixel) {
       EXPECT(!sdlfe::SdlScreen2D::layer_empty(px.data(), w, h, pitch_px * 2, key));
       px[static_cast<size_t>(at)] = key;
     }
+    if (w < 2) continue;
+    // Two pixels of one colour in a row must not cancel each other out.
+    px[0] = px[1] = 0;
+    EXPECT(!sdlfe::SdlScreen2D::layer_empty(px.data(), w, h, pitch_px * 2, key));
   }
 }
 
