@@ -339,14 +339,13 @@ class ObjectPlacementTests(unittest.TestCase):
                 self.assertEqual(self.nodes, before)
                 self.assertEqual(self.metadata, metadata_before)
 
-    def test_invalid_links_capacity_and_names_are_refused_atomically(self) -> None:
+    def test_invalid_links_and_capacity_are_refused_atomically(self) -> None:
         mutations = [
             lambda nodes: nodes[6].__setitem__("parent_indices", [1]),
             lambda nodes: nodes[6].__setitem__("parent_indices", [7]),
             lambda nodes: nodes[4].__setitem__("parent_indices", [2]),
             lambda nodes: nodes[4].__setitem__("child_indices", [1]),
             lambda nodes: nodes[1].__setitem__("area_partition", {"x": 99, "z": 0}),
-            lambda nodes: nodes[4].__setitem__("name", "name_that_cannot_fit01"),
         ]
         for mutation in mutations:
             nodes = copy.deepcopy(self.nodes)
@@ -360,6 +359,10 @@ class ObjectPlacementTests(unittest.TestCase):
                        metadata={"node_last_free": 7, "node_array_size": 9})
         with self.assertRaisesRegex(SceneryError, "metadata"):
             place_objects(self.nodes, [MapAsset("bad", "bunker", "Bad", 0.0, 0.0, 0.0)], "c1")
+
+    def test_a_name_too_long_for_the_game_is_refused(self) -> None:
+        with self.assertRaisesRegex(SceneryError, "at most 19 characters"):
+            map_scenery._new_name("name_of_18_letters01", set())
 
     def test_object_and_node_limits_name_the_first_overflow(self) -> None:
         self.assertEqual(map_scenery.OBJECT_LIMIT, 200)

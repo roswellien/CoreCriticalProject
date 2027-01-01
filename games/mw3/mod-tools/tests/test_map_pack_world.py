@@ -81,9 +81,11 @@ class ConversionPaths(unittest.TestCase):
             for kind in ("reader", "gamez", "anim"):
                 folder = self.root / kind
                 unpack = getattr(formats, f"unpack_{kind}_zbd")
-                pack = getattr(formats, f"pack_{kind}_zbd")
                 unpack(self.source, folder, mech3ax_dir=self.tools)
                 self.assertEqual((folder / "nodes.json").read_bytes(), b"authored data")
+                if kind == "anim":
+                    continue  # A map's pack carries single definitions, never a packed bank.
+                pack = getattr(formats, f"pack_{kind}_zbd")
                 output = self.root / f"{kind}.zbd"
                 pack(folder, output, mech3ax_dir=self.tools)
                 self.assertEqual(output.read_bytes(), b"packed")
@@ -616,10 +618,10 @@ class MapWorldBuilderTests(unittest.TestCase):
         # Ours (#1363): the appended copy moves; the base object remains at its original position.
         c1_nodes, c1_models = self.packed_gamez_payloads[0]
         self.assertEqual(
-            c1_nodes[5]["data"]["Object3d"]["transform"]["RotateTranslateScale"]["translate"],
+            c1_nodes[-1]["data"]["Object3d"]["transform"]["RotateTranslateScale"]["translate"],
             {"x": 25.0, "y": 4.0, "z": -40.0},
         )
-        self.assertEqual(c1_nodes[5]["area_partition"], {"x": 2, "z": 1})
+        self.assertEqual(c1_nodes[-1]["area_partition"], {"x": 2, "z": 1})
         self.assertEqual(c1_nodes[1], _sample_gamez_scene()[0][1])
         self.assertEqual(c1_models[0]["vertices"][0]["y"], 18.5)
 
