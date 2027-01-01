@@ -185,7 +185,7 @@ public sealed class MapViewport : ContentControl, IDisposable
             };
             viewport.EffectsManager = effects;
             viewport.ModelUpDirection = new Vector3D(0, 1, 0);
-            viewport.BackgroundColor = Colors.DarkSlateGray;
+            viewport.BackgroundColor = ViewerTheme.Background;
             viewport.ShowViewCube = false;
             viewport.UseDefaultGestures = false;
             var topLevel = new Element3D[]
@@ -573,7 +573,7 @@ public sealed class MapViewport : ContentControl, IDisposable
         sun.Direction = own is null ? new Vector3D(-1, -2, -1)
             : new Vector3D(-own.ToSun.X, -own.ToSun.Y, -own.ToSun.Z);
         if (viewport is not null)
-            viewport.BackgroundColor = own is null ? Colors.DarkSlateGray : ToColour(own.Sky);
+            viewport.BackgroundColor = own is null ? ViewerTheme.Background : ToColour(own.Sky);
     }
 
     private static System.Windows.Media.Color ToColour(double[] parts) =>

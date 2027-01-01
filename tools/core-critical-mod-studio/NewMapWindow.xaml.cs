@@ -16,7 +16,14 @@ internal sealed class MapBaseOption
 
     public MapBases.Base Entry { get; }
 
-    public string Display => Entry.Available ? Entry.Title : $"{Entry.Title} — {Entry.Reason}";
+    public string Display
+    {
+        get
+        {
+            if (!Entry.Available) return $"{Entry.Title} — {Entry.Reason}";
+            return Entry.LightName is null ? Entry.Title : $"{Entry.Title} ({Entry.LightName})";
+        }
+    }
 
     public override string ToString() => Display;
 }

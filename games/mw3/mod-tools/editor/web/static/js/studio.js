@@ -168,7 +168,7 @@ const OP_ENV_METADATA = {
         reconMap: null,
     },
     c1: {
-        name: "Op 1: Coastal Basin / Big Lake",
+        name: "Op 1: Big Lake",
         center: [-1408, 0],
         waterLevel: 3.0,
         hasWater: true,
@@ -187,7 +187,7 @@ const OP_ENV_METADATA = {
         },
     },
     c2: {
-        name: "Op 2: Desert Canyons",
+        name: "Op 2: Grasslands",
         center: [-512, -1152],
         waterLevel: -200.0,
         hasWater: false,
@@ -206,7 +206,7 @@ const OP_ENV_METADATA = {
         },
     },
     c3: {
-        name: "Op 3: Volcanic Badlands",
+        name: "Op 3: Rolling Hills",
         center: [256, -3200],
         waterLevel: -20.0,
         hasWater: true,
@@ -225,7 +225,7 @@ const OP_ENV_METADATA = {
         },
     },
     c4: {
-        name: "Op 4: Highland Mountains",
+        name: "Op 4: Gorge",
         center: [128, 1280],
         waterLevel: -10.0,
         hasWater: true,

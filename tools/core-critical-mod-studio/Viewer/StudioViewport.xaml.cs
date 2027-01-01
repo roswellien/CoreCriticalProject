@@ -91,7 +91,7 @@ public partial class StudioViewport : UserControl, IDisposable
             viewport.EffectsManager = effects;
             viewport.Camera = camera;
             viewport.ModelUpDirection = basis.Up;
-            viewport.BackgroundColor = Colors.DarkSlateGray;
+            viewport.BackgroundColor = ViewerTheme.Background;
             viewport.ShowCoordinateSystem = true;
             viewport.Items.Add(new AmbientLight3D { Color = Colors.Gray });
             viewport.Items.Add(new DirectionalLight3D

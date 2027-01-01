@@ -16,23 +16,28 @@ public static class MapBases
     /// A short text about the light a map on this base has while it sets none of its own, or
     /// null when the base has none worth naming.
     /// </param>
+    /// <param name="LightName">The same in a word or two, for a list of bases.</param>
     public sealed record Base(
-        string Id, string Title, bool Available, string? Reason, string? Light = null);
+        string Id, string Title, bool Available, string? Reason, string? Light = null,
+        string? LightName = null);
+
+    // c1 to c4 have the names that the game's own Instant Action menu gives these worlds: the
+    // messages 0xe33 to 0xe36 of Mech3Msg.dll, in the order of runtime/mw3-re/docs/menus.md.
 
     public static readonly IReadOnlyList<Base> All =
     [
-        new Base("c1", "Op 1: Coastal Basin / Big Lake", Available: true, Reason: null,
-            Light: "Low evening sun"),
-        new Base("c2", "Op 2: Desert Canyons", Available: true, Reason: null,
-            Light: "Daylight, early morning"),
-        new Base("c3", "Op 3: Volcanic Badlands", Available: true, Reason: null,
-            Light: "Daylight, noon"),
-        new Base("c4", "Op 4: Highland Mountains", Available: true, Reason: null,
-            Light: "Night map: very dark, volcanic glow"),
+        new Base("c1", "Op 1: Big Lake", Available: true, Reason: null,
+            Light: "Low evening sun", LightName: "low sun"),
+        new Base("c2", "Op 2: Grasslands", Available: true, Reason: null,
+            Light: "Daylight, early morning", LightName: "daylight"),
+        new Base("c3", "Op 3: Rolling Hills", Available: true, Reason: null,
+            Light: "Daylight, noon", LightName: "daylight"),
+        new Base("c4", "Op 4: Gorge", Available: true, Reason: null,
+            Light: "Night map: very dark, volcanic glow", LightName: "night map"),
         // studio.js and index.html have no c4b entry; the title follows the base-world table,
         // whose c4b missions are c4m4 to c4m6.
         new Base("c4b", "Op 4b: Highland Missions (c4m4-c4m6)", Available: true, Reason: null,
-            Light: "Dawn, low sun"),
+            Light: "Dawn, low sun", LightName: "low sun"),
         new Base("t1", "Training Grounds", Available: false,
             Reason: "The training grounds have no exportable base world; build on an operation."),
         new Base("flat", "Flat Plain / Blank Canvas", Available: false,

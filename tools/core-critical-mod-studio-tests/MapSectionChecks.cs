@@ -915,6 +915,9 @@ internal static class MapSectionChecks
             dialog.BasePicker.SelectedItem = option;
             Require(dialog.OkButton.IsEnabled == option.Entry.Available,
                 $"The base {option.Entry.Id} is offered wrongly.");
+            Require(!option.Entry.Available
+                || option.Display == $"{option.Entry.Title} ({option.Entry.LightName})",
+                $"The list doesn't say what light the base {option.Entry.Id} has.");
             // Each base with a light text shows its own, and one without shows none.
             if (option.Entry.Light is { } light)
             {
