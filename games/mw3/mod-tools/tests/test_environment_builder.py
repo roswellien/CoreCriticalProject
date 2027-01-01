@@ -16,10 +16,19 @@ from editor.core.environment import (
     LEAST_SHADOW_LIGHT,
     encode_mw34env1,
     get_environment_preset,
+    MOST_SUN_TO_SHADOW,
+    _brightness,
+    horizon_color,
     light_on_open_ground,
     solve_time_of_day,
+    validate_environment,
 )
-from editor.core.old_lighting import PRESET_TITLES, _light, replaced_lighting
+from editor.core.old_lighting import (
+    PRESET_TITLES,
+    RETIRED_PRESET_TITLES,
+    _light,
+    replaced_lighting,
+)
 
 
 ALL_PRESETS = tuple(name for name, _ in PRESET_TITLES)
@@ -98,30 +107,98 @@ class TestEnvironmentBuilder(unittest.TestCase):
             with self.subTest(hour=step / 4):
                 self.assertLess(max(before[0], after[0]), 1.6 * min(before[0], after[0]))
 
+    def test_every_light_has_a_sky_that_fits(self):
+        # The horizon as the game draws it, in the sun's direction and opposite it.
+        for base in ("c1", "c2", "c3", "c4", "c4b"):
+            for name in ALL_PRESETS:
+                if name == "interior":
+                    continue
+                env = EnvironmentConfig.from_dict(get_environment_preset(name, base).to_dict())
+                for toward_sun in (True, False):
+                    red, green, blue = horizon_color(env, toward_sun)
+                    with self.subTest(base=base, light=name, toward_sun=toward_sun):
+                        # Never black, and never darker than the ground needs to stand out.
+                        self.assertGreater(max(red, green, blue), 0.07)
+                        if name in ("morning", "noon", "storm", "night", "pitch_black"):
+                            self.assertLess(red, blue)  # Blue or grey, never orange.
+                        if name == "afternoon":
+                            self.assertLess(red, 1.15 * blue)  # A little warm at most.
+                        if name in ("dawn", "sunset") and toward_sun:
+                            self.assertGreater(red, 1.4 * blue)
+                        if name in ("night", "pitch_black"):
+                            self.assertLess(blue, 0.2)
+                        if name in ("morning", "noon", "afternoon"):
+                            self.assertGreater(green, 0.45)
+
+    def test_horizon_color_matches_the_games_own_mission(self):
+        # c2m1, with the values of campaign_lighting.hpp, worked out by hand from sun_scene.frag.
+        daylight = EnvironmentConfig(elevation=18.0, sky_glow_color=[1.0, 0.9, 0.7],
+                                     sky_glow_strength=0.7, sky_glow_focus=2.0,
+                                     sky_grade=[0.75, 0.80, 0.85], haze_color=[0.55, 0.52, 0.45])
+        for value, expected in zip(horizon_color(daylight, True), (0.921, 0.854, 0.710)):
+            self.assertAlmostEqual(value, expected, places=3)
+        for value, expected in zip(horizon_color(daylight, False), (0.469, 0.443, 0.384)):
+            self.assertAlmostEqual(value, expected, places=3)
+
+    def test_a_sun_straight_overhead_has_no_side(self):
+        overhead = EnvironmentConfig(elevation=90.0)
+        self.assertEqual(horizon_color(overhead, True), horizon_color(overhead, False))
+        for value, expected in zip(horizon_color(overhead, True), (0.528, 0.585, 0.681)):
+            self.assertAlmostEqual(value, expected, places=3)
+
+    def test_a_file_with_one_end_of_the_horizon_is_still_read(self):
+        for lighting in ({"horizon_high": 0.02}, {"horizon_low": 0.5},
+                         {"is_interior": True, "horizon_high": 0.0}):
+            with self.subTest(lighting=lighting):
+                read = EnvironmentConfig.from_dict(lighting)
+                validate_environment(read)
+
+    def test_a_low_sun_does_not_glare(self):
+        # A wall facing a low sun gets all of its light, the ground next to it almost none.
+        for step in range(96):
+            env = solve_time_of_day(step / 4)
+            _, shadow = light_on_open_ground(env)
+            if env.elevation < 20.0:
+                with self.subTest(hour=step / 4):
+                    self.assertLessEqual(env.sun_strength * _brightness(env.sun_color),
+                                         MOST_SUN_TO_SHADOW * shadow + 0.01)
+
     def test_old_presets_are_found_by_their_numbers_and_lead_to_the_new_ones(self):
         for base in ("c1", "c2", "c3", "c4", "c4b"):
             entries = replaced_lighting(base)
-            titles = {entry["title"]: entry for entry in entries}
-            for name, title in PRESET_TITLES:
+            for name, title in PRESET_TITLES + RETIRED_PRESET_TITLES:
                 new = get_environment_preset(name, base).to_dict()
                 del new["env_lights"]
-                self.assertEqual(titles[title]["new"], new)
+                found = [entry for entry in entries if entry["title"] == title]
+                # One entry for each earlier version with other numbers.
+                self.assertIn(len(found), (1, 2), title)
+                for entry in found:
+                    self.assertEqual(entry["new"], new)
             old = [_light(entry["old"]) for entry in entries]
             self.assertEqual(len(set(old)), len(old))  # One answer for every saved light.
             self.assertFalse(set(old) & {_light(entry["new"]) for entry in entries})
 
     def test_the_old_presets_keep_their_numbers(self):
-        # As saved by the editor before the change, on c2.
-        entries = {entry["title"]: entry["old"] for entry in replaced_lighting("c2")}
-        dusk, night, darkest = (entries[title] for title in ("Dusk", "Night", "Very dark night"))
-        self.assertEqual((dusk["sun_strength"], dusk["ambient_strength"],
-                          dusk["night_world_gain"], dusk["azimuth"]), (0.25, 0.12, 0.35, 30.0))
-        self.assertEqual((night["sun_strength"], night["ambient_strength"],
-                          night["night_world_gain"]), (0.18, 0.08, 0.7))
-        self.assertEqual((darkest["sun_strength"], darkest["ambient_strength"],
-                          darkest["night_world_gain"]), (0.04, 0.03, 0.95))
-        self.assertEqual(entries["Noon"]["night_world_gain"], 0.0)
-        self.assertEqual(entries["the time 20:15"]["sun_strength"], 0.25)
+        # As saved by the editor of both earlier versions, on c2.
+        def old(title):
+            names = ("sun_strength", "ambient_strength", "night_world_gain", "azimuth")
+            return [tuple(entry["old"][name] for name in names)
+                    for entry in replaced_lighting("c2") if entry["title"] == title]
+
+        self.assertEqual(old("Dusk"), [(0.25, 0.12, 0.35, 30.0), (1.453, 0.489, 0.6, 30.0)])
+        self.assertEqual([values[:3] for values in old("Night")][0], (0.18, 0.08, 0.7))
+        self.assertEqual([values[:3] for values in old("Very dark night")][0], (0.04, 0.03, 0.95))
+        self.assertEqual([values[2] for values in old("Noon")], [0.0, 1.0])
+        self.assertEqual(old("the time 20:15")[0][0], 0.25)
+        self.assertEqual(len(old("the default lighting")), 2)
+        # The same light on a base where compass north is the other way.
+        turned = [entry["old"]["azimuth"] for entry in replaced_lighting("c4")
+                  if entry["title"] == "Dusk"]
+        self.assertEqual(turned, [210.0, 210.0])
+
+    def test_indoors_is_read_but_not_offered(self):
+        self.assertNotIn("interior", dict(PRESET_TITLES))
+        self.assertTrue(get_environment_preset("interior").is_interior)
 
     def test_presets_exist_and_apply(self):
         presets = ["dawn", "morning", "noon", "sunset", "dusk", "night", "storm", "dust", "smog", "volcanic", "interior"]
