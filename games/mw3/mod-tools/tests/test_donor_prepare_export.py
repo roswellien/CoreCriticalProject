@@ -56,13 +56,14 @@ def fixture(root):
     save_json(root/'fit.json', settings)
     save_json(root/'loadout.json', dict(version=1, definition_sha256=None,
         configurations={}, equipment={}, canned_effects={}, omissions=[]))
-    converted = root/'build/convert-001'
+    converted = root/'build/convert-20270101T0000000000000Z'
     convert(root/'project.json', converted)
     save_json(root/'studio.json', dict(version=1, type='mech', state='active',
-        runs={'001': dict(directory='build/convert-001', project_hash=digest(root/'project.json')['sha256'])}))
+        runs={'20270101T0000000000000Z': dict(timestamp='20270101T0000000000000Z', model=project['model'], directory='build/convert-20270101T0000000000000Z', project_hash=digest(root/'project.json')['sha256'])}))
     runtime, stock = root.parent/'mw3.exe', root.parent/'install'
     runtime.write_bytes(b'authored native executable identity')
     stock.mkdir()
+    (stock/'zbd').mkdir()
     (stock/'Mech3.exe').write_bytes(b'authored stock executable')
     request = dict(version=1, project=str(root/'project.json'), source=None,
         summary=str(root/'stock/stock-summary.json'), definition=str(root/'stock/definition.json'),
@@ -157,17 +158,49 @@ class PreparationTests(unittest.TestCase):
         self.assertFalse(list((self.root/'build').glob('.prepare-*')))
         self.assertEqual(inventory(self.root), before)
 
+    def test_optional_authored_source_remains_byte_identical(self):
+        first = self.run_prepare()
+        shutil.copytree(Path(first['prepared_source']), self.root/'source')
+        before = inventory(self.root/'source')
+        request = json.loads(self.request.read_text())
+        request['source'] = str(self.root/'source')
+        request['output'] = str(self.root/'build/prepare-002')
+        save_json(self.request, request)
+        second = self.run_prepare()
+        self.assertTrue(second['ok'])
+        self.assertEqual(inventory(self.root/'source'), before)
+
     def test_changed_conversion_refuses_before_components(self):
-        report = json.loads((self.root/'build/convert-001/report.json').read_text())
-        path = self.root/'build/convert-001'/report['lods'][0]['bwmesh']['path']
+        report = json.loads((self.root/'build/convert-20270101T0000000000000Z/report.json').read_text())
+        path = self.root/'build/convert-20270101T0000000000000Z'/report['lods'][0]['bwmesh']['path']
         path.write_bytes(path.read_bytes()+b'changed')
         with patch.object(prepare, 'dependency') as component, self.assertRaisesRegex(ValueError, 'Stale input'):
             prepare.run_prepare_export(self.request, self.runtime, self.stock)
         component.assert_not_called()
 
     def test_missing_real_component_refuses_by_name(self):
-        with self.assertRaisesRegex(ValueError, 'Missing donor_bases.py'):
+        missing = self.root/'absent-components'
+        missing.mkdir()
+        with patch.object(prepare, 'TOOLS', missing), self.assertRaisesRegex(ValueError, 'Missing donor_bases.py'):
             prepare.dependency('donor_bases')
+
+    def test_editing_inventory_inputs_invalidates_collection(self):
+        for resource in ('weapons', 'jumpjets'):
+            def changed(runtime, mode, source, stock, cancellation):
+                result = self.native(runtime, mode, source, stock, cancellation)
+                if mode == '--inventory-mech-source':
+                    definition = next((source/'payload/mod/zbd/reader').glob('dfn_*.json'))
+                    from donor_definition import put
+                    document = json.loads(definition.read_text())
+                    configuration = get(get(document[0], 'configurations'), 'primary')
+                    put(configuration, 'weapons' if resource == 'weapons' else 'equipment',
+                        [['MGUN', 'firepoint01']] if resource == 'weapons' else [['jjets', 'torso']])
+                    save_json(definition, document)
+                return result
+            with self.subTest(resource=resource), patch.object(prepare, 'dependency', side_effect=self.components), patch.object(prepare, 'native', side_effect=changed):
+                with self.assertRaisesRegex(ValueError, 'changed during native collection'):
+                    prepare.run_prepare_export(self.request, self.runtime, self.stock)
+            self.assertFalse((self.root/'build/prepare-001').exists())
 
     def test_mark_confirmation_binds_identity_lod_mesh_and_mount(self):
         marks = dict(version=1, fit_sha256='fit', loadout_sha256='loadout', lods=[

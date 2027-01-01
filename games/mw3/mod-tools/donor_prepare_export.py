@@ -61,7 +61,9 @@ class Inputs:
     def read(self, path, limit=64*1024*1024):
         path = self.add(path)
         require(path.stat().st_size <= limit, f"Input exceeds JSON limit: {path.name}.")
-        data = path.read_bytes()
+        with path.open('rb') as stream:
+            data = stream.read(limit + 1)
+        require(len(data) <= limit, f'Input exceeds JSON limit: {path.name}.')
         require(hashlib.sha256(data).hexdigest() == self.files[str(path)]["sha256"],
                 f"Input changed: {path.name}.")
         return decode(data, limit)
@@ -113,11 +115,13 @@ def read_inputs(request_path, runtime, stock):
     # Pin the shipped implementation as well as its data contracts. Changes to a
     # helper after preparation invalidate desktop intake just like model edits.
     for folder, pattern in ((TOOLS, '*.py'), (TOOLS/'donor_data', '*.json'),
-                            (TOOLS.parents[2]/'docs/packs/schemas', '*.json')):
+                            (TOOLS.parents[2]/'docs/packs/schemas', '*.json'),
+                            (TOOLS.parents[2]/'tools/packs', '*.py')):
         for path in sorted(folder.rglob(pattern)):
             inputs.add(path)
-    for name in ('check_pack.py', 'json_schema_subset.py'):
-        inputs.add(TOOLS.parents[2]/'tools/packs'/name)
+    normal_helper = TOOLS.parents[2]/'tools/remaster-launcher/normal_materials.py'
+    if normal_helper.is_file():
+        inputs.add(normal_helper)
     project = inputs.read(project_path)
     settings = inputs.read(Path(request['settings']))
     _schema(settings, 'donor-fit')
@@ -341,6 +345,11 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
     root = inputs.root
     runtime, stock = Path(runtime), Path(stock)
     roster, model = identities(project['model'])
+    if request['source'] is not None:
+        authored_recipe = inputs.read(Path(request['source'])/'mech-source.json')
+        _schema(authored_recipe, 'mech-source')
+        roster, model = authored_recipe['roster'], authored_recipe['model']
+        identities(model)
     # Resolve real required components before creating output. Test fixtures can
     # inject these calls, but product code never fabricates controller or gait data.
     bases_module = dependency('donor_bases')
@@ -420,6 +429,11 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
         copy_role(Path(bases['materials']), source/'payload/mod/zbd/mechlib/materials.json')
         for gait in GAITS:
             copy_role(stage/'gaits'/f"{project['model']}_{gait}.json", source/f'payload/mod/zbd/motion/{model}_{gait}.json')
+        for name in (f'{model}_eject.json', f'{model}_eject.flt.json'):
+            path = source/'payload/mod/zbd/anim'/name
+            if path.exists():
+                local_path(path)
+                path.unlink()
         authored_eject(source, model)
         registry = shares(roster, model, project['motion_donor'], omissions, definition)
         cockpit_visual = merge_cockpit(stage, source, project, model, run, bases,

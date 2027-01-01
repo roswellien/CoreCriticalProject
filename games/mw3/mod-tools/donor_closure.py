@@ -36,8 +36,11 @@ def digest(path):
     before = path.stat()
     require(path.is_file(), f"Missing regular file: {path.name}.")
     value = hashlib.sha256()
+    read_bytes = 0
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
+            read_bytes += len(block)
+            require(read_bytes <= before.st_size, f"Input grew while hashing: {path.name}.")
             value.update(block)
     local_path(path)
     after = path.stat()
@@ -55,8 +58,9 @@ def inventory(root):
     root = local_path(Path(root))
     require(root.is_dir(), f"Missing directory {root.name}.")
     results, names, total = {}, set(), 0
-    def visit(folder):
+    def visit(folder, depth=0):
         nonlocal total
+        require(depth <= 64, 'Preparation directory depth exceeded.')
         for path in sorted(folder.iterdir()):
             local_path(path)
             name = path.relative_to(root).as_posix()
@@ -66,7 +70,7 @@ def inventory(root):
             require(len(names) <= MAX_FILES, "Preparation file count exceeded.")
             if path.is_dir():
                 results[name] = {"directory": True, "bytes": 0, "sha256": ""}
-                visit(path)
+                visit(path, depth + 1)
             else:
                 results[name] = digest(path)
                 total += results[name]["bytes"]
