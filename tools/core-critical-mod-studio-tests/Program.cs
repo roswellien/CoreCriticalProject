@@ -270,6 +270,11 @@ try
         () => wpf.RunAsync("Map closing",
             application => MapSectionChecks.CheckClosing(application, Folder("map-ui-close")),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("closing saves and leaves the screen before the 3D views are freed",
+        () => wpf.RunAsync("Map closing order",
+            application => MapSectionChecks.CheckClosingOrder(
+                application, Folder("map-ui-close-order")),
+            TimeSpan.FromSeconds(30)));
     await CheckAsync("map section automation names and minimum-size layout",
         () => wpf.RunAsync("Map layout",
             application => MapSectionChecks.CheckAutomationNamesAndMinSize(

@@ -1,6 +1,7 @@
 using System.IO;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Automation;
@@ -8,6 +9,7 @@ using System.Windows.Automation.Peers;
 using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using CoreCriticalModStudio;
 using CoreCriticalModStudio.Core;
 using CoreCriticalModStudio.Sections;
@@ -1023,6 +1025,56 @@ internal static class MapSectionChecks
             if (!section.IsClosed) window.Close();
         }
     }
+
+    // Freeing the 3D views can wait seconds for the display driver. By then the project must be
+    // on disk and the window gone.
+    public static async Task CheckClosingOrder(Application application, string root)
+    {
+        var folder = CreateMapFolder(root, "close-order-map", CleanMapJson);
+        var window = new MainWindow
+        {
+            AskToSaveChanges = () => MessageBoxResult.Yes,
+            Left = -20000, Top = -20000, WindowStartupLocation = WindowStartupLocation.Manual,
+            ShowActivated = false, ShowInTaskbar = false
+        };
+        var section = window.MapEditor;
+        section.Layout = MakeLayout(root);
+        bool isSaved = false, isVisible = true, isStillOpen = false;
+        var leaveScreen = window.LeaveScreen;
+        window.LeaveScreen = () =>
+        {
+            isSaved = File.ReadAllText(Path.Combine(folder, "project.json")).Contains("Saved last");
+            isStillOpen = !section.IsClosed;
+            leaveScreen();
+            isVisible = IsWindowVisible(new WindowInteropHelper(window).Handle);
+        };
+        try
+        {
+            // Shown by Windows alone, far off the screen: WPF's Show() would start the 3D view.
+            const int showWithoutFocus = 8;
+            var handle = new WindowInteropHelper(window).EnsureHandle();
+            ShowWindow(handle, showWithoutFocus);
+            Require(IsWindowVisible(handle), "The window did not open.");
+            await section.UseProjectAsync(MapProject.Open(folder));
+            section.TitleEditor.Text = "Saved last";
+            window.Close();
+            Require(isSaved && isStillOpen,
+                "The 3D views were released before the project was saved.");
+            Require(!isVisible && section.IsClosed,
+                "The window stayed on the screen while the 3D views were released.");
+        }
+        finally
+        {
+            window.AskToSaveChanges = () => MessageBoxResult.No;
+            if (!section.IsClosed) window.Close();
+        }
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr window, int command);
 
     public static Task CheckAutomationNamesAndMinSize(Application application, string root)
     {

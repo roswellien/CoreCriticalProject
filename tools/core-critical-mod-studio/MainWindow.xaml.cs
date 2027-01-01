@@ -1,10 +1,12 @@
 using System.ComponentModel;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using CoreCriticalModStudio.Core;
 using CoreCriticalModStudio.Sections;
 using Microsoft.Win32;
@@ -36,6 +38,7 @@ public partial class MainWindow : Window
         AskToOpenExisting = ShowOpenExistingQuestion;
         LoadMapSupport = MapSupport.Load;
         ShowNewMapDialog = ShowNewMapDialogWindow;
+        LeaveScreen = HideFromScreen;
         sections =
         [
             new(MechEditor, MechEditor, MechRailItem),
@@ -65,6 +68,9 @@ public partial class MainWindow : Window
     internal Func<string, bool> AskToOpenExisting { get; set; }
     internal Func<ModStudioLayout, MapSupport> LoadMapSupport { get; set; }
     internal Func<ModStudioLayout, MapSupport, NewMapChoice?> ShowNewMapDialog { get; set; }
+
+    // Checks look here at what is already saved and what is still running.
+    internal Action LeaveScreen { get; set; }
 
     private bool IsAnyBusy => sections.Any(place => place.Section.IsBusy);
     private bool HasUnsavedChanges => sections.Any(place => place.Section.HasUnsavedChanges);
@@ -508,6 +514,21 @@ public partial class MainWindow : Window
             return;
         }
         if (!ConfirmDiscard()) { e.Cancel = true; return; }
+        // Freeing the 3D views waits for the display driver, which can take seconds while other
+        // programs use the graphics card. Nothing is left to ask or save, so the window goes first.
+        LeaveScreen();
         foreach (var place in sections) place.Section.Shutdown();
     }
+
+    // WPF doesn't allow Hide() on a window that is closing.
+    private void HideFromScreen()
+    {
+        const int hide = 0;
+        var handle = new WindowInteropHelper(this).Handle;
+        // A window that was never shown has no handle.
+        if (handle != IntPtr.Zero) ShowWindow(handle, hide);
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr window, int command);
 }
