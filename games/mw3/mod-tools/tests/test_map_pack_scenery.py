@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest import mock
 
@@ -218,6 +219,7 @@ class ObjectPlacementTests(unittest.TestCase):
         self.world["child_indices"] = [1, 2, 3]
         self.world["data"]["World"]["partitions"][0][0]["node_indices"] = [1, 2]
         self.world["data"]["World"]["partitions"][0][1]["node_indices"] = [3]
+        self.models = [{"parent_count": 1} for _ in range(13)]
         self.metadata = {"node_array_size": 20000, "node_last_free": 7}
         self.definitions = [{
             "name": "rbunk01", "anim_name": "hit_bunker01", "anim_root_name": "healthy",
@@ -230,7 +232,7 @@ class ObjectPlacementTests(unittest.TestCase):
         return place_objects(
             self.nodes if nodes is None else nodes, assets, "c1",
             metadata=self.metadata if metadata is None else metadata,
-            definitions=self.definitions, **options,
+            models=self.models, definitions=self.definitions, **options,
         )
 
     def assert_free_chain(self, nodes, metadata):
@@ -339,6 +341,27 @@ class ObjectPlacementTests(unittest.TestCase):
                 self.assertEqual(self.nodes, before)
                 self.assertEqual(self.metadata, metadata_before)
 
+    def test_copies_count_as_users_of_the_models_they_share(self) -> None:
+        self.place([MapAsset(str(x), "bunker", "Bunker", x, 0.0, 0.0) for x in (0.0, 5.0)])
+        # A model whose count is too low is freed with the first object that is destroyed.
+        self.assertEqual(self.models[12]["parent_count"], 3)
+        self.assertEqual(self.models[0]["parent_count"], 1)
+
+    def test_a_copy_drops_the_matrix_of_the_templates_own_place(self) -> None:
+        template = self.nodes[1]["data"]["Object3d"]["transform"]["RotateTranslateScale"]
+        template["original"] = {"r00": 1.0}
+        records = self.place([MapAsset("one", "bunker", "Bunker", 5.0, 0.0, 0.0)])
+        copied = self.nodes[records[0]["node_index"]]["data"]["Object3d"]["transform"]
+        self.assertIsNone(copied["RotateTranslateScale"]["original"])
+        self.assertEqual(template["original"], {"r00": 1.0})
+
+    def test_a_template_with_an_unknown_model_is_refused(self) -> None:
+        self.models = self.models[:12]
+        before = copy.deepcopy(self.nodes)
+        with self.assertRaisesRegex(SceneryError, "model"):
+            self.place([MapAsset("bad", "bunker", "Rejected", 0.0, 0.0, 0.0)])
+        self.assertEqual(self.nodes, before)
+
     def test_invalid_links_and_capacity_are_refused_atomically(self) -> None:
         mutations = [
             lambda nodes: nodes[6].__setitem__("parent_indices", [1]),
@@ -354,9 +377,11 @@ class ObjectPlacementTests(unittest.TestCase):
             with self.assertRaises(SceneryError):
                 self.place([MapAsset("bad", "bunker", "Rejected", 0.0, 0.0, 0.0)], nodes=nodes)
             self.assertEqual(nodes, before)
-        with self.assertRaisesRegex(SceneryError, "capacity"):
-            self.place([MapAsset("bad", "bunker", "Rejected", 0.0, 0.0, 0.0)],
-                       metadata={"node_last_free": 7, "node_array_size": 9})
+        # 8 nodes and 3 copied ones: 11 places would leave no free one to end the chain at.
+        for places in (9, 11):
+            with self.assertRaisesRegex(SceneryError, "capacity"):
+                self.place([MapAsset("bad", "bunker", "Rejected", 0.0, 0.0, 0.0)],
+                           metadata={"node_last_free": 7, "node_array_size": places})
         with self.assertRaisesRegex(SceneryError, "metadata"):
             place_objects(self.nodes, [MapAsset("bad", "bunker", "Bad", 0.0, 0.0, 0.0)], "c1")
 
@@ -1198,7 +1223,6 @@ class StockMapScenery(unittest.TestCase):
                     if base == "c1":
                         self.check_c1_terrain(nodes, models, grid)
                     original = copy.deepcopy(nodes)
-                    old_length = len(nodes)
                     assets = []
                     for kind, family in templates.items():
                         index = map_scenery._template_index(nodes, family, kind, definitions)
@@ -1206,13 +1230,17 @@ class StockMapScenery(unittest.TestCase):
                         assets.append(MapAsset(kind, kind, kind,
                                                (grid.min_x + grid.max_x) / 2, 7.0,
                                                (grid.min_z + grid.max_z) / 2, yaw_deg=45.0))
-                    records = place_objects(nodes, assets, base, metadata=metadata,
+                    records = place_objects(nodes, assets, base, metadata=metadata, models=models,
                                             definitions=definitions, reserved_names=names)
                     self.assertEqual(len(records), len(templates))
                     for index, node in enumerate(original[1:], 1):
                         if node.get("data") != "Empty":
                             self.assertEqual(nodes[index], node)
-                    added_names = [node["name"] for node in nodes[old_length:]]
+                    uses = Counter(node.get("model_index", -1) for node in nodes)
+                    for index, model in enumerate(models):
+                        self.assertEqual(model["parent_count"], uses[index])
+                    # Parts keep their usual names, which the game looks up inside the object.
+                    added_names = [record["name"] for record in records]
                     self.assertEqual(len(set(added_names)), len(added_names))
                     self.assertFalse(set(added_names) & {node["name"] for node in original})
                     current = metadata["node_last_free"]
