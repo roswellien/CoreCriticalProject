@@ -32,7 +32,7 @@ internal static class WorkFolderChecks
         }
     }
 
-    private static string ShortRoot()
+    internal static string ShortRoot()
     {
         var folder = Path.Combine(
             Path.GetTempPath(), "wf-" + Guid.NewGuid().ToString("N")[..8]);
@@ -96,7 +96,11 @@ internal static class WorkFolderChecks
         var link = Path.Combine(baseDir, "link");
         Require(NativeJunctions.TryCreateDirectoryJunction(link, realTarget, out var linkWhy),
             "Junction fixture unavailable: " + linkWhy);
-        Require(Reason(link) is not null, "A linked folder was accepted.");
+        // A recursive delete stops at a junction, so each one goes as soon as it was checked.
+        string? linkReason;
+        try { linkReason = Reason(link); }
+        finally { Directory.Delete(link, recursive: false); }
+        Require(linkReason is not null, "A linked folder was accepted.");
 
         var exfatReason = Reason(Path.Combine(baseDir, "work"), MakeContext(baseDir,
             format: "exFAT"));
@@ -170,10 +174,12 @@ internal static class WorkFolderChecks
 
         var withLink = Folder(baseDir, "with-link");
         var linkTarget = Folder(baseDir, "link-target");
-        Require(NativeJunctions.TryCreateDirectoryJunction(
-                Path.Combine(withLink, WorkFolder.MechsName), linkTarget, out var link2Why),
+        var mechsLink = Path.Combine(withLink, WorkFolder.MechsName);
+        Require(NativeJunctions.TryCreateDirectoryJunction(mechsLink, linkTarget, out var link2Why),
             "Junction fixture unavailable: " + link2Why);
-        var linkNameReason = Reason(withLink);
+        string? linkNameReason;
+        try { linkNameReason = Reason(withLink); }
+        finally { Directory.Delete(mechsLink, recursive: false); }
         Require(linkNameReason is not null
             && linkNameReason.Contains("is a link", StringComparison.Ordinal),
             "A linked folder named like a subfolder was accepted: " + linkNameReason);

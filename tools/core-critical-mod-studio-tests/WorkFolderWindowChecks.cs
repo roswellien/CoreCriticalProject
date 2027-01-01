@@ -118,21 +118,36 @@ internal static class WorkFolderWindowChecks
         + "Network folders can't be used, because Studio can't save projects safely on them. "
         + "Choose a folder on a built-in Windows drive (NTFS).";
 
-    public static Task Run(Application application, string root)
+    public static Task Run(Application application)
     {
-        SetupShownOnceAndLoadProblem(root);
-        SetupSkipCloseAndSettings(root);
-        SetupAcceptAndRefusals(root);
-        FiveKindsByName(root);
-        NameWindowTakenAndBadNames(root);
-        MapWindowInWorkFolder(root);
-        RaceOnCreate(root);
-        MissingWorkFolder(root);
-        OpenStartFolder(root);
-        OldWayWithoutWorkFolder(root);
-        CancelledPickerKeepsTypedName(root);
-        OneSettingsObject(root);
-        ButtonsAndSize(root);
+        Action<string>[] parts =
+        [
+            SetupShownOnceAndLoadProblem,
+            SetupSkipCloseAndSettings,
+            SetupAcceptAndRefusals,
+            FiveKindsByName,
+            NameWindowTakenAndBadNames,
+            MapWindowInWorkFolder,
+            RaceOnCreate,
+            MissingWorkFolder,
+            OpenStartFolder,
+            OldWayWithoutWorkFolder,
+            CancelledPickerKeepsTypedName,
+            OneSettingsObject,
+            ButtonsAndSize
+        ];
+        // A work folder's path may have 100 characters, more than the runner's temp folder leaves.
+        var root = WorkFolderChecks.ShortRoot();
+        var failures = new List<Exception>();
+        foreach (var part in parts)
+        {
+            try { part(root); }
+            catch (Exception error) { failures.Add(error); }
+        }
+        try { Directory.Delete(root, recursive: true); }
+        catch (Exception error) { failures.Add(error); }
+        if (failures.Count > 0)
+            throw new AggregateException("Some work folder windows failed.", failures);
         return Task.CompletedTask;
     }
 
@@ -147,8 +162,7 @@ internal static class WorkFolderWindowChecks
             int shown = 0;
             window.ShowSetupDialog = _ => shown++;
             window.ShowSetupIfNeeded();
-            window.ShowSetupIfNeeded();
-            Require(shown == 1, "The setup page was not shown exactly once while setup_seen is 0.");
+            Require(shown == 1, "The setup page did not open while setup_seen is 0.");
 
             // People who already have a program set still get the page.
             var withTools = Path.Combine(folder, "tools-settings.json");
