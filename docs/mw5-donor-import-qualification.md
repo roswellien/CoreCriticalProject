@@ -93,18 +93,32 @@ It does not establish an attended rendered viewport or the visible OS folder dia
 
 | Installed selection | Result | Exterior triangles | Joints | Sockets | Cockpit |
 | --- | --- | ---: | ---: | ---: | --- |
-| Bushwacker BSW-X1 | Headless UI selection, Flow import and reload passed | 34,438 | 136 | 6 | Included; separately validated |
-| Champion CHP-1N | Headless UI selection, Flow import and reload passed | 38,425 | 137 | 6 | Included; separately validated |
-| Black Hawk | No catalog chassis named `BlackHawk`; no selected extraction | Unverified | Unverified | Unverified | Unverified |
+| Bushwacker BSW-X1 | Headless UI selection, Flow import and reload passed | 34,438 | 136 | 65 | Included; 36,847 triangles |
+| Champion CHP-1N | Headless UI selection, Flow import and reload passed | 38,425 | 137 | 62 | Included; 42,365 triangles |
+| Nova NVA-PRIME (Clan Black Hawk) | Found and selected with cockpit; bounded extraction refused | Not saved | Not saved | Not saved | Exceeded the unchanged allocation budget |
 
-The index-derived catalog contains 486 variants. The reader holds source archives
+The index-derived catalog contains **577 variants**, including six Nova variants under
+the game's `CLANS/Nova` category. Discovery and primary-asset lookup now preserve
+category directories rather than assuming every chassis directly follows `Mechs`.
+The previous 486-variant count missed grouped chassis; the earlier claim that
+Black Hawk was absent was incorrect. No name-alias table is used: select `Nova`.
+
+The final NVA-PRIME cockpit attempt refused at 504,105,379 retained plus 50,331,648
+temporary bytes, above 512 MiB. An earlier NVA-A attempt also refused. Neither
+attached a donor to its project. Exterior and cockpit now have separate owned scene
+lifetimes, and material decoding precedes reservation of the next section's geometry;
+completed scene caches are released. No geometry, texture quality or safety limit was
+reduced to obtain acceptance. Nova's saved geometry, winding, forward axis, rig and
+cockpit placement remain **unverified**.
+
+The reader holds source archives
 read-only, verifies index digests and selected member hashes, and checks source
 extent/timestamps during operations. This is not a whole-install content comparison.
 All real inputs and derived outputs remain local and are absent from fixtures/source.
 There is no persistent catalog/thumbnail cache: each mount recomputes its identity;
 selection against a changed build is refused. Thumbnail bytes are decoded locally.
 
-Authored checks: 104 Python tests ran: 98 passed with six existing isolated-Pillow skips;
+Authored checks: 107 Python tests ran: 101 passed with six existing isolated-Pillow skips;
 74 ModStudioChecks groups passed, including the registered Mw5DonorChecks and
 discovery checks, with five Windows file-symlink fixtures unavailable for missing privilege
 (four `SKIP` lines and one `NOTE`).
@@ -137,6 +151,27 @@ share storage without merging material/role bindings. P03's normalizer validates
 reuses already canonical float32 skin buffers when normalization would write identical
 bytes, avoiding a second embedded-texture copy/reader; noncanonical weights still normalize.
 
+Winding qualification compares each geometric face normal against its vertex normals
+in both saved GLBs, rather than relying on triangle counts or shading. Keeping source
+Unreal face order through the reflected basis gives these results:
+
+| Selection / scene | Agreeing | Opposed | Degenerate or tangent |
+| --- | ---: | ---: | ---: |
+| Bushwacker exterior | 34,438 | 0 | 0 |
+| Bushwacker cockpit | 36,846 | 1 | 0 |
+| Champion exterior | 38,425 | 0 | 0 |
+| Champion cockpit | 42,365 | 0 | 0 |
+
+Champion's original exterior had zero agreeing and 38,425 opposed faces. The one
+Bushwacker cockpit outlier is the same source face before and after the global winding
+correction (mesh 4, primitive 0, face 102); its dot-product cosine changes from about
++0.2065 to -0.2065. It remains a reported source geometry/normal disagreement rather
+than an arbitrary per-face index repair. Attended inspection of that face is unverified.
+Authored skeletal and static assembly tests check the sign and mirrored attachments.
+All 65 Bushwacker and 62 Champion explicitly marked exterior sockets/hardpoints survive
+the saved socket list, including 20 and 17 weapon markers respectively. Missing shared
+skeleton sockets remain explicit omissions; required selected anchors still refuse.
+
 The axis conversion maps Unreal centimetres `(x,y,z)` to neutral metres `(x,z,y)`.
 Because this changes handedness, quaternion vector components use `(-x,-z,-y,w)`.
 The authored regression compares transformed points against the pinned library's
@@ -147,3 +182,41 @@ original reference pose, with converted/source bone ordering checked. The pinned
 copies the original quaternion unchanged but omits scale from its converted bone record.
 Invalid source normals, rotations and singular scales refuse instead of becoming
 invented defaults. Attended orientation/articulation inspection is still pending.
+
+## Review qualification limits
+
+Exterior forward direction is established from geometry weighted to corresponding
+front/rear armour joints, rather than their often coincident pivots or an assumed
+glTF facing direction. Bushwacker and Champion front geometry lies toward neutral
+**+X**, with **+Y up**. The adapter preserves that explicit basis in both the import
+and skeleton metadata, recomputing the skeleton descriptor after the update.
+An ambiguous direction or missing paired geometry produces `forward: unverified`
+and a `forward_axis_unverified` omission; fitting must establish the direction.
+The generic P03 file-import defaults are unchanged. The import/skeleton schemas
+accept the evidenced +X/+Y pair and the explicit unverified/+Y state; native MW3
+controller and fit-output basis contracts remain unchanged.
+
+Cockpit assets have their own component/camera frames. For example, the inspected
+Bushwacker camera declares yaw -90 in Unreal, pointing toward neutral -Z. It does
+not establish the exterior facing direction. Declared main-component TRS, component
+parents, cooked SCS parent links and bone/socket attachment transforms are resolved;
+unresolved child transforms are omitted with a report rather than rooted silently.
+
+Microsoft Store/GDK receipt support is **unverified**. The registry discovery path
+is covered with authored value-name/`Path` records, including extended DOS paths
+and protected-folder refusal. Only the Win64 Shipping target receipt listed above
+is qualified for decoding; no actual GDK installation or alternate receipt layout
+was available. Discovery of a store registration does not establish import support.
+
+Cockpit availability in the catalog is an **unverified path heuristic** for other
+content: it looks for a chassis-local cockpit skeletal mesh, rather than loading
+every variant's model reference. Shared or unusually located cockpits may therefore
+be unavailable in the picker. Selected imports resolve the actual model reference;
+successful selected cases do not establish complete catalog cockpit coverage.
+
+Hostile-package allocation and recursion safety inside the pinned upstream decoder
+is **unverified**. Studio bounds archive reads, metadata packages/depth, export
+counts (including metadata packages), serialized metadata, decoded textures and
+neutral geometry. These checks do not prove that every upstream array allocation
+or recursive deserialization is bounded before those checks run. This is local
+development qualification on owner-supplied content, not a hostile-file sandbox.
