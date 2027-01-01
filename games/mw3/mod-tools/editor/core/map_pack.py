@@ -930,3 +930,29 @@ if errorlevel 1 (
         run_cmd.write_text(cmd_content, encoding="utf-8")
 
         return pack_folder
+
+
+def build_mw3pack(
+    project: MapPackProject,
+    out_path: Path,
+    *,
+    game_root: Path,
+    mech3ax_dir: Path,
+    cache_dir: Path,
+    replace: bool = False,
+) -> Path:
+    """Build a schema-3 map pack that adds its own world.
+
+    Thin entry point into map_world.build_mw3pack; reads no settings and takes
+    every directory explicitly.
+    """
+    from . import map_world
+
+    return map_world.build_mw3pack(
+        project,
+        out_path,
+        game_root=game_root,
+        mech3ax_dir=mech3ax_dir,
+        cache_dir=cache_dir,
+        replace=replace,
+    )

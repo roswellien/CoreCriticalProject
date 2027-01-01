@@ -443,22 +443,37 @@ def prepare_map_caches_locked(base, *, game_root, mech3ax_dir, cache_dir) -> dic
         raise CacheError(f"cache: Could not prepare map caches: {error}.") from error
 
 
-def check_map_caches(base, *, game_root, mech3ax_dir, cache_dir) -> dict[str, Path]:
-    """Recompute identities without locking; the build caller already holds the lock."""
+def check_map_caches_with_hashes(
+    base, *, game_root, mech3ax_dir, cache_dir
+) -> tuple[dict[str, Path], dict[str, tuple[Path, str]]]:
+    """Recompute identities without locking; also return verified install file hashes."""
     cache_dir = _validate_cache_root(cache_dir, game_root)
     try:
         descriptions = required_sources(base, game_root, mech3ax_dir)
         converter = formats.converter_path("unzbd.exe", mech3ax_dir=mech3ax_dir)
         hashes = _hash_sources(descriptions, converter)
         result = {}
+        source_hashes: dict[str, tuple[Path, str]] = {}
         for name, description in descriptions.items():
             generation = current_generation(cache_dir, name)
             identity = _cache_identity(name, description, hashes, converter)
             if generation is None or generation.name != identity:
-                raise CacheError(f"map-prepare needed: Cache {name} is missing or out of date.")
+                raise CacheError(
+                    f"map-prepare needed: Cache {name} is missing or out of date; run map-prepare."
+                )
             result[name] = generation
-        return result
+            for relative, path in description.sources:
+                source_hashes[relative] = (path, hashes[path])
+        return result, source_hashes
     except CacheError:
         raise
     except Exception as error:
         raise CacheError(f"map-prepare needed: Cannot check cache sources: {error}.") from error
+
+
+def check_map_caches(base, *, game_root, mech3ax_dir, cache_dir) -> dict[str, Path]:
+    """Recompute identities without locking; the build caller already holds the lock."""
+    generations, _ = check_map_caches_with_hashes(
+        base, game_root=game_root, mech3ax_dir=mech3ax_dir, cache_dir=cache_dir
+    )
+    return generations
