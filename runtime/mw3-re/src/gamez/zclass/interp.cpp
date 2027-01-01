@@ -71,6 +71,11 @@ unsigned g_pass = 0;
 // (blended) chain, of nodes apply did not blend too (a turret whose hull
 // moved); restore puts each back as it was, so the simulation never reads one.
 struct BeforeDraw {
+  // Written on purpose, and empty: apply() makes one of these for every live node in every
+  // drawn frame (5,600 in c2m1) and fills each field it later reads. Without this the
+  // compiler cleared all 156 bytes first, which cost about 4% of the main thread's time.
+  // applied_local stays unset unless `blended` is true, and is only read then.
+  BeforeDraw() {}
   Node* node;
   uint32_t data_flags;  // the object3d data's flags word (+0x00, the stale flag among them) as found
   bool blended = false;  // apply wrote applied_local (and maybe the cache)

@@ -1113,6 +1113,61 @@ void check_strict_geometry(SDL_Window *window, sdlfe::RendererBackend backend) {
     }
 }
 
+// Each scene start looks at only 64 entries of the native geometry cache. This uses more than
+// two such slices to show that cleanup moves on to later entries and then starts again.
+void check_geometry_cleanup_slices(SDL_Window *window, sdlfe::RendererBackend backend) {
+    sdlfe::CoreCriticalAssets options;
+    options.geometry = "partial";
+    auto renderer = make_check_renderer(window, backend, {}, options);
+    renderer->set_viewport(0, 0, 32, 32);
+    const std::array<float, 12> matrix{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    platform::ModelDrawContext context;
+    context.model_to_camera = context.model_to_world = matrix.data();
+    context.ordinary = true;
+    context.near_z = context.clip_near = 1;
+    context.far_z = 10;
+    context.fx_near = context.fy_near = 16;
+    context.cx = context.cy = 16;
+    const float positions[]{-1, -1, 3, 1, -1, 3, 0, 1, 3};
+    const std::uint32_t indices[]{2, 1, 0};
+    cc::geometry::Material material;
+    material.color = 0xffff0000;
+
+    constexpr std::size_t resource_count = 130;
+    std::vector<std::shared_ptr<const cc::geometry::Resource>> resources;
+    renderer->begin_scene();
+    for (std::size_t index = 0; index < resource_count; ++index) {
+        resources.push_back(cc::geometry::register_resource(
+            positions, 3, nullptr, 0, {{3, indices, nullptr, nullptr, false, false}}));
+        require(renderer->submit_model_geometry(resources.back(), context, {material}, {}) ==
+                    cc::geometry::Submission::submitted,
+                "Cleanup fixture geometry was rejected");
+    }
+    renderer->end_scene();
+    renderer->drain(); // The drawn packet must not keep a resource alive.
+
+    const auto cached_entries = [&] {
+        return renderer->asset_statistics().native_geometry_cache_entries;
+    };
+    const auto run_one_cleanup_pass = [&] {
+        constexpr std::size_t scenes = resource_count / 64 + 2;
+        for (std::size_t scene = 0; scene < scenes; ++scene) {
+            renderer->begin_scene();
+            renderer->end_scene();
+        }
+    };
+    require(cached_entries() == resource_count, "Cleanup fixture did not fill the cache");
+    // Keys rise with each registration, so the last resource is in the last slice.
+    resources.back().reset();
+    run_one_cleanup_pass();
+    require(cached_entries() == resource_count - 1,
+            "Scene cleanup did not reach an expired entry in a later slice");
+    resources.front().reset();
+    run_one_cleanup_pass();
+    require(cached_entries() == resource_count - 2,
+            "Scene cleanup did not return to the first entries after the last");
+}
+
 std::vector<std::vector<std::uint32_t>> check_native_geometry(SDL_Window *window,
                                                               sdlfe::RendererBackend backend,
                                                               bool cpu_reference = false) {
