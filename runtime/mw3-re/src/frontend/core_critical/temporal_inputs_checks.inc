@@ -1949,6 +1949,8 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     off_scene.order.push_back({false, 1});
     off_scene.order.push_back({false, 2});
 
+    // The counts below are for a frame that waits; overlapping scenes add one barrier.
+    direct_off.set_scene_overlap(false);
     mw34::temporal::DrawnFrame off_frame;
     // Frame 1: warm up device, targets, initial layout transitions, and pipeline cache.
     off_frame.begin(42, 1);
