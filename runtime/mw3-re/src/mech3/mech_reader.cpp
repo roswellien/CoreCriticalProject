@@ -314,6 +314,51 @@ bool read_configurations(MechDfn& dfn, const HeadValues& head) {
   return true;
 }
 
+namespace {
+// Ours (#1346): what the stock reader takes for granted in a loadout body. A stock definition
+// always has it; a map's record is someone's own file, and reading a wrong one would crash.
+// Empty when the body can be read, else what is wrong with it.
+std::string map_loadout_body_fault(zrdr::Node* body) {
+  const auto is_text = [](const zrdr::Node& node) { return node.type == zrdr::String && node.s; };
+  const auto has_items = [](const zrdr::Node& node, int32_t items) {
+    return node.type == zrdr::List && zrdr::list_count(&node) > items;
+  };
+  if (const zrdr::Node* internal = zrdr::find(body, "internal"); internal && !has_items(*internal, 1)) {
+    return "its internal structure can't be read";
+  }
+  if (const zrdr::Node* equipment = zrdr::find(body, "equipment")) {
+    if (equipment->type != zrdr::List) return "its equipment is not a list";
+    for (int32_t k = 1; k < zrdr::list_count(equipment); ++k) {
+      const zrdr::Node& item = equipment->list[k];
+      const bool is_kind_and_part = has_items(item, 2) && is_text(item.list[1]) && is_text(item.list[2]);
+      const bool has_readable_tech = !has_items(item, 3) || is_text(item.list[3]);
+      if (!is_text(item) && !(is_kind_and_part && has_readable_tech)) {
+        return "a piece of its equipment can't be read";
+      }
+    }
+  }
+  const zrdr::Node* weapons = zrdr::find(body, "weapons");
+  if (!weapons) return "";
+  if (weapons->type != zrdr::List) return "its weapons are not a list";
+  for (int32_t k = 1; k < zrdr::list_count(weapons); ++k) {
+    zrdr::Node& weapon = weapons->list[k];
+    if (!has_items(weapon, 2) || !is_text(weapon.list[1]) || !is_text(weapon.list[2])) {
+      return "a weapon of it can't be read";
+    }
+    // The stock reader leaves an unknown weapon out; the map's mech would be short of it unseen.
+    if (weapon_index(weapon.list[1].s) == -1) {
+      return std::string("this game has no weapon '") + weapon.list[1].s + "'";
+    }
+    zrdr::Node* ammo = zrdr::find(&weapon, "ammo");
+    if (!ammo) continue;
+    const bool has_rounds = has_items(*ammo, 1) && ammo->list[1].type == zrdr::Int;
+    const zrdr::Node* extra = zrdr::find(&weapon, "extra");
+    if (!has_rounds || (extra && extra->type != zrdr::List)) return "a weapon's ammunition can't be read";
+  }
+  return "";
+}
+}  // namespace
+
 // Ours (#1346): whether an open archive holds the map's own drop loadout record.
 bool map_loadout_record_exists() {
   zrdr::Node* tree = zrdr::load(kMapLoadoutRecord);
@@ -345,6 +390,8 @@ Config* read_map_loadout(std::string* fault) {
     if (fault) *fault = "its version is not 1";
   } else if (!mech || !body || body->type != zrdr::List) {
     if (fault) *fault = "it has no mech and loadout body";
+  } else if (const std::string body_fault = map_loadout_body_fault(body); !body_fault.empty()) {
+    if (fault) *fault = body_fault;
   } else {
     constexpr int32_t kElemental = 7;  // as in dedicated_loadout.cpp
     const int32_t roster = mech_index(mech);
@@ -365,6 +412,10 @@ Config* read_map_loadout(std::string* fault) {
       const size_t firepoints_before = dfn->firepoints->size();
       auto* c = new Config(roster, "map");
       read_one_configuration(*dfn, head, c, "map", body);
+      // A body tells the sinks' type only by the ones outside the engine. With the engine's ten
+      // alone the record says it, or double sinks would turn into single ones.
+      bool has_double_sinks = false;
+      if (zrdr::get_bool(record, "double_sinks", &has_double_sinks) && has_double_sinks) c->double_sinks = 1;
       if (dfn->firepoints->size() > firepoints_before) {
         for (size_t i = firepoints_before; i < dfn->firepoints->size(); ++i) delete (*dfn->firepoints)[i];
         dfn->firepoints->resize(firepoints_before);
