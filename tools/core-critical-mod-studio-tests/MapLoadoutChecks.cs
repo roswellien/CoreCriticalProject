@@ -50,7 +50,7 @@ internal static class MapLoadoutChecks
             """)!.AsObject();
     }
 
-    private static MapLoadoutChoices Choices() => MapLoadoutChoices.Read(Options());
+    internal static MapLoadoutChoices Choices() => MapLoadoutChoices.Read(Options());
 
     private static MapProject NewProject(string folder) =>
         MapProject.Create(folder, MapProject.NewDocument("raid", "Raid", "c1"));
@@ -346,7 +346,7 @@ internal static class MapLoadoutChecks
         Require(loadout.HeatSinks == 14, "A number that is too large was stored.");
     }
 
-    private static async Task WaitAsync(Func<bool> isReached)
+    internal static async Task WaitAsync(Func<bool> isReached)
     {
         for (int turn = 0; turn < 100 && !isReached(); turn++) await Task.Delay(50);
     }

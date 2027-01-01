@@ -380,8 +380,20 @@ internal static class MapSectionChecks
         section.LoadBaseInView();
         Require(asked.SequenceEqual(["c1"]) && section.MapView.Data is not null,
             "The ground of the project's base isn't shown.");
+        // The mechs for the loadout come with the ground, and a failure is tried again.
+        var loadoutPanel = section.MissionPanel.Loadout;
+        await MapLoadoutChecks.WaitAsync(
+            () => loadoutPanel.MissingNote.Text.Contains("No game folder."));
+        Require(!loadoutPanel.EditorFields.IsEnabled
+            && loadoutPanel.MissingNote.Text.Contains("No game folder."),
+            "The Mission tab doesn't say why there are no mechs to choose.");
+        section.FindMapFolders = () => new MapToolFolders("game", "mech3ax", "cache");
+        section.LoadLoadoutChoices = (_, _) => Task.FromResult(MapLoadoutChecks.Choices());
         section.Project!.SetBaseOperation("c2");
         section.LoadBaseInView();
+        await MapLoadoutChecks.WaitAsync(() => loadoutPanel.EditorFields.IsEnabled);
+        Require(loadoutPanel.EditorFields.IsEnabled && loadoutPanel.MissingNote.Text.Length == 0,
+            "The mechs of the game didn't reach the Mission tab.");
         Require(asked.SequenceEqual(["c1", "c2"]), "Another base didn't bring its own ground.");
         section.Project.Title = "Same ground";
         section.Project.History.Undo();
