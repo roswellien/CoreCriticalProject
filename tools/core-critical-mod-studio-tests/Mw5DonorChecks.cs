@@ -92,8 +92,23 @@ internal static class Mw5DonorChecks
                 Vector3.One) < 1e-4f, "Affine canonicalization changed the rest transform.");
         }
         Mw5DonorExtractor.RequireAllocationBudget(32L * 1024 * 1024, 192L * 1024 * 1024);
-        ExpectThrows<InvalidDataException>(() => Mw5DonorExtractor.RequireAllocationBudget(
-            400L * 1024 * 1024, 192L * 1024 * 1024), "Transient pixels must fit the unchanged 512 MiB bound.");
+        // The shipped Nova cockpit exceeded the former 512 MiB allocation cap.
+        Mw5DonorExtractor.RequireAllocationBudget(504_105_379, 50_331_648);
+        const long allocationLimit = 1024L * 1024 * 1024;
+        foreach (var (retained, temporary) in new[]
+        {
+            (allocationLimit, 0L), (0L, allocationLimit),
+            (allocationLimit - 1, 1L), (allocationLimit / 2, allocationLimit / 2)
+        })
+            Mw5DonorExtractor.RequireAllocationBudget(retained, temporary);
+        foreach (var (retained, temporary) in new[]
+        {
+            (allocationLimit + 1, 0L), (0L, allocationLimit + 1),
+            (allocationLimit, 1L), (1L, allocationLimit),
+            (-1L, 0L), (0L, -1L), (long.MaxValue, long.MaxValue)
+        })
+            ExpectThrows<InvalidDataException>(() => Mw5DonorExtractor.RequireAllocationBudget(
+                retained, temporary), "Retained plus temporary allocations must stay within 1 GiB.");
         Require(Mw5DonorExtractor.SelectVisualTag("Authored.Energy.Beam.Long",
             ["Authored", "Authored.Energy.Beam", "Authored.Energy"]) == 1,
             "Weapon visuals must choose the closest declared parent gameplay tag.");
