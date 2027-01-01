@@ -51,6 +51,24 @@ internal static class Mw5ReviewChecks
             "F8: A resolved material with zero textures must report its plain fallback.");
         Require(Mw5DonorExtractor.MaterialFallbackNote(true, true, false)?.Contains("albedo") == true,
             "F8: Raw masks without albedo must report an omission.");
+        // The names MW5's own body material has. Alphabetically, the damage map comes first.
+        string[] bodyMaps = ["DamageNormal", "DirtNormalMap", "MetalDetailNormalMap", "NormalMap",
+            "PaintDetailNormalMap"];
+        Require(Mw5DonorExtractor.ChooseSurfaceNormal(bodyMaps) == "NormalMap",
+            "The mech would wear its damage map instead of its own normal map.");
+        Require(Mw5DonorExtractor.ChooseSurfaceNormal(["DamageNormal", "WindowNormal"]) == "WindowNormal",
+            "A window's normal map was not found.");
+        Require(Mw5DonorExtractor.ChooseSurfaceNormal(["DamageNormal"]) is null,
+            "A damage map alone must not stand in for the surface.");
+        using (var map = new SkiaSharp.SKBitmap(2, 1, SkiaSharp.SKColorType.Rgba8888, SkiaSharp.SKAlphaType.Unpremul))
+        {
+            map.SetPixel(0, 0, new SkiaSharp.SKColor(10, 20, 250));
+            map.SetPixel(1, 0, new SkiaSharp.SKColor(128, 255, 130));
+            Mw5DonorExtractor.PointGreenUp(map);
+            Require(map.GetPixel(0, 0) == new SkiaSharp.SKColor(10, 235, 250)
+                && map.GetPixel(1, 0) == new SkiaSharp.SKColor(128, 0, 130),
+                "Only green may change when a normal map is turned.");
+        }
         Mw5PackageProvider.RequireExportCount(4096, "authored");
         Refuses<InvalidDataException>(() => Mw5PackageProvider.RequireExportCount(4097, "metadata"));
         Refuses<ArgumentException>(() => DonorInstallDiscovery.RequireLocalDrive(DriveType.Network));

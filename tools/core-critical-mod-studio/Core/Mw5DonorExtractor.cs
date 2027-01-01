@@ -5,6 +5,7 @@ using System.Linq;
 using System.Numerics;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -623,6 +624,36 @@ public static class Mw5DonorExtractor
         string BodySocketOrBoneName,
         string WeaponMeshPackage,
         IReadOnlyList<string> FireSockets);
+
+    /// <summary>
+    /// The normal map of the whole surface. MW5 materials also have small repeating ones for
+    /// damage, dirt and bare metal, which would cover the mech in dents if used alone.
+    /// </summary>
+    internal static string? ChooseSurfaceNormal(IEnumerable<string> parameterNames)
+    {
+        string[] repeating = ["Damage", "Dirt", "Detail", "Scratch"];
+        return parameterNames
+            .Where(name => !repeating.Any(word => name.Contains(word, StringComparison.OrdinalIgnoreCase)))
+            .OrderBy(name => name.Trim().Equals("NormalMap", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+            .ThenBy(name => name, StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault();
+    }
+
+    /// <summary>
+    /// Unreal's normal maps have green pointing down the image and glTF's point up.
+    /// </summary>
+    internal static void PointGreenUp(SKBitmap bitmap)
+    {
+        if (bitmap.ColorType is not (SKColorType.Rgba8888 or SKColorType.Bgra8888))
+            throw new NotSupportedException($"Unsupported normal map pixels: {bitmap.ColorType}.");
+        // Changed in place: a second copy of a 4096 map isn't in the memory budget.
+        var source = bitmap.GetPixelSpan();
+        var pixels = MemoryMarshal.CreateSpan(
+            ref MemoryMarshal.GetReference(source), source.Length);
+        // Green is the second of the four bytes in both layouts.
+        for (int green = 1; green < pixels.Length; green += 4)
+            pixels[green] = (byte)(255 - pixels[green]);
+    }
 
     private sealed class ExtractionContext
     {
@@ -1889,6 +1920,7 @@ public static class Mw5DonorExtractor
                 throw new InvalidDataException($"Decoded texture dimensions {bitmap.Width}x{bitmap.Height} exceed limit: {texturePackagePath}");
             }
 
+            if (tex.IsNormalMap) PointGreenUp(bitmap);
             using var encoded = bitmap.Encode(SKEncodedImageFormat.Png, 100);
             if (encoded is null || encoded.Size <= 0 || encoded.Size > MaxSinglePngBytes)
                 throw new InvalidDataException($"Encoded PNG size invalid or exceeds 64 MiB: {texturePackagePath}");
@@ -2312,7 +2344,7 @@ public static class Mw5DonorExtractor
             }
 
             int? baseColorIdx = null;
-            int? normalIdx = null;
+            var normalMaps = new Dictionary<string, int>();
             var paramEntries = new List<(string ParameterName, int ImageIndex, string Role)>();
 
             foreach (var (paramName, texRef) in texturesByParam.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
@@ -2330,9 +2362,11 @@ public static class Mw5DonorExtractor
 
                 if (role == "base-color" && !baseColorIdx.HasValue)
                     baseColorIdx = imgIndex;
-                else if (role == "normal" && !normalIdx.HasValue)
-                    normalIdx = imgIndex;
+                else if (isNormalFlag)
+                    normalMaps[paramName] = imgIndex;
             }
+            int? normalIdx = ChooseSurfaceNormal(normalMaps.Keys) is { } chosen
+                ? normalMaps[chosen] : null;
 
             var note = MaterialFallbackNote(effectiveMatRef is not null,
                 paramEntries.Count > 0, baseColorIdx.HasValue);
