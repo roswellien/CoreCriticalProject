@@ -3,7 +3,10 @@ using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
 using CoreCriticalModStudio.Core;
+using CoreCriticalModStudio.Sections;
 using Microsoft.Win32;
 
 namespace CoreCriticalModStudio;
@@ -23,21 +26,46 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        // Without a target the commands would go to the text box that has the focus, and undo its
+        // text instead of the map's last edit.
+        UndoMenuItem.CommandTarget = RedoMenuItem.CommandTarget = this;
         PickFolder = ShowFolderPicker;
+        PickFile = ShowFilePicker;
         AskToSaveChanges = ShowSaveQuestion;
-        MechEditor.BusyChanged += UpdateMenuAvailability;
-        CampaignEditor.BusyChanged += UpdateMenuAvailability;
-        MechEditor.ProjectOpened += OnMechProjectOpened;
-        CampaignEditor.ProjectOpened += OnCampaignProjectOpened;
+        LoadMapSupport = MapSupport.Load;
+        ShowNewMapDialog = ShowNewMapDialogWindow;
+        sections =
+        [
+            new(MechEditor, MechEditor, MechRailItem),
+            new(MapEditor, MapEditor, MapRailItem),
+            new(CampaignEditor, CampaignEditor, CampaignRailItem)
+        ];
+        foreach (var place in sections)
+        {
+            place.Section.BusyChanged += UpdateMenuAvailability;
+            place.Section.ProjectOpened += opened => ShowOpenedProject(place, opened);
+        }
+        MapEditor.UndoStateChanged += RefreshEditCommands;
+        ShowSelectedSection();
     }
 
-    // Checks replace these two dialogs, which would otherwise wait for a person.
-    internal Func<string, string?> PickFolder { get; set; }
-    internal Func<MessageBoxResult> AskToSaveChanges { get; set; }
+    private readonly SectionPlace[] sections;
+    private bool viewsMayStart;
 
-    private bool IsAnyBusy => MechEditor.IsBusy || CampaignEditor.IsBusy;
-    private bool HasUnsavedChanges =>
-        MechEditor.HasUnsavedChanges || CampaignEditor.HasUnsavedChanges;
+    private sealed record SectionPlace(
+        IStudioSection Section, UIElement Element, RadioButton RailItem);
+
+    // Checks replace these dialogs, which would otherwise wait for a person.
+    internal Func<string, string?> PickFolder { get; set; }
+    internal Func<string, string?> PickFile { get; set; }
+    internal Func<MessageBoxResult> AskToSaveChanges { get; set; }
+    internal Func<ModStudioLayout, MapSupport> LoadMapSupport { get; set; }
+    internal Func<ModStudioLayout, MapSupport, NewMapChoice?> ShowNewMapDialog { get; set; }
+
+    private bool IsAnyBusy => sections.Any(place => place.Section.IsBusy);
+    private bool HasUnsavedChanges => sections.Any(place => place.Section.HasUnsavedChanges);
+    private SectionPlace VisibleSection =>
+        sections.First(place => place.RailItem.IsChecked == true);
 
     private void MinimizeWindow(object sender, RoutedEventArgs e) =>
         WindowState = WindowState.Minimized;
@@ -65,20 +93,30 @@ public partial class MainWindow : Window
         try
         {
             var layout = ModStudioLayout.Discover(AppContext.BaseDirectory);
-            MechEditor.Layout = layout;
-            CampaignEditor.Layout = layout;
+            foreach (var place in sections) place.Section.Layout = layout;
         }
-        catch (Exception error) { ShowErrorInVisibleSection(error); }
-        MechEditor.StartViewer();
+        catch (Exception error) { VisibleSection.Section.ShowError(error); }
+        viewsMayStart = true;
+        ShowSelectedSection();
     }
 
     private void SectionRailChanged(object sender, RoutedEventArgs e)
     {
-        if (MechEditor is null || CampaignEditor is null) return;
-        bool showCampaign = CampaignRailItem.IsChecked == true;
-        // Hide rather than tear down the mech section so its 3D viewer stays alive.
-        MechEditor.Visibility = showCampaign ? Visibility.Collapsed : Visibility.Visible;
-        CampaignEditor.Visibility = showCampaign ? Visibility.Visible : Visibility.Collapsed;
+        // The first rail item is checked while the window's XAML is still loading.
+        if (sections is not null) ShowSelectedSection();
+    }
+
+    private void ShowSelectedSection()
+    {
+        var visible = VisibleSection;
+        foreach (var place in sections)
+            place.Element.Visibility = place == visible ? Visibility.Visible : Visibility.Collapsed;
+        RefreshEditCommands();
+        if (!viewsMayStart) return;
+        // Stop the hidden views first, so two sections never hold a graphics device at once.
+        foreach (var place in sections.Where(place => place != visible))
+            place.Section.SetActive(false);
+        visible.Section.SetActive(true);
     }
 
     private async void NewMechProject(object sender, RoutedEventArgs e) =>
@@ -89,6 +127,58 @@ public partial class MainWindow : Window
     private async void NewCampaignProject(object sender, RoutedEventArgs e) =>
         await ReplaceProjectAsync("Choose an empty folder for the new campaign",
             CreateCampaignProject);
+
+    // A new map starts in the New Map dialog, then goes into an empty folder outside the game
+    // install. A cancelled or failed step leaves the open project as it was.
+    private async void NewMapProject(object sender, RoutedEventArgs e)
+    {
+        if (IsAnyBusy || !ConfirmDiscard()) return;
+        try
+        {
+            var layout = EnsureLayout();
+            var support = LoadMapSupport(layout);
+            var choice = ShowNewMapDialog(layout, support);
+            if (choice is null) return;
+            var folder = PickFolder("Choose an empty folder for the new map");
+            if (folder is null) return;
+            var document = MapTemplates.CreateDocument(
+                choice.PackId, choice.Title, choice.BaseOperation, choice.Layout, support);
+            var replacement = MapProject.Create(folder, document, layout.InstallRoot);
+            await MapEditor.UseProjectAsync(replacement, isNew: true);
+        }
+        catch (Exception error) { VisibleSection.Section.ShowError(error); }
+    }
+
+    // Imports a loose map JSON file: read it, then create the project in an empty folder.
+    private async void ImportMapProject(object sender, RoutedEventArgs e)
+    {
+        if (IsAnyBusy || !ConfirmDiscard()) return;
+        if (PickFile("Choose a map project JSON file to import") is { } file)
+            await ImportMapAsync(_ => file, "Choose an empty folder for the imported map", false);
+    }
+
+    private async void NewMapDemo(object sender, RoutedEventArgs e)
+    {
+        if (IsAnyBusy || !ConfirmDiscard()) return;
+        await ImportMapAsync(layout => layout.MapDemoPath,
+            "Choose an empty folder for your copy of the demo map", true);
+    }
+
+    private async Task ImportMapAsync(
+        Func<ModStudioLayout, string> findFile, string pickerTitle, bool putOnGround)
+    {
+        try
+        {
+            var layout = EnsureLayout();
+            var imported = MapImport.Read(findFile(layout));
+            var folder = PickFolder(pickerTitle);
+            if (folder is null) return;
+            var replacement = MapProject.Create(folder, imported.Document, layout.InstallRoot);
+            await MapEditor.UseProjectAsync(
+                replacement, imported.Notes, isNew: putOnGround);
+        }
+        catch (Exception error) { VisibleSection.Section.ShowError(error); }
+    }
 
     private async void OpenProject(object sender, RoutedEventArgs e) =>
         await ReplaceProjectAsync("Open a project folder",
@@ -108,21 +198,21 @@ public partial class MainWindow : Window
             var replacement = readProject(folder, layout);
             await OpenInSectionAsync(replacement);
         }
-        catch (Exception error) { ShowErrorInVisibleSection(error); }
+        catch (Exception error) { VisibleSection.Section.ShowError(error); }
     }
 
     private ModStudioLayout EnsureLayout()
     {
-        var layout = MechEditor.Layout ?? CampaignEditor.Layout
-            ?? ModStudioLayout.Discover(AppContext.BaseDirectory);
-        MechEditor.Layout ??= layout;
-        CampaignEditor.Layout ??= layout;
+        var layout = sections.Select(place => place.Section.Layout).FirstOrDefault(
+            known => known is not null) ?? ModStudioLayout.Discover(AppContext.BaseDirectory);
+        foreach (var place in sections) place.Section.Layout ??= layout;
         return layout;
     }
 
     private Task OpenInSectionAsync(StudioProject replacement) => replacement switch
     {
         MechProject mech => MechEditor.UseProjectAsync(mech),
+        MapProject map => MapEditor.UseProjectAsync(map),
         CampaignProject campaign => CampaignEditor.UseProjectAsync(campaign),
         _ => throw new NotSupportedException(
             $"Opening {replacement.Kind.ToString().ToLowerInvariant()} projects is not "
@@ -173,19 +263,52 @@ public partial class MainWindow : Window
 
     private void SaveProject(object sender, RoutedEventArgs e) => SaveOpenProject();
 
+    // Ctrl+S / Ctrl+O run the same steps as the File menu.
+    private void SaveCommandCanExecute(object sender, CanExecuteRoutedEventArgs e)
+    {
+        e.CanExecute = !IsAnyBusy;
+        e.Handled = true;
+    }
+
+    private void SaveCommandExecuted(object sender, ExecutedRoutedEventArgs e) => SaveOpenProject();
+
+    private void OpenCommandCanExecute(object sender, CanExecuteRoutedEventArgs e)
+    {
+        e.CanExecute = !IsAnyBusy;
+        e.Handled = true;
+    }
+
+    private void OpenCommandExecuted(object sender, ExecutedRoutedEventArgs e) =>
+        OpenProject(sender, new RoutedEventArgs());
+
+    // Undo and Redo act on the map section's project and are disabled in every other section.
+    private void UndoCommandCanExecute(object sender, CanExecuteRoutedEventArgs e)
+    {
+        e.CanExecute = MapRailItem.IsChecked == true && MapEditor.CanUndo;
+        e.Handled = true;
+    }
+
+    private void UndoCommandExecuted(object sender, ExecutedRoutedEventArgs e) =>
+        MapEditor.UndoStep();
+
+    private void RedoCommandCanExecute(object sender, CanExecuteRoutedEventArgs e)
+    {
+        e.CanExecute = MapRailItem.IsChecked == true && MapEditor.CanRedo;
+        e.Handled = true;
+    }
+
+    private void RedoCommandExecuted(object sender, ExecutedRoutedEventArgs e) =>
+        MapEditor.RedoStep();
+
+    private void RefreshEditCommands() => CommandManager.InvalidateRequerySuggested();
+
     private bool SaveOpenProject()
     {
-        if (CampaignEditor.Project is not null)
+        foreach (var place in sections.Where(place => place.Section.OpenProject is not null))
         {
-            if (CampaignEditor.SaveProject()) return true;
-            // Switch back to the campaign section so its save or validation error is visible.
-            CampaignRailItem.IsChecked = true;
-            return false;
-        }
-        if (MechEditor.Project is not null)
-        {
-            if (MechEditor.SaveProject()) return true;
-            MechRailItem.IsChecked = true;
+            if (place.Section.SaveProject()) continue;
+            // Show the section whose message says why the save failed.
+            place.RailItem.IsChecked = true;
             return false;
         }
         return true;
@@ -193,19 +316,24 @@ public partial class MainWindow : Window
 
     private void SetBlender(object sender, RoutedEventArgs e) => MechEditor.SetBlender();
 
-    private void UpdateMenuAvailability() => ProjectMenu.IsEnabled = !IsAnyBusy;
-
-    private void OnMechProjectOpened(MechProject opened)
+    private async void SetMech3Ax(object sender, RoutedEventArgs e)
     {
-        if (CampaignEditor.Project is not null) CampaignEditor.CloseProject();
-        MechRailItem.IsChecked = true;
-        ShowProjectTitle(opened);
+        try { await MapEditor.SetMech3AxAsync(); }
+        catch (Exception error) { VisibleSection.Section.ShowError(error); }
     }
 
-    private void OnCampaignProjectOpened(CampaignProject opened)
+    private void UpdateMenuAvailability()
     {
-        if (MechEditor.Project is not null) MechEditor.CloseProject();
-        CampaignRailItem.IsChecked = true;
+        ProjectMenu.IsEnabled = !IsAnyBusy;
+        RefreshEditCommands();
+    }
+
+    // One project is open at a time, so the other sections let go of theirs.
+    private void ShowOpenedProject(SectionPlace openedIn, StudioProject opened)
+    {
+        foreach (var place in sections.Where(place => place != openedIn))
+            if (place.Section.OpenProject is not null) place.Section.CloseProject();
+        openedIn.RailItem.IsChecked = true;
         ShowProjectTitle(opened);
     }
 
@@ -215,16 +343,27 @@ public partial class MainWindow : Window
         Title = $"{name} — Core Critical Mod Studio";
     }
 
-    private void ShowErrorInVisibleSection(Exception error)
-    {
-        if (CampaignRailItem.IsChecked == true) CampaignEditor.ShowError(error);
-        else MechEditor.ShowError(error);
-    }
-
     private string? ShowFolderPicker(string title)
     {
         var picker = new OpenFolderDialog { Title = title };
         return picker.ShowDialog(this) == true ? picker.FolderName : null;
+    }
+
+    private string? ShowFilePicker(string title)
+    {
+        var picker = new OpenFileDialog
+        {
+            Title = title,
+            Filter = "Map project JSON|*.json|All files|*.*",
+            CheckFileExists = true
+        };
+        return picker.ShowDialog(this) == true ? picker.FileName : null;
+    }
+
+    private NewMapChoice? ShowNewMapDialogWindow(ModStudioLayout layout, MapSupport support)
+    {
+        var dialog = new NewMapWindow(support) { Owner = this };
+        return dialog.ShowDialog() == true ? dialog.Choice : null;
     }
 
     private MessageBoxResult ShowSaveQuestion() =>
@@ -246,21 +385,12 @@ public partial class MainWindow : Window
         if (IsAnyBusy)
         {
             e.Cancel = true;
-            const string waitMessage = "Wait for the current operation to finish before closing.";
-            if (CampaignEditor.IsBusy)
-            {
-                CampaignRailItem.IsChecked = true;
-                CampaignEditor.Status.Text = waitMessage;
-            }
-            else
-            {
-                MechRailItem.IsChecked = true;
-                MechEditor.Status.Text = waitMessage;
-            }
+            var busy = sections.First(place => place.Section.IsBusy);
+            busy.RailItem.IsChecked = true;
+            busy.Section.ShowStatus("Wait for the current operation to finish before closing.");
             return;
         }
         if (!ConfirmDiscard()) { e.Cancel = true; return; }
-        MechEditor.Shutdown();
-        CampaignEditor.Shutdown();
+        foreach (var place in sections) place.Section.Shutdown();
     }
 }

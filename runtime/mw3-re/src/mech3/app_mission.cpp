@@ -2065,10 +2065,10 @@ struct WiredMissionHooks : MissionHooks {
       if (it != read.end()) read.erase(it);
     }
     s_added.clear();
-    const std::string dir = mission_dir(e->launch().index);
     const std::vector<std::string> roots = read;
-    for (const std::string& r : roots) s_added.push_back(r + "/zbd/" + dir);
-    for (const std::string& r : roots) s_added.push_back(r + "/zbd");
+    // Ours (#1345): every map override wins before any base or common folder.
+    s_added = mission_texture_folders(roots, mission_dir(e->launch().index),
+                                    mission_base_dir(e->launch().index));
     for (const std::string& m : s_added) zutl::mount(m);
     zimg::texture_load() = zimg::TextureLoad{};
     zimg::texture_hooks() = zimg::TextureHooks{};
@@ -2293,11 +2293,12 @@ struct WiredMissionHooks : MissionHooks {
   }
   void world_params(const char* file, const char* block) override {
     const auto& l = e->launch();
-    const char* dir = mission_dir(l.index);
+    // Ours (#1345): a map made from c3 follows c3, as its lighting does.
+    const char* dir = mission_base_dir(l.index);
     const auto* render = e->platform_parts().render;
     const bool request_rain =
         render && render->enhanced_campaign_lighting() &&
-        l.type == 1 && l.index == 2 && l.number == 6 && dir && std::strcmp(dir, "c3") == 0;
+        l.type == 1 && l.number == 6 && dir && std::strcmp(dir, "c3") == 0;
     read_world_params(file, block, mission_node(*e, e->mission_camera()), l.type, l.number, request_rain);
   }
   void reader_open(const char* path, int32_t current) override { zrdr::open_archive(path, current != 0); }
@@ -2769,7 +2770,7 @@ bool GameEngine::admit_in_game_vmode(int32_t mode) {
       drawable_h == mission_admitted_drawable_h_)
     return true;
   const uint64_t generation = mission_generation_;
-  const platform::MissionIdentity identity = platform::make_mission_identity(
+  const platform::MissionIdentity identity = mission_renderer_identity(
       mission_identity_type_, mission_identity_index_, mission_identity_number_, true);
   platform::MissionAdmission admission = platform::MissionAdmission::kReady;
   if (auto* render = platform_parts().render) {
@@ -2804,7 +2805,7 @@ bool GameEngine::admit_actual_in_game_drawable(int32_t mode, uint32_t drawable_w
   uint32_t target_w = 0, target_h = 0;
   resolve_vmode_target_size(mode, &target_w, &target_h);
   const uint64_t generation = mission_generation_;
-  const platform::MissionIdentity identity = platform::make_mission_identity(
+  const platform::MissionIdentity identity = mission_renderer_identity(
       mission_identity_type_, mission_identity_index_, mission_identity_number_, true);
   platform::MissionAdmission admission = platform::MissionAdmission::kReady;
   if (auto* render = platform_parts().render) {
@@ -2963,7 +2964,7 @@ bool GameEngine::mission_retry_renderer_admission() {
   if (!mission_renderer_refused_) return true;
   if (!mission_world_loaded_ || missions().failed) return false;
   const uint64_t generation = mission_generation_;
-  const platform::MissionIdentity identity = platform::make_mission_identity(
+  const platform::MissionIdentity identity = mission_renderer_identity(
       mission_identity_type_, mission_identity_index_, mission_identity_number_, true);
   uint32_t target_w = 0, target_h = 0;
   uint32_t drawable_w = 0, drawable_h = 0;
@@ -3029,7 +3030,7 @@ void GameEngine::missions_start(uint32_t list) {
   }
   // Typed mission-change notification, fired even when the load failed (with
   // the empty identity) so renderers drop any stale mission state.
-  const platform::MissionIdentity identity = platform::make_mission_identity(
+  const platform::MissionIdentity identity = mission_renderer_identity(
       launch_.type, static_cast<int32_t>(launch_.index),
       static_cast<int32_t>(launch_.number), !m.failed);
   zvid::producer_mission_changed(identity);
@@ -3094,7 +3095,7 @@ void GameEngine::missions_start(uint32_t list) {
     // mission's name, c1m1 and so on.
     if (!m.xbc) {
       char map[32];
-      std::snprintf(map, sizeof map, "%sm%d", mission_dir(launch_.index), launch_.number);
+      std::snprintf(map, sizeof map, "%sm%d", mission_base_dir(launch_.index), launch_.number);
       ztwod::host().image_path("..\\data\\common\\images\\maps");
       briefing_pick_map(map);
     }
@@ -3225,6 +3226,12 @@ void GameEngine::missions_reset(uint32_t list) {
     char block[32] = {};
     missions().block_name(block);  // 0x00490600
     zsnd::load_set((std::string(dir) + block).c_str());  // "%s%s"
+    // Ours (#1345): load matching base sets after the map's optional sets.
+    if (mission_base_index(launch_.index) != static_cast<int32_t>(launch_.index)) {
+      const char* base = mission_base_dir(launch_.index);
+      zsnd::load_set(base);
+      zsnd::load_set((std::string(base) + block).c_str());
+    }
   }
   const int32_t type = launch_.type;
   const char* fmt = type == 2 ? "waynet_ia%d" : type == 3 ? "waynet_mp%d"  // 0x005e754c, 0x005e7540

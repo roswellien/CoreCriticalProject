@@ -1,0 +1,69 @@
+{
+  "schema": "mw3-map-support-v1",
+  "about": "What of a map project reaches the game. Mod Studio labels its editors from this file. Set a field to game in the same change that makes it work. An object count of null means that type has no limit of its own. object_limit is the most objects one map can place, or null.",
+  "states": {
+    "game": "Works in the game.",
+    "saved": "Saved in the project, not used in game yet."
+  },
+  "fields": {
+    "terrain.heights": { "state": "game" },
+    "objects.placement": { "state": "game" },
+    "objects.combat": { "state": "saved", "issue": 1019 },
+    "objects.objective": { "state": "saved", "issue": 1020 },
+    "spawn": { "state": "game" },
+    "nav": { "state": "game" },
+    "triggers": { "state": "saved", "issue": 1020 },
+    "objectives": { "state": "saved", "issue": 1020 },
+    "briefing": { "state": "saved", "issue": 1020 },
+    "drop_config.player": { "state": "saved", "issue": 1346 },
+    "drop_config.lance": { "state": "saved", "issue": 1346 },
+    "lighting.time_of_day": { "state": "saved", "issue": 1019 },
+    "lighting.sun": { "state": "saved", "issue": 1019 },
+    "lighting.sky": { "state": "saved", "issue": 1019 },
+    "lighting.haze": { "state": "saved", "issue": 1019 },
+    "lighting.fog": { "state": "saved", "issue": 1019 },
+    "lighting.rain": { "state": "saved", "issue": 1019 },
+    "lighting.weather": { "state": "saved", "issue": 1019 },
+    "textures": { "state": "game" }
+  },
+  "object_limit": 200,
+  "objects": {
+    "c1": {
+      "bunker": null,
+      "city_building": null,
+      "factory": null,
+      "repair_station": null,
+      "turret_srm": null,
+      "turret_streak": null,
+      "crate": null,
+      "barrels": null
+    },
+    "c2": {
+      "boat": null,
+      "cabin": null,
+      "crate": null,
+      "farm": null,
+      "turret_lbx": null,
+      "turret_small_laser": null,
+      "turret_srm": null
+    },
+    "c3": {
+      "turret_ams": null,
+      "turret_laser": null,
+      "turret_srm": null,
+      "turret_ultra": null
+    },
+    "c4": {
+      "hangar": null,
+      "turret_ams": null,
+      "turret_lrm": null,
+      "turret_ppc": null,
+      "turret_srm": null,
+      "turret_ultra": null
+    },
+    "c4b": {
+      "crate": null,
+      "turret_ultra": null
+    }
+  }
+}

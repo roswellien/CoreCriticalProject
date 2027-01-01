@@ -24,13 +24,14 @@ internal static class CampaignSectionChecks
         {
             Require(window.MechRailItem.IsChecked == true
                 && window.MechEditor.Visibility == Visibility.Visible
+                && window.MapEditor.Visibility == Visibility.Collapsed
                 && window.CampaignEditor.Visibility == Visibility.Collapsed,
                 "Studio did not start on the mech section.");
             Require(window.CampaignRailItem.IsEnabled && window.NewCampaignMenuItem.IsEnabled,
                 "Campaign rail or New project > Campaign menu item is disabled.");
-            Require(!window.MapRailItem.IsEnabled && !window.ContentRailItem.IsEnabled
-                && !window.NewMapMenuItem.IsEnabled && !window.NewContentMenuItem.IsEnabled,
-                "Map or Content became enabled unexpectedly.");
+            Require(window.MapRailItem.IsEnabled && window.NewMapMenuItem.IsEnabled
+                && !window.ContentRailItem.IsEnabled && !window.NewContentMenuItem.IsEnabled,
+                "Map should be available now; Content must stay disabled.");
 
             SelectRail(window.CampaignRailItem);
             Require(window.CampaignRailItem.IsChecked == true
@@ -716,15 +717,11 @@ internal static class CampaignSectionChecks
         CampaignProject.Create(campaignSecond, "camp_second", "Second Campaign");
         var mechFolder = ViewerChecks.CreateProject(root, "mech-switch", withSources: false, null);
 
-        var mapFolder = Folder(root, "unusable-map");
-        File.WriteAllText(Path.Combine(mapFolder, "project.json"),
-            """{"format":"MW3_MAP_PACK_V1"}""");
         var contentFolder = Folder(root, "unusable-content");
         File.WriteAllText(Path.Combine(contentFolder, "studio.json"),
             """{"type":"content"}""");
         var damagedCampaign = Folder(root, "damaged-campaign");
         File.WriteAllText(Path.Combine(damagedCampaign, "campaign.json"), "{");
-
         var window = new MainWindow();
         var campaign = window.CampaignEditor;
         var mech = window.MechEditor;
@@ -752,8 +749,9 @@ internal static class CampaignSectionChecks
                     $"{situation} lost the open campaign or its edits.");
             }
 
-            // Failed opens keep the open campaign and its edits.
-            foreach (var badFolder in new[] { mapFolder, contentFolder, damagedCampaign })
+            // Failed opens keep the open campaign and its edits. (A map project opens now, in
+            // the map section, so it is not a failed open any more.)
+            foreach (var badFolder in new[] { contentFolder, damagedCampaign })
             {
                 window.PickFolder = _ => badFolder;
                 campaign.Status.Text = "";

@@ -1,0 +1,147 @@
+using System.IO;
+using System.Text.Json.Nodes;
+
+namespace CoreCriticalModStudio.Core;
+
+/// <summary>The folders every map command that reads the game needs.</summary>
+public sealed record MapToolFolders(string GameRoot, string Mech3Ax, string Cache);
+
+public sealed record MapPreviewFiles(
+    string Base, string TerrainFile, string ObjectsFile, string TextureFolder,
+    IReadOnlyList<string> MissingTextures, string ReconFolder);
+
+/// <summary>Something that stops an export. A skippable one can be left out instead.</summary>
+public sealed record MapProblem(
+    string Code, string Message, string Field, string? ObjectId, bool Skippable);
+
+/// <summary>A part of the project that is saved but that the game doesn't use yet.</summary>
+public sealed record MapUnusedField(string Field, int? Issue);
+
+public sealed record MapPackMission(string World, int Number);
+
+public sealed record MapCheckResult(
+    string PackId, string Title, string Version, IReadOnlyList<MapPackMission> Missions,
+    bool HasInstantAction, IReadOnlyList<MapProblem> Problems,
+    IReadOnlyList<MapUnusedField> NotInGame);
+
+public sealed record MapBuildResult(
+    string Archive, string Sha256, string PackId, string Title, string Version,
+    IReadOnlyList<MapPackMission> Missions, bool HasInstantAction,
+    IReadOnlyList<MapProblem> LeftOut, IReadOnlyList<MapUnusedField> NotInGame);
+
+/// <summary>Runs the map bridge commands and checks every reply field.</summary>
+public sealed class MapBridge
+{
+    // The first preparation converts the game's files. Later ones only check their hashes.
+    public static readonly TimeSpan PrepareTimeout = TimeSpan.FromMinutes(20);
+
+    private readonly string bridgePath;
+    private readonly BridgeClient client;
+
+    public MapBridge(ModStudioLayout layout)
+    {
+        ArgumentNullException.ThrowIfNull(layout);
+        bridgePath = layout.BridgePath;
+        client = new BridgeClient(layout);
+    }
+
+    // Lets checks answer commands without Python or the game.
+    public MapBridge(string bridgePath,
+        Func<IReadOnlyList<string>, TimeSpan, CancellationToken, Task<JsonObject>> run)
+    {
+        this.bridgePath = bridgePath;
+        client = new BridgeClient(bridgePath, run);
+    }
+
+    /// <summary>Prepares everything the map view shows, and an export of this base reads.</summary>
+    public async Task<MapPreviewFiles> PreparePreviewAsync(string baseOperation,
+        MapToolFolders folders, IProgress<string>? progress = null,
+        CancellationToken cancellation = default)
+    {
+        progress?.Report("Preparing game data. The first time takes a few minutes…");
+        var prepared = await SendAsync("map-prepare", ["--base", baseOperation], folders,
+            PrepareTimeout, cancellation);
+        RequireBase(prepared, baseOperation);
+        var recon = prepared.Object("caches").PathInside(baseOperation + "_recon", folders.Cache);
+
+        progress?.Report("Reading the ground, objects and textures…");
+        var extracted = await SendAsync("map-extract-assets", ["--base", baseOperation], folders,
+            PrepareTimeout, cancellation);
+        RequireBase(extracted, baseOperation);
+        return new MapPreviewFiles(baseOperation,
+            extracted.PathInside("terrain", folders.Cache),
+            extracted.PathInside("objects", folders.Cache),
+            extracted.PathInside("textures", folders.Cache),
+            extracted.Texts("missing_textures"), recon);
+    }
+
+    public async Task<MapCheckResult> CheckProjectAsync(
+        string project, CancellationToken cancellation = default)
+    {
+        var reply = await SendAsync("map-check-project",
+            ["--project", Path.GetFullPath(project)], folders: null,
+            BridgeClient.CheckTimeout, cancellation);
+        return new MapCheckResult(reply.Text("pack_id", allowEmpty: true),
+            reply.Text("title", allowEmpty: true), reply.Text("version", allowEmpty: true),
+            ReadMissions(reply), reply.Flag("instant_action"), ReadProblems(reply, "problems"),
+            ReadUnusedFields(reply));
+    }
+
+    /// <summary>Exports a saved project as an archive inside an existing folder.</summary>
+    public async Task<MapBuildResult> BuildPackAsync(string project, string outputFolder,
+        MapToolFolders folders, bool skipUnsupported, CancellationToken cancellation = default)
+    {
+        var output = Path.GetFullPath(outputFolder);
+        var arguments = new List<string>
+        {
+            "--project", Path.GetFullPath(project), "--output", output
+        };
+        if (skipUnsupported) arguments.Add("--skip-unsupported");
+        var reply = await SendAsync("map-build-pack", arguments, folders,
+            BridgeClient.BuildTimeout, cancellation);
+        var archive = reply.PathInside("archive", output);
+        if (!Path.GetExtension(archive).Equals(".mw3pack", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("The map-build-pack reply names a file that is no pack.");
+        return new MapBuildResult(archive, reply.Text("sha256"), reply.Text("pack_id"),
+            reply.Text("title"), reply.Text("version"), ReadMissions(reply),
+            reply.Flag("instant_action"), ReadProblems(reply, "left_out"),
+            ReadUnusedFields(reply));
+    }
+
+    private async Task<BridgeReply> SendAsync(string command, IReadOnlyList<string> options,
+        MapToolFolders? folders, TimeSpan timeout, CancellationToken cancellation)
+    {
+        var arguments = new List<string> { "-I", "-B", bridgePath, command };
+        arguments.AddRange(options);
+        if (folders is not null)
+        {
+            arguments.AddRange(
+            [
+                "--game-root", Path.GetFullPath(folders.GameRoot),
+                "--mech3ax-dir", Path.GetFullPath(folders.Mech3Ax),
+                "--cache-dir", Path.GetFullPath(folders.Cache)
+            ]);
+        }
+        return new BridgeReply(
+            await client.SendPackAsync(arguments, timeout, cancellation), command);
+    }
+
+    private static void RequireBase(BridgeReply reply, string expected)
+    {
+        if (reply.Text("base") != expected)
+            throw new InvalidDataException("The bridge prepared another base operation.");
+    }
+
+    private static List<MapPackMission> ReadMissions(BridgeReply reply) =>
+        reply.Items("missions").Select(mission =>
+            new MapPackMission(mission.Text("world"), mission.WholeNumber("number"))).ToList();
+
+    private static List<MapProblem> ReadProblems(BridgeReply reply, string field) =>
+        reply.Items(field).Select(problem => new MapProblem(problem.Text("code"),
+            problem.Text("message"), problem.Text("field"), problem.OptionalText("asset_id"),
+            problem.Flag("skippable"))).ToList();
+
+    private static List<MapUnusedField> ReadUnusedFields(BridgeReply reply) =>
+        reply.Items("not_in_game").Select(entry =>
+            new MapUnusedField(entry.Text("field"), entry.OptionalWholeNumber("issue"))).ToList();
+}
