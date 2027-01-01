@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Media.Media3D;
 using CoreCriticalModStudio.Core;
 using CoreCriticalModStudio.Sections;
@@ -47,6 +48,16 @@ internal static class MapViewChecks
     internal static MapData SlopeData(string folder) =>
         MapData.Read(WritePreview(folder, SlopeDocument()));
 
+    private static void WritePng(string path)
+    {
+        var pixels = BitmapSource.Create(
+            2, 2, 96, 96, PixelFormats.Bgr24, null, new byte[16], stride: 8);
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(pixels));
+        using var stream = File.Create(path);
+        encoder.Save(stream);
+    }
+
     private static MapPreviewFiles WritePreview(string folder, JsonObject terrain)
     {
         Directory.CreateDirectory(Path.Combine(folder, "textures"));
@@ -54,8 +65,8 @@ internal static class MapViewChecks
         File.WriteAllText(Path.Combine(folder, "terrain.json"), terrain.ToJsonString());
         File.WriteAllText(Path.Combine(folder, "objects.json"),
             """{"bunker": {"vertices": [[0,0,0],[4,0,0],[0,3,0]], "faces": [[0,1,2]]}}""");
-        File.WriteAllText(Path.Combine(folder, "textures", "grass.png"), "picture");
-        File.WriteAllText(Path.Combine(folder, "recon", "recon.png"), "picture");
+        WritePng(Path.Combine(folder, "textures", "grass.png"));
+        WritePng(Path.Combine(folder, "recon", "recon.png"));
         File.WriteAllText(Path.Combine(folder, "recon", "calibration.json"),
             """{"name": "c1", "bitmap": "map.bmp", "mpp": -4, "offset": [10, 0, 20]}""");
         return new MapPreviewFiles("c1", Path.Combine(folder, "terrain.json"),
@@ -196,7 +207,7 @@ internal static class MapViewChecks
             var target = pose.Position + pose.Look;
             Require(pose.Position.Y > 0 && Near(target.X, -1408, 1) && Near(target.Y, 0, 1)
                 && Near(target.Z, 0, 1), $"The {mode} view doesn't look at the map's middle.");
-            var aimed = MapCamera.Aim(pose, new Point3D(5, 6, 7), 60);
+            var aimed = MapCamera.Aim(pose, new Point3D(5, 6, 7), 60, mode);
             var aimedAt = aimed.Position + aimed.Look;
             Require(Near(aimedAt.X, 5) && Near(aimedAt.Y, 6) && Near(aimedAt.Z, 7)
                 && aimed.Width == 60 && Near(Vector3D.AngleBetween(aimed.Look, pose.Look), 0, 0.1),
@@ -204,6 +215,14 @@ internal static class MapViewChecks
         }
 
         foreach (var mode in Enum.GetValues<MapViewMode>()) CheckPointer(mode, area);
+        foreach (var mode in Enum.GetValues<MapViewMode>())
+        {
+            var narrowest = MapCamera.Fit(mode, area, 0, 0.2, true);
+            Require(narrowest.Look.Length + 4000 < 30000,
+                $"The {mode} view of a narrow window is further away than it can draw.");
+        }
+        Require(MapCamera.Aim(wide, new Point3D(0, 0, 0), 60, MapViewMode.Top).Position.Y > 2000,
+            "Looking at an object from the top puts hills behind the camera.");
 
         // As the game's MissionMap::point: pixel = -(place - offset) / metres per pixel.
         var eastAtMinusX = MapCamera.ReconCorners(new MapRecon("", 2, 100, 50), 10, 20, 3);
@@ -261,8 +280,9 @@ internal static class MapViewChecks
         studio["map_view"]!["width"] = -1;
         Require(MapViewState.Parse(studio).Camera is null,
             "A view without a usable width kept its camera.");
+        studio["map_view"]!["width"] = 750;
         studio["map_view"]!["mode"] = "sideways";
-        Require(MapViewState.Parse(studio).Mode == MapViewMode.Top
+        Require(MapViewState.Parse(studio) is { Mode: MapViewMode.Top, Camera: null }
             && MapViewState.Parse(null).Camera is null
             && MapViewState.Parse(new JsonObject { ["map_view"] = 3 }).Mode == MapViewMode.Top,
             "A damaged view doesn't open as the fitted top view.");
@@ -299,10 +319,12 @@ internal static class MapViewChecks
             {
                 "map-prepare" => new JsonObject
                 {
+                    ["ok"] = true,
                     ["base"] = "c1", ["caches"] = new JsonObject { ["c1_recon"] = files.ReconFolder }
                 },
                 "map-extract-assets" => new JsonObject
                 {
+                    ["ok"] = true,
                     ["base"] = "c1", ["terrain"] = files.TerrainFile,
                     ["objects"] = files.ObjectsFile, ["textures"] = files.TextureFolder,
                     ["missing_textures"] = new JsonArray("sand")
@@ -319,7 +341,7 @@ internal static class MapViewChecks
             "A map command was sent without the game folder or the isolated Python flags.");
 
         reply = JsonNode.Parse("""
-            {"pack_id": "ridge", "title": "Ridge", "version": "1.0.0", "world": "ridge",
+            {"ok": true, "pack_id": "ridge", "title": "Ridge", "version": "1.0.0", "world": "ridge",
              "missions": [{"world": "ridge", "number": 1}], "instant_action": true,
              "problems": [{"code": "bad_object", "message": "Too far", "field": "objects.placement",
                            "asset_id": "bunker_1", "skippable": true}],
@@ -331,6 +353,11 @@ internal static class MapViewChecks
             && check.NotInGame[0].Issue == 1020 && check.NotInGame[1].Issue is null,
             "A check reply was read wrongly.");
         Require(!sent[^1].Contains("--game-root"), "Checking a project asked for the game.");
+
+        // A project without an ID is an answer with problems, not a broken answer.
+        reply["pack_id"] = reply["missions"]![0]!["world"] = "";
+        Require((await bridge.CheckProjectAsync(root)).Problems.Count == 1,
+            "A project without an ID can't be checked.");
 
         reply["problems"]![0]!.AsObject().Remove("skippable");
         await ExpectAsync(() => bridge.CheckProjectAsync(root), "skippable");
@@ -392,6 +419,14 @@ internal static class MapViewChecks
         panel.SetMode(MapViewMode.Top);
         panel.SetMode(MapViewMode.Free);
         Require(panel.PictureSwitch.IsChecked == true, "A view forgot its mission map choice.");
+
+        // The picture's file can be gone when another view needs it.
+        File.Delete(data.Recon.ImageFile);
+        panel.SetMode(MapViewMode.Top);
+        Require(panel.Data == data && panel.Message.Text.Contains("picture")
+            && panel.MessagePanel.Visibility == Visibility.Visible,
+            "A missing picture stops the view or isn't mentioned.");
+        WritePng(data.Recon.ImageFile);
 
         panel.LoadGround = (_, _, _) => throw new InvalidDataException("No game folder.");
         await panel.ShowBaseAsync(c2);

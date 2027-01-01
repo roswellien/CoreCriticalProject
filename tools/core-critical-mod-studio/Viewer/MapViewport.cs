@@ -96,6 +96,9 @@ public sealed class MapViewport : ContentControl, IDisposable
     public MapGround? Ground => terrain;
     public bool HasFailed => renderingFailed;
 
+    /// <summary>Why the mission map picture can't be shown although it is on, or null.</summary>
+    public string? PictureProblem { get; private set; }
+
     /// <summary>
     /// Whether this view shows the mission map picture. The top view and the other two remember
     /// their own choice, because the picture hides the shape of the ground.
@@ -159,6 +162,7 @@ public sealed class MapViewport : ContentControl, IDisposable
     /// <summary>Shows another base operation, or the plain grid when there is no data.</summary>
     public void ShowMap(MapData? shown)
     {
+        if (disposed) return;
         data = shown;
         terrain = shown is null ? null : new MapGround(shown.Terrain.Mesh);
         shapes.Clear();
@@ -257,7 +261,7 @@ public sealed class MapViewport : ContentControl, IDisposable
 
     public void SetMode(MapViewMode next)
     {
-        if (next == mode) return;
+        if (disposed || next == mode) return;
         RememberPose();
         mode = next;
         PlacePicture();
@@ -267,13 +271,14 @@ public sealed class MapViewport : ContentControl, IDisposable
     public void FitMap() => ShowPose(FittedPose());
 
     public void LookAt(Vector3 target, double size) => ShowPose(MapCamera.Aim(
-        CurrentOrFittedPose(), new Point3D(target.X, target.Y, target.Z), size));
+        CurrentOrFittedPose(), new Point3D(target.X, target.Y, target.Z), size, mode));
 
     /// <summary>The camera to save with the project.</summary>
     public MapCameraPose CurrentPose => CurrentOrFittedPose();
 
     public void Restore(MapViewMode savedMode, MapCameraPose pose)
     {
+        if (disposed) return;
         mode = savedMode;
         lastPoses[savedMode] = pose;
         PlacePicture();
@@ -310,6 +315,12 @@ public sealed class MapViewport : ContentControl, IDisposable
         PointerReleased = null;
         RenderingFailed = null;
         ReleaseGraphics();
+        foreach (var group in new[] { ground, picture, objects, overlay }) group.Children.Clear();
+        groundParts.Clear();
+        shapes.Clear();
+        data = null;
+        terrain = null;
+        items = [];
     }
 
     private MapPointer PointerAt(Point position)
@@ -470,12 +481,24 @@ public sealed class MapViewport : ContentControl, IDisposable
         return normals;
     }
 
+    // The picture is read again for each view, and its file can be gone or damaged by then.
     private void PlacePicture()
     {
         picture.Children.Clear();
+        PictureProblem = null;
         if (disposed || renderingFailed || data is null || !ShowPicture) return;
+        try { AddPicture(data.Recon); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException
+            or NotSupportedException or FileFormatException or ArgumentException)
+        {
+            PictureProblem = "The mission map picture can't be shown: " + error.Message;
+        }
+    }
+
+    private void AddPicture(MapRecon recon)
+    {
         var image = new BitmapImage();
-        using (var stream = File.OpenRead(data.Recon.ImageFile))
+        using (var stream = File.OpenRead(recon.ImageFile))
         {
             image.BeginInit();
             image.CacheOption = BitmapCacheOption.OnLoad;
@@ -486,7 +509,7 @@ public sealed class MapViewport : ContentControl, IDisposable
         double height = mode == MapViewMode.Top
             ? terrain!.Vertices.Max(vertex => vertex.Y) + 10 : 0;
         var corners = MapCamera.ReconCorners(
-            data.Recon, image.PixelWidth, image.PixelHeight, height);
+            recon, image.PixelWidth, image.PixelHeight, height);
         picture.Children.Add(new MeshGeometryModel3D
         {
             Geometry = new MeshGeometry3D
@@ -502,7 +525,7 @@ public sealed class MapViewport : ContentControl, IDisposable
             {
                 DiffuseColor = new Color4(1, 1, 1, 0.88f), EnableUnLit = true,
                 DiffuseMap = new TextureModel(
-                    new MemoryStream(File.ReadAllBytes(data.Recon.ImageFile)), true)
+                    new MemoryStream(File.ReadAllBytes(recon.ImageFile)), true)
             },
             IsTransparent = true, CullMode = SharpDX.Direct3D11.CullMode.None
         });
@@ -611,7 +634,7 @@ public sealed class MapViewport : ContentControl, IDisposable
         ReleaseGraphics();
         Content = new TextBlock
         {
-            Text = "The 3D view is unavailable. Objects can still be edited from the list.",
+            Text = "The 3D view is unavailable. The rest of the Map section still works.",
             Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(20)
         };
         RenderingFailed?.Invoke(error);
