@@ -5,6 +5,12 @@ using MW3RemasterLauncherTests;
 
 System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
 
+if (args is ["--p10-transaction-child", var transactionRoot, var transactionScenario, var transactionStop])
+{
+    Environment.ExitCode = await LocalStudioDevelopmentChecks.RunTransactionChild(transactionRoot, transactionScenario, transactionStop);
+    return;
+}
+
 if (args.Length is 5 or 7 or 9 && args[0] == "--native-session-fixture")
 {
     Environment.ExitCode = await NativeSessionChecks.RunFixture(args);

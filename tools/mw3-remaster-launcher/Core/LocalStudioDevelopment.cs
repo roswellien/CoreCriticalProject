@@ -208,6 +208,7 @@ public static class LocalStudioDevelopment
         var final = ReceiptPath(modsRoot, packId);
         File.Move(pending, final, overwrite: true);
         PackStorage.EnsureNoLinks(final);
+        PackStorage.TransactionBoundary("receipt-committed");
     }
 
     public static void DiscardPending(string modsRoot, string pendingName)
@@ -222,8 +223,11 @@ public static class LocalStudioDevelopment
     /// Retains the active receipt beside the rollback copy while rollback remains possible. A
     /// release has no receipt, so its rollback slot is emptied instead of keeping an older one.
     /// </summary>
-    public static void CopyReceiptForRollback(string modsRoot, string packId) =>
+    public static void CopyReceiptForRollback(string modsRoot, string packId)
+    {
         CopyOrDelete(ReceiptPath(modsRoot, packId), RollbackReceiptPath(modsRoot, packId));
+        PackStorage.TransactionBoundary("receipt-rollback-copied");
+    }
 
     /// <summary>Puts back the receipt saved by CopyReceiptForRollback after a failed replacement.</summary>
     public static void RestoreReceiptAfterFailedReplace(string modsRoot, string packId) =>
@@ -252,7 +256,13 @@ public static class LocalStudioDevelopment
         if (receipt.InstalledManifestSha256 != Sha256File(manifest)) return;
         var active = ReceiptPath(modsRoot, packId);
         PackStorage.EnsureNoLinks(active);
-        File.Copy(saved, active, overwrite: true);
+        StudioDevelopmentReceipt? stranded;
+        try { stranded = Read(modsRoot, packId); }
+        catch (InvalidDataException) { stranded = null; }
+        if (stranded is not null && stranded.InstalledManifestSha256 != receipt.InstalledManifestSha256
+            && Directory.GetDirectories(modsRoot, ".staging-*").Any(stage => ReceiptMatches(stranded, stage)))
+            WritePending(modsRoot, stranded);
+        CommitPending(modsRoot, packId, WritePending(modsRoot, receipt));
     }
 
     /// <summary>
@@ -266,9 +276,36 @@ public static class LocalStudioDevelopment
         PackStorage.EnsureNoLinks(active);
         PackStorage.EnsureNoLinks(saved);
         var held = Path.Combine(Folder(modsRoot), PendingPrefix + Guid.NewGuid().ToString("N") + ".json");
-        if (File.Exists(active)) File.Move(active, held);
-        if (File.Exists(saved)) File.Move(saved, active);
-        if (File.Exists(held)) File.Move(held, saved);
+        bool activeHeld = false;
+        bool savedActivated = false;
+        try
+        {
+            if (File.Exists(active))
+            {
+                File.Move(active, held);
+                activeHeld = true;
+                PackStorage.TransactionBoundary("receipt-active-held");
+            }
+            if (File.Exists(saved))
+            {
+                File.Move(saved, active);
+                savedActivated = true;
+                PackStorage.TransactionBoundary("receipt-rollback-activated");
+            }
+            if (activeHeld)
+            {
+                File.Move(held, saved);
+                activeHeld = false;
+                PackStorage.TransactionBoundary("receipt-held-retained");
+            }
+        }
+        catch
+        {
+            // The caller cannot undo a swap that only partly completed.
+            if (savedActivated && File.Exists(active)) File.Move(active, saved);
+            if (activeHeld && File.Exists(held)) File.Move(held, active);
+            throw;
+        }
     }
 
     /// <summary>Removes only the active receipt, keeping a rollback copy for a later rollback.</summary>
@@ -276,7 +313,11 @@ public static class LocalStudioDevelopment
     {
         var path = ReceiptPath(modsRoot, packId);
         PackStorage.EnsureNoLinks(path);
-        if (File.Exists(path)) File.Delete(path);
+        if (File.Exists(path))
+        {
+            File.Delete(path);
+            PackStorage.TransactionBoundary("receipt-active-deleted");
+        }
     }
 
     /// <summary>Removes the active and rollback receipts, e.g. for a release replacement or uninstall.</summary>
@@ -285,7 +326,12 @@ public static class LocalStudioDevelopment
         foreach (var path in new[] { ReceiptPath(modsRoot, packId), RollbackReceiptPath(modsRoot, packId) })
         {
             PackStorage.EnsureNoLinks(path);
-            if (File.Exists(path)) File.Delete(path);
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+                PackStorage.TransactionBoundary(path == ReceiptPath(modsRoot, packId)
+                    ? "receipt-active-revoked" : "receipt-rollback-revoked");
+            }
         }
     }
 
@@ -515,5 +561,375 @@ public static class LocalStudioDevelopment
             // An unreadable ordinary optional pack is skipped by the legacy selectors.
         }
         catch (UnauthorizedAccessException) { }
+    }
+
+    // Only receipt-bearing transactions need a journal. Ordinary packs retain their existing path.
+    internal sealed class Transaction
+    {
+        private const string JournalName = ".transaction.json";
+        public Transaction() { }
+        public int Version { get; set; } = 1;
+        public string Operation { get; set; } = "";
+        public string PackId { get; set; } = "";
+        public string StageName { get; set; } = "";
+        public string? OldManifest { get; set; }
+        public string? IncomingManifest { get; set; }
+        public byte[]? ActiveReceipt { get; set; }
+        public byte[]? RollbackReceipt { get; set; }
+        public byte[]? IncomingReceipt { get; set; }
+        public bool Committed { get; set; }
+        public bool RemovingIncoming { get; set; }
+        public bool RemovingStage { get; set; }
+
+        internal static Transaction? Begin(string root, string operation, string id,
+            string? stage = null, StudioDevelopmentReceipt? incoming = null)
+        {
+            if (File.Exists(Path.Combine(Folder(root), JournalName)))
+                throw new InvalidOperationException("A development pack transaction needs recovery. Refresh the pack library first.");
+            if (incoming is null && !File.Exists(ReceiptPath(root, id))
+                && !File.Exists(RollbackReceiptPath(root, id))) return null;
+            var transaction = new Transaction
+            {
+                Operation = operation, PackId = PackStorage.ValidateId(id),
+                StageName = stage is null ? "" : Path.GetFileName(stage),
+                ActiveReceipt = Snapshot(ReceiptPath(root, id)),
+                RollbackReceipt = Snapshot(RollbackReceiptPath(root, id)),
+                IncomingReceipt = incoming?.ToBytes(),
+                OldManifest = ManifestHash(Path.Combine(root, id)),
+                IncomingManifest = operation == "rollback"
+                    ? ManifestHash(Path.Combine(root, ".rollback-" + id))
+                    : stage is null ? null : ManifestHash(stage)
+            };
+            transaction.Validate();
+            transaction.Save(root, "journal-begin");
+            return transaction;
+        }
+
+        private static byte[]? Snapshot(string path)
+        {
+            PackStorage.EnsureNoLinks(path);
+            if (!File.Exists(path)) return null;
+            if (new FileInfo(path).Length > StudioDevelopmentReceipt.MaxBytes)
+                throw new InvalidDataException("The transaction receipt is too large.");
+            var bytes = File.ReadAllBytes(path);
+            StudioDevelopmentReceipt.ParseStrict(bytes);
+            return bytes;
+        }
+
+        private static string? ManifestHash(string directory)
+        {
+            var manifest = Path.Combine(directory, PackCheck.ManifestName);
+            return File.Exists(manifest) ? Sha256File(manifest) : null;
+        }
+
+        private void Save(string root, string boundary)
+        {
+            var folder = Folder(root);
+            PackStorage.EnsureNoLinks(folder);
+            Directory.CreateDirectory(folder);
+            var journal = Path.Combine(folder, JournalName);
+            var pending = journal + ".new";
+            PackStorage.EnsureNoLinks(journal);
+            PackStorage.EnsureNoLinks(pending);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(this);
+            using (var file = new FileStream(pending, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                file.Write(bytes);
+                file.Flush(flushToDisk: true);
+            }
+            File.Move(pending, journal, overwrite: true);
+            PackStorage.TransactionBoundary(boundary);
+        }
+
+        internal void Commit(string root)
+        {
+            Committed = true;
+            Save(root, "journal-commit");
+        }
+
+        internal static void Complete(string root, Transaction? transaction)
+        {
+            if (transaction is null) return;
+            var journal = Path.Combine(Folder(root), JournalName);
+            PackStorage.EnsureNoLinks(journal);
+            File.Delete(journal);
+            PackStorage.TransactionBoundary("journal-cleared");
+        }
+
+        internal void Abort(string root)
+        {
+            Committed = false;
+            Save(root, "journal-abort");
+            Restore(root);
+            Complete(root, this);
+        }
+
+        internal static void Recover(string root)
+        {
+            var journal = Path.Combine(Folder(root), JournalName);
+            PackStorage.EnsureNoLinks(journal);
+            if (!File.Exists(journal)) return;
+            if (new FileInfo(journal).Length > 4 * StudioDevelopmentReceipt.MaxBytes)
+                throw new InvalidDataException("The development transaction journal is too large.");
+            Transaction transaction;
+            try
+            {
+                using var document = JsonDocument.Parse(File.ReadAllBytes(journal));
+                PackStorage.ValidateUniqueProperties(document.RootElement);
+                var fields = new[] { "Version", "Operation", "PackId", "StageName", "OldManifest", "IncomingManifest",
+                    "ActiveReceipt", "RollbackReceipt", "IncomingReceipt", "Committed", "RemovingIncoming", "RemovingStage" };
+                if (document.RootElement.ValueKind != JsonValueKind.Object
+                    || document.RootElement.EnumerateObject().Count() != fields.Length
+                    || document.RootElement.EnumerateObject().Any(property => !fields.Contains(property.Name)))
+                    throw new InvalidDataException("The development transaction journal has an invalid field set.");
+                transaction = JsonSerializer.Deserialize<Transaction>(document.RootElement.GetRawText())
+                    ?? throw new InvalidDataException("The development transaction journal is empty.");
+            }
+            catch (JsonException error)
+            {
+                throw new InvalidDataException("The development transaction journal is invalid.", error);
+            }
+            transaction.Validate();
+            transaction.Restore(root);
+            Complete(root, transaction);
+        }
+
+        private void Validate()
+        {
+            if (PackId is null || Operation is null || StageName is null)
+                throw new InvalidDataException("The development transaction journal has a missing identity.");
+            PackStorage.ValidateId(PackId);
+            if (Version != 1 || Operation is not ("install" or "rollback" or "uninstall")
+                || (Operation == "uninstall" ? StageName != ""
+                    : !Regex.IsMatch(StageName, @"\A\.staging-[0-9a-f]{32}\z")))
+                throw new InvalidDataException("The development transaction journal has an invalid operation or path.");
+            foreach (var hash in new[] { OldManifest, IncomingManifest })
+                if (hash is not null && !Regex.IsMatch(hash, @"\A[0-9a-f]{64}\z"))
+                    throw new InvalidDataException("The development transaction journal has an invalid digest.");
+            if (Operation != "uninstall" && IncomingManifest is null || Operation == "rollback" && OldManifest is null)
+                throw new InvalidDataException("The development transaction journal is missing its payload identities.");
+            foreach (var bytes in new[] { ActiveReceipt, RollbackReceipt, IncomingReceipt })
+                if (bytes is not null && StudioDevelopmentReceipt.ParseStrict(bytes).PackId != PackId)
+                    throw new InvalidDataException("The development transaction journal has a foreign receipt.");
+        }
+
+        private static bool HasManifest(string directory, string? expected) =>
+            expected is not null && Directory.Exists(directory) && ManifestHash(directory) == expected;
+
+        private static void DeleteTree(string path)
+        {
+            if (Directory.Exists(path)) PackStorage.DeleteOwnedTree(path);
+        }
+
+        private void RemoveIncoming(string root, string target)
+        {
+            if (!RemovingIncoming && !HasManifest(target, IncomingManifest))
+                throw new InvalidDataException("The interrupted install contains an unknown payload.");
+            RemovingIncoming = true;
+            Save(root, "journal-removing-incoming");
+            DeleteTree(target);
+        }
+
+        private static void RestoreReceipt(string path, byte[]? bytes)
+        {
+            PackStorage.EnsureNoLinks(path);
+            if (bytes is null)
+            {
+                File.Delete(path);
+                return;
+            }
+            var pending = path + ".restore";
+            PackStorage.EnsureNoLinks(pending);
+            File.WriteAllBytes(pending, bytes);
+            File.Move(pending, path, overwrite: true);
+        }
+
+        private static byte[]? MatchingReceipt(string directory, params byte[]?[] candidates)
+        {
+            foreach (var bytes in candidates)
+                if (bytes is not null && ReceiptMatches(StudioDevelopmentReceipt.ParseStrict(bytes), directory))
+                    return bytes;
+            return null;
+        }
+
+        private void Restore(string root)
+        {
+            var target = PackStorage.Resolve(root, PackId);
+            var previous = PackStorage.Resolve(root, ".rollback-" + PackId);
+            var stage = StageName.Length == 0 ? "" : PackStorage.Resolve(root, StageName);
+            PackStorage.EnsureNoLinks(target);
+            PackStorage.EnsureNoLinks(previous);
+            if (stage.Length != 0) PackStorage.EnsureNoLinks(stage);
+            if (Operation == "uninstall")
+            {
+                // The intent remains durable until every old authorization and payload is gone.
+                DeleteAll(root, PackId);
+                DeleteTree(previous);
+                DeleteTree(target);
+                return;
+            }
+            if (Operation == "rollback")
+            {
+                if (Committed)
+                {
+                    if (!HasManifest(target, IncomingManifest))
+                        throw new InvalidDataException("The committed rollback payload is missing or changed.");
+                    if (Directory.Exists(stage))
+                    {
+                        if (!HasManifest(stage, OldManifest) || Directory.Exists(previous))
+                            throw new InvalidDataException("The rollback retention state is inconsistent.");
+                        Directory.Move(stage, previous);
+                    }
+                    if (!HasManifest(previous, OldManifest))
+                        throw new InvalidDataException("The retained rollback payload is missing or changed.");
+                    RestoreReceipt(ReceiptPath(root, PackId), RollbackReceipt);
+                    RestoreReceipt(RollbackReceiptPath(root, PackId), ActiveReceipt);
+                }
+                else
+                {
+                    if (!HasManifest(target, OldManifest))
+                    {
+                        if (!HasManifest(stage, OldManifest))
+                            throw new InvalidDataException("The previous working rollback payload is missing.");
+                        if (Directory.Exists(target))
+                        {
+                            if (!HasManifest(target, IncomingManifest) || Directory.Exists(previous))
+                                throw new InvalidDataException("The interrupted rollback payload is inconsistent.");
+                            Directory.Move(target, previous);
+                        }
+                        Directory.Move(stage, target);
+                    }
+                    RestoreReceipt(ReceiptPath(root, PackId), ActiveReceipt);
+                    RestoreReceipt(RollbackReceiptPath(root, PackId), RollbackReceipt);
+                }
+                return;
+            }
+            if (Committed)
+            {
+                if (!HasManifest(target, IncomingManifest))
+                    throw new InvalidDataException("The committed install payload is missing or changed.");
+                RestoreReceipt(ReceiptPath(root, PackId), IncomingReceipt);
+                RestoreReceipt(RollbackReceiptPath(root, PackId),
+                    HasManifest(previous, OldManifest) ? ActiveReceipt : null);
+                return;
+            }
+            if (OldManifest is null)
+            {
+                if (Directory.Exists(target))
+                {
+                    RemoveIncoming(root, target);
+                }
+                RestoreReceipt(ReceiptPath(root, PackId), null);
+                RestoreReceipt(RollbackReceiptPath(root, PackId), null);
+            }
+            else
+            {
+                if (!HasManifest(target, OldManifest))
+                {
+                    if (!HasManifest(previous, OldManifest))
+                        throw new InvalidDataException("The previous working install payload is missing.");
+                    if (Directory.Exists(target))
+                    {
+                        RemoveIncoming(root, target);
+                    }
+                    Directory.Move(previous, target);
+                }
+                RestoreReceipt(ReceiptPath(root, PackId), ActiveReceipt);
+                RestoreReceipt(RollbackReceiptPath(root, PackId),
+                    MatchingReceipt(previous, RollbackReceipt, IncomingReceipt));
+            }
+            if (Directory.Exists(stage))
+            {
+                if (!RemovingStage && !HasManifest(stage, IncomingManifest))
+                    throw new InvalidDataException("The interrupted staging payload is inconsistent.");
+                RemovingStage = true;
+                Save(root, "journal-removing-stage");
+                DeleteTree(stage);
+            }
+        }
+    }
+
+    private static bool ReceiptMatches(StudioDevelopmentReceipt receipt, string directory)
+    {
+        if (!Directory.Exists(directory)) return false;
+        var manifestPath = Path.Combine(directory, PackCheck.ManifestName);
+        if (!File.Exists(manifestPath) || Sha256File(manifestPath) != receipt.InstalledManifestSha256)
+            return false;
+        var manifest = PackStorage.ReadManifest(manifestPath, LocalModStudioDevelopment.Development);
+        return manifest.Id == receipt.PackId && PackCheck.IsReservedEngineVersion(manifest.MinEngineVersion)
+            && ComputeFilesInventorySha256(manifest) == receipt.FilesInventorySha256
+            && PackCheck.CheckPack(directory, LocalModStudioDevelopment.Development).Count == 0;
+    }
+
+    /// <summary>Recovers older pending receipts before cleanup, and revokes orphan authorizations.</summary>
+    internal static void RecoverPendingAndOrphans(string root)
+    {
+        var folder = Folder(root);
+        if (!Directory.Exists(folder)) return;
+        PackStorage.EnsureNoLinks(folder);
+        // An older recovery may itself have stopped after moving the saved payload back.
+        foreach (var saved in Directory.GetFiles(folder, RollbackPrefix + "*.json"))
+        {
+            var id = PackStorage.ValidateId(Path.GetFileName(saved)[RollbackPrefix.Length..^5]);
+            var target = PackStorage.Resolve(root, id);
+            if (Directory.Exists(PackStorage.Resolve(root, ".rollback-" + id)) || !Directory.Exists(target)) continue;
+            PackStorage.EnsureNoLinks(saved);
+            if (new FileInfo(saved).Length > StudioDevelopmentReceipt.MaxBytes)
+                throw new InvalidDataException("The retained development receipt is too large.");
+            var receipt = StudioDevelopmentReceipt.ParseStrict(File.ReadAllBytes(saved));
+            if (ReceiptMatches(receipt, target)) MatchReceiptToRecoveredPack(root, id);
+        }
+        foreach (var pending in Directory.GetFiles(folder, PendingPrefix + "*.json"))
+        {
+            PackStorage.EnsureNoLinks(pending);
+            if (new FileInfo(pending).Length > StudioDevelopmentReceipt.MaxBytes) continue;
+            StudioDevelopmentReceipt receipt;
+            try { receipt = StudioDevelopmentReceipt.ParseStrict(File.ReadAllBytes(pending)); }
+            catch (InvalidDataException) { continue; }
+            var target = PackStorage.Resolve(root, receipt.PackId);
+            var previous = PackStorage.Resolve(root, ".rollback-" + receipt.PackId);
+            if (ReceiptMatches(receipt, target))
+                File.Move(pending, ReceiptPath(root, receipt.PackId), overwrite: true);
+            else if (ReceiptMatches(receipt, previous))
+                File.Move(pending, RollbackReceiptPath(root, receipt.PackId), overwrite: true);
+            else
+            {
+                foreach (var stage in Directory.GetDirectories(root, ".staging-*"))
+                {
+                    if (!ReceiptMatches(receipt, stage)) continue;
+                    var destination = Directory.Exists(target) ? previous : target;
+                    if (Directory.Exists(destination)) break;
+                    Directory.Move(stage, destination);
+                    var receiptPath = destination == target ? ReceiptPath(root, receipt.PackId)
+                        : RollbackReceiptPath(root, receipt.PackId);
+                    File.Move(pending, receiptPath, overwrite: true);
+                    break;
+                }
+            }
+        }
+        foreach (var file in Directory.GetFiles(folder, "*.json"))
+        {
+            var name = Path.GetFileName(file);
+            if (name.StartsWith('.')) continue;
+            var id = PackStorage.ValidateId(Path.GetFileNameWithoutExtension(name));
+            if (!Directory.Exists(PackStorage.Resolve(root, id))
+                && !Directory.Exists(PackStorage.Resolve(root, ".rollback-" + id))) DeleteAll(root, id);
+        }
+        foreach (var file in Directory.GetFiles(folder, RollbackPrefix + "*.json"))
+        {
+            var id = PackStorage.ValidateId(Path.GetFileName(file)[RollbackPrefix.Length..^5]);
+            if (!Directory.Exists(PackStorage.Resolve(root, ".rollback-" + id)))
+            {
+                PackStorage.EnsureNoLinks(file);
+                if (new FileInfo(file).Length > StudioDevelopmentReceipt.MaxBytes)
+                    throw new InvalidDataException("The retained development receipt is too large.");
+                var receipt = StudioDevelopmentReceipt.ParseStrict(File.ReadAllBytes(file));
+                var stranded = Directory.GetDirectories(root, ".staging-*")
+                    .FirstOrDefault(stage => ReceiptMatches(receipt, stage));
+                if (stranded is not null && Directory.Exists(PackStorage.Resolve(root, id)))
+                    Directory.Move(stranded, PackStorage.Resolve(root, ".rollback-" + id));
+                else File.Delete(file);
+            }
+        }
     }
 }

@@ -127,6 +127,10 @@ public static class PackStorage
     // afterwards. Production never sets it.
     internal static Func<string, bool>? FaultInjection;
 
+    // A stopped child process leaves the actual disk state, without running exception cleanup.
+    internal static Action<string>? TransactionObserver;
+    internal static void TransactionBoundary(string step) => TransactionObserver?.Invoke(step);
+
     internal static void FaultStep(string step)
     {
         if (FaultInjection is not null && FaultInjection(step))
@@ -326,6 +330,7 @@ public static class PackStorage
     public static void Recover(string root)
     {
         EnsureNoLinks(root);
+        LocalStudioDevelopment.Transaction.Recover(root);
         foreach (var previous in Directory.GetDirectories(root, ".rollback-*"))
         {
             var id = ValidateId(Path.GetFileName(previous)[10..]);
@@ -349,6 +354,7 @@ public static class PackStorage
                 }
             }
         }
+        LocalStudioDevelopment.RecoverPendingAndOrphans(root);
     }
 
     internal static Version ParseOnlineVersion(string? value)
@@ -663,8 +669,13 @@ public static class PackStorage
             var target = Resolve(root, manifest.Id);
             var previous = Resolve(root, ".rollback-" + manifest.Id);
             var replacing = Directory.Exists(target);
+            var incomingReceipt = development is null ? null :
+                LocalStudioDevelopment.BuildReceipt(manifest, stage, archiveSha256, development);
+            var transaction = LocalStudioDevelopment.Transaction.Begin(root, "install", manifest.Id,
+                stage, incomingReceipt);
             // Retain a recoverable previous version until the next successful replacement.
             if (Directory.Exists(previous)) DeleteOwnedTree(previous);
+            if (transaction is not null) TransactionBoundary("install-previous-cleared");
             if (replacing)
             {
                 // Retain the prior receipt while rollback remains possible, so rolling back
@@ -676,8 +687,8 @@ public static class PackStorage
             if (development != null)
             {
                 FaultStep("receipt-pending");
-                pendingReceipt = LocalStudioDevelopment.WritePending(root,
-                    LocalStudioDevelopment.BuildReceipt(manifest, stage, archiveSha256, development));
+                pendingReceipt = LocalStudioDevelopment.WritePending(root, incomingReceipt!);
+                TransactionBoundary("receipt-pending-written");
             }
             try
             {
@@ -685,9 +696,11 @@ public static class PackStorage
                 {
                     FaultStep("move-previous");
                     Directory.Move(target, previous);
+                    TransactionBoundary("install-previous-moved");
                 }
                 FaultStep("activate");
                 Directory.Move(stage, target);
+                TransactionBoundary("install-activated");
                 manifest.DirectoryPath = target;
                 if (development != null)
                 {
@@ -707,9 +720,17 @@ public static class PackStorage
                 }
                 FaultStep("activated");
                 activated?.Invoke(manifest, replacing);
+                transaction?.Commit(root);
+                LocalStudioDevelopment.Transaction.Complete(root, transaction);
             }
             catch
             {
+                if (transaction is not null)
+                {
+                    transaction.Abort(root);
+                    if (pendingReceipt != null) LocalStudioDevelopment.DiscardPending(root, pendingReceipt);
+                    throw;
+                }
                 if (!Directory.Exists(stage) && Directory.Exists(target)) DeleteOwnedTree(target);
                 if (!Directory.Exists(target) && Directory.Exists(previous)) Directory.Move(previous, target);
                 if (pendingReceipt != null) LocalStudioDevelopment.DiscardPending(root, pendingReceipt);

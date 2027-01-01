@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Reflection;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
@@ -24,7 +26,8 @@ public static partial class LocalStudioDevelopmentChecks
             ("finding 8: gameplay re-enable receipt loss", () => GameplayReEnable(false)),
             ("finding 8: gameplay re-enable changed payload", () => GameplayReEnable(true)),
             ("finding 9: unreadable ordinary optional pack", UnreadableOrdinarySelection),
-            ("ordinary startup does not read payload or runtime bytes", OrdinarySelectionCost)
+            ("ordinary startup does not read payload or runtime bytes", OrdinarySelectionCost),
+            ("transaction recovery at every disk boundary", EveryTransactionBoundary)
         };
         var failed = 0;
         foreach (var test in cases)
@@ -177,11 +180,10 @@ public static partial class LocalStudioDevelopmentChecks
             Directory.Move(Path.Combine(manager.ModsRoot, "dev-pack"), Path.Combine(manager.ModsRoot, ".staging-interrupted"));
             var receipt = LocalStudioDevelopment.ReceiptPath(manager.ModsRoot, "dev-pack");
             File.Move(receipt, Path.Combine(LocalStudioDevelopment.Folder(manager.ModsRoot), ".pending-interrupted.json"));
+            var secondHash = Sha256File(Path.Combine(manager.ModsRoot, ".staging-interrupted", "pack.json"));
             RequireWorkingPack(manager, runtime);
             // Recovery must preserve admission for the retained copy as well, rather than delete its receipt.
             var pendingFolder = LocalStudioDevelopment.Folder(manager.ModsRoot);
-            var secondManifest = Path.Combine(manager.ModsRoot, ".staging-interrupted", "pack.json");
-            var secondHash = Sha256File(secondManifest);
             Require(Directory.GetFiles(pendingFolder, "*.json").Any(file =>
                 StudioDevelopmentReceipt.ParseStrict(File.ReadAllBytes(file)).InstalledManifestSha256 == secondHash),
                 "Recovery discarded the stranded working build's receipt.");
@@ -281,5 +283,189 @@ public static partial class LocalStudioDevelopmentChecks
                 "Ordinary selection changed or introduced payload/runtime hashing at startup.");
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    private static readonly (string Name, string[] Boundaries)[] TransactionScenarios =
+    [
+        ("fresh-development", ["journal-begin", "install-previous-cleared", "receipt-pending-written",
+            "install-activated", "receipt-committed", "journal-commit", "journal-cleared"]),
+        ("replace-development", ["journal-begin", "install-previous-cleared", "receipt-rollback-copied",
+            "receipt-pending-written", "install-previous-moved", "install-activated", "receipt-committed",
+            "journal-commit", "journal-cleared"]),
+        ("release-to-development", ["journal-begin", "install-previous-cleared", "receipt-rollback-copied",
+            "receipt-pending-written", "install-previous-moved", "install-activated", "receipt-committed",
+            "journal-commit", "journal-cleared"]),
+        ("development-to-release", ["journal-begin", "install-previous-cleared", "receipt-rollback-copied",
+            "install-previous-moved", "install-activated", "receipt-active-deleted", "journal-commit", "journal-cleared"]),
+        ("rollback-development", ["journal-begin", "rollback-active-held", "receipt-active-held",
+            "receipt-rollback-activated", "receipt-held-retained", "rollback-previous-activated",
+            "journal-commit", "rollback-held-retained", "journal-cleared"]),
+        ("rollback-to-development", ["journal-begin", "rollback-active-held", "receipt-rollback-activated",
+            "rollback-previous-activated", "journal-commit", "rollback-held-retained", "journal-cleared"]),
+        ("rollback-to-release", ["journal-begin", "rollback-active-held", "receipt-active-held", "receipt-held-retained",
+            "rollback-previous-activated", "journal-commit", "rollback-held-retained", "journal-cleared"]),
+        ("uninstall-development", ["journal-begin", "receipt-active-revoked", "receipt-rollback-revoked",
+            "uninstall-authorization-revoked", "uninstall-rollback-deleted", "uninstall-target-deleted", "journal-cleared"])
+    ];
+
+    private static async Task PrepareTransactionScenario(string root, string scenario)
+    {
+        var manager = NewManager(root);
+        var runtime = WriteRuntime(root, "runtime.bin", "authored runtime");
+        var preparation = Directory.CreateDirectory(Path.Combine(root, "preparation")).FullName;
+        var firstRelease = scenario is "release-to-development" or "rollback-to-release";
+        var secondRelease = scenario is "development-to-release" or "rollback-to-development";
+        var first = BuildArchive(Path.Combine(root, "a.mw3pack"), "dev-pack", "1.0.0",
+            firstRelease ? "1.0.0" : "0.0.0", "first working build");
+        var second = BuildArchive(Path.Combine(root, "b.mw3pack"), "dev-pack", "1.1.0",
+            secondRelease ? "1.0.0" : "0.0.0", "second working build");
+        if (scenario == "fresh-development") return;
+        if (scenario == "replace-development")
+        {
+            var retained = BuildArchive(Path.Combine(root, "retained.mw3pack"), "dev-pack", "0.9.0",
+                "0.0.0", "previous retained working build");
+            await manager.InstallLocalModStudioDevelopmentAsync(retained, RequestFor(retained, preparation, runtime));
+        }
+        if (firstRelease) await manager.InstallPackAsync(first);
+        else await manager.InstallLocalModStudioDevelopmentAsync(first, RequestFor(first, preparation, runtime));
+        if (scenario.StartsWith("rollback-", StringComparison.Ordinal) || scenario == "uninstall-development")
+        {
+            if (secondRelease) await manager.InstallPackAsync(second);
+            else await manager.InstallLocalModStudioDevelopmentAsync(second, RequestFor(second, preparation, runtime));
+        }
+    }
+
+    public static async Task<int> RunTransactionChild(string root, string scenario, string stop)
+    {
+        var manager = NewManager(root);
+        manager.RefreshPacks();
+        var runtime = Path.Combine(root, "runtime.bin");
+        var preparation = Path.Combine(root, "preparation");
+        var trace = Path.Combine(root, "boundaries.txt");
+        typeof(PackStorage).GetField("TransactionObserver", BindingFlags.NonPublic | BindingFlags.Static)!
+            .SetValue(null, new Action<string>(boundary =>
+            {
+                File.AppendAllText(trace, boundary + "\n");
+                // Exit skips every transaction catch/finally, just as a killed process does.
+                if (boundary == stop) Environment.Exit(73);
+            }));
+        if (scenario == "uninstall-development") manager.UninstallPack(manager.Packs.Single());
+        else if (scenario.StartsWith("rollback-", StringComparison.Ordinal)) manager.RollbackPack(manager.Packs.Single());
+        else
+        {
+            var archive = Path.Combine(root, "b.mw3pack");
+            if (scenario == "development-to-release") await manager.InstallPackAsync(archive);
+            else await manager.InstallLocalModStudioDevelopmentAsync(archive, RequestFor(archive, preparation, runtime));
+        }
+        return 0;
+    }
+
+    private static async Task RunStoppedTransaction(string root, string scenario, string stop)
+    {
+        var start = new ProcessStartInfo(Environment.ProcessPath!)
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        foreach (var argument in new[] { "--p10-transaction-child", root, scenario, stop }) start.ArgumentList.Add(argument);
+        using var child = Process.Start(start) ?? throw new Exception("The transaction check child did not start.");
+        var output = child.StandardOutput.ReadToEndAsync();
+        var errors = child.StandardError.ReadToEndAsync();
+        try { await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(40)); }
+        catch (TimeoutException) { child.Kill(entireProcessTree: true); throw; }
+        Require(child.ExitCode == (stop.Length == 0 ? 0 : 73),
+            "Transaction child did not stop at " + scenario + "/" + stop + ": " + await output + await errors);
+    }
+
+    private static void AssertRecoveredTransaction(string root, string scenario, string boundary)
+    {
+        var manager = NewManager(root);
+        manager.RefreshPacks();
+        manager.RefreshPacks(); // Recovery itself is safe to repeat.
+        var committed = boundary is "journal-commit" or "rollback-held-retained" or "journal-cleared";
+        var shouldBeAbsent = scenario == "uninstall-development" || scenario == "fresh-development" && !committed;
+        Require(manager.Packs.Count == (shouldBeAbsent ? 0 : 1),
+            "Recovery stranded the working pack at " + scenario + "/" + boundary);
+        var runtime = Path.Combine(root, "runtime.bin");
+        if (!shouldBeAbsent)
+        {
+            var active = manager.Packs.Single();
+            var rollback = scenario.StartsWith("rollback-", StringComparison.Ordinal);
+            var expectedVersion = committed ? (rollback ? "1.0.0" : "1.1.0") : (rollback ? "1.1.0" : "1.0.0");
+            Require(active.Version == expectedVersion, "Recovery chose the wrong working version at " + scenario + "/" + boundary);
+            if (PackCheck.IsReservedEngineVersion(active.MinEngineVersion))
+                Require(LocalStudioDevelopment.TryAdmit(manager.ModsRoot, active.DirectoryPath, out _, out var reason),
+                    "Recovery lost active admission at " + scenario + "/" + boundary + ": " + reason);
+            NativeGameRunner.SelectLaunchPacks(new LauncherSettings(), root, false,
+                manager.GetActivePackDirectories().Append(active.DirectoryPath), runtime);
+            if (Directory.Exists(Path.Combine(manager.ModsRoot, ".rollback-dev-pack")))
+            {
+                // Real rollback proves the retained bytes still have the authorization they need.
+                manager.RollbackPack(active);
+                var restored = manager.Packs.Single();
+                NativeGameRunner.SelectLaunchPacks(new LauncherSettings(), root, false,
+                    manager.GetActivePackDirectories().Append(restored.DirectoryPath), runtime);
+            }
+        }
+        else
+        {
+            Require(LocalStudioDevelopment.Read(manager.ModsRoot, "dev-pack") is null,
+                "Absent payload retained reusable authorization at " + scenario + "/" + boundary);
+            Require(!File.Exists(Path.Combine(LocalStudioDevelopment.Folder(manager.ModsRoot), ".rollback-dev-pack.json")),
+                "Absent payload retained rollback authorization at " + scenario + "/" + boundary);
+            if (scenario == "uninstall-development")
+            {
+                ZipFile.ExtractToDirectory(Path.Combine(root, "b.mw3pack"), Path.Combine(manager.ModsRoot, "dev-pack"));
+                manager.RefreshPacks();
+                Require(manager.Packs.Count == 0, "Uninstall authorization was reusable after re-extraction.");
+                Expect<InvalidOperationException>(() => NativeGameRunner.SelectLaunchPacks(new LauncherSettings(), root,
+                    false, [], runtime), "An unreceipted re-extracted uninstall target entered launch selection.");
+                Directory.Delete(Path.Combine(manager.ModsRoot, "dev-pack"), true);
+            }
+        }
+        var refused = BuildArchive(Path.Combine(root, "unreceipted.mw3pack"), "refused-probe", "1.0.0", "0.0.0", "no receipt");
+        var probeDirectory = Path.Combine(manager.ModsRoot, "refused-probe");
+        ZipFile.ExtractToDirectory(refused, probeDirectory);
+        manager.RefreshPacks();
+        Require(manager.Packs.All(pack => pack.Id != "refused-probe"), "Recovery listed an unreceipted probe.");
+        Expect<InvalidOperationException>(() => NativeGameRunner.SelectLaunchPacks(new LauncherSettings(), root,
+            false, manager.GetActivePackDirectories(), runtime), "Unreceipted bytes entered production library selection.");
+        var receiptFolder = LocalStudioDevelopment.Folder(manager.ModsRoot);
+        if (Directory.Exists(receiptFolder))
+            Require(!File.Exists(Path.Combine(receiptFolder, ".transaction.json"))
+                && Directory.GetFiles(receiptFolder, ".pending-*").Length == 0,
+                "Recovery left unresolved transaction evidence at " + scenario + "/" + boundary);
+    }
+
+    private static async Task EveryTransactionBoundary()
+    {
+        var count = 0;
+        foreach (var (scenario, boundaries) in TransactionScenarios)
+        {
+            var traceRoot = NewRoot("trace-" + scenario);
+            try
+            {
+                await PrepareTransactionScenario(traceRoot, scenario);
+                await RunStoppedTransaction(traceRoot, scenario, "");
+                var actual = File.ReadAllLines(Path.Combine(traceRoot, "boundaries.txt"));
+                Require(actual.SequenceEqual(boundaries), "The enumerated transaction boundaries changed for " + scenario
+                    + ": " + string.Join(", ", actual));
+            }
+            finally { Directory.Delete(traceRoot, true); }
+            foreach (var boundary in boundaries)
+            {
+                var root = NewRoot("stop-" + scenario);
+                try
+                {
+                    await PrepareTransactionScenario(root, scenario);
+                    await RunStoppedTransaction(root, scenario, boundary);
+                    AssertRecoveredTransaction(root, scenario, boundary);
+                    count++;
+                    Console.WriteLine("PASS stopped transaction " + scenario + "/" + boundary);
+                }
+                finally { Directory.Delete(root, true); }
+            }
+        }
+        Require(count == 64, "Not every documented transaction boundary was exercised.");
+        Console.WriteLine("Transaction crash boundaries: 64 passed, 0 failed, 0 skipped across 8 scenarios.");
     }
 }

@@ -249,8 +249,16 @@ number is not assigned here. Runtime profile checks are required even with that 
   digest, the installed manifest and file-inventory digests, the Studio preparation
   directory and the tested runtime's digest and version. The launcher couples the receipt
   to the existing pack transaction — install, replace, rollback, uninstall and a release
-  replacing a local build — so a crash between any two steps leaves either bytes and a
-  matching receipt, or a pack the launcher refuses at discovery, re-enable and launch;
+  replacing a local build. Before changing development payloads or receipts, a bounded
+  launcher-owned journal records the owned staging name, both payload identities, receipt
+  snapshots and the commit decision. Recovery runs before pending-file cleanup: an
+  uncommitted replacement or rollback restores the working version and its receipt;
+  a committed transaction finishes retaining its rollback pair. Fresh uncommitted installs
+  may be discarded. Uninstall records its intent and revokes both receipts before removing
+  payload bytes; recovery finishes removal and clears orphan receipts. Older interrupted
+  pending receipts are recovered only when their manifest, inventory and checked payload
+  match. Ordinary packs do not acquire payload hashing or a development journal. Discovery,
+  re-enable and launch still refuse any development bytes without matching admission;
   launch additionally requires the runtime executable that tested the pack, so an older
   runtime refuses it. Copying or publishing the archive carries no receipt. The
   per-feature first supporting releases for the coming donor export are assigned by the
