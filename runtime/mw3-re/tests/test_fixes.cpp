@@ -2704,6 +2704,40 @@ TEST(fix_vehicle_support_rise_per_second) {
   set_veh_basic_hooks(nullptr);
 }
 
+// A destroyed vehicle gives up the engine voice it was playing, which otherwise plays on
+// at the wreck; a voice another vehicle is playing stays with that vehicle (#1324).
+TEST(fix_destroyed_vehicle_engine_goes_quiet) {
+  using namespace mech3;
+  struct Hooks : VehBasicHooks {
+    int moved_to_far_point = 0;
+    int32_t voice_update(Handle, const float* pos, const float*, int32_t) override {
+      if (pos == kEngineFarPoint) ++moved_to_far_point;
+      return 0;
+    }
+  } hooks;
+  set_veh_basic_hooks(&hooks);
+  int voice = 0;
+  const float place[3] = {1.0f, 2.0f, 3.0f};
+  EngineSoundEntry shared;
+  shared.voice = &voice;
+  EngineSound destroyed, living;
+  destroyed.entry = living.entry = &shared;
+
+  destroyed.play(place, nullptr, 0);
+  destroyed.drop();
+  EXPECT(hooks.moved_to_far_point == 1);
+  EXPECT(shared.owner == nullptr && destroyed.entry == nullptr);
+
+  living.play(place, nullptr, 0);
+  destroyed.entry = &shared;
+  destroyed.drop();
+  EXPECT(hooks.moved_to_far_point == 1);
+  EXPECT(shared.owner == &living && destroyed.entry == nullptr);
+  destroyed.drop();  // a second death report has nothing left to release
+  EXPECT(shared.owner == &living);
+  set_veh_basic_hooks(nullptr);
+}
+
 // 0x0045a000 after a fourth base (FieldBases::add's fix): only the three
 // slots are read; the extra base is inactive.
 TEST(fix_field_bases_alive_reads_three_slots) {
