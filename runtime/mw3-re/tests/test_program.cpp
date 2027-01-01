@@ -45,6 +45,9 @@
 #include "gamez/zentity/zent_manager.h"
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zclass/cls_di.h"
+#include "gamez/zclass/cls_data.h"
+#include "gamez/zclass/cls_world.h"
+#include "mech3/zai_nav.h"
 #include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/camera.h"
@@ -13413,6 +13416,110 @@ TEST(mission_c1m1_nav_waynet_headless) {
     EXPECT(marker != nullptr);
     EXPECT(was >= 0 && after.reached[was]);
     EXPECT(after.current == (was + 1) % first.count);  // autonext
+    app.stop_game();
+    app.exit_instance();
+    mech3::set_app(nullptr);
+  }
+  zrdr::close_archives(true);
+  mech3::reset_states();
+  reset_process_state();
+  mech3::options() = mech3::Options{};
+}
+
+// The polygon each model is tested from first, which the last query leaves behind, put back to 0:
+// where a wall has two polygons in one place, it decides which one answers.
+void forget_first_polygons(zcls::Node* n) {
+  if (!n) return;
+  if (n->model) std::memset(n->model->header + 0x58, 0, 4);
+  for (int32_t i = 0; i < n->child_count(); ++i) forget_first_polygons(n->children[i]);
+}
+void forget_first_polygons_of_world(zcls::Node* world) {
+  forget_first_polygons(world);
+  auto* w = static_cast<zcls::World*>(world->data);
+  for (int32_t z = 0; z < w->get<int32_t>(0x8c); ++z)
+    for (int32_t x = 0; x < w->get<int32_t>(0x88); ++x) {
+      zcls::Partition& part = w->rows[z][x];
+      for (int32_t i = 0; i < part.get<int16_t>(0x3a); ++i) forget_first_polygons(part.nodes[i]);
+    }
+}
+
+// The pilots' walking map built with the world's boxes and placed models kept (zcls::SteadyWorld,
+// as nav::service builds it) is cell for cell the one built without, round the player's start.
+// MW3_NAV_MISSION=<directory index>:<mission number> plays another mission than c1m1.
+TEST(mission_nav_tiles_are_the_same_in_a_steady_world_headless) {
+  if (!have_game()) return;
+  SavedMounts keep;
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mount(MW3_GAME_DIR);
+  zutl::set_write_dir(temp_dir("mission_nav_steady_write"));
+  mech3::reset_states();
+  reset_process_state();
+  mech3::missions() = mech3::Missions{};
+  mech3::mech_types_forget();
+  mech3::options() = mech3::Options{};
+  FakeWindow window;
+  FakeAlert alert;
+  FastClock clock;
+  FakeScreen screen;
+  platform::SilentSoundOutput sound;
+  mech3::MountFiles files;
+  mech3::Platform p;
+  p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock(), p.screen = &screen, p.sound = &sound, p.files = &files;
+  {
+    mech3::GameEngine engine(p, "mech3.exe -nofmv");
+    engine.quiet = true;
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    EXPECT(app.init_instance());
+    mech3::GameEngine::Launch l;
+    if (const char* mission = std::getenv("MW3_NAV_MISSION")) std::sscanf(mission, "%d:%d", &l.index, &l.number);
+    engine.set_launch(l);
+    app.post_intro_ = &mech3::states().load;
+    int frames = 0, cells = 0, walls = 0, different = 0;
+    double plain_ms = 0, steady_ms = 0;
+    engine.on_present = [&](int) {
+      if (app.current() != &mech3::states().core) return;
+      if (++frames != 3) return;
+      namespace nav = mech3::ai::nav;
+      zcls::Node* world = mech3::world_hooks().world;
+      float at[9] = {};
+      mech3::hud_object_place(engine.object_of(engine.field32(engine.pilot(), 0x14)), at);
+      const int tile_x = nav::tile_of(nav::cell_of(at[0])), tile_z = nav::tile_of(nav::cell_of(at[2]));
+      auto build = [&](nav::Grid& grid) {
+        forget_first_polygons_of_world(world);
+        grid.reset(&nav::zcls_world());
+        const auto start = std::chrono::steady_clock::now();
+        for (int z = -1; z <= 1; ++z)
+          for (int x = -1; x <= 1; ++x) {
+            int steps = 1 << 30;
+            grid.build(tile_x + x, tile_z + z, &steps);
+          }
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      };
+      nav::Grid plain, steady;
+      plain_ms = build(plain);
+      {
+        const zcls::SteadyWorld kept;
+        steady_ms = build(steady);
+      }
+      for (const auto& [key, tile] : plain.all()) {
+        const nav::Tile& other = *steady.all().at(key);
+        for (size_t i = 0; i < tile->cells.size(); ++i) {
+          const nav::Cell &a = tile->cells[i], &b = other.cells[i];
+          ++cells;
+          walls += (a.flags & (nav::kWallE | nav::kWallS)) != 0;
+          different += std::memcmp(&a.y, &b.y, 4) != 0 || std::memcmp(&a.depth, &b.depth, 4) != 0 ||
+                       a.flags != b.flags || a.east != b.east || a.south != b.south;
+        }
+      }
+    };
+    CountingPump pump;
+    pump.limit = 1200;
+    pump.stop = [&] { return frames > 3; };
+    app.run(pump);
+    std::fprintf(stderr, "  walking map: %d cells, %d walled, %d different; %.0f ms plain, %.0f ms steady\n", cells, walls, different, plain_ms, steady_ms);
+    EXPECT(cells > 0 && walls > 0);
+    EXPECT(different == 0);
     app.stop_game();
     app.exit_instance();
     mech3::set_app(nullptr);

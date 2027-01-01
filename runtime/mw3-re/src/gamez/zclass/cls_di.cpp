@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 
 #include "crt/msvc_math.h"
 #include "gamez/zclass/class.h"
@@ -215,14 +216,17 @@ int ground_node(Node* node, int32_t siblings, const int32_t* in) {
   }
 }
 
-// Mech3.exe 1.2 @ 0x004f1640. Masks out the segments whose box misses the
-// node's (both boxes in world space); 1 when none is left. With
-// INTERSECT_BBOX the box's faces are tested too and decide.
-int box_segments_test(Node* node, int32_t* mask) {
-  if (!(node->flags() & kHasBox)) return 1;
-  float c[8][3];
+// A node's box in the world: its corners, and the lowest and highest of them.
+struct WorldBox {
+  float corners[8][3];
+  float lo[3], hi[3];
+};
+void work_out_world_box(Node* node, WorldBox& box) {
+  auto& c = box.corners;
+  auto& lo = box.lo;
+  auto& hi = box.hi;
   node_box_corners(node, c);
-  float lo[3] = {c[0][0], c[0][1], c[0][2]}, hi[3] = {c[0][0], c[0][1], c[0][2]};
+  for (int axis = 0; axis < 3; ++axis) lo[axis] = hi[axis] = c[0][axis];
   for (int i = 1; i < 8; ++i) {
     if (c[i][0] < lo[0]) lo[0] = c[i][0];
     else if (c[i][0] > hi[0]) hi[0] = c[i][0];
@@ -231,6 +235,48 @@ int box_segments_test(Node* node, int32_t* mask) {
     if (c[i][2] < lo[2]) lo[2] = c[i][2];
     else if (hi[2] < c[i][2]) hi[2] = c[i][2];
   }
+}
+
+// What a SteadyWorld keeps: each node's box, with the parent's matrix it was worked out for. A
+// node can be reached under another matrix, and then its box is worked out again.
+struct KeptBox {
+  zmth::Mat34 parent;
+  bool parent_is_identity = false;
+  bool known = false;
+  WorldBox box;
+};
+int g_steady_worlds = 0;
+std::unordered_map<const Node*, KeptBox> g_kept_boxes;
+
+const WorldBox& world_box(Node* node) {
+  static WorldBox fresh;
+  if (g_steady_worlds == 0) {
+    work_out_world_box(node, fresh);
+    return fresh;
+  }
+  zmth::MatrixStack& stack = zmth::matrix_stack();
+  const bool parent_is_identity = stack.is_identity() != 0;
+  KeptBox& kept = g_kept_boxes[node];
+  const bool same_parent =
+      kept.known && kept.parent_is_identity == parent_is_identity &&
+      (parent_is_identity || std::memcmp(&kept.parent, &stack.matrix(), sizeof kept.parent) == 0);
+  if (!same_parent) {
+    work_out_world_box(node, kept.box);
+    kept.parent = stack.matrix();
+    kept.parent_is_identity = parent_is_identity;
+    kept.known = true;
+  }
+  return kept.box;
+}
+
+// Mech3.exe 1.2 @ 0x004f1640. Masks out the segments whose box misses the
+// node's (both boxes in world space); 1 when none is left. With
+// INTERSECT_BBOX the box's faces are tested too and decide.
+int box_segments_test(Node* node, int32_t* mask) {
+  if (!(node->flags() & kHasBox)) return 1;
+  const WorldBox& box = world_box(node);
+  const auto& lo = box.lo;
+  const auto& hi = box.hi;
   int32_t any = 0;
   for (int32_t k = 0; k < g_sq.count; ++k) {
     if (!mask[k]) continue;
@@ -241,7 +287,7 @@ int box_segments_test(Node* node, int32_t* mask) {
     else
       any = 1;
   }
-  if (any && (node->flags() & 0x20)) any = zmod::box_segments(node, g_sq.out, g_sq.segs, mask, g_sq.count, c);
+  if (any && (node->flags() & 0x20)) any = zmod::box_segments(node, g_sq.out, g_sq.segs, mask, g_sq.count, box.corners);
   return any == 0;
 }
 
@@ -475,6 +521,15 @@ void segment_cells(Node* world, const int32_t* valid) {
 }  // namespace
 
 SegmentOptions& segment_options() { return g_opt; }
+
+SteadyWorld::SteadyWorld() {
+  if (g_steady_worlds++ == 0) zmod::keep_placed_models(true);
+}
+SteadyWorld::~SteadyWorld() {
+  if (--g_steady_worlds > 0) return;
+  g_kept_boxes.clear();
+  zmod::keep_placed_models(false);
+}
 
 // Mech3.exe 1.2 @ 0x004efcd0
 void segment_query(Node* world, float* segs, int32_t points, SegmentHits* out) {
