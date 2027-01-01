@@ -1,5 +1,4 @@
 using System.IO;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace CoreCriticalModStudio.Core;
@@ -49,22 +48,21 @@ public sealed record MapLoadoutChoices(
             ? char.ToUpperInvariant(id[5]) + id[6..]
             : id;
 
+    public static MapLoadoutChoices Read(JsonObject options) =>
+        Read(new BridgeReply(options, "map-loadout-options"));
+
     /// <summary>Reads the "options" object of a map-loadout-options reply.</summary>
-    public static MapLoadoutChoices Read(JsonObject reply)
+    internal static MapLoadoutChoices Read(BridgeReply options)
     {
-        var fields = new BridgeReply(reply, "map-loadout-options");
-        var weapons = fields.Items("weapons").Select(weapon => new MapLoadoutWeapon(
+        var weapons = options.Items("weapons").Select(weapon => new MapLoadoutWeapon(
             weapon.Text("id"), weapon.Text("name"), weapon.Texts("names"))).ToList();
         if (weapons.Count == 0)
             throw new InvalidDataException("The map-loadout-options reply offers no weapons.");
-        fields.Object("mechs");
+        var byKey = options.Object("mechs");
         var mechs = new Dictionary<string, MapLoadoutMech>(StringComparer.Ordinal);
-        foreach (var (key, node) in reply["mechs"]!.AsObject())
+        foreach (var (key, _) in options.Members("mechs"))
         {
-            if (node is not JsonObject entry)
-                throw new InvalidDataException(
-                    $"The map-loadout-options reply's mechs.\"{key}\" is not an object.");
-            var mech = ReadMech(key, entry);
+            var mech = ReadMech(key, byKey.Object(key));
             mechs[mech.Id] = mech;
         }
         if (mechs.Count == 0)
@@ -72,78 +70,24 @@ public sealed record MapLoadoutChoices(
         return new MapLoadoutChoices(weapons, mechs);
     }
 
-    private static MapLoadoutMech ReadMech(string key, JsonObject entry)
+    private static MapLoadoutMech ReadMech(string key, BridgeReply fields)
     {
-        var fields = new BridgeReply(entry, "map-loadout-options");
-        var id = fields.Text("player_mech");
-        var tons = fields.Number("max_tons");
         var weaponIds = fields.Texts("weapons");
-        fields.Object("parts");
-        var mounts = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
-        foreach (var (part, node) in entry["parts"]!.AsObject())
-        {
-            if (node is not JsonArray list)
-                throw new InvalidDataException(
-                    $"The map-loadout-options reply's mechs.\"{key}\".parts.\"{part}\" "
-                    + "is not a list.");
-            mounts[part] = list.Select(mount => MountFirepoint(key, part, mount)).ToList();
-        }
-        fields.Object("stock");
-        var stockFields = new BridgeReply(entry["stock"]!.AsObject(), "map-loadout-options");
-        var stockWeapons = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
-        stockFields.Object("weapons");
-        foreach (var (part, node) in entry["stock"]!["weapons"]!.AsObject())
-        {
-            if (NamesOf(node) is not { } names)
-                throw new InvalidDataException(
-                    $"The map-loadout-options reply's mechs.\"{key}\".stock.weapons.\"{part}\" is "
-                    + "neither a name nor a list of names.");
-            stockWeapons[part] = names;
-        }
-        return new MapLoadoutMech(id, tons, weaponIds, mounts, new MapLoadoutStock(
-            stockFields.Number("armor_tons"),
-            WholeOf(stockFields, "heatsinks", key),
-            WholeOf(stockFields, "jump_jets", key),
-            stockWeapons));
-    }
-
-    private static string MountFirepoint(string mechKey, string part, JsonNode? mount)
-    {
-        if (mount is JsonObject mountObject && mountObject["firepoint"] is JsonValue value
-            && value.GetValueKind() == JsonValueKind.String
-            && value.TryGetValue<string>(out var firepoint))
-            return firepoint;
-        throw new InvalidDataException(
-            $"The map-loadout-options reply's mechs.\"{mechKey}\".parts.\"{part}\" has a mount "
-            + "without a firepoint.");
-    }
-
-    private static int WholeOf(BridgeReply fields, string field, string mechKey)
-    {
-        var number = fields.Number(field);
-        if (number != Math.Truncate(number) || number < 0)
+        if (weaponIds.Count == 0)
             throw new InvalidDataException(
-                $"The map-loadout-options reply's mechs.\"{mechKey}\".stock.\"{field}\" is not a "
-                + "whole count.");
-        return (int)number;
-    }
-
-    // A part's weapons in the reply: one name or a list of names.
-    private static IReadOnlyList<string>? NamesOf(JsonNode? node)
-    {
-        if (node is JsonValue value && value.GetValueKind() == JsonValueKind.String
-            && value.TryGetValue<string>(out var name))
-            return [name];
-        if (node is JsonArray array)
-        {
-            var names = new List<string>();
-            foreach (var item in array)
-                if (item is JsonValue itemValue && itemValue.GetValueKind() == JsonValueKind.String
-                    && itemValue.TryGetValue<string>(out var name))
-                    names.Add(name);
-            return names;
-        }
-        return null;
+                $"The map-loadout-options reply offers no weapons for {key}.");
+        var mounts = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        var parts = fields.Object("parts");
+        foreach (var (part, _) in fields.Members("parts"))
+            mounts[part] = parts.Items(part).Select(mount => mount.Text("firepoint")).ToList();
+        var stock = fields.Object("stock");
+        var stockWeapons = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        foreach (var (part, node) in stock.Members("weapons"))
+            stockWeapons[part] = MapLoadout.NamesOf(node) ?? throw new InvalidDataException(
+                $"The map-loadout-options reply has malformed stock weapons for {key}.");
+        return new MapLoadoutMech(fields.Text("player_mech"), fields.Number("max_tons"), weaponIds,
+            mounts, new MapLoadoutStock(stock.Number("armor_tons"), stock.WholeNumber("heatsinks"),
+                stock.WholeNumber("jump_jets"), stockWeapons));
     }
 }
 
@@ -181,7 +125,7 @@ public sealed class MapLoadout(MapProject project)
     /// </summary>
     public bool IsOwn => Drop is { } drop && OwnKeys.Any(drop.ContainsKey);
 
-    public string? MechId => Text(Drop, "player_mech");
+    public string? MechId => TextOf(Drop?["player_mech"]);
 
     public double? ArmorTons => Number("armor_tons");
     public int? HeatSinks => Whole("heatsinks");
@@ -369,25 +313,13 @@ public sealed class MapLoadout(MapProject project)
     private int? Whole(string key) =>
         Number(key) is { } number && number == Math.Truncate(number) ? (int)number : null;
 
-    private static string? Text(JsonObject? owner, string key) =>
-        owner?[key] is JsonValue value && value.GetValueKind() == JsonValueKind.String
-            && value.TryGetValue<string>(out var text) ? text : null;
-
-    // A part's saved value is one name or a list of names.
-    private static IReadOnlyList<string>? NamesOf(JsonNode? node)
+    /// <summary>A part's weapons: one name or a list of names.</summary>
+    internal static IReadOnlyList<string>? NamesOf(JsonNode? node) => node switch
     {
-        if (node is JsonValue value && value.GetValueKind() == JsonValueKind.String
-            && value.TryGetValue<string>(out var name))
-            return [name];
-        if (node is JsonArray array)
-        {
-            var names = new List<string>();
-            foreach (var item in array)
-                if (item is JsonValue itemValue && itemValue.GetValueKind() == JsonValueKind.String
-                    && itemValue.TryGetValue<string>(out var name))
-                    names.Add(name);
-            return names;
-        }
-        return null;
-    }
+        JsonArray list => list.Select(TextOf).OfType<string>().ToList(),
+        _ => TextOf(node) is { } name ? [name] : null
+    };
+
+    private static string? TextOf(JsonNode? node) =>
+        node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
 }
