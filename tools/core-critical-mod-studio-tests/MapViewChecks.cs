@@ -76,7 +76,7 @@ internal static class MapViewChecks
         Require(data.Terrain.LockedVertices.SetEquals([3]) && data.Terrain.Area.Contains(100, 0)
             && !data.Terrain.Area.Contains(100.1, 0), "Locked points or the map area were lost.");
         Require(data.ObjectShapes["bunker"].Vertices.Length == 3
-            && data.Recon is { MetresPerPixel: -4, CentreX: 10, CentreZ: 20 },
+            && data.Recon is { MetresPerPixel: -4, OffsetX: 10, OffsetZ: 20 },
             "An object shape or the map picture's position was lost.");
         Require(data.TextureFile("grass") is not null && data.TextureFile("missing") is null
             && data.TextureFile("../recon/recon") is null,
@@ -183,15 +183,16 @@ internal static class MapViewChecks
     {
         // As large as c1: 4,864 m from west to east and 5,632 m from north to south.
         var area = new MapArea(-3840, 1024, -2816, 2816);
-        var wide = MapCamera.Fit(MapViewMode.Top, area, 0, 2);
-        var narrow = MapCamera.Fit(MapViewMode.Top, area, 0, 0.5);
+        var wide = MapCamera.Fit(MapViewMode.Top, area, 0, 2, true);
+        var narrow = MapCamera.Fit(MapViewMode.Top, area, 0, 0.5, false);
         Require(wide.Width >= 5632 * 2 && narrow.Width >= 4864 && narrow.Width < 6000,
             "The top view doesn't show the whole map, or wastes most of the window.");
-        Require(wide.Up == new Vector3D(0, 0, -1) && wide.Look.X == 0 && wide.Look.Z == 0
+        Require(wide.Up == new Vector3D(0, 0, 1) && narrow.Up == new Vector3D(0, 0, -1)
+            && wide.Look.X == 0 && wide.Look.Z == 0
             && Near(wide.Position.X, -1408), "North is not at the top of the top view.");
         foreach (var mode in new[] { MapViewMode.Free, MapViewMode.Isometric })
         {
-            var pose = MapCamera.Fit(mode, area, 0, 1.5);
+            var pose = MapCamera.Fit(mode, area, 0, 1.5, true);
             var target = pose.Position + pose.Look;
             Require(pose.Position.Y > 0 && Near(target.X, -1408, 1) && Near(target.Y, 0, 1)
                 && Near(target.Z, 0, 1), $"The {mode} view doesn't look at the map's middle.");
@@ -204,11 +205,13 @@ internal static class MapViewChecks
 
         foreach (var mode in Enum.GetValues<MapViewMode>()) CheckPointer(mode, area);
 
-        var upright = MapCamera.ReconCorners(new MapRecon("", 2, 100, 50), 10, 20, 3);
-        Require(upright[0] == new Point3D(90, 3, 30) && upright[2] == new Point3D(110, 3, 70),
+        // As the game's MissionMap::point: pixel = -(place - offset) / metres per pixel.
+        var eastAtMinusX = MapCamera.ReconCorners(new MapRecon("", 2, 100, 50), 10, 20, 3);
+        Require(eastAtMinusX[0] == new Point3D(100, 3, 50)
+            && eastAtMinusX[2] == new Point3D(80, 3, 10),
             "The mission map picture has a wrong size or place.");
-        var turned = MapCamera.ReconCorners(new MapRecon("", -2, 100, 50), 10, 20, 3);
-        Require(turned[0] == upright[2] && turned[1] == upright[3],
+        var eastAtPlusX = MapCamera.ReconCorners(new MapRecon("", -2, 100, 50), 10, 20, 3);
+        Require(eastAtPlusX[2] == new Point3D(120, 3, 90),
             "A negative scale doesn't turn the picture by 180 degrees.");
     }
 
@@ -218,7 +221,7 @@ internal static class MapViewChecks
     {
         var window = new Size(1200, 700);
         double aspect = window.Width / window.Height;
-        var pose = MapCamera.Fit(mode, area, 0, aspect);
+        var pose = MapCamera.Fit(mode, area, 0, aspect, true);
         HelixToolkit.Wpf.SharpDX.ProjectionCamera camera = mode == MapViewMode.Free
             ? new HelixToolkit.Wpf.SharpDX.PerspectiveCamera { FieldOfView = MapCamera.FieldOfView }
             : new HelixToolkit.Wpf.SharpDX.OrthographicCamera { Width = pose.Width };

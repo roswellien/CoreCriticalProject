@@ -11,7 +11,7 @@ public sealed record MapArea(double MinX, double MaxX, double MinZ, double MaxZ)
         x >= MinX && x <= MaxX && z >= MinZ && z <= MaxZ;
 }
 
-/// <summary>Triangles, three vertex numbers each. Y is up and north is -Z, as in the game.</summary>
+/// <summary>Triangles, three vertex numbers each. Y is up, as in the game.</summary>
 public sealed record MapMesh(Vector3[] Vertices, int[] Triangles);
 
 /// <summary>
@@ -23,11 +23,19 @@ public sealed record MapTerrain(
     IReadOnlySet<int> LockedVertices, MapArea Area);
 
 /// <summary>
-/// The mission map picture. Its size in the world is pixels times the absolute metres per pixel,
-/// centred on the offset. A negative scale means that the picture is turned by 180 degrees.
+/// The mission map picture. Its top left corner lies on the offset, and X and Z fall by the scale
+/// with each pixel to the right and down, as in MissionMap::point of the game. The scale is above
+/// zero for c1, c2 and t1, and below zero for c3 and c4.
 /// </summary>
 public sealed record MapRecon(
-    string ImageFile, double MetresPerPixel, double CentreX, double CentreZ);
+    string ImageFile, double MetresPerPixel, double OffsetX, double OffsetZ)
+{
+    /// <summary>
+    /// The top of the picture is north, and the game turns its compass by the same scale. So north
+    /// is +Z on some worlds and -Z on others.
+    /// </summary>
+    public bool IsNorthPositiveZ => MetresPerPixel > 0;
+}
 
 /// <summary>What the map view shows of a base operation, read from the prepared cache.</summary>
 public sealed record MapData(
