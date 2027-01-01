@@ -184,6 +184,7 @@ public abstract class StudioProject
     {
         try
         {
+            MapProject.RequireWithinSizeLimit(handle, relativeName);
             return JsonFieldWriter.Parse(ProjectFileAccess.ReadAllBytes(handle), relativeName).Model;
         }
         catch (JsonException error)

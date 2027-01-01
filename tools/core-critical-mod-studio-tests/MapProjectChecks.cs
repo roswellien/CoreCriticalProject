@@ -60,6 +60,7 @@ internal static class MapProjectChecks
         CheckImport(root);
         CheckBaseAliases(root);
         CheckRenamesKeepLaterIds(root);
+        CheckNullsAndJoinedEdits(root);
         CheckSharedValues(root);
     }
 
@@ -75,6 +76,57 @@ internal static class MapProjectChecks
         var ids = MapProject.Open(folder).Objects.Select(obj => obj.AssetId).ToList();
         Require(ids.SequenceEqual(["bunker_2", "bunker_1", "bunker_3"]),
             "A new id took the id of a later object: " + string.Join(",", ids));
+    }
+
+    private static void CheckNullsAndJoinedEdits(string root)
+    {
+        var folder = Folder(root, "nulls");
+        WriteMapProject(folder, """
+            {"format":"MW3_MAP_PACK_V1","pack_title":"A","drop_config":null,"assets":[]}
+            """);
+        var project = MapProject.Open(folder);
+        project.SetDocumentField(["drop_config"], "player", "madcat", "Choose a mech");
+        project.History.Undo();
+        Require(project.Document.ContainsKey("drop_config")
+            && project.Document["drop_config"] is null, "Undo didn't bring back a null.");
+
+        // Typing and deleting the same letter leaves nothing to undo.
+        project.Title = "AB";
+        project.Title = "A";
+        Require(!project.History.CanUndo, "An edit that was taken back is still a step.");
+
+        // A save ends the step, so undo returns to what was saved.
+        project.Title = "AB";
+        project.Save();
+        project.Title = "ABC";
+        project.History.Undo();
+        Require(project.Title == "AB" && !project.IsDirty, "Undo went past the saved state.");
+
+        // A view that can't be stored stops the save before project.json changes.
+        var before = File.ReadAllBytes(Path.Combine(folder, "project.json"));
+        project.Title = "Z";
+        project.SetStudioView(new JsonObject { ["zoom"] = double.NaN });
+        bool wasRefused = false;
+        try { project.Save(); }
+        catch (Exception error) when (error is not OutOfMemoryException) { wasRefused = true; }
+        Require(wasRefused && project.IsDirty
+            && before.SequenceEqual(File.ReadAllBytes(Path.Combine(folder, "project.json"))),
+            "Half of the project was saved.");
+
+        var loose = Path.Combine(root, "loose-notes.json");
+        File.WriteAllText(loose, """
+            {"pack_id":"notes_map","pack_title":"Notes","base_operation":"desert",
+             "terrain":{"biome":"desert"},"assets":[{"asset_id":"a"},{"asset_id":"a"}]}
+            """);
+        var imported = MapImport.Read(loose);
+        Require(imported.Document["terrain"]!["biome"]!.GetValue<string>() == "c2",
+            "The old biome name stayed.");
+        var created = MapProject.Create(Path.Combine(root, "notes-map"), imported.Document);
+        Require(created.OpeningNotes.Count == 1 && !created.IsDirty,
+            "The import didn't say that it renamed an object.");
+        File.WriteAllText(loose, """{"pack_id":"bad","assets":[{"asset_id":"a","x":"bad"}]}""");
+        RequireThrows<InvalidDataException>(() => MapImport.Read(loose),
+            "A damaged map was only refused after choosing a folder.");
     }
 
     private static void CheckSharedValues(string root)
