@@ -3257,6 +3257,8 @@ void GameEngine::set_launch(const Launch& l) {
   launch_ = l;
   launch_.active = true;
   set_launch_spectator(l.spectator);  // ours (#287)
+  // Ours (#1346): here, because every start passes here: the menus' and a mission started at once.
+  set_launch_keep_pilot(l.keep_pilot);
   g_debug_campaign.reset();
   slot_ = 0;  // made again for this launch's mech: a mission unload frees the last one's types
   // The blocks are made once and reused; the chosen pilot's handle is kept.

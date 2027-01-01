@@ -142,10 +142,10 @@ std::string madcat_dfn() {
 
 // Ours (#1346): the map's own record around that body, in the document form the
 // builder writes: one flat record of names and values.
-std::string map_loadout_record(const char* mech, int32_t version) {
+std::string map_loadout_record(const char* mech, int32_t version, const std::string& body = loadout_body()) {
   Bytes b;
   b.list(1).list(6).s("version").list(1).i(version).s("mech").list(1).s(mech).s("configuration");
-  b.b += loadout_body();
+  b.b += body;
   return b.b;
 }
 
@@ -239,6 +239,81 @@ TEST(map_loadout_record_reads_or_names_its_fault) {
   EXPECT(zrdr::open_archive(write_archive_many({{"dfn_madcat.zrd", madcat_dfn()}}).c_str(), true));
   EXPECT(!mech3::map_loadout_record_exists());
   EXPECT(mech3::read_map_loadout(nullptr) == nullptr);
+  mech3::free_dfns();
+  zrdr::close_archives(true);
+  mech3::set_weapon_lab(nullptr);
+  mech3::set_save_all([](mech3::ConfigList* c) { c->save_all(); });
+}
+
+// Ours (#1346): a map's record is someone's own file. A wrong one is refused with its fault,
+// where the stock reader would crash or leave a weapon out unseen.
+TEST(map_loadout_record_with_a_wrong_body_is_refused) {
+  mech3::set_save_all([](mech3::ConfigList*) {});
+  mech3::set_weapon_lab(test_weapon_lab);
+  const auto weapons_body = [](const Bytes& weapon) {
+    Bytes body;
+    body.list(2).s("weapons").list(1);
+    return body.b + weapon.b;
+  };
+  Bytes number_for_equipment;
+  number_for_equipment.list(2).s("equipment").list(1).i(5);
+  Bytes equipment_without_part;
+  equipment_without_part.list(2).s("equipment").list(1).list(1).s("case");
+  Bytes empty_internal;
+  empty_internal.list(2).s("internal").list(0);
+  const struct {
+    std::string body;
+    const char* fault;
+  } cases[] = {
+      {number_for_equipment.b, "equipment"},
+      {equipment_without_part.b, "equipment"},
+      {empty_internal.b, "internal"},
+      {weapons_body(Bytes().s("LRM20")), "weapon"},
+      {weapons_body(Bytes().list(2).s("LRM20").i(5)), "weapon"},
+      {weapons_body(Bytes().list(2).s("Popgun").s("firepoint05")), "Popgun"},
+      {weapons_body(Bytes().list(4).s("LRM20").s("firepoint05").s("ammo").i(120)), "ammunition"},
+  };
+  for (const auto& wrong : cases) {
+    zrdr::init();
+    EXPECT(zrdr::open_archive(
+        write_archive_many({{"dfn_madcat.zrd", madcat_dfn()},
+                            {"player_loadout.zrd", map_loadout_record("madcat", 1, wrong.body)}})
+            .c_str(),
+        true));
+    std::string fault;
+    EXPECT(mech3::read_map_loadout(&fault) == nullptr);
+    EXPECT(fault.find(wrong.fault) != std::string::npos);
+    mech3::free_dfns();
+    zrdr::close_archives(true);
+  }
+
+  // A mech with only the engine's ten heat sinks keeps their type.
+  for (const bool is_double : {false, true}) {
+    Bytes record;
+    record.list(1).list(is_double ? 8 : 6).s("version").list(1).i(1).s("mech").list(1).s("madcat");
+    if (is_double) record.s("double_sinks").list(1).s("true");
+    record.s("configuration");
+    record.b += weapons_body(Bytes().list(2).s("ERLaser_Medium").s("firepoint03"));
+    zrdr::init();
+    EXPECT(zrdr::open_archive(
+        write_archive_many({{"dfn_madcat.zrd", madcat_dfn()}, {"player_loadout.zrd", record.b}}).c_str(), true));
+    const mech3::Config* config = mech3::read_map_loadout(nullptr);
+    EXPECT(config && (config->double_sinks != 0) == is_double);
+    delete config;
+    mech3::free_dfns();
+    zrdr::close_archives(true);
+  }
+
+  // A mount the chassis does not have never stays in the stock definition's list.
+  zrdr::init();
+  const Bytes unknown_mount = Bytes().list(2).s("ERLaser_Medium").s("nowhere");
+  EXPECT(zrdr::open_archive(
+      write_archive_many({{"dfn_madcat.zrd", madcat_dfn()},
+                          {"player_loadout.zrd", map_loadout_record("madcat", 1, weapons_body(unknown_mount))}})
+          .c_str(),
+      true));
+  delete mech3::read_map_loadout(nullptr);
+  EXPECT(mech3::mech_dfn(9)->firepoints->size() == 6);
   mech3::free_dfns();
   zrdr::close_archives(true);
   mech3::set_weapon_lab(nullptr);
