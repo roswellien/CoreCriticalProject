@@ -3095,9 +3095,11 @@ void GameEngine::missions_start(uint32_t list) {
     // mission's name, c1m1 and so on.
     if (!m.xbc) {
       char map[32];
-      std::snprintf(map, sizeof map, "%sm%d", mission_base_dir(launch_.index), launch_.number);
+      std::snprintf(map, sizeof map, "%sm%d", mission_dir(launch_.index), launch_.number);
       ztwod::host().image_path("..\\data\\common\\images\\maps");
-      briefing_pick_map(map);
+      const std::string base_map =
+          mission_base_map_name(launch_.index, launch_.number, launch_.type == 2);
+      briefing_pick_map(base_map.empty() ? map : base_map.c_str());
     }
     // The briefing's Launch (0x0040500a): a network game's start first
     // (0x0046ceb0, briefing.cpp), then the player's mech (0x00491150).

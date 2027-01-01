@@ -636,6 +636,8 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   textures, sounds and lighting, and the HD packs for that world
   ([a map world's stock base](#a-map-worlds-stock-base-1345)). A runtime from before that row shows
   a red and green checker pattern instead.
+- The radar and the compass use the mission map of the base's same mission. As in every original
+  mission, north is +Z and west is +X.
 
 **Building from Python:** prepare the base caches once (or after install changes), then build the
 archive into a folder outside the game install:

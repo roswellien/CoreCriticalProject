@@ -34,6 +34,10 @@ int32_t mission_dir_index(const char* dir);  // any case; -1 when no world has i
 std::map<std::string, int32_t>& mod_world_bases();  // lower-case world to stock index
 int32_t mission_base_index(int32_t index);
 const char* mission_base_dir(int32_t index);
+// Ours (#1347): the mission map (maps.zrd) that fits a world made from a stock one: the map of
+// the same mission there. Empty for a world without a base. The map does more than show a
+// picture: with one, the compass has north at +Z, as in every original mission.
+std::string mission_base_map_name(int32_t index, int32_t number, bool is_instant_action);
 std::vector<std::string> mission_texture_folders(const std::vector<std::string>& roots,
                                                 const std::string& world,
                                                 const std::string& base);
