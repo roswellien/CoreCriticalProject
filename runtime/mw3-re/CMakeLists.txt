@@ -365,6 +365,7 @@ add_library(mw3core STATIC
   src/mech3/mp_lobby.cpp
   src/mech3/dedicated_return_file.cpp
   src/mech3/dedicated_lobby_view.cpp
+  src/mech3/dedicated_map_text.cpp
   src/mech3/dedicated_round.cpp
   src/mech3/dedicated_mech.cpp
   src/mech3/dedicated_loadout.cpp
@@ -1103,6 +1104,7 @@ if(NOT EMSCRIPTEN)
     tests/scripted_pilot.cpp
     tests/mech_misfortunes.cpp
     tests/test_dedicated_lobby_view.cpp
+    tests/test_dedicated_map_text.cpp
     tests/test_dedicated_round.cpp
     tests/test_dedicated_drive.cpp
     tests/test_condition_correction.cpp
