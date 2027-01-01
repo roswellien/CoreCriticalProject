@@ -160,11 +160,12 @@ public partial class MapSection : UserControl, IStudioSection
         baseInView = null;
         restoresSavedView = true;
         putsObjectsOnGround = isNew && opened.Objects.Count > 0;
+        // First, because the lighting can be corrected right away and then says so in the status.
+        ShowOpeningNotes(importNotes);
         UseEditor(new MapEditor(opened));
         ExportPanel.Show(opened);
         LoadProjectEditors();
         UpdateUndoRedo();
-        ShowOpeningNotes(importNotes);
         ShowBaseInView();
         ProjectOpened?.Invoke(opened);
         BusyChanged?.Invoke();
