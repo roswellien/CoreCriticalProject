@@ -306,46 +306,48 @@ public sealed class CampaignProject : StudioProject
 
     /// <summary>
     /// Copies the chosen PNG, JPEG or BMP into the project folder as card.png, card.jpg or
-    /// card.bmp through the safe file helpers, replacing an earlier file with that name, and
-    /// then sets CardPicture.
+    /// card.bmp (card-2.png and so on when that name holds another picture) through the safe file
+    /// helpers, and then sets CardPicture. <paramref name="validate"/> may refuse the image's
+    /// bytes by throwing, before anything is written.
     /// </summary>
-    public void SetCardPicture(string sourcePath) => SetCardPictureInternal(sourcePath, hooks: null);
+    public void SetCardPicture(string sourcePath, Action<byte[]>? validate = null) =>
+        SetCardPictureInternal(sourcePath, hooks: null, validate);
 
     internal void SetCardPictureInternal(
-        string sourcePath, ProjectFileAccess.FileAccessHooks? hooks)
+        string sourcePath, ProjectFileAccess.FileAccessHooks? hooks,
+        Action<byte[]>? validate = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
         var destinationName = CardPictureDestinationName(sourcePath);
         var bytes = ReadBoundedUnlinkedFile(
             sourcePath, Path.GetFileName(sourcePath), MaxCardPictureBytes, hooks);
 
-        using var pinnedFolder = ProjectFileAccess.PinDirectory(Folder, hooks);
-        bool targetExists;
-        bool alreadyIdentical = false;
-        using (var existingHandle = ProjectFileAccess.TryOpenRegularFileForRead(
-            pinnedFolder, destinationName, destinationName, hooks))
-        {
-            targetExists = existingHandle is not null;
-            if (existingHandle is not null)
-            {
-                var existingPath = Path.Combine(pinnedFolder.FullPath, destinationName);
-                if (new FileInfo(existingPath).Length == bytes.LongLength)
-                {
-                    alreadyIdentical = ProjectFileAccess.ReadAllBytes(existingHandle)
-                        .SequenceEqual(bytes);
-                }
-            }
-        }
+        validate?.Invoke(bytes);
 
-        if (!alreadyIdentical)
+        // The saved project may still use an earlier picture, and the player may close without
+        // saving, so an existing file is never overwritten: the next free name is taken.
+        using var pinnedFolder = ProjectFileAccess.PinDirectory(Folder, hooks);
+        var stem = Path.GetFileNameWithoutExtension(destinationName);
+        var extension = Path.GetExtension(destinationName);
+        for (int copy = 2; ; copy++)
         {
-            ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
-                pinnedFolder,
-                destinationName,
-                bytes,
-                expectedContentMatcher: null,
-                expectExisting: targetExists,
-                hooks);
+            byte[]? existing;
+            using (var existingHandle = ProjectFileAccess.TryOpenRegularFileForRead(
+                pinnedFolder, destinationName, destinationName, hooks))
+            {
+                existing = existingHandle is null
+                    ? null : ProjectFileAccess.ReadAllBytes(existingHandle, bytes.LongLength);
+            }
+            if (existing is null)
+            {
+                ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
+                    pinnedFolder, destinationName, bytes, expectedContentMatcher: null,
+                    expectExisting: false, hooks);
+                break;
+            }
+            if (existing.SequenceEqual(bytes))
+                break;
+            destinationName = $"{stem}-{copy}{extension}";
         }
 
         CardPicture = destinationName;
@@ -379,14 +381,7 @@ public sealed class CampaignProject : StudioProject
                 Path.Combine(Folder, fileName));
         }
 
-        var fullPath = Path.Combine(pinnedFolder.FullPath, fileName);
-        if (new FileInfo(fullPath).Length > MaxCardPictureBytes)
-        {
-            throw new InvalidDataException(
-                $"Card picture '{fileName}' exceeds the 64 MiB limit.");
-        }
-
-        var bytes = ProjectFileAccess.ReadAllBytes(handle);
+        var bytes = ProjectFileAccess.ReadAllBytes(handle, MaxCardPictureBytes);
         if (bytes.LongLength > MaxCardPictureBytes)
         {
             throw new InvalidDataException(
@@ -445,15 +440,7 @@ public sealed class CampaignProject : StudioProject
         if (handle is null)
             throw new FileNotFoundException($"Could not find file '{fullPath}'.", path);
 
-        // Check length while pinned and open so links are never followed and oversized
-        // files are refused before reading into memory.
-        if (new FileInfo(fullPath).Length > maxBytes)
-        {
-            throw new InvalidDataException(
-                $"Card picture '{displayName}' exceeds the {maxBytes / (1024 * 1024)} MiB limit.");
-        }
-
-        var bytes = ProjectFileAccess.ReadAllBytes(handle);
+        var bytes = ProjectFileAccess.ReadAllBytes(handle, maxBytes);
         if (bytes.LongLength > maxBytes)
         {
             throw new InvalidDataException(
