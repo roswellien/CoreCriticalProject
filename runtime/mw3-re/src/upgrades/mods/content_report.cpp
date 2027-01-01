@@ -1732,9 +1732,12 @@ std::string content_report(const std::string &install, const std::string &write_
         hud["artwork"].push_back(std::move(item));
     }
     Json document = {
-        {"report_version", "1.4"},
+        {"report_version", "1.9"},
         {"game_id", "mw3"},
         {"runtime_version", bounded(runtime_version.empty() ? "unknown" : runtime_version, 40)},
+        // A tool writes the card keys only when a runtime says it reads them here,
+        // because an older one refuses the whole campaign at the first such line.
+        {"capabilities", Json::object({{"campaign-card-keys", Json::array({1})}})},
         {"sources", Json::array()},
         {"hud", std::move(hud)},
         {"problems", global_problems}};

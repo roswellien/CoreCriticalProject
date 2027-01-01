@@ -23,8 +23,12 @@ document with problems; they do not stop other sources being listed.
 
 The output follows contract 3, version 1.0 in `docs/packs/contracts.md` and
 `docs/packs/schemas/content-report-v1.schema.json` at the repository root.
-`sources` includes pack and player-mod identities, gameplay additions, visual
-bindings, the entries whose `mods.txt` names each source, and problems. It reads
+Report 1.9 adds the optional `capabilities` object: each name the runtime reads,
+mapped to the versions it supports — `campaign-card-keys` version 1 means
+campaign files may carry `description=`, `picture=` and `author=`; a missing
+object or name means not supported. `sources` includes pack and player-mod
+identities, gameplay additions, visual bindings, the entries whose `mods.txt`
+names each source, and problems. It reads
 gameplay through the runtime's mod, row and campaign readers, never through the
 manifest's display-only `provides`. The report reads only `pack.json`, `mod.txt`,
 campaign text files and entry tick files. For payloads it checks directory metadata: every
@@ -1493,11 +1497,18 @@ op=Operation 2 bases=3
 mission=c4 4 - c4m4
 mission=c4b 4 bases=3
 movie_end=c4win
+description=Rain on every world.
+picture=art/card.rgba
+author=Someone
 ```
 
 - `name=` (required) the campaign's name; `stock=default` the original's
   new-campaign stock (the only one for now); `movie_start=`, `movie_end=`
   fmv.zrd's names, each optional.
+- `description=`, `picture=`, `author=` the campaign's card in the chooser:
+  a line of text (300 bytes at most), a `.rgba` file in the mod (a safe
+  relative path, lowercase extension) and a name (80 bytes at most). Each
+  optional, each at most once, and no control character in any of them.
 - `op=<heading> [bases=N]` a heading over the missions after it; with
   `bases=` the field bases (0 to 3) are set to N at its first mission.
 - `mission=<world> <n> [briefing] [movie] [bases=N]` one mission in play

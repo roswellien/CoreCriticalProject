@@ -13,6 +13,7 @@
 #include "mech3/pilot.h"
 #include "upgrades/mods/campaign_entries.h"
 #include "upgrades/mods/content_io.h"
+#include "upgrades/mods/pack_manifest.h"
 #include "upgrades/reference/reference.h"
 
 namespace mech3 {
@@ -49,6 +50,37 @@ bool take_bases(std::vector<std::string>& words, int32_t* bases, std::string* wh
   return true;
 }
 bool plain_name(const std::string& s) { return !s.empty() && s.find_first_of("/\\. \t") == std::string::npos; }
+// The card keys (description=, picture=, author=), each at most once: for the
+// campaign's card in the chooser. The texts hold no control character and stay
+// within their byte limits; the picture is a safe pack-relative .rgba file.
+bool take_card_key(const std::string& key, const std::string& value, ModCampaign* out, std::string* why) {
+  std::string* field = key == "description" ? &out->description : key == "picture" ? &out->picture : &out->author;
+  const size_t limit = key == "description" ? 300 : key == "author" ? 80 : 0;
+  if (value.empty()) {
+    *why = "no value";
+    return false;
+  }
+  if (!field->empty()) {
+    *why = "a second " + key + "= line";
+    return false;
+  }
+  if (limit != 0 && value.size() > limit) {
+    *why = key + "= is over " + std::to_string(limit) + " bytes";
+    return false;
+  }
+  for (unsigned char c : value)
+    if (c < 0x20 || c == 0x7f) {
+      *why = "a control character in the value";
+      return false;
+    }
+  if (key == "picture" &&
+      (!pack_relative_path_valid(value) || value.size() < 5 || value.compare(value.size() - 5, 5, ".rgba") != 0)) {
+    *why = "the picture is a file in the mod ending in .rgba";
+    return false;
+  }
+  *field = value;
+  return true;
+}
 }  // namespace
 
 bool campaign_parse(const std::string& text, ModCampaign* out) {
@@ -75,6 +107,9 @@ bool campaign_parse(const std::string& text, ModCampaign* out) {
       if (key == "stock" && lower(value) != "default") return refuse(line, "only stock=default (the original's new-campaign stock) for now");
       if (key != "name" && !plain_name(value)) return refuse(line, "a movie is fmv.zrd's name, one word");
       field = key == "stock" ? "default" : value;
+    } else if (upgrades::reference::key_is(key, "description") || upgrades::reference::key_is(key, "picture") || upgrades::reference::key_is(key, "author")) {
+      std::string why;
+      if (!take_card_key(key, value, out, &why)) return refuse(line, why);
     } else if (upgrades::reference::key_is(key, "op")) {
       std::istringstream ws(value);
       std::vector<std::string> words;
@@ -110,7 +145,7 @@ bool campaign_parse(const std::string& text, ModCampaign* out) {
       if (out->missions.size() >= 99) return refuse(line, "more than 99 missions");
       out->missions.push_back(m);
     } else {
-      return refuse(line, "no such key (name, stock, movie_start, movie_end, op, mission)");
+      return refuse(line, "no such key (name, stock, movie_start, movie_end, op, mission, description, picture, author)");
     }
   }
   if (op_line) {

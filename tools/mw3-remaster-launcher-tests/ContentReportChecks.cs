@@ -156,6 +156,17 @@ public static class ContentReportChecks
         var skinLodReport = ContentReport.Parse(skinLodExample);
         Assert(skinLodReport.Document.GetProperty("report_version").GetString() == "1.4" &&
             skinLodReport.Sources.Count == 2, "The report 1.4 skin LOD example must parse.");
+        var capabilitiesExample = File.ReadAllText(Path.Combine(
+            PackContractChecks.FindRepositoryRoot(),
+            "tests/fixtures/packs/example-content-report-capabilities.json"));
+        var capabilitiesReport = ContentReport.Parse(capabilitiesExample);
+        Assert(capabilitiesReport.Document.GetProperty("report_version").GetString() == "1.9" &&
+            capabilitiesReport.Document.GetProperty("capabilities")
+                .GetProperty("campaign-card-keys").EnumerateArray().Single().GetInt32() == 1,
+            "The report 1.9 capabilities example must parse.");
+        var unknownCapability = JsonNode.Parse(capabilitiesExample)!.AsObject();
+        unknownCapability["capabilities"]!["no-such-capability"] = new JsonArray(1);
+        Refuse(unknownCapability, "additionalProperties");
         foreach (var source in skinLodReport.Sources)
         {
             foreach (var lod in new[] { 0, 1 })
