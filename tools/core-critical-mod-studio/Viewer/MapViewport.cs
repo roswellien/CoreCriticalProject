@@ -66,7 +66,7 @@ public sealed class MapViewport : ContentControl, IDisposable
     private IReadOnlyList<MapViewItem> items = [];
     private MapViewMode mode = MapViewMode.Top;
     private MapLight? light;
-    private bool showPictureInTop = true;
+    private bool showPictureInTop;
     private bool showPictureInOthers;
     private bool renderingFailed;
     private bool disposed;
@@ -102,7 +102,7 @@ public sealed class MapViewport : ContentControl, IDisposable
 
     /// <summary>
     /// Whether this view shows the mission map picture. The top view and the other two remember
-    /// their own choice, because the picture hides the shape of the ground.
+    /// their own choice. It starts off, because the picture covers the ground.
     /// </summary>
     public bool ShowPicture
     {
@@ -571,8 +571,7 @@ public sealed class MapViewport : ContentControl, IDisposable
         {
             Geometry = new MeshGeometry3D
             {
-                Positions = new Vector3Collection(corners.Select(corner =>
-                    new Vector3((float)corner.X, (float)corner.Y, (float)corner.Z))),
+                Positions = new Vector3Collection(corners.Select(ToVector)),
                 Normals = new Vector3Collection(Enumerable.Repeat(Vector3.UnitY, 4)),
                 TextureCoordinates = new Vector2Collection(
                     [new(0, 0), new(1, 0), new(1, 1), new(0, 1)]),
@@ -580,12 +579,26 @@ public sealed class MapViewport : ContentControl, IDisposable
             },
             Material = new DiffuseMaterial
             {
-                DiffuseColor = new Color4(1, 1, 1, 0.88f), EnableUnLit = true,
+                DiffuseColor = new Color4(1, 1, 1, 0.5f), EnableUnLit = true,
                 DiffuseMap = ImageTexture.Create(File.ReadAllBytes(recon.ImageFile))
             },
             IsTransparent = true, CullMode = SharpDX.Direct3D11.CullMode.None
         });
+        // The edge shows where the original mission's area ends.
+        var edge = new LineBuilder();
+        for (int index = 0; index < corners.Length; index++)
+        {
+            var next = corners[(index + 1) % corners.Length];
+            edge.AddLine(ToVector(corners[index]), ToVector(next));
+        }
+        picture.Children.Add(new LineGeometryModel3D
+        {
+            Geometry = edge.ToLineGeometry3D(), Color = Colors.White, Thickness = 1
+        });
     }
+
+    private static Vector3 ToVector(Point3D point) =>
+        new((float)point.X, (float)point.Y, (float)point.Z);
 
     private MeshGeometry3D ShapeFor(string type)
     {

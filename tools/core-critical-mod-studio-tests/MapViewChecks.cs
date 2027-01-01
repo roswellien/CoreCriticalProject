@@ -443,13 +443,16 @@ internal static class MapViewChecks
         Require(panel.Data == data && panel.View.Ground is not null && changes == 2
             && panel.MessagePanel.Visibility == Visibility.Collapsed,
             "A loaded ground isn't shown, or an old message stays.");
-        Require(panel.PictureSwitch is { IsEnabled: true, IsChecked: true },
-            "The mission map is off in the top view.");
+        Require(panel.PictureSwitch is { IsEnabled: true, IsChecked: false },
+            "The top view opened with the mission map over the ground.");
         panel.SetMode(MapViewMode.Free);
         Require(panel.ModeSelector.SelectedIndex == 1 && panel.PictureSwitch.IsChecked == false,
             "The 3D view opened with the mission map over the ground.");
         panel.TogglePicture();
         panel.SetMode(MapViewMode.Top);
+        Require(panel.PictureSwitch.IsChecked == false,
+            "Showing the mission map in 3D also showed it in the top view.");
+        panel.TogglePicture();
         panel.SetMode(MapViewMode.Free);
         Require(panel.PictureSwitch.IsChecked == true, "A view forgot its mission map choice.");
 
