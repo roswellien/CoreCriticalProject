@@ -893,6 +893,9 @@ internal static class MapSectionChecks
             await running;
             section.HandleShortcut(Key.Z, ModifierKeys.Control);
             Require(section.Project.Title != "Changed", "Undo stays locked after an export.");
+            // A tab that was never shown has no visual tree, so its list would have no parent.
+            section.ExportPanel.Measure(new Size(400, 600));
+            section.ExportPanel.Arrange(new Rect(0, 0, 400, 600));
             Require(section.HasOwnKeys(section.ExportPanel.ProblemList)
                 && !section.HasOwnKeys(section.Outliner.ObjectList),
                 "Delete in the list of problems deletes objects, or no longer does in theirs.");
