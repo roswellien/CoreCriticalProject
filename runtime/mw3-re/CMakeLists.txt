@@ -387,6 +387,7 @@ add_library(mw3core STATIC
   src/mech3/mission_map.cpp
   src/mech3/mission_world.cpp
   src/mech3/options.cpp
+  src/mech3/ammo_multiplier.cpp
   src/mech3/weapon.cpp
   src/mech3/weapon_planner.cpp
   src/mech3/zai_params.cpp
@@ -1080,6 +1081,7 @@ add_executable(mw3tests
   tests/test_weapon_save.cpp
   tests/test_new_weapon.cpp
   tests/test_salvage_chance.cpp
+  tests/test_ammo_multiplier.cpp
   tests/test_loadout_fallback.cpp
   tests/test_teleport.cpp
   tests/test_bounded_readers.cpp

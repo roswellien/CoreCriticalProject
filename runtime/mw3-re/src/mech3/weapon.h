@@ -115,6 +115,10 @@ struct AmmoBin {
   bool warned = false;                 // +0x0d  "out of ammo" already played
   WeaponManager* manager = nullptr;    // +0x10
   float damage = 0;                    // +0x14  the first weapon's DAMAGE
+  // Ours (#1446): native-only. The rounds loaded at mission start, before the
+  // ammo multiplier scaled the bin and after; both 0 means the bin is not scaled.
+  int32_t loaded_unscaled = 0;
+  int32_t loaded_scaled = 0;
   bool attach(Weapon* w);              // 0x004b4cc0
   int32_t left() const { return infinite ? -1 : amount; }    // 0x004b4cf0
   int32_t capacity() const { return infinite ? -1 : max; }   // 0x004b4d00
@@ -345,6 +349,8 @@ struct Ams {
   float period = 0;                    // +0x0c
   zwep::Projectile* target = nullptr;  // +0x14
   int32_t rounds = 0;                  // +0x18
+  // Ours (#1446): native-only, the ammo multiplier has scaled the rounds.
+  bool rounds_scaled = false;
   Ams(float range, float period, int32_t rounds);           // 0x004b3ab0
   bool find(int32_t side, const zwep::Vec3f3* at);          // 0x004b3ae0 (a first argument unused)
   // Ours (#1151): the same, with the shooter asked for instead of one mark for all.
