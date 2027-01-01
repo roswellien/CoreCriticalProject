@@ -6,6 +6,7 @@ using System.Windows.Media.Media3D;
 using CoreCriticalModStudio.Core;
 using CoreCriticalModStudio.Sections;
 using CoreCriticalModStudio.Viewer;
+using HelixToolkit.Wpf.SharpDX;
 
 /// <summary>
 /// Checks the original map's parts (scenery.json): reading them, the ground their floors add,
@@ -97,6 +98,9 @@ internal static class MapOriginalPartsChecks
         ExpectDamaged(() => MapData.Read(missing), "scenery.json");
         ExpectDamaged(() => ReadDamaged(Path.Combine(root, "outside"),
             scenery => scenery["parts"]![1]!["first_face"] = 9), "range");
+        // The sum of these two is too large for an int and would come out negative.
+        ExpectDamaged(() => ReadDamaged(Path.Combine(root, "too-many"),
+            scenery => scenery["parts"]![1]!["face_count"] = int.MaxValue), "range");
         ExpectDamaged(() => ReadDamaged(Path.Combine(root, "overlap"), scenery =>
             {
                 scenery["parts"]![1]!["first_face"] = 0;
@@ -115,6 +119,14 @@ internal static class MapOriginalPartsChecks
             scenery => scenery["parts"]![0]!["bounds"] = new JsonArray(
                 new JsonArray(0, 10, 0, 5), new JsonArray(100, 10, 100))), "bounds");
 
+        // The floors' mesh holds only the floors, and is made once.
+        var floors = data.Original.FloorMesh();
+        Require(floors.Vertices.Length == 4 && floors.Triangles.Length == 6
+            && floors.Vertices.All(vertex => vertex.Y == 10),
+            "The floors' mesh holds more or less than the floors.");
+        Require(ReferenceEquals(floors, data.Original.FloorMesh()),
+            "The floors' mesh is made again each time.");
+
         // A floor in a hole of the terrain gives a height and a hit.
         var ground = new MapGround(data.Terrain.Mesh, data.Original.FloorMesh());
         Require(Near(ground.HeightAt(20, 20)!.Value, 0), "The terrain's own height is wrong.");
@@ -128,6 +140,12 @@ internal static class MapOriginalPartsChecks
         Require(partHit is { } && Near(partHit.Value.Point.Y, 10)
             && data.Original.PartOf(partHit.Value.Triangle) == floor,
             "A look down onto the floor names no part.");
+
+        // A floor's vertex number is no vertex of the terrain.
+        bool refused = false;
+        try { ground.SetHeight(ground.Vertices.Count, 50); }
+        catch (ArgumentOutOfRangeException) { refused = true; }
+        Require(refused, "SetHeight accepts a floor's vertex.");
 
         // Sculpting the terrain keeps the terrain's vertex numbers valid and doesn't move a floor.
         ground.SetHeight(0, 100);
@@ -151,6 +169,20 @@ internal static class MapOriginalPartsChecks
         view.ShowMap(data);
         try
         {
+            // Drawn: one model for the certain floor, lifted evenly, and one for the uncertain
+            // tower, at its own height and in another colour.
+            var models = view.OriginalPartModels.ToList();
+            Require(models.Count == 2, "The view doesn't draw two kinds of original parts.");
+            float[] HeightsOf(int model) => [.. models[model].Geometry!.Indices!
+                .Select(vertex => models[model].Geometry!.Positions![vertex].Y).Distinct()];
+            Require(HeightsOf(0) is [var floorHeight] && Near(floorHeight, 10.05, 0.001),
+                "The floor isn't drawn just above its own height, or isn't even.");
+            Require(HeightsOf(1) is [var roofHeight] && Near(roofHeight, 20, 0.001),
+                "The tower isn't drawn at its own height.");
+            Require(((PhongMaterial)models[0].Material!).DiffuseColor
+                != ((PhongMaterial)models[1].Material!).DiffuseColor,
+                "Certain and uncertain parts have the same colour.");
+
             // PartAbove: inside the tower, beside it, above it, and on the floor over the hole.
             Require(view.PartAbove(new Vector3(30, 0, 30)) == tower,
                 "PartAbove doesn't find the part above a place inside it.");
@@ -195,18 +227,30 @@ internal static class MapOriginalPartsChecks
             "The switch for the original parts doesn't start on while there is data.");
         Require(PointerOverTower(panel.View).Original == tower,
             "The pointer doesn't name the tower while the parts are shown.");
+        // The text under the view: the place, and the part with or without ground behind it.
+        panel.ShowPointer(PointerOverTower(panel.View));
+        Require(panel.PointerText.Text.StartsWith("X 30", StringComparison.Ordinal)
+            && panel.PointerText.Text.Contains("   Part of the original map.",
+                StringComparison.Ordinal),
+            "The text doesn't name the place and the part: " + panel.PointerText.Text);
+        panel.ShowPointer(PointerOverTower(panel.View) with { Ground = null });
+        Require(panel.PointerText.Text.StartsWith("Part of the original map.",
+            StringComparison.Ordinal), "A part in front of the sky has no text.");
         panel.OriginalSwitch.IsChecked = false;
         SectionChecks.Click(panel.OriginalSwitch);
         Require(panel.View.ShowOriginalParts == false, "The switch didn't hide the parts.");
+        Require(panel.PointerText.Text == "", "The text still names a part that is hidden.");
         Require(PointerOverTower(panel.View).Original is null, "A hidden part is still named.");
         Require(Near(panel.View.Ground!.HeightAt(80, 80)!.Value, 10),
             "A hidden floor no longer counts as ground.");
+        panel.ShowPointer(PointerOverTower(panel.View));
         var other = data with { Base = "c2" };
         panel.LoadGround = (_, _, _) => Task.FromResult(other);
         await panel.ShowBaseAsync(MapBases.Find("c2")!);
         Require(panel.Data == other
             && panel.OriginalSwitch is { IsEnabled: true, IsChecked: false },
             "Another base didn't keep the switch's choice.");
+        Require(panel.PointerText.Text == "", "The text still names a place on the last base.");
         panel.OriginalSwitch.IsChecked = true;
         SectionChecks.Click(panel.OriginalSwitch);
         Require(PointerOverTower(panel.View).Original == tower,
@@ -265,6 +309,44 @@ internal static class MapOriginalPartsChecks
             "The note didn't appear when the ground arrived late.");
         latePanel.View.Dispose();
         panel.View.Dispose();
+    }
+
+    /// <summary>The Map section shows the inspector's note without being told to.</summary>
+    public static async Task RunSectionAsync(Application application, string root)
+    {
+        var data = ReadData(Path.Combine(root, "section"), GoodScenery);
+        var section = new MapSection();
+        // The second base has the same ground and no buildings.
+        section.MapView.LoadGround = (shownBase, _, _) => Task.FromResult(shownBase == "c1"
+            ? data : data with { Base = shownBase, Original = MapOriginalParts.Empty });
+        section.FindMapFolders = () => throw new InvalidDataException("No game folder.");
+        var project = MapProject.Create(Path.Combine(root, "section-map"),
+            MapProject.NewDocument("section", "Section", "c1"));
+        var bunker = project.Add(new JsonObject
+        {
+            ["asset_id"] = "bunker_1", ["asset_type"] = "bunker", ["name"] = "Bunker",
+            ["x"] = 30, ["y"] = 0, ["z"] = 30
+        });
+        bool IsNoteShown() => section.Inspector.InsideNote.Visibility == Visibility.Visible;
+        await section.UseProjectAsync(project);
+        try
+        {
+            section.Editor!.Select([bunker]);
+            Require(!IsNoteShown(), "The note shows before the ground is there.");
+            section.LoadBaseInView();
+            Require(IsNoteShown(), "The note didn't come with the ground.");
+            project.Move(new Dictionary<MapObject, (double X, double Y, double Z)>
+            {
+                [bunker] = (10, 0, 10)
+            });
+            Require(!IsNoteShown(), "The note stayed after a move out of the building.");
+            project.History.Undo();
+            Require(IsNoteShown(), "Undo didn't bring the note back.");
+            project.SetBaseOperation("c2");
+            section.LoadBaseInView();
+            Require(!IsNoteShown(), "The note stayed on a base without the building.");
+        }
+        finally { section.Shutdown(); }
     }
 
     // The window point that shows a place, so the pointer can be put on it.

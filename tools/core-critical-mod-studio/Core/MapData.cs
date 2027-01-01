@@ -113,7 +113,8 @@ public sealed record MapData(
             string name = PartText(item, "name");
             int first = PartWhole(item, "first_face");
             int count = PartWhole(item, "face_count");
-            if (first < next || count < 0 || first + count > faces)
+            // Subtracting, because the sum of two damaged numbers can be too large for an int.
+            if (first < next || first > faces || count < 0 || count > faces - first)
                 throw new InvalidDataException(
                     "a part's triangle range is out of order, overlaps another part or lies "
                     + "outside the mesh");

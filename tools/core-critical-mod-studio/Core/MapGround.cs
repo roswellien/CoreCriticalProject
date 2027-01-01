@@ -73,7 +73,13 @@ public sealed class MapGround
     /// </summary>
     public IReadOnlyList<Vector3> Vertices { get; }
 
-    public void SetHeight(int vertex, float height) => vertices[vertex].Y = height;
+    public void SetHeight(int vertex, float height)
+    {
+        // The floors' vertices follow in the same array, and they never move.
+        ArgumentOutOfRangeException.ThrowIfNegative(vertex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(vertex, Vertices.Count);
+        vertices[vertex].Y = height;
+    }
 
     /// <summary>
     /// The height of the highest ground at a point, or null beside the ground. With

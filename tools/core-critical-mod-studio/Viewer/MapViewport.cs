@@ -530,10 +530,15 @@ public sealed class MapViewport : ContentControl, IDisposable
         if (parts.FirstTriangleHit(origin, direction) is not { } partHit) return null;
         // The part counts when the pointer meets it at or before the ground, so a floor that
         // is the ground itself is named too.
+        var part = data.Original.PartOf(partHit.Triangle);
+        // A floor is drawn this much higher than it is, so it can show through ground that lies
+        // just above it. The pointer then names what the picture shows.
+        float allowance = part is { IsFloor: true } ? FloorDrawLift : 0;
         if (hit is { } ground
-            && Vector3.Distance(origin, partHit.Point) > Vector3.Distance(origin, ground))
+            && Vector3.Distance(origin, partHit.Point)
+                > Vector3.Distance(origin, ground) + allowance)
             return null;
-        return data.Original.PartOf(partHit.Triangle);
+        return part;
     }
 
     private static Vector3? HitPlainGrid(Vector3 origin, Vector3 direction)
@@ -677,6 +682,10 @@ public sealed class MapViewport : ContentControl, IDisposable
         }
     }
 
+    /// <summary>What is drawn of the original parts.</summary>
+    internal IEnumerable<MeshGeometryModel3D> OriginalPartModels =>
+        originalParts.Children.OfType<MeshGeometryModel3D>();
+
     // Built in ShowMap only, so that a sculpt stroke doesn't build the parts again.
     private void BuildOriginalParts()
     {
@@ -688,6 +697,7 @@ public sealed class MapViewport : ContentControl, IDisposable
         // Each scenery vertex belongs to one part only, so lifting the floors' vertices can't
         // touch a building's corners.
         var vertices = (Vector3[])original.Mesh.Vertices.Clone();
+        var isLifted = new bool[vertices.Length];
         foreach (var part in original.Parts)
         {
             if (!part.IsFloor) continue;
@@ -696,6 +706,9 @@ public sealed class MapViewport : ContentControl, IDisposable
             for (int corner = first; corner < last; corner++)
             {
                 int vertex = original.Mesh.Triangles[corner];
+                // Triangles share vertices, and each vertex is lifted once.
+                if (isLifted[vertex]) continue;
+                isLifted[vertex] = true;
                 var point = vertices[vertex];
                 vertices[vertex] = new Vector3(point.X, point.Y + FloorDrawLift, point.Z);
             }

@@ -35,6 +35,22 @@ DESTROYED_NAME = "destroyed"
 # The runtime's INPUT_NODE event operand: the definition's own root node.
 INPUT_NODE_NAME = "INPUT_NODE"
 
+# The events that last for their run_time. The next event of the sequence waits for them
+# (the handlers in runtime/mw3-re/src/gamez/zeffect/zeff_anim_events.cpp that return 1).
+TIMED_EVENTS = frozenset(
+    {
+        "LightAnimation",
+        "ObjectMotion",
+        "ObjectMotionFromTo",
+        "ObjectMotionSiScript",
+        "ObjectOpacityFromTo",
+        "ObjectConnector",
+        "CameraFromTo",
+        "FbfxColorFromTo",
+        "FbfxCsinwaveFromTo",
+    }
+)
+
 
 @dataclass(frozen=True)
 class StartingStates:
@@ -58,44 +74,77 @@ def _node_flags(node: dict[str, Any]) -> dict[str, Any]:
     return flags if isinstance(flags, dict) else {}
 
 
-class _NodeNames:
-    """Finds nodes by name. There are thousands of events, so the nodes are read once."""
+class _NodeTree:
+    """Finds nodes the way the game's animations do.
+
+    Evidence: fix_def, anim_find_node and anim_bind in
+    runtime/mw3-re/src/gamez/zeffect/zeff_anim_init.cpp.
+    """
 
     def __init__(self, nodes: list[Any]) -> None:
         self.nodes = nodes
         self.children = map_scenery._node_children(nodes)
+        # The game puts each node it loads at the front of its list, so a search of the
+        # whole world meets the last one first.
         self.by_name: dict[str, list[int]] = {}
-        for index, node in enumerate(nodes):
+        for index in range(len(nodes) - 1, -1, -1):
+            node = nodes[index]
             if isinstance(node, dict) and isinstance(node.get("name"), str):
                 self.by_name.setdefault(node["name"], []).append(index)
 
-    def below(self, root: int, name: str) -> list[int]:
-        """The nodes with a name among a root and everything below it."""
-        return [
-            index
-            for index in _subtree_indices(self.nodes, self.children, root)
-            if self.nodes[index].get("name") == name
-        ]
+    def first_below(self, root: int | None, name: str) -> int | None:
+        """The first node with a name in a root's tree, parents before children."""
+        visited: set[int] = set()
+        pending = [] if root is None else [root]
+        while pending:
+            index = pending.pop()
+            if index in visited or not isinstance(self.nodes[index], dict):
+                continue
+            visited.add(index)
+            if self.nodes[index].get("name") == name:
+                return index
+            pending.extend(reversed(self.children.get(index, [])))
+        return None
 
 
-def _subtree_indices(
-    nodes: list[Any], children: dict[int, list[int]], root: int
-) -> list[int]:
-    """A root and every node below it, each visited once, in walk order."""
-    indices: list[int] = []
-    visited: set[int] = set()
-    pending = [root]
-    while pending:
-        index = pending.pop()
-        if not _is_int(index) or not 0 <= index < len(nodes) or index in visited:
-            continue
-        visited.add(index)
-        node = nodes[index]
-        if not isinstance(node, dict):
-            continue
-        indices.append(index)
-        pending.extend(children.get(index, []))
-    return indices
+@dataclass(frozen=True)
+class _Binding:
+    """The node an animation definition belongs to, and its root at or below that node."""
+
+    node: int | None
+    root: int | None
+
+
+def _bind_definitions(
+    tree: _NodeTree, definitions: list[dict[str, Any]]
+) -> dict[int, _Binding]:
+    """Each definition's node, by the definition's id().
+
+    Definitions that follow each other and name the same node take the nodes with that
+    name in turn, and begin again when there are more definitions than nodes.
+    """
+    bindings: dict[int, _Binding] = {}
+    previous_name: Any = None
+    turn = 0
+    for definition in definitions:
+        name = definition.get("name")
+        turn = turn + 1 if name == previous_name else 0
+        previous_name = name
+        same_named = tree.by_name.get(name, []) if isinstance(name, str) else []
+        node = same_named[turn % len(same_named)] if same_named else None
+        bindings[id(definition)] = _bind(tree, definition, node)
+    return bindings
+
+
+def _bind(tree: _NodeTree, definition: dict[str, Any], node: int | None) -> _Binding:
+    root_name = definition.get("anim_root_name")
+    if not isinstance(root_name, str) or root_name == definition.get("name"):
+        return _Binding(node, node)
+    root = tree.first_below(node, root_name)
+    if root is None:
+        in_world = tree.by_name.get(root_name, [])
+        root = in_world[0] if in_world else None
+    return _Binding(node, root)
 
 
 def _event_payload(event: dict[str, Any]) -> tuple[str | None, Any]:
@@ -115,101 +164,182 @@ def _event_payload(event: dict[str, Any]) -> tuple[str | None, Any]:
     return None, None
 
 
-def _resolve_event_node(
-    names: _NodeNames, definition: dict[str, Any], event_node: Any
-) -> tuple[list[int], list[int]]:
-    """Resolve an event's node name to node indices.
+def _is_delayed(event: dict[str, Any]) -> bool:
+    """Whether an event waits for a start time. A start time of 0 is no wait."""
+    start = event.get("start")
+    if start is None:
+        return False
+    time = start.get("time") if isinstance(start, dict) else None
+    return not (isinstance(time, (int, float)) and time <= 0)
 
-    The game looks the name up below each node that carries the definition's own
-    name (there can be several roots, and the event applies to each). Only when
-    nothing is found there does it fall back to the whole world, and then only
-    when exactly one node has the name. Returns (targets, uncertain): uncertain
-    holds the world-wide candidates when that fallback does not apply.
+
+def _takes_time(event_type: str | None, payload: Any) -> bool:
+    """Whether the events after this one wait for it to end."""
+    values = payload if isinstance(payload, dict) else {}
+    if event_type == "CallAnimation":
+        return values.get("wait_for_completion") is not None
+    return event_type in TIMED_EVENTS and values.get("run_time") != 0
+
+
+class _MissionStart:
+    """Runs animations as far as they get at once, and keeps which nodes they show.
+
+    Whatever can't be settled from the files (a later event, a branch, an animation that
+    waits for the player to be near) changes no state; its nodes go to `uncertain`.
     """
-    if not isinstance(event_node, str) or not event_node:
-        return [], []
-    root_name = definition.get("name")
-    roots = names.by_name.get(root_name, []) if isinstance(root_name, str) else []
-    if event_node == INPUT_NODE_NAME:
-        # INPUT_NODE names the definition's own root node, not a child of it.
-        return list(roots), []
-    targets = [index for root in roots for index in names.below(root, event_node)]
-    if targets:
-        return list(dict.fromkeys(targets)), []
-    world_candidates = names.by_name.get(event_node, [])
-    if len(world_candidates) == 1:
-        return list(world_candidates), []
-    # Found nowhere, or found several times outside the definition's roots: the
-    # event is ignored and its candidates are marked uncertain.
-    return [], list(world_candidates)
 
+    def __init__(
+        self,
+        tree: _NodeTree,
+        definitions: list[dict[str, Any]],
+        active: dict[int, bool],
+        uncertain: set[int],
+    ) -> None:
+        self.tree = tree
+        self.bindings = _bind_definitions(tree, definitions)
+        # The game starts the first definition with the name it looks for.
+        self.by_anim_name: dict[str, dict[str, Any]] = {}
+        for definition in definitions:
+            anim_name = definition.get("anim_name")
+            if isinstance(anim_name, str):
+                self.by_anim_name.setdefault(anim_name, definition)
+        self.active = active
+        self.uncertain = uncertain
+        # What already ran in this start, so that animations that call each other end.
+        self.already_run: set[tuple[Any, ...]] = set()
 
-def _run_events(
-    names: _NodeNames,
-    by_anim_name: dict[str, list[dict[str, Any]]],
-    definition: dict[str, Any],
-    events: list[Any],
-    active: dict[int, bool],
-    uncertain: set[int],
-    visited: set[str],
-) -> None:
-    """Run one event list the way the game runs it at load: the at-once events.
+    def reset(self, definition: dict[str, Any], settled: bool = True) -> None:
+        """Run a definition's reset events, when its reset time is set (-1 counts too)."""
+        events = _reset_events(definition)
+        if definition.get("reset_time") is not None and events:
+            self._run_events(definition, self.bindings[id(definition)], events, settled)
 
-    An event happens at once when its "start" is null and no earlier event of the
-    same sequence has a start time. A later ObjectActiveState does not change the
-    start state, but its node is added to `uncertain`.
-    """
-    seen_start = False
-    for event in events:
-        if not isinstance(event, dict):
-            continue
-        payload_type, payload = _event_payload(event)
-        start = event.get("start")
-        at_once = start is None and not seen_start
-        if start is not None:
-            seen_start = True
-        if payload_type == "ObjectActiveState" and isinstance(payload, dict):
-            targets, candidates = _resolve_event_node(names, definition, payload.get("node"))
-            uncertain.update(candidates)
-            if not at_once:
-                uncertain.update(targets)
+    def start(self, definition: dict[str, Any]) -> None:
+        """Start one definition, with everything it calls."""
+        self.already_run = set()
+        self._start(definition, self.bindings[id(definition)], True)
+
+    def _start(self, definition: dict[str, Any], binding: _Binding, settled: bool) -> None:
+        # Prerequisites depend on the other animations, and the two ways of execution on
+        # where the player is.
+        if definition.get("activ_prereqs"):
+            settled = False
+        key = (id(definition), binding, settled)
+        if key in self.already_run:
+            return
+        self.already_run.add(key)
+        events = _reset_events(definition)
+        if definition.get("reset_time") is not None and events:
+            self._run_events(definition, binding, events, settled)
+        if definition.get("execution") not in (None, "None"):
+            settled = False
+        for sequence in _sequences(definition):
+            # A start puts every sequence in its reset state (anim_prepare).
+            state = sequence.get("reset_state", sequence.get("seq_state"))
+            if state == "Initial":
+                self._run_sequence(definition, binding, sequence, settled)
+
+    def _run_sequence(
+        self,
+        definition: dict[str, Any],
+        binding: _Binding,
+        sequence: dict[str, Any],
+        settled: bool,
+    ) -> None:
+        key = (id(sequence), binding, settled)
+        events = sequence.get("events")
+        if key in self.already_run or not isinstance(events, list):
+            return
+        self.already_run.add(key)
+        self._run_events(definition, binding, events, settled)
+
+    def _run_events(
+        self,
+        definition: dict[str, Any],
+        binding: _Binding,
+        events: list[Any],
+        settled: bool,
+    ) -> None:
+        has_waited = False
+        open_branches = 0
+        for event in events:
+            if not isinstance(event, dict):
                 continue
-            state = payload.get("state")
-            if isinstance(state, bool):
-                for target in targets:
-                    active[target] = state
-        elif payload_type == "CallAnimation" and at_once and isinstance(payload, dict):
-            # Follow the called animation by anim_name; each definition runs at
-            # most once per start, so a loop ends.
-            name = payload.get("name")
-            if isinstance(name, str) and name not in visited:
-                for called in by_anim_name.get(name, ()):
-                    _run_start(names, by_anim_name, called, active, uncertain, visited)
+            event_type, payload = _event_payload(event)
+            has_waited = has_waited or _is_delayed(event)
+            at_once = settled and not has_waited and open_branches == 0
+            values = payload if isinstance(payload, dict) else {}
+            if event_type == "If":
+                open_branches += 1
+            elif event_type == "Endif":
+                open_branches = max(0, open_branches - 1)
+            elif event_type == "ObjectActiveState":
+                self._set_active(binding, values, at_once)
+            elif event_type == "CallSequence":
+                for sequence in _sequences(definition):
+                    if sequence.get("name") == values.get("name"):
+                        self._run_sequence(definition, binding, sequence, at_once)
+                        break
+            elif event_type == "CallAnimation":
+                self._call(binding, values, at_once)
+            elif event_type == "Loop":
+                # The sequence starts again, so what follows comes later or never.
+                has_waited = True
+            has_waited = has_waited or _takes_time(event_type, payload)
+
+    def _call(self, binding: _Binding, values: dict[str, Any], at_once: bool) -> None:
+        name = values.get("name")
+        called = self.by_anim_name.get(name) if isinstance(name, str) else None
+        if called is None:
+            return
+        called_binding = self.bindings[id(called)]
+        operand = values.get("operand_node")
+        if operand is not None:
+            # The called animation moves to another node before it starts (anim_bind).
+            node, others = self._find(binding, operand)
+            if node is None:
+                return
+            at_once = at_once and not others
+            called_binding = _bind(self.tree, called, node)
+        self._start(called, called_binding, at_once)
+
+    def _set_active(self, binding: _Binding, values: dict[str, Any], at_once: bool) -> None:
+        target, others = self._find(binding, values.get("node"))
+        self.uncertain.update(others)
+        if target is None:
+            return
+        state = values.get("state")
+        if not at_once:
+            self.uncertain.add(target)
+        elif isinstance(state, bool):
+            self.active[target] = state
+
+    def _find(self, binding: _Binding, name: Any) -> tuple[int | None, list[int]]:
+        """An event's node, and the nodes with its name when the choice isn't certain.
+
+        The game looks below the definition's root, then below its node, then takes the
+        first one in the world. That last one depends on the order of loading, so it is
+        only certain when there is no other.
+        """
+        if name == INPUT_NODE_NAME:
+            return binding.node, []
+        if not isinstance(name, str):
+            return None, []
+        for start in (binding.root, binding.node):
+            found = self.tree.first_below(start, name)
+            if found is not None:
+                return found, []
+        in_world = self.tree.by_name.get(name, [])
+        if not in_world:
+            return None, []
+        return in_world[0], in_world if len(in_world) > 1 else []
 
 
-def _run_start(
-    names: _NodeNames,
-    by_anim_name: dict[str, list[dict[str, Any]]],
-    definition: dict[str, Any],
-    active: dict[int, bool],
-    uncertain: set[int],
-    visited: set[str],
-) -> None:
-    """Run the at-once events of one definition's Initial sequences (one start)."""
-    if not isinstance(definition, dict):
-        return
-    anim_name = definition.get("anim_name")
-    if isinstance(anim_name, str):
-        visited.add(anim_name)
+def _sequences(definition: dict[str, Any]) -> list[dict[str, Any]]:
     sequences = definition.get("sequences")
     if not isinstance(sequences, list):
-        return
-    for sequence in sequences:
-        if not isinstance(sequence, dict) or sequence.get("seq_state") != "Initial":
-            continue
-        events = sequence.get("events")
-        if isinstance(events, list):
-            _run_events(names, by_anim_name, definition, events, active, uncertain, visited)
+        return []
+    return [sequence for sequence in sequences if isinstance(sequence, dict)]
 
 
 def _reset_events(definition: dict[str, Any]) -> list[Any] | None:
@@ -249,11 +379,6 @@ def starting_states(
     if not isinstance(definitions, list):
         definitions = []
     definitions = [item for item in definitions if isinstance(item, dict)]
-    by_anim_name: dict[str, list[dict[str, Any]]] = {}
-    for definition in definitions:
-        anim_name = definition.get("anim_name")
-        if isinstance(anim_name, str):
-            by_anim_name.setdefault(anim_name, []).append(definition)
 
     # a. Each node's own active flag is its state before any animation runs.
     active: dict[int, bool] = {}
@@ -263,25 +388,22 @@ def starting_states(
         flags = _node_flags(node)
         active[index] = bool(flags["active"]) if "active" in flags else True
     uncertain: set[int] = set()
-    names = _NodeNames(nodes)
+    tree = _NodeTree(nodes)
+    mission = _MissionStart(tree, definitions, active, uncertain)
 
     # b. reset_state events of every definition whose reset_time is set (a
     #    negative time counts as set), in definition order.
     for definition in definitions:
-        if definition.get("reset_time") is None:
-            continue
-        events = _reset_events(definition)
-        if events:
-            _run_events(names, by_anim_name, definition, events, active, uncertain, set())
+        mission.reset(definition)
 
     # c. Events of every OnStartup definition, only those that happen at once.
     for definition in definitions:
         if definition.get("activation") == "OnStartup":
-            _run_start(names, by_anim_name, definition, active, uncertain, set())
+            mission.start(definition)
 
     # d. The game hides the parts named "destroyed". The mission's start animation runs
     #    after this, so it can still show one.
-    for index in names.by_name.get(DESTROYED_NAME, []):
+    for index in tree.by_name.get(DESTROYED_NAME, []):
         active[index] = False
     after_step_d = dict(active)
 
@@ -290,7 +412,7 @@ def starting_states(
         definitions, f"start_single_player_m{mission_number}", "start_single_player"
     )
     if start_definition is not None:
-        _run_start(names, by_anim_name, start_definition, active, uncertain, set())
+        mission.start(start_definition)
 
     # Instant Action runs its own switch on a copy of the state after step d;
     # the nodes it shows differently are uncertain.
@@ -298,9 +420,9 @@ def starting_states(
         definitions, f"switch_ia_m{mission_number}", "switch_ia"
     )
     if ia_definition is not None:
-        ia_active = dict(after_step_d)
-        _run_start(names, by_anim_name, ia_definition, ia_active, set(), set())
-        for index, value in ia_active.items():
+        instant_action = _MissionStart(tree, definitions, after_step_d, uncertain)
+        instant_action.start(ia_definition)
+        for index, value in after_step_d.items():
             if value != active.get(index):
                 uncertain.add(index)
 
@@ -410,7 +532,8 @@ def original_parts(
     with its children unless it is uncertain; terrain-flagged nodes are not drawn
     themselves (terrain.json already has them) but their children are walked; a
     "horizon" subtree is left out; polygons with a water material are left out. A
-    part is "floor" when the node and all its parents have altitude_surface.
+    part is "floor" when the node and all its parents have altitude_surface and none of
+    them is hidden.
     """
     vertices: list[list[float]] = []
     faces: list[list[int]] = []
@@ -448,9 +571,12 @@ def original_parts(
         if lod_minimum is not None and lod_minimum > LOD_MIN_RANGE:
             continue
         uncertain = ancestor_uncertain or index in states.uncertain
-        if index in states.hidden and not uncertain:
-            # Hidden at mission start: left out with its whole subtree.
-            continue
+        if index in states.hidden:
+            if not uncertain:
+                # Hidden at mission start: left out with its whole subtree.
+                continue
+            # Drawn, because it may show up, but nothing can stand on it at the start.
+            ancestor_floor = False
         transform = map_scenery._extract_node_transform(node)
         if transform is None:
             continue  # As in the builder's ground: a damaged transform leaves it out.

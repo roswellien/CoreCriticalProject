@@ -206,6 +206,8 @@ public partial class MapViewPanel : UserControl
     {
         Data = data;
         View.ShowMap(data);
+        // The text named a place on the ground that showed before.
+        PointerText.Text = "";
         PictureSwitch.IsEnabled = data is not null;
         PictureSwitch.IsChecked = View.ShowPicture;
         // Enabled only while there is data; the choice itself stays with the view, so another
@@ -228,20 +230,21 @@ public partial class MapViewPanel : UserControl
 
     private void HideMessage() => MessagePanel.Visibility = Visibility.Collapsed;
 
-    private void ShowPointer(MapPointer pointer)
+    internal void ShowPointer(MapPointer pointer)
     {
-        PointerText.Text = pointer.Ground is { } ground
+        string place = pointer.Ground is { } ground
             ? string.Create(CultureInfo.InvariantCulture,
-                $"X {ground.X:F0}   Z {ground.Z:F0}   height {ground.Y:F1} m")
-                + OriginalPartNote(pointer.Original)
+                $"X {ground.X:F0}   Z {ground.Z:F0}   height {ground.Y:F1} m   ")
             : "";
+        // A building in front of the sky has no ground behind it, but still has a note.
+        PointerText.Text = (place + OriginalPartNote(pointer.Original)).TrimEnd();
     }
 
     // What the pointer's part of the original map adds to the position line.
     private static string OriginalPartNote(MapOriginalPart? original)
     {
         if (original is null) return "";
-        return "   Part of the original map. It can't be moved."
+        return "Part of the original map. It can't be moved."
             + (original.IsUncertain ? " It may be missing when a mission starts." : "");
     }
 
@@ -259,8 +262,12 @@ public partial class MapViewPanel : UserControl
         ShowPictureProblem();
     }
 
-    private void OriginalSwitched(object sender, RoutedEventArgs e) =>
+    private void OriginalSwitched(object sender, RoutedEventArgs e)
+    {
         View.ShowOriginalParts = OriginalSwitch.IsChecked == true;
+        // The text can name a part that no longer shows. The next pointer move fills it again.
+        PointerText.Text = "";
+    }
 
     private void CancelClicked(object sender, RoutedEventArgs e) => loading?.Cancel();
 

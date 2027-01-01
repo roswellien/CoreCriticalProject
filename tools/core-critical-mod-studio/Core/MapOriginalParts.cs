@@ -21,19 +21,36 @@ public sealed record MapOriginalParts(MapMesh Mesh, IReadOnlyList<MapOriginalPar
     /// <summary>No parts: a base whose original map has none, or wasn't prepared.</summary>
     public static readonly MapOriginalParts Empty = new(new MapMesh([], []), []);
 
+    // Made once, because every sculpt stroke asks for it again.
+    private MapMesh? floorMesh;
+
     /// <summary>A mesh of the triangles of all floor parts, for the ground under objects.</summary>
-    public MapMesh FloorMesh()
+    public MapMesh FloorMesh() => floorMesh ??= MakeFloorMesh();
+
+    private MapMesh MakeFloorMesh()
     {
+        var vertices = new List<Vector3>();
         var triangles = new List<int>();
+        // Only the floors' own vertices, so that the buildings don't add to the ground's size.
+        var floorVertices = new Dictionary<int, int>();
         foreach (var part in Parts)
         {
             if (!part.IsFloor) continue;
             int first = part.FirstTriangle * 3;
             int last = (part.FirstTriangle + part.TriangleCount) * 3;
             for (int corner = first; corner < last; corner++)
-                triangles.Add(Mesh.Triangles[corner]);
+            {
+                int vertex = Mesh.Triangles[corner];
+                if (!floorVertices.TryGetValue(vertex, out int floorVertex))
+                {
+                    floorVertex = vertices.Count;
+                    floorVertices.Add(vertex, floorVertex);
+                    vertices.Add(Mesh.Vertices[vertex]);
+                }
+                triangles.Add(floorVertex);
+            }
         }
-        return new MapMesh(Mesh.Vertices, [.. triangles]);
+        return new MapMesh([.. vertices], [.. triangles]);
     }
 
     /// <summary>The part that owns a triangle of the mesh, or null when no part has it.</summary>

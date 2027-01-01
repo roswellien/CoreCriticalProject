@@ -67,6 +67,11 @@ try
             application => MapOriginalPartsChecks.RunViewAsync(
                 application, Folder("map-original-parts-ui")),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("the original map's parts in the Map section",
+        () => wpf.RunAsync("Original parts in the section",
+            application => MapOriginalPartsChecks.RunSectionAsync(
+                application, Folder("map-original-parts-section")),
+            TimeSpan.FromSeconds(30)));
     await CheckAsync("the isometric view turns with a fixed tilt",
         () => wpf.RunAsync("Isometric view",
             _ => MapViewChecks.RunIsometricTurnAsync(), TimeSpan.FromSeconds(30)));

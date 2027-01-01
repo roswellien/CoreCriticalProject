@@ -206,7 +206,11 @@ class StartingStatesTests(unittest.TestCase):
             sequences=[
                 a_sequence([active_event("woken", True)]),
                 # Only Initial sequences run.
-                a_sequence([active_event("late", False)], seq_state="OnCall"),
+                {
+                    "name": "waiting",
+                    "reset_state": "OnCall",
+                    "events": [active_event("late", False)],
+                },
             ],
         )
         states = starting_states(nodes, [definition], 1)
@@ -311,7 +315,7 @@ class StartingStatesTests(unittest.TestCase):
         self.assertEqual(states.hidden, frozenset({2}))
         self.assertEqual(states.uncertain, frozenset())
 
-    def test_two_roots_with_the_same_name_each_get_the_event(self) -> None:
+    def test_definitions_in_a_row_take_the_nodes_with_their_name_in_turn(self) -> None:
         nodes = [
             world([1, 3]),
             node("twin", children=[2]),
@@ -319,13 +323,193 @@ class StartingStatesTests(unittest.TestCase):
             node("twin", children=[4]),
             node("lid", parents=(3,)),
         ]
-        definition = a_definition(
-            "twin",
-            anim_name="start_single_player_m1",
-            sequences=[a_sequence([active_event("lid", False)])],
-        )
-        states = starting_states(nodes, [definition], 1)
+
+        def closing(anim_name: str) -> dict:
+            return a_definition(
+                "twin",
+                anim_name=anim_name,
+                activation="OnStartup",
+                sequences=[a_sequence([active_event("lid", False)])],
+            )
+
+        # The game puts the nodes it loads at the front of its list, so the last is first.
+        states = starting_states(nodes, [closing("one")], 1)
+        self.assertEqual(states.hidden, frozenset({4}))
+        states = starting_states(nodes, [closing("one"), closing("two")], 1)
         self.assertEqual(states.hidden, frozenset({2, 4}))
+        # Another definition between them starts the count again.
+        between = a_definition("other")
+        states = starting_states(nodes, [closing("one"), between, closing("two")], 1)
+        self.assertEqual(states.hidden, frozenset({4}))
+
+    def test_only_the_first_node_below_the_root_gets_the_event(self) -> None:
+        nodes = [
+            world([1]),
+            node("obj", children=[2, 3]),
+            node("lamp", parents=(1,)),
+            node("lamp", parents=(1,)),
+        ]
+        start = a_definition(
+            "obj",
+            anim_name="start_single_player_m1",
+            sequences=[a_sequence([active_event("lamp", False)])],
+        )
+        self.assertEqual(starting_states(nodes, [start], 1).hidden, frozenset({2}))
+
+    def test_the_animation_root_is_searched_before_the_node(self) -> None:
+        nodes = [
+            world([1]),
+            node("obj", children=[2, 3]),
+            node("lamp", parents=(1,)),
+            node("arm", children=[4], parents=(1,)),
+            node("lamp", parents=(3,)),
+        ]
+        start = a_definition(
+            "obj",
+            anim_name="start_single_player_m1",
+            sequences=[a_sequence([active_event("lamp", False)])],
+        )
+        start["anim_root_name"] = "arm"
+        self.assertEqual(starting_states(nodes, [start], 1).hidden, frozenset({4}))
+
+    def test_the_input_node_is_the_definitions_own_node(self) -> None:
+        nodes = [world([1]), node("obj", children=[2]), node("lamp", parents=(1,))]
+        start = a_definition(
+            "obj",
+            anim_name="start_single_player_m1",
+            sequences=[a_sequence([active_event("INPUT_NODE", False)])],
+        )
+        self.assertEqual(starting_states(nodes, [start], 1).hidden, frozenset({1}))
+
+    def start_with(self, events: list, *more: dict, **fields: object) -> StartingStates:
+        """The states after a mission start with these events, over an obj, a part and a lamp."""
+        nodes = [world([1, 2, 3]), node("obj"), node("part"), node("lamp")]
+        start = a_definition(
+            "obj",
+            anim_name="start_single_player_m1",
+            sequences=[a_sequence(events), *fields.pop("other_sequences", [])],
+        )
+        start.update(fields)
+        return starting_states(nodes, [start, *more], 1)
+
+    def test_events_as_the_extractor_writes_them(self) -> None:
+        states = self.start_with(
+            [
+                {"start": None, "data": active_event("part", False)},
+                {
+                    "start": {"offset": "Event", "time": 3.0},
+                    "data": active_event("lamp", False),
+                },
+            ]
+        )
+        self.assertEqual(states.hidden, frozenset({2}))
+        self.assertEqual(states.uncertain, frozenset({3}))
+
+    def test_a_start_time_of_zero_is_at_once(self) -> None:
+        states = self.start_with(
+            [active_event("part", False, start={"offset": "Animation", "time": 0.0})]
+        )
+        self.assertEqual(states.hidden, frozenset({2}))
+        self.assertEqual(states.uncertain, frozenset())
+
+    def test_an_event_after_one_that_takes_time_is_uncertain(self) -> None:
+        for slow in (
+            {"ObjectMotionFromTo": {"name": "lamp", "run_time": 2.0}},
+            {"CallAnimation": {"name": "other", "wait_for_completion": 0}},
+            {"Loop": {"loop_count": -1}},
+        ):
+            with self.subTest(slow=slow):
+                states = self.start_with([slow, active_event("part", False)])
+                self.assertEqual(states.hidden, frozenset())
+                self.assertEqual(states.uncertain, frozenset({2}))
+        # Nothing waits for a motion without a length.
+        quick = {"ObjectMotionFromTo": {"name": "lamp", "run_time": 0.0}}
+        states = self.start_with([quick, active_event("part", False)])
+        self.assertEqual(states.hidden, frozenset({2}))
+
+    def test_events_inside_a_branch_are_uncertain(self) -> None:
+        states = self.start_with(
+            [
+                {"If": {"condition": {"RandomWeight": 0.5}}},
+                active_event("part", False),
+                {"Else": {}},
+                active_event("part", True),
+                {"Endif": {}},
+                active_event("lamp", False),
+            ]
+        )
+        self.assertEqual(states.hidden, frozenset({3}))
+        self.assertEqual(states.uncertain, frozenset({2}))
+
+    def test_a_called_sequence_runs(self) -> None:
+        waiting = {
+            "name": "waiting",
+            "seq_state": "OnCall",
+            "reset_state": "OnCall",
+            "events": [active_event("part", False)],
+        }
+        call = {"CallSequence": {"name": "waiting"}}
+        states = self.start_with([call], other_sequences=[waiting])
+        self.assertEqual(states.hidden, frozenset({2}))
+        self.assertEqual(self.start_with([], other_sequences=[waiting]).hidden, frozenset())
+        late = {"CallSequence": {"name": "waiting"}, "start": {"offset": "Event", "time": 1.0}}
+        states = self.start_with([late], other_sequences=[waiting])
+        self.assertEqual(states.hidden, frozenset())
+        self.assertEqual(states.uncertain, frozenset({2}))
+
+    def test_a_start_puts_every_sequence_in_its_reset_state(self) -> None:
+        runs = a_sequence([active_event("part", False)], seq_state="OnCall")
+        waits = a_sequence([active_event("lamp", False)])
+        waits["reset_state"] = "OnCall"
+        states = self.start_with([], other_sequences=[runs, waits])
+        self.assertEqual(states.hidden, frozenset({2}))
+
+    def test_a_late_call_makes_the_called_animations_parts_uncertain(self) -> None:
+        called = a_definition(
+            "part",
+            anim_name="closing",
+            sequences=[a_sequence([active_event("INPUT_NODE", False)])],
+        )
+        states = self.start_with(
+            [call_event("closing", start={"offset": "Event", "time": 1.0})], called
+        )
+        self.assertEqual(states.hidden, frozenset())
+        self.assertEqual(states.uncertain, frozenset({2}))
+
+    def test_a_call_can_move_the_animation_to_another_node(self) -> None:
+        called = a_definition(
+            "part",
+            anim_name="closing",
+            sequences=[a_sequence([active_event("INPUT_NODE", False)])],
+        )
+        call = {"CallAnimation": {"name": "closing", "operand_node": "lamp"}}
+        self.assertEqual(self.start_with([call], called).hidden, frozenset({3}))
+
+    def test_animations_with_conditions_are_uncertain(self) -> None:
+        for condition in (
+            {"execution": "ByZone"},
+            {"execution": {"ByRange": {"min": 0.0, "max": 50.0}}},
+            {"activ_prereqs": [{"Object": {"name": "lamp", "required": True, "active": True}}]},
+        ):
+            with self.subTest(condition=condition):
+                states = self.start_with([active_event("part", False)], **condition)
+                self.assertEqual(states.hidden, frozenset())
+                self.assertEqual(states.uncertain, frozenset({2}))
+        states = self.start_with([active_event("part", False)], execution="None")
+        self.assertEqual(states.hidden, frozenset({2}))
+
+    def test_late_instant_action_events_are_uncertain(self) -> None:
+        nodes = [world([1, 2]), node("obj"), node("part")]
+        switch_ia = a_definition(
+            "obj",
+            anim_name="switch_ia_m1",
+            sequences=[
+                a_sequence([active_event("part", False, start={"offset": "Event", "time": 1.0})])
+            ],
+        )
+        states = starting_states(nodes, [switch_ia], 1)
+        self.assertEqual(states.hidden, frozenset())
+        self.assertEqual(states.uncertain, frozenset({2}))
 
     def test_a_name_found_nowhere_is_ignored(self) -> None:
         nodes = [world([1]), node("obj", children=[2]), node("lamp", parents=(1,))]
@@ -346,7 +530,8 @@ class StartingStatesTests(unittest.TestCase):
             sequences=[a_sequence([active_event("amb", False)])],
         )
         states = starting_states(nodes, [definition], 1)
-        self.assertEqual(states.hidden, frozenset())
+        # The game takes the last one it loaded; the order of loading isn't proven here.
+        self.assertEqual(states.hidden, frozenset({3}))
         self.assertEqual(states.uncertain, frozenset({2, 3}))
 
     def test_a_name_found_once_in_the_world_is_used(self) -> None:
@@ -522,6 +707,29 @@ class OriginalPartsTests(unittest.TestCase):
         self.assertEqual(len(document["parts"]), 1)
         self.assertEqual(document["parts"][0]["uncertain"], True)
         self.assertEqual(document["parts"][0]["face_count"], 1)
+
+    def test_a_hidden_part_that_is_drawn_is_no_floor(self) -> None:
+        models = [tri_model()]
+        nodes = [
+            world([1]),
+            node("deck", model_index=0, altitude_surface=True, children=[2]),
+            node("top", model_index=0, parents=(1,), altitude_surface=True),
+        ]
+        for hidden, is_floor in ((frozenset({1}), False), (frozenset(), True)):
+            with self.subTest(hidden=hidden):
+                states = StartingStates(hidden, frozenset({1}))
+                document = original_parts(nodes, models, [], states)
+                floors = [part["floor"] for part in document["parts"]]
+                self.assertEqual(floors, [is_floor, is_floor])
+
+    def test_damaged_materials_are_skipped(self) -> None:
+        nodes = [world([1]), node("part", model_index=0)]
+        for damaged in ([None], 5, [{"material_index": []}], [{}]):
+            with self.subTest(materials=damaged):
+                model = tri_model()
+                model["polygons"][0]["materials"] = damaged
+                document = original_parts(nodes, [model], [None, {"Textured": 3}], no_states())
+                self.assertEqual(document["parts"][0]["face_count"], 1)
 
     def test_a_node_below_an_uncertain_one_is_uncertain_too(self) -> None:
         models = [tri_model()]

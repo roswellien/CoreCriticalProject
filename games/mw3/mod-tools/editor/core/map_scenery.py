@@ -1440,6 +1440,8 @@ def water_material_indexes(materials: list[Any]) -> frozenset[int]:
     water: set[int] = set()
     for index, material in enumerate(materials):
         # Each entry is {"Textured": {...}} or {"Colored": {...}}.
+        if not isinstance(material, dict):
+            continue
         for values in material.values():
             if isinstance(values, dict) and values.get("soil") == "Water":
                 water.add(index)
@@ -1448,7 +1450,9 @@ def water_material_indexes(materials: list[Any]) -> frozenset[int]:
 
 def _first_material(polygon: dict[str, Any]) -> int | None:
     materials = polygon.get("materials")
-    return materials[0].get("material_index") if materials else None
+    first = materials[0] if isinstance(materials, list) and materials else None
+    index = first.get("material_index") if isinstance(first, dict) else None
+    return index if _is_int(index) else None
 
 
 # How far outside a polygon's edge the game's directed test still counts a point:

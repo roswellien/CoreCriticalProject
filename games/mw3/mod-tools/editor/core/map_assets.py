@@ -20,7 +20,7 @@ import pack_builder
 from . import extract_assets_3d, formats, map_cache, map_original_parts, map_scenery
 from .exporter import compute_sha256
 
-ASSETS_EXTRACTOR_VERSION = "map-assets-5"
+ASSETS_EXTRACTOR_VERSION = "map-assets-6"
 
 
 def _find_texture_archives(game_root: Path, base: str) -> tuple[Path, list[tuple[str, Path]]]:
