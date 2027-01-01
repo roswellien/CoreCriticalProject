@@ -79,7 +79,8 @@ public sealed class MapLighting(MapProject project, MapLightingChoices choices)
     public MapLightingChoices Choices => choices;
 
     /// <summary>What to say while the map has the values that UseCorrected gave it.</summary>
-    public string? CorrectedNote => corrected is not null && Matches(corrected.New, choices.Defaults)
+    public string? CorrectedNote =>
+        corrected is not null && Matches(corrected.New, choices.Defaults)
         ? $"This map had the old values of \"{corrected.Title}\", which were too dark in the game. "
             + "It has the corrected ones now. Undo brings the old ones back."
         : null;
