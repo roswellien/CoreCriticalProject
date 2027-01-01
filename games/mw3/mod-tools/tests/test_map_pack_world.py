@@ -1370,6 +1370,27 @@ class MapWorldBuilderTests(unittest.TestCase):
                 )
         self.assertEqual(out_path.read_bytes(), b"previous working pack")
 
+        # Only the archive is written below the output. The deep folders of the pack would pass
+        # Windows' limit of 260 characters there, when the project's own path is long.
+        with mock.patch.object(
+            map_world.pack_builder, "build_pack", side_effect=map_world.pack_builder.UnsafeSourceError("bad")
+        ) as build_pack:
+            with self.assertRaises(map_world.MapExportError):
+                map_pack.build_mw3pack(
+                    self._sample_project(),
+                    out_path,
+                    game_root=self.install,
+                    mech3ax_dir=self.tools,
+                    cache_dir=self.cache,
+                    replace=True,
+                )
+        source, built = build_pack.call_args.args
+        working = build_pack.call_args.kwargs["temporary_dir"]
+        self.assertTrue(Path(built).is_relative_to(self.output_dir))
+        for folder in (source, working):
+            self.assertFalse(Path(folder).is_relative_to(self.output_dir))
+            self.assertFalse(Path(folder).exists())
+
         # No temporary staging folders left beside out_path (only lock file + old pack).
         leftover_temps = [
             p for p in self.output_dir.iterdir() if p.name.startswith(map_world.TEMP_EXPORT_PREFIX)
