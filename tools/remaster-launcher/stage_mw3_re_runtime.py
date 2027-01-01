@@ -657,6 +657,11 @@ def _source_capabilities(source, *, executable=None, generated_files=()):
             and _file_contains_bytes(renderer_source, b"config.daytime_lighting = ")
             and _file_contains_bytes(renderer_source, b"bridge_config_.daytime_lighting")):
         caps.append(("daytime-lighting", (1,)))
+    # The launcher's Ammo Multiplier setting passes --cc-ammo-multiplier only when the runtime
+    # parses it and hands the value to the mech3 ammo multiplier (#1446).
+    if (_file_contains_bytes(main_source, b"--cc-ammo-multiplier")
+            and _file_contains_bytes(main_source, b"mech3::set_ammo_multiplier(")):
+        caps.append(("ammo-multiplier", (1,)))
     # The launcher maps the whole prepared-ui-v1 profile to "ui-artwork" v1. That covers HUD sprite
     # packs, passed as --cc-hud-artwork roots, and menu packs, whose HD background is passed as
     # --cc-menu-background. Declare it only when main parses both into the HUD options and the
