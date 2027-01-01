@@ -8,6 +8,7 @@
 #include <cmath>
 
 #include "gamez/zweapon/zwep_init.h"
+#include "mech3/ammo_multiplier.h"
 #include "mech3/hud.h"
 #include "mech3/mech.h"
 #include "mech3/mech_config.h"
@@ -63,12 +64,35 @@ bool Mech::repair(float dt) {
     ConfigItem* found = store ? repair_store_find(store, want) : nullptr;
     int32_t taken = 0;
     if (found) {
-      taken = need;
-      if (!found->b10) {
-        if (found->count <= need) need = found->count;
-        found->count -= need;
+      if (w->bin->loaded_scaled > 0 && !found->b10) {
+        // Ours (#1446): a scaled bin's need is in scaled rounds, but the
+        // campaign's stock stays in the original's rounds, so the stock is
+        // charged the original rounds that need costs. store_rounds_for rounds
+        // up: the stock pays for a whole original round even when the scaled
+        // one would round down.
+        const int32_t store_cost =
+            store_rounds_for(need, w->bin->loaded_unscaled, w->bin->loaded_scaled);
+        if (found->count >= store_cost) {
+          found->count -= store_cost;  // enough stock: the bin gets the whole need
+          taken = need;
+        } else {
+          // Less than that: the stock gives everything it has, and the bin
+          // gets what those original rounds are worth in scaled ones.
+          const int32_t store_rounds = found->count;
+          found->count = 0;
+          const int32_t worth_scaled =
+              scaled_rounds_from_store(store_rounds, w->bin->loaded_unscaled,
+                                      w->bin->loaded_scaled);
+          taken = need < worth_scaled ? need : worth_scaled;
+        }
+      } else {
         taken = need;
-        if (found->count < 0) found->count = 0;
+        if (!found->b10) {
+          if (found->count <= need) need = found->count;
+          found->count -= need;
+          taken = need;
+          if (found->count < 0) found->count = 0;
+        }
       }
     }
     w->bin->add(taken);
@@ -104,7 +128,12 @@ bool Mech::repair(float dt) {
 
   coolant = 1.0f;
   jet_fuel = equipment[11] > 0 ? 1.0f : 0.0f;
-  if (ams) ams->rounds = equipment[0] * 100;
+  if (ams) {
+    // Ours (#1446): the original's rounds, or the scaled ones when the AMS's
+    // rounds were scaled at the launch.
+    const int32_t rounds = equipment[0] * 100;
+    ams->rounds = ams->rounds_scaled ? scaled_rounds(rounds) : rounds;
+  }
   end_limp();
   if (h.viewed(*this)) {
     h.hud_weapons_refresh(h.hud(*this));
