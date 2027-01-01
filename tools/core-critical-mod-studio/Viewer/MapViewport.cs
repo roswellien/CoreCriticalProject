@@ -160,9 +160,18 @@ public sealed class MapViewport : ContentControl, IDisposable
             viewport.PreviewMouseLeftButtonDown += (_, e) =>
             {
                 Focus();
+                // The button can be let go outside the view, which must end a stroke or a drag too.
+                viewport.CaptureMouse();
                 PointerPressed?.Invoke(PointerAt(e.GetPosition(viewport)));
             };
             viewport.PreviewMouseLeftButtonUp += (_, e) =>
+            {
+                PointerReleased?.Invoke(PointerAt(e.GetPosition(viewport)));
+                viewport.ReleaseMouseCapture();
+            };
+            // Another window can take the mouse away in the middle of a stroke. After a normal
+            // release this comes as well, and then there is nothing left to end.
+            viewport.LostMouseCapture += (_, e) =>
                 PointerReleased?.Invoke(PointerAt(e.GetPosition(viewport)));
             Content = viewport;
             ApplyMode();

@@ -154,6 +154,31 @@ internal static class MapLoadoutChecks
             "The kept fields aren't named.");
     }
 
+    /// <summary>The builder uses a mech's stock values for what a map leaves out.</summary>
+    public static void RunStock(string root)
+    {
+        var project = NewProject(Path.Combine(root, "stock"));
+        var loadout = new MapLoadout(project) { Choices = Choices() };
+        foreach (var weapons in new JsonObject?[] { null, [] })
+        {
+            var drop = new JsonObject { ["player_mech"] = "mech_madcat" };
+            if (weapons is not null) drop["weapons"] = weapons;
+            project.Document["drop_config"] = drop;
+            Require(loadout.ArmorTons == 10 && loadout.HeatSinks == 12 && loadout.JumpJets == 0
+                && loadout.Weapons()["center_torso"].SequenceEqual(["MGUN"]),
+                "The stock values that the game uses aren't shown.");
+            loadout.AddWeapon("right_arm", "ERPPC");
+            Require(loadout.Weapons()["center_torso"].SequenceEqual(["MGUN"])
+                && loadout.Weapons()["right_arm"].SequenceEqual(["ERPPC"])
+                && drop["weapons"]!["center_torso"] is JsonArray,
+                "Adding a weapon dropped the stock ones.");
+            project.History.Undo();
+            Require(loadout.Weapons().Count == 1, "Adding the first weapon isn't one undo step.");
+        }
+        project.Document["drop_config"]!["armor_tons"] = "much";
+        Require(loadout.ArmorTons is null, "An unreadable value is shown as the stock one.");
+    }
+
     public static async Task RunBridgeAsync(string root)
     {
         var folders = new MapToolFolders(
@@ -326,6 +351,38 @@ internal static class MapLoadoutChecks
             "Without choices the panel isn't read-only, or doesn't say what is missing.");
     }
 
+    /// <summary>A name that is being typed belongs to the map that is open then.</summary>
+    public static Task RunOtherMapAsync(Application application, string root)
+    {
+        MapLoadout WithLancemate(string name)
+        {
+            var loadout = new MapLoadout(NewProject(Path.Combine(root, name)));
+            loadout.AddLancemate(name, "mech_orion", "escort");
+            return loadout;
+        }
+        var first = WithLancemate("first");
+        var second = WithLancemate("second");
+        var panel = new MapLoadoutPanel();
+        // The cursor only leaves a box for real in a window.
+        var window = new Window { Content = panel, ShowActivated = false, ShowInTaskbar = false };
+        window.Show();
+        try
+        {
+            panel.Show(first, null, Choices());
+            panel.LanceSection.IsExpanded = true;
+            window.UpdateLayout();
+            var row = (StackPanel)panel.LanceList.Children[0];
+            var name = ((WrapPanel)row.Children[0]).Children.OfType<TextBox>().Single();
+            name.Focus();
+            name.Text = "Half a na";
+            panel.Show(second, null, Choices());
+            Require(MapProject.ReadString(second.Lancemates()[0], "name") == "second",
+                "A name typed for one map reached another.");
+        }
+        finally { window.Close(); }
+        return Task.CompletedTask;
+    }
+
     private static void CheckRows(MapLoadoutPanel panel, MapLoadout loadout)
     {
         // A weapon where this mech has no mount is refused by an export, so it must be shown.
@@ -346,6 +403,13 @@ internal static class MapLoadoutChecks
         Require(ReferenceEquals(row, panel.LanceList.Children[0])
             && ReferenceEquals(part, panel.Parts.Children[0]),
             "Storing typed text built the rows again.");
+
+        // Typed text is taken back before an undo, and never reaches another map.
+        panel.JetsBox.Text = "9";
+        names.Text = "Half a na";
+        Require(panel.HasTyping && panel.DiscardTyping() && !panel.HasTyping
+            && panel.JetsBox.Text == "2" && names.Text == "Sgt. Rhi" && loadout.JumpJets == 2,
+            "Typed text wasn't taken back.");
 
         // A number that isn't usable keeps the old value and says so.
         panel.SinksBox.Text = "12.5";
