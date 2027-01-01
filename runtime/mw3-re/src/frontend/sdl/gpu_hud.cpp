@@ -1008,10 +1008,11 @@ int GpuHud::text_texture(const zimg::Texture *source,
                          const std::shared_ptr<const platform::HudImage> &image) {
     if (last_text_images_.size() > 512)
         last_text_images_.clear();
-    const platform::HudImage *&last_image = last_text_images_[source];
-    const auto previous = resources_.find(last_image);
+    std::weak_ptr<const platform::HudImage> &remembered = last_text_images_[source];
+    const std::shared_ptr<const platform::HudImage> last_image = remembered.lock();
+    const auto previous = resources_.find(last_image.get());
     const bool already_cached = resources_.count(image.get()) != 0;
-    last_image = image.get();
+    remembered = image;
     // Draws are submitted when the frame finishes, so a texture drawn this frame keeps its pixels.
     if (already_cached || previous == resources_.end() || previous->second.used == frame_ ||
         previous->second.image->width != image->width ||

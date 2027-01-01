@@ -3105,8 +3105,19 @@ void text_checks(const char* fonts) {
           require(draw_label("1.31") == first && recorder.updates == 1,
                   "Unchanged label text was uploaded again");
           require(recorder.released.empty(), "Changed label text released a texture");
+
+          // Once the cache has evicted the label's texture, new text needs a new one.
+          hud.begin(canvas.data(), 64, 32, 64 * 2, 96);
+          hud.set_resource_cache_limits(0, 0);
+          hud.finish(); // false, because this frame drew nothing
+          require(hud.cached_resource_count() == 0 && recorder.released.size() == 1,
+                  "Label texture was not evicted");
+          hud.set_resource_cache_limits(16, 1024 * 1024);
+          draw_label("1.32");
+          require(recorder.updates == 1 && recorder.images.size() == 2,
+                  "Label refilled a texture that the cache had released");
       }
-      require(recorder.released.size() == 1, "Label texture leaked or was released twice");
+      require(recorder.released.size() == 2, "Label texture leaked or was released twice");
       host.DeleteDC(label_dc);
       host.texture_free(label);
       ztwod::set_host(&previous_host);

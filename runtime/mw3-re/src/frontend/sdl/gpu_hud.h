@@ -403,9 +403,9 @@ class GpuHud final : public zrndr::DrawObserver {
   };
   std::vector<StaticTexture> static_textures_;
   std::vector<uint32_t> static_pixels_; // scratch: the overlay being built
-  // The image each label last drew. Compared with resources_ only, never dereferenced, so an
-  // evicted image's address is harmless here.
-  std::map<const zimg::Texture *, const platform::HudImage *> last_text_images_;
+  // The image each label last drew. A weak pointer, because resources_ may evict the image: a
+  // plain address could then belong to a newer image, whose texture would be taken from it.
+  std::map<const zimg::Texture *, std::weak_ptr<const platform::HudImage>> last_text_images_;
   std::map<const zimg::Texture*, Source> sources_;
   std::map<const zimg::Texture*, SourceSnapshot> source_snapshots_;
   uint64_t source_reads_{};
