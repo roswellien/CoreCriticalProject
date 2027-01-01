@@ -799,5 +799,530 @@ class DonorMw5ImportTests(unittest.TestCase):
         self.assertEqual(doc_file["source_kind"], "file")
 
 
+def _make_png(width: int, height: int, pixels: list[tuple[int, int, int]]) -> bytes:
+    """Author a small RGB PNG in pure Python (row-major pixels)."""
+
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+        )
+
+    assert len(pixels) == width * height
+    raw = bytearray()
+    for row in range(height):
+        raw.append(0)  # filter type: none
+        for column in range(width):
+            raw.extend(bytes(pixels[row * width + column]))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(bytes(raw)))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _pack_paint_glb(
+    work_dir: Path,
+    dest_glb: Path,
+    masks: dict[str, bytes],
+    material_params: dict[str, list[tuple[str, int, str]]],
+) -> bytes:
+    """Author a GLB shaped like the C# extractor's: materials with raw mask
+    images in `extras.textureParameters` and no baseColorTexture (grey 0.65)."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(FIXTURES / "rigid.bin", work_dir / "rigid.bin")
+    doc = json.loads((FIXTURES / "rigid.gltf").read_text(encoding="utf-8"))
+    doc["materials"][0]["name"] = "Body"
+    doc["materials"][1]["name"] = "Weapons"
+    images = []
+    for index, (file_name, blob) in enumerate(masks.items()):
+        (work_dir / file_name).write_bytes(blob)
+        images.append({"uri": file_name})
+    doc["images"] = images
+    # Mirror the C# writer: the first normal-classified parameter becomes the
+    # material's glTF normalTexture; masks stay unreferenced extras.
+    doc["textures"] = []
+    for material in doc["materials"]:
+        material["pbrMetallicRoughness"] = {
+            "baseColorFactor": [0.65, 0.65, 0.65, 1.0],
+            "metallicFactor": 0.0,
+            "roughnessFactor": 0.7,
+        }
+        params = material_params.get(material["name"], [])
+        material["extras"] = {
+            "slotName": material["name"],
+            "textureParameters": [
+                {"parameter": parameter, "image": image, "role": role}
+                for parameter, image, role in params
+            ],
+        }
+        for parameter, image, role in params:
+            if role == "normal":
+                doc["textures"].append({"source": image})
+                material["normalTexture"] = {"index": len(doc["textures"]) - 1}
+                break
+    gltf_path = work_dir / "paint.gltf"
+    gltf_path.write_text(json.dumps(doc), encoding="utf-8")
+    glb_bytes = _pack_gltf_to_glb(gltf_path, Budget())
+    dest_glb.parent.mkdir(parents=True, exist_ok=True)
+    dest_glb.write_bytes(glb_bytes)
+    return glb_bytes
+
+
+def _paint_inventory(
+    inv_dir: Path,
+    ext_glb: Path,
+    *,
+    material_parameters: Any,
+    omissions: dict[str, Any] | None = None,
+    texture_bindings: Any = None,
+) -> Path:
+    payload = _base_inventory("exterior.glb", ext_glb)
+    payload["material_parameters"] = material_parameters
+    if omissions is not None:
+        payload["omissions"].update(omissions)
+    if texture_bindings is not None:
+        payload["texture_bindings"] = texture_bindings
+    inv_dir.mkdir(parents=True, exist_ok=True)
+    inv_path = inv_dir / "inventory.json"
+    inv_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return inv_path
+
+
+PAINT_MASKS = {
+    "paint_mask.png": _make_png(
+        2, 2, [(255, 0, 0), (255, 255, 0), (255, 0, 255), (0, 0, 0)]
+    ),
+    "metal_id.png": _make_png(2, 2, [(0, 0, 0)] * 4),
+    "wear.png": _make_png(2, 2, [(0, 0, 0)] * 4),
+    "normal.png": _make_png(2, 2, [(128, 128, 255)] * 4),
+    "window_normal.png": _make_png(2, 2, [(128, 128, 255)] * 4),
+    "weapon_paint.png": _make_png(2, 2, [(255, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)]),
+    "weapon_normal.png": _make_png(2, 2, [(128, 128, 255)] * 4),
+}
+
+PAINT_IMAGE_INDEX = {
+    "paint_mask.png": 0,
+    "metal_id.png": 1,
+    "wear.png": 2,
+    "normal.png": 3,
+    "window_normal.png": 4,
+    "weapon_paint.png": 5,
+    "weapon_normal.png": 6,
+}
+
+BODY_PARAMS: list[tuple[str, int, str]] = [
+    ("RGBPaintMask", 0, "other"),
+    ("MetalID", 1, "other"),
+    ("ScratchDirtGrime", 2, "other"),
+    ("NormalMap", 3, "normal"),
+    ("WindowNormal", 4, "normal"),
+]
+
+WEAPON_PARAMS: list[tuple[str, int, str]] = [
+    ("RGBPaintMask", 5, "other"),
+    ("NormalMap", 6, "normal"),
+]
+
+COLOUR_PARAMETERS = {
+    "exterior": {
+        "Body": {
+            "vector": [
+                {"name": "PrimaryColor", "value": [0.1, 0.2, 0.3, 1.0]},
+                {"name": "SecondaryColor", "value": [0.8, 0.1, 0.1, 1.0]},
+                {"name": "TertiaryColor", "value": [0.1, 0.8, 0.1, 1.0]},
+                {"name": "MetalColor", "value": [0.5, 0.5, 0.55, 1.0]},
+            ],
+            "scalar": [{"name": "WearAmount", "value": [0.5]}],
+            "switch": [{"name": "UsePaint", "value": [1]}],
+        },
+        "Weapons": {
+            "vector": [{"name": "PrimaryColor", "value": [0.05, 0.05, 0.08, 1.0]}],
+            "scalar": [],
+            "switch": [],
+        },
+    }
+}
+
+
+class DonorMw5PaintTests(unittest.TestCase):
+    """Issue #1410: MW5 imports bake their real default colours, not 0.65 grey."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    @staticmethod
+    def _require_image_libs() -> None:
+        try:
+            import numpy  # noqa: F401
+            from PIL import Image  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("NumPy/Pillow not installed")
+
+    def _paint_glb(self, inv_dir: Path, masks: dict[str, bytes] | None = None) -> Path:
+        ext_glb = inv_dir / "exterior.glb"
+        _pack_paint_glb(
+            self.root / "build_paint",
+            ext_glb,
+            masks if masks is not None else PAINT_MASKS,
+            {"Body": BODY_PARAMS, "Weapons": WEAPON_PARAMS},
+        )
+        return ext_glb
+
+    def _bindings(self) -> dict[str, Any]:
+        return {
+            "exterior": [
+                {"image": 0, "material": "Body", "role": "other"},
+                {"image": 1, "material": "Body", "role": "other"},
+                {"image": 2, "material": "Body", "role": "other"},
+                {"image": 3, "material": "Body", "role": "normal"},
+                {"image": 4, "material": "Body", "role": "normal"},
+                {"image": 5, "material": "Weapons", "role": "other"},
+                {"image": 6, "material": "Weapons", "role": "normal"},
+            ]
+        }
+
+    def test_paint_bake_produces_albedos_and_replaces_fallback_omissions(self) -> None:
+        self._require_image_libs()
+        from PIL import Image
+
+        inv_dir = self.root / "inv_paint"
+        ext_glb = self._paint_glb(inv_dir)
+        inv_path = _paint_inventory(
+            inv_dir,
+            ext_glb,
+            material_parameters=COLOUR_PARAMETERS,
+            omissions={
+                "material_fallback_Body": {"reason": "No genuine source albedo map.", "context": "Body"},
+                "material_fallback_Weapons": {"reason": "No source material assigned.", "context": "Weapons"},
+                "unbaked_skin_shader": {"reason": "raw masks", "context": "skin"},
+            },
+            texture_bindings=self._bindings(),
+        )
+        out = self.root / "donor" / "import-101"
+        result = import_donor_mw5(inv_path, out)
+        self.assertTrue(result["ok"])
+
+        doc = json.loads(Path(result["import"]).read_text(encoding="utf-8"))
+        # The rewritten GLB digest is recorded.
+        self.assertEqual(doc["exterior"]["sha256"], _sha256_file(out / "exterior.glb"))
+        self.assertEqual(doc["exterior"]["bytes"], (out / "exterior.glb").stat().st_size)
+
+        # One baked base-color per material, published as a file and in the manifest.
+        by_path = {entry["path"]: entry for entry in doc["textures"].values()}
+        body_bake = by_path["textures/baked/exterior/Body_albedo.png"]
+        weapon_bake = by_path["textures/baked/exterior/Weapons_albedo.png"]
+        self.assertEqual(body_bake["role"], "base-color")
+        self.assertEqual(body_bake["material"], "Body")
+        self.assertEqual(weapon_bake["role"], "base-color")
+        self.assertEqual(weapon_bake["material"], "Weapons")
+        for entry in (body_bake, weapon_bake):
+            baked_file = out / entry["path"]
+            self.assertTrue(baked_file.is_file())
+            self.assertEqual(_sha256_file(baked_file), entry["sha256"])
+
+        # Raw maps are kept with role 'other'; exactly one 'normal' per material.
+        normals_body = [
+            e for e in doc["textures"].values() if e["material"] == "Body" and e["role"] == "normal"
+        ]
+        self.assertEqual(len(normals_body), 1)
+        self.assertEqual(normals_body[0]["path"], "textures/embedded/image_3.png")
+        self.assertIn("extra_normal_demoted_Body_WindowNormal", doc["omissions"])
+        normals_weapon = [
+            e for e in doc["textures"].values() if e["material"] == "Weapons" and e["role"] == "normal"
+        ]
+        self.assertEqual(len(normals_weapon), 1)
+        raw_kept = [e for e in doc["textures"].values() if e["material"] == "Body" and e["role"] == "other"]
+        self.assertEqual({e["path"] for e in raw_kept},
+                         {"textures/embedded/image_0.png", "textures/embedded/image_1.png",
+                          "textures/embedded/image_2.png", "textures/embedded/image_4.png"})
+
+        # Fallback omissions are replaced by the shader-approximation record.
+        self.assertNotIn("material_fallback_Body", doc["omissions"])
+        self.assertNotIn("material_fallback_Weapons", doc["omissions"])
+        self.assertNotIn("unbaked_skin_shader", doc["omissions"])
+        self.assertIn("baked_albedo_Body", doc["omissions"])
+        self.assertIn("baked_albedo_Weapons", doc["omissions"])
+        self.assertIn("mw5_shader_approximation_exterior", doc["omissions"])
+        self.assertIn("approximation of the MW5 shader", doc["omissions"]["mw5_shader_approximation_exterior"]["reason"])
+
+        # The GLB materials now carry a baseColorTexture and the carried parameters.
+        reader = Glb(out / "exterior.glb")
+        materials = {m["name"]: m for m in reader.doc["materials"]}
+        self.assertIn("baseColorTexture", materials["Body"]["pbrMetallicRoughness"])
+        self.assertEqual(materials["Body"]["pbrMetallicRoughness"]["baseColorFactor"], [1.0, 1.0, 1.0, 1.0])
+        self.assertIn("baseColorTexture", materials["Weapons"]["pbrMetallicRoughness"])
+        extras = materials["Body"]["extras"]
+        self.assertEqual(
+            [p["name"] for p in extras["vectorParameters"]],
+            ["MetalColor", "PrimaryColor", "SecondaryColor", "TertiaryColor"],
+        )
+        self.assertEqual(extras["scalarParameters"][0]["name"], "WearAmount")
+        self.assertEqual(extras["switchParameters"][0], {"name": "UsePaint", "value": [1.0]})
+
+        # Red alone is the primary paint, with green the secondary, with blue the tertiary;
+        # black shows the metal. Parameters are linear light, the PNG is sRGB.
+        with Image.open(out / "textures/baked/exterior/Body_albedo.png") as handle:
+            pixels = [handle.convert("RGB").getpixel(at) for at in ((0, 0), (1, 0), (0, 1), (1, 1))]
+        self.assertEqual(pixels[0], (89, 124, 149))  # PrimaryColor 0.1/0.2/0.3
+        self.assertEqual(pixels[1], (231, 89, 89))   # SecondaryColor 0.8/0.1/0.1
+        self.assertEqual(pixels[2], (89, 231, 89))   # TertiaryColor 0.1/0.8/0.1
+        self.assertEqual(pixels[3], (80, 80, 84))    # MetalColor 0.5/0.5/0.55 x 0.16
+        with Image.open(out / "textures/baked/exterior/Weapons_albedo.png") as handle:
+            weapon_pixel = handle.convert("RGB").getpixel((0, 0))
+        # Weapons use their own colour parameter, not grey and not the body colour.
+        self.assertEqual(weapon_pixel, (63, 63, 80))  # 0.05/0.05/0.08
+
+    def test_paint_bake_shows_metal_kinds_worn_edges_and_dirt(self) -> None:
+        self._require_image_libs()
+        import numpy as np
+        from donor_mw5_paint import METAL_BRIGHTNESS, _bake_albedo
+
+        paint, metal, dirt = [0.2, 0.4, 0.6], [1.0, 1.0, 1.0], [0.05, 0.04, 0.03]
+
+        def texel(mask, metal_id, wear):
+            maps = [np.array([[value]], dtype=np.float32) for value in (mask, metal_id, wear)]
+            return _bake_albedo(*maps, [paint] * 3, metal, (dirt, 0.5), (dirt, 0.0))[0, 0].tolist()
+
+        clean = (0.0, 0.0, 0.0)
+        full = (1.0, 0.0, 0.0)
+        cases = [
+            # MetalID tells kinds of metal apart; it must not remove the paint.
+            ("painted", full, (0.0, 1.0, 0.0), clean, paint),
+            ("bare", clean, (0.0, 1.0, 0.0), clean, [METAL_BRIGHTNESS[1]] * 3),
+            ("camouflage", (0.5, 0.0, 0.0), full, clean, [0.1, 0.2, 0.3]),
+            ("worn edge", full, full, full, [METAL_BRIGHTNESS[0]] * 3),
+            ("dirty", full, full, (0.0, 1.0, 0.0), [(a + b) / 2 for a, b in zip(paint, dirt)]),
+        ]
+        for label, mask, metal_id, wear, expected in cases:
+            with self.subTest(label):
+                np.testing.assert_allclose(texel(mask, metal_id, wear), expected, atol=1e-5)
+
+    def test_large_paint_maps_are_baked_at_half_size(self) -> None:
+        self._require_image_libs()
+        import io
+        from PIL import Image
+        from donor_mw5_paint import _decode_mask
+
+        stream = io.BytesIO()
+        Image.new("RGB", (4096, 64), (255, 0, 0)).save(stream, "PNG")
+        self.assertEqual(_decode_mask(stream.getvalue(), "mask", [0]).shape, (32, 2048, 3))
+
+    def test_material_without_masks_gets_its_own_metal_colour(self) -> None:
+        inv_dir = self.root / "inv_plain_metal"
+        ext_glb = inv_dir / "exterior.glb"
+        _pack_paint_glb(self.root / "build_plain", ext_glb, PAINT_MASKS,
+                        {"Body": BODY_PARAMS, "Weapons": [("Aux Color", 5, "other")]})
+        params = {"exterior": {"Weapons": {
+            "vector": [{"name": "Anodized Color", "value": [0.4, 0.1, 0.0, 1.0]},
+                       {"name": "Black Metal Color", "value": [0.2, 0.2, 0.2, 1.0]}],
+            "scalar": [], "switch": []}}}
+        inv_path = _paint_inventory(inv_dir, ext_glb, material_parameters=params)
+        out = self.root / "donor" / "import-107"
+        self.assertTrue(import_donor_mw5(inv_path, out)["ok"])
+        weapons = next(m for m in Glb(out / "exterior.glb").doc["materials"] if m["name"] == "Weapons")
+        self.assertEqual(weapons["pbrMetallicRoughness"]["baseColorFactor"], [0.2, 0.2, 0.2, 1.0])
+        self.assertNotIn("baseColorTexture", weapons["pbrMetallicRoughness"])
+
+    def test_paint_missing_colour_parameter_reported_by_name_and_not_invented(self) -> None:
+        inv_dir = self.root / "inv_missing"
+        ext_glb = self._paint_glb(inv_dir)
+        params = {
+            "exterior": {
+                "Body": {"vector": [], "scalar": [{"name": "WearAmount", "value": [0.5]}], "switch": []},
+            }
+        }
+        inv_path = _paint_inventory(
+            inv_dir,
+            ext_glb,
+            material_parameters=params,
+            omissions={"material_fallback_Body": {"reason": "No genuine source albedo map.", "context": "Body"}},
+            texture_bindings=self._bindings(),
+        )
+        out = self.root / "donor" / "import-103"
+        result = import_donor_mw5(inv_path, out)
+        self.assertTrue(result["ok"])
+        doc = json.loads(Path(result["import"]).read_text(encoding="utf-8"))
+        # No albedo baked, the fallback omission stays, and the missing parameter
+        # is reported by name (paint mask parameter + material).
+        self.assertIn("missing_parameter_Body_paint_colour", doc["omissions"])
+        self.assertIn("RGBPaintMask", doc["omissions"]["missing_parameter_Body_paint_colour"]["reason"])
+        self.assertIn("material_fallback_Body", doc["omissions"])
+        self.assertNotIn("baked_albedo_Body", doc["omissions"])
+        baked_paths = [e["path"] for e in doc["textures"].values() if e["role"] == "base-color"]
+        self.assertEqual(baked_paths, [])
+        reader = Glb(out / "exterior.glb")
+        body = next(m for m in reader.doc["materials"] if m["name"] == "Body")
+        self.assertNotIn("baseColorTexture", body["pbrMetallicRoughness"])
+
+    def test_paint_metal_id_without_metal_colour_reports_and_skips(self) -> None:
+        inv_dir = self.root / "inv_metal_missing"
+        ext_glb = self._paint_glb(inv_dir)
+        params = {
+            "exterior": {
+                "Body": {
+                    "vector": [{"name": f"{word}Color", "value": [0.1, 0.2, 0.3, 1.0]}
+                               for word in ("Primary", "Secondary", "Tertiary")],
+                    "scalar": [],
+                    "switch": [],
+                }
+            }
+        }
+        inv_path = _paint_inventory(
+            inv_dir, ext_glb, material_parameters=params, texture_bindings=self._bindings()
+        )
+        out = self.root / "donor" / "import-104"
+        result = import_donor_mw5(inv_path, out)
+        self.assertTrue(result["ok"])
+        doc = json.loads(Path(result["import"]).read_text(encoding="utf-8"))
+        self.assertIn("missing_parameter_Body_metal_colour", doc["omissions"])
+        self.assertIn("MetalID", doc["omissions"]["missing_parameter_Body_metal_colour"]["reason"])
+        self.assertEqual(
+            [e["path"] for e in doc["textures"].values() if e["role"] == "base-color"], []
+        )
+
+    def test_paint_glass_material_is_not_baked(self) -> None:
+        inv_dir = self.root / "inv_glass"
+        ext_glb = inv_dir / "exterior.glb"
+        masks = dict(PAINT_MASKS)
+        masks["glass_mask.png"] = _make_png(2, 2, [(255, 0, 0)] * 4)
+        _pack_paint_glb(
+            self.root / "build_glass",
+            ext_glb,
+            masks,
+            {"Body": BODY_PARAMS, "Weapons": [("RGBPaintMask", 7, "other")]},
+        )
+        # Rename the second material to a glass slot.
+        doc = json.loads((self.root / "build_glass" / "paint.gltf").read_text(encoding="utf-8"))
+        doc["materials"][1]["name"] = "Glass"
+        doc["materials"][1]["extras"]["slotName"] = "Window"
+        (self.root / "build_glass" / "paint.gltf").write_text(json.dumps(doc))
+        ext_glb.write_bytes(_pack_gltf_to_glb(self.root / "build_glass" / "paint.gltf", Budget()))
+        params = {
+            "exterior": {
+                "Body": COLOUR_PARAMETERS["exterior"]["Body"],
+                "Glass": {"vector": [{"name": "PrimaryColor", "value": [0.9, 0.95, 1.0, 1.0]}],
+                          "scalar": [], "switch": []},
+            }
+        }
+        bindings = {
+            "exterior": [
+                {"image": 0, "material": "Body", "role": "other"},
+                {"image": 3, "material": "Body", "role": "normal"},
+                {"image": 7, "material": "Glass", "role": "other"},
+            ]
+        }
+        inv_path = _paint_inventory(
+            inv_dir, ext_glb, material_parameters=params, texture_bindings=bindings
+        )
+        out = self.root / "donor" / "import-105"
+        result = import_donor_mw5(inv_path, out)
+        self.assertTrue(result["ok"])
+        doc = json.loads(Path(result["import"]).read_text(encoding="utf-8"))
+        self.assertIn("glass_material_Glass", doc["omissions"])
+        self.assertIn("glass stays glass", doc["omissions"]["glass_material_Glass"]["reason"])
+        baked = {e["material"] for e in doc["textures"].values() if e["role"] == "base-color"}
+        self.assertEqual(baked, {"Body"})
+        reader = Glb(out / "exterior.glb")
+        glass = next(m for m in reader.doc["materials"] if m["name"] == "Glass")
+        self.assertNotIn("baseColorTexture", glass["pbrMetallicRoughness"])
+
+    def test_material_parameters_are_bounded_and_schema_checked(self) -> None:
+        inv_dir = self.root / "inv_schema"
+        ext_glb = self._paint_glb(inv_dir)
+        base_params = COLOUR_PARAMETERS
+        cases: list[tuple[str, Any, str]] = [
+            ("unknown_material", {"exterior": {"NoSuchMat": {"vector": [], "scalar": [], "switch": []}}},
+             "unknown material 'NoSuchMat'"),
+            ("unknown_scene", {"sidecar": {}}, "Unknown scene key"),
+            ("missing_kind", {"exterior": {"Body": {"vector": [], "scalar": []}}}, "required fields"),
+            ("bad_arity", {"exterior": {"Body": {"vector": [{"name": "C", "value": [1, 2, 3]}],
+                                                  "scalar": [], "switch": []}}},
+             "exactly 4"),
+            ("bad_switch", {"exterior": {"Body": {"vector": [], "scalar": [],
+                                                   "switch": [{"name": "S", "value": [2]}]}}},
+             "0 or 1"),
+            ("oversized_value", {"exterior": {"Body": {"vector": [], "scalar": [{"name": "S", "value": [1e30]}],
+                                                       "switch": []}}},
+             "exceeds"),
+            ("bad_name", {"exterior": {"Body": {"vector": [{"name": "bad\nname", "value": [0, 0, 0, 1]}],
+                                                "scalar": [], "switch": []}}},
+             "Invalid material parameter name"),
+            ("case_collision", {"exterior": {"Body": {
+                "vector": [{"name": "Color", "value": [0, 0, 0, 1]}, {"name": "color", "value": [1, 1, 1, 1]}],
+                "scalar": [], "switch": []}}},
+             "Case collision"),
+            ("too_many", {"exterior": {"Body": {
+                "vector": [], "scalar": [{"name": f"S{i}", "value": [0]} for i in range(129)], "switch": []}}},
+             "exceeds limit"),
+        ]
+        for label, params, pattern in cases:
+            with self.subTest(case=label):
+                inv_path = _paint_inventory(inv_dir, ext_glb, material_parameters=params)
+                out = self.root / f"out_schema_{label}"
+                with self.assertRaisesRegex(DonorFileImportError, pattern):
+                    import_donor_mw5(inv_path, out)
+                self.assertFalse(out.exists())
+
+        # Cockpit parameters without a cockpit GLB refuse.
+        inv_path = _paint_inventory(
+            inv_dir, ext_glb, material_parameters={"cockpit": {"Panel": {"vector": [], "scalar": [], "switch": []}}}
+        )
+        with self.assertRaisesRegex(DonorFileImportError, "without a cockpit GLB"):
+            import_donor_mw5(inv_path, self.root / "out_schema_cockpit")
+
+        # GLB extras disagreeing with the inventory refuse.
+        disagreeing = self.root / "inv_disagree"
+        ext_glb2 = disagreeing / "exterior.glb"
+        _pack_paint_glb(self.root / "build_disagree", ext_glb2, PAINT_MASKS,
+                        {"Body": BODY_PARAMS, "Weapons": WEAPON_PARAMS})
+        # Rewrite the GLB's Body extras vectorParameters to a different value.
+        raw = ext_glb2.read_bytes()
+        json_len = struct.unpack_from("<I", raw, 12)[0]
+        doc = json.loads(raw[20 : 20 + json_len])
+        body = next(m for m in doc["materials"] if m["name"] == "Body")
+        body["extras"]["vectorParameters"] = [{"name": "PrimaryColor", "value": [9.0, 9.0, 9.0, 9.0]}]
+        json_bytes = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+        json_bytes += b" " * ((4 - len(json_bytes) % 4) % 4)
+        bin_chunk = raw[20 + json_len + 8 :]
+        total = 12 + 8 + len(json_bytes) + 8 + len(bin_chunk)
+        ext_glb2.write_bytes(
+            struct.pack("<4sII", b"glTF", 2, total)
+            + struct.pack("<II", len(json_bytes), 0x4E4F534A)
+            + json_bytes
+            + struct.pack("<II", len(bin_chunk), 0x004E4942)
+            + bin_chunk
+        )
+        inv_path = _paint_inventory(
+            disagreeing, ext_glb2, material_parameters=base_params, texture_bindings=self._bindings()
+        )
+        with self.assertRaisesRegex(DonorFileImportError, "disagree with the inventory"):
+            import_donor_mw5(inv_path, self.root / "out_disagree")
+
+    def test_paint_without_parameters_keeps_normalized_glb_bytes(self) -> None:
+        # No material_parameters and no masks: the import must not rewrite the
+        # P03-normalized GLB just to add empty extras.
+        inv_dir = self.root / "inv_plain"
+        ext_glb = inv_dir / "exterior.glb"
+        _pack_fixture_to_glb("rigid.gltf", ext_glb)
+        inv_path = inv_dir / "inventory.json"
+        inv_path.write_text(json.dumps(_base_inventory("exterior.glb", ext_glb)), encoding="utf-8")
+        out = self.root / "donor" / "import-106"
+        result = import_donor_mw5(inv_path, out)
+        self.assertTrue(result["ok"])
+        doc = json.loads(Path(result["import"]).read_text(encoding="utf-8"))
+        # Byte-identical to a plain P03 file import of the same GLB.
+        ref_out = self.root / "ref" / "import-106"
+        import_donor_file(ext_glb, ref_out)
+        self.assertEqual((out / "exterior.glb").read_bytes(), (ref_out / "exterior.glb").read_bytes())
+        self.assertEqual(doc["exterior"]["sha256"], _sha256_file(out / "exterior.glb"))
+        self.assertNotIn("mw5_shader_approximation_exterior", doc["omissions"])
+
+
 if __name__ == "__main__":
     unittest.main()

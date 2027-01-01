@@ -13,6 +13,12 @@ namespace CoreCriticalModStudio.Core;
 
 internal sealed record Mw5TextureBinding(int Image, string Material, string Role);
 
+// A material-instance scalar/vector/switch parameter carried out of the donor's
+// skin asset or material instance. Kind is "vector" (RGBA, four values), "scalar"
+// (one value) or "switch" (one 0/1 value). The albedo bake reads these so a mech
+// gets the game's own colours instead of the neutral grey fallback.
+internal sealed record Mw5MaterialParameter(string Name, string Kind, IReadOnlyList<double> Value);
+
 internal sealed record Mw5NeutralImage(
     string Name,
     string MaterialName,
@@ -27,7 +33,8 @@ internal sealed record Mw5NeutralMaterial(
     int? BaseColorImageIndex,
     int? NormalImageIndex,
     IReadOnlyList<(string ParameterName, int ImageIndex, string Role)> TextureParameters,
-    string? Note);
+    string? Note,
+    IReadOnlyList<Mw5MaterialParameter> Parameters);
 
 internal sealed record Mw5NeutralJoint(
     string Name,
@@ -93,6 +100,10 @@ internal static class Mw5NeutralGlb
     internal const int MaxSockets = 1024;
     internal const int MaxImages = 256;
     internal const int MaxMaterials = 256;
+    // Per-material scalar/vector/switch parameter budget for the neutral inventory.
+    internal const int MaxMaterialParameters = 128;
+    // Parameter values are colours/scalars; keep them finite and far inside double range.
+    internal const double MaxParameterMagnitude = 1e6;
     internal const long MaxGlbBytes = 512L * 1024 * 1024;
 
     private const uint GlbMagic = 0x46546C67; // "glTF"
@@ -340,10 +351,34 @@ internal static class Mw5NeutralGlb
                 });
             }
 
+            // Scalar/vector/switch parameters ride in extras beside the raw maps.
+            // Bounds are enforced here so a hostile or corrupt source cannot make
+            // the neutral GLB grow unbounded through parameter names or values.
+            var vectorParams = new JsonArray();
+            var scalarParams = new JsonArray();
+            var switchParams = new JsonArray();
+            foreach (var parameter in RequireValidParameters(mat))
+            {
+                var entry = new JsonObject
+                {
+                    ["name"] = parameter.Name,
+                    ["value"] = new JsonArray(parameter.Value.Select(v => (JsonNode)JsonValue.Create(v)).ToArray())
+                };
+                switch (parameter.Kind)
+                {
+                    case "vector": vectorParams.Add(entry); break;
+                    case "scalar": scalarParams.Add(entry); break;
+                    default: switchParams.Add(entry); break;
+                }
+            }
+
             var extras = new JsonObject
             {
                 ["slotName"] = mat.SlotName,
-                ["textureParameters"] = texParamsArr
+                ["textureParameters"] = texParamsArr,
+                ["vectorParameters"] = vectorParams,
+                ["scalarParameters"] = scalarParams,
+                ["switchParameters"] = switchParams
             };
             if (!string.IsNullOrWhiteSpace(mat.SourceMaterialName))
                 extras["sourceMaterial"] = mat.SourceMaterialName;
@@ -567,6 +602,45 @@ internal static class Mw5NeutralGlb
         using var readBack = new FileStream(outputPath, FileMode.Open, FileAccess.Read, FileShare.Read);
         var sha = Convert.ToHexString(SHA256.HashData(readBack)).ToLowerInvariant();
         return new Mw5GlbWriteResult(sha, totalLength, bindings);
+    }
+
+    // Validate one material's carried parameters and return them in stable order.
+    // Unknown kinds, wrong arity, non-finite or oversized values and over-budget
+    // counts all refuse here, naming the parameter, so nothing is invented later.
+    internal static IReadOnlyList<Mw5MaterialParameter> RequireValidParameters(Mw5NeutralMaterial mat)
+    {
+        if (mat.Parameters.Count > MaxMaterialParameters)
+            throw new InvalidDataException(
+                $"Material '{mat.Name}' carries {mat.Parameters.Count} parameters, above the limit of {MaxMaterialParameters}.");
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var ordered = new List<Mw5MaterialParameter>(mat.Parameters.Count);
+        foreach (var parameter in mat.Parameters.OrderBy(p => p.Name, StringComparer.Ordinal))
+        {
+            if (!seen.Add(parameter.Name))
+                throw new InvalidDataException($"Material '{mat.Name}' has duplicate parameter name '{parameter.Name}'.");
+            var expectedCount = parameter.Kind switch
+            {
+                "vector" => 4,
+                "scalar" => 1,
+                "switch" => 1,
+                _ => throw new InvalidDataException(
+                    $"Material '{mat.Name}' parameter '{parameter.Name}' has unknown kind '{parameter.Kind}'.")
+            };
+            if (parameter.Value.Count != expectedCount)
+                throw new InvalidDataException(
+                    $"Material '{mat.Name}' parameter '{parameter.Name}' of kind '{parameter.Kind}' must carry {expectedCount} value(s), got {parameter.Value.Count}.");
+            foreach (var value in parameter.Value)
+            {
+                if (!double.IsFinite(value) || Math.Abs(value) > MaxParameterMagnitude)
+                    throw new InvalidDataException(
+                        $"Material '{mat.Name}' parameter '{parameter.Name}' has a non-finite or oversized value.");
+            }
+            if (parameter.Kind == "switch" && parameter.Value[0] != 0.0 && parameter.Value[0] != 1.0)
+                throw new InvalidDataException(
+                    $"Material '{mat.Name}' switch parameter '{parameter.Name}' must be 0 or 1.");
+            ordered.Add(parameter);
+        }
+        return ordered;
     }
 
     private static void ValidateSceneBounds(Mw5NeutralScene scene)

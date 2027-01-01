@@ -803,7 +803,7 @@ internal static class Mw5DonorChecks
             new("tri", matIdx, [MakeVert(0, 0, 0, j0, w0), MakeVert(1, 0, 0, j0, w0), MakeVert(0, 1, 0, j0, w0)], [0u, 1u, 2u]);
 
         Mw5NeutralMaterial ValidMat() =>
-            new("mat_hull", "slot_hull", "MI_Hull", null, null, [], null);
+            new("mat_hull", "slot_hull", "MI_Hull", null, null, [], null, []);
 
         Mw5NeutralJoint ValidJoint(string name, int parent) =>
             new(name, parent, Vector3.Zero, Quaternion.Identity, Vector3.One);
@@ -1113,6 +1113,21 @@ internal static class Mw5DonorChecks
         Require(texturesObj is not null && texturesObj.Count >= 2,
             "Material texture ownership (base-color + normal) must be recorded.");
 
+        // The carried scalar/vector parameters must survive into the published
+        // run's GLB material extras (the Python import injects the schema-checked
+        // inventory values next to the raw texture parameters).
+        var runExtBytes = File.ReadAllBytes(Path.Combine(runOutDir, "exterior.glb"));
+        var runJsonLen = BinaryPrimitives.ReadInt32LittleEndian(runExtBytes.AsSpan(12, 4));
+        var runGlb = JsonNode.Parse(runExtBytes.AsSpan(20, runJsonLen))!.AsObject();
+        var hullExtras = runGlb["materials"]!.AsArray()
+            .Single(m => m!["name"]!.GetValue<string>() == "mat_hull")!["extras"]!.AsObject();
+        Require(hullExtras["vectorParameters"]!.AsArray()
+                .Any(p => p!["name"]!.GetValue<string>() == "PrimaryColor"),
+            "Carried vector parameter must survive into the published GLB material extras.");
+        Require(hullExtras["scalarParameters"]!.AsArray()
+                .Any(p => p!["name"]!.GetValue<string>() == "WearAmount"),
+            "Carried scalar parameter must survive into the published GLB material extras.");
+
         // Save and reopen cleanly.
         var reopened = MechProject.Open(projectFolder, layout.InstallRoot);
         var reloaded = DonorImportFlow.LoadExisting(reopened)
@@ -1177,7 +1192,12 @@ internal static class Mw5DonorChecks
                     ("BaseColor", 0, "base-color"),
                     ("NormalMap", 1, "normal")
                 ],
-                Note: null)
+                Note: null,
+                Parameters:
+                [
+                    new Mw5MaterialParameter("PrimaryColor", "vector", new[] { 0.1, 0.2, 0.3, 1.0 }),
+                    new Mw5MaterialParameter("WearAmount", "scalar", new[] { 0.5 })
+                ])
         };
         var skinnedPrims = new[]
         {
@@ -1233,7 +1253,7 @@ internal static class Mw5DonorChecks
         };
         var materials = new[]
         {
-            new Mw5NeutralMaterial("mat_cockpit", "slot_cockpit", "MI_AuthoredCockpit", null, null, [], null)
+            new Mw5NeutralMaterial("mat_cockpit", "slot_cockpit", "MI_AuthoredCockpit", null, null, [], null, [])
         };
         var prims = new[]
         {
@@ -1330,6 +1350,35 @@ internal static class Mw5DonorChecks
             {
                 ["exterior"] = extBindings,
                 ["cockpit"] = new JsonArray()
+            },
+            // Mirror what WriteNeutralInventory emits for the exterior scene's
+            // mat_hull parameters, so the Python import can schema-check them.
+            ["material_parameters"] = new JsonObject
+            {
+                ["exterior"] = new JsonObject
+                {
+                    ["mat_hull"] = new JsonObject
+                    {
+                        ["vector"] = new JsonArray
+                        {
+                            new JsonObject
+                            {
+                                ["name"] = "PrimaryColor",
+                                ["value"] = new JsonArray(0.1, 0.2, 0.3, 1.0)
+                            }
+                        },
+                        ["scalar"] = new JsonArray
+                        {
+                            new JsonObject
+                            {
+                                ["name"] = "WearAmount",
+                                ["value"] = new JsonArray(0.5)
+                            }
+                        },
+                        ["switch"] = new JsonArray()
+                    }
+                },
+                ["cockpit"] = new JsonObject()
             }
         };
 

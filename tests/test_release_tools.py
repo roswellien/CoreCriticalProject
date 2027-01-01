@@ -610,6 +610,7 @@ class ReleaseToolsTests(unittest.TestCase):
                     "games/mw3/mod-tools/donor_data/presets/default-v1.json",
                     "games/mw3/mod-tools/donor_data/presets/mw5-v1.json",
                     "games/mw3/mod-tools/donor_mw5_import.py",
+                    "games/mw3/mod-tools/donor_mw5_paint.py",
                     "games/mw3/mod-tools/donor_blend_scan.py",
                     "games/mw3/mod-tools/donor_blender_import.py",
                 ):

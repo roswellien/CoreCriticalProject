@@ -271,13 +271,16 @@ public static class Mw5DonorExtractor
             {
                 var ctx = new ExtractionContext(catalog.Provider, variant, selection.IncludeCockpit, cancellation);
                 var exteriorPath = Path.Combine(fullOutputDir, "exterior.glb");
-                var (exteriorGlb, forward) = ctx.WriteExteriorScene(exteriorPath);
+                var (exteriorGlb, forward, exteriorScene) = ctx.WriteExteriorScene(exteriorPath);
 
                 Mw5GlbWriteResult? cockpitGlb = null;
+                Mw5NeutralScene? cockpitScene = null;
                 if (selection.IncludeCockpit)
                 {
                     var cockpitPath = Path.Combine(fullOutputDir, "cockpit.glb");
-                    cockpitGlb = ctx.WriteCockpitScene(cockpitPath);
+                    var (glb, scene) = ctx.WriteCockpitScene(cockpitPath);
+                    cockpitGlb = glb;
+                    cockpitScene = scene;
                 }
                 else
                 {
@@ -288,7 +291,8 @@ public static class Mw5DonorExtractor
                 catalog.Provider.VerifyMountedFilesUnchanged();
 
                 var inventoryPath = Path.Combine(fullOutputDir, "neutral.json");
-                WriteNeutralInventory(inventoryPath, catalog.Provider, variant, exteriorGlb, cockpitGlb, forward, ctx.Omissions);
+                WriteNeutralInventory(inventoryPath, catalog.Provider, variant, exteriorGlb, exteriorScene,
+                    cockpitGlb, cockpitScene, forward, ctx.Omissions);
                 return inventoryPath;
             });
 
@@ -360,7 +364,9 @@ public static class Mw5DonorExtractor
         Mw5PackageProvider provider,
         Mw5DonorVariant variant,
         Mw5GlbWriteResult exterior,
+        Mw5NeutralScene exteriorScene,
         Mw5GlbWriteResult? cockpit,
+        Mw5NeutralScene? cockpitScene,
         string? forward,
         IReadOnlyDictionary<string, (string Reason, string Context)> omissions)
     {
@@ -460,6 +466,21 @@ public static class Mw5DonorExtractor
             root["texture_bindings"] = tbObj;
         }
 
+        // Scalar/vector/switch material parameters (the game's own paint values)
+        // travel in the inventory next to the GLBs, bounded and closed, so the
+        // Python import can schema-check them and bake one albedo per material.
+        var extParams = BuildMaterialParameters(exteriorScene);
+        var cockpitParams = cockpitScene is null ? null : BuildMaterialParameters(cockpitScene);
+        if (extParams is not null || cockpitParams is not null)
+        {
+            var mpObj = new JsonObject
+            {
+                ["exterior"] = extParams ?? new JsonObject(),
+                ["cockpit"] = cockpitParams ?? new JsonObject()
+            };
+            root["material_parameters"] = mpObj;
+        }
+
         var bytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
             root,
             new JsonSerializerOptions { WriteIndented = true });
@@ -479,6 +500,45 @@ public static class Mw5DonorExtractor
             });
         }
         return arr;
+    }
+
+    // One bounded entry per material that carries parameters, keyed by the same
+    // stable material name the GLB uses. Values are validated by
+    // Mw5NeutralGlb.RequireValidParameters before they are serialized.
+    private static JsonObject? BuildMaterialParameters(Mw5NeutralScene scene)
+    {
+        var obj = new JsonObject();
+        foreach (var mat in scene.Materials)
+        {
+            var parameters = Mw5NeutralGlb.RequireValidParameters(mat);
+            if (parameters.Count == 0)
+                continue;
+            var vector = new JsonArray();
+            var scalar = new JsonArray();
+            var switches = new JsonArray();
+            foreach (var parameter in parameters)
+            {
+                var entry = new JsonObject
+                {
+                    ["name"] = parameter.Name,
+                    ["value"] = new JsonArray(parameter.Value
+                        .Select(v => (JsonNode)JsonValue.Create(v)).ToArray())
+                };
+                switch (parameter.Kind)
+                {
+                    case "vector": vector.Add(entry); break;
+                    case "scalar": scalar.Add(entry); break;
+                    default: switches.Add(entry); break;
+                }
+            }
+            obj[mat.Name] = new JsonObject
+            {
+                ["vector"] = vector,
+                ["scalar"] = scalar,
+                ["switch"] = switches
+            };
+        }
+        return obj.Count > 0 ? obj : null;
     }
 
     private static void AddAssemblyTool(JsonArray tools, string name, Assembly asm)
@@ -550,12 +610,13 @@ public static class Mw5DonorExtractor
             Mw5NeutralGlb.ConvertUeQuat(rotation.X, rotation.Y, rotation.Z, rotation.W),
             Mw5NeutralGlb.ConvertUeScale(scale.X, scale.Y, scale.Z));
 
-    private sealed record PackageRef(string PackagePath, int? ExportIndex, string? ExportName);
+    internal sealed record PackageRef(string PackagePath, int? ExportIndex, string? ExportName);
 
-    private sealed record SkinSlotOverride(
+    internal sealed record SkinSlotOverride(
         string SlotName,
         PackageRef? MaterialInstance,
-        Dictionary<string, PackageRef> TextureOverrides);
+        Dictionary<string, PackageRef> TextureOverrides,
+        Dictionary<string, Mw5MaterialParameter> ParameterOverrides);
 
     private sealed record ParsedWeaponAttachment(
         string HardpointSlotId,
@@ -618,7 +679,7 @@ public static class Mw5DonorExtractor
             _omissions[id] = (reason, context);
         }
 
-        public (Mw5GlbWriteResult Glb, string? Forward) WriteExteriorScene(string path)
+        public (Mw5GlbWriteResult Glb, string? Forward, Mw5NeutralScene Scene) WriteExteriorScene(string path)
         {
             try
             {
@@ -630,7 +691,7 @@ public static class Mw5DonorExtractor
                     AddOmission("forward_axis_unverified",
                         "Exterior forward direction could not be established from paired front/rear geometry; fitting must establish it explicitly.",
                         "exterior_basis");
-                return (WriteOwnedScene(scene, path), forward);
+                return (WriteOwnedScene(scene, path), forward, scene);
             }
             catch (InvalidDataException ex)
             {
@@ -638,9 +699,13 @@ public static class Mw5DonorExtractor
             }
         }
 
-        public Mw5GlbWriteResult WriteCockpitScene(string path)
+        public (Mw5GlbWriteResult Glb, Mw5NeutralScene Scene) WriteCockpitScene(string path)
         {
-            try { return WriteOwnedScene(BuildCockpitScene(), path); }
+            try
+            {
+                var scene = BuildCockpitScene();
+                return (WriteOwnedScene(scene, path), scene);
+            }
             catch (InvalidDataException ex)
             {
                 throw new InvalidDataException("MW5 cockpit: " + ex.Message, ex);
@@ -839,7 +904,11 @@ public static class Mw5DonorExtractor
                     jointOffset: anchorJointIdx + 1,
                     vertexTransform: attachNodeTransform,
                     normalTransform: normalMatrix,
-                    skinOverrides: null,
+                    // Weapon meshes carry their own slot names (Variant, Weapons,
+                    // MissileHead, ...); the default skin asset assigns those slots a
+                    // material instance and paint parameters, so without this lookup
+                    // weapon slots report "No source material assigned" and render grey.
+                    skinOverrides: skinOverrides,
                     overrideMaterials: null,
                     matBuilder,
                     skinnedPrims);
@@ -1162,27 +1231,116 @@ public static class Mw5DonorExtractor
 
                 var matInstRef = ParseSoftOrObjectRef(entry["MaterialInstance"], $"{skinPackage}.{slotName}.MaterialInstance");
                 var texParams = new Dictionary<string, PackageRef>(StringComparer.OrdinalIgnoreCase);
+                var parameters = new Dictionary<string, Mw5MaterialParameter>(StringComparer.OrdinalIgnoreCase);
 
-                if (entry["InstanceSkinParameters"]?["TextureParameters"] is JsonArray tpArr)
+                // The default skin asset (.../Skins/<Chassis>_Default_SKN) is where the
+                // game's own default look lives: per-slot material instances plus the
+                // instance skin parameters that retint them. Texture, vector, scalar
+                // and switch parameters are all carried so the albedo bake can use the
+                // game's values; a missing one is reported by name, never invented.
+                if (entry["InstanceSkinParameters"] is JsonObject skinParams)
                 {
-                    foreach (var tpNode in tpArr)
-                    {
-                        if (tpNode is not JsonObject tpObj)
-                            continue;
-                        var paramName = tpObj["ParameterName"]?.GetValue<string>();
-                        var valRef = ParseSoftOrObjectRef(tpObj["Value"], $"{skinPackage}.{slotName}.{paramName}");
-                        if (!string.IsNullOrWhiteSpace(paramName) && valRef is not null)
-                            texParams[paramName] = valRef;
-                    }
+                    CollectTextureParameters(skinParams["TextureParameters"], texParams, $"{skinPackage}.{slotName}");
+                    CollectParameterEntries(skinParams["VectorParameters"], parameters, ParseVectorParameter,
+                        $"{skinPackage}.{slotName}");
+                    CollectParameterEntries(skinParams["ScalarParameters"], parameters, ParseScalarParameter,
+                        $"{skinPackage}.{slotName}");
+                    CollectParameterEntries(skinParams["SwitchParameters"], parameters, ParseSwitchParameter,
+                        $"{skinPackage}.{slotName}");
                 }
 
-                target[slotName] = new SkinSlotOverride(slotName, matInstRef, texParams);
+                target[slotName] = new SkinSlotOverride(slotName, matInstRef, texParams, parameters);
             }
 
             AddOmission(
                 "unbaked_skin_shader",
                 "MW5 skin paint/camo/wear shader layers are not baked into a final albedo; raw source textures are preserved as role 'other'.",
                 skinPackage);
+        }
+
+        private void CollectTextureParameters(
+            JsonNode? array,
+            Dictionary<string, PackageRef> target,
+            string context)
+        {
+            if (array is not JsonArray list)
+                return;
+            foreach (var tpNode in list)
+            {
+                if (tpNode is not JsonObject tpObj)
+                    continue;
+                var paramName = tpObj["ParameterName"]?.GetValue<string>();
+                var valRef = ParseSoftOrObjectRef(tpObj["Value"], $"{context}.{paramName}");
+                if (!string.IsNullOrWhiteSpace(paramName) && valRef is not null)
+                    target[paramName] = valRef;
+            }
+        }
+
+        private delegate Mw5MaterialParameter? ParseParameterValue(string name, JsonNode? value, string context);
+
+        private static void CollectParameterEntries(
+            JsonNode? array,
+            Dictionary<string, Mw5MaterialParameter> target,
+            ParseParameterValue parse,
+            string context)
+        {
+            if (array is not JsonArray list)
+                return;
+            foreach (var node in list)
+            {
+                if (node is not JsonObject obj)
+                    continue;
+                var rawName = obj["ParameterName"]?.GetValue<string>();
+                if (string.IsNullOrWhiteSpace(rawName))
+                    continue;
+                var name = RequireParameterName(rawName, context);
+                var parsed = parse(name, obj["Value"], $"{context}.{name}")
+                    ?? throw new InvalidDataException($"Parameter '{name}' in {context} has no usable value.");
+                if (target.Count >= Mw5NeutralGlb.MaxMaterialParameters)
+                    throw new InvalidDataException(
+                        $"Material instance at {context} exceeds the parameter limit of {Mw5NeutralGlb.MaxMaterialParameters}.");
+                target[name] = parsed;
+            }
+        }
+
+        // Names are only labels in the inventory, and MW5's own contain spaces and brackets,
+        // so anything readable passes. Control characters would break reports.
+        internal static string RequireParameterName(string rawName, string context)
+        {
+            var name = rawName.Trim();
+            if (name.Length == 0 || name.Length > 128 || name.Any(char.IsControl))
+                throw new InvalidDataException($"Unreadable parameter name at {context}.");
+            return name;
+        }
+
+        private static double RequireFiniteValue(JsonNode? node, string context)
+        {
+            if (node is null || node.GetValueKind() != JsonValueKind.Number)
+                throw new InvalidDataException($"Expected a numeric parameter value at {context}.");
+            var value = node.GetValue<double>();
+            if (!double.IsFinite(value) || Math.Abs(value) > Mw5NeutralGlb.MaxParameterMagnitude)
+                throw new InvalidDataException($"Parameter value at {context} is non-finite or oversized.");
+            return value;
+        }
+
+        // UE exports an FLinearColor parameter value as an object with R/G/B/A members.
+        internal static Mw5MaterialParameter ParseVectorParameter(string name, JsonNode? value, string context)
+        {
+            if (value is not JsonObject color)
+                throw new InvalidDataException($"Vector parameter '{name}' at {context} must be an R/G/B/A object.");
+            var rgba = new[] { "R", "G", "B", "A" }.Select(component =>
+                RequireFiniteValue(color[component], $"{context}.{component}")).ToArray();
+            return new Mw5MaterialParameter(name, "vector", rgba);
+        }
+
+        internal static Mw5MaterialParameter ParseScalarParameter(string name, JsonNode? value, string context) =>
+            new(name, "scalar", new[] { RequireFiniteValue(value, context) });
+
+        internal static Mw5MaterialParameter ParseSwitchParameter(string name, JsonNode? value, string context)
+        {
+            if (value is null || value.GetValueKind() != JsonValueKind.True && value.GetValueKind() != JsonValueKind.False)
+                throw new InvalidDataException($"Switch parameter '{name}' at {context} must be a boolean.");
+            return new Mw5MaterialParameter(name, "switch", new[] { value.GetValue<bool>() ? 1.0 : 0.0 });
         }
 
         private (Dictionary<string, int> JointMap, Dictionary<string, int> SocketMap) AppendSkeletalRig(
@@ -1620,9 +1778,17 @@ public static class Mw5DonorExtractor
             return null;
         }
 
-        internal Dictionary<string, PackageRef> ResolveMaterialInstanceTextures(PackageRef matRef, int depth)
+        internal sealed record MaterialInstanceParameters(
+            Dictionary<string, PackageRef> Textures,
+            Dictionary<string, Mw5MaterialParameter> Parameters);
+
+        // Walk the material-instance parent chain (parent first, so child values win)
+        // and collect texture, vector, scalar and switch parameter values. Only the
+        // four known parameter arrays are read; no Blueprint or property graph runs.
+        internal MaterialInstanceParameters ResolveMaterialInstanceParameters(PackageRef matRef, int depth)
         {
-            var result = new Dictionary<string, PackageRef>(StringComparer.OrdinalIgnoreCase);
+            var textures = new Dictionary<string, PackageRef>(StringComparer.OrdinalIgnoreCase);
+            var parameters = new Dictionary<string, Mw5MaterialParameter>(StringComparer.OrdinalIgnoreCase);
             var properties = new Dictionary<PackageRef, JsonObject?>();
             var order = ResolveDependencyOrder(matRef,
                 reference => $"{reference.PackagePath}|{reference.ExportIndex}|{reference.ExportName}",
@@ -1638,20 +1804,50 @@ public static class Mw5DonorExtractor
             // Parent-first order preserves child overrides and refuses self/indirect cycles.
             foreach (var reference in order)
             {
-                if (properties[reference]?["TextureParameterValues"] is not JsonArray tpArr)
-                    continue;
-                foreach (var node in tpArr)
+                var props = properties[reference];
+                if (props?["TextureParameterValues"] is JsonArray tpArr)
                 {
-                    if (node is not JsonObject tp)
-                        continue;
-                    var pName = tp["ParameterInfo"]?["Name"]?.GetValue<string>() ?? tp["ParameterName"]?.GetValue<string>();
-                    var valRef = ParseSoftOrObjectRef(tp["ParameterValue"], $"{reference.PackagePath}.{pName}");
-                    if (!string.IsNullOrWhiteSpace(pName) && valRef is not null)
-                        result[pName] = valRef;
+                    foreach (var node in tpArr)
+                    {
+                        if (node is not JsonObject tp)
+                            continue;
+                        var pName = tp["ParameterInfo"]?["Name"]?.GetValue<string>() ?? tp["ParameterName"]?.GetValue<string>();
+                        var valRef = ParseSoftOrObjectRef(tp["ParameterValue"], $"{reference.PackagePath}.{pName}");
+                        if (!string.IsNullOrWhiteSpace(pName) && valRef is not null)
+                            textures[pName] = valRef;
+                    }
                 }
+                CollectMaterialParameterArray(props?["VectorParameterValues"], parameters, ParseVectorParameter, reference.PackagePath);
+                CollectMaterialParameterArray(props?["ScalarParameterValues"], parameters, ParseScalarParameter, reference.PackagePath);
+                CollectMaterialParameterArray(props?["SwitchParameterValues"], parameters, ParseSwitchParameter, reference.PackagePath);
             }
 
-            return result;
+            return new MaterialInstanceParameters(textures, parameters);
+        }
+
+        private static void CollectMaterialParameterArray(
+            JsonNode? array,
+            Dictionary<string, Mw5MaterialParameter> target,
+            ParseParameterValue parse,
+            string packagePath)
+        {
+            if (array is not JsonArray list)
+                return;
+            foreach (var node in list)
+            {
+                if (node is not JsonObject obj)
+                    continue;
+                var rawName = obj["ParameterInfo"]?["Name"]?.GetValue<string>() ?? obj["ParameterName"]?.GetValue<string>();
+                if (string.IsNullOrWhiteSpace(rawName))
+                    continue;
+                var name = RequireParameterName(rawName, packagePath);
+                var parsed = parse(name, obj["ParameterValue"], $"{packagePath}.{name}")
+                    ?? throw new InvalidDataException($"Parameter '{name}' in {packagePath} has no usable value.");
+                if (target.Count >= Mw5NeutralGlb.MaxMaterialParameters)
+                    throw new InvalidDataException(
+                        $"Material instance {packagePath} exceeds the parameter limit of {Mw5NeutralGlb.MaxMaterialParameters}.");
+                target[name] = parsed;
+            }
         }
 
         internal (byte[] PngBytes, bool IsNormalMap) DecodeTexturePng(string texturePackagePath)
@@ -2094,16 +2290,25 @@ public static class Mw5DonorExtractor
             var matStableName = Mw5NeutralGlb.SanitizeStableId(slotName, "mat", _usedMatNames);
             var effectiveMatRef = skinOverride?.MaterialInstance ?? nativeMatRef;
             var texturesByParam = new Dictionary<string, PackageRef>(StringComparer.OrdinalIgnoreCase);
+            // Scalar/vector/switch parameters resolved from the material instance
+            // chain; the skin override (the game's default look) wins per name,
+            // exactly like texture parameters.
+            var parametersByName = new Dictionary<string, Mw5MaterialParameter>(StringComparer.OrdinalIgnoreCase);
 
             if (effectiveMatRef is not null)
             {
-                foreach (var (p, r) in _ctx.ResolveMaterialInstanceTextures(effectiveMatRef, depth: 2))
+                var resolved = _ctx.ResolveMaterialInstanceParameters(effectiveMatRef, depth: 2);
+                foreach (var (p, r) in resolved.Textures)
                     texturesByParam[p] = r;
+                foreach (var (p, param) in resolved.Parameters)
+                    parametersByName[p] = param;
             }
             if (skinOverride is not null)
             {
                 foreach (var (p, r) in skinOverride.TextureOverrides)
                     texturesByParam[p] = r;
+                foreach (var (p, param) in skinOverride.ParameterOverrides)
+                    parametersByName[p] = param;
             }
 
             int? baseColorIdx = null;
@@ -2143,7 +2348,8 @@ public static class Mw5DonorExtractor
                 baseColorIdx,
                 normalIdx,
                 paramEntries,
-                note));
+                note,
+                parametersByName.Values.ToList()));
             _slotToMatIndex[key] = matIndex;
             return matIndex;
         }

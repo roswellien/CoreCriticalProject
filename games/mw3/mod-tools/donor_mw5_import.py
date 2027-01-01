@@ -53,6 +53,7 @@ from donor_file_import import (
     import_donor_file,
 )
 from mech_model_converter.data import ConversionError, fields, number, unique_pairs
+from donor_mw5_paint import apply_paint_to_scene, validate_material_parameters
 from mech_model_converter.glb import Glb
 
 MAX_INVENTORY_JSON_BYTES = 32 * 1024 * 1024
@@ -82,7 +83,7 @@ REQUIRED_INVENTORY_FIELDS = [
     "tools",
     "omissions",
 ]
-OPTIONAL_INVENTORY_FIELDS = ["texture_bindings", "basis"]
+OPTIONAL_INVENTORY_FIELDS = ["texture_bindings", "basis", "material_parameters"]
 
 
 def _validate_mw5_basis(raw: Any) -> dict[str, Any]:
@@ -463,6 +464,12 @@ def _load_mw5_inventory(inventory_path: Path) -> tuple[dict[str, Any], bytes, st
     texture_bindings = _validate_texture_bindings(
         payload.get("texture_bindings"), has_cockpit=cockpit is not None
     )
+    material_parameters = validate_material_parameters(payload.get("material_parameters", {}))
+    if material_parameters.get("cockpit") and cockpit is None:
+        raise DonorFileImportError(
+            "material_parameters.cockpit",
+            "Cockpit material parameters supplied without a cockpit GLB.",
+        )
 
     total_staged_bytes = len(raw_bytes) + exterior["bytes"] + (
         cockpit["bytes"] if cockpit is not None else 0
@@ -482,6 +489,7 @@ def _load_mw5_inventory(inventory_path: Path) -> tuple[dict[str, Any], bytes, st
         "tools": tools,
         "omissions": omissions,
         "texture_bindings": texture_bindings,
+        "material_parameters": material_parameters,
         "basis": _validate_mw5_basis(payload.get("basis")),
     }
     return validated, raw_bytes, digest
@@ -843,6 +851,13 @@ def import_donor_mw5(
                 "sha256": _sha256_file(Path(__file__).resolve()),
             }
         )
+        merged_tools.append(
+            {
+                "name": "donor_mw5_paint",
+                "version": "1.0.0",
+                "sha256": _sha256_file(Path(__file__).with_name("donor_mw5_paint.py")),
+            }
+        )
         merged_tools.extend(inventory["tools"])
         if len(merged_tools) > MAX_TOOLS:
             raise DonorFileImportError("tools", f"Combined tools exceed limit ({MAX_TOOLS}).")
@@ -863,6 +878,36 @@ def import_donor_mw5(
         if len(merged_omissions) > MAX_OMISSIONS:
             raise DonorFileImportError(
                 "omissions", f"Combined omissions exceed limit ({MAX_OMISSIONS})."
+            )
+
+        # Issue #1410: bake one plain albedo per MW5 material from the donor's own
+        # carried parameters (paint mask, MetalID, wear, colour vectors). The bake
+        # rewrites the staged GLBs, so the exterior/cockpit digests are refreshed
+        # afterwards. Missing parameters are reported by name; nothing is invented.
+        paint = apply_paint_to_scene(
+            nested_run_dir / "exterior.glb",
+            nested_run_dir,
+            inventory["material_parameters"].get("exterior", {}),
+            import_doc["textures"],
+            merged_omissions,
+            scene_label="exterior",
+        )
+        import_doc["exterior"]["sha256"] = paint["sha256"]
+        import_doc["exterior"]["bytes"] = paint["bytes"]
+        if cockpit_entry is not None:
+            cockpit_paint = apply_paint_to_scene(
+                nested_run_dir / "cockpit.glb",
+                nested_run_dir,
+                inventory["material_parameters"].get("cockpit", {}),
+                import_doc["textures"],
+                merged_omissions,
+                scene_label="cockpit",
+            )
+            cockpit_entry["sha256"] = cockpit_paint["sha256"]
+            cockpit_entry["bytes"] = cockpit_paint["bytes"]
+        if len(merged_omissions) > MAX_OMISSIONS:
+            raise DonorFileImportError(
+                "omissions", f"Omissions after paint bake exceed limit ({MAX_OMISSIONS})."
             )
 
         basis = inventory["basis"]

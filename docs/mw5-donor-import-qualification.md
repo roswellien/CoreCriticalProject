@@ -244,3 +244,76 @@ counts (including metadata packages), serialized metadata, decoded textures and
 neutral geometry. These checks do not prove that every upstream array allocation
 or recursive deserialization is bounded before those checks run. This is local
 development qualification on owner-supplied content, not a hostile-file sandbox.
+
+## Default paint source and carried parameters (#1410)
+
+Where an installed MW5 mech's default look actually comes from, established from
+the decoded asset graph the extractor reads (metadata exports only; no Blueprint
+execution), together with the earlier decoded-asset observation above that the
+inspected skin uses raw paint/wear/metal/emissive masks and normals rather than
+a finished albedo:
+
+1. The variant's MDA `MechData.DefaultMech` names the loadout primary asset
+   (`<Chassis>_Loadout`, resolved in the chassis namespace like the other
+   primary assets). The loadout's
+   `MechLoadout.SkinCustomization.MechSkinAssetId` names the skin package — the
+   game's `.../Skins/<Chassis>_Default_SKN` for the default look.
+2. That package's `UnitSkin` export carries `MechMaterialInstances[]`, each with
+   `MaterialSlotName`, a `MaterialInstance` reference, and `InstanceSkinParameters`
+   holding `TextureParameters`, `VectorParameters`, `ScalarParameters` and
+   `SwitchParameters` arrays (entries are `ParameterName` + `Value`; vector values
+   are R/G/B/A objects, scalar values numbers, switch values booleans).
+3. Mesh sections resolve their native material from the skeletal/static mesh
+   material slots, and the skin's per-slot `MaterialInstance` replaces it, exactly
+   as the skin's texture overrides already did. Weapon meshes come from the
+   hardpoint asset's `HardpointVisuals` CDO `SkeletalMesh`, and their own slot
+   names (Variant, Weapons, MissileHead, ...) are covered by the same skin entries.
+   Before #1410 the weapon path passed `skinOverrides: null`, so those slots
+   reported "No source material assigned" and fell back to the flat 0.65 grey
+   base colour; the extractor now passes the skin overrides through for weapons
+   as well, so a weapon is grey only when the game's own material for that slot is.
+4. A material instance's own parameters live in `TextureParameterValues`,
+   `VectorParameterValues`, `ScalarParameterValues` and `SwitchParameterValues`
+   on the instance and its `Parent` chain. The extractor walks that chain
+   parent-first (child values win, cycles refuse) and carries all four arrays.
+
+What the extractor now emits, bounded and closed:
+
+- `neutral.json` gains an optional `material_parameters` object,
+  `{"exterior": {material: {"vector": [...], "scalar": [...], "switch": [...]}},
+  "cockpit": {...}}`, keyed by the same stable material names the GLBs use.
+  Bounds: at most 256 materials per scene, at most 128 parameters per material,
+  parameter names printable (at most 128 characters; MW5's contain spaces), values finite with |v| ≤ 1e6,
+  switch values 0/1. `donor_mw5_import.py` validates this closed shape before
+  anything is staged and refuses unknown materials, duplicate or case-colliding
+  names, wrong value arity, non-finite or oversized values, cockpit parameters
+  without a cockpit GLB, and any disagreement between the inventory and the GLB
+  material extras.
+- The GLB material `extras` carry `vectorParameters`, `scalarParameters` and
+  `switchParameters` beside the existing `textureParameters`, so downstream
+  consumers read one place.
+
+The bake (`games/mw3/mod-tools/donor_mw5_paint.py`) writes one plain albedo PNG per
+material, at most 2048 pixels wide. What the maps mean was read from the installed
+Bushwacker's own maps and parameters:
+
+| Map | Channel | Meaning |
+| --- | --- | --- |
+| `RGBPaintMask` | red | how much paint, with the camouflage as lighter and darker red |
+| | red only / red + green / red + blue | `PaintColorPrimary` / `Secondary` / `Tertiary` |
+| | black | bare metal |
+| `MetalID` | red, green, blue | kinds of metal; set on painted parts too |
+| `(R)Scratch(R)(G)Dirt(G)(B)Grime(B)` | red, green, blue | worn edges, dirt, grime |
+
+- Colour parameters are linear light; the PNG is sRGB.
+- A finished colour map (`ColorAlphaMetallic` on the missile heads) is used as it is.
+- Weapons have no paint mask. They get their `Black Metal Color` as one plain colour.
+- Glass is not baked; it gets its own outside tint when the material has one.
+- There is no lighting, emissive or environment term in the image.
+- Raw maps stay in the run with role "other". One texture per material keeps role "normal".
+
+It is an approximation, and the import report says so for every material. Not known from
+the files: how bright each kind of metal is (our choice, `METAL_BRIGHTNESS`), and the exact
+curves of MW5's wear parameters. A missing colour parameter is reported by name and the
+material keeps its plain fallback. Only the Bushwacker has been baked from real files so far;
+the result hasn't been compared with a picture from MW5.

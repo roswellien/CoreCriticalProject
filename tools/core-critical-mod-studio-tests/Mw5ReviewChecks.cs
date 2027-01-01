@@ -84,6 +84,111 @@ internal static class Mw5ReviewChecks
             () => throw new FileNotFoundException("selected cockpit")));
         Require(Mw5DonorExtractor.GeometryOmissions(2, 2, true, true).Count == 4,
             "F8: Static and skeletal geometry must report every omitted channel and LOD.");
+        CheckParameterParsers();
+    }
+
+    // Issue #1410: the game's own paint parameters must be carried, bounded, by name.
+    private static void CheckParameterParsers()
+    {
+        var contextType = typeof(Mw5DonorExtractor).GetNestedType("ExtractionContext", BindingFlags.NonPublic)!;
+        var parseVector = contextType.GetMethod("ParseVectorParameter", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var parseScalar = contextType.GetMethod("ParseScalarParameter", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var parseSwitch = contextType.GetMethod("ParseSwitchParameter", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var requireName = contextType.GetMethod("RequireParameterName", BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        var vector = (Mw5MaterialParameter)parseVector.Invoke(null,
+            ["PrimaryColor", JsonNode.Parse("{\"R\":0.1,\"G\":0.2,\"B\":0.3,\"A\":1.0}"), "authored"])!;
+        Require(vector.Kind == "vector" && vector.Value.Count == 4 && Math.Abs(vector.Value[0] - 0.1) < 1e-12
+            && Math.Abs(vector.Value[3] - 1.0) < 1e-12,
+            "C1: Vector parameter must parse R/G/B/A into four ordered values.");
+        var scalar = (Mw5MaterialParameter)parseScalar.Invoke(null,
+            ["WearAmount", JsonNode.Parse("0.5"), "authored"])!;
+        Require(scalar.Kind == "scalar" && scalar.Value.Count == 1 && Math.Abs(scalar.Value[0] - 0.5) < 1e-12,
+            "C1: Scalar parameter must parse one number.");
+        var toggle = (Mw5MaterialParameter)parseSwitch.Invoke(null,
+            ["UsePaint", JsonNode.Parse("true"), "authored"])!;
+        Require(toggle.Kind == "switch" && toggle.Value.Count == 1 && toggle.Value[0] == 1.0,
+            "C1: Switch parameter must parse a boolean into 0/1.");
+
+        // Wrong shapes refuse with the parameter name in the message. Reflection
+        // wraps the throw in TargetInvocationException, so unwrap before matching.
+        object? Invoke(MethodInfo method, params object?[] args)
+        {
+            try { return method.Invoke(null, args); }
+            catch (TargetInvocationException ex) when (ex.InnerException is not null)
+            {
+                throw ex.InnerException;
+            }
+        }
+        foreach (var bad in new[] { "{\"r\":0.1}", "[0.1,0.2,0.3,1.0]", "\"red\"", "null" })
+            Refuses<InvalidDataException>(() => Invoke(parseVector, "BrokenColor", JsonNode.Parse(bad), "authored"));
+        Refuses<InvalidDataException>(() => Invoke(parseScalar, "Wear", JsonNode.Parse("\"lots\""), "authored"));
+        Refuses<InvalidDataException>(() => Invoke(parseSwitch, "UsePaint", JsonNode.Parse("1"), "authored"));
+        Refuses<InvalidDataException>(() => Invoke(parseScalar, "Huge", JsonNode.Parse("1e30"), "authored"));
+        Refuses<InvalidDataException>(() => Invoke(requireName, "bad\nname", "authored"));
+        Refuses<InvalidDataException>(() => Invoke(requireName, "", "authored"));
+        foreach (var name in new[] { "PrimaryColor", "Paint Color 1 (Base)" })
+            Require((string)Invoke(requireName, name, "authored")! == name,
+                "C1: A readable parameter name must pass unchanged: MW5 uses spaces and brackets too.");
+
+        // The GLB writer enforces arity, kind, duplicates, magnitude and the count bound.
+        var good = new Mw5NeutralMaterial("m", "slot", null, null, null, [], null,
+            [new Mw5MaterialParameter("PrimaryColor", "vector", new[] { 0.1, 0.2, 0.3, 1.0 }),
+             new Mw5MaterialParameter("WearAmount", "scalar", new[] { 0.5 }),
+             new Mw5MaterialParameter("UsePaint", "switch", new[] { 1.0 })]);
+        Require(Mw5NeutralGlb.RequireValidParameters(good).Count == 3,
+            "C1: Valid parameters must pass validation in stable order.");
+        Refuses<InvalidDataException>(() => Mw5NeutralGlb.RequireValidParameters(good with
+        {
+            Parameters = [new Mw5MaterialParameter("PrimaryColor", "vector", new[] { 0.1, 0.2, 0.3 })]
+        }));
+        Refuses<InvalidDataException>(() => Mw5NeutralGlb.RequireValidParameters(good with
+        {
+            Parameters = [new Mw5MaterialParameter("P", "colour", new[] { 1.0 })]
+        }));
+        Refuses<InvalidDataException>(() => Mw5NeutralGlb.RequireValidParameters(good with
+        {
+            Parameters = [new Mw5MaterialParameter("P", "scalar", new[] { 1.0 }),
+                          new Mw5MaterialParameter("p", "scalar", new[] { 2.0 })]
+        }));
+        Refuses<InvalidDataException>(() => Mw5NeutralGlb.RequireValidParameters(good with
+        {
+            Parameters = [new Mw5MaterialParameter("S", "switch", new[] { 2.0 })]
+        }));
+        var tooMany = Enumerable.Range(0, Mw5NeutralGlb.MaxMaterialParameters + 1)
+            .Select(i => new Mw5MaterialParameter($"P{i}", "scalar", new[] { 0.0 })).ToList();
+        Refuses<InvalidDataException>(() => Mw5NeutralGlb.RequireValidParameters(good with { Parameters = tooMany }));
+
+        // The written GLB must carry the parameters in material extras, bounded.
+        var scene = new Mw5NeutralScene("authored", [new Mw5NeutralJoint("root", -1,
+            Vector3.Zero, Quaternion.Identity, Vector3.One)], [],
+            [good],
+            [new Mw5NeutralImage("raw", "m", "other", "RawMask", Convert.FromBase64String(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="))],
+            [new Mw5NeutralPrimitive("p", 0,
+                [new Mw5NeutralVertex(Vector3.Zero, Vector3.UnitZ, Vector2.Zero, 0, 0, 0, 0, 1, 0, 0, 0),
+                 new Mw5NeutralVertex(Vector3.UnitX, Vector3.UnitZ, Vector2.UnitX, 0, 0, 0, 0, 1, 0, 0, 0),
+                 new Mw5NeutralVertex(Vector3.UnitY, Vector3.UnitZ, Vector2.UnitY, 0, 0, 0, 0, 1, 0, 0, 0)],
+                [0u, 1u, 2u])],
+            []);
+        var path = Path.Combine(Path.GetTempPath(), "Mw5Params-" + Guid.NewGuid().ToString("N") + ".glb");
+        try
+        {
+            Mw5NeutralGlb.Write(scene, path);
+            var bytes = File.ReadAllBytes(path);
+            var jsonLength = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(12, 4));
+            var doc = JsonNode.Parse(bytes.AsSpan(20, jsonLength))!.AsObject();
+            var extras = doc["materials"]!.AsArray()[0]!["extras"]!.AsObject();
+            Require(extras["vectorParameters"]!.AsArray().Single(p => p!["name"]!.GetValue<string>() == "PrimaryColor")!["value"]!.AsArray().Count == 4,
+                "C1: GLB extras must carry the vector parameter with four values.");
+            Require(extras["scalarParameters"]!.AsArray().Single(p => p!["name"]!.GetValue<string>() == "WearAmount") is not null
+                && extras["switchParameters"]!.AsArray().Single(p => p!["name"]!.GetValue<string>() == "UsePaint") is not null,
+                "C1: GLB extras must carry scalar and switch parameters.");
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
     }
 
     private static void CheckForwardEvidence()
@@ -190,6 +295,7 @@ internal static class Mw5ReviewChecks
         using (var provider = new Mw5PackageProvider(install))
         {
             CheckMeshAssembly(provider, root);
+            CheckSkinOverrideMaterialMerge(provider, root);
             using var writer = new FileStream(pak, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
             using var cancel = new CancellationTokenSource();
             cancel.Cancel();
@@ -268,7 +374,7 @@ internal static class Mw5ReviewChecks
             var path = Path.Combine(root, mirror ? "mirrored.glb" : "skeletal.glb");
             var scene = new Mw5NeutralScene("authored", [new Mw5NeutralJoint("root", -1,
                 Vector3.Zero, Quaternion.Identity, Vector3.One)], [],
-                [new Mw5NeutralMaterial("authored", "authored", null, null, null, [], null)], [], output, []);
+                [new Mw5NeutralMaterial("authored", "authored", null, null, null, [], null, [])], [], output, []);
             Mw5NeutralGlb.Write(scene, path);
             var winding = WindingEvidence(path);
             Require(winding["agreeing"]!.GetValue<int>() == 1 && winding["opposed"]!.GetValue<int>() == 0,
@@ -306,7 +412,7 @@ internal static class Mw5ReviewChecks
         imageBudget.SetValue(context, (long)png.Length);
         Require((long)geometryBudget.GetValue(context)! > 0, "Scene fixture must reserve real geometry before release.");
         var phaseScene = new Mw5NeutralScene("phase", [], [],
-            [new Mw5NeutralMaterial("authored", "authored", null, null, null, [], null)],
+            [new Mw5NeutralMaterial("authored", "authored", null, null, null, [], null, [])],
             [new Mw5NeutralImage("raw", "authored", "other", "RawMask", png)], [],
             [new Mw5RigidMeshAttachment("rigid", -1, Vector3.Zero, Quaternion.Identity, Vector3.One, staticOutput)]);
         contextType.GetMethod("WriteOwnedScene", BindingFlags.NonPublic | BindingFlags.Instance)!
@@ -324,6 +430,60 @@ internal static class Mw5ReviewChecks
             .Invoke(context, [100_000]);
         Refuses<InvalidDataException>(() => Mw5DonorExtractor.RequireAllocationBudget(
             (long)geometryBudget.GetValue(context)!, 768L * 1024 * 1024));
+    }
+
+    // Issue #1410: a skin slot override (the default skin's material instance and
+    // parameters) must reach the neutral material, including for weapon-style
+    // meshes whose slot names come from the weapon mesh itself.
+    private static void CheckSkinOverrideMaterialMerge(Mw5PackageProvider provider, string root)
+    {
+        var contextType = typeof(Mw5DonorExtractor).GetNestedType("ExtractionContext", BindingFlags.NonPublic)!;
+        var materialType = typeof(Mw5DonorExtractor).GetNestedType("MaterialAndTextureBuilder", BindingFlags.NonPublic)!;
+        var context = Activator.CreateInstance(contextType,
+            [provider, new Mw5DonorVariant("Authored", "TST-A", "authored", true, null), true, CancellationToken.None])!;
+        var builder = Activator.CreateInstance(materialType, [context])!;
+        var getOrBuild = materialType.GetMethod("GetOrBuildMaterial", BindingFlags.Public | BindingFlags.Instance)!;
+        var materials = (IReadOnlyList<Mw5NeutralMaterial>)materialType.GetProperty("Materials")!.GetValue(builder)!;
+
+        var skinParameters = new Dictionary<string, Mw5MaterialParameter>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["PrimaryColor"] = new Mw5MaterialParameter("PrimaryColor", "vector", new[] { 0.1, 0.2, 0.3, 1.0 }),
+            ["UsePaint"] = new Mw5MaterialParameter("UsePaint", "switch", new[] { 1.0 })
+        };
+        var skinOverride = new Mw5DonorExtractor.SkinSlotOverride("Weapons", null,
+            new Dictionary<string, Mw5DonorExtractor.PackageRef>(StringComparer.OrdinalIgnoreCase), skinParameters);
+
+        var matIndex = (int)getOrBuild.Invoke(builder, ["Weapons", null, skinOverride])!;
+        Require(matIndex == materials.Count - 1 && materials[matIndex].Parameters.Count == 2
+            && materials[matIndex].Parameters.Any(p => p.Name == "PrimaryColor" && p.Kind == "vector" && p.Value.Count == 4)
+            && materials[matIndex].Parameters.Any(p => p.Name == "UsePaint" && p.Kind == "switch"),
+            "C2: Skin slot override parameters must reach the neutral material by slot name.");
+
+        // A weapon-style mesh section resolves its material through the same
+        // slot-name lookup when skin overrides are supplied (the weapon path).
+        var section = (CMeshSection)RuntimeHelpers.GetUninitializedObject(typeof(CMeshSection));
+        section.MaterialIndex = 0; section.MaterialName = "Weapons"; section.NumFaces = 1;
+        var normal = new FPackedNormal(0x00ff8080u);
+        var tangent = new FPackedNormal(0x008080ffu);
+        var positions = new[] { new FVector(0, 0, 0), new FVector(0, 100, 0), new FVector(100, 0, 0) };
+        var lod = new CSkelMeshLod
+        {
+            Sections = new Lazy<CMeshSection[]>(() => [section]),
+            Indices = new Lazy<FRawStaticIndexBuffer>(() => new FRawStaticIndexBuffer { Indices32 = [0u, 1u, 2u] }),
+            Verts = positions.Select(p => new CSkelMeshVertex(p, normal, tangent, new FMeshUVFloat(0, 0))).ToArray()
+        };
+        foreach (var vertex in lod.Verts) vertex.AddInfluence(0, 255);
+        var converted = new CSkeletalMesh { LODs = [lod], RefSkeleton = [new CSkelMeshBone()] };
+        var overrides = new Dictionary<string, Mw5DonorExtractor.SkinSlotOverride>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Weapons"] = skinOverride
+        };
+        var output = new List<Mw5NeutralPrimitive>();
+        contextType.GetMethod("AppendSkeletalPrimitives", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(context,
+            [new USkeletalMesh(), converted, "weapon_1_RA1", 0, Matrix4x4.Identity, Matrix4x4.Identity,
+             overrides, null, builder, output]);
+        Require(output.Count == 1 && output[0].MaterialIndex == matIndex,
+            "C2: Weapon-style sections must bind the skin-overridden material, not a grey fallback.");
     }
 
     private static void WriteEmptyPak(string path)
