@@ -22,6 +22,19 @@ if (args.Length == 2 && args[0] == Mw5DonorChecks.ProbeArgument)
     return await Mw5DonorChecks.ProbeAsync(args[1]);
 if (args.Length == 2 && args[0] == Mw5DonorChecks.RealArgument)
     return await Mw5DonorChecks.RunRealAsync(args[1]);
+if (args.Contains("--mw5-review-probe"))
+{
+    var folder = Path.Combine(Path.GetTempPath(), "Mw5Review-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        Mw5ReviewChecks.Run();
+        Mw5ReviewChecks.RunEnabledProvider(folder);
+        Console.WriteLine("PASS MW5 review regressions");
+        return 0;
+    }
+    catch (Exception error) { Console.WriteLine(error); return 1; }
+    finally { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); }
+}
 if (args.Contains("--donor-review-check"))
 {
     int failed = 0;

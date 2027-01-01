@@ -24,6 +24,161 @@ namespace CoreCriticalModStudio.Core;
 
 public static class Mw5DonorExtractor
 {
+    internal static string ChassisNamespaceToken(string variantId)
+    {
+        var start = variantId.IndexOf("/Objects/Mechs/", StringComparison.OrdinalIgnoreCase);
+        var end = variantId.LastIndexOf("/MDA/", StringComparison.OrdinalIgnoreCase);
+        if (start < 0 || end <= start)
+            throw new InvalidDataException("Variant has no qualified mech/MDA namespace.");
+        // Keep category directories while allowing the same namespace across DLCs.
+        return variantId[start..(end + 1)];
+    }
+
+    internal static string? EstablishForwardAxis(Mw5NeutralScene scene)
+    {
+        // Use paired front/rear armour geometry, not bone pivots (which can coincide),
+        // a camera in a different asset, or a chassis-name table. Ambiguity stays unknown.
+        var centroids = new Dictionary<string, (Vector3 Sum, float Mass)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var primitive in scene.SkinnedPrimitives)
+        foreach (var vertex in primitive.Vertices)
+        {
+            foreach (var (index, weight) in new[] { (vertex.J0, vertex.W0), (vertex.J1, vertex.W1),
+                (vertex.J2, vertex.W2), (vertex.J3, vertex.W3) })
+            {
+                if (weight <= 0.5f || index >= scene.Joints.Count) continue;
+                var name = scene.Joints[index].Name;
+                if (!name.Contains("_Front", StringComparison.OrdinalIgnoreCase)
+                    && !name.Contains("_Rear", StringComparison.OrdinalIgnoreCase)) continue;
+                centroids.TryGetValue(name, out var centroid);
+                centroids[name] = (centroid.Sum + vertex.Position * weight, centroid.Mass + weight);
+            }
+        }
+        string? forward = null;
+        foreach (var (name, front) in centroids)
+        {
+            if (!name.Contains("_Front", StringComparison.OrdinalIgnoreCase)) continue;
+            var rearName = name.Replace("_Front", "_Rear", StringComparison.OrdinalIgnoreCase);
+            if (!centroids.TryGetValue(rearName, out var rear)) continue;
+            var difference = front.Sum / front.Mass - rear.Sum / rear.Mass;
+            if (difference.LengthSquared() < 1e-6f) return null;
+            var direction = Vector3.Normalize(difference);
+            var candidate = Vector3.Dot(direction, Vector3.UnitX) > 0.9f ? "+X"
+                : Vector3.Dot(direction, -Vector3.UnitZ) > 0.9f ? "-Z" : null;
+            if (candidate is null || (forward is not null && candidate != forward)) return null;
+            forward = candidate;
+        }
+        return forward;
+    }
+
+    internal static T? ResolveOptionalCockpit<T>(bool requested, Func<T?> resolve) where T : class =>
+        requested ? resolve() : null;
+
+    internal static IReadOnlyList<(string Id, string Reason)> GeometryOmissions(
+        int lodCount, int uvCount, bool colors, bool tangents)
+    {
+        var result = new List<(string, string)>();
+        if (lodCount > 1) result.Add(("extra_lods", "Only source LOD0 is imported; lower detail LODs are excluded."));
+        if (uvCount > 1) result.Add(("extra_uv_channels", "Only UV0 is preserved; extra UV channels are omitted."));
+        if (colors) result.Add(("vertex_colors", "Vertex color channels are omitted by the neutral GLB contract."));
+        if (tangents) result.Add(("vertex_tangents", "Vertex tangents are omitted by the neutral GLB contract."));
+        return result;
+    }
+    internal static int[] ConvertFace(int first, int second, int third, Matrix4x4 bakedTransform)
+    {
+        // Unreal's clockwise front face becomes glTF's counterclockwise face after
+        // the axis reflection. Only an additional baked reflection reverses it again.
+        return bakedTransform.GetDeterminant() < 0
+            ? [first, third, second] : [first, second, third];
+    }
+
+    internal static void RequireSourceLod0(bool present, bool skipped, string meshName)
+    {
+        if (!present || skipped)
+            throw new InvalidDataException($"Source LOD0 is absent or skipped: {meshName}");
+    }
+
+    internal static string? MaterialFallbackNote(bool assigned, bool hasTextures, bool hasAlbedo)
+    {
+        if (hasAlbedo) return null;
+        if (!assigned && !hasTextures) return "No source material assigned; neutral plain fallback emitted.";
+        if (!hasTextures) return "Source material has no resolved texture parameters; neutral plain fallback emitted.";
+        return "No genuine source albedo map; raw shader/paint masks preserved as role 'other'.";
+    }
+
+    internal static Matrix4x4 ResolveComponentWorld(JsonArray exports, JsonObject component,
+        JsonObject sceneRoot, JsonObject mainMesh, IReadOnlyDictionary<string, Matrix4x4> meshAttachments,
+        string packagePath)
+    {
+        var active = new HashSet<JsonObject>();
+        JsonObject ResolveReference(JsonNode reference)
+        {
+            var path = reference["ObjectPath"]?.GetValue<string>();
+            var dot = path?.LastIndexOf('.') ?? -1;
+            if (dot < 0 || !string.Equals(path![..dot] + ".uasset", packagePath, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Cockpit parent belongs to an unresolved external package.");
+            var suffix = path![(dot + 1)..];
+            if (int.TryParse(suffix, out var index) && index >= 0 && index < exports.Count
+                && exports[index] is JsonObject found)
+                return found;
+            throw new InvalidDataException("Unresolved cockpit component parent reference.");
+        }
+        bool MatchesReference(JsonNode reference, JsonObject target)
+        {
+            try { return ReferenceEquals(ResolveReference(reference), target); }
+            catch (InvalidDataException) { return false; }
+        }
+        Matrix4x4 Visit(JsonObject current)
+        {
+            if (active.Count >= 32 || !active.Add(current))
+                throw new InvalidDataException("Cyclic or excessive cockpit component parent chain.");
+            try
+            {
+                var props = current["Properties"] as JsonObject;
+                var (pos, rot, scale) = ExtractionContext.ReadRelativeTransform(props);
+                var local = Mw5NeutralGlb.ComposeLocalMatrix(pos, rot, scale);
+                if (ReferenceEquals(current, sceneRoot)) return local;
+                JsonObject? parent = props?["AttachParent"] is JsonNode parentRef
+                    ? ResolveReference(parentRef) : null;
+                string? scsSocket = null;
+                // Cooked SCS nodes can express the parent instead of AttachParent.
+                if (parent is null)
+                {
+                    var scs = exports.OfType<JsonObject>().SingleOrDefault(node =>
+                        node["Type"]?.GetValue<string>() == "SCS_Node"
+                        && node["Properties"]?["ComponentTemplate"] is JsonNode template
+                        && MatchesReference(template, current));
+                    var parentName = scs?["Properties"]?["ParentComponentOrVariableName"]?.GetValue<string>();
+                    scsSocket = scs?["Properties"]?["AttachToName"]?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(parentName))
+                        parent = exports.OfType<JsonObject>().SingleOrDefault(node =>
+                            node["Name"]?.GetValue<string>() == parentName);
+                    else if (scs is not null)
+                    {
+                        var parentScs = exports.OfType<JsonObject>().SingleOrDefault(node =>
+                            node["Type"]?.GetValue<string>() == "SCS_Node"
+                            && node["Properties"]?["ChildNodes"] is JsonArray children
+                            && children.Any(child => child is not null && MatchesReference(child, scs)));
+                        if (parentScs?["Properties"]?["ComponentTemplate"] is JsonNode template)
+                            parent = ResolveReference(template);
+                    }
+                }
+                if (parent is null)
+                    throw new InvalidDataException($"Unresolved cockpit parent for '{current["Name"]}'.");
+                var parentWorld = Visit(parent);
+                var socket = props?["AttachSocketName"]?.GetValue<string>() ?? scsSocket;
+                if (!string.IsNullOrWhiteSpace(socket) && !socket.Equals("None", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!ReferenceEquals(parent, mainMesh) || !meshAttachments.TryGetValue(socket, out var attachment))
+                        throw new InvalidDataException($"Unresolved cockpit attachment socket '{socket}'.");
+                    parentWorld = attachment * parentWorld;
+                }
+                return local * parentWorld;
+            }
+            finally { active.Remove(current); }
+        }
+        return Visit(component);
+    }
+
     internal static void RequireAllocationBudget(long retainedBytes, long temporaryBytes)
     {
         if (retainedBytes < 0 || temporaryBytes < 0
@@ -113,16 +268,14 @@ public static class Mw5DonorExtractor
             var neutralPath = catalog.Provider.RunOperation(cancellation, () =>
             {
                 var ctx = new ExtractionContext(catalog.Provider, variant, selection.IncludeCockpit, cancellation);
-                var exteriorScene = ctx.BuildExteriorScene();
                 var exteriorPath = Path.Combine(fullOutputDir, "exterior.glb");
-                var exteriorGlb = Mw5NeutralGlb.Write(exteriorScene, exteriorPath);
+                var (exteriorGlb, forward) = ctx.WriteExteriorScene(exteriorPath);
 
                 Mw5GlbWriteResult? cockpitGlb = null;
                 if (selection.IncludeCockpit)
                 {
-                    var cockpitScene = ctx.BuildCockpitScene();
                     var cockpitPath = Path.Combine(fullOutputDir, "cockpit.glb");
-                    cockpitGlb = Mw5NeutralGlb.Write(cockpitScene, cockpitPath);
+                    cockpitGlb = ctx.WriteCockpitScene(cockpitPath);
                 }
                 else
                 {
@@ -133,7 +286,7 @@ public static class Mw5DonorExtractor
                 catalog.Provider.VerifyMountedFilesUnchanged();
 
                 var inventoryPath = Path.Combine(fullOutputDir, "neutral.json");
-                WriteNeutralInventory(inventoryPath, catalog.Provider, variant, exteriorGlb, cockpitGlb, ctx.Omissions);
+                WriteNeutralInventory(inventoryPath, catalog.Provider, variant, exteriorGlb, cockpitGlb, forward, ctx.Omissions);
                 return inventoryPath;
             });
 
@@ -206,6 +359,7 @@ public static class Mw5DonorExtractor
         Mw5DonorVariant variant,
         Mw5GlbWriteResult exterior,
         Mw5GlbWriteResult? cockpit,
+        string? forward,
         IReadOnlyDictionary<string, (string Reason, string Context)> omissions)
     {
         var indicesObj = new JsonObject();
@@ -263,6 +417,11 @@ public static class Mw5DonorExtractor
         var root = new JsonObject
         {
             ["version"] = 1,
+            ["basis"] = new JsonObject
+            {
+                ["forward"] = forward ?? "unverified", ["up"] = "+Y",
+                ["storage"] = "row-major", ["vectors"] = "column", ["units"] = 1.0
+            },
             ["identity"] = new JsonObject
             {
                 ["game"] = "mw5",
@@ -457,6 +616,47 @@ public static class Mw5DonorExtractor
             _omissions[id] = (reason, context);
         }
 
+        public (Mw5GlbWriteResult Glb, string? Forward) WriteExteriorScene(string path)
+        {
+            try
+            {
+                // Keep the scene local to this frame. No exterior geometry or PNG
+                // buffers may remain rooted by the caller when cockpit work begins.
+                var scene = BuildExteriorScene();
+                var forward = EstablishForwardAxis(scene);
+                if (forward is null)
+                    AddOmission("forward_axis_unverified",
+                        "Exterior forward direction could not be established from paired front/rear geometry; fitting must establish it explicitly.",
+                        "exterior_basis");
+                return (WriteOwnedScene(scene, path), forward);
+            }
+            catch (InvalidDataException ex)
+            {
+                throw new InvalidDataException("MW5 exterior: " + ex.Message, ex);
+            }
+        }
+
+        public Mw5GlbWriteResult WriteCockpitScene(string path)
+        {
+            try { return WriteOwnedScene(BuildCockpitScene(), path); }
+            catch (InvalidDataException ex)
+            {
+                throw new InvalidDataException("MW5 cockpit: " + ex.Message, ex);
+            }
+        }
+
+        private Mw5GlbWriteResult WriteOwnedScene(Mw5NeutralScene scene, string path)
+        {
+            var result = Mw5NeutralGlb.Write(scene, path);
+            // The result retains file descriptors and binding strings, not scene
+            // buffers. These per-scene allocations die as the owning frame returns.
+            // Metadata and provider read budgets remain cumulative and unchanged.
+            _decodedPngCache.Clear();
+            _allocatedBudgetBytes = 0;
+            _cornerReservationBytes = 0;
+            return result;
+        }
+
         public Mw5NeutralScene BuildExteriorScene()
         {
             AddOmission(
@@ -499,7 +699,8 @@ public static class Mw5DonorExtractor
             var bodyMeshRef = ParseSoftOrObjectRef(modelData["Body"]?["SkeletalMesh"], $"{modelRef.PackagePath}.Body.SkeletalMesh")
                 ?? throw new InvalidDataException($"Model '{modelRef.PackagePath}' is missing Body.SkeletalMesh.");
 
-            _cockpitClassRef = ParseSoftOrObjectRef(modelData["FirstPersonCockpit"]?["MechCockpit"], $"{modelRef.PackagePath}.FirstPersonCockpit.MechCockpit");
+            _cockpitClassRef = ResolveOptionalCockpit(_includeCockpit, () =>
+                ParseSoftOrObjectRef(modelData["FirstPersonCockpit"]?["MechCockpit"], $"{modelRef.PackagePath}.FirstPersonCockpit.MechCockpit"));
 
             var hardpointPrimaryId = ParsePrimaryAssetId(modelData["WeaponHardpointAsset"]);
             string? hardpointPackage = hardpointPrimaryId is null
@@ -600,6 +801,8 @@ public static class Mw5DonorExtractor
                     attachLocalPos,
                     attachLocalRot,
                     attachLocalScale));
+                sockets.Add(new Mw5NeutralSocket($"hardpoint_{wep.HardpointSlotId}",
+                    anchorJointIdx, Vector3.Zero, Quaternion.Identity, Vector3.One, "weapon"));
 
                 var (wepJointMap, wepSocketMap) = AppendSkeletalRig(
                     wepMesh,
@@ -617,6 +820,10 @@ public static class Mw5DonorExtractor
                         throw new InvalidDataException(
                             $"Weapon '{wep.WeaponMeshPackage}' is missing declared fire socket '{fireSocket}'.");
                     }
+                    if (wepSocketMap.TryGetValue(fireSocket, out var socketIndex))
+                        sockets[socketIndex] = sockets[socketIndex] with { Kind = "weapon" };
+                    else if (wepJointMap.TryGetValue(fireSocket, out var boneIndex))
+                        joints[boneIndex] = joints[boneIndex] with { SocketKind = "weapon" };
                 }
 
                 if (!Matrix4x4.Invert(attachNodeTransform, out var invAttach))
@@ -711,6 +918,9 @@ public static class Mw5DonorExtractor
                 {
                     glassComponents.Add(exp);
                 }
+                else if (props["StaticMesh"] is not null)
+                    AddOmission("cockpit_static_" + name,
+                        "Cockpit static mesh component is excluded by the glass/canopy/window selection policy.", name);
             }
 
             if (skelComponents.Count == 0)
@@ -725,6 +935,14 @@ public static class Mw5DonorExtractor
 
             var overrideMats = ParseOverrideMaterials(mainProps["OverrideMaterials"]);
 
+            var rootRef = ParseSoftOrObjectRef(GetProp(cdo, "RootComponent"), "cockpit.RootComponent")
+                ?? throw new InvalidDataException("Cockpit root component is unresolved.");
+            var sceneRoot = ResolveInternalExport(bpExports, rootRef, _cockpitClassRef.PackagePath);
+            var mainWorld = ResolveComponentWorld(bpExports, mainComp, sceneRoot, mainComp,
+                new Dictionary<string, Matrix4x4>(), _cockpitClassRef.PackagePath);
+            if (!Matrix4x4.Invert(mainWorld, out var inverseMain))
+                throw new InvalidDataException("Cockpit main component transform is singular.");
+
             var matBuilder = new MaterialAndTextureBuilder(this);
             var joints = new List<Mw5NeutralJoint>();
             var sockets = new List<Mw5NeutralSocket>();
@@ -732,14 +950,28 @@ public static class Mw5DonorExtractor
             var rigidAttachments = new List<Mw5RigidMeshAttachment>();
 
             var mainMesh = LoadSkeletalMesh(mainMeshRef.PackagePath);
-            var (cockpitJointMap, _) = AppendSkeletalRig(mainMesh, jointPrefix: null, attachParentJoint: -1, joints, sockets, out var converted);
+            if (!Matrix4x4.Decompose(mainWorld, out var mainScale, out var mainRotation, out var mainPosition))
+                throw new InvalidDataException("Cockpit component transform cannot be represented as TRS.");
+            joints.Add(new Mw5NeutralJoint("cockpit_component", -1, mainPosition, mainRotation, mainScale));
+            var (cockpitJointMap, cockpitSocketMap) = AppendSkeletalRig(mainMesh, jointPrefix: null,
+                attachParentJoint: 0, joints, sockets, out var converted);
+            var jointWorld = Mw5NeutralGlb.ComputeJointWorldMatrices(joints);
+            var attachmentTransforms = cockpitJointMap.ToDictionary(pair => pair.Key,
+                pair => jointWorld[pair.Value] * inverseMain, StringComparer.OrdinalIgnoreCase);
+            foreach (var (name, index) in cockpitSocketMap)
+            {
+                var socket = sockets[index];
+                var world = Mw5NeutralGlb.ComposeLocalMatrix(socket.LocalPosition, socket.LocalRotation, socket.LocalScale)
+                    * jointWorld[socket.ParentJointIndex];
+                attachmentTransforms[name] = world * inverseMain;
+            }
             AppendSkeletalPrimitives(
                 mainMesh,
                 converted,
                 namePrefix: "cockpit_main",
-                jointOffset: 0,
-                vertexTransform: Matrix4x4.Identity,
-                normalTransform: Matrix4x4.Identity,
+                jointOffset: 1,
+                vertexTransform: mainWorld,
+                normalTransform: Matrix4x4.Transpose(inverseMain),
                 skinOverrides: null,
                 overrideMaterials: overrideMats,
                 matBuilder,
@@ -755,8 +987,15 @@ public static class Mw5DonorExtractor
                 if (gMeshRef is null)
                     continue;
 
-                var (pos, rot, scale) = ReadRelativeTransform(gProps);
-                var gParentJoint = ResolveOptionalAttachJoint(gProps, cockpitJointMap);
+                Matrix4x4 glassWorld;
+                try { glassWorld = ResolveComponentWorld(bpExports, glassComp, sceneRoot, mainComp, attachmentTransforms, _cockpitClassRef.PackagePath); }
+                catch (InvalidDataException ex)
+                {
+                    AddOmission("cockpit_glass_transform_" + glassIdx, ex.Message, glassComp["Name"]!.GetValue<string>());
+                    continue;
+                }
+                if (!Matrix4x4.Decompose(glassWorld, out var scale, out var rot, out var pos))
+                    throw new InvalidDataException("Cockpit glass transform cannot be represented as TRS.");
                 var gOverrides = ParseOverrideMaterials(gProps?["OverrideMaterials"]);
                 var staticMesh = LoadStaticMesh(gMeshRef.PackagePath);
                 var prims = ConvertStaticMeshPrimitives(
@@ -768,7 +1007,7 @@ public static class Mw5DonorExtractor
 
                 rigidAttachments.Add(new Mw5RigidMeshAttachment(
                     $"cockpit_glass_{glassIdx}",
-                    gParentJoint,
+                    -1,
                     pos,
                     rot,
                     scale,
@@ -778,10 +1017,17 @@ public static class Mw5DonorExtractor
             // Emit cockpit_eye node from CockpitCamera component if resolved
             if (cameraComponent is not null)
             {
-                var camProps = cameraComponent["Properties"] as JsonObject;
-                var (camPos, camRot, camScale) = ReadRelativeTransform(camProps);
-                var camParentJoint = ResolveOptionalAttachJoint(camProps, cockpitJointMap);
-                sockets.Add(new Mw5NeutralSocket("cockpit_eye", camParentJoint, camPos, camRot, camScale));
+                try
+                {
+                    var cameraWorld = ResolveComponentWorld(bpExports, cameraComponent, sceneRoot, mainComp, attachmentTransforms, _cockpitClassRef.PackagePath);
+                    if (!Matrix4x4.Decompose(cameraWorld, out var camScale, out var camRot, out var camPos))
+                        throw new InvalidDataException("Cockpit camera transform cannot be represented as TRS.");
+                    sockets.Add(new Mw5NeutralSocket("cockpit_eye", -1, camPos, camRot, camScale, "cockpit-eye"));
+                }
+                catch (InvalidDataException ex)
+                {
+                    AddOmission("cockpit_camera_transform", ex.Message, "cockpit_eye");
+                }
             }
             else
             {
@@ -945,6 +1191,8 @@ public static class Mw5DonorExtractor
             List<Mw5NeutralSocket> sockets,
             out CSkeletalMesh converted)
         {
+            RequireSourceLod0(skelMesh.LODModels is { Length: > 0 },
+                skelMesh.LODModels is { Length: > 0 } && skelMesh.LODModels[0].SkipLod, skelMesh.Name);
             if (!MeshConverter.TryConvert(skelMesh, out converted) || converted is null)
                 throw new InvalidDataException($"MeshConverter.TryConvert failed for skeletal mesh '{skelMesh.Name}'.");
             if (converted.LODs is null || converted.LODs.Count == 0 || converted.LODs[0] is null)
@@ -1111,14 +1359,9 @@ public static class Mw5DonorExtractor
             List<Mw5NeutralPrimitive> output)
         {
             var lod0 = converted.LODs[0];
-            if (converted.LODs.Count > 1)
-                AddOmission("extra_lods", "Only LOD0 is imported; lower detail LODs are excluded.", namePrefix);
-            if (lod0.NumTexCoords > 1)
-                AddOmission("extra_uv_channels", "Only UV0 is preserved; extra UV channels are omitted.", namePrefix);
-            if (lod0.VertexColors is not null && lod0.VertexColors.Length > 0)
-                AddOmission("vertex_colors", "Vertex color channels are omitted by the neutral GLB contract.", namePrefix);
-            if (lod0.HasTangents)
-                AddOmission("vertex_tangents", "Vertex tangents are omitted by the neutral GLB contract.", namePrefix);
+            foreach (var (id, reason) in GeometryOmissions(converted.LODs.Count, lod0.NumTexCoords,
+                lod0.VertexColors is { Length: > 0 }, lod0.HasTangents))
+                AddOmission(id, reason, namePrefix);
 
             var sections = lod0.Sections?.Value ?? throw new InvalidDataException($"LOD0 of '{namePrefix}' has no Sections.");
             var indices = lod0.Indices?.Value ?? throw new InvalidDataException($"LOD0 of '{namePrefix}' has no Indices.");
@@ -1132,7 +1375,7 @@ public static class Mw5DonorExtractor
                     continue;
                 if (!sec.IsValid || sec.NumFaces < 0)
                     throw new InvalidDataException("Malformed mesh section triangle range.");
-                ReserveSectionCorners(sec.NumFaces);
+                RequireSectionCornersFit(sec.NumFaces);
 
                 var slotName = ResolveSkeletalSlotName(skelMesh, sec);
                 var nativeMatRef = ResolveSkeletalMaterialRef(skelMesh, sec, overrideMaterials);
@@ -1141,6 +1384,10 @@ public static class Mw5DonorExtractor
                     skinOverrides.TryGetValue(slotName, out skinOverride);
 
                 var matIndex = matBuilder.GetOrBuildMaterial(slotName, nativeMatRef, skinOverride);
+
+                // Material pixel temporaries are gone before this section's scene
+                // vertices are allocated. Charge geometry at that actual lifetime.
+                ReserveSectionCorners(sec.NumFaces);
 
                 var localVerts = new List<Mw5NeutralVertex>();
                 var localIndices = new List<uint>(sec.NumFaces * 3);
@@ -1152,8 +1399,8 @@ public static class Mw5DonorExtractor
                     if (baseIdx < 0 || baseIdx + 2 >= indices.Length)
                         throw new InvalidDataException($"Section {s} face {f} index out of bounds in '{namePrefix}'.");
 
-                    // Reflect winding (i0, i1, i2) -> (i0, i2, i1) to match point(x,z,y) reflection.
-                    int[] faceVerts = [(int)indices[baseIdx], (int)indices[baseIdx + 2], (int)indices[baseIdx + 1]];
+                    var faceVerts = ConvertFace((int)indices[baseIdx], (int)indices[baseIdx + 1],
+                        (int)indices[baseIdx + 2], vertexTransform);
                     foreach (var srcIdx in faceVerts)
                     {
                         if (srcIdx < 0 || srcIdx >= verts.Length)
@@ -1200,12 +1447,28 @@ public static class Mw5DonorExtractor
             IReadOnlyList<PackageRef?>? overrideMaterials,
             MaterialAndTextureBuilder matBuilder)
         {
+            RequireSourceLod0(staticMesh.RenderData?.LODs is { Length: > 0 }
+                    && staticMesh.RenderData.LODs[0].PositionVertexBuffer?.Verts is { Length: > 0 },
+                staticMesh.RenderData?.LODs is { Length: > 0 } && staticMesh.RenderData.LODs[0].SkipLod,
+                staticMesh.Name);
             if (!MeshConverter.TryConvert(staticMesh, out var converted) || converted is null)
                 throw new InvalidDataException($"MeshConverter.TryConvert failed for static mesh '{staticMesh.Name}'.");
             if (converted.LODs is null || converted.LODs.Count == 0 || converted.LODs[0] is null)
                 throw new InvalidDataException($"Static mesh '{staticMesh.Name}' has no LOD0.");
 
+            return ConvertStaticLodPrimitives(converted, namePrefix, skinOverrides, overrideMaterials, matBuilder);
+        }
+
+        private List<Mw5NeutralPrimitive> ConvertStaticLodPrimitives(
+            CStaticMesh converted, string namePrefix,
+            Dictionary<string, SkinSlotOverride>? skinOverrides,
+            IReadOnlyList<PackageRef?>? overrideMaterials,
+            MaterialAndTextureBuilder matBuilder)
+        {
             var lod0 = converted.LODs[0];
+            foreach (var (id, reason) in GeometryOmissions(converted.LODs.Count, lod0.NumTexCoords,
+                lod0.VertexColors is { Length: > 0 }, lod0.HasTangents))
+                AddOmission("static_" + id, reason, namePrefix);
             var sections = lod0.Sections?.Value ?? throw new InvalidDataException($"Static mesh '{namePrefix}' has no Sections.");
             var indices = lod0.Indices?.Value ?? throw new InvalidDataException($"Static mesh '{namePrefix}' has no Indices.");
             var verts = lod0.Verts ?? throw new InvalidDataException($"Static mesh '{namePrefix}' has no Verts.");
@@ -1218,7 +1481,7 @@ public static class Mw5DonorExtractor
                     continue;
                 if (!sec.IsValid || sec.NumFaces < 0)
                     throw new InvalidDataException("Malformed mesh section triangle range.");
-                ReserveSectionCorners(sec.NumFaces);
+                RequireSectionCornersFit(sec.NumFaces);
 
                 var slotName = !string.IsNullOrWhiteSpace(sec.MaterialName) ? sec.MaterialName : $"{namePrefix}_mat_{sec.MaterialIndex}";
                 PackageRef? nativeMatRef = null;
@@ -1232,6 +1495,7 @@ public static class Mw5DonorExtractor
                     skinOverrides.TryGetValue(slotName, out skinOverride);
 
                 var matIndex = matBuilder.GetOrBuildMaterial(slotName, nativeMatRef, skinOverride);
+                ReserveSectionCorners(sec.NumFaces);
 
                 var localVerts = new List<Mw5NeutralVertex>();
                 var localIndices = new List<uint>(sec.NumFaces * 3);
@@ -1243,7 +1507,8 @@ public static class Mw5DonorExtractor
                     if (baseIdx < 0 || baseIdx + 2 >= indices.Length)
                         throw new InvalidDataException($"Static section {s} face {f} index out of bounds in '{namePrefix}'.");
 
-                    int[] faceVerts = [(int)indices[baseIdx], (int)indices[baseIdx + 2], (int)indices[baseIdx + 1]];
+                    var faceVerts = ConvertFace((int)indices[baseIdx], (int)indices[baseIdx + 1],
+                        (int)indices[baseIdx + 2], Matrix4x4.Identity);
                     foreach (var srcIdx in faceVerts)
                     {
                         if (srcIdx < 0 || srcIdx >= verts.Length)
@@ -1447,9 +1712,14 @@ public static class Mw5DonorExtractor
 
         private void ReserveSectionCorners(int faces)
         {
+            _cornerReservationBytes = RequireSectionCornersFit(faces);
+        }
+
+        private long RequireSectionCornersFit(int faces)
+        {
             var next = checked(_cornerReservationBytes + (long)faces * 3 * 1280);
             RequireAllocationBudget(checked(_allocatedBudgetBytes + next), 0);
-            _cornerReservationBytes = next;
+            return next;
         }
 
         private USkeletalMesh LoadSkeletalMesh(string packagePath)
@@ -1485,6 +1755,7 @@ public static class Mw5DonorExtractor
             try
             {
                 var pkg = _provider.LoadPackage(key);
+                Mw5PackageProvider.RequireExportCount(pkg.ExportMapLength, key);
                 _provider.ThrowIfFailed();
                 var exports = pkg.GetExports();
                 _provider.ThrowIfFailed();
@@ -1515,7 +1786,7 @@ public static class Mw5DonorExtractor
 
         private string? TryResolveChassisPrimaryAsset(string primaryName, string? suffixFallback)
         {
-            var chassisToken = $"/Objects/Mechs/{_variant.Chassis}/";
+            var chassisToken = ChassisNamespaceToken(_variant.Id);
             var candidates = FindPrimaryCandidates(primaryName, p => p.Contains(chassisToken, StringComparison.OrdinalIgnoreCase));
             if (candidates.Count == 0 && !string.IsNullOrEmpty(suffixFallback))
             {
@@ -1739,14 +2010,6 @@ public static class Mw5DonorExtractor
                 : throw new InvalidDataException($"Unable to resolve Material/MaterialInstance export in '{matRef.PackagePath}'.");
         }
 
-        private static int ResolveOptionalAttachJoint(JsonObject? props, Dictionary<string, int> jointMap)
-        {
-            var sockName = props?["AttachSocketName"]?.GetValue<string>();
-            if (!string.IsNullOrWhiteSpace(sockName) && jointMap.TryGetValue(sockName, out var jointIdx))
-                return jointIdx;
-            return -1;
-        }
-
         private List<PackageRef?>? ParseOverrideMaterials(JsonNode? node)
         {
             if (node is not JsonArray arr || arr.Count == 0)
@@ -1757,7 +2020,7 @@ public static class Mw5DonorExtractor
             return list;
         }
 
-        private static (Vector3 Pos, Quaternion Rot, Vector3 Scale) ReadRelativeTransform(JsonObject? props)
+        internal static (Vector3 Pos, Quaternion Rot, Vector3 Scale) ReadRelativeTransform(JsonObject? props)
         {
             var pos = Vector3.Zero;
             var rot = Quaternion.Identity;
@@ -1864,16 +2127,10 @@ public static class Mw5DonorExtractor
                     normalIdx = imgIndex;
             }
 
-            string? note = null;
-            if (effectiveMatRef is null && texturesByParam.Count == 0)
-            {
-                note = "No source material assigned; neutral plain fallback emitted.";
-                _ctx.AddOmission($"absent_mat_{matStableName}", note, slotName);
-            }
-            else if (!baseColorIdx.HasValue && paramEntries.Count > 0)
-            {
-                note = "No genuine source albedo map; raw shader/paint masks preserved as role 'other'.";
-            }
+            var note = MaterialFallbackNote(effectiveMatRef is not null,
+                paramEntries.Count > 0, baseColorIdx.HasValue);
+            if (note is not null)
+                _ctx.AddOmission($"material_fallback_{matStableName}", note, slotName);
 
             var sourceMatName = effectiveMatRef is null ? null : Path.GetFileNameWithoutExtension(effectiveMatRef.PackagePath);
             var matIndex = _materials.Count;

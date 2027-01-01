@@ -34,14 +34,16 @@ internal sealed record Mw5NeutralJoint(
     int ParentIndex,
     Vector3 LocalPosition,
     Quaternion LocalRotation,
-    Vector3 LocalScale);
+    Vector3 LocalScale,
+    string? SocketKind = null);
 
 internal sealed record Mw5NeutralSocket(
     string Name,
     int ParentJointIndex,
     Vector3 LocalPosition,
     Quaternion LocalRotation,
-    Vector3 LocalScale);
+    Vector3 LocalScale,
+    string Kind = "other");
 
 internal sealed record Mw5NeutralVertex(
     Vector3 Position,
@@ -360,6 +362,8 @@ internal static class Mw5NeutralGlb
         {
             var j = scene.Joints[i];
             var nodeObj = CreateTransformNode(j.Name, j.LocalPosition, j.LocalRotation, j.LocalScale);
+            if (j.SocketKind is not null)
+                nodeObj["extras"] = new JsonObject { ["donorSocketKind"] = j.SocketKind };
             nodes.Add(nodeObj);
 
             if (j.ParentIndex < 0)
@@ -377,7 +381,9 @@ internal static class Mw5NeutralGlb
             RequireFinite(s.LocalScale, $"socket[{i}].scale");
 
             var nodeIdx = nodes.Count;
-            nodes.Add(CreateTransformNode(s.Name, s.LocalPosition, s.LocalRotation, s.LocalScale));
+            var socketNode = CreateTransformNode(s.Name, s.LocalPosition, s.LocalRotation, s.LocalScale);
+            socketNode["extras"] = new JsonObject { ["donorSocketKind"] = s.Kind };
+            nodes.Add(socketNode);
 
             if (s.ParentJointIndex < 0)
                 sceneRootNodes.Add(nodeIdx);

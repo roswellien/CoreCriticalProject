@@ -53,6 +53,7 @@ internal static class Mw5DonorChecks
         // 2. Pure provider pak v11 preflight validator tables & offline codec refusal.
         CheckPakV11PreflightValidatorTable();
         CheckOfflineCodecRefusals();
+        Mw5ReviewChecks.Run();
         foreach (var rotation in new[] { Quaternion.Identity,
             Quaternion.CreateFromAxisAngle(Vector3.UnitX, MathF.PI / 2),
             Quaternion.CreateFromAxisAngle(Vector3.UnitY, MathF.PI / 2),
@@ -146,6 +147,8 @@ internal static class Mw5DonorChecks
         var application = await WpfTestApplication.StartAsync();
         try
         {
+            CheckReceiptAndReadOnlySnapshot(Path.Combine(root, "enabled-receipt"));
+            Mw5ReviewChecks.RunEnabledProvider(Path.Combine(root, "enabled-provider"));
             await application.RunAsync("Enabled MW5 donor import",
                 _ => RunEnabledWpfAsync(root, checkout), TimeSpan.FromSeconds(80));
             Console.WriteLine("{\"ok\":true}");
@@ -232,6 +235,30 @@ internal static class Mw5DonorChecks
                 totalVariants = catalog.Variants.Count;
                 if (totalVariants == 0)
                     throw new InvalidOperationException("MW5 catalog returned zero variants.");
+
+                if (req["inspectCatalog"]?.GetValue<bool>() == true)
+                {
+                    var query = ReadRequired("query");
+                    if (query.Length > 256) throw new ArgumentException("Catalog query exceeds 256 characters.");
+                    var terms = query.Split('|', StringSplitOptions.RemoveEmptyEntries).Take(8).ToArray();
+                    bool Matches(string value) => terms.Any(term => value.Contains(term, StringComparison.OrdinalIgnoreCase));
+                    var members = catalog.Provider.Files.Values.Select(file => file.Path).Where(Matches).ToArray();
+                    Console.WriteLine(new JsonObject
+                    {
+                        ["ok"] = true, ["diagnosticOnly"] = true, ["catalogVariantCount"] = totalVariants,
+                        ["matchingVariants"] = new JsonArray(catalog.Variants.Where(value => Matches(value.Id))
+                            .Take(256).Select(value => (JsonNode?)JsonValue.Create(value.Id)).ToArray()),
+                        ["matchingMdaPaths"] = new JsonArray(members.Where(path => path.EndsWith("_MDA.uasset", StringComparison.OrdinalIgnoreCase))
+                            .Take(256).Select(path => (JsonNode?)JsonValue.Create(path)).ToArray()),
+                        ["matchingCockpitPaths"] = new JsonArray(members.Where(path => path.Contains("Cockpit", StringComparison.OrdinalIgnoreCase)
+                                && path.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase))
+                            .Take(40).Select(path => (JsonNode?)JsonValue.Create(path)).ToArray()),
+                        ["matchingMemberCount"] = members.Length,
+                        ["chassis"] = new JsonArray(catalog.Variants.Select(value => value.Chassis).Distinct()
+                            .OrderBy(value => value).Select(value => (JsonNode?)JsonValue.Create(value)).ToArray())
+                    }.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                    return 0;
+                }
 
                 var matchingChassis = catalog.Variants
                     .Where(v => string.Equals(v.Chassis, chassis, StringComparison.OrdinalIgnoreCase))
@@ -361,6 +388,15 @@ internal static class Mw5DonorChecks
                 },
                 ["report"] = loaded.Summary.FormatReport()
             };
+            evidence["winding"] = new JsonObject
+            {
+                ["exterior"] = Mw5ReviewChecks.WindingEvidence(loaded.Summary.ExteriorPath),
+                ["cockpit"] = loaded.Summary.CockpitPath is null ? null
+                    : Mw5ReviewChecks.WindingEvidence(loaded.Summary.CockpitPath)
+            };
+            evidence["markers"] = Mw5ReviewChecks.CheckSavedMarkers(
+                loaded.Summary.ExteriorPath, loaded.Summary.ImportFilePath);
+            evidence["basis"] = loaded.Summary.BasisDescription;
 
             Console.WriteLine(evidence.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             return 0;
@@ -444,6 +480,9 @@ internal static class Mw5DonorChecks
         var pausePath = Path.Combine(checkout, "local", "p04", "pause");
         if (File.Exists(pausePath) || Directory.Exists(pausePath))
             throw new InvalidOperationException($"Guard blocked: pause marker exists at '{pausePath}'.");
+        var sharedPause = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(checkout))!, ".studio-pause");
+        if (File.Exists(sharedPause) || Directory.Exists(sharedPause))
+            throw new InvalidOperationException("Guard blocked: shared Studio pause marker exists.");
     }
 
     private static void CheckDefaultOffRefusals(string root)
@@ -725,12 +764,15 @@ internal static class Mw5DonorChecks
         Directory.CreateDirectory(binDir);
         var receiptPath = Path.Combine(binDir, "MechWarrior-Win64-Shipping.target");
         File.WriteAllText(receiptPath, """{"Version":{"MajorVersion":4,"MinorVersion":27,"PatchVersion":0}}""");
-        File.WriteAllBytes(Path.Combine(paksDir, "stub.pak"), [0, 1, 2, 3]);
+        Mw5DiscoveryChecks.WriteSyntheticUnrealPak(Path.Combine(paksDir, "stub.pak"), 11);
 
         var beforeSnapshot = SnapshotDirectory(installRoot);
         var install = new DonorInstall(installRoot, paksDir, DonorStore.Manual, "Authored install");
-        // In default-off parent process this throws InvalidOperationException; in either case install remains read-only.
-        ExpectThrows<Exception>(() => _ = new Mw5PackageProvider(install), "Invalid/disabled provider open must fail.");
+        if (DonorImportFeature.Enabled)
+            ExpectThrows<NotSupportedException>(() => _ = new Mw5PackageProvider(install),
+                "Enabled provider must reject the actual UE4.27 receipt before pak decode.");
+        else
+            ExpectThrows<InvalidOperationException>(() => _ = new Mw5PackageProvider(install), "Disabled provider must fail.");
         var afterSnapshot = SnapshotDirectory(installRoot);
         Require(beforeSnapshot.SequenceEqual(afterSnapshot), "Refused provider open mutated donor install files.");
     }

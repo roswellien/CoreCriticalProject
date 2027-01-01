@@ -196,17 +196,21 @@ public sealed class Mw5DonorCatalog : IDisposable
 
     private static IReadOnlyList<Mw5DonorVariant> BuildVariantsFromIndex(
         Mw5PackageProvider provider,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) =>
+        BuildVariantsFromPaths(provider.Files.Values.Select(file => file.Path), cancellationToken);
+
+    internal static IReadOnlyList<Mw5DonorVariant> BuildVariantsFromPaths(
+        IEnumerable<string> paths, CancellationToken cancellationToken)
     {
         var mdaEntries = new Dictionary<string, (string Chassis, string Variant, string Id)>(StringComparer.OrdinalIgnoreCase);
         var cockpitChassis = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var thumbnailsByChassis = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var file in provider.Files.Values)
+        foreach (var path in paths)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var normalizedPath = Mw5PackageProvider.NormalizeGamePath(file.Path);
+            var normalizedPath = Mw5PackageProvider.NormalizeGamePath(path);
             if (!normalizedPath.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase))
                 continue;
 
@@ -272,8 +276,7 @@ public sealed class Mw5DonorCatalog : IDisposable
         if (string.IsNullOrWhiteSpace(chassisSegment))
             return false;
 
-        if (!segments[^4].Equals("Mechs", StringComparison.OrdinalIgnoreCase) ||
-            !segments[^5].Equals("Objects", StringComparison.OrdinalIgnoreCase))
+        if (!HasMechNamespacePrefix(segments, segments.Length - 3))
         {
             return false;
         }
@@ -296,19 +299,30 @@ public sealed class Mw5DonorCatalog : IDisposable
         if (!fileName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) || fileName.Length <= suffix.Length)
             return false;
 
-        for (var i = 0; i <= segments.Length - 6; i++)
+        for (var i = segments.Length - 3; i >= 1; i--)
         {
-            if (segments[i].Equals("Objects", StringComparison.OrdinalIgnoreCase) &&
-                segments[i + 1].Equals("Mechs", StringComparison.OrdinalIgnoreCase) &&
-                !string.IsNullOrWhiteSpace(segments[i + 2]) &&
-                segments[i + 3].Equals("Model", StringComparison.OrdinalIgnoreCase) &&
-                segments[i + 4].Equals("Cockpit", StringComparison.OrdinalIgnoreCase))
+            if (segments[i].Equals("Model", StringComparison.OrdinalIgnoreCase) &&
+                segments[i + 1].Equals("Cockpit", StringComparison.OrdinalIgnoreCase) &&
+                HasMechNamespacePrefix(segments, i - 1))
             {
-                chassis = segments[i + 2];
+                chassis = segments[i - 1];
                 return true;
             }
         }
 
+        return false;
+    }
+
+    private static bool HasMechNamespacePrefix(string[] segments, int chassisIndex)
+    {
+        // Installed content can group chassis below Mechs (for example CLANS).
+        // Preserve the actual chassis directory instead of treating the group as it.
+        for (int index = 0; index + 1 < chassisIndex; index++)
+        {
+            if (segments[index].Equals("Objects", StringComparison.OrdinalIgnoreCase)
+                && segments[index + 1].Equals("Mechs", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
         return false;
     }
 
