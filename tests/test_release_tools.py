@@ -719,6 +719,17 @@ class ReleaseToolsTests(unittest.TestCase):
                 ):
                     self.assertIn(donor_file, names)
                 self.assertIn("games/mw3/mod-tools/mw3_donor.py", names)
+                # P11 packages the native-base builder chain and the shared
+                # fixed-layout controller reader (the firepoint reader factors
+                # its helpers into mech_controller_io but ships itself too).
+                for base_file in (
+                    "games/mw3/mod-tools/mech_controller_io.py",
+                    "games/mw3/mod-tools/build_mech_base.py",
+                    "games/mw3/mod-tools/mech_base_simplify.py",
+                    "games/mw3/mod-tools/muzzle-marker-studio/build_firepoint_pack.py",
+                    "games/mw3/mod-tools/donor_bases.py",
+                ):
+                    self.assertIn(base_file, names)
                 for name in self.donor_schema_names:
                     self.assertIn(f"docs/packs/schemas/{name}-v1.schema.json", names)
                 self.assertFalse(any(name.startswith(("local/", "MW3/", "reports/", "mods/"))
@@ -859,6 +870,66 @@ class ReleaseToolsTests(unittest.TestCase):
             self.assertIn("Request", reader_error["message"])
             with self.assertRaisesRegex(ValueError, "already exist"):
                 builder.build(output / "first")
+
+    def test_installed_bundle_imports_and_builds_two_native_bases(self):
+        # P11's installed check: the packaged base builder, simplifier, shared
+        # reader, firepoint reader and donor_bases import under python -I -B from
+        # the extracted bundle, outside the checkout, with no PYTHONPATH or cwd
+        # dependency, and build both authored bases end to end.
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            archive = builder.build(output / "bundle")
+            installed = output / "installed"
+            with zipfile.ZipFile(archive) as package:
+                package.extractall(installed)
+            # Authored fit run + HD conversion assembled with the donor test helpers
+            # (checkout code only builds the fixture inputs; the code under test is
+            # the installed bundle's).
+            helper_spec = importlib.util.spec_from_file_location(
+                "test_donor_bases", ROOT / "games/mw3/mod-tools/tests/test_donor_bases.py")
+            helpers = importlib.util.module_from_spec(helper_spec)
+            helper_spec.loader.exec_module(helpers)
+            run, conversion = helpers.make_run(output)
+            request = helpers.make_request(output, run, conversion)
+            request_path = output / "bases-request.json"
+            request_path.write_text(json.dumps(request), encoding="utf-8")
+            script = output / "smoke_bases.py"
+            script.write_text("""
+import json, sys
+bundle, request_path, packages = sys.argv[1:4]
+# The Studio brings NumPy and Pillow along; -I hides a per-user installation of them.
+sys.path.append(packages)
+mod_tools = bundle + "/games/mw3/mod-tools"
+for extra in (mod_tools + "/muzzle-marker-studio", mod_tools, bundle + "/tools/packs"):
+    if extra not in sys.path:
+        sys.path.insert(0, extra)
+import build_mech_base, mech_base_simplify, mech_controller_io, build_firepoint_pack
+import donor_bases
+with open(request_path, encoding="utf-8") as stream:
+    request = json.load(stream)
+print(json.dumps(donor_bases.build_native_bases(request)))
+""", encoding="utf-8")
+            environment = dict(os.environ)
+            environment.pop("PYTHONPATH", None)
+            environment.pop("CORE_CRITICAL_STUDIO_DONOR_IMPORT", None)
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", str(script), str(installed), str(request_path),
+                 str(Path(importlib.util.find_spec('numpy').origin).parents[1])],
+                cwd=output, env=environment, capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            payload = json.loads(result.stdout.strip().splitlines()[-1])
+            self.assertIs(payload["ok"], True, result.stdout + result.stderr)
+            bases_out = Path(payload["output"])
+            self.assertTrue((bases_out / "mech_authored.flt.json").is_file())
+            self.assertTrue((bases_out / "mech_authored_1.flt.json").is_file())
+            self.assertTrue((bases_out / "materials.json").is_file())
+            report = json.loads((bases_out / "bases-report.json").read_text(encoding="utf-8"))
+            for role in ("close", "distance", "materials"):
+                record = report["roles"][role]
+                path = bases_out / record["path"]
+                self.assertEqual(
+                    hashlib.sha256(path.read_bytes()).hexdigest(), record["sha256"], role)
+            self.assertEqual(report["counts"]["materials_appended_by_distance"], 1)
 
     def test_bundled_pack_checker_has_every_schema_it_reads(self):
         # check_pack.py ships in the bundle and reads these schemas at check time; a missing

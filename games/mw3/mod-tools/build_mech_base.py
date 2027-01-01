@@ -18,10 +18,18 @@ from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
-from mech_base_simplify import allocate_triangles, simplify
 
-sys.path.insert(0, str(Path(__file__).with_name("muzzle-marker-studio")))
-from build_firepoint_pack import (
+# Fixed shipped-layout imports: under `python -I -B` the script's directory is not on
+# sys.path, so add this file's own directory explicitly. This works identically in
+# the checkout and in the installed mod-tools bundle, without PYTHONPATH or the
+# current directory. The frame helpers come from the shared mech_controller_io
+# module, not from the muzzle-marker studio reader, so importing this builder never
+# loads the studio's editor/pack dependencies.
+MOD_TOOLS_DIR = Path(__file__).resolve().parent
+if str(MOD_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(MOD_TOOLS_DIR))
+from mech_base_simplify import allocate_triangles, simplify
+from mech_controller_io import (
     controller_frame,
     local_frame,
     normalize_node_name,
@@ -193,6 +201,7 @@ def build_base(
     min_part_triangles=8,
     authored_base=False,
     materials=None,
+    accept_closest=False,
 ):
     refs = reference_frames(mesh)
     images = texture_data(textures)
@@ -288,7 +297,10 @@ def build_base(
             geometry[key]
             if authored_base
             else simplify(
-                geometry[key], budget, minimum=min(len(geometry[key]) // 3, min_part_triangles)
+                geometry[key],
+                budget,
+                minimum=min(len(geometry[key]) // 3, min_part_triangles),
+                accept_closest=accept_closest,
             )
         )
         mounted[key[0]].extend(corners)

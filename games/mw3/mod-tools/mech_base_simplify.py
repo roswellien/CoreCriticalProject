@@ -36,7 +36,12 @@ def allocate_triangles(counts, areas, target, minimum):
     return budgets
 
 
-def simplify(corners, target, *, minimum=1):
+def simplify(corners, target, *, minimum=1, accept_closest=False):
+    """Collapse edges down to `target` triangles.
+
+    Some shapes stop a little above it, because every further collapse would tear or flip
+    a face. `accept_closest` returns that result instead of refusing it.
+    """
     if len(corners) // 3 <= target:
         return corners
     positions, lookup, indices = [], {}, []
@@ -168,7 +173,8 @@ def simplify(corners, target, *, minimum=1):
         versions[b] += 1
         for vertex in sorted({int(v) for i in neighbours[a] for v in faces[i]} - {a}):
             offer(a, vertex)
-    if count > target or count < minimum:
+    missed_target = count > target and not accept_closest
+    if missed_target or count < minimum:
         raise ValueError(
             f"Cannot reach triangle budget {target}: {count} remain; author a base mesh"
         )
