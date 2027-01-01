@@ -8,6 +8,12 @@ import argparse
 import sys
 from pathlib import Path
 
+# Fixed shipped-layout import: under `python -I -B` the script's directory is not on
+# sys.path, so add this file's own directory explicitly (same in checkout and bundle).
+MOD_TOOLS_DIR = Path(__file__).resolve().parent
+if str(MOD_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(MOD_TOOLS_DIR))
+
 from mech_model_converter import ConversionError
 from mech_model_converter.cockpit import convert_cockpit
 

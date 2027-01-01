@@ -730,6 +730,18 @@ class ReleaseToolsTests(unittest.TestCase):
                     "games/mw3/mod-tools/donor_bases.py",
                 ):
                     self.assertIn(base_file, names)
+                # P13 packages the normal bake and the cockpit conversion chain,
+                # including the launcher's shared normal_materials module.
+                for surfaces_file in (
+                    "games/mw3/mod-tools/prepare_mech_normals.py",
+                    "games/mw3/mod-tools/convert_mech_cockpit.py",
+                    "games/mw3/mod-tools/mech_model_converter/cockpit.py",
+                    "games/mw3/mod-tools/mech_model_converter/cockpit_base.py",
+                    "games/mw3/mod-tools/donor_surfaces.py",
+                    "games/mw3/mod-tools/donor_cockpit.py",
+                    "tools/remaster-launcher/normal_materials.py",
+                ):
+                    self.assertIn(surfaces_file, names)
                 for name in self.donor_schema_names:
                     self.assertIn(f"docs/packs/schemas/{name}-v1.schema.json", names)
                 self.assertFalse(any(name.startswith(("local/", "MW3/", "reports/", "mods/"))
@@ -930,6 +942,79 @@ print(json.dumps(donor_bases.build_native_bases(request)))
                 self.assertEqual(
                     hashlib.sha256(path.read_bytes()).hexdigest(), record["sha256"], role)
             self.assertEqual(report["counts"]["materials_appended_by_distance"], 1)
+
+    def test_installed_bundle_imports_and_bakes_bwnrm2(self):
+        # P13's installed check: the packaged normal/cockpit chain imports under
+        # python -I -B outside the checkout, and an authored BWTEX1 + OpenGL PNG recipe
+        # produces a verified BWNRM2 (real output bytes, not a version string).
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            archive = builder.build(output / "bundle")
+            installed = output / "installed"
+            with zipfile.ZipFile(archive) as package:
+                package.extractall(installed)
+            helper_spec = importlib.util.spec_from_file_location(
+                "test_donor_bases", ROOT / "games/mw3/mod-tools/tests/test_donor_bases.py")
+            helpers = importlib.util.module_from_spec(helper_spec)
+            helper_spec.loader.exec_module(helpers)
+            _run, conversion = helpers.make_run(output)
+            image = Image.new("RGB", (1, 2))
+            image.putdata([(255, 128, 255), (128, 255, 255)])
+            maps = output / "maps"
+            maps.mkdir()
+            image.save(maps / "normal.png")
+            recipe_path = output / "normal-maps.json"
+            recipe_path.write_text(json.dumps(
+                {"material_0": {"file": "maps/normal.png", "strength": 10.2}}), encoding="utf-8")
+            request = {
+                "version": 1,
+                "conversion": str(conversion),
+                "recipe": str(recipe_path),
+                "output": str(output / "surfaces-001"),
+            }
+            request_path = output / "surfaces-request.json"
+            request_path.write_text(json.dumps(request), encoding="utf-8")
+            script = output / "smoke_surfaces.py"
+            script.write_text("""
+import json, sys
+bundle, request_path, packages = sys.argv[1:4]
+# The Studio brings NumPy and Pillow along; -I hides a per-user installation of them.
+sys.path.append(packages)
+mod_tools = bundle + "/games/mw3/mod-tools"
+for extra in (bundle + "/tools/remaster-launcher", mod_tools, bundle + "/tools/packs"):
+    if extra not in sys.path:
+        sys.path.insert(0, extra)
+import build_mech_base, mech_controller_io, prepare_mech_normals, donor_surfaces
+import donor_cockpit, convert_mech_cockpit
+from mech_model_converter import cockpit, cockpit_base
+with open(request_path, encoding="utf-8") as stream:
+    request = json.load(stream)
+print(json.dumps(donor_surfaces.prepare_surfaces(request)))
+""", encoding="utf-8")
+            environment = dict(os.environ)
+            environment.pop("PYTHONPATH", None)
+            environment.pop("CORE_CRITICAL_STUDIO_DONOR_IMPORT", None)
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", str(script), str(installed), str(request_path),
+                 str(Path(importlib.util.find_spec('numpy').origin).parents[1])],
+                cwd=output, env=environment, capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            payload = json.loads(result.stdout.strip().splitlines()[-1])
+            self.assertIs(payload["ok"], True, result.stdout + result.stderr)
+            normals = Path(payload["normals"][0])
+            data = normals.read_bytes()
+            # Real BWNRM2 output: magic, one bound batch, one image, exact baked pixels.
+            self.assertEqual(data[:8], b"BWNRM2\0\0")
+            import struct as _struct
+            batches, count = _struct.unpack_from("<II", data, 8)
+            self.assertEqual((batches, count), (1, 1))
+            self.assertEqual(_struct.unpack_from("<I", data, 16)[0], 0)
+            self.assertEqual(data[20:52].split(b"\0")[0], b"material_0")
+            # The 10.20 bake of (255,128,255)/(128,255,255), flipped: same bytes as the
+            # in-checkout bake asserted by test_mech_base.py.
+            self.assertEqual(data[68:], bytes([128, 254, 140, 255, 254, 128, 140, 255]))
 
     def test_bundled_pack_checker_has_every_schema_it_reads(self):
         # check_pack.py ships in the bundle and reads these schemas at check time; a missing

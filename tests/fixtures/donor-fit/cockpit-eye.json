@@ -1,0 +1,183 @@
+{
+  "version": 1,
+  "objects": [
+    {
+      "name": "Cockpit",
+      "material": "Frame",
+      "vertices": [
+        {
+          "position": [
+            -1.0,
+            -1.0,
+            -1.0
+          ],
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "uv": [
+            0,
+            0
+          ],
+          "weights": []
+        },
+        {
+          "position": [
+            1.0,
+            -1.0,
+            -1.0
+          ],
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "uv": [
+            1,
+            0
+          ],
+          "weights": []
+        },
+        {
+          "position": [
+            0.0,
+            1.0,
+            -1.0
+          ],
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "uv": [
+            0.5,
+            1
+          ],
+          "weights": []
+        }
+      ]
+    },
+    {
+      "name": "Canopy",
+      "material": "Canopy",
+      "vertices": [
+        {
+          "position": [
+            2.0,
+            -1.0,
+            -1.0
+          ],
+          "normal": [
+            -1,
+            0,
+            0
+          ],
+          "uv": [
+            0,
+            0
+          ],
+          "weights": []
+        },
+        {
+          "position": [
+            2.0,
+            1.0,
+            -1.0
+          ],
+          "normal": [
+            -1,
+            0,
+            0
+          ],
+          "uv": [
+            1,
+            0
+          ],
+          "weights": []
+        },
+        {
+          "position": [
+            2.0,
+            0.0,
+            1.0
+          ],
+          "normal": [
+            -1,
+            0,
+            0
+          ],
+          "uv": [
+            0.5,
+            1
+          ],
+          "weights": []
+        }
+      ]
+    },
+    {
+      "name": "Screen",
+      "material": "Screen",
+      "vertices": [
+        {
+          "position": [
+            -0.5,
+            -1.0,
+            0.0
+          ],
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "uv": [
+            0,
+            0
+          ],
+          "weights": []
+        },
+        {
+          "position": [
+            -0.5,
+            0.0,
+            0.0
+          ],
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "uv": [
+            1,
+            0
+          ],
+          "weights": []
+        },
+        {
+          "position": [
+            -0.5,
+            -1.0,
+            1.0
+          ],
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "uv": [
+            0.5,
+            1
+          ],
+          "weights": []
+        }
+      ]
+    }
+  ],
+  "markers": {
+    "cockpit_eye": [
+      0.5,
+      0.0,
+      0.0
+    ]
+  }
+}

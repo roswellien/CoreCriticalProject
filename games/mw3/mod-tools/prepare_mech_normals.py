@@ -12,11 +12,19 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from build_mech_base import Reader
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/remaster-launcher"))
-sys.path.insert(0, str(Path(__file__).with_name("muzzle-marker-studio")))
+# Fixed shipped-layout imports: under `python -I -B` the script's directory is not
+# on sys.path, so add this file's own directory (mod tools) and the bundle's
+# tools/remaster-launcher explicitly. Both resolve the same way in the checkout and
+# in the installed bundle, without PYTHONPATH or the current directory.
+MOD_TOOLS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = MOD_TOOLS_DIR.parents[2] if len(MOD_TOOLS_DIR.parents) > 2 else MOD_TOOLS_DIR
+for _path in (MOD_TOOLS_DIR, REPO_ROOT / "tools" / "remaster-launcher"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+from build_mech_base import Reader
+from mech_controller_io import read_json
 from normal_materials import pack_normals
 
 
@@ -84,8 +92,6 @@ def main():
             or args.maps.stat().st_size > 128 * 1024
         ):
             raise ValueError("Input exceeds byte limit")
-        from build_firepoint_pack import read_json
-
         result = prepare(
             args.textures.read_bytes(), read_json(args.maps.read_bytes()), args.maps.parent
         )
