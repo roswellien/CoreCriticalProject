@@ -7,7 +7,7 @@ Every key each file a mod can change is read with: its type, what the game takes
 - Where: the mod folder's root (`mods\<mod>\mod.txt`)
 - Read by: ours: `mech3::mod_parse`, `mech_row_parse`, `weapon_row_parse`
 
-`key=value` lines, the key in any case, spaces around either trimmed; `#` starts a comment line. An unknown key is ignored (a newer mod still loads). `world`, `ia_world`, `mech`, `weapon`, `campaign`, `needs` and `conflicts` may repeat. The values of `mech=` and `weapon=` are a name and then `key=value` words; there an unknown key refuses the line.
+`key=value` lines, the key in any case, spaces around either trimmed; `#` starts a comment line. An unknown key is ignored (a newer mod still loads). `world`, `world_base`, `ia_world`, `mech`, `weapon`, `campaign`, `needs` and `conflicts` may repeat. The values of `mech=` and `weapon=` are a name and then `key=value` words; there an unknown key refuses the line.
 
 | Key | In | Type | When absent | Limits | What it does |
 |---|---|---|---|---|---|
@@ -17,6 +17,7 @@ Every key each file a mod can change is read with: its type, what the game takes
 | `for` | top | text: `mw3` or `mw3pm`, a version may follow | either game | the first word, any case | Which game the mod is for; MechWarrior 3 leaves out a `mw3pm` mod, Pirate's Moon a `mw3` one. |
 | `description` | top | text | none | - | A line about the mod. |
 | `world` | top | a folder's name | none | - | A new world: its files in `zbd\<folder>\`, its `<folder>.gs`. |
+| `world_base` | top | `<world> <stock>` | no base | own world=; stock c1, c2, c3, c4, c4b or t1; first row per world | Uses the stock world's textures, sounds, lighting, pool sizes and debug map picture. Names ignore case; a bad row is left out with a warning and the world stays. |
 | `ia_world` | top | `<folder> <name>` | none | - | Puts a world on Instant Action's list under the name given. |
 | `mech` | top | `NAME tech=… mass=… class=… [model=…] [title=…]` | none | - | A new mech, numbered after the game's own; its definition is `dfn_NAME.zrd`. |
 | `tech` | mech= | `clan`, `sphere` or `any` | required | - | Which side may field it. |

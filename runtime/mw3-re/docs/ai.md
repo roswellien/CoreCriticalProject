@@ -972,6 +972,13 @@ adding to it. The record (0x4e2330 into the 0xc8-byte block at the file's
 The tag lookup searches nested lists (as every reader file's), and the
 second of a pair wins (`sound_once` after `sound`).
 
+**Ours (#1020):** `message (text value)` adds a literal HUD line when the valve first fires at
+`value`. It uses the objective completion line's HUD hook, displays for five seconds, and owns
+its text after the reader is freed. Further updates or resets of that valve do not repeat the
+line; loading the next mission creates a new action. The tag requires a non-empty string and an
+integer value. Malformed tags are ignored. The original executable ignores this extra tag,
+and stock valve files do not contain it; their action chains and ordering stay unchanged.
+
 **The build** (0x4e44b0): the valve found or made (0x4d3c40); a condition
 tag needs a non-empty namelist ("Expected non empty namelist"), a namelist
 without one is reported ("Expected no namelist") and ignored; a valve that
@@ -4077,3 +4084,55 @@ each frame.
 ## The grid's boxes (2026-11-07)
 
 `Grid::refresh` and `hold_parked` walk a box cell by cell, so they refuse one past 1,000 km from the origin, not finite, or wider than 100 km (a parked vehicle's, 1 km). Nothing shipped comes near. `node_box_extent_xz` puts a box through the matrix stack's top: slot 0 is empty in play (`push` never writes it), which reads as the identity. A PM test left a local there, later missions' boxes came out billions of metres wide, and an AI mech's tick walked them for hours. The test puts it back; the limit stays, since a box that size takes the game with it. Test: `nav_huge_boxes_are_not_walked`, which needs a built tile: with none, the compiler drops refresh's loop.
+
+## What a Mod Studio map writes
+
+A map pack's placed enemies are new `aiv.zrd` records of its own `readerm<n>`
+archive, in the forms above, with these fields proven by the port's code:
+
+- **The mech comes from `p12`, not the record name**: `AivRecord::parse`
+  (`zrdraiv.cpp`) puts p12's first item through `mech_index` into +0xc4, and
+  player.cpp 0x0049fce0 builds an AI mech from that index
+  (mission-start.md section 3).
+- **The team is item 4 of the record when present**, else `team_for_name`
+  (`zai_params.cpp`: player 1, stealth 0, every other name 2); a placed enemy
+  writes 2 itself.
+- **The kind, item 0, is the AI net number**: the brain takes the net of the
+  record's first item (ai.md section 9, `brain_net_for`), and an AI mech whose
+  net number has no compiled net is not made (mission-start.md section 4). Nets
+  are compiled for 1..99 only (mission-start.md section 2).
+- **The record names are generated**: `mapfoe_01`, `mapfoe_02`, ..., skipping
+  the names the archive holds. The game splits a record name at its first `_`
+  and a suffix starting with `mech` makes a vehicle AI-driven (mission-start.md
+  sections 3 and 9), so the names avoid both.
+- **p12's third item powers the mech down at start** (mission-start.md section
+  4: +0xcc bit 5), which is an ambush enemy's start state. **p10's second item**
+  (+0xbc) picks one of the mech's own configurations, so a copied record sets
+  it to 0.
+- **`params` item 1 is the sight range (+0x1c) and item 3 the attack range
+  (+0x20)**, both read squared in `Brain::frame` (`zai_brain.cpp`); item 2 is
+  canleave (+0x3c), which `may_engage` requires before the pilot moves to fight
+  (17.3: at 0 it still fires but never breaks off); item 4 is a leash in metres
+  from the home point, used only when p2's second item (+0xcc bit 0) is 1 —
+  `zrdraiv.cpp` `AivRecord::parse`:
+  `set_bit(0xcc, 0, nz(f, 2)), set_bit(0xcc, 1, nz(f, 3)), set_bit(0xcc, 2, nz(f, 4));`.
+  A map's enemies get sight and attack ranges from the stock spread (the shipped
+  files see 500 to 2000 m and attack from 100 to 1000 m) rather than the
+  engine's defaults 500/100 (`zai_params.cpp` kDefaults), and leashes of
+  150 m (guard) or 250 m (patrol) — our choice within the stock spread.
+- **A net file is version 106 with positioned nodes `node_XX (12 (x y z)
+  (links...))`** (`zrdrainet.cpp`, `NetHeader::parse` and the record reader); a
+  standing mech's net in the stock files is one node with no links —
+  `node_00 (12 (x y z) null)` — and a loop through points walks them in order
+  and back.
+- **`shutdown (name flag value)`** in a valve powers the named mech down when
+  the valve holds `value` and flag is non-zero, up when flag is 0
+  (`zrdrvalve.cpp`, `ValveDef::parse` and `ShutdownAction::fire`); an unmatched
+  name is left alone, so the action is harmless. A map writes it on a
+  `spawn_ambush` trigger's valve, in the mission archive only, for each
+  ambush mech inside the trigger's radius or the nearest one.
+- **A `destroy_entity` whose entity is never found counts as met**
+  (`mech_objective.cpp`, `DestroyObjective::check`), so when a map places
+  enemies its mission's objectives block is always replaced — with one primary
+  "Destroy all enemies" goal on any_enemy when the map has no goals of its own.
+
