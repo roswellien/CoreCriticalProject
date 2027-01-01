@@ -22,7 +22,10 @@
     "triggers.minefield_detonate": { "state": "game", "note": "Armed at load; proximity mines." },
     "triggers.spawn_ambush": { "state": "saved", "issue": 1020 },
     "objectives": { "state": "game", "note": "Mission goals; Instant Action keeps wave goals." },
-    "briefing": { "state": "saved", "issue": 1020 },
+    "briefing": {
+      "state": "game",
+      "note": "Shown while the map loads. A campaign line with its own briefing shows that one instead."
+    },
     "drop_config.player": { "state": "game" },
     "drop_config.lance": { "state": "saved", "issue": 1346 },
     "drop_config.drop_type": { "state": "saved", "issue": 1346 },

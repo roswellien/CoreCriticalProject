@@ -15,6 +15,7 @@
     "games/mw3/mod-tools/editor/core/extract_assets_3d.py",
     "games/mw3/mod-tools/editor/core/formats.py",
     "games/mw3/mod-tools/editor/core/map_assets.py",
+    "games/mw3/mod-tools/editor/core/map_briefing.py",
     "games/mw3/mod-tools/editor/core/map_cache.py",
     "games/mw3/mod-tools/editor/core/map_catalog.py",
     "games/mw3/mod-tools/editor/core/map_export.py",

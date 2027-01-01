@@ -744,6 +744,21 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   `is_objective`; that adds a primary destruction goal with its `objective_desc`, after listed
   goals, unless a listed goal already targets that object. `completed` is ignored. New projects
   start with empty objective lists and an empty `drop_config`.
+- Ours (#1020): `objectives.briefing_text` is written as a new record `map_briefing.zrd` in the
+  map's own `reader.zbd` (never a mission archive's), listed in that archive's manifest like any
+  added record. The record holds one section, `map_briefing`, in briefing.zrd's own form: the base
+  world's briefing section (the mission's `brief_<base><n>`, else Instant Action's `brief_ia<base>1`,
+  else `default`) lends its `IMAGE_PATH`, `MAP` picture, `BACKGROUND_IMAGES`, `BUTTONS` and `CURSOR` copied whole,
+  and its `FONTS` plus one of our own; the text's lines become `BACKGROUND_TEXT` entries. There is
+  no `SOUND`, so the screen plays no voice and shows no map steps. The text is plain ASCII
+  (characters 0x20 to 0x7E), at most 80 characters per line and at most 20 lines — the menus' screen
+  is 640x480, about 8 pixels per character at a 16-pixel font, and 18 pixels per line above the
+  buttons — with no `%` (the screen draws a text as a format string) and no line starting with
+  `MSG_` (read as one of the game's message ids). Empty text writes no record. A refusal is one
+  `Briefing text ...` sentence, and `check_objectives` reports the same one.
+  At run time the section is used only on an added world (index 9 up) whose pack has the record:
+  never a stock world, never multiplayer (mpinfo.zrd's section), and never a campaign line that
+  names its own `briefing=` block.
 - An objective's `target` must be `any_enemy`, a supported placed object's `asset_id`, a trigger's
   `asset_id`, a nav point's `asset_id`, or a trigger type such as `trig_evac` that identifies
   exactly one trigger. `any_enemy` names every team 2 record in that mission's `aiv.zrd` (including
@@ -777,10 +792,10 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   approaches; the action does not cause immediate detonation on entering the trigger. The
   mission setup reads `m<n>` for mines even in Instant Action, where the first map reads `m1`.
 - Instant Action keeps its own wave goals; authored goals apply to the map mission only.
-  Triggers and mines apply to both. Placed enemy mechs and briefing overrides remain unsupported;
-  `spawn_ambush` is refused, and the support table keeps it and briefing marked as saved.
+  Triggers and mines apply to both. Placed enemy mechs remain unsupported; `spawn_ambush` is
+  refused, and the support table keeps it marked as saved.
   `audio_track` does not override the world's CD track. The game-free `check_objectives(project)`
-  supplies the same goal and trigger refusals to export and `map-check-project`.
+  supplies the same goal, trigger and briefing refusals to export and `map-check-project`.
 - Packs never copy stock texture archives. The `world_base=` row gives the map its base world's
   textures, sounds and lighting, and the HD packs for that world
   ([a map world's stock base](#a-map-worlds-stock-base-1345)). A runtime from before that row shows
@@ -817,6 +832,17 @@ mw3 --pack-library <library> --entry ia --entry-mission <id> <n>
 
 where `<id>` is the pack ID and `<n>` is `1` for `c1`–`c4` or `4` for `c4b`. On bases with Instant
 Action, the map also appears on the Instant Action map list under its title.
+
+**When a briefing shows at all:** every mission start goes through the Load state, which builds
+the briefing screen while the mission loads — a campaign mission (after its briefing movie, when
+it has one), a start from the Instant Action screen, a training or multiplayer lobby start, a
+`--action-chain` case (the chain waits on the briefing and then clicks LAUNCH), and the
+`--entry ia --entry-mission <id> <n>` MODS TEST start. So on an added world the map's
+`briefing_text` is seen on the briefing screen of an Instant Action start (from the screen,
+`--action-chain` or `--entry ia --entry-mission`), of a single-mission start, and of a campaign line
+that does not name its own `briefing=` block. It is never seen on a stock world (indices 0 to 8), in
+multiplayer (the screen takes mpinfo.zrd's `briefing` section there), on a campaign line that names
+its own `briefing=` block, or when the pack has no `map_briefing.zrd` record (empty text).
 
 ## New mechs and weapons (after PM, items 1 and 2, 2026-11-08)
 

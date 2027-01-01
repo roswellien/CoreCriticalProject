@@ -14,12 +14,15 @@
 
 // Ours (#1346): the map-loadout gate and reader are declared in mech3/mission.h and
 // mech3/mission_launch.h, which cannot both be included here (the two Handle types
-// clash), so the few declarations the tests use are repeated.
+// clash), so the few declarations the tests use are repeated. The briefing gate is
+// mech3/briefing.h's, repeated here for the same reason.
 namespace mech3 {
 std::vector<std::string>& mod_worlds();
 int32_t mission_dir_count();
 bool launch_reads_map_loadout(int32_t world_index, int32_t type);
 void set_launch_keep_pilot(bool keep_pilot);
+bool launch_world_is_added(int32_t index);
+bool briefing_allows_map_section(int32_t world_index, int32_t game_kind, bool campaign_names_briefing);
 }  // namespace mech3
 
 namespace {
@@ -179,6 +182,24 @@ TEST(map_loadout_gate) {
   worlds.resize(before);
   EXPECT(mech3::mission_dir_count() == 9);
   EXPECT(!mech3::launch_reads_map_loadout(9, 2));   // no world 9 without the added world
+}
+
+// Ours: only an added world's briefing uses the map's own map_briefing.zrd section;
+// a stock world, multiplayer, or a campaign line naming its own briefing block never does.
+TEST(map_briefing_gate) {
+  auto& worlds = mech3::mod_worlds();
+  const size_t before = worlds.size();
+  worlds.push_back("testworld");
+  EXPECT(mech3::mission_dir_count() == 10);
+  EXPECT(!mech3::briefing_allows_map_section(0, 2, false));  // a stock world never
+  EXPECT(!mech3::briefing_allows_map_section(8, 1, false));
+  EXPECT(mech3::briefing_allows_map_section(9, 2, false));   // Instant Action on an added world
+  EXPECT(mech3::briefing_allows_map_section(9, 1, false));   // a single mission on one
+  EXPECT(!mech3::briefing_allows_map_section(9, 3, false));   // multiplayer uses mpinfo.zrd
+  EXPECT(!mech3::briefing_allows_map_section(9, 1, true));    // a campaign line's own block
+  worlds.resize(before);
+  EXPECT(mech3::mission_dir_count() == 9);
+  EXPECT(!mech3::briefing_allows_map_section(9, 2, false));   // no world 9 without the world
 }
 
 // Ours (#1346): the record reads as one of the mech's own loadout bodies, and the
