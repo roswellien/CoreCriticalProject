@@ -168,6 +168,20 @@ internal static class CampaignMapImportChecks
             && CampaignMapImport.ReadPackManifest(archive) == manifest,
             "ReadPackManifestAndHash did not read the manifest and hash the same open file.");
 
+        // Nobody can replace the archive between the two reads, so both describe one file.
+        bool wasReplaced = false;
+        var guarded = CampaignMapImport.ReadPackManifestAndHash(archive, betweenReads: () =>
+        {
+            try
+            {
+                WritePackZip(archive, "other", "9.9.9");
+                wasReplaced = true;
+            }
+            catch (IOException) { }
+        });
+        Require(!wasReplaced && guarded.Sha256 == hash && guarded.Manifest == manifest,
+            "The archive could be replaced between reading its hash and its manifest.");
+
         // Replacing the file changes what the same reader sees, so a post-check re-hash
         // can tell a swapped archive from the checked one.
         WritePackZip(archive, "other", "9.9.9");
@@ -400,6 +414,32 @@ internal static class CampaignMapImportChecks
             "A cancel that installed nothing did not surface as a cancel.");
         Require(missed.Campaign.Missions.Count == 0, "A cancelled import still added a mission.");
 
+        // The damaged copy of the same pack was there before, and nothing landed: a plain cancel.
+        var damaged = NewFixture(root, "cancel-install-damaged");
+        damaged.InstallMode = "throw-cancel";
+        damaged.Choices.Enqueue(0);
+        damaged.YesNo.Enqueue(true);
+        damaged.Maps.Enqueue(Library(BrokenRidge(damaged)));
+        damaged.Maps.Enqueue(Library(BrokenRidge(damaged)));
+        await ExpectAsync<OperationCanceledException>(() => damaged.CreateImport().RunAsync(
+            damaged.Campaign, () => damaged.StillCurrent, null, damaged.Cancellation.Token),
+            "The damaged copy from before counted as a completed install.");
+
+        // The map list can't be read after the cancelled install: the install is still reported.
+        var unreadable = NewFixture(root, "cancel-install-unreadable");
+        unreadable.InstallMode = "cancelled-result";
+        unreadable.Choices.Enqueue(0);
+        unreadable.YesNo.Enqueue(true);
+        unreadable.Maps.Enqueue(Library());
+        unreadable.FailRefresh = true;
+        var unreadableResult = await unreadable.CreateImport().RunAsync(
+            unreadable.Campaign, () => unreadable.StillCurrent, null,
+            unreadable.Cancellation.Token);
+        Require(unreadableResult.InstalledNotAdded && unreadableResult.RefreshedMaps is null
+            && unreadableResult.DetailLines.Any(line => line.Contains("no list today"))
+            && unreadableResult.TechnicalLines.Any(line => line.Contains("Installed at: ")),
+            "A failed refresh hid the completed install.");
+
         // Cancel during the refresh after a completed install: installed, not added.
         var duringRefresh = NewFixture(root, "cancel-refresh");
         duringRefresh.CancelDuringRefresh = true;
@@ -450,6 +490,22 @@ internal static class CampaignMapImportChecks
         Require(result.InstalledNotAdded && result.AddedMission is null
             && f.Campaign.Missions.Count == 0 && f.Installs.Count == 1,
             "A cancel at the mission choice still added the mission.");
+
+        // Closing the question without an answer is no cancel of the operation, but the pack is
+        // installed all the same.
+        var closed = NewFixture(root, "choice-closed");
+        closed.Choices.Enqueue(0);                     // build
+        closed.YesNo.Enqueue(true);                    // install
+        closed.Maps.Enqueue(Library());
+        closed.Maps.Enqueue(Library(TwoMissionRidge(closed)));
+        closed.Choices.Enqueue(-1);
+        var closedResult = await closed.CreateImport().RunAsync(
+            closed.Campaign, () => closed.StillCurrent, null, closed.Cancellation.Token);
+        Require(closedResult.InstalledNotAdded && closedResult.AddedMission is null
+            && closedResult.RefreshedMaps!.Packs.Count == 1
+            && closedResult.Status.Contains("installed, not added")
+            && closed.Campaign.Missions.Count == 0,
+            "Closing the mission question hid the completed install.");
     }
 
     private static async Task CheckReplacedProjectAsync(string root)
@@ -483,6 +539,18 @@ internal static class CampaignMapImportChecks
             && missingResult.Status.Contains("not listed")
             && missingResult.RefreshedMaps is not null && missing.Installs.Count == 1,
             "A pack missing after the install was not reported.");
+
+        // Another program replaced the pack with other content under the same id and version.
+        var swapped = NewFixture(root, "after-swapped");
+        swapped.Choices.Enqueue(0);
+        swapped.YesNo.Enqueue(true);
+        swapped.Maps.Enqueue(Library());
+        swapped.Maps.Enqueue(Library(PackWithOneMission("ridge", "1.0.0", "fp-other")));
+        var swappedResult = await swapped.CreateImport().RunAsync(
+            swapped.Campaign, () => swapped.StillCurrent, null, swapped.Cancellation.Token);
+        Require(swappedResult.AddedMission is null && swapped.Campaign.Missions.Count == 0
+            && swappedResult.Status.Contains("replaced meanwhile"),
+            "A mission of another pack with the same id was added.");
 
         // The pack is listed but unusable: its problem is shown, nothing is added.
         var unusable = NewFixture(root, "after-unusable");
@@ -642,6 +710,7 @@ internal static class CampaignMapImportChecks
         public bool CancelDuringCheck;
         public bool CancelDuringBuild;
         public bool CancelDuringRefresh;
+        public bool FailRefresh;
         public bool ReplaceDuringInstall;
         public bool SwapDuringCheck;
         public bool CancelDuringMissionChoice;
@@ -705,6 +774,8 @@ internal static class CampaignMapImportChecks
                 {
                     MapsCalls++;
                     token.ThrowIfCancellationRequested();
+                    if (FailRefresh && MapsCalls >= 2)
+                        throw new IOException("There is no list today.");
                     if (CancelDuringRefresh && MapsCalls >= 2 && token.CanBeCanceled)
                     {
                         Cancellation.Cancel();
@@ -737,6 +808,14 @@ internal static class CampaignMapImportChecks
             };
             return import;
         }
+    }
+
+    /// <summary>A map whose export runs with made-up tools, for checks of the Map section.</summary>
+    internal static (MapProject Map, Func<MapProject, MapExports> CreateExports) ExportableMap(
+        string root)
+    {
+        var fixture = NewFixture(root, "exportable");
+        return (fixture.Map, fixture.CreateImport().CreateExports);
     }
 
     private static Fixture NewFixture(string root, string name)

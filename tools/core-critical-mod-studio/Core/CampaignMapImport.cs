@@ -20,7 +20,8 @@ namespace CoreCriticalModStudio.Core;
 /// shows them in its pickers.
 /// </param>
 /// <param name="InstalledNotAdded">
-/// True when the pack was installed but a cancel stopped the flow before the mission was added.
+/// True when the pack was installed but a cancel or an error stopped the flow before the mission
+/// was added.
 /// </param>
 public sealed record CampaignMapImportResult(
     CampaignMissionEntry? AddedMission,
@@ -57,6 +58,9 @@ public sealed class CampaignMapImport
     private readonly ModStudioLayout layout;
     private readonly string dataRoot;
     private readonly Func<LauncherInputs> resolveInputs;
+    // The inputs the running import already uses. The install takes them too, so a launcher
+    // setting changed meanwhile can't send the pack to another library than the one listed.
+    private LauncherInputs? installInputs;
 
     public CampaignMapImport(ModStudioLayout layout, string dataRoot, Func<LauncherInputs> resolveInputs)
     {
@@ -88,7 +92,8 @@ public sealed class CampaignMapImport
             inputs.RuntimeExecutable, inputs.StockRoot, modsRoot, cancellation);
         InstallOnly = (run, progress, log, cancellation) =>
             new InstallAndTest(layout, this.dataRoot, new BridgeClient(layout),
-                loadInputs: this.resolveInputs).InstallOnlyAsync(run, progress, log, cancellation);
+                loadInputs: () => installInputs ?? this.resolveInputs())
+                .InstallOnlyAsync(run, progress, log, cancellation);
     }
 
     // The dialogs the flow asks through. Checks replace them with answers.
@@ -135,13 +140,23 @@ public sealed class CampaignMapImport
         string modsRoot = null!;
         PackArchiveManifest manifest = null!;
 
-        // A cancel that landed after the install still refreshes the map list and says so.
-        async Task<CampaignMapImportResult> InstalledNotAddedAsync(CampaignMapLibrary? refreshed)
+        // The installation can't be undone, so it is reported even when the map list can't be read
+        // any more. Null maps leave the section's own list as it is.
+        async Task<CampaignMapImportResult> InstalledNotAddedAsync(
+            string reason, CampaignMapLibrary? refreshed = null)
         {
-            refreshed ??= await Task.Run(
-                () => ListMaps(inputs, modsRoot, CancellationToken.None), CancellationToken.None);
+            try
+            {
+                refreshed ??= await Task.Run(() => ListMaps(
+                    inputs, modsRoot, CancellationToken.None), CancellationToken.None);
+            }
+            catch (Exception error)
+            {
+                details.Add("The list of installed maps could not be refreshed: " + error.Message);
+                technical.Add(error.ToString());
+            }
             return new CampaignMapImportResult(null,
-                $"Pack '{manifest.Id}' installed, not added: the operation was cancelled.",
+                $"Pack '{manifest.Id}' installed, not added: {reason}",
                 details, technical, refreshed, InstalledNotAdded: true);
         }
 
@@ -200,6 +215,7 @@ public sealed class CampaignMapImport
             }
 
             (inputs, modsRoot) = ResolveInputsAndLibrary();
+            installInputs = inputs;
             cancellation.ThrowIfCancellationRequested();
 
             // Step 2: build the project now, or use a pack that was already exported.
@@ -279,9 +295,7 @@ public sealed class CampaignMapImport
                 // A damaged installation does not count as "the same bytes": it must be
                 // replaced, not skipped.
                 bool sameBytes = installedBefore is { Usable: true }
-                    && string.Equals(installedBefore.Version, manifest.Version, StringComparison.Ordinal)
-                    && string.Equals(installedBefore.Fingerprint, manifest.Fingerprint,
-                        StringComparison.OrdinalIgnoreCase);
+                    && IsSamePack(installedBefore, manifest);
                 if (sameBytes)
                 {
                     details.Add($"Pack '{manifest.Id}' version {manifest.Version} is already "
@@ -308,11 +322,11 @@ public sealed class CampaignMapImport
                         cancellation);
                     installed = true;
                     details.Add(installResult.Message);
-                    technical.Add("Installed at: " + installResult.InstalledPack.DirectoryPath);
+                    technical.Add(InstallAndTest.InstalledDetails(installResult.InstalledPack));
                     foreach (var warning in installResult.Warnings)
                         details.Add(warning.EntryId + ": " + warning.Reason);
                     if (installResult.Cancelled)
-                        return await InstalledNotAddedAsync(null);
+                        return await InstalledNotAddedAsync("the operation was cancelled.");
                 }
 
                 // Step 5: refresh the installed maps and pick a mission of the installed pack.
@@ -334,6 +348,12 @@ public sealed class CampaignMapImport
                         $"The installed pack '{manifest.Id}' can't be used: "
                         + (string.IsNullOrWhiteSpace(pack.Problem) ? "no reason was given." : pack.Problem),
                         details, technical, library);
+                // Another program may have replaced the pack since: its missions were not approved.
+                if (!IsSamePack(pack, manifest))
+                    return Stopped(
+                        $"The installed pack '{manifest.Id}' is not the one this import approved; "
+                        + "it was replaced meanwhile. Nothing was added; try again.",
+                        details, technical, library);
                 if (pack.Missions.Count == 0)
                     return Stopped($"The installed pack '{manifest.Id}' lists no mission to add.",
                         details, technical, library);
@@ -349,7 +369,12 @@ public sealed class CampaignMapImport
                         "The pack has more than one mission.",
                         pack.Missions.Select(CampaignProject.PlainMissionListText).ToList());
                     if (choice < 0 || choice >= pack.Missions.Count)
-                        return Stopped("Cancelled: no mission was chosen.", details, technical, library);
+                    {
+                        if (installed)
+                            return await InstalledNotAddedAsync("no mission was chosen.", library);
+                        return Stopped(
+                            "Cancelled: no mission was chosen.", details, technical, library);
+                    }
                     mission = pack.Missions[choice];
                 }
 
@@ -372,22 +397,36 @@ public sealed class CampaignMapImport
                 if (manifest is null) throw;
                 // The cancel may have raced the installer's transaction, which cannot be
                 // undone once it is writing: ask the library before deciding it did nothing.
+                if (installed)
+                    return await InstalledNotAddedAsync("the operation was cancelled.");
                 var probe = await Task.Run(
                     () => ListMaps(inputs, modsRoot, CancellationToken.None), CancellationToken.None);
-                var landed = probe.Packs.FirstOrDefault(
-                    candidate => string.Equals(candidate.Id, manifest.Id, StringComparison.Ordinal)
-                        && string.Equals(candidate.Fingerprint, manifest.Fingerprint,
-                            StringComparison.OrdinalIgnoreCase));
-                if (landed is null) throw;
-                return await InstalledNotAddedAsync(probe);
+                // Only an unusable or different pack is ever installed over, so a usable match was
+                // put there by this install. A damaged match is the old one.
+                bool landed = probe.Packs.Any(
+                    candidate => candidate.Usable && IsSamePack(candidate, manifest));
+                if (!landed) throw;
+                return await InstalledNotAddedAsync("the operation was cancelled.", probe);
+            }
+            catch (Exception error) when (installed)
+            {
+                technical.Add(error.ToString());
+                return await InstalledNotAddedAsync(error.Message);
             }
         }
         finally
         {
+            installInputs = null;
             // MapExports subscribes to its project; let go of it on every path.
             exports?.Close();
         }
     }
+
+    private static bool IsSamePack(CampaignMap pack, PackArchiveManifest manifest) =>
+        string.Equals(pack.Id, manifest.Id, StringComparison.Ordinal)
+        && string.Equals(pack.Version, manifest.Version, StringComparison.Ordinal)
+        && string.Equals(
+            pack.Fingerprint, manifest.Fingerprint, StringComparison.OrdinalIgnoreCase);
 
     private static CampaignMapImportResult Stopped(
         string status, List<string> details, List<string>? technical = null,
@@ -411,8 +450,9 @@ public sealed class CampaignMapImport
     /// Reads a .mw3pack's pack.json and hashes the whole archive from one open file, so the
     /// archive cannot be swapped between the manifest read and the hash.
     /// </summary>
+    /// <param name="betweenReads">Checks try to replace the archive here.</param>
     public static (PackArchiveManifest Manifest, string Sha256) ReadPackManifestAndHash(
-        string archive)
+        string archive, Action? betweenReads = null)
     {
         if (!Path.IsPathFullyQualified(archive)
             || !Path.GetExtension(archive).Equals(".mw3pack", StringComparison.OrdinalIgnoreCase))
@@ -421,6 +461,7 @@ public sealed class CampaignMapImport
         using var stream = new FileStream(archive, FileMode.Open, FileAccess.Read, FileShare.Read);
         // Hash first, then rewind and read the manifest: both come from the same open file.
         var sha256 = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+        betweenReads?.Invoke();
         stream.Position = 0;
         using var zip = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
         var bytes = ReadPackJsonBytes(zip, archive);
