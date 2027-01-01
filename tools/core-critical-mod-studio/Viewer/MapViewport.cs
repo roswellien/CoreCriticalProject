@@ -50,12 +50,11 @@ public sealed class MapViewport : ContentControl, IDisposable
     private readonly GroupModel3D objects = new() { IsHitTestVisible = false };
     private readonly GroupModel3D overlay = new() { IsHitTestVisible = false };
     private readonly GroupModel3D ghost = new() { IsHitTestVisible = false };
+    private readonly GroupModel3D brush = new() { IsHitTestVisible = false };
+    private readonly Dictionary<string, PhongMaterial> groundMaterials = [];
     private readonly TopMostGroup3D raised = new() { EnableTopMost = false };
-    private readonly AmbientLight3D ambient = new() { Color = Colors.DimGray };
-    private readonly DirectionalLight3D sun = new()
-    {
-        Color = Colors.White, Direction = new Vector3D(-1, -2, -1)
-    };
+    private readonly AmbientLight3D ambient = new();
+    private readonly DirectionalLight3D sun = new();
     private readonly Dictionary<string, MeshGeometry3D> shapes = new(StringComparer.Ordinal);
     private readonly Dictionary<MapViewMode, MapCameraPose> lastPoses = [];
     private readonly List<GroundPart> groundParts = [];
@@ -66,6 +65,7 @@ public sealed class MapViewport : ContentControl, IDisposable
     private MapGround? terrain;
     private IReadOnlyList<MapViewItem> items = [];
     private MapViewMode mode = MapViewMode.Top;
+    private MapLight? light;
     private bool showPictureInTop = true;
     private bool showPictureInOthers;
     private bool renderingFailed;
@@ -79,6 +79,7 @@ public sealed class MapViewport : ContentControl, IDisposable
         raised.Children.Add(objects);
         raised.Children.Add(overlay);
         raised.Children.Add(ghost);
+        raised.Children.Add(brush);
         SizeChanged += (_, _) => ShowPose(CurrentOrFittedPose());
     }
 
@@ -169,11 +170,34 @@ public sealed class MapViewport : ContentControl, IDisposable
         data = shown;
         terrain = shown is null ? null : new MapGround(shown.Terrain.Mesh);
         shapes.Clear();
+        groundMaterials.Clear();
         lastPoses.Clear();
         BuildGround();
         PlacePicture();
         ShowItems([]);
         ShowPose(CurrentOrFittedPose());
+    }
+
+    /// <summary>
+    /// Shows other ground of the same base, such as sculpted ground. The camera and the objects
+    /// stay as they are.
+    /// </summary>
+    public void ShowTerrain(MapTerrain shown)
+    {
+        if (data is null) return;
+        data = data with { Terrain = shown };
+        terrain = new MapGround(shown.Mesh);
+        BuildGround();
+        // The picture lies above the highest hill, which can be a new one.
+        PlacePicture();
+    }
+
+    /// <summary>Shows a ring of a brush's size on the ground, or nothing.</summary>
+    public void ShowBrush(Vector3? middle, double radius)
+    {
+        brush.Children.Clear();
+        if (middle is not { } place || disposed || renderingFailed) return;
+        brush.Children.Add(CreateRing(place, radius, Colors.Cyan));
     }
 
     /// <summary>Shows changed heights after <see cref="MapGround.SetHeight"/>.</summary>
@@ -271,6 +295,16 @@ public sealed class MapViewport : ContentControl, IDisposable
         ApplyMode();
     }
 
+    /// <summary>
+    /// Shows a map's own light in the 3D and isometric views. Null, and the top view, have an even
+    /// light in which everything can be seen.
+    /// </summary>
+    public void SetLight(MapLight? shown)
+    {
+        light = shown;
+        ApplyLight();
+    }
+
     public void FitMap() => ShowPose(FittedPose());
 
     public void LookAt(Vector3 target, double size) => ShowPose(MapCamera.Aim(
@@ -361,6 +395,7 @@ public sealed class MapViewport : ContentControl, IDisposable
     private void ApplyMode()
     {
         raised.EnableTopMost = mode == MapViewMode.Top;
+        ApplyLight();
         if (viewport is null) return;
         bool top = mode == MapViewMode.Top;
         viewport.IsRotationEnabled = !top;
@@ -375,6 +410,23 @@ public sealed class MapViewport : ContentControl, IDisposable
             : new OrthographicCamera();
         ShowPose(lastPoses.TryGetValue(mode, out var pose) ? pose : FittedPose());
     }
+
+    private void ApplyLight()
+    {
+        if (disposed) return;
+        var own = mode == MapViewMode.Top ? null : light;
+        ambient.Color = own is null ? Colors.DimGray : ToColour(own.Ambient);
+        sun.Color = own is null ? Colors.White : ToColour(own.Sun);
+        // The light shines from the sun to the ground.
+        sun.Direction = own is null ? new Vector3D(-1, -2, -1)
+            : new Vector3D(-own.ToSun.X, -own.ToSun.Y, -own.ToSun.Z);
+        if (viewport is not null)
+            viewport.BackgroundColor = own is null ? Colors.DarkSlateGray : ToColour(own.Sky);
+    }
+
+    private static System.Windows.Media.Color ToColour(double[] parts) =>
+        System.Windows.Media.Color.FromRgb((byte)Math.Round(parts[0] * 255),
+            (byte)Math.Round(parts[1] * 255), (byte)Math.Round(parts[2] * 255));
 
     private void RememberPose() => lastPoses[mode] = CurrentOrFittedPose();
 
@@ -456,7 +508,9 @@ public sealed class MapViewport : ContentControl, IDisposable
     {
         var file = texture is null ? null : data!.TextureFile(texture);
         if (file is null) return PlainGround;
-        return new PhongMaterial
+        // Sculpting builds the ground again after each stroke, with the same textures.
+        if (groundMaterials.TryGetValue(file, out var known)) return known;
+        return groundMaterials[file] = new PhongMaterial
         {
             DiffuseColor = new Color4(1, 1, 1, 1), SpecularColor = new Color4(0, 0, 0, 1),
             DiffuseMap = ImageTexture.Create(File.ReadAllBytes(file))

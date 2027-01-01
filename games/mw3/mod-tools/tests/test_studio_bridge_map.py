@@ -29,8 +29,10 @@ from editor.core import (  # noqa: E402
     formats,
     map_assets,
     map_cache,
+    map_loadout,
     map_scenery,
 )
+from test_map_loadout import MADCAT_BODY, WEAPONS_DOCUMENT, write_cache  # noqa: E402
 from test_map_pack_cache import LOCK_SCRIPT, authored_maps  # noqa: E402
 
 
@@ -646,6 +648,77 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
                 if locked:
                     with self.assertRaises(map_scenery.SceneryError):
                         map_scenery.apply_terrain_edits(nodes, models, edit)
+
+    def test_map_check_loadout_uses_the_prepared_generation(self) -> None:
+        generation = self.root / "global_reader_generation"
+        generation.mkdir()
+        write_cache(generation)
+        drop_file = self.root / "drop_config.json"
+        drop_file.write_text(json.dumps({"player_mech": "mech_madcat"}), encoding="utf-8")
+        with mock.patch.object(map_cache, "current_generation", return_value=generation):
+            code, payload = self._run_main(
+                ["map-check-loadout", "--drop-config", str(drop_file),
+                 "--cache-dir", str(self.cache)]
+            )
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(set(payload), {"ok", "problems", "tons", "max_tons"})
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["problems"], [])
+        self.assertEqual(payload["max_tons"], 75)  # kMaxMass for the Mad Cat
+        expected = map_loadout.body_mass("madcat", MADCAT_BODY, WEAPONS_DOCUMENT)
+        self.assertAlmostEqual(payload["tons"], expected)
+
+        # A loadout the builder refuses still reports its real mass.
+        heavy = {"player_mech": "mech_madcat", "weapons": {
+            "right_arm": ["ERPPC"] * 3, "left_torso": ["ERPPC"] * 3,
+            "right_torso": ["ERPPC"] * 3, "center_torso": ["ERPPC"]}}
+        drop_file.write_text(json.dumps(heavy), encoding="utf-8")
+        with mock.patch.object(map_cache, "current_generation", return_value=generation):
+            code, payload = self._run_main(
+                ["map-check-loadout", "--drop-config", str(drop_file),
+                 "--cache-dir", str(self.cache)]
+            )
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(any("heavier" in problem for problem in payload["problems"]))
+        self.assertIsNotNone(payload["tons"])
+        self.assertGreater(payload["tons"], payload["max_tons"])
+
+    def test_map_check_loadout_failures_are_one_json_object(self) -> None:
+        drop_file = self.root / "drop_config.json"
+        drop_file.write_text("{}", encoding="utf-8")
+        # Without a prepared cache the message is the one map-loadout-options gives.
+        with mock.patch.object(map_cache, "current_generation", return_value=None):
+            code, payload = self._run_main(
+                ["map-check-loadout", "--drop-config", str(drop_file),
+                 "--cache-dir", str(self.cache)]
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(set(payload), {"ok", "context", "message"})
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["context"], "cache")
+        self.assertIn("run map-prepare first", payload["message"])
+
+        # A missing argument is an arguments error.
+        code, payload = self._run_main(["map-check-loadout", "--cache-dir", str(self.cache)])
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["context"], "arguments")
+
+        # A file that can't be read or parsed names the drop-config file.
+        with mock.patch.object(map_cache, "current_generation", return_value=self.root):
+            code, payload = self._run_main(
+                ["map-check-loadout", "--drop-config", str(self.root / "absent.json"),
+                 "--cache-dir", str(self.cache)]
+            )
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["context"], "drop-config")
+            bad = self.root / "bad.json"
+            bad.write_text("{not json", encoding="utf-8")
+            code, payload = self._run_main(
+                ["map-check-loadout", "--drop-config", str(bad), "--cache-dir", str(self.cache)]
+            )
+            self.assertEqual(code, 1)
+            self.assertEqual(payload["context"], "drop-config")
 
     def test_extract_gamez_node_split_ngons_default_off_and_opt_in(self) -> None:
         nodes = [

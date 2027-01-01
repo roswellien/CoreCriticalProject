@@ -25,18 +25,21 @@ from editor import config  # noqa: E402
 from editor.core import (  # noqa: E402
     extract_assets_3d,
     formats,
+    map_briefing,
     map_cache,
     map_pack,
     map_scenery,
     map_world,
 )
 from editor.core.map_pack import MapAsset, MapPackProject, TerrainConfig  # noqa: E402
+from test_map_briefing import make_briefing_document  # noqa: E402
 from test_map_pack_cache import LOCK_SCRIPT, authored_maps  # noqa: E402
 from test_map_pack_records import (  # noqa: E402
     make_aiv_document,
     make_objectives_document,
     make_waynet_document,
     pairs,
+    make_lighting_document,
 )
 from test_map_pack_scenery import (  # noqa: E402
     make_object_node,
@@ -44,6 +47,7 @@ from test_map_pack_scenery import (  # noqa: E402
     make_terrain_node,
     make_world_node,
 )
+from editor.core.environment import EnvironmentConfig, encode_mw34env1
 
 
 class ConversionPaths(unittest.TestCase):
@@ -299,18 +303,19 @@ def _sample_gamez_scene() -> tuple[list[dict], list[dict]]:
     )
     terrain_model = make_terrain_model([(10.0, 0.0, 20.0), (-50.0, 2.0, -30.0)])
     # Ground surfaces for the start/nav lookup: a floor quad at y=0 over the
-    # whole area and a hill quad at y=6 over (0..20, 10..30).
+    # whole area and a hill quad at y=6 over (0..20, 10..30). Both wind so the
+    # game's directed edge test takes them as ground (normal up).
     floor_model = make_terrain_model(
         [
             (-200.0, 0.0, -100.0),
-            (100.0, 0.0, -100.0),
-            (100.0, 0.0, 100.0),
             (-200.0, 0.0, 100.0),
+            (100.0, 0.0, 100.0),
+            (100.0, 0.0, -100.0),
         ]
     )
     floor_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
     hill_model = make_terrain_model(
-        [(0.0, 6.0, 10.0), (20.0, 6.0, 10.0), (20.0, 6.0, 30.0), (0.0, 6.0, 30.0)]
+        [(0.0, 6.0, 10.0), (0.0, 6.0, 30.0), (20.0, 6.0, 30.0), (20.0, 6.0, 10.0)]
     )
     hill_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
     nodes = [
@@ -403,15 +408,22 @@ class MapWorldBuilderTests(unittest.TestCase):
                 points = ("Able", "Baker", "Charlie")
                 documents[f"{name}.zrd"] = make_waynet_document(name, points)
             documents["objectives.zrd"] = make_objectives_document()
+            documents["world.zrd"] = make_lighting_document()
         elif source.name.startswith("reader"):
             documents["aiv.zrd"] = make_aiv_document()
+            # Ours (#1020): authored valve records, separate from the world reader.
+            documents["valves.zrd"] = [["boundary", ["value", [0]]]]
         for name, document in documents.items():
             (folder / f"{name}.json").write_text(json.dumps(document), encoding="utf-8")
+        listed = [{"name": name, "flags": 7} for name in documents]
+        (folder / "manifest.json").write_text(json.dumps(listed), encoding="utf-8")
         return folder
 
     def _stub_unpack_gamez_zbd(self, source, folder, *, mech3ax_dir):
         folder.mkdir(parents=True, exist_ok=True)
         nodes, models = _sample_gamez_scene()
+        if getattr(self, "lighting_camera", False):
+            nodes.append({"name": "camera1", "data": {"Camera": {"clip_far": 900.0}}})
         (folder / "nodes.json").write_text(json.dumps(nodes), encoding="utf-8")
         (folder / "models.json").write_text(json.dumps(models), encoding="utf-8")
         (folder / "materials.json").write_text("[]", encoding="utf-8")
@@ -455,6 +467,10 @@ class MapWorldBuilderTests(unittest.TestCase):
         payload = {}
         for path in sorted(Path(source_dir).rglob("*.zrd.json")):
             payload[path.name] = json.loads(path.read_text(encoding="utf-8"))
+        # As the real packer does, leave out a record that the manifest doesn't list.
+        manifest = json.loads((Path(source_dir) / "manifest.json").read_text(encoding="utf-8"))
+        listed = {f"{entry['name']}.json" for entry in manifest}
+        payload = {name: document for name, document in payload.items() if name in listed}
         self.packed_reader_payloads[Path(output_zbd).name] = payload
         Path(output_zbd).write_bytes(f"packed {Path(output_zbd).name}".encode("ascii"))
         return Path(output_zbd)
@@ -478,6 +494,7 @@ class MapWorldBuilderTests(unittest.TestCase):
             version="1.2.3",
             description="Authored test map.",
             base_operation=base,
+            lighting=None,
             terrain=TerrainConfig(height_modifications={"10.0,20.0": 18.5}),
             drop_config={},
             assets=assets,
@@ -600,14 +617,27 @@ class MapWorldBuilderTests(unittest.TestCase):
 
                     # Unmodified reader archives are byte copies of the install's archives.
                     mission_number = map_cache.BASE_WORLDS[base].mission_number
-                    unchanged = ["reader.zbd", f"readerm{mission_number}.zbd"]
-                    if map_cache.BASE_WORLDS[base].has_instant_action:
-                        unchanged.append("readeria1.zbd")
+                    # Ours (#1020): the c1 fixture's trigger now edits both mission archives.
+                    unchanged = ["reader.zbd"]
+                    if base == "c4b":
+                        unchanged.append(f"readerm{mission_number}.zbd")
                     for arc in unchanged:
                         self.assertEqual(
                             archive.read(f"mod/zbd/{pack_id}/{arc}"),
                             (self.install / f"zbd/{base}/{arc}").read_bytes(),
                         )
+                    if base == "c1":
+                        for arc in ("readerm1.zbd", "readeria1.zbd"):
+                            self.assertEqual(
+                                archive.read(f"mod/zbd/{pack_id}/{arc}"),
+                                f"packed {arc}".encode("ascii"),
+                            )
+                            records = self.packed_reader_payloads[arc]
+                            self.assertIn("reg_map_trigger_1.zrd.json", records)
+                            self.assertEqual(
+                                pairs(records["valves.zrd.json"][0])["map_trigger_1"],
+                                ["value", [0]],
+                            )
 
                 # Extract and verify with check_pack.py directly.
                 extracted = self.root / f"extracted-{base}"
@@ -624,6 +654,63 @@ class MapWorldBuilderTests(unittest.TestCase):
         self.assertEqual(c1_nodes[-1]["area_partition"], {"x": 2, "z": 1})
         self.assertEqual(c1_nodes[1], _sample_gamez_scene()[0][1])
         self.assertEqual(c1_models[0]["vertices"][0]["y"], 18.5)
+
+    # Ours (#1019): a present default profile is exported, not mistaken for inheritance.
+    def test_lighting_presence_round_trips_without_changing_saved_angles(self) -> None:
+        for document in ({}, {"lighting": None}, {"lighting": {}},
+                         {"lighting": {"azimuth": -27.5}}):
+            with self.subTest(document=document):
+                project = MapPackProject.from_dict(document)
+                saved = project.to_dict()
+                restored = MapPackProject.from_dict(saved)
+                if document.get("lighting") is None:
+                    self.assertIsNone(project.lighting)
+                    self.assertIsNone(saved["lighting"])
+                    self.assertIsNone(restored.lighting)
+                else:
+                    self.assertIsNotNone(restored.lighting)
+                    self.assertEqual(restored.lighting.azimuth,
+                                     document["lighting"].get("azimuth", 235.0))
+
+    def test_two_map_profiles_are_world_scoped_and_repack_original_lighting(self) -> None:
+        self.lighting_camera = True
+        self._prepare("c1")
+        for pack_id, lighting in (("own-default", EnvironmentConfig()),
+                                  ("own-night", EnvironmentConfig(azimuth=-27.5,
+                                                                  rain_intensity=0.7))):
+            project = self._sample_project(pack_id=pack_id)
+            # No objects: a trigger would change the mission archives, and lighting must not.
+            project.assets = []
+            project.lighting = lighting
+            output = self.output_dir / f"{pack_id}.mw3pack"
+            map_world.build_mw3pack(project, output, game_root=self.install,
+                                   mech3ax_dir=self.tools, cache_dir=self.cache)
+            with zipfile.ZipFile(output) as archive:
+                lighting_name = f"mod/zbd/{pack_id}/mission-lighting.bin"
+                self.assertEqual(archive.read(lighting_name), encode_mw34env1("map", lighting))
+                self.assertEqual([name for name in archive.namelist()
+                                  if name.endswith("mission-lighting.bin")], [lighting_name])
+                for filename in ("readerm1.zbd", "readeria1.zbd"):
+                    self.assertEqual(archive.read(f"mod/zbd/{pack_id}/{filename}"),
+                                     (self.install / "zbd/c1" / filename).read_bytes())
+            world = self.packed_reader_payloads["reader.zbd"]["world.zrd.json"]
+            for block_name in ("m1", "m4", "ia1"):
+                block = pairs(pairs(world[0])[block_name])
+                self.assertEqual(pairs(block["sun"])["orientation"],
+                                 [-lighting.elevation, 90.0 - lighting.azimuth, 0.0])
+                self.assertEqual(pairs(block["fog"])["hwrange"], [450.0, 900.0])
+
+    def test_invalid_lighting_is_refused_before_cache_access_or_output_writes(self) -> None:
+        project = self._sample_project()
+        project.lighting = EnvironmentConfig(sun_strength=float("nan"))
+        before = _folder_snapshot(self.output_dir)
+        with mock.patch.object(map_cache, "check_map_caches_with_hashes") as caches:
+            with self.assertRaisesRegex(map_world.MapExportError, "sun_strength"):
+                map_world.build_mw3pack(project, self.output_dir / "bad.mw3pack",
+                                       game_root=self.install, mech3ax_dir=self.tools,
+                                       cache_dir=self.cache)
+        caches.assert_not_called()
+        self.assertEqual(_folder_snapshot(self.output_dir), before)
 
     def test_two_maps_on_one_base_share_no_conflicting_world_files(self) -> None:
         self._prepare("c1")
@@ -696,6 +783,155 @@ class MapWorldBuilderTests(unittest.TestCase):
             reader["waynet_4.zrd.json"],
             make_waynet_document("waynet_4", ("Able", "Baker", "Charlie")),
         )
+
+    # Ours (#1020): cover actual builder wiring and optional mine-file creation together.
+    def test_objectives_triggers_and_mines_pack_with_start_and_nav_edits(self) -> None:
+        self._prepare("c1")
+        project = self._sample_project()
+        project.assets = [
+            MapAsset("b1", "bunker", "Bunker", 25.0, 4.0, -40.0),
+            MapAsset("s1", "spawn", "Start", 10.0, 8.0, 20.0, faction="player"),
+            MapAsset("n1", "nav", "Ridge", 30.0, 0.0, -40.0),
+            MapAsset("e1", "trig_evac", "Evac", 30.0, 0.0, -40.0,
+                     trigger_message="Return to the dropship"),
+            MapAsset("m1", "trig_minefield", "Minefield", 30.0, 9.0, -40.0,
+                     trigger_radius=5.0),
+        ]
+        project.objectives = {
+            "primary": [{"desc": "Destroy bunker", "target": "b1"},
+                        {"desc": "Extract", "target": "e1"}],
+            "secondary": [{"desc": "Reach ridge", "target": "n1"}],
+        }
+        cache_before = _folder_snapshot(self.cache)
+        install_before = _folder_snapshot(self.install)
+        map_pack.build_mw3pack(
+            project, self.output_dir / "mission.mw3pack", game_root=self.install,
+            mech3ax_dir=self.tools, cache_dir=self.cache,
+        )
+        reader = self.packed_reader_payloads["reader.zbd"]
+        goals = pairs(pairs(reader["objectives.zrd.json"][0])["m1"])
+        self.assertEqual(goals["primary"], ["node_change", [
+            "desc", ["Destroy bunker"], "node", ["rbunk02", "healthy"], "state", ["inactive"],
+        ]])
+        self.assertEqual(goals["secondary"], ["reach_area", [
+            "desc", ["Reach ridge"], "nav", ["Able"], "radius", [50.0],
+        ]])
+        self.assertEqual(goals["final"][0], "valve_change")
+        mines = pairs(reader["landmines.zrd.json"][0])
+        self.assertEqual(mines, {"weapon": ["LANDMINE"], "radius": [20.0],
+                                 "m1": [[30.0, 0.0, -40.0]]})
+        for archive in ("readerm1.zbd", "readeria1.zbd"):
+            records = self.packed_reader_payloads[archive]
+            self.assertIn("reg_map_trigger_1.zrd.json", records)
+            player = pairs(records["aiv.zrd.json"][0])["player"]
+            self.assertEqual(player[1], [10.0, 6.0, 20.0])
+            self.assertEqual(len(pairs(player[4:])["vlist"]), 3)
+            self.assertEqual(pairs(records["valves.zrd.json"][0])["map_trigger_1"], [
+                "value", [0], "message", ["Return to the dropship", 1],
+            ])
+        self.assertEqual(_folder_snapshot(self.cache), cache_before)
+        self.assertEqual(_folder_snapshot(self.install), install_before)
+
+    def test_a_drop_loadout_is_a_listed_record_of_the_missions_own_archives(self) -> None:
+        project = self._sample_project()
+        project.assets = []
+        project.drop_config = {"player_mech": "mech_madcat", "armor_tons": 9.5}
+        record = ["version", [1], "mech", ["madcat"], "configuration", [["engine", ["rating", [300]]]]]
+        listed = {"name": "aiv.zrd", "flags": 7, "info": {"Valid": {"comment": "c", "datetime": "d"}}}
+        manifests = {}
+
+        def unpack(source, folder, *, mech3ax_dir):
+            self._stub_unpack_reader_zbd(source, folder, mech3ax_dir=mech3ax_dir)
+            (folder / "manifest.json").write_text(json.dumps([listed]), encoding="utf-8")
+            return folder
+
+        def pack(source_dir, output_zbd, *, mech3ax_dir):
+            manifest = json.loads((Path(source_dir) / "manifest.json").read_text(encoding="utf-8"))
+            manifests[Path(output_zbd).name] = [entry["name"] for entry in manifest]
+            return self._stub_pack_reader_zbd(source_dir, output_zbd, mech3ax_dir=mech3ax_dir)
+
+        # The loadout's own rules have their tests; here only its way into the pack counts.
+        with (
+            mock.patch.object(formats, "unpack_reader_zbd", side_effect=unpack),
+            mock.patch.object(formats, "pack_reader_zbd", side_effect=pack),
+            mock.patch.object(map_world.map_loadout, "compile_loadout", return_value=record),
+        ):
+            self._prepare("c1")
+            map_pack.build_mw3pack(
+                project,
+                self.output_dir / "loadout.mw3pack",
+                game_root=self.install,
+                mech3ax_dir=self.tools,
+                cache_dir=self.cache,
+            )
+        # The world's own reader has no loadout, so no other mission can pick it up.
+        self.assertEqual(
+            manifests,
+            {
+                "readerm1.zbd": ["aiv.zrd", "player_loadout.zrd"],
+                "readeria1.zbd": ["aiv.zrd", "player_loadout.zrd"],
+            },
+        )
+        for archive in manifests:
+            packed = self.packed_reader_payloads[archive]["player_loadout.zrd.json"]
+            self.assertEqual(packed, [record])
+
+    # Ours (#1020): the map's briefing text is a listed record of the world's own reader.
+    def test_a_map_briefing_is_a_listed_record_of_the_worlds_own_reader(self) -> None:
+        project = self._sample_project()
+        project.assets = []
+        project.objectives = {
+            "primary": [],
+            "secondary": [],
+            "briefing_text": "Hold the ridge.\nWait for the evac.",
+        }
+        listed = {
+            "name": "aiv.zrd", "flags": 7, "info": {"Valid": {"comment": "c", "datetime": "d"}},
+        }
+        manifests = {}
+
+        def unpack(source, folder, *, mech3ax_dir):
+            self._stub_unpack_reader_zbd(source, folder, mech3ax_dir=mech3ax_dir)
+            (folder / "manifest.json").write_text(json.dumps([listed]), encoding="utf-8")
+            if source.resolve() == (self.install / "zbd/reader.zbd").resolve():
+                (folder / "briefing.zrd.json").write_text(
+                    json.dumps(make_briefing_document()), encoding="utf-8"
+                )
+            return folder
+
+        def pack(source_dir, output_zbd, *, mech3ax_dir):
+            manifest = json.loads((Path(source_dir) / "manifest.json").read_text(encoding="utf-8"))
+            manifests[Path(output_zbd).name] = [entry["name"] for entry in manifest]
+            return self._stub_pack_reader_zbd(source_dir, output_zbd, mech3ax_dir=mech3ax_dir)
+
+        # The briefing's own rules have their tests; here only its way into the pack counts.
+        with (
+            mock.patch.object(formats, "unpack_reader_zbd", side_effect=unpack),
+            mock.patch.object(formats, "pack_reader_zbd", side_effect=pack),
+        ):
+            self._prepare("c1")
+            map_pack.build_mw3pack(
+                project,
+                self.output_dir / "briefing.mw3pack",
+                game_root=self.install,
+                mech3ax_dir=self.tools,
+                cache_dir=self.cache,
+            )
+        # Only the world's own reader carries the record, and the manifest lists it;
+        # the mission archives stay untouched copies of the install's files.
+        self.assertEqual(manifests, {"reader.zbd": ["aiv.zrd", "map_briefing.zrd"]})
+        self.assertEqual(set(self.packed_reader_payloads), {"reader.zbd"})
+        document = self.packed_reader_payloads["reader.zbd"]["map_briefing.zrd.json"]
+        self.assertEqual(len(document), 1)  # one record in the document
+        self.assertEqual(document[0][0], map_briefing.SECTION_NAME)
+        section = pairs(document[0][1])
+        self.assertEqual(section["MAP"], ["c1m1"])
+        self.assertEqual(section["BACKGROUND_TEXT"], [
+            ["Hold the ridge.", 40, 40, 2],
+            ["Wait for the evac.", 40, 58, 2],
+        ])
+        self.assertEqual(section["FONTS"][-1], [2, "Arial", 16, [255, 255, 255], 1])
+        self.assertNotIn("SOUND", section)
 
     def test_spawn_and_nav_work_on_c4b_mission_4_without_instant_action(self) -> None:
         self._prepare("c4b")
@@ -832,10 +1068,16 @@ class MapWorldBuilderTests(unittest.TestCase):
             ("base t1", make_bad(lambda p: setattr(p, "base_operation", "t1")), export_err, "base:"),
             ("base flat", make_bad(lambda p: setattr(p, "base_operation", "flat")), export_err, "base:"),
             (
-                "non-empty drop_config",
-                make_bad(lambda p: setattr(p, "drop_config", {"player_mech": "mech_thor"})),
+                "weapon on a part that takes none",
+                make_bad(
+                    lambda p: setattr(
+                        p,
+                        "drop_config",
+                        {"player_mech": "mech_thor", "weapons": {"left_leg": "MGUN"}},
+                    )
+                ),
                 export_err,
-                "Drop loadouts can't be exported yet",
+                "drop_config.weapons: 'left_leg'",
             ),
             (
                 "non-object drop_config",

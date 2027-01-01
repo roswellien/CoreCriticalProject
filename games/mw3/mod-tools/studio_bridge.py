@@ -22,7 +22,11 @@ Commands:
 - `map-prepare`: prepare immutable map caches for one base operation.
 - `map-extract-assets`: extract preview terrain, objects and textures into a map cache generation.
 - `map-check-project`: list what stops a map project's export, without reading the game.
+- `map-check-terrain`: try a map project's height changes on prepared ground.
+- `map-describe-lighting`: list the lighting fields, limits and presets, without reading the game.
 - `map-build-pack`: export a map project as an archive in an existing folder.
+- `map-loadout-options`: list the weapons and mechs a map's drop loadout may use.
+- `map-check-loadout`: check one drop_config document against the prepared cache.
 
 Area handlers live in fixed sibling modules (such as `studio_bridge_mech.py`) loaded
 by exact local path. Inputs stay read-only; Blender runs offline with scene
@@ -271,6 +275,18 @@ def build_parser() -> _BridgeParser:
     )
     map_check_parser.add_argument("--project", type=Path, required=True)
 
+    map_terrain_parser = subparsers.add_parser(
+        "map-check-terrain", help="try a map project's height changes on prepared ground"
+    )
+    map_terrain_parser.add_argument("--project", type=Path, required=True)
+    map_terrain_parser.add_argument("--output", type=Path, required=True)
+    map_terrain_parser.add_argument("--cache-dir", type=Path, required=True)
+
+    map_lighting_parser = subparsers.add_parser(
+        "map-describe-lighting", help="list the lighting fields, their limits and presets"
+    )
+    map_lighting_parser.add_argument("--base", required=True)
+
     map_build_parser = subparsers.add_parser(
         "map-build-pack", help="export a map project as an archive in an existing folder"
     )
@@ -281,6 +297,21 @@ def build_parser() -> _BridgeParser:
     map_build_parser.add_argument("--cache-dir", type=Path, required=True)
     map_build_parser.add_argument("--replace", action="store_true")
     map_build_parser.add_argument("--skip-unsupported", action="store_true")
+
+    map_loadout_parser = subparsers.add_parser(
+        "map-loadout-options",
+        help="list the weapons and mechs a map's drop loadout may use, from the cache",
+    )
+    map_loadout_parser.add_argument("--game-root", type=Path, required=True)
+    map_loadout_parser.add_argument("--mech3ax-dir", type=Path, required=True)
+    map_loadout_parser.add_argument("--cache-dir", type=Path, required=True)
+
+    map_check_loadout_parser = subparsers.add_parser(
+        "map-check-loadout",
+        help="check one drop_config document against the prepared global reader cache",
+    )
+    map_check_loadout_parser.add_argument("--drop-config", type=Path, required=True)
+    map_check_loadout_parser.add_argument("--cache-dir", type=Path, required=True)
     return parser
 
 
@@ -349,6 +380,14 @@ def main(arguments: list[str] | None = None) -> int:
         elif args.command == "map-check-project":
             map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
             payload = map_area.map_check_project(args.project)
+        elif args.command == "map-check-terrain":
+            map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
+            payload = map_area.map_check_terrain(
+                args.project, args.output, cache_dir=args.cache_dir
+            )
+        elif args.command == "map-describe-lighting":
+            map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
+            payload = map_area.map_describe_lighting(args.base)
         elif args.command == "map-build-pack":
             map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
             payload = map_area.map_build_pack(
@@ -359,6 +398,18 @@ def main(arguments: list[str] | None = None) -> int:
                 cache_dir=args.cache_dir,
                 replace=args.replace,
                 skip_unsupported=args.skip_unsupported,
+            )
+        elif args.command == "map-loadout-options":
+            map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
+            payload = map_area.map_loadout_options(
+                game_root=args.game_root,
+                mech3ax_dir=args.mech3ax_dir,
+                cache_dir=args.cache_dir,
+            )
+        elif args.command == "map-check-loadout":
+            map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
+            payload = map_area.map_check_loadout(
+                args.drop_config, cache_dir=args.cache_dir
             )
         else:
             raise _BridgeArgumentError(f"unknown command: {args.command}")

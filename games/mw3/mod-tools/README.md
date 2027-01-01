@@ -494,14 +494,25 @@ The **Map** section edits map projects, the same `project.json` that the browser
 6. **Install and play** installs the pack and starts the game on your map. Studio then follows the
    game's log, and says that the map is running only when the log shows that it has loaded.
 
+Three more tabs change the map itself:
+
+- **Ground** raises, lowers, smooths, flattens and roughens the ground with a brush. Objects that
+  stand on the ground move with it. After each stroke Studio checks the ground as the export would.
+  Points that can't be exported are marked, and **Put these points back** removes them.
+- **Light** sets the sun, sky, haze, fog and weather. A map without its own light keeps that of its
+  base map. The map view shows the sun, its colour and the sky, but not fog, haze or rain.
+- **Mission** lists the goals, the briefing text and the triggers. A goal's target is every enemy,
+  a trigger or one object: select the object on the map and choose **Use selected**.
+
 | Key | What it does |
 |---|---|
 | T, O, I | Top, 3D and isometric view |
 | Tab | Switches between top and 3D while the map has the focus |
 | F | Shows the selected objects |
 | M | Shows or hides the mission map picture |
+| [, ] | Makes the ground brush smaller or larger |
 | Ctrl+D, Delete | Copies or deletes the selected objects |
-| Esc | Stops placing, or clears the selection |
+| Esc | Stops placing or a brush stroke, or clears the selection |
 | Ctrl+Z, Ctrl+Y | Undo and redo |
 
 What the game uses is listed in one file,

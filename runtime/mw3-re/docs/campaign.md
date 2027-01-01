@@ -59,7 +59,11 @@ Built (item 2 corrected the map): the briefing's own section of
 briefing.zrd (`brief_c11` from "brief_%s%d"; multiplayer's `briefing` of
 mpinfo.zrd when the game's vt+0x4c, +0x94, is over 2), else `default`, is the
 dialog (images, fonts, TRANSPORT_PROGRESS, CURSOR); the buttons always come
-from BRIEFINGDIALOG. Besides the buttons: a debug text box of the load's
+from BRIEFINGDIALOG. Ours: on an added world (index 9 up) that has the record,
+the one `map_briefing` section of the world's own `map_briefing.zrd` (in its
+reader.zbd) is the section instead — never a stock world, never multiplayer,
+and never a campaign line naming its own briefing block; see modding.md's map
+packs. Besides the buttons: a debug text box of the load's
 lines (+0x113bc at (300, 12), `debug_font`, shown only with the app's
 +0x1ba; 0x00405120 writes it), the version line "<message 7> <version>" at
 the bottom right, REALLOC_OK (7) and REALLOC_LIST (the mech lab's store

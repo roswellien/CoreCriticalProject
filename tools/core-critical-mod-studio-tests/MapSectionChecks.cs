@@ -365,16 +365,35 @@ internal static class MapSectionChecks
             asked.Add(baseOperation);
             return Task.FromResult(data with { Base = baseOperation });
         };
+        int foldersAsked = 0;
+        section.FindMapFolders = () =>
+        {
+            foldersAsked++;
+            throw new InvalidDataException("No game folder.");
+        };
         ViewerChecks.Resize(section, new Size(1000, 600));
         var folder = CreateMapFolder(root, "view", CleanMapJson);
         await section.UseProjectAsync(MapProject.Open(folder));
-        Require(asked.Count == 0, "A hidden map section read the game's files.");
+        Require(asked.Count == 0 && foldersAsked == 0,
+            "A hidden map section read the game's files.");
 
         section.LoadBaseInView();
         Require(asked.SequenceEqual(["c1"]) && section.MapView.Data is not null,
             "The ground of the project's base isn't shown.");
+        // The mechs for the loadout come with the ground, and a failure is tried again.
+        var loadoutPanel = section.MissionPanel.Loadout;
+        await MapLoadoutChecks.WaitAsync(
+            () => loadoutPanel.MissingNote.Text.Contains("No game folder."));
+        Require(!loadoutPanel.MechFields.IsEnabled
+            && loadoutPanel.MissingNote.Text.Contains("No game folder."),
+            "The Mission tab doesn't say why there are no mechs to choose.");
+        section.FindMapFolders = () => new MapToolFolders("game", "mech3ax", "cache");
+        section.LoadLoadoutChoices = (_, _) => Task.FromResult(MapLoadoutChecks.Choices());
         section.Project!.SetBaseOperation("c2");
         section.LoadBaseInView();
+        await MapLoadoutChecks.WaitAsync(() => loadoutPanel.MechFields.IsEnabled);
+        Require(loadoutPanel.MechFields.IsEnabled && loadoutPanel.MissingNote.Text.Length == 0,
+            "The mechs of the game didn't reach the Mission tab.");
         Require(asked.SequenceEqual(["c1", "c2"]), "Another base didn't bring its own ground.");
         section.Project.Title = "Same ground";
         section.Project.History.Undo();
@@ -418,6 +437,7 @@ internal static class MapSectionChecks
         var section = new MapSection();
         var data = MapViewChecks.SlopeData(Path.Combine(root, "edit-data"));
         section.MapView.LoadGround = (_, _, _) => Task.FromResult(data);
+        section.FindMapFolders = () => throw new InvalidDataException("No game folder.");
         var folder = CreateMapFolder(root, "edit", CleanMapJson);
         await section.UseProjectAsync(MapProject.Open(folder));
         section.LoadBaseInView();
@@ -887,12 +907,18 @@ internal static class MapSectionChecks
                 () => throw new InvalidOperationException(), (_, _, _) => Task.CompletedTask);
             var running = section.ExportPanel.CheckAsync();
             Require(section.IsBusy, "A check doesn't lock the map.");
+            Require(section.Status.Text.StartsWith("Checking"), "The status line is behind.");
             section.HandleShortcut(Key.Z, ModifierKeys.Control);
             Require(section.Project.Title == "Changed", "Ctrl+Z changed a map that is exported.");
             answer.SetException(new InvalidDataException("Stopped."));
             await running;
+            Require(section.Status.Text == "Stopped.", "The status line hides a failed check.");
             section.HandleShortcut(Key.Z, ModifierKeys.Control);
             Require(section.Project.Title != "Changed", "Undo stays locked after an export.");
+            Require(section.Status.Text.StartsWith("Undone: "), "The status line hides an undo.");
+            section.Project.Title = "Again";
+            Require(section.Status.Text.StartsWith("Last change: "),
+                "The status line still says what came before the last change.");
             // A tab that was never shown has no visual tree, so its list would have no parent.
             section.ExportPanel.Measure(new Size(400, 600));
             section.ExportPanel.Arrange(new Rect(0, 0, 400, 600));
@@ -915,6 +941,10 @@ internal static class MapSectionChecks
         var placement = support.Field("objects.placement");
         Require(placement is { WorksInGame: true }, "objects.placement must work in game.");
         // Other rows change as more of a map reaches the game, so they aren't fixed here.
+        var unnamed = support.Fields.Keys.Where(field => MapSupport.NameOf(field) == field).ToList();
+        // For these the key is already a plain word.
+        Require(unnamed.All(field => field is "triggers" or "briefing" or "music"),
+            "These rows have no name: " + string.Join(", ", unnamed));
         foreach (var type in new[]
             { "bunker", "repair_station", "turret_srm", "city_building", "factory" })
         {

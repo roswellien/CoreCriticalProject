@@ -88,8 +88,8 @@ public static class MapObjectFields
             new("betty_alarm", "Betty: perimeter alert"),
             new("radio_clan_incoming", "Clan radio: targets sighted"),
             new("hq_roger", "Headquarters: orders received"),
-            new("dropship_inbound", "Dropship: on its way"),
-            new("custom_file", "Your own sound file")
+            // "custom_file" isn't offered, because no field holds the file and an export refuses it.
+            new("dropship_inbound", "Dropship: on its way")
         ])
     ];
 

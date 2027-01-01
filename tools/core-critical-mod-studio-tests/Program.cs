@@ -46,6 +46,10 @@ try
         () => wpf.RunAsync("Ground after leaving",
             application => MapDrawingChecks.RunLeavingAsync(application, Folder("map-draw-leave")),
             TimeSpan.FromSeconds(60)));
+    await CheckAsync("the map ground is drawn after a brush stroke",
+        () => wpf.RunAsync("Ground after a stroke",
+            application => MapDrawingChecks.RunStrokeAsync(application, Folder("map-draw-stroke")),
+            TimeSpan.FromSeconds(60)));
     Check("prepared map data", () => MapViewChecks.RunData(Folder("map-data")));
     Check("map ground, camera and picking", () =>
     {
@@ -57,6 +61,39 @@ try
     Check("map palette matches the browser and the builder", () => MapEditorChecks.RunCatalog());
     Check("placing, moving, copying and deleting map objects",
         () => MapEditorChecks.RunEditing(Folder("map-editing")));
+    Check("terrain brushes", SculptChecks.RunBrushes);
+    Check("terrain heights in a project", SculptChecks.RunSaving);
+    Check("a stroke is one undo step and takes its objects along",
+        () => SculptChecks.RunEditing(Folder("terrain-editing")));
+    Check("mission goals", () => MapMissionChecks.RunGoals(Folder("map-goals")));
+    Check("triggers are labelled by their action", MapMissionChecks.RunTriggerLabels);
+    Check("the briefing's limits", () => MapMissionChecks.RunBriefingLimits());
+    await CheckAsync("the mission tab",
+        () => wpf.RunAsync("Mission tab",
+            application => MapMissionChecks.RunPanelAsync(application, Folder("map-ui-mission")),
+            TimeSpan.FromSeconds(30)));
+    Check("the player's mech loadout", () => MapLoadoutChecks.RunDocument(Folder("map-loadout")));
+    await CheckAsync("map loadout bridge replies",
+        () => MapLoadoutChecks.RunBridgeAsync(Folder("map-loadout-bridge")));
+    await CheckAsync("the player's mech panel",
+        () => wpf.RunAsync("Loadout panel",
+            application => MapLoadoutChecks.RunPanelAsync(application, Folder("map-ui-loadout")),
+            TimeSpan.FromSeconds(30)));
+    Check("a map's own lighting", () => MapLightingChecks.RunDocument(Folder("map-lighting")));
+    Check("the sun stands where the game has it", MapLightingChecks.RunDirection);
+    Check("every lighting field has a name", () => MapLightingChecks.RunNames());
+    await CheckAsync("the light tab",
+        () => wpf.RunAsync("Light tab",
+            application => MapLightingChecks.RunPanelAsync(application, Folder("map-ui-light")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("lighting follows the base",
+        () => wpf.RunAsync("Lighting of a base",
+            application => MapLightingChecks.RunBaseChangeAsync(application, Folder("map-ui-base")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("the ground tab checks each stroke",
+        () => wpf.RunAsync("Ground tab",
+            application => SculptChecks.RunPanelAsync(application, Folder("terrain-ui")),
+            TimeSpan.FromSeconds(30)));
     await CheckAsync("map packs are built, checked and forgotten after an edit",
         () => MapExportChecks.RunExportAsync(Folder("map-export")));
     Check("only the installed map's own mission starts", MapExportChecks.RunChooseMission);

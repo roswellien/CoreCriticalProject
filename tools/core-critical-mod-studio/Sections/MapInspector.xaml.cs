@@ -15,6 +15,7 @@ namespace CoreCriticalModStudio.Sections;
 public partial class MapInspector : UserControl
 {
     private readonly List<Row> rows = [];
+    private readonly List<(TextBlock Note, List<MapObjectField> Group)> notes = [];
     private MapEditor? editor;
     private MapSupport? support;
     private bool isRefreshing;
@@ -65,6 +66,7 @@ public partial class MapInspector : UserControl
     private void Rebuild()
     {
         rows.Clear();
+        notes.Clear();
         Fields.Children.Clear();
         var selected = editor?.Selection ?? [];
         GroundButton.Visibility = selected.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -87,27 +89,28 @@ public partial class MapInspector : UserControl
             {
                 Text = group.Key, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 4, 0, 4)
             });
-            if (FindUnusedNote(group, types) is { } note)
+            var note = new TextBlock
             {
-                Fields.Children.Add(new TextBlock
-                {
-                    Text = note, TextWrapping = TextWrapping.Wrap, FontSize = 11,
-                    Foreground = (Brush)FindResource("BrushMuted"),
-                    Margin = new Thickness(0, 0, 0, 4)
-                });
-            }
+                TextWrapping = TextWrapping.Wrap, FontSize = 11,
+                Foreground = (Brush)FindResource("BrushMuted"), Margin = new Thickness(0, 0, 0, 4)
+            };
+            Fields.Children.Add(note);
+            notes.Add((note, group.ToList()));
             foreach (var field in group) AddRow(field);
         }
         RefreshValues();
     }
 
     // One note for the group, because its fields start to work in the game together.
-    private string? FindUnusedNote(IEnumerable<MapObjectField> group, List<string> types)
+    private string? FindUnusedNote(IEnumerable<MapObjectField> group)
     {
         if (support is null) return null;
-        bool isUsed = group.All(field => types.All(type =>
-            support.Fields.TryGetValue(MapObjectFields.SupportRow(field, type), out var state)
-            && state.WorksInGame));
+        bool isUsed = editor!.Selection.All(item => item.IsTrigger
+            // What a trigger does decides whether the game can use it, and with it its place.
+            ? MapObjectCatalog.TriggerWorks(support, item.TriggerAction)
+            : group.All(field => support.Fields.TryGetValue(
+                MapObjectFields.SupportRow(field, item.AssetType), out var state)
+                && state.WorksInGame));
         return isUsed ? null : support.States.GetValueOrDefault("saved");
     }
 
@@ -237,6 +240,11 @@ public partial class MapInspector : UserControl
     {
         if (editor is null || editor.Selection.Count == 0) return;
         isRefreshing = true;
+        foreach (var (note, group) in notes)
+        {
+            note.Text = FindUnusedNote(group) ?? "";
+            note.Visibility = note.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
         foreach (var row in rows.Where(row => !row.IsEdited))
         {
             var values = editor.Selection

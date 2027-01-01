@@ -79,7 +79,9 @@ public static class MapObjectCatalog
     /// <summary>A known type, or one made up from the ID for a type only the project knows.</summary>
     public static MapObjectType Find(string id) =>
         All.FirstOrDefault(type => type.Id == id)
-        ?? new MapObjectType(id, id.Replace('_', ' '), Props, "neutral");
+        ?? (id.StartsWith("trig_", StringComparison.Ordinal)
+            ? new MapObjectType(id, "Trigger (type not known)", Triggers, "neutral")
+            : new MapObjectType(id, $"{id.Replace('_', ' ')} (not known)", Props, "neutral"));
 
     /// <summary>
     /// What keeps one more object of a type out of the game, or null when it works there. Every
@@ -87,14 +89,15 @@ public static class MapObjectCatalog
     /// </summary>
     /// <param name="alreadyPlaced">Objects of this type before this one.</param>
     /// <param name="allPlaced">Objects of every type before this one.</param>
+    /// <param name="triggerAction">What a placed trigger does. Null for one not placed yet.</param>
     public static string? WhyNotInGame(
         string type, string baseOperation, MapSupport support, int alreadyPlaced,
-        int allPlaced = 0)
+        int allPlaced = 0, string? triggerAction = null)
     {
         ArgumentNullException.ThrowIfNull(support);
         string saved = support.States.GetValueOrDefault("saved", "Saved, not used in game yet.");
         if (type.StartsWith("trig_", StringComparison.Ordinal))
-            return Works(support, "triggers") ? null : saved;
+            return TriggerWorks(support, triggerAction) ? null : saved;
         if (type is "spawn" or "nav") return Works(support, type) ? null : saved;
         if (!support.ObjectsByBase.TryGetValue(baseOperation, out var counts)
             || !counts.TryGetValue(type, out var limit))
@@ -107,6 +110,15 @@ public static class MapObjectCatalog
 
     /// <summary>Whether an object counts towards the most objects that one map can have.</summary>
     public static bool Counts(MapObject item) => !item.IsSpawn && !item.IsNav && !item.IsTrigger;
+
+    /// <summary>
+    /// The support table has a row for each action that works. Any of them is enough for a trigger
+    /// that isn't placed yet, because its action can still be chosen.
+    /// </summary>
+    public static bool TriggerWorks(MapSupport support, string? action) =>
+        action is not null ? Works(support, "triggers." + action)
+            : support.Fields.Any(field => field.Value.WorksInGame
+                && field.Key.StartsWith("triggers.", StringComparison.Ordinal));
 
     private static bool Works(MapSupport support, string field) =>
         support.Fields.TryGetValue(field, out var state) && state.WorksInGame;

@@ -845,6 +845,7 @@ uint32_t GameEngine::message_box1(int32_t a, int32_t caption, int32_t text, cons
 // ---- the briefing (mech3/briefing, campaign.md section 7, item 5) ----
 
 bool launch_player();  // 0x00491150 (mech3/mission_launch.h, whose mech headers clash with pilot.h)
+void set_launch_keep_pilot(bool keep_pilot);  // ours (#1346), same header
 
 namespace {
 BriefingScreen* briefing_of(const GameEngine& e, Handle s) { return dynamic_cast<BriefingScreen*>(e.screen_of(s)); }
@@ -1124,6 +1125,7 @@ bool GameEngine::missions_loaded() { return missions().finished(); }
 bool GameEngine::mission_launch() {
   if (mission_renderer_refused_) return false;
   zrndr::set_menu_background_source(nullptr);
+  set_launch_keep_pilot(launch_.keep_pilot);  // ours (#1346): a single mission runs on the stand-in pilot
   const bool ok = launch_player();
   if (ok) mission_salvage().clear();
   // Ours (salvage_chance.h): a campaign mission's odds, when a mounted mod sets them.

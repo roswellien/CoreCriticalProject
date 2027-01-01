@@ -19,8 +19,17 @@ from typing import Any
 
 import pack_builder
 
-from . import formats, map_cache, map_records, map_scenery
+from . import (
+    formats,
+    map_briefing,
+    map_cache,
+    map_loadout,
+    map_objectives,
+    map_records,
+    map_scenery,
+)
 from .exporter import compute_sha256
+from .environment import EnvironmentConfig, encode_mw34env1, validate_environment
 
 PACK_ID_PATTERN = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,31}\Z")
 VERSION_PATTERN = re.compile(
@@ -206,14 +215,24 @@ def _validate_project_inputs(
             f"base: Unsupported base operation {base!r}; expected one of {allowed}."
         )
 
+    # Ours (#1019): fail before cache reads or staging, even for fields only saved in the file.
+    lighting = getattr(project, "lighting", None)
+    if lighting is not None:
+        if not isinstance(lighting, EnvironmentConfig):
+            raise MapExportError("lighting: Expected an environment object or null.")
+        try:
+            validate_environment(lighting)
+        except ValueError as error:
+            # The message names its field as lighting.<name>; this prefix already says lighting.
+            message = str(error).removeprefix("lighting.")
+            raise MapExportError(f"lighting: {message}.") from error
+
     drop_config = getattr(project, "drop_config", None)
     if drop_config is not None:
         if not isinstance(drop_config, dict):
-            raise MapExportError(
-                "drop_config: drop_config must be absent, null, or an empty object."
-            )
-        if drop_config:
-            raise MapExportError("drop_config: Drop loadouts can't be exported yet. Use an empty drop_config.")
+            raise MapExportError("drop_config: drop_config must be absent, null, or an object.")
+        for problem in map_loadout.shape_problems(drop_config):
+            raise MapExportError(problem)
 
     assets = getattr(project, "assets", None)
     if not isinstance(assets, list):
@@ -246,6 +265,11 @@ def _validate_project_inputs(
     bad_points = point_problems(assets)
     if bad_points:
         raise MapExportError(f"object: {bad_points[0][1]}")
+
+    # Ours (#1020): use the same refusals as the game-free project checker.
+    objective_problems = map_objectives.check_objectives(project)
+    if objective_problems:
+        raise MapExportError("objectives: " + " ".join(objective_problems))
 
     terrain = getattr(project, "terrain", None)
     if terrain is None:
@@ -526,6 +550,22 @@ def _load_reader_document(generation: Path, filename: str, context: str) -> Any:
         raise MapExportError(f"{context}: Could not read cached {filename}: {error}.") from error
 
 
+def _list_added_records(manifest_path: Path, names: list[str], archive: str) -> None:
+    """Give each new record an entry in the archive's manifest: a record the manifest
+    does not list is not packed."""
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for name in names:
+            map_records.add_manifest_entry(manifest, name)
+    except (OSError, ValueError, map_records.RecordError) as error:
+        raise MapExportError(
+            f"reader: The cached manifest of {archive}.zbd can't be used: {error}."
+        ) from error
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
+
+
 def build_mw3pack(
     project: Any,
     out_path: Path,
@@ -625,9 +665,10 @@ def build_mw3pack(
                 f"{_format_terrain_list(terrain_result.unmatched)}."
             )
 
-        # A start and nav points stand on the edited ground. Where the map has several
-        # surfaces above each other, they take the one nearest to their own height.
+        # The start and nav points stand on the edited ground. One Ground serves the whole
+        # map, built after the edits above.
         water = map_scenery.water_material_indexes(materials)
+        ground = map_scenery.Ground(nodes, models, water)
         start_position: list[float] | None = None
         start_yaw = 0.0
         nav_points: list[map_records.NavPoint] = []
@@ -639,7 +680,13 @@ def build_mw3pack(
                 for value in (asset.x, asset.y, asset.z, asset.yaw_deg)
             )
             label = map_scenery._asset_label(asset)
-            height = map_scenery.ground_height(nodes, models, x, z, y, label, water)
+            # The game lifts a mech it places onto a surface just above; a nav point stays.
+            step = (
+                map_scenery.MECH_GROUND_STEP
+                if asset.asset_type == "spawn"
+                else map_scenery.KEEP_SURFACE
+            )
+            height = ground.place(x, z, y, label, step)
             position = [x, height, z]
             if asset.asset_type == "spawn":
                 start_position, start_yaw = position, yaw
@@ -647,6 +694,11 @@ def build_mw3pack(
                 nav_points.append(map_records.NavPoint(asset.name.strip(), position))
 
         def load_record(archive: str, name: str) -> Any:
+            # Ours (#1020): landmines are optional; a new field still needs a weapon.
+            if name == "landmines.zrd":
+                path = generations[f"{base}_{archive}"] / f"{name}.json"
+                if not path.exists():
+                    return [["weapon", ["LANDMINE"], "radius", [20.0]]]
             return _load_reader_document(generations[f"{base}_{archive}"], f"{name}.json", archive)
 
         try:
@@ -658,8 +710,77 @@ def build_mw3pack(
                 yaw=start_yaw,
                 points=nav_points,
             )
+            # Ours (#1020): goals and triggers share the copied start/nav documents.
+            reader_edits = map_objectives.plan_edits(
+                project,
+                load_record,
+                mission_number=definition.mission_number,
+                has_instant_action=definition.has_instant_action,
+                objects=records,
+                edits=reader_edits,
+                reserved_names=reserved_names,
+                ground=lambda point, label: ground.place(
+                    point[0], point[2], point[1], label, map_scenery.KEEP_SURFACE
+                ),
+            )
         except map_records.RecordError as error:
             raise MapExportError(f"records: {error}.") from error
+
+        # Ours (#1019): keep presence distinct from the default preset's numeric values.
+        lighting_bytes = None
+        if project.lighting is not None:
+            cameras = [
+                node.get("data", {}).get("Camera", {})
+                for node in nodes if node.get("name") == "camera1"
+            ]
+            world_far = cameras[0].get("clip_far") if len(cameras) == 1 else None
+            try:
+                world_document = load_record("reader", "world.zrd")
+                map_records.write_map_lighting(world_document, project.lighting, world_far)
+                reader_edits.setdefault("reader", {})["world.zrd"] = world_document
+                # The entry's label is not a lookup key: its folder owns this one profile.
+                lighting_bytes = encode_mw34env1("map", project.lighting)
+            except (map_records.RecordError, ValueError) as error:
+                raise MapExportError(f"lighting: {error}.") from error
+
+        # Ours (#1346): the map's own drop loadout, as a new player_loadout.zrd record
+        # in the mission's and Instant Action's own reader archives (never the base
+        # reader, and never a dfn: the pilot's own mech stays theirs). A key that is
+        # absent keeps the stock value; a refusal stops the export.
+        mission_archives = [f"readerm{definition.mission_number}"]
+        if definition.has_instant_action:
+            mission_archives.append("readeria1")
+        drop_config = getattr(project, "drop_config", None) or {}
+        try:
+            loadout_record = map_loadout.compile_loadout(
+                drop_config, generations["global_reader"]
+            )
+        except map_loadout.LoadoutError as error:
+            raise MapExportError(str(error)) from error
+        if loadout_record is not None:
+            for archive in mission_archives:
+                reader_edits.setdefault(archive, {})[map_loadout.RECORD_NAME] = [loadout_record]
+
+        # Ours (#1020): the map's own briefing text, as a new map_briefing.zrd record in
+        # the world's own reader archive (the briefing screen is built from that archive,
+        # never from a mission archive's). Empty text writes no record, and the cached
+        # briefing.zrd is read only when there is text to write (validation already ran).
+        objectives = getattr(project, "objectives", None)
+        briefing_text = objectives.get("briefing_text") if isinstance(objectives, dict) else None
+        if isinstance(briefing_text, str) and briefing_text.strip():
+            try:
+                briefing_record = map_briefing.compile_briefing(
+                    briefing_text,
+                    _load_reader_document(
+                        generations["global_reader"], "briefing.zrd.json", "global reader"
+                    ),
+                    base=base,
+                    mission_number=definition.mission_number,
+                    has_instant_action=definition.has_instant_action,
+                )
+            except map_briefing.BriefingError as error:
+                raise MapExportError(str(error)) from error
+            reader_edits.setdefault("reader", {})[map_briefing.RECORD_NAME] = [briefing_record]
 
         # (5) Lock the output folder, taking the lock only once when it is the cache folder.
         same_lock_folder = cache_root.resolve() == output_folder.resolve()
@@ -692,6 +813,8 @@ def build_mw3pack(
                 mod_root = pack_source / "mod"
                 world_dir = mod_root / "zbd" / pack_id
                 world_dir.mkdir(parents=True)
+                if lighting_bytes is not None:
+                    (world_dir / "mission-lighting.bin").write_bytes(lighting_bytes)
 
                 # Copy the cached GameZ generation before editing and repacking so the
                 # immutable cache folder is never written to.
@@ -728,10 +851,15 @@ def build_mw3pack(
                         continue
                     edited_reader = temp_root / "edited-readers" / archive
                     shutil.copytree(generations[f"{base}_{archive}"], edited_reader)
+                    added = [
+                        name for name in edits if not (edited_reader / f"{name}.json").is_file()
+                    ]
                     for name, document in edits.items():
                         (edited_reader / f"{name}.json").write_text(
                             json.dumps(document, allow_nan=False), encoding="utf-8"
                         )
+                    if added:
+                        _list_added_records(edited_reader / "manifest.json", added, archive)
                     try:
                         formats.pack_reader_zbd(
                             edited_reader, destination, mech3ax_dir=mech3ax_dir

@@ -15,7 +15,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
-from . import map_cache, map_scenery, map_world
+from . import map_cache, map_objectives, map_scenery, map_world
 from .environment import EnvironmentConfig
 from .exporter import compute_sha256
 from .map_pack import MapAsset, MapPackProject
@@ -35,6 +35,9 @@ COMBAT_DEFAULTS = {
     "ai_retreat_health": 15,
 }
 
+# What an editor calls an action that the game may not do yet.
+TRIGGER_ACTION_TITLES = {"spawn_ambush": "starting an ambush"}
+
 # The lighting fields behind each "lighting." row of the support table. Mod Studio groups its
 # Atmosphere editor the same way.
 LIGHTING_GROUPS = {
@@ -47,10 +50,6 @@ LIGHTING_GROUPS = {
         "ambient_color",
         "ambient_strength",
         "night_world_gain",
-        "shadows",
-        "shadow_range",
-        "shadow_bias",
-        "shadow_darkness",
     ),
     "sky": (
         "sky_tint",
@@ -62,10 +61,16 @@ LIGHTING_GROUPS = {
         "horizon_low",
         "horizon_high",
     ),
-    "haze": ("haze_color", "haze_scale"),
+    "haze": ("haze_color",),
     "fog": ("fog_distance",),
     "rain": ("rain_intensity",),
     "weather": (
+        # Ours (#1019): these profile fields have no renderer consumer.
+        "shadows",
+        "shadow_range",
+        "shadow_bias",
+        "shadow_darkness",
+        "haze_scale",
         "wet_reflection",
         "has_lightning",
         "valley_fog_altitude",
@@ -178,6 +183,8 @@ def read_project_document(project_folder: Path) -> dict[str, Any]:
         ("lighting", dict, "an object"),
         ("objectives", dict, "an object"),
     ):
+        if name == "lighting" and document.get(name) is None:
+            continue  # Ours (#1019): null keeps the base's own lighting.
         if name in document and not isinstance(document[name], expected):
             raise ValueError(f"project: {name} must be {described}.")
     drop_config = document.get("drop_config")
@@ -207,7 +214,8 @@ def _load_project(document: dict[str, Any]) -> MapPackProject:
     try:
         return MapPackProject.from_dict(document)
     except (TypeError, ValueError, AttributeError, OverflowError) as error:
-        raise ValueError(f"project: project.json has a value of the wrong type: {error}") from error
+        message = f"project: project.json has a value that can't be used: {error}"
+        raise ValueError(message) from error
 
 
 def _problem(
@@ -266,7 +274,14 @@ def _split_objects(
         label = map_scenery._asset_label(asset)
         code = message = None
         if kind.startswith("trig_"):
-            pass  # The builder leaves triggers out by design; not_in_game names them.
+            # Ours (#1020): triggers are reader records, not scenery templates. A known action
+            # that the game can't do yet may be left out, like an object that it can't place.
+            action = map_objectives.trigger_action(asset)
+            row = table["fields"].get(f"triggers.{action}")
+            if row is not None and row.get("state") != "game":
+                code = "trigger_action"
+                named = TRIGGER_ACTION_TITLES.get(action, f"the action {action!r}")
+                message = f"{label}: {named} isn't used in game yet."
         elif kind in ("spawn", "nav"):
             if not _reaches_game(table, kind):
                 described = "start position" if kind == "spawn" else "nav point"
@@ -321,7 +336,10 @@ def _not_in_game(
         "triggers": any(item.asset_type.startswith("trig_") for item in project.assets),
         "objectives": bool(objectives.get("primary") or objectives.get("secondary")),
         "briefing": bool(objectives.get("briefing_text")),
+        "music": bool(objectives.get("audio_track")),
         "drop_config.lance": bool(drop_config.get("lancemates")),
+        "drop_config.drop_type": bool(drop_config.get("drop_type")),
+        "drop_config.tonnage": drop_config.get("tonnage") is not None,
         **{
             f"lighting.{group}": any(
                 getattr(lighting, name) != getattr(default_lighting, name) for name in names
@@ -330,6 +348,12 @@ def _not_in_game(
         },
         "textures": True,  # Every map has ground, so this always applies.
     }
+    # Ours (#1020): an unknown action remains saved even when other triggers work.
+    for asset in project.assets:
+        if asset.asset_type.startswith("trig_"):
+            action = map_objectives.trigger_action(asset)
+            if isinstance(action, str) and action:
+                used[f"triggers.{action}"] = True
     return [
         {"field": field, "issue": table["fields"].get(field, {}).get("issue")}
         for field, is_used in used.items()
@@ -342,6 +366,17 @@ def _check(document: dict[str, Any], project: MapPackProject) -> tuple[dict[str,
     table = load_support()
     kept, object_problems = _split_objects(project, table)
     problems = _details_problems(project) + object_problems
+    # Ours (#1020): studio_bridge's map-check-project and the builder share these messages.
+    # A trigger that can only be left out is already listed. A goal that aims at it is a fault.
+    with_usable_triggers = copy.copy(project)
+    with_usable_triggers.assets = [
+        asset for asset in project.assets
+        if not asset.asset_type.startswith("trig_") or any(asset is item for item in kept)
+    ]
+    problems.extend(
+        _problem("objectives", message, field="objectives")
+        for message in map_objectives.check_objectives(with_usable_triggers)
+    )
     if project.drop_config and not _reaches_game(table, "drop_config.player"):
         problems.append(
             _problem(

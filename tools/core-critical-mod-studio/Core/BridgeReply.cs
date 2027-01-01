@@ -35,6 +35,17 @@ internal sealed class BridgeReply(JsonObject reply, string command)
     public int? OptionalWholeNumber(string field) =>
         reply[field] is null ? null : WholeNumber(field);
 
+    /// <summary>A number of any origin, read through JsonNumber like every JSON number.</summary>
+    public double Number(string field) =>
+        JsonNumber.TryRead(reply[field], out var number) ? number : throw Malformed(field);
+
+    /// <summary>An optional number: null is allowed, anything but a number is not.</summary>
+    public double? OptionalNumber(string field)
+    {
+        if (!reply.ContainsKey(field)) throw Malformed(field);
+        return reply[field] is null ? null : Number(field);
+    }
+
     public IReadOnlyList<BridgeReply> Items(string field) =>
         Array(field).Select(item => item is JsonObject entry
             ? new BridgeReply(entry, command) : throw Malformed(field)).ToList();
@@ -45,6 +56,10 @@ internal sealed class BridgeReply(JsonObject reply, string command)
 
     public BridgeReply Object(string field) =>
         reply[field] is JsonObject entry ? new BridgeReply(entry, command) : throw Malformed(field);
+
+    /// <summary>The members of an object field whose names aren't known in advance.</summary>
+    public JsonObject Members(string field) =>
+        reply[field] as JsonObject ?? throw Malformed(field);
 
     /// <summary>An existing file or folder inside <paramref name="root"/>, without links.</summary>
     public string PathInside(string field, string root)

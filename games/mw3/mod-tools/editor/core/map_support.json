@@ -12,20 +12,40 @@
       "note": "A repair station is scenery in a mission. The game repairs there only in multiplayer."
     },
     "objects.combat": { "state": "saved", "issue": 1019 },
-    "objects.objective": { "state": "saved", "issue": 1020 },
+    "objects.objective": { "state": "game", "note": "Placed objects; mission goals only." },
     "spawn": { "state": "game" },
     "nav": { "state": "game" },
-    "triggers": { "state": "saved", "issue": 1020 },
-    "objectives": { "state": "saved", "issue": 1020 },
-    "briefing": { "state": "saved", "issue": 1020 },
-    "drop_config.player": { "state": "saved", "issue": 1346 },
+    "triggers": { "state": "game", "note": "Entry regions and messages; see each action." },
+    "triggers.evac_complete": { "state": "game" },
+    "triggers.sound_alarm": { "state": "game", "note": "Built-in trigger_audio names only." },
+    "triggers.radio_callout": { "state": "game", "note": "Built-in trigger_audio names only." },
+    "triggers.minefield_detonate": { "state": "game", "note": "Armed at load; proximity mines." },
+    "triggers.spawn_ambush": { "state": "saved", "issue": 1020 },
+    "objectives": { "state": "game", "note": "Mission goals; Instant Action keeps wave goals." },
+    "briefing": {
+      "state": "game",
+      "note": "Shown while the map loads. A campaign line with its own briefing shows that one instead."
+    },
+    "music": { "state": "saved", "issue": 1020 },
+    "drop_config.player": { "state": "game" },
     "drop_config.lance": { "state": "saved", "issue": 1346 },
-    "lighting.time_of_day": { "state": "saved", "issue": 1019 },
-    "lighting.sun": { "state": "saved", "issue": 1019 },
-    "lighting.sky": { "state": "saved", "issue": 1019 },
-    "lighting.haze": { "state": "saved", "issue": 1019 },
-    "lighting.fog": { "state": "saved", "issue": 1019 },
-    "lighting.rain": { "state": "saved", "issue": 1019 },
+    "drop_config.drop_type": { "state": "saved", "issue": 1346 },
+    "drop_config.tonnage": { "state": "saved", "issue": 1346 },
+    "lighting.time_of_day": {
+      "state": "game",
+      "note": "Presets and the solver set sun and sky values; an hour label alone changes no light."
+    },
+    "lighting.sun": {
+      "state": "game",
+      "note": "Enhanced lighting; Original lighting reads sun orientation only. Player and arena lighting choices take precedence."
+    },
+    "lighting.sky": { "state": "game", "note": "Enhanced lighting only; interiors suppress sky." },
+    "lighting.haze": { "state": "game" },
+    "lighting.fog": {
+      "state": "game",
+      "note": "Original lighting distance; capped at the world's far range and scaled by draw distance."
+    },
+    "lighting.rain": { "state": "game", "note": "Enhanced lighting with the player's World Rain on; interiors stay dry." },
     "lighting.weather": { "state": "saved", "issue": 1019 },
     "textures": { "state": "game" }
   },

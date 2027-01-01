@@ -291,6 +291,53 @@
                 </Setter>
             </Style>
 
+            <!-- A heading that opens and closes what stands below it. -->
+            <Style x:Key="StudioExpander" TargetType="Expander">
+                <Setter Property="Foreground" Value="{StaticResource BrushInk}" />
+                <Setter Property="Margin" Value="0,0,0,8" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Expander">
+                            <StackPanel>
+                                <ToggleButton Cursor="Hand" FocusVisualStyle="{StaticResource StudioFocusVisual}"
+                                              AutomationProperties.Name="{Binding Header, RelativeSource={RelativeSource TemplatedParent}}"
+                                              IsChecked="{Binding IsExpanded, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                                    <ToggleButton.Template>
+                                        <ControlTemplate TargetType="ToggleButton">
+                                            <Border x:Name="Chrome" Background="{StaticResource BrushGroundLight}" Padding="8,6">
+                                                <DockPanel>
+                                                    <Path x:Name="Arrow" Width="10" Height="10" Margin="0,0,8,0"
+                                                          VerticalAlignment="Center" Data="M 2 0 L 7 5 L 2 10 Z"
+                                                          Fill="{StaticResource BrushAmber}" />
+                                                    <TextBlock Text="{TemplateBinding AutomationProperties.Name}"
+                                                               FontWeight="SemiBold" TextWrapping="Wrap"
+                                                               Foreground="{StaticResource BrushInk}" />
+                                                </DockPanel>
+                                            </Border>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsChecked" Value="True">
+                                                    <Setter TargetName="Arrow" Property="Data" Value="M 0 2 L 5 7 L 10 2 Z" />
+                                                </Trigger>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="Chrome" Property="Background"
+                                                            Value="{StaticResource BrushAmberDark}" />
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </ToggleButton.Template>
+                                </ToggleButton>
+                                <ContentPresenter x:Name="Body" Margin="0,6,0,0" Visibility="Collapsed" />
+                            </StackPanel>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsExpanded" Value="True">
+                                    <Setter TargetName="Body" Property="Visibility" Value="Visible" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
             <!-- Scroll bars, sliders and check boxes. These have no key, because most of them stand
                  inside other controls, where no name can be given. They apply to Studio only. -->
             <Style x:Key="StudioScrollArea" TargetType="RepeatButton">

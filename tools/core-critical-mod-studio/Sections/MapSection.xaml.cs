@@ -1,5 +1,6 @@
 using System.IO;
 using System.Numerics;
+using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -7,6 +8,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using CoreCriticalModStudio.Core;
 using CoreCriticalModStudio.Viewer;
+using MW3RemasterLauncher.Core;
 
 namespace CoreCriticalModStudio.Sections;
 
@@ -17,13 +19,21 @@ namespace CoreCriticalModStudio.Sections;
 /// </summary>
 public partial class MapSection : UserControl, IStudioSection
 {
+    private const double RefusedMarkRadius = 12;
+
     private bool loadingEditors;
     private bool writingFromEditor;
 
     private MapEditor? editor;
+    private TerrainEditor? terrainEditor;
+    private readonly Dictionary<string, MapLightingChoices> lightingChoices = [];
+    private string? lightingBase;
+    private MapLoadoutChoices? loadoutChoices;
+    private bool loadoutChoicesTried;
     private bool putsObjectsOnGround;
     private bool isActive;
     private string? baseInView;
+    private Action? showLighting;
     private bool restoresSavedView;
 
     public MapSection()
@@ -36,9 +46,29 @@ public partial class MapSection : UserControl, IStudioSection
         MapView.View.PointerReleased += _ => EndDrag();
         Outliner.ZoomRequested += ShowSelectionInView;
         AskToChangeBase = ShowBaseQuestion;
+        TerrainPanel.CheckGround = CheckGroundAsync;
+        TerrainPanel.PointsPainted += ShowPaintedPoints;
+        TerrainPanel.TerrainReplaced += ShowSculptedGround;
+        TerrainPanel.TerrainChecked += ShowTerrain;
+        TerrainPanel.RefusalsChanged += ShowObjects;
+        AtmospherePanel.LightChanged += light => MapView.View.SetLight(light);
+        LoadLightingChoices = baseOperation =>
+            new MapBridge(RequireLayout()).DescribeLightingAsync(baseOperation);
+        // Checks replace these, which need Python and the game.
+        FindMapFolders = () => MapTools.Find(new ModStudioSettings(), LauncherPaths.DataRoot,
+            MapTools.CacheFolder, RequireLayout().InstallRoot);
+        LoadLoadoutChoices = (folders, cancellation) =>
+            new MapBridge(RequireLayout()).LoadoutChoicesAsync(folders, cancellation);
+        LoadoutCheck = CheckLoadoutAsync;
+        MapView.GroundChanged += () => _ = LoadLoadoutChoicesAsync();
+        MissionPanel.Loadout.Check = (drop, cancellation) => LoadoutCheck(drop, cancellation);
         ExportPanel.Save = SaveProject;
         ExportPanel.Failed += ShowError;
+        ExportPanel.Reported += ShowStatus;
         ExportPanel.ObjectRequested += SelectObject;
+        MissionPanel.ObjectRequested += SelectObject;
+        MissionPanel.Refused += ShowStatus;
+        MissionPanel.SelectedObject = () => editor?.Selection is [var only] ? only : null;
         ExportPanel.BusyChanged += ShowBusy;
         MapView.View.RenderingFailed += ShowError;
     }
@@ -58,6 +88,17 @@ public partial class MapSection : UserControl, IStudioSection
 
     // Checks replace this dialog, which would otherwise wait for a person.
     internal Func<string, bool> AskToChangeBase { get; set; }
+
+    // Checks replace this, because it needs Python.
+    internal Func<string, Task<MapLightingChoices>> LoadLightingChoices { get; set; }
+
+    // Checks replace these, which need the game's folders, Python and the prepared cache.
+    internal Func<MapToolFolders> FindMapFolders { get; set; }
+    internal Func<MapToolFolders, CancellationToken, Task<MapLoadoutChoices>> LoadLoadoutChoices
+    {
+        get; set;
+    }
+    internal Func<JsonObject, CancellationToken, Task<MapLoadoutCheck>> LoadoutCheck { get; set; }
     public StudioProject? OpenProject => Project;
     public bool HasUnsavedChanges => Project?.IsDirty ?? false;
     public bool IsBusy => ExportPanel.IsBusy;
@@ -81,6 +122,7 @@ public partial class MapSection : UserControl, IStudioSection
         isActive = active;
         if (!active)
         {
+            TerrainPanel.CancelStroke();
             MapView.View.Stop();
             return;
         }
@@ -94,7 +136,9 @@ public partial class MapSection : UserControl, IStudioSection
         if (IsClosed) return;
         IsClosed = true;
         DetachProject();
+        MissionPanel.Loadout.Close();
         ExportPanel.Close();
+        TerrainPanel.Stop();
         MapView.CancelLoading();
         MapView.View.Dispose();
         Project = null;
@@ -132,6 +176,7 @@ public partial class MapSection : UserControl, IStudioSection
         DetachProject();
         Project = null;
         UseEditor(null);
+        MissionPanel.Loadout.Close();
         ExportPanel.Show(null);
         ShowBaseInView();
         Outliner.FilterBox.Text = "";
@@ -148,6 +193,8 @@ public partial class MapSection : UserControl, IStudioSection
         try
         {
             Inspector.CommitPending();
+            AtmospherePanel.CommitPending();
+            MissionPanel.CommitPending();
             StoreView();
             // MapRules problems stay visible but do not block saving; they stop a later export.
             Project.Save();
@@ -174,13 +221,17 @@ public partial class MapSection : UserControl, IStudioSection
         if (Project is null || !CanUndo) return;
         // Undo and Redo move the history without recording a new step; the Changed handler
         // below refreshes the fields from the project.
+        var step = Project.History.UndoLabel;
         Project.History.Undo();
+        ShowStatus($"Undone: {step}.");
     }
 
     internal void RedoStep()
     {
         if (Project is null || !CanRedo) return;
+        var step = Project.History.RedoLabel;
         Project.History.Redo();
+        ShowStatus($"Done again: {step}.");
     }
 
     // The ground loads in the background. The panel shows its progress and its problems.
@@ -206,6 +257,42 @@ public partial class MapSection : UserControl, IStudioSection
         _ = MapView.ShowBaseAsync(MapBases.Find(baseInView));
     }
 
+    private async Task LoadLoadoutChoicesAsync()
+    {
+        // Loading the ground prepares the game data that the choices come from. They are the same
+        // for every base, so they are read once.
+        if (loadoutChoicesTried || Project is null || MapView.Data is null) return;
+        loadoutChoicesTried = true;
+        try
+        {
+            var folders = await Task.Run(FindMapFolders);
+            loadoutChoices = await LoadLoadoutChoices(folders, CancellationToken.None);
+            if (Project is not null) MissionPanel.Loadout.SetChoices(loadoutChoices);
+        }
+        catch (Exception error)
+        {
+            // The next ground that is shown tries again.
+            loadoutChoicesTried = false;
+            if (Project is not null) MissionPanel.Loadout.SetChoices(null, error.Message);
+        }
+    }
+
+    // The loadout check reads a saved drop_config, so it gets a copy in a temporary file that is
+    // deleted afterwards.
+    private async Task<MapLoadoutCheck> CheckLoadoutAsync(
+        JsonObject dropConfig, CancellationToken cancellation)
+    {
+        var bridge = new MapBridge(RequireLayout());
+        var folder = Directory.CreateTempSubdirectory("mod-studio-loadout-").FullName;
+        try
+        {
+            var file = Path.Combine(folder, "drop_config.json");
+            await File.WriteAllTextAsync(file, dropConfig.ToJsonString(), cancellation);
+            return await bridge.CheckLoadoutAsync(file, MapTools.CacheFolder, cancellation);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     private void UseEditor(MapEditor? next)
     {
         if (editor is not null)
@@ -215,6 +302,8 @@ public partial class MapSection : UserControl, IStudioSection
             editor.Refused -= ShowStatus;
         }
         editor = next;
+        terrainEditor = null;
+        TerrainPanel.Show(null);
         MapSupport? support = null;
         string? supportProblem = null;
         if (editor is not null)
@@ -233,6 +322,35 @@ public partial class MapSection : UserControl, IStudioSection
         Palette.Show(editor, support, supportProblem);
         Outliner.Show(editor, support);
         Inspector.Show(editor, support);
+        MissionPanel.Show(editor is null ? null : new MapMission(editor.Project), support);
+        MissionPanel.Loadout.Show(editor is null ? null : new MapLoadout(editor.Project), support,
+            loadoutChoices);
+        showLighting = () => _ = ShowLightingAsync(editor, support, supportProblem);
+        showLighting();
+    }
+
+    private async Task ShowLightingAsync(
+        MapEditor? shown, MapSupport? support, string? supportProblem)
+    {
+        AtmospherePanel.Show(null, null);
+        lightingBase = shown?.Project.BaseOperation;
+        if (shown is null || lightingBase is not { } wantedBase) return;
+        // The base can change while its presets are still being read.
+        bool IsStillWanted() => editor == shown && lightingBase == wantedBase;
+        try
+        {
+            // They belong to the installed map tools, so they are read only once for each base.
+            if (!lightingChoices.TryGetValue(wantedBase, out var choices))
+                choices = lightingChoices[wantedBase] = await LoadLightingChoices(wantedBase);
+            if (IsStillWanted())
+                AtmospherePanel.Show(
+                    new MapLighting(shown.Project, choices), support, supportProblem);
+        }
+        catch (Exception error)
+        {
+            if (IsStillWanted())
+                AtmospherePanel.Show(null, null, "The lighting can't be edited. " + error.Message);
+        }
     }
 
     private ModStudioLayout RequireLayout() =>
@@ -241,7 +359,8 @@ public partial class MapSection : UserControl, IStudioSection
     private void SelectionChanged()
     {
         ShowObjects();
-        if (editor!.Selection.Count > 0) ObjectTab.IsSelected = true;
+        // A goal can take the selected object as its target, so the Mission tab stays open.
+        if (editor!.Selection.Count > 0 && !MissionTab.IsSelected) ObjectTab.IsSelected = true;
     }
 
     private void PlacingChanged()
@@ -253,16 +372,18 @@ public partial class MapSection : UserControl, IStudioSection
     {
         if (editor?.Project.Objects.FirstOrDefault(item => item.AssetId == id) is not { } wanted)
             return;
+        var tabInUse = RightTabs.SelectedItem;
         editor.Select([wanted]);
         ShowSelectionInView();
-        // Selecting brings the Object tab forward, but the list of problems is what's in use.
-        ExportTab.IsSelected = true;
+        // Selecting brings the Object tab forward, but the list that was clicked is in use.
+        RightTabs.SelectedItem = tabInUse;
     }
 
     // An export reads the saved files, so the map can't change until it's done.
     private void ShowBusy()
     {
-        LeftTabs.IsEnabled = Inspector.IsEnabled = !IsBusy;
+        LeftTabs.IsEnabled = Inspector.IsEnabled = AtmosphereTab.IsEnabled
+            = MissionTab.IsEnabled = !IsBusy;
         UpdateUndoRedo();
         BusyChanged?.Invoke();
     }
@@ -270,6 +391,11 @@ public partial class MapSection : UserControl, IStudioSection
     private void PointerPressed(MapPointer pointer)
     {
         if (IsBusy) return;
+        if (TerrainTab.IsSelected)
+        {
+            TerrainPanel.Press(pointer.Ground);
+            return;
+        }
         editor?.PointerDown(pointer.Ground, pointer.Item as MapObject,
             (pointer.Modifiers & (ModifierKeys.Shift | ModifierKeys.Control)) != 0);
     }
@@ -277,6 +403,13 @@ public partial class MapSection : UserControl, IStudioSection
     private void PointerMoved(MapPointer pointer)
     {
         if (editor is null) return;
+        if (TerrainTab.IsSelected)
+        {
+            TerrainPanel.MoveTo(pointer.Ground);
+            MapView.View.ShowBrush(pointer.Ground, TerrainPanel.Settings.Radius);
+            if (Mouse.LeftButton == MouseButtonState.Released) TerrainPanel.Release();
+            return;
+        }
         if (editor.PlacingType is { } type)
         {
             MapView.View.ShowGhost(pointer.Ground is { } place
@@ -288,8 +421,60 @@ public partial class MapSection : UserControl, IStudioSection
         else editor.PointerMove(pointer.Ground);
     }
 
+    private void LeftTabChanged(object sender, SelectionChangedEventArgs e)
+    {
+        // The lists inside the tabs raise this event too, and the first tab is chosen while the
+        // XAML is still loading.
+        if (!IsInitialized || e.OriginalSource != LeftTabs || TerrainTab.IsSelected) return;
+        TerrainPanel.CancelStroke();
+        MapView.View.ShowBrush(null, 0);
+    }
+
+    private void ShowPaintedPoints(IReadOnlyCollection<int> points)
+    {
+        if (MapView.View.Ground is not { } shown) return;
+        foreach (int point in points)
+            shown.SetHeight(point, (float)terrainEditor!.Ground.Height(point));
+        MapView.View.RefreshGround();
+    }
+
+    private void ShowSculptedGround()
+    {
+        if (terrainEditor is not null) ShowTerrain(terrainEditor.CurrentTerrain);
+    }
+
+    private void ShowTerrain(MapTerrain terrain)
+    {
+        MapView.View.ShowTerrain(terrain);
+        if (editor is not null) editor.Ground = MapView.View.Ground;
+        Inspector.RefreshGround();
+        ShowObjects();
+    }
+
+    // The builder reads a project from a folder, and the map may not be saved yet, so it gets a
+    // copy with only what the ground needs.
+    private async Task<(MapTerrainCheck, MapTerrain)> CheckGroundAsync(
+        JsonObject document, CancellationToken cancellation)
+    {
+        var bridge = new MapBridge(RequireLayout());
+        var copy = (JsonObject)document.DeepClone();
+        copy["assets"] = new JsonArray();
+        var folder = Directory.CreateTempSubdirectory("mod-studio-ground-").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(
+                Path.Combine(folder, "project.json"), copy.ToJsonString(), cancellation);
+            var check = await bridge.CheckTerrainAsync(
+                folder, folder, MapTools.CacheFolder, cancellation);
+            return (check, await Task.Run(
+                () => MapData.ReadTerrainFile(check.TerrainFile), cancellation));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     private void EndDrag()
     {
+        TerrainPanel.Release();
         if (editor is null) return;
         bool hasDragged = editor.IsDragging;
         editor.PointerUp();
@@ -315,13 +500,21 @@ public partial class MapSection : UserControl, IStudioSection
         {
             editor.Ground = MapView.View.Ground;
             editor.Area = MapView.Data?.Terrain.Area;
+            terrainEditor = MapView.Data is { } loaded
+                ? new TerrainEditor(editor.Project, loaded.Terrain) : null;
+            TerrainPanel.Show(terrainEditor);
             if (putsObjectsOnGround && editor.Ground is not null)
             {
                 putsObjectsOnGround = false;
                 bool isUntouched = !editor.Project.History.CanUndo;
+                var opened = Status.Text;
                 editor.SetOnGround(editor.Project.Objects);
                 // This finishes making the map, so it isn't an edit that the user could undo.
-                if (isUntouched) editor.Project.History.Clear();
+                if (isUntouched)
+                {
+                    editor.Project.History.Clear();
+                    ShowStatus(opened);
+                }
             }
         }
         Inspector.RefreshGround();
@@ -346,8 +539,11 @@ public partial class MapSection : UserControl, IStudioSection
     private void ShowObjects()
     {
         var objects = Project?.Objects ?? [];
-        MapView.View.ShowItems(objects.Select(item => MapViewPanel.ItemFor(
-            item, editor?.Selection.Contains(item) == true)).ToList());
+        var items = objects.Select(item => MapViewPanel.ItemFor(
+            item, editor?.Selection.Contains(item) == true));
+        var refused = TerrainPanel.RefusedPlaces.Select(place => new MapViewItem(
+            place, "refused ground", place, 0, Colors.Red, false, RefusedMarkRadius));
+        MapView.View.ShowItems([.. items, .. refused]);
         var route = objects.Where(item => item.IsSpawn).Take(1)
             .Concat(objects.Where(item => item.IsNav)
                 .OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase));
@@ -463,9 +659,17 @@ public partial class MapSection : UserControl, IStudioSection
             // Undo, redo and the menu/keyboard edits refresh the editors and the object list
             // from the project without recording new steps.
             LoadProjectEditors();
-                ShowBaseInView();
+            ShowBaseInView();
             ShowObjects();
+            // Comparing the saved heights takes too long for each step of a drag.
+            if (editor?.IsDragging != true) TerrainPanel.ProjectChanged();
+            // A time of day puts the sun somewhere else on another base.
+            if (lightingBase != Project.BaseOperation) showLighting?.Invoke();
+            else AtmospherePanel.Refresh();
+            if (editor?.IsDragging != true) MissionPanel.Refresh();
         }
+        // Undo and redo say it in their own words afterwards.
+        if (Project?.History.UndoLabel is { } step) ShowStatus($"Last change: {step}.");
         UpdateUndoRedo();
     }
 
@@ -557,6 +761,8 @@ public partial class MapSection : UserControl, IStudioSection
             case Key.Delete when modifiers == ModifierKeys.None:
                 editor.DeleteSelection();
                 return true;
+            case Key.Escape when TerrainPanel.CancelStroke():
+                return true;
             case Key.Escape when modifiers == ModifierKeys.None:
                 editor.Cancel();
                 return true;
@@ -580,6 +786,9 @@ public partial class MapSection : UserControl, IStudioSection
             case Key.I:
                 MapView.SetMode(MapViewMode.Isometric);
                 return true;
+            case Key.OemOpenBrackets or Key.OemCloseBrackets when TerrainTab.IsSelected:
+                TerrainPanel.ChangeRadius(larger: key == Key.OemCloseBrackets);
+                return true;
             case Key.F:
                 ShowSelectionInView();
                 return true;
@@ -600,7 +809,8 @@ public partial class MapSection : UserControl, IStudioSection
     // In these, Delete and Esc belong to the control. In the object list they mean the objects.
     internal bool HasOwnKeys(object source) =>
         source is TextBoxBase or ComboBox or ComboBoxItem
-        || source is Visual part && ExportPanel.IsAncestorOf(part);
+        || source is Visual part
+            && (ExportPanel.IsAncestorOf(part) || MissionPanel.IsAncestorOf(part));
 
     private static bool TakesLetters(object source) =>
         source is TextBoxBase or ComboBox or ComboBoxItem or ListBox or ListBoxItem;

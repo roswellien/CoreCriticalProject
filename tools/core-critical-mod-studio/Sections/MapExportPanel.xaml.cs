@@ -38,6 +38,9 @@ public partial class MapExportPanel : UserControl
 
     public event Action<Exception>? Failed;
 
+    /// <summary>Says what was just done, or why it wasn't.</summary>
+    public event Action<string>? Reported;
+
     public ModStudioLayout? Layout { get; set; }
 
     /// <summary>Saves the open project, and returns false when that failed.</summary>
@@ -88,8 +91,8 @@ public partial class MapExportPanel : UserControl
     internal Task CheckAsync() => RunAsync(async (running, cancellation) =>
     {
         if (await FindProblemsAsync(running, cancellation) is not { } found) return;
-        Result.Text = found.Count == 0 ? "Nothing stops an export."
-            : $"{CountOf(found)} to fix, or to leave out.";
+        Report(found.Count == 0 ? "Nothing stops an export."
+            : $"{CountOf(found)} to fix, or to leave out.");
     });
 
     internal Task ExportAsync(bool skipUnsupported) => RunAsync(async (running, cancellation) =>
@@ -97,25 +100,25 @@ public partial class MapExportPanel : UserControl
         if (await FindProblemsAsync(running, cancellation) is not { } found) return;
         if (found.Any(problem => !problem.Skippable))
         {
-            Result.Text = $"Not exported: {CountOf(found.Where(one => !one.Skippable).ToList())} "
-                + "must be fixed first.";
+            Report($"Not exported: {CountOf(found.Where(one => !one.Skippable).ToList())} "
+                + "must be fixed first.");
             return;
         }
         if (found.Count > 0 && !skipUnsupported)
         {
-            Result.Text = $"Not exported: the game can't use {CountOf(found)} yet. "
-                + "Export without them, or change them.";
+            Report($"Not exported: the game can't use {CountOf(found)} yet. "
+                + "Export without them, or change them.");
             return;
         }
         var progress = new Progress<string>(text =>
         {
-            if (IsCurrent(running, cancellation)) Result.Text = text;
+            if (IsCurrent(running, cancellation)) Report(text);
         });
         var made = await running.ExportAsync(skipUnsupported, progress, cancellation);
         if (!IsCurrent(running, cancellation)) return;
-        Result.Text = $"Exported {made.Build.Title} to {made.Run.Archive}."
+        Report($"Exported {made.Build.Title} to {made.Run.Archive}."
             + (made.Build.LeftOut.Count == 0 ? ""
-                : $" Left out: {CountOf(made.Build.LeftOut)}, as listed.");
+                : $" Left out: {CountOf(made.Build.LeftOut)}, as listed."));
     });
 
     internal async Task PlayAsync()
@@ -125,9 +128,9 @@ public partial class MapExportPanel : UserControl
         {
             if (running.Newest is not { } made)
                 throw new InvalidOperationException("Export the map first, then play it.");
-            Result.Text = "Installing the map pack…";
+            Report("Installing the map pack…");
             started = await InstallPack(made, cancellation);
-            Result.Text = started.Result.Message;
+            Report(started.Result.Message);
         });
         if (started is not { Result: { Launched: true, SessionObservation: var gameEnded }, Log: { } log })
             return;
@@ -139,17 +142,17 @@ public partial class MapExportPanel : UserControl
         waiting?.Cancel();
         using var cancellation = new CancellationTokenSource();
         waiting = cancellation;
-        Result.Text = "The game has started. Waiting for the map to load…";
+        Report("The game has started. Waiting for the map to load…");
         ShowButtons();
         try
         {
             await log.WaitAsync(gameEnded, LoadLimit, TimeSpan.FromSeconds(1), cancellation.Token);
-            if (waiting == cancellation) Result.Text = "The game's log shows that the map is running.";
+            if (waiting == cancellation) Report("The game's log shows that the map is running.");
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
             if (waiting == cancellation)
-                Result.Text = "Studio stopped waiting. The game goes on.";
+                Report("Studio stopped waiting. The game goes on.");
         }
         catch (Exception error)
         {
@@ -168,17 +171,17 @@ public partial class MapExportPanel : UserControl
     {
         if (Save?.Invoke() == false)
         {
-            Result.Text = "The map couldn't be saved, so nothing was checked.";
+            Report("The map couldn't be saved, so nothing was checked.");
             return null;
         }
-        Result.Text = "Checking the map…";
+        Report("Checking the map…");
         var found = await running.CheckAsync(cancellation);
         if (!IsCurrent(running, cancellation)) return null;
         problems = found.Problems;
         ProblemList.ItemsSource = problems;
         NotInGame.Text = found.NotInGame.Count == 0 ? ""
-            : "Saved, but not used in the game yet: " + string.Join(", ", found.NotInGame.Select(
-                field => field.Issue is { } issue ? $"{field.Field} (#{issue})" : field.Field)) + ".";
+            : "Saved, but not used in the game yet: " + string.Join(", ", found.NotInGame
+                .Select(field => MapSupport.NameOf(field.Field)).Distinct()) + ".";
         return problems;
     }
 
@@ -199,7 +202,7 @@ public partial class MapExportPanel : UserControl
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
-            if (project == shown) Result.Text = "Cancelled.";
+            if (project == shown) Report("Cancelled.");
         }
         catch (Exception error)
         {
@@ -212,6 +215,12 @@ public partial class MapExportPanel : UserControl
             ShowButtons();
             BusyChanged?.Invoke();
         }
+    }
+
+    private void Report(string text)
+    {
+        Result.Text = text;
+        Reported?.Invoke(text);
     }
 
     private bool IsCurrent(MapExports running, CancellationToken cancellation) =>

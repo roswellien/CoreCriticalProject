@@ -72,7 +72,8 @@ public partial class MapOutliner : UserControl
             var problem = outside.Contains(item) ? "Outside the area in which the game holds objects."
                 : support is null ? null
                 : MapObjectCatalog.WhyNotInGame(
-                    item.AssetType, editor.Project.BaseOperation, support, before, allPlaced);
+                    item.AssetType, editor.Project.BaseOperation, support, before, allPlaced,
+                    item.IsTrigger ? item.TriggerAction : null);
             if (problem is null && MapObjectCatalog.Counts(item)) allPlaced++;
             rows.Add(new Row(item, problem));
         }

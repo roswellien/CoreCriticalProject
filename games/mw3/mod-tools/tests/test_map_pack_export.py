@@ -19,7 +19,9 @@ for _import_dir in (str(MOD_TOOLS_DIR), str(REPO_ROOT / "tools" / "packs")):
     if _import_dir not in sys.path:
         sys.path.insert(0, _import_dir)
 
-from editor.core import environment, map_cache, map_export, map_scenery, map_world  # noqa: E402
+from editor.core import (  # noqa: E402
+    environment, map_cache, map_export, map_objectives, map_scenery, map_world,
+)
 
 PROJECT = {
     "format": "MW3_MAP_PACK_V1",
@@ -125,6 +127,7 @@ class MapExportTests(unittest.TestCase):
     def test_parts_the_game_cannot_use_stop_the_export_until_left_out(self) -> None:
         self.set_state("spawn", "saved")
         self.set_state("nav", "saved")
+        self.set_state("drop_config.player", "saved")
         factories = [an_object("factory", number) for number in (1, 2)]
         others = [an_object("spawn"), an_object("nav"), an_object("dock"), an_object("trig_evac")]
         self.write(assets=factories + others, drop_config={"player_mech": "mech_madcat"})
@@ -267,24 +270,87 @@ class MapExportTests(unittest.TestCase):
 
     def test_used_fields_the_game_ignores_are_noted(self) -> None:
         self.write(
-            assets=[an_object("bunker", health=250, is_objective=True), an_object("trig_evac")],
-            objectives={"primary": [{"desc": "Win"}], "briefing_text": "Go"},
-            lighting={"time_of_day": 6.0, "fog_distance": 800, "rain_intensity": 0.5},
+            assets=[an_object("bunker", health=250, is_objective=True,
+                              objective_desc="Destroy bunker"), an_object("trig_evac")],
+            objectives={"primary": [{"desc": "Win", "target": "bunker_1"}],
+                        "briefing_text": "Go"},
+            lighting={"time_of_day": 6.0, "fog_distance": 800, "rain_intensity": 0.5,
+                      "wet_reflection": 0.5, "shadow_range": 500.0},
         )
-        fields = {note["field"] for note in map_export.check_project(self.folder)["not_in_game"]}
+        result = map_export.check_project(self.folder)
+        self.assertEqual(result["problems"], [])
+        fields = {note["field"] for note in result["not_in_game"]}
         self.assertEqual(
             fields,
             {
                 "objects.combat",
-                "objects.objective",
-                "triggers",
-                "objectives",
-                "briefing",
-                "lighting.time_of_day",
-                "lighting.fog",
-                "lighting.rain",
+                "lighting.weather",
             },
         )
+
+    # Ours (#1020): the CLI's check path shares the builder's exact, unskippable refusals.
+    def test_goal_and_trigger_errors_match_builder_validation(self) -> None:
+        self.write(
+            assets=[an_object("trig_sensor", trigger_radius=1.0)],
+            objectives={"primary": [{"id": "bad-goal", "desc": "Find it", "target": "lost"}]},
+        )
+        document = map_export.read_project_document(self.folder)
+        project = map_export._load_project(document)
+        expected = map_objectives.check_objectives(project)
+        summary = map_export.check_project(self.folder)
+        self.assertEqual([item["message"] for item in summary["problems"]], expected)
+        self.assertTrue(all(not item["skippable"] for item in summary["problems"]))
+        with self.assertRaisesRegex(map_world.MapExportError, "Goal 'Find it': 'lost' isn't on this map"):
+            self.build(skip_unsupported=True)
+        with self.assertRaises(map_world.MapExportError) as caught:
+            map_world._validate_project_inputs(
+                project, self.folder / "map.mw3pack", game_root=self.folder / "install",
+                cache_dir=self.folder / "cache", replace=False,
+            )
+        self.assertEqual(str(caught.exception), "objectives: " + " ".join(expected))
+
+    def test_a_trigger_the_game_cannot_run_yet_can_be_left_out(self) -> None:
+        # An empty action on an ambush trigger means the same as spawn_ambush.
+        ambushes = [an_object("trig_ambush", trigger_action=action) for action in ("", "spawn_ambush")]
+        for ambush in ambushes:
+            self.write(assets=[ambush, an_object("trig_sensor", trigger_radius=50.0)])
+            summary = map_export.check_project(self.folder)
+            self.assertEqual(
+                [(item["code"], item["asset_id"], item["skippable"]) for item in summary["problems"]],
+                [("trigger_action", "trig_ambush_1", True)],
+            )
+            self.assertIn("starting an ambush isn't used", summary["problems"][0]["message"])
+            self.assertIn(
+                "triggers.spawn_ambush", [item["field"] for item in summary["not_in_game"]]
+            )
+            result, built = self.build(skip_unsupported=True)
+            self.assertEqual([item["asset_id"] for item in result["left_out"]], ["trig_ambush_1"])
+            exported = built.call_args.args[0]
+            self.assertEqual([item.asset_id for item in exported.assets], ["trig_sensor_1"])
+            (self.folder / "test_map-1.0.0.mw3pack").unlink(missing_ok=True)
+
+    def test_a_goal_must_not_aim_at_a_trigger_that_is_left_out(self) -> None:
+        self.write(
+            assets=[an_object("trig_ambush", trigger_action="spawn_ambush")],
+            objectives={"primary": [{"desc": "Spring it", "target": "trig_ambush_1"}]},
+        )
+        with self.assertRaisesRegex(map_world.MapExportError, "Spring it"):
+            self.build(skip_unsupported=True)
+
+    def test_supported_actions_and_empty_new_projects_are_reported_honestly(self) -> None:
+        project = map_export.MapPackProject("new-map", "New Map")
+        self.assertEqual(project.objectives, {"primary": [], "secondary": []})
+        self.assertEqual(project.drop_config, {})
+        project = map_export.MapPackProject.from_dict(PROJECT)
+        self.assertEqual(project.objectives, {"primary": [], "secondary": []})
+        table = map_export.load_support()
+        for action in ("evac_complete", "sound_alarm", "radio_callout", "minefield_detonate"):
+            self.assertEqual(table["fields"][f"triggers.{action}"]["state"], "game")
+        self.assertEqual(table["fields"]["triggers.spawn_ambush"]["state"], "saved")
+        self.assertEqual(table["fields"]["briefing"]["state"], "game")
+        self.write(assets=[an_object("trig_sensor", trigger_action="future_action")])
+        result = map_export.check_project(self.folder)
+        self.assertIn("triggers.future_action", [item["field"] for item in result["not_in_game"]])
 
     def test_lighting_groups_match_the_table_and_the_lighting_fields(self) -> None:
         rows = {name for name in map_export.load_support()["fields"] if name.startswith("lighting.")}
@@ -333,6 +399,17 @@ class MapExportTests(unittest.TestCase):
         )
         self.assertEqual(refused.returncode, 1)
         self.assertEqual(json.loads(refused.stdout)["context"], "project")
+        # Ours (#1020): the public command must surface goals without opening game files.
+        self.write(objectives={"primary": [{"id": "bridge-goal", "desc": "Reach gate",
+                                            "target": "missing-gate"}]})
+        checked = subprocess.run(
+            [*bridge, "map-check-project", "--project", folder], capture_output=True, text=True
+        )
+        self.assertEqual(checked.returncode, 0)
+        problems = json.loads(checked.stdout)["problems"]
+        self.assertEqual(len(problems), 1)
+        self.assertEqual(problems[0]["code"], "objectives")
+        self.assertIn("Reach gate", problems[0]["message"])
 
 
 if __name__ == "__main__":

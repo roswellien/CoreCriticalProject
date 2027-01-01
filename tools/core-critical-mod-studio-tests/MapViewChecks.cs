@@ -40,6 +40,7 @@ internal static class MapViewChecks
           "faces": [[0, 1, 2], [0, 2, 3]],
           "face_textures": ["grass", null],
           "face_uvs": [[[0, 0], [1, 0], [1, 1]], null],
+          "vertex_places": [[0, 0], [100, 0], [100, 100], [0.0312, 100]],
           "locked_vertices": [3],
           "area": {"min_x": 0, "max_x": 100, "min_z": 0, "max_z": 100}
         }
@@ -115,7 +116,7 @@ internal static class MapViewChecks
             "three coordinates");
         CheckDamaged(root, "huge", terrain => terrain["vertices"]![0]![0] = 1e30, "out of range");
         CheckDamaged(root, "textures", terrain => terrain["face_textures"]!.AsArray().RemoveAt(0),
-            "one entry for each triangle");
+            "wrong number of entries");
         CheckDamaged(root, "field", terrain => terrain.Remove("area"), "terrain.json");
         CheckDamaged(root, "area", terrain => terrain["area"]!["max_x"] = 0, "area is empty");
         CheckDamaged(root, "type", terrain => terrain["vertices"] = "none", "terrain.json");

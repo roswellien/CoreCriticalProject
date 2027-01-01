@@ -486,9 +486,10 @@ def _subtree_indices(nodes: list[dict], root: int, label: str) -> list[int]:
         if not _is_int(index) or not 0 < index < len(nodes) or index in visited:
             raise SceneryError(f"object: {label}: template has invalid or repeated child links.")
         node = nodes[index]
-        if node.get("data") == "Empty":
+        data = node.get("data")
+        if data == "Empty":
             raise SceneryError(f"object: {label}: template links to a free node.")
-        if not COPIED_PARTS.intersection(node["data"]):
+        if not isinstance(data, dict) or not COPIED_PARTS.intersection(data):
             # A light, sound or camera holds node numbers of its own, which a copy would share.
             raise SceneryError(f"object: {label}: template has a part that can't be copied.")
         children = node.get("child_indices")
@@ -1430,32 +1431,6 @@ def apply_terrain_edits(
     )
 
 
-def _point_in_polygon_xz(points: list[tuple[float, float, float]], x: float, z: float) -> bool:
-    """Even-odd containment of (x, z) in a polygon projected onto the xz plane."""
-    inside = False
-    previous = points[-1]
-    for current in points:
-        x1, z1 = previous[0], previous[2]
-        x2, z2 = current[0], current[2]
-        if (z1 > z) != (z2 > z):
-            crossing = (x2 - x1) * (z - z1) / (z2 - z1) + x1
-            if x < crossing:
-                inside = not inside
-        previous = current
-    return inside
-
-
-def _plane_height_at(
-    points: list[tuple[float, float, float]], x: float, z: float
-) -> float | None:
-    """The y of a polygon's plane at (x, z), or None for a vertical polygon."""
-    normal = _polygon_normal(points)
-    if abs(normal[1]) <= 1e-12:
-        return None  # A vertical polygon is a wall, not ground.
-    center = [sum(point[axis] for point in points) / len(points) for axis in range(3)]
-    return center[1] - (normal[0] * (x - center[0]) + normal[2] * (z - center[2])) / normal[1]
-
-
 def water_material_indexes(materials: list[Any]) -> frozenset[int]:
     """Which entries of a world's materials.json are water."""
     water: set[int] = set()
@@ -1472,55 +1447,252 @@ def _first_material(polygon: dict[str, Any]) -> int | None:
     return materials[0].get("material_index") if materials else None
 
 
-def ground_heights(
-    nodes: list[Any],
-    models: list[Any],
-    x: float,
-    z: float,
-    water_materials: frozenset[int] = frozenset(),
-) -> list[float]:
-    """All world heights of ground polygons over (x, z).
+# How far outside a polygon's edge the game's directed test still counts a point:
+# polygon_ground_point (gmod_hit.cpp 0x0054d640) needs every edge's cross value to be
+# greater than -0.0001, so a point exactly on an edge counts.
+GROUND_EDGE_TOLERANCE = 0.0001
+# Side in metres of the xz buckets the ground polygons are filed in, so a lookup only
+# tests the polygons whose bounds can cover the point.
+GROUND_CELL_SIZE = 256.0
 
-    Water is no ground: a mech stands on the bed below it. Nor are nodes without the
-    altitude_surface flag, which the game leaves out when it looks for ground.
+# How far above its written height the game lifts a mech it places, in metres: kStep in
+# runtime/mw3-re/src/mech3/mech_place.cpp, given to ground_pick (veh_basic.cpp,
+# 0x004abd90). A nav point has no such step: the game builds the nav points while no world
+# is loaded (GameEngine::missions_reset in app_mission.cpp), so they keep their height.
+MECH_GROUND_STEP = 10.0
+KEEP_SURFACE = 0.0
 
-    Only terrain-flagged nodes count, and only those whose transform is a
-    pure translation (or absent): those are the same nodes apply_terrain_edits
-    can edit, and each vertex is moved by its node's translation the same way.
-    A polygon's height at (x, z) comes from its plane, so a polygon bent by an
-    edit still reports one height. Call this after apply_terrain_edits to see
-    the edited ground.
-    """
-    if not isinstance(nodes, list) or not isinstance(models, list):
-        raise SceneryError("terrain: GameZ nodes and models must be lists.")
-    heights: list[float] = []
-    for node in nodes:
+# One kept polygon: its world corners, then its xz bounds widened by the edge tolerance.
+_GroundFace = tuple[list[tuple[float, float, float]], float, float, float, float]
+
+
+def _node_children(nodes: list[Any]) -> dict[int, list[int]]:
+    """Each node index's children, from both directions the JSON stores the tree in."""
+    children: dict[int, list[int]] = {}
+    for index, node in enumerate(nodes):
         if not isinstance(node, dict):
             continue
-        flags = node.get("flags")
-        if not isinstance(flags, dict) or not flags.get("terrain"):
-            continue
-        if not flags.get("altitude_surface"):
-            continue
+        parents = node.get("parent_indices")
+        if isinstance(parents, list):
+            for parent in parents:
+                if _is_int(parent) and 0 <= parent < len(nodes) and parent != index:
+                    children.setdefault(parent, []).append(index)
+        own = node.get("child_indices")
+        if isinstance(own, list):
+            for child in own:
+                if _is_int(child) and 0 <= child < len(nodes) and child != index:
+                    children.setdefault(index, []).append(child)
+    return children
+
+
+def _lod_range_min(node: dict[str, Any]) -> float | None:
+    """A Lod node's range.min, or None when the node is no Lod or the range is unreadable."""
+    data = node.get("data")
+    lod = data.get("Lod") if isinstance(data, dict) else None
+    if not isinstance(lod, dict):
+        return None
+    range_value = lod.get("range")
+    if isinstance(range_value, dict):
+        return _as_finite_float(range_value.get("min"))
+    if isinstance(range_value, (list, tuple)) and range_value:
+        return _as_finite_float(range_value[0])
+    return None
+
+
+def _object3d_local_matrix(
+    transform: _NodeTransform,
+) -> tuple[list[list[float]], list[float]]:
+    """An Object3d's local matrix from its rotate/translate/scale: 3 rows, a translation.
+
+    Ported from zmth::euler (runtime/mw3-re/src/gamez/zmath/zmth_matrix.cpp:315,
+    0x00521670), which class.cpp's build() (class.cpp:504, run for class 5 at 0x004ecf70)
+    uses to fill the node's local matrix (Object3d +0x30). The matrix is
+    Ry(rotate.y) * Rx(rotate.x) * Rz(rotate.z) * diag(scale) with the translation last,
+    so a point is scaled, then rotated about z, then x, then y, then translated. The
+    signs are the runtime's own rotate_x / rotate_y / rotate_z (zmth_matrix.cpp:277,
+    289, 301): Rx = [[1,0,0],[0,c,-s],[0,s,c]], Ry = [[c,0,s],[0,1,0],[-s,0,c]],
+    Rz = [[c,-s,0],[s,c,0],[0,0,1]].
+    """
+    sin_x, cos_x = math.sin(transform.rx), math.cos(transform.rx)
+    sin_y, cos_y = math.sin(transform.ry), math.cos(transform.ry)
+    sin_z, cos_z = math.sin(transform.rz), math.cos(transform.rz)
+    rows = [
+        [
+            sin_y * sin_x * sin_z + cos_z * cos_y,
+            sin_y * sin_x * cos_z - sin_z * cos_y,
+            sin_y * cos_x,
+        ],
+        [sin_z * cos_x, cos_z * cos_x, -sin_x],
+        [
+            sin_z * cos_y * sin_x - cos_z * sin_y,
+            cos_z * cos_y * sin_x + sin_z * sin_y,
+            cos_y * cos_x,
+        ],
+    ]
+    scales = (transform.sx, transform.sy, transform.sz)
+    for axis in range(3):
+        for row in range(3):
+            rows[row][axis] *= scales[axis]
+    return rows, [transform.tx, transform.ty, transform.tz]
+
+
+def _compose(
+    parent_rows: list[list[float]],
+    parent_translation: list[float],
+    local_rows: list[list[float]],
+    local_translation: list[float],
+) -> tuple[list[list[float]], list[float]]:
+    """The transform that applies the local one first and the parent's after it."""
+    rows = [
+        [
+            sum(parent_rows[row][k] * local_rows[k][column] for k in range(3))
+            for column in range(3)
+        ]
+        for row in range(3)
+    ]
+    translation = [
+        sum(parent_rows[row][k] * local_translation[k] for k in range(3)) + parent_translation[row]
+        for row in range(3)
+    ]
+    return rows, translation
+
+
+def _apply_transform(
+    rows: list[list[float]],
+    translation: list[float],
+    point: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    """A point through the matrix: rows * point + translation."""
+    return tuple(
+        sum(rows[row][column] * point[column] for column in range(3)) + translation[row]
+        for row in range(3)
+    )
+
+
+def _inside_ground_polygon(corners: list[tuple[float, float, float]], x: float, z: float) -> bool:
+    """The game's directed point-in-polygon test (polygon_ground_point, gmod_hit.cpp 0x0054d640).
+
+    The point counts when it lies on the inner side of every edge (corner i to corner
+    i + 1, the last closing to corner 0) within GROUND_EDGE_TOLERANCE. A face wound
+    the other way, seen from below, has no inner side here and never counts.
+    """
+    count = len(corners)
+    for index in range(count):
+        corner = corners[index]
+        following = corners[(index + 1) % count]
+        edge = (x - corner[0]) * (following[2] - corner[2]) + (z - corner[2]) * (
+            corner[0] - following[0]
+        )
+        if not edge > -GROUND_EDGE_TOLERANCE:
+            return False
+    return True
+
+
+def _ground_polygon_height(corners: list[tuple[float, float, float]], x: float, z: float) -> float:
+    """A ground polygon's height at (x, z), from its plane through the first corner.
+
+    Ported from polygon_ground_point (gmod_hit.cpp 0x0054d640): the normal is
+    zmth::poly_normal of the first three corners (zmth_vector.cpp:238), and a
+    vertical polygon (normal.y == 0) gives its first corner's height.
+    """
+    ax, ay, az = corners[0]
+    qx, qy, qz = corners[1][0] - ax, corners[1][1] - ay, corners[1][2] - az
+    px, py, pz = corners[2][0] - ax, corners[2][1] - ay, corners[2][2] - az
+    normal_x = qy * pz - py * qz
+    normal_y = qz * px - pz * qx
+    normal_z = qx * py - qy * px
+    root = math.sqrt(normal_x * normal_x + normal_y * normal_y + normal_z * normal_z)
+    if root != 0.0:
+        normal_x /= root
+        normal_y /= root
+        normal_z /= root
+    if normal_y == 0.0:
+        return ay
+    return ay - (normal_x * (x - ax) + normal_z * (z - az)) / normal_y
+
+
+class Ground:
+    """The world's ground surfaces, the way the game's ground query sees them.
+
+    Build once per map, after the terrain edits and the placed objects are in `nodes`
+    and `models`. The walk follows the game's point_node (cls_di.cpp 0x004eddb0) from
+    the World's children down: a node counts only while it is active and flagged
+    altitude_surface, a part named "destroyed" is left out with its children (the
+    game hides it when a mission starts: turret.cpp finds the child named "destroyed"
+    and calls node_set_active on it), a node whose transform is damaged is left out,
+    and a Lod whose range.min is above 5 is not tested (point_node's class 6). Every
+    kept polygon is stored with its world corners and xz bounds, strips as the
+    triangles the game's point_polygon cuts them into (gmod_hit.cpp 0x0054be40).
+    """
+
+    def __init__(
+        self,
+        nodes: list[Any],
+        models: list[Any],
+        water_materials: frozenset[int] = frozenset(),
+    ) -> None:
+        if not isinstance(nodes, list) or not isinstance(models, list):
+            raise SceneryError("terrain: GameZ nodes and models must be lists.")
+        self._models = models
+        self._water_materials = water_materials
+        self._cells: dict[tuple[int, int], list[_GroundFace]] = {}
+        children = _node_children(nodes)
+        visited: set[int] = set()
+        identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+
+        def walk(index: int, rows: list[list[float]], translation: list[float]) -> None:
+            # The game marks walked nodes, so a node with two parents is tested once.
+            if index in visited:
+                return
+            visited.add(index)
+            node = nodes[index]
+            if not isinstance(node, dict):
+                return
+            if index != 0:
+                flags = node.get("flags")
+                if (
+                    not isinstance(flags, dict)
+                    or not flags.get("active")
+                    or not flags.get("altitude_surface")
+                ):
+                    return  # point_node leaves the node and its children out.
+                if node.get("name") == "destroyed":
+                    return  # hidden when a mission starts.
+                range_min = _lod_range_min(node)
+                if range_min is not None and range_min > 5.0:
+                    return  # point_node's class 6: past range.min 5, not tested.
+                transform = _extract_node_transform(node)
+                if transform is None:
+                    return  # A damaged transform leaves the node and its children out.
+                rows, translation = _compose(
+                    rows, translation, *_object3d_local_matrix(transform)
+                )
+                self._keep_model_polygons(node, rows, translation)
+            for child in children.get(index, []):
+                walk(child, rows, translation)
+
+        if nodes:
+            walk(0, identity, [0.0, 0.0, 0.0])
+
+    def _keep_model_polygons(
+        self, node: dict[str, Any], rows: list[list[float]], translation: list[float]
+    ) -> None:
+        """File one node's model polygons, transformed to world corners."""
         model_index = node.get("model_index")
-        if not _is_int(model_index) or not (0 <= model_index < len(models)):
-            continue
-        model = models[model_index]
-        vertices = model.get("vertices") if isinstance(model, dict) else None
-        polygons = model.get("polygons") if isinstance(model, dict) else None
+        if not _is_int(model_index) or not (0 <= model_index < len(self._models)):
+            return
+        model = self._models[model_index]
+        if not isinstance(model, dict):
+            return
+        vertices = model.get("vertices")
+        polygons = model.get("polygons")
         if not isinstance(vertices, list) or not isinstance(polygons, list):
-            continue
-        transform = _extract_node_transform(node)
-        if transform is None or not transform.is_translation_only:
-            # A rotated or scaled terrain node is a separate prop, and
-            # apply_terrain_edits refuses to move it too, so its polygons are
-            # not the editable ground.
-            continue
+            return
         for polygon in polygons:
             if not isinstance(polygon, dict):
                 continue
-            if _first_material(polygon) in water_materials:
-                continue
+            if _first_material(polygon) in self._water_materials:
+                continue  # Water is no ground: a mech stands on the bed below it.
             indices = polygon.get("vertex_indices")
             if not isinstance(indices, list) or len(indices) < 3:
                 continue
@@ -1533,28 +1705,82 @@ def ground_heights(
                 if coords is None:
                     corners = []
                     break
-                corners.append(
-                    (
-                        coords[0] + transform.tx,
-                        coords[1] + transform.ty,
-                        coords[2] + transform.tz,
-                    )
-                )
+                corners.append(_apply_transform(rows, translation, coords))
             if not corners:
                 continue
             if isinstance(polygon.get("flags"), dict) and polygon["flags"].get("tri_strip"):
-                # A strip's triangles are consecutive triples, not one polygon.
-                triangles = [
-                    [corners[i], corners[i + 1], corners[i + 2]] for i in range(len(corners) - 2)
+                # point_polygon (gmod_hit.cpp 0x0054be40): for s from 2, the triangle
+                # (corner s-2, corner (s-1)|1, corner s&~1).
+                faces = [
+                    [corners[s - 2], corners[(s - 1) | 1], corners[s & ~1]]
+                    for s in range(2, len(corners))
                 ]
             else:
-                triangles = [corners]
-            for triangle in triangles:
-                if _point_in_polygon_xz(triangle, x, z):
-                    height = _plane_height_at(triangle, x, z)
-                    if height is not None:
-                        heights.append(height)
-    return heights
+                faces = [corners]
+            for face in faces:
+                self._keep_polygon(face)
+
+    def _keep_polygon(self, corners: list[tuple[float, float, float]]) -> None:
+        """File one polygon under every xz bucket its bounds can cover."""
+        min_x = min(corner[0] for corner in corners) - GROUND_EDGE_TOLERANCE
+        max_x = max(corner[0] for corner in corners) + GROUND_EDGE_TOLERANCE
+        min_z = min(corner[2] for corner in corners) - GROUND_EDGE_TOLERANCE
+        max_z = max(corner[2] for corner in corners) + GROUND_EDGE_TOLERANCE
+        entry: _GroundFace = (corners, min_x, max_x, min_z, max_z)
+        first_x = math.floor(min_x / GROUND_CELL_SIZE)
+        last_x = math.floor(max_x / GROUND_CELL_SIZE)
+        first_z = math.floor(min_z / GROUND_CELL_SIZE)
+        last_z = math.floor(max_z / GROUND_CELL_SIZE)
+        for cell_x in range(first_x, last_x + 1):
+            for cell_z in range(first_z, last_z + 1):
+                self._cells.setdefault((cell_x, cell_z), []).append(entry)
+
+    def heights(self, x: float, z: float) -> list[float]:
+        """Every ground polygon's height over (x, z), in walk order."""
+        cell = (math.floor(x / GROUND_CELL_SIZE), math.floor(z / GROUND_CELL_SIZE))
+        heights: list[float] = []
+        for corners, min_x, max_x, min_z, max_z in self._cells.get(cell, ()):
+            if min_x <= x <= max_x and min_z <= z <= max_z and _inside_ground_polygon(corners, x, z):
+                heights.append(_ground_polygon_height(corners, x, z))
+        return heights
+
+    def place(self, x: float, z: float, authored_y: float, label: str, step: float) -> float:
+        """The height to write for a point authored at (x, authored_y, z).
+
+        With a mech's `step` it is where the game puts the mech. KEEP_SURFACE gives the
+        surface nearest to the authored height. It starts from the surface nearest the authored height, then repeats its pick
+        (ground_pick, veh_basic.cpp 0x004abd90): the highest surface at most `step`
+        above the current height, until the height no longer changes. With no ground at
+        all, refuse, naming the asset.
+        """
+        heights = self.heights(x, z)
+        if not heights:
+            raise SceneryError(
+                f"object: {label}: position ({x}, {z}) is outside the ground. Move it onto the map."
+            )
+        height = min(heights, key=lambda candidate: abs(candidate - authored_y))
+        while True:
+            # The current height is one of the surfaces, so it always qualifies and
+            # this never comes up empty.
+            lifted = max(candidate for candidate in heights if candidate - step <= height)
+            if lifted == height:
+                return height
+            height = lifted
+
+
+def ground_heights(
+    nodes: list[Any],
+    models: list[Any],
+    x: float,
+    z: float,
+    water_materials: frozenset[int] = frozenset(),
+) -> list[float]:
+    """All world heights of ground polygons over (x, z).
+
+    Thin wrapper over Ground, for callers that look up one point; build one Ground per
+    map when placing several. Call it after apply_terrain_edits to see the edited ground.
+    """
+    return Ground(nodes, models, water_materials).heights(x, z)
 
 
 def ground_height(
@@ -1566,15 +1792,5 @@ def ground_height(
     label: str,
     water_materials: frozenset[int] = frozenset(),
 ) -> float:
-    """The ground height at (x, z) nearest the authored height.
-
-    Of several surfaces over (x, z), the one nearest `authored_y` wins, so a
-    start or nav point lands on the surface its author meant. With no ground
-    there at all, refuse, naming the asset.
-    """
-    heights = ground_heights(nodes, models, x, z, water_materials)
-    if not heights:
-        raise SceneryError(
-            f"object: {label}: position ({x}, {z}) is outside the ground. Move it onto the map."
-        )
-    return min(heights, key=lambda height: abs(height - authored_y))
+    """The ground height at (x, z) nearest the authored height; refuse a place without ground."""
+    return Ground(nodes, models, water_materials).place(x, z, authored_y, label, KEEP_SURFACE)
