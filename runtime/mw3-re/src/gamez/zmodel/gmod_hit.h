@@ -90,6 +90,12 @@ void mark_paint(Material* m);                  // 0x00542060 (ECX the hit; its +
 // docs/damage-decals.md.
 bool cookie(zimg::TextureEntry* target, const zimg::Texture* from, const zimg::Texture* cookie);
 
+// Ours: while on, model_ground and model_segments keep each node's placed vertices and polygon
+// normals and use them again for the same matrix. Only for a stretch in which no model's vertices
+// change; see zcls::SteadyWorld, which turns it on and off. Turning it either way forgets what was
+// kept.
+void keep_placed_models(bool on);
+
 // ECX node, EDX its model; the segments (from, to each), their mask, count
 // and records. Each polygon a segment crosses from its front (either side
 // with flag 0x100) gets the crossing, when the point lies inside the polygon;

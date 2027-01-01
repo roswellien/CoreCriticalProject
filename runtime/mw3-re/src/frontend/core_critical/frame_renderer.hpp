@@ -54,6 +54,10 @@ struct AssetStatistics {
 struct SceneBindingStatistics {
   bool supported{};
   std::uint64_t textures{}, commands{}, draws{}, recycled_scenes{};
+  // How often an empty producer Scene took over a pooled Scene's storage. The pool
+  // keeps its size when the producer Scene gives storage back in exchange, so the size
+  // alone cannot show an adoption.
+  std::uint64_t storage_adoptions{};
   std::size_t draw_capacity{}, order_capacity{};
 };
 
