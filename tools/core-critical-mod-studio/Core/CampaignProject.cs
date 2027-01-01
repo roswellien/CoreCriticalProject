@@ -484,11 +484,15 @@ public sealed class CampaignProject : StudioProject
 
     private string NextUniqueMissionId()
     {
-        var existing = new HashSet<string>(StringComparer.Ordinal);
+        // An ID that a next mission or branch still names counts as taken even when its mission
+        // was removed; a new mission given that ID would quietly become the old target.
+        var usedIds = missions.Select(mission => mission.MissionId)
+            .Concat(missions.SelectMany(mission => mission.TargetIds()));
+        // The game compares IDs without regard to case.
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         int highest = 0;
-        foreach (var mission in missions)
+        foreach (var id in usedIds)
         {
-            var id = mission.MissionId;
             existing.Add(id);
             var match = GeneratedMissionIdPattern.Match(id);
             if (match.Success && int.TryParse(
@@ -774,6 +778,20 @@ public sealed class CampaignMissionEntry
         {
             var created = new JsonObject { [condition] = target };
             BranchConditions = created;
+        }
+    }
+
+    /// <summary>Every mission ID that the next mission and the branches name.</summary>
+    public IEnumerable<string> TargetIds()
+    {
+        if (!string.IsNullOrEmpty(NextMissionId))
+            yield return NextMissionId;
+        if (BranchConditions is not JsonObject branches)
+            yield break;
+        foreach (var (condition, _) in branches)
+        {
+            if (GetBranchConditionTarget(condition) is { Length: > 0 } target)
+                yield return target;
         }
     }
 

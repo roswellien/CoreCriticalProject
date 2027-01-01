@@ -565,6 +565,20 @@ internal static class CampaignChecks
 
     private static void CheckBranchConditions(string root)
     {
+        // A removed mission's ID is not given to a new one while a branch still names it.
+        var removedFolder = Folder(root, "branch-removed-target");
+        var removedTarget = CampaignProject.Create(removedFolder, "removed", "Removed");
+        var branchMap = MakeMap("map_a", "Map A", "1.0.0", "fp-a", ("alpha", 1)).Missions[0];
+        var first = removedTarget.AddMission(branchMap);
+        removedTarget.AddMission(branchMap);
+        var third = removedTarget.AddMission(branchMap);
+        first.NextMissionId = third.MissionId;
+        removedTarget.RemoveMission(2);
+        removedTarget.Save();
+        var added = CampaignProject.Open(removedFolder).AddMission(branchMap);
+        Require(third.MissionId == "m03" && added.MissionId == "m04",
+            "A new mission took the ID of a removed mission that a branch still names.");
+
         var folder = Folder(root, "branch-conditions");
         var project = CampaignProject.Create(folder, "branchy", "Branchy");
         var mapA = MakeMap("map_a", "Map A", "1.0.0", "fp-a", ("alpha", 1), ("alpha", 2), ("alpha", 3));
@@ -836,7 +850,8 @@ internal static class CampaignChecks
             },
             new JsonObject
             {
-                ["ok"] = true, ["card_keys_supported"] = true, ["packs"] = new JsonObject()
+                ["ok"] = true, ["card_keys_supported"] = true,
+                ["branches_supported"] = false, ["packs"] = new JsonObject()
             },
             new JsonObject
             {

@@ -886,14 +886,16 @@ def _validate_mission_branches(
 
     A target is ``"end"`` or the ID of a mission later in the list; targeting an earlier
     mission or the mission itself is a problem that names both missions, because the
-    runtime's save filing cannot hold loops.
+    runtime's save filing cannot hold loops. The game compares IDs and ``end`` without
+    regard to case, so these checks do too.
     """
     position = index + 1
     mission_id = mission.get("mission_id")
     mission_label = f"'{mission_id}'" if isinstance(mission_id, str) and mission_id else ""
     origin = f"Mission {position} {mission_label}".rstrip()
-    all_ids = set(ordered_mission_ids)
-    later_ids = set(ordered_mission_ids[index + 1 :])
+    folded_ids = [ordered_id.lower() for ordered_id in ordered_mission_ids]
+    all_ids = set(folded_ids)
+    later_ids = set(folded_ids[index + 1 :])
 
     def check_target(label: str, target: Any) -> None:
         normalized = _normalized_target(target)
@@ -908,9 +910,10 @@ def _validate_mission_branches(
                     )
                 )
             return
-        if normalized == END_TARGET or normalized in later_ids:
+        folded = normalized.lower()
+        if folded == END_TARGET or folded in later_ids:
             return
-        if normalized in all_ids:
+        if folded in all_ids:
             problems.append(
                 _problem(
                     "branch-target",
@@ -1194,9 +1197,9 @@ def campaign_problems(
                     index,
                 )
             )
-        elif mission_id == END_TARGET:
-            # The campaign file reads `end` as "the campaign ends here", so no mission
-            # may carry it as its ID.
+        elif mission_id.lower() == END_TARGET:
+            # The campaign file reads `end`, in any case, as "the campaign ends here", so no
+            # mission may carry it as its ID.
             problems.append(
                 _problem(
                     "mission-id",
@@ -1205,7 +1208,7 @@ def campaign_problems(
                     index,
                 )
             )
-        elif mission_id in seen_mission_ids:
+        elif mission_id.lower() in seen_mission_ids:
             problems.append(
                 _problem(
                     "mission-id",
@@ -1215,7 +1218,7 @@ def campaign_problems(
                 )
             )
         else:
-            seen_mission_ids.add(mission_id)
+            seen_mission_ids.add(mission_id.lower())
 
         _validate_mission_branches(entry, index, ordered_mission_ids, problems)
         _validate_mission_map(entry, index, packs_by_id, normalized_owners, problems)

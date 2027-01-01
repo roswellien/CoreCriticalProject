@@ -172,20 +172,21 @@ def _parse_campaign_file(
                 continue
             if not mission_id_pattern.fullmatch(mission_id):
                 raise ValueError(f"invalid mission id {mission_id!r}")
-            if mission_id == "end":
+            if mission_id.lower() == "end":
                 raise ValueError("a mission id must never be 'end'")
-            if mission_id in seen_ids:
+            if mission_id.lower() in seen_ids:
                 raise ValueError(f"duplicate mission id {mission_id!r}")
-            seen_ids.add(mission_id)
+            seen_ids.add(mission_id.lower())
+        folded_ids = [mission_id.lower() if mission_id else "" for mission_id in mission_ids]
         for index in range(len(missions)):
             targets = ([] if nexts[index] is None else [nexts[index]])
             targets.extend(branches[index].values())
             for target in targets:
-                if target == "end":
+                if target.lower() == "end":
                     continue
-                if target not in seen_ids:
+                if target.lower() not in seen_ids:
                     raise ValueError(f"target {target!r} names no mission in the file")
-                if mission_ids.index(target) <= index:
+                if folded_ids.index(target.lower()) <= index:
                     raise ValueError(f"target {target!r} is not a later mission")
 
     if not name:
@@ -2084,6 +2085,29 @@ class CampaignCompilerTests(unittest.TestCase):
         )
         self.assertEqual([p["code"] for p in end_id], ["mission-id"])
         self.assertIn("end", end_id[0]["message"])
+
+    def test_ids_and_targets_ignore_case_like_the_game(self) -> None:
+        project, packs, owners, missions = self._branch_fixture()
+
+        def codes() -> list[str]:
+            problems = campaign.campaign_problems(project, packs, owners, branches_supported=True)
+            return [problem["code"] for problem in problems]
+
+        missions[0]["next_mission_id"] = "M2"
+        missions[1]["next_mission_id"] = "END"
+        self.assertEqual(codes(), [])
+        text = campaign.campaign_file_text(project, False, True)
+        self.assertEqual(
+            _parse_campaign_file(text, allow_branches=True)["nexts"], ["M2", "END", None]
+        )
+
+        original_id = missions[2]["mission_id"]
+        missions[2]["mission_id"] = "M1"
+        self.assertIn("mission-id", codes())
+        missions[2]["mission_id"] = "End"
+        self.assertIn("mission-id", codes())
+        missions[2]["mission_id"] = original_id
+        self.assertEqual(codes(), [])
 
     def test_campaign_file_text_branch_lines_and_plain_unchanged(self) -> None:
         project, packs, owners, _missions = self._branch_fixture()
