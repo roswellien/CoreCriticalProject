@@ -1036,10 +1036,18 @@ class PackBuilderTests(unittest.TestCase):
                 self.assertEqual(
                     manifest["provides"], {"missions": ["c1/1"], "campaigns": ["Story"]}
                 )
-        source = self._gameplay_source(
-            "traversal", "campaign=campaigns/../campaigns/story.txt\n", story
-        )
-        self.assertEqual(pack_builder.discover_missions(source, "mod"), [])
+        for number, reference in enumerate(
+            (
+                "campaigns/../campaigns/story.txt",
+                "campaigns/story.txt/.",
+                "campaigns/story.txt/",
+            )
+        ):
+            with self.subTest(reference=reference):
+                source = self._gameplay_source(
+                    f"refused-{number}", f"campaign={reference}\n", story
+                )
+                self.assertEqual(pack_builder.discover_missions(source, "mod"), [])
 
     def test_discover_missions_campaign_id_collision_ignores_case(self) -> None:
         base_files = {

@@ -139,6 +139,24 @@ class ConversionPaths(unittest.TestCase):
                 formats.pack_gamez_zbd(folder, self.root / "out.zbd", mech3ax_dir=self.tools)
         run.assert_not_called()
 
+    def test_packing_stops_at_a_folder_it_cannot_list(self):
+        folder = self.root / "gamez"
+        (folder / "locked").mkdir(parents=True)
+        list_folder = os.scandir
+
+        def refuse_locked(path):
+            if Path(path).name == "locked":
+                raise PermissionError("authored")
+            return list_folder(path)
+
+        with (
+            mock.patch.object(os, "scandir", side_effect=refuse_locked),
+            mock.patch.object(formats.subprocess, "run") as run,
+        ):
+            with self.assertRaises(PermissionError):
+                formats.pack_gamez_zbd(folder, self.root / "out.zbd", mech3ax_dir=self.tools)
+        run.assert_not_called()
+
     def test_rooted_zip_members_are_refused(self):
         for filename in ("/nodes.json", "\\nodes.json"):
 

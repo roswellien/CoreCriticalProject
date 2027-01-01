@@ -249,8 +249,9 @@ def bake_terrain_heights(temp_gamez: Path, height_modifications: Dict[str, float
         except SceneryError as error:
             if not error.request_keys:
                 break
-            for key in error.request_keys:
-                del remaining[key]
+            # Drop one at a time, latest first: without it the earlier ones may be valid.
+            refused = [key for key in remaining if key in error.request_keys]
+            del remaining[refused[-1]]
 
     if modified_count > 0:
         models_path.write_text(json.dumps(models), encoding="utf-8")

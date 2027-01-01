@@ -624,6 +624,32 @@ class TerrainEditTests(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual([model["vertices"][0]["y"] for model in saved], [5.0, 0.0, 0.0])
 
+    def test_bake_keeps_the_earlier_of_two_conflicting_requests(self) -> None:
+        def placed(x: float) -> dict:
+            transform = {
+                "RotateTranslateScale": {
+                    "rotate": {"x": 0.0, "y": 0.0, "z": 0.0},
+                    "translate": {"x": x, "y": 0.0, "z": 0.0},
+                    "scale": {"x": 1.0, "y": 1.0, "z": 1.0},
+                }
+            }
+            return {
+                "flags": {"terrain": True},
+                "model_index": 0,
+                "data": {"Object3d": {"transform": transform}},
+            }
+
+        # The first request reaches both uses of the model, the second only one of them.
+        with tempfile.TemporaryDirectory() as td:
+            gamez_dir = Path(td)
+            nodes = [placed(0.0), placed(0.15)]
+            models = [{"vertices": [{"x": 0.0, "y": 0.0, "z": 0.0}]}]
+            (gamez_dir / "nodes.json").write_text(json.dumps(nodes), encoding="utf-8")
+            (gamez_dir / "models.json").write_text(json.dumps(models), encoding="utf-8")
+            self.assertEqual(bake_terrain_heights(gamez_dir, {"0.05,0": 5.0, "0,0": 7.0}), 1)
+            saved = json.loads((gamez_dir / "models.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved[0]["vertices"][0]["y"], 5.0)
+
     def test_model_box_counts_toward_the_cell_height(self) -> None:
         unused = {"a": {"x": 0.0, "y": 0.0, "z": 0.0}, "b": {"x": 0.0, "y": 0.0, "z": 0.0}}
         model_box = {"a": {"x": 0.0, "y": -2.0, "z": 0.0}, "b": {"x": 0.0, "y": 100.0, "z": 0.0}}

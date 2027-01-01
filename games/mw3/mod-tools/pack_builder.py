@@ -236,11 +236,12 @@ def _runtime_words(value: str) -> list[str]:
 def _campaign_reference(value: str) -> str:
     """A `campaign=` row's path with the harmless `.` parts and doubled slashes removed.
 
-    The runtime normalizes the path before opening it. It refuses any `..`, so a reference
-    that has one is returned as it is, for the pack path check to refuse.
+    The runtime normalizes the path before opening it. It refuses any `..` and any path that
+    names a folder, so those are returned as they are, for the pack path check to refuse.
     """
     reference = value.replace("\\", "/")
-    if not reference or reference[0] == "/" or reference[-1] == "/" or ".." in reference:
+    names_a_folder = reference.endswith(("/", "/."))
+    if not reference or reference.startswith("/") or names_a_folder or ".." in reference:
         return reference
     return posixpath.normpath(reference)
 

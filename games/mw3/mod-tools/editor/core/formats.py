@@ -146,6 +146,11 @@ def unpack_gamez_zbd(zbd_path: Path, output_dir: Path, *,
     return _unpack_archive(zbd_path, output_dir, "gamez", mech3ax_dir)
 
 
+def _raise_walk_error(error: OSError) -> None:
+    """Stop at a folder that can't be listed; os.walk would leave its files out silently."""
+    raise error
+
+
 def _pack_archive(source_dir, output_zbd, kind, mech3ax_dir):
     converter = converter_path("rezbd.exe", mech3ax_dir=mech3ax_dir)
     source_dir = Path(source_dir)
@@ -159,7 +164,7 @@ def _pack_archive(source_dir, output_zbd, kind, mech3ax_dir):
         archive_path = temporary / "input.zip"
         with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             _refuse_links(source_dir)
-            for root, folders, files in os.walk(source_dir):
+            for root, folders, files in os.walk(source_dir, onerror=_raise_walk_error):
                 # os.walk leaves out a linked folder's content without saying so.
                 for folder in folders:
                     _refuse_links(Path(root) / folder)
