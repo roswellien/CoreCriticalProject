@@ -16,11 +16,12 @@ import re
 import shutil
 import tempfile
 from collections import defaultdict
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
 
-from donor_lod import reduce_scene, partitions, validate_partition
+from donor_lod import reduce_scene, validate_authored_scene
 from mech_model_converter.data import (
     Budget, MAX_ALLOCATION_BYTES, fields, identity, matrix, normal, point, read_json, require,
 )
@@ -191,6 +192,47 @@ def controller_standing(controller, motion):
     return {name: NATIVE_TO_DONOR @ worlds[index] for index, name in enumerate(names)}, worlds
 
 
+def _game_reference(standing):
+    """Return a standing control frame in the form the game's visual solver compares with.
+
+    The solver expresses every live native frame N in donor axes on both sides,
+    axis @ N @ inverse(axis), and turns a part by the change from its reference.
+    controller_standing() returns axis @ N, which is right for positions and
+    aiming directions, but as a reference it would turn every part by the axis
+    change itself. An upright MW3 control has an upright reference in this form.
+    """
+    return standing @ np.linalg.inv(NATIVE_TO_DONOR)
+
+
+def _srgb_colour(linear):
+    """Encode a linear glTF colour for a project; alpha has no encoding."""
+    encoded = [12.92*value if value <= 0.0031308 else 1.055*value**(1/2.4)-0.055 for value in linear[:3]]
+    return encoded + list(linear[3:])
+
+
+def _without_scale(frame, context):
+    """Keep a fitted frame's place and direction, and drop the fit's scale."""
+    result = frame.copy()
+    for column in range(3):
+        length = np.linalg.norm(result[:3,column])
+        _check(length > 1e-10, context, "Singular fitted rotation.")
+        result[:3,column] /= length
+    return result
+
+
+def _seam_motion(canonical_data, positions, degrees):
+    """World motion of every bone when the preset's joints turn, parents first."""
+    motion = {}
+    for bone in canonical_data["bones"]:
+        name, pivot = bone["name"], positions[bone["name"]][:3,3]
+        angle = math.radians(degrees.get(name, 0))
+        axis = np.array([0,0,1] if name == "Torso_Twist" else [0,1,0])
+        turn = _quaternion([*(axis*math.sin(angle/2)), math.cos(angle/2)], name)
+        own = _translation(pivot) @ turn @ _translation(-pivot)
+        motion[name] = motion.get(bone["parent"], np.eye(4)) @ own
+    return motion
+
+
 def _definition_value(definition, key):
     if isinstance(definition, list):
         if key in definition:
@@ -287,16 +329,25 @@ def seed_rigid_attachments(scene, reader, skeleton):
     return assignments
 
 
+def select_joints(direct, canonical_data, corrections):
+    """Pick the source joint behind each canonical bone; a person's own match always wins."""
+    selected = {}
+    for bone in canonical_data["bones"]:
+        name = bone["name"]
+        corrected = [key for key, owner in corrections.items() if owner == name]
+        _check(len(corrected) <= 1, name, "Two joints are matched to this bone; keep one match.", corrected)
+        matches = corrected or [key for key, owner in direct.items() if owner == name]
+        if matches:
+            selected[name] = matches[0]
+    return selected
+
+
 def pose_source(skeleton, mapping, canonical_data, references, basis, settings):
     """Rotate complete source subtrees, retaining original local segment lengths."""
     joints = skeleton["joints"]
     original = {key: _array(joint["rest"]) for key, joint in joints.items()}
     worlds = {key: value.copy() for key, value in original.items()}
-    selected = {}
-    for bone in canonical_data["bones"]:
-        matches = [key for key, owner in mapping.items() if owner == bone["name"]]
-        if matches:
-            selected[bone["name"]] = matches[0]
+    selected = select_joints(mapping, canonical_data, settings.get("joint_mappings", {}))
     def descendants(root):
         result = [root]
         for key, joint in joints.items():
@@ -433,12 +484,22 @@ def rigid_triangles(scene, skeleton, original, posed, mapping, names, settings):
             output = objects.setdefault(obj_key, {"name": part_id, "material": obj["material"], "vertices": []})
             output["vertices"].extend(evaluated)
             faces[face_id] = {"part": part_id, "owner": owner}
+    part_owners = {}
+    for face_id, face in faces.items():
+        first_owner = part_owners.setdefault(face["part"], face["owner"])
+        # One part is drawn by one bone, so a second owner would be lost silently.
+        _check(first_owner == face["owner"], face["part"],
+               f"This part already belongs to {first_owner}; give the faces moved to {face['owner']} a new part name.",
+               [face["part"], face_id])
     _check(set(overrides) <= seen_faces, "part_assignments", "A corrected face ID no longer exists.", sorted(set(overrides)-seen_faces))
     seams = []
     for position, entries in boundary_points.items():
         parts = sorted({entry[0] for entry in entries})
         if len(parts) > 1:
-            seams.append((parts, list(position), entries[0][2]))
+            points = np.array([entry[1] for entry in entries])
+            drift = float(max(np.linalg.norm(points-point, axis=1).max() for point in points))
+            for first, second in combinations(parts, 2):
+                seams.append(((first, second), list(position), entries[0][2], drift))
     return {"version":1, "objects":list(objects.values())}, faces, seams
 
 
@@ -488,9 +549,21 @@ def _fit_controller(controller, stock_worlds, references, lod):
     collect(start)
     _check(all(name in names and names.index(name) in surviving for name in references), f"LOD {lod}",
            "A required reference is outside the surviving constructor subtree.")
-    desired = {index:value.copy() for index,value in stock_worlds.items()}
-    for name, reference in references.items():
-        desired[names.index(name)][:3,3] = (np.linalg.inv(NATIVE_TO_DONOR) @ reference)[:3,3]
+    desired = {}
+    def place(index, parent):
+        """Put each control at its fitted joint; any other node rides along with its parent."""
+        stock = stock_worlds[index]
+        name = names[index]
+        if name in references:
+            desired[index] = stock.copy()
+            desired[index][:3,3] = (np.linalg.inv(NATIVE_TO_DONOR) @ references[name])[:3,3]
+        elif parent is None:
+            desired[index] = stock.copy()
+        else:
+            desired[index] = desired[parent] @ np.linalg.inv(stock_worlds[parent]) @ stock
+        for child in nodes[index]["child_indices"]:
+            place(child, index)
+    place(roots[0], None)
     for index, node in enumerate(nodes):
         parents = node["parent_indices"]
         if node["name"].lower() in references:
@@ -503,15 +576,20 @@ def _fit_controller(controller, stock_worlds, references, lod):
     visibility = {}
     for control in controls:
         owner = names.index(control.lower())
-        descendants = []
-        def drawable(index):
+        # The game draws a part only while its visibility node draws. Another
+        # control below this one (an arm below the torso) is a different part
+        # that can be shot off, so its drawables must never stand in for ours.
+        own_drawables = []
+        def collect_own(index):
             if nodes[index].get("model_index") is not None:
-                descendants.append(index)
+                own_drawables.append(index)
             for child in nodes[index]["child_indices"]:
-                drawable(child)
-        drawable(owner)
-        _check(bool(descendants), f"LOD {lod} {control}", "No drawable descendant for this owner; supply a controller drawable.")
-        chosen = nodes[descendants[0]]["name"]
+                if nodes[child]["name"].lower() not in references:
+                    collect_own(child)
+        collect_own(owner)
+        _check(bool(own_drawables), f"LOD {lod} {control}",
+               "This MW3 part has no drawable of its own; choose another motion donor.")
+        chosen = nodes[own_drawables[0]]["name"]
         visibility[control] = chosen
         emitters.add(chosen)
     # Drawables are registered controls, independently for each constructor.
@@ -519,7 +597,8 @@ def _fit_controller(controller, stock_worlds, references, lod):
     _check(all(name.lower() in names and names.index(name.lower()) in surviving for name in controls),
            f"LOD {lod}", "An emitter is outside the surviving constructor subtree.")
     result.update(controls=controls, emitters=sorted(emitters),
-                  references={name: value.reshape(-1).tolist() for name,value in references.items()})
+                  references={name: _game_reference(value).reshape(-1).tolist()
+                              for name,value in references.items()})
     return result, controls, sorted(emitters), visibility
 
 
@@ -583,7 +662,7 @@ def cockpit_sockets(reader, transform, owner, occupied):
                 if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}",preferred) and preferred not in occupied and preferred not in result:
                     key = preferred
             _check((primary or key not in occupied) and key not in result,key,"Cockpit socket ID collision; rename the source marker.")
-            fitted = transform @ world
+            fitted = _without_scale(transform @ world, key)
             result[key] = dict(owner=owner,kind=kind,position=_position(fitted),transform=fitted.reshape(-1).tolist())
         for child in node.get("children", []):
             visit(child,world,depth+1)
@@ -639,8 +718,7 @@ def run_donor_fit(request_path, *, blender=None):
     warnings = []
     if skeleton["joints"]:
         originals, posed, selected = pose_source(skeleton,direct,canonical,references,basis,settings)
-        source_selected = {row["name"]:next((key for key,owner in direct.items() if owner == row["name"]),None) for row in canonical["bones"]}
-        chicken = _knee_kind(source_selected, originals, basis)
+        chicken = _knee_kind(selected, originals, basis)
         wanted = str(_definition_value(definition,"chicken")).lower() in ("true","1")
         if chicken != wanted:
             matches = [row["name"] for row in settings.get("compatible_donors",[]) if row["chicken"] == chicken]
@@ -678,12 +756,9 @@ def run_donor_fit(request_path, *, blender=None):
         else:
             raise FitError(name, "Map this required canonical joint or assign its source-space pivot.")
         rest = source_to_fit @ rest
-        # Rest orientation is a rotation; uniform scale belongs to translations
-        # and geometry, never to segment-local deformation matrices.
-        for column in range(3):
-            length = np.linalg.norm(rest[:3,column])
-            _check(length > 1e-10,name,"Singular fitted rest rotation.")
-            rest[:3,column] /= length
+        # Uniform scale belongs to translations and geometry, never to
+        # segment-local deformation matrices.
+        rest = _without_scale(rest,name)
         canonical_positions[name] = rest
         control = row["control"]
         if control not in references:
@@ -718,7 +793,8 @@ def run_donor_fit(request_path, *, blender=None):
             # MW5 neutral shaders can retain normal/other texture slots. They do
             # not enter a colour candidate and are never decoded here.
             if stream is None:
-                materials[label] = {"color":factor,"output_name":f"material_{index}"}
+                # glTF factors are linear light; a project's plain colour is sRGB.
+                materials[label] = {"color":_srgb_colour(factor),"output_name":f"material_{index}"}
             else:
                 blob = stream.getvalue()
                 digest = hashlib.sha256(blob).hexdigest()
@@ -744,10 +820,7 @@ def run_donor_fit(request_path, *, blender=None):
         if settings.get("authored_lod1"):
             authored_path = _verified(project_root,settings["authored_lod1"])
             lod1 = read_json(authored_path,512*1024*1024)
-            before_parts, after_parts = partitions(scene), partitions(lod1)
-            _check(len(before_parts)==len(after_parts), "LOD 1", "Authored LOD changes boundary partitions.")
-            for before,after in zip(before_parts,after_parts):
-                validate_partition(before,after,target_height)
+            validate_authored_scene(scene,lod1,target_height)
             reduction1 = dict(authored=True,target_triangles=target1)
         else:
             lod1,reduction1 = reduce_scene(scene,target1,target_height,blender=blender,temporary_root=stage)
@@ -809,12 +882,14 @@ def run_donor_fit(request_path, *, blender=None):
                 preview_parts[obj["name"]] = {"owner":owner,"visibility":visibility[control],
                                                "triangles":len(obj["vertices"])//3}
             _write(stage/f"lod{lod}.json",lod_scene)
-            configs.append(dict(source=f"lod{lod}.json",parts=parts,controls=controls,emitters=emitters))
+            configs.append(dict(source=f"lod{lod}.json",parts=parts,controls=controls,emitters=emitters,
+                                height_tolerance=preset["height_tolerance"]))
             previews.append(dict(lod=lod,joints={name:{"position":_position(rest)} for name,rest in canonical_positions.items()},parts=preview_parts))
         project = dict(version=1,model=settings["model"],motion_donor=summary["motion_donor"],
                        target_height=target_height,donor_height=stock_height,
                        normalization=dict(axes=["+X","+Y","+Z"],units=1,offset=[0,0,0]),
-                       rig=dict(bones=bones,references=[dict(name=name,rest=value.reshape(-1).tolist()) for name,value in fitted_references.items()],
+                       rig=dict(bones=bones,references=[dict(name=name,rest=_game_reference(value).reshape(-1).tolist())
+                                                     for name,value in fitted_references.items()],
                                 hip_drop=0,walk_x=[float(canonical_positions[f"Foot0_{side}"][0,3]) for side in ("Left","Right")],
                                 walk_z=[float(canonical_positions[f"Foot0_{side}"][2,3]) for side in ("Left","Right")],ground_reference=True),
                        lods=configs,materials=materials,triangle_owner="strict")
@@ -825,41 +900,36 @@ def run_donor_fit(request_path, *, blender=None):
         for key,socket in imports["sockets"].items():
             transform = _array(socket["transform"])
             joint = socket["joint"]
+            if joint not in mapping:
+                warnings.append(f"{key}: its source joint has no matching bone, so it is attached to the torso.")
             if joint in posed:
                 transform = posed[joint] @ np.linalg.inv(originals[joint]) @ transform
-            transform = source_to_fit @ transform
+            transform = _without_scale(source_to_fit @ transform, key)
             sockets[key] = dict(owner=mapping.get(joint,"Torso_Twist"),kind=socket["kind"],position=_position(transform),transform=transform.reshape(-1).tolist())
         if cockpit_record:
             # A separate interior's view-local eye is not an exterior socket.
             # Publish the same anchored eye used by the saved cockpit scene.
             key = "cockpit_scene_eye"
             _check(key not in sockets,key,"Source socket collides with the fitted cockpit eye ID.")
-            transform = cockpit_transform @ _translation(cockpit_eye)
+            transform = _without_scale(cockpit_transform @ _translation(cockpit_eye), key)
             sockets[key] = dict(owner=mapping.get(anchors[0],"Torso_Pitch") if anchors else "Torso_Pitch",
                                 kind="cockpit-eye",position=_position(transform),transform=transform.reshape(-1).tolist())
             sockets.update(cockpit_sockets(cockpit_reader,cockpit_transform,sockets[key]["owner"],set(sockets)))
         seams = {}
         face_owners = {face["part"]:face["owner"] for face in face_ids.values()}
-        for index,(parts,source_position,source_normal) in enumerate(source_seams):
+        motion = _seam_motion(canonical,canonical_positions,preset["articulation_degrees"])
+        for index,(parts,source_position,source_normal,source_drift) in enumerate(source_seams):
             position = point(source_to_fit.reshape(-1).tolist(),source_position)
-            transformed = []
-            for part in parts:
-                owner = face_owners.get(part)
-                moved = np.asarray(position)
-                if owner in canonical_positions:
-                    pivot = canonical_positions[owner][:3,3]
-                    angle = math.radians(preset["articulation_degrees"].get(owner,0))
-                    axis = np.array([0,0,1] if owner=="Torso_Twist" else [0,1,0])
-                    rotation = _quaternion([*(axis*math.sin(angle/2)),math.cos(angle/2)],owner)
-                    moved = pivot+rotation[:3,:3]@(moved-pivot)
-                transformed.append(moved)
-            separation = transformed[1]-transformed[0]
-            opening = float(np.linalg.norm(separation))
+            first, second = [(motion[face_owners[part]] @ np.append(position,1))[:3] for part in parts]
+            separation = second-first
             direction = np.asarray(normal(source_to_fit.reshape(-1).tolist(),source_normal,"seam"))
-            overlap = max(0.0,-float(separation@direction))
-            seams[f"seam_{index}"] = dict(parts=parts[:2],standing_drift=0,opening=opening,overlap=0,position=position,
-                                           authored_gap=False,sample="paired-owner-rotation-normal-projection")
-            seams[f"seam_{index}"]["overlap"] = overlap
+            drift = source_drift*scale
+            _check(drift <= preset["standing_drift_tolerance"]*target_height, f"seam_{index}",
+                   "Two parts no longer meet in the standing pose; correct their owner or joint.", list(parts))
+            seams[f"seam_{index}"] = dict(parts=list(parts),standing_drift=drift,
+                                           opening=float(np.linalg.norm(separation)),
+                                           overlap=max(0.0,-float(separation@direction)),position=position,
+                                           authored_gap=False,sample="articulated-owner-hierarchy-normal-projection")
         # Keep report paths project relative; the UI can resolve immutable inputs
         # without leaking machine-specific executable or install paths.
         inputs = {key:{"path":os.path.relpath(paths[key],project_root).replace("\\","/"),"sha256":snapshot[key],"bytes":paths[key].stat().st_size} for key in snapshot}

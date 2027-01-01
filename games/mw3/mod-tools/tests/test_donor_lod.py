@@ -13,7 +13,7 @@ from pathlib import Path
 TOOLS=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(TOOLS))
 sys.path.insert(0,str(TOOLS.parents[2]/'tools/packs'))
-from donor_lod import minimum_triangles,partitions,reduce_scene,validate_partition
+from donor_lod import minimum_triangles,partitions,reduce_scene,validate_authored_scene,validate_partition
 from mech_model_converter.data import ConversionError
 
 
@@ -125,6 +125,56 @@ class DonorLodTests(unittest.TestCase):
             else: after[mutation]='changed'
             with self.subTest(mutation=mutation),self.assertRaises(ConversionError):
                 validate_partition(before,after,1)
+
+    def pyramid(self,left=0):
+        """A square with a raised middle: four faces, four border edges, one free vertex."""
+        border=[[left,0,0],[left+1,0,0],[left+1,1,0],[left,1,0]];middle=[left+.5,.5,.1]
+        return [vertex(point) for i in range(4) for point in (border[i],border[(i+1)%4],middle)]
+
+    def test_surface_damage_hidden_from_the_boundary_list_refuses(self):
+        before=partitions({'version':1,'objects':[dict(name='part',material='white',vertices=self.pyramid())]})[0]
+        validate_partition(before,copy.deepcopy(before),1)
+        free=next(i for i,row in enumerate(before['vertices']) if row['position'][2]>0)
+        for damage,message in (('removed','hole'),('reversed','inside out'),('moved','left the area')):
+            after=copy.deepcopy(before)
+            if damage=='removed': after['faces'].pop()
+            elif damage=='reversed': after['faces'][0].reverse()
+            else: after['vertices'][free]['position'][2]=5
+            with self.subTest(damage=damage),self.assertRaisesRegex(ConversionError,message):
+                validate_partition(before,after,1)
+
+    def test_closed_surface_turned_inside_out_refuses(self):
+        points=[[0,0,0],[1,0,0],[0,1,0],[0,0,1]];faces=[[0,2,1],[0,1,3],[1,2,3],[0,3,2]]
+        before=partitions({'version':1,'objects':[dict(name='closed',material='white',vertices=[
+            vertex(points[i]) for face in faces for i in face])]})[0]
+        self.assertEqual(before['boundary'],[])
+        after=copy.deepcopy(before)
+        for face in after['faces']: face.reverse()
+        with self.assertRaisesRegex(ConversionError,'inside out'):
+            validate_partition(before,after,1)
+
+    def test_authored_lod_may_reduce_an_earlier_piece(self):
+        def scene(first): return {'version':1,'objects':[dict(name='part',material='white',vertices=first+self.pyramid(3))]}
+        flat=[vertex(point) for point in ([0,0,0],[1,0,0],[1,1,0],[0,0,0],[1,1,0],[0,1,0])]
+        validate_authored_scene(scene(self.pyramid()),scene(flat),1)
+        moved=copy.deepcopy(flat)
+        for row in moved: row['position'][0]+=.01
+        with self.assertRaises(ConversionError):
+            validate_authored_scene(scene(self.pyramid()),scene(moved),1)
+
+    def test_closed_pieces_are_only_compared_with_pieces_in_the_same_place(self):
+        points=[[0,0,0],[1,0,0],[0,1,0],[0,0,1]];faces=[[0,2,1],[0,1,3],[1,2,3],[0,3,2]];count=40
+        scene={'version':1,'objects':[dict(name='bolts',material='white',vertices=[
+            vertex([points[i][0]+place*3,points[i][1],points[i][2]]) for place in range(count) for face in faces for i in face])]}
+        changed=copy.deepcopy(scene)
+        for row in changed['objects'][0]['vertices'][-12:]: row['position'][0]+=50
+        with mock.patch('donor_lod.validate_partition',wraps=validate_partition) as check:
+            validate_authored_scene(scene,scene,1)
+            self.assertEqual(check.call_count,count)
+            check.reset_mock()
+            with self.assertRaisesRegex(ConversionError,'no matching piece'):
+                validate_authored_scene(scene,changed,1)
+            self.assertEqual(check.call_count,count-1)
 
     def test_no_blender_needed_for_already_small_lod(self):
         scene=self.scene();result,report=reduce_scene(scene,2,1)

@@ -17,12 +17,13 @@ TOOLS = Path(__file__).resolve().parents[1]
 ROOT = TOOLS.parents[2]
 sys.path.insert(0,str(TOOLS))
 sys.path.insert(0,str(ROOT/'tools/packs'))
-from donor_fit import (FitError,NATIVE_TO_DONOR,_array,_knee_kind,_preflight,_quaternion,
+from donor_fit import (FitError,NATIVE_TO_DONOR,_array,_fit_controller,_knee_kind,_preflight,_quaternion,
                        _controller_geometry,controller_standing,map_joints,pose_source,
-                       rigid_triangles,run_donor_fit,seed_rigid_attachments,source_basis)
+                       rigid_triangles,run_donor_fit,seed_rigid_attachments,select_joints,source_basis)
 from donor_file_import import _build_glb_bytes,import_donor_file
 from mech_model_converter.core import convert,validate_project
-from mech_model_converter.data import ConversionError
+from mech_model_converter.cockpit import torso_transform
+from mech_model_converter.data import ConversionError,point
 from mw3_donor import _schema
 
 
@@ -206,6 +207,71 @@ class DonorFitTests(unittest.TestCase):
         self.assertEqual(faces['face_0_0']['owner'],'Upperarm_Left')
         self.assertEqual(len(fitted['objects'][0]['vertices']),3)
 
+    def test_one_part_cannot_be_drawn_by_two_bones(self):
+        scene=self.surface([['Torso_Twist',1]])
+        scene['objects'].append(copy.deepcopy(scene['objects'][0]))
+        moved={'part_assignments':{'part_0_Torso_Twist':{'joint':'Upperarm_Left','faces':['face_1_0']}}}
+        with self.assertRaisesRegex(FitError,'already belongs to Torso_Twist'):
+            rigid_triangles(scene,self.skeleton,self.original,self.original,self.mapping,self.names,moved)
+        moved={'part_assignments':{'new_part':moved['part_assignments']['part_0_Torso_Twist']}}
+        fitted,_,_=rigid_triangles(scene,self.skeleton,self.original,self.original,self.mapping,self.names,moved)
+        self.assertEqual([row['name'] for row in fitted['objects']],['part_0_Torso_Twist','new_part'])
+
+    def test_seam_between_three_parts_reports_every_pair(self):
+        weights=['Torso_Twist','Upperarm_Left','Pelvis']
+        scene={'version':1,'objects':[self.surface([[name,1]])['objects'][0] for name in weights]}
+        _,_,seams=rigid_triangles(scene,self.skeleton,self.original,self.original,self.mapping,self.names,{})
+        first=[row[0] for row in seams if row[1]==seams[0][1]]
+        self.assertEqual(len(first),3)
+        self.assertEqual(len({name for pair in first for name in pair}),3)
+
+    def test_explicit_joint_match_wins_over_an_alias(self):
+        canonical=json.loads((TOOLS/'donor_data/joints/canonical-v1.json').read_text())
+        # 'aux' sits below 'left', which already carries the Upperarm_Left alias.
+        corrections={'aux':'Upperarm_Left'}
+        direct,_,_=map_joints(self.skeleton,self.table['aliases'],corrections)
+        self.assertEqual(select_joints(direct,canonical,corrections)['Upperarm_Left'],'aux')
+        self.assertEqual(select_joints(direct,canonical,{})['Upperarm_Left'],'left')
+        with self.assertRaisesRegex(FitError,'Two joints'):
+            select_joints(direct,canonical,{'aux':'Upperarm_Left','left':'Upperarm_Left'})
+
+    def test_losing_an_arm_cannot_hide_the_torso(self):
+        # Real MW3 mechs draw the torso and pelvis from a child node listed after the limbs.
+        name='tests/fixtures/complete-mech/payload/mod/zbd/mechlib/mech_bastion.flt.json'
+        controller=json.loads((ROOT/name).read_text());nodes=controller['nodes']
+        controller['emitters']=['firepoint01','firepoint02']
+        index={node['name']:i for i,node in enumerate(nodes)}
+        for control in ('hip','torso'):
+            own=dict(copy.deepcopy(nodes[index['ltoe01']]),name=control+'_polys',parent_indices=[index[control]],
+                     child_indices=[],model_index=nodes[index[control]]['model_index'])
+            nodes[index[control]]['model_index']=None
+            nodes[index[control]]['child_indices'].append(len(nodes));nodes.append(own)
+        canonical=json.loads((TOOLS/'donor_data/joints/canonical-v1.json').read_text())
+        every_node,worlds=controller_standing(controller,dict(parts=[]))
+        standing={control:every_node[control] for control in canonical['references']}
+        _,_,_,visibility=_fit_controller(controller,worlds,standing,0)
+        self.assertEqual((visibility['hip'],visibility['torso'],visibility['larm']),('hip_polys','torso_polys','larm'))
+        nodes[index['torso']]['child_indices'].pop()
+        with self.assertRaisesRegex(FitError,'no drawable of its own'):
+            _fit_controller(controller,worlds,standing,0)
+
+    def test_joint_below_an_unnamed_node_still_lands_on_its_fitted_place(self):
+        name='tests/fixtures/complete-mech/payload/mod/zbd/mechlib/mech_bastion.flt.json'
+        controller=json.loads((ROOT/name).read_text());nodes=controller['nodes'];controller['emitters']=[]
+        index={node['name']:i for i,node in enumerate(nodes)};torso,head=index['torso'],index['head']
+        neck=len(nodes);nodes.append(dict(copy.deepcopy(nodes[index['ltoe01']]),name='neck',
+                                          parent_indices=[torso],child_indices=[head],model_index=None))
+        nodes[torso]['child_indices'][nodes[torso]['child_indices'].index(head)]=neck
+        nodes[head]['parent_indices']=[neck]
+        every_node,worlds=controller_standing(controller,dict(parts=[]))
+        canonical=json.loads((TOOLS/'donor_data/joints/canonical-v1.json').read_text())
+        wanted={control:every_node[control].copy() for control in canonical['references']}
+        for control in ('torso','head'): wanted[control][:3,3]+=[.5,.25,1]
+        fitted,*_=_fit_controller(controller,worlds,wanted,0)
+        placed,_=controller_standing(fitted,dict(parts=[]))
+        for control in wanted:
+            np.testing.assert_allclose(placed[control][:3,3],wanted[control][:3,3],atol=1e-6,err_msg=control)
+
     def test_skeletonless_requires_each_face_assignment(self):
         scene=json.loads((ROOT/'tests/fixtures/donor-fit/skeletonless.json').read_text())
         with self.assertRaisesRegex(FitError,'explicit part'):
@@ -285,6 +351,9 @@ class DonorFitTests(unittest.TestCase):
             project=json.loads(candidate.read_text());validate_project(project)
             report=json.loads(Path(result['report']).read_text());_schema(report,'donor-fit-report')
             self.assertEqual(report['counts']['source_triangles'],1)
+            # The converter must judge the height by the same limit as the fit did.
+            tolerance=json.loads((candidate.parent/'preset.json').read_text())['height_tolerance']
+            self.assertEqual([row['height_tolerance'] for row in project['lods']],[tolerance]*2)
             self.assertEqual(set(report['faces']),{'face_0_0'})
             scene=json.loads(Path(result['lods'][0]).read_text())
             self.assertEqual(len(scene['objects'][0]['vertices']),3)
@@ -295,6 +364,33 @@ class DonorFitTests(unittest.TestCase):
             self.assertEqual((prior/'original.json').read_bytes(),b'immutable previous generation')
             with self.assertRaisesRegex(FitError,'new fit run'):
                 run_donor_fit(request_path)
+
+    def test_references_use_the_form_the_game_compares_live_frames_with(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);request_path,_=authored_project(root)
+            result=run_donor_fit(request_path)
+            project=json.loads(Path(result['candidate']).read_text())
+            saved={row['name']:np.array(row['rest']).reshape(4,4) for row in project['rig']['references']}
+            axis=np.array(NATIVE_TO_DONOR);inverse_axis=np.linalg.inv(axis)
+            for lod in (0,1):
+                controller=json.loads((Path(result['candidate']).parent/f'controller-{lod}.json').read_text())
+                _,worlds=controller_standing(controller,dict(parts=[]))
+                live={node['name'].lower():worlds[index] for index,node in enumerate(controller['nodes'])}
+                for control,reference in saved.items():
+                    with self.subTest(lod=lod,control=control):
+                        # donor_pose() in prepared_models.cpp builds the live frame exactly like this.
+                        np.testing.assert_allclose(axis@live[control]@inverse_axis,reference,atol=1e-6)
+                        np.testing.assert_allclose(
+                            np.array(controller['references'][control]).reshape(4,4),reference,atol=1e-12)
+            for bone in project['rig']['bones']:
+                # The solver turns a part by live * inverse(reference); standing must not turn it at all.
+                rest=np.array(bone['rest']).reshape(4,4)
+                turned=(axis@live[bone['control']]@inverse_axis@np.linalg.inv(saved[bone['control']]))[:3,:3]@rest[:3,:3]
+                np.testing.assert_allclose(turned,rest[:3,:3],atol=1e-6)
+            np.testing.assert_allclose(saved['hip'][:3,:3],np.eye(3),atol=1e-6)
+            # A cockpit point one unit ahead of and two above the torso joint, in native axes (-Z forward, +Y up).
+            torso=saved['torso'][:3,3]
+            np.testing.assert_allclose(point(torso_transform(project),(torso+[1,0,2]).tolist()),[0,2,-1],atol=1e-6)
 
     def test_retargeted_calves_do_not_tilt_planted_source_feet(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -445,8 +541,8 @@ class DonorFitTests(unittest.TestCase):
                 self.assertEqual(attachment['kind'],'other')
                 np.testing.assert_allclose(attachment['position'],np.asarray(eye)+inverse_view@(np.asarray(source_position)-[.1,.9,.2])*scale,atol=1e-7)
             self.assertNotIn('cockpit_cockpit_eye',report['sockets'])
-            np.testing.assert_allclose(np.asarray(socket['transform']).reshape(4,4)[:3,:3],
-                np.eye(3)*scale,atol=1e-7)
+            # Sockets are places and directions, so the fit's scale must not be left in them.
+            np.testing.assert_allclose(np.asarray(socket['transform']).reshape(4,4)[:3,:3],np.eye(3),atol=1e-7)
             np.testing.assert_allclose(np.asarray(report['cockpit_to_fit']).reshape(4,4)[:3,:3],inverse_view*scale,atol=1e-7)
             fitted_cockpit=json.loads(Path(result['cockpit']).read_text())
             corners=fitted_cockpit['objects'][0]['vertices']
@@ -461,7 +557,12 @@ class DonorFitTests(unittest.TestCase):
             before=exterior.read_bytes()
             result=run_donor_fit(request_path)
             candidate=json.loads(Path(result['candidate']).read_text())
-            np.testing.assert_allclose(candidate['materials']['white']['color'],[.2,.4,.8])
+            # The file's colour is linear light. These are its sRGB values, worked out by hand.
+            np.testing.assert_allclose(candidate['materials']['white']['color'],[.48453,.66519,.90633],atol=1e-4)
+            convert(Path(result['candidate']),root/'converted')
+            # (124,170,231) as the game's 16-bit red-green-blue pixel.
+            pixel=struct.pack('<H',(124>>3)<<11|(170>>2)<<5|231>>3)
+            self.assertTrue(next((root/'converted').glob('*-lod0.bwtex')).read_bytes().endswith(pixel))
             self.assertEqual(exterior.read_bytes(),before)
 
     def test_mismatched_knees_name_compatible_motion_donors(self):

@@ -11,10 +11,15 @@ import json
 import math
 import subprocess
 import tempfile
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from pathlib import Path
 
-from mech_model_converter.data import require
+from mech_model_converter.data import ConversionError, require
+
+
+# How far, as a share of the mech's height, a simplified surface may leave the old one.
+SURFACE_MARGIN = 0.01
 
 
 def _key(vertex):
@@ -85,6 +90,102 @@ def _distance(a, b):
     return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
 
 
+def _directed_edges(faces):
+    """Count each edge in its drawing direction, so a reversed face shows up."""
+    edges = defaultdict(int)
+    for face in faces:
+        for i in range(3):
+            edges[face[i], face[(i + 1) % 3]] += 1
+    return edges
+
+
+def _signed_volume(part):
+    """Six times the enclosed volume; its sign says whether faces point outward."""
+    total = 0.0
+    for face in part["faces"]:
+        (ax, ay, az), (bx, by, bz), (cx, cy, cz) = [part["vertices"][i]["position"] for i in face]
+        total += ax * (by*cz - bz*cy) + ay * (bz*cx - bx*cz) + az * (bx*cy - by*cx)
+    return total
+
+
+def _check_surface(before, after, matches, height):
+    """Check the faces themselves; the writer's own boundary list is not evidence."""
+    context = before["id"]
+    directed, source = _directed_edges(after["faces"]), _directed_edges(before["faces"])
+    totals = defaultdict(int)
+    for (first, second), count in directed.items():
+        totals[tuple(sorted((first, second)))] += count
+    require(max(totals.values()) <= 2, context, "More than two faces share an edge.")
+    claimed = {tuple(sorted(edge)) for edge in after["boundary"]}
+    require({edge for edge, count in totals.items() if count == 1} == claimed, context,
+            "The surface has a hole or edge that its boundary list does not name.")
+    for first, second in before["boundary"]:
+        if not source.get((first, second)):
+            first, second = second, first
+        require(directed.get((matches[first], matches[second])), context, "A face was turned inside out.")
+    if all(count == 1 for count in source.values()):
+        require(all(count == 1 for count in directed.values()), context, "A face was turned inside out.")
+    if not before["boundary"]:
+        require(_signed_volume(before) * _signed_volume(after) >= 0, context, "The closed surface was turned inside out.")
+    # Collapse may place a new vertex slightly outside the old surface, never far from it.
+    margin = SURFACE_MARGIN * height
+    for axis in range(3):
+        values = [vertex["position"][axis] for vertex in before["vertices"]]
+        require(all(min(values) - margin <= vertex["position"][axis] <= max(values) + margin
+                    for vertex in after["vertices"]), context, "A vertex left the area of its source part.")
+
+
+def validate_authored_scene(source, authored, height):
+    """Pair a hand-made distance model's pieces with the source, then check each pair.
+
+    Face numbers shift once an earlier piece loses faces, so pieces are paired by
+    name, material, owner and protected border instead.
+    """
+    before_parts, unclaimed = partitions(source), defaultdict(list)
+    after_parts = partitions(authored)
+    require(len(before_parts) == len(after_parts), "LOD 1", "Authored LOD changes boundary partitions.")
+
+    def identity(part):
+        return part["name"], part["material"], part["owner"], len(part["boundary"])
+
+    def box(part):
+        corners = {index for edge in part["boundary"] for index in edge} or range(len(part["vertices"]))
+        points = [part["vertices"][index]["position"] for index in corners]
+        return [function(point[axis] for point in points) for function in (min, max) for axis in range(3)]
+
+    for index, part in enumerate(after_parts):
+        unclaimed[identity(part)].append((box(part), index))
+    for choices in unclaimed.values():
+        choices.sort()
+    claimed, tolerance = set(), 1e-6 * height
+    for before in before_parts:
+        wanted, choices = box(before), unclaimed[identity(before)]
+        # Only compare pieces that start in the right place, so that models with
+        # thousands of pieces stay fast. A protected border may not move at all; a
+        # closed piece may shrink, but it stays inside the old one and its margin.
+        if before["boundary"]:
+            lowest, highest = wanted[0] - tolerance, wanted[0] + tolerance
+        else:
+            lowest, highest = wanted[0] - SURFACE_MARGIN * height, wanted[3] + SURFACE_MARGIN * height
+        first = bisect_left(choices, lowest, key=lambda choice: choice[0][0])
+        last = bisect_right(choices, highest, key=lambda choice: choice[0][0])
+        choices = choices[first:last]
+        refusal = None
+        for _, index in sorted(choices, key=lambda choice: _distance(choice[0], wanted)):
+            if index in claimed:
+                continue
+            try:
+                validate_partition(before, dict(after_parts[index], id=before["id"]), height)
+            except ConversionError as error:
+                refusal = refusal or error
+                continue
+            claimed.add(index)
+            break
+        else:
+            raise refusal or ConversionError(
+                f"{before['id']}: The authored LOD has no matching piece for {before['name']}.")
+
+
 def validate_partition(before, after, height):
     """Require exact boundary topology and one-to-one protected vertex matches."""
     context = before["id"]
@@ -133,6 +234,7 @@ def validate_partition(before, after, height):
         for index in face:
             require(after["vertices"][index]["weights"] == [[before["owner"], 1.0]], context,
                     "Reduction changed rigid ownership.")
+    _check_surface(before, after, matches, height)
 
 
 def _scene(parts):

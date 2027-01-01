@@ -338,6 +338,7 @@
             "maxItems": 3
           },
           "transform": {
+            "description": "Row-major frame in fitted model space. Its rotation part has no scale.",
             "type": "array",
             "items": {
               "type": "number",
