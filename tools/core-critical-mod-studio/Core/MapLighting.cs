@@ -145,8 +145,7 @@ public sealed class MapLighting(MapProject project, MapLightingChoices choices)
     }
 
     private static double? NumberOf(JsonNode? node) =>
-        node is JsonValue value && value.GetValueKind() == JsonValueKind.Number
-            ? value.GetValue<double>() : null;
+        JsonNumber.TryRead(node, out var number) ? number : null;
 }
 
 /// <summary>What the lighting fields and their groups are called on the screen.</summary>
