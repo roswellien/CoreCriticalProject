@@ -880,13 +880,18 @@ def _extract_glb_metadata_and_skeleton(
     used_socket_ids: set[str] = set()
     for idx, world in worlds.items():
         node = nodes[idx]
-        if "mesh" in node or idx in joint_node_to_id:
+        explicit_kind = node.get("extras", {}).get("donorSocketKind") if isinstance(node.get("extras", {}), dict) else None
+        if explicit_kind is not None and explicit_kind not in ("weapon", "cockpit-eye", "other"):
+            raise DonorFileImportError("sockets", "Invalid explicit donor socket kind.")
+        if "mesh" in node or (idx in joint_node_to_id and explicit_kind is None):
             continue
         raw_name = node.get("name", "")
         lowered = raw_name.lower()
         if not raw_name:
             continue
-        if "cockpit_eye" in lowered or "cockpit-eye" in lowered:
+        if explicit_kind is not None:
+            kind = explicit_kind
+        elif "cockpit_eye" in lowered or "cockpit-eye" in lowered:
             kind = "cockpit-eye"
         elif any(tok in lowered for tok in ("weapon", "muzzle", "hardpoint")):
             kind = "weapon"
@@ -900,7 +905,7 @@ def _extract_glb_metadata_and_skeleton(
             )
         sid = _make_unique_id(raw_name, used_socket_ids, prefix="socket")
         p_node = parents.get(idx)
-        parent_joint = joint_node_to_id.get(p_node) if p_node is not None else None
+        parent_joint = joint_node_to_id.get(idx) if idx in joint_node_to_id else joint_node_to_id.get(p_node)
         sockets[sid] = {
             "joint": parent_joint,
             "transform": _validate_schema_matrix(world, f"socket {sid} transform"),

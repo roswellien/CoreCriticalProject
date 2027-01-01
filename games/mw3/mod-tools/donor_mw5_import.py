@@ -82,7 +82,25 @@ REQUIRED_INVENTORY_FIELDS = [
     "tools",
     "omissions",
 ]
-OPTIONAL_INVENTORY_FIELDS = ["texture_bindings"]
+OPTIONAL_INVENTORY_FIELDS = ["texture_bindings", "basis"]
+
+
+def _validate_mw5_basis(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return dict(forward="unverified", up="+Y", storage="row-major", vectors="column", units=1.0)
+    required = {"forward", "up", "storage", "vectors", "units"}
+    if (
+        not isinstance(raw, dict)
+        or set(raw) != required
+        or raw["forward"] not in ("+X", "-Z", "unverified")
+        or raw["up"] != "+Y"
+        or raw["storage"] != "row-major"
+        or raw["vectors"] != "column"
+        or type(raw["units"]) not in (int, float)
+        or raw["units"] != 1
+    ):
+        raise DonorFileImportError("basis", "Invalid neutral MW5 basis; units must be metres and up +Y.")
+    return dict(raw)
 
 
 def _validate_stable_id(value: Any, context: str) -> str:
@@ -464,6 +482,7 @@ def _load_mw5_inventory(inventory_path: Path) -> tuple[dict[str, Any], bytes, st
         "tools": tools,
         "omissions": omissions,
         "texture_bindings": texture_bindings,
+        "basis": _validate_mw5_basis(payload.get("basis")),
     }
     return validated, raw_bytes, digest
 
@@ -668,6 +687,7 @@ def import_donor_mw5(
     plain_color: list[float] | None = None,
     uv_generation: str | None = None,
     after_stage_hook: Callable[[Path], None] | None = None,
+    staging_parent: Path | None = None,
 ) -> dict[str, Any]:
     """Import a C#-prepared neutral MW5 inventory into a new immutable donor run directory."""
     out = _require_ordinary_output_path(Path(output_dir))
@@ -694,7 +714,17 @@ def import_donor_mw5(
     # Outer unpublished sibling staging directory so final publish is one atomic rename
     # and all P03 file-adapter work targets an unpublished nested directory named `out.name`.
     out.parent.mkdir(parents=True, exist_ok=True)
-    outer_staging = out.parent / f".donor-mw5-staging-{uuid.uuid4().hex}"
+    # Studio passes its owned request directory. A killed Python process cannot
+    # run this finally, but the caller still removes that entire request tree.
+    stage_root = out.parent if staging_parent is None else Path(staging_parent)
+    # The Studio request is on the project's volume. Standalone callers may keep
+    # requests elsewhere; retain sibling staging there so publish remains atomic.
+    if stage_root.stat().st_dev != out.parent.stat().st_dev:
+        stage_root = out.parent
+    # The request directory is already unique and owned. Avoid repeating long
+    # UUID path segments before P03's nested staging paths on Windows.
+    stage_name = "mw5" if stage_root != out.parent else f".donor-mw5-staging-{uuid.uuid4().hex}"
+    outer_staging = _require_ordinary_output_path(stage_root / stage_name)
     outer_staging.mkdir(parents=False, exist_ok=False)
 
     try:
@@ -833,6 +863,24 @@ def import_donor_mw5(
             raise DonorFileImportError(
                 "omissions", f"Combined omissions exceed limit ({MAX_OMISSIONS})."
             )
+
+        basis = inventory["basis"]
+        if basis["forward"] == "unverified":
+            merged_omissions["forward_axis_unverified"] = {
+                "reason": "Exterior forward direction is unverified; fitting must establish it explicitly.",
+                "context": "exterior_basis",
+            }
+            if len(merged_omissions) > MAX_OMISSIONS:
+                raise DonorFileImportError("omissions", "Combined omissions exceed schema limit.")
+        import_doc["basis"] = basis
+        if import_doc["skeleton"] is not None:
+            skeleton_path = nested_run_dir / import_doc["skeleton"]["path"]
+            skeleton = json.loads(skeleton_path.read_text(encoding="utf-8"))
+            skeleton["basis"] = basis
+            skeleton_bytes = json.dumps(skeleton, indent=2, allow_nan=False).encode("utf-8") + b"\n"
+            skeleton_path.write_bytes(skeleton_bytes)
+            import_doc["skeleton"]["sha256"] = _sha256_bytes(skeleton_bytes)
+            import_doc["skeleton"]["bytes"] = len(skeleton_bytes)
 
         import_doc["source_kind"] = "mw5"
         import_doc["identity"] = inventory["identity"]

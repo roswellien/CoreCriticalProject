@@ -35,7 +35,7 @@
       ]
     },
     "basis": {
-      "$ref": "#/$defs/basis"
+      "$ref": "#/$defs/donor_basis"
     },
     "exterior": {
       "$ref": "#/$defs/file"
@@ -278,7 +278,7 @@
       "maxLength": 128,
       "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
     },
-    "basis": {
+    "donor_basis": {
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -292,7 +292,8 @@
         "forward": {
           "enum": [
             "+X",
-            "-Z"
+            "-Z",
+            "unverified"
           ]
         },
         "up": {
@@ -314,6 +315,12 @@
         }
       },
       "oneOf": [
+        {
+          "properties": {
+            "forward": { "enum": ["+X", "unverified"] },
+            "up": { "const": "+Y" }
+          }
+        },
         {
           "properties": {
             "forward": {

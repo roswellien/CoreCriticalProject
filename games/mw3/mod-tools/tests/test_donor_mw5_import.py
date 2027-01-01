@@ -156,6 +156,80 @@ def _base_inventory(
 
 
 class DonorMw5ImportTests(unittest.TestCase):
+    def test_mw5_explicit_basis_and_unknown_forward_survive_saved_rig(self) -> None:
+        authored = self.root / "basis-input"
+        glb = authored / "exterior.glb"
+        _pack_fixture_to_glb("skinned.gltf", glb)
+        for forward in ("+X", "-Z", "unverified", None):
+            payload = _base_inventory("exterior.glb", glb)
+            if forward is not None:
+                payload["basis"] = dict(forward=forward, up="+Y", storage="row-major", vectors="column", units=1.0)
+            inventory = self._write_inventory(authored, payload)
+            result = import_donor_mw5(inventory, self.root / str(forward) / "import-001")
+            saved = json.loads(Path(result["import"]).read_text())
+            rig = json.loads(Path(result["skeleton"]).read_text())
+            self.assertEqual(saved["basis"]["forward"], forward or "unverified")
+            self.assertEqual(rig["basis"], saved["basis"])
+            self.assertEqual("forward_axis_unverified" in saved["omissions"], forward in (None, "unverified"))
+        for basis in (dict(forward="+Z", up="+Y", storage="row-major", vectors="column", units=1),
+                      dict(forward="+X", up="+Z", storage="row-major", vectors="column", units=1),
+                      dict(forward="+X", up="+Y", storage="row-major", vectors="column", units=True)):
+            payload = _base_inventory("exterior.glb", glb)
+            payload["basis"] = basis
+            inventory = self._write_inventory(authored, payload)
+            with self.assertRaisesRegex(DonorFileImportError, "basis"):
+                import_donor_mw5(inventory, self.root / "invalid-basis" / "import-001")
+
+    def test_explicit_mw5_fire_bone_and_socket_survive_saved_lists(self) -> None:
+        authored = self.root / "explicit-sockets"
+        authored.mkdir()
+        shutil.copyfile(FIXTURES / "skinned.bin", authored / "skinned.bin")
+        source = json.loads((FIXTURES / "skinned.gltf").read_text())
+        source["nodes"][2]["name"] = "wep1_RA1_FireBone"
+        source["nodes"][2]["extras"] = {"donorSocketKind": "weapon"}
+        source["nodes"][3]["name"] = "wep1_RA1_Fire01"
+        source["nodes"][3]["extras"] = {"donorSocketKind": "weapon"}
+        gltf = authored / "authored.gltf"
+        gltf.write_text(json.dumps(source))
+        glb = authored / "exterior.glb"
+        glb.write_bytes(_pack_gltf_to_glb(gltf, Budget()))
+        inventory = self._write_inventory(authored, _base_inventory("exterior.glb", glb))
+        result = import_donor_mw5(inventory, self.root / "saved" / "import-001")
+        saved = json.loads(Path(result["import"]).read_text())
+        rig = json.loads(Path(result["skeleton"]).read_text())
+        for document in (saved, rig):
+            self.assertEqual(document["sockets"]["wep1_RA1_Fire01"]["kind"], "weapon")
+            self.assertEqual(document["sockets"]["wep1_RA1_FireBone"]["joint"], "wep1_RA1_FireBone")
+        source["nodes"][3]["extras"]["donorSocketKind"] = "invented"
+        gltf.write_text(json.dumps(source))
+        glb.write_bytes(_pack_gltf_to_glb(gltf, Budget()))
+        inventory = self._write_inventory(authored, _base_inventory("exterior.glb", glb))
+        with self.assertRaisesRegex(DonorFileImportError, "Invalid explicit"):
+            import_donor_mw5(inventory, self.root / "invalid" / "import-001")
+
+    def test_dispatch_stages_inside_request_owner_for_kill_cleanup(self) -> None:
+        authored = self.root / "staging-input"
+        glb = authored / "exterior.glb"
+        _pack_fixture_to_glb("rigid.gltf", glb)
+        inventory = self._write_inventory(authored, _base_inventory("exterior.glb", glb))
+        scratch = self.root / ("authored-project-" + "x" * 72) / ".di-authored"
+        scratch.mkdir(parents=True)
+        request = scratch / "request.json"
+        request.write_text(json.dumps({"version": 1, "source_kind": "mw5", "input": str(inventory),
+            "output": str(self.root / "donor" / "import-001")}))
+        from donor_mw5_import import import_donor_mw5 as actual_import
+
+        def inspect_stage(*args, **kwargs):
+            self.assertEqual(kwargs["staging_parent"], scratch)
+            kwargs["after_stage_hook"] = lambda stage: self.assertEqual(stage.parent, scratch)
+            return actual_import(*args, **kwargs)
+
+        with mock.patch("donor_import.import_donor_mw5", side_effect=inspect_stage):
+            self.assertTrue(run_donor_import(request)["ok"])
+        self.assertEqual(list(scratch.glob(".donor-mw5-staging-*")), [])
+        self.assertEqual([path.name for path in scratch.iterdir()], ["request.json"])
+        self.assertEqual(list((self.root / "donor").glob(".donor-mw5-staging-*")), [])
+
     def test_canonical_skin_reuses_bytes_without_skipping_validation_or_uv_fallback(self) -> None:
         source = self.root / "canonical"
         source.mkdir()

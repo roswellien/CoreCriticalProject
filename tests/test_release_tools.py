@@ -550,9 +550,15 @@ class ReleaseToolsTests(unittest.TestCase):
         for name in ("donor-import", "donor-skeleton", "donor-fit-report", "mw3-controller"):
             schema = self.donor_schema(name)
             basis = instances[name]["basis"]
-            for forward, up in (("-Z", "+Z"), ("+X", "+Y")):
+            invalid_pairs = [("-Z", "+Z"), ("unverified", "+Z")]
+            if name in ("donor-import", "donor-skeleton"):
+                for forward in ("+X", "unverified"):
+                    require_instance(dict(basis, forward=forward, up="+Y"), schema["$defs"]["donor_basis"], schema)
+            else:
+                invalid_pairs.append(("+X", "+Y"))
+            for forward, up in invalid_pairs:
                 with self.subTest(schema=name, forward=forward, up=up), self.assertRaises(AssertionError):
-                    definition = schema["$defs"].get("native_basis", schema["$defs"].get("basis"))
+                    definition = schema["$defs"].get("native_basis", schema["$defs"].get("donor_basis", schema["$defs"].get("basis")))
                     require_instance(dict(basis, forward=forward, up=up), definition, schema)
         imported = copy.deepcopy(instances["donor-import"])
         imported.update(source_kind="mw5", identity=dict(game="mw5", build="fixture-build", edition=None),

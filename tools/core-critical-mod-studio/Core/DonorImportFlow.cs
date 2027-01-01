@@ -195,7 +195,7 @@ public static class DonorImportFlow
                     StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("The project must be outside the read-only MW5 install.");
             requestScratch = Path.GetFullPath(
-                Path.Combine(fullProject, ".donor-import-" + Guid.NewGuid().ToString("N")));
+                Path.Combine(fullProject, ".di-" + Guid.NewGuid().ToString("N")[..12]));
             EnsureInsideDirectory(requestScratch, fullProject, "mw5 scratch");
             ExportSource.RequireUnlinkedPath(requestScratch, allowMissing: true);
         }
@@ -318,9 +318,26 @@ public static class DonorImportFlow
         }
         finally
         {
-            try { if (Directory.Exists(requestScratch)) Directory.Delete(requestScratch, recursive: true); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            await RemoveOwnedRequestAsync(requestScratch);
+        }
+    }
+
+    internal static async Task RemoveOwnedRequestAsync(string requestScratch)
+    {
+        // Killing a child process can return before Windows releases its last file
+        // handle. Retry only this request's owned tree, never enumerate other runs.
+        for (int attempt = 0; attempt < 10; attempt++)
+        {
+            try
+            {
+                if (!Directory.Exists(requestScratch)) return;
+                ExportSource.RequireUnlinkedPath(requestScratch);
+                Directory.Delete(requestScratch, recursive: true);
+                return;
+            }
+            catch (IOException) when (attempt < 9) { }
+            catch (UnauthorizedAccessException) when (attempt < 9) { }
+            await Task.Delay(50);
         }
     }
 
@@ -445,8 +462,12 @@ public static class DonorImportFlow
         double units = ReadRequiredDouble(basisObj, "units", "donor-import.json basis");
         string forward = ReadRequiredString(basisObj, "forward", "donor-import.json basis");
         string up = ReadRequiredString(basisObj, "up", "donor-import.json basis");
+        bool unverifiedMw5Forward = forward == "unverified" && up == "+Y"
+            && importDoc["identity"] is JsonObject basisIdentity && IsMw5Identity(importDoc, basisIdentity)
+            && importDoc["omissions"]?["forward_axis_unverified"] is JsonObject;
         if (!double.IsFinite(units) || units <= 0 || units > 1e12
-            || !((forward == "+X" && up == "+Z") || (forward == "-Z" && up == "+Y")))
+            || !((forward == "+X" && up is "+Z" or "+Y")
+                || (forward == "-Z" && up == "+Y") || unverifiedMw5Forward))
             throw new InvalidDataException("Invalid donor basis or units.");
         bool sourceIsZUp = up == "+Z";
 

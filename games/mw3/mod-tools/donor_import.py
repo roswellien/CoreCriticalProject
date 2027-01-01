@@ -120,6 +120,7 @@ def run_donor_import(
             Path(request["output"]),
             plain_color=plain_color,
             uv_generation=uv_generation,
+            staging_parent=Path(request_path).parent,
         )
     return {
         "ok": False,
