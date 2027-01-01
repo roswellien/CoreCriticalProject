@@ -54,6 +54,7 @@
     "games/mw3/mod-tools/studio_bridge_mech.py",
     "games/mw3/mod-tools/studio_bridge_donor.py",
     "games/mw3/mod-tools/donor_import.py",
+    "games/mw3/mod-tools/donor_movement_ranges.py",
     "games/mw3/mod-tools/donor_file_import.py",
     "games/mw3/mod-tools/donor_body_height.py",
     "games/mw3/mod-tools/donor_fit.py",
