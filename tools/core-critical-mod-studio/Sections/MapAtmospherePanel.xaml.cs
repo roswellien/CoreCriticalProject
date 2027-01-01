@@ -55,6 +55,9 @@ public partial class MapAtmospherePanel : UserControl
         bool isOwn = lighting?.IsOwn == true;
         BaseSwitch.IsChecked = lighting is not null && !isOwn;
         OwnFields.Visibility = isOwn ? Visibility.Visible : Visibility.Collapsed;
+        CorrectedNote.Text = lighting?.CorrectedNote ?? "";
+        CorrectedNote.Visibility = CorrectedNote.Text.Length > 0
+            ? Visibility.Visible : Visibility.Collapsed;
         if (isOwn)
         {
             TimeSlider.Value = Math.Clamp(lighting!.TimeOfDay, 0, TimeSlider.Maximum);

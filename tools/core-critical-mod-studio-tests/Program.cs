@@ -90,6 +90,11 @@ try
         () => wpf.RunAsync("Lighting of a base",
             application => MapLightingChecks.RunBaseChangeAsync(application, Folder("map-ui-base")),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("an old preset's lighting is corrected once",
+        () => wpf.RunAsync("Corrected lighting",
+            application => MapLightingChecks.RunCorrectionAsync(
+                application, Folder("map-ui-corrected")),
+            TimeSpan.FromSeconds(30)));
     await CheckAsync("the ground tab checks each stroke",
         () => wpf.RunAsync("Ground tab",
             application => SculptChecks.RunPanelAsync(application, Folder("terrain-ui")),

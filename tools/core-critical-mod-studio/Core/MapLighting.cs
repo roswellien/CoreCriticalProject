@@ -12,6 +12,9 @@ public sealed record MapLightingField(
 
 public sealed record MapLightingPreset(string Id, string Title, JsonObject Values);
 
+/// <summary>The values an earlier version's preset or time of day had, and today's.</summary>
+public sealed record MapLightingCorrection(string Title, JsonObject Old, JsonObject New);
+
 /// <summary>
 /// What a map's lighting can be. The map tools describe it, so Studio has no copy of their limits
 /// and formulas.
@@ -20,6 +23,8 @@ public sealed record MapLightingPreset(string Id, string Title, JsonObject Value
 public sealed record MapLightingChoices(IReadOnlyList<MapLightingField> Fields,
     JsonObject Defaults, IReadOnlyList<MapLightingPreset> Presets, IReadOnlyList<JsonObject> Day)
 {
+    public IReadOnlyList<MapLightingCorrection> Corrections { get; init; } = [];
+
     public double HoursPerStep => 24.0 / Day.Count;
 
     public static MapLightingChoices Read(JsonObject reply)
@@ -35,7 +40,11 @@ public sealed record MapLightingChoices(IReadOnlyList<MapLightingField> Fields,
                 item["values"]!.AsObject())).ToList();
             var day = reply["day"]!.AsArray().Select(item => item!.AsObject()).ToList();
             if (fields.Count == 0 || day.Count == 0) throw new InvalidOperationException("It is empty.");
-            return new MapLightingChoices(fields, reply["defaults"]!.AsObject(), presets, day);
+            var corrections = (reply["replaced"]?.AsArray() ?? []).Select(item =>
+                new MapLightingCorrection(item!["title"]!.GetValue<string>(),
+                    item["old"]!.AsObject(), item["new"]!.AsObject())).ToList();
+            return new MapLightingChoices(fields, reply["defaults"]!.AsObject(), presets, day)
+                { Corrections = corrections };
         }
         catch (Exception error) when (error is InvalidOperationException or NullReferenceException
             or FormatException)
@@ -59,7 +68,15 @@ public sealed class MapLighting(MapProject project, MapLightingChoices choices)
         ["sun_strength"] = "strength", ["ambient_strength"] = "ambient"
     };
 
+    private MapLightingCorrection? corrected;
+
     public MapLightingChoices Choices => choices;
+
+    /// <summary>What to say while the map has the values that UseCorrected gave it.</summary>
+    public string? CorrectedNote => corrected is not null && Matches(corrected.New)
+        ? $"This map had the old values of \"{corrected.Title}\", which were too dark in the game. "
+            + "It has the corrected ones now. Undo brings the old ones back."
+        : null;
 
     public bool IsOwn => project.Document[Field] is not null;
 
@@ -103,6 +120,17 @@ public sealed class MapLighting(MapProject project, MapLightingChoices choices)
     public void Apply(JsonObject values, string label, string? mergeKey = null) =>
         Store(values.Select(pair => (pair.Key, pair.Value!.DeepClone())).ToList(), label, mergeKey);
 
+    /// <summary>
+    /// Replaces a preset's or a time's old values with the corrected ones, as one undo step. A map
+    /// whose lighting was changed by hand in any way keeps it.
+    /// </summary>
+    public void UseCorrected()
+    {
+        if (choices.Corrections.FirstOrDefault(item => Matches(item.Old)) is not { } found) return;
+        corrected = found;
+        Apply(found.New, $"Use the corrected lighting of {found.Title}");
+    }
+
     /// <summary>Called when a drag or a held key ends, so that the next one is its own undo step.</summary>
     public void EndMerge() => project.History.BreakMerge();
 
@@ -131,6 +159,21 @@ public sealed class MapLighting(MapProject project, MapLightingChoices choices)
             && !(Flag("is_interior") && low == 0 && high == 0))
             problems.Add("The lower edge of the horizon must be below its upper edge.");
         return problems;
+    }
+
+    private bool Matches(JsonObject values) =>
+        project.Document[Field] is JsonObject && values.All(pair =>
+            // The name is only a label: the browser editor gives the same values other names.
+            pair.Key == "preset_name" || IsSame(Value(pair.Key), pair.Value));
+
+    private static bool IsSame(JsonNode? saved, JsonNode? wanted)
+    {
+        if (saved is JsonArray one && wanted is JsonArray other)
+            return one.Count == other.Count
+                && one.Zip(other).All(pair => IsSame(pair.First, pair.Second));
+        if (NumberOf(saved) is { } number && NumberOf(wanted) is { } expected)
+            return Math.Abs(number - expected) < 1e-6;
+        return JsonNode.DeepEquals(saved, wanted);
     }
 
     private JsonNode? Value(string name)
