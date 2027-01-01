@@ -1,10 +1,15 @@
 #include "check.h"
 #include "mech3/cheats.h"
+#include "mech3/hud.h"
 #include "mech3/mech.h"
 #include "mech3/mech_skin.h"
+#include "gamez/zclass/class.h"
 #include "gamez/zclass/cls_node.h"
 #include "gamez/zclass/cls_util.h"
 #include "gamez/zclass/object3d.h"
+#include "gamez/zmath/zmth_matrix.h"
+#include "gamez/zmath/zmth_vector.h"
+#include <cmath>
 #include <memory>
 
 TEST(prepared_skin_index_follows_instance_clone_and_both_lods) {
@@ -155,3 +160,69 @@ TEST(cheat_codes_parse_and_refuse_in_a_network_game) {
   mech3::cheat_calls() = kept;
 }
 
+// Ours (#1347): a map's start and objects keep the yaw of their project. This pins which way
+// that yaw faces, with the steps Mech::set_place takes and with a scenery node's rotation.
+TEST(map_yaw_faces_the_same_way_for_mechs_and_scenery) {
+  struct Facing {
+    float degrees;
+    float x, z;  // where an object straight ahead stands, seen from the start
+    // What the compass shows, clockwise from north: on a map whose north is +z (c1, c2, t1;
+    // the map's mpp is above 0) and on one whose north is -z (c3, c4, c4b).
+    int32_t north_plus_z, north_minus_z;
+  };
+  const Facing facings[] = {
+      {0, 0, -1, 180, 0}, {90, -1, 0, 90, 270}, {180, 0, 1, 0, 180}, {270, 1, 0, 270, 90}};
+  struct CompassHooks : mech3::HudHooks {
+    float metres_per_pixel = 0.0f;
+    uint32_t mission_entry() override { return 1; }
+    float entry_flip(uint32_t) override { return metres_per_pixel; }
+  } hooks;
+  struct RestoreHooks {
+    ~RestoreHooks() { mech3::set_hud_hooks(nullptr); }
+  } restore;
+  mech3::set_hud_hooks(&hooks);
+  mech3::HudCompass compass;
+  const auto shown_degrees = [&](const mech3::Mech& mech, float metres_per_pixel) {
+    hooks.metres_per_pixel = metres_per_pixel;
+    // The heading Hud::data_update gives the compass.
+    compass.set_heading(std::atan2(mech.forward.x, -mech.forward.z));
+    const int32_t tape_pixels = compass.src.left + compass.half - compass.centre;
+    const float degrees = static_cast<float>(tape_pixels) / compass.scale * 57.29578f;
+    return static_cast<int32_t>(std::lround(degrees)) % 360;
+  };
+  for (const Facing& facing : facings) {
+    const float yaw = facing.degrees * 0.017453292f;
+    std::unique_ptr<zcls::Node, int (*)(zcls::Node*)> world(zcls::object3d_create(),
+                                                            zcls::tree_destroy);
+    // The mech's node must have a parent, or entity_moved leaves it alone. The tree frees both.
+    zcls::Node* mech_node = zcls::object3d_create();
+    zcls::Node* scenery = zcls::object3d_create();
+    EXPECT(world && mech_node && scenery);
+    if (!world || !mech_node || !scenery) return;
+    zcls::object3d_add_child(world.get(), mech_node);
+    zcls::object3d_add_child(world.get(), scenery);
+
+    mech3::Mech mech{};
+    float transform[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    mech.node = mech_node;
+    mech.transform = transform;
+    zmth::Quat turn;
+    zmth::quat_yaw(yaw, turn);
+    const float orientation[4] = {turn.w, turn.x, turn.y, turn.z};
+    zmth::quat_matrix(orientation, mech.transform);
+    mech.entity_moved();
+    EXPECT(std::fabs(mech.forward.x - facing.x) < 1e-4f);
+    EXPECT(std::fabs(mech.forward.z - facing.z) < 1e-4f);
+    EXPECT(shown_degrees(mech, 4.0f) == facing.north_plus_z);
+    EXPECT(shown_degrees(mech, 0.0f) == facing.north_minus_z);
+
+    // A model's front is its own -z, the third row of its matrix turned round.
+    zcls::object3d_set_rotation(scenery, 0.0f, yaw, 0.0f);
+    zcls::node_update(scenery);  // builds the matrix from the rotation, as each frame does
+    const float* matrix = zcls::object3d_matrix(scenery);
+    EXPECT(matrix != nullptr);
+    if (!matrix) return;
+    EXPECT(std::fabs(-matrix[6] - facing.x) < 1e-4f);
+    EXPECT(std::fabs(-matrix[8] - facing.z) < 1e-4f);
+  }
+}
