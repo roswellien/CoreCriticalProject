@@ -1418,13 +1418,14 @@ void local_lights_begin() {
 // that the caller should suppress from the stock draw list.
 bool local_lights_observe(const TLVertex *vertices, int count,
                           const DrawState &state) {
+  // These come first: they rule out most draws, and wants_modern_blasts looks up every
+  // explosion sheet.
+  if (!local_active_ || state.sharp || state.texture < 0 ||
+      state.texture >= static_cast<int>(textures_.size()) || count <= 0)
+    return false;
   const bool lights_on = bridge_config_.effect_lights && !local_catalog_.empty();
   const bool blasts_on = wants_modern_blasts();
-  if ((!lights_on && !blasts_on) || !local_active_ || state.sharp ||
-      state.texture < 0 ||
-      state.texture >= static_cast<int>(textures_.size()) || count <= 0) {
-    return false;
-  }
+  if (!lights_on && !blasts_on) return false;
   const auto &slot = textures_[state.texture];
   const mw34::effects::Emitter *light_emitter = nullptr;
   if (lights_on) {
