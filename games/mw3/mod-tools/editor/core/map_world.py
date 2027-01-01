@@ -148,23 +148,39 @@ def _validate_description(raw_description: Any) -> str:
     return description
 
 
-def _validate_nav_name(raw_name: Any, label: str) -> str:
-    """The name the HUD shows for a nav point: 1-32 plain characters, outer spaces removed."""
-    if not isinstance(raw_name, str):
-        raise MapExportError(f"object: {label}: nav name must be a string.")
-    name = raw_name.strip()
-    if not name or len(name) > MAX_NAV_NAME_LENGTH:
-        raise MapExportError(
-            f"object: {label}: nav name must be 1-{MAX_NAV_NAME_LENGTH} characters after "
-            "trimming."
-        )
-    if any(not 0x20 <= ord(character) <= 0x7E for character in name):
-        raise MapExportError(f"object: {label}: nav name must be printable ASCII only.")
-    if name.startswith("MSG_"):
-        # zutl::localize would look a MSG_ name up as a message id instead of
-        # showing the text, so it can't be the shown name.
-        raise MapExportError(f"object: {label}: nav name must not start with 'MSG_'.")
-    return name
+def _nav_name_fault(name: Any) -> str | None:
+    """Why the HUD can't show a nav point's name, or None."""
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= MAX_NAV_NAME_LENGTH:
+        return f"a nav point needs a name of 1-{MAX_NAV_NAME_LENGTH} characters"
+    if any(not 0x20 <= ord(character) <= 0x7E for character in name.strip()):
+        return "a nav point's name can only have plain letters, digits and signs"
+    if name.strip().startswith("MSG_"):
+        # The game reads such a name as the ID of one of its own texts.
+        return "a nav point's name can't start with MSG_"
+    return None
+
+
+def point_problems(assets: list[Any]) -> list[tuple[Any, str]]:
+    """Each start or nav point that can't be exported, with the reason. Needs no game files."""
+    problems: list[tuple[Any, str]] = []
+    starts = nav_points = 0
+    for asset in assets:
+        kind = getattr(asset, "asset_type", None)
+        fault = None
+        if kind == "spawn":
+            starts += 1
+            if getattr(asset, "faction", "") != "player":
+                fault = "a start position must have the faction player"
+            elif starts > 1:
+                fault = "a map has one start position, and another object is it already"
+        elif kind == "nav":
+            nav_points += 1
+            fault = _nav_name_fault(getattr(asset, "name", None))
+            if nav_points > map_records.MAX_NAV_POINTS:
+                fault = f"a map has room for {map_records.MAX_NAV_POINTS} nav points"
+        if fault is not None:
+            problems.append((asset, f"{map_scenery._asset_label(asset)}: {fault}."))
+    return problems
 
 
 def _validate_project_inputs(
@@ -203,8 +219,6 @@ def _validate_project_inputs(
         raise MapExportError("object: Project assets must be a list.")
 
     base_slots = map_scenery.OBJECT_SLOTS.get(base)
-    player_spawn_labels: list[str] = []
-    nav_count = 0
     for asset in assets:
         asset_type = getattr(asset, "asset_type", None)
         label = map_scenery._asset_label(asset)
@@ -218,25 +232,8 @@ def _validate_project_inputs(
                 )
         if asset_type.startswith("trig_"):
             continue
-        if asset_type == "spawn":
-            # A start and nav points are records, not scenery objects, so every base has
-            # them, also one without object slots.
-            faction = getattr(asset, "faction", "")
-            if faction != "player":
-                raise MapExportError(
-                    f"object: {label}: spawn faction must be 'player', not {faction!r}."
-                )
-            player_spawn_labels.append(label)
-            continue
-        if asset_type == "nav":
-            _validate_nav_name(getattr(asset, "name", None), label)
-            nav_count += 1
-            if nav_count > map_records.MAX_NAV_POINTS:
-                raise MapExportError(
-                    f"object: {label}: at most {map_records.MAX_NAV_POINTS} nav points "
-                    "are supported."
-                )
-            continue
+        if asset_type in ("spawn", "nav"):
+            continue  # Records, not scenery: every base has them. Checked below.
         if not base_slots:
             raise MapExportError(
                 f"object: {label}: base {base!r} does not support object placement."
@@ -245,11 +242,9 @@ def _validate_project_inputs(
             raise MapExportError(
                 f"object: {label}: unsupported object type {asset_type!r} for base {base!r}."
             )
-    if len(player_spawn_labels) > 1:
-        raise MapExportError(
-            f"object: {player_spawn_labels[-1]}: only one player spawn is allowed, found "
-            f"{len(player_spawn_labels)}: {', '.join(player_spawn_labels)}."
-        )
+    bad_points = point_problems(assets)
+    if bad_points:
+        raise MapExportError(f"object: {bad_points[0][1]}")
 
     terrain = getattr(project, "terrain", None)
     if terrain is None:

@@ -254,12 +254,12 @@ class SpawnNavValidationTests(unittest.TestCase):
                 MapAsset("s2", "spawn", "Second", 1.0, 0.0, 1.0, faction="player"),
             ]
         )
-        with self.assertRaisesRegex(map_world.MapExportError, "only one player spawn"):
+        with self.assertRaisesRegex(map_world.MapExportError, "Second: a map has one start"):
             self._validate(project)
 
     def test_eleven_nav_points_are_refused(self) -> None:
         assets = [MapAsset(f"n{i}", "nav", f"P{i}", 0.0, 0.0, 0.0) for i in range(11)]
-        with self.assertRaisesRegex(map_world.MapExportError, "at most 10"):
+        with self.assertRaisesRegex(map_world.MapExportError, "room for 10 nav points"):
             self._validate(self._project(assets))
 
     def test_bad_nav_names_are_refused(self) -> None:
@@ -268,8 +268,8 @@ class SpawnNavValidationTests(unittest.TestCase):
             ("   ", "1-32"),
             ("A" * 33, "1-32"),
             ("MSG_Hello", "MSG_"),
-            ("Nö", "printable ASCII"),
-            ("tab\tname", "printable ASCII"),
+            ("Nö", "plain letters"),
+            ("tab\tname", "plain letters"),
         )
         for name, fragment in cases:
             with self.subTest(name=name):

@@ -851,7 +851,7 @@ class MapWorldBuilderTests(unittest.TestCase):
                     )
                 ),
                 export_err,
-                "only one player spawn",
+                "one start position",
             ),
             (
                 "eleven nav points",
@@ -861,7 +861,7 @@ class MapWorldBuilderTests(unittest.TestCase):
                     )
                 ),
                 export_err,
-                "at most 10",
+                "room for 10",
             ),
             (
                 "empty nav name",
@@ -881,7 +881,7 @@ class MapWorldBuilderTests(unittest.TestCase):
                 "non-ascii nav name",
                 make_bad(lambda p: p.assets.append(MapAsset("n1", "nav", "Nö", 0.0, 0.0, 0.0))),
                 export_err,
-                "printable ASCII",
+                "plain letters",
             ),
             (
                 "unknown asset type",
