@@ -555,7 +555,10 @@ class MapWorldBuilderTests(unittest.TestCase):
                     self.assertEqual(manifest["gameplay"], {"root": "mod"})
 
                     mod_txt = archive.read("mod/mod.txt").decode("utf-8")
-                    self.assertIn(f"world={pack_id}\n", mod_txt)
+                    # Ours (#1345): the base declaration follows its world for old readers.
+                    self.assertIn(
+                        f"world={pack_id}\nworld_base={pack_id} {base}\n", mod_txt
+                    )
                     if base == "c1":
                         self.assertIn(f"ia_world={pack_id} Iron Ridge Outpost\n", mod_txt)
                         self.assertEqual(manifest["provides"]["maps"], ["Iron Ridge Outpost"])

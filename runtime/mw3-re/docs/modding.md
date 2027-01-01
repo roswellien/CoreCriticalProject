@@ -421,6 +421,50 @@ an id left out, nothing without mods) and `mod_world_plays_in_instant_action_hea
 (a mod world of c1's files linked, `source c1.gs`, Instant Action on world
 9: its readers read from `zbd\mymap\`, the player's mech in play).
 
+### A map world's stock base (#1345)
+
+A map can inherit stock resources with a separate row in mod.txt:
+
+```ini
+world=iron-ridge
+world_base=iron-ridge c1
+```
+
+Both names ignore case. The map must have a `world=` row in the same mod; its base must
+be `c1`, `c2`, `c3`, `c4`, `c4b` or `t1`. Rows can appear in either order. The first
+`world_base=` row for a world counts, even if it is invalid. Invalid rows are left out
+with a mount log line and a check finding; the world itself stays available. A base
+cannot be another map. The game's nine stock worlds retain their existing behavior.
+
+Textures are searched in every mounted root's `zbd/<map>` folder, then every root's
+`zbd/<base>` folder, then every root's common `zbd` folder, in root order within each
+group. A map's own textures win over base and common textures. The base's logical
+texture-bank path also reaches selected HD banks; maps need no texture archives in
+their packs. The map builder writes this row automatically.
+
+The renderer uses the base world with the map's mission number for sun, sky, fog
+colour, rain, interior policy and height region. If that stock mission number has no
+profile, the existing missing-profile warning applies. Instant Action has no campaign
+lighting profile, just as on the base world. This changes presentation identity only:
+the map's geometry, readers, objectives and gameplay mission remain its own.
+
+Colour, normal maps and catalog heights follow their textures on moved ground. Heights
+authenticated for an exact stock model do not apply to a map's unproven model; it uses
+catalog heights or none. Edited terrain keeps its own shape rather than stretching a
+stock model to fit.
+
+The map's world and mission sound sets load first, followed by the base's matching
+sets. Cleanup releases the base's mission voice set alongside the map's; world sets
+retain the existing stock lifetime. Pool sizing reads `support\<base>size.gw` first,
+then the map's optional `support\<map>size.gw`. A debug launch uses the base's map
+picture. The base declaration does not redirect animation loading: the map script
+must explicitly select the base archive when needed. INFO and `--check-mod` recognise
+that archive and inherited textures, and the content report names the resource base.
+
+Keep `world_base=` separate from `world=`. Older runtimes skip the unknown row and
+still load the map with their previous resource behavior. Removing the row restores
+that behavior on current runtimes too.
+
 ### A world the game does not have, found at IMPORT (Z2, 2026-11-11)
 
 2026-11-11: making things is zStudio's ([Vorta/zStudio](https://github.com/Vorta/zStudio)), which
@@ -551,6 +595,7 @@ without replacing any original operation:
 ```text
 pack.json                    schema 3 manifest (gameplay.root "mod", provides maps + missions)
 mod/mod.txt                  name, version, author, for=mw3 1.2, kind=assets, world=<id>,
+                             world_base=<id> <base>,
                              ia_world=<id> <title> (only on bases with Instant Action)
 mod/<id>.gs                  generated world script pointing at <id>\gamez.zbd and <base>\anim.zbd
 mod/zbd/<id>/gamez.zbd       edited scenery (objects and terrain heights)
@@ -590,11 +635,10 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
 - A reader archive a change touches is repacked from the builder's cached generation; the others
   are still copied from the install byte for byte.
 - Custom drop loadouts are refused (`drop_config` must be absent, `null`, or `{}`).
-- Maps render untextured for now: packs never copy stock texture archives, and reading textures and
-  HD data from the base world is separate runtime work.
-- Because the generated script loads `anim.zbd` from the base world in the install instead of
-  copying it into the pack, INFO and startup logs will note that `<id>\anim.zbd` is missing even
-  though animations play from the base world.
+- Packs never copy stock texture archives. The `world_base=` row gives the map its base world's
+  textures, sounds and lighting, and the HD packs for that world
+  ([a map world's stock base](#a-map-worlds-stock-base-1345)). A runtime from before that row shows
+  a red and green checker pattern instead.
 
 **Building from Python:** prepare the base caches once (or after install changes), then build the
 archive into a folder outside the game install:

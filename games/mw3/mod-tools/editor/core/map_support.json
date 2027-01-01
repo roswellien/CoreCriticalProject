@@ -1,0 +1,43 @@
+{
+  "schema": "mw3-map-support-v1",
+  "about": "What of a map project reaches the game. Mod Studio labels its editors from this file. Set a field to game in the same change that makes it work. An object count of null means that type has no limit of its own. object_limit is the most objects one map can place, or null.",
+  "states": {
+    "game": "Works in the game.",
+    "saved": "Saved in the project, not used in game yet."
+  },
+  "fields": {
+    "terrain.heights": { "state": "game" },
+    "objects.placement": { "state": "game" },
+    "objects.combat": { "state": "saved", "issue": 1019 },
+    "objects.objective": { "state": "saved", "issue": 1020 },
+    "spawn": { "state": "saved", "issue": 1347 },
+    "nav": { "state": "saved", "issue": 1347 },
+    "triggers": { "state": "saved", "issue": 1020 },
+    "objectives": { "state": "saved", "issue": 1020 },
+    "briefing": { "state": "saved", "issue": 1020 },
+    "drop_config.player": { "state": "saved", "issue": 1346 },
+    "drop_config.lance": { "state": "saved", "issue": 1346 },
+    "lighting.time_of_day": { "state": "saved", "issue": 1019 },
+    "lighting.sun": { "state": "saved", "issue": 1019 },
+    "lighting.sky": { "state": "saved", "issue": 1019 },
+    "lighting.haze": { "state": "saved", "issue": 1019 },
+    "lighting.fog": { "state": "saved", "issue": 1019 },
+    "lighting.rain": { "state": "saved", "issue": 1019 },
+    "lighting.weather": { "state": "saved", "issue": 1019 },
+    "textures": { "state": "game" }
+  },
+  "object_limit": null,
+  "objects": {
+    "c1": {
+      "bunker": 3,
+      "city_building": 9,
+      "factory": 1,
+      "repair_station": 4,
+      "turret_srm": 8
+    },
+    "c2": {},
+    "c3": {},
+    "c4": {},
+    "c4b": {}
+  }
+}
