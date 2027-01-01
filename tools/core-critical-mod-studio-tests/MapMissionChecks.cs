@@ -123,7 +123,7 @@ internal static class MapMissionChecks
              "object_limit": null, "objects": {}}
             """);
         string? Why(string? action) =>
-            MapObjectCatalog.WhyNotInGame("trig_evac", "c1", support, 0, action);
+            MapObjectCatalog.WhyNotInGame("trig_evac", "c1", support, 0, triggerAction: action);
         Require(Why("evac_complete") is null && Why("spawn_ambush") is not null
             && Why("something_new") is not null && Why(null) is null,
             "A trigger isn't labelled by what it does.");

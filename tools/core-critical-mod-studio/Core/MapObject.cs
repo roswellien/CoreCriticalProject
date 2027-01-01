@@ -97,20 +97,12 @@ public sealed class MapObject
             : fallback;
 
     private double ReadDouble(string key, double fallback) =>
-        Node.TryGetPropertyValue(key, out var node)
-        && node is JsonValue value
-        && value.GetValueKind() == JsonValueKind.Number
-        && value.TryGetValue<double>(out var number)
-            ? number
-            : fallback;
+        JsonNumber.TryRead(Node[key], out var number) ? number : fallback;
 
     private int ReadWhole(string key, int fallback)
     {
         // 8 and 8.0 are both whole numbers, so read through double.
-        if (Node.TryGetPropertyValue(key, out var node)
-            && node is JsonValue value
-            && value.GetValueKind() == JsonValueKind.Number
-            && value.TryGetValue<double>(out var number)
+        if (JsonNumber.TryRead(Node[key], out var number)
             && double.IsFinite(number)
             && number == Math.Truncate(number)
             && number is >= int.MinValue and <= int.MaxValue)

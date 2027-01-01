@@ -41,6 +41,7 @@ internal static class MapEditorChecks
         support = MapSupport.Parse(table.ToJsonString());
         Require(MapObjectCatalog.WhyNotInGame("bunker", "c1", support, 0) is null
             && MapObjectCatalog.WhyNotInGame("bunker", "c1", support, 3) is not null
+            && MapObjectCatalog.WhyNotInGame("bunker", "c1", support, 0, 200) is not null
             && MapObjectCatalog.WhyNotInGame("bunker", "c2", support, 0) is not null
             && MapObjectCatalog.WhyNotInGame("mech_thor", "c1", support, 0) is not null,
             "The palette is wrong about what the game can place.");
