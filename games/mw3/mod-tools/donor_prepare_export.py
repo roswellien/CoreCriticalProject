@@ -20,7 +20,7 @@ from pathlib import Path
 
 from donor_closure import (digest, file_table, inventory, native, record, recipe_from_inventory,
                            relative, shares, stock_candidates, write_json)
-from donor_definition import (GAITS, get, identities, pairs, prepare_definition, put, remove,
+from donor_definition import (GAITS, display_name, get, identities, pairs, prepare_definition, put, remove,
                               required_firepoints, require, roster_text, scalar)
 from donor_engine_gates import GATES_PATH, development_minimum, release_minimum
 from donor_provenance import output_records, role, write_provenance
@@ -570,7 +570,8 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
         write_json(source/'payload/mod/zbd/mech-stock-shares.json', registry)
         definition_relative = f'payload/mod/zbd/reader/dfn_{roster}.zrd.json'
         write_json(source/definition_relative, definition)
-        (source/'payload/mod/mod.txt').write_text(roster_text(definition, roster, model), encoding='utf-8', newline='\n')
+        name_in_game = display_name(project['model'], imported)
+        (source/'payload/mod/mod.txt').write_text(roster_text(definition, roster, model, name_in_game), encoding='utf-8', newline='\n')
         visuals = [cockpit_visual] if cockpit_visual else []
         normals = None
         if normal_module is not None:
@@ -629,7 +630,7 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
         require(stock_report['runtime'] == record(runtime, runtime.name), 'Inventory runtime identity differs.')
         write_json(stage/'stock-inventory.json', stock_report)
         write_json(source/'mech-source.json', recipe)
-        manifest = dict(schema_version=3, game_id='mw3', id=f'donor-{model}', name=f'Imported {project["model"]}',
+        manifest = dict(schema_version=3, game_id='mw3', id=f'donor-{model}', name=f'{name_in_game} (imported)',
                         version='0.1.0', gameplay=dict(root='mod'), min_engine_version=minimum, visuals=visuals)
         licence = ('Imported model, textures and derived geometry retain their source rights.\n'
                    f"Source: {imported['identity']['game']}; build: {imported['identity']['build']}\n"

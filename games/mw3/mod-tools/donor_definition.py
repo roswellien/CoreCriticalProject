@@ -140,7 +140,27 @@ def required_firepoints(document):
     return result
 
 
-def roster_text(document, roster, model):
+def display_name(model, donor_import):
+    """The name players see: the project's model name, and the variant of a game import.
+
+    The project name is what the author called this mech, so it tells two imports apart. The
+    variant keeps an imported Bushwacker apart from MW3's own. Only its last part is used ("X1" of "BSW-X1"),
+    because the lists of the Instant Action screen have room for about 13 letters.
+    """
+    words = [word.capitalize() for word in model.split("_") if word]
+    identity = donor_import["identity"]
+    # An MW5 import records "engine version | chassis/variant | digest". A model file has no variant.
+    build_parts = (identity["build"] or "").split(" | ")
+    if identity["game"] == "mw5" and len(build_parts) == 3:
+        variant = build_parts[1].rpartition("/")[2].rpartition("-")[2]
+        # The name becomes part of a line in mod.txt, so only letters and digits may pass.
+        variant = re.sub(r"[^A-Za-z0-9]", "", variant)
+        if variant and variant.lower() not in model.split("_"):
+            words.append(variant)
+    return " ".join(words)
+
+
+def roster_text(document, roster, model, name):
     require(re.fullmatch(r"[a-z0-9_-]{1,19}", roster), "Roster exceeds its 19-byte identity limit.")
     root = document[0]
     tech = "clan" if str(scalar(root, "clan")).lower() in {"true", "1"} else "sphere"
@@ -148,5 +168,5 @@ def roster_text(document, roster, model):
     weight = scalar(root, "weight_class")
     require(weight in {"light", "medium", "heavy", "assault"}, "Invalid MW3 weight class.")
     require(type(mass) in (int, float) and 0 < mass <= 1000, "Invalid MW3 maximum mass.")
-    return (f"name=Imported mech\nfor=mw3 1.2\n"
-            f"mech={roster} tech={tech} mass={mass:g} class={weight} model={model} title=Imported\n")
+    return (f"name={name}\nfor=mw3 1.2\n"
+            f"mech={roster} tech={tech} mass={mass:g} class={weight} model={model} title={name}\n")

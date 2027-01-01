@@ -221,6 +221,10 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(provenance['identity']['game'], 'file')
         self.assertEqual(set(provenance['omissions']), {'normal_maps', 'own_cockpit'})
         self.assertFalse((source/'payload/donor-provenance.json').exists())
+        # Players see the project's own name, both in the game's mech list and in the pack list.
+        name = ' '.join(word.capitalize() for word in json.loads((self.root/'project.json').read_text())['model'].split('_'))
+        self.assertIn(f' title={name}\n', (source/'payload/mod/mod.txt').read_text())
+        self.assertEqual(json.loads((source/'payload/pack.json').read_text())['name'], f'{name} (imported)')
         development = json.loads((source.parent/'development-preparation.json').read_text())
         self.assertEqual(development['source_files'], inventory(source))
         self.assertIn(str(self.runtime), development['input_files'])

@@ -10,7 +10,7 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(TOOLS), str(TOOLS.parents[2] / "tools/packs")]
 from donor_closure import EFFECTS, inventory, recipe_from_inventory, relative, shares
-from donor_definition import identities, prepare_definition, get, roster_text
+from donor_definition import display_name, identities, prepare_definition, get, roster_text
 
 
 class ClosureTests(unittest.TestCase):
@@ -123,11 +123,32 @@ class ClosureTests(unittest.TestCase):
         configuration = get(get(prepared[0], 'configurations'), 'primary')
         self.assertEqual(get(configuration, 'equipment'), [['sink', 'head'], ['sink', 'head']])
         self.assertEqual(get(get(configuration, 'armor'), 'head'), [8])
-        self.assertIn('mech=new', roster_text(prepared, 'new', 'new'))
+        roster = roster_text(prepared, 'new', 'new', 'New X1')
+        self.assertIn('mech=new', roster)
+        self.assertEqual(roster.splitlines()[0], 'name=New X1')
+        self.assertTrue(roster.endswith(' title=New X1\n'))
         self.assertEqual(json.loads(raw), document)
         loadout['definition_sha256'] = '0'*64
         with self.assertRaisesRegex(ValueError, 'digest'):
             prepare_definition(raw, loadout, 'new')
+
+    def test_name_in_the_game_comes_from_the_project_and_the_variant(self):
+        def imported(variant):
+            return dict(identity=dict(game='mw5', edition=None, build=f'4.26.2 | {variant} | 59d0'))
+        model_file = dict(identity=dict(game='file', edition=None, build='glb'))
+        self.assertEqual(display_name('bushwacker', imported('Bushwacker/BSW-X1')), 'Bushwacker X1')
+        self.assertEqual(display_name('nova', imported('Nova/NVA-PRIME')), 'Nova PRIME')
+        # A name that already holds the variant does not repeat it.
+        self.assertEqual(display_name('bushwacker_x1', imported('Bushwacker/BSW-X1')), 'Bushwacker X1')
+        self.assertEqual(display_name('my_mech', model_file), 'My Mech')
+        self.assertEqual(display_name('my_mech', dict(identity=dict(game='file', edition=None, build=None))), 'My Mech')
+        # The name is written into a line of mod.txt, so a recorded variant cannot add a line to it.
+        self.assertEqual(display_name('nova', imported('Nova/NVA-A\nmech=x')), 'Nova Amechx')
+
+    def test_two_imports_of_one_variant_have_different_names(self):
+        bushwacker = dict(identity=dict(game='mw5', edition=None, build='4.26.2 | Bushwacker/BSW-X1 | 59d0'))
+        names = {display_name(model, bushwacker) for model in ('bushwacker', 'red_bushwacker')}
+        self.assertEqual(names, {'Bushwacker X1', 'Red Bushwacker X1'})
 
 
 if __name__ == '__main__':
