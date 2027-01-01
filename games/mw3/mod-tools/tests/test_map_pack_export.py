@@ -98,6 +98,14 @@ class MapExportTests(unittest.TestCase):
         self.assertEqual(result["missions"], [{"world": "test_map", "number": 1}])
         self.assertEqual(result["not_in_game"], [])
 
+    def test_a_field_without_a_support_row_is_saved_only(self) -> None:
+        table = copy.deepcopy(map_export.load_support())
+        del table["fields"]["briefing"]
+        folder = self.write(objectives={"briefing_text": "Go."})
+        with mock.patch.object(map_export, "load_support", return_value=table):
+            result = map_export.check_project(folder)
+        self.assertIn({"field": "briefing", "issue": None}, result["not_in_game"])
+
     def test_bad_details_are_named_and_never_skippable(self) -> None:
         self.write(pack_id="c1", pack_title="", version="1", base_operation="t1")
         problems = map_export.check_project(self.folder)["problems"]
