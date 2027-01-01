@@ -106,6 +106,7 @@ struct Lives {
     mech3::MultiplayerGame* game = mech3::current_pilot()->multiplayer();
     for (size_t i = 0; i < answer.mechs.size(); ++i) {
       const uint32_t pilot_id = answer.mechs[i].pilot_id;
+      if (pilot_id == 0) continue;  // an empty place has no score to show
       const znet::DedicatedScore& score = answer.board.scores[i];
       const bool is_right = game->kills_of(pilot_id) == score.kills &&
                             game->deaths_of(pilot_id) == score.suicides &&
