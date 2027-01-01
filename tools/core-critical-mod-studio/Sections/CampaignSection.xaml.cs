@@ -651,7 +651,8 @@ public partial class CampaignSection : UserControl
         }
         else
         {
-            selected = options.FirstOrDefault(option => option.Value == value)
+            selected = options.FirstOrDefault(option =>
+                    string.Equals(option.Value, value, StringComparison.OrdinalIgnoreCase))
                 ?? new BranchTargetOption($"Missing: {value}", value, isMissing: true);
             if (selected.IsMissing)
                 options.Add(selected);
