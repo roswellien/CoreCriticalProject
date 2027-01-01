@@ -17,6 +17,8 @@ Commands:
 - `check-pack`: check an archive against the runtime and stock installation.
 - `map-prepare`: prepare immutable map caches for one base operation.
 - `map-extract-assets`: extract preview terrain, objects and textures into a map cache generation.
+- `map-check-project`: list what stops a map project's export, without reading the game.
+- `map-build-pack`: export a map project as an archive in an existing folder.
 
 Area handlers live in fixed sibling modules (such as `studio_bridge_mech.py`) loaded
 by exact local path. Inputs stay read-only; Blender runs offline with scene
@@ -225,6 +227,22 @@ def build_parser() -> _BridgeParser:
     map_assets_parser.add_argument("--game-root", type=Path, required=True)
     map_assets_parser.add_argument("--mech3ax-dir", type=Path, required=True)
     map_assets_parser.add_argument("--cache-dir", type=Path, required=True)
+
+    map_check_parser = subparsers.add_parser(
+        "map-check-project", help="list what stops a map project's export"
+    )
+    map_check_parser.add_argument("--project", type=Path, required=True)
+
+    map_build_parser = subparsers.add_parser(
+        "map-build-pack", help="export a map project as an archive in an existing folder"
+    )
+    map_build_parser.add_argument("--project", type=Path, required=True)
+    map_build_parser.add_argument("--output", type=Path, required=True)
+    map_build_parser.add_argument("--game-root", type=Path, required=True)
+    map_build_parser.add_argument("--mech3ax-dir", type=Path, required=True)
+    map_build_parser.add_argument("--cache-dir", type=Path, required=True)
+    map_build_parser.add_argument("--replace", action="store_true")
+    map_build_parser.add_argument("--skip-unsupported", action="store_true")
     return parser
 
 
@@ -271,6 +289,20 @@ def main(arguments: list[str] | None = None) -> int:
                 game_root=args.game_root,
                 mech3ax_dir=args.mech3ax_dir,
                 cache_dir=args.cache_dir,
+            )
+        elif args.command == "map-check-project":
+            map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
+            payload = map_area.map_check_project(args.project)
+        elif args.command == "map-build-pack":
+            map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
+            payload = map_area.map_build_pack(
+                args.project,
+                args.output,
+                game_root=args.game_root,
+                mech3ax_dir=args.mech3ax_dir,
+                cache_dir=args.cache_dir,
+                replace=args.replace,
+                skip_unsupported=args.skip_unsupported,
             )
         else:
             raise _BridgeArgumentError(f"unknown command: {args.command}")
