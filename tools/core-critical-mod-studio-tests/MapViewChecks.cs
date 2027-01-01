@@ -371,6 +371,22 @@ internal static class MapViewChecks
                 > MapCamera.ToScreen(before, MapViewMode.Isometric, front, window)!.Value.X,
                 "The isometric view turns against the pointer.");
 
+            // Aiming the camera during a drag ends the turn, and the next one is around that place.
+            view.BeginTurn(0);
+            view.TurnTo(40);
+            view.LookAt(new Vector3(700, 0, -300), 500);
+            var aimed = view.CurrentPose;
+            view.TurnTo(300);
+            Require(view.CurrentPose == aimed, "A turn undid the aim at a place.");
+            view.BeginTurn(0);
+            view.TurnTo(180);
+            view.EndTurn();
+            var place = MapCamera.ToScreen(view.CurrentPose, MapViewMode.Isometric,
+                new Point3D(700, 0, -300), window)!.Value;
+            Require((place - new Point(window.Width / 2, window.Height / 2)).Length < 1,
+                "The view doesn't turn around the middle of what it shows.");
+            view.Restore(MapViewMode.Isometric, turned);
+
             view.SetMode(MapViewMode.Top);
             view.BeginTurn(0);
             var top = view.CurrentPose;

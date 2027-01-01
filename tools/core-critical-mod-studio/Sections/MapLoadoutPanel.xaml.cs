@@ -176,7 +176,7 @@ public partial class MapLoadoutPanel : UserControl
                 {
                     Content = MapLoadoutChoices.NameOfMech(mech.Id), Tag = mech.Id
                 });
-        ShowChoice(MechPicker, loadout?.MechId ?? "");
+        ShowChoice(MechPicker, CurrentMech()?.Id ?? loadout?.MechId ?? "");
     }
 
     // The rows are only built again when their number changes. Otherwise a click on a button would

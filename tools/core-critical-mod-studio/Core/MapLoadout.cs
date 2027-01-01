@@ -31,7 +31,9 @@ public sealed record MapLoadoutChoices(
     IReadOnlyList<MapLoadoutWeapon> Weapons, IReadOnlyDictionary<string, MapLoadoutMech> Mechs,
     IReadOnlyDictionary<string, IReadOnlyList<string>> Aliases)
 {
-    public MapLoadoutMech? Mech(string id) => Mechs.TryGetValue(id, out var mech) ? mech : null;
+    // The builder reads "mech_MadCat " like "mech_madcat", so a map can hold either.
+    public MapLoadoutMech? Mech(string id) =>
+        Mechs.TryGetValue(id.TrimEnd(), out var mech) ? mech : null;
 
     /// <summary>The weapon that a saved ID or an older name means on a mech, or null.</summary>
     public MapLoadoutWeapon? WeaponFor(string value, MapLoadoutMech? mech)
@@ -72,7 +74,7 @@ public sealed record MapLoadoutChoices(
             aliases[name] = ids;
         }
         var byKey = options.Object("mechs");
-        var mechs = new Dictionary<string, MapLoadoutMech>(StringComparer.Ordinal);
+        var mechs = new Dictionary<string, MapLoadoutMech>(StringComparer.OrdinalIgnoreCase);
         foreach (var (key, _) in options.Members("mechs"))
         {
             var mech = ReadMech(key, byKey.Object(key));
