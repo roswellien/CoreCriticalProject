@@ -18869,8 +18869,8 @@ TEST(map_briefing_screen_shows_a_line_named_like_a_field_headless) {
         is_built = true;
         // The world is loaded, so its records are read just as the Load state reads them.
         mech3::BriefingScreen briefing(engine, "brief_c11", false);
-        EXPECT(std::string(briefing.texts[0].text()) == stored_line);
-        EXPECT(std::string(briefing.texts[1].text()) == "Hold && defend");
+        EXPECT(std::string(briefing.texts[0].text) == stored_line);
+        EXPECT(std::string(briefing.texts[1].text) == "Hold && defend");
         EXPECT(briefing.script.steps.empty());  // no voice and no map steps
       };
       CountingPump pump;
