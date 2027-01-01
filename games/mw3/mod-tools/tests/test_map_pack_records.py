@@ -701,12 +701,19 @@ class ObjectiveTriggerTests(unittest.TestCase):
             self.base[archive, "aiv.zrd"] = make_aiv_document()
             self.base[archive, "valves.zrd"] = [["boundary", ["value", [0]]]]
 
-    def compile(self, *, edits=None, names=None, ground=None, mission=1, instant=True) -> dict:
+    def compile(self, *, edits=None, names=None, ground=None, mission=1, instant=True,
+                objects=None) -> dict:
+        if objects is None:
+            objects = [
+                {"asset_id": "b1", "name": "bunker_02",
+                 "definitions": [{"name": "bunker_02", "anim_name": "hit_bunker02"}],
+                 "has_healthy_subnode": True},
+                {"asset_id": "t1", "name": "turret_03"},
+            ]
         return map_objectives.plan_edits(
             self.project, lambda archive, name: self.base[archive, name],
             mission_number=mission, has_instant_action=instant,
-            objects=[{"asset_id": "b1", "name": "bunker_02"},
-                     {"asset_id": "t1", "name": "turret_03"}],
+            objects=objects,
             edits=edits or {}, reserved_names=names or set(),
             ground=ground or (lambda point, label: point[0] / 10.0 + point[2] / 20.0),
         )
@@ -719,7 +726,7 @@ class ObjectiveTriggerTests(unittest.TestCase):
         self.project.assets = [
             MapAsset("b1", "bunker", "Bunker", 0.0, 0.0, 0.0),
             MapAsset("t1", "turret_srm", "Turret", 0.0, 0.0, 0.0),
-            MapAsset("n1", "nav", "Ridge", 0.0, 0.0, 0.0),
+            MapAsset("n1", "nav", "Ridge", 300.0, 0.0, 300.0),
             MapAsset("e1", "trig_evac", "Evac", 200.0, 0.0, 200.0),
         ]
         for target in ("any_enemy", "b1", "t1", "n1", "trig_evac"):
@@ -907,6 +914,117 @@ class ObjectiveTriggerTests(unittest.TestCase):
         self.base["readerm1", "aiv.zrd"][0] = self.base["readerm1", "aiv.zrd"][0][:4]
         with self.assertRaisesRegex(RecordError, "clear-area.*no team 2"):
             self.compile()
+
+    def test_null_lists_in_converted_archives_are_read_as_empty(self) -> None:
+        # A converted archive writes every empty list as null.
+        mines = self.base["reader", "landmines.zrd"][0]
+        mines[mines.index("m1") + 1] = None
+        player = pairs(self.base["readerm1", "aiv.zrd"][0])["player"]
+        player[player.index("vlist") + 1] = None
+        objectives = self.base["reader", "objectives.zrd"][0]
+        objectives[objectives.index("m1") + 1] = None
+        self.project.assets = [MapAsset("m1", "trig_minefield", "Mines", 0.0, 9.0, 0.0,
+                                        trigger_radius=15.0)]
+        self.goal("any_enemy")
+        result = self.compile()
+        mines = pairs(result["reader"]["landmines.zrd"][0])
+        self.assertEqual(len(mines["m1"]), 7)  # The field's own points, and no stock ones.
+        self.assertEqual(mines["m2"], [[800.0, 2.0, 800.0]])
+        watches = pairs(pairs(result["readerm1"]["aiv.zrd"][0])["player"][4:])["vlist"]
+        self.assertEqual(len(watches), 1)
+        groups = pairs(pairs(result["reader"]["objectives.zrd"][0])["m1"])
+        self.assertEqual(groups["primary"][0], "destroy_entity")
+        self.assertEqual(groups["fail"], [])
+
+    def test_an_objectives_block_that_is_not_a_record_is_refused_by_name(self) -> None:
+        self.goal("any_enemy")
+        objectives = self.base["reader", "objectives.zrd"][0]
+        objectives[objectives.index("m1") + 1] = ["desc"]  # A name without its value.
+        with self.assertRaisesRegex(RecordError, "objectives.zrd: m1 is not a list"):
+            self.compile()
+
+    def test_a_repair_station_cannot_be_a_goal_target(self) -> None:
+        self.project.assets = [MapAsset("r1", "repair_station", "Repair", 0.0, 0.0, 0.0)]
+        self.goal("r1")
+        self.assertIn("can't be destroyed", " ".join(map_objectives.check_objectives(self.project)))
+        with self.assertRaisesRegex(RecordError, "can't be destroyed"):
+            self.compile()
+
+    def test_a_goal_on_an_object_without_a_destruction_animation_is_refused(self) -> None:
+        self.project.assets = [MapAsset("b1", "bunker", "Bunker", 0.0, 0.0, 0.0)]
+        self.goal("b1")
+        self.assertEqual(map_objectives.check_objectives(self.project), [])
+        for placed in (
+            {"asset_id": "b1", "name": "bunker_02"},
+            {"asset_id": "b1", "name": "bunker_02", "definitions": [{}],
+             "has_healthy_subnode": False},
+        ):
+            with self.subTest(placed=placed):
+                with self.assertRaisesRegex(RecordError, "can never be met"):
+                    self.compile(objects=[placed])
+
+    def test_text_longer_than_255_characters_is_refused(self) -> None:
+        asset = MapAsset("s1", "trig_sensor", "Alarm", 0.0, 0.0, 0.0)
+        self.project.assets = [asset]
+        asset.trigger_message = "x" * 256
+        self.assertIn("at most 255 characters",
+                      " ".join(map_objectives.check_objectives(self.project)))
+        asset.trigger_message = "x" * 255
+        self.assertEqual(map_objectives.check_objectives(self.project), [])
+        self.goal("any_enemy", id="long", desc="y" * 256)
+        self.assertIn("description needs at most 255 characters",
+                      " ".join(map_objectives.check_objectives(self.project)))
+        self.project.objectives["primary"][-1]["desc"] = "y" * 255
+        self.assertEqual(map_objectives.check_objectives(self.project), [])
+
+    def test_a_nav_goal_within_50_metres_of_the_start_is_refused(self) -> None:
+        start = pairs(self.base["readerm1", "aiv.zrd"][0])["player"][1]
+        nav = MapAsset("n1", "nav", "Ridge", start[0] + 30.0, 0.0, start[2])
+        self.project.assets = [nav]
+        self.goal("n1")
+        with self.assertRaisesRegex(RecordError, "within 50 metres"):
+            self.compile()
+        nav.x = start[0] + 80.0
+        groups = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
+        self.assertEqual(groups["primary"][0], "reach_area")
+
+    def test_saved_but_unused_values_are_refused(self) -> None:
+        for kind in ("spawn", "nav", "trig_sensor"):
+            asset = MapAsset("s1", kind, "Point", 0.0, 0.0, 0.0, is_objective=True)
+            self.project.assets = [asset]
+            problems = " ".join(map_objectives.check_objectives(self.project))
+            self.assertIn("can't be a goal", problems)
+        self.project.assets = []
+        self.project.objectives["fail"] = [{"desc": "Lose", "target": "any_enemy"}]
+        self.assertIn("Objectives fail: isn't read",
+                      " ".join(map_objectives.check_objectives(self.project)))
+        del self.project.objectives["fail"]
+        # An action that emits no sound still can't carry an unknown audio name.
+        asset = MapAsset("e1", "trig_evac", "Evac", 200.0, 0.0, 200.0, trigger_audio="explosion")
+        self.project.assets = [asset]
+        self.assertIn("unsupported trigger_audio",
+                      " ".join(map_objectives.check_objectives(self.project)))
+
+    def test_evac_routing_follows_the_action_not_the_trigger_type(self) -> None:
+        sensor = MapAsset("s1", "trig_sensor", "Sensor", 200.0, 0.0, 200.0,
+                          trigger_action="evac_complete")
+        evac = MapAsset("e1", "trig_evac", "Evac", 300.0, 0.0, 300.0,
+                        trigger_action="sound_alarm")
+        self.project.assets = [sensor, evac]
+        self.goal("s1", id="sensor-evac")
+        self.goal("e1", id="evac-alarm")
+        groups = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
+        self.assertEqual(groups["final"], ["valve_change", [
+            "desc", ["Reach s1"], "valve", ["map_trigger_1"], "value", [1]]])
+        self.assertEqual(groups["primary"], ["valve_change", [
+            "desc", ["Reach e1"], "valve", ["map_trigger_2"], "value", [1]]])
+
+    def test_reserved_names_are_matched_without_regard_to_case(self) -> None:
+        self.project.assets = [MapAsset("s1", "trig_sensor", "Sensor", 3.0, 2.0, 5.0)]
+        result = self.compile(names={"Reg_Map_Trigger_1", "MAP_TRIGGER_2"})
+        valve = pairs(result["readerm1"]["valves.zrd"][0])
+        self.assertIn("map_trigger_3", valve)
+        self.assertNotIn("map_trigger_1", valve)
 
 
 class ManifestEntryTests(unittest.TestCase):
