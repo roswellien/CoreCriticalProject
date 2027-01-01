@@ -30,7 +30,9 @@ manifest's display-only `provides`. The report reads only `pack.json`, `mod.txt`
 campaign text files and entry tick files. For payloads it checks directory metadata: every
 declared file exists, is a regular file rather than a link, and has its stated
 size; every file on disk is declared. A size difference is `file-hash-mismatch`.
-It never opens payload contents, including model/definition archive tables.
+It never opens payload contents, including model/definition archive tables, with
+one exception: to find a campaign world's build script it may read the list of
+names in `interp.zbd` (at most 1 MiB), never the scripts themselves.
 The launcher verifies SHA-256 at install before moving a pack into place;
 rehashing multi-gigabyte HD packs whenever this screen opens would be too slow.
 Same-size payload corruption therefore remains an install/load-time concern.
@@ -44,11 +46,31 @@ the runtime's entry builder for both fields. Entries appear even without ticks;
 an entry with a campaign-file load error remains listed with `used: false` and
 its problem, using the id and displayed name supplied by that builder.
 
-In `adds.missions`, `name` remains `<world>/<number>` from a campaign's mission
-row. It identifies the mission itself, independently of the campaign entry id;
-the campaign entry prefix is not part of this name. Several entries can use the
-same mission, so matching mission items are deduplicated within a source. The
-report does not add a separate campaign-to-mission association field.
+In `adds.missions`, `name` is `<world>/<number>`. It identifies the mission
+itself, independently of the campaign entry id; the campaign entry prefix is not
+part of this name. Several entries can use the same mission, so matching mission
+items are deduplicated within a source. The report does not add a separate
+campaign-to-mission association field.
+
+A campaign counts only when a start would keep it: every mission needs a world
+the game has or a valid `world=` row adds, that world's build script and the
+mission's own file. If one mission lacks something, the whole campaign has
+`used: false`, and `mod-campaign-invalid` names the first such mission. When a
+source has no complete campaign, the report also lists the missions in its own
+`world=` worlds: `zbd/<world>/readerm<number>.zbd`, 1 to 99 with no leading zero,
+for a world whose `<world>.gs` is a loose file in the mod. A script only in
+`interp.zbd` is enough for a campaign, but not for this list.
+
+A start reads one `interp.zbd` only, so the report looks in the first one that
+campaign's start would mount: its own mod's, then those of the campaigns it was
+copied from (`base=`), the mods these need (`needs=`), the mods ticked for that
+campaign in their order, the 1.2 patch and the game. A mod ticked only for Instant
+Action or another campaign does not affect it.
+
+A mission name the launcher could not show safely, or longer than 80 characters,
+is left out and never shortened. One `mod-mission-name-omitted` warning gives the
+number left out; what the game loads does not change. The full rules are under
+"Missions" in contract 3.
 
 Each pack's directory walk inspects at most 65,536 entries, counting directories
 as well as files (including `pack.json`). A larger tree is reported as unreadable
