@@ -653,8 +653,11 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   start. The base warns the player outside one region and ends the mission outside another. Both are
   widened when they leave out the start or a nav point. On `c4b` the region that ends the mission is
   one to stay out of, and a point in it is refused.
-- The start and nav points go to the ground of the edited map below or above them, the surface
-  nearest to their own height. A place outside the ground is refused.
+- The start and nav points go to the ground of the edited map, the surface nearest to their own
+  height. The game lifts a mech onto any surface up to 10 m above it, so a start under a low bridge
+  or roof is written on top of it, where the game would put it. Nav points stay. A place outside
+  the ground is refused. What counts as ground is the game's own rule: active nodes with the
+  altitude flag, faces that look up, and no water.
 - A reader archive with a changed record is packed again from the builder's cache. The others are
   copies of the install's own files. A record the pack adds (below) gets a manifest entry: the same
   flags as the archive's own records, the comment "Made by Mod Studio", and a fixed datetime, so a
