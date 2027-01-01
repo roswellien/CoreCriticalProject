@@ -25,6 +25,9 @@ public sealed record MapLightingChoices(IReadOnlyList<MapLightingField> Fields,
 {
     public IReadOnlyList<MapLightingCorrection> Corrections { get; init; } = [];
 
+    /// <summary>What an earlier version took for a field that a project doesn't have.</summary>
+    public JsonObject OldDefaults { get; init; } = Defaults;
+
     public double HoursPerStep => 24.0 / Day.Count;
 
     public static MapLightingChoices Read(JsonObject reply)
@@ -44,7 +47,10 @@ public sealed record MapLightingChoices(IReadOnlyList<MapLightingField> Fields,
                 new MapLightingCorrection(item!["title"]!.GetValue<string>(),
                     item["old"]!.AsObject(), item["new"]!.AsObject())).ToList();
             return new MapLightingChoices(fields, reply["defaults"]!.AsObject(), presets, day)
-                { Corrections = corrections };
+            {
+                Corrections = corrections,
+                OldDefaults = (reply["old_defaults"] ?? reply["defaults"])!.AsObject()
+            };
         }
         catch (Exception error) when (error is InvalidOperationException or NullReferenceException
             or FormatException)
@@ -73,7 +79,7 @@ public sealed class MapLighting(MapProject project, MapLightingChoices choices)
     public MapLightingChoices Choices => choices;
 
     /// <summary>What to say while the map has the values that UseCorrected gave it.</summary>
-    public string? CorrectedNote => corrected is not null && Matches(corrected.New)
+    public string? CorrectedNote => corrected is not null && Matches(corrected.New, choices.Defaults)
         ? $"This map had the old values of \"{corrected.Title}\", which were too dark in the game. "
             + "It has the corrected ones now. Undo brings the old ones back."
         : null;
@@ -126,7 +132,9 @@ public sealed class MapLighting(MapProject project, MapLightingChoices choices)
     /// </summary>
     public void UseCorrected()
     {
-        if (choices.Corrections.FirstOrDefault(item => Matches(item.Old)) is not { } found) return;
+        var found = choices.Corrections.FirstOrDefault(
+            item => Matches(item.Old, choices.OldDefaults));
+        if (found is null) return;
         corrected = found;
         Apply(found.New, $"Use the corrected lighting of {found.Title}");
     }
@@ -161,10 +169,11 @@ public sealed class MapLighting(MapProject project, MapLightingChoices choices)
         return problems;
     }
 
-    private bool Matches(JsonObject values) =>
-        project.Document[Field] is JsonObject && values.All(pair =>
+    private bool Matches(JsonObject values, JsonObject defaults) =>
+        project.Document[Field] is JsonObject own && values.All(pair =>
             // The name is only a label: the browser editor gives the same values other names.
-            pair.Key == "preset_name" || IsSame(Value(pair.Key), pair.Value));
+            pair.Key == "preset_name"
+                || IsSame(own[NameIn(own, pair.Key)] ?? defaults[pair.Key], pair.Value));
 
     private static bool IsSame(JsonNode? saved, JsonNode? wanted)
     {

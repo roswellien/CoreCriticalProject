@@ -37,7 +37,7 @@ internal static class MapLightingChecks
                 Field("ambient_strength", 1, 2, "sun"), Field("sky_tint", 3, 4, "sky"),
                 Field("horizon_low", 1, 0.9, "sky"), Field("horizon_high", 1, 1, "sky"),
                 Field("is_interior", 0, 1, null)),
-            ["defaults"] = Values(18, 0.9),
+            ["defaults"] = Values(18, 0.9), ["old_defaults"] = Values(18, 0.01),
             ["presets"] = new JsonArray(new JsonObject
             {
                 ["id"] = "noon", ["title"] = "Noon", ["values"] = Values(12, 1.15)
@@ -203,11 +203,12 @@ internal static class MapLightingChecks
             return project;
         }
 
-        // Whole numbers, another name and a field left out at its default are still the old preset.
+        // Whole numbers, another name and fields left out at their old defaults don't matter.
         var old = Values(23.5, 0.01);
         old["preset_name"] = "stealth";
         old["azimuth"] = 90;
         old.Remove("horizon_high");
+        old.Remove("sun_strength");
         var night = Saved("night", old);
         var before = old.DeepClone();
         await section.UseProjectAsync(night);
@@ -223,7 +224,7 @@ internal static class MapLightingChecks
             && panel.CorrectedNote.Text.Length == 0, "Undo didn't bring the old values back.");
         night.SetBaseOperation("c3");
         night.SetBaseOperation("c1");
-        Require(new MapLighting(night, Choices()).Numbers("sun_strength") is [0.01],
+        Require(JsonNode.DeepEquals(night.Document[MapLighting.Field], before),
             "The lighting was corrected again after it was undone.");
 
         // One changed value means that someone chose this lighting. No lighting is the base's own.
