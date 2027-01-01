@@ -108,7 +108,9 @@ def map_loadout_options(
             "cache: no prepared global reader cache in the cache folder; run map-prepare first."
         )
     options = map_loadout.loadout_options(generation)
-    return {"ok": True, "cache": str(generation), "options": options}
+    # the Studio only lists the options; the weapons document stays on disk
+    listed = {key: value for key, value in options.items() if not key.startswith("_")}
+    return {"ok": True, "cache": str(generation), "options": listed}
 
 
 def map_check_loadout(drop_config_file: Path, *, cache_dir: Path) -> dict[str, Any]:

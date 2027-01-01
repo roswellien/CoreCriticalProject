@@ -1718,8 +1718,6 @@ TEST(fix_deep_water_curve) {
   EXPECT(std::fabs(wading_speed(12.0f, false) - 0.7f) < 1e-5f);
 }
 
-// A foot just behind its ski's middle: with the fix the middle probe is its
-// contact (and its water); the exe's unset width picks the back probe.
 // Ours (#1020): exercise the real parser/build path, including its reused definition.
 TEST(map_trigger_message_is_owned_literal_once_and_resets_next_mission) {
   using namespace mech3::ai;
@@ -1833,6 +1831,8 @@ TEST(fix_valves_that_update_themselves_fire_once) {
   valve_reentries() = 0;
 }
 
+// A foot just behind its ski's middle: with the fix the middle probe is its
+// contact (and its water); the exe's unset width picks the back probe.
 TEST(fix_foot_uses_its_middle_probe) {
   mech3::Skis s{};
   for (int i = 0; i < 6; ++i) s.local[i].z = (i % 3 - 1) * 6.0f;  // front -6, middle 0, back 6

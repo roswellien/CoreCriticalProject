@@ -688,6 +688,10 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
 - One `spawn` asset with the faction `player` is the start of the mission and of Instant Action: the
   player's mech and its free camera in `aiv.zrd`. A second one, or another faction, is refused.
   Without one, the base's start stays.
+- `yaw_deg` is the game's own heading, and the builder writes it unchanged: 0 faces -z, 90 faces -x,
+  180 faces +z and 270 faces +x, for a mech as for scenery. Compass north depends on the base. On
+  `c1`, `c2` and `t1` it is +z, so 90 is east. On `c3`, `c4` and `c4b` it is -z, so 90 is west. The
+  free camera's `--look` counts from the other side: a yaw of 0 there looks to +z.
 - Up to 10 `nav` assets, in project order, replace the base's nav points in both. The name is what
   the HUD shows: 1 to 32 plain characters, not starting with `MSG_`. The game speaks the first five
   as Able to Echo whatever their name is, and is silent for the rest. An objective marked on a nav
@@ -729,7 +733,8 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   way in right leg, left leg, centre torso, left torso, right torso, never negative and never over the
   mech's limit. `armor_tons` is above 0 in steps of 0.5 and at most what the mech can carry; the record
   holds one number for both arms, both legs and both side torsos, so the points stay symmetrical and
-  add up to exactly the tons' points. A part or the whole mech with no room left, or a loadout heavier
+  add up to exactly the tons' points. When a mech with double heat sinks is left with the engine's ten
+  alone, the record also holds `double_sinks` `["true"]`, because nothing else would tell their type. A part or the whole mech with no room left, or a loadout heavier
   than the mech, is refused. Every refusal is one `drop_config.<key>: ...` sentence naming the part,
   weapon or number a map maker can change.
   At run time the record is read only on an added world (index 9 up, never a stock one with the same

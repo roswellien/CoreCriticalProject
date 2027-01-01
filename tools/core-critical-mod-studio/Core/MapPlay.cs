@@ -10,10 +10,25 @@ namespace CoreCriticalModStudio.Core;
 public static class MapPlay
 {
     public const string InstantAction = "ia";
+    private static readonly TimeSpan ReportTimeout = TimeSpan.FromSeconds(30);
 
     public static IReadOnlyList<string> Arguments(MapPackMission mission) =>
         ["--entry", InstantAction, "--entry-mission", mission.World,
             mission.Number.ToString(CultureInfo.InvariantCulture)];
+
+    /// <summary>Asks the game itself which mission of an installed map it would start.</summary>
+    /// <param name="modsRoot">The folder that directly holds the installed packs.</param>
+    public static async Task<MapPackMission> AskGameAsync(LauncherInputs inputs, string modsRoot,
+        string dataRoot, MapBuildResult built, CancellationToken cancellation)
+    {
+        ArgumentNullException.ThrowIfNull(inputs);
+        var answer = await new ContentReportReader(timeout: ReportTimeout).ReadAsync(
+            () => NativeGameRunner.CreateContentReportCommand(inputs.RuntimeExecutable,
+                inputs.StockRoot, NativeGameRunner.StandardWriteDirectory(dataRoot), modsRoot),
+            () => NativeGameRunner.RunningGamesOrNone(dataRoot, null).Count > 0, cancellation);
+        return answer.Report is null ? throw new InvalidOperationException(answer.Reason)
+            : FindMission(answer.Report, built);
+    }
 
     /// <summary>
     /// Makes sure that the game would start this pack's own map, and no other with the same name.
@@ -76,10 +91,20 @@ public static class MapPlay
 public sealed class MapLaunchLog
 {
     private const int MaxLogBytes = 16 * 1024 * 1024;
+    private const string NotStarted = "the game started its log";
     private readonly string file;
     private readonly (DateTime Written, long Length) before;
     private readonly byte[] earlier;
     private readonly (string Name, string Text)[] steps;
+
+    // The game ends its loading phase in the log after a failure too, so these lines are looked
+    // for as well. They come from app_mission.cpp and app_engine.h.
+    private static readonly (string Line, string Meaning)[] Failures =
+    [
+        ("mw3: the mission load failed", "The game couldn't load the map."),
+        ("mw3: Not enough video memory to load this mission",
+            "The game hasn't enough video memory for the map.")
+    ];
 
     /// <summary>Call this before the game starts, so an older log can't count.</summary>
     public MapLaunchLog(string writeFolder, string packId, string world)
@@ -98,18 +123,34 @@ public sealed class MapLaunchLog
         ];
     }
 
-    /// <summary>The first thing the log doesn't show yet, or null when the map is running.</summary>
+    /// <summary>
+    /// The first thing the log doesn't show yet, or null when the map is running. Throws when the
+    /// log shows that the map failed to load.
+    /// </summary>
     public string? FindMissing()
     {
-        if (!File.Exists(file) || Stamp() == before) return "the game started its log";
+        string text;
+        try
+        {
+            if (!File.Exists(file) || Stamp() == before) return NotStarted;
+            text = ReadLog();
+        }
+        // A starting game moves the last log away, which can happen between any two lines here.
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return NotStarted;
+        }
+
         int from = 0;
-        var text = ReadLog();
         foreach (var (name, expected) in steps)
         {
             int found = text.IndexOf(expected, from, StringComparison.OrdinalIgnoreCase);
             if (found < 0) return name;
             from = found + expected.Length;
         }
+        foreach (var (line, meaning) in Failures)
+            if (text.Contains(line, StringComparison.Ordinal))
+                throw new InvalidOperationException($"{meaning} Its log says more: {file}");
         return null;
     }
 

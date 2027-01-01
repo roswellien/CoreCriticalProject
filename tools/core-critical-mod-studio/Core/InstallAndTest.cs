@@ -85,7 +85,8 @@ public sealed class InstallAndTest
     }
 
     /// <param name="chooseLaunch">
-    /// Gets the pack folder after the installation. It returns the launch arguments, or throws to
+    /// Gets the folder that directly holds the installed packs, which is the one the game reads,
+    /// after the installation. It returns the launch arguments, or throws to
     /// keep the game from starting. Without it the constructor's arguments are used.
     /// </param>
     public async Task<InstallAndTestResult> InstallAsync(ExportRun export,
@@ -140,7 +141,7 @@ public sealed class InstallAndTest
             var arguments = launchArguments;
             if (chooseLaunch is not null)
             {
-                arguments = await chooseLaunch(inputs, libraryRoot, cancellation);
+                arguments = await chooseLaunch(inputs, modsRoot, cancellation);
                 // Choosing takes a moment, in which someone can start a game or cancel.
                 RequireGameClosed();
                 cancellation.ThrowIfCancellationRequested();

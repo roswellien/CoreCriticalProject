@@ -174,6 +174,19 @@ internal static class MapExportChecks
         File.AppendAllText(file, complete);
         Require(next.FindMissing() is null, "A map isn't recognised below an older log.");
 
+        // A load that fails ends the same phase as one that works.
+        foreach (var (line, meaning) in new[]
+        {
+            ("the mission load failed", "couldn't load"),
+            ("Not enough video memory to load this mission. Close other applications.", "memory")
+        })
+        {
+            File.WriteAllText(file, complete.Replace(
+                "[8.734]", $"[8.700] I mw3: {line}\n[8.734]"));
+            await ExpectAsync(() => log.WaitAsync(
+                null, minute, moment, CancellationToken.None), meaning);
+        }
+
         File.WriteAllText(file, complete.Replace("[ ridge ]", "[ ridge2 ]"));
         await ExpectAsync(() => log.WaitAsync(
             Task.CompletedTask, minute, moment, CancellationToken.None), "started to load");
@@ -226,7 +239,10 @@ internal static class MapExportChecks
 
         var played = await service.InstallAsync(run, chooseLaunch: (_, packs, _) =>
         {
-            Require(isInstalled && packs == library, "The map was chosen before it was installed.");
+            Require(isInstalled, "The map was chosen before it was installed.");
+            // The game only looks for packs directly inside the folder it is given.
+            Require(packs == PackLibrary.ModsRoot(library, GameCatalog.Mw3),
+                "The game is asked about a folder that doesn't hold the installed packs.");
             return Task.FromResult(MapPlay.Arguments(Mission));
         });
         Require(played.Launched && started!.SequenceEqual(MapPlay.Arguments(Mission)),
@@ -244,6 +260,79 @@ internal static class MapExportChecks
             return Task.FromResult(MapPlay.Arguments(Mission));
         });
         Require(!second.Launched && started is null, "A second game started beside a running one.");
+    }
+
+    public const string RealGameNeeds = "MOD_STUDIO_TEST_MW3_EXE, MOD_STUDIO_TEST_GAME_FOLDER "
+        + "and MOD_STUDIO_TEST_MECH3AX_FOLDER";
+
+    public sealed record RealGame(string Executable, string Stock, string Mech3Ax);
+
+    /// <summary>The user's own files for the check below, or null when they aren't named.</summary>
+    public static RealGame? FindRealGame()
+    {
+        string? game = Environment.GetEnvironmentVariable("MOD_STUDIO_TEST_MW3_EXE");
+        string? stock = Environment.GetEnvironmentVariable("MOD_STUDIO_TEST_GAME_FOLDER");
+        string? mech3Ax = Environment.GetEnvironmentVariable("MOD_STUDIO_TEST_MECH3AX_FOLDER");
+        if (game is null && stock is null && mech3Ax is null) return null;
+        // A wrong path must not look like a check that nobody asked for.
+        Require(File.Exists(game) && Directory.Exists(stock) && Directory.Exists(mech3Ax),
+            $"One of {RealGameNeeds} is missing or names nothing.");
+        return new RealGame(game!, stock!, mech3Ax!);
+    }
+
+    /// <summary>
+    /// Exports the demo map, installs it into an empty library and lets a real mw3.exe say what it
+    /// would start. The game itself isn't started: the content report opens no window.
+    /// </summary>
+    public static async Task RunRealGameAsync(string root, string checkout, RealGame real)
+    {
+        var (game, stock, mech3Ax) = real;
+        var layout = ModStudioLayout.Discover(checkout);
+        var data = Directory.CreateDirectory(Path.Combine(root, "data")).FullName;
+        var library = Directory.CreateDirectory(Path.Combine(root, "library")).FullName;
+        var inputs = new LauncherInputs(
+            new LauncherSettings { GamePath = stock, PackFolder = library }, stock, game);
+        var bridge = new BridgeClient(layout);
+        var project = MapProject.Create(
+            Path.Combine(root, "map"), MapImport.Read(layout.MapDemoPath).Document);
+        var exports = new MapExports(project, new MapBridge(layout), () => inputs,
+            () => new MapToolFolders(stock, mech3Ax, Path.Combine(root, "cache")),
+            (archive, _, cancellation) => bridge.CheckPackAsync(archive, game, stock, cancellation));
+        var made = await exports.ExportAsync(skipUnsupported: false);
+
+        IReadOnlyList<string>? started = null;
+        string? modsRoot = null;
+        // Everything is the Studio's own code, except that the last step only notes the start.
+        var service = new InstallAndTest(layout, data, bridge, loadInputs: () => inputs,
+            launch: (_, _, _, arguments) =>
+            {
+                started = arguments;
+                return new StudioLaunch(new StudioProcess(), Task.FromResult(0));
+            });
+        var played = await service.InstallAsync(made.Run, chooseLaunch: async (found, folder, token) =>
+        {
+            modsRoot = folder;
+            return MapPlay.Arguments(
+                await MapPlay.AskGameAsync(found, folder, data, made.Build, token));
+        });
+        Require(played.Launched, "The installed demo map wouldn't start: " + played.LaunchFailure);
+        Require(started!.SequenceEqual(MapPlay.Arguments(made.Build.Missions.Single())),
+            "Another mission than the demo map's would start.");
+
+        // The folder above it holds no pack directly, so this is what a wrong folder looks like.
+        await RequireNotUsedAsync(library, "The game found the pack through the wrong folder.");
+        File.WriteAllText(Path.Combine(played.InstalledPack.DirectoryPath, "pack.json"), "{");
+        await RequireNotUsedAsync(modsRoot!, "A damaged pack counts as used.");
+
+        async Task RequireNotUsedAsync(string folder, string problem)
+        {
+            try { await MapPlay.AskGameAsync(inputs, folder, data, made.Build, default); }
+            catch (InvalidOperationException error) when (error.Message.Contains("doesn't use the pack"))
+            {
+                return;
+            }
+            throw new Exception(problem);
+        }
     }
 
     /// <summary>The export tab shows what it would leave out, and plays only what it exported.</summary>

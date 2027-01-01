@@ -55,6 +55,25 @@ internal static class MapMissionChecks
             Require(mission.Goals(MapMission.Primary)[0].Problem is null == isGood,
                 $"The target {target} is judged wrongly.");
         }
+        foreach (var type in new[] { "repair_station", "factory" })
+        {
+            var refused = NewProject(Path.Combine(root, type));
+            refused.Add(new JsonObject
+            {
+                ["asset_id"] = "solid", ["asset_type"] = type, ["is_objective"] = true,
+                ["x"] = 0, ["y"] = 0, ["z"] = 0
+            });
+            var goalsOfIt = new MapMission(refused);
+            goalsOfIt.Add(MapMission.Secondary);
+            Require(goalsOfIt.LacksPrimaryGoal,
+                $"An objective on a {type}, which can't be destroyed, counts as a primary goal.");
+            goalsOfIt.Add(MapMission.Primary);
+            goalsOfIt.SetTarget(MapMission.Primary, 0, "solid");
+            Require(goalsOfIt.Goals(MapMission.Primary)[0].Problem?.Contains("destroyed") == true
+                && goalsOfIt.Targets().All(target => target.Value != "solid"),
+                $"A {type}, which can't be destroyed, is offered as a goal.");
+        }
+
         mission.SetTarget(MapMission.Primary, 0, "trig_evac");
         project.Duplicate([project.Objects[2]], 10, 10);
         Require(mission.Goals(MapMission.Primary)[0].Problem is not null,
@@ -158,6 +177,15 @@ internal static class MapMissionChecks
         panel.Refused += message => refusal = message;
         SectionChecks.Click((Button)buttons.Children[0]);
         Require(refusal is not null, "Nothing says that no object is selected.");
+        var factory = NewProject(Path.Combine(root, "refused-target"));
+        factory.Add(new JsonObject
+            { ["asset_id"] = "f", ["asset_type"] = "factory", ["x"] = 0, ["y"] = 0, ["z"] = 0 });
+        var before = mission.Goals(MapMission.Primary)[0].Target;
+        panel.SelectedObject = () => factory.Objects[^1];
+        SectionChecks.Click((Button)buttons.Children[0]);
+        Require(refusal!.Contains("factory")
+            && mission.Goals(MapMission.Primary)[0].Target == before,
+            "Choosing a factory as the target doesn't say at once why it can't be one.");
         panel.SelectedObject = () => project.Objects[1];
         SectionChecks.Click((Button)buttons.Children[0]);
         Require(mission.Goals(MapMission.Primary)[0] is { Target: "bunker_1", Problem: null },

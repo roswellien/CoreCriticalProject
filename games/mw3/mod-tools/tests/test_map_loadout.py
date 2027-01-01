@@ -24,7 +24,15 @@ WEAPONS_DOCUMENT = [
         ["MASS", ["sphere", [1, 1], "ammo", [10]],
          "SALVO", ["count", [5], "truecount", [1]]],
         "Laser_Large",
-        ["MASS", ["sphere", [1, 1]]],
+        ["MASS", ["clan", [2, 1], "sphere", [1, 1]]],
+        "ERLaser_Large",
+        ["MASS", ["clan", [2, 1]]],
+        "SRM6",
+        ["MASS", ["clan", [1, 1], "sphere", [2, 1], "ammo", [15]]],
+        "StreakSRM6",
+        ["MASS", ["clan", [2, 1], "ammo", [15]]],
+        "PPC",
+        ["MASS", ["sphere", [7, 3]]],
         "TAG",
         ["MASS", ["sphere", [5, 2]]],
     ]],
@@ -73,11 +81,52 @@ ORION_DFN = [
      ],
 ]
 
+VULTURE_BODY = [
+    "engine", ["rating", [250]],
+    "weapons", [["MGUN", "firepoint11", "group", [1], "ammo", [200, "part", ["ltorso"]]]],
+    "equipment", [["dsink", "larm"], ["tag", "ltorso"]],
+    "armor", ["ferro-fibrous", ["false"], "mass", [8], "head", [9],
+              "torso", [20, 6], "torsolr", [12, 4], "arms", [10], "legs", [12]],
+]
+
+VULTURE_DFN = [
+    ["version", [2],
+     "firepoints", [
+         "firepoint11", ["radius", [0.5], "share", [0.5], "part", ["rarm"]],
+         "firepoint12", ["radius", [0.5], "share", [0.5], "part", ["rarm"]],
+         "firepoint13", ["radius", [0.5], "share", [0.5], "part", ["ltorso"]],
+     ],
+     "configurations", ["MSG_CONFIG_PRIMARY", VULTURE_BODY],
+     ],
+]
+
+# The stock left leg is overfull by itself (three double heat sinks in a leg that
+# has room for two), the way one of the game's own mechs is.
+SHADOWCAT_BODY = [
+    "engine", ["rating", [300]],
+    "weapons", [["MGUN", "firepoint20", "group", [1], "ammo", [200, "part", ["ltorso"]]]],
+    "equipment", [["dsink", "lleg"], ["dsink", "lleg"], ["dsink", "lleg"]],
+    "armor", ["ferro-fibrous", ["false"], "mass", [8], "head", [9],
+              "torso", [29, 8], "torsolr", [15, 5], "arms", [15], "legs", [17]],
+]
+
+SHADOWCAT_DFN = [
+    ["version", [2],
+     "firepoints", [
+         "firepoint20", ["radius", [0.5], "share", [0.5], "part", ["larm"]],
+         "firepoint21", ["radius", [0.5], "share", [0.5], "part", ["rarm"]],
+     ],
+     "configurations", ["MSG_CONFIG_PRIMARY", SHADOWCAT_BODY],
+     ],
+]
+
 
 def write_cache(folder):
     (folder / "weapons.zrd.json").write_text(json.dumps(WEAPONS_DOCUMENT))
     (folder / "dfn_madcat.zrd.json").write_text(json.dumps(MADCAT_DFN))
     (folder / "dfn_orion.zrd.json").write_text(json.dumps(ORION_DFN))
+    (folder / "dfn_vulture.zrd.json").write_text(json.dumps(VULTURE_DFN))
+    (folder / "dfn_shadowcat.zrd.json").write_text(json.dumps(SHADOWCAT_DFN))
 
 
 def armor_points(armor):
@@ -121,6 +170,15 @@ class MapLoadoutTest(unittest.TestCase):
                          set(map_loadout.WEAPON_NAMES) - map_loadout.NON_MOUNTABLE_WEAPONS)
         self.assertEqual(len(set(map_loadout.WEAPON_TITLES.values())),
                          len(map_loadout.WEAPON_TITLES))
+
+    def test_messages_name_a_weapon_as_the_editor_does(self):
+        for weapon, title in (("Laser_Large", "Large Laser"), ("PPC", "PPC")):
+            problems = map_loadout.check_loadout(
+                {"player_mech": "mech_madcat", "weapons": {"right_arm": weapon}}, self.folder
+            )["problems"]
+            self.assertTrue(problems)
+            self.assertIn(title, problems[0])
+            self.assertNotIn("_Large", problems[0])
 
     def test_public_names_and_shape_basics(self):
         self.assertEqual(map_loadout.RECORD_NAME, "player_loadout.zrd")
@@ -235,6 +293,10 @@ class MapLoadoutTest(unittest.TestCase):
         record = self.compile({"player_mech": "mech_madcat", "heatsinks": 11})
         self.assertEqual(equipment_of(record), [
             ["dsink", "rarm"], ["case", "ltorso"], ["case", "rarm"]])
+        self.assertNotIn("double_sinks", record)  # the one that is left tells the type
+        # With the engine's ten alone nothing in the body tells it, so the record does.
+        record = self.compile({"player_mech": "mech_madcat", "heatsinks": 10})
+        self.assertEqual(record[record.index("double_sinks") + 1], ["true"])
         with self.assertRaises(map_loadout.LoadoutError) as caught:
             self.compile({"player_mech": "mech_madcat", "heatsinks": 9})
         self.assertIn("10", str(caught.exception))
@@ -298,22 +360,181 @@ class MapLoadoutTest(unittest.TestCase):
     def test_loadout_options_offer_only_what_compiles(self):
         options = map_loadout.loadout_options(self.folder)
         offered = {entry["id"] for entry in options["weapons"]}
-        self.assertEqual(offered, {"MGUN", "LRM20", "ERPPC", "AC10", "Laser_Large"})
+        self.assertEqual(
+            offered,
+            {"MGUN", "LRM20", "ERPPC", "AC10", "Laser_Large", "ERLaser_Large", "SRM6",
+             "StreakSRM6"},
+        )
         for entry in options["weapons"]:
             self.assertTrue(entry["name"])
         mechs = options["mechs"]
-        self.assertEqual(set(mechs), {"madcat", "orion"})
+        self.assertEqual(set(mechs), {"madcat", "orion", "vulture", "shadowcat"})
         self.assertEqual(mechs["madcat"]["player_mech"], "mech_madcat")
-        self.assertEqual(set(mechs["madcat"]["weapons"]), {"MGUN", "LRM20", "ERPPC"})
+        self.assertEqual(set(mechs["madcat"]["weapons"]),
+                         {"MGUN", "LRM20", "ERPPC", "ERLaser_Large", "SRM6", "StreakSRM6"})
         self.assertEqual(set(mechs["orion"]["weapons"]),
-                         {"MGUN", "LRM20", "AC10", "Laser_Large"})
-        for mech, entry in mechs.items():
+                         {"MGUN", "LRM20", "AC10", "Laser_Large", "SRM6"})
+        # The made-up Shadow Cat is too close to its 45 tons for a heavy weapon, so only
+        # these two are tried with everything they're offered.
+        for mech in ("madcat", "orion"):
+            entry = mechs[mech]
             for weapon in entry["weapons"]:
                 for part, mounts in entry["parts"].items():
                     if mounts:
                         record = self.compile({"player_mech": entry["player_mech"],
                                                "weapons": {part: weapon}})
                         self.assertEqual(weapons_of(record)[0][0], weapon)
+
+    def test_studio_names_are_one_per_weapon(self):
+        options = map_loadout.loadout_options(self.folder)
+        names = {entry["id"]: entry["name"] for entry in options["weapons"]}
+        self.assertEqual(len(set(names.values())), len(names))
+        self.assertEqual(names["Laser_Large"], "Large Laser")
+        self.assertEqual(names["ERLaser_Large"], "ER Large Laser")
+        self.assertEqual(names["ERPPC"], "ER PPC")
+        self.assertEqual(names["SRM6"], "SRM-6")
+        self.assertEqual(names["StreakSRM6"], "Streak SRM-6")
+
+    def test_extra_ammunition_tons_count_toward_the_mass(self):
+        # the game makes an ammunition item of the round count and of each of the
+        # first three "extra" entries, and weighs every one of them
+        plain_body = ["engine", ["rating", [200]],
+                      "weapons", [["MGUN", "firepoint05", "group", [1],
+                                   "ammo", [200, "part", ["torso"]]]]]
+        extra_body = ["engine", ["rating", [200]],
+                      "weapons", [["MGUN", "firepoint05", "group", [1],
+                                   "ammo", [200, "part", ["torso"],
+                                            "extra", [50, 50, 50, 999]]]]]
+        plain = map_loadout.body_mass("madcat", plain_body, WEAPONS_DOCUMENT)
+        with_extra = map_loadout.body_mass("madcat", extra_body, WEAPONS_DOCUMENT)
+        # the machine gun holds 200 rounds a ton (50 a ton times the salvo's 4)
+        self.assertAlmostEqual(with_extra - plain, 150 / 200)
+        zero_body = ["engine", ["rating", [200]],
+                     "weapons", [["MGUN", "firepoint05", "group", [1],
+                                  "ammo", [0, "part", ["torso"], "extra", [50]]]]]
+        # a zero round count takes its extras with it
+        self.assertAlmostEqual(
+            map_loadout.body_mass("madcat", zero_body, WEAPONS_DOCUMENT), plain - 1.0)
+
+    def test_empty_weapons_object_keeps_the_stock_weapons(self):
+        record = self.compile({"player_mech": "mech_madcat", "weapons": {}})
+        self.assertEqual(body_of(record), MADCAT_BODY)
+
+    def test_a_cleared_part_is_allowed_by_shape_but_not_alone(self):
+        self.assertEqual(
+            map_loadout.shape_problems({"player_mech": "mech_madcat",
+                                        "weapons": {"right_arm": None, "left_arm": "MGUN"}}),
+            [])
+        self.assertEqual(
+            map_loadout.shape_problems({"player_mech": "mech_madcat",
+                                        "weapons": {"right_arm": None}}),
+            ["drop_config.weapons: every part has no weapon, and the mech needs at "
+             "least one."])
+
+    def test_a_mech_with_no_weapons_at_all_is_refused(self):
+        for weapons in ({"right_arm": None}, {"right_arm": []},
+                        {"right_arm": "", "left_arm": "none"}):
+            with self.subTest(weapons=weapons):
+                with self.assertRaises(map_loadout.LoadoutError) as caught:
+                    self.compile({"player_mech": "mech_madcat", "weapons": weapons})
+                self.assertIn("needs at least one", str(caught.exception))
+
+    def test_a_cleared_part_leaves_the_other_parts_weapons(self):
+        record = self.compile({"player_mech": "mech_madcat",
+                               "weapons": {"right_arm": "none", "left_torso": "MGUN"}})
+        self.assertEqual(weapons_of(record), [
+            ["MGUN", "firepoint03", "group", [1], "ammo", [200, "part", ["ltorso"]]]])
+
+    def test_weapon_tech_table_refuses_a_weapon_the_game_does_not_list(self):
+        # the test document gives Laser_Large a Clan MASS row too, but the game's
+        # tech table lists it for Inner Sphere only
+        with self.assertRaises(map_loadout.LoadoutError) as caught:
+            self.compile({"player_mech": "mech_madcat",
+                          "weapons": {"right_arm": "Laser_Large"}})
+        self.assertIn("Inner Sphere weapon", str(caught.exception))
+
+    def test_plain_ppc_is_not_offered_but_still_read(self):
+        options = map_loadout.loadout_options(self.folder)
+        self.assertNotIn("PPC", {entry["id"] for entry in options["weapons"]})
+        self.assertNotIn("PPC", options["mechs"]["orion"]["weapons"])
+        with self.assertRaises(map_loadout.LoadoutError) as caught:
+            self.compile({"player_mech": "mech_orion", "weapons": {"right_arm": "PPC"}})
+        self.assertIn("every version of the game", str(caught.exception))
+        # a stock loadout that already has one still weighs it
+        plain = ["engine", ["rating", [250]], "weapons", []]
+        with_ppc = ["engine", ["rating", [250]],
+                    "weapons", [["PPC", "firepoint09", "group", [1]]]]
+        self.assertAlmostEqual(
+            map_loadout.body_mass("orion", with_ppc, WEAPONS_DOCUMENT)
+            - map_loadout.body_mass("orion", plain, WEAPONS_DOCUMENT),
+            7.0)
+
+    def test_saved_weapon_names_pick_the_weapon_the_mech_can_carry(self):
+        record = self.compile({"player_mech": "mech_madcat",
+                               "weapons": {"right_arm": "Large Laser"}})
+        self.assertEqual(weapons_of(record)[0][0], "ERLaser_Large")
+        record = self.compile({"player_mech": "mech_orion",
+                               "weapons": {"right_arm": "large laser"}})
+        self.assertEqual(weapons_of(record)[0][0], "Laser_Large")
+        record = self.compile({"player_mech": "mech_madcat", "weapons": {"right_arm": "SRM-6"}})
+        self.assertEqual(weapons_of(record)[0][0], "StreakSRM6")
+        record = self.compile({"player_mech": "mech_orion", "weapons": {"right_arm": "srm-6"}})
+        self.assertEqual(weapons_of(record)[0][0], "SRM6")
+        record = self.compile({"player_mech": "mech_madcat", "weapons": {"right_arm": "ER PPC"}})
+        self.assertEqual(weapons_of(record)[0][0], "ERPPC")
+
+    def test_tag_equipment_counts_toward_the_weapon_limit(self):
+        # the vulture's stock loadout carries a TAG, which the game counts as one of
+        # the 16 weapons
+        with self.assertRaises(map_loadout.LoadoutError) as caught:
+            self.compile({"player_mech": "mech_vulture",
+                          "weapons": {"right_arm": ["MGUN"] * 16}})
+        self.assertIn("at most 16", str(caught.exception))
+        self.assertIn("17", str(caught.exception))
+
+    def test_removed_heat_sinks_free_the_slot_the_ammunition_needs(self):
+        record = self.compile({"player_mech": "mech_orion",
+                               "weapons": {"left_arm": "AC10"}, "heatsinks": 12})
+        self.assertEqual(weapons_of(record)[0][5], [10, "part", ["larm"]])
+        self.assertEqual(equipment_of(record), [["dsink", "larm"], ["dsink", "larm"]])
+
+    def test_the_options_themselves_can_compile_a_loadout(self):
+        options = map_loadout.loadout_options(self.folder)
+        record = map_loadout.compile_loadout(
+            {"player_mech": "mech_madcat", "heatsinks": 14}, options)
+        self.assertEqual(len(equipment_of(record)), 6)
+        problems = map_loadout.loadout_problems(
+            {"player_mech": "mech_madcat", "weapons": {
+                "right_arm": ["ERPPC"] * 3, "left_torso": ["ERPPC"] * 3,
+                "right_torso": ["ERPPC"] * 3, "center_torso": ["ERPPC"]}},
+            options)
+        self.assertTrue(any("tons" in problem for problem in problems))
+
+    def test_options_without_the_weapons_data_are_refused(self):
+        with self.assertRaises(map_loadout.LoadoutError) as caught:
+            map_loadout.loadout_problems({"player_mech": "mech_madcat"}, {"mechs": {}})
+        self.assertIn("weight", str(caught.exception))
+
+    def test_a_part_as_full_as_in_stock_is_left_alone(self):
+        # the stock shadowcat's left leg is overfull by itself; changing the armour
+        # must not refuse that untouched part
+        record = self.compile({"player_mech": "mech_shadowcat", "armor_tons": 9})
+        armor = body_of(record)[body_of(record).index("armor") + 1]
+        self.assertEqual(armor[armor.index("mass") + 1], [9])
+        self.assertEqual(
+            map_loadout.loadout_problems({"player_mech": "mech_shadowcat", "armor_tons": 9},
+                                         self.folder),
+            [])
+
+    def test_non_finite_numbers_are_refused_not_crashed(self):
+        self.assertEqual(
+            map_loadout.shape_problems({"player_mech": "mech_madcat",
+                                        "armor_tons": float("inf")}),
+            ["drop_config.armor_tons: it must be a number."])
+        with self.assertRaises(map_loadout.LoadoutError):
+            self.compile({"player_mech": "mech_madcat", "armor_tons": float("inf")})
+        with self.assertRaises(map_loadout.LoadoutError):
+            self.compile({"player_mech": "mech_madcat", "armor_tons": float("nan")})
 
     def test_body_mass_tech_sticks(self):
         # a tech given once sticks for the later equipment items, like read_equipment
@@ -375,14 +596,17 @@ class MapLoadoutCheckTest(unittest.TestCase):
 
     def test_options_carry_every_name_a_saved_value_matches(self):
         options = map_loadout.loadout_options(self.folder)
-        by_id = {entry["id"]: entry for entry in options["weapons"]}
-        self.assertIn("clan er ppc", by_id["ERPPC"]["names"])
-        self.assertIn("erppc", by_id["ERPPC"]["names"])
-        self.assertIn("machine gun", by_id["MGUN"]["names"])
-        self.assertIn("mgun", by_id["MGUN"]["names"])
+        aliases = options["weapon_aliases"]
+        self.assertEqual(aliases["clan er ppc"], ["ERPPC"])
+        self.assertEqual(aliases["machine gun"], ["MGUN"])
+        offered = {entry["id"] for entry in options["weapons"]}
         for entry in options["weapons"]:
-            self.assertIn(entry["id"].lower(), entry["names"])
             self.assertTrue(entry["name"])
+        for name, game_ids in aliases.items():
+            self.assertTrue(game_ids and offered.issuperset(game_ids), name)
+            # The order decides between the weapons that a mech can carry.
+            expected = [one for one in map_loadout.WEAPON_ALIASES[name] if one in offered]
+            self.assertEqual(game_ids, expected)
 
 
 if __name__ == "__main__":

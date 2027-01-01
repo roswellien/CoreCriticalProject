@@ -136,7 +136,9 @@ public partial class MapMissionPanel : UserControl
             }
             else if (item.IsObjective)
             {
-                yield return new Special(item.AssetId, MapMission.NameOf(item), "Marked as an objective.");
+                var reason = MapMission.WhyNoGoal(item);
+                yield return new Special(item.AssetId, MapMission.NameOf(item),
+                    "Marked as an objective." + (reason is null ? "" : $" {reason}"));
             }
         }
     }
@@ -243,11 +245,12 @@ public partial class MapMissionPanel : UserControl
 
     private void UseSelected(string kind, int index)
     {
-        if (SelectedObject() is { } item && MapMission.CanBeGoal(item))
-            mission!.SetTarget(kind, index, item.AssetId);
+        if (SelectedObject() is not { } item)
+            Refused?.Invoke("Select one object on the map first.");
+        else if (MapMission.WhyNoGoal(item) is { } reason)
+            Refused?.Invoke(reason);
         else
-            Refused?.Invoke("Select one object on the map first. "
-                + "The start position and repair stations can't be goals.");
+            mission!.SetTarget(kind, index, item.AssetId);
     }
 
     // All letters typed in a row in one box are one undo step.

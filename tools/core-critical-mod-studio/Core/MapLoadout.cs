@@ -4,14 +4,7 @@ using System.Text.Json.Nodes;
 namespace CoreCriticalModStudio.Core;
 
 /// <summary>One weapon the drop loadout may mount, as the options reply lists it.</summary>
-/// <param name="Names">
-/// Every name the rules match to this weapon, so the Studio needs no copy of that rule.
-/// </param>
-public sealed record MapLoadoutWeapon(string Id, string Name, IReadOnlyList<string> Names)
-{
-    public bool Matches(string value) =>
-        Names.Contains(value.Trim(), StringComparer.OrdinalIgnoreCase);
-}
+public sealed record MapLoadoutWeapon(string Id, string Name);
 
 /// <summary>The stock values of one mech's primary loadout, as drop_config writes them.</summary>
 public sealed record MapLoadoutStock(
@@ -29,18 +22,27 @@ public sealed record MapLoadoutMech(
 
 /// <summary>
 /// What a map's drop loadout may use. The map tools list it, so Studio has no copy of their
-/// rules: the weapons with every name a saved value can mean, and each mech with its mounts
-/// and stock values.
+/// rules: the weapons, and each mech with its mounts and stock values.
 /// </summary>
+/// <param name="Aliases">
+/// The weapons that each older name can mean. A mech gets the first one that it can carry.
+/// </param>
 public sealed record MapLoadoutChoices(
-    IReadOnlyList<MapLoadoutWeapon> Weapons, IReadOnlyDictionary<string, MapLoadoutMech> Mechs)
+    IReadOnlyList<MapLoadoutWeapon> Weapons, IReadOnlyDictionary<string, MapLoadoutMech> Mechs,
+    IReadOnlyDictionary<string, IReadOnlyList<string>> Aliases)
 {
     public MapLoadoutMech? Mech(string id) => Mechs.TryGetValue(id, out var mech) ? mech : null;
 
-    /// <summary>The weapon a saved name means, by the names the reply lists, or null.</summary>
-    public MapLoadoutWeapon? WeaponFor(string value) =>
-        string.IsNullOrWhiteSpace(value)
-            ? null : Weapons.FirstOrDefault(weapon => weapon.Matches(value));
+    /// <summary>The weapon that a saved ID or an older name means on a mech, or null.</summary>
+    public MapLoadoutWeapon? WeaponFor(string value, MapLoadoutMech? mech)
+    {
+        var name = value.Trim();
+        var byId = Weapons.FirstOrDefault(
+            weapon => weapon.Id.Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (byId is not null || !Aliases.TryGetValue(name, out var ids)) return byId;
+        var meant = ids.FirstOrDefault(id => mech?.Weapons.Contains(id) == true) ?? ids[0];
+        return Weapons.First(weapon => weapon.Id == meant);
+    }
 
     /// <summary>"mech_madcat" is shown as "Madcat".</summary>
     public static string NameOfMech(string id) =>
@@ -55,9 +57,20 @@ public sealed record MapLoadoutChoices(
     internal static MapLoadoutChoices Read(BridgeReply options)
     {
         var weapons = options.Items("weapons").Select(weapon => new MapLoadoutWeapon(
-            weapon.Text("id"), weapon.Text("name"), weapon.Texts("names"))).ToList();
+            weapon.Text("id"), weapon.Text("name"))).ToList();
         if (weapons.Count == 0)
             throw new InvalidDataException("The map-loadout-options reply offers no weapons.");
+        var aliases = new Dictionary<string, IReadOnlyList<string>>(
+            StringComparer.OrdinalIgnoreCase);
+        var aliasReply = options.Object("weapon_aliases");
+        foreach (var (name, _) in options.Members("weapon_aliases"))
+        {
+            var ids = aliasReply.Texts(name);
+            if (ids.Count == 0 || !ids.All(id => weapons.Any(weapon => weapon.Id == id)))
+                throw new InvalidDataException(
+                    $"The map-loadout-options reply has no weapon for the name {name}.");
+            aliases[name] = ids;
+        }
         var byKey = options.Object("mechs");
         var mechs = new Dictionary<string, MapLoadoutMech>(StringComparer.Ordinal);
         foreach (var (key, _) in options.Members("mechs"))
@@ -67,7 +80,7 @@ public sealed record MapLoadoutChoices(
         }
         if (mechs.Count == 0)
             throw new InvalidDataException("The map-loadout-options reply offers no mechs.");
-        return new MapLoadoutChoices(weapons, mechs);
+        return new MapLoadoutChoices(weapons, mechs, aliases);
     }
 
     private static MapLoadoutMech ReadMech(string key, BridgeReply fields)
