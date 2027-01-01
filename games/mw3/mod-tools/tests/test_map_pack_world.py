@@ -1084,6 +1084,21 @@ class StockMapWorldBuilderTests(unittest.TestCase):
                     return wx, wy, wz
         self.fail("Could not find an editable terrain vertex in base GameZ")
 
+    def _bent_terrain_polygons(self, nodes: list[dict], models: list[dict]) -> list[str]:
+        bent = []
+        for node in nodes:
+            model_index = node.get("model_index", -1)
+            if not node.get("flags", {}).get("terrain") or not 0 <= model_index < len(models):
+                continue
+            vertices = models[model_index]["vertices"]
+            for number, polygon in enumerate(models[model_index]["polygons"]):
+                corners = [vertices[index] for index in polygon["vertex_indices"]]
+                points = [(corner["x"], corner["y"], corner["z"]) for corner in corners]
+                # The stored heights are 32-bit floats, so allow a little more than the builder.
+                if map_scenery._polygon_is_bent(points, tolerance=0.005):
+                    bent.append(f"{node['name']} polygon {number}")
+        return bent
+
     def test_build_two_c1_fixtures_and_all_other_bases(self) -> None:
         install = Path(os.environ["MW3_MAP_PACK_INSTALL"])
         converters = Path(os.environ["MW3_MAP_PACK_MECH3AX"])
@@ -1157,6 +1172,10 @@ class StockMapWorldBuilderTests(unittest.TestCase):
                             if slot_index in cell["node_indices"]
                         ]
                         self.assertEqual(memberships, [(expected_row, expected_col)])
+
+                    # The first game run of these fixtures had holes in the ground: bent polygons,
+                    # which the engine hides or draws whole.
+                    self.assertEqual(self._bent_terrain_polygons(nodes, models), [])
 
                     for key, expected_y in project.terrain.height_modifications.items():
                         req_x, req_z = (float(part) for part in key.split(","))

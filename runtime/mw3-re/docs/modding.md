@@ -563,7 +563,13 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
 
 - Five base worlds are supported: `c1`, `c2`, `c3`, `c4` and `c4b` (`t1` and `"flat"` are refused).
 - Object placement is supported on `c1` only (from verified world-root object slots); other bases
-  export terrain height edits only.
+  export terrain height edits only. C1 has 25 slots: 9 city buildings, 8 SRM turrets, 4 repair
+  stations, 3 bunkers and 1 factory. Its communications centre and tripod turrets are refused,
+  because the building or the legs under them are separate scenery that would stay behind.
+- An object is placed at the height it is given. It isn't moved to the ground.
+- A terrain edit splits the ground polygons it bends into triangles, and adds corners where a moved
+  point lies on a neighbour's edge. The engine draws or hides a whole polygon by its last three
+  corners, so a bent one would leave a hole in the ground.
 - Spawn and nav-point edits are refused in this version (missions keep the base start).
 - Custom drop loadouts are refused (`drop_config` must be absent, `null`, or `{}`).
 - Maps render untextured for now: packs never copy stock texture archives, and reading textures and

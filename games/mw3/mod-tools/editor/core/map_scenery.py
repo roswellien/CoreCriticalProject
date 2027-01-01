@@ -23,11 +23,25 @@ TERRAIN_MATCH_EPSILON = 1e-9
 TERRAIN_HASH_CELL_SIZE = 0.25
 HEIGHT_CHANGE_EPSILON = 1e-4
 TRANSFORM_EPSILON = 1e-6
+# How far, in metres, a corner may lie off its polygon's plane before the polygon counts as bent.
+# The engine's own model builder uses this tolerance in play (model_add_polygon, gmod_const.cpp).
+FLAT_POLYGON_TOLERANCE = 0.002
+# A terrain point this close to a neighbour's edge lies on it: the stock maps' own seams are up to
+# 0.3 m off. Nearer than SEAM_END_CLEARANCE to an end, it is that end, not a point between.
+SEAM_DISTANCE = 0.3
+SEAM_END_CLEARANCE = 0.2
+SEAM_GRID_CELL_SIZE = 16.0
 
 # Verified world-root object slots per base operation:
 # base -> asset_type -> tuple of (node_index, expected_node_name).
 # Only world-root nodes (parent_indices == [0]) with an area_partition and a
 # RotateTranslateScale transform are listed here.
+#
+# A listed node must also hold the whole object. C1's communications centre and tripod turrets
+# don't: comcntr (4865) is only the dish and lights, and the building under them is the separate
+# terrain node g16238 (4866); triturret01 and triturret02 are only the guns, and their legs are
+# trilg01 and trilg02. Moving those nodes alone would leave half of the object behind, so both
+# types are refused.
 OBJECT_SLOTS: dict[str, dict[str, tuple[tuple[int, str], ...]]] = {
     "c1": {
         "turret_srm": (
@@ -61,13 +75,6 @@ OBJECT_SLOTS: dict[str, dict[str, tuple[tuple[int, str], ...]]] = {
             (5026, "citybuild07"),
             (5041, "citybuild08"),
             (5056, "citybuild09"),
-        ),
-        "turret_tripod": (
-            (7968, "triturret01"),
-            (7978, "triturret02"),
-        ),
-        "comm_center": (
-            (4865, "comcntr"),
         ),
         "factory": (
             (5536, "mechfact"),
@@ -708,6 +715,373 @@ def _widen_local_bbox_y(bbox: Any, min_y: float, max_y: float) -> None:
     corner_b["y"] = max(old_max_y, max_y)
 
 
+def _polygon_normal(points: list[tuple[float, float, float]]) -> tuple[float, float, float]:
+    """Newell's normal: uses every corner, and is twice the polygon's area long."""
+    normal = [0.0, 0.0, 0.0]
+    for index, point in enumerate(points):
+        following = points[(index + 1) % len(points)]
+        for axis in range(3):
+            left, right = (axis + 1) % 3, (axis + 2) % 3
+            normal[axis] += (point[left] - following[left]) * (point[right] + following[right])
+    return tuple(normal)
+
+
+def _polygon_is_bent(
+    points: list[tuple[float, float, float]], tolerance: float = FLAT_POLYGON_TOLERANCE
+) -> bool:
+    """Whether the corners no longer lie in one plane.
+
+    The engine hides or draws a whole polygon by its last three corners (draw_polygon,
+    gmod_draw.cpp), so a bent polygon can vanish while part of it faces the camera.
+    """
+    normal = _polygon_normal(points)
+    length = math.sqrt(sum(component * component for component in normal))
+    if length <= 1e-12:
+        return True
+    center = [sum(point[axis] for point in points) / len(points) for axis in range(3)]
+    return any(
+        abs(sum((point[axis] - center[axis]) * normal[axis] for axis in range(3)))
+        > tolerance * length
+        for point in points
+    )
+
+
+def _terrain_ears(
+    points: list[tuple[float, float, float]],
+    original_normal: tuple[float, float, float],
+    request_keys: set[str],
+) -> list[tuple[int, int, int]]:
+    """Choose well-shaped ears without losing collinear seam corners."""
+    dropped_axis = max(range(3), key=lambda axis: abs(original_normal[axis]))
+    axes = [axis for axis in range(3) if axis != dropped_axis]
+    projected = [(point[axes[0]], point[axes[1]]) for point in points]
+
+    def cross(first: int, middle: int, last: int) -> float:
+        a, b, c = projected[first], projected[middle], projected[last]
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    signed_area = sum(
+        projected[index][0] * projected[(index + 1) % len(points)][1]
+        - projected[(index + 1) % len(points)][0] * projected[index][1]
+        for index in range(len(points))
+    )
+    winding = 1.0 if signed_area > 0.0 else -1.0
+    remaining = list(range(len(points)))
+    triangles = []
+    while len(remaining) > 3:
+        best_ear = None
+        best_quality = -1.0
+        for offset, middle in enumerate(remaining):
+            first = remaining[offset - 1]
+            last = remaining[(offset + 1) % len(remaining)]
+            area = winding * cross(first, middle, last)
+            if area <= 1e-10:
+                continue
+            # Boundary points must block the ear too: clipping across a seam point
+            # would recreate the very T-junction that the inserted corner repairs.
+            if any(
+                winding * cross(first, middle, other) >= -1e-10
+                and winding * cross(middle, last, other) >= -1e-10
+                and winding * cross(last, first, other) >= -1e-10
+                for other in remaining
+                if other not in (first, middle, last)
+            ):
+                continue
+            longest_side_squared = max(
+                sum((projected[a][axis] - projected[b][axis]) ** 2 for axis in range(2))
+                for a, b in ((first, middle), (middle, last), (last, first))
+            )
+            quality = area / longest_side_squared
+            if quality > best_quality:
+                best_quality = quality
+                best_ear = (offset, (first, middle, last))
+        if best_ear is None:
+            raise SceneryError("terrain: no nondegenerate triangulation exists.", request_keys)
+        offset, triangle = best_ear
+        triangles.append(triangle)
+        remaining.pop(offset)
+    if winding * cross(*remaining) <= 1e-10:
+        raise SceneryError("terrain: triangulation leaves a degenerate triangle.", request_keys)
+    triangles.append(tuple(remaining))
+    return triangles
+
+
+def _points_inside_edge(
+    first: tuple[float, float, float],
+    last: tuple[float, float, float],
+    grid: dict[tuple[int, int, int], list[tuple[float, float, float]]],
+) -> list[tuple[float, float, tuple[float, float, float]]]:
+    """Terrain points on an edge between its ends, as (fraction along it, distance off it, point)."""
+    direction = tuple(last[axis] - first[axis] for axis in range(3))
+    length_squared = sum(component * component for component in direction)
+    if length_squared == 0.0:
+        return []
+    # Walk the grid cells along the edge instead of filling its 3D bounding box. The neighbouring
+    # cells cover both rounding and the seam distance.
+    steps = max(1, math.ceil(max(abs(value) for value in direction) / SEAM_GRID_CELL_SIZE))
+    buckets = set()
+    for step in range(steps + 1):
+        center = [
+            math.floor((first[axis] + direction[axis] * step / steps) / SEAM_GRID_CELL_SIZE)
+            for axis in range(3)
+        ]
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    buckets.add((center[0] + dx, center[1] + dy, center[2] + dz))
+    candidates = []
+    for bucket in buckets:
+        for point in grid.get(bucket, []):
+            relative = tuple(point[axis] - first[axis] for axis in range(3))
+            fraction = sum(relative[axis] * direction[axis] for axis in range(3)) / length_squared
+            # Measured along the edge, so a point just above or beside an end counts as that end.
+            distance_to_nearer_end = min(fraction, 1.0 - fraction) * math.sqrt(length_squared)
+            if distance_to_nearer_end <= SEAM_END_CLEARANCE:
+                continue
+            distance = math.hypot(
+                *(relative[axis] - fraction * direction[axis] for axis in range(3))
+            )
+            # The small allowance keeps a point that is exactly SEAM_DISTANCE away despite rounding.
+            if distance <= SEAM_DISTANCE + 1e-9:
+                candidates.append((fraction, distance, point))
+    return candidates
+
+
+def _seam_points_by_edge(
+    corners: list[tuple[float, float, float]],
+    corner_moved: list[bool],
+    all_grid: dict[tuple[int, int, int], list[tuple[float, float, float]]],
+    moved_grid: dict[tuple[int, int, int], list[tuple[float, float, float]]],
+) -> list[list[tuple[float, tuple[float, float, float]]]]:
+    """For each edge of a polygon, the points that must become corners on it, in order.
+
+    Edge n runs from corner n to the next one. Each point is (fraction along the edge, point).
+    """
+    found = []
+    for edge, first in enumerate(corners):
+        following = (edge + 1) % len(corners)
+        last = corners[following]
+        # An edge that stays straight needs no new corners. Once an end or any point on it moves,
+        # it needs all of them: the points that stay put would otherwise be left below or above
+        # the new slope.
+        edge_changes = (
+            corner_moved[edge]
+            or corner_moved[following]
+            or _points_inside_edge(first, last, moved_grid)
+        )
+        if edge_changes:
+            for fraction, distance, point in _points_inside_edge(first, last, all_grid):
+                found.append((distance, edge, fraction, point))
+    # A point used twice would fold the polygon onto itself. That can happen in a narrow polygon,
+    # where a point is near two edges or a corner is near the opposite edge, and with copies of one
+    # point in several models, which can differ by rounding. So the polygon's own corners count as
+    # used, and every other point becomes a corner once, on its nearest edge.
+    by_edge: list[list[tuple[float, tuple[float, float, float]]]] = [[] for _ in corners]
+    used = list(corners)
+    for _, edge, fraction, point in sorted(found):
+        if all(math.dist(point, other) > TERRAIN_MATCH_TOLERANCE for other in used):
+            used.append(point)
+            by_edge[edge].append((fraction, point))
+    return [sorted(edge_points) for edge_points in by_edge]
+
+
+def _interpolate_corner(first: Any, last: Any, fraction: float) -> Any:
+    """A uv or colour part of the way from one corner to the next."""
+    if fraction == 0.0:
+        return first  # An original corner keeps its stored values exactly.
+    if isinstance(first, dict) and isinstance(last, dict):
+        result = dict(first)
+        for key in first.keys() & last.keys():
+            if isinstance(first[key], (int, float)) and isinstance(last[key], (int, float)):
+                result[key] = first[key] + fraction * (last[key] - first[key])
+        return result
+    return first + fraction * (last - first)
+
+
+def _plan_terrain_polygons(
+    nodes: list[dict[str, Any]],
+    models: list[dict[str, Any]],
+    transforms: dict[int, _NodeTransform | None],
+    model_users: dict[int, list[int]],
+    final_heights: dict[tuple[int, int], float],
+    vertex_keys: dict[tuple[int, int], set[str]],
+    model_keys: dict[int, set[str]],
+) -> tuple[dict[int, list[dict[str, Any]]], dict[int, list[dict[str, Any]]]]:
+    """Stage seam vertices and replacement polygons before the caller mutates anything."""
+    # A point can occur in multiple models or twice in one model; its original
+    # world position is its identity, rather than any particular vertex index.
+    points: dict[tuple[float, float, float], tuple[float, set[str]]] = {}
+    for node_index, transform in transforms.items():
+        # Rotated/scaled terrain-marked objects are separate props, not ground seams.
+        if transform is None or not transform.is_translation_only:
+            continue
+        model_index = nodes[node_index]["model_index"]
+        for vertex_index, vertex in enumerate(models[model_index]["vertices"]):
+            local = _vec3_values(vertex)
+            if local is None:
+                continue
+            world = (local[0] + transform.tx, local[1] + transform.ty, local[2] + transform.tz)
+            height = final_heights.get((model_index, vertex_index), local[1])
+            if abs(height - local[1]) <= HEIGHT_CHANGE_EPSILON:
+                height = local[1]
+            keys = vertex_keys.get((model_index, vertex_index), set())
+            if world in points:
+                points[world][1].update(keys)
+            else:
+                points[world] = (height + transform.ty, set(keys))
+
+    all_grid: dict[tuple[int, int, int], list[tuple[float, float, float]]] = {}
+    moved_grid: dict[tuple[int, int, int], list[tuple[float, float, float]]] = {}
+    for point, (height, _) in points.items():
+        bucket = tuple(math.floor(component / SEAM_GRID_CELL_SIZE) for component in point)
+        all_grid.setdefault(bucket, []).append(point)
+        if abs(height - point[1]) > HEIGHT_CHANGE_EPSILON:
+            moved_grid.setdefault(bucket, []).append(point)
+    if not moved_grid:
+        return {}, {}
+
+    added_vertices: dict[int, list[dict[str, Any]]] = {}
+    replaced_polygons: dict[int, list[dict[str, Any]]] = {}
+    for node_index, transform in transforms.items():
+        if transform is None or not transform.is_translation_only:
+            continue
+        model_index = nodes[node_index]["model_index"]
+        # Every instance needs seam validation: another node can need a corner
+        # even after this shared model was triangulated for an earlier instance.
+        model = models[model_index]
+        vertices = model["vertices"]
+        polygons = model.get("polygons")
+        if not isinstance(polygons, list):
+            continue
+        # Compare in world space so subtracting a translation cannot round an
+        # existing local coordinate differently and create a duplicate seam vertex.
+        world_lookup = {}
+        for vertex_index, vertex in enumerate(vertices):
+            position = _vec3_values(vertex)
+            if position is not None:
+                world_position = (
+                    position[0] + transform.tx,
+                    position[1] + transform.ty,
+                    position[2] + transform.tz,
+                )
+                world_lookup[world_position] = vertex_index
+        planned_vertices: list[dict[str, Any]] = []
+        planned_polygons = []
+        changed = False
+        for polygon in polygons:
+            corners = polygon.get("vertex_indices", [])
+            if len(corners) < 3 or (polygon.get("flags") or {}).get("tri_strip"):
+                planned_polygons.append(polygon)
+                continue
+            original = [_vec3_values(vertices[index]) for index in corners]
+            if any(point is None for point in original):
+                planned_polygons.append(polygon)
+                continue
+            world = [
+                (point[0] + transform.tx, point[1] + transform.ty, point[2] + transform.tz)
+                for point in original
+            ]
+            corner_keys: set[str] = set()
+            expanded_indices = []
+            expanded_original = []
+            # Each entry describes the source edge and interpolation fraction.
+            sources = []
+            inserted = False
+            corner_moved = [
+                abs(points[corner][0] - corner[1]) > HEIGHT_CHANGE_EPSILON for corner in world
+            ]
+            seam_points = _seam_points_by_edge(world, corner_moved, all_grid, moved_grid)
+            for offset, first in enumerate(world):
+                expanded_indices.append(corners[offset])
+                expanded_original.append(original[offset])
+                sources.append((offset, offset, 0.0))
+                if corner_moved[offset]:
+                    corner_keys.update(points[first][1])
+                for fraction, point in seam_points[offset]:
+                    corner_keys.update(points[point][1])
+                    local = (point[0] - transform.tx, point[1] - transform.ty,
+                             point[2] - transform.tz)
+                    vertex_index = world_lookup.get(point)
+                    if vertex_index is None:
+                        vertex_index = len(vertices) + len(planned_vertices)
+                        world_lookup[point] = vertex_index
+                        planned_vertices.append({
+                            "x": local[0], "y": points[point][0] - transform.ty, "z": local[2],
+                        })
+                    elif vertex_index < len(vertices):
+                        local = _vec3_values(vertices[vertex_index])
+                    expanded_indices.append(vertex_index)
+                    expanded_original.append(local)
+                    sources.append((offset, (offset + 1) % len(world), fraction))
+                    inserted = True
+
+            if inserted and len(model_users[model_index]) > 1:
+                raise SceneryError(
+                    f"terrain: node {node_index} ({nodes[node_index].get('name', '')}) "
+                    f"needs a seam corner in shared model {model_index}.",
+                    corner_keys,
+                )
+            final_points = []
+            for index, position in zip(expanded_indices, expanded_original):
+                if index < len(vertices):
+                    height = final_heights.get((model_index, index), position[1])
+                    if abs(height - position[1]) <= HEIGHT_CHANGE_EPSILON:
+                        height = position[1]
+                else:
+                    height = planned_vertices[index - len(vertices)]["y"]
+                final_points.append((position[0], height, position[2]))
+            must_split = inserted or (len(corners) > 3 and corner_keys
+                                      and _polygon_is_bent(final_points))
+            if not must_split:
+                planned_polygons.append(polygon)
+                continue
+            triangles = _terrain_ears(expanded_original, _polygon_normal(original), corner_keys)
+            model_keys.setdefault(model_index, set()).update(corner_keys)
+            changed = True
+            per_corner = [polygon.get("vertex_colors"), polygon.get("normal_indices")]
+            per_corner += [material.get("uv_coords") for material in polygon.get("materials") or []]
+            if any(values is not None and len(values) != len(corners) for values in per_corner):
+                raise SceneryError(
+                    f"terrain: node {node_index} ({nodes[node_index].get('name', '')}) has a "
+                    "polygon whose colours, normals or uvs don't match its corners.",
+                    corner_keys,
+                )
+            expanded_fields = {}
+            for field in ("vertex_colors", "normal_indices"):
+                values = polygon.get(field)
+                if values is not None:
+                    expanded_fields[field] = [
+                        values[first if fraction <= 0.5 else last]
+                        if field == "normal_indices"
+                        else _interpolate_corner(values[first], values[last], fraction)
+                        for first, last, fraction in sources
+                    ]
+            for triangle in triangles:
+                replacement = dict(polygon)
+                replacement["vertex_indices"] = [expanded_indices[index] for index in triangle]
+                for field, values in expanded_fields.items():
+                    replacement[field] = [values[index] for index in triangle]
+                if isinstance(polygon.get("materials"), list):
+                    materials = []
+                    for material in polygon["materials"]:
+                        copy_material = dict(material)
+                        values = material.get("uv_coords")
+                        if values is not None:
+                            expanded_uv = [
+                                _interpolate_corner(values[first], values[last], fraction)
+                                for first, last, fraction in sources
+                            ]
+                            copy_material["uv_coords"] = [expanded_uv[index] for index in triangle]
+                        materials.append(copy_material)
+                    replacement["materials"] = materials
+                planned_polygons.append(replacement)
+        if changed:
+            replaced_polygons[model_index] = planned_polygons
+        if planned_vertices:
+            added_vertices[model_index] = planned_vertices
+    return added_vertices, replaced_polygons
+
+
 def apply_terrain_edits(
     nodes: list[dict[str, Any]],
     models: list[dict[str, Any]],
@@ -852,6 +1226,12 @@ def apply_terrain_edits(
             final_vertex_heights[(model_index, vertex_index)] = next(iter(per_node.values()))
         affected_models.add(model_index)
 
+    added_vertices, replaced_polygons = _plan_terrain_polygons(
+        nodes, models, terrain_transforms, model_users, final_vertex_heights,
+        vertex_request_keys, model_request_keys,
+    )
+    affected_models.update(replaced_polygons)
+
     partitions = _optional_world_partitions(nodes)
     if partitions is not None:
         for model_index in affected_models:
@@ -882,6 +1262,12 @@ def apply_terrain_edits(
             vertex["y"] = new_local_y
             changed_vertices += 1
             modified_models.add(model_index)
+
+    for model_index, vertices in added_vertices.items():
+        models[model_index]["vertices"].extend(vertices)
+        modified_models.add(model_index)
+    for model_index, polygons in replaced_polygons.items():
+        models[model_index]["polygons"] = polygons
 
     for model_index in modified_models:
         model = models[model_index]
@@ -919,12 +1305,26 @@ def apply_terrain_edits(
             node = nodes[node_index]
             _widen_local_bbox_y(node.get("node_bbox"), min_y, max_y)
             _widen_local_bbox_y(node.get("model_bbox"), min_y, max_y)
+            for box_key in ("node_bbox", "model_bbox"):
+                box = node.get(box_key)
+                if isinstance(box, dict) and _vec3_values(box.get("a")) is not None:
+                    if _vec3_values(box.get("b")) is not None:
+                        for axis, low, high in (("x", min_x, max_x), ("z", min_z, max_z)):
+                            box["a"][axis] = min(box["a"][axis], low)
+                            box["b"][axis] = max(box["b"][axis], high)
 
             if partitions is not None and isinstance(node.get("area_partition"), dict):
                 partition = node["area_partition"]
                 cell = partitions[partition["z"]][partition["x"]]
                 transform = terrain_transforms.get(node_index)
                 ty = transform.ty if transform is not None else 0.0
+                if model_index in added_vertices and transform is not None:
+                    for axis, low, high, translation in (
+                        ("x", min_x, max_x, transform.tx),
+                        ("z", min_z, max_z, transform.tz),
+                    ):
+                        cell["min"][axis] = min(cell["min"][axis], low + translation)
+                        cell["max"][axis] = max(cell["max"][axis], high + translation)
                 _widen_cell_bounds(cell, min_y + ty, max_y + ty)
 
     return TerrainEditResult(

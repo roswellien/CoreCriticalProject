@@ -227,13 +227,19 @@ class ObjectPlacementTests(unittest.TestCase):
             "bunker": 3,
             "repair_station": 4,
             "city_building": 9,
-            "turret_tripod": 2,
-            "comm_center": 1,
             "factory": 1,
         }
         self.assertEqual({key: len(value) for key, value in c1_slots.items()}, expected_counts)
         all_indices = [idx for slots in c1_slots.values() for idx, _ in slots]
         self.assertEqual(len(all_indices), len(set(all_indices)))
+
+    def test_objects_whose_body_is_another_node_are_refused(self) -> None:
+        for asset_type in ("comm_center", "turret_tripod"):
+            with self.subTest(asset_type=asset_type):
+                with self.assertRaisesRegex(SceneryError, f"unsupported object type '{asset_type}'"):
+                    place_objects(
+                        self.nodes, [MapAsset("a1", asset_type, "Half", 50.0, 0.0, 50.0)], "c1"
+                    )
 
     def test_place_objects_moves_repartitions_widens_bounds_and_skips_triggers(self) -> None:
         dest_cell = self.world["data"]["World"]["partitions"][1][2]
@@ -697,6 +703,312 @@ class TerrainEditTests(unittest.TestCase):
             saved_models = json.loads((gamez_dir / "models.json").read_text(encoding="utf-8"))
             self.assertEqual(saved_models[0]["vertices"][0]["y"], 14.0)
             self.assertEqual(saved_models[1]["vertices"][0]["y"], 0.0)
+
+
+class TerrainPolygonTests(unittest.TestCase):
+    @staticmethod
+    def polygon(indices: list[int]) -> dict:
+        return {
+            "vertex_indices": indices,
+            "normal_indices": [10 + index for index in indices],
+            "vertex_colors": [
+                {"r": index * 20, "g": index * 10, "b": index * 5} for index in indices
+            ],
+            "materials": [{
+                "material_index": 7,
+                "uv_coords": [{"u": index * 0.25, "v": index * 0.5} for index in indices],
+            }],
+            "flags": {"tri_strip": False, "textured": True},
+            "priority": 3,
+        }
+
+    def scene(self, positions: list[tuple[float, float, float]]) -> tuple[list, list]:
+        model = make_terrain_model(positions)
+        model["polygons"] = [self.polygon(list(range(len(positions))))]
+        return [make_world_node(), make_terrain_node("ground", 0, model)], [model]
+
+    def assert_triangles(self, model: dict, original: dict, expected_area: float) -> None:
+        total_area = 0.0
+        for triangle in model["polygons"]:
+            indices = triangle["vertex_indices"]
+            self.assertEqual(len(indices), 3)
+            a, b, c = [model["vertices"][index] for index in indices]
+            normal_y = ((b["z"] - a["z"]) * (c["x"] - a["x"])
+                        - (b["x"] - a["x"]) * (c["z"] - a["z"]))
+            self.assertGreater(normal_y, 0.0)
+            total_area += normal_y / 2.0
+            self.assertEqual(triangle["priority"], original["priority"])
+            self.assertEqual(triangle["flags"], original["flags"])
+            for offset, index in enumerate(indices):
+                self.assertEqual(
+                    triangle["vertex_colors"][offset], original["vertex_colors"][index]
+                )
+                self.assertEqual(
+                    triangle["normal_indices"][offset], original["normal_indices"][index]
+                )
+                self.assertEqual(
+                    triangle["materials"][0]["uv_coords"][offset],
+                    original["materials"][0]["uv_coords"][index],
+                )
+                self.assertEqual(triangle["materials"][0]["material_index"], 7)
+        self.assertAlmostEqual(total_area, expected_area)
+
+    def test_lifted_quad_and_concave_six_keep_area_winding_and_corner_attributes(self) -> None:
+        cases = [
+            ([(0, 0, 0), (8, 0, 0), (8, 0, -8), (0, 0, -8)], 64.0),
+            ([(0, 0, 0), (8, 0, 0), (8, 0, -2), (3, 0, -2),
+              (3, 0, -8), (0, 0, -8)], 34.0),
+        ]
+        for positions, area in cases:
+            with self.subTest(corners=len(positions)):
+                nodes, models = self.scene(positions)
+                original = copy.deepcopy(models[0]["polygons"][0])
+                x, _, z = positions[-1]
+                result = apply_terrain_edits(nodes, models, {f"{x},{z}": 15.0})
+                self.assertEqual(result.changed_vertices, 1)
+                self.assertEqual(len(models[0]["polygons"]), len(positions) - 2)
+                self.assert_triangles(models[0], original, area)
+
+    def test_failed_game_run_camera_agrees_with_every_drawn_triangle(self) -> None:
+        positions = [
+            (-3168, -31, -1440), (-3120, -31, -1440), (-3084.5, -31, -1451.8),
+            (-3072, -31, -1466.4), (-3072, -31, -1472), (-3136, -31, -1472),
+        ]
+        nodes, models = self.scene(positions)
+        original = copy.deepcopy(models[0]["polygons"][0])
+        apply_terrain_edits(nodes, models, {"-3136,-1472": 15})
+        camera = (-3200.9, -24.0, -1225.1)
+
+        def side(indices: list[int]) -> float:
+            # gmod_draw reverses file corners before backface(): (b0-b1)x(b2-b1).
+            points = [models[0]["vertices"][index] for index in reversed(indices[-3:])]
+            vectors = [tuple(point[axis] for axis in ("x", "y", "z")) for point in points]
+            first = [vectors[0][axis] - vectors[1][axis] for axis in range(3)]
+            last = [vectors[2][axis] - vectors[1][axis] for axis in range(3)]
+            normal = [
+                first[(axis + 1) % 3] * last[(axis + 2) % 3]
+                - first[(axis + 2) % 3] * last[(axis + 1) % 3]
+                for axis in range(3)
+            ]
+            return sum(normal[axis] * (vectors[0][axis] - camera[axis]) for axis in range(3))
+
+        # The broken polygon's single culling decision disagrees with some fan faces.
+        original_indices = original["vertex_indices"]
+        original_side = side(original_indices)
+        self.assertTrue(any(
+            original_side * side([original_indices[-1], original_indices[index],
+                                  original_indices[index + 1]]) < 0
+            for index in range(len(original_indices) - 2)
+        ))
+        self.assertEqual(len(models[0]["polygons"]), 4)
+        for polygon in models[0]["polygons"]:
+            indices = polygon["vertex_indices"]
+            engine_side = side(indices)
+            # Compute the true file-order plane independently of the engine formula.
+            a, b, c = [models[0]["vertices"][index] for index in indices]
+            first = [b[axis] - a[axis] for axis in ("x", "y", "z")]
+            second = [c[axis] - a[axis] for axis in ("x", "y", "z")]
+            normal = [
+                first[(axis + 1) % 3] * second[(axis + 2) % 3]
+                - first[(axis + 2) % 3] * second[(axis + 1) % 3]
+                for axis in range(3)
+            ]
+            true_side = sum(
+                normal[index] * (a[axis] - camera[index])
+                for index, axis in enumerate(("x", "y", "z"))
+            )
+            self.assertAlmostEqual(engine_side, true_side)
+
+    def test_flat_raise_neighbour_and_strip_survive_bent_polygon_replacement(self) -> None:
+        quad = [(0, 0, 0), (8, 0, 0), (8, 0, -8), (0, 0, -8)]
+        positions = quad + [(x + 30, y, z) for x, y, z in quad]
+        positions += [(x + 60, y, z) for x, y, z in quad]
+        positions += [(x + 90, y, z) for x, y, z in quad]
+        nodes, models = self.scene(positions)
+        polygons = [self.polygon(list(range(start, start + 4))) for start in (0, 4, 8, 12)]
+        polygons[-1]["flags"]["tri_strip"] = True
+        models[0]["polygons"] = polygons
+        before = copy.deepcopy(polygons)
+        requests = {f"{x},{z}": 5 for x, _, z in quad}
+        requests.update({"60,0": 8, "90,0": 8})
+        apply_terrain_edits(nodes, models, requests)
+        after = models[0]["polygons"]
+        self.assertEqual(len(after), 5)
+        self.assertEqual(after[:2], before[:2])
+        self.assertEqual(after[-1], before[-1])
+        self.assertTrue(all(len(polygon["vertex_indices"]) == 3 for polygon in after[2:4]))
+
+    def seam_scene(self, points: list[tuple[float, float, float]]) -> tuple[list, list]:
+        nodes, models = self.scene([(0, 0, 0), (8, 0, 0), (8, 0, -8), (0, 0, -8)])
+        nodes[1]["data"]["Object3d"]["transform"] = {
+            "RotateTranslateScale": {"translate": {"x": 10.0, "y": 20.0, "z": 30.0}},
+        }
+        other = make_terrain_model(points)
+        models.append(other)
+        nodes.append(make_terrain_node("other_ground", 1, other))
+        return nodes, models
+
+    def test_mid_edge_other_node_when_point_or_edge_end_moves(self) -> None:
+        for requests, final_height, changed in (
+            ({"14,30": 36.0}, 16.0, 1),
+            ({"10,30": 28.0}, 0.0, 1),
+            ({"18,30": 28.0}, 0.0, 1),
+        ):
+            with self.subTest(requests=requests):
+                nodes, models = self.seam_scene([(14, 20, 30)])
+                result = apply_terrain_edits(nodes, models, requests)
+                self.assertEqual(result.changed_vertices, changed)
+                self.assertEqual(len(models[0]["vertices"]), 5)
+                self.assertEqual(len(models[0]["polygons"]), 3)
+                self.assertEqual(models[0]["vertices"][4], {"x": 4, "y": final_height, "z": 0})
+                self.assertEqual(nodes[1]["node_bbox"]["b"]["y"], max(8, final_height))
+                self.assertEqual(nodes[1]["model_bbox"]["b"]["y"], max(8, final_height))
+                cell = nodes[0]["data"]["World"]["partitions"][0][0]
+                self.assertGreaterEqual(cell["max"]["y"], 20 + max(8, final_height))
+                for vertex in models[0]["vertices"]:
+                    center = models[0]["bbox_mid"]
+                    self.assertLessEqual(math.dist(tuple(vertex.values()), tuple(center.values())),
+                                         models[0]["bbox_diag"])
+                for polygon in models[0]["polygons"]:
+                    if 4 not in polygon["vertex_indices"]:
+                        continue
+                    offset = polygon["vertex_indices"].index(4)
+                    self.assertEqual(polygon["materials"][0]["uv_coords"][offset],
+                                     {"u": 0.125, "v": 0.25})
+                    self.assertEqual(polygon["vertex_colors"][offset], {"r": 10, "g": 5, "b": 2.5})
+                    self.assertEqual(polygon["normal_indices"][offset], 10)
+
+    def test_two_seam_points_are_ordered_deduplicated_and_existing_vertex_reused(self) -> None:
+        nodes, models = self.seam_scene([(12.1, 20, 30), (16, 20, 30), (12.1, 20, 30)])
+        models[0]["vertices"].append({"x": 2.1, "y": 0, "z": 0})
+        result = apply_terrain_edits(nodes, models, {"12.1,30": 25, "16,30": 26})
+        self.assertEqual(result.changed_vertices, 4)
+        self.assertEqual(len(models[0]["vertices"]), 6)
+        self.assertEqual(len(models[0]["polygons"]), 4)
+        self.assertEqual(models[0]["vertices"][4], {"x": 2.1, "y": 5, "z": 0})
+        self.assertEqual(models[0]["vertices"][5], {"x": 6, "y": 6, "z": 0})
+        edges = []
+        for polygon in models[0]["polygons"]:
+            indices = polygon["vertex_indices"]
+            self.assertEqual(len(set(indices)), 3)
+            edges.extend((indices[offset], indices[(offset + 1) % 3]) for offset in range(3))
+        for edge in ((0, 4), (4, 5), (5, 1)):
+            self.assertIn(edge, edges)
+        self.assertNotIn((0, 1), edges)
+
+    def test_unmoved_points_on_an_edge_are_kept_when_another_point_on_it_moves(self) -> None:
+        nodes, models = self.seam_scene([(12, 20, 30), (14, 20, 30), (16, 20, 30)])
+        apply_terrain_edits(nodes, models, {"14,30": 36.0})
+        added = [(vertex["x"], vertex["y"]) for vertex in models[0]["vertices"][4:]]
+        self.assertEqual(added, [(2.0, 0.0), (4.0, 16.0), (6.0, 0.0)])
+
+    def test_copies_of_a_seam_point_that_differ_by_rounding_add_one_corner(self) -> None:
+        nodes, models = self.seam_scene([(14, 20, 30), (14.00001, 20, 30)])
+        apply_terrain_edits(nodes, models, {"14,30": 36.0})
+        self.assertEqual(len(models[0]["vertices"]), 5)
+        self.assertEqual(len(models[0]["polygons"]), 3)
+
+    def test_narrow_polygon_does_not_take_its_own_corner_as_a_seam_point(self) -> None:
+        # The last corner lies 0.25 m beside the long edge, but is already a corner.
+        positions = [(0, 0, 0), (8, 0, 0), (8, 0, -8), (4, 0, -0.25)]
+        nodes, models = self.scene(positions)
+        original = copy.deepcopy(models[0]["polygons"][0])
+        apply_terrain_edits(nodes, models, {"8,0": 5.0})
+        self.assertEqual(len(models[0]["vertices"]), 4)
+        self.assertEqual(len(models[0]["polygons"]), 2)
+        self.assert_triangles(models[0], original, 17.0)
+
+    def test_shared_model_seam_refusal_has_request_keys_and_preserves_documents(self) -> None:
+        cases = (
+            ({"14,30": 36}, 14, r"node 1.*ground.*shared"),
+            ({"10,30": 28, "110,30": 28}, 14, r"node 1.*ground.*shared"),
+            ({"10,30": 28, "110,30": 28}, 114, r"node 3.*other_use.*shared"),
+        )
+        for requests, point_x, expected_refusal in cases:
+            with self.subTest(requests=requests, point_x=point_x):
+                nodes, models = self.seam_scene([(point_x, 20, 30)])
+                shared = copy.deepcopy(nodes[1])
+                shared["name"] = "other_use"
+                transform = shared["data"]["Object3d"]["transform"]["RotateTranslateScale"]
+                transform["translate"]["x"] = 110
+                nodes.append(shared)
+                before_nodes, before_models = copy.deepcopy(nodes), copy.deepcopy(models)
+                with self.assertRaisesRegex(SceneryError, expected_refusal) as raised:
+                    apply_terrain_edits(nodes, models, requests)
+                self.assertEqual(set(raised.exception.request_keys), set(requests))
+                self.assertEqual(nodes, before_nodes)
+                self.assertEqual(models, before_models)
+
+    def test_vertical_seam_and_missing_optional_fields_are_supported(self) -> None:
+        nodes, models = self.scene([(0, 0, 0), (0, 8, 0), (0, 8, -8), (0, 0, -8)])
+        models[0]["polygons"] = [{"vertex_indices": [0, 1, 2, 3]}]
+        point_model = make_terrain_model([(0, 4, 0)])
+        models.append(point_model)
+        nodes.append(make_terrain_node("wall_seam", 1, point_model))
+        result = apply_terrain_edits(nodes, models, {"0,0": 12})
+        self.assertEqual(result.changed_vertices, 3)
+        self.assertEqual(len(models[0]["polygons"]), 3)
+        self.assertEqual(len(models[0]["vertices"]), 5)
+        self.assertEqual(models[0]["vertices"][4], {"x": 0, "y": 12, "z": 0})
+        for polygon in models[0]["polygons"]:
+            self.assertEqual(len(polygon["vertex_indices"]), 3)
+            self.assertEqual(set(polygon), {"vertex_indices"})
+
+    def test_invalid_ears_refuse_before_applying_other_height_changes(self) -> None:
+        nodes, models = self.scene([(0, 0, 0), (4, 0, -4), (4, 0, 0), (0, 0, -4)])
+        models.append(make_terrain_model([(50, 0, 50)]))
+        nodes.append(make_terrain_node("valid_ground", 1, models[1]))
+        before_nodes, before_models = copy.deepcopy(nodes), copy.deepcopy(models)
+        with self.assertRaisesRegex(SceneryError, r"triangulation") as raised:
+            apply_terrain_edits(nodes, models, {"50,50": 10, "0,0": 5})
+        self.assertIn("0,0", raised.exception.request_keys)
+        self.assertEqual(nodes, before_nodes)
+        self.assertEqual(models, before_models)
+
+    def test_original_corners_keep_their_stored_values_and_types(self) -> None:
+        nodes, models = self.scene([(0, 0, 0), (8, 0, 0), (8, 0, -8), (0, 0, -8)])
+        apply_terrain_edits(nodes, models, {"8,0": 5})
+        for triangle in models[0]["polygons"]:
+            for colour in triangle["vertex_colors"]:
+                self.assertEqual({type(channel) for channel in colour.values()}, {int})
+
+    def test_polygon_with_missing_corner_values_is_refused_unchanged(self) -> None:
+        nodes, models = self.scene([(0, 0, 0), (8, 0, 0), (8, 0, -8), (0, 0, -8)])
+        models[0]["polygons"][0]["vertex_colors"].pop()
+        before = copy.deepcopy((nodes, models))
+        with self.assertRaisesRegex(SceneryError, "don't match its corners") as raised:
+            apply_terrain_edits(nodes, models, {"8,0": 5})
+        self.assertEqual(raised.exception.request_keys, ("8,0",))
+        self.assertEqual((nodes, models), before)
+
+    def test_near_edge_point_uses_original_distance_and_widens_horizontal_bounds(self) -> None:
+        nodes, models = self.seam_scene([(14, 20, 30.3), (16, 20, 30.301)])
+        result = apply_terrain_edits(nodes, models, {"14,30.3": 36, "16,30.301": 35})
+        self.assertEqual(result.changed_vertices, 2)
+        self.assertEqual(len(models[0]["vertices"]), 5)
+        self.assertEqual(len(models[0]["polygons"]), 3)
+        vertex = models[0]["vertices"][4]
+        self.assertAlmostEqual(vertex["z"], 0.3)
+        self.assertEqual(vertex["y"], 16)
+        self.assertGreaterEqual(nodes[1]["node_bbox"]["b"]["z"], vertex["z"])
+        self.assertGreaterEqual(nodes[1]["model_bbox"]["b"]["z"], vertex["z"])
+
+    def test_point_beside_an_end_corner_is_not_a_seam_point(self) -> None:
+        # 0.15 m along the edge and 0.25 m above its end: a corner here would stand on the other.
+        nodes, models = self.seam_scene([(10.15, 20.25, 30)])
+        apply_terrain_edits(nodes, models, {"10.15,30": 36})
+        self.assertEqual(len(models[0]["vertices"]), 4)
+        self.assertEqual(len(models[0]["polygons"]), 1)
+
+    def test_point_near_two_edges_of_a_narrow_polygon_becomes_one_corner(self) -> None:
+        nodes, models = self.seam_scene([(14, 20, 30)])
+        models[0]["vertices"][2].update(x=8.0, y=0.0, z=-0.4)
+        models[0]["polygons"] = [self.polygon([0, 1, 2])]
+        # The point is on the first edge and 0.2 m from the third.
+        apply_terrain_edits(nodes, models, {"14,30": 36})
+        self.assertEqual(len(models[0]["vertices"]), 5)
+        corners = [set(polygon["vertex_indices"]) for polygon in models[0]["polygons"]]
+        self.assertCountEqual(corners, [{0, 2, 4}, {1, 2, 4}])
 
 
 class MapPackDefaultsAndWaynetTests(unittest.TestCase):
