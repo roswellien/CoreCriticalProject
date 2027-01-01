@@ -2367,7 +2367,12 @@ void salvage_weapons(const void* ammo, SalvageMech& v) {
         while (k < bins.size() && bins[k] != x->bin) ++k;
         if (k == bins.size()) {
           bins.push_back(x->bin);
-          v.bins.push_back(x->bin->left());
+          // Ours (#1446): the campaign's stock takes original rounds, so a
+          // scaled bin's left rounds convert back through its loaded pair; an
+          // unscaled bin (loaded_scaled 0, an infinite one's left() -1 too)
+          // passes through unchanged.
+          v.bins.push_back(
+              returned_rounds(x->bin->left(), x->bin->loaded_unscaled, x->bin->loaded_scaled));
         }
         w.bin = static_cast<int32_t>(k);
       }
