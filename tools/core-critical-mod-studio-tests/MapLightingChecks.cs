@@ -132,7 +132,7 @@ internal static class MapLightingChecks
         freshOwn["time_of_day"] = 18;
         // A field of one number doesn't take an array.
         freshOwn["elevation"] = new JsonArray(30.0);
-        Require(ownLighting.Problems().Any(problem => problem == "Sun height isn't readable."),
+        Require(ownLighting.Problems().Any(problem => problem == "Sun height (degrees) isn't readable."),
             "A field of one number accepted an array.");
         freshOwn["elevation"] = 30;
         Require(ownLighting.Problems().Count == 0 && MapLight.From(ownLighting) is not null,

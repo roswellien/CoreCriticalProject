@@ -409,6 +409,7 @@ internal static class MapLoadoutChecks
         Require(tokens.Count > 0 && tokens[^1].IsCancellationRequested,
             "Close didn't cancel a running check's token.");
 
+        loadout.SetHeatSinks(14);
         CheckRows(panel, loadout);
 
         // Without the choices the saved values are shown read-only, with what is missing.

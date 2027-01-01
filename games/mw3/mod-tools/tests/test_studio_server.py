@@ -49,17 +49,6 @@ def test_studio_api():
             assert "tools_available" in status_data
             print(f"[OK] GET /api/status returned ok (game_installed={status_data['game_installed']})")
 
-        # 1c. The page takes its lighting from the same source as the export.
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/lighting?base=c3") as resp:
-            lighting = json.loads(resp.read().decode("utf-8"))
-        assert lighting.pop("status") == "ok"
-        assert lighting == json.loads(json.dumps(describe_lighting("c3")))
-        try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/lighting?base=nowhere")
-            raise AssertionError("An unknown base world was accepted")
-        except urllib.error.HTTPError as error:
-            assert error.code == 400
-
         # 2. Test GET /api/list-packs
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/list-packs") as resp:
             assert resp.status == 200
@@ -192,6 +181,26 @@ def test_studio_api():
         server.server_close()
 
 
+def test_lighting_comes_from_the_export_source():
+    """The page's lighting is the builder's own. Unlike the export, this needs no installed game."""
+    server = http.server.HTTPServer(("127.0.0.1", 0), StudioRequestHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    address = f"http://127.0.0.1:{server.server_address[1]}/api/lighting?base="
+    try:
+        with urllib.request.urlopen(address + "c3") as resp:
+            lighting = json.loads(resp.read().decode("utf-8"))
+        assert lighting.pop("status") == "ok"
+        assert lighting == json.loads(json.dumps(describe_lighting("c3")))
+        try:
+            urllib.request.urlopen(address + "nowhere")
+            raise AssertionError("An unknown base world was accepted")
+        except urllib.error.HTTPError as error:
+            assert error.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_page_lighting_buttons_exist_in_python():
     """Every time-of-day button asks for a preset that Python offers and the page has no colours."""
     web = TOOLS_ROOT / "editor/web"
@@ -207,4 +216,6 @@ def test_page_lighting_buttons_exist_in_python():
 
 
 if __name__ == "__main__":
+    test_lighting_comes_from_the_export_source()
+    test_page_lighting_buttons_exist_in_python()
     test_studio_api()
