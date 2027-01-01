@@ -145,7 +145,8 @@ class ConversionPaths(unittest.TestCase):
         list_folder = os.scandir
 
         def refuse_locked(path):
-            if Path(path).name == "locked":
+            # Removing the temporary folder on Linux lists it by file descriptor, not by path.
+            if not isinstance(path, int) and Path(path).name == "locked":
                 raise PermissionError("authored")
             return list_folder(path)
 
