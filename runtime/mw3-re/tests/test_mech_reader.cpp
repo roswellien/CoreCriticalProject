@@ -23,6 +23,8 @@ bool launch_reads_map_loadout(int32_t world_index, int32_t type);
 void set_launch_keep_pilot(bool keep_pilot);
 bool launch_world_is_added(int32_t index);
 bool briefing_allows_map_section(int32_t world_index, int32_t game_kind, bool campaign_names_briefing);
+zrdr::Node* load_map_briefing(int32_t world_index, int32_t game_kind, bool campaign_names_briefing,
+                              zrdr::Node** map_tree);
 }  // namespace mech3
 
 namespace {
@@ -200,6 +202,40 @@ TEST(map_briefing_gate) {
   worlds.resize(before);
   EXPECT(mech3::mission_dir_count() == 9);
   EXPECT(!mech3::briefing_allows_map_section(9, 2, false));   // no world 9 without the world
+}
+
+// Ours: the record is read from the world's own archive, and a briefing line holding
+// one of the reader's field names (stored with a space after it) is not that field.
+TEST(map_briefing_section_is_read_from_the_record) {
+  auto& worlds = mech3::mod_worlds();
+  const size_t before = worlds.size();
+  worlds.push_back("testworld");
+  zrdr::init();
+  Bytes record;
+  record.list(1).list(2).s("map_briefing").list(2).s("BACKGROUND_TEXT").list(2);
+  record.list(4).s("SOUND ").i(40).i(40).i(1);
+  record.list(4).s("Hold && defend").i(40).i(58).i(1);
+  EXPECT(zrdr::open_archive(write_archive_many({{"map_briefing.zrd", record.b}}).c_str(), true));
+  zrdr::Node* map_tree = nullptr;
+  zrdr::Node* section = mech3::load_map_briefing(9, 2, false, &map_tree);
+  EXPECT(section != nullptr);
+  if (section) {
+    zrdr::Node* text = zrdr::find(section, "BACKGROUND_TEXT");
+    EXPECT(text != nullptr);
+    if (text) EXPECT(text->list[0].i == 3);  // two lines, and the count itself
+    EXPECT(zrdr::find(section, "SOUND") == nullptr);
+  }
+  zrdr::free_node(map_tree);
+  // A stock world and a campaign line with its own briefing leave the record unread.
+  EXPECT(mech3::load_map_briefing(0, 2, false, &map_tree) == nullptr);
+  EXPECT(map_tree == nullptr);
+  EXPECT(mech3::load_map_briefing(9, 1, true, &map_tree) == nullptr);
+  EXPECT(map_tree == nullptr);
+  zrdr::close_archives(true);
+  // A map without the record keeps the screen's own section.
+  EXPECT(mech3::load_map_briefing(9, 2, false, &map_tree) == nullptr);
+  EXPECT(map_tree == nullptr);
+  worlds.resize(before);
 }
 
 // Ours (#1346): the record reads as one of the mech's own loadout bodies, and the

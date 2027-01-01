@@ -43,6 +43,14 @@ bool briefing_allows_map_section(int32_t world_index, int32_t game_kind, bool ca
   return launch_world_is_added(world_index) && game_kind != kMultiplayer && !campaign_names_briefing;
 }
 
+zrdr::Node* load_map_briefing(int32_t world_index, int32_t game_kind, bool campaign_names_briefing,
+                              zrdr::Node** map_tree) {
+  *map_tree = nullptr;
+  if (!briefing_allows_map_section(world_index, game_kind, campaign_names_briefing)) return nullptr;
+  *map_tree = zrdr::load(kMapBriefingRecord);
+  return *map_tree ? zrdr::find(*map_tree, kMapBriefingSection) : nullptr;
+}
+
 int32_t& briefing_reached() {
   static int32_t v = -1;  // [0x005e043c]
   return v;
@@ -314,9 +322,9 @@ BriefingScreen::BriefingScreen(Engine& e, const char* name, bool draw_now)
   // world, multiplayer (mpinfo.zrd's section above) or a campaign line naming its
   // own briefing block.
   const int32_t world_index = static_cast<int32_t>(e.pilot_campaign_number(e.pilot()));
-  if (!mp_info && briefing_allows_map_section(world_index, e.game_kind(), e.campaign_briefing() != nullptr)) {
-    map_tree = zrdr::load(kMapBriefingRecord);
-    zrdr::Node* map_section = map_tree ? zrdr::find(map_tree, kMapBriefingSection) : nullptr;
+  if (!mp_info) {
+    zrdr::Node* map_section =
+        load_map_briefing(world_index, e.game_kind(), e.campaign_briefing() != nullptr, &map_tree);
     if (map_section) section = map_section;
   }
   e.briefing_map_image(this, section);

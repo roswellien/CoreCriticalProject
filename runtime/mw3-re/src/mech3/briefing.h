@@ -233,4 +233,9 @@ BriefingScreen*& briefing_screen();
 // block (Engine::campaign_briefing).
 bool briefing_allows_map_section(int32_t world_index, int32_t game_kind, bool campaign_names_briefing);
 
+// Ours: that section, or null when the map has none or may not use one. It is part of
+// *map_tree, which the caller frees once the screen is built.
+zrdr::Node* load_map_briefing(int32_t world_index, int32_t game_kind, bool campaign_names_briefing,
+                              zrdr::Node** map_tree);
+
 }  // namespace mech3

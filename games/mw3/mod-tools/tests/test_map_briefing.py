@@ -150,7 +150,7 @@ class CompileBriefingTests(unittest.TestCase):
     def test_a_wrapped_line_gets_its_own_row(self):
         section = pairs(self.compile("x" * 50 + " " + "y" * 50)[1])
         rows = section["BACKGROUND_TEXT"]
-        self.assertEqual([row[0] for row in rows], ["x" * 50, "y" * 50])
+        self.assertEqual([row[0] for row in rows], ["x" * 50 + " ", "y" * 50 + " "])
         self.assertEqual(rows[1][2] - rows[0][2], map_briefing.LINE_HEIGHT)
 
     def test_a_refused_text_raises_its_first_problem(self):
@@ -195,8 +195,8 @@ class CompileBriefingTests(unittest.TestCase):
     def test_a_blank_line_only_leaves_its_gap(self):
         section = pairs(self.compile("First.\n\nThird.")[1])
         self.assertEqual(section["BACKGROUND_TEXT"], [
-            ["First.", 40, 40, 2],
-            ["Third.", 40, 76, 2],
+            ["First. ", 40, 40, 2],
+            ["Third. ", 40, 76, 2],
         ])
 
     def test_the_section_comes_from_the_mission_then_ia_then_default(self):
@@ -222,7 +222,43 @@ class CompileBriefingTests(unittest.TestCase):
         record = self.compile("x", document)
         section = pairs(record[1])
         self.assertNotIn("MAP", section)
-        self.assertEqual(section["BACKGROUND_TEXT"], [["x", 40, 40, 1]])
+        self.assertEqual(section["BACKGROUND_TEXT"], [["x ", 40, 40, 1]])
+
+    def test_a_line_is_never_one_of_the_games_field_names(self):
+        # The game searches the whole section for a field's name, text lines included.
+        rows = pairs(self.compile("SOUND\nBACKGROUND_VIDEOS\nHold on.")[1])["BACKGROUND_TEXT"]
+        self.assertEqual(
+            [row[0] for row in rows], ["SOUND ", "BACKGROUND_VIDEOS ", "Hold on."]
+        )
+
+    def test_an_ampersand_is_stored_as_the_game_draws_it(self):
+        rows = pairs(self.compile("Hold & defend\nA&&B")[1])["BACKGROUND_TEXT"]
+        self.assertEqual([row[0] for row in rows], ["Hold && defend", "A&&&&B "])
+
+    def compile_with_fonts(self, font_ids):
+        document = make_briefing_document()
+        section = document[0][1]
+        fonts = [[font_id, "Arial", 14, [200, 200, 200]] for font_id in font_ids]
+        section[section.index("FONTS") + 1] = fonts
+        return pairs(self.compile("Hold on.", document)[1])
+
+    def test_the_fonts_id_stays_inside_the_games_array(self):
+        section = self.compile_with_fonts([1, 19])
+        self.assertEqual(section["FONTS"][-1][0], 2)
+        self.assertEqual(section["BACKGROUND_TEXT"][0][3], 2)
+
+    def test_a_base_with_no_room_for_a_font_is_refused(self):
+        self.assertEqual(len(self.compile_with_fonts(range(18))["FONTS"]), 19)
+        with self.assertRaisesRegex(map_briefing.BriefingError, "no room"):
+            self.compile_with_fonts(range(19))
+
+    def test_a_section_without_the_loading_bar_is_passed_over(self):
+        document = make_briefing_document()
+        document[0][1] = []
+        self.assertEqual(pairs(self.compile("x", document)[1])["MAP"], ["c1ia1"])
+        document = [["default", ["MAP", ["m"], "BUTTONS", ["ABORT", ["button"]]]]]
+        with self.assertRaisesRegex(map_briefing.BriefingError, "loading bar"):
+            self.compile("x", document)
 
     def test_a_document_without_any_section_is_refused(self):
         document = [["BRIEFINGDIALOG", ["BUTTONS", ["ABORT", ["button"]]]]]

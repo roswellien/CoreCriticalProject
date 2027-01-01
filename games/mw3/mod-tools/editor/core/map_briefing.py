@@ -39,6 +39,15 @@ FONT_FACE = "Arial"
 FONT_HEIGHT = 16
 FONT_COLOR = [255, 255, 255]
 
+# What the game's dialog loader can hold (twod_dialog.cpp's load_node): a font's id is
+# its place in an array of 20, unchecked, and only the first 19 font entries are read.
+MAX_FONT_ID = 19
+MAX_FONT_ENTRIES = 19
+
+# The button that fills while the mission loads. The screen always binds it, and its
+# definition comes from the briefing's own section.
+LOADING_BAR = "TRANSPORT_PROGRESS"
+
 
 class BriefingError(Exception):
     """A refusal of a map's briefing text: one of briefing_problems' sentences."""
@@ -140,12 +149,49 @@ def _base_section(
     names.append("default")
     record = _document_record(document)
     for name in names:
-        value = _named_value(record, name)
-        if isinstance(value, list):
-            return value
+        section = _named_value(record, name)
+        if not isinstance(section, list):
+            continue
+        buttons = _named_value(section, "BUTTONS")
+        if isinstance(buttons, list) and isinstance(_named_value(buttons, LOADING_BAR), list):
+            return section
     raise BriefingError(
-        "briefing.zrd: the cached briefing has no section to take the map picture from."
+        "briefing.zrd: the cached briefing has no section with a loading bar "
+        "to take the map picture from."
     )
+
+
+def _free_font_id(fonts: list[Any]) -> int:
+    """A font id the base section's fonts don't use, so its buttons keep theirs."""
+    used_ids = {
+        entry[0]
+        for entry in fonts
+        if isinstance(entry, list)
+        and entry
+        and isinstance(entry[0], int)
+        and not isinstance(entry[0], bool)
+    }
+    if len(fonts) < MAX_FONT_ENTRIES:
+        # After the highest one first: a lower gap may be an id the section mentions
+        # without defining it.
+        after_highest = range(max(used_ids, default=0) + 1, MAX_FONT_ID + 1)
+        for font_id in [*after_highest, *range(1, MAX_FONT_ID + 1)]:
+            if font_id not in used_ids:
+                return font_id
+    raise BriefingError("briefing.zrd: the base briefing leaves no room for the text's font.")
+
+
+def _stored_line(line: str) -> str:
+    """One screen line as the record holds it, so that the game shows it as typed."""
+    # The game draws the text with Windows' DrawText rules: "&" marks the next letter
+    # and disappears, and "&&" is one "&".
+    stored = line.replace("&", "&&")
+    # The game looks a field up by searching every string of the section, the text
+    # lines included: a line that is just "SOUND" would be taken for that field. No
+    # field's name has a space, so an invisible one at the end keeps them apart.
+    if " " not in stored:
+        stored += " "
+    return stored
 
 
 def compile_briefing(
@@ -177,17 +223,7 @@ def compile_briefing(
             record += [name, copy.deepcopy(value)]
     fonts = _named_value(section, "FONTS")
     fonts = list(fonts) if isinstance(fonts, list) else []
-    font_ids = [
-        entry[0]
-        for entry in fonts
-        if isinstance(entry, list)
-        and entry
-        and isinstance(entry[0], int)
-        and not isinstance(entry[0], bool)
-    ]
-    # Our own font, with an id the base section's fonts don't use, so the buttons
-    # keep theirs and only the text lines take ours.
-    our_font_id = 1 + max(font_ids, default=0)
+    our_font_id = _free_font_id(fonts)
     # The last item is the shadow, which keeps the text readable over the map picture.
     our_font = [our_font_id, FONT_FACE, FONT_HEIGHT, list(FONT_COLOR), 1]
     record += ["FONTS", [*copy.deepcopy(fonts), our_font]]
@@ -195,7 +231,7 @@ def compile_briefing(
     record += [
         "BACKGROUND_TEXT",
         [
-            [line, TEXT_X, TEXT_TOP + index * LINE_HEIGHT, our_font_id]
+            [_stored_line(line), TEXT_X, TEXT_TOP + index * LINE_HEIGHT, our_font_id]
             for index, line in enumerate(lines)
             if line.strip()  # A blank line only leaves its gap.
         ],
