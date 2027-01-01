@@ -1035,6 +1035,10 @@ def run_donor_fit(request_path, *, blender=None):
             gait_report = dict(version=1,accepted=False,movements={},attempts=[error.record])
             _write(gait_folder/"gait-report.json",gait_report)
         report["gaits"] = _file(gait_folder/"gait-report.json",stage)
+        for movement, upper in (gait_report.get("transitions") or {}).get("capped",{}).items():
+            warnings.append(f"Movement note: {movement} upper speed range capped from {upper:g} to 1; lower bound kept.")
+        for name, lods in gait_report.get("toe_omissions",{}).items():
+            warnings.append(f"Movement note: {name} is not shown in LOD {','.join(map(str,lods))}, matching the stock movement donor.")
         if not gait_report["accepted"]:
             failures = ([gait_report["transition_refusal"]] if gait_report.get("transition_refusal")
                         else gait_report["attempts"][-1:])

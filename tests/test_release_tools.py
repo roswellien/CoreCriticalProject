@@ -603,6 +603,7 @@ class ReleaseToolsTests(unittest.TestCase):
                     "games/mw3/mod-tools/donor_file_import.py",
                     "games/mw3/mod-tools/donor_fit.py",
                     "games/mw3/mod-tools/donor_gaits.py",
+                    "games/mw3/mod-tools/donor_movement_ranges.py",
                     "games/mw3/mod-tools/donor_gait_check.py",
                     "games/mw3/mod-tools/donor_gait_strip.py",
                     "games/mw3/mod-tools/donor_lod.py",

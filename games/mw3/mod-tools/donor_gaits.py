@@ -236,20 +236,40 @@ def references(donors, targets, standing, height):
     t = [controller_frames(controller) for controller in targets]
     required = REQUIRED | {s+part for s in "lr" for part in ("thigh", "calf")}
     require(all(required <= frames["world"].keys() for frames in d+t), "Missing standing control.")
+    toe_policy = {}
+    for name in sorted(n for n in ROTATION_ONLY if 'toe' in n):
+        supported = []
+        for lod in (0,1):
+            donor_has = name in d[lod]['world']
+            target_has = name in t[lod]['world']
+            require(donor_has == target_has,
+                    f"LOD {lod} toe mapping differs from its stock movement donor: {name}.")
+            if target_has:
+                supported.append(lod)
+        toe_policy[name] = supported
     names = set(t[0]["world"]) & (required | ROTATION_ONLY)
-    # Ancestor agreement matters even for a rotation-only descendant.
-    for name in list(names):
-        parent = t[0]["parents"][name]
-        while parent:
-            names.add(parent)
-            parent = t[0]["parents"][parent]
+    pairs = set()
+    # Constructor/drawable names can differ between LODs. Follow each named
+    # control's ancestry in parallel; compare the actual frames, not filenames.
     for name in sorted(names):
+        if 'toe' in name and toe_policy.get(name) == [0]:
+            # Stock itself has no distant toe surface/control. The coordinator
+            # permits this exact LOD omission; it remains visible in the report.
+            continue
         require(name in t[1]["world"], f"LOD 1 lacks {name}.")
+        first, second = name, name
+        while first is not None or second is not None:
+            require(first is not None and second is not None,
+                    f"LOD ancestry differs for {name}.")
+            pairs.add((first,second))
+            first, second = t[0]['parents'][first], t[1]['parents'][second]
+    for first_name, second_name in sorted(pairs):
+        names.update((first_name,second_name))
         for space in ("local", "world"):
-            first, second = t[0][space][name], t[1][space][name]
+            first, second = t[0][space][first_name], t[1][space][second_name]
             require(np.linalg.norm(first[:3, 3]-second[:3, 3]) <= epsilon,
-                    f"LOD standing landmark differs: {name}.")
-            require(rotation_error(first, second) <= 1e-4, f"LOD rest rotation differs: {name}.")
+                    f"LOD standing landmark differs: {first_name}.")
+            require(rotation_error(first, second) <= 1e-4, f"LOD rest rotation differs: {first_name}.")
     for frames in d+t:
         for name in names & frames["world"].keys():
             for space in ("local", "world"):
@@ -264,43 +284,7 @@ def references(donors, targets, standing, height):
              for l in (0, 1) for s in "lr")
     require(math.isfinite(s0) and s0 > 0, "Invalid reach ratio.")
     return dict(donor=d, target=t, donor_legs=donor_legs, target_legs=target_legs,
-                s0=s0, height=height, epsilon=epsilon)
-
-
-def validate_transitions(definition):
-    """Apply native forced bounds before checking the blender's overlaps."""
-    bounds = dict(stand=[0., .01], step=[0., .04], walk=[.02, .45],
-                  trot=[.41, .85], run=[.75, 1.], limp=[0., 1.])
-    # Definitions are nested reader lists. Find the actual motion block without
-    # treating an action or an unrelated trans field as a gait override.
-    def find(node, name):
-        if isinstance(node, list):
-            for i, value in enumerate(node[:-1]):
-                if value == name:
-                    return node[i+1]
-            for value in node:
-                found = find(value, name)
-                if found is not None:
-                    return found
-        return None
-    motion = find(definition, "motion")
-    for gait in GAITS:
-        block = find(motion, gait)
-        value = find(block, "trans")
-        if value is not None:
-            require(isinstance(value, list) and len(value) == 2 and
-                    all(isinstance(x, (float, int)) and math.isfinite(x) for x in value)
-                    and 0 <= value[0] <= value[1] <= 1,
-                    "Invalid movement transition bounds.", gait)
-            bounds[gait] = list(value)
-    bounds["stand"][1] = .01
-    bounds["step"] = [0., .05]
-    bounds["walk"][0] = .02
-    for i, gait in enumerate(GAITS[:-1]):
-        lo, hi = bounds[gait]
-        require(lo < hi and (i == 4 or hi > bounds[GAITS[i+1]][0]),
-                "Movement transitions do not overlap.", gait)
-    return bounds
+                s0=s0, height=height, epsilon=epsilon, toe_lods=toe_policy)
 
 
 def definition_speed(definition):
@@ -316,8 +300,10 @@ def definition_speed(definition):
 
 
 def rotation_error(first, second):
-    value = (np.trace(first[:3, :3].T @ second[:3, :3])-1)/2
-    return math.acos(max(-1., min(1., float(value))))
+    # Native float matrices are slightly nonorthogonal even when identical.
+    # Compare their unit rotations; orthogonality itself is checked separately.
+    first_q, second_q = matrix_quat(first), matrix_quat(second)
+    return 2*math.acos(min(1.,abs(float(first_q@second_q))))
 
 
 def validate_knee_stance(frames, chicken, epsilon):
@@ -342,8 +328,11 @@ def transfer(document, refs, scale, gait):
     require(abs(ht0[2, 3]) <= refs["epsilon"], "Standing hip has root travel.", gait)
     output = {}
     for name, (positions, quaternions) in source.items():
-        require(all(name in frames["world"] for frames in refs["target"]),
-                f"Animated channel {name} is not supported in both LODs.", gait)
+        if 'toe' in name and not refs.get('toe_lods',{}).get(name,[0,1]):
+            continue
+        if 'toe' not in name:
+            require(all(name in frames["world"] for frames in refs["target"]),
+                    f"Animated channel {name} is not supported in both LODs.", gait)
         parent_d, parent_t = donor["parents"][name], target["parents"][name]
         cd = donor["world"][parent_d] if parent_d else np.eye(4)
         ct = target["world"][parent_t] if parent_t else np.eye(4)
@@ -376,7 +365,7 @@ def transfer(document, refs, scale, gait):
             output[name][0][i] = (np.linalg.inv(pt) @ wt)[:3]
     result = copy.deepcopy(document)
     result["loop_time"] = float(duration)
-    result['parts'] = [part for part in result['parts'] if part['name'].lower() not in IK_CHANNELS]
+    result['parts'] = [part for part in result['parts'] if part['name'].lower() in output]
     for part in result["parts"]:
         p, q = output[part["name"].lower()]
         part["frames"] = [dict(translation=dict(zip("xyz", map(float, pp))),
@@ -540,30 +529,31 @@ def prepare_gaits(project, donors, targets, motions, chicken, scenes, output, *,
                                  visual_reaches, write_strip_poses)
     output = Path(output)
     require(not output.exists(), "Choose a new gait output directory.")
+    transitions = None
     try:
         require(tuple(gaits) != GAITS or definition is not None,
                 "Six-movement export needs the decoded definition for transitions and ground speed.")
+        if definition is not None:
+            from donor_movement_ranges import movement_ranges, MovementRangesError
+            try:
+                transitions = movement_ranges(definition)
+            except MovementRangesError as error:
+                raise GaitError(error.movement,str(error)) from error
         refs = references(donors, targets, motions["stand"], project["target_height"])
         refs["ground_speed"] = definition_speed(definition) if definition is not None else 10.
         for frames in refs["target"]:
             validate_knee_stance(frames, chicken, refs["epsilon"])
+        for gait in gaits:
+            decode_motion(motions[gait],gait)
     except GaitError as error:
         output.mkdir(parents=True)
         report = dict(version=1, accepted=False, movements={}, attempts=[error.record],
-                      affected_movements=list(gaits),
+                      affected_movements=list(gaits),transitions=transitions,
                       message="Correct the fitted controllers or choose another motion donor; no motion files were written.")
         (output/"gait-report.json").write_text(json.dumps(report, allow_nan=False), encoding="utf-8")
         return report
     for frames in refs["target"]+refs["donor"]:
         frames["chicken"] = chicken
-    transitions, transition_refusal = None, None
-    if definition is not None:
-        try:
-            transitions = validate_transitions(definition)
-        except GaitError as error:
-            # Clip diagnostics still matter when the definition cannot be
-            # admitted. Preserve that refusal; never rewrite the donor bounds.
-            transition_refusal = error.record
     refs["stock_soles"] = [stock_sole_vertices(c, motions["stand"]) for c in donors]
     failures, accepted = [], None
     for reduction in range(11):
@@ -610,8 +600,10 @@ def prepare_gaits(project, donors, targets, motions, chicken, scenes, output, *,
                             reduction=.05*reduction, confirmation_required=bool(reduction or drop),
                             movements=reports, attempts=failures, complete=tuple(gaits) == GAITS)
             accepted["transitions"] = transitions
-            if transition_refusal:
-                accepted.update(accepted=False, clips_accepted=True, transition_refusal=transition_refusal)
+            accepted['toe_lods'] = refs['toe_lods']
+            accepted['toe_omissions'] = {name:[lod for lod in (0,1) if lod not in refs['toe_lods'][name]]
+                                       for document in motions.values() for name in (part['name'].lower() for part in document['parts'])
+                                       if 'toe' in name and refs['toe_lods'][name] != [0,1]}
             break
         except GaitError as error:
             failures.append(dict(scale=scale, reduction=.05*reduction, **error.record))

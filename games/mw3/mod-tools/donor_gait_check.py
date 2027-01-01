@@ -144,9 +144,11 @@ def retarget(rig, current, drop=None):
     return np.asarray(world), blend, clamps
 
 
-def control_pose(frames, tracks, time, duration):
+def control_pose(frames, tracks, time, duration, gait='visual-input'):
     local = {name: matrix.copy() for name, matrix in frames["local"].items()}
     for name, track in tracks.items():
+        if 'toe' in name and name not in local:
+            continue
         position, q = sample(track, time, duration)
         matrix = pose(position, q, zero_travel=name == "hip")
         if name not in ("hip", "lfoot", "rfoot"):
@@ -158,7 +160,7 @@ def control_pose(frames, tracks, time, duration):
         geometry = frames["legs"]
         for side in "lr":
             result = solve_leg(geometry[side], local[side+"foot"][:3, 3], frames["chicken"],
-                               "visual-input", side, float(time)*30)
+                               gait, side, float(time)*30)
             pitch, roll = result["thigh"], result["roll"]
             thigh_rotation = (quat_matrix([math.cos(roll/2), 0, 0, math.sin(roll/2)]) @
                               quat_matrix([math.cos(pitch/2), math.sin(pitch/2), 0, 0]))
@@ -229,7 +231,7 @@ def reach_inputs(document, refs, gait):
     result = []
     for frames in refs['target']:
         for time in native_validation_times(native,refs['target_legs']):
-            result.append(control_pose(frames, native['tracks'], time, native['duration']))
+            result.append(control_pose(frames, native['tracks'], time, native['duration'],gait))
     return result
 
 
@@ -267,7 +269,7 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
         poses, deltas, clamp_frames, gaps, length_change, bends, low, ankle = [], [], [], {}, 0., [], [], []
         for i, time in enumerate(times):
             frame_number = 60*time/float(duration)
-            current = control_pose(refs["target"][lod], target["tracks"], time, duration)
+            current = control_pose(refs["target"][lod], target["tracks"], time, duration,gait)
             world, blend, clamps = retarget(rig, current, drop)
             delta = world @ inverses
             poses.append(world)
@@ -317,7 +319,7 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
         stock_soles = refs['stock_soles'][lod]
         stock_low = []
         for time in times:
-            current = control_pose(refs["donor"][lod], stock["tracks"], time, duration)
+            current = control_pose(refs["donor"][lod], stock["tracks"], time, duration,gait)
             minima = []
             for side in "lr":
                 points = [float((vertices_ @ (AXIS.T@current[name]@AXIS).T)[:, 1].min())
@@ -338,7 +340,7 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
         if gait in MOVING:
             previous_wd = None
             for i, time in enumerate(times):
-                current_d = control_pose(refs["donor"][lod], stock["tracks"], time, duration)
+                current_d = control_pose(refs["donor"][lod], stock["tracks"], time, duration,gait)
                 wd = np.array([-current_d[s+"foot"][0, 3] for s in "lr"])
                 if i:
                     travel_t = integrate_velocity(target["velocities"], times[i-1], time, duration)
@@ -346,7 +348,7 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                     for side, prefix in enumerate("lr"):
                         # Native contact is ankle height relative to its standing reference.
                         def contact(at):
-                            frame = control_pose(refs["donor"][lod], stock["tracks"], at, duration)
+                            frame = control_pose(refs["donor"][lod], stock["tracks"], at, duration,gait)
                             return abs(frame[prefix+"foot"][2, 3]-refs["donor"][lod]["world"][prefix+"foot"][1, 3]) <= .2
                         if contact(times[i-1]) and contact(time):
                             fitted_slip = abs(travel_t+ankle[i, side]-ankle[i-1, side])
@@ -384,7 +386,7 @@ def write_strip_poses(output, project, document, refs, scenes, drop, gait):
     frames = []
     for i in range(8):
         time = float(native["duration"])*i/8
-        current = control_pose(refs["target"][0], native["tracks"], time, native["duration"])
+        current = control_pose(refs["target"][0], native["tracks"], time, native["duration"],gait)
         world, _, clamps = retarget(rig, current, drop)
         require(clamps == 0, "Strip pose clamps; regenerate the gait proposal.", gait, frame=i)
         delta = world @ inverse_rest

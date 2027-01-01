@@ -183,13 +183,6 @@ class DonorGaitTests(unittest.TestCase):
         with self.assertRaisesRegex(g.GaitError, 'basis'):
             g.references([donor, donor], [target, tilted], {'parts':[]}, 10.)
 
-    def test_transition_forcing_and_literal_out_of_range_refusal(self):
-        bounds = g.validate_transitions([['motion',['stand',['trans',[0,0]],'step',['trans',[.01,.03]]]]])
-        self.assertEqual(bounds['stand'], [0,.01])
-        self.assertEqual(bounds['step'], [0,.05])
-        with self.assertRaisesRegex(g.GaitError, 'bounds'):
-            g.validate_transitions([['motion',['run',['trans',[.8,1.45]]]]])
-
     def test_source_ik_tracks_are_validated_but_not_exported(self):
         source = copy.deepcopy(self.data['motion'])
         ignored = copy.deepcopy(source['parts'][1])
@@ -304,6 +297,23 @@ class DonorGaitTests(unittest.TestCase):
         # R_y(-90) R_z(90), by hand; parent and local delta orders matter.
         expected = [[0,0,-1],[1,0,0],[0,-1,0]]
         np.testing.assert_allclose(g.quat_matrix(quaternion)[:3,:3],expected,atol=1e-6)
+
+    def test_toe_lod_exception_requires_the_same_stock_omission(self):
+        close, distant = authored_controller(), authored_controller()
+        foot = next(i for i,n in enumerate(close['nodes']) if n['name']=='lfoot')
+        close['nodes'][foot]['child_indices'].append(len(close['nodes']))
+        close['nodes'].append(dict(name='ltoe01',parent_indices=[foot],child_indices=[],
+                                  data={'Object3d':{'transform':'Initial'}}))
+        refs = g.references([close,distant],[close,distant],{'parts':[]},10.)
+        self.assertEqual(refs['toe_lods']['ltoe01'],[0])
+        source = copy.deepcopy(self.data['motion'])
+        toe = copy.deepcopy(source['parts'][1])
+        toe['name'] = 'ltoe01'
+        source['parts'].append(toe)
+        result = g.transfer(source,refs,1.,'walk')
+        self.assertIn('ltoe01',[part['name'] for part in result['parts']])
+        with self.assertRaisesRegex(g.GaitError,'toe mapping'):
+            g.references([close,distant],[close,close],{'parts':[]},10.)
 
 
 if __name__ == '__main__':
