@@ -356,7 +356,8 @@ internal static class MapViewChecks
         Require(!sent[^1].Contains("--game-root"), "Checking a project asked for the game.");
 
         // A project without an ID is an answer with problems, not a broken answer.
-        reply["pack_id"] = reply["missions"]![0]!["world"] = "";
+        reply["pack_id"] = "";
+        reply["missions"]![0]!["world"] = "";
         Require((await bridge.CheckProjectAsync(root)).Problems.Count == 1,
             "A project without an ID can't be checked.");
 
