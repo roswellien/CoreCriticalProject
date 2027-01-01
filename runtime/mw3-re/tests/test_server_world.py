@@ -345,7 +345,7 @@ def test_cli(normal_srv: Path, dev_srv: Path, game_root: Path, work_dir: Path) -
     bad = write_settings(work_dir / "bad.toml", "[server]\nprot = 5\n")
     rules_only = write_settings(work_dir / "rules.toml", "[rules]\nkill_limit = 10\n")
     three = write_settings(work_dir / "three.toml", "[server]\nmax_players = 3\n[start]\nmin_players = 3\n")
-    public = write_settings(work_dir / "public.toml", '[server]\naddress = "0.0.0.0"\n[start]\nmin_players = 3\n')
+    public = write_settings(work_dir / "public.toml", '[server]\naddress = "127.0.0.2"\n[start]\nmin_players = 3\n')
     checked = run_short(dev_srv, ["--check-config", str(good)], work_dir)
     assert checked.returncode == 0 and checked.stdout.split("\n")[0] == "Settings OK" and not checked.stderr
     example = Path(__file__).resolve().parents[1] / "docs" / "dedicated-server.example.toml"
