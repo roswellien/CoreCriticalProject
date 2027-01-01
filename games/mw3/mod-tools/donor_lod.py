@@ -15,11 +15,18 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from pathlib import Path
 
+import numpy as np
+
 from mech_model_converter.data import ConversionError, require
 
 
 # How far, as a share of the mech's height, a simplified surface may leave the old one.
 SURFACE_MARGIN = 0.01
+# How much of its own thickness a piece may lose. Measured on three imported mechs: tubes that
+# collapsed into an hourglass lost 26% to 46%, pieces that only became coarser 24% or less.
+THICKNESS_MARGIN = 0.25
+# A loss below this share of the mech's height cannot be seen on a far-away model.
+INVISIBLE_LOSS = 0.005
 
 
 def _key(vertex):
@@ -248,6 +255,70 @@ def validate_partition(before, after, height):
     _check_surface(before, after, matches, height)
 
 
+def _corners(part):
+    """Return the corner positions of every face, as an array of faces x 3 corners x 3 axes."""
+    positions = np.array([vertex["position"] for vertex in part["vertices"]], dtype=float)
+    return positions[np.array(part["faces"])]
+
+
+def _allowed_loss(points, height):
+    """How far the new surface may be from the old one; thin pieces are allowed less."""
+    centred = points - points.mean(axis=0)
+    # Measured along the piece's own axes: a diagonal tube fills a far bigger upright box.
+    axes = np.linalg.svd(centred, full_matrices=False)[2]
+    extents = sorted(np.ptp(centred @ axes.T, axis=0))
+    # The middle extent is the width of a tube. The smallest would be zero for a flat plate.
+    thickness_limit = THICKNESS_MARGIN * extents[1]
+    return min(SURFACE_MARGIN * height, max(INVISIBLE_LOSS * height, thickness_limit))
+
+
+def _distances_to_faces(points, corners):
+    """Return the distance from each point to the nearest of the given faces."""
+    from_point = points[:, None]
+    edges = [(corners[:, i], corners[:, (i + 1) % 3]) for i in range(3)]
+    nearest = np.full(len(points), np.inf)
+    for start, end in edges:
+        along = end - start
+        offset = from_point - start
+        length_squared = np.maximum((along * along).sum(axis=1), 1e-30)
+        share = np.clip((offset * along).sum(axis=2) / length_squared, 0, 1)
+        to_edge = np.linalg.norm(offset - share[..., None] * along, axis=2)
+        nearest = np.minimum(nearest, to_edge.min(axis=1))
+    # A point above the inside of a face is nearer to its plane than to any edge.
+    normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    lengths = np.linalg.norm(normals, axis=1)
+    normals = normals / np.maximum(lengths, 1e-30)[:, None]
+    above = np.broadcast_to(lengths > 1e-20, (len(points), len(corners))).copy()
+    for start, end in edges:
+        above &= (np.cross(end - start, from_point - start) * normals).sum(axis=2) >= 0
+    to_plane = np.abs(((from_point - corners[:, 0]) * normals).sum(axis=2))
+    return np.minimum(nearest, np.where(above, to_plane, np.inf).min(axis=1))
+
+
+def covers_source(before, after, height):
+    """Say whether the simplified piece still has a surface wherever the old piece had one.
+
+    validate_partition only asks whether the new corners stay near the old piece. A tube that
+    collapses onto one point in its middle passes that, although most of it is gone.
+    """
+    old_faces, new_faces = _corners(before), _corners(after)
+    # Face centres count too. The corners of a big face can stay while its middle moves away.
+    points = np.concatenate([np.unique(old_faces.reshape(-1, 3), axis=0), old_faces.mean(axis=1)])
+    limit = _allowed_loss(old_faces.reshape(-1, 3), height)
+    # Look at neighbouring points together and only at the new faces around them. Otherwise a
+    # model that is one big piece would need billions of comparisons.
+    cells = np.floor(points / (8 * limit))
+    points = points[np.lexsort(cells.T)]
+    lowest, highest = new_faces.min(axis=1) - limit, new_faces.max(axis=1) + limit
+    for first in range(0, len(points), 64):
+        group = points[first : first + 64]
+        reaches = (lowest <= group.max(axis=0)) & (highest >= group.min(axis=0))
+        nearby = new_faces[reaches.all(axis=1)]
+        if not len(nearby) or _distances_to_faces(group, nearby).max() > limit:
+            return False
+    return True
+
+
 def _scene(parts):
     grouped = {}
     for part in parts:
@@ -323,22 +394,24 @@ def _reduce_to_target(parts, minimums, target, height, blender, temporary_root):
     output = _run_blender(_share_target(parts, minimums, target), blender, temporary_root)
     ground = _ground(parts)
     highest = _top(parts)
-    accepted, kept = [], 0
+    accepted, kept, lost_surface = [], 0, 0
     for before, after in zip(parts, output["partitions"]):
         require("refused" not in after, before["id"], str(after.get("refused")))
         try:
             validate_partition(before, after, height)
             # A flattened top would make the whole mech shorter and refuse the fit later.
             keeps_height = _keeps_standing_height(before, after, ground, highest, height)
-            after = lift_to_ground(after, ground) if keeps_height else None
+            keeps_surface = after["faces"] == before["faces"] or covers_source(before, after, height)
+            lost_surface += not keeps_surface
+            after = lift_to_ground(after, ground) if keeps_height and keeps_surface else None
         except LeftSourceArea:
             after = None
         if after is None:
-            # Collapse overshoots on a few small, sharp pieces. Their original
-            # faces cost little and look right, so use those instead.
+            # Collapse overshoots on a few small, sharp pieces and pinches some tubes.
+            # Their original faces cost little and look right, so use those instead.
             after, kept = before, kept + 1
         accepted.append(after)
-    return accepted, kept, output["blender"]
+    return accepted, kept, lost_surface, output["blender"]
 
 
 def _keeps_standing_height(before, after, lowest, highest, height):
@@ -365,7 +438,7 @@ def _reduce_as_far_as_possible(parts, minimums, height, blender, temporary_root)
             if size < len(part["faces"]):
                 proposals.append(dict(part, target=size))
                 sources.append(index)
-    accepted, version = list(parts), None
+    accepted, lost_surface, version = list(parts), set(), None
     lowest = _ground(parts)
     highest = _top(parts)
     if proposals:
@@ -380,11 +453,14 @@ def _reduce_as_far_as_possible(parts, minimums, height, blender, temporary_root)
                 continue
             if not _keeps_standing_height(parts[index], after, lowest, highest, height):
                 continue
+            if not covers_source(parts[index], after, height):
+                lost_surface.add(index)
+                continue
             lifted = lift_to_ground(after, lowest)
             if lifted is not None:
                 accepted[index] = lifted
     kept = sum(accepted[index] is parts[index] for index in set(sources))
-    return accepted, kept, version
+    return accepted, kept, len(lost_surface), version
 
 
 def _face_direction(vertices, face):
@@ -430,7 +506,7 @@ def reduce_scene(scene, target, height, *, blender=None, temporary_root=None, au
     require(type(target) is int and target > 0, "lod target", "Expected a positive triangle target.")
     if count <= target:
         return scene, {"source_triangles": count, "target_triangles": target, "triangles": count,
-                       "partitions": 0, "pieces_kept_whole": 0, "blender": None}
+                       "partitions": 0, "pieces_kept_whole": 0, "pieces_kept_fuller": 0, "blender": None}
     require(blender is not None, "blender", "Set Blender to generate the distance LOD, or select an authored LOD 1.")
     from mw3_donor import local_path
     blender = local_path(Path(blender))
@@ -440,14 +516,16 @@ def reduce_scene(scene, target, height, *, blender=None, temporary_root=None, au
     reduced = None
     if target >= sum(minimums):
         try:
-            accepted, kept, version = _reduce_to_target(parts, minimums, target, height, blender, temporary_root)
+            accepted, kept, lost_surface, version = _reduce_to_target(
+                parts, minimums, target, height, blender, temporary_root)
             reduced = _scene(accepted)
         except ConversionError as error:
             # A failed run of Blender itself would only fail again.
             if str(error).startswith("blender:"):
                 raise
     if reduced is None or _face_count(reduced) > target:
-        accepted, kept, version = _reduce_as_far_as_possible(parts, minimums, height, blender, temporary_root)
+        accepted, kept, lost_surface, version = _reduce_as_far_as_possible(
+            parts, minimums, height, blender, temporary_root)
         reduced = _scene(accepted)
         lowest = _face_count(reduced)
         if automatic:
@@ -459,5 +537,7 @@ def reduce_scene(scene, target, height, *, blender=None, temporary_root=None, au
     script = Path(__file__).with_name("donor_lod_blender.py")
     return reduced, {"source_triangles": count, "target_triangles": target, "triangles": actual,
                      "partitions": len(parts), "pieces_kept_whole": kept, "blender": version,
+                     # Pieces that got more faces than asked for, because fewer lost their shape.
+                     "pieces_kept_fuller": lost_surface,
                      "protected_junction_faces": sum(part["protected_junction_faces"] for part in parts),
                      "script_sha256": hashlib.sha256(script.read_bytes()).hexdigest()}

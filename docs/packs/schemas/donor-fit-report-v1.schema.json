@@ -492,6 +492,12 @@
                 "maximum": 1000000000,
                 "description": "Pieces that kept their original faces because simplifying moved them too far."
               },
+              "pieces_kept_fuller": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000000000,
+                "description": "Pieces that kept more faces than asked for because fewer lost their shape."
+              },
               "protected_junction_faces": {
                 "type": "integer",
                 "minimum": 0,
