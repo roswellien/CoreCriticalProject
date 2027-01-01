@@ -54,6 +54,12 @@ try
         () => MapEditorChecks.RunEditing(Folder("map-editing")));
     Check("terrain brushes", SculptChecks.RunBrushes);
     Check("terrain heights in a project", SculptChecks.RunSaving);
+    Check("a stroke is one undo step and takes its objects along",
+        () => SculptChecks.RunEditing(Folder("terrain-editing")));
+    await CheckAsync("the ground tab checks each stroke",
+        () => wpf.RunAsync("Ground tab",
+            application => SculptChecks.RunPanelAsync(application, Folder("terrain-ui")),
+            TimeSpan.FromSeconds(30)));
     await CheckAsync("map packs are built, checked and forgotten after an edit",
         () => MapExportChecks.RunExportAsync(Folder("map-export")));
     Check("only the installed map's own mission starts", MapExportChecks.RunChooseMission);

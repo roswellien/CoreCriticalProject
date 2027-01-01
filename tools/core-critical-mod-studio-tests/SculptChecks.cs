@@ -1,6 +1,9 @@
+using System.IO;
 using System.Numerics;
 using System.Text.Json.Nodes;
+using System.Windows;
 using CoreCriticalModStudio.Core;
+using CoreCriticalModStudio.Sections;
 
 internal static class SculptChecks
 {
@@ -140,5 +143,111 @@ internal static class SculptChecks
             && reopened.UnknownKeys.Count == 0, "Loading nothing didn't restore the ground.");
         Require(reopened.PointsOf("100.0312,100").SequenceEqual([Middle])
             && reopened.PointsOf("x").Count == 0, "A refused key can't be found on the map.");
+    }
+
+    private static MapProject ProjectOnGround(string folder)
+    {
+        var project = MapProject.Create(folder, MapProject.NewDocument("hill", "Hill", "c1"));
+        foreach (var (id, x) in new[] { ("near", 100.0), ("far", 15.0) })
+            project.Add(new JsonObject
+            {
+                ["asset_id"] = id, ["asset_type"] = "bunker", ["name"] = id,
+                ["x"] = x, ["y"] = 10.5, ["z"] = 100
+            });
+        project.Save();
+        return project;
+    }
+
+    private static void PaintMiddle(TerrainEditor editor)
+    {
+        editor.Begin(Start);
+        for (int move = 0; move < 60; move++) editor.MoveTo(new Vector2(100, 100), 1.0 / 60);
+        editor.End();
+    }
+
+    public static void RunEditing(string root)
+    {
+        var project = ProjectOnGround(Path.Combine(root, "hill"));
+        var editor = new TerrainEditor(project, Flat());
+        var near = project.Objects[0];
+        var far = project.Objects[1];
+        editor.Settings = new BrushSettings(BrushMode.Raise, 30, 20);
+
+        PaintMiddle(editor);
+        double top = editor.Ground.Height(Middle);
+        Require(top > 25 && Math.Abs(near.Y - (top + 0.5)) < 0.02 && far.Y == 10.5,
+            "An object didn't keep its height above the ground, or one beside the hill moved.");
+        project.History.Undo();
+        Require(near.Y == 10.5 && editor.Reload() && editor.Ground.ChangedCount == 0,
+            "A stroke isn't one undo step together with its objects.");
+        project.History.Redo();
+        Require(editor.Reload() && editor.Ground.Height(Middle) == top && !editor.Reload(),
+            "Redo didn't bring the hill back, or an unchanged ground was read again.");
+        project.Save();
+        var reopened = new TerrainEditor(MapProject.Open(project.Folder), Flat());
+        Require(reopened.Ground.Height(Middle) == top, "The hill wasn't saved.");
+
+        // An unfinished stroke leaves nothing behind.
+        editor.Begin(Start);
+        editor.MoveTo(new Vector2(100, 100), 0.1);
+        editor.CancelStroke();
+        Require(editor.Ground.Height(Middle) == top && !project.IsDirty,
+            "A cancelled stroke changed the map.");
+
+        int changed = editor.Ground.ChangedCount;
+        Require(editor.Remove([editor.Ground.KeyOf(Middle)])
+            && editor.Ground.Height(Middle) == 10 && editor.Ground.ChangedCount == changed - 1
+            && near.Y == 10.5, "A refused point didn't go back alone.");
+        Require(editor.Reset() && editor.Ground.ChangedCount == 0 && !editor.Reset(),
+            "Reset left sculpted ground.");
+        project.History.Undo();
+        Require(editor.Reload() && editor.Ground.ChangedCount == changed - 1,
+            "Reset can't be undone.");
+    }
+
+    public static async Task RunPanelAsync(Application application, string root)
+    {
+        var project = ProjectOnGround(Path.Combine(root, "panel"));
+        var editor = new TerrainEditor(project, Flat());
+        var panel = new MapTerrainPanel();
+        var answers = new List<TaskCompletionSource<(MapTerrainCheck, MapTerrain)>>();
+        panel.CheckGround = (_, _) =>
+        {
+            answers.Add(new());
+            return answers[^1].Task;
+        };
+        int checkedGrounds = 0;
+        panel.TerrainChecked += _ => checkedGrounds++;
+        panel.Show(editor);
+        Require(answers.Count == 0, "The original ground was checked.");
+
+        void Stroke()
+        {
+            panel.Press(Start);
+            panel.Paint(0.1);
+            panel.Release();
+        }
+        Stroke();
+        var first = panel.LastCheck;
+        Stroke();
+        Require(answers.Count == 2, "A stroke wasn't checked.");
+        var key = editor.Ground.KeyOf(Middle);
+        answers[0].SetResult((new MapTerrainCheck("", 1, [], []), Flat()));
+        await first;
+        Require(checkedGrounds == 0, "The answer for an older stroke was shown.");
+        answers[1].SetResult((new MapTerrainCheck("", 1,
+            [new MapTerrainRefusal("This ground is too narrow.", [key])], []), Flat()));
+        await panel.LastCheck;
+        Require(checkedGrounds == 1 && panel.RefusalList.Items.Count == 1
+            && panel.RefusedPlaces.Count == 1 && panel.RemoveButton.Visibility == Visibility.Visible
+            && panel.CheckText.Text.Contains("An export stops"),
+            "A refused stroke isn't named, or isn't marked on the map.");
+
+        double radius = panel.Settings.Radius;
+        panel.ChangeRadius(larger: true);
+        Require(panel.Settings.Radius > radius && editor.Settings == panel.Settings,
+            "The brush keys don't change the brush.");
+        Require(!panel.CancelStroke(), "Esc took back a stroke that had ended.");
+        panel.Stop();
     }
 }

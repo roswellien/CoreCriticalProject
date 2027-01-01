@@ -23,13 +23,16 @@
                 <ColumnDefinition Width="280" MinWidth="230" />
             </Grid.ColumnDefinitions>
 
-            <TabControl x:Name="LeftTabs" Grid.Column="0" Style="{StaticResource StudioTabControl}"
+            <TabControl x:Name="LeftTabs" SelectionChanged="LeftTabChanged" Grid.Column="0" Style="{StaticResource StudioTabControl}"
                         AutomationProperties.Name="Objects and palette">
                 <TabItem Header="Objects" Style="{StaticResource StudioTabItem}">
                     <sections:MapOutliner x:Name="Outliner" Margin="0,8,0,0" />
                 </TabItem>
                 <TabItem Header="Place" Style="{StaticResource StudioTabItem}">
                     <sections:MapPalette x:Name="Palette" Margin="0,8,0,0" />
+                </TabItem>
+                <TabItem x:Name="TerrainTab" Header="Ground" Style="{StaticResource StudioTabItem}">
+                    <sections:MapTerrainPanel x:Name="TerrainPanel" Margin="0,8,0,0" />
                 </TabItem>
             </TabControl>
 

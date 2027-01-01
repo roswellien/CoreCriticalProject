@@ -29,6 +29,13 @@ public sealed record MapBuildResult(
     IReadOnlyList<MapPackMission> Missions, bool HasInstantAction,
     IReadOnlyList<MapProblem> LeftOut, IReadOnlyList<MapUnusedField> NotInGame);
 
+/// <summary>A height change the builder can't make. The keys name its points.</summary>
+public sealed record MapTerrainRefusal(string Message, IReadOnlyList<string> Keys);
+
+/// <param name="UnknownKeys">Saved heights that belong to no point of this base.</param>
+public sealed record MapTerrainCheck(string TerrainFile, int ChangedPoints,
+    IReadOnlyList<MapTerrainRefusal> Refused, IReadOnlyList<string> UnknownKeys);
+
 /// <summary>Runs the map bridge commands and checks every reply field.</summary>
 public sealed class MapBridge
 {
@@ -85,6 +92,25 @@ public sealed class MapBridge
             reply.Text("title", allowEmpty: true), reply.Text("version", allowEmpty: true),
             ReadMissions(reply), reply.Flag("instant_action"), ReadProblems(reply, "problems"),
             ReadUnusedFields(reply));
+    }
+
+    /// <summary>
+    /// Tries the height changes of a saved project on the prepared ground of its base, and writes
+    /// the ground an export would have into an existing folder.
+    /// </summary>
+    public async Task<MapTerrainCheck> CheckTerrainAsync(string project, string outputFolder,
+        string cacheFolder, CancellationToken cancellation = default)
+    {
+        var output = Path.GetFullPath(outputFolder);
+        var reply = await SendAsync("map-check-terrain",
+            ["--project", Path.GetFullPath(project), "--output", output,
+                "--cache-dir", Path.GetFullPath(cacheFolder)],
+            folders: null, BridgeClient.CheckTimeout, cancellation);
+        return new MapTerrainCheck(reply.PathInside("terrain", output),
+            reply.WholeNumber("changed_points"),
+            reply.Items("refused").Select(refusal => new MapTerrainRefusal(
+                refusal.Text("message"), refusal.Texts("keys"))).ToList(),
+            reply.Texts("unmatched"));
     }
 
     /// <summary>Exports a saved project as an archive inside an existing folder.</summary>

@@ -1,5 +1,6 @@
 using System.IO;
 using System.Numerics;
+using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -17,10 +18,13 @@ namespace CoreCriticalModStudio.Sections;
 /// </summary>
 public partial class MapSection : UserControl, IStudioSection
 {
+    private const double RefusedMarkRadius = 12;
+
     private bool loadingEditors;
     private bool writingFromEditor;
 
     private MapEditor? editor;
+    private TerrainEditor? terrainEditor;
     private bool putsObjectsOnGround;
     private bool isActive;
     private string? baseInView;
@@ -36,6 +40,11 @@ public partial class MapSection : UserControl, IStudioSection
         MapView.View.PointerReleased += _ => EndDrag();
         Outliner.ZoomRequested += ShowSelectionInView;
         AskToChangeBase = ShowBaseQuestion;
+        TerrainPanel.CheckGround = CheckGroundAsync;
+        TerrainPanel.PointsPainted += ShowPaintedPoints;
+        TerrainPanel.TerrainReplaced += ShowSculptedGround;
+        TerrainPanel.TerrainChecked += ShowTerrain;
+        TerrainPanel.RefusalsChanged += ShowObjects;
         ExportPanel.Save = SaveProject;
         ExportPanel.Failed += ShowError;
         ExportPanel.ObjectRequested += SelectObject;
@@ -80,6 +89,7 @@ public partial class MapSection : UserControl, IStudioSection
         isActive = active;
         if (!active)
         {
+            TerrainPanel.CancelStroke();
             MapView.View.Stop();
             return;
         }
@@ -94,6 +104,7 @@ public partial class MapSection : UserControl, IStudioSection
         IsClosed = true;
         DetachProject();
         ExportPanel.Close();
+        TerrainPanel.Stop();
         MapView.CancelLoading();
         MapView.View.Dispose();
     }
@@ -211,6 +222,8 @@ public partial class MapSection : UserControl, IStudioSection
             editor.Refused -= ShowStatus;
         }
         editor = next;
+        terrainEditor = null;
+        TerrainPanel.Show(null);
         MapSupport? support = null;
         string? supportProblem = null;
         if (editor is not null)
@@ -266,6 +279,11 @@ public partial class MapSection : UserControl, IStudioSection
     private void PointerPressed(MapPointer pointer)
     {
         if (IsBusy) return;
+        if (TerrainTab.IsSelected)
+        {
+            TerrainPanel.Press(pointer.Ground);
+            return;
+        }
         editor?.PointerDown(pointer.Ground, pointer.Item as MapObject,
             (pointer.Modifiers & (ModifierKeys.Shift | ModifierKeys.Control)) != 0);
     }
@@ -273,6 +291,13 @@ public partial class MapSection : UserControl, IStudioSection
     private void PointerMoved(MapPointer pointer)
     {
         if (editor is null) return;
+        if (TerrainTab.IsSelected)
+        {
+            TerrainPanel.MoveTo(pointer.Ground);
+            MapView.View.ShowBrush(pointer.Ground, TerrainPanel.Settings.Radius);
+            if (Mouse.LeftButton == MouseButtonState.Released) TerrainPanel.Release();
+            return;
+        }
         if (editor.PlacingType is { } type)
         {
             MapView.View.ShowGhost(pointer.Ground is { } place
@@ -284,8 +309,59 @@ public partial class MapSection : UserControl, IStudioSection
         else editor.PointerMove(pointer.Ground);
     }
 
+    private void LeftTabChanged(object sender, SelectionChangedEventArgs e)
+    {
+        // The lists inside the tabs raise this event too.
+        if (e.OriginalSource != LeftTabs || TerrainTab.IsSelected) return;
+        TerrainPanel.CancelStroke();
+        MapView.View.ShowBrush(null, 0);
+    }
+
+    private void ShowPaintedPoints(IReadOnlyCollection<int> points)
+    {
+        if (MapView.View.Ground is not { } shown) return;
+        foreach (int point in points)
+            shown.SetHeight(point, (float)terrainEditor!.Ground.Height(point));
+        MapView.View.RefreshGround();
+    }
+
+    private void ShowSculptedGround()
+    {
+        if (terrainEditor is not null) ShowTerrain(terrainEditor.CurrentTerrain);
+    }
+
+    private void ShowTerrain(MapTerrain terrain)
+    {
+        MapView.View.ShowTerrain(terrain);
+        if (editor is not null) editor.Ground = MapView.View.Ground;
+        Inspector.RefreshGround();
+        ShowObjects();
+    }
+
+    // The builder reads a project from a folder, and the map may not be saved yet, so it gets a
+    // copy with only what the ground needs.
+    private async Task<(MapTerrainCheck, MapTerrain)> CheckGroundAsync(
+        JsonObject document, CancellationToken cancellation)
+    {
+        var bridge = new MapBridge(RequireLayout());
+        var copy = (JsonObject)document.DeepClone();
+        copy["assets"] = new JsonArray();
+        var folder = Directory.CreateTempSubdirectory("mod-studio-ground-").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(
+                Path.Combine(folder, "project.json"), copy.ToJsonString(), cancellation);
+            var check = await bridge.CheckTerrainAsync(
+                folder, folder, MapTools.CacheFolder, cancellation);
+            return (check, await Task.Run(
+                () => MapData.ReadTerrainFile(check.TerrainFile), cancellation));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     private void EndDrag()
     {
+        TerrainPanel.Release();
         if (editor is null) return;
         bool hasDragged = editor.IsDragging;
         editor.PointerUp();
@@ -311,6 +387,9 @@ public partial class MapSection : UserControl, IStudioSection
         {
             editor.Ground = MapView.View.Ground;
             editor.Area = MapView.Data?.Terrain.Area;
+            terrainEditor = MapView.Data is { } loaded
+                ? new TerrainEditor(editor.Project, loaded.Terrain) : null;
+            TerrainPanel.Show(terrainEditor);
             if (putsObjectsOnGround && editor.Ground is not null)
             {
                 putsObjectsOnGround = false;
@@ -342,8 +421,11 @@ public partial class MapSection : UserControl, IStudioSection
     private void ShowObjects()
     {
         var objects = Project?.Objects ?? [];
-        MapView.View.ShowItems(objects.Select(item => MapViewPanel.ItemFor(
-            item, editor?.Selection.Contains(item) == true)).ToList());
+        var items = objects.Select(item => MapViewPanel.ItemFor(
+            item, editor?.Selection.Contains(item) == true));
+        var refused = TerrainPanel.RefusedPlaces.Select(place => new MapViewItem(
+            place, "refused ground", place, 0, Colors.Red, false, RefusedMarkRadius));
+        MapView.View.ShowItems([.. items, .. refused]);
         var route = objects.Where(item => item.IsSpawn).Take(1)
             .Concat(objects.Where(item => item.IsNav)
                 .OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase));
@@ -455,6 +537,8 @@ public partial class MapSection : UserControl, IStudioSection
             LoadProjectEditors();
                 ShowBaseInView();
             ShowObjects();
+            // Comparing the saved heights takes too long for each step of a drag.
+            if (editor?.IsDragging != true) TerrainPanel.ProjectChanged();
         }
         UpdateUndoRedo();
     }
@@ -545,6 +629,8 @@ public partial class MapSection : UserControl, IStudioSection
             case Key.Delete when modifiers == ModifierKeys.None:
                 editor.DeleteSelection();
                 return true;
+            case Key.Escape when TerrainPanel.CancelStroke():
+                return true;
             case Key.Escape when modifiers == ModifierKeys.None:
                 editor.Cancel();
                 return true;
@@ -567,6 +653,9 @@ public partial class MapSection : UserControl, IStudioSection
                 return true;
             case Key.I:
                 MapView.SetMode(MapViewMode.Isometric);
+                return true;
+            case Key.OemOpenBrackets or Key.OemCloseBrackets when TerrainTab.IsSelected:
+                TerrainPanel.ChangeRadius(larger: key == Key.OemCloseBrackets);
                 return true;
             case Key.F:
                 ShowSelectionInView();

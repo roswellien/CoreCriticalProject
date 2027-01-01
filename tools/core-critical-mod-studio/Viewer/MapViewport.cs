@@ -50,6 +50,8 @@ public sealed class MapViewport : ContentControl, IDisposable
     private readonly GroupModel3D objects = new() { IsHitTestVisible = false };
     private readonly GroupModel3D overlay = new() { IsHitTestVisible = false };
     private readonly GroupModel3D ghost = new() { IsHitTestVisible = false };
+    private readonly GroupModel3D brush = new() { IsHitTestVisible = false };
+    private readonly Dictionary<string, PhongMaterial> groundMaterials = [];
     private readonly TopMostGroup3D raised = new() { EnableTopMost = false };
     private readonly AmbientLight3D ambient = new() { Color = Colors.DimGray };
     private readonly DirectionalLight3D sun = new()
@@ -79,6 +81,7 @@ public sealed class MapViewport : ContentControl, IDisposable
         raised.Children.Add(objects);
         raised.Children.Add(overlay);
         raised.Children.Add(ghost);
+        raised.Children.Add(brush);
         SizeChanged += (_, _) => ShowPose(CurrentOrFittedPose());
     }
 
@@ -162,11 +165,32 @@ public sealed class MapViewport : ContentControl, IDisposable
         data = shown;
         terrain = shown is null ? null : new MapGround(shown.Terrain.Mesh);
         shapes.Clear();
+        groundMaterials.Clear();
         lastPoses.Clear();
         BuildGround();
         PlacePicture();
         ShowItems([]);
         ShowPose(CurrentOrFittedPose());
+    }
+
+    /// <summary>
+    /// Shows other ground of the same base, such as sculpted ground. The camera and the objects
+    /// stay as they are.
+    /// </summary>
+    public void ShowTerrain(MapTerrain shown)
+    {
+        if (data is null) return;
+        data = data with { Terrain = shown };
+        terrain = new MapGround(shown.Mesh);
+        BuildGround();
+    }
+
+    /// <summary>Shows a ring of a brush's size on the ground, or nothing.</summary>
+    public void ShowBrush(Vector3? middle, double radius)
+    {
+        brush.Children.Clear();
+        if (middle is not { } place || disposed || renderingFailed) return;
+        brush.Children.Add(CreateRing(place, radius, Colors.Cyan));
     }
 
     /// <summary>Shows changed heights after <see cref="MapGround.SetHeight"/>.</summary>
@@ -441,7 +465,9 @@ public sealed class MapViewport : ContentControl, IDisposable
     {
         var file = texture is null ? null : data!.TextureFile(texture);
         if (file is null) return PlainGround;
-        return new PhongMaterial
+        // Sculpting builds the ground again after each stroke, with the same textures.
+        if (groundMaterials.TryGetValue(file, out var known)) return known;
+        return groundMaterials[file] = new PhongMaterial
         {
             DiffuseColor = new Color4(1, 1, 1, 1), SpecularColor = new Color4(0, 0, 0, 1),
             DiffuseMap = new TextureModel(new MemoryStream(File.ReadAllBytes(file)), true)
