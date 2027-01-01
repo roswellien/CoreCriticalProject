@@ -33,7 +33,7 @@ internal static class CampaignMapImportChecks
         var data = Folder(root, "io-data");
         var library = Folder(root, "io-library");
         var runtime = Path.Combine(root, "io-runtime", "mw3.exe");
-        var layout = new ModStudioLayout(Folder(root, "io-app"), "tools", "python.exe", false);
+        var layout = FakeLayout(Folder(root, "io-app"));
         var settings = new LauncherSettings { GamePath = stock, PackFolder = library };
         var modsRoot = PackLibrary.ModsRoot(library, GameCatalog.Mw3);
         var exportDir = Folder(root, "io-export");
@@ -122,7 +122,7 @@ internal static class CampaignMapImportChecks
     {
         var map = MapProject.Create(Folder(root, "factory-map"),
             MapProject.NewDocument("ridge", "Ridge", "c1"));
-        var layout = new ModStudioLayout(Folder(root, "factory-app"), "tools", "python.exe", false);
+        var layout = FakeLayout(Folder(root, "factory-app"));
         var exports = MapExports.CreateDefault(map, layout, Folder(root, "factory-data"));
         Require(exports.Newest is null, "A fresh shared MapExports claimed a checked pack.");
         exports.Close();
@@ -584,7 +584,7 @@ internal static class CampaignMapImportChecks
             Cache = Folder(root, name + "-cache"),
         };
         f.ModsRoot = PackLibrary.ModsRoot(f.LibraryRoot, GameCatalog.Mw3);
-        f.Layout = new ModStudioLayout(Folder(root, name + "-app"), "tools", "python.exe", false);
+        f.Layout = FakeLayout(Folder(root, name + "-app"));
         f.Inputs = new LauncherInputs(
             new LauncherSettings { GamePath = f.Stock, PackFolder = f.LibraryRoot },
             f.Stock, Path.Combine(f.Root, "mw3.exe"));
@@ -773,5 +773,13 @@ internal static class CampaignMapImportChecks
             InstallAction is null
                 ? throw new InvalidOperationException("No install action was set.")
                 : InstallAction(archive, progress);
+    }
+
+    // The bridge clients only need the Python file to exist; these checks never start it.
+    private static ModStudioLayout FakeLayout(string installFolder)
+    {
+        var python = Path.Combine(installFolder, "python.exe");
+        File.WriteAllText(python, "never started");
+        return new ModStudioLayout(installFolder, "tools", python, false);
     }
 }
