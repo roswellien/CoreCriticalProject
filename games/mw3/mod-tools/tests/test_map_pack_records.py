@@ -930,8 +930,8 @@ class ObjectiveTriggerTests(unittest.TestCase):
         problems = map_objectives.check_objectives(self.project)
         self.assertEqual(len(problems), 3)
         for target, problem in zip(("unknown", "trig_evac", "spawn"), problems, strict=True):
-            self.assertIn(f"bad-{target}", problem)
-        with self.assertRaisesRegex(RecordError, "bad-unknown"):
+            self.assertIn(f"Goal 'Reach {target}'", problem)
+        with self.assertRaisesRegex(RecordError, "Goal 'Reach unknown'"):
             self.compile()
 
     def test_bad_triggers_and_missing_enemy_records_are_refused(self) -> None:

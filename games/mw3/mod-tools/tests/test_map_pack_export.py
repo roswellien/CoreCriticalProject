@@ -301,7 +301,7 @@ class MapExportTests(unittest.TestCase):
         summary = map_export.check_project(self.folder)
         self.assertEqual([item["message"] for item in summary["problems"]], expected)
         self.assertTrue(all(not item["skippable"] for item in summary["problems"]))
-        with self.assertRaisesRegex(map_world.MapExportError, "bad-goal"):
+        with self.assertRaisesRegex(map_world.MapExportError, "Goal 'Find it': 'lost' isn't on this map"):
             self.build(skip_unsupported=True)
         with self.assertRaises(map_world.MapExportError) as caught:
             map_world._validate_project_inputs(
@@ -320,6 +320,7 @@ class MapExportTests(unittest.TestCase):
                 [(item["code"], item["asset_id"], item["skippable"]) for item in summary["problems"]],
                 [("trigger_action", "trig_ambush_1", True)],
             )
+            self.assertIn("starting an ambush isn't used", summary["problems"][0]["message"])
             self.assertIn(
                 "triggers.spawn_ambush", [item["field"] for item in summary["not_in_game"]]
             )
@@ -409,7 +410,7 @@ class MapExportTests(unittest.TestCase):
         problems = json.loads(checked.stdout)["problems"]
         self.assertEqual(len(problems), 1)
         self.assertEqual(problems[0]["code"], "objectives")
-        self.assertIn("bridge-goal", problems[0]["message"])
+        self.assertIn("Reach gate", problems[0]["message"])
 
 
 if __name__ == "__main__":

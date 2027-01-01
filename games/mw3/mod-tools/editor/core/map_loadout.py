@@ -46,6 +46,21 @@ WEAPON_NAMES = (
     " LRM20 MGUN NARC PulseLaser_Small PulseLaser_Medium PulseLaser_Large SRM2 SRM4 SRM6"
     " StreakSRM2 StreakSRM4 StreakSRM6 TAG UltraAC2 UltraAC5 UltraAC10 UltraAC20 PPC"
 ).split()
+# What an editor calls them.
+WEAPON_TITLES = {
+    "AC2": "AC/2", "AC5": "AC/5", "AC10": "AC/10", "AC20": "AC/20",
+    "ERLaser_Small": "ER small laser", "ERLaser_Medium": "ER medium laser",
+    "ERLaser_Large": "ER large laser", "ERPPC": "ER PPC", "Flamer": "Flamer",
+    "GaussRifle": "Gauss rifle", "Laser_Small": "Small laser", "Laser_Medium": "Medium laser",
+    "Laser_Large": "Large laser", "LB2XAC": "LB 2-X AC", "LB5XAC": "LB 5-X AC",
+    "LB10XAC": "LB 10-X AC", "LB20XAC": "LB 20-X AC", "LRM5": "LRM 5", "LRM10": "LRM 10",
+    "LRM15": "LRM 15", "LRM20": "LRM 20", "MGUN": "Machine gun", "NARC": "Narc",
+    "PulseLaser_Small": "Small pulse laser", "PulseLaser_Medium": "Medium pulse laser",
+    "PulseLaser_Large": "Large pulse laser", "SRM2": "SRM 2", "SRM4": "SRM 4", "SRM6": "SRM 6",
+    "StreakSRM2": "Streak SRM 2", "StreakSRM4": "Streak SRM 4", "StreakSRM6": "Streak SRM 6",
+    "UltraAC2": "Ultra AC/2", "UltraAC5": "Ultra AC/5", "UltraAC10": "Ultra AC/10",
+    "UltraAC20": "Ultra AC/20", "PPC": "PPC",
+}
 WEAPON_ID_OF_UPPER = {name.upper(): name for name in WEAPON_NAMES}
 NON_MOUNTABLE_WEAPONS = frozenset({"TAG"})
 MAX_WEAPONS = 16  # the MechLab's limit, and the room of WeaponManager
@@ -226,7 +241,6 @@ def _mountable_weapons(weapons_record: list[Any]) -> list[dict[str, Any]]:
     """The weapons a mech may mount, each with the name the Studio shows for it and every
     name _weapon_id_of matches to it, so the Studio needs no copy of that rule."""
     defined = set(_named(_list_value(weapons_record, "BALLISTICS") or {}))
-    shown = {game_id: display.strip().title() for display, game_id in WPN_NAME_TO_GAME_ID.items()}
     result: list[dict[str, Any]] = []
     for game_id in WEAPON_NAMES:
         if game_id in NON_MOUNTABLE_WEAPONS or game_id not in defined:
@@ -235,7 +249,7 @@ def _mountable_weapons(weapons_record: list[Any]) -> list[dict[str, Any]]:
         names.update(
             display for display, target in WPN_NAME_TO_GAME_ID.items() if target == game_id
         )
-        result.append({"id": game_id, "name": shown.get(game_id, game_id), "names": sorted(names)})
+        result.append({"id": game_id, "name": WEAPON_TITLES[game_id], "names": sorted(names)})
     return result
 
 

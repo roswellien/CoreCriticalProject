@@ -35,6 +35,9 @@ COMBAT_DEFAULTS = {
     "ai_retreat_health": 15,
 }
 
+# What an editor calls an action that the game may not do yet.
+TRIGGER_ACTION_TITLES = {"spawn_ambush": "starting an ambush"}
+
 # The lighting fields behind each "lighting." row of the support table. Mod Studio groups its
 # Atmosphere editor the same way.
 LIGHTING_GROUPS = {
@@ -277,7 +280,8 @@ def _split_objects(
             row = table["fields"].get(f"triggers.{action}")
             if row is not None and row.get("state") != "game":
                 code = "trigger_action"
-                message = f"{label}: the trigger action {action!r} isn't used in game yet."
+                named = TRIGGER_ACTION_TITLES.get(action, f"the action {action!r}")
+                message = f"{label}: {named} isn't used in game yet."
         elif kind in ("spawn", "nav"):
             if not _reaches_game(table, kind):
                 described = "start position" if kind == "spawn" else "nav point"

@@ -49,8 +49,10 @@ def _resolve_target(project: Any, target: Any) -> Any | None:
     matches = [asset for asset in project.assets if asset.asset_id == target]
     if not matches and target.startswith("trig_"):
         matches = [asset for asset in project.assets if asset.asset_type == target]
-    if len(matches) != 1:
-        raise ValueError(f"target {target!r} must identify exactly one placed asset or trigger")
+    if not matches:
+        raise ValueError(f"{target!r} isn't on this map. Choose another target")
+    if len(matches) > 1:
+        raise ValueError(f"more than one object matches {target!r}. Choose another target")
     asset = matches[0]
     kind = asset.asset_type
     if kind == "nav":
@@ -108,14 +110,15 @@ def check_objectives(project: Any) -> list[str]:
     """Return one message per invalid goal, plus trigger errors; read no game files."""
     goals, problems = _goals(project)
     for group, goal in goals:
-        label = goal.get("id") or goal.get("desc") or group
+        # The text is what an editor shows. The id is only a name inside the file.
+        label = goal.get("desc") or goal.get("id") or group
         try:
             fault = _text_fault(goal.get("desc"))
             if fault:
                 raise ValueError(f"description {fault}")
             _resolve_target(project, goal.get("target"))
         except ValueError as error:
-            problems.append(f"Objective {label!r}: {error}.")
+            problems.append(f"Goal {label!r}: {error}.")
     # The game counts a mission as won only through its primary goals.
     if goals and all(group.startswith("secondary") for group, _ in goals):
         problems.append("Objectives: a map needs a primary goal, or its mission can't be won.")

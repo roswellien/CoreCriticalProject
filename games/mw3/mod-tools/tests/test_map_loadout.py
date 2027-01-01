@@ -116,6 +116,12 @@ class MapLoadoutTest(unittest.TestCase):
     def compile(self, drop_config):
         return map_loadout.compile_loadout(drop_config, self.folder)
 
+    def test_every_weapon_has_a_plain_and_unique_name(self):
+        self.assertEqual(set(map_loadout.WEAPON_TITLES),
+                         set(map_loadout.WEAPON_NAMES) - map_loadout.NON_MOUNTABLE_WEAPONS)
+        self.assertEqual(len(set(map_loadout.WEAPON_TITLES.values())),
+                         len(map_loadout.WEAPON_TITLES))
+
     def test_public_names_and_shape_basics(self):
         self.assertEqual(map_loadout.RECORD_NAME, "player_loadout.zrd")
         self.assertEqual(map_loadout.shape_problems(None),
