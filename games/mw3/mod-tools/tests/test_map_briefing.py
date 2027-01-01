@@ -182,14 +182,14 @@ class CompileBriefingTests(unittest.TestCase):
         self.assertEqual(section["FONTS"], [[1, "Arial", 16, [255, 255, 255], 1]])
 
     def test_a_section_without_a_map_picture_still_builds(self):
-        document = [[["default", ["BUTTONS", ["TRANSPORT_PROGRESS", ["slider"]]]]]]
+        document = [["default", ["BUTTONS", ["TRANSPORT_PROGRESS", ["slider"]]]]]
         record = self.compile("x", document)
         section = pairs(record[1])
         self.assertNotIn("MAP", section)
         self.assertEqual(section["BACKGROUND_TEXT"], [["x", 40, 40, 1]])
 
     def test_a_document_without_any_section_is_refused(self):
-        document = [[["BRIEFINGDIALOG", ["BUTTONS", ["ABORT", ["button"]]]]]]
+        document = [["BRIEFINGDIALOG", ["BUTTONS", ["ABORT", ["button"]]]]]
         with self.assertRaisesRegex(map_briefing.BriefingError, "no section"):
             self.compile("x", document)
         with self.assertRaisesRegex(map_briefing.BriefingError, "one record"):

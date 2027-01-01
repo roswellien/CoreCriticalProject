@@ -930,7 +930,7 @@ class MapWorldBuilderTests(unittest.TestCase):
             ["Hold the ridge.", 40, 40, 2],
             ["Wait for the evac.", 40, 58, 2],
         ])
-        self.assertEqual(section["FONTS"][-1], [2, "Arial", 16, [255, 255, 255]])
+        self.assertEqual(section["FONTS"][-1], [2, "Arial", 16, [255, 255, 255], 1])
         self.assertNotIn("SOUND", section)
 
     def test_spawn_and_nav_work_on_c4b_mission_4_without_instant_action(self) -> None:

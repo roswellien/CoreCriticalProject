@@ -188,7 +188,6 @@ class MapExportTests(unittest.TestCase):
             fields,
             {
                 "objects.combat",
-                "briefing",
                 "lighting.weather",
             },
         )
@@ -225,7 +224,7 @@ class MapExportTests(unittest.TestCase):
         for action in ("evac_complete", "sound_alarm", "radio_callout", "minefield_detonate"):
             self.assertEqual(table["fields"][f"triggers.{action}"]["state"], "game")
         self.assertEqual(table["fields"]["triggers.spawn_ambush"]["state"], "saved")
-        self.assertEqual(table["fields"]["briefing"]["state"], "saved")
+        self.assertEqual(table["fields"]["briefing"]["state"], "game")
         self.write(assets=[an_object("trig_sensor", trigger_action="future_action")])
         result = map_export.check_project(self.folder)
         self.assertIn("triggers.future_action", [item["field"] for item in result["not_in_game"]])
