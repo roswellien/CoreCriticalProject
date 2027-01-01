@@ -1,4 +1,4 @@
-"""Default-off donor bridge contracts and P03 ordinary-file donor-import dispatch.
+"""Default-off donor bridge contracts for files and decoded MW5 inventories.
 
 The flag is resolved once from the process environment. Requests and projects cannot
 enable it. Later donor modules extend these fixed sibling entry points.
@@ -45,7 +45,7 @@ def register_commands(subparsers: Any) -> None:
     """Keep executable selection on the CLI, outside request/project data."""
     for operation in OPERATIONS:
         help_text = (
-            "import a local donor model file into an immutable run directory"
+            "import a local model file or decoded MW5 inventory into an immutable run"
             if operation == "donor-import"
             else "donor operation (not available yet)"
         )

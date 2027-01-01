@@ -994,19 +994,32 @@ def _prepare_neutral_glb(path: Path, budget: Budget, plain_color, uv_generation)
                 joints = reader.accessor(attributes["JOINTS_0"], "VEC4", (5121, 5123))
                 weights = reader.accessor(attributes["WEIGHTS_0"], "VEC4", (5121, 5123, 5126), True)
                 require(len(joints) == len(weights), "weights", "attribute count mismatch")
-                # Stream normalized rows; a scene-sized list of pairs would coexist
-                # with both decoded accessors and defeat their allocation reservations.
-                attributes["JOINTS_0"] = append_accessor(
-                    (_normalize_weights(j, w, "weights")[0] for j, w in zip(joints, weights)),
-                    "VEC4",
-                    5123,
-                    count=len(joints),
-                )
-                attributes["WEIGHTS_0"] = append_accessor(
-                    (_normalize_weights(j, w, "weights")[1] for j, w in zip(joints, weights)),
-                    "VEC4",
-                    count=len(joints),
-                )
+                # Already canonical float32 weights need neither a duplicate BIN nor
+                # a second reader. Validate normalization, then compare the exact bytes
+                # that append_accessor would write; no tolerance relaxes the contract.
+                canonical = doc["accessors"][attributes["WEIGHTS_0"]]["componentType"] == 5126
+                for joint_row, weight_row in zip(joints, weights):
+                    normalized_joints, normalized_weights = _normalize_weights(
+                        joint_row, weight_row, "weights"
+                    )
+                    if joint_row != normalized_joints or struct.pack(
+                        "<4f", *weight_row
+                    ) != struct.pack("<4f", *normalized_weights):
+                        canonical = False
+                if not canonical:
+                    # Stream normalized rows; a scene-sized list of pairs would coexist
+                    # with both decoded accessors and defeat their allocation reservations.
+                    attributes["JOINTS_0"] = append_accessor(
+                        (_normalize_weights(j, w, "weights")[0] for j, w in zip(joints, weights)),
+                        "VEC4",
+                        5123,
+                        count=len(joints),
+                    )
+                    attributes["WEIGHTS_0"] = append_accessor(
+                        (_normalize_weights(j, w, "weights")[1] for j, w in zip(joints, weights)),
+                        "VEC4",
+                        count=len(joints),
+                    )
             if "TEXCOORD_0" not in attributes and uv_generation == "box":
                 positions = reader.accessor(attributes["POSITION"], "VEC3")
                 if "NORMAL" in attributes:

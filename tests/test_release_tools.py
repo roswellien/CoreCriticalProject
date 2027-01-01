@@ -595,6 +595,7 @@ class ReleaseToolsTests(unittest.TestCase):
                 for donor_file in (
                     "games/mw3/mod-tools/donor_import.py",
                     "games/mw3/mod-tools/donor_file_import.py",
+                    "games/mw3/mod-tools/donor_mw5_import.py",
                     "games/mw3/mod-tools/donor_blend_scan.py",
                     "games/mw3/mod-tools/donor_blender_import.py",
                 ):
@@ -643,6 +644,81 @@ class ReleaseToolsTests(unittest.TestCase):
             self.assertIs(import_payload["ok"], True)
             self.assertTrue(Path(import_payload["import"]).is_file())
             self.assertTrue(Path(import_payload["exterior"]).is_file())
+
+            # Also exercise the packaged MW5 neutral import adapter on an authored GLB + neutral.json.
+            import struct
+            mw5_neutral_dir = output / "mw5-neutral"
+            mw5_neutral_dir.mkdir()
+            pos_bytes = struct.pack("<9f", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+            norm_bytes = struct.pack("<9f", 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+            uv_bytes = struct.pack("<6f", 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+            idx_bytes = struct.pack("<3H", 0, 1, 2) + b"\x00\x00"
+            bin_chunk = pos_bytes + norm_bytes + uv_bytes + idx_bytes
+            gltf_doc = {
+                "asset": {"version": "2.0", "generator": "test_release_tools"},
+                "scene": 0,
+                "scenes": [{"name": "authored_chassis", "nodes": [0]}],
+                "nodes": [{"name": "body_mesh", "mesh": 0}],
+                "meshes": [{"name": "body_mesh", "primitives": [{
+                    "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                    "indices": 3,
+                    "material": 0,
+                }]}],
+                "materials": [{"name": "mat_hull", "pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.5, 0.5, 1.0]}}],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+                    {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+                    {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"},
+                    {"bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR"},
+                ],
+                "bufferViews": [
+                    {"buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962},
+                    {"buffer": 0, "byteOffset": 36, "byteLength": 36, "target": 34962},
+                    {"buffer": 0, "byteOffset": 72, "byteLength": 24, "target": 34962},
+                    {"buffer": 0, "byteOffset": 96, "byteLength": 6, "target": 34963},
+                ],
+                "buffers": [{"byteLength": len(bin_chunk)}],
+            }
+            json_chunk = json.dumps(gltf_doc, separators=(",", ":")).encode("utf-8")
+            json_chunk += b" " * ((4 - (len(json_chunk) % 4)) % 4)
+            glb_bytes = (
+                struct.pack("<III", 0x46546C67, 2, 12 + 8 + len(json_chunk) + 8 + len(bin_chunk))
+                + struct.pack("<II", len(json_chunk), 0x4E4F534A) + json_chunk
+                + struct.pack("<II", len(bin_chunk), 0x004E4942) + bin_chunk
+            )
+            ext_glb_path = mw5_neutral_dir / "exterior.glb"
+            ext_glb_path.write_bytes(glb_bytes)
+            neutral_path = mw5_neutral_dir / "neutral.json"
+            neutral_path.write_text(json.dumps({
+                "version": 1,
+                "identity": {"game": "mw5", "build": "4.26.2 | generic_chassis/variant_a | " + "a" * 64, "edition": None},
+                "exterior": {"path": "exterior.glb", "sha256": hashlib.sha256(glb_bytes).hexdigest(), "bytes": len(glb_bytes)},
+                "cockpit": None,
+                "indices": {"pak_000_primary": {"path": "Content/Paks/authored.pak#primary", "sha256": "b" * 64, "bytes": 64}},
+                "members": {"member_0001": {"path": "Game/Mechs/Authored/Body.uasset", "sha256": "c" * 64, "bytes": 128, "container": "pak_000", "index": "pak_000_primary"}},
+                "tools": [{"name": "authored_extractor", "version": "1.0.0", "sha256": "d" * 64}],
+                "omissions": {"cockpit_excluded": {"reason": "Cockpit excluded in fixture.", "context": "fixture"}},
+            }), encoding="utf-8")
+            mw5_out = output / "donor-mw5-run-001"
+            mw5_req = output / "donor-mw5-request.json"
+            mw5_req.write_text(json.dumps({
+                "version": 1,
+                "source_kind": "mw5",
+                "input": str(neutral_path),
+                "output": str(mw5_out),
+            }), encoding="utf-8")
+            mw5_result = subprocess.run(
+                [sys.executable, "-I", "-B", str(bridge), "donor-import", "--request", str(mw5_req)],
+                cwd=output, env=environment, capture_output=True, text=True, timeout=30)
+            self.assertEqual(mw5_result.returncode, 0, mw5_result.stdout + mw5_result.stderr)
+            self.assertEqual(len(mw5_result.stdout.splitlines()), 1)
+            mw5_payload = json.loads(mw5_result.stdout)
+            self.assertIs(mw5_payload["ok"], True)
+            self.assertTrue(Path(mw5_payload["import"]).is_file())
+            self.assertTrue(Path(mw5_payload["exterior"]).is_file())
+            mw5_import_doc = json.loads(Path(mw5_payload["import"]).read_text(encoding="utf-8"))
+            self.assertEqual(mw5_import_doc["source_kind"], "mw5")
+            self.assertEqual(mw5_import_doc["identity"]["game"], "mw5")
             # Unimplemented donor operations still refuse visibly when enabled.
             unimpl_result = subprocess.run(
                 [sys.executable, "-I", "-B", str(bridge), "donor-fit", "--request",

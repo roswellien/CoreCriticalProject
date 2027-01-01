@@ -101,4 +101,5 @@ compile_commands.json
 # Exact project-authored P03 model fixtures, not game assets or build objects.
 !/tests/fixtures/donor-import/files/rigid.bin
 !/tests/fixtures/donor-import/files/skinned.bin
+!/tests/fixtures/donor-import/mw5/neutral-authored.bin
 !/tests/fixtures/donor-import/files/material.obj

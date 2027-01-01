@@ -3,8 +3,8 @@
 Validates the closed `donor-import-request-v1` JSON document (rejecting
 duplicate keys, unknown fields, non-finite numbers, wrong versions and
 non-ordinary paths) and dispatches `source_kind == "file"` to
-`donor_file_import.py`. Other source kinds (`mw5`, `mw4`, `mwo`) remain
-explicitly unavailable in this build.
+`donor_file_import.py` and `source_kind == "mw5"` to `donor_mw5_import.py`.
+Other source kinds (`mw4`, `mwo`) remain explicitly unavailable in this build.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from typing import Any
 
 from donor_blend_scan import BlendScanError, require_ordinary_local_file
 from donor_file_import import DonorFileImportError, import_donor_file
+from donor_mw5_import import import_donor_mw5
 from mech_model_converter.data import ConversionError, fields, number, unique_pairs
 
 REQUEST_MAX_BYTES = 1 * 1024 * 1024
@@ -103,17 +104,25 @@ def run_donor_import(
     """Validate the closed request and run the appropriate donor import adapter."""
     request = load_donor_import_request(request_path)
     source_kind = request["source_kind"]
-    if source_kind != "file":
-        return {
-            "ok": False,
-            "context": "donor-import",
-            "message": f"Donor source kind '{source_kind}' is unavailable in this build.",
-        }
-    plain_color = _parse_plain_color_arg(plain_color_arg)
-    return import_donor_file(
-        Path(request["input"]),
-        Path(request["output"]),
-        blender=blender,
-        plain_color=plain_color,
-        uv_generation=uv_generation,
-    )
+    if source_kind == "file":
+        plain_color = _parse_plain_color_arg(plain_color_arg)
+        return import_donor_file(
+            Path(request["input"]),
+            Path(request["output"]),
+            blender=blender,
+            plain_color=plain_color,
+            uv_generation=uv_generation,
+        )
+    if source_kind == "mw5":
+        plain_color = _parse_plain_color_arg(plain_color_arg)
+        return import_donor_mw5(
+            Path(request["input"]),
+            Path(request["output"]),
+            plain_color=plain_color,
+            uv_generation=uv_generation,
+        )
+    return {
+        "ok": False,
+        "context": "donor-import",
+        "message": f"Donor source kind '{source_kind}' is unavailable in this build.",
+    }
