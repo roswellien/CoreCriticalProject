@@ -93,8 +93,9 @@ internal static class MapLightingChecks
         Require(lighting.Problems().Count == 0, "Indoors can't go without a horizon.");
         own["sun_color"] = "red";
         own["elevation"] = 95;
+        // Without a readable switch for indoors, the missing horizon is a problem too.
         own["is_interior"] = "no";
-        Require(lighting.Problems().Count == 3 && MapLight.From(lighting) is null,
+        Require(lighting.Problems().Count == 4 && MapLight.From(lighting) is null,
             "A broken value isn't named, or is shown in the view.");
     }
 
