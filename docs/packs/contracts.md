@@ -29,7 +29,8 @@ but nothing reads, checks, reports or draws it yet. Data-only elements are not d
 The example tests also validate the binding and registry schemas directly. The runtime's
 content report emits version 1.9. Both report readers check only the first version number
 and validate against the shared report schema. Built with this schema, they accept report
-1.3 and 1.4 but ignore `hud`, `binding`, `ui_profile` and `ui_kind` in their displayed details.
+1.3, 1.4 and 1.9 but ignore `hud`, `capabilities`, `binding`, `ui_profile` and `ui_kind` in
+their displayed details.
 An older shipped reader with the old schema rejects those unknown fields, but accepts
 1.3 when it contains no unknown fields. Neither reader enforces the minor-version rule
 in contract 3 yet. HUD plan task 7 must update the launcher reader; task 8's authoring

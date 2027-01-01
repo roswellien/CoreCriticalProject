@@ -1544,7 +1544,7 @@ TEST(content_report_command_validates_arguments_and_exit_codes) {
     auto result = report_command(test.root, valid);
     EXPECT(result.status == 0);
     EXPECT(result.error.empty());
-    EXPECT(Json::parse(result.output)["report_version"] == "1.4");
+    EXPECT(Json::parse(result.output)["report_version"] == "1.9");
     result = report_command(test.root, {"mw3", "--version"});
     EXPECT(result.status == -1);
     EXPECT(result.output.empty() && result.error.empty());
@@ -1575,7 +1575,7 @@ Json selection_report(const Library &test) {
                                  "docs/packs/schemas/content-report-v1.schema.json";
     const auto schema = Json::parse(read(schema_path));
     shape(report, schema, schema);
-    EXPECT(report["report_version"] == "1.4");
+    EXPECT(report["report_version"] == "1.9");
     return report;
 }
 
@@ -2054,7 +2054,7 @@ TEST(content_report_typed_hud_fault_excludes_pack_and_registry_fault_keeps_it) {
                         {"options", {{"hud_profile", "future-hud"}}}};
     test.pack("hud", {{"visuals", {typed}}}, {{"ui/hud.json", "not JSON"}});
     auto report = Json::parse(test.report());
-    EXPECT(report["report_version"] == "1.4");
+    EXPECT(report["report_version"] == "1.9");
     EXPECT(report["hud"]["resolution"] == "unavailable");
     EXPECT(report["hud"]["artwork"].empty());
     EXPECT(source(report, "hud")["used"] == false);
@@ -2064,7 +2064,7 @@ TEST(content_report_typed_hud_fault_excludes_pack_and_registry_fault_keeps_it) {
     supported["options"]["hud_profile"] = "modular-hud-v1";
     test.pack("hud", {{"visuals", {supported}}}, {{"ui/hud.json", "not JSON"}});
     report = Json::parse(test.report());
-    EXPECT(report["report_version"] == "1.4");
+    EXPECT(report["report_version"] == "1.9");
     EXPECT(report["hud"]["resolution"] == "unavailable");
     EXPECT(report["hud"]["artwork"].empty());
     EXPECT(source(report, "hud")["used"] == true);

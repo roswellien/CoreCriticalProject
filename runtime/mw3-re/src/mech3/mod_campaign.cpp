@@ -50,6 +50,13 @@ bool take_bases(std::vector<std::string>& words, int32_t* bases, std::string* wh
   return true;
 }
 bool plain_name(const std::string& s) { return !s.empty() && s.find_first_of("/\\. \t") == std::string::npos; }
+// A safe pack-relative path to a .rgba file that has a name before the extension.
+bool picture_path_valid(const std::string& path) {
+  const std::string extension = ".rgba";
+  if (!pack_relative_path_valid(path) || path.size() <= extension.size()) return false;
+  const size_t stem_end = path.size() - extension.size();
+  return path.compare(stem_end, extension.size(), extension) == 0 && path[stem_end - 1] != '/';
+}
 // The card keys (description=, picture=, author=), each at most once: for the
 // campaign's card in the chooser. The texts hold no control character and stay
 // within their byte limits; the picture is a safe pack-relative .rgba file.
@@ -73,8 +80,7 @@ bool take_card_key(const std::string& key, const std::string& value, ModCampaign
       *why = "a control character in the value";
       return false;
     }
-  if (key == "picture" &&
-      (!pack_relative_path_valid(value) || value.size() < 5 || value.compare(value.size() - 5, 5, ".rgba") != 0)) {
+  if (key == "picture" && !picture_path_valid(value)) {
     *why = "the picture is a file in the mod ending in .rgba";
     return false;
   }
