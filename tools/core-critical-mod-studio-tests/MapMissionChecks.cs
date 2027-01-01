@@ -59,7 +59,7 @@ internal static class MapMissionChecks
         Require(mission.Goals(MapMission.Primary)[0].Problem is not null,
             "A trigger type is a target although the map has two of it.");
 
-        // The browser's other name for the text, and what Studio doesn't know, stay.
+        // The builder only reads "desc", so an edit moves the text there. Unknown fields stay.
         project.Document["objectives"]!["secondary"] = new JsonArray(new JsonObject
         {
             ["id"] = "a", ["description"] = "Old", ["target"] = "any_enemy", ["extra"] = 1
@@ -67,8 +67,8 @@ internal static class MapMissionChecks
         mission.SetText(MapMission.Secondary, 0, "New");
         mission.Add(MapMission.Secondary);
         var saved = project.Document["objectives"]!["secondary"]!.AsArray();
-        Require(saved[0]!["description"]!.GetValue<string>() == "New"
-            && !saved[0]!.AsObject().ContainsKey("desc") && saved[0]!["extra"] is not null
+        Require(saved[0]!["desc"]!.GetValue<string>() == "New"
+            && !saved[0]!.AsObject().ContainsKey("description") && saved[0]!["extra"] is not null
             && saved.Count == 3 && mission.Goals(MapMission.Secondary).Count == 2,
             "An edit changed a goal's other fields or threw something away.");
     }

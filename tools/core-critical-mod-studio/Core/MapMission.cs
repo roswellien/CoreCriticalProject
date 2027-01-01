@@ -23,7 +23,7 @@ public sealed class MapMission(MapProject project)
     private const string BriefingField = "briefing_text";
     private const string MusicField = "audio_track";
 
-    // The browser editor writes a goal's text under either name.
+    // An older map can have a goal's text under either name.
     private const string TextField = "desc";
     private const string OtherTextField = "description";
 
@@ -89,11 +89,22 @@ public sealed class MapMission(MapProject project)
         });
     }
 
-    public void SetText(string kind, int index, string text, string? mergeKey = null) =>
-        StoreEntry(kind, index, TextKeyOf, text, "Change a goal", mergeKey);
+    /// <summary>The map builder only reads the first name, so a text under the other one moves.
+    /// </summary>
+    public void SetText(string kind, int index, string text, string? mergeKey = null)
+    {
+        var entry = Entries(kind)[index];
+        var edits = new List<(JsonObject, string, JsonNode?)>
+        {
+            (entry, TextField, JsonValue.Create(text))
+        };
+        if (entry.ContainsKey(OtherTextField)) edits.Add((entry, OtherTextField, null));
+        project.EditFields("Change a goal", mergeKey, edits);
+    }
 
     public void SetTarget(string kind, int index, string target) =>
-        StoreEntry(kind, index, _ => "target", target, "Change a goal's target", null);
+        project.EditFields("Change a goal's target", mergeKey: null,
+            [(Entries(kind)[index], "target", JsonValue.Create(target))]);
 
     public static string NameOf(MapObject item) =>
         string.IsNullOrEmpty(item.Name) ? item.AssetId : item.Name;
@@ -147,12 +158,5 @@ public sealed class MapMission(MapProject project)
         change(goals);
         var others = all.Where(entry => entry is not JsonObject);
         project.SetDocumentField([Objectives], kind, new JsonArray([.. goals, .. others]), label);
-    }
-
-    private void StoreEntry(string kind, int index, Func<JsonObject, string> keyOf, string value,
-        string label, string? mergeKey)
-    {
-        var entry = Entries(kind)[index];
-        project.EditFields(label, mergeKey, [(entry, keyOf(entry), JsonValue.Create(value))]);
     }
 }
