@@ -63,11 +63,11 @@
       ]
     },
     "engine_release": {
-      "description": "A numeric release triple. The reserved development value 0.0.0 is not a real release and is forbidden here.",
+      "description": "A numeric release triple. The reserved development value 0.0.0 is not a real release and is forbidden here, in every spelling of zero (00.0.0 and the like), not only the text 0.0.0.",
       "type": "string",
-      "pattern": "^[0-9]{1,5}\\.[0-9]{1,5}\\.[0-9]{1,5}$",
+      "pattern": "^[0-9]{1,5}\\.[0-9]{1,5}\\.[0-9]{1,5}(?![\\s\\S])",
       "not": {
-        "const": "0.0.0"
+        "pattern": "^0+\\.0+\\.0+(?![\\s\\S])"
       }
     },
     "engine_commit_evidence": {
@@ -86,7 +86,7 @@
             },
             {
               "type": "string",
-              "pattern": "^[0-9a-f]{40}$"
+              "pattern": "^[0-9a-f]{40}(?![\\s\\S])"
             }
           ]
         },

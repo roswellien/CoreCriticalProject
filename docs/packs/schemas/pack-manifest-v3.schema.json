@@ -87,8 +87,9 @@
       "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"
     },
     "version": {
+      "description": "Three numbers, 1.4.0. The end anchor is a lookahead, not $, because Python's and .NET's $ also match before a trailing newline while the native reader's full-string match does not; (?![\\s\\S]) means the absolute end of the string in every regex engine that reads this schema (the Python checker, the launcher's C# check and the native reader's full match), so 1.2.3\\n is refused everywhere alike.",
       "type": "string",
-      "pattern": "^[0-9]{1,5}\\.[0-9]{1,5}\\.[0-9]{1,5}$"
+      "pattern": "^[0-9]{1,5}\\.[0-9]{1,5}\\.[0-9]{1,5}(?![\\s\\S])"
     },
     "path": {
       "description": "Relative, forward slashes. The checker applies the full path rules of contract 1.",

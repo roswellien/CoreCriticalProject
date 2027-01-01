@@ -208,14 +208,16 @@ release or merge approval.
 [contracts.md](contracts.md#1-pack-manifest): `0.0.0` is the reserved development
 value, accepted only by an explicit local Mod Studio context — `--local-mod-studio`
 on `complete_mech_builder.py` and on the bridge's `build-pack`/`check-pack`, forwarded
-to `tools/packs/check_pack.py` as `local_mod_studio=True` — and refused by default for
-shared, imported and published archives, including a bare manifest. No field or file
-inside the source can grant that context, and the context relaxes no other check:
-native admission, stock-share resolution and every contract 1 rule still apply. Release
-builds take the later assigned first release from
+to `tools/packs/check_pack.py` as `local_mod_studio=True` — and refused by the Python
+pack tools by default for shared, imported and published archives, including a bare
+manifest. No field or file inside the source can grant that context, and the context
+relaxes no other check: native admission, stock-share resolution and every contract 1
+rule still apply. `complete_mech_builder.py` does not read the engine-gates file:
+release builds assign `min_engine_version` themselves. The per-feature first supporting
+releases for the coming donor export are assigned by the release maintainer in
 [tools/release/donor-import-engine-gates.json](../../tools/release/donor-import-engine-gates.json)
 (schema
 [donor-import-engine-gates-v1.schema.json](schemas/donor-import-engine-gates-v1.schema.json)),
 compared by integer component; while a required gate such as `stock_shares_v1` or
-`cockpit_visual_v1` is still null, release mode is refused and only the explicit local
-development path remains. `0.0.0` is never an assigned release.
+`cockpit_visual_v1` is still null, that export's release mode is refused and only the
+explicit local development path remains. `0.0.0` is never an assigned release.

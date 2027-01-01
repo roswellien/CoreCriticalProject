@@ -226,19 +226,22 @@ number is not assigned here. Runtime profile checks are required even with that 
   check. A pack with only `visuals` never does.
 - **Reserved development engine version.** `min_engine_version` `0.0.0` is reserved for a
   local Mod Studio development pack: it is a valid numeric triple, but never a real first
-  supporting release. Ordinary validation refuses it everywhere — on a pack folder, on an
-  unpacked archive and on a bare manifest alike — with `min-engine-version-reserved`. Only
-  an explicit out-of-band local context accepts it: the `local_mod_studio=True` keyword in
-  Python (`--local-mod-studio` on `tools/packs/check_pack.py`, `pack_builder.py`,
-  `pack_checker.py`, `complete_mech_builder.py`, and the `build-pack`/`check-pack` bridge
+  supporting release. The Python pack tools refuse it in ordinary validation everywhere —
+  on a pack folder, on an unpacked archive and on a bare manifest alike — with
+  `min-engine-version-reserved`. The launcher's refusal of the reserved value arrives with
+  its own launcher change; the native runtime checks only the number format of
+  `min_engine_version`. Only an explicit out-of-band local context accepts it: the
+  `local_mod_studio=True` keyword in Python (`--local-mod-studio` on `tools/packs/check_pack.py`,
+  `pack_builder.py`, `pack_checker.py`, `complete_mech_builder.py`, and the `build-pack`/`check-pack` bridge
   commands). No field or file inside a pack, project or archive can grant that context, and
   it relaxes no other check: file tables, stock-share and cockpit admission and every other
   rule still apply. Shared, imported, release and published packs always refuse `0.0.0`. The
-  per-feature first supporting releases are assigned by the release maintainer in
+  per-feature first supporting releases for the coming donor export are assigned by the
+  release maintainer in
   [tools/release/donor-import-engine-gates.json](../../tools/release/donor-import-engine-gates.json)
   (schema [donor-import-engine-gates-v1.schema.json](schemas/donor-import-engine-gates-v1.schema.json));
-  while a required gate is null, release mode is blocked and only the explicit local
-  development path remains.
+  no current pack tool reads that file, and while a required gate is null the donor
+  export's release mode is blocked and only the explicit local development path remains.
 
 ### Explicit mech stock sharing
 

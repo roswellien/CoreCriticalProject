@@ -137,7 +137,7 @@ class DuplicateKeyError(ValueError):
     pass
 
 
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     # json.loads keeps the last of two equal keys silently. Two readers could then
     # disagree about what the manifest says, so a repeated key is an error.
     result: dict[str, Any] = {}
@@ -148,7 +148,7 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _reject_non_json_constant(name: str) -> Any:
+def reject_non_json_constant(name: str) -> Any:
     # json.loads accepts NaN, Infinity and -Infinity unless told not to, but they
     # are not JSON: a reader in another language refuses the same file, so the pack
     # check refuses it too (contract 1, manifest rules).
@@ -218,10 +218,15 @@ def _engine_version_problems(
 ) -> list[Problem]:
     """The reserved development min_engine_version, refused outside local Studio validation."""
     version = manifest.get("min_engine_version")
-    if version is None:
+    if not isinstance(version, str):
+        # The schema reports a non-string version where it runs; nothing to compare here.
         return []
     # The schema also admits spellings such as 00.0.0, so compare numbers, not text.
-    is_reserved = all(int(component) == 0 for component in version.split("."))
+    try:
+        is_reserved = all(int(component) == 0 for component in version.split("."))
+    except ValueError:
+        # Not a numeric triple; the schema check reports that where it runs.
+        return []
     if not is_reserved:
         return []
     if local_mod_studio:
@@ -232,6 +237,20 @@ def _engine_version_problems(
         "--local-mod-studio (local_mod_studio=True) context accepts it"
     )
     return [Problem("min-engine-version-reserved", message)]
+
+
+def reserved_engine_version_problems(
+    manifest: Any, *, local_mod_studio: bool = False
+) -> list[Problem]:
+    """The reserved development min_engine_version check on its own.
+
+    check_manifest runs this after the closed schema. A caller that reads a manifest
+    the full check cannot run on — an authoring folder that omits the builder-owned
+    files table, for example — still refuses the reserved value through this helper.
+    """
+    if not isinstance(manifest, dict):
+        return []
+    return _engine_version_problems(manifest, local_mod_studio=local_mod_studio)
 
 
 def check_manifest(manifest: Any, *, local_mod_studio: bool = False) -> list[Problem]:
@@ -252,7 +271,7 @@ def check_manifest(manifest: Any, *, local_mod_studio: bool = False) -> list[Pro
     if problems:
         # The later checks read fields the schema has just said are wrong or missing.
         return problems
-    return _engine_version_problems(manifest, local_mod_studio=local_mod_studio)
+    return reserved_engine_version_problems(manifest, local_mod_studio=local_mod_studio)
 
 
 def _files_on_disk(pack_folder: Path) -> set[str]:
@@ -525,8 +544,8 @@ def _hud_registry_problems(
             return [Problem("hud-limit-exceeded", limit_message)]
         registry = json.loads(
             raw.decode("utf-8"),
-            object_pairs_hook=_reject_duplicate_keys,
-            parse_constant=_reject_non_json_constant,
+            object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_non_json_constant,
         )
     except (OSError, ValueError, RecursionError) as error:
         return [Problem("hud-registry-invalid", f"{where}: supply valid UTF-8 JSON ({error})")]
@@ -635,8 +654,8 @@ def _cockpit_marks_problems(
             raise ValueError(f"reduce the marks file to at most {MAX_COCKPIT_MARKS_BYTES} bytes")
         marks = json.loads(
             raw.decode("utf-8"),
-            object_pairs_hook=_reject_duplicate_keys,
-            parse_constant=_reject_non_json_constant,
+            object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_non_json_constant,
         )
     except (OSError, ValueError, RecursionError) as error:
         return [Problem("cockpit-marks-invalid", f"{where}: supply valid marks JSON ({error})")]
@@ -707,8 +726,8 @@ def _named_overlay_problems(
             raw = stream.read(1_048_577)
         if len(raw) > 1_048_576:
             raise ValueError("registry exceeds 1 MiB")
-        registry = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys,
-                              parse_constant=_reject_non_json_constant)
+        registry = json.loads(raw.decode("utf-8"), object_pairs_hook=reject_duplicate_keys,
+                              parse_constant=reject_non_json_constant)
         schema = json.loads((REPO_ROOT / "docs/packs/schemas/named-overlays-v1.schema.json").read_text(encoding="utf-8"))
         violations = json_schema_subset.find_violations(registry, schema)
         if violations:
@@ -812,8 +831,8 @@ def check_pack(pack_folder: Path, *, native_runtime: Path | None = None,
         text = manifest_path.read_text(encoding="utf-8")
         manifest = json.loads(
             text,
-            object_pairs_hook=_reject_duplicate_keys,
-            parse_constant=_reject_non_json_constant,
+            object_pairs_hook=reject_duplicate_keys,
+            parse_constant=reject_non_json_constant,
         )
     except (OSError, ValueError, RecursionError) as error:
         # json.loads raises RecursionError, which is not a ValueError, on a manifest

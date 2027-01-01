@@ -697,6 +697,24 @@ class SkinBuilderTests(unittest.TestCase):
         # Real Budget accounting: five RGBA pixels for each LOD/channel.
         self.assertEqual(sorted(b.decoded for b in budgets), [20, 20, 20, 20])
 
+    def test_authoring_folder_without_files_still_refuses_the_reserved_version(self):
+        # An authoring folder omits the builder-owned files table, so the full pack
+        # check cannot run on it; the reserved development min_engine_version is
+        # still refused when it is read.
+        source = self.root / "authoring"
+        shutil.copytree(self.source, source)
+        manifest = json.loads((source / "pack.json").read_text())
+        self.assertNotIn("files", manifest)
+        manifest["min_engine_version"] = "0.0.0"
+        (source / "pack.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "min-engine-version-reserved"):
+            skins.export_template(source, "mech-model:walker", self.root / "reserved-template")
+        self.assertFalse((self.root / "reserved-template").exists())
+        # An ordinary release version in the same authoring folder is accepted.
+        manifest["min_engine_version"] = "1.0.0"
+        (source / "pack.json").write_text(json.dumps(manifest))
+        skins.export_template(source, "mech-model:walker", self.root / "released-template")
+
     def test_provider_mesh_pins_for_build_and_update(self):
         first = self.build(pack_source=self.source)
         for lod in (0, 1):
