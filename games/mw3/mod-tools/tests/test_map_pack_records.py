@@ -736,6 +736,15 @@ class ObjectiveTriggerTests(unittest.TestCase):
         self.project.objectives["protect_field_bases"] = True
         block = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
         self.assertNotIn("field_bases", block)
+        # A block that already has the word doesn't keep it, and never gets it twice.
+        document = self.base["reader", "objectives.zrd"]
+        block = document[0][document[0].index("m1") + 1]
+        block += ["field_bases", ["off"]]
+        self.assertNotIn("field_bases",
+                         pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"]))
+        self.project.objectives["protect_field_bases"] = False
+        compiled = pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"]
+        self.assertEqual(compiled.count("field_bases"), 1)
         self.project.objectives["protect_field_bases"] = "yes"
         self.assertEqual(map_objectives.check_objectives(self.project),
                          ["Objectives protect_field_bases: must be true or false."])

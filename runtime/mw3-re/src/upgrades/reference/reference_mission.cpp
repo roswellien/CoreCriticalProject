@@ -163,6 +163,8 @@ File objectives() {
               {M, "secondary", "a group", "none", "", "Optional goals."},
               {M, "final", "a group", "none", "", "Goals after the primary ones."},
               {M, "fail", "a group", "none", "one failed condition fails", "What loses the mission."},
+              {M, "field_bases", "`off` or another word", "on", "",
+               "`off`: losing every mobile field base doesn't lose the mission. Ours: the original always counts them."},
               {C, "sound", "a sound", "none", "", "Played when it is met."},
               {C, "visible", "flag", "1", "", "Shown in the list."},
               {C, "silent", "flag", "0", "", "Met without a word."},

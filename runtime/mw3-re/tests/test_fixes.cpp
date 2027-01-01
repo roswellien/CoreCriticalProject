@@ -1774,9 +1774,7 @@ TEST(map_trigger_message_is_owned_literal_once_and_resets_next_mission) {
   set_valve_hooks(previous_hooks);
 }
 
-// Ours (#1020): a map's goal text that is just a field's name, stored with a space at the
-// end as the map builder stores it, must not change how the goal is read.
-// An added map's field bases are left over from its base world: with "field_bases" ("off") losing
+// Ours (#1020): an added map's field bases are left over from its base world: with "field_bases" ("off") losing
 // them doesn't lose the map. Without it, as in every original mission, it does.
 TEST(map_field_bases_lose_a_mission_unless_the_map_turns_that_off) {
   using namespace mech3;
@@ -1803,19 +1801,27 @@ TEST(map_field_bases_lose_a_mission_unless_the_map_turns_that_off) {
     zgame::Handle valve_find(const char*) override { return 5; }
     void report(int32_t, int32_t, const char*, const char*, zgame::Handle) override {}
   } hooks;
-  auto failures = [&](const std::string& extra) {
-    hooks.json = R"([["m1", [)" + extra +
-                 R"("fail", ["valve_change", ["desc", ["Left"], "valve", ["outside"], "value", [1]]]]]])";
+  const std::string boundary = R"("valve_change", ["desc", ["Left"], "valve", ["outside"], "value", [1]])";
+  auto failures = [&](const std::string& before, const std::string& after, const std::string& group) {
+    hooks.json = "[[\"m1\", [" + before + "\"primary\", [" + boundary + "], \"fail\", [" + group + "]" + after + "]]]";
     Objectives read;
     EXPECT(objectives_load("objectives.zrd", "m1", read, hooks, nullptr));
     return read.fail ? static_cast<int>(read.fail->items.size()) : 0;
   };
-  EXPECT(failures("") == 2);  // the boundary, and the three field bases as one
-  EXPECT(failures(R"("field_bases", ["on"], )") == 2);
-  EXPECT(failures(R"("field_bases", ["off"], )") == 1);
-  EXPECT(failures(R"("desc", ["field_bases "], )") == 2);  // a title is no switch
+  EXPECT(failures("", "", boundary) == 2);  // the boundary, and the three field bases as one
+  EXPECT(failures(R"("field_bases", ["on"], )", "", boundary) == 2);
+  EXPECT(failures(R"("field_bases", ["off"], )", "", boundary) == 1);
+  EXPECT(failures("", R"(, "field_bases", ["off"])", boundary) == 1);  // where the map builder puts it
+  EXPECT(failures("", R"(, "field_bases", "off")", boundary) == 1);
+  EXPECT(failures("", "", "") == 1);  // without any other failure
+  EXPECT(failures("", R"(, "field_bases", ["off"])", "") == 0);
+  EXPECT(failures(R"("desc", ["field_bases "], )", "", boundary) == 2);  // a title is no switch
+  // Only the mission's own word counts, not one inside another record.
+  EXPECT(failures(R"("notes", ["field_bases", ["off"]], )", "", boundary) == 2);
 }
 
+// Ours (#1020): a map's goal text that is just a field's name, stored with a space at the
+// end as the map builder stores it, must not change how the goal is read.
 TEST(map_goal_text_named_like_a_field_reads_as_any_other_text) {
   using namespace mech3;
   struct GoalHooks : ObjectiveHooks {
@@ -1857,15 +1863,19 @@ TEST(map_goal_text_named_like_a_field_reads_as_any_other_text) {
       line += " valve " + std::to_string(change.watch) + " " + std::to_string(change.target);
     } else if (goal.kind == Objective::kDestroy) {
       line += " entity " + static_cast<const DestroyObjective&>(goal).name.value_or("none");
+    } else if (goal.kind == Objective::kReachArea) {
+      const auto& area = static_cast<const ReachAreaObjective&>(goal);
+      line += " radius " + std::to_string(area.radius) + " node " + std::to_string(area.node);
     }
     return line;
   };
-  // The three kinds of goal a map can have, all with the same text, in two groups.
+  // The four kinds of goal a map can have, all with the same text, in two groups.
   auto read = [&](const std::string& text) {
     const std::string desc = "\"desc\", [\"" + text + "\"], ";
     const std::string goals = "[\"destroy_entity\", [" + desc + "\"foe_01\"], \"node_change\", [" + desc +
                               "\"node\", [\"barn_01\", \"healthy\"], \"state\", [\"inactive\"]], \"valve_change\", [" +
-                              desc + "\"valve\", [\"map_trigger_1\"], \"value\", [1]]]";
+                              desc + "\"valve\", [\"map_trigger_1\"], \"value\", [1]], \"reach_area\", [" + desc +
+                              "\"nav\", [\"nav_alpha\"], \"radius\", [50.0]]]";
     hooks.json = "[\"m1\", [\"primary\", " + goals + ", \"secondary\", " + goals +
                  ", \"final\", [], \"fail\", []]]";
     Objectives objectives;
@@ -1881,8 +1891,9 @@ TEST(map_goal_text_named_like_a_field_reads_as_any_other_text) {
   EXPECT(expected.find("node 4 0") != std::string::npos);
   EXPECT(expected.find("valve 5 1") != std::string::npos);
   EXPECT(expected.find("entity foe_01") != std::string::npos);
+  EXPECT(expected.find("radius 50") != std::string::npos);
   const char* const kFieldNames[] = {
-      "active", "button", "cmd", "cond_salvage", "desc", "entity", "fail", "final", "goal_count", "group",
+      "active", "button", "cmd", "cond_salvage", "desc", "entity", "fail", "field_bases", "final", "goal_count", "group",
       "key", "list", "m1", "nav", "node", "part", "persist", "point", "primary", "radius", "salvage",
       "secondary", "set_valve", "silent", "simultaneous", "sound", "state", "test", "value", "valve",
       "velocity", "visible", "weapon"};

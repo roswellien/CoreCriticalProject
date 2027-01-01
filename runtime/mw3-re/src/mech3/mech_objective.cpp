@@ -690,10 +690,8 @@ void add_mobile_hq(const char* desc, std::unique_ptr<ObjectiveGroup>& fail, Obje
 // never have it. Their field bases belong to the mission; on a map with goals of its own they are
 // left over from the base world, and losing them must not lose the map.
 bool field_bases_count(Node* block) {
-  const Node* value = zrdr::find_flat(block, "field_bases", 1);
-  if (!value || value->type != zrdr::List || value->list[0].i < 2) return true;
-  const Node& word = value->list[1];
-  return word.type != zrdr::String || std::strcmp(word.s, "off") != 0;
+  const char* word = zrdr::get_string_flat(block, "field_bases", 1);
+  return !word || std::strcmp(word, "off") != 0;
 }
 
 // Mech3.exe 1.2 @ 0x0045c340

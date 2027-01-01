@@ -722,12 +722,14 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   put the description before the positional entity names, as the reader requires.
   Nav goals use `reach_area`, the nav's auxname, and a 50 m radius. Trigger goals watch their
   entry valve. Primary evacuation goals go into `final` after the other primary goals; an evac
-  alone is primary. The base failure group stays only if all its conditions watch surviving
-  valves, including those made by player region watches. The engine also checks player death.
+  alone is primary. Each of the base mission's own failure conditions stays if it watches surviving
+  valves, including those made by player region watches; a nested list stays only if all of its
+  conditions do. The engine also checks player death.
 - The engine adds one more failure to every campaign mission: all mobile field bases that are
   active (`mobilehq_01`-`mobilehq_03`) destroyed. They come with the base world, so a map with
   goals of its own writes `field_bases (off)` into its mission block and can't be lost that way.
-  `"protect_field_bases": true` in the project's `objectives` keeps the rule.
+  `"protect_field_bases": true` in the project's `objectives` keeps the rule. A map without
+  goals of its own keeps the base's whole mission, this rule included, whatever the setting says.
 - The map's title heads its objectives screen: it is the `desc` of its mission block. Letters the
   game's fonts don't have lose their accents.
 - Each trigger adds a 16-sided convex region, a uniquely named `map_trigger_<n>` valve and a
