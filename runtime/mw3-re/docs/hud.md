@@ -1792,9 +1792,14 @@ untouched pixels. Each painted pixel follows the coverage plane's rule
   declines.
 - Any other colour is opaque.
 
-Every overlay texel is therefore fully opaque or fully transparent. Each
-static texture is used for one frame and released when the next frame begins,
-so it never fills the long-lived artwork cache.
+Every overlay texel is therefore fully opaque or fully transparent. The
+overlays draw from a few textures of their own, matched by size and refilled
+each frame, so they never fill the long-lived artwork cache. They are kept
+until 600 frames pass without using them. Making a new one each frame changed
+the HUD's reserved texture set, and the game thread then waited for the render
+worker every frame (#1415). HD text labels refill their own texture for the
+same reason when their text changes: radar static makes the marker's distance
+readout change every frame.
 
 The overlay declines, and the old single `damage static` write and fallback
 apply, for another target, an RGB555 target, bad geometry, a key-colour pixel,

@@ -277,6 +277,8 @@ std::shared_ptr<const platform::HudImage> GpuHud::lookup_pack_artwork(const zimg
 GpuHud::~GpuHud() {
   cancel();
   for (const auto& item : resources_) renderer_.release_texture(item.second.texture);
+  for (const auto &item : static_textures_)
+      renderer_.release_texture(item.texture);
   std::fprintf(stderr,
                "GPU HUD: %llu layers, %llu images, %llu artwork hits, %llu text hits, %llu points, "
                "%llu spans, %llu lines, %llu circles, %llu static overlays; native CPU shadow "
@@ -385,8 +387,8 @@ void GpuHud::begin_frame(const uint16_t* target, int width, int height, int pitc
     screen_2d_records_.reserve(256);
   commands_.clear();
   menu_ripples_.clear();
-  release_transient_resources();  // last frame's static overlays
   ++frame_;
+  release_idle_static_textures();
   if (!observation_only_) {
     evict_old_resources();
     uint64_t source_bytes = 0;
@@ -941,23 +943,17 @@ bool GpuHud::static_overlay(const uint16_t* origin, uint32_t width, uint32_t hei
 
   try {
     // Pixels the static did not paint are fully transparent, so the HD panel shows through.
-    auto image = std::make_shared<platform::HudImage>();
-    image->width = width;
-    image->height = height;
-    image->pixels.resize(size_t(width) * height);
+    static_pixels_.resize(size_t(width) * height);
     for (uint32_t row = 0; row < height; ++row) {
       const uint16_t* src_row = source_row(row);
       const uint8_t* mask_row = painted + size_t(row) * width;
-      uint32_t* dst_row = image->pixels.data() + size_t(row) * width;
+      uint32_t *dst_row = static_pixels_.data() + size_t(row) * width;
       for (uint32_t col = 0; col < width; ++col) {
         const bool opaque = mask_row[col] && *classify(&src_row[col]) == Painted::kOpaque;
         dst_row[col] = opaque ? rgb565::to_premultiplied_rgba8(src_row[col], 255) : 0u;
       }
     }
-    // Static changes every frame, so its texture is never reused: it is released when the next
-    // frame begins instead of filling the long-lived cache and pushing HD artwork out of it.
-    const int handle = texture(image);
-    transient_resources_.push_back(image.get());
+    const int handle = static_texture(width, height, static_pixels_);
     rectangle(float(x), float(y), float(x + int(width)), float(y + int(height)), 0xffffffffu,
               handle, 0.f, 0.f, 1.f, 1.f, platform::TextureFilter::kNearest);
     ++frame_resolved_regions_;
@@ -973,15 +969,61 @@ bool GpuHud::static_overlay(const uint16_t* origin, uint32_t width, uint32_t hei
   }
   return true;
 }
-void GpuHud::release_transient_resources() {
-  for (const platform::HudImage* image : transient_resources_) {
-    auto found = resources_.find(image);
-    if (found == resources_.end()) continue;  // already evicted
-    renderer_.release_texture(found->second.texture);
-    resource_bytes_ -= found->second.image->pixels.size() * sizeof(uint32_t);
-    resources_.erase(found);
-  }
-  transient_resources_.clear();
+int GpuHud::static_texture(uint32_t width, uint32_t height, const std::vector<uint32_t> &pixels) {
+    const auto *bytes = reinterpret_cast<const uint8_t *>(pixels.data());
+    for (auto &item : static_textures_) {
+        // Draws are submitted when the frame finishes, so a texture already drawn this frame must
+        // keep its pixels: a second panel of the same size needs its own.
+        const bool drawn_this_frame = item.used == frame_;
+        if (drawn_this_frame || item.width != width || item.height != height)
+            continue;
+        renderer_.update_texture(item.texture, static_cast<int>(width), static_cast<int>(height),
+                                 bytes);
+        item.used = frame_;
+        return item.texture;
+    }
+    static_textures_.reserve(static_textures_.size() + 1); // so adding it below cannot throw
+    const int handle =
+        renderer_.create_texture(static_cast<int>(width), static_cast<int>(height), bytes, 1);
+    if (handle < 0)
+        throw std::runtime_error("GPU HUD static texture allocation failed");
+    static_textures_.push_back({handle, width, height, frame_});
+    return handle;
+}
+void GpuHud::release_idle_static_textures() {
+    for (auto item = static_textures_.begin(); item != static_textures_.end();) {
+        if (frame_ - item->used <= kStaticTextureIdleFrames) {
+            ++item;
+            continue;
+        }
+        renderer_.release_texture(item->texture);
+        item = static_textures_.erase(item);
+    }
+}
+int GpuHud::text_texture(const zimg::Texture *source,
+                         const std::shared_ptr<const platform::HudImage> &image) {
+    if (last_text_images_.size() > 512)
+        last_text_images_.clear();
+    const platform::HudImage *&last_image = last_text_images_[source];
+    const auto previous = resources_.find(last_image);
+    const bool already_cached = resources_.count(image.get()) != 0;
+    last_image = image.get();
+    // Draws are submitted when the frame finishes, so a texture drawn this frame keeps its pixels.
+    if (already_cached || previous == resources_.end() || previous->second.used == frame_ ||
+        previous->second.image->width != image->width ||
+        previous->second.image->height != image->height)
+        return texture(image);
+    renderer_.update_texture(previous->second.texture, static_cast<int>(image->width),
+                             static_cast<int>(image->height),
+                             reinterpret_cast<const uint8_t *>(image->pixels.data()));
+    // The same entry, now holding the new image; its size in bytes is unchanged.
+    auto entry = resources_.extract(previous);
+    entry.key() = image.get();
+    entry.mapped().image = image;
+    entry.mapped().used = frame_;
+    const int handle = entry.mapped().texture;
+    resources_.insert(std::move(entry));
+    return handle;
 }
 int GpuHud::texture(const std::shared_ptr<const platform::HudImage>& image) {
   auto found = resources_.find(image.get());
@@ -2270,15 +2312,16 @@ void GpuHud::image(const zimg::Texture* source, int32_t x, int32_t y, uint16_t k
   const auto enhanced = (!menu_mode_ && options_.text)
                             ? ztwod::host().hud_text_image(source, density_, key)
                             : nullptr;
-  if (enhanced) {
-    selected = std::move(enhanced);
-    ++text_hits_;
-    ++frame_stats_.text_hits;
+  const bool is_hd_text = enhanced != nullptr;
+  if (is_hd_text) {
+      selected = std::move(enhanced);
+      ++text_hits_;
+      ++frame_stats_.text_hits;
   } else if (check_artwork) {
-    if (auto found = artwork_.find(identity); found != artwork_.end()) {
-      selected = found->second;
-      ++hits_;
-    }
+      if (auto found = artwork_.find(identity); found != artwork_.end()) {
+          selected = found->second;
+          ++hits_;
+      }
   }
   // Pack replacements come after enhanced text and the standalone roots, and
   // only in a mission frame: the pack loop runs named then legacy per pack, in
@@ -2310,7 +2353,7 @@ void GpuHud::image(const zimg::Texture* source, int32_t x, int32_t y, uint16_t k
       return;
     }
   } else {
-    handle = texture(selected);
+      handle = is_hd_text ? text_texture(source, selected) : texture(selected);
   }
   const float du = (selected->u1 - selected->u0) / source->width,
               dv = (selected->v1 - selected->v0) / source->height;
