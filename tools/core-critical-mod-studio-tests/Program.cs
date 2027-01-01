@@ -145,6 +145,54 @@ try
             application => CampaignSectionChecks.CheckExportAndInstallLifecycle(
                 application, Folder("campaign-ui-export")),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("map section opens a map project and shows its notes",
+        () => wpf.RunAsync("Map open",
+            application => MapSectionChecks.CheckOpen(application, Folder("map-ui-open")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map section edits each field with live rule errors",
+        () => wpf.RunAsync("Map fields",
+            application => MapSectionChecks.CheckFieldEditsAndErrors(
+                application, Folder("map-ui-fields")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map undo and redo from buttons, menu and keys, and the list after undo",
+        () => wpf.RunAsync("Map undo/redo",
+            application => MapSectionChecks.CheckUndoRedo(application, Folder("map-ui-undo")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map view follows the base and is saved with the project",
+        () => wpf.RunAsync("Map view and project",
+            application => MapSectionChecks.CheckMapView(application, Folder("map-ui-view")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map object list filter",
+        () => wpf.RunAsync("Map filter",
+            application => MapSectionChecks.CheckListFilter(application, Folder("map-ui-filter")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("new map for each layout and base, with dialog cancels and a failed create",
+        () => wpf.RunAsync("Map new",
+            application => MapSectionChecks.CheckNewMap(application, Folder("map-ui-new")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map import with its cancels and failures",
+        () => wpf.RunAsync("Map import",
+            application => MapSectionChecks.CheckImport(application, Folder("map-ui-import")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map section asks about unsaved changes before any dialog",
+        () => wpf.RunAsync("Map save question",
+            application => MapSectionChecks.CheckSaveQuestion(application, Folder("map-ui-saveq")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("switching between mech, campaign and map projects in both directions",
+        () => wpf.RunAsync("Map switching",
+            application => MapSectionChecks.CheckSwitching(application, Folder("map-ui-switch")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("closing with a map project open",
+        () => wpf.RunAsync("Map closing",
+            application => MapSectionChecks.CheckClosing(application, Folder("map-ui-close")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map section automation names and minimum-size layout",
+        () => wpf.RunAsync("Map layout",
+            application => MapSectionChecks.CheckAutomationNamesAndMinSize(
+                application, Folder("map-ui-layout")),
+            TimeSpan.FromSeconds(30)));
+    Check("map support metadata matches the real map_support.json and the templates",
+        () => MapSectionChecks.CheckSupportAgainstRealFile());
     Console.WriteLine($"Mod Studio checks: {passed} passed.");
     return 0;
 }

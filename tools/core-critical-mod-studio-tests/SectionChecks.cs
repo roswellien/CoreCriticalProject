@@ -19,17 +19,26 @@ internal static class SectionChecks
         var window = new MainWindow();
         try
         {
-            foreach (var item in new[] { window.MapRailItem, window.ContentRailItem })
-            {
-                RequireCannotSelect(item);
-                Require(window.MechRailItem.IsChecked == true && item.IsChecked == false,
-                    $"{item.Name} replaced the mech section.");
-            }
-            foreach (var item in new[] { window.NewMapMenuItem, window.NewContentMenuItem })
-            {
-                Require(!item.IsEnabled && ((string)item.Header).Contains("coming soon"),
-                    $"{item.Name} can be used, or does not say that it is coming soon.");
-            }
+            RequireCannotSelect(window.ContentRailItem);
+            Require(window.MechRailItem.IsChecked == true && window.ContentRailItem.IsChecked == false,
+                "Content replaced the mech section.");
+            // The Map rail item is enabled now and selects the map section.
+            Select(window.MapRailItem);
+            Require(window.MapRailItem.IsChecked == true
+                && window.MapEditor.Visibility == Visibility.Visible
+                && window.MechEditor.Visibility == Visibility.Collapsed,
+                "Selecting the Map rail item did not show the map section.");
+            Select(window.MechRailItem);
+            Require(window.MechRailItem.IsChecked == true
+                && window.MechEditor.Visibility == Visibility.Visible
+                && window.MapEditor.Visibility == Visibility.Collapsed,
+                "Selecting the Mech rail item did not show the mech section again.");
+            Require(!window.NewContentMenuItem.IsEnabled
+                && ((string)window.NewContentMenuItem.Header).Contains("coming soon"),
+                "NewContentMenuItem can be used, or does not say that it is coming soon.");
+            Require(window.NewMapMenuItem.IsEnabled
+                && ((string)window.NewMapMenuItem.Header).Contains("Map"),
+                "New project > Map is not available.");
             Require(window.NewMechMenuItem.IsEnabled && window.NewCampaignMenuItem.IsEnabled
                 && window.CampaignRailItem.IsEnabled,
                 "A new mech or campaign project cannot be created.");
@@ -173,8 +182,6 @@ internal static class SectionChecks
         }
         return new Dictionary<string, string>
         {
-            ["a map project"] = Create("section-map", "project.json",
-                """{"format":"MW3_MAP_PACK_V1"}"""),
             ["a content project"] = Create("section-content", "studio.json",
                 """{"type":"content"}"""),
             ["a damaged project"] = Create("section-damaged", "project.json", "{"),
@@ -182,6 +189,13 @@ internal static class SectionChecks
             ["a project with a damaged source"] = Create("section-source", "project.json",
                 """{"version":1,"lods":[{"parts":{}},{"source":5,"parts":{}}]}""")
         };
+    }
+
+    // Selects the item the way a screen reader does.
+    private static void Select(RadioButton item)
+    {
+        ISelectionItemProvider provider = new RadioButtonAutomationPeer(item);
+        provider.Select();
     }
 
     // Selects the item the way a screen reader does, which WPF refuses for a disabled control.

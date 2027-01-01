@@ -168,6 +168,73 @@ class MapExportTests(unittest.TestCase):
         self.write(assets=[an_object("spawn", faction="player")])
         self.set_state("spawn", "game")
         self.assertEqual(map_export.check_project(self.folder)["problems"], [])
+        self.write(lighting={"rain_intensity": 0.5})
+        self.set_state("lighting.rain", "saved")
+        self.assertIn("lighting.rain", self.noted())
+        self.set_state("lighting.rain", "game")
+        self.assertNotIn("lighting.rain", self.noted())
+
+    def noted(self) -> list[str]:
+        """The fields a check names as not used in game."""
+        return [item["field"] for item in map_export.check_project(self.folder)["not_in_game"]]
+
+    def test_lighting_set_to_zero_or_false_is_noted(self) -> None:
+        for group, lighting in (
+            ("time_of_day", {"time_of_day": 0.0}),
+            ("fog", {"fog_distance": 0.0}),
+            ("sun", {"strength": 0.5}),
+        ):
+            with self.subTest(group=group):
+                self.write(lighting=lighting)
+                self.set_state(f"lighting.{group}", "saved")
+                self.assertIn(f"lighting.{group}", self.noted())
+        self.write(lighting={})
+        self.assertFalse([field for field in self.noted() if field.startswith("lighting.")])
+
+    def test_left_out_object_takes_no_place(self) -> None:
+        table = map_export.load_support()
+        table["object_limit"] = 2
+        table["objects"]["c1"].update(factory=1, bunker=3)
+        self.write(
+            assets=[an_object("factory", 1), an_object("factory", 2), an_object("bunker", 1)]
+        )
+        with mock.patch.object(map_export, "load_support", return_value=table):
+            problems = map_export.check_project(self.folder)["problems"]
+        self.assertEqual([item["asset_id"] for item in problems], ["factory_2"])
+
+    def test_values_the_builder_refuses_are_named_by_the_check(self) -> None:
+        for context, changes in (
+            ("terrain", {"terrain": {"height_modifications": {"bad_key": 5.0}}}),
+            ("terrain", {"terrain": {"height_modifications": [1, 2]}}),
+            ("terrain", {"terrain": {"height_modifications": {"10,20": True}}}),
+            ("terrain", {"terrain": {"width": "Infinity"}}),
+            ("object", {"assets": [an_object("bunker", x="NaN")]}),
+            ("object", {"assets": [an_object("trig_evac", yaw_deg="1e999")]}),
+            ("project", {"drop_config": []}),
+            ("project", {"drop_config": [1]}),
+            ("project", {"drop_config": False}),
+            ("project", {"base_operation": []}),
+            ("project", {"assets": [an_object("bunker", x=10**309)]}),
+        ):
+            with self.subTest(changes=str(changes)[:60]):
+                self.write(**changes)
+                with self.assertRaisesRegex(ValueError, f"^{context}: "):
+                    map_export.check_project(self.folder)
+        self.write(drop_config=None)
+        self.assertEqual(map_export.check_project(self.folder)["problems"], [])
+
+    def test_unreadable_files_are_named(self) -> None:
+        path = self.write() / "project.json"
+        text = path.read_text(encoding="utf-8")
+        path.write_text(text[:-1] + ', "a": 1' + "0" * 5000 + "}", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "^project: .*too large"):
+            map_export.check_project(self.folder)
+        path.write_text(text, encoding="utf-8")
+        with (
+            mock.patch.object(map_export.os, "open", side_effect=PermissionError(13, "Denied")),
+            self.assertRaisesRegex(ValueError, "^project: project.json could not be read. Denied"),
+        ):
+            map_export.check_project(self.folder)
 
     def test_points_the_builder_refuses_are_named_and_can_be_left_out(self) -> None:
         self.write(
@@ -222,7 +289,7 @@ class MapExportTests(unittest.TestCase):
             '{"format": "MW3_MAP_PACK_V1", "a": 1e999}': "1e999",
             '{"format": "MW3_MAP_PACK_V1", "assets": {}}': "assets must be a list",
             '{"format": "MW3_MAP_PACK_V1", "assets": [1]}': "Object 1",
-            '{"format": "MW3_MAP_PACK_V1", "assets": [{"x": "far"}]}': "wrong type",
+            '{"format": "MW3_MAP_PACK_V1", "assets": [{"x": "far"}]}': "x must be a finite number",
             '{"format": "other"}': "not a map project",
             "{": "not valid JSON",
         }
