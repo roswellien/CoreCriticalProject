@@ -13,7 +13,7 @@ from pathlib import Path
 TOOLS=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(TOOLS))
 sys.path.insert(0,str(TOOLS.parents[2]/'tools/packs'))
-from donor_lod import minimum_triangles,partitions,reduce_scene,validate_authored_scene,validate_partition
+from donor_lod import keep_above_ground,minimum_triangles,partitions,reduce_scene,validate_authored_scene,validate_partition
 from mech_model_converter.data import ConversionError
 
 # These tests never start Blender, but it must be a plain file: on Linux, python itself is a link.
@@ -44,6 +44,13 @@ class DonorLodTests(unittest.TestCase):
                 reduce_scene(scene,7,2,blender=STAND_IN_BLENDER,temporary_root=root)
             self.assertEqual(len(seen),1)
             self.assertEqual(list(root.iterdir()),[])
+
+    def test_simplified_feet_never_go_below_the_source_ground(self):
+        source={'objects':[dict(vertices=[vertex([0,0,.1]),vertex([1,0,0]),vertex([0,1,2])])]}
+        reduced={'objects':[dict(vertices=[vertex([.5,.25,-.055]),vertex([1,0,0]),vertex([0,1,2])])]}
+        keep_above_ground(source,reduced)
+        self.assertEqual([v['position'] for v in reduced['objects'][0]['vertices']],
+                         [[.5,.25,0],[1,0,0],[0,1,2]])
 
     def test_discrete_partition_proposals_fit_the_global_cap(self):
         # A closed octahedron can collapse to a six-face bipyramid. A legal

@@ -366,13 +366,16 @@ def select_joints(skeleton, aliases, direct, canonical_data, settings):
     A joint match says which bone owns a joint's faces. Several joints may share a
     bone, but only one of them can be its turning point: the joint that carries
     the bone's own name. To turn around another joint, match that named joint to a
-    different bone or set a pivot.
+    different bone or set a pivot. MW5 feet have several toe joints with the same
+    owner; the name listed first in the joint table wins, whatever the file's order.
     """
     selected = {}
+    preference = {alias: place for place, alias in enumerate(aliases)}
     for bone in canonical_data["bones"]:
         name = bone["name"]
         matches = [key for key, owner in direct.items() if owner == name]
         named = [key for key in matches if aliases.get(skeleton["joints"][key]["name"]) == name]
+        named.sort(key=lambda key: preference[skeleton["joints"][key]["name"]])
         # Guessing between unnamed joints could quietly move a hip to the ground.
         _check(bool(named) or len(matches) <= 1 or name in settings.get("pivots", {}), name,
                f"Joints {', '.join(matches)} all belong to this bone. Keep one, or give the bone a pivot.", matches)
@@ -788,6 +791,14 @@ def run_donor_fit(request_path, *, blender=None):
     scale = target_height/height
     fit_transform = np.diag([scale,scale,scale,1.0])
     fit_transform[2,3] = -float(positions[:,2].min())*scale
+    # MW3 moves the hip along the ground itself and expects it to stand at the origin. A
+    # model file may have its own origin elsewhere, which would push the feet off their marks.
+    if "Pelvis" in settings.get("pivots",{}):
+        pelvis = np.array([*settings["pivots"]["Pelvis"],1.0],dtype=float)
+    else:
+        pelvis = posed[selected["Pelvis"]][:,3] if "Pelvis" in selected else None
+    if pelvis is not None:
+        fit_transform[:2,3] = -(basis @ pelvis)[:2]*scale
     _transform_scene(scene,fit_transform)
     source_to_fit = fit_transform @ basis
     bones, canonical_positions = [], {}
