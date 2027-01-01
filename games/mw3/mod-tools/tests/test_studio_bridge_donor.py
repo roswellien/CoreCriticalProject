@@ -56,7 +56,7 @@ class DonorBridgeTests(unittest.TestCase):
                         "donor-import": "available",
                         "mw3-read-controller": "available",
                         "donor-fit": "available",
-                        "prepare-export": "unavailable",
+                        "prepare-export": "available",
                     }
                     if flag == "1"
                     else dict.fromkeys(OPERATIONS, "guarded")
@@ -80,7 +80,7 @@ class DonorBridgeTests(unittest.TestCase):
                     elif operation == "donor-fit":
                         self.assertIn("missing-request.json", payload["message"])
                     else:
-                        self.assertIn("unavailable", payload["message"])
+                        self.assertIn("missing-request.json", payload["message"])
                 self.assertEqual(list(self.root.iterdir()), [])
 
     def test_required_machine_arguments_and_absolute_request(self):
@@ -163,7 +163,7 @@ class DonorBridgeTests(unittest.TestCase):
                 "donor-import": "available",
                 "mw3-read-controller": "available",
                 "donor-fit": "available",
-                "prepare-export": "unavailable",
+                "prepare-export": "available",
             },
         )
         self.assertEqual(payload["fields"]["mw3-read-controller"],

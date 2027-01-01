@@ -14,6 +14,32 @@ from donor_definition import identities, prepare_definition, get, roster_text
 
 
 class ClosureTests(unittest.TestCase):
+    def test_inventory_requires_complete_soils_and_worlds(self):
+        from donor_closure import SOILS
+        file = dict(path='input.json', bytes=1, sha256='a'*64)
+        report = dict(version=1, roster='new', model='new', omissions=[], definition=file,
+                      mod=file, own_resources={}, runtime=file, stock_inputs={},
+                      worlds=['world1', 'world2'], failures=[],
+                      stock_services={'service': dict(kind='effect', name='effect', source='stock',
+                                                     worlds=['world1', 'world2'], evidence=[])},
+                      soils=[dict(kind=kind, slot=slot, source='absent', name='soil'+slot.title())
+                             for kind in ('sound', 'effect') for slot in SOILS])
+        recipe = recipe_from_inventory(report, 'new', 'new', [])
+        self.assertEqual(len(recipe['soils']), 22)
+        self.assertEqual(recipe['stock_services'], [dict(kind='effect', name='effect', source='stock')])
+        for fault in ('soil', 'world', 'failure', 'identity'):
+            changed = copy.deepcopy(report)
+            if fault == 'soil':
+                changed['soils'][-1] = changed['soils'][0]
+            elif fault == 'world':
+                changed['stock_services']['service']['worlds'].pop()
+            elif fault == 'failure':
+                changed['failures'] = [dict(reason='missing node', context='effect')]
+            else:
+                changed['roster'] = 'wrong'
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                recipe_from_inventory(changed, 'new', 'new', [])
+
     def test_model_names_cannot_enter_reserved_namespaces(self):
         for value in ("soil", "icon", "Bad", "has-dash", "a" * 16):
             with self.subTest(value=value), self.assertRaises(ValueError):

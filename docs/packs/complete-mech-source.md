@@ -21,6 +21,37 @@ unknown recipe versions/fields and existing output names refuse the build.
 Refusal leaves no archive. Exact source bytes and declarations determine the
 archive; no stock input is copied into staging or into the archive.
 
+## Donor preparation
+
+With the donor feature explicitly enabled for the Studio process, `studio_bridge.py
+prepare-export --request <request.json> --runtime <machine-runtime> --install
+<read-only-stock>` prepares a fresh project build run. A new donor project may use
+`source: null`; an optional authored source remains read only. Preparation verifies
+the accepted fit, registered HD conversion, saved loadout, marker state and input
+digests. Missing native-base or gait components refuse by their module name.
+
+The final edited definition and own effects enter the native inventory collector
+before the recipe is written. Collection alone does not establish admission:
+preparation then requires stock-share and complete-source checks against the same
+runtime and stock. The source has six own motions, both native bases, both HD
+LODs, explicit shares, all soil outcomes and licence text. Normal maps are optional.
+An unselected own cockpit uses the exclusive stock HUD share and decoded eye/cage.
+Selected own cockpit outputs append materials, merge the visual binding and update
+the definition eye/cage; their intermediate reports remain outside payload.
+
+`donor-provenance.json` stays beside `mech-source.json`. The artifact report records
+roles and byte digests; a separate development preparation report supplies the
+verified desktop intake contract. Neither report nor provenance asserts rights
+acknowledgement or installation authority. Preparation creates no archive.
+
+Project-root `markers.json` version 1 binds `fit_sha256` to the accepted fit report,
+`loadout_sha256` to saved edits, and two ordered `lods` records to each converted
+`mesh_sha256`. Each record has `lod` and `marks`, keyed by definition firepoint ID.
+Each mark contains `confirmed`, `mount`, fitted donor-space `position` and nullable
+source `socket` identity. Export requires every mark confirmed with matching mounts
+and current digests. Only staged translations change; rotations and scale remain.
+Headlights remain external to the pack.
+
 The [recipe schema](schemas/mech-source-v1.schema.json) is closed. Required fields:
 
 | Field | Meaning |

@@ -17,6 +17,8 @@ Commands:
 - `check-pack`: check an archive against the runtime and stock installation.
   Both take `--local-mod-studio`, the explicit local Mod Studio development context
   that alone accepts the reserved development `min_engine_version` 0.0.0.
+- `prepare-export`: generate and natively admit a donor source in a fresh project
+  build run. No archive is created; desktop staging verifies its report first.
 
 Area handlers live in fixed sibling modules (such as `studio_bridge_mech.py`) loaded
 by exact local path. Inputs stay read-only; Blender runs offline with scene

@@ -105,6 +105,9 @@
     "games/mw3/mod-tools/templates/hatamoto-26t/source/payload/pack.json",
     "games/mw3/mod-tools/donor_definition.py",
     "games/mw3/mod-tools/donor_closure.py",
-    "games/mw3/mod-tools/donor_provenance.py"
+    "games/mw3/mod-tools/donor_provenance.py",
+    "games/mw3/mod-tools/donor_prepare_export.py",
+    "games/mw3/mod-tools/donor_data/effects/eject.json",
+    "games/mw3/mod-tools/donor_data/effects/eject.flt.json"
   ]
 }

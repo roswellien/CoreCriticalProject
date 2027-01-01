@@ -38,7 +38,7 @@ def capabilities() -> dict[str, str]:
         "donor-import": "available",
         "mw3-read-controller": "available",
         "donor-fit": "available",
-        "prepare-export": "unavailable",
+        "prepare-export": "available",
     }
 
 
@@ -125,6 +125,13 @@ def dispatch(arguments: Any) -> dict[str, Any]:
             valid = ids and all(isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}",value) for value in ids)
             result["ids"] = ids if valid else [fallback]
             return result
+    elif operation == "prepare-export":
+        try:
+            preparer = _load_fixed_sibling("donor_prepare_export", MOD_TOOLS_DIR / "donor_prepare_export.py")
+            return preparer.run_prepare_export(arguments.request, arguments.runtime, arguments.install,
+                                               blender=getattr(arguments, "blender", None))
+        except Exception as error:
+            return {"ok": False, "context": "prepare-export", "message": str(error)}
     elif operation == "mw3-read-controller":
         # The dispatcher installs only fixed sibling import paths, including
         # packaged pack tools. Executable paths are never read from JSON.

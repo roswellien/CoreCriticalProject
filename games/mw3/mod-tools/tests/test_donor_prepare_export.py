@@ -1,0 +1,189 @@
+"""Preparation transactions with authored geometry and injected native/component tools.
+
+The native seam cannot establish real admission. It checks the exact edited input
+and records order; integration evidence must separately use the native executable.
+"""
+
+import copy
+import hashlib
+import json
+import shutil
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+TOOLS = Path(__file__).resolve().parents[1]
+ROOT = TOOLS.parents[2]
+sys.path[:0] = [str(TOOLS), str(TOOLS/'tests'), str(ROOT/'tools/packs')]
+import donor_prepare_export as prepare
+from donor_closure import SOILS, digest, inventory, record, write_json
+from donor_definition import get
+from test_donor_fit import authored_project, run_donor_fit, save_json
+from mech_model_converter.core import convert
+
+
+def fixture(root):
+    request, settings = authored_project(root)
+    definition = [["chicken", ["true"], "clan", ["false"], "max_mass", [50],
+                   "weight_class", ["medium"], "skins", ["Stock", ["old_image"]],
+                   "camera", ["attach", ["desired_pos", [0, 1, -.5]]],
+                   "hud", ["cage", ["mech_bastion_hud"]],
+                   "animations", ["canned", [], "motion", ["walk", ["trans", [.1, .9]]]],
+                   "configurations", ["primary", ["equipment", None, "weapons", None]]]]
+    definition_record = save_json(root/'stock/definition.json', definition)
+    summary = json.loads((root/'stock/stock-summary.json').read_text())
+    summary['definition'] = definition_record
+    summary_record = save_json(root/'stock/stock-summary.json', summary)
+    imported_path = root/'donor/donor-import.json'
+    settings['stock_summary'] = dict(path='stock/stock-summary.json', sha256=summary_record['sha256'])
+    settings['donor_import'] = dict(path='donor/donor-import.json', sha256=digest(imported_path)['sha256'])
+    save_json(root/'fit.json', settings)
+    run_donor_fit(request)
+    run = root/'fit/run-002'
+    candidate = json.loads((run/'project.candidate.json').read_text())
+    project = copy.deepcopy(candidate)
+    for row in project['lods']:
+        row['source'] = 'fit/run-002/'+row['source']
+    save_json(root/'project.json', project)
+    report = json.loads((run/'fit-report.json').read_text())
+    combined = '\n'.join(report['inputs'][key]['sha256'] for key in ('import', 'summary', 'settings'))
+    settings['accepted'] = dict(run='fit/run-002', candidate_sha256=report['candidate']['sha256'],
+        report_sha256=digest(run/'fit-report.json')['sha256'],
+        inputs_sha256=hashlib.sha256(combined.encode()).hexdigest(), preset_sha256=report['preset']['sha256'])
+    save_json(root/'fit.json', settings)
+    save_json(root/'loadout.json', dict(version=1, definition_sha256=None,
+        configurations={}, equipment={}, canned_effects={}, omissions=[]))
+    converted = root/'build/convert-001'
+    convert(root/'project.json', converted)
+    save_json(root/'studio.json', dict(version=1, type='mech', state='active',
+        runs={'001': dict(directory='build/convert-001', project_hash=digest(root/'project.json')['sha256'])}))
+    runtime, stock = root.parent/'mw3.exe', root.parent/'install'
+    runtime.write_bytes(b'authored native executable identity')
+    stock.mkdir()
+    (stock/'Mech3.exe').write_bytes(b'authored stock executable')
+    request = dict(version=1, project=str(root/'project.json'), source=None,
+        summary=str(root/'stock/stock-summary.json'), definition=str(root/'stock/definition.json'),
+        loadout=str(root/'loadout.json'), settings=str(root/'fit.json'), conversion=str(converted/'report.json'),
+        normal_recipe=None, markers=None, engine_mode='development', output=str(root/'build/prepare-001'))
+    save_json(root/'prepare.json', request)
+    return root/'prepare.json', runtime, stock
+
+
+class PreparationTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)/'project'
+        self.root.mkdir()
+        self.request, self.runtime, self.stock = fixture(self.root)
+        self.order = []
+
+    def components(self, name):
+        if name == 'donor_bases':
+            def bases(request):
+                self.order.append('bases')
+                output = Path(request['output'])
+                output.mkdir()
+                fixture_root = ROOT/'tests/fixtures/complete-mech/payload/mod/zbd/mechlib'
+                for source, dest in (('mech_bastion.flt.json', 'close.json'),
+                                     ('mech_bastion_1.flt.json', 'distance.json'), ('materials.json', 'materials.json')):
+                    shutil.copyfile(fixture_root/source, output/dest)
+                return dict(ok=True, bases=[str(output/'close.json'), str(output/'distance.json')], materials=str(output/'materials.json'))
+            return types.SimpleNamespace(build_native_bases=bases, __file__=__file__)
+        if name == 'donor_gaits':
+            def gaits(project, donors, targets, motions, chicken, scenes, output):
+                self.order.append('gaits')
+                output.mkdir()
+                for gait in prepare.GAITS:
+                    source = ROOT/f'tests/fixtures/complete-mech/payload/mod/zbd/motion/bastion_{gait}.json'
+                    shutil.copyfile(source, output/f'{project["model"]}_{gait}.json')
+                return dict(accepted=True, complete=True, confirmation_required=False,
+                            movements=dict.fromkeys(prepare.GAITS, {}))
+            return types.SimpleNamespace(prepare_gaits=gaits, __file__=__file__)
+        raise AssertionError('Unexpected component '+name)
+
+    def native(self, runtime, mode, source, stock, cancellation):
+        self.assertEqual((runtime, stock), (self.runtime, self.stock))
+        self.order.append(mode)
+        if mode == '--inventory-mech-source':
+            settings = json.loads((source/'inventory-input.json').read_text())
+            model, roster = settings['model'], settings['roster']
+            definition_path = f'payload/mod/zbd/reader/dfn_{roster}.zrd.json'
+            definition = json.loads((source/definition_path).read_text())
+            self.assertEqual(get(definition[0], 'skins'), ['Imported', []])
+            self.assertEqual(get(get(get(get(definition[0], 'animations'), 'motion'), 'walk'), 'anim'), [model+'_walk'])
+            return json.dumps(dict(version=1, model=model, roster=roster, omissions=[],
+                definition=record(source/definition_path, definition_path), mod=record(source/'payload/mod/mod.txt', 'payload/mod/mod.txt'),
+                own_resources={}, runtime=record(runtime, runtime.name), stock_inputs={}, worlds=['authored'],
+                stock_services={}, soils=[dict(kind=kind, slot=slot, source='absent', name='soil'+slot.title())
+                                          for kind in ('sound', 'effect') for slot in SOILS], failures=[])).encode()
+        if mode == '--check-stock-shares':
+            return b'stock-shares-v1: valid\n'
+        return b'mech-source-v1: valid\n'
+
+    def run_prepare(self):
+        with patch.object(prepare, 'dependency', side_effect=self.components), patch.object(prepare, 'native', side_effect=self.native):
+            return prepare.run_prepare_export(self.request, self.runtime, self.stock)
+
+    def test_no_source_complete_transaction_and_provenance(self):
+        before = inventory(self.root)
+        result = self.run_prepare()
+        self.assertTrue(result['ok'])
+        self.assertEqual(self.order, ['bases', 'gaits', '--inventory-mech-source', '--check-stock-shares', '--check-mech-source'])
+        source = Path(result['prepared_source'])
+        self.assertEqual(Path(result['provenance']), source/'donor-provenance.json')
+        provenance = json.loads(Path(result['provenance']).read_text())
+        self.assertEqual(provenance['identity']['game'], 'file')
+        self.assertEqual(set(provenance['omissions']), {'normal_maps', 'own_cockpit'})
+        self.assertFalse((source/'payload/donor-provenance.json').exists())
+        development = json.loads((source.parent/'development-preparation.json').read_text())
+        self.assertEqual(development['source_files'], inventory(source))
+        self.assertIn(str(self.runtime), development['input_files'])
+        self.assertIn(str(self.stock/'Mech3.exe'), development['input_files'])
+        self.assertFalse((self.root/'source').exists())
+        for name, expected in before.items():
+            if not expected['directory']:
+                self.assertEqual(digest(self.root/name), expected, name)
+
+    def test_failure_does_not_publish_or_change_authored_inputs(self):
+        before = inventory(self.root)
+        with patch.object(prepare, 'dependency', side_effect=self.components), patch.object(prepare, 'native', side_effect=ValueError('inventory rejected')):
+            with self.assertRaisesRegex(ValueError, 'inventory rejected'):
+                prepare.run_prepare_export(self.request, self.runtime, self.stock)
+        self.assertFalse((self.root/'build/prepare-001').exists())
+        self.assertFalse(list((self.root/'build').glob('.prepare-*')))
+        self.assertEqual(inventory(self.root), before)
+
+    def test_changed_conversion_refuses_before_components(self):
+        report = json.loads((self.root/'build/convert-001/report.json').read_text())
+        path = self.root/'build/convert-001'/report['lods'][0]['bwmesh']['path']
+        path.write_bytes(path.read_bytes()+b'changed')
+        with patch.object(prepare, 'dependency') as component, self.assertRaisesRegex(ValueError, 'Stale input'):
+            prepare.run_prepare_export(self.request, self.runtime, self.stock)
+        component.assert_not_called()
+
+    def test_missing_real_component_refuses_by_name(self):
+        with self.assertRaisesRegex(ValueError, 'Missing donor_bases.py'):
+            prepare.dependency('donor_bases')
+
+    def test_mark_confirmation_binds_identity_lod_mesh_and_mount(self):
+        marks = dict(version=1, fit_sha256='fit', loadout_sha256='loadout', lods=[
+            dict(lod=lod, mesh_sha256='mesh'+str(lod), marks={'firepoint01':
+                dict(confirmed=True, mount='lhand', position=[1, 2, 3], socket='left_muzzle')}) for lod in (0, 1)])
+        args = ({'firepoint01': 'lhand'}, 'fit', 'loadout', ['mesh0', 'mesh1'])
+        self.assertEqual(prepare.verify_marks(marks, *args), [{'firepoint01': [1, 2, 3]}]*2)
+        for field, value in (('confirmed', False), ('mount', 'rhand'), ('position', [float('nan'), 0, 0])):
+            changed = copy.deepcopy(marks)
+            changed['lods'][1]['marks']['firepoint01'][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                prepare.verify_marks(changed, *args)
+        marks['lods'][1]['mesh_sha256'] = 'changed'
+        with self.assertRaisesRegex(ValueError, 'mesh changed'):
+            prepare.verify_marks(marks, *args)
+
+
+if __name__ == '__main__':
+    unittest.main()
