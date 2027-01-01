@@ -1601,7 +1601,9 @@ struct WiredObjectiveHooks : ObjectiveHooks {
   // 0x0040fe20: FIX (bug) the line is not a printf format here (a % in a
   // description would read arguments that are not there).
   void hud_message_line(float seconds, const char* text) override {
-    if (message_panel()) message_panel_add_for(seconds, "%s", text ? text : "");
+    // Ours (#1020): the panel's 512 byte line gets no end mark when a text fills it, and a map's
+    // text can be any length.
+    if (message_panel()) message_panel_add_for(seconds, "%.511s", text ? text : "");
   }
   // As the mission's cockpit test: [0x005f4c8c]+0x64; the screen (0x00430aa0
   // on its +0x684) and its objectives box refilled (0x00446ad0 on +0x17964).
