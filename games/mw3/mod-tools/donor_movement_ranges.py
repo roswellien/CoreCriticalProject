@@ -60,6 +60,19 @@ def _saved_range(definition, movement):
     return lower, upper
 
 
+def run_share_at_top_speed(ranges):
+    """How much of the MW3 mech's own movement at normal top speed is its run; the rest is trot.
+
+    Where two ranges overlap the game mixes both movements. A capped trot ends at 1, so the
+    imported mech plays its run alone there, while the MW3 mech may still be mixing.
+    """
+    run_starts = ranges["played"]["run"][0]
+    trot_ends = ranges["capped"].get("trot", ranges["played"]["trot"][1])
+    if trot_ends <= HIGHEST_BOUND:
+        return 1.0
+    return (HIGHEST_BOUND - run_starts) / (trot_ends - run_starts)
+
+
 def movement_ranges(definition):
     """Return the ranges to export, or raise MovementRangesError.
 

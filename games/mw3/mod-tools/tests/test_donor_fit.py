@@ -148,9 +148,21 @@ class DonorFitTests(unittest.TestCase):
 
     def test_the_report_says_how_much_faster_the_mech_steps(self):
         from donor_fit import step_rate_note
-        rates=dict(walk=1.33,run=1.4)
-        note=step_rate_note({name:dict(visual=dict(cadence_factor=rate)) for name,rate in rates.items()})
-        self.assertIn('1.3 times as fast walking and 1.4 times as fast running',note)
+        from donor_gaits import step_rate
+        # Loop times and ranges of MW3's Bushwacker and a fitted one. The game itself plays
+        # the MW3 mech's mix at top speed in 1/.930 seconds.
+        loops=dict(walk=(.45,.34),trot=(.9056,.65),run=(1.4584,1.0415))
+        movements={gait:dict(visual=dict(stock_loop_seconds=stock,loop_seconds=own))
+                   for gait,(stock,own) in loops.items()}
+        played=dict(trot=(.35,1.),run=(.8,1.))
+        rate=step_rate(movements,dict(played=played,capped=dict(trot=1.45,run=1.45)))
+        self.assertAlmostEqual(rate['top_speed']*1.0415,1/.930,delta=.001)
+        note=step_rate_note(rate)
+        self.assertIn('1.3 times as fast as the MW3 mech when walking and 1.0 times as fast at top speed',note)
+        self.assertIn('mixes 69% trot and 31% run',note)
+        rate=step_rate(movements,dict(played=played,capped={}))
+        self.assertAlmostEqual(rate['top_speed'],1.4003,delta=.001)
+        self.assertNotIn('mixes',step_rate_note(rate))
 
     def test_structural_joint_table_has_no_chassis_names(self):
         self.assertEqual(self.mapping['aux'],'Upperarm_Left')

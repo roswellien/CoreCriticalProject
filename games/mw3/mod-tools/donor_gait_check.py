@@ -244,7 +244,9 @@ def nearby_lift(places, lowest_soles, index):
     return max(0., float(lowest_soles[nearby].max()))
 
 
-def check_visual(project, document, donor_document, refs, scenes, scale, drop, gait):
+def check_visual(project, document, donor_document, refs, scenes, scale, drop, gait, stride_share=1.):
+    """Judge one fitted movement on both models. `scale` is the size of the stride; a stride
+    shortened by `stride_share` leaves the sideways movement at the mech's full size."""
     speed = (13. if gait == 'limp' else refs.get('ground_speed', 10.)) if gait in MOVING else 0.
     target = initialize(document, gait, speed=speed)
     stock = initialize(donor_document, gait, speed=speed)
@@ -312,7 +314,8 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                 if original_sign*new_sign < -refs["epsilon"]**2:
                     bends.append(dict(frame=frame_number, side=side, signed_bend=float(new_sign)))
                 frame_low.append(min(float((vertices[name]@delta[index[name]].T)[:, 2].min()) for name in soles[side]))
-                frame_ankle.append(float(-world[a, 0, 3]))  # donor X is native -Z
+                # Donor X is native -Z, donor Y is sideways.
+                frame_ankle.append([float(-world[a, 0, 3]), float(world[a, 1, 3])])
             low.append(frame_low)
             ankle.append(frame_ankle)
         low, ankle = np.asarray(low), np.asarray(ankle)
@@ -354,29 +357,38 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
             if gait in MOVING and min(low[i]) > stock_lift+lift_tolerance:
                 failures.append(dict(lod=lod, check="ground_support", frame=frame_number, error=float(min(low[i]))))
         slip, slip_failures = [], []
-        if gait in MOVING:
+        # A step on the spot has no ground speed, but its planted foot mustn't slide either.
+        if gait != "stand":
             previous_wd = None
             for i, time in enumerate(times):
                 current_d = control_pose(refs["donor"][lod], stock["tracks"], time, duration,gait)
-                wd = np.array([-current_d[s+"foot"][0, 3] for s in "lr"])
+                wd = np.array([[-current_d[s+"foot"][0, 3], current_d[s+"foot"][1, 3]] for s in "lr"])
                 if i:
-                    travel_t = integrate_velocity(target["velocities"], times[i-1], time, duration)
-                    travel_d = integrate_velocity(stock["velocities"], times[i-1], time, duration)
+                    travel_t = travel_d = 0.
+                    if gait in MOVING:
+                        travel_t = integrate_velocity(target["velocities"], times[i-1], time, duration)
+                        travel_d = integrate_velocity(stock["velocities"], times[i-1], time, duration)
                     for side, prefix in enumerate("lr"):
                         # Native contact is ankle height relative to its standing reference.
                         def contact(at):
                             frame = control_pose(refs["donor"][lod], stock["tracks"], at, duration,gait)
                             return abs(frame[prefix+"foot"][2, 3]-refs["donor"][lod]["world"][prefix+"foot"][1, 3]) <= .2
                         if contact(times[i-1]) and contact(time):
-                            fitted_slip = abs(travel_t+ankle[i, side]-ankle[i-1, side])
-                            stock_slip = abs(travel_d+wd[side]-previous_wd[side])
-                            allowed = SLIP_ALLOWANCE*scale*stock_slip+refs["epsilon"]
-                            row = dict(frame=60*time/float(duration), side=prefix, slip=float(fitted_slip), stock=float(stock_slip), allowed=float(allowed),
-                                       hip_travel=float(travel_t), ankle_change=float(ankle[i,side]-ankle[i-1,side]),
-                                       elapsed_seconds=(time-times[i-1])/target['mult'])
-                            slip.append(row)
-                            if fitted_slip > allowed:
-                                slip_failures.append(row)
+                            ankle_change = ankle[i, side]-ankle[i-1, side]
+                            stock_change = wd[side]-previous_wd[side]
+                            for direction, hip_t, hip_d, column, size in (
+                                    ("along", travel_t, travel_d, 0, scale),
+                                    ("sideways", 0., 0., 1, scale/stride_share)):
+                                fitted_slip = abs(hip_t+ankle_change[column])
+                                stock_slip = abs(hip_d+stock_change[column])
+                                allowed = SLIP_ALLOWANCE*size*stock_slip+refs["epsilon"]
+                                row = dict(frame=60*time/float(duration), side=prefix, direction=direction,
+                                           slip=float(fitted_slip), stock=float(stock_slip), allowed=float(allowed),
+                                           hip_travel=float(hip_t), ankle_change=float(ankle_change[column]),
+                                           elapsed_seconds=(time-times[i-1])/target["mult"])
+                                slip.append(row)
+                                if fitted_slip > allowed:
+                                    slip_failures.append(row)
                 previous_wd = wd
             if slip_failures:
                 failures.append(dict(lod=lod, check="stance_slip", frames=slip_failures))
@@ -386,6 +398,8 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                                 standing_height=float(full_height), knee_errors=bends, stance_slip=slip))
     return dict(accepted=not failures, hip_drop=drop, scale=scale, cadence_factor=target['mult']/stock['mult'],
                 ground_speed=speed, maximum_ground_velocity=velocity_peak,
+                loop_seconds=float(duration)/target['mult'],
+                stock_loop_seconds=float(stock['duration'])/stock['mult'],
                 stock_mult=stock['mult'], mult=target["mult"], lods=lod_reports, failures=failures)
 
 

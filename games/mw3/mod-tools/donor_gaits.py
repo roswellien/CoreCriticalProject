@@ -625,7 +625,7 @@ def fit_movement(motion, refs, gait, chicken, hip_height, failures, check_visual
                                     stride_share=stride_share, hip_drop=hip_drop)
                 report = validate(document, motion, refs, scale, gait, chicken,
                                   stride_share=stride_share)
-                visual = check_visual(document, scale*stride_share)
+                visual = check_visual(document, scale*stride_share, stride_share)
                 if visual["accepted"]:
                     return document, dict(report, **attempt, visual=visual)
                 error = GaitError(gait, "Visual gait check failed.", failures=visual["failures"])
@@ -638,6 +638,19 @@ def fit_movement(motion, refs, gait, chicken, hip_height, failures, check_visual
             if not only_out_of_reach:
                 break
     return None
+
+
+def step_rate(movements, transitions):
+    """How many times as fast as the MW3 mech the import steps, at the same ground speed."""
+    from donor_movement_ranges import run_share_at_top_speed
+    visual = {gait: movements[gait]["visual"] for gait in ("walk", "trot", "run")}
+    run_share = run_share_at_top_speed(transitions)
+    # The game mixes the loop times of two movements in the same proportion as their poses.
+    stock_top_loop = (run_share*visual["run"]["stock_loop_seconds"]
+                      + (1-run_share)*visual["trot"]["stock_loop_seconds"])
+    return dict(walk=visual["walk"]["stock_loop_seconds"]/visual["walk"]["loop_seconds"],
+                top_speed=stock_top_loop/visual["run"]["loop_seconds"],
+                stock_run_share=run_share)
 
 
 def prepare_gaits(project, donors, targets, motions, chicken, scenes, output, *, gaits=GAITS, definition=None):
@@ -682,8 +695,9 @@ def prepare_gaits(project, donors, targets, motions, chicken, scenes, output, *,
     hip_height = abs(project["rig"]["bones"][0]["rest"][11])
     for gait in gaits:
         fitted = fit_movement(motions[gait], refs, gait, chicken, hip_height, failures,
-                              lambda document, scale: check_visual(
-                                  project, document, motions[gait], refs, scenes, scale, 0., gait))
+                              lambda document, scale, stride_share: check_visual(
+                                  project, document, motions[gait], refs, scenes, scale, 0., gait,
+                                  stride_share))
         if fitted is None:
             break
         generated[gait], reports[gait] = fitted
@@ -693,6 +707,8 @@ def prepare_gaits(project, donors, targets, motions, chicken, scenes, output, *,
         accepted = dict(version=1, accepted=True, s0=refs["s0"], confirmation_required=changed,
                         movements=reports, attempts=failures, complete=tuple(gaits) == GAITS,
                         transitions=transitions, left_out=left_out)
+        if accepted["complete"]:
+            accepted["step_rate"] = step_rate(reports, transitions)
     output.mkdir(parents=True)
     if accepted is None:
         accepted = dict(version=1, accepted=False, s0=refs["s0"], movements={}, attempts=failures,
