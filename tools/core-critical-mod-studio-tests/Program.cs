@@ -41,6 +41,18 @@ try
     Check("project file handles and concurrent creation", () => ProjectFileAccessChecks.Run(Folder("file-access")));
     Check("project storage and directory creation", () => ProjectKindChecks.RunStorage(Folder("project-storage")));
     Check("project kinds and durable JSON edits", () => ProjectKindChecks.Run(Folder("project-kind-checks")));
+    Check("prepared map data", () => MapViewChecks.RunData(Folder("map-data")));
+    Check("map ground, camera and picking", () =>
+    {
+        MapViewChecks.RunGround();
+        MapViewChecks.RunCamera();
+        MapViewChecks.RunSavedView();
+        MapViewChecks.RunPicking();
+    });
+    Check("settings shared between sections",
+        () => MapViewChecks.RunSettings(Folder("map-settings")));
+    await CheckAsync("map bridge replies",
+        () => MapViewChecks.RunBridgeAsync(Folder("map-bridge")));
     Check("new project template and non-empty folder refusal", NewProject);
     Check("projects refuse launcher install folders before reading or copying", ProjectInstallLocation);
     await CheckAsync("WPF checked exports, read-only input guards and installation lifecycle", WindowExportLifecycle);
