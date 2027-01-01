@@ -172,12 +172,16 @@ def reduce_scene(scene, target, height, *, blender=None):
     minimum_total = sum(minimums)
     require(target >= minimum_total, "lod target",
             f"{count} source triangles need at least {minimum_total} triangles in {len(parts)} protected partitions, above target {target}; choose a higher target or authored LOD 1.")
-    available = target - minimum_total
     weights = [len(part["faces"]) - minimum for part, minimum in zip(parts, minimums)]
+    # Collapse removes interior triangles in pairs, and its ratio is a float.
+    # Leave rounding room per reducible partition instead of spending the entire
+    # global cap before Blender has proposed its discrete face counts.
+    available = max(0, target - minimum_total - 2 * sum(weight > 0 for weight in weights))
+    allocation_target = minimum_total + available
     denominator = sum(weights)
     allocations = [minimum + math.floor(available * weight / denominator)
                    for minimum, weight in zip(minimums, weights)]
-    for index in sorted(range(len(parts)), key=lambda i: (-(available * weights[i] / denominator % 1), i))[:target-sum(allocations)]:
+    for index in sorted(range(len(parts)), key=lambda i: (-(available * weights[i] / denominator % 1), i))[:allocation_target-sum(allocations)]:
         allocations[index] += 1
     for part, allocation in zip(parts, allocations):
         part["target"] = min(len(part["faces"]), allocation)

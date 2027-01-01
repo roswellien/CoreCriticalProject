@@ -65,7 +65,11 @@ class DonorBridgeTests(unittest.TestCase):
                 self.assertIn("numpy", version)
                 for operation in OPERATIONS:
                     payload = self.run_bridge(*self.arguments(operation), flag=flag)
-                    self.assertEqual(set(payload), {"ok", "context", "message"})
+                    expected_fields = {"ok", "context", "message"}
+                    if flag == "1" and operation == "donor-fit":
+                        expected_fields.add("ids")
+                        self.assertEqual(payload["ids"], ["donor-fit"])
+                    self.assertEqual(set(payload), expected_fields)
                     self.assertEqual(payload["context"], operation)
                     if flag != "1":
                         self.assertIn("disabled", payload["message"])

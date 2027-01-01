@@ -311,6 +311,57 @@ class DonorFitTests(unittest.TestCase):
             converted=convert(Path(result['candidate']),root/'converted')
             self.assertEqual([row['triangles'] for row in converted['lods']],[1,1])
 
+    def test_reduction_height_drift_refuses_before_publishing_a_candidate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);request_path,settings=authored_project(root)
+            settings.pop('authored_lod1')
+            settings['lod0_target_triangles']=1
+            save_json(root/'fit.json',settings)
+            def changed_extrema(scene,*args,**kwargs):
+                changed=copy.deepcopy(scene)
+                for obj in changed['objects']:
+                    for corner in obj['vertices']:corner['position'][2]*=.8
+                return changed,dict(source_triangles=1,target_triangles=1,triangles=1,partitions=1,blender=None)
+            with mock.patch('donor_fit.reduce_scene',side_effect=changed_extrema),self.assertRaisesRegex(FitError,'Standing height') as error:
+                run_donor_fit(request_path)
+            self.assertEqual(error.exception.ids,['lod_0'])
+            self.assertFalse((root/'fit/run-002').exists())
+
+    def test_view_local_cockpit_eye_is_reported_at_its_fitted_attachment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);request_path,_=authored_project(root)
+            imported=json.loads((root/'donor/donor-import.json').read_text())
+            skeleton=json.loads((root/'donor/skeleton.json').read_text())
+            parent=next(key for key,row in skeleton['joints'].items() if row['name']=='Torso_Pitch')
+            anchor=np.eye(4);anchor[:3,3]=[.6,.2,3.4]
+            skeleton['joints']['cockpit_attachment']=dict(name='Cockpit',parent=parent,
+                rest=anchor.reshape(-1).tolist(),inverse_bind=np.linalg.inv(anchor).reshape(-1).tolist())
+            imported['skeleton']=save_json(root/'donor/skeleton.json',skeleton)
+            raw=_build_glb_bytes([dict(name='interior',primitives=[dict(positions=[[0,0,0],[0,1,0],[0,0,1]],
+                normals=[[1,0,0]]*3,uvs=[[0,0],[1,0],[0,1]],indices=[0,1,2],material='white')])],
+                [dict(name='white',base_color=[.2,.4,.8])])
+            size=struct.unpack_from('<I',raw,12)[0]
+            document=json.loads(raw[20:20+size]);binary=raw[28+size:]
+            index=len(document['nodes'])
+            document['nodes'].append(dict(name='cockpit_eye',translation=[.1,.9,.2]))
+            document['scenes'][0]['nodes'].append(index)
+            encoded=json.dumps(document).encode();encoded+=b' '*(-len(encoded)%4)
+            cockpit=root/'donor/cockpit.glb'
+            cockpit.write_bytes(struct.pack('<4sII',b'glTF',2,28+len(encoded)+len(binary))+
+                struct.pack('<II',len(encoded),0x4E4F534A)+encoded+
+                struct.pack('<II',len(binary),0x004E4942)+binary)
+            imported['cockpit']=dict(path=cockpit.name,sha256=hashlib.sha256(cockpit.read_bytes()).hexdigest(),bytes=cockpit.stat().st_size)
+            save_json(root/'donor/donor-import.json',imported)
+            result=run_donor_fit(request_path)
+            report=json.loads(Path(result['report']).read_text())
+            eye=json.loads(Path(result['cockpit']).read_text())['markers']['cockpit_eye']
+            socket=report['sockets']['cockpit_scene_eye']
+            self.assertEqual(socket['kind'],'cockpit-eye')
+            self.assertEqual(socket['owner'],'Torso_Pitch')
+            np.testing.assert_allclose(socket['position'],eye,atol=1e-8)
+            np.testing.assert_allclose(np.asarray(socket['transform']).reshape(4,4)[:3,3],eye,atol=1e-8)
+            self.assertGreater(eye[2],.8*report['height'])
+
     def test_colour_fit_preserves_source_material_metadata_and_surface_colour(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);request_path,_=authored_project(root)

@@ -17,7 +17,16 @@ def reduce_partition(part):
     uv = mesh.uv_layers.new(name="UVMap")
     for loop in mesh.loops:
         uv.data[loop.index].uv = part["vertices"][loop.vertex_index]["uv"]
+    # Flat shading ignores supplied smooth corner normals on curved surfaces.
+    # Hard-normal boundaries have already been split into separate partitions.
+    for polygon in mesh.polygons:
+        polygon.use_smooth = True
     mesh.normals_split_custom_set_from_vertices([v["normal"] for v in part["vertices"]])
+    # Blender's display normals are quantized. A float attribute lets Collapse
+    # carry the supplied normals without losing the required boundary precision.
+    source_normals = mesh.attributes.new(name="DonorSourceNormal", type="FLOAT_VECTOR", domain="POINT")
+    for attribute, vertex in zip(source_normals.data, part["vertices"]):
+        attribute.vector = vertex["normal"]
     obj = bpy.data.objects.new(part["id"], mesh)
     bpy.context.collection.objects.link(obj)
     bpy.context.view_layer.objects.active = obj
@@ -39,14 +48,19 @@ def reduce_partition(part):
     vertices, faces, lookup = [], [], {}
     # Keep UV/hard-normal corner identity after modifier application. A new
     # discontinuity becomes a boundary and fails the host's independent check.
-    normals = mesh.corner_normals
+    normals = mesh.attributes.get("DonorSourceNormal")
+    if normals is None or normals.domain != "POINT" or len(normals.data) != len(mesh.vertices):
+        raise ValueError("Decimate discarded the supplied normal attribute.")
     uv = mesh.uv_layers.active
     for triangle in mesh.loop_triangles:
         face = []
         for loop_index in triangle.loops:
             loop = mesh.loops[loop_index]
             position = list(mesh.vertices[loop.vertex_index].co)
-            normal = list(normals[loop_index].vector)
+            normal_value = normals.data[loop.vertex_index].vector
+            if normal_value.length_squared <= 1e-20:
+                raise ValueError("Decimate produced a degenerate supplied normal.")
+            normal = list(normal_value.normalized())
             texcoord = list(uv.data[loop_index].uv)
             key = tuple(position + normal + texcoord)
             if key not in lookup:

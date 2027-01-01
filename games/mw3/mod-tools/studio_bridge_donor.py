@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -116,8 +117,11 @@ def dispatch(arguments: Any) -> dict[str, Any]:
         except Exception as error:
             result = {"ok": False, "context": getattr(error, "context", operation),
                       "message": getattr(error, "detail", str(error))}
-            if getattr(error, "ids", None):
-                result["ids"] = error.ids
+            # Tool and converter failures may lack geometry IDs. Keep a stable
+            # context when possible, otherwise identify the whole fit operation.
+            context = result["context"]
+            fallback = context if isinstance(context,str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}",context) else operation
+            result["ids"] = getattr(error,"ids",None) or [fallback]
             return result
     elif operation == "mw3-read-controller":
         # The dispatcher installs only fixed sibling import paths, including

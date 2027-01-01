@@ -1,9 +1,12 @@
 """Protected partition checks are independent of Blender's modifier claims."""
 
 import copy
+import math
 import os
 import sys
 import unittest
+from unittest import mock
+from types import SimpleNamespace
 from pathlib import Path
 
 TOOLS=Path(__file__).resolve().parents[1]
@@ -18,6 +21,30 @@ def vertex(position,uv=None):
 
 
 class DonorLodTests(unittest.TestCase):
+    def test_discrete_partition_proposals_fit_the_global_cap(self):
+        # A closed octahedron can collapse to a six-face bipyramid. A legal
+        # discrete proposal can round an odd local target upward by one face.
+        positions=[[1,0,0],[0,1,0],[-1,0,0],[0,-1,0],[0,0,1],[0,0,-1]]
+        faces=[[4,0,1],[4,1,2],[4,2,3],[4,3,0],[5,1,0],[5,2,1],[5,3,2],[5,0,3]]
+        scene={'version':1,'objects':[dict(name=f'closed_{i}',material='white',vertices=[
+            vertex(positions[index]) for face in faces for index in face]) for i in range(2)]}
+        def propose(command,**kwargs):
+            import json
+            source,target=map(Path,command[-2:]);document=json.loads(source.read_text())
+            for part in document['partitions']:
+                if part['target']<7:
+                    # Keep the source positions: only an interior edge and its
+                    # two incident triangles disappear, with no new boundary.
+                    part['faces']=[[0,2,3],[0,3,4],[0,4,2],[5,3,2],[5,4,3],[5,2,4]]
+            document['blender']='authored-discrete-proposal'
+            target.write_text(json.dumps(document))
+            return SimpleNamespace(returncode=0,stderr=b'')
+        with mock.patch('donor_lod.subprocess.run',side_effect=propose):
+            output,report=reduce_scene(scene,15,2,blender=Path(sys.executable))
+        self.assertLessEqual(sum(len(obj['vertices'])//3 for obj in output['objects']),15)
+        self.assertEqual({obj['name'] for obj in output['objects']},{'closed_0','closed_1'})
+        self.assertEqual(report['source_triangles'],16)
+
     def scene(self):
         return {'version':1,'objects':[{'name':'part','material':'white','vertices':[
             vertex([0,0,0]),vertex([1,0,0]),vertex([1,1,0]),
@@ -97,6 +124,22 @@ class DonorLodTests(unittest.TestCase):
                 vertices.extend(vertex(position) for position in (a,b,c,a,c,d))
         scene={'version':1,'objects':[{'name':'grid','material':'white','vertices':vertices}]}
         output,report=reduce_scene(scene,120,1,blender=Path(os.environ['DONOR_TEST_BLENDER']))
+        self.assertLessEqual(sum(len(obj['vertices'])//3 for obj in output['objects']),120)
+        self.assertEqual(report['blender'].split()[0],'5.2.2')
+
+    @unittest.skipUnless(os.environ.get('DONOR_TEST_BLENDER'),'Set DONOR_TEST_BLENDER for curved normal qualification.')
+    def test_blender_curved_grid_preserves_supplied_boundary_normals(self):
+        vertices=[]
+        for y in range(10):
+            for x in range(10):
+                for a,b in ((x,y),(x+1,y),(x+1,y+1),(x,y),(x+1,y+1),(x,y+1)):
+                    normal=[-.04*a,-.04*b,1.0]
+                    length=math.sqrt(sum(value*value for value in normal))
+                    vertices.append(dict(position=[a,b,.02*(a*a+b*b)],
+                                         uv=[a/10,b/10],normal=[value/length for value in normal],
+                                         weights=[['Pelvis',1.0]]))
+        scene={'version':1,'objects':[{'name':'curved','material':'white','vertices':vertices}]}
+        output,report=reduce_scene(scene,120,10,blender=Path(os.environ['DONOR_TEST_BLENDER']))
         self.assertLessEqual(sum(len(obj['vertices'])//3 for obj in output['objects']),120)
         self.assertEqual(report['blender'].split()[0],'5.2.2')
 

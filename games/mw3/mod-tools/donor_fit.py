@@ -514,6 +514,18 @@ def _preflight(scene, materials, base):
             "decoded_image_bytes":budget.decoded, "limit_bytes":MAX_ALLOCATION_BYTES}
 
 
+def _check_output_height(scene, target, tolerance, lod):
+    # A closed part's extrema may be interior vertices. Boundary preservation
+    # alone therefore cannot prove that a reduced standing model kept its height.
+    heights = [corner["position"][2] for obj in scene["objects"] for corner in obj["vertices"]]
+    actual = max(heights) - min(heights)
+    error = abs(actual-target)/target
+    _check(error <= tolerance, f"lod_{lod}",
+           f"Standing height {actual:g} differs from target {target:g} by {error:.2%}; "
+           f"the allowed height error is {tolerance:.2%}. Choose a higher triangle target or an authored LOD.")
+    return error
+
+
 def run_donor_fit(request_path, *, blender=None):
     request_path = local_path(Path(request_path))
     request = decode(request_path.read_bytes(), 128*1024)
@@ -656,6 +668,7 @@ def run_donor_fit(request_path, *, blender=None):
             scene, reduction0 = reduce_scene(scene,settings["lod0_target_triangles"],target_height,blender=blender)
         else:
             reduction0 = None
+        height_error0 = _check_output_height(scene,target_height,preset["height_tolerance"],0)
         try:
             budget0 = _preflight(scene,materials,stage)
         except ValueError as error:
@@ -671,6 +684,7 @@ def run_donor_fit(request_path, *, blender=None):
             reduction1 = dict(authored=True,target_triangles=target1)
         else:
             lod1,reduction1 = reduce_scene(scene,target1,target_height,blender=blender)
+        height_error1 = _check_output_height(lod1,target_height,preset["height_tolerance"],1)
         budget1 = _preflight(lod1,materials,stage)
         for level,reduction in enumerate((reduction0,reduction1)):
             junction_faces = reduction.get("protected_junction_faces",0) if reduction else 0
@@ -735,6 +749,14 @@ def run_donor_fit(request_path, *, blender=None):
                 transform = posed[joint] @ np.linalg.inv(originals[joint]) @ transform
             transform = source_to_fit @ transform
             sockets[key] = dict(owner=mapping.get(joint,"Torso_Twist"),kind=socket["kind"],position=_position(transform),transform=transform.reshape(-1).tolist())
+        if cockpit_record:
+            # A separate interior's view-local eye is not an exterior socket.
+            # Publish the same anchored eye used by the saved cockpit scene.
+            key = "cockpit_scene_eye"
+            _check(key not in sockets,key,"Source socket collides with the fitted cockpit eye ID.")
+            transform = cockpit_transform @ _translation(cockpit_eye)
+            sockets[key] = dict(owner=mapping.get(anchors[0],"Torso_Pitch") if anchors else "Torso_Pitch",
+                                kind="cockpit-eye",position=_position(transform),transform=transform.reshape(-1).tolist())
         seams = {}
         face_owners = {face["part"]:face["owner"] for face in face_ids.values()}
         for index,(parts,source_position,source_normal) in enumerate(source_seams):
@@ -769,7 +791,7 @@ def run_donor_fit(request_path, *, blender=None):
                       candidate=_file(stage/"project.candidate.json",stage),lods=[_file(stage/f"lod{lod}.json",stage) for lod in (0,1)],cockpit=cockpit_record,
                       counts=dict(source_triangles=source_count,lod0_triangles=budget0["source_corners"]//3,lod1_triangles=budget1["source_corners"]//3,
                                   source_corners=budget0["source_corners"],prepared_corners=budget0["prepared_corners"],reserved_bytes=budget0["reserved_bytes"]),
-                      seams=seams,warnings=warnings,refusals=[],height=target_height,height_error=0,
+                      seams=seams,warnings=warnings,refusals=[],height=target_height,height_error=max(height_error0,height_error1),
                       boundary_position_tolerance=1e-6*target_height,boundary_uv_tolerance=1e-6,boundary_normal_tolerance=1e-4,
                       preview=previews,sockets=sockets,faces=face_ids,budgets=[budget0,budget1],reductions=[reduction0,reduction1],
                       source_to_fit=source_to_fit.reshape(-1).tolist(),segment_lengths_preserved=True,

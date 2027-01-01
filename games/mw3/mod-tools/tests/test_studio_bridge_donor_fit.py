@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 TOOLS=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(TOOLS))
@@ -14,9 +16,28 @@ sys.path.insert(0,str(TOOLS.parents[2]/'tools/packs'))
 from donor_fit import _fit_controller
 from donor_fit import controller_standing
 import numpy as np
+import studio_bridge_donor
 
 
 class DonorFitBridgeTests(unittest.TestCase):
+    def test_refusals_keep_specific_ids_or_a_stable_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            request=Path(temporary)/'request.json';request.write_text('{}')
+            for context,ids,expected in [('partition_0_4',None,['partition_0_4']),
+                                         ('lod target',None,['donor-fit']),
+                                         ('knees',['Calf_Left','Calf_Right'],['Calf_Left','Calf_Right'])]:
+                error=ValueError('Refuse this target without changing any files.')
+                error.context=context
+                if ids is not None:error.ids=ids
+                fitter=SimpleNamespace(run_donor_fit=mock.Mock(side_effect=error))
+                with self.subTest(context=context),mock.patch.object(studio_bridge_donor,'ENABLED',True),\
+                        mock.patch.object(studio_bridge_donor,'_load_fixed_sibling',return_value=fitter):
+                    payload=studio_bridge_donor.dispatch(SimpleNamespace(command='donor-fit',request=request,blender=None))
+                self.assertFalse(payload['ok'])
+                self.assertEqual(payload['ids'],expected)
+                self.assertEqual(payload['context'],context)
+                self.assertIn('Refuse this target',payload['message'])
+
     def test_default_off_does_not_read_request_or_create_output(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary)
