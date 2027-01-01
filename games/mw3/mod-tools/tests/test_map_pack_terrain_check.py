@@ -101,6 +101,17 @@ class TerrainCheckTests(unittest.TestCase):
         self.assertIn([0.0, 15.0, 0.0], terrain["vertices"])
         self.assertNotIn(30.0, [vertex[1] for vertex in terrain["vertices"]])
 
+    def test_many_refusals_end_with_a_note_instead_of_an_error(self) -> None:
+        ground = a_ground(
+            [a_node(0), a_node(1, 200.0), a_node(1, 400.0)], [a_square(), a_square()]
+        )
+        heights = {"0.0,0.0": 15.0, "200.0,0.0": 30.0, "200.0,100.0": 30.0}
+        with mock.patch.object(map_terrain_check, "MAX_REFUSALS", 1):
+            reply, terrain = self.check(ground, heights)
+        self.assertEqual(len(reply["refused"]), 2)
+        self.assertEqual(reply["refused"][-1]["keys"], [])
+        self.assertEqual({vertex[1] for vertex in terrain["vertices"]}, {0.0})
+
     def test_points_above_each_other_are_locked(self) -> None:
         ground = a_ground([a_node(0), a_node(1)], [a_square(), a_square(height=8.0, size=50.0)])
         _, terrain = self.check(ground, {})

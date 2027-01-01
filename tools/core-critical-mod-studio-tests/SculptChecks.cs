@@ -37,6 +37,23 @@ internal static class SculptChecks
             vertices.Select(vertex => (vertex.X + 0.0312, (double)vertex.Z)).ToArray());
     }
 
+    // The same ground with a bridge 30 m above its middle.
+    private static MapTerrain Bridged()
+    {
+        var flat = Flat();
+        int first = flat.Mesh.Vertices.Length;
+        Vector3[] bridge = [new(80, 40, 80), new(120, 40, 80), new(120, 40, 120), new(80, 40, 120)];
+        return flat with
+        {
+            Mesh = new MapMesh([.. flat.Mesh.Vertices, .. bridge],
+                [.. flat.Mesh.Triangles, first, first + 1, first + 2, first, first + 2, first + 3]),
+            TriangleTextures = [.. flat.TriangleTextures, null, null],
+            TriangleTextureCoordinates = [.. flat.TriangleTextureCoordinates, null, null],
+            Places = [.. flat.Places,
+                .. bridge.Select(corner => ((double)corner.X, (double)corner.Z))]
+        };
+    }
+
     private static int At(int column, int row) => row * Side + column;
 
     private static readonly int Middle = At(10, 10);
@@ -186,6 +203,12 @@ internal static class SculptChecks
         project.Save();
         var reopened = new TerrainEditor(MapProject.Open(project.Folder), Flat());
         Require(reopened.Ground.Height(Middle) == top, "The hill wasn't saved.");
+
+        var crossing = new TerrainEditor(
+            ProjectOnGround(Path.Combine(root, "bridge")), Bridged()) { Settings = editor.Settings };
+        PaintMiddle(crossing);
+        Require(Math.Abs(crossing.Project.Objects[0].Y - (crossing.Ground.Height(Middle) + 0.5)) < 0.02,
+            "An object under a bridge followed the bridge instead of the ground.");
 
         // An unfinished stroke leaves nothing behind.
         editor.Begin(Start);

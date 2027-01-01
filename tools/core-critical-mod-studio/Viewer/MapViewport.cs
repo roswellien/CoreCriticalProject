@@ -185,6 +185,8 @@ public sealed class MapViewport : ContentControl, IDisposable
         data = data with { Terrain = shown };
         terrain = new MapGround(shown.Mesh);
         BuildGround();
+        // The picture lies above the highest hill, which can be a new one.
+        PlacePicture();
     }
 
     /// <summary>Shows a ring of a brush's size on the ground, or nothing.</summary>
