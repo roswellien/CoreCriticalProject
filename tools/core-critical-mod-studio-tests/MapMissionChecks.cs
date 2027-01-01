@@ -220,10 +220,10 @@ internal static class MapMissionChecks
         }
         panel.BriefingBox.Text = "Short.";
         Require(panel.BriefingProblem.Text.Length == 0, "A problem stays after it was fixed.");
-        string? wanted = null;
-        panel.ObjectRequested += id => wanted = id;
+        string? requested = null;
+        panel.ObjectRequested += id => requested = id;
         panel.SpecialList.SelectedIndex = 0;
-        Require(panel.SpecialList.Items.Count == 1 && wanted == "zone",
+        Require(panel.SpecialList.Items.Count == 1 && requested == "zone",
             "A trigger isn't listed, or doesn't lead to its object.");
         return Task.CompletedTask;
     }
