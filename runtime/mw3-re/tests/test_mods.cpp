@@ -2272,6 +2272,64 @@ TEST(mods_anim_def_files_merge_on_every_world) {
   EXPECT(worlds == 6 && good == worlds);
 }
 
+// Ours (#1363): a mounted map's defs and node files are invisible to every stock world.
+TEST(mods_map_animation_folder_is_scoped_and_precedes_its_base) {
+  SavedMounts keep_mounts;
+  SavedWorldBases keep_worlds;
+  const std::string directory = tmp("mods_map_animation_folder");
+  const std::string mod = directory + "/map";
+  const std::string definition = R"({
+    "name": "box02", "anim_name": "hit_box02", "anim_root_name": "healthy",
+    "has_callbacks": false, "auto_reset_node_states": false, "local_nodes_only": false,
+    "proximity_damage": false, "active": true, "activation": "WeaponHit",
+    "execution": "None", "network_log": null, "save_log": null,
+    "reset_time": null, "health": 12, "activ_prereq_min_to_satisfy": 0,
+    "objects": null, "nodes": null, "lights": null, "puffers": null,
+    "dynamic_sounds": null, "static_sounds": null, "effects": null,
+    "activ_prereqs": null, "anim_refs": null, "reset_state": null,
+    "sequences": null, "ptrs": null
+  })";
+  const std::string metadata = R"({"mission": "MwT1V12De", "gravity": -9.8,
+    "anim_def_names": [], "script_names": [], "anim_list": []})";
+  std::vector<uint8_t> base;
+  std::string why;
+  EXPECT(zeff::anim_from_json(
+      [&](const std::string& name) { return name == "metadata.json" ? metadata : std::string(); },
+      &base, nullptr, &why));
+  put(mod + "/zbd/coast/anim/box02-hit_box02-healthy.json", definition);
+  put(mod + "/zbd/coast/anim/probe.flt.json", "{");
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mounts().mods = {mod};
+  mech3::mod_worlds() = {"coast", "unbased"};
+  mech3::mod_world_bases() = {{"coast", 0}};
+  for (int32_t index = 0; index < 9; ++index) {
+    const std::string path = "zbd/" + std::string(mech3::mission_dir(index)) + "/anim.zbd";
+    std::vector<std::string> notes;
+    const auto definitions = mech3::anim_defs::mod_def_files(path.c_str(), base, &notes, index);
+    EXPECT(definitions.empty());
+    EXPECT(mech3::anim_defs::with_defs(base, definitions, &why) == base);
+    mech3::anim_defs::load_mod_node_files(path.c_str(), &notes, index);
+    EXPECT(notes.empty());
+  }
+  std::vector<std::string> notes;
+  const auto definitions =
+      mech3::anim_defs::mod_def_files("zbd/c1/anim.zbd", base, &notes, 9);
+  EXPECT(definitions.size() == 1 && definitions[0].key == "box02-hit_box02-healthy");
+  EXPECT(notes.empty());
+  EXPECT(mech3::anim_defs::with_defs(base, definitions, &why) != base);
+  mech3::anim_defs::load_mod_node_files("zbd/c1/anim.zbd", &notes, 9);
+  EXPECT(notes.size() == 1 && notes[0].find("probe.flt.json") != std::string::npos);
+  EXPECT(mech3::anim_defs::mod_def_files("zbd/c1/anim.zbd", base, nullptr, 10).empty());
+  put(mod + "/zbd/c1/anim/box02-hit_box02-healthy.json",
+      json_with(definition, "health", "99"));
+  notes.clear();
+  const auto preferred =
+      mech3::anim_defs::mod_def_files("zbd/c1/anim.zbd", base, &notes, 9);
+  EXPECT(preferred.size() == 1 && definitions.size() == 1 &&
+         preferred[0].bytes == definitions[0].bytes);
+  EXPECT(notes.size() == 1 && notes[0].find("comes first") != std::string::npos);
+}
+
 // The mods' def files for a world (docs/modding.md, Animations a def at a time), on t1: per key the first mod wins, a
 // mod's world folder before its world-less one; a mod with the world's whole JSON is no def folder; a def file that
 // does not read is said and left out; a mod listed after the base's (a whole anim.zbd) only adds; and the world as the

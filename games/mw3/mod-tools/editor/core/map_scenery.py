@@ -3,7 +3,7 @@
 Operates strictly on parsed GameZ `nodes` and `models` documents without
 reading settings, touching the game install, or importing `map_pack`.
 
-All public mutations are all-or-nothing: every input, slot, partition cell,
+All public mutations are all-or-nothing: every input, template, partition cell,
 transform, and shared-model constraint is validated before any field in the
 caller's documents is changed, so a raised `SceneryError` leaves `nodes` and
 `models` untouched without deep-copying large scene documents.
@@ -11,7 +11,9 @@ caller's documents is changed, so a raised `SceneryError` leaves `nodes` and
 
 from __future__ import annotations
 
+import copy
 import math
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -37,55 +39,31 @@ TERRAIN_TOO_NARROW = (
     "Undo one of them, or move the points beside it by the same amount."
 )
 
-# Verified world-root object slots per base operation:
-# base -> asset_type -> tuple of (node_index, expected_node_name).
-# Only world-root nodes (parent_indices == [0]) with an area_partition and a
-# RotateTranslateScale transform are listed here.
-#
-# A listed node must also hold the whole object. C1's communications centre and tripod turrets
-# don't: comcntr (4865) is only the dish and lights, and the building under them is the separate
-# terrain node g16238 (4866); triturret01 and triturret02 are only the guns, and their legs are
-# trilg01 and trilg02. Moving those nodes alone would leave half of the object behind, so both
-# types are refused.
-OBJECT_SLOTS: dict[str, dict[str, tuple[tuple[int, str], ...]]] = {
+# Ours (#1363): resolve a surface template from each named family in the owner's cache.
+# Whole objects only: comcntr and tripod guns leave their separate bodies behind.
+OBJECT_TEMPLATES: dict[str, dict[str, str]] = {
     "c1": {
-        "turret_srm": (
-            (7936, "tur_srm01"),
-            (7937, "tur_srm02"),
-            (7938, "tur_srm03"),
-            (7948, "tur_srm04"),
-            (8006, "tur_srm05"),
-            (8009, "tur_srm06"),
-            (8075, "tur_srm07"),
-            (8092, "tur_srm08"),
-        ),
-        "bunker": (
-            (4790, "rbunk01"),
-            (4791, "rbunk02"),
-            (4794, "rbunk03"),
-        ),
-        "repair_station": (
-            (2697, "mfb_station01"),
-            (2600, "mfb_station02"),
-            (2374, "mfb_station03"),
-            (2118, "mfb_station04"),
-        ),
-        "city_building": (
-            (5117, "citybuild01"),
-            (5102, "citybuild02"),
-            (5087, "citybuild03"),
-            (5132, "citybuild04"),
-            (4995, "citybuild05"),
-            (5010, "citybuild06"),
-            (5026, "citybuild07"),
-            (5041, "citybuild08"),
-            (5056, "citybuild09"),
-        ),
-        "factory": (
-            (5536, "mechfact"),
-        ),
+        "turret_srm": "tur_srm", "turret_streak": "tur_stk",
+        "bunker": "rbunk", "city_building": "citybuild", "crate": "crate",
+        "barrels": "brlstk", "repair_station": "mfb_station", "factory": "mechfact",
     },
+    "c2": {
+        "boat": "boat", "cabin": "cabin", "crate": "crate", "farm": "xfarm",
+        "turret_lbx": "tur_lbx", "turret_small_laser": "tur_smalas", "turret_srm": "tur_srm",
+    },
+    "c3": {
+        "turret_ams": "tur_ams", "turret_laser": "tur_las",
+        "turret_srm": "tur_srm", "turret_ultra": "tur_ult",
+    },
+    "c4": {
+        "hangar": "hangr", "turret_ams": "tur_ams", "turret_lrm": "tur_lrm",
+        "turret_ppc": "tur_ppc", "turret_srm": "tur_srm", "turret_ultra": "tur_ult",
+    },
+    "c4b": {"crate": "crate", "turret_ultra": "tur_ult"},
 }
+OBJECT_LIMIT = 200
+ADDED_NODE_LIMIT = 4000
+DESTRUCTION_ACTIVATIONS = {"WeaponHit", "CollideHit", "WeaponOrCollideHit"}
 
 
 class SceneryError(Exception):
@@ -120,22 +98,6 @@ class _NodeTransform:
     sy: float
     sz: float
     is_translation_only: bool
-
-
-@dataclass(frozen=True)
-class _PlannedMove:
-    asset_id: str
-    asset_type: str
-    node_index: int
-    node_name: str
-    dest_row: int
-    dest_column: int
-    x: float
-    y: float
-    z: float
-    yaw_deg: float
-    world_min_y: float
-    world_max_y: float
 
 
 class _WorldGrid:
@@ -409,187 +371,266 @@ def _node_world_y_range(node: dict[str, Any], y: float, scale_y: float) -> tuple
     return world_min_y, world_max_y
 
 
-def _validate_slot_node(
-    nodes: list[Any],
-    grid: _WorldGrid,
-    node_index: int,
-    expected_name: str,
-    label: str,
-) -> float:
-    """Validate a candidate object slot and return its Y scale."""
-    if not (0 < node_index < len(nodes)) or not isinstance(nodes[node_index], dict):
-        raise SceneryError(
-            f"object: {label}: slot node {node_index} ({expected_name}) is missing from GameZ."
-        )
-    node = nodes[node_index]
-    actual_name = node.get("name")
-    if actual_name != expected_name:
-        raise SceneryError(
-            f"object: {label}: slot node {node_index} is named {actual_name!r}, "
-            f"expected {expected_name!r}."
-        )
-    if node.get("parent_indices") != [0]:
-        raise SceneryError(
-            f"object: {label}: slot node {node_index} ({expected_name}) is not a World child."
-        )
+# Ours (#1363): names must avoid records and definitions as well as visible scenery.
+def document_names(document: Any) -> set[str]:
+    names: set[str] = set()
+    pending = [document]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            names.add(value)
+        elif isinstance(value, Mapping):
+            names.update(str(key) for key in value)
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+    return names
 
-    partition = node.get("area_partition")
-    if (
-        not isinstance(partition, dict)
-        or not _is_int(partition.get("x"))
-        or not _is_int(partition.get("z"))
-        or not (0 <= partition["x"] < grid.columns and 0 <= partition["z"] < grid.rows)
-    ):
-        raise SceneryError(
-            f"object: {label}: slot node {node_index} ({expected_name}) has an invalid "
-            "area_partition."
-        )
 
-    data = node.get("data")
-    obj3d = data.get("Object3d") if isinstance(data, dict) else None
-    transform = obj3d.get("transform") if isinstance(obj3d, dict) else None
-    rts = transform.get("RotateTranslateScale") if isinstance(transform, dict) else None
-    if not isinstance(rts, dict):
-        raise SceneryError(
-            f"object: {label}: slot node {node_index} ({expected_name}) lacks a "
-            "RotateTranslateScale transform."
-        )
+def _new_name(original: str, names: set[str], limit: int = 19) -> str:
+    suffix = ".flt" if original.endswith(".flt") else ""
+    bare = original[:-4] if suffix else original
+    stem = re.sub(r"[0-9]+$", "", bare)
+    if not stem or not re.fullmatch(r"[A-Za-z0-9_-]+", stem):
+        raise SceneryError(f"object: unsafe template name {original!r}.")
+    pattern = re.compile(re.escape(stem) + r"([0-9]+)(?:\.flt)?$", re.IGNORECASE)
+    highest = 0
+    for name in names:
+        match = pattern.fullmatch(name)
+        if match:
+            highest = max(highest, int(match[1]))
+    candidate = f"{stem}{highest + 1:02d}{suffix}"
+    if len(candidate) > limit:
+        raise SceneryError(f"object: no name of at most {limit} characters for {original!r}.")
+    names.add(candidate)
+    return candidate
 
-    scale = rts.get("scale")
-    if scale is None:
-        scale_y = 1.0
-    else:
-        scale_vec = _vec3_values(scale)
-        if scale_vec is None:
-            raise SceneryError(
-                f"object: {label}: slot node {node_index} ({expected_name}) has an invalid scale."
-            )
-        scale_y = scale_vec[1]
 
-    # A null value must be refused here too: it would fail only while moving the node.
-    if "flags" in node and not isinstance(node["flags"], dict):
-        raise SceneryError(
-            f"object: {label}: slot node {node_index} ({expected_name}) has invalid flags."
+def _free_chain_tail(nodes: list[dict], metadata: Mapping[str, Any]) -> int | None:
+    """Find the free link into the implicit slots after the serialized node list."""
+    capacity = metadata.get("node_array_size")
+    current = metadata.get("node_last_free")
+    if not _is_int(capacity) or capacity < len(nodes) or not _is_int(current):
+        raise SceneryError("object: GameZ has invalid node capacity or free-chain head.")
+    visited: set[int] = set()
+    tail = None
+    while current != len(nodes):
+        if current in visited or not 0 <= current < len(nodes):
+            raise SceneryError("object: GameZ free chain does not end at the node list length.")
+        node = nodes[current]
+        if node.get("data") != "Empty":
+            raise SceneryError("object: GameZ free chain visits a live node.")
+        parents = node.get("parent_indices")
+        if not isinstance(parents, list) or len(parents) != 1 or not _is_int(parents[0]):
+            raise SceneryError("object: GameZ Empty node has an invalid free link.")
+        visited.add(current)
+        tail = current
+        current = parents[0]
+    empties = {index for index, node in enumerate(nodes) if node.get("data") == "Empty"}
+    if visited != empties:
+        raise SceneryError("object: GameZ free chain leaves out an Empty node.")
+    return tail
+
+
+def _template_index(nodes: list[dict], family: str, kind: str,
+                    definitions: list[dict]) -> int:
+    pattern = re.compile(re.escape(family) + r"[0-9]*$")
+    candidates = []
+    for index, node in enumerate(nodes):
+        name = node.get("name", "")
+        if not isinstance(name, str) or not pattern.fullmatch(name):
+            continue
+        if node.get("parent_indices") != [0] or node.get("zone_id") != 1:
+            continue
+        transform = _extract_node_transform(node)
+        data = node.get("data")
+        object_data = data.get("Object3d", {}) if isinstance(data, dict) else {}
+        raw_transform = object_data.get("transform")
+        if (transform is None or not isinstance(raw_transform, dict)
+                or "RotateTranslateScale" not in raw_transform):
+            continue
+        if not isinstance(node.get("flags", {}), dict):
+            raise SceneryError(f"object: {name}: template has invalid flags.")
+        destructible = any(
+            definition.get("name") == name
+            and definition.get("activation") in DESTRUCTION_ACTIVATIONS
+            for definition in definitions
         )
-    return scale_y
+        # These five types already had verified placement support before copies were added.
+        previous_type = kind in {
+            "turret_srm", "bunker", "city_building", "repair_station", "factory"
+        }
+        if kind.startswith("turret_") or destructible or previous_type:
+            candidates.append(index)
+    if not candidates:
+        raise SceneryError(f"object: no surface template for {kind!r} ({family}) in GameZ.")
+    return min(candidates, key=lambda index: nodes[index]["name"])
+
+
+def _subtree_indices(nodes: list[dict], root: int, label: str) -> list[int]:
+    indices = []
+    visited: set[int] = set()
+    pending = [root]
+    while pending:
+        index = pending.pop()
+        if not _is_int(index) or not 0 < index < len(nodes) or index in visited:
+            raise SceneryError(f"object: {label}: template has invalid or repeated child links.")
+        node = nodes[index]
+        if node.get("data") == "Empty":
+            raise SceneryError(f"object: {label}: template links to a free node.")
+        children = node.get("child_indices")
+        parents = node.get("parent_indices")
+        if not isinstance(children, list) or not isinstance(parents, list):
+            raise SceneryError(f"object: {label}: template has invalid parent or child links.")
+        if not all(_is_int(parent) for parent in parents):
+            raise SceneryError(f"object: {label}: template has invalid parent indices.")
+        visited.add(index)
+        indices.append(index)
+        pending.extend(reversed(children))
+    for index in indices:
+        parents = nodes[index]["parent_indices"]
+        if index == root:
+            continue
+        if not parents or any(parent not in visited for parent in parents):
+            raise SceneryError(f"object: {label}: template has a parent outside its subtree.")
+        for parent in parents:
+            if index not in nodes[parent]["child_indices"]:
+                raise SceneryError(f"object: {label}: template parent and child links disagree.")
+    for index in indices:
+        for child in nodes[index]["child_indices"]:
+            if index not in nodes[child]["parent_indices"]:
+                raise SceneryError(f"object: {label}: template parent and child links disagree.")
+    return indices
+
+
+def animation_key(definition: Mapping[str, Any]) -> str:
+    """Match the native per-definition filename, omitting any .flt suffix."""
+    name, animation, root = (
+        str(definition[field]).removesuffix(".flt")
+        for field in ("name", "anim_name", "anim_root_name")
+    )
+    return f"{name}-{animation}" + (f"-{root}" if name != root else "")
 
 
 def place_objects(
     nodes: list[dict[str, Any]],
     assets: Iterable[Any],
     base: str,
+    *,
+    metadata: dict[str, Any] | None = None,
+    definitions: Iterable[dict[str, Any]] = (),
+    reserved_names: Iterable[str] = (),
 ) -> list[dict[str, Any]]:
-    """Place authored objects into verified base slots in-place, all-or-nothing.
+    """Append independent template trees; leave all base object transforms untouched.
 
-    Trigger assets (`trig_*`) are skipped. `spawn` and `nav` assets, unknown
-    types, non-c1 bases with any non-trigger object, out-of-area positions, and
-    exhausted pools raise `SceneryError` without modifying `nodes`.
+    Validate copies, links, names and limits before publishing any mutations. Returned
+    records include the copied definitions for the builder's map-specific anim folder.
     """
-    planned_assets: list[tuple[Any, str, str, float, float, float, float]] = []
-    base_slots = OBJECT_SLOTS.get(base)
-
+    definitions = list(definitions)
+    names = document_names(nodes) | document_names(definitions) | set(reserved_names)
+    subtrees: dict[str, list[int]] = {}  # The template of each type already placed, root first.
+    templates = OBJECT_TEMPLATES.get(base, {})
+    additions: list[dict] = []
+    records: list[dict] = []
+    links: list[tuple[int, int, bool, bool, float, float]] = []
+    grid = None
+    tail = None
     for asset in assets:
-        asset_type = getattr(asset, "asset_type", "")
-        if isinstance(asset_type, str) and asset_type.startswith("trig_"):
+        kind = getattr(asset, "asset_type", "")
+        if isinstance(kind, str) and kind.startswith("trig_"):
             continue
         label = _asset_label(asset)
-        if asset_type in ("spawn", "nav"):
-            raise SceneryError(
-                f"object: {label}: {asset_type} placement is not supported."
+        if not isinstance(kind, str) or kind not in templates:
+            raise SceneryError(f"object: {label}: unsupported object type {kind!r} for base {base!r}.")
+        if len(records) >= OBJECT_LIMIT:
+            raise SceneryError(f"object: {label}: a map has room for {OBJECT_LIMIT} objects.")
+        coordinates = [_as_finite_float(getattr(asset, axis, None)) for axis in ("x", "y", "z")]
+        yaw = _as_finite_float(getattr(asset, "yaw_deg", 0.0))
+        if any(value is None for value in coordinates) or yaw is None:
+            raise SceneryError(f"object: {label}: position and yaw must be finite numbers.")
+        x, y, z = coordinates
+        if grid is None:
+            grid = _WorldGrid(nodes, "object")
+            if metadata is None:
+                raise SceneryError("object: GameZ metadata is required to preserve its free chain.")
+            tail = _free_chain_tail(nodes, metadata)
+        row, column = grid.cell_for_position(x, z, label)
+        if kind not in subtrees:
+            template = _template_index(nodes, templates[kind], kind, definitions)
+            subtrees[kind] = _subtree_indices(nodes, template, label)
+        indices = subtrees[kind]
+        root = indices[0]
+        if len(additions) + len(indices) > ADDED_NODE_LIMIT:
+            raise SceneryError(f"object: {label}: a map has room for {ADDED_NODE_LIMIT} added nodes.")
+        if len(nodes) + len(additions) + len(indices) > metadata["node_array_size"]:
+            raise SceneryError(f"object: {label}: added nodes exceed GameZ node capacity.")
+        remapped = {index: len(nodes) + len(additions) + offset
+                    for offset, index in enumerate(indices)}
+        # Only the root gets a name of its own, as in the base worlds. The game finds the parts
+        # (`healthy`, `destroyed`, `gun`) by their usual names inside the object.
+        template_name = nodes[root]["name"]
+        root_name = _new_name(template_name, names)
+        copied_definitions = []
+        for definition in definitions:
+            # An OnCall definition is shared: a turret's is started for whichever turret is hit.
+            if (definition.get("name") != template_name
+                    or definition.get("activation") not in DESTRUCTION_ACTIVATIONS):
+                continue
+            copied = copy.deepcopy(definition)
+            copied["name"] = root_name
+            copied["anim_name"] = _new_name(definition["anim_name"], names, 31)
+            copied_definitions.append(copied)
+        for index in indices:
+            node = copy.deepcopy(nodes[index])
+            if index == root:
+                node["name"] = root_name
+            node["child_indices"] = [remapped[child] for child in node["child_indices"]]
+            node["parent_indices"] = (
+                [0] if index == root else [remapped[parent] for parent in node["parent_indices"]]
             )
-        if not base_slots:
-            raise SceneryError(
-                f"object: {label}: base {base!r} does not support object placement."
-            )
-        if not isinstance(asset_type, str) or asset_type not in base_slots:
-            raise SceneryError(
-                f"object: {label}: unsupported object type {asset_type!r} for base {base!r}."
-            )
-        x = _as_finite_float(getattr(asset, "x", None))
-        y = _as_finite_float(getattr(asset, "y", None))
-        z = _as_finite_float(getattr(asset, "z", None))
-        yaw_deg = _as_finite_float(getattr(asset, "yaw_deg", 0.0))
-        if x is None or y is None or z is None or yaw_deg is None:
-            raise SceneryError(
-                f"object: {label}: position and yaw must be finite numbers."
-            )
-        planned_assets.append((asset, label, asset_type, x, y, z, yaw_deg))
-
-    if not planned_assets:
+            additions.append(node)
+        copied_root = additions[remapped[root] - len(nodes)]
+        transform = copied_root["data"]["Object3d"]["transform"]["RotateTranslateScale"]
+        transform["translate"] = {"x": x, "y": y, "z": z}
+        transform["rotate"] = {"x": 0.0, "y": math.radians(yaw), "z": 0.0}
+        copied_root.setdefault("flags", {})["active"] = True
+        in_cell = any(root in cell["node_indices"] for cells in grid.partitions for cell in cells)
+        in_children = root in nodes[0]["child_indices"]
+        if not in_cell and not in_children:
+            raise SceneryError(f"object: {label}: template is not linked to the World.")
+        partition = copied_root.get("area_partition")
+        if partition is not None:
+            if (not isinstance(partition, dict) or not _is_int(partition.get("x"))
+                    or not _is_int(partition.get("z"))
+                    or not 0 <= partition["x"] < grid.columns
+                    or not 0 <= partition["z"] < grid.rows):
+                raise SceneryError(f"object: {label}: template has an invalid area_partition.")
+            copied_root["area_partition"] = {"x": column, "z": row}
+        scale = transform.get("scale") or {"x": 1.0, "y": 1.0, "z": 1.0}
+        minimum_y, maximum_y = _node_world_y_range(copied_root, y, scale["y"])
+        links.append((row, column, in_cell, in_children, minimum_y, maximum_y))
+        records.append({
+            "asset_id": str(getattr(asset, "asset_id", "")), "asset_type": kind,
+            "node_index": remapped[root], "name": copied_root["name"],
+            "cell": {"x": column, "z": row}, "definitions": copied_definitions,
+        })
+    if not additions:
         return []
-
-    grid = _WorldGrid(nodes, "object")
-    used_node_indices: set[int] = set()
-    planned_moves: list[_PlannedMove] = []
-
-    for asset, label, asset_type, x, y, z, yaw_deg in planned_assets:
-        dest_row, dest_column = grid.cell_for_position(x, z, label)
-        chosen_slot: tuple[int, str] | None = None
-        for node_index, expected_name in base_slots[asset_type]:  # type: ignore[index]
-            if node_index not in used_node_indices:
-                chosen_slot = (node_index, expected_name)
-                break
-        if chosen_slot is None:
-            raise SceneryError(
-                f"object: {label}: no free {asset_type} slots left in base {base}."
-            )
-
-        node_index, expected_name = chosen_slot
-        scale_y = _validate_slot_node(nodes, grid, node_index, expected_name, label)
-        used_node_indices.add(node_index)
-        world_min_y, world_max_y = _node_world_y_range(nodes[node_index], y, scale_y)
-        planned_moves.append(
-            _PlannedMove(
-                asset_id=str(getattr(asset, "asset_id", "")),
-                asset_type=asset_type,
-                node_index=node_index,
-                node_name=expected_name,
-                dest_row=dest_row,
-                dest_column=dest_column,
-                x=x,
-                y=y,
-                z=z,
-                yaw_deg=yaw_deg,
-                world_min_y=world_min_y,
-                world_max_y=world_max_y,
-            )
-        )
-
-    # All inputs, grid bounds, and slots passed validation; now apply mutations.
-    records: list[dict[str, Any]] = []
-    for move in planned_moves:
-        node = nodes[move.node_index]
-        # Remove from any cell that currently lists this node. The old cell keeps
-        # its y range: a wide range is safe, while narrowing it can hide scenery.
-        for row in grid.partitions:
-            for cell in row:
-                node_list = cell["node_indices"]
-                if move.node_index in node_list:
-                    cell["node_indices"] = [
-                        entry for entry in node_list if entry != move.node_index
-                    ]
-
-        target_cell = grid.partitions[move.dest_row][move.dest_column]
-        target_cell["node_indices"].append(move.node_index)
-        _widen_cell_bounds(target_cell, move.world_min_y, move.world_max_y)
-
-        node["area_partition"] = {"x": move.dest_column, "z": move.dest_row}
-        rts = node["data"]["Object3d"]["transform"]["RotateTranslateScale"]
-        rts["translate"] = {"x": move.x, "y": move.y, "z": move.z}
-        rts["rotate"] = {"x": 0.0, "y": math.radians(move.yaw_deg), "z": 0.0}
-        node.setdefault("flags", {})["active"] = True
-
-        records.append(
-            {
-                "asset_id": move.asset_id,
-                "asset_type": move.asset_type,
-                "node_index": move.node_index,
-                "name": move.node_name,
-                "cell": {"x": move.dest_column, "z": move.dest_row},
-            }
-        )
+    # The allocator follows Empty.parent_indices, never the live-node links.
+    new_length = len(nodes) + len(additions)
+    if tail is None:
+        metadata["node_last_free"] = new_length
+    else:
+        nodes[tail]["parent_indices"] = [new_length]
+    nodes.extend(additions)
+    for record, (row, column, in_cell, in_children, minimum_y, maximum_y) in zip(records, links):
+        if in_children:
+            nodes[0]["child_indices"].append(record["node_index"])
+        if in_cell:
+            cell = grid.partitions[row][column]
+            cell["node_indices"].append(record["node_index"])
+            _widen_cell_bounds(cell, minimum_y, maximum_y)
     return records
-
 
 def _extract_node_transform(node: dict[str, Any]) -> _NodeTransform | None:
     """Return translation/rotation/scale for a terrain node, or None if malformed."""

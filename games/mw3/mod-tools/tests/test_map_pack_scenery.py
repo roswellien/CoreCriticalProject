@@ -14,10 +14,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from editor.core import map_cache, map_pack, map_scenery
-from editor.core import map_scenery
+from editor.core import map_cache, map_pack, map_scenery, map_world
 from editor.core.map_pack import MapAsset, MapPackBuilder, MapPackProject, bake_terrain_heights
-from editor.core.map_scenery import OBJECT_SLOTS, SceneryError, apply_terrain_edits, place_objects
+from editor.core.map_scenery import OBJECT_TEMPLATES, SceneryError, apply_terrain_edits, place_objects
 
 
 def make_world_node(
@@ -101,6 +100,7 @@ def make_object_node(
         }
     return {
         "name": name,
+        "zone_id": 1,
         "flags": {"active": False, "terrain": True},
         "model_index": -1,
         "area_partition": {"x": cell_x, "z": cell_z},
@@ -177,6 +177,7 @@ def make_terrain_node(
     }
     return {
         "name": name,
+        "zone_id": 1,
         "flags": {"active": True, "terrain": is_terrain},
         "model_index": model_index,
         "area_partition": {"x": cell_x, "z": cell_z},
@@ -193,211 +194,212 @@ def make_terrain_node(
     }
 
 
+# Ours (#1363): authored trees exercise links without requiring any game archive.
 class ObjectPlacementTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.world = make_world_node(
-            left=-200.0, top=-100.0, right=100.0, bottom=100.0, rows=2, columns=3
-        )
+        self.world = make_world_node()
         self.nodes = [
             self.world,
             make_object_node(
-                "rbunk01",
-                cell_x=0,
-                cell_z=0,
-                scale=(1.0, 2.0, 1.0),
+                "rbunk01", scale=(1.0, 2.0, 1.0),
                 node_bbox=((-5.0, -1.0, -5.0), (5.0, 10.0, 5.0)),
                 child_bbox=((-2.0, 0.0, -2.0), (2.0, 15.0, 2.0)),
             ),
-            make_object_node("rbunk02", cell_x=0, cell_z=0),
-            make_object_node("comcntr", cell_x=1, cell_z=0),
+            make_object_node("rbunk02"),
+            make_object_node("comcntr", cell_x=1),
+            make_object_node("lid01", parent_indices=[1]),
+            make_object_node("lamp01", parent_indices=[4]),
+            {"name": "free_a", "data": "Empty", "parent_indices": [8]},
+            {"name": "free_b", "data": "Empty", "parent_indices": [6]},
         ]
+        self.nodes[1]["model_index"] = 12
+        self.nodes[1]["child_indices"] = [4]
+        self.nodes[4]["child_indices"] = [5]
+        self.world["child_indices"] = [1, 2, 3]
         self.world["data"]["World"]["partitions"][0][0]["node_indices"] = [1, 2]
         self.world["data"]["World"]["partitions"][0][1]["node_indices"] = [3]
-        self.slots = {
-            "c1": {
-                "bunker": ((1, "rbunk01"), (2, "rbunk02")),
-                "comm_center": ((3, "comcntr"),),
-            }
-        }
+        self.metadata = {"node_array_size": 20000, "node_last_free": 7}
+        self.definitions = [{
+            "name": "rbunk01", "anim_name": "hit_bunker01", "anim_root_name": "healthy",
+            "activation": "WeaponHit", "ptrs": {"anim_ptr": 123},
+            "nodes": [{"name": "lid01", "ptr": 456}],
+            "sequences": [{"events": [{"CallAnimation": {"name": "hit_bunker01"}}]}],
+        }]
 
-    def test_c1_slot_table_has_verified_counts_and_unique_indices(self) -> None:
-        c1_slots = OBJECT_SLOTS["c1"]
-        expected_counts = {
-            "turret_srm": 8,
-            "bunker": 3,
-            "repair_station": 4,
-            "city_building": 9,
-            "factory": 1,
-        }
-        self.assertEqual({key: len(value) for key, value in c1_slots.items()}, expected_counts)
-        all_indices = [idx for slots in c1_slots.values() for idx, _ in slots]
-        self.assertEqual(len(all_indices), len(set(all_indices)))
-
-    def test_objects_whose_body_is_another_node_are_refused(self) -> None:
-        for asset_type in ("comm_center", "turret_tripod"):
-            with self.subTest(asset_type=asset_type):
-                with self.assertRaisesRegex(SceneryError, f"unsupported object type '{asset_type}'"):
-                    place_objects(
-                        self.nodes, [MapAsset("a1", asset_type, "Half", 50.0, 0.0, 50.0)], "c1"
-                    )
-
-    def test_place_objects_moves_repartitions_widens_bounds_and_skips_triggers(self) -> None:
-        dest_cell = self.world["data"]["World"]["partitions"][1][2]
-        dest_cell["bounding_sphere"] = {
-            "center": {"x": 50.0, "y": 5.0, "z": -50.0},
-            "radius": 10.0,
-        }
-        old_cell = self.world["data"]["World"]["partitions"][0][0]
-        old_cell_y = (old_cell["min"]["y"], old_cell["max"]["y"])
-
-        assets = [
-            MapAsset("trig1", "trig_evac", "Evac", 9999.0, 0.0, 9999.0),
-            MapAsset("b1", "bunker", "North Bunker", 25.0, 4.0, -40.0, yaw_deg=90.0),
-        ]
-        with mock.patch.object(map_scenery, "OBJECT_SLOTS", self.slots):
-            records = place_objects(self.nodes, assets, "c1")
-
-        self.assertEqual(
-            records,
-            [
-                {
-                    "asset_id": "b1",
-                    "asset_type": "bunker",
-                    "node_index": 1,
-                    "name": "rbunk01",
-                    "cell": {"x": 2, "z": 1},
-                }
-            ],
+    def place(self, assets, *, nodes=None, metadata=None, **options):
+        return place_objects(
+            self.nodes if nodes is None else nodes, assets, "c1",
+            metadata=self.metadata if metadata is None else metadata,
+            definitions=self.definitions, **options,
         )
-        self.assertNotIn(1, old_cell["node_indices"])
-        self.assertEqual(dest_cell["node_indices"], [1])
-        # Old cell keeps its y range.
-        self.assertEqual((old_cell["min"]["y"], old_cell["max"]["y"]), old_cell_y)
-        # scale.y = 2.0, node_bbox.y in [-1, 10], child_bbox.y in [0, 15], placed at y=4:
-        # world y range = [4 + (-1)*2, 4 + 15*2] = [2, 34]. Old cell min.y was 0 -> stays 0.
-        self.assertEqual(dest_cell["min"]["y"], 0.0)
-        self.assertEqual(dest_cell["max"]["y"], 34.0)
-        self.assertGreater(dest_cell["bounding_sphere"]["radius"], 50.0)
 
-        node = self.nodes[1]
-        self.assertEqual(node["area_partition"], {"x": 2, "z": 1})
-        self.assertTrue(node["flags"]["active"])
-        rts = node["data"]["Object3d"]["transform"]["RotateTranslateScale"]
-        self.assertEqual(rts["translate"], {"x": 25.0, "y": 4.0, "z": -40.0})
-        self.assertAlmostEqual(rts["rotate"]["y"], math.radians(90.0))
-        self.assertEqual(rts["rotate"]["x"], 0.0)
-        self.assertEqual(rts["rotate"]["z"], 0.0)
-        # Scale and unrelated keys are preserved, and unused model_bbox stays zero.
-        self.assertEqual(rts["scale"], {"x": 1.0, "y": 2.0, "z": 1.0})
-        self.assertEqual(rts["custom_flag"], 42)
-        self.assertEqual(node["model_bbox"]["b"], {"x": 0.0, "y": 0.0, "z": 0.0})
+    def assert_free_chain(self, nodes, metadata):
+        current = metadata["node_last_free"]
+        seen = set()
+        while current < metadata["node_array_size"]:
+            self.assertNotIn(current, seen)
+            seen.add(current)
+            if current < len(nodes):
+                self.assertEqual(nodes[current]["data"], "Empty")
+                current = nodes[current]["parent_indices"][0]
+            else:
+                current += 1
+        self.assertEqual(current, metadata["node_array_size"])
+        self.assertEqual(len(seen), metadata["node_array_size"] - len(nodes) + 2)
 
-    def test_exact_cell_edges_and_negative_coordinates(self) -> None:
-        # Grid x in [-200, 100] (cols 0: [-200,-100], 1: [-100,0], 2: [0,100])
-        # Grid z in [-100, 100] (row 0: [0,100], row 1: [-100,0])
+    def test_copies_are_deep_named_bound_and_leave_base_objects_in_place(self) -> None:
+        before = copy.deepcopy(self.nodes)
+        destination = self.world["data"]["World"]["partitions"][1][2]
+        destination["bounding_sphere"] = {
+            "center": {"x": 50.0, "y": 5.0, "z": -50.0}, "radius": 10.0,
+        }
+        records = self.place([
+            MapAsset("trigger", "trig_evac", "Evac", 9999.0, 0.0, 9999.0),
+            MapAsset("first", "bunker", "First", 25.0, 4.0, -40.0, yaw_deg=90.0),
+            MapAsset("second", "bunker", "Second", 30.0, 7.0, -40.0),
+        ], reserved_names={"rbunk09", "hit_bunker09"})
+        self.assertEqual([item["name"] for item in records], ["rbunk10", "rbunk11"])
+        self.assertEqual([item["node_index"] for item in records], [8, 11])
+        self.assertEqual(self.nodes[1:6], before[1:6])
+        self.assertEqual(self.nodes[7], before[7])
+        self.assertEqual(self.nodes[6]["parent_indices"], [14])
+        self.assertEqual(self.world["child_indices"], [1, 2, 3, 8, 11])
+        self.assertEqual(destination["node_indices"], [8, 11])
+        self.assertEqual(self.world["data"]["World"]["partitions"][0][0]["node_indices"], [1, 2])
+        self.assertEqual(destination["max"]["y"], 37.0)
+        self.assertGreater(destination["bounding_sphere"]["radius"], 50.0)
+        self.assertEqual(self.nodes[8]["child_indices"], [9])
+        self.assertEqual(self.nodes[9]["parent_indices"], [8])
+        self.assertEqual(self.nodes[9]["child_indices"], [10])
+        self.assertEqual(self.nodes[10]["parent_indices"], [9])
+        self.assertEqual(self.nodes[8]["model_index"], 12)
+        self.assertEqual(self.nodes[8]["zone_id"], 1)
+        transform = self.nodes[8]["data"]["Object3d"]["transform"]["RotateTranslateScale"]
+        self.assertEqual(transform["translate"], {"x": 25.0, "y": 4.0, "z": -40.0})
+        self.assertAlmostEqual(transform["rotate"]["y"], math.pi / 2)
+        self.assertEqual(transform["scale"], {"x": 1.0, "y": 2.0, "z": 1.0})
+        self.assertEqual(transform["custom_flag"], 42)
+        copied_definition = records[0]["definitions"][0]
+        self.assertEqual(copied_definition["name"], "rbunk10")
+        self.assertEqual(copied_definition["anim_name"], "hit_bunker10")
+        for key in self.definitions[0].keys() - {"name", "anim_name"}:
+            self.assertEqual(copied_definition[key], self.definitions[0][key])
+        self.assertEqual(map_scenery.animation_key(copied_definition),
+                         "rbunk10-hit_bunker10-healthy")
+        # The parts keep their names: the game and the definition find them by name in the copy.
+        self.assertEqual([self.nodes[index]["name"] for index in (9, 10)], ["lid01", "lamp01"])
+        self.nodes[9]["flags"]["active"] = True
+        self.assertEqual(self.nodes[4], before[4])
+        self.assertFalse(self.nodes[12]["flags"]["active"])
+        self.assert_free_chain(self.nodes, self.metadata)
+
+    def test_only_definitions_that_destroy_the_object_are_copied(self) -> None:
+        shared = {"name": "rbunk01", "anim_name": "destroy_generic", "activation": "OnCall",
+                  "anim_root_name": "healthy"}
+        part = {"name": "lid01", "anim_name": "lid_opens", "activation": "WeaponHit",
+                "anim_root_name": "lid01"}
+        self.definitions += [shared, part]
+        record = self.place([MapAsset("first", "bunker", "First", 25.0, 4.0, -40.0)])[0]
+        self.assertEqual([item["anim_name"] for item in record["definitions"]], ["hit_bunker02"])
+
+    def test_cell_edges_and_world_link_kinds_are_preserved(self) -> None:
+        cases = [(-100.0, 0.0, 1, 1), (-200.0, 100.0, 0, 0), (100.0, -100.0, 2, 1)]
+        for in_cell, in_children in ((True, False), (False, True), (True, True)):
+            for x, z, column, row in cases:
+                with self.subTest(in_cell=in_cell, in_children=in_children, x=x, z=z):
+                    nodes = copy.deepcopy(self.nodes)
+                    if not in_children:
+                        nodes[0]["child_indices"].remove(1)
+                    if not in_cell:
+                        nodes[0]["data"]["World"]["partitions"][0][0]["node_indices"].remove(1)
+                        nodes[1]["area_partition"] = None
+                    record = self.place([MapAsset("edge", "bunker", "Edge", x, 3.0, z)],
+                                        nodes=nodes)[0]
+                    self.assertEqual(record["cell"], {"x": column, "z": row})
+                    self.assertEqual(8 in nodes[0]["child_indices"], in_children)
+                    cell = nodes[0]["data"]["World"]["partitions"][row][column]
+                    self.assertEqual(8 in cell["node_indices"], in_cell)
+                    expected = {"x": column, "z": row} if in_cell else None
+                    self.assertEqual(nodes[8]["area_partition"], expected)
+
+    def test_refusals_leave_nodes_and_metadata_unchanged(self) -> None:
         cases = [
-            # Shared interior x=-100 goes to col 1; shared z=0 goes to row 1 (lower z).
-            (-100.0, 0.0, {"x": 1, "z": 1}),
-            # Outermost left (-200) and top/high-z (+100) go to (col 0, row 0).
-            (-200.0, 100.0, {"x": 0, "z": 0}),
-            # Outermost right (+100) and bottom/low-z (-100) go to last cell (col 2, row 1).
-            (100.0, -100.0, {"x": 2, "z": 1}),
+            ("spawn", 0.0, 0.0, 0.0), ("nav", 0.0, 0.0, 0.0),
+            ("comm_center", 0.0, 0.0, 0.0), ("turret_tripod", 0.0, 0.0, 0.0),
+            ("bunker", 100.1, 0.0, 0.0), ("bunker", 0.0, 0.0, -100.1),
+            ("bunker", float("nan"), 0.0, 0.0), ("bunker", 0.0, float("inf"), 0.0),
         ]
-        for x, z, expected_cell in cases:
-            with self.subTest(x=x, z=z):
-                nodes = copy.deepcopy(self.nodes)
-                with mock.patch.object(map_scenery, "OBJECT_SLOTS", self.slots):
-                    records = place_objects(
-                        nodes, [MapAsset("a1", "bunker", "Edge", x, 0.0, z)], "c1"
-                    )
-                self.assertEqual(records[0]["cell"], expected_cell)
+        for kind, x, y, z in cases:
+            with self.subTest(kind=kind, x=x, y=y, z=z):
+                before = copy.deepcopy(self.nodes)
+                metadata_before = dict(self.metadata)
+                with self.assertRaisesRegex(SceneryError, "Rejected"):
+                    self.place([MapAsset("ok", "bunker", "Valid", 0.0, 0.0, 0.0),
+                                MapAsset("bad", kind, "Rejected", x, y, z)])
+                self.assertEqual(self.nodes, before)
+                self.assertEqual(self.metadata, metadata_before)
 
-    def test_overlapping_pools_reassign_and_exhaustion_names_object_without_mutation(self) -> None:
-        overlapping_slots = {
-            "c1": {
-                "bunker": ((1, "rbunk01"), (2, "rbunk02")),
-                "comm_center": ((1, "rbunk01"), (3, "comcntr")),
-            }
-        }
-        # First takes 1; second skips 1 and takes 3; third has no free slot.
-        with mock.patch.object(map_scenery, "OBJECT_SLOTS", overlapping_slots):
-            nodes = copy.deepcopy(self.nodes)
-            records = place_objects(
-                nodes,
-                [
-                    MapAsset("a1", "bunker", "B1", -150.0, 0.0, 50.0),
-                    MapAsset("a2", "comm_center", "C1", -50.0, 0.0, 50.0),
-                ],
-                "c1",
-            )
-            self.assertEqual([r["node_index"] for r in records], [1, 3])
-
-            untouched = copy.deepcopy(self.nodes)
-            with self.assertRaisesRegex(SceneryError, r"^object: .*id_overflow"):
-                place_objects(
-                    untouched,
-                    [
-                        MapAsset("a1", "bunker", "B1", -150.0, 0.0, 50.0),
-                        MapAsset("a2", "comm_center", "C1", -50.0, 0.0, 50.0),
-                        MapAsset("id_overflow", "comm_center", "   ", 50.0, 0.0, 50.0),
-                    ],
-                    "c1",
-                )
-            self.assertEqual(untouched, self.nodes)
-
-    def test_refusals_leave_nodes_unchanged(self) -> None:
-        # Triggers-only on non-c1 base succeeds without modifying nodes.
-        nodes = copy.deepcopy(self.nodes)
-        self.assertEqual(
-            place_objects(nodes, [MapAsset("t1", "trig_evac", "Evac", 0.0, 0.0, 0.0)], "c2"),
-            [],
-        )
-        self.assertEqual(nodes, self.nodes)
-
-        refusal_cases = [
-            (
-                "c2",
-                [MapAsset("b1", "bunker", "Desert Bunker", 0.0, 0.0, 0.0)],
-                r"Desert Bunker.*c2",
-            ),
-            ("c1", [MapAsset("s1", "spawn", "Start", 0.0, 0.0, 0.0)], r"Start"),
-            ("c1", [MapAsset("n1", "nav", "Nav Able", 0.0, 0.0, 0.0)], r"Nav Able"),
-            ("c1", [MapAsset("u1", "mech_madcat", "Bad Mech", 0.0, 0.0, 0.0)], r"Bad Mech"),
-            ("c1", [MapAsset("o1", "bunker", "Out East", 100.1, 0.0, 0.0)], r"Out East"),
-            ("c1", [MapAsset("o2", "bunker", "Out South", 0.0, 0.0, -100.1)], r"Out South"),
-            ("c1", [MapAsset("n2", "bunker", "NaN Pos", float("nan"), 0.0, 0.0)], r"NaN Pos"),
-            ("c1", [MapAsset("n3", "bunker", "Inf Pos", 0.0, float("inf"), 0.0)], r"Inf Pos"),
-        ]
-        with mock.patch.object(map_scenery, "OBJECT_SLOTS", self.slots):
-            for base, extra_assets, pattern in refusal_cases:
-                with self.subTest(base=base, pattern=pattern):
-                    doc = copy.deepcopy(self.nodes)
-                    # Put a valid asset first on c1 to prove all-or-nothing rollback.
-                    prefix = (
-                        [MapAsset("ok", "bunker", "Valid", -50.0, 5.0, -50.0)]
-                        if base == "c1"
-                        else []
-                    )
-                    with self.assertRaisesRegex(SceneryError, r"^object: .*" + pattern):
-                        place_objects(doc, prefix + extra_assets, base)
-                    self.assertEqual(doc, self.nodes)
-
-    def test_slot_node_validation_refuses_mismatched_gamez(self) -> None:
+    def test_invalid_links_capacity_and_names_are_refused_atomically(self) -> None:
         mutations = [
-            lambda n: n[1].__setitem__("name", "wrong_name"),
-            lambda n: n[1].__setitem__("parent_indices", [2]),
-            lambda n: n[1].__setitem__("area_partition", {"x": 99, "z": 0}),
-            lambda n: n[1]["data"]["Object3d"].__setitem__("transform", "Initial"),
-            lambda n: n[1].__setitem__("flags", None),
+            lambda nodes: nodes[6].__setitem__("parent_indices", [1]),
+            lambda nodes: nodes[6].__setitem__("parent_indices", [7]),
+            lambda nodes: nodes[4].__setitem__("parent_indices", [2]),
+            lambda nodes: nodes[4].__setitem__("child_indices", [1]),
+            lambda nodes: nodes[1].__setitem__("area_partition", {"x": 99, "z": 0}),
+            lambda nodes: nodes[4].__setitem__("name", "name_that_cannot_fit01"),
         ]
-        with mock.patch.object(map_scenery, "OBJECT_SLOTS", self.slots):
-            for mutate in mutations:
-                doc = copy.deepcopy(self.nodes)
-                mutate(doc)
-                before = copy.deepcopy(doc)
-                with self.assertRaisesRegex(SceneryError, r"^object: "):
-                    place_objects(doc, [MapAsset("b1", "bunker", "B1", 0.0, 0.0, 0.0)], "c1")
-                self.assertEqual(doc, before)
+        for mutation in mutations:
+            nodes = copy.deepcopy(self.nodes)
+            mutation(nodes)
+            before = copy.deepcopy(nodes)
+            with self.assertRaises(SceneryError):
+                self.place([MapAsset("bad", "bunker", "Rejected", 0.0, 0.0, 0.0)], nodes=nodes)
+            self.assertEqual(nodes, before)
+        with self.assertRaisesRegex(SceneryError, "capacity"):
+            self.place([MapAsset("bad", "bunker", "Rejected", 0.0, 0.0, 0.0)],
+                       metadata={"node_last_free": 7, "node_array_size": 9})
+        with self.assertRaisesRegex(SceneryError, "metadata"):
+            place_objects(self.nodes, [MapAsset("bad", "bunker", "Bad", 0.0, 0.0, 0.0)], "c1")
+
+    def test_object_and_node_limits_name_the_first_overflow(self) -> None:
+        self.assertEqual(map_scenery.OBJECT_LIMIT, 200)
+        self.assertEqual(map_scenery.ADDED_NODE_LIMIT, 4000)
+        assets = [MapAsset(str(index), "bunker", f"Object {index}", 0.0, 0.0, 0.0)
+                  for index in range(201)]
+        before = copy.deepcopy(self.nodes)
+        with self.assertRaisesRegex(SceneryError, "Object 200.*200 objects"):
+            self.place(assets)
+        self.assertEqual(self.nodes, before)
+        with mock.patch.object(map_scenery, "ADDED_NODE_LIMIT", 5):
+            with self.assertRaisesRegex(SceneryError, "Object 1.*5 added nodes"):
+                self.place(assets[:2])
+        self.assertEqual(self.nodes, before)
+        records = self.place(assets[:200])
+        self.assertEqual(len(records), 200)
+        self.assertIn("rbunk100", {record["name"] for record in records})
+
+    def test_free_head_without_serialized_empty_nodes_is_advanced(self) -> None:
+        nodes = copy.deepcopy(self.nodes[:6])
+        metadata = {"node_last_free": len(nodes), "node_array_size": 20000}
+        self.place([MapAsset("copy", "bunker", "Copy", 0.0, 0.0, 0.0)],
+                   nodes=nodes, metadata=metadata)
+        self.assertEqual(metadata["node_last_free"], len(nodes))
+
+
+    def test_new_types_require_a_destructible_surface_template(self) -> None:
+        nodes = copy.deepcopy(self.nodes)
+        nodes[1]["name"] = "crate01"
+        nodes[2]["name"] = "crate02"
+        nodes[2]["zone_id"] = 2
+        definitions = [{"name": "crate02", "activation": "WeaponHit"}]
+        with self.assertRaisesRegex(SceneryError, "no surface template"):
+            map_scenery._template_index(nodes, "crate", "crate", definitions)
+        definitions.append({"name": "crate01", "activation": "OnCall"})
+        with self.assertRaisesRegex(SceneryError, "no surface template"):
+            map_scenery._template_index(nodes, "crate", "crate", definitions)
+        for activation in ("WeaponHit", "CollideHit", "WeaponOrCollideHit"):
+            definitions[1]["activation"] = activation
+            self.assertEqual(map_scenery._template_index(nodes, "crate", "crate", definitions), 1)
 
 
 class TerrainEditTests(unittest.TestCase):
@@ -1164,29 +1166,64 @@ def _stock_node_world_y_range(node: dict) -> tuple[float, float]:
     "Set MW3_MAP_PACK_INSTALL and MW3_MAP_PACK_MECH3AX for local stock verification.",
 )
 class StockMapScenery(unittest.TestCase):
-    def test_c1_slots_local_boxes_cell_y_unions_and_roundtrip_moves(self) -> None:
+    # Ours (#1363): validate every offered type against the owner's extracted base and anim bank.
+    def test_all_base_templates_copy_without_moving_base_objects(self) -> None:
         install = Path(os.environ["MW3_MAP_PACK_INSTALL"])
         converters = Path(os.environ["MW3_MAP_PACK_MECH3AX"])
         with tempfile.TemporaryDirectory() as temporary:
-            prepared = map_cache.prepare_map_caches(
-                "c1", game_root=install, mech3ax_dir=converters, cache_dir=Path(temporary)
-            )
-            gamez_dir = prepared["c1_gamez"]
-            nodes = json.loads((gamez_dir / "nodes.json").read_text(encoding="utf-8"))
-            models = json.loads((gamez_dir / "models.json").read_text(encoding="utf-8"))
-
-        grid = map_scenery._WorldGrid(nodes, "object")
-
-        # 1. Every c1 slot passes slot validation.
-        for asset_type, slots in OBJECT_SLOTS["c1"].items():
-            for node_index, expected_name in slots:
-                with self.subTest(asset_type=asset_type, node_index=node_index):
-                    map_scenery._validate_slot_node(
-                        nodes, grid, node_index, expected_name, expected_name
+            for base, templates in OBJECT_TEMPLATES.items():
+                with self.subTest(base=base):
+                    prepared = map_cache.prepare_map_caches(
+                        base, game_root=install, mech3ax_dir=converters, cache_dir=Path(temporary)
                     )
+                    gamez_dir = prepared[f"{base}_gamez"]
+                    nodes = json.loads((gamez_dir / "nodes.json").read_text(encoding="utf-8"))
+                    models = json.loads((gamez_dir / "models.json").read_text(encoding="utf-8"))
+                    metadata = json.loads((gamez_dir / "metadata.json").read_text(encoding="utf-8"))
+                    definitions, _, names = map_world._object_animation_data(prepared, base)
+                    grid = map_scenery._WorldGrid(nodes, "object")
+                    if base == "c1":
+                        self.check_c1_terrain(nodes, models, grid)
+                    original = copy.deepcopy(nodes)
+                    old_length = len(nodes)
+                    assets = []
+                    for kind, family in templates.items():
+                        index = map_scenery._template_index(nodes, family, kind, definitions)
+                        self.assertEqual(nodes[index]["zone_id"], 1)
+                        assets.append(MapAsset(kind, kind, kind,
+                                               (grid.min_x + grid.max_x) / 2, 7.0,
+                                               (grid.min_z + grid.max_z) / 2, yaw_deg=45.0))
+                    records = place_objects(nodes, assets, base, metadata=metadata,
+                                            definitions=definitions, reserved_names=names)
+                    self.assertEqual(len(records), len(templates))
+                    for index, node in enumerate(original[1:], 1):
+                        if node.get("data") != "Empty":
+                            self.assertEqual(nodes[index], node)
+                    added_names = [node["name"] for node in nodes[old_length:]]
+                    self.assertEqual(len(set(added_names)), len(added_names))
+                    self.assertFalse(set(added_names) & {node["name"] for node in original})
+                    current = metadata["node_last_free"]
+                    visited = set()
+                    while current < metadata["node_array_size"]:
+                        self.assertNotIn(current, visited)
+                        visited.add(current)
+                        if current < len(nodes):
+                            self.assertEqual(nodes[current]["data"], "Empty")
+                            current = nodes[current]["parent_indices"][0]
+                        else:
+                            current += 1
+                    self.assertEqual(current, metadata["node_array_size"])
+                    for record in records:
+                        root = nodes[record["node_index"]]
+                        self.assertEqual(root["parent_indices"], [0])
+                        transform = root["data"]["Object3d"]["transform"]["RotateTranslateScale"]
+                        self.assertEqual(transform["translate"]["y"], 7.0)
+                        for child in root["child_indices"]:
+                            self.assertIn(record["node_index"], nodes[child]["parent_indices"])
+                        for definition in record["definitions"]:
+                            self.assertNotIn(definition["anim_name"], names)
 
-        # 2. Boxes are in local frame: every unedited c1 terrain node's model_bbox
-        # equals its model's vertex box within 0.05 m.
+    def check_c1_terrain(self, nodes, models, grid) -> None:
         terrain_checked = 0
         for node in nodes:
             if not node.get("flags", {}).get("terrain"):
@@ -1218,57 +1255,6 @@ class StockMapScenery(unittest.TestCase):
                 self.assertAlmostEqual(float(cell["min"]["y"]), expected_min_y, delta=0.05)
                 self.assertAlmostEqual(float(cell["max"]["y"]), expected_max_y, delta=0.05)
 
-        # 4. Every verified c1 slot can be moved one cell over and back.
-        moved_assets = []
-        return_assets = []
-        expected_targets = {}
-        expected_origins = {}
-        for asset_type, slots in OBJECT_SLOTS["c1"].items():
-            for slot_pos, (node_index, expected_name) in enumerate(slots):
-                node = nodes[node_index]
-                rts = node["data"]["Object3d"]["transform"]["RotateTranslateScale"]
-                tx = float(rts["translate"]["x"])
-                ty = float(rts["translate"]["y"])
-                tz = float(rts["translate"]["z"])
-                orig_col = node["area_partition"]["x"]
-                orig_row = node["area_partition"]["z"]
-
-                target_col = orig_col + 1 if orig_col + 1 < grid.columns else orig_col - 1
-                dest_cell = grid.partitions[orig_row][target_col]
-                target_x = 0.5 * (float(dest_cell["min"]["x"]) + float(dest_cell["max"]["x"]))
-                target_z = 0.5 * (float(dest_cell["min"]["z"]) + float(dest_cell["max"]["z"]))
-
-                asset_id = f"{asset_type}_{slot_pos}"
-                moved_assets.append(
-                    MapAsset(
-                        asset_id, asset_type, expected_name, target_x, ty, target_z, yaw_deg=45.0
-                    )
-                )
-                return_assets.append(
-                    MapAsset(asset_id, asset_type, expected_name, tx, ty, tz, yaw_deg=0.0)
-                )
-                expected_targets[node_index] = {"x": target_col, "z": orig_row}
-                expected_origins[node_index] = {"x": orig_col, "z": orig_row}
-
-        moved_records = place_objects(nodes, moved_assets, "c1")
-        self.assertEqual(len(moved_records), len(moved_assets))
-        for record in moved_records:
-            node_index = record["node_index"]
-            target_cell = expected_targets[node_index]
-            self.assertEqual(record["cell"], target_cell)
-            self.assertEqual(nodes[node_index]["area_partition"], target_cell)
-            cell = grid.partitions[target_cell["z"]][target_cell["x"]]
-            self.assertEqual(cell["node_indices"].count(node_index), 1)
-
-        returned_records = place_objects(nodes, return_assets, "c1")
-        self.assertEqual(len(returned_records), len(return_assets))
-        for record in returned_records:
-            node_index = record["node_index"]
-            origin_cell = expected_origins[node_index]
-            self.assertEqual(record["cell"], origin_cell)
-            self.assertEqual(nodes[node_index]["area_partition"], origin_cell)
-            cell = grid.partitions[origin_cell["z"]][origin_cell["x"]]
-            self.assertEqual(cell["node_indices"].count(node_index), 1)
 
 
 if __name__ == "__main__":

@@ -72,7 +72,7 @@ class ConversionPaths(unittest.TestCase):
 
     def test_every_conversion_uses_explicit_tools(self):
         with mock.patch.object(formats.subprocess, "run", side_effect=self.convert):
-            for kind in ("reader", "gamez"):
+            for kind in ("reader", "gamez", "anim"):
                 folder = self.root / kind
                 unpack = getattr(formats, f"unpack_{kind}_zbd")
                 pack = getattr(formats, f"pack_{kind}_zbd")
@@ -332,6 +332,7 @@ class MapWorldBuilderTests(unittest.TestCase):
         for base, definition in map_cache.BASE_WORLDS.items():
             for relative in (
                 "gamez.zbd",
+                "anim.zbd",
                 "reader.zbd",
                 f"readerm{definition.mission_number}.zbd",
             ):
@@ -341,16 +342,10 @@ class MapWorldBuilderTests(unittest.TestCase):
 
         self.interp_entries = _sample_interp_entries()
         self.packed_gamez_payloads: list[tuple[list[dict], list[dict]]] = []
-        self.slots = {
-            "c1": {
-                "bunker": ((1, "rbunk01"),),
-                "turret_srm": ((2, "tur_srm01"),),
-                "comm_center": ((3, "comcntr"),),
-            }
-        }
 
         for name in (
             "unpack_gamez_zbd",
+            "unpack_anim_zbd",
             "unpack_reader_zbd",
             "unpack_interp_zbd",
             "extract_single_texture",
@@ -359,10 +354,6 @@ class MapWorldBuilderTests(unittest.TestCase):
             patcher = mock.patch.object(formats, name, side_effect=getattr(self, f"_stub_{name}"))
             patcher.start()
             self.addCleanup(patcher.stop)
-
-        slots_patch = mock.patch.object(map_scenery, "OBJECT_SLOTS", self.slots)
-        slots_patch.start()
-        self.addCleanup(slots_patch.stop)
 
     def _write_source(self, relative: str) -> Path:
         path = self.install / "zbd" / relative
@@ -382,6 +373,21 @@ class MapWorldBuilderTests(unittest.TestCase):
         nodes, models = _sample_gamez_scene()
         (folder / "nodes.json").write_text(json.dumps(nodes), encoding="utf-8")
         (folder / "models.json").write_text(json.dumps(models), encoding="utf-8")
+        (folder / "metadata.json").write_text(json.dumps({
+            "node_array_size": 20000, "node_last_free": len(nodes),
+        }), encoding="utf-8")
+        return folder
+
+    # Ours (#1363): all data is authored; no original template or definition is in the test.
+    def _stub_unpack_anim_zbd(self, source, folder, *, mech3ax_dir):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "metadata.json").write_text(json.dumps({
+            "anim_def_names": ["rbunk01-hit_bunker01-healthy"], "script_names": [],
+        }), encoding="utf-8")
+        (folder / "rbunk01-hit_bunker01-healthy.json").write_text(json.dumps({
+            "name": "rbunk01", "anim_name": "hit_bunker01", "anim_root_name": "healthy",
+            "activation": "WeaponHit", "ptrs": {"anim_ptr": 42}, "sequences": [],
+        }), encoding="utf-8")
         return folder
 
     def _stub_unpack_interp_zbd(self, source, output, *, mech3ax_dir):
@@ -475,6 +481,7 @@ class MapWorldBuilderTests(unittest.TestCase):
             "mod/zbd/iron-ridge/reader.zbd",
             "mod/zbd/iron-ridge/readerm1.zbd",
             "mod/zbd/iron-ridge/readeria1.zbd",
+            "mod/zbd/iron-ridge/anim/rbunk02-hit_bunker02-healthy.json",
         }
         expected_c4b = {
             "pack.json",
@@ -552,13 +559,14 @@ class MapWorldBuilderTests(unittest.TestCase):
                     archive.extractall(extracted)
                 self.assertEqual(check_pack.check_pack(extracted), [])
 
-        # Confirm edited gamez kept moved object and raised terrain vertex.
+        # Ours (#1363): the appended copy moves; the base object remains at its original position.
         c1_nodes, c1_models = self.packed_gamez_payloads[0]
         self.assertEqual(
-            c1_nodes[1]["data"]["Object3d"]["transform"]["RotateTranslateScale"]["translate"],
+            c1_nodes[5]["data"]["Object3d"]["transform"]["RotateTranslateScale"]["translate"],
             {"x": 25.0, "y": 4.0, "z": -40.0},
         )
-        self.assertEqual(c1_nodes[1]["area_partition"], {"x": 2, "z": 1})
+        self.assertEqual(c1_nodes[5]["area_partition"], {"x": 2, "z": 1})
+        self.assertEqual(c1_nodes[1], _sample_gamez_scene()[0][1])
         self.assertEqual(c1_models[0]["vertices"][0]["y"], 18.5)
 
     def test_two_maps_on_one_base_share_no_conflicting_world_files(self) -> None:
@@ -706,10 +714,10 @@ class MapWorldBuilderTests(unittest.TestCase):
                 "unsupported object type",
             ),
             (
-                "object on non-c1",
+                "object missing on this base",
                 make_bad(lambda p: setattr(p, "base_operation", "c2")),
                 export_err,
-                "does not support object",
+                "unsupported object type",
             ),
             (
                 "nan coordinate",
@@ -730,9 +738,12 @@ class MapWorldBuilderTests(unittest.TestCase):
                 "outside the world area",
             ),
             (
-                "exhausted pool",
+                "object count exceeds the map limit",
                 make_bad(
-                    lambda p: p.assets.append(MapAsset("b2", "bunker", "Extra Bunker", 0.0, 0.0, 0.0))
+                    lambda p: p.assets.extend(
+                        MapAsset(f"b{index}", "bunker", f"Extra Bunker {index}", 0.0, 0.0, 0.0)
+                        for index in range(200)
+                    )
                 ),
                 scenery_err,
                 "Extra Bunker",
@@ -1144,14 +1155,23 @@ class StockMapWorldBuilderTests(unittest.TestCase):
                     models = json.loads((unpacked_gamez / "models.json").read_text(encoding="utf-8"))
                     grid = map_scenery._WorldGrid(nodes, "verify")
 
+                    # Ours (#1363): find only appended roots, leaving the original scenery intact.
+                    original_generation = map_cache.current_generation(cache, "c1_gamez")
+                    original_nodes = json.loads(
+                        (original_generation / "nodes.json").read_text(encoding="utf-8")
+                    )
                     used_indices: set[int] = set()
                     for asset in project.assets:
                         if asset.asset_type.startswith("trig_"):
                             continue
                         slot_index = next(
-                            idx
-                            for idx, _ in map_scenery.OBJECT_SLOTS["c1"][asset.asset_type]
-                            if idx not in used_indices
+                            index for index in range(len(original_nodes), len(nodes))
+                            if index not in used_indices
+                            and nodes[index]["parent_indices"] == [0]
+                            and re.fullmatch(
+                                re.escape(map_scenery.OBJECT_TEMPLATES["c1"][asset.asset_type])
+                                + r"[0-9]+", nodes[index]["name"]
+                            )
                         )
                         used_indices.add(slot_index)
                         node = nodes[slot_index]

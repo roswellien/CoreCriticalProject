@@ -49,7 +49,9 @@ std::vector<uint8_t> with_defs(const std::vector<uint8_t>& base, const std::vect
 // (zbd\c1\anim.zbd), by the rules above, against `base` (the bytes chosen
 // to load). `notes` gets one line a file that does not read or is passed
 // over. Each def file is read by zeff::anim_def_from_json.
-std::vector<DefFile> mod_def_files(const char* game_path, const std::vector<uint8_t>& base, std::vector<std::string>* notes);
+// Ours (#1363): a based map also reads its own folder before the inherited folders.
+std::vector<DefFile> mod_def_files(const char* game_path, const std::vector<uint8_t>& base,
+                                 std::vector<std::string>* notes, int32_t world_index = -1);
 
 // A mod's file (its path in the mod, '/', any case) as a def file: true for
 // zbd/<world>/anim/<x>.json (`world` the world) and zbd/anim/<x>.json
@@ -86,7 +88,8 @@ int build_for_original(const std::string& mod_dir, const std::string& install, s
 // has are read (read_tree), resolved onto the world's materials, and left
 // parentless as the shipped effects' nodes are, for the fixup's search by
 // name. One note a file read or refused.
-void load_mod_node_files(const char* game_path, std::vector<std::string>* notes);
+void load_mod_node_files(const char* game_path, std::vector<std::string>* notes,
+                         int32_t world_index = -1);
 // A node file (a mod's path, any case) by its place: zbd/<world>/anim/ or
 // zbd/anim/, named <node>.flt.json.
 bool is_node_file(const std::string& rel);
