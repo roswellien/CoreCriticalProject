@@ -46,7 +46,7 @@ class DonorLodTests(unittest.TestCase):
             self.assertEqual(len(seen),1)
             self.assertEqual(list(root.iterdir()),[])
 
-    def reduce_octahedron(self,move):
+    def reduce_octahedron(self,move,target=7,automatic=False):
         """Reduce a closed octahedron whose proposal has one of its corners moved."""
         positions=[[1,0,0],[0,1,0],[-1,0,0],[0,-1,0],[0,0,1],[0,0,-1]]
         faces=[[4,0,1],[4,1,2],[4,2,3],[4,3,0],[5,1,0],[5,2,1],[5,3,2],[5,0,3]]
@@ -54,23 +54,26 @@ class DonorLodTests(unittest.TestCase):
             vertex(positions[index]) for face in faces for index in face])]}
         def propose(command,**kwargs):
             source,target=map(Path,command[-2:]);document=json.loads(source.read_text())
-            part=document['partitions'][0]
-            part['faces']=[[0,2,3],[0,3,4],[0,4,2],[5,3,2],[5,4,3],[5,2,4]]
-            move(part['vertices'])
+            for part in document['partitions']:
+                part['faces']=[[0,2,3],[0,3,4],[0,4,2],[5,3,2],[5,4,3],[5,2,4]]
+                move(part['vertices'])
             document['blender']='authored-proposal'
             target.write_text(json.dumps(document))
             return SimpleNamespace(returncode=0,stderr=b'')
         with mock.patch('donor_lod.subprocess.run',side_effect=propose):
-            return reduce_scene(scene,7,2,blender=STAND_IN_BLENDER)
+            return reduce_scene(scene,target,2,blender=STAND_IN_BLENDER,automatic=automatic)
 
     def test_simplified_feet_never_go_below_the_source_ground(self):
         def push_down(vertices):
             lowest=min(vertices,key=lambda item:item['position'][2])
             lowest['position'][2]-=.015
-        output,report=self.reduce_octahedron(push_down)
-        heights=[corner['position'][2] for corner in output['objects'][0]['vertices']]
-        self.assertEqual(min(heights),-1)
-        self.assertEqual((report['triangles'],report['pieces_kept_whole']),(6,0))
+        # The second target is out of reach, so the lowest reachable count is searched instead.
+        for target,automatic in ((7,False),(4,True)):
+            with self.subTest(target=target):
+                output,report=self.reduce_octahedron(push_down,target,automatic)
+                heights=[corner['position'][2] for corner in output['objects'][0]['vertices']]
+                self.assertEqual(min(heights),-1)
+                self.assertEqual((report['triangles'],report['pieces_kept_whole']),(6,0))
 
     def test_lifting_never_flips_or_flattens_a_face(self):
         corners=[vertex([0,0,-.020]),vertex([1,0,-.005]),vertex([2,0,.005])]
