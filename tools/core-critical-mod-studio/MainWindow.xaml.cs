@@ -32,6 +32,8 @@ public partial class MainWindow : Window
         PickFolder = ShowFolderPicker;
         PickFile = ShowFilePicker;
         AskToSaveChanges = ShowSaveQuestion;
+        ShowFolderProblem = ShowFolderProblemMessage;
+        AskToOpenExisting = ShowOpenExistingQuestion;
         LoadMapSupport = MapSupport.Load;
         ShowNewMapDialog = ShowNewMapDialogWindow;
         sections =
@@ -59,6 +61,8 @@ public partial class MainWindow : Window
     internal Func<string, string?> PickFolder { get; set; }
     internal Func<string, string?> PickFile { get; set; }
     internal Func<MessageBoxResult> AskToSaveChanges { get; set; }
+    internal Action<string> ShowFolderProblem { get; set; }
+    internal Func<string, bool> AskToOpenExisting { get; set; }
     internal Func<ModStudioLayout, MapSupport> LoadMapSupport { get; set; }
     internal Func<ModStudioLayout, MapSupport, NewMapChoice?> ShowNewMapDialog { get; set; }
 
@@ -119,17 +123,60 @@ public partial class MainWindow : Window
         visible.Section.SetActive(true);
     }
 
-    private async void NewMechProject(object sender, RoutedEventArgs e) =>
-        await ReplaceProjectAsync("Choose an empty folder for the new project",
-            (folder, layout) => MechProject.Create(
-                folder, layout.TemplatePath, layout.InstallRoot));
+    private async void NewMechProject(object sender, RoutedEventArgs e)
+    {
+        if (IsAnyBusy || !ConfirmDiscard()) return;
+        try
+        {
+            var layout = EnsureLayout();
+            // Without the template no folder would work, so don't ask for one.
+            if (!Directory.Exists(layout.TemplatePath))
+                throw new DirectoryNotFoundException("The Hatamoto project template is missing.");
+            await CreateInChosenFolderAsync(
+                "Choose where to keep your new mech", "New Mech", layout,
+                folder => MechProject.Create(folder, layout.TemplatePath, layout.InstallRoot),
+                async created =>
+                {
+                    await MechEditor.UseProjectAsync(created);
+                    ShowNewProjectPath(MechEditor, created, "mech", MechEditor.Status.Text);
+                });
+        }
+        catch (Exception error) { VisibleSection.Section.ShowError(error); }
+    }
 
-    private async void NewCampaignProject(object sender, RoutedEventArgs e) =>
-        await ReplaceProjectAsync("Choose an empty folder for the new campaign",
-            CreateCampaignProject);
+    // A new campaign takes its title and ID from its folder's name.
+    private async void NewCampaignProject(object sender, RoutedEventArgs e)
+    {
+        if (IsAnyBusy || !ConfirmDiscard()) return;
+        try
+        {
+            var layout = EnsureLayout();
+            await CreateInChosenFolderAsync(
+                "Choose where to keep your new campaign", "New Campaign", layout,
+                folder => CreateCampaignProject(folder, layout),
+                async created =>
+                {
+                    await CampaignEditor.UseProjectAsync(created);
+                    ShowNewProjectPath(
+                        CampaignEditor, created, "campaign", CampaignEditor.Status.Text);
+                });
+        }
+        catch (Exception error) { VisibleSection.Section.ShowError(error); }
+    }
 
-    // A new map starts in the New Map dialog, then goes into an empty folder outside the game
-    // install. A cancelled or failed step leaves the open project as it was.
+    // Opening may have left a message of its own, such as a source that can't be read, so the
+    // path goes in front of it. Another project may have been opened while this one loaded.
+    private static void ShowNewProjectPath(
+        IStudioSection section, StudioProject created, string kind, string openedStatus)
+    {
+        if (ReferenceEquals(section.OpenProject, created))
+            section.ShowStatus($"Your new {kind} is in {created.Folder}. {openedStatus}");
+    }
+
+    // A new map starts in the New Map dialog, then goes into a folder outside the game install.
+    // The map document is built before the folder is asked for, so a refused folder only re-asks
+    // for the folder and nothing typed in the dialog is lost. A cancelled step leaves the open
+    // project as it was.
     private async void NewMapProject(object sender, RoutedEventArgs e)
     {
         if (IsAnyBusy || !ConfirmDiscard()) return;
@@ -139,45 +186,103 @@ public partial class MainWindow : Window
             var support = LoadMapSupport(layout);
             var choice = ShowNewMapDialog(layout, support);
             if (choice is null) return;
-            var folder = PickFolder("Choose an empty folder for the new map");
-            if (folder is null) return;
             var document = MapTemplates.CreateDocument(
                 choice.PackId, choice.Title, choice.BaseOperation, choice.Layout, support);
-            var replacement = MapProject.Create(folder, document, layout.InstallRoot);
-            await MapEditor.UseProjectAsync(replacement, isNew: true);
+            var projectName = MapProject.ReadString(document, "pack_title") ?? choice.Title;
+            await CreateInChosenFolderAsync(
+                "Choose where to keep your new map", projectName, layout,
+                folder => MapProject.Create(folder, document, layout.InstallRoot),
+                created => MapEditor.UseProjectAsync(created, isNew: true,
+                    openedText: $"Your new map is in {created.Folder}."));
         }
         catch (Exception error) { VisibleSection.Section.ShowError(error); }
     }
 
-    // Imports a loose map JSON file: read it, then create the project in an empty folder.
+    // Imports a loose map JSON file: read it, then create the project in a folder the user picks.
     private async void ImportMapProject(object sender, RoutedEventArgs e)
     {
         if (IsAnyBusy || !ConfirmDiscard()) return;
         if (PickFile("Choose a map project JSON file to import") is { } file)
-            await ImportMapAsync(_ => file, "Choose an empty folder for the imported map", false);
+            await ImportMapAsync(_ => file, "Choose where to keep the imported map", false,
+                path => $"The imported map is in {path}.");
     }
 
+    // The shipped demo map is copied into a folder the user picks, outside the game install.
     private async void NewMapDemo(object sender, RoutedEventArgs e)
     {
         if (IsAnyBusy || !ConfirmDiscard()) return;
         await ImportMapAsync(layout => layout.MapDemoPath,
-            "Choose an empty folder for your copy of the demo map", true);
+            "Choose where to keep your copy of the demo map", true,
+            path => $"Your copy of the demo map is in {path}.");
     }
 
     private async Task ImportMapAsync(
-        Func<ModStudioLayout, string> findFile, string pickerTitle, bool putOnGround)
+        Func<ModStudioLayout, string> findFile,
+        string pickerTitle,
+        bool putOnGround,
+        Func<string, string> openedText)
     {
         try
         {
             var layout = EnsureLayout();
-            var imported = MapImport.Read(findFile(layout));
-            var folder = PickFolder(pickerTitle);
-            if (folder is null) return;
-            var replacement = MapProject.Create(folder, imported.Document, layout.InstallRoot);
-            await MapEditor.UseProjectAsync(
-                replacement, imported.Notes, isNew: putOnGround);
+            var file = findFile(layout);
+            var imported = MapImport.Read(file);
+            // The new folder is named after the map's title, or after the file when it has none.
+            var projectName = MapProject.ReadString(imported.Document, "pack_title")
+                ?? Path.GetFileNameWithoutExtension(file);
+            await CreateInChosenFolderAsync(pickerTitle, projectName, layout,
+                folder => MapProject.Create(folder, imported.Document, layout.InstallRoot),
+                created => MapEditor.UseProjectAsync(created, imported.Notes, isNew: putOnGround,
+                    openedText: openedText(created.Folder)));
         }
         catch (Exception error) { VisibleSection.Section.ShowError(error); }
+    }
+
+    // Asks for a folder, creates the project in it and shows it, until a folder is accepted or
+    // the picker is cancelled. The picker opens again after a refused folder, so that nothing
+    // typed in the New Map dialog is lost: only the folder is asked for again. A folder that
+    // already holds a project can be opened instead, whatever kind of project it is.
+    private async Task CreateInChosenFolderAsync<T>(
+        string pickerTitle, string projectName, ModStudioLayout layout, Func<string, T> create,
+        Func<T, Task> showCreated)
+        where T : StudioProject
+    {
+        while (true)
+        {
+            var folder = PickFolder(pickerTitle);
+            if (folder is null) return;
+            T created;
+            try
+            {
+                created = create(NewProjectFolder.Choose(folder, projectName, layout.InstallRoot));
+            }
+            catch (ExistingProjectException existing)
+            {
+                if (!AskToOpenExisting(existing.Folder)) continue;
+                if (ReadExistingProject(existing.Folder, layout) is not { } opened) continue;
+                await OpenInSectionAsync(opened);
+                return;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                ShowFolderProblem(error.Message);
+                continue;
+            }
+            await showCreated(created);
+            return;
+        }
+    }
+
+    // Reads the project as File > Open does. A damaged one is reported like any other folder
+    // that can't be used, and the picker opens again.
+    private StudioProject? ReadExistingProject(string folder, ModStudioLayout layout)
+    {
+        try { return StudioProject.Open(folder, layout.InstallRoot); }
+        catch (Exception error)
+        {
+            ShowFolderProblem($"The project in {folder} can't be opened. {error.Message}");
+            return null;
+        }
     }
 
     private async void OpenProject(object sender, RoutedEventArgs e) =>
@@ -374,6 +479,13 @@ public partial class MainWindow : Window
     private MessageBoxResult ShowSaveQuestion() =>
         MessageBox.Show(this, "Save changes to the current project?", "Mod Studio",
             MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+
+    private bool ShowOpenExistingQuestion(string folder) =>
+        new OpenExistingProjectWindow(folder) { Owner = this }.ShowDialog() == true;
+
+    private void ShowFolderProblemMessage(string message) =>
+        MessageBox.Show(this, message, "Mod Studio", MessageBoxButton.OK,
+            MessageBoxImage.Information);
 
     // "No" only allows the next step. It must not clear the edits, because the user can still
     // cancel the folder picker or choose a project that cannot be opened.

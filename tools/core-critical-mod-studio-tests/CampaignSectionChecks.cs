@@ -198,6 +198,32 @@ internal static class CampaignSectionChecks
                 && window.Title.StartsWith("Iron March", StringComparison.Ordinal),
                 "New project > Campaign did not create, open and select the campaign section.");
 
+            // A folder with other files gets a new folder inside it, and its files stay. The
+            // failed map load stays in the status text next to the path.
+            var occupied = Folder(root, "campaign-occupied");
+            File.WriteAllText(Path.Combine(occupied, "keep.txt"), "keep");
+            window.PickFolder = _ => occupied;
+            Click(window.NewCampaignMenuItem);
+            var newCampaign = Path.GetFullPath(Path.Combine(occupied, "New Campaign"));
+            // The installed maps load in the background, and the path is shown when that ends.
+            for (int tries = 0; tries < 500 && !section.Status.Text.Contains(newCampaign); tries++)
+                await Task.Delay(20);
+            Require(section.Project!.Folder == newCampaign
+                && section.Project.Title == "New Campaign"
+                && section.Project.Id == "new_campaign"
+                && section.Status.Text.Contains(newCampaign)
+                && section.Status.Text.Contains("missing the game location")
+                && File.ReadAllText(Path.Combine(occupied, "keep.txt")) == "keep",
+                "New campaign did not use a new folder inside the chosen one.");
+
+            // "Open it" opens the campaign that is already in the folder.
+            window.AskToOpenExisting = _ => true;
+            window.PickFolder = _ => newFolder;
+            Click(window.NewCampaignMenuItem);
+            Require(section.Project!.Folder == Path.GetFullPath(newFolder)
+                && section.Project.Title == "Iron March",
+                "Open it did not open the campaign in the chosen folder.");
+
             // Opening with a failing map load shows the failure but leaves editing/saving working.
             await section.UseProjectAsync(CampaignProject.Open(newFolder));
             Require(section.Status.Text.Contains("missing the game location")
@@ -512,10 +538,23 @@ internal static class CampaignSectionChecks
                 RequireCampaignUnchanged("Failed open");
             }
 
-            // Refused new campaign in a non-empty folder keeps the open campaign.
-            window.PickFolder = _ => campaignSecond;
+            // A folder with a project in it, "Choose another folder", then a cancelled picker.
+            var offered = new List<string>();
+            window.AskToOpenExisting = offeredFolder =>
+            {
+                offered.Add(offeredFolder);
+                return false;
+            };
+            int picks = 0;
+            window.PickFolder = _ =>
+            {
+                picks++;
+                return picks == 1 ? campaignSecond : null;
+            };
             Click(window.NewCampaignMenuItem);
-            RequireCampaignUnchanged("Refused new campaign");
+            Require(picks == 2 && offered.SequenceEqual([Path.GetFullPath(campaignSecond)]),
+                "New campaign did not ask about the project, then for another folder.");
+            RequireCampaignUnchanged("Choosing another folder and cancelling");
 
             // Cancelled folder picker keeps the open campaign.
             window.PickFolder = _ => null;

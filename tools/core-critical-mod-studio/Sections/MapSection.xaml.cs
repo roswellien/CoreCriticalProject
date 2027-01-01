@@ -37,6 +37,8 @@ public partial class MapSection : UserControl, IStudioSection
     private string? baseInView;
     private Action? showLighting;
     private bool restoresSavedView;
+    // The sentence that says where the open project was put, until a later note replaces it.
+    private string? openedText;
 
     public MapSection()
     {
@@ -149,22 +151,31 @@ public partial class MapSection : UserControl, IStudioSection
     /// <param name="isNew">
     /// A new map's objects have no height yet, so they go onto the ground once it is loaded.
     /// </param>
+    /// <param name="openedText">
+    /// The sentence that replaces "Map opened." / "Map imported." in the status line, such as
+    /// where a new map was put.
+    /// </param>
     internal Task UseProjectAsync(
-        MapProject opened, IReadOnlyList<string>? importNotes = null, bool isNew = false)
+        MapProject opened,
+        IReadOnlyList<string>? importNotes = null,
+        bool isNew = false,
+        string? openedText = null)
     {
         ArgumentNullException.ThrowIfNull(opened);
         DetachProject();
         Project = opened;
+        this.openedText = openedText;
         Outliner.FilterBox.Text = "";
         opened.Changed += ProjectChanged;
         baseInView = null;
         restoresSavedView = true;
         putsObjectsOnGround = isNew && opened.Objects.Count > 0;
+        // First, because the lighting can be corrected right away and then says so in the status.
+        ShowOpeningNotes(importNotes);
         UseEditor(new MapEditor(opened));
         ExportPanel.Show(opened);
         LoadProjectEditors();
         UpdateUndoRedo();
-        ShowOpeningNotes(importNotes);
         ShowBaseInView();
         ProjectOpened?.Invoke(opened);
         BusyChanged?.Invoke();
@@ -184,7 +195,9 @@ public partial class MapSection : UserControl, IStudioSection
         Outliner.FilterBox.Text = "";
         LoadProjectEditors();
         UpdateUndoRedo();
+        openedText = null;
         Details.Text = "";
+        ErrorDetails.SetTechnicalText("", TechnicalDetails, TechnicalDetailsText);
         Status.Text = "Create or open a map project to begin.";
         BusyChanged?.Invoke();
     }
@@ -215,7 +228,7 @@ public partial class MapSection : UserControl, IStudioSection
     public void ShowError(Exception error)
     {
         Status.Text = error.Message;
-        Details.Text = error.ToString();
+        ErrorDetails.Show(error, Details, TechnicalDetails, TechnicalDetailsText);
     }
 
     internal void UndoStep()
@@ -367,7 +380,12 @@ public partial class MapSection : UserControl, IStudioSection
         if (oldLighting is not { } lighting || IsBusy) return;
         oldLighting = null;
         lighting.UseCorrected();
-        if (lighting.CorrectedNote is { } note) ShowStatus(note);
+        if (lighting.CorrectedNote is { } note)
+        {
+            // The note must not hide where the map was put, so the opening sentence comes first.
+            ShowStatus(openedText is null ? note : $"{openedText} {note}");
+            openedText = null;
+        }
     }
 
     private ModStudioLayout RequireLayout() =>
@@ -710,14 +728,17 @@ public partial class MapSection : UserControl, IStudioSection
         var notes = new List<string>();
         if (importNotes is not null) notes.AddRange(importNotes);
         if (Project is not null) notes.AddRange(Project.OpeningNotes);
+        // An opening replaces any earlier error, so its technical details go too.
+        ErrorDetails.SetTechnicalText("", TechnicalDetails, TechnicalDetailsText);
+        var opened = importNotes is null ? "Map opened." : "Map imported.";
+        if (openedText is not null) opened = openedText;
         if (notes.Count == 0)
         {
-            Status.Text = importNotes is null ? "Map opened." : "Map imported.";
+            Status.Text = opened;
             Details.Text = "";
             return;
         }
-        Status.Text = (importNotes is null ? "Map opened." : "Map imported.")
-            + " " + string.Join(" ", notes);
+        Status.Text = opened + " " + string.Join(" ", notes);
         Details.Text = string.Join(Environment.NewLine, notes);
     }
 

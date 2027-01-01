@@ -139,6 +139,48 @@ internal static class MapSectionChecks
         return Task.CompletedTask;
     }
 
+    /// <summary>An error shows its message, with its trace in a closed, visible expander.</summary>
+    public static async Task CheckErrorDetails(Application application, string root)
+    {
+        var folder = CreateMapFolder(root, "error-map", CleanMapJson);
+        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var section = window.MapEditor;
+        section.Layout = MakeLayout(root);
+        try
+        {
+            await section.UseProjectAsync(MapProject.Open(folder));
+            Require(section.TechnicalDetails.Visibility == Visibility.Collapsed
+                && section.TechnicalDetailsText.Text.Length == 0,
+                "The technical details are visible before any error.");
+
+            try { throw new IOException("x"); }
+            catch (Exception error) { section.ShowError(error); }
+            Require(section.Details.Text == "x",
+                "An IOException's message is not the only text in Details.");
+            Require(section.TechnicalDetailsText.Text.Contains("   at ", StringComparison.Ordinal),
+                "The stack trace is not in the technical details.");
+            Require(!section.TechnicalDetails.IsExpanded
+                && section.TechnicalDetails.Visibility == Visibility.Visible,
+                "The expander must be closed but visible after an error.");
+
+            // An unexpected exception says so, and still carries the whole error.
+            try { throw new NotSupportedException("weird"); }
+            catch (Exception error) { section.ShowError(error); }
+            Require(section.Details.Text.Contains("unexpected", StringComparison.Ordinal)
+                && section.Details.Text.Contains("weird", StringComparison.Ordinal)
+                && section.TechnicalDetailsText.Text.Contains("NotSupportedException"),
+                "An unexpected error did not say so or lost its trace.");
+
+            // Opening a project afterwards hides the technical details again.
+            await section.UseProjectAsync(MapProject.Open(folder));
+            Require(section.TechnicalDetails.Visibility == Visibility.Collapsed
+                && section.TechnicalDetailsText.Text.Length == 0
+                && section.Details.Text.Length == 0,
+                "Opening a project did not hide the technical details.");
+        }
+        finally { window.Close(); }
+    }
+
     public static async Task CheckFieldEditsAndErrors(Application application, string root)
     {
         var folder = CreateMapFolder(root, "fields-map", CleanMapJson);
@@ -486,6 +528,18 @@ internal static class MapSectionChecks
         var section = window.MapEditor;
         section.Layout = MakeLayout(root);
         window.LoadMapSupport = _ => support;
+        // A refused folder is reported through this, because a real message box would block.
+        var folderProblems = new List<string>();
+        window.ShowFolderProblem = folderProblems.Add;
+        // The folders the Studio offered to open instead; the answer is "Choose another folder"
+        // until openExisting is set.
+        var offered = new List<string>();
+        bool openExisting = false;
+        window.AskToOpenExisting = offeredFolder =>
+        {
+            offered.Add(offeredFolder);
+            return openExisting;
+        };
         try
         {
             // Open a first map so failures land in the map section and have a project to keep.
@@ -578,17 +632,139 @@ internal static class MapSectionChecks
             Require(ReferenceEquals(section.Project, kept),
                 "A cancelled folder picker replaced the project.");
 
-            // A failed create (non-empty folder) shows the error and keeps the project.
+            // A non-empty folder gets a free child folder named after the map; its files stay.
             var occupied = Path.Combine(root, "new-occupied");
             Directory.CreateDirectory(occupied);
             File.WriteAllText(Path.Combine(occupied, "keep.txt"), "keep");
+            window.ShowNewMapDialog = (_, _) =>
+                new NewMapChoice("Occupied Map", "occupied_map", "c1", MapTemplates.Blank);
             window.PickFolder = _ => occupied;
             section.Status.Text = "";
             Click(window.NewMapMenuItem);
-            Require(section.Status.Text.Contains("empty folder", StringComparison.Ordinal)
-                && ReferenceEquals(section.Project, kept)
+            var occupiedChild = Path.Combine(occupied, "Occupied Map");
+            Require(section.Project is not null
+                && section.Project.Folder == Path.GetFullPath(occupiedChild)
+                && section.Status.Text.Contains(
+                    Path.GetFullPath(occupiedChild), StringComparison.Ordinal)
                 && File.ReadAllText(Path.Combine(occupied, "keep.txt")) == "keep",
-                "A failed create did not report the error or touched the occupied folder.");
+                "A non-empty folder got no child folder for the new map, or its file changed.");
+            kept = section.Project;
+
+            // "Choose another folder" for a folder that already holds a project asks for a folder
+            // again: the New Map dialog runs only once, so nothing typed is lost.
+            var takenFolder = CreateMapFolder(root, "new-taken", CleanMapJson);
+            var goodFolder = Path.Combine(root, "new-good");
+            var pickerTitles = new List<string>();
+            int picks = 0;
+            window.PickFolder = title =>
+            {
+                pickerTitles.Add(title);
+                picks++;
+                return picks == 1 ? takenFolder : goodFolder;
+            };
+            int dialogs = 0;
+            window.ShowNewMapDialog = (_, _) =>
+            {
+                dialogs++;
+                return new NewMapChoice("Retry Map", "retry_map", "c1", MapTemplates.Blank);
+            };
+            Click(window.NewMapMenuItem);
+            Require(folderProblems.Count == 0
+                && offered.SequenceEqual([Path.GetFullPath(takenFolder)])
+                && pickerTitles.Count == 2
+                && pickerTitles.All(title => title == "Choose where to keep your new map")
+                && dialogs == 1
+                && section.Project is not null
+                && section.Project.Folder == Path.GetFullPath(goodFolder),
+                "Choosing another folder did not ask for one without repeating the dialog.");
+            kept = section.Project;
+
+            // Refusing a folder and then cancelling the picker keeps the open project.
+            picks = 0;
+            window.PickFolder = _ =>
+            {
+                picks++;
+                return picks == 1 ? takenFolder : null;
+            };
+            Click(window.NewMapMenuItem);
+            Require(offered.Count == 2 && picks == 2
+                && ReferenceEquals(section.Project, kept),
+                "Cancelling after a refused folder replaced the open project.");
+
+            // A damaged project can't be opened: one message, and the picker asks again.
+            openExisting = true;
+            var damagedFolder = Path.Combine(root, "new-damaged");
+            Directory.CreateDirectory(damagedFolder);
+            File.WriteAllText(Path.Combine(damagedFolder, "project.json"), "{");
+            picks = 0;
+            window.PickFolder = _ =>
+            {
+                picks++;
+                return picks == 1 ? damagedFolder : null;
+            };
+            Click(window.NewMapMenuItem);
+            Require(folderProblems.Count == 1 && picks == 2
+                && folderProblems[0].Contains("can't be opened", StringComparison.Ordinal)
+                && ReferenceEquals(section.Project, kept),
+                "A damaged project was not reported, or it replaced the open one.");
+
+            // "Open it" opens the project that is there and leaves its files alone.
+            var takenBytes = File.ReadAllBytes(Path.Combine(takenFolder, "project.json"));
+            window.PickFolder = _ => takenFolder;
+            Click(window.NewMapMenuItem);
+            Require(section.Project is not null
+                && section.Project.Folder == Path.GetFullPath(takenFolder)
+                && File.ReadAllBytes(Path.Combine(takenFolder, "project.json"))
+                    .SequenceEqual(takenBytes),
+                "Open it did not open the project in the chosen folder.");
+
+            // It works for every kind of project, here a campaign.
+            var campaignFolder = Path.Combine(root, "new-campaign-there");
+            CampaignProject.Create(campaignFolder, "campaign_there", "Campaign There");
+            window.CampaignEditor.ResolveLauncherInputs = () =>
+                throw new InvalidDataException("No launcher settings in this check.");
+            window.PickFolder = _ => campaignFolder;
+            Click(window.NewMapMenuItem);
+            Require(window.CampaignEditor.Project?.Folder == Path.GetFullPath(campaignFolder)
+                && section.Project is null && window.CampaignRailItem.IsChecked == true,
+                "Open it did not open a campaign that was in the chosen folder.");
+            openExisting = false;
+
+            // The demo map also gets a child folder in a non-empty folder.
+            var demoFile = section.Layout!.MapDemoPath;
+            Directory.CreateDirectory(Path.GetDirectoryName(demoFile)!);
+            File.WriteAllText(demoFile, CleanMapJson);
+            var demoTarget = Path.Combine(root, "demo-occupied");
+            Directory.CreateDirectory(demoTarget);
+            File.WriteAllText(Path.Combine(demoTarget, "keep.txt"), "keep");
+            window.PickFolder = _ => demoTarget;
+            Click(window.NewMapDemoMenuItem);
+            var demoChild = Path.Combine(demoTarget, "Check Map");
+            Require(section.Project is not null
+                && section.Project.Folder == Path.GetFullPath(demoChild)
+                && section.Status.Text.Contains("demo map", StringComparison.Ordinal)
+                && File.ReadAllText(Path.Combine(demoTarget, "keep.txt")) == "keep",
+                "The demo map did not get a child folder in the non-empty folder.");
+            kept = section.Project;
+
+            // Import map with a non-empty folder also creates a child folder.
+            var importSource = Path.Combine(root, "new-import-source");
+            Directory.CreateDirectory(importSource);
+            var looseFile = Path.Combine(importSource, "loose.json");
+            File.WriteAllText(looseFile,
+                """{"pack_title":"Loose Map","base_operation":"c1","assets":[]}""");
+            var importTarget = Path.Combine(root, "import-occupied");
+            Directory.CreateDirectory(importTarget);
+            File.WriteAllText(Path.Combine(importTarget, "keep.txt"), "keep");
+            window.PickFile = _ => looseFile;
+            window.PickFolder = _ => importTarget;
+            Click(window.ImportMapMenuItem);
+            var importChild = Path.Combine(importTarget, "Loose Map");
+            Require(section.Project is not null
+                && section.Project.Folder == Path.GetFullPath(importChild)
+                && section.Status.Text.Contains("imported map", StringComparison.Ordinal)
+                && File.ReadAllText(Path.Combine(importTarget, "keep.txt")) == "keep",
+                "Import did not get a child folder in the non-empty folder.");
         }
         finally { window.Close(); }
         return Task.CompletedTask;
@@ -617,8 +793,9 @@ internal static class MapSectionChecks
             Require(window.MapRailItem.IsChecked == true && section.Project is not null
                 && section.Project.Folder == Path.GetFullPath(target),
                 "File > Import map did not open the created project.");
-            Require(section.Status.Text.Contains("Map imported", StringComparison.Ordinal),
-                "The import status was not shown.");
+            Require(section.Status.Text.Contains("The imported map is in", StringComparison.Ordinal)
+                && section.Status.Text.Contains(Path.GetFullPath(target), StringComparison.Ordinal),
+                "The import status with the project's path was not shown.");
             Require(section.Details.Text.Contains("old name for 'c2'", StringComparison.Ordinal)
                 && section.Details.Text.Contains("not valid", StringComparison.Ordinal),
                 "The import notes were not shown.");
@@ -734,6 +911,33 @@ internal static class MapSectionChecks
         return Task.CompletedTask;
     }
 
+    // The real question, answered with its own buttons. ShowDialog waits, so the answer is given
+    // once the window has been drawn.
+    public static Task CheckOpenExistingWindow()
+    {
+        foreach (bool openIt in new[] { true, false })
+        {
+            var dialog = new OpenExistingProjectWindow(@"C:\Maps\Dust Bowl");
+            Require(dialog.Question.Text
+                    == "This folder already has a project in it. Do you want to open it?"
+                && dialog.FolderText.Text == @"C:\Maps\Dust Bowl"
+                && (string)dialog.OpenButton.Content == "Open it"
+                && (string)dialog.OtherFolderButton.Content == "Choose another folder"
+                && dialog.OtherFolderButton.IsCancel,
+                "The question about the project in the folder has the wrong texts or buttons.");
+            dialog.ContentRendered += (_, _) =>
+            {
+                // IsCancel closes the window only for a real click, so that answer is given by
+                // closing the window, which means the same.
+                if (openIt) SectionChecks.Click(dialog.OpenButton);
+                else dialog.Close();
+            };
+            Require((dialog.ShowDialog() == true) == openIt,
+                "The question did not return the answer that was given.");
+        }
+        return Task.CompletedTask;
+    }
+
     public static Task CheckSwitching(Application application, string root)
     {
         var mechFolder = ViewerChecks.CreateProject(root, "switch-mech", withSources: false, null);
@@ -834,7 +1038,8 @@ internal static class MapSectionChecks
 
             foreach (var control in new DependencyObject[]
             {
-                section.StatusStrip, section.Status, section.Details, section.Outliner.FilterBox,
+                section.StatusStrip, section.Status, section.Details, section.TechnicalDetails,
+                section.TechnicalDetailsText, section.Outliner.FilterBox,
                 section.Outliner.ObjectList, section.MapView.View, section.MapView.ModeSelector,
                 section.ProjectPanel, section.FieldsPanel, section.TitleEditor,
                 section.TitleError, section.PackIdEditor, section.PackIdError,

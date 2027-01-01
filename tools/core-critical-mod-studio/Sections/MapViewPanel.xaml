@@ -6,20 +6,21 @@
         <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,6">
             <ComboBox x:Name="ModeSelector" Width="110" Margin="0,0,8,4" SelectedIndex="0"
                       SelectionChanged="ModeSelected" AutomationProperties.Name="Map view"
-                      ToolTip="Top (T), 3D (O) or Isometric (I)"
+                      ToolTip="Top (T), 3D (O) or Isometric (I). Isometric: turn it with the right mouse button; the tilt stays the same."
                       Style="{StaticResource StudioComboBox}">
                 <ComboBoxItem Content="Top" />
                 <ComboBoxItem Content="3D" />
-                <ComboBoxItem Content="Isometric" />
+                <ComboBoxItem Content="Isometric"
+                              ToolTip="Isometric (I): turn it with the right mouse button; the tilt stays the same." />
             </ComboBox>
             <Button x:Name="FitButton" Content="Show whole map" Click="FitWholeMap" Padding="10,4"
                     Margin="0,0,8,4" AutomationProperties.Name="Show whole map"
                     Style="{StaticResource StudioButton}" />
-            <CheckBox x:Name="PictureSwitch" Content="Mission map" IsChecked="True"
+            <CheckBox x:Name="PictureSwitch" Content="Show the game's mission map"
                       Click="PictureSwitched" VerticalAlignment="Center" Margin="0,0,12,4"
                       Foreground="{StaticResource BrushInk}"
-                      ToolTip="Lays the game's mission map over the ground (M)"
-                      AutomationProperties.Name="Show mission map" />
+                      ToolTip="Lays the map that the player sees in the game over the ground. It covers only the original mission's area. (M)"
+                      AutomationProperties.Name="Show the game's mission map" />
             <TextBlock x:Name="PointerText" VerticalAlignment="Center" Margin="0,0,0,4"
                        Foreground="{StaticResource BrushMuted}"
                        AutomationProperties.Name="Pointer position" />

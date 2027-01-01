@@ -41,6 +41,8 @@ try
     Check("project file handles and concurrent creation", () => ProjectFileAccessChecks.Run(Folder("file-access")));
     Check("project storage and directory creation", () => ProjectKindChecks.RunStorage(Folder("project-storage")));
     Check("project kinds and durable JSON edits", () => ProjectKindChecks.Run(Folder("project-kind-checks")));
+    Check("the folder for a new project",
+        () => NewProjectFolderChecks.Run(Folder("new-project-folder")));
     Check("a texture can be loaded again", MapViewChecks.RunTextures);
     await CheckAsync("the map ground is drawn again after leaving the section",
         () => wpf.RunAsync("Ground after leaving",
@@ -58,6 +60,9 @@ try
         MapViewChecks.RunSavedView();
         MapViewChecks.RunPicking();
     });
+    await CheckAsync("the isometric view turns with a fixed tilt",
+        () => wpf.RunAsync("Isometric view",
+            _ => MapViewChecks.RunIsometricTurnAsync(), TimeSpan.FromSeconds(30)));
     Check("map palette matches the browser and the builder", () => MapEditorChecks.RunCatalog());
     Check("placing, moving, copying and deleting map objects",
         () => MapEditorChecks.RunEditing(Folder("map-editing")));
@@ -210,6 +215,10 @@ try
         () => wpf.RunAsync("Map open",
             application => MapSectionChecks.CheckOpen(application, Folder("map-ui-open")),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("map section shows an error's message and its technical details",
+        () => wpf.RunAsync("Map error details",
+            application => MapSectionChecks.CheckErrorDetails(application, Folder("map-ui-error")),
+            TimeSpan.FromSeconds(30)));
     await CheckAsync("map section edits each field with live rule errors",
         () => wpf.RunAsync("Map fields",
             application => MapSectionChecks.CheckFieldEditsAndErrors(
@@ -242,6 +251,9 @@ try
     await CheckAsync("the New Map dialog",
         () => wpf.RunAsync("New Map dialog", _ => MapSectionChecks.CheckNewMapWindow(),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("the question about a project that is already in the folder",
+        () => wpf.RunAsync("Open existing project dialog",
+            _ => MapSectionChecks.CheckOpenExistingWindow(), TimeSpan.FromSeconds(30)));
     await CheckAsync("map import with its cancels and failures",
         () => wpf.RunAsync("Map import",
             application => MapSectionChecks.CheckImport(application, Folder("map-ui-import")),

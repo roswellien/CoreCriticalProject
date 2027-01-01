@@ -38,6 +38,9 @@ public sealed class MapViewport : ContentControl, IDisposable
     private const double FarPlane = 30000;
     private const double PickDistancePixels = 12;
     private const double PlainGridSize = 4000;
+
+    // The same speed as the 3D view's own turning.
+    private const double TurnDegreesPerUnit = 0.5;
     private const int RingSegments = 64;
 
     private static readonly PhongMaterial PlainGround = new()
@@ -66,10 +69,13 @@ public sealed class MapViewport : ContentControl, IDisposable
     private IReadOnlyList<MapViewItem> items = [];
     private MapViewMode mode = MapViewMode.Top;
     private MapLight? light;
-    private bool showPictureInTop = true;
+    private bool showPictureInTop;
     private bool showPictureInOthers;
     private bool renderingFailed;
     private bool disposed;
+
+    // The isometric view while the author turns it: where the drag began, and around what.
+    private (double X, MapCameraPose Pose, Point3D Middle)? turning;
 
     public MapViewport()
     {
@@ -102,7 +108,7 @@ public sealed class MapViewport : ContentControl, IDisposable
 
     /// <summary>
     /// Whether this view shows the mission map picture. The top view and the other two remember
-    /// their own choice, because the picture hides the shape of the ground.
+    /// their own choice. It starts off, because the picture covers the ground.
     /// </summary>
     public bool ShowPicture
     {
@@ -139,6 +145,17 @@ public sealed class MapViewport : ContentControl, IDisposable
             viewport.UseDefaultGestures = false;
             foreach (var item in new Element3D[] { ambient, sun, ground, picture, raised })
                 viewport.Items.Add(item);
+            viewport.PreviewMouseRightButtonDown += (_, e) =>
+            {
+                if (mode != MapViewMode.Isometric) return;
+                Focus();
+                BeginTurn(e.GetPosition(viewport).X);
+                viewport.CaptureMouse();
+                e.Handled = true;
+            };
+            viewport.PreviewMouseRightButtonUp += (_, _) => EndTurn();
+            viewport.LostMouseCapture += (_, _) => turning = null;
+            viewport.PreviewMouseMove += (_, e) => TurnTo(e.GetPosition(viewport).X);
             viewport.MouseMove += (_, e) => PointerMoved?.Invoke(PointerAt(e.GetPosition(viewport)));
             viewport.PreviewMouseLeftButtonDown += (_, e) =>
             {
@@ -286,9 +303,48 @@ public sealed class MapViewport : ContentControl, IDisposable
         });
     }
 
+    /// <summary>
+    /// Starts turning the isometric view around the middle of what it shows. Only the pointer's
+    /// way across the window counts, so the tilt can't change.
+    /// </summary>
+    internal void BeginTurn(double pointerX)
+    {
+        if (mode != MapViewMode.Isometric) return;
+        var pose = CurrentPose;
+        turning = (pointerX, pose, MiddleOf(pose));
+    }
+
+    internal void TurnTo(double pointerX)
+    {
+        if (turning is not { } start) return;
+        // From the pose at the start of the drag, so that rounding can't add up.
+        ShowPose(MapCamera.Turn(
+            start.Pose, start.Middle, (start.X - pointerX) * TurnDegreesPerUnit));
+    }
+
+    internal void EndTurn()
+    {
+        if (turning is null) return;
+        turning = null;
+        viewport?.ReleaseMouseCapture();
+    }
+
+    // Where the middle line of sight meets the ground, or sea level beside the map.
+    private Point3D MiddleOf(MapCameraPose pose)
+    {
+        var origin = new Vector3(
+            (float)pose.Position.X, (float)pose.Position.Y, (float)pose.Position.Z);
+        var direction = Vector3.Normalize(
+            new Vector3((float)pose.Look.X, (float)pose.Look.Y, (float)pose.Look.Z));
+        var middle = terrain?.FirstHit(origin, direction) ?? HitPlainGrid(origin, direction);
+        return middle is { } hit
+            ? new Point3D(hit.X, hit.Y, hit.Z) : pose.Position + pose.Look;
+    }
+
     public void SetMode(MapViewMode next)
     {
         if (disposed || next == mode) return;
+        EndTurn();
         RememberPose();
         mode = next;
         PlacePicture();
@@ -316,8 +372,9 @@ public sealed class MapViewport : ContentControl, IDisposable
     public void Restore(MapViewMode savedMode, MapCameraPose pose)
     {
         if (disposed) return;
+        EndTurn();
         mode = savedMode;
-        lastPoses[savedMode] = pose;
+        lastPoses[savedMode] = WithLockedTilt(pose);
         PlacePicture();
         ApplyMode();
     }
@@ -397,12 +454,16 @@ public sealed class MapViewport : ContentControl, IDisposable
         raised.EnableTopMost = mode == MapViewMode.Top;
         ApplyLight();
         if (viewport is null) return;
-        bool top = mode == MapViewMode.Top;
-        viewport.IsRotationEnabled = !top;
+        // The library's own turning also tilts, so only the 3D view uses it.
+        bool isFree = mode == MapViewMode.Free;
+        viewport.IsRotationEnabled = viewport.IsTouchRotateEnabled = isFree;
         viewport.InputBindings.Clear();
-        viewport.InputBindings.Add(new MouseBinding(
-            top ? ViewportCommands.Pan : ViewportCommands.Rotate,
-            new MouseGesture(MouseAction.RightClick)));
+        if (mode != MapViewMode.Isometric)
+        {
+            viewport.InputBindings.Add(new MouseBinding(
+                isFree ? ViewportCommands.Rotate : ViewportCommands.Pan,
+                new MouseGesture(MouseAction.RightClick)));
+        }
         viewport.InputBindings.Add(new MouseBinding(
             ViewportCommands.Pan, new MouseGesture(MouseAction.MiddleClick)));
         viewport.Camera = mode == MapViewMode.Free
@@ -450,8 +511,13 @@ public sealed class MapViewport : ContentControl, IDisposable
             data?.Recon.IsNorthPositiveZ ?? true);
     }
 
+    // An older project can hold an isometric view that was tilted by hand.
+    private MapCameraPose WithLockedTilt(MapCameraPose pose) =>
+        mode == MapViewMode.Isometric ? MapCamera.LockIsometricTilt(pose) : pose;
+
     private void ShowPose(MapCameraPose pose)
     {
+        pose = WithLockedTilt(pose);
         // Before the control has a size, a fitted view would be wrong and then be remembered.
         if (ActualWidth > 0 && ActualHeight > 0) lastPoses[mode] = pose;
         if (viewport?.Camera is not ProjectionCamera camera) return;
@@ -571,8 +637,7 @@ public sealed class MapViewport : ContentControl, IDisposable
         {
             Geometry = new MeshGeometry3D
             {
-                Positions = new Vector3Collection(corners.Select(corner =>
-                    new Vector3((float)corner.X, (float)corner.Y, (float)corner.Z))),
+                Positions = new Vector3Collection(corners.Select(ToVector)),
                 Normals = new Vector3Collection(Enumerable.Repeat(Vector3.UnitY, 4)),
                 TextureCoordinates = new Vector2Collection(
                     [new(0, 0), new(1, 0), new(1, 1), new(0, 1)]),
@@ -580,12 +645,26 @@ public sealed class MapViewport : ContentControl, IDisposable
             },
             Material = new DiffuseMaterial
             {
-                DiffuseColor = new Color4(1, 1, 1, 0.88f), EnableUnLit = true,
+                DiffuseColor = new Color4(1, 1, 1, 0.5f), EnableUnLit = true,
                 DiffuseMap = ImageTexture.Create(File.ReadAllBytes(recon.ImageFile))
             },
             IsTransparent = true, CullMode = SharpDX.Direct3D11.CullMode.None
         });
+        // The edge shows where the original mission's area ends.
+        var edge = new LineBuilder();
+        for (int index = 0; index < corners.Length; index++)
+        {
+            var next = corners[(index + 1) % corners.Length];
+            edge.AddLine(ToVector(corners[index]), ToVector(next));
+        }
+        picture.Children.Add(new LineGeometryModel3D
+        {
+            Geometry = edge.ToLineGeometry3D(), Color = Colors.White, Thickness = 1
+        });
     }
+
+    private static Vector3 ToVector(Point3D point) =>
+        new((float)point.X, (float)point.Y, (float)point.Z);
 
     private MeshGeometry3D ShapeFor(string type)
     {

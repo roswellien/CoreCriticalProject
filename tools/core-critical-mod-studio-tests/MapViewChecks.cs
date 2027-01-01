@@ -299,6 +299,95 @@ internal static class MapViewChecks
             pose.Position - pose.Look, window) is null, "A place behind the camera shows.");
     }
 
+    /// <summary>The isometric view turns around the map, and its tilt never changes.</summary>
+    public static Task RunIsometricTurnAsync()
+    {
+        var area = new MapArea(-2000, 2000, -2000, 2000);
+        var fitted = MapCamera.Fit(MapViewMode.Isometric, area, 0, 1.5, true);
+        double tilt = TiltOf(fitted);
+        Require(MapCamera.LockIsometricTilt(fitted) == fitted, "A right view was corrected.");
+
+        // North starts at the top, is at the bottom after half a turn, and comes back.
+        var window = new Size(900, 600);
+        var middle = new Point3D(0, 0, 0);
+        double NorthOnScreen(MapCameraPose pose) =>
+            MapCamera.ToScreen(pose, MapViewMode.Isometric, new Point3D(0, 0, 500), window)!.Value.Y
+            - MapCamera.ToScreen(pose, MapViewMode.Isometric, middle, window)!.Value.Y;
+        Require(NorthOnScreen(fitted) < 0
+            && NorthOnScreen(MapCamera.Turn(fitted, middle, 180)) > 0
+            && (MapCamera.Turn(fitted, middle, 360).Position - fitted.Position).Length < 0.01,
+            "North points the wrong way after turning the isometric view.");
+
+        // Poses from a project that was saved before the tilt was locked.
+        foreach (var look in new Vector3D[] { new(0, -3000, 0), new(100, -50, 0), new(5, 80, -60) })
+        {
+            var saved = new MapCameraPose(
+                new Point3D(10, 900, 20), look, new Vector3D(0.3, 1, 0), 700);
+            var corrected = MapCamera.LockIsometricTilt(saved);
+            var moved = corrected.Position + corrected.Look - (saved.Position + saved.Look);
+            Require(Near(TiltOf(corrected), tilt, 0.01) && corrected.Up == new Vector3D(0, 1, 0)
+                && moved.Length < 0.01 && corrected.Width == 700,
+                "A tilted or rolled isometric view wasn't corrected, or it lost its place.");
+        }
+
+        var view = new MapViewport();
+        view.Measure(window);
+        view.Arrange(new Rect(window));
+        try
+        {
+            view.SetMode(MapViewMode.Isometric);
+            view.FitMap();
+            var before = view.CurrentPose;
+            view.BeginTurn(400);
+            view.TurnTo(400);
+            Require((view.CurrentPose.Position - before.Position).Length < 0.01,
+                "A drag straight up or down changed the isometric view.");
+            foreach (double pointerX in new[] { 430.0, 900, -2000, 517 })
+            {
+                view.TurnTo(pointerX);
+                Require(Near(TiltOf(view.CurrentPose), tilt, 0.01)
+                    && view.CurrentPose.Up == new Vector3D(0, 1, 0),
+                    "Turning the isometric view changed its tilt.");
+            }
+            // 720 units are one full turn.
+            view.TurnTo(400 + 720);
+            view.EndTurn();
+            Require((view.CurrentPose.Position - before.Position).Length < 0.1,
+                "A full turn doesn't come back to where it began.");
+            view.BeginTurn(0);
+            view.TurnTo(90);
+            view.EndTurn();
+            var turned = view.CurrentPose;
+            view.TurnTo(300);
+            Require(view.CurrentPose == turned, "The view kept turning after the drag.");
+            // What lies in front of the middle follows the pointer to the right.
+            var front = middle - new Vector3D(before.Look.X, 0, before.Look.Z) * 0.01;
+            Require(MapCamera.ToScreen(turned, MapViewMode.Isometric, front, window)!.Value.X
+                > MapCamera.ToScreen(before, MapViewMode.Isometric, front, window)!.Value.X,
+                "The isometric view turns against the pointer.");
+
+            view.SetMode(MapViewMode.Top);
+            view.BeginTurn(0);
+            var top = view.CurrentPose;
+            view.TurnTo(200);
+            Require(view.CurrentPose == top, "The top view can be turned.");
+            view.SetMode(MapViewMode.Isometric);
+            Require(Near(TiltOf(view.CurrentPose), tilt, 0.01)
+                && Vector3D.AngleBetween(view.CurrentPose.Look, turned.Look) < 0.01,
+                "Changing the view lost the isometric view's direction or tilt.");
+            view.Restore(MapViewMode.Isometric, new MapCameraPose(
+                new Point3D(0, 900, 0), new Vector3D(100, -20, 0), new Vector3D(0, 1, 0), 700));
+            Require(Near(TiltOf(view.CurrentPose), tilt, 0.01),
+                "A saved isometric view with another tilt wasn't corrected.");
+        }
+        finally { view.Dispose(); }
+        return Task.CompletedTask;
+    }
+
+    // Degrees below the horizon.
+    private static double TiltOf(MapCameraPose pose) => Math.Atan2(-pose.Look.Y,
+        Math.Sqrt(pose.Look.X * pose.Look.X + pose.Look.Z * pose.Look.Z)) * 180 / Math.PI;
+
     public static void RunSavedView()
     {
         var state = new MapViewState(MapViewMode.Isometric,
@@ -443,13 +532,16 @@ internal static class MapViewChecks
         Require(panel.Data == data && panel.View.Ground is not null && changes == 2
             && panel.MessagePanel.Visibility == Visibility.Collapsed,
             "A loaded ground isn't shown, or an old message stays.");
-        Require(panel.PictureSwitch is { IsEnabled: true, IsChecked: true },
-            "The mission map is off in the top view.");
+        Require(panel.PictureSwitch is { IsEnabled: true, IsChecked: false },
+            "The top view opened with the mission map over the ground.");
         panel.SetMode(MapViewMode.Free);
         Require(panel.ModeSelector.SelectedIndex == 1 && panel.PictureSwitch.IsChecked == false,
             "The 3D view opened with the mission map over the ground.");
         panel.TogglePicture();
         panel.SetMode(MapViewMode.Top);
+        Require(panel.PictureSwitch.IsChecked == false,
+            "Showing the mission map in 3D also showed it in the top view.");
+        panel.TogglePicture();
         panel.SetMode(MapViewMode.Free);
         Require(panel.PictureSwitch.IsChecked == true, "A view forgot its mission map choice.");
 

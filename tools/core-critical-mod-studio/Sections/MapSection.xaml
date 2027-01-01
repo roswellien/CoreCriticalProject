@@ -10,6 +10,15 @@
             <TextBlock x:Name="Status" Text="Create or open a map project to begin."
                        TextWrapping="Wrap" AutomationProperties.Name="Map status" />
         </StatusBar>
+        <Expander x:Name="TechnicalDetails" Header="Technical details" DockPanel.Dock="Bottom"
+                  IsExpanded="False" Visibility="Collapsed"
+                  AutomationProperties.Name="Technical details" Margin="12,0,12,8"
+                  Style="{StaticResource StudioExpander}">
+            <TextBox x:Name="TechnicalDetailsText" IsReadOnly="True" TextWrapping="Wrap"
+                     MaxHeight="120" VerticalScrollBarVisibility="Auto" Padding="8"
+                     AutomationProperties.Name="Technical details text"
+                     Style="{StaticResource StudioTextBox}" />
+        </Expander>
         <TextBox x:Name="Details" DockPanel.Dock="Bottom" Height="80" Margin="12,0,12,8"
                  IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
                  Padding="8" AutomationProperties.Name="Map details and problems"
