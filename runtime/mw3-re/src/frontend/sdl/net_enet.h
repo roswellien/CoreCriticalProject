@@ -48,6 +48,9 @@ struct NetOptions {
   // How long a dedicated host keeps a round's place for a pilot whose
   // connection was lost, before a new pilot may take it.
   uint32_t dedicated_place_hold_ms = 120000;
+  // Whether a dedicated host lets a new pilot into a round that is already running.
+  // Otherwise it waits in the lobby for the next one.
+  bool dedicated_late_join = true;
   // Dedicated host match availability refusal reason (safe lobby-only default).
   znet::MatchAvailabilityReason dedicated_match_reason =
       znet::MatchAvailabilityReason::kSimulationUnavailable;

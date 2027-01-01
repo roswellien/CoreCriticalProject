@@ -217,6 +217,11 @@ void read_start_table(toml::table& file, ServerSettings* settings, std::string* 
   set_if_given(table.seconds("load_stall_seconds", 10, 600), &patience.stall);
   const auto limit_minutes = table.whole_number("load_limit_minutes", 1, 60);
   if (limit_minutes) patience.limit = std::chrono::minutes(*limit_minutes);
+  const auto late_join =
+      table.text("late_join", "\"immediate\" or \"next-round\"", [](const std::string& text) {
+        return text == "immediate" || text == "next-round";
+      });
+  if (late_join) settings->has_late_join = *late_join == "immediate";
   table.finish(error);
 }
 
@@ -270,6 +275,7 @@ void read_maps_table(toml::table& file, ServerSettings* settings, std::string* e
         return text == "sequential" || text == "random";
       });
   if (order) settings->rotation.is_random = *order == "random";
+  set_if_given(table.yes_or_no("fit_players"), &settings->fits_maps_to_players);
   table.finish(error);
 }
 

@@ -1283,6 +1283,20 @@ bool Ams::find(int32_t side, const zwep::Vec3f3* at) {
   return target != nullptr;
 }
 
+bool Ams::find_enemy_shot(const Mech& own_mech, const zwep::Vec3f3& at,
+                          IsEnemyShot is_enemy_shot) {
+  if (rounds <= 0) return false;
+  float nearest = range;
+  for (const RadarBlip* blip : g_blips) {
+    const zwep::Vec3f3& shot_at = blip->shot->position;
+    const float distance = std::fabs(shot_at.x - at.x) + std::fabs(shot_at.z - at.z);
+    if (distance >= nearest || !is_enemy_shot(own_mech, *blip->shot)) continue;
+    nearest = distance;
+    target = blip->shot;
+  }
+  return target != nullptr;
+}
+
 // Mech3.exe 1.2 @ 0x004b3ba0
 const zwep::Vec3f3* Ams::target_at() const { return target ? &target->position : nullptr; }
 

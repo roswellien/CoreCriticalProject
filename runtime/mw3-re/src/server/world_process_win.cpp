@@ -18,7 +18,7 @@
 namespace mw3server::detail {
 namespace {
 
-constexpr DWORD kPipeBufferBytes = 8192;
+constexpr DWORD kPipeBufferBytes = kWorldPipeBytes;
 
 class ScopedHandle {
  public:
@@ -262,7 +262,7 @@ PlatformChildPtr spawn_world_child(const std::filesystem::path& exe_path,
   stdin_read.close();
   stdout_write.close();
   nul_stderr.close();
-  // The initial request is <= 2048 bytes and fits in the fresh 8192-byte pipe buffer.
+  // The initial request fits in the fresh pipe (kMaxWorldRequestFrameBytes).
   DWORD written = 0;
   if (!::WriteFile(stdin_write.get(), initial_request, static_cast<DWORD>(request_size), &written,
                    nullptr) ||

@@ -194,14 +194,14 @@ bool build_verified_reply(const mw3server::WorldLoadRequest& request,
   if (!world.is_loaded()) return false;
 
   const std::vector<mw3server::SpawnedPilot>& pilots = world.pilots();
-  if (pilots.size() != 2) return false;
-  if (pilots[0].mech == nullptr || pilots[1].mech == nullptr) return false;
-  if (pilots[0].mech == pilots[1].mech) return false;
+  if (pilots.size() != request.pilot_ids.size()) return false;
 
   mw3server::WorldReadyReply reply;
   reply.generation = request.generation;
-  for (size_t i = 0; i < 2; ++i) {
+  for (size_t i = 0; i < pilots.size(); ++i) {
     if (pilots[i].pilot_id != request.pilot_ids[i]) return false;
+    if (pilots[i].pilot_id == 0) continue;
+    if (pilots[i].mech == nullptr) return false;
     if (!std::isfinite(pilots[i].spawn_yaw)) return false;
     reply.pilots[i].pilot_id = pilots[i].pilot_id;
     reply.pilots[i].spawn_position = pilots[i].spawn_position;
@@ -241,7 +241,7 @@ int main(int argc, char* argv[]) {
   config.map = mech3::find_dedicated_map(request.map_name);  // known, or no valid request
   config.game_dir = std::filesystem::u8path(request.game_root);
   config.scratch_dir = std::filesystem::u8path(request.scratch_dir);
-  config.pilot_ids = {request.pilot_ids[0], request.pilot_ids[1]};
+  config.pilot_ids.assign(request.pilot_ids.begin(), request.pilot_ids.end());
   config.wishes = request.mechs;
 
   mw3server::RoundWorld world;

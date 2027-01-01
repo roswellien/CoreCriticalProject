@@ -100,6 +100,7 @@ class WorldProcess {
  public:
   using Clock = std::chrono::steady_clock;
   using TimePoint = Clock::time_point;
+  using PlaceMechs = std::array<znet::DedicatedPlaceMech, znet::kDedicatedPlaces>;
 
   static constexpr std::chrono::milliseconds kDefaultCancelGrace{2000};
   static constexpr std::chrono::milliseconds kForceKillReapWait{2000};
@@ -118,7 +119,7 @@ class WorldProcess {
   // seconds, so it happens on another thread and poll() takes over its outcome.
   // Fails closed if another child is still running or inputs are invalid.
   bool start(const std::filesystem::path& game_root, uint64_t generation,
-             const std::array<uint32_t, 2>& pilot_ids,
+             const WorldPilotIds& pilot_ids,
              const mech3::DedicatedMap& map = mech3::kDedicatedMaps[0],
              const znet::DedicatedRules& rules = {}, const znet::DedicatedMechWishes& mechs = {});
 
@@ -138,6 +139,8 @@ class WorldProcess {
   void restart_controls(uint8_t place, uint32_t pilot_id);
   // The place belongs to this new pilot now, who gets a mech of their own.
   void set_new_pilot(uint8_t place, uint32_t pilot_id, const znet::DedicatedLoadoutChoice& choice);
+  // The place's pilot has left for good, and the mech leaves the round.
+  void remove_pilot(uint8_t place, uint32_t pilot_id);
   // One numbered step of the place's pilot. Of several that arrived together,
   // the newest must come first. Dropped if the world has stopped reading.
   void send_controls(uint8_t place, uint32_t step, const znet::DedicatedControls& controls);
@@ -147,7 +150,7 @@ class WorldProcess {
   // The newest state of the world, once. False if there is none since the last.
   bool take_state(znet::DedicatedWorldState* out);
   // Each place's mech as the world last reported it, with pilot id 0 before that.
-  const std::array<znet::DedicatedPlaceMech, 2>& place_mechs() const { return place_mechs_; }
+  const PlaceMechs& place_mechs() const { return place_mechs_; }
   // All craters of the round so far, in order.
   const std::vector<znet::DedicatedCrater>& craters() const { return craters_; }
 
@@ -192,7 +195,7 @@ class WorldProcess {
   std::vector<uint8_t> unread_report_;   // the beginning of a frame that is still coming
   znet::DedicatedWorldState newest_state_;
   std::vector<znet::DedicatedCrater> craters_;
-  std::array<znet::DedicatedPlaceMech, 2> place_mechs_;
+  PlaceMechs place_mechs_;
   bool has_new_state_ = false;
   bool start_failed_ = false;
   bool stop_deadline_set_ = false;

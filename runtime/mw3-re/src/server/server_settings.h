@@ -27,11 +27,15 @@ struct ServerSettings {
 
   // Off: only the operator's "load" starts a round.
   bool starts_automatically = true;
+  // Whether a new player gets into a running round at once, or waits for the next one.
+  bool has_late_join = true;
   StartSettings start;
   LoadPatience load_patience;
   znet::DedicatedRules rules;
   znet::DedicatedMechRules mech_rules;
   RotationSettings rotation;
+  // Leaves out the maps that are recommended for fewer players than are there.
+  bool fits_maps_to_players = false;
 
   // What was named and not left at its default.
   bool has_address = false;

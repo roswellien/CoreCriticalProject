@@ -1,5 +1,6 @@
 #include "server/round_world.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "gamez/zclass/cls_node.h"
@@ -29,6 +31,7 @@
 #include "mech3/zainet_region.h"
 #include "platform/platform.h"
 #include "platform/silent_sound.h"
+#include "server/round_rules.h"
 #include "server/round_world_mech.h"
 #include "server/round_world_weapons.h"
 
@@ -183,7 +186,7 @@ bool positions_distinct(const float a[3], const float b[3]) {
   return (dx * dx + dy * dy + dz * dz) > 1e-4f;
 }
 
-// Free-for-all team/enemy masks so the two mechs are independent opponents.
+// Free-for-all team/enemy masks so all mechs are independent opponents.
 bool make_opponent_of_all(mech3::Mech* mech, uint32_t place) {
   const uint32_t team_bit = 1u << place;
   return mech3::mech_set_mask(mech, 0xc0, team_bit) && mech3::mech_set_mask(mech, 0xc4, team_bit) &&
@@ -192,9 +195,29 @@ bool make_opponent_of_all(mech3::Mech* mech, uint32_t place) {
 
 std::string name_of_mech(uint32_t pilot_id) { return "pilot_" + std::to_string(pilot_id); }
 
+// No two mechs share a place on the map or the object that steers them.
+bool are_mechs_distinct(const std::vector<SpawnedPilot>& pilots) {
+  for (size_t i = 0; i < pilots.size(); ++i) {
+    if (pilots[i].mech == nullptr) continue;
+    const mech3::MechControls* controls = mech3::mech_controls(pilots[i].mech);
+    if (controls == nullptr) return false;
+    for (size_t j = 0; j < i; ++j) {
+      if (pilots[j].mech == nullptr) continue;
+      const bool is_apart =
+          positions_distinct(pilots[i].spawn_position.data(), pilots[j].spawn_position.data());
+      if (!is_apart || controls == mech3::mech_controls(pilots[j].mech)) return false;
+    }
+  }
+  return true;
+}
+
 bool valid_roster(const std::vector<uint32_t>& pilot_ids) {
-  return pilot_ids.size() == 2 && pilot_ids[0] != 0 && pilot_ids[1] != 0 &&
-         pilot_ids[0] != pilot_ids[1];
+  std::unordered_set<uint32_t> known_ids;
+  for (uint32_t pilot_id : pilot_ids) {
+    const bool is_empty_place = pilot_id == 0;
+    if (!is_empty_place && !known_ids.insert(pilot_id).second) return false;
+  }
+  return pilot_ids.size() <= znet::kDedicatedPlaces && !known_ids.empty();
 }
 
 }  // namespace
@@ -224,6 +247,9 @@ struct RoundWorld::Impl {
   // controller after missions().cleanup(true) frees the mechs.
   std::vector<mech3::MechControls*> owned_controls;
   std::vector<SpawnedPilot> pilots;
+  // Whose pilots have left, and whose mechs have not come to rest yet.
+  std::array<bool, znet::kDedicatedPlaces> is_leaving = {};
+  std::array<uint32_t, znet::kDedicatedPlaces> steps_leaving = {};
   // What each place's present mech is made of, and what its next one will be made of.
   std::array<detail::PreparedMech, znet::kDedicatedPlaces> mechs;
   std::array<detail::PreparedMech, znet::kDedicatedPlaces> next_mechs;
@@ -249,7 +275,7 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
   }
 
   if (!valid_roster(config.pilot_ids)) {
-    impl_->last_error = "roster must contain exactly two distinct nonzero pilot IDs";
+    impl_->last_error = "roster must contain distinct pilot IDs, and not more than there are places";
     return WorldResult::kInvalidRoster;
   }
 
@@ -384,83 +410,80 @@ WorldResult RoundWorld::load(const RoundWorldConfig& config) {
     return fail(WorldResult::kMissingContent, "the arena has no boundary");
   }
 
-  static constexpr const char* kSpawnNames[2] = {"remote_0", "remote_1"};
-  float spawn_pos[2][3] = {};
-  float spawn_yaw[2] = {};
-  for (int i = 0; i < 2; ++i) {
-    if (!detail::read_stock_spawn_point(kSpawnNames[i], spawn_pos[i], &spawn_yaw[i])) {
-      return fail(WorldResult::kSpawnPointMissing, "failed to resolve stock spawn point");
-    }
-  }
-  if (!positions_distinct(spawn_pos[0], spawn_pos[1])) {
-    return fail(WorldResult::kSpawnPointMissing, "stock spawn points are not distinct");
-  }
-
   if (config.wishes) impl_->mech_rules = config.wishes->rules;
-  for (size_t i = 0; i < impl_->mechs.size(); ++i) {
-    detail::PreparedMech& mech = impl_->mechs[i];
+  impl_->pilots.resize(znet::kDedicatedPlaces);
+  int32_t mechs_spawned = 0;
+  for (size_t place = 0; place < config.pilot_ids.size(); ++place) {
+    if (config.pilot_ids[place] == 0) continue;
+    detail::PreparedMech& mech = impl_->next_mechs[place];
     const bool is_prepared =
         config.wishes
-            ? detail::prepare_chosen_mech(config.wishes->choices[i], impl_->mech_rules, &mech)
-            : detail::prepare_stock_mech(config.stock_mechs[i], &mech);
+            ? detail::prepare_chosen_mech(config.wishes->choices[place], impl_->mech_rules, &mech)
+            : detail::prepare_stock_mech(config.stock_mechs[place], &mech);
     if (!is_prepared) return fail(WorldResult::kInvalidMechData, "the game has no such mech");
-    impl_->next_mechs[i] = mech;
-  }
 
-  for (int i = 0; i < 2; ++i) {
-    const std::string mech_name = name_of_mech(config.pilot_ids[i]);
-    const detail::SpawnOutcome spawned =
-        detail::spawn_local_mech(impl_->mechs[i], mech_name.c_str(), spawn_pos[i], spawn_yaw[i]);
-    if (spawned.controls != nullptr) {
-      impl_->owned_controls.push_back(spawned.controls);
+    float position[3] = {};
+    float yaw = 0;
+    const std::string start_point = "remote_" + std::to_string(place);
+    if (!detail::read_stock_spawn_point(start_point.c_str(), position, &yaw)) {
+      return fail(WorldResult::kSpawnPointMissing, "failed to resolve stock spawn point");
     }
-    if (!spawned.ok || spawned.mech == nullptr) {
-      return fail(WorldResult::kMechSpawnFailed, "failed to spawn local colliding mech");
-    }
+    impl_->pilots[place].pilot_id = config.pilot_ids[place];
+    const WorldResult spawned = spawn_mech(place, position, yaw);
+    if (spawned != WorldResult::kOk) return fail(spawned, impl_->last_error);
 
-    if (!make_opponent_of_all(spawned.mech, static_cast<uint32_t>(i))) {
-      return fail(WorldResult::kInvariantViolation, "failed to assign FFA opponent masks");
-    }
-
-    float actual_pos[3] = {};
-    if (!mech3::mech_world_position(spawned.mech, actual_pos) || !std::isfinite(actual_pos[0]) ||
-        !std::isfinite(actual_pos[1]) || !std::isfinite(actual_pos[2])) {
-      return fail(WorldResult::kInvariantViolation, "spawned mech has invalid world coordinates");
-    }
-
-    SpawnedPilot record;
-    record.pilot_id = config.pilot_ids[i];
-    record.loadout = impl_->mechs[i].loadout;
-    record.is_own_choice = impl_->mechs[i].is_own_choice;
-    record.spawn_position = {actual_pos[0], actual_pos[1], actual_pos[2]};
-    record.spawn_yaw = spawn_yaw[i];
-    record.mech = spawned.mech;
-    impl_->pilots.push_back(record);
-
-    if (i == 0 && config.after_first_spawn_hook && !config.after_first_spawn_hook()) {
+    ++mechs_spawned;
+    if (mechs_spawned == 1 && config.after_first_spawn_hook && !config.after_first_spawn_hook()) {
       return fail(WorldResult::kMechSpawnFailed, "aborted after first spawn by test hook");
     }
   }
 
-  const bool distinct_mechs = impl_->pilots[0].mech != impl_->pilots[1].mech;
-  const bool distinct_controls =
-      mech3::mech_controls(impl_->pilots[0].mech) != nullptr &&
-      mech3::mech_controls(impl_->pilots[1].mech) != nullptr &&
-      mech3::mech_controls(impl_->pilots[0].mech) != mech3::mech_controls(impl_->pilots[1].mech);
-  const bool distinct_actual_spawns = positions_distinct(impl_->pilots[0].spawn_position.data(),
-                                                         impl_->pilots[1].spawn_position.data());
-  if (aborted() || !distinct_mechs || !distinct_controls || !distinct_actual_spawns ||
-      !detail::verify_no_local_player_mech() || mech3::program_net_running() ||
-      mech3::mechs_alive() != 2) {
+  if (aborted() || !are_mechs_distinct(impl_->pilots) || !detail::verify_no_local_player_mech() ||
+      mech3::program_net_running() || mech3::mechs_alive() != mechs_spawned) {
     return fail(WorldResult::kInvariantViolation,
                 aborted() ? "engine aborted during mech spawn: " + impl_->alert.last_message
                           : "post-spawn dedicated world invariants failed");
   }
 
-  detail::begin_weapons({impl_->pilots[0].mech, impl_->pilots[1].mech});
+  std::array<mech3::Mech*, znet::kDedicatedPlaces> mechs = {};
+  for (size_t place = 0; place < mechs.size(); ++place) mechs[place] = impl_->pilots[place].mech;
+  detail::begin_weapons(mechs);
   impl_->steps_done = 0;
   impl_->clock_at_load = ztimer::state().total_scaled;
   impl_->loaded = true;
+  return WorldResult::kOk;
+}
+
+// Makes the place's first mech, of what is in next_mechs.
+WorldResult RoundWorld::spawn_mech(size_t place, const float position[3], float yaw) {
+  SpawnedPilot& pilot = impl_->pilots[place];
+  detail::PreparedMech& prepared = impl_->mechs[place];
+  prepared = impl_->next_mechs[place];
+  const std::string name = name_of_mech(pilot.pilot_id);
+  const detail::SpawnOutcome spawned =
+      detail::spawn_local_mech(prepared, name.c_str(), position, yaw);
+  if (spawned.controls != nullptr) impl_->owned_controls.push_back(spawned.controls);
+  if (!spawned.ok || spawned.mech == nullptr) {
+    impl_->last_error = "failed to spawn local colliding mech";
+    return WorldResult::kMechSpawnFailed;
+  }
+  if (!make_opponent_of_all(spawned.mech, static_cast<uint32_t>(place))) {
+    impl_->last_error = "failed to assign FFA opponent masks";
+    return WorldResult::kInvariantViolation;
+  }
+  float actual[3] = {};
+  const bool is_in_the_world = mech3::mech_world_position(spawned.mech, actual) &&
+                               std::isfinite(actual[0]) && std::isfinite(actual[1]) &&
+                               std::isfinite(actual[2]);
+  if (!is_in_the_world) {
+    impl_->last_error = "spawned mech has invalid world coordinates";
+    return WorldResult::kInvariantViolation;
+  }
+  pilot.loadout = prepared.loadout;
+  pilot.is_own_choice = prepared.is_own_choice;
+  pilot.spawn_position = {actual[0], actual[1], actual[2]};
+  pilot.spawn_yaw = yaw;
+  pilot.mech = spawned.mech;
   return WorldResult::kOk;
 }
 
@@ -484,6 +507,7 @@ void RoundWorld::unload() {
   impl_->owned_controls.clear();
   impl_->mechs = {};
   impl_->next_mechs = {};
+  impl_->is_leaving = {};
   impl_->mech_rules = {};
 
   if (impl_->game_started) {
@@ -553,6 +577,7 @@ void RoundWorld::step(
     const std::array<znet::DedicatedControls, znet::kDedicatedPlaces>& controls) {
   if (!is_loaded()) return;
   for (size_t i = 0; i < controls.size(); ++i) {
+    if (impl_->pilots[i].mech == nullptr) continue;
     detail::apply_controls(impl_->pilots[i].mech, controls[i]);
     detail::apply_weapon_controls(i, controls[i]);
   }
@@ -576,12 +601,24 @@ void RoundWorld::step(
   mech3::missions().time = static_cast<float>(seconds);
   mech3::mech_set_game_time(mech3::missions().time);
   for (const SpawnedPilot& pilot : impl_->pilots) {
+    if (pilot.pilot_id == 0) continue;
     float position[3] = {};
     const bool is_known = mech3::mech_world_position(pilot.mech, position);
     if (is_known && !impl_->arena->inside(position)) detail::destroy_mech(pilot.mech);
   }
   zcls::interp::settle_world_caches();
   detail::finish_weapon_step();
+  for (size_t place = 0; place < impl_->pilots.size(); ++place) {
+    if (!impl_->is_leaving[place]) continue;
+    // Some wrecks never come to rest (RoundRules::kMostStepsUntilRespawn).
+    const bool has_waited_long =
+        ++impl_->steps_leaving[place] >= RoundRules::kMostStepsUntilRespawn;
+    if (!is_wreck_at_rest(place) && !has_waited_long) continue;
+    // Else the empty place could keep a mech that stands in the others' way, unseen.
+    detail::destroy_mech(impl_->pilots[place].mech);
+    impl_->is_leaving[place] = false;
+    impl_->pilots[place].pilot_id = 0;
+  }
 }
 
 znet::DedicatedWorldState RoundWorld::state() const {
@@ -590,6 +627,7 @@ znet::DedicatedWorldState RoundWorld::state() const {
   state.step = impl_->steps_done;
   for (size_t i = 0; i < state.mechs.size(); ++i) {
     const SpawnedPilot& pilot = impl_->pilots[i];
+    if (pilot.pilot_id == 0) continue;
     state.mechs[i] = detail::read_mech_state(*pilot.mech);
     state.mechs[i].pilot_id = pilot.pilot_id;
     mech3::mech_world_position(pilot.mech, state.mechs[i].position.data());
@@ -600,6 +638,7 @@ znet::DedicatedWorldState RoundWorld::state() const {
 
 void RoundWorld::set_pilot(size_t place, uint32_t pilot_id) {
   if (!is_loaded() || place >= impl_->pilots.size()) return;
+  if (impl_->pilots[place].mech == nullptr) return;
   impl_->pilots[place].pilot_id = pilot_id;
   detail::forget_pilot_presses(place);
 }
@@ -607,11 +646,20 @@ void RoundWorld::set_pilot(size_t place, uint32_t pilot_id) {
 bool RoundWorld::respawn(size_t place) {
   if (!is_loaded() || place >= impl_->pilots.size()) return false;
   SpawnedPilot& pilot = impl_->pilots[place];
-  const SpawnedPilot& opponent = impl_->pilots[1 - place];
+  if (pilot.mech == nullptr || pilot.pilot_id == 0) return false;
   float position[3] = {};
-  return detail::find_respawn_place(opponent.mech, static_cast<int32_t>(place), position,
-                                    &pilot.spawn_yaw) &&
+  return detail::find_respawn_place(detail::standing_opponents_of(place),
+                                    static_cast<int32_t>(place), position, &pilot.spawn_yaw) &&
          remake_mech(place, position);
+}
+
+void RoundWorld::remove_pilot(size_t place) {
+  if (!is_loaded() || place >= impl_->pilots.size()) return;
+  if (impl_->pilots[place].pilot_id == 0) return;
+  impl_->is_leaving[place] = true;
+  impl_->steps_leaving[place] = 0;
+  detail::forget_pilot_presses(place);
+  detail::take_out(place);
 }
 
 bool RoundWorld::set_new_pilot(size_t place, uint32_t pilot_id,
@@ -619,14 +667,30 @@ bool RoundWorld::set_new_pilot(size_t place, uint32_t pilot_id,
                                bool is_round_begun) {
   if (!is_loaded() || place >= impl_->pilots.size()) return false;
   SpawnedPilot& pilot = impl_->pilots[place];
-  set_pilot(place, pilot_id);
   if (!detail::prepare_chosen_mech(choice, impl_->mech_rules, &impl_->next_mechs[place])) {
     return false;
   }
+  const bool is_empty_place = pilot.pilot_id == 0;
+  pilot.pilot_id = pilot_id;
   pilot.loadout = impl_->next_mechs[place].loadout;
   pilot.is_own_choice = impl_->next_mechs[place].is_own_choice;
+  impl_->is_leaving[place] = false;
+
+  if (pilot.mech == nullptr) {
+    float position[3] = {};
+    float yaw = 0;
+    const bool is_made =
+        detail::find_respawn_place(detail::standing_opponents_of(place),
+                                   static_cast<int32_t>(place), position, &yaw) &&
+        spawn_mech(place, position, yaw) == WorldResult::kOk;
+    if (is_made) detail::add_mech(place, pilot.mech);
+    return is_made;
+  }
+  detail::forget_pilot_presses(place);
+  // The wreck of the place's last pilot has been at rest for an unknown time, and its
+  // last effects must be over (RoundRules::kStepsUntilRespawn). The rules wait for that.
   if (is_round_begun) {
-    detail::take_out(place);
+    if (!is_empty_place) detail::take_out(place);
     return true;
   }
   const std::array<float, 3> spawn_position = pilot.spawn_position;
@@ -648,7 +712,7 @@ bool RoundWorld::remake_mech(size_t place, const float position[3]) {
 }
 
 bool RoundWorld::is_wreck_at_rest(size_t place) const {
-  return is_loaded() && place < impl_->pilots.size() &&
+  return is_loaded() && place < impl_->pilots.size() && impl_->pilots[place].mech != nullptr &&
          detail::is_wreck_at_rest(*impl_->pilots[place].mech);
 }
 

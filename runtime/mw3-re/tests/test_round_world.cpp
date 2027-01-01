@@ -87,13 +87,15 @@ TEST(round_world_rejects_invalid_roster_and_paths) {
   EXPECT(world.load(empty_roster) == mw3server::WorldResult::kInvalidRoster);
   EXPECT(!world.is_loaded());
 
-  mw3server::RoundWorldConfig single_pilot = empty_roster;
-  single_pilot.pilot_ids = {1};
-  EXPECT(world.load(single_pilot) == mw3server::WorldResult::kInvalidRoster);
+  mw3server::RoundWorldConfig only_empty_places = empty_roster;
+  only_empty_places.pilot_ids = {0, 0, 0};
+  EXPECT(world.load(only_empty_places) == mw3server::WorldResult::kInvalidRoster);
 
-  mw3server::RoundWorldConfig zero_pilot = empty_roster;
-  zero_pilot.pilot_ids = {0, 2};
-  EXPECT(world.load(zero_pilot) == mw3server::WorldResult::kInvalidRoster);
+  mw3server::RoundWorldConfig too_many_pilots = empty_roster;
+  for (uint32_t id = 1; id <= znet::kDedicatedPlaces + 1; ++id) {
+    too_many_pilots.pilot_ids.push_back(id);
+  }
+  EXPECT(world.load(too_many_pilots) == mw3server::WorldResult::kInvalidRoster);
 
   mw3server::RoundWorldConfig duplicate_pilots = empty_roster;
   duplicate_pilots.pilot_ids = {42, 42};
@@ -218,9 +220,10 @@ TEST(round_world_two_loads_and_unloads_same_process) {
     EXPECT(result == mw3server::WorldResult::kOk);
     hooks.check(true);
     EXPECT(world.is_loaded());
-    EXPECT(world.pilots().size() == 2);
+    EXPECT(world.pilots().size() == znet::kDedicatedPlaces);
 
-    if (world.pilots().size() == 2) {
+    if (world.pilots().size() == znet::kDedicatedPlaces) {
+      EXPECT(world.pilots()[2].pilot_id == 0 && world.pilots()[2].mech == nullptr);
       const mw3server::SpawnedPilot& first = world.pilots()[0];
       const mw3server::SpawnedPilot& second = world.pilots()[1];
 

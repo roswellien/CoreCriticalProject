@@ -46,7 +46,7 @@ constexpr std::array<float, 3> kDryGround = {-3171.0f, -31.0f, -1461.0f};
 // torso unless a test says otherwise.
 struct Duel {
   mw3server::RoundWorld world;
-  std::array<DedicatedControls, 2> controls;
+  std::array<DedicatedControls, znet::kDedicatedPlaces> controls;
   Mech* shooter = nullptr;
   Mech* target = nullptr;
   bool aims_by_itself = true;
@@ -623,7 +623,7 @@ TEST(round_duel_has_no_lock_before_the_target_was_in_range) {
   Duel duel("duel_far_lock", kBeyondLockRange);
   if (!duel.is_ready()) return;
   duel.controls[0].has_lock = true;
-  duel.controls[0].has_target = true;
+  duel.controls[0].target_place = 1;
   duel.run(5);
   EXPECT(duel.shooter->target != nullptr);
   EXPECT(!duel.world.state().mechs[0].has_lock);
@@ -638,7 +638,7 @@ TEST(round_duel_locks_only_onto_a_target_that_is_there) {
   duel.controls[0].has_lock = true;
   duel.run(5);
   EXPECT(!has_lock());  // claims a lock on nothing
-  duel.controls[0].has_target = true;
+  duel.controls[0].target_place = 1;
   duel.run(5);
   EXPECT(has_lock());
   duel.put_target_at(kBeyondLockRange);
@@ -726,7 +726,8 @@ TEST(round_duel_survives_random_controls) {
           controls.presses[static_cast<size_t>(next(7))] = static_cast<uint8_t>(next(256));
         }
         controls.is_trigger_down = next(3) != 0;
-        controls.has_target = next(8) != 0;
+        const uint8_t opponent_place = place == 0 ? 1 : 0;
+        controls.target_place = next(8) != 0 ? opponent_place : znet::kNoPlace;
         controls.has_lock = next(8) != 0;
         controls.has_aim = next(8) != 0;
         controls.aim = Duel::torso_of(opponent);

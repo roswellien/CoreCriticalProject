@@ -586,6 +586,16 @@ if(NOT EMSCRIPTEN)
       target_sources(mw3world PRIVATE tools/windows/utf8.manifest)
     endif()
     target_link_libraries(mw3world PRIVATE mw3world_core)
+
+    # Measures how long a step of the world takes with many mechs on this computer.
+    add_executable(mw3world_trial EXCLUDE_FROM_ALL tests/world_trial.cpp)
+    target_link_libraries(mw3world_trial PRIVATE mw3world_core)
+    if(WIN32)
+      target_link_libraries(mw3world_trial PRIVATE psapi)
+    endif()
+    if(MSVC)
+      target_compile_options(mw3world_trial PRIVATE /EHsc)
+    endif()
     if(MSVC)
       target_compile_options(mw3world PRIVATE /EHsc)
     endif()
@@ -1118,6 +1128,7 @@ if(NOT EMSCRIPTEN)
       tests/test_dedicated_fight.cpp
       tests/test_dedicated_loadout.cpp
       tests/test_dedicated_mechs.cpp
+      tests/test_many_mechs.cpp
       tests/test_new_pilots.cpp
       tests/test_dedicated_scoring.cpp
       tests/stepped_world.cpp

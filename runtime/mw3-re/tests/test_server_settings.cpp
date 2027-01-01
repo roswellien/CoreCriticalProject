@@ -68,6 +68,7 @@ timer_seconds = 90
 ready_seconds = 10
 load_stall_seconds = 45
 load_limit_minutes = 7
+late_join = "next-round"
 
 [rules]
 game_type = "free-for-all"
@@ -83,6 +84,7 @@ stock_variants = ["Mad Cat: Primary", "thor: alternate b", "Madcat:Primary"]
 [maps]
 rotation = ["c3mp4", "c1mp1", "c3mp4"]
 order = "random"
+fit_players = true
 )";
   ServerSettings settings;
   std::string error;
@@ -104,6 +106,9 @@ order = "random"
                                                         mech3::find_dedicated_map("c1mp1"),
                                                         mech3::find_dedicated_map("c3mp4")};
   EXPECT(settings.rotation.maps == maps && settings.rotation.is_random);
+  EXPECT(!settings.has_late_join && settings.fits_maps_to_players);
+  const ServerSettings defaults;
+  EXPECT(defaults.has_late_join && !defaults.fits_maps_to_players);
 }
 
 TEST(server_settings_wrong_values_are_errors_with_their_line) {
@@ -125,6 +130,9 @@ TEST(server_settings_wrong_values_are_errors_with_their_line) {
       "[mechs]\nstock_variants = []",          "[mechs]\nstock_variants = \"none\"",
       "[maps]\nrotation = []",                "[maps]\nrotation = \"c1mp1\"",
       "[maps]\norder = \"shuffled\"",
+      "[start]\nlate_join = true",
+      "[start]\nlate_join = \"later\"",
+      "[maps]\nfit_players = \"yes\"",
   };
   for (const std::string& text : wrong_lines) {
     const size_t key_begin = text.find('\n') + 1;

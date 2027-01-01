@@ -12,6 +12,10 @@ bool contains_pilot_id(const std::vector<uint32_t>& pilot_ids, uint32_t pilot_id
   return std::find(pilot_ids.begin(), pilot_ids.end(), pilot_id) != pilot_ids.end();
 }
 
+bool is_possible_slot_count(uint32_t max_players) {
+  return max_players >= Match::kFewestPilots && max_players <= Match::kMostPilots;
+}
+
 }  // namespace
 
 RoundHost::RoundHost(uint64_t initial_high_water_generation)
@@ -27,7 +31,7 @@ HostResult RoundHost::request_load(sdlfe::EnetTransport& transport, TimePoint no
   }
 
   const znet::SessionDesc desc = transport.session_desc();
-  if (desc.max_players != Match::kRequiredPilotCount) {
+  if (!is_possible_slot_count(desc.max_players)) {
     return HostResult::kInvalidSlotCount;
   }
 
@@ -73,9 +77,8 @@ HostResult RoundHost::sync_session(sdlfe::EnetTransport& transport, TimePoint no
 
     // Keep completed results frozen per Match: record only distinct departures
     // of bound pilots until all bound pilots have departed.
-    const std::array<uint32_t, Match::kRequiredPilotCount> bound = match_.bound_pilots();
-    for (uint32_t bound_id : bound) {
-      if (bound_id != 0 && !match_.is_pilot_departed(bound_id) &&
+    for (uint32_t bound_id : match_.bound_pilots()) {
+      if (!match_.is_pilot_departed(bound_id) &&
           !contains_pilot_id(snapshot.pilot_ids, bound_id)) {
         match_.record_pilot_departure(current_generation, bound_id);
         if (match_.phase() == Phase::kLobby) {
@@ -89,7 +92,7 @@ HostResult RoundHost::sync_session(sdlfe::EnetTransport& transport, TimePoint no
 
   // Loading or active round: only the loss of the session itself ends it. Which
   // pilots are connected does not matter here.
-  const bool slot_count_valid = (transport.session_desc().max_players == Match::kRequiredPilotCount);
+  const bool slot_count_valid = is_possible_slot_count(transport.session_desc().max_players);
   if (wrong_transport || snapshot.status != HostResult::kOk || !slot_count_valid) {
     match_.cancel_round(current_generation);
     clear_host_round_state();
@@ -193,13 +196,20 @@ HostResult RoundHost::pilot_departed(uint64_t generation, uint32_t pilot_id, Tim
 }
 
 HostResult RoundHost::pilot_returned(uint64_t generation, uint32_t pilot_id, TimePoint now) {
-  return pilot_replaced(generation, pilot_id, pilot_id, now);
+  const Result result = match_.record_pilot_return(generation, pilot_id);
+  if (result == Result::kOk) load_news_at_[pilot_id] = now;  // it only begins to load
+  return map_match_result(result);
 }
 
-HostResult RoundHost::pilot_replaced(uint64_t generation, uint32_t departed_id,
-                                     uint32_t new_id, TimePoint now) {
-  const Result result = match_.replace_departed_pilot(generation, departed_id, new_id);
-  if (result == Result::kOk) load_news_at_[new_id] = now;  // it only begins to load
+HostResult RoundHost::pilot_left(uint64_t generation, uint32_t pilot_id) {
+  const Result result = match_.remove_departed_pilot(generation, pilot_id);
+  if (result == Result::kOk) load_news_at_.erase(pilot_id);
+  return finish_loading_signal(result);
+}
+
+HostResult RoundHost::pilot_joined(uint64_t generation, uint32_t pilot_id, TimePoint now) {
+  const Result result = match_.add_pilot(generation, pilot_id);
+  if (result == Result::kOk) load_news_at_[pilot_id] = now;
   return map_match_result(result);
 }
 

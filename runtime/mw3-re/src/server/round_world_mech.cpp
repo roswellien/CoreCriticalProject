@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "gamez/znetwork/dedicated_motion.h"
 #include "mech3/dedicated_loadout.h"
@@ -99,12 +100,20 @@ bool is_wreck_at_rest(const mech3::Mech& mech) { return !mech.active; }
 // As the original does it (Missions::lose): the centre torso has nothing left inside.
 void destroy_mech(mech3::Mech* mech) {
   constexpr int32_t kDestroyed = 10;  // Mech::anim_state
-  if (mech->anim_state != kDestroyed) mech->torso->set_internal(0, 0);
+  if (mech->anim_state == kDestroyed) return;
+  mech->torso->set_internal(0, 0);
+  // That does nothing for a mech that was destroyed before and has landed on its feet
+  // (RoundRules::kMostStepsUntilRespawn). This makes it a wreck again, and Mech::update()
+  // switches it off.
+  mech->anim_state = kDestroyed;
 }
 
-bool find_respawn_place(mech3::Mech* opponent, int32_t slot, float position[3], float* yaw) {
-  if (!mech3::net_farthest_start({opponent}, position, yaw)) return false;
-  mech3::net_spawn_offset(position, slot);
+bool find_respawn_place(const std::vector<mech3::Mech*>& opponents, int32_t slot,
+                        float position[3], float* yaw) {
+  // From the original's lobby, which has eight places.
+  constexpr int32_t kOffsets = 8;
+  if (!mech3::net_farthest_start(opponents, position, yaw)) return false;
+  mech3::net_spawn_offset(position, slot % kOffsets);
   return true;
 }
 

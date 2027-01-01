@@ -63,7 +63,7 @@ void set_pilots(MultiplayerGame& game,
     player = players.erase(player);
   }
   for (uint32_t pilot_id : pilots) {
-    if (game.lobby_player(pilot_id) == nullptr) add_line(game, pilot_id);
+    if (pilot_id != 0 && game.lobby_player(pilot_id) == nullptr) add_line(game, pilot_id);
   }
 }
 
@@ -81,6 +81,7 @@ void show_table(const znet::DedicatedWorldState& state) {
 
   set_pilots(*game, pilots);
   for (size_t i = 0; i < pilots.size(); ++i) {
+    if (pilots[i] == 0) continue;
     game->set_kills(pilots[i], scores[i].kills);
     game->set_deaths(pilots[i], scores[i].suicides);
   }
@@ -88,6 +89,7 @@ void show_table(const znet::DedicatedWorldState& state) {
   // Both pilots' clients must say the same.
   std::printf("mw3: dedicated round: score");
   for (size_t i = 0; i < pilots.size(); ++i) {
+    if (pilots[i] == 0) continue;
     std::printf(" %u %u %u", pilots[i], unsigned{scores[i].kills}, unsigned{scores[i].suicides});
   }
   std::printf("\n");
@@ -127,6 +129,7 @@ void take_final_scores(MultiplayerGame& game, const znet::DedicatedFinalScores& 
   for (size_t i = 0; i < pilots.size(); ++i) pilots[i] = scores[i].pilot_id;
   set_pilots(game, pilots);
   for (const znet::DedicatedFinalScore& line : scores) {
+    if (line.pilot_id == 0) continue;
     game.set_kills(line.pilot_id, line.score.kills);
     game.set_deaths(line.pilot_id, line.score.suicides);
   }

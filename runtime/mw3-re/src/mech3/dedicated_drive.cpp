@@ -85,7 +85,7 @@ const znet::DedicatedMechState* own_state() {
 const znet::DedicatedMechState* other_state() {
   if (own_state() == nullptr) return nullptr;
   for (const znet::DedicatedMechState& state : g_drive.world_state.mechs) {
-    if (state.pilot_id != znet::local_id()) return &state;
+    if (state.pilot_id != 0 && state.pilot_id != znet::local_id()) return &state;
   }
   return nullptr;
 }
@@ -545,7 +545,10 @@ void dedicated_drive_before_step(MechControls& controls) {
   g_drive.unrounded_twist = controls.twist;
   g_drive.unrounded_pitch = controls.pitch;
   znet::DedicatedControls wanted = read_controls_of(mech);
-  read_dedicated_weapon_controls(mech, g_drive.opponent.mech(), &wanted);
+  const znet::DedicatedMechState* other = other_state();
+  const uint8_t other_place =
+      other != nullptr ? znet::place_of_pilot(g_drive.world_state, other->pilot_id) : znet::kNoPlace;
+  read_dedicated_weapon_controls(mech, g_drive.opponent.mech(), other_place, &wanted);
   const auto is_pressed = count_presses();
   wanted.presses = g_drive.presses;
   const uint32_t step = znet::send_dedicated_controls(wanted);

@@ -46,7 +46,8 @@ bool have_local_mw3() {
                                           ec);
 }
 
-WorldLoadRequest make_valid_request(uint64_t generation, std::array<uint32_t, 2> pilot_ids) {
+WorldLoadRequest make_valid_request(uint64_t generation,
+                                    const mw3server::WorldPilotIds& pilot_ids) {
   WorldLoadRequest request;
   request.generation = generation;
   request.pilot_ids = pilot_ids;
@@ -61,14 +62,17 @@ WorldLoadRequest make_valid_request(uint64_t generation, std::array<uint32_t, 2>
   return request;
 }
 
-WorldReadyReply make_valid_reply(uint64_t generation, std::array<uint32_t, 2> pilot_ids) {
+WorldReadyReply make_valid_reply(uint64_t generation,
+                                 const mw3server::WorldPilotIds& pilot_ids) {
   WorldReadyReply reply;
   reply.generation = generation;
-  reply.pilots[0].pilot_id = pilot_ids[0];
-  reply.pilots[0].spawn_position = {10.0f, 20.0f, 30.0f};
-  reply.pilots[1].pilot_id = pilot_ids[1];
-  reply.pilots[1].spawn_position = {110.0f, 20.0f, -45.0f};
-  for (mw3server::WorldReadyPilot& pilot : reply.pilots) pilot.mech.pilot_id = pilot.pilot_id;
+  for (size_t place = 0; place < pilot_ids.size(); ++place) {
+    if (pilot_ids[place] == 0) continue;
+    mw3server::WorldReadyPilot& pilot = reply.pilots[place];
+    pilot.pilot_id = pilot_ids[place];
+    pilot.spawn_position = {10.0f + 100.0f * static_cast<float>(place), 20.0f, 30.0f};
+    pilot.mech.pilot_id = pilot.pilot_id;
+  }
   return reply;
 }
 
@@ -341,6 +345,16 @@ TEST(world_process_reply_stream_rejects_mismatched_generation_and_pilots) {
     EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kMismatch);
   }
 
+  // A pilot in another place.
+  {
+    const WorldReadyReply moved = make_valid_reply(50, {100, 0, 200});
+    std::array<uint8_t, mw3server::kWorldReadyFrameBytes> frame = {};
+    EXPECT(mw3server::encode_world_ready(moved, &frame));
+    WorldReplyAccumulator acc;
+    acc.reset(request);
+    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kMismatch);
+  }
+
   // Different pilot ID.
   {
     const WorldReadyReply different = make_valid_reply(50, {100, 300});
@@ -374,7 +388,7 @@ TEST(world_process_messages_carry_the_mechs) {
   // The largest request that there can be, apart from the paths.
   request.mechs.rules.max_tons = 70;
   request.mechs.rules.stock_variants.resize(znet::DedicatedMechRules::kMostVariants);
-  request.mechs.choices = {loadout, loadout};
+  request.mechs.choices.fill(loadout);
   EXPECT(mw3server::encode_world_request(request, &frame));
   EXPECT(frame.size() + 2 * 1024 < mw3server::kMaxWorldRequestFrameBytes);
 
@@ -402,14 +416,18 @@ TEST(world_process_messages_carry_the_mechs) {
   report.mech_place = 1;
   report.mech = {5, true, loadout};
   std::vector<uint8_t> bytes = mw3server::encode_world_report(report);
-  EXPECT(bytes.size() == mw3server::kWorldReportFrameBytes);
+  constexpr size_t kPrefix = mw3server::kWorldReportPrefixBytes;
+  size_t payload_bytes = 0;
+  EXPECT(mw3server::read_world_report_prefix(bytes.data(), &payload_bytes));
+  EXPECT(bytes.size() == kPrefix + payload_bytes);
   mw3server::WorldReport report_copy;
   const auto is_accepted = [&] {
-    return mw3server::decode_world_report(bytes.data(), bytes.size(), &report_copy);
+    return mw3server::decode_world_report_payload(bytes.data() + kPrefix, payload_bytes,
+                                                  &report_copy);
   };
   EXPECT(is_accepted() && report_copy.mech_place == 1 && report_copy.mech.pilot_id == 5);
   EXPECT(report_copy.mech.is_own_choice && report_copy.mech.loadout == loadout);
-  bytes[bytes.size() - znet::kDedicatedPlaceMechBytes - 1] = 2;  // there is no such place
+  bytes[bytes.size() - znet::kDedicatedPlaceMechBytes - 1] = znet::kDedicatedPlaces;
   EXPECT(!is_accepted());
 }
 

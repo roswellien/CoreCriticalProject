@@ -89,19 +89,18 @@ const char* reject_reason_text(HostResult result) {
 }
 
 std::string format_ready_line(const WorldReadyReply& reply) {
-  char buffer[256] = {};
-  std::snprintf(buffer, sizeof(buffer),
-                "World Ready %llu %u %.6f %.6f %.6f %u %.6f %.6f %.6f",
-                static_cast<unsigned long long>(reply.generation),
-                static_cast<unsigned>(reply.pilots[0].pilot_id),
-                static_cast<double>(reply.pilots[0].spawn_position[0]),
-                static_cast<double>(reply.pilots[0].spawn_position[1]),
-                static_cast<double>(reply.pilots[0].spawn_position[2]),
-                static_cast<unsigned>(reply.pilots[1].pilot_id),
-                static_cast<double>(reply.pilots[1].spawn_position[0]),
-                static_cast<double>(reply.pilots[1].spawn_position[1]),
-                static_cast<double>(reply.pilots[1].spawn_position[2]));
-  return std::string(buffer);
+  std::string line = "World Ready " + std::to_string(reply.generation);
+  for (const auto& pilot : reply.pilots) {
+    if (pilot.pilot_id == 0) continue;
+    char buffer[128] = {};
+    std::snprintf(buffer, sizeof(buffer), " %u %.6f %.6f %.6f",
+                  static_cast<unsigned>(pilot.pilot_id),
+                  static_cast<double>(pilot.spawn_position[0]),
+                  static_cast<double>(pilot.spawn_position[1]),
+                  static_cast<double>(pilot.spawn_position[2]));
+    line += buffer;
+  }
+  return line;
 }
 
 }  // namespace
@@ -325,6 +324,7 @@ bool WorldCheckSupervisor::tick(sdlfe::EnetTransport& transport, std::ostream& o
   finish_round_at_limit(transport, out);
   emit_idle_if_ready(out);
   drop_pilots_stuck_in_past_load(transport, out);
+  end_deserted_round(transport, out);
   run_lobby(transport, out);
   return handle_commands(transport, out);
 }
@@ -372,33 +372,33 @@ void WorldCheckSupervisor::take_place_changes(sdlfe::EnetTransport& transport,
     // Refused, harmlessly, if the round has ended in the meantime.
     HostResult result = HostResult::kOk;
     std::string line;
-    const std::string pilot = std::to_string(change.pilot_id);
-    const std::string round_and_pilot = std::to_string(change.generation) + " " + pilot;
+    const std::string round_and_pilot =
+        std::to_string(change.generation) + " " + std::to_string(change.pilot_id);
     switch (change.event) {
       case znet::DedicatedPlaceEvent::kPilotAway:
         result = round_host_.pilot_departed(change.generation, change.pilot_id,
                                             RoundHost::Clock::now());
-        if (result == HostResult::kOk) restart_place(change.pilot_id);
+        if (result == HostResult::kOk) restart_place(change.place, change.pilot_id);
         line = "Pilot Away " + round_and_pilot;
         break;
       case znet::DedicatedPlaceEvent::kPilotReturned:
         result = round_host_.pilot_returned(change.generation, change.pilot_id,
                                             RoundHost::Clock::now());
-        if (result == HostResult::kOk) restart_place(change.pilot_id);
+        if (result == HostResult::kOk) restart_place(change.place, change.pilot_id);
         line = "Pilot Returned " + round_and_pilot;
         break;
-      case znet::DedicatedPlaceEvent::kPlaceOpen:
-        if (change.generation != round_host_.match().generation()) continue;
-        line = "Place Open " + round_and_pilot;
+      case znet::DedicatedPlaceEvent::kPilotLeft:
+        result = round_host_.pilot_left(change.generation, change.pilot_id);
+        if (result == HostResult::kOk) set_place_pilot(change.place, 0, std::nullopt);
+        line = "Pilot Left " + round_and_pilot;
         break;
-      case znet::DedicatedPlaceEvent::kPlaceTaken:
-        result = round_host_.pilot_replaced(change.generation, change.previous_pilot_id,
-                                            change.pilot_id, RoundHost::Clock::now());
+      case znet::DedicatedPlaceEvent::kPilotJoined:
+        result = round_host_.pilot_joined(change.generation, change.pilot_id,
+                                          RoundHost::Clock::now());
         if (result == HostResult::kOk) {
-          give_place_to(change.previous_pilot_id, change.pilot_id, change.mech_choice);
+          set_place_pilot(change.place, change.pilot_id, change.mech_choice);
         }
-        line = "Place Taken " + std::to_string(change.generation) + " " +
-               std::to_string(change.previous_pilot_id) + " " + pilot;
+        line = "Pilot Joined " + round_and_pilot;
         break;
     }
     if (result == HostResult::kOk) emit_line(out, line);
@@ -406,45 +406,42 @@ void WorldCheckSupervisor::take_place_changes(sdlfe::EnetTransport& transport,
     // Tells a pilot who still loads that the server's world is running: if it fails now,
     // that is not because the map could not be loaded.
     const bool has_joined = change.event == znet::DedicatedPlaceEvent::kPilotReturned ||
-                            change.event == znet::DedicatedPlaceEvent::kPlaceTaken;
+                            change.event == znet::DedicatedPlaceEvent::kPilotJoined;
     if (has_joined && result == HostResult::kOk && change.generation == announced_generation_) {
       transport.send_round_active(change.generation);
     }
   }
 }
 
-void WorldCheckSupervisor::restart_place(uint32_t pilot_id) {
-  for (uint8_t place = 0; place < place_pilots_.size(); ++place) {
-    if (place_pilots_[place] != pilot_id) continue;
-    load_percents_.erase(pilot_id);
-    control_limiters_[place].reset();
-    // Before the world steps there were no controls yet.
-    if (is_world_stepping()) world_process_.restart_controls(place, pilot_id);
-    return;
-  }
+void WorldCheckSupervisor::restart_place(uint8_t place, uint32_t pilot_id) {
+  load_percents_.erase(pilot_id);
+  control_limiters_[place].reset();
+  // Before the world steps there were no controls yet.
+  if (is_world_stepping()) world_process_.restart_controls(place, pilot_id);
 }
 
-void WorldCheckSupervisor::give_place_to(uint32_t previous_pilot_id, uint32_t pilot_id,
-                                         const znet::DedicatedLoadoutChoice& choice) {
-  for (uint8_t place = 0; place < place_pilots_.size(); ++place) {
-    if (place_pilots_[place] != previous_pilot_id) continue;
-    board_.scores[place] = {};
-    place_pilots_[place] = pilot_id;
-    place_choices_[place] = choice;
-    load_percents_.erase(pilot_id);
-    control_limiters_[place].reset();
-    pass_new_pilots_to_world();
-    return;
-  }
+void WorldCheckSupervisor::set_place_pilot(uint8_t place, uint32_t pilot_id,
+                                           const znet::DedicatedLoadoutChoice& choice) {
+  load_percents_.erase(place_pilots_[place]);
+  board_.scores[place] = {};
+  place_pilots_[place] = pilot_id;
+  place_choices_[place] = choice;
+  control_limiters_[place].reset();
+  pass_pilots_to_world();
 }
 
-void WorldCheckSupervisor::pass_new_pilots_to_world() {
+void WorldCheckSupervisor::pass_pilots_to_world() {
   // One that is still loading is told as soon as it is ready.
   if (!is_round_running() || !round_host_.match().world_ready()) return;
   for (uint8_t place = 0; place < place_pilots_.size(); ++place) {
-    if (known_pilots_[place] == place_pilots_[place]) continue;
-    world_process_.set_new_pilot(place, place_pilots_[place], place_choices_[place]);
-    known_pilots_[place] = place_pilots_[place];
+    const uint32_t pilot_id = place_pilots_[place];
+    if (known_pilots_[place] == pilot_id) continue;
+    if (pilot_id == 0) {
+      world_process_.remove_pilot(place, known_pilots_[place]);
+    } else {
+      world_process_.set_new_pilot(place, pilot_id, place_choices_[place]);
+    }
+    known_pilots_[place] = pilot_id;
   }
 }
 
@@ -454,8 +451,8 @@ void WorldCheckSupervisor::send_place_mechs(sdlfe::EnetTransport& transport, std
   const uint64_t generation = round_host_.match().generation();
   for (uint8_t place = 0; place < place_pilots_.size(); ++place) {
     const znet::DedicatedPlaceMech& mech = world_process_.place_mechs()[place];
-    // Else it is still the mech of the place's last pilot.
-    if (mech.pilot_id != place_pilots_[place]) continue;
+    // Else the place is empty, or it is still the mech of its last pilot.
+    if (mech.pilot_id == 0 || mech.pilot_id != place_pilots_[place]) continue;
     transport.send_place_mech(generation, place, mech);
     if (reported_mechs_[place] == mech.pilot_id) continue;
     reported_mechs_[place] = mech.pilot_id;
@@ -499,8 +496,10 @@ void WorldCheckSupervisor::check_world(sdlfe::EnetTransport& transport, std::ost
     return;
   }
   // Not the round's present pilots: one may have been replaced since the start.
-  const bool pilots_match = reply->pilots[0].pilot_id == known_pilots_[0] &&
-                            reply->pilots[1].pilot_id == known_pilots_[1];
+  const bool pilots_match =
+      std::equal(known_pilots_.begin(), known_pilots_.end(), reply->pilots.begin(),
+                 reply->pilots.end(),
+                 [](uint32_t pilot_id, const auto& pilot) { return pilot.pilot_id == pilot_id; });
   if (!pilots_match) {
     end_failed_round(transport, out, generation, "ready_rejected");
     return;
@@ -512,7 +511,7 @@ void WorldCheckSupervisor::check_world(sdlfe::EnetTransport& transport, std::ost
     return;
   }
   emit_line(out, format_ready_line(*reply));
-  pass_new_pilots_to_world();
+  pass_pilots_to_world();
 }
 
 void WorldCheckSupervisor::take_load_results(sdlfe::EnetTransport& transport, std::ostream& out) {
@@ -552,6 +551,7 @@ void WorldCheckSupervisor::send_pilot_loads(sdlfe::EnetTransport& transport) {
   if (match.phase() != Phase::kLoading) return;
   std::vector<znet::DedicatedPilotLoad> loads;
   for (uint32_t pilot_id : place_pilots_) {
+    if (pilot_id == 0) continue;
     znet::DedicatedPilotLoad load;
     load.pilot_id = pilot_id;
     if (match.is_pilot_loaded(pilot_id)) {
@@ -644,6 +644,7 @@ void WorldCheckSupervisor::finish_round_at_limit(sdlfe::EnetTransport& transport
   std::string line = "Round Result " + std::to_string(generation);
   line += winner == 0 ? " draw" : " winner " + std::to_string(winner);
   for (const znet::DedicatedFinalScore& score : scores) {
+    if (score.pilot_id == 0) continue;
     line += " " + std::to_string(score.pilot_id) + " " + std::to_string(score.score.kills) + " " +
             std::to_string(score.score.suicides);
   }
@@ -652,6 +653,20 @@ void WorldCheckSupervisor::finish_round_at_limit(sdlfe::EnetTransport& transport
   const bool is_time_up = board_.limit_reached == znet::DedicatedLimit::kTime;
   end_round(transport, out, generation, "Ended", is_time_up ? "time_limit" : "kill_limit",
             is_time_up ? znet::DedicatedRoundEnd::kTimeLimit : znet::DedicatedRoundEnd::kKillLimit);
+}
+
+void WorldCheckSupervisor::end_deserted_round(sdlfe::EnetTransport& transport,
+                                              std::ostream& out) {
+  // A pilot who only lost the connection still has the place.
+  const bool has_pilots = std::any_of(place_pilots_.begin(), place_pilots_.end(),
+                                      [](uint32_t pilot_id) { return pilot_id != 0; });
+  if (!is_world_stepping() || has_pilots) return;
+  // Who has just connected may still come into the round, until the protocol is agreed on.
+  const bool is_somebody_waiting =
+      !transport.lobby_players().empty() && transport.all_players_support_rounds();
+  if (!is_somebody_waiting) return;
+  end_round(transport, out, round_host_.match().generation(), "Ended", "everybody_left",
+            znet::DedicatedRoundEnd::kPilotLeft);
 }
 
 void WorldCheckSupervisor::end_round(sdlfe::EnetTransport& transport, std::ostream& out,
@@ -770,9 +785,15 @@ void WorldCheckSupervisor::run_lobby(sdlfe::EnetTransport& transport, std::ostre
   } else {
     lobby_start_.stop();
   }
+  // Not while a round loads: its map is still the rotation's next one until it begins.
+  const bool is_loading = round_host_.match().phase() == Phase::kLoading;
+  if (settings_.fits_maps_to_players && !is_loading) rotation_.fit_to(players.size());
   report_rotation(out);
   report_timer(out, now);
-  if (is_round_running()) return;
+  if (is_round_running()) {
+    send_lobby_state(transport, now);  // to those who wait for the next round
+    return;
+  }
 
   if (all_support_rounds && lobby_start_.is_due(now)) {
     start_round(transport, out);
@@ -803,11 +824,13 @@ void WorldCheckSupervisor::send_lobby_state(sdlfe::EnetTransport& transport,
   const size_t min_players = has_timer ? settings_.start.min_players : 0;
   state.min_players = static_cast<uint8_t>(min_players);
   state.is_timer_running = lobby_start_.is_timer_running();
+  state.is_round_running = is_round_running();
   state.ms_left = static_cast<uint32_t>(lobby_start_.time_left(now).count());
   state.next_map_key = static_cast<uint32_t>(rotation_.next().map.world_key);
   state.players = transport.lobby_players();
   // The time that passes is no change: the clients count it themselves.
   const bool has_changed = state.is_timer_running != sent_lobby_.is_timer_running ||
+                           state.is_round_running != sent_lobby_.is_round_running ||
                            state.next_map_key != sent_lobby_.next_map_key ||
                            state.players != sent_lobby_.players;
   const auto interval =
@@ -838,7 +861,9 @@ void WorldCheckSupervisor::start_round(sdlfe::EnetTransport& transport, std::ost
   }
 
   const uint64_t generation = round_host_.match().generation();
-  const std::array<uint32_t, 2> pilots = round_host_.match().bound_pilots();
+  const std::vector<uint32_t> pilot_ids = round_host_.match().bound_pilots();
+  znet::DedicatedPilotIds pilots = {};
+  std::copy(pilot_ids.begin(), pilot_ids.end(), pilots.begin());
   // Only begins the start. The pilots load meanwhile, and check_world() takes
   // the outcome, so the server answers its players however long the start takes.
   znet::DedicatedMechWishes mechs;
@@ -863,8 +888,9 @@ void WorldCheckSupervisor::start_round(sdlfe::EnetTransport& transport, std::ost
   sent_pilot_loads_.clear();
   for (ControlLimiter& limiter : control_limiters_) limiter.reset();
   awaiting_idle_ = true;
-  emit_line(out, "World Loading " + std::to_string(generation) + " " + std::to_string(pilots[0]) +
-                     " " + std::to_string(pilots[1]));
+  std::string line = "World Loading " + std::to_string(generation);
+  for (uint32_t pilot_id : pilot_ids) line += " " + std::to_string(pilot_id);
+  emit_line(out, line);
 
   znet::DedicatedRoundLoad load;
   load.generation = generation;
