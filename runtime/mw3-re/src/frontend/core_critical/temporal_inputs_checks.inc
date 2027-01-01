@@ -3243,7 +3243,7 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
   const auto want_case = [&](std::string_view name) {
     return selected_case.empty() || selected_case == "all" || selected_case == name;
   };
-  constexpr std::array<std::string_view, 16> kKnownCases{
+  constexpr std::array<std::string_view, 17> kKnownCases{
       "all",            "off",        "rigid_motion", "camera_object",
       "occlusion",      "reuse",      "source_rev",   "appearance",
       "geometry_swap",  "model_ptr_swap", "reset",    "zoom",
