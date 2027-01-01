@@ -76,13 +76,15 @@ public static class MapImport
             document["base_operation"] = resolvedBase;
             notes.Add($"Base operation '{baseRaw}' is an old name for '{resolvedBase}'.");
         }
-        else if (document["terrain"] is JsonObject terrain
+        if (document["terrain"] is JsonObject terrain
             && MapProject.ReadString(terrain, "biome") is { } biomeRaw
             && MapBases.ResolveAlias(biomeRaw) is { } resolvedBiome
             && resolvedBiome != biomeRaw)
         {
             terrain["biome"] = resolvedBiome;
-            notes.Add($"Biome '{biomeRaw}' is an old name for '{resolvedBiome}'.");
+            // The browser writes the same name twice, and one note about it is enough.
+            if (biomeRaw != baseRaw)
+                notes.Add($"Biome '{biomeRaw}' is an old name for '{resolvedBiome}'.");
         }
 
         var id = MapProject.ReadString(document, "pack_id");
@@ -96,6 +98,8 @@ public static class MapImport
             notes.Add($"Pack id '{id ?? string.Empty}' is not valid; using '{suggested}' instead.");
         }
 
+        // Refused here, before the user is asked for a folder.
+        MapProject.ValidateDocument(document);
         return new ImportedMap(document, notes);
     }
 }

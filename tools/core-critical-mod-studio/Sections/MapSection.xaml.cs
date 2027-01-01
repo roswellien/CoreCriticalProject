@@ -96,6 +96,7 @@ public partial class MapSection : UserControl, IStudioSection
         ExportPanel.Close();
         MapView.CancelLoading();
         MapView.View.Dispose();
+        Project = null;
     }
 
     /// <param name="isNew">
@@ -107,6 +108,7 @@ public partial class MapSection : UserControl, IStudioSection
         ArgumentNullException.ThrowIfNull(opened);
         DetachProject();
         Project = opened;
+        Outliner.FilterBox.Text = "";
         opened.Changed += ProjectChanged;
         baseInView = null;
         restoresSavedView = true;
@@ -131,6 +133,7 @@ public partial class MapSection : UserControl, IStudioSection
         UseEditor(null);
         ExportPanel.Show(null);
         ShowBaseInView();
+        Outliner.FilterBox.Text = "";
         LoadProjectEditors();
         UpdateUndoRedo();
         Details.Text = "";
@@ -400,12 +403,18 @@ public partial class MapSection : UserControl, IStudioSection
 
     private void UpdateFieldErrors()
     {
+        if (Project is null)
+        {
+            TitleError.Text = PackIdError.Text = AuthorError.Text = VersionError.Text =
+                DescriptionError.Text = BaseError.Text = "";
+            return;
+        }
         TitleError.Text = MapRules.CheckTitle(TitleEditor.Text) ?? "";
         PackIdError.Text = MapRules.CheckId(PackIdEditor.Text) ?? "";
         AuthorError.Text = MapRules.CheckAuthor(AuthorEditor.Text) ?? "";
         VersionError.Text = MapRules.CheckVersion(VersionEditor.Text) ?? "";
         DescriptionError.Text = MapRules.CheckDescription(DescriptionEditor.Text) ?? "";
-        var currentBase = Project is null ? null : MapBases.Find(Project.BaseOperation);
+        var currentBase = MapBases.Find(Project.BaseOperation);
         BaseError.Text = currentBase is { Available: false } ? currentBase.Reason ?? "" : "";
     }
 
@@ -503,10 +512,11 @@ public partial class MapSection : UserControl, IStudioSection
     private void SectionPreviewKeyDown(object sender, KeyEventArgs e)
     {
         bool isPlainKey = Keyboard.Modifiers == ModifierKeys.None;
-        if (HandleShortcut(e.Key, Keyboard.Modifiers)
+        // The filter isn't part of the map, so it keeps the undo of its own text.
+        if (!Outliner.FilterBox.IsKeyboardFocusWithin && HandleShortcut(e.Key, Keyboard.Modifiers)
             || HandleEditKey(e.Key, Keyboard.Modifiers, e.OriginalSource is TextBoxBase)
             || isPlainKey && HandleViewKey(
-            e.Key, TakesLetters(e.OriginalSource), MapView.View.IsKeyboardFocusWithin))
+                e.Key, TakesLetters(e.OriginalSource), MapView.View.IsKeyboardFocusWithin))
             e.Handled = true;
     }
 
@@ -515,17 +525,18 @@ public partial class MapSection : UserControl, IStudioSection
     internal bool HandleShortcut(Key key, ModifierKeys modifiers)
     {
         if (Project is null) return false;
-        if (!modifiers.HasFlag(ModifierKeys.Control)) return false;
+        // Windows reports AltGr as Ctrl+Alt, and AltGr+Z is a letter in some languages.
+        if (!modifiers.HasFlag(ModifierKeys.Control) || modifiers.HasFlag(ModifierKeys.Alt))
+            return false;
         bool shift = modifiers.HasFlag(ModifierKeys.Shift);
         if (key == Key.Z && !shift)
         {
-            if (!CanUndo) return false;
+            // Handled even without a step, or the text box would undo its own text.
             UndoStep();
             return true;
         }
         if (key == Key.Y || key == Key.Z && shift)
         {
-            if (!CanRedo) return false;
             RedoStep();
             return true;
         }
