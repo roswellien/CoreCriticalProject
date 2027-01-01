@@ -303,18 +303,19 @@ def _sample_gamez_scene() -> tuple[list[dict], list[dict]]:
     )
     terrain_model = make_terrain_model([(10.0, 0.0, 20.0), (-50.0, 2.0, -30.0)])
     # Ground surfaces for the start/nav lookup: a floor quad at y=0 over the
-    # whole area and a hill quad at y=6 over (0..20, 10..30).
+    # whole area and a hill quad at y=6 over (0..20, 10..30). Both wind so the
+    # game's directed edge test takes them as ground (normal up).
     floor_model = make_terrain_model(
         [
             (-200.0, 0.0, -100.0),
-            (100.0, 0.0, -100.0),
-            (100.0, 0.0, 100.0),
             (-200.0, 0.0, 100.0),
+            (100.0, 0.0, 100.0),
+            (100.0, 0.0, -100.0),
         ]
     )
     floor_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
     hill_model = make_terrain_model(
-        [(0.0, 6.0, 10.0), (20.0, 6.0, 10.0), (20.0, 6.0, 30.0), (0.0, 6.0, 30.0)]
+        [(0.0, 6.0, 10.0), (0.0, 6.0, 30.0), (20.0, 6.0, 30.0), (20.0, 6.0, 10.0)]
     )
     hill_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
     nodes = [
@@ -678,6 +679,8 @@ class MapWorldBuilderTests(unittest.TestCase):
                                   ("own-night", EnvironmentConfig(azimuth=-27.5,
                                                                   rain_intensity=0.7))):
             project = self._sample_project(pack_id=pack_id)
+            # No objects: a trigger would change the mission archives, and lighting must not.
+            project.assets = []
             project.lighting = lighting
             output = self.output_dir / f"{pack_id}.mw3pack"
             map_world.build_mw3pack(project, output, game_root=self.install,

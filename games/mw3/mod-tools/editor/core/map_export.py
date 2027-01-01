@@ -258,6 +258,7 @@ def _not_in_game(
         "triggers": any(item.asset_type.startswith("trig_") for item in project.assets),
         "objectives": bool(objectives.get("primary") or objectives.get("secondary")),
         "briefing": bool(objectives.get("briefing_text")),
+        "music": bool(objectives.get("audio_track")),
         "drop_config.lance": bool(drop_config.get("lancemates")),
         "drop_config.drop_type": bool(drop_config.get("drop_type")),
         "drop_config.tonnage": drop_config.get("tonnage") is not None,

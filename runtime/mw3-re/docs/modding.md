@@ -696,8 +696,11 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   start. The base warns the player outside one region and ends the mission outside another. Both are
   widened when they leave out the start or a nav point. On `c4b` the region that ends the mission is
   one to stay out of, and a point in it is refused.
-- The start and nav points go to the ground of the edited map below or above them, the surface
-  nearest to their own height. A place outside the ground is refused.
+- The start and nav points go to the ground of the edited map, the surface nearest to their own
+  height. The game lifts a mech onto any surface up to 10 m above it, so a start under a low bridge
+  or roof is written on top of it, where the game would put it. Nav points stay. A place outside
+  the ground is refused. What counts as ground is the game's own rule: active nodes with the
+  altitude flag, faces that look up, and no water.
 - A reader archive with a changed record is packed again from the builder's cache. The others are
   copies of the install's own files. A record the pack adds (below) gets a manifest entry: the same
   flags as the archive's own records, the comment "Made by Mod Studio", and a fixed datetime, so a
@@ -764,6 +767,8 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   exactly one trigger. `any_enemy` names every team 2 record in that mission's `aiv.zrd` (including
   records whose omitted team defaults to 2). No matching enemies is refused at build time.
   Unknown, ambiguous and unsupported targets are refused with the goal's name.
+  A map whose goals are all secondary is refused, because the game wins a mission only through its
+  primary goals. So is a goal on a trigger that the player's start lies in, which would be met at once.
 - Turret goals use `destroy_entity`; other supported objects watch the `healthy` child becoming
   inactive with `node_change`. The root stays active after destruction. `node_change` checks
   the current state, rather than requiring a recorded transition. `destroy_entity` arguments

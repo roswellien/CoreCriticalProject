@@ -26,6 +26,7 @@
       "state": "game",
       "note": "Shown while the map loads. A campaign line with its own briefing shows that one instead."
     },
+    "music": { "state": "saved", "issue": 1020 },
     "drop_config.player": { "state": "game" },
     "drop_config.lance": { "state": "saved", "issue": 1346 },
     "drop_config.drop_type": { "state": "saved", "issue": 1346 },
