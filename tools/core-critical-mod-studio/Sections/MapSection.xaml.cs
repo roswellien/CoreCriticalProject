@@ -727,7 +727,8 @@ public partial class MapSection : UserControl, IStudioSection
     // In these, Delete and Esc belong to the control. In the object list they mean the objects.
     internal bool HasOwnKeys(object source) =>
         source is TextBoxBase or ComboBox or ComboBoxItem
-        || source is Visual part && ExportPanel.IsAncestorOf(part);
+        || source is Visual part
+            && (ExportPanel.IsAncestorOf(part) || MissionPanel.IsAncestorOf(part));
 
     private static bool TakesLetters(object source) =>
         source is TextBoxBase or ComboBox or ComboBoxItem or ListBox or ListBoxItem;
