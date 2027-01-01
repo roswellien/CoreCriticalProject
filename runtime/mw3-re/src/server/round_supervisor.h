@@ -50,7 +50,8 @@ class PipeCommandReader {
   PipeCommandReader(const PipeCommandReader&) = delete;
   PipeCommandReader& operator=(const PipeCommandReader&) = delete;
 
-  // Verifies that stdin is a redirected pipe and prepares nonblocking reads.
+  // Prepares nonblocking reads if stdin is a redirected pipe. Without one, as for a
+  // system service, no commands ever come, and that is no error.
   bool init(std::string* error);
 
   // Resets the per-tick byte budget before polling commands for this tick.
@@ -82,19 +83,17 @@ class PipeCommandReader {
   bool initialized_ = false;
 };
 
-// Coordinates one long-lived RoundHost and WorldProcess for dev-only
-// --world-check supervision inside mw3server's real ENet service loop.
-class WorldCheckSupervisor {
+// Coordinates one long-lived RoundHost and WorldProcess inside mw3server's ENet
+// service loop.
+class RoundSupervisor {
  public:
-  WorldCheckSupervisor(const WorldCheckSupervisor&) = delete;
-  WorldCheckSupervisor& operator=(const WorldCheckSupervisor&) = delete;
+  RoundSupervisor(const RoundSupervisor&) = delete;
+  RoundSupervisor& operator=(const RoundSupervisor&) = delete;
 
-  // Validates the private operator data root (via inspect_stock_content) and
-  // redirected pipe stdin before the server binds its UDP socket.
-  // The settings' rules, start and load limits hold for all its rounds.
-  static std::unique_ptr<WorldCheckSupervisor> create(const std::string& root_dir,
-                                                      const ServerSettings& settings,
-                                                      std::string* error);
+  // Validates the game's files (via inspect_stock_content) before the server binds
+  // its UDP socket. The settings' rules, start and load limits hold for all its rounds.
+  static std::unique_ptr<RoundSupervisor> create(const ServerSettings& settings,
+                                                 std::string* error);
 
   // Runs one nonblocking supervision tick after EnetTransport::service():
   // checks the session, follows pilots that go and come, polls the child, takes
@@ -110,7 +109,7 @@ class WorldCheckSupervisor {
   void shutdown(sdlfe::EnetTransport& transport);
 
  private:
-  explicit WorldCheckSupervisor(const ServerSettings& settings);
+  explicit RoundSupervisor(const ServerSettings& settings);
 
   // One tick's steps, in order.
   void take_load_progress(sdlfe::EnetTransport& transport);
@@ -177,7 +176,6 @@ class WorldCheckSupervisor {
   // Since when a load of a round that is over holds up the next one.
   std::optional<RoundHost::TimePoint> past_load_since_;
   // Since when somebody is in the lobby whose game cannot take part in rounds.
-  std::optional<LobbyStart::TimePoint> unsupported_since_;
   // What the operator and the pilots were last told of the lobby, and when.
   bool was_timer_running_ = false;
   bool was_shortened_ = false;

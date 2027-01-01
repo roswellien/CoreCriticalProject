@@ -21,7 +21,8 @@ bool is_possible_slot_count(uint32_t max_players) {
 RoundHost::RoundHost(uint64_t initial_high_water_generation)
     : match_(initial_high_water_generation) {}
 
-HostResult RoundHost::request_load(sdlfe::EnetTransport& transport, TimePoint now) {
+HostResult RoundHost::request_load(sdlfe::EnetTransport& transport, TimePoint now,
+                                   const std::vector<uint32_t>& left_out) {
   if (match_.phase() != Phase::kLobby) {
     return HostResult::kInvalidPhase;
   }
@@ -35,10 +36,14 @@ HostResult RoundHost::request_load(sdlfe::EnetTransport& transport, TimePoint no
     return HostResult::kInvalidSlotCount;
   }
 
-  const RosterSnapshot snapshot = take_roster_snapshot(transport);
+  RosterSnapshot snapshot = take_roster_snapshot(transport);
   if (snapshot.status != HostResult::kOk) {
     return snapshot.status;
   }
+  std::vector<uint32_t>& pilot_ids = snapshot.pilot_ids;
+  const auto is_left_out = [&left_out](uint32_t id) { return contains_pilot_id(left_out, id); };
+  pilot_ids.erase(std::remove_if(pilot_ids.begin(), pilot_ids.end(), is_left_out),
+                  pilot_ids.end());
 
   const Result match_result = match_.begin_loading(snapshot.pilot_ids);
   if (match_result != Result::kOk) {

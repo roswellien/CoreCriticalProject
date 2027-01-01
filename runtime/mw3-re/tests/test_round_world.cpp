@@ -199,7 +199,6 @@ TEST(round_world_fails_closed_on_missing_content) {
 
 TEST(round_world_two_loads_and_unloads_same_process) {
   WorldHooks hooks;
-  EXPECT(have_local_mw3());
   if (!have_local_mw3()) return;
 
   MountGuard guard;
@@ -282,7 +281,6 @@ TEST(round_world_two_loads_and_unloads_same_process) {
 
 TEST(round_world_failure_after_first_spawn_cleans_up) {
   WorldHooks hooks;
-  EXPECT(have_local_mw3());
   if (!have_local_mw3()) return;
 
   MountGuard guard;

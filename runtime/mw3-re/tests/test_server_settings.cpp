@@ -50,7 +50,7 @@ TEST(server_settings_an_empty_file_changes_nothing) {
   EXPECT(settings.mech_rules.max_tons == 100 && settings.mech_rules.allows_custom);
   EXPECT(settings.rotation.maps == mw3server::all_dedicated_maps());
   EXPECT(settings.rotation.maps.size() == 10 && !settings.rotation.is_random);
-  EXPECT(!settings.has_address && !settings.has_round_settings);
+  EXPECT(settings.game_dir.empty() && !settings.has_round_settings);
 }
 
 TEST(server_settings_reads_every_setting) {
@@ -91,7 +91,7 @@ fit_players = true
   EXPECT(parse_settings(text, &settings, &error));
   EXPECT(settings.address == "192.168.1.20" && settings.port == 28000);
   EXPECT(settings.name == "Friday Night" && settings.max_players == 8);
-  EXPECT(settings.has_address && settings.has_round_settings);
+  EXPECT(settings.address != "" && settings.has_round_settings);
   EXPECT(!settings.starts_automatically && settings.start.min_players == 4);
   EXPECT(settings.start.timer == std::chrono::seconds(90));
   EXPECT(settings.start.ready_timer == std::chrono::seconds(10));

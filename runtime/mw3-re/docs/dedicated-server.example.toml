@@ -4,14 +4,16 @@
 #   mw3server --config FILE [options]  options on the command line take precedence
 #
 # Anything unknown or out of range stops the start, with the line and the reason.
-# Rounds are still in development: [start], [rules], [mechs] and [maps] need a build with
-# MW3_DEDICATED_WORLD_DEV and the option --world-check.
+# How to set up a server: dedicated-server.md.
 
 [server]
-address = "127.0.0.1"       # an IPv4 address of this computer; rounds only on this one yet
+address = "127.0.0.1"       # the IPv4 address of this computer that players reach
 port = 27930                # UDP
 name = "MW3 Server"
 max_players = 8             # 2 to 8
+# The folder of the original game's files, which the server needs for rounds. It has the
+# folder zbd in it.
+game_dir = "/path/to/MechWarrior 3"
 
 [start]
 automatic = true            # false: only the operator's command "load" starts a round

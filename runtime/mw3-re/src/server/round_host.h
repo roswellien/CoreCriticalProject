@@ -65,7 +65,9 @@ class RoundHost {
   // Starts loading a new round only on an explicit operator request when the
   // transport hosts a dedicated session with at least two admitted, distinct
   // nonzero pilot IDs. Never retries automatically.
-  HostResult request_load(sdlfe::EnetTransport& transport, TimePoint now);
+  // The round begins without the pilots named as left out, who do not count either.
+  HostResult request_load(sdlfe::EnetTransport& transport, TimePoint now,
+                          const std::vector<uint32_t>& left_out = {});
 
   // Server-thread post-service session and deadline check. Call after
   // EnetTransport::service() and before processing readiness or advancing

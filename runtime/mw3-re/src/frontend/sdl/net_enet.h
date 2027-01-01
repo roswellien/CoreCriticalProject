@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -94,6 +95,10 @@ class EnetTransport : public znet::Transport {
   // Dedicated rounds, the host's side. The host decides when a round starts,
   // is active and ends; these only carry it to the pilots and back.
   bool all_players_support_rounds() const;
+  // The ids of the pilots whose game cannot take part in rounds, or has not said yet.
+  std::vector<uint32_t> pilots_without_rounds() const;
+  // Disconnects those of them who have been here this long, and returns their ids.
+  std::vector<uint32_t> disconnect_pilots_without_rounds(std::chrono::milliseconds stay);
   // A connected pilot has not answered its last load yet, even if that round
   // is over: it may still be loading and cannot take another.
   bool load_result_owed() const;

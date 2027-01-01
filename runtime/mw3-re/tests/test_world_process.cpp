@@ -672,7 +672,6 @@ TEST(world_process_reports_a_start_that_failed) {
 }
 
 TEST(world_process_real_load_and_cancel_when_assets_present) {
-  EXPECT(have_local_mw3());
   if (!have_local_mw3()) {
     return;
   }

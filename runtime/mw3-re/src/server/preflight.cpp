@@ -539,6 +539,15 @@ ContentInspectionResult inspect_stock_content(const std::string& root_dir) {
   return result;
 }
 
+bool has_common_game_files(const std::string& root_dir) {
+  constexpr ReaderStatus kThere = ReaderStatus::kPresentUnverified;
+  std::filesystem::path root, zbd;
+  return resolve_and_validate_root_dir(root_dir, &root) == kThere &&
+         find_direct_child_ci(root, "Mech3Msg.dll", false, nullptr) == kThere &&
+         find_direct_child_ci(root, "zbd", true, &zbd) == kThere &&
+         find_direct_child_ci(zbd, "reader.zbd", false, nullptr) == kThere;
+}
+
 bool has_map_files(const std::string& root_dir, const mech3::StockMpMap& map) {
   constexpr ReaderStatus kThere = ReaderStatus::kPresentUnverified;
   std::filesystem::path root, zbd, folder;
