@@ -659,10 +659,14 @@ def place_objects(
         scale = transform.get("scale") or {"x": 1.0, "y": 1.0, "z": 1.0}
         minimum_y, maximum_y = _node_world_y_range(copied_root, y, scale["y"])
         links.append((row, column, in_cell, in_children, minimum_y, maximum_y))
+        # The game finds an object's parts by their usual names inside the copy, so a
+        # destruction goal needs a "healthy" part to watch; the names survive the copy.
+        has_healthy_subnode = any(nodes[index].get("name") == "healthy" for index in indices)
         records.append({
             "asset_id": str(getattr(asset, "asset_id", "")), "asset_type": kind,
             "node_index": remapped[root], "name": copied_root["name"],
             "cell": {"x": column, "z": row}, "definitions": copied_definitions,
+            "has_healthy_subnode": has_healthy_subnode,
         })
     if not additions:
         return []
