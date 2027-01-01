@@ -190,9 +190,11 @@ void set_if_given(const std::optional<Value>& value, Setting* setting) {
 void read_server_table(toml::table& file, ServerSettings* settings, std::string* error) {
   TableReader table(file, "server");
   const auto is_address = [](const std::string& text) { return is_valid_unicast_ipv4(text); };
-  const auto address = table.text("address", "an IPv4 address of this computer", is_address);
-  set_if_given(address, &settings->address);
-  if (address) settings->has_address = true;
+  set_if_given(table.text("address", "an IPv4 address of this computer", is_address),
+               &settings->address);
+  const auto is_folder_name = [](const std::string& text) { return !text.empty(); };
+  set_if_given(table.text("game_dir", "the folder of the game's files", is_folder_name),
+               &settings->game_dir);
   set_if_given(table.whole_number("port", 1, 65535), &settings->port);
   const auto is_name = [](const std::string& text) {
     return sdlfe::validate_dedicated_name(text, nullptr);

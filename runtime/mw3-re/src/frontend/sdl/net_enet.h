@@ -94,6 +94,8 @@ class EnetTransport : public znet::Transport {
   // Dedicated rounds, the host's side. The host decides when a round starts,
   // is active and ends; these only carry it to the pilots and back.
   bool all_players_support_rounds() const;
+  // Disconnects every pilot whose game cannot take part in rounds, and returns their ids.
+  std::vector<uint32_t> disconnect_pilots_without_rounds();
   // A connected pilot has not answered its last load yet, even if that round
   // is over: it may still be loading and cannot take another.
   bool load_result_owed() const;

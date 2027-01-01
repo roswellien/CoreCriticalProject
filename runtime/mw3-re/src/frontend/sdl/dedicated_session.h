@@ -116,6 +116,7 @@ class DedicatedSession {
   bool owes_load_result(void* peer, uint64_t generation) const;
   // Whether every admitted pilot agreed to round messages (true when empty).
   bool all_members_support_rounds() const;
+  std::vector<void*> peers_without_rounds() const;  // the others
   // Whether any connected pilot still has to answer the last load it was sent.
   bool load_result_owed() const;
   std::vector<void*> peers_owing_load_results() const;

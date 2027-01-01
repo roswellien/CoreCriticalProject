@@ -357,12 +357,18 @@ bool DedicatedSession::owes_load_result(void* peer, uint64_t generation) const {
 }
 
 bool DedicatedSession::all_members_support_rounds() const {
+  return peers_without_rounds().empty();
+}
+
+std::vector<void*> DedicatedSession::peers_without_rounds() const {
+  std::vector<void*> out;
   for (const auto& [peer, state] : peers_) {
-    (void)peer;
     const bool is_admitted = state.stage == PeerStage::kAdmitted;
-    if (is_admitted && state.match_protocol != kDedicatedRoundProtocolVersion) return false;
+    if (is_admitted && state.match_protocol != kDedicatedRoundProtocolVersion) {
+      out.push_back(peer);
+    }
   }
-  return true;
+  return out;
 }
 
 bool DedicatedSession::load_result_owed() const {

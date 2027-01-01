@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """Real dedicated rounds: one mw3server and two or more mw3 clients on this computer.
 
-Run by hand, not by CTest: it needs the player's own game files, a GPU and a
-build with MW3_DEDICATED_WORLD_DEV=ON. The clients are hidden and are driven
+Run by hand, not by CTest: it needs the player's own game files and a GPU. The clients are hidden and are driven
 through their real menus by mw3's scripting options.
 
     python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJKLMNOPQ]
-        [--default-client MW3_EXE]   (run F: a build without the option)
 
 A two rounds              B a client dies while loading   C a client dies while active
-D the server restarts     E a player-hosted match         F a default client in the lobby
+D the server restarts     E a player-hosted match
 G one connection is cut   H both connections are cut
 I a killed client is started again                        J the server crashes
 K the two shoot at each other
@@ -287,9 +285,9 @@ def expect_seeing_each_other(one: Client, two: Client) -> None:
 
 
 class Setup:
-    def __init__(self, build: Path, game: Path, work: Path, client: Path | None = None) -> None:
+    def __init__(self, build: Path, game: Path, work: Path) -> None:
         self.build, self.game, self.work, self.port = build, game, work, free_port()
-        self.client_binary = client or build / f"mw3{EXE}"
+        self.client_binary = build / f"mw3{EXE}"
         work.mkdir(parents=True, exist_ok=True)
 
     def server(self, *rules: str, players: int = 2) -> Program:
@@ -305,7 +303,7 @@ class Setup:
             f"[start]\ntimer_seconds = {timer_s}\n",
             encoding="utf-8",
         )
-        args = ["--config", str(settings), "--world-check", str(self.game)]
+        args = ["--config", str(settings), "--game-dir", str(self.game)]
         return Program("server", self.build / f"mw3server{EXE}", args, self.work)
 
     def client(self, name: str, *extra: str, binary: Path | None = None) -> Client:
@@ -790,19 +788,6 @@ def run_player_hosted(setup: Setup) -> str:
     return "both launched and see each other"
 
 
-def run_default_client(setup: Setup) -> str:
-    default_client = setup.client_binary
-    with (setup.server() as server, setup.joining_client("test", binary=default_client) as one,
-          setup.joining_client("best", binary=setup.build / f"mw3{EXE}") as two):  # fmt: skip
-        server.expect(r"^Players 2/2$", JOIN_S)
-        server.send("load")
-        server.expect(r"^World Rejected client_unsupported$")
-        server.assert_quiet(3.0)
-        for client in (one, two):
-            assert client.proc and client.proc.poll() is None
-    return "refused, both still in the lobby"
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawTextHelpFormatter
@@ -811,10 +796,7 @@ def main() -> int:
     parser.add_argument("game", type=Path)
     parser.add_argument("work", type=Path)
     parser.add_argument("--runs", default="ABCDEGHIJKLMNOPQ")
-    parser.add_argument("--default-client", type=Path)
     options = parser.parse_args()
-    if "F" in options.runs and not options.default_client:
-        parser.error("run F needs --default-client")
 
     scenarios = {
         "A": run_two_rounds,
@@ -822,7 +804,6 @@ def main() -> int:
         "C": lambda setup: run_client_dies(setup, while_loading=False),
         "D": run_server_restarts,
         "E": run_player_hosted,
-        "F": run_default_client,
         "G": lambda setup: run_connection_cut(setup, cut_both=False),
         "H": lambda setup: run_connection_cut(setup, cut_both=True),
         "I": run_killed_client_returns,
@@ -841,9 +822,8 @@ def main() -> int:
     with ThreadPoolExecutor(3) as pool:
         runs = {}
         for name in options.runs:
-            client = options.default_client if name == "F" else None
             setup = Setup(options.build.resolve(), options.game.resolve(),
-                          options.work.resolve() / name, client)  # fmt: skip
+                          options.work.resolve() / name)  # fmt: skip
             runs[name] = pool.submit(scenarios[name], setup)
         for name, run in runs.items():
             try:

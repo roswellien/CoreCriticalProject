@@ -360,6 +360,7 @@ struct EnetTransport::Impl {
   void on_controls(ENetPeer* from, const uint8_t* d, size_t n);
   void on_world_state(const uint8_t* d, size_t n);
   void on_craters(const uint8_t* d, size_t n);
+  std::vector<uint32_t> disconnect_pilots(const std::vector<void*>& peers);
   void on_load_progress(ENetPeer* from, const uint8_t* d, size_t n);
   void on_pilot_loads(const uint8_t* d, size_t n);
   void on_lobby_state(const uint8_t* d, size_t n);
@@ -897,16 +898,23 @@ bool EnetTransport::all_players_support_rounds() const {
 
 bool EnetTransport::load_result_owed() const { return impl_->dedicated.load_result_owed(); }
 
-std::vector<uint32_t> EnetTransport::disconnect_owing_pilots() {
-  Impl& m = *impl_;
+std::vector<uint32_t> EnetTransport::Impl::disconnect_pilots(const std::vector<void*>& peers) {
   std::vector<uint32_t> pilot_ids;
-  for (void* raw_peer : m.dedicated.peers_owing_load_results()) {
+  for (void* raw_peer : peers) {
     ENetPeer* peer = static_cast<ENetPeer*>(raw_peer);
-    pilot_ids.push_back(m.dedicated.peer_player_id(peer));
+    pilot_ids.push_back(dedicated.peer_player_id(peer));
     enet_peer_disconnect_now(peer, 0);  // makes no event, so tell the session here
-    m.on_disconnect(peer, 0);
+    on_disconnect(peer, 0);
   }
   return pilot_ids;
+}
+
+std::vector<uint32_t> EnetTransport::disconnect_pilots_without_rounds() {
+  return impl_->disconnect_pilots(impl_->dedicated.peers_without_rounds());
+}
+
+std::vector<uint32_t> EnetTransport::disconnect_owing_pilots() {
+  return impl_->disconnect_pilots(impl_->dedicated.peers_owing_load_results());
 }
 
 bool EnetTransport::send_round_load(const znet::DedicatedRoundLoad& load) {

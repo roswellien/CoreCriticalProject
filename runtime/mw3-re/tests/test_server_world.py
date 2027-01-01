@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-platform loopback integration tests for mw3server --world-check."""
+"""Cross-platform loopback integration tests for mw3server's rounds."""
 
 from __future__ import annotations
 
@@ -245,7 +245,7 @@ def world_args(port: int, root: Path) -> list[str]:
 
 
 def plain_world_args(port: int, root: Path) -> list[str]:
-    return ["--bind", "127.0.0.1", "--port", str(port), "--max-players", "2", "--world-check", str(root), "--manual-start"]
+    return ["--bind", "127.0.0.1", "--port", str(port), "--max-players", "2", "--game-dir", str(root), "--manual-start"]
 
 
 def start_round(srv: ManagedProcess, peers: dict[int, ManagedProcess], map_key: int = MAP_KEY) -> tuple[int, tuple[int, int]]:
@@ -345,7 +345,7 @@ def test_cli(normal_srv: Path, dev_srv: Path, game_root: Path, work_dir: Path) -
     bad = write_settings(work_dir / "bad.toml", "[server]\nprot = 5\n")
     rules_only = write_settings(work_dir / "rules.toml", "[rules]\nkill_limit = 10\n")
     three = write_settings(work_dir / "three.toml", "[server]\nmax_players = 3\n[start]\nmin_players = 3\n")
-    public = write_settings(work_dir / "public.toml", '[server]\naddress = "0.0.0.0"\n[start]\nmin_players = 3\n')
+    no_folder = write_settings(work_dir / "no_folder.toml", '[server]\ngame_dir = ""\n')
     checked = run_short(dev_srv, ["--check-config", str(good)], work_dir)
     assert checked.returncode == 0 and checked.stdout.split("\n")[0] == "Settings OK" and not checked.stderr
     example = Path(__file__).resolve().parents[1] / "docs" / "dedicated-server.example.toml"
@@ -354,7 +354,7 @@ def test_cli(normal_srv: Path, dev_srv: Path, game_root: Path, work_dir: Path) -
     assert run_short(normal_srv, ["--check-config", str(good)], work_dir).returncode == 0
     assert "cannot run rounds" in run_short(normal_srv, ["--check-config", str(example)], work_dir).stderr
     assert run_short(dev_srv, ["--check-config", str(three)], work_dir).returncode == 0
-    assert "127.0.0.1" in run_short(dev_srv, ["--check-config", str(public)], work_dir).stderr
+    assert "game_dir" in run_short(dev_srv, ["--check-config", str(no_folder)], work_dir).stderr
     no_such_mech = write_settings(work_dir / "no_mech.toml", '[mechs]\nstock_variants = ["Atlas: Primary"]\n')
     refused = run_short(dev_srv, ["--check-config", str(no_such_mech)], work_dir)
     assert refused.returncode != 0 and "line 2" in refused.stderr and "Atlas: Primary" in refused.stderr
@@ -362,13 +362,11 @@ def test_cli(normal_srv: Path, dev_srv: Path, game_root: Path, work_dir: Path) -
     refused = run_short(dev_srv, ["--check-config", str(bad)], work_dir)
     assert refused.returncode != 0 and "line 2" in refused.stderr and "prot" in refused.stderr
     for args, pipe in (
-        (["--port", p, "--max-players", "2", "--world-check", r], True),
-        (["--bind", "127.0.0.2", "--port", p, "--max-players", "2", "--world-check", r], True),
-        (["--bind", "127.0.0.1", "--port", p, "--max-players", "9", "--world-check", r], True),
-        (["--bind", "127.0.0.1", "--max-players", "2", "--world-check", r, "--help"], True),
-        (["--check-content", r, "--world-check", r], True),
-        (["--bind", "127.0.0.1", "--max-players", "2", "--world-check", r, "--world-check", r], True),
-        (["--bind", "127.0.0.1", "--max-players", "2", "--world-check", ""], True),
+        (["--bind", "127.0.0.1", "--port", p, "--max-players", "9", "--game-dir", r], True),
+        (["--bind", "127.0.0.1", "--max-players", "2", "--game-dir", r, "--help"], True),
+        (["--check-content", r, "--game-dir", r], True),
+        (["--bind", "127.0.0.1", "--max-players", "2", "--game-dir", r, "--game-dir", r], True),
+        (["--bind", "127.0.0.1", "--max-players", "2", "--game-dir", ""], True),
         (plain_world_args(port, empty), True),
         ([*plain_world_args(port, game_root), "--kill-limit", "2"], True),
         ([*plain_world_args(port, game_root), "--kill-limit", "0"], True),
@@ -380,22 +378,56 @@ def test_cli(normal_srv: Path, dev_srv: Path, game_root: Path, work_dir: Path) -
         (["--bind", "127.0.0.1", "--max-players", "2", "--no-respawn"], True),
         (["--bind", "127.0.0.1", "--max-players", "2", "--manual-start"], True),
         ([*plain_world_args(port, game_root), "--manual-start"], True),
-        (["--config", str(public), "--world-check", r], True),
         ([*plain_world_args(port, game_root), "--config", str(good)], True),
         (["--config"], True),
         (["--config", str(work_dir / "missing.toml"), *plain_world_args(port, game_root)], True),
         (["--config", str(bad), *plain_world_args(port, game_root)], True),
-        (["--config", str(rules_only)], True),  # these need --world-check
-        (["--config", str(rules_only), "--world-check", r], True),  # no address
+        (["--config", str(rules_only)], True),  # these need --game-dir
         (["--config", str(MAD_CATS)], True),
         (["--config", str(three), "--max-players", "2"], True),
         (["--check-config"], True),
         (["--check-config", str(good), "--port", p], True),
         (["--port", p, "--check-config", str(good)], True),
-        (plain_world_args(port, game_root), False),
     ):
         out = run_short(dev_srv, args, work_dir, pipe_stdin=pipe)
         assert out.returncode != 0 and out.stderr.strip() and "Listening" not in out.stdout
+
+
+def test_runs_as_a_service(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    """Everything in the settings file, no pipe for commands, and a signal that ends it."""
+    if os.name == "nt":
+        return
+    port = free_port()
+    settings = write_settings(
+        work_dir / "service.toml",
+        f'[server]\naddress = "127.0.0.2"\nport = {port}\ngame_dir = "{game_root.as_posix()}"\n'
+        "[start]\nmin_players = 2\ntimer_seconds = 5\n",
+    )
+    log = work_dir / "service.log"
+    with log.open("w") as out:
+        server = subprocess.Popen([str(dev_srv), "--config", str(settings)], cwd=work_dir,
+                                  stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+    try:
+        def wait_for(line: str, timeout_s: float) -> None:
+            deadline = time.monotonic() + timeout_s
+            while line not in log.read_text():
+                assert server.poll() is None, log.read_text()
+                assert time.monotonic() < deadline, f"no {line!r} in: {log.read_text()}"
+                time.sleep(0.05)
+
+        wait_for(f"Listening 127.0.0.2:{port} 0/8", SHORT_S)
+        address = f"127.0.0.2:{port}"
+        with (ManagedProcess(peer_bin, [address, "Alpha"], work_dir),
+              ManagedProcess(peer_bin, [address, "Bravo"], work_dir)):
+            wait_for("World Loading 1", 20)
+            world = find_world_child(server.pid)
+            server.send_signal(signal.SIGTERM)
+            assert server.wait(SHORT_S) == 0, log.read_text()
+            assert wait_pid_exit(world), "mw3world is still running"
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait()
 
 
 def test_real_cycles(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
@@ -1152,7 +1184,7 @@ rotation = ["c1mp1"]
 fit_players = true
 ''')
     args = ["--config", str(settings), "--bind", "127.0.0.1", "--port", str(port), "--max-players", "8",
-            "--world-check", str(game_root), "--manual-start"]
+            "--game-dir", str(game_root), "--manual-start"]
     peers: dict[int, ManagedProcess] = {}
 
     def add_pilot(name: str) -> int:
@@ -1252,7 +1284,7 @@ stock_variants = ["Mad Cat: Primary"]
 [maps]
 rotation = ["c1mp1"]
 """)  # fmt: skip
-    with ManagedProcess(dev_srv, ["--config", str(settings), "--port", str(port), "--world-check", str(game_root)], work_dir, env) as srv:
+    with ManagedProcess(dev_srv, ["--config", str(settings), "--port", str(port), "--game-dir", str(game_root)], work_dir, env) as srv:
         assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
         with ManagedProcess(peer_bin, [str(port), "Alpha"], work_dir) as p1:
             id1 = parse_joined(p1.read_line())
@@ -1260,6 +1292,12 @@ rotation = ["c1mp1"]
             p1.send("ready")  # alone, that starts nothing
             wait_answer(p1, "lobby", lambda lobby: lobby == [2, 0, 0, id1, 1])
             srv.assert_quiet(3)
+            # A game that knows no rounds would keep the others from playing for ever.
+            with ManagedProcess(peer_bin, [str(port), "Old", "v1"], work_dir) as old:
+                old_id = parse_joined(old.read_line())
+                assert srv.read_line() == "Players 2/2"
+                dropped = {srv.read_line(timeout_s=20), srv.read_line()}
+                assert dropped == {f"Pilot Dropped {old_id} other_version", "Players 1/2"}
             with ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
                 id2 = parse_joined(p2.read_line())
                 assert srv.read_line() == "Players 2/2" and srv.read_line() == "Lobby Timer 8"
@@ -1373,7 +1411,7 @@ stock_variants = ["Mad Cat: Primary"]
 rotation = ["c1mp1"]
 ''')
     args = ["--config", str(settings), "--bind", "127.0.0.1", "--port", str(port), "--max-players", "3",
-            "--world-check", str(game_root), "--manual-start"]
+            "--game-dir", str(game_root), "--manual-start"]
 
     def join(name: str, *key: str) -> ManagedProcess:
         return ManagedProcess(peer_bin, [str(port), name, *key], work_dir)
@@ -1822,6 +1860,7 @@ def main(argv: list[str]) -> int:
         work_dir = Path(tmp_dir) / "work_café_日本"
         work_dir.mkdir(parents=True, exist_ok=True)
         test_cli(normal_srv, dev_srv, game_root, work_dir)
+        test_runs_as_a_service(dev_srv, peer_bin, game_root, work_dir)
         test_real_cycles(dev_srv, peer_bin, game_root, work_dir)
         test_round_ends(dev_srv, peer_bin, game_root, work_dir)
         test_round_outlives_connections(dev_srv, peer_bin, game_root, work_dir)

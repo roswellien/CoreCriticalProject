@@ -574,12 +574,16 @@ int main(int argc, char* argv[]) {
   const bool has_own_mech = argc == 4 && !is_returning && parse_loadout(argv[3], &own_mech);
   const bool has_good_arguments = argc == 3 || is_old_client || is_returning || has_own_mech;
   if (!has_good_arguments || argv[1] == nullptr || argv[2] == nullptr) {
-    std::cerr << "Usage: server_world_peer PORT NAME [v1 | RETURN_KEY | MECH]\n";
+    std::cerr << "Usage: server_world_peer [ADDRESS:]PORT NAME [v1 | RETURN_KEY | MECH]\n";
     return 1;
   }
 
+  const std::string_view server(argv[1]);
+  const size_t colon = server.find(':');
+  const bool has_address = colon != std::string_view::npos;
+  const std::string server_address(has_address ? server.substr(0, colon) : "127.0.0.1");
   uint16_t port = 0;
-  if (!parse_strict_port(argv[1], &port)) {
+  if (!parse_strict_port(has_address ? server.substr(colon + 1) : server, &port)) {
     std::cerr << "Invalid port: " << argv[1] << "\n";
     return 1;
   }
@@ -607,7 +611,7 @@ int main(int argc, char* argv[]) {
 
   if (has_own_mech) client.set_mech_choice(own_mech);
 
-  const std::string address = "127.0.0.1:" + std::to_string(port);
+  const std::string address = server_address + ":" + std::to_string(port);
   const bool has_joined = is_returning ? client.rejoin(address, return_key) : client.join(address);
   if (!has_joined) {
     if (client.last_refusal() == znet::RefusalReason::kFull) {

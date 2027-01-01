@@ -25,6 +25,9 @@ struct ServerSettings {
   std::string name = "MW3 Server";
   uint32_t max_players = 8;
 
+  // The original game's files. Empty: a server without rounds.
+  std::string game_dir;
+
   // Off: only the operator's "load" starts a round.
   bool starts_automatically = true;
   // Whether a new player gets into a running round at once, or waits for the next one.
@@ -37,9 +40,8 @@ struct ServerSettings {
   // Leaves out the maps that are recommended for fewer players than are there.
   bool fits_maps_to_players = false;
 
-  // What was named and not left at its default.
-  bool has_address = false;
-  bool has_round_settings = false;  // anything in [start], [rules], [mechs] or [maps]
+  // Whether anything in [start], [rules], [mechs] or [maps] was named.
+  bool has_round_settings = false;
 };
 
 // Reads a settings file's text. What it does not name keeps its value. Anything
