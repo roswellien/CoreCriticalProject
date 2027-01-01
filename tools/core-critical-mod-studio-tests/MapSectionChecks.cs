@@ -868,6 +868,41 @@ internal static class MapSectionChecks
         return Task.CompletedTask;
     }
 
+    /// <summary>While an export runs, no key may change the map or its objects.</summary>
+    public static async Task CheckLockedDuringExport(Application application, string root)
+    {
+        var folder = CreateMapFolder(root, "locked-map", CleanMapJson);
+        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var section = window.MapEditor;
+        section.Layout = MakeLayout(root);
+        try
+        {
+            window.PickFolder = _ => folder;
+            Click(window.OpenMenuItem);
+            section.Project!.Title = "Changed";
+            var answer = new TaskCompletionSource<JsonObject>();
+            section.ExportPanel.CreateExports = project => new MapExports(
+                project, new MapBridge("bridge.py", (_, _, _) => answer.Task),
+                () => throw new InvalidOperationException(),
+                () => throw new InvalidOperationException(), (_, _, _) => Task.CompletedTask);
+            var running = section.ExportPanel.CheckAsync();
+            Require(section.IsBusy, "A check doesn't lock the map.");
+            section.HandleShortcut(Key.Z, ModifierKeys.Control);
+            Require(section.Project.Title == "Changed", "Ctrl+Z changed a map that is exported.");
+            answer.SetException(new InvalidDataException("Stopped."));
+            await running;
+            section.HandleShortcut(Key.Z, ModifierKeys.Control);
+            Require(section.Project.Title != "Changed", "Undo stays locked after an export.");
+            // A tab that was never shown has no visual tree, so its list would have no parent.
+            section.ExportPanel.Measure(new Size(400, 600));
+            section.ExportPanel.Arrange(new Rect(0, 0, 400, 600));
+            Require(section.HasOwnKeys(section.ExportPanel.ProblemList)
+                && !section.HasOwnKeys(section.Outliner.ObjectList),
+                "Delete in the list of problems deletes objects, or no longer does in theirs.");
+        }
+        finally { window.Close(); }
+    }
+
     // Checks MapSupport and the templates against the real map_support.json and the c1 fixture.
     public static void CheckSupportAgainstRealFile([CallerFilePath] string thisFile = "")
     {

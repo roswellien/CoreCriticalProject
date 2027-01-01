@@ -608,7 +608,7 @@ def build_mw3pack(
         ]
         definitions, animation_documents, reserved_names = _object_animation_data(generations, base)
         records = map_scenery.place_objects(
-            nodes, placeable_assets, base, metadata=metadata,
+            nodes, placeable_assets, base, metadata=metadata, models=models,
             definitions=definitions, reserved_names=reserved_names,
         )
 

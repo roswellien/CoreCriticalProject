@@ -93,7 +93,8 @@ def load_support() -> dict[str, Any]:
 
 
 def _reaches_game(table: dict[str, Any], field: str) -> bool:
-    return table["fields"][field]["state"] == "game"
+    # Without a row, nothing has shown that the game uses the field.
+    return table["fields"].get(field, {}).get("state") == "game"
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -330,7 +331,7 @@ def _not_in_game(
         "textures": True,  # Every map has ground, so this always applies.
     }
     return [
-        {"field": field, "issue": table["fields"][field].get("issue")}
+        {"field": field, "issue": table["fields"].get(field, {}).get("issue")}
         for field, is_used in used.items()
         if is_used and not _reaches_game(table, field)
     ]
