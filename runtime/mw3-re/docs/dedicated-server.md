@@ -73,6 +73,16 @@ To change the settings, edit the file and run `systemctl --user restart mw3serve
 the running round. For a new version, stop the service, replace the two programs and start it
 again; all players then need the same new version.
 
+**Commands.** A program that started the server with a pipe as its input can send it these
+lines:
+
+| Command | What it does |
+|---|---|
+| `load`, `unload` | Starts a round now; ends the running one |
+| `maps`, `map c1mp1` | Shows the rotation; chooses the next map |
+| `players` | Lists the connected players, as `Player 7 NAME`, then `Players Listed 1` |
+| `kick 7` | Removes pilot 7, whose place becomes free; the player can join again by hand |
+
 **Log.** The server writes one line for each event, among them:
 
 | Line | Meaning |
@@ -85,10 +95,11 @@ again; all players then need the same new version.
 | `Round Result 4 winner 7 ...` | Who has won, and the scores |
 | `World Ended 4 kill_limit` | Round 4 is over, and why |
 | `Pilot Dropped 7 other_version` | Pilot 7's game does not fit this server |
+| `Pilot Dropped 7 operator` | Pilot 7 was removed with the command `kick 7` |
 | `Map Rotation Stopped` | No map could be loaded; look at the game files and restart |
 
 A round whose world fails ends with `World Failed`, and the next one starts as usual.
 
 **Limits for now.** Free-for-all only; up to 8 players; only the game's own ten multiplayer
-maps; no password, no list of servers and no way to remove a player. Somebody who means harm
-can take up all places. So give the address only to people you know, and do not publish it.
+maps; no password and no list of servers. A player who was removed can join again. Somebody
+who means harm can take up all places. So give the address only to people you know, and do not publish it.

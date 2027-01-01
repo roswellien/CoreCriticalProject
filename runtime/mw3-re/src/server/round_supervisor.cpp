@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <ostream>
 #include <random>
 #include <string>
@@ -206,12 +207,18 @@ bool PipeCommandReader::refill_buffer() {
 
 CommandPollResult PipeCommandReader::parse_line() {
   constexpr std::string_view kMapCommand = "map ";
+  constexpr std::string_view kKickCommand = "kick ";
   if (line_buf_ == "load") return CommandPollResult::kLoad;
   if (line_buf_ == "unload") return CommandPollResult::kUnload;
   if (line_buf_ == "maps") return CommandPollResult::kShowMaps;
   if (line_buf_.rfind(kMapCommand, 0) == 0) {
     argument_ = line_buf_.substr(kMapCommand.size());
     return CommandPollResult::kNextMap;
+  }
+  if (line_buf_ == "players") return CommandPollResult::kShowPlayers;
+  if (line_buf_.rfind(kKickCommand, 0) == 0) {
+    argument_ = line_buf_.substr(kKickCommand.size());
+    return CommandPollResult::kKick;
   }
   return CommandPollResult::kInvalid;
 }
@@ -747,6 +754,10 @@ bool RoundSupervisor::handle_commands(sdlfe::EnetTransport& transport, std::ostr
       show_maps(out);
     } else if (cmd == CommandPollResult::kNextMap) {
       choose_next_map(out, command_reader_.argument());
+    } else if (cmd == CommandPollResult::kShowPlayers) {
+      show_players(transport, out);
+    } else if (cmd == CommandPollResult::kKick) {
+      kick_pilot(transport, out, command_reader_.argument());
     }
   }
 
@@ -946,6 +957,29 @@ void RoundSupervisor::show_maps(std::ostream& out) const {
   }
   emit_line(out, line);
   emit_line(out, std::string("Next Map ") + rotation_.next().map.id);
+}
+
+// The name comes last, because it can have spaces in it. The transport lets no control
+// characters into names, so a pilot cannot forge a line of this output.
+void RoundSupervisor::show_players(sdlfe::EnetTransport& transport, std::ostream& out) const {
+  std::vector<znet::Transport::Member> players;
+  transport.players(&players);
+  for (const znet::Transport::Member& player : players) {
+    emit_line(out, "Player " + std::to_string(player.id) + " " + player.short_name);
+  }
+  emit_line(out, "Players Listed " + std::to_string(players.size()));
+}
+
+void RoundSupervisor::kick_pilot(sdlfe::EnetTransport& transport, std::ostream& out,
+                                 const std::string& pilot) {
+  uint32_t pilot_id = 0;
+  const bool is_number =
+      parse_strict_uint(pilot, 1, std::numeric_limits<uint32_t>::max(), &pilot_id);
+  if (!is_number || !transport.send_pilot_away(pilot_id)) {
+    emit_line(out, "World Rejected unknown_pilot");
+    return;
+  }
+  emit_line(out, "Pilot Dropped " + std::to_string(pilot_id) + " operator");
 }
 
 void RoundSupervisor::report_rotation(std::ostream& out) {

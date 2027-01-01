@@ -490,6 +490,47 @@ def test_real_cycles(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: P
         assert srv.wait_exit() == 0 and srv.stderr_lines == []
 
 
+def test_kick(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    """The operator removes a pilot, in the lobby and in a round. The place is free at once."""
+    port, env = free_port(), isolated_env(work_dir / "kick_tmp")
+    with ManagedProcess(dev_srv, world_args(port, game_root), work_dir, env) as srv:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
+        srv.send("players")
+        assert srv.read_line() == "Players Listed 0"
+        for pilot in ("1", "0", "-1", "x", "", "99999999999", "1 2"):
+            srv.send(f"kick {pilot}")
+            assert srv.read_line() == "World Rejected unknown_pilot", pilot
+        with ManagedProcess(peer_bin, [str(port), "Alpha One"], work_dir) as p1:
+            id1 = parse_joined(p1.read_line())
+            assert srv.read_line() == "Players 1/2"
+            with ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
+                id2 = parse_joined(p2.read_line())
+                assert srv.read_line() == "Players 2/2"
+                srv.send("players")
+                listed = [srv.read_line() for _ in range(3)]
+                assert listed == [f"Player {id1} Alpha One", f"Player {id2} Bravo", "Players Listed 2"]
+                srv.send(f"kick {id2}")
+                assert {srv.read_line(), srv.read_line()} == {f"Pilot Dropped {id2} operator", "Players 1/2"}
+                assert p2.wait_exit() == 0
+            # In a round, the others play on, and somebody else gets the place.
+            with ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
+                id2 = parse_joined(p2.read_line())
+                assert srv.read_line() == "Players 2/2"
+                gen = activate(srv, p1, p2, {id1: p1, id2: p2})
+                return_key = read_return_key(p2)
+                srv.send(f"kick {id2}")
+                expected = {f"Pilot Dropped {id2} operator", "Players 1/2", f"Pilot Away {gen} {id2}", f"Pilot Left {gen} {id2}"}
+                assert {srv.read_line() for _ in range(4)} == expected
+                assert p2.wait_exit() == 0
+            with ManagedProcess(peer_bin, [str(port), "Bravo", return_key], work_dir) as p3:
+                id3 = parse_joined(p3.read_line())
+                assert id3 not in (id1, id2)  # the old key is worth nothing
+                assert {srv.read_line(), srv.read_line()} == {"Players 2/2", f"Pilot Joined {gen} {id3}"}
+                srv.send("unload")
+                assert srv.read_line() == f"World Ended {gen} operator" and srv.read_line() == "World Idle"
+        assert srv.stderr_lines == []
+
+
 def test_round_ends(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
     port, env = free_port(), isolated_env(work_dir / "ends_tmp")
     with ManagedProcess(dev_srv, world_args(port, game_root), work_dir, env) as srv:
@@ -1880,6 +1921,7 @@ def main(argv: list[str]) -> int:
         test_cli(normal_srv, dev_srv, game_root, work_dir)
         test_runs_as_a_service(dev_srv, peer_bin, game_root, work_dir)
         test_real_cycles(dev_srv, peer_bin, game_root, work_dir)
+        test_kick(dev_srv, peer_bin, game_root, work_dir)
         test_round_ends(dev_srv, peer_bin, game_root, work_dir)
         test_round_outlives_connections(dev_srv, peer_bin, game_root, work_dir)
         test_movement(dev_srv, peer_bin, game_root, work_dir)

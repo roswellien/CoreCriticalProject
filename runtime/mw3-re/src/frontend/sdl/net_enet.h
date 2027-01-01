@@ -105,6 +105,10 @@ class EnetTransport : public znet::Transport {
   // Disconnects every pilot that still owes a load result, and returns their ids.
   // Nothing else ends that debt: such a client cannot take a new load yet.
   std::vector<uint32_t> disconnect_owing_pilots();
+  // The operator wants this connected pilot gone: it loses its place in the round, and its
+  // game does not come back by itself. The player can join again by hand. False if there
+  // is no such pilot.
+  bool send_pilot_away(uint32_t pilot_id);
   // Sends the load to both named pilots, or to neither. From then until
   // send_round_ended, a pilot that returns or takes an open place is sent it
   // too, with its own return key.
