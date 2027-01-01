@@ -39,14 +39,16 @@ class CacheError(Exception):
 class BaseWorld:
     mission_number: int
     has_instant_action: bool
+    # The mission's name in maps.zrd. The campaign calls c4b's missions c4m4 to c4m6.
+    recon_name: str
 
 
 BASE_WORLDS = {
-    "c1": BaseWorld(1, True),
-    "c2": BaseWorld(1, True),
-    "c3": BaseWorld(1, True),
-    "c4": BaseWorld(1, True),
-    "c4b": BaseWorld(4, False),
+    "c1": BaseWorld(1, True, "c1m1"),
+    "c2": BaseWorld(1, True, "c2m1"),
+    "c3": BaseWorld(1, True, "c3m1"),
+    "c4": BaseWorld(1, True, "c4m1"),
+    "c4b": BaseWorld(4, False, "c4m4"),
 }
 
 
@@ -347,7 +349,7 @@ def _fill_cache(name, description, folder, *, base, mech3ax_dir, global_reader):
     elif description.kind == "interp":
         formats.unpack_interp_zbd(source, folder / "interp.json", mech3ax_dir=mech3ax_dir)
     elif description.kind == "recon":
-        mission = f"{base}m{BASE_WORLDS[base].mission_number}"
+        mission = BASE_WORLDS[base].recon_name
         catalog = parse_maps_catalog(json.loads((global_reader / "maps.zrd.json")
                                                .read_text(encoding="utf-8")))
         calibration = catalog.get(mission)

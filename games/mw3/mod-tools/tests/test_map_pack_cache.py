@@ -20,7 +20,8 @@ from editor.core.map_catalog import parse_maps_catalog
 def authored_maps():
     entries = []
     for base, definition in map_cache.BASE_WORLDS.items():
-        mission = f"{base}m{definition.mission_number}"
+        # Written out for c4b, so a wrong name in the table can't agree with itself.
+        mission = "c4m4" if base == "c4b" else f"{base}m1"
         entries.append([
             "name", [mission], "bitmap", [f"{base}_recon"],
             "mpp", [-3.5], "offset", [10.0, 0.0, -20.0],
@@ -117,7 +118,7 @@ class MapCaches(unittest.TestCase):
                 calibration = json.loads((prepared[f"{base}_recon"] / "calibration.json")
                                          .read_text())
                 self.assertEqual(calibration, {
-                    "name": f"{base}m{definition.mission_number}",
+                    "name": "c4m4" if base == "c4b" else f"{base}m1",
                     "bitmap": f"{base}_recon", "mpp": -3.5, "offset": [10.0, 0.0, -20.0],
                 })
                 self.assertTrue((prepared[f"{base}_recon"] / "recon.png").is_file())
