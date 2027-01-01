@@ -25,6 +25,7 @@ static class GraphicsSetupUiChecks
         PhotoPageUiChecks.ExecuteUi(app, photoRoot);
         PackLibraryChecks.ExecuteFolderUi(packFolderRoot);
         ExecuteModsLayout(Path.Combine(packFolderRoot, "layout"), null);
+        ExecuteSettingsTabs(Path.Combine(packFolderRoot, "tabs"), null);
         MoviePlayerChecks.ExecuteUi();
     });
 
@@ -92,6 +93,201 @@ static class GraphicsSetupUiChecks
         }
         finally { window.Close(); }
         Console.WriteLine("Mods WPF layout passed at default and minimum window sizes.");
+    }
+
+    /// <summary>Opens every Settings tab, checks what it shows and saves a picture of each.</summary>
+    public static void RunSettingsTabs(string captureFolder) => RunWithWpfApp(app =>
+    {
+        var root = Directory.CreateTempSubdirectory("SettingsTabs-");
+        try { ExecuteSettingsTabs(root.FullName, Path.GetFullPath(captureFolder)); }
+        finally { root.Delete(recursive: true); }
+    });
+
+    /// <summary>Checks every Settings tab; saves pictures only when given a folder for them.</summary>
+    private static void ExecuteSettingsTabs(string root, string captureFolder)
+    {
+        if (captureFolder != null) Directory.CreateDirectory(captureFolder);
+        void SavePicture(Window shown, string fileName)
+        {
+            if (captureFolder != null) Capture(shown, Path.Combine(captureFolder, fileName));
+        }
+        // app.Run normally does this. Opening the Benchmark tab reads its results in the
+        // background and must come back to this thread.
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+        void LetWindowSettle() => Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+        var window = new MainWindow(root)
+        {
+            ShowActivated = false, ShowInTaskbar = false,
+            WindowStartupLocation = WindowStartupLocation.Manual, Left = -10000
+        };
+        // Exercise the real visual tree without startup discovery, networking or setup dialogs.
+        var startup = typeof(MainWindow).GetMethod("MainWindow_Loaded",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        window.Loaded -= (RoutedEventHandler)startup.CreateDelegate(typeof(RoutedEventHandler), window);
+        RadioButton Tab(string name) => (RadioButton)window.FindName(name);
+        var nativeTabs = new[] { "Display", "Effects", "Gameplay", "Accessibility" };
+        var tabs = new Dictionary<string, string[]>
+        {
+            ["Display"] = ["ComboWindowMode", "ComboResolution", "ChkVsync", "ChkPerformanceMonitor"],
+            ["Graphics"] = ["ComboAA", "ComboAF", "ComboDrawDist", "ChkDynamicLighting", "ChkShadows",
+                "ComboPomQuality", "ComboMechNormalMaps", "ChkLoadCache", "ChkRenderThread"],
+            ["Effects"] = ["ChkEnhancedExplosions", "ChkMissileExhaust", "ChkWorldRain", "ChkCanopyDrops",
+                "ChkWaterDetail", "ChkCloudDetail"],
+            ["Gameplay"] = ["ChkHeadlights", "ChkUpscaledCutscenes", "ChkCdAudio"],
+            ["Accessibility"] = ["ComboNightVisibility", "ChkDaytimeLighting"],
+            ["System"] = ["TxtGamePath", "BtnImportMedia", "ChkAutomaticUpdateChecks", "BtnAddToSteam"],
+            ["Support"] = ["Open Logs", "Export Report...", "Save Backups...", "ChkAutomaticCrashReports",
+                "BtnAiArena"],
+            ["Benchmark"] = ["RadioBenchmarkCurrent", "RadioBenchmarkStock", "BtnRunBenchmark"]
+        };
+        // These two appear only while a benchmark runs or once it has results.
+        string[] shownLater = ["BtnCancelBenchmark", "BtnBenchmarkHistory"];
+        // Startup, which this check skips, normally fills in the saved choices and then
+        // starts accepting changes.
+        typeof(MainWindow).GetMethod("LoadSettingsIntoUi",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(window, null);
+        typeof(MainWindow).GetField("_isInitializing",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(window, false);
+        try
+        {
+            window.Show();
+            Tab("TabSettings").IsChecked = true;
+            var scroll = (ScrollViewer)window.FindName("SettingsScroll");
+            var originalPanel = (Panel)window.FindName("PanelD7vkGraphics");
+            var originalControls = LogicalChildren<Control>(originalPanel).ToHashSet();
+            var settings = LogicalChildren<Control>(scroll)
+                .Where(control => control is CheckBox or ComboBox or RadioButton or Button or TextBox)
+                .Where(control => !originalControls.Contains(control) && !shownLater.Contains(control.Name))
+                // First-run setup's tabs, which this page replaces with its own.
+                .Where(control => !(control is RadioButton && control.Name.StartsWith("Tab", StringComparison.Ordinal)))
+                .ToList();
+            var timesShown = settings.ToDictionary(control => control, _ => 0);
+
+            foreach (var (tabName, expected) in tabs)
+            {
+                Tab("SettingsTab" + tabName).IsChecked = true;
+                // Resizing before the new tab is laid out would keep the previous tab's height.
+                LetWindowSettle();
+                foreach (var size in new[] { new Size(1080, 1250), new Size(window.MinWidth, window.MinHeight) })
+                {
+                    window.Width = size.Width;
+                    window.Height = size.Height;
+                    LetWindowSettle();
+                    SavePicture(window, $"{tabName.ToLowerInvariant()}-{(int)size.Width}.png");
+                }
+                foreach (var control in settings.Where(control => control.IsVisible)) timesShown[control]++;
+                foreach (var name in expected)
+                    Check(settings.Any(control => IsCalled(control, name) && control.IsVisible),
+                        $"{name} is not shown on the {tabName} tab.");
+                foreach (var control in settings.Where(control => control.IsVisible))
+                    Check(IsInsideParents(control, scroll),
+                        $"{control.Name} is cut off on the {tabName} tab.");
+                Check(scroll.ScrollableWidth == 0 && scroll.ActualHeight > window.MinHeight / 3,
+                    $"The {tabName} tab leaves too little room for its settings at the smallest window size.");
+                Console.WriteLine($"{tabName}: {settings.Count(control => control.IsVisible)} controls, " +
+                    $"{scroll.ExtentHeight / scroll.ViewportHeight:0.0} screens at the smallest window size");
+                if (tabName == "Graphics" || nativeTabs.Contains(tabName))
+                    CheckChoicesAreSaved(window, settings.Where(control => control.IsVisible));
+            }
+            // Tabs must all fit on one row at the smallest window size.
+            var tabRow = (WrapPanel)window.FindName("SettingsTabs");
+            Check(tabRow.ActualHeight < Tab("SettingsTabDisplay").ActualHeight * 1.5,
+                "The Settings tabs wrap onto a second row at the smallest window size.");
+            foreach (var (control, count) in timesShown)
+                Check(count == 1, $"Setting '{control.Name}{(control as ContentControl)?.Content}' is on {count} tabs instead of one.");
+
+            // The original game has only its own graphics settings.
+            Tab("SettingsTabAccessibility").IsChecked = true;
+            Tab("RadioGfxD7vk").IsChecked = true;
+            LetWindowSettle();
+            Check(originalPanel.IsVisible && Tab("SettingsTabGraphics").IsChecked == true &&
+                nativeTabs.All(name => !Tab("SettingsTab" + name).IsVisible) &&
+                !((FrameworkElement)window.FindName("PanelRemasterGraphics")).IsVisible,
+                "Choosing the original game did not lead to its own graphics settings.");
+            SavePicture(window, "original-game.png");
+            foreach (var name in new[] { "ComboD7vkResolution", "ComboD7vkAA", "ComboD7vkAF", "ChkD7vkAiTextures" })
+                Check(((UIElement)window.FindName(name)).IsVisible, $"{name} is not shown for the original game.");
+            Tab("SettingsTabSupport").IsChecked = true;
+            Check(((UIElement)window.FindName("BtnAiArena")).IsVisible,
+                "AI Arena cannot be opened while the original game is selected.");
+            Tab("SettingsTabSystem").IsChecked = true;
+            Check(!originalPanel.IsVisible, "The original game's graphics settings also showed on the System tab.");
+            Tab("SettingsTabGraphics").IsChecked = true;
+            Tab("RadioGfxRemaster").IsChecked = true;
+            window.UpdateLayout();
+            Check(!originalPanel.IsVisible && nativeTabs.All(name => Tab("SettingsTab" + name).IsVisible) &&
+                settings.Single(control => control.Name == "ComboAA").IsVisible,
+                "Returning to MW3-RE did not bring its settings tabs back.");
+        }
+        finally { window.Close(); }
+
+        // First-run setup hosts the panel alone, with the panel's own tabs.
+        var panel = new GraphicsPreferencesPanel();
+        var host = new Window
+        {
+            Width = 640, Height = 980, Content = panel, ShowActivated = false, ShowInTaskbar = false, Left = -10000
+        };
+        try
+        {
+            host.Show();
+            foreach (var (tabName, sampleControl) in new[] { ("Accessibility", "ComboNightVisibility"),
+                ("Gameplay", "ChkHeadlights"), ("Effects", "ChkWorldRain"), ("Graphics", "ComboAA"),
+                ("Display", "ComboResolution") })
+            {
+                ((RadioButton)panel.FindName("Tab" + tabName)).IsChecked = true;
+                host.UpdateLayout();
+                Check(((UIElement)panel.FindName(sampleControl)).IsVisible,
+                    $"First-run setup's {tabName} tab does not show {sampleControl}.");
+                Check(new[] { "Display", "Graphics", "Effects", "Gameplay", "Accessibility" }
+                    .Count(name => ((UIElement)panel.FindName("Section" + name)).IsVisible) == 1,
+                    $"First-run setup's {tabName} tab shows more than one group.");
+            }
+        }
+        finally { host.Close(); }
+        Console.WriteLine("Settings tabs passed: every setting is on exactly one tab.");
+    }
+
+    /// <summary>Matches a control by its name or, for a button without one, by its text.</summary>
+    private static bool IsCalled(Control control, string name) =>
+        control.Name == name || (control as ContentControl)?.Content as string == name;
+
+    /// <summary>Changes each choice in turn, then puts it back. The saved settings must follow.</summary>
+    private static void CheckChoicesAreSaved(MainWindow window, IEnumerable<Control> choices)
+    {
+        var manager = (SettingsManager)typeof(MainWindow).GetField("_settingsMgr",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(window)!;
+        string SavedSettings() => System.Text.Json.JsonSerializer.Serialize(manager.Current);
+        foreach (var control in choices.Where(control => control.IsEnabled).ToList())
+        {
+            var before = SavedSettings();
+            if (control is CheckBox box)
+            {
+                var original = box.IsChecked;
+                box.IsChecked = original != true;
+                Check(SavedSettings() != before, $"Changing {control.Name} did not change the saved settings.");
+                box.IsChecked = original;
+            }
+            else if (control is ComboBox list && list.Items.Count > 1)
+            {
+                var original = list.SelectedIndex;
+                list.SelectedIndex = original == 0 ? 1 : 0;
+                Check(SavedSettings() != before, $"Changing {control.Name} did not change the saved settings.");
+                list.SelectedIndex = original;
+            }
+        }
+    }
+
+    /// <summary>True when no container between the control and <paramref name="page"/> cuts it off.</summary>
+    private static bool IsInsideParents(FrameworkElement control, ScrollViewer page)
+    {
+        for (var parent = VisualTreeHelper.GetParent(control) as FrameworkElement;
+             parent != null && parent is not ScrollContentPresenter && parent != page;
+             parent = VisualTreeHelper.GetParent(parent) as FrameworkElement)
+        {
+            var bounds = control.TransformToAncestor(parent).TransformBounds(new Rect(control.RenderSize));
+            if (bounds.Bottom > parent.ActualHeight + 1 || bounds.Right > parent.ActualWidth + 1) return false;
+        }
+        return true;
     }
 
     internal static void RunWithWpfApp(Action<App> body)
@@ -912,7 +1108,8 @@ static class GraphicsSetupUiChecks
                         if(actual.Read()!=expected)throw new Exception("Display did not reload completed setup choices");
                         timer.Stop();window.Close();return;
                     }
-                    ((RadioButton)window.FindName("TabGraphics")).IsChecked=true;
+                    ((RadioButton)window.FindName("TabSettings")).IsChecked=true;
+                    ((RadioButton)window.FindName("SettingsTabGraphics")).IsChecked=true;
                     var display=(GraphicsPreferencesPanel)window.FindName("DisplayGraphics");
                     var lighting=(CheckBox)display.FindName("ChkDynamicLighting");
                     var shadows=(CheckBox)display.FindName("ChkShadows");

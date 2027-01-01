@@ -438,6 +438,6 @@ begin
   if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtosteam') then
       if not Exec(AddBackslash(ExpandConstant('{app}')) + '{#MyAppExeName}',
         '--add-steam --silent', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-        MsgBox('The Steam shortcut could not be added. Exit Steam completely, then open Core Critical and use Settings & Steam > Add to Steam Library. Your launcher installation is ready.', mbInformation, MB_OK);
+        MsgBox('The Steam shortcut could not be added. Exit Steam completely, then open Core Critical and use Settings > System > Add to Steam Library. Your launcher installation is ready.', mbInformation, MB_OK);
 end;
 #endif

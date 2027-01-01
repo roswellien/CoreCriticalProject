@@ -18,7 +18,7 @@ using znet::kNoPlace;
 
 namespace {
 
-using Fates = std::array<RoundRules::MechFate, 2>;
+using Fates = std::array<RoundRules::MechFate, znet::kDedicatedPlaces>;
 
 const Fates kNobodyDestroyed;
 const Fates kSecondLiesDestroyed = {{{kNoPlace, false}, {0, true}}};
@@ -231,14 +231,92 @@ TEST(round_rules_travel_unchanged_and_checked) {
   board.limit_reached = DedicatedLimit::kKills;
   board.steps_left = 77;
   znet::WireWriter board_writer;
-  write_scoreboard(&board_writer, board);
-  EXPECT(board_writer.b.size() == znet::kDedicatedScoreboardBytes);
+  constexpr znet::DedicatedPlaceMask kBothPlaces = 3;
+  write_scoreboard(&board_writer, board, kBothPlaces);
+  EXPECT(board_writer.b.size() == 2 * znet::kDedicatedScoreBytes + 1 + 4);
   znet::WireReader board_reader(board_writer.b.data(), board_writer.b.size());
   znet::DedicatedScoreboard read_board;
-  EXPECT(read_scoreboard(&board_reader, &read_board));
+  EXPECT(read_scoreboard(&board_reader, &read_board, kBothPlaces));
   EXPECT(read_board.scores[1].kills == 500 && read_board.scores[0].suicides == 1);
   EXPECT(read_board.limit_reached == DedicatedLimit::kKills && read_board.steps_left == 77);
   board_writer.b[2 * znet::kDedicatedScoreBytes] = 3;  // no such limit
   znet::WireReader bad_reader(board_writer.b.data(), board_writer.b.size());
-  EXPECT(!read_scoreboard(&bad_reader, &read_board));
+  EXPECT(!read_scoreboard(&bad_reader, &read_board, kBothPlaces));
+}
+
+TEST(round_rules_find_the_winner_among_many) {
+  znet::DedicatedFinalScores scores;
+  EXPECT(winner_of(scores) == 0);  // nobody is left
+  scores[3] = {7, {2, 0}};
+  EXPECT(winner_of(scores) == 7);
+  scores[9] = {8, {4, 1}};
+  scores[15] = {9, {3, 1}};
+  EXPECT(winner_of(scores) == 8);
+  scores[0] = {5, {3, 0}};  // three points, like the best one
+  EXPECT(winner_of(scores) == 0);
+  scores[1] = {6, {9, 5}};  // one more than both
+  EXPECT(winner_of(scores) == 6);
+  // A tie behind the winner decides nothing, and the table shows nobody below zero.
+  for (znet::DedicatedFinalScore& line : scores) line.score = {0, 0};
+  scores[3].score = {0, 2};
+  EXPECT(winner_of(scores) == 0);
+  // An empty place has no points that could win.
+  scores = {};
+  scores[2] = {0, {50, 0}};
+  scores[4] = {3, {0, 0}};
+  EXPECT(winner_of(scores) == 3);
+}
+
+TEST(round_rules_final_scores_and_pilots_travel_checked) {
+  znet::DedicatedFinalScores scores;
+  scores[2] = {7, {2, 1}};
+  scores[15] = {9, {500, 3}};
+  znet::WireWriter writer;
+  write_final_scores(&writer, scores);
+  znet::DedicatedFinalScores read;
+  znet::WireReader reader(writer.b.data(), writer.b.size());
+  EXPECT(read_final_scores(&reader, &read) && reader.remaining() == 0);
+  EXPECT(read[0].pilot_id == 7 && read[0].score.kills == 2 && read[0].score.suicides == 1);
+  EXPECT(read[1].pilot_id == 9 && read[1].score.kills == 500 && read[2].pilot_id == 0);
+  for (size_t length = 0; length < writer.b.size(); ++length) {
+    znet::WireReader too_short(writer.b.data(), length);
+    EXPECT(!read_final_scores(&too_short, &read));
+  }
+  writer.b[0] = znet::kDedicatedPlaces + 1;
+  writer.b.resize(1000, 1);
+  znet::WireReader too_many(writer.b.data(), writer.b.size());
+  EXPECT(!read_final_scores(&too_many, &read));
+
+  znet::DedicatedPilotIds ids = {};
+  ids[1] = 11;
+  ids[15] = 12;
+  znet::WireWriter ids_writer;
+  write_pilot_ids(&ids_writer, ids);
+  znet::DedicatedPilotIds read_ids;
+  znet::WireReader ids_reader(ids_writer.b.data(), ids_writer.b.size());
+  EXPECT(read_pilot_ids(&ids_reader, &read_ids) && read_ids == ids);
+  const auto is_refused = [&](const std::vector<uint8_t>& bytes) {
+    znet::WireReader bad(bytes.data(), bytes.size());
+    return !read_pilot_ids(&bad, &read_ids);
+  };
+  EXPECT(is_refused({3, 0, 1, 0, 0, 0}));              // one is missing
+  EXPECT(is_refused({3, 0, 1, 0, 0, 0, 1, 0, 0, 0}));  // one is there twice
+  EXPECT(is_refused({1, 0, 0, 0, 0, 0}));              // nobody in a place that has somebody
+  EXPECT(is_refused({1}) && is_refused({}));
+}
+
+// With three mechs, all destroyed in the same step, each kill is its destroyer's.
+TEST(round_rules_count_kills_among_three) {
+  RoundRules rules(without_limits());
+  Fates fates;
+  fates[0] = {1, false};
+  fates[1] = {2, false};
+  fates[2] = {0, false};
+  rules.finish_step(fates);
+  for (size_t place = 0; place < 3; ++place) {
+    EXPECT(rules.board().scores[place].kills == 1 && rules.board().scores[place].suicides == 0);
+  }
+  for (size_t place = 3; place < znet::kDedicatedPlaces; ++place) {
+    EXPECT(rules.board().scores[place].kills == 0);
+  }
 }

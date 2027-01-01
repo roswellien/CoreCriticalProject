@@ -417,6 +417,25 @@ sdl_surface(SDL_Window *window,
 
 constexpr unsigned no_binding = std::numeric_limits<unsigned>::max();
 
+// What the material catalogs answered for one texture (#1326). Every world surface asks
+// each frame, and the answer only changes with the facts listed first or with the catalogs
+// themselves, so it is kept with the texture until then (see remembered_surface and
+// forget_surface_answers).
+struct SurfaceAnswers {
+  std::uint64_t texture_version{};
+  std::uint64_t group_epoch{};
+  mw34::materials::SurfaceKey key{};
+
+  bool normal_known{};
+  int normal_index{-1};
+
+  // The relief of a region's material catalog also depends on the region and the world.
+  bool height_known{};
+  std::uint64_t region_generation{};
+  std::uint64_t world_epoch{};
+  std::shared_ptr<const mw34::materials::HeightBinding> height;
+};
+
 struct Texture {
   unsigned width{}, height{};
   std::uint64_t version{};
@@ -443,6 +462,7 @@ struct Texture {
   mw34::materials::SurfaceKey surface_key{};
   std::optional<mw34::materials::SurfaceKey> fixture_visual_key;
   std::uint64_t group_load_epoch{0};
+  SurfaceAnswers surface_answers;
   // What the texture holds; set when the slot is allocated and sent with every
   // upload, so the renderer can count memory by it and pick a storage format (#518).
   vk::TextureSource source{vk::TextureSource::guest};
@@ -1597,7 +1617,8 @@ public:
     log_blast_state_if_changed();
   }
   void sync_freed_texture_receipts() {
-    if (!renderer_)
+    // Every texture bind asks, so the usual "nothing was freed" must cost one read.
+    if (!renderer_ || !renderer_->freed_textures_waiting())
       return;
     bool blast_receipt_lost = false;
     for (const auto freed_key : renderer_->take_freed_texture_keys()) {
@@ -1739,7 +1760,14 @@ public:
     }
     const auto cell = std::make_tuple(zcls::world_source_epoch(), std::uint32_t(world), x, z);
     const bool changed = streamed_height_cell_ != cell;
-    if (!changed && (streamed_height_deferred_.empty() || budget->used() >= streamed_height_sample_))
+    // The mission's first cell is read here, before play, so the opening view has its
+    // relief. Later cells are read by the cache's loader thread: until one arrives, its
+    // ground is drawn without relief, as when memory is short.
+    const bool first_cell = !streamed_height_cell_;
+    const std::size_t arrived = streamed_height_cache_->collect();
+    const bool room_for_deferred =
+        !streamed_height_deferred_.empty() && budget->used() < streamed_height_sample_;
+    if (!changed && !arrived && !room_for_deferred)
       return;
     if (changed) {
       std::vector<std::size_t> desired;
@@ -1761,18 +1789,28 @@ public:
     }
     std::size_t admitted = 0;
     std::vector<std::size_t> deferred;
+    using Request = mw34::materials::StreamedHeightCache::Request;
     for (auto id : streamed_height_deferred_) {
-      if (streamed_height_cache_->acquire(id))
+      if (first_cell) {
+        if (streamed_height_cache_->acquire(id))
+          ++admitted;
+        else
+          deferred.push_back(id);
+        continue;
+      }
+      const Request request = streamed_height_cache_->request(id);
+      if (request == Request::ready)
         ++admitted;
-      else
+      else if (request == Request::no_room)
         deferred.push_back(id);
     }
     streamed_height_deferred_.swap(deferred);
     streamed_height_sample_ = budget->used();
     MW3_LOG(I,
-                 "[C1_HEIGHT_STREAM] world=%d cell=%d,%d available=%zu deferred=%zu "
+                 "[C1_HEIGHT_STREAM] world=%d cell=%d,%d available=%zu loading=%zu deferred=%zu "
                  "decoded_bytes=%llu peak_decoded_bytes=%llu\n",
-                 world, x, z, admitted, streamed_height_deferred_.size(),
+                 world, x, z, admitted + arrived, streamed_height_cache_->loading(),
+                 streamed_height_deferred_.size(),
                  static_cast<unsigned long long>(streamed_height_sample_),
                  static_cast<unsigned long long>(budget->peak()));
   }
@@ -2499,6 +2537,7 @@ public:
     surface_normal_textures_.clear();
     retired_page_loads_ += surface_normals_.cache.page_loads;  // the health line's session total
     surface_normals_ = SurfaceNormalState{};
+    forget_surface_answers();
     deferred_material_binding_.reset();
     native_context_ = {};
     logged_first_normal_trace_ = false;
@@ -3057,6 +3096,7 @@ public:
       if (lighting_.normals)
         surface_normals_.preload_pending = true;
       preload_mission_normal_textures();
+      warm_scene_pipelines();
       log_mission_texture_memory();
       first_world_preload_pending_ = false;
     }
@@ -5400,6 +5440,23 @@ private:
   // Outside a loading session the call is a no-op.
   static void preload_checkpoint() noexcept { ::platform::loading::checkpoint(); }
 
+  // Has the driver compile the scene's shaders while the mission loads, not when an
+  // effect is first seen in play. Pipelines already built cost nothing here.
+  void warm_scene_pipelines() {
+    if (!renderer_ || producer_failed_)
+      return;
+    VisualFloatScope float_scope;
+    if (worker_)
+      worker_->drain();
+    renderer_->begin_preload();
+    struct PreloadGuard {
+      vk::Renderer &renderer;
+      ~PreloadGuard() { renderer.end_preload(); }
+    } preload_guard{*renderer_};
+    for (std::size_t index = 0; renderer_->warm_scene_pipeline(index); ++index)
+      preload_checkpoint();
+  }
+
   void preload_texture_handle(int32_t handle, PreloadTextureStage stage,
                               std::vector<PendingTextureReceipt> &pending) {
     preload_checkpoint();
@@ -5904,6 +5961,7 @@ private:
   ::platform::MissionIdentity current_mission_identity_{};
   std::string current_mission_id_;
   std::string mission_region_, region_mission_id_; // See mission_region().
+  std::uint64_t mission_region_generation_{};      // Counts changes of mission_region().
   bool mission_world_loaded_{};
   mw34::campaign::ResolvedMissionLighting current_mission_lighting_{};
   mw34::flare::LampSlots flare_slots_;
@@ -6596,12 +6654,14 @@ struct RigidCaptureTestAccess {
         const int idx = int(r.surface_normals_.cache.textures.size());
         r.surface_normals_.cache.textures.push_back(std::move(record));
         r.surface_normals_.cache.register_authored(key, idx);
+        r.forget_surface_answers();
     }
     static void seed_authored_no_normal(VulkanFrameRenderer &renderer,
                                         const mw34::materials::SurfaceKey &key) {
         auto &r = impl(renderer);
         r.surface_normals_.loaded = true;
         r.surface_normals_.cache.register_authored(key, -1);
+        r.forget_surface_answers();
     }
     static void mutate_normal_record(VulkanFrameRenderer &renderer, int index,
                                      std::uint32_t width, std::uint32_t height,

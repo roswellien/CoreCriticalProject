@@ -666,8 +666,13 @@ capture_fixture_polygon(int texture) {
 std::shared_ptr<const mw34::native_fixtures::Observation> capture_fixture_range(
     const cc::geometry::Resource &resource, const ::platform::ModelDrawContext &context,
     const cc::geometry::Range &range, int texture) {
+  const bool tracing = fixture_trace_run().open();
+  const bool may_be_fixture = fixture_producer_enabled() && local_active_ &&
+      mw34::native_fixtures::match(fixture_visual_key(texture));
+  if (!tracing && !may_be_fixture)
+    return {}; // Nearly every surface of the world.
   VisualFloatScope guard;
-  if(fixture_trace_run().open()) {
+  if (tracing) {
     const auto* node=static_cast<const zcls::Node*>(context.node);
     const auto* model=node ? node->model:nullptr;
     const auto* material=model && model->polygons && range.polygon<model->count(0x10) && model->count(0x10)<=4096
@@ -675,8 +680,7 @@ std::shared_ptr<const mw34::native_fixtures::Observation> capture_fixture_range(
     fixture_trace_native("native-direct",{model,material,material ? material->texture:nullptr,range.polygon},
         texture,&context,model && model->render_geometry.get()==&resource);
   }
-  if (!fixture_producer_enabled() || !local_active_ ||
-      !mw34::native_fixtures::match(fixture_visual_key(texture)))
+  if (!may_be_fixture)
     return {};
   struct Restore {
     NativeBindingContext &destination;
@@ -1131,8 +1135,10 @@ mw34::headlights::LensPayload deferred_headlight_lens_payload(int texture) {
 void apply_headlight_lens_payload(vk::Draw &draw,
                                   const mw34::headlights::LensPayload &payload,
                                   bool prepared = false) {
+  if (payload.empty())
+    return;
   VisualFloatScope guard;
-  if (payload.empty() || !headlight_lens_producer_enabled() || !local_active_ ||
+  if (!headlight_lens_producer_enabled() || !local_active_ ||
       !draw.count || scene_.hud || scene_.frontend_canvas || draw.depth_only ||
       draw.native_sky || (draw.prepared_model && !prepared) || draw.geometry_debug_normals ||
       geometry_debug_ || lab_preview_lighting_)

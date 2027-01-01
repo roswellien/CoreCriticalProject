@@ -30,7 +30,7 @@
 namespace mech3 {
 
 namespace {
-// The free-for-all's side of this pilot; the other one's is in dedicated_opponent.cpp.
+// The free-for-all's side of this pilot; that of the others is in dedicated_opponent.cpp.
 constexpr uint32_t kOwnTeam = 1;
 constexpr int kDead = 10;  // Mech::anim_state
 constexpr float kStepsPerSecond = static_cast<float>(znet::kDedicatedStepsPerSecond);
@@ -66,7 +66,8 @@ struct Drive {
   bool has_respawn = false;  // the round's rule
   bool is_watching = false;  // from outside, after the own mech's end without a new one
   uint8_t own_respawns = 0;  // DedicatedMechState::respawns of the mech shown here
-  DedicatedOpponent opponent;
+  // By their places. This pilot's own place stays empty here.
+  std::array<DedicatedOpponent, znet::kDedicatedPlaces> opponents;
   bool has_told_replacement = false;
   int steps_since_report = 0;
 };
@@ -82,12 +83,16 @@ const znet::DedicatedMechState* own_state() {
   return nullptr;
 }
 
-const znet::DedicatedMechState* other_state() {
-  if (own_state() == nullptr) return nullptr;
-  for (const znet::DedicatedMechState& state : g_drive.world_state.mechs) {
-    if (state.pilot_id != znet::local_id()) return &state;
-  }
-  return nullptr;
+// Null if the place is empty, or its mech could not be made.
+Mech* mech_of_place(uint8_t place) {
+  if (place >= znet::kDedicatedPlaces) return nullptr;
+  const bool is_own = g_drive.world_state.mechs[place].pilot_id == znet::local_id();
+  if (is_own) return launched_mech();
+  return g_drive.opponents[place].mech();
+}
+
+uint32_t pilot_of_place(uint8_t place) {
+  return place < znet::kDedicatedPlaces ? g_drive.world_state.mechs[place].pilot_id : 0;
 }
 
 MechPose pose_of(Mech& mech) {
@@ -138,13 +143,15 @@ int left_of(const Mech& mech) {
   return sum;
 }
 
-// Both pilots' clients must say the same of each mech.
+// All pilots' clients must say the same of each mech.
 void report_damage() {
-  const Mech* own = launched_mech();
-  const Mech* other = g_drive.opponent.mech();
-  if (own == nullptr || other == nullptr) return;
-  std::printf("mw3: dedicated round: left of this mech %d, of the other one %d\n", left_of(*own),
-              left_of(*other));
+  std::printf("mw3: dedicated round: left of the mechs");
+  for (size_t place = 0; place < znet::kDedicatedPlaces; ++place) {
+    const Mech* mech = mech_of_place(static_cast<uint8_t>(place));
+    if (mech == nullptr) continue;
+    std::printf(" %u:%d", g_drive.world_state.mechs[place].pilot_id, left_of(*mech));
+  }
+  std::printf("\n");
   std::fflush(stdout);
 }
 
@@ -263,11 +270,6 @@ void show_kill(uint32_t victim, uint32_t killer) {
   net_kill_in(reinterpret_cast<const uint8_t*>(&message), sizeof message);
 }
 
-uint32_t destroyer_of(const znet::DedicatedMechState& state) {
-  const bool has_one = state.destroyed_by < znet::kDedicatedPlaces;
-  return has_one ? g_drive.world_state.mechs[state.destroyed_by].pilot_id : 0;
-}
-
 void follow_falls(Mech& mech, const znet::DedicatedMechState& server) {
   const bool is_down_here = is_on_the_ground(mech) || !mech.actions.empty();
   const DedicatedFall fall = dedicated_fall_of(server);
@@ -328,10 +330,12 @@ void begin_new_life(Mech& mech, const znet::DedicatedMechState& server) {
 void take_own_state(Mech& mech, const znet::DedicatedMechState& server) {
   if (server.respawns != g_drive.own_respawns) begin_new_life(mech, server);
   const bool is_first = !g_drive.has_condition;
-  Mech* killer = destroyer_of(server) == znet::local_id() ? &mech : g_drive.opponent.mech();
+  Mech* killer = mech_of_place(server.destroyed_by);
   const bool is_kill = server.destroyed_by != znet::kByServer;
-  if (take_dedicated_damage(mech, server, killer) && !is_first && is_kill) {
-    show_kill(server.pilot_id, destroyer_of(server));
+  const bool is_destroyed =
+      take_dedicated_damage(mech, server, killer != nullptr ? killer : &mech);
+  if (is_destroyed && !is_first && is_kill) {
+    show_kill(server.pilot_id, pilot_of_place(server.destroyed_by));
   }
   g_drive.correction.compare(server.controls_step, pose_of(server));
   g_drive.has_condition = true;
@@ -346,20 +350,32 @@ void take_own_state(Mech& mech, const znet::DedicatedMechState& server) {
   follow_falls(mech, server);
 }
 
-void show_opponent(Mech& own_mech) {
+void show_opponents() {
   const znet::DedicatedMechState* own = own_state();
-  const znet::DedicatedMechState* state = other_state();
-  if (own == nullptr || state == nullptr) return;
+  if (own == nullptr) return;
   // The shot of the newest step meets the mech as it will be when the server has
   // done that step.
   const bool is_known = own->controls_step != 0 && own->controls_step < g_drive.step;
   const uint32_t steps_ahead = is_known ? g_drive.step - own->controls_step : 0;
-  const bool is_destroyed =
-      g_drive.opponent.show(*state, g_drive.world_state.step,
-                            static_cast<float>(steps_ahead) / kStepsPerSecond, &own_mech,
-                            destroyer_of(*state) == own->pilot_id ? &own_mech : nullptr);
-  const bool is_kill = is_destroyed && state->destroyed_by != znet::kByServer;
-  if (is_kill) show_kill(state->pilot_id, destroyer_of(*state));
+  const float seconds_ahead = static_cast<float>(steps_ahead) / kStepsPerSecond;
+  // First those that are gone, so that nobody below still means one of them.
+  for (size_t place = 0; place < znet::kDedicatedPlaces; ++place) {
+    const uint32_t pilot_id = g_drive.world_state.mechs[place].pilot_id;
+    DedicatedOpponent& opponent = g_drive.opponents[place];
+    const bool is_opponent = pilot_id != 0 && pilot_id != own->pilot_id;
+    opponent.set_pilot(is_opponent ? pilot_id : 0);
+    if (!is_opponent) opponent.remove();
+  }
+  for (size_t place = 0; place < znet::kDedicatedPlaces; ++place) {
+    const znet::DedicatedMechState& state = g_drive.world_state.mechs[place];
+    DedicatedOpponent& opponent = g_drive.opponents[place];
+    if (opponent.pilot_id() == 0) continue;
+    const bool is_destroyed =
+        opponent.show(state, g_drive.world_state.step, seconds_ahead,
+                      pilot_of_place(state.lock_place), mech_of_place(state.destroyed_by));
+    const bool is_kill = is_destroyed && state.destroyed_by != znet::kByServer;
+    if (is_kill) show_kill(state.pilot_id, pilot_of_place(state.destroyed_by));
+  }
 }
 
 bool is_same_crater(const znet::DedicatedCrater& a, const znet::DedicatedCrater& b) {
@@ -485,7 +501,7 @@ void dedicated_drive_receive() {
   if (!g_drive.has_new_world_state || mech == nullptr) return;
   g_drive.has_new_world_state = false;
   if (const znet::DedicatedMechState* own = own_state()) take_own_state(*mech, *own);
-  show_opponent(*mech);
+  show_opponents();
   show_dedicated_score(g_drive.world_state);
   tell_replacement();
 }
@@ -518,8 +534,9 @@ void dedicated_drive_begin() {
   g_drive.has_respawn = znet::dedicated_round_status().load.rules.has_respawn;
   zdec::craters().veto = may_make_crater;
   dead_calls().respawn = wait_for_server;
+  world().is_enemy_shot = is_shot_of_another;
   g_drive.is_running = true;
-  g_drive.has_new_world_state = true;  // the one of the launch has the other mech too
+  g_drive.has_new_world_state = true;  // the one of the launch has the other mechs too
 }
 
 bool dedicated_drive_is_running() { return g_drive.is_running; }
@@ -532,9 +549,10 @@ void dedicated_drive_end() {
     report_damage();
     zdec::craters().veto = nullptr;
     dead_calls().respawn = nullptr;
+    world().is_enemy_shot = nullptr;
   }
   forget_dedicated_score();
-  g_drive.opponent.remove();
+  for (DedicatedOpponent& opponent : g_drive.opponents) opponent.remove();
   g_drive = Drive{};
 }
 
@@ -546,7 +564,11 @@ void dedicated_drive_before_step(MechControls& controls) {
   g_drive.unrounded_twist = controls.twist;
   g_drive.unrounded_pitch = controls.pitch;
   znet::DedicatedControls wanted = read_controls_of(mech);
-  read_dedicated_weapon_controls(mech, g_drive.opponent.mech(), &wanted);
+  DedicatedOpponentMechs opponents = {};
+  for (size_t place = 0; place < opponents.size(); ++place) {
+    opponents[place] = g_drive.opponents[place].mech();
+  }
+  read_dedicated_weapon_controls(mech, opponents, &wanted);
   const auto is_pressed = count_presses();
   wanted.presses = g_drive.presses;
   const uint32_t step = znet::send_dedicated_controls(wanted);

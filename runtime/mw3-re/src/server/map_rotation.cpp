@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <iterator>
 #include <utility>
 
 namespace mw3server {
@@ -36,25 +37,77 @@ const mech3::DedicatedMap* take_one(Maps* left, const mech3::DedicatedMap* previ
 
 }  // namespace
 
+std::string crowded_maps_warning(const RotationSettings& settings, size_t max_players) {
+  std::string names;
+  std::set<const mech3::DedicatedMap*> named;
+  for (const mech3::DedicatedMap* map : settings.maps) {
+    const int recommended = mech3::map_size_of(map->km2).recommended_players;
+    const bool is_crowded = static_cast<size_t>(recommended) < max_players;
+    if (!is_crowded || !named.insert(map).second) continue;
+    names.append(names.empty() ? "" : ", ").append(map->map.id);
+    names.append(" (").append(std::to_string(recommended)).append(")");
+  }
+  if (names.empty()) return "";
+  return "max_players is " + std::to_string(max_players) +
+         ", but these maps are recommended for fewer: " + names;
+}
+
+std::vector<const mech3::DedicatedMap*> all_dedicated_maps() {
+  Maps maps;
+  for (const mech3::DedicatedMap& map : mech3::kDedicatedMaps) maps.push_back(&map);
+  return maps;
+}
+
 MapRotation::MapRotation(const RotationSettings& settings, uint32_t random_seed)
     : settings_(settings), random_(random_seed) {
   refill();
 }
 
 const mech3::DedicatedMap& MapRotation::next() const {
-  return chosen_ != nullptr ? *chosen_ : *due_.back();
+  return chosen_ != nullptr ? *chosen_ : **next_due();
+}
+
+void MapRotation::fit_to(size_t player_count) {
+  player_count_ = player_count;
+  update_least_recommended();
+}
+
+void MapRotation::update_least_recommended() {
+  int largest = 0;
+  for (const mech3::DedicatedMap* map : settings_.maps) {
+    if (failed_.count(map) > 0) continue;
+    largest = std::max(largest, mech3::map_size_of(map->km2).recommended_players);
+  }
+  least_recommended_ = std::min(largest, static_cast<int>(player_count_));
+  refill_if_none_fits();
+}
+
+bool MapRotation::fits(const mech3::DedicatedMap& map) const {
+  return mech3::map_size_of(map.km2).recommended_players >= least_recommended_;
+}
+
+MapRotation::Maps::const_iterator MapRotation::next_due() const {
+  const auto next = std::find_if(due_.rbegin(), due_.rend(),
+                                 [this](const mech3::DedicatedMap* map) { return fits(*map); });
+  return std::prev(next.base());
+}
+
+void MapRotation::refill_if_none_fits() {
+  const auto fits_players = [this](const mech3::DedicatedMap* map) { return fits(*map); };
+  if (std::none_of(due_.begin(), due_.end(), fits_players)) refill();
 }
 
 void MapRotation::note_played(const mech3::DedicatedMap& map) {
-  forget_failures();
   last_played_ = &map;
-  take_out(map);
+  take_out(map);  // while it is still the next one
+  forget_failures();
 }
 
 void MapRotation::note_failure(const mech3::DedicatedMap& map) {
+  take_out(map);  // while it is still the next one
   failed_.insert(&map);
   ++failures_in_a_row_;
-  take_out(map);
+  update_least_recommended();
 }
 
 bool MapRotation::has_given_up() const {
@@ -67,12 +120,14 @@ bool MapRotation::has_given_up() const {
 void MapRotation::choose_next(const mech3::DedicatedMap& map) {
   forget_failures();
   // One that is due anyway would be played twice.
-  chosen_ = &map == due_.back() ? nullptr : &map;
+  chosen_ = &map == *next_due() ? nullptr : &map;
 }
 
 void MapRotation::forget_failures() {
+  if (failed_.empty()) return;
   failed_.clear();
   failures_in_a_row_ = 0;
+  update_least_recommended();
 }
 
 void MapRotation::take_out(const mech3::DedicatedMap& map) {
@@ -81,11 +136,12 @@ void MapRotation::take_out(const mech3::DedicatedMap& map) {
     return;
   }
   // The operator had chosen it, and then chose another one.
-  if (due_.back() != &map) return;
-  due_.pop_back();
-  if (due_.empty()) refill();
+  const auto taken = next_due();
+  if (*taken != &map) return;
+  due_.erase(taken);
+  refill_if_none_fits();
   // Chosen while the one before it was loading: it would be played twice.
-  if (chosen_ == due_.back()) chosen_ = nullptr;
+  if (chosen_ == *next_due()) chosen_ = nullptr;
 }
 
 void MapRotation::refill() {

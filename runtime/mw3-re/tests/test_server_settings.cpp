@@ -37,7 +37,7 @@ TEST(server_settings_an_empty_file_changes_nothing) {
   std::string error;
   EXPECT(parse_settings("", &settings, &error) && error.empty());
   EXPECT(parse_settings("# only a comment\n", &settings, &error));
-  EXPECT(settings.address == "127.0.0.1" && settings.port == 27930 && settings.max_players == 2);
+  EXPECT(settings.address == "127.0.0.1" && settings.port == 27930 && settings.max_players == 8);
   EXPECT(settings.name == "MW3 Server");
   EXPECT(settings.starts_automatically && settings.start.min_players == 2);
   EXPECT(settings.start.timer == std::chrono::seconds(60));
@@ -48,9 +48,9 @@ TEST(server_settings_an_empty_file_changes_nothing) {
   EXPECT(settings.rules.has_respawn);
   EXPECT(settings.mech_rules == znet::DedicatedMechRules{});
   EXPECT(settings.mech_rules.max_tons == 100 && settings.mech_rules.allows_custom);
-  EXPECT(settings.rotation.maps.size() == 1 && !settings.rotation.is_random);
-  EXPECT(std::string(settings.rotation.maps[0]->map.id) == "c1mp1");
-  EXPECT(!settings.has_address && !settings.has_max_players && !settings.has_round_settings);
+  EXPECT(settings.rotation.maps == mw3server::all_dedicated_maps());
+  EXPECT(settings.rotation.maps.size() == 10 && !settings.rotation.is_random);
+  EXPECT(settings.game_dir.empty() && !settings.has_round_settings);
 }
 
 TEST(server_settings_reads_every_setting) {
@@ -68,6 +68,7 @@ timer_seconds = 90
 ready_seconds = 10
 load_stall_seconds = 45
 load_limit_minutes = 7
+late_join = "next-round"
 
 [rules]
 game_type = "free-for-all"
@@ -83,13 +84,14 @@ stock_variants = ["Mad Cat: Primary", "thor: alternate b", "Madcat:Primary"]
 [maps]
 rotation = ["c3mp4", "c1mp1", "c3mp4"]
 order = "random"
+fit_players = true
 )";
   ServerSettings settings;
   std::string error;
   EXPECT(parse_settings(text, &settings, &error));
   EXPECT(settings.address == "192.168.1.20" && settings.port == 28000);
   EXPECT(settings.name == "Friday Night" && settings.max_players == 8);
-  EXPECT(settings.has_address && settings.has_max_players && settings.has_round_settings);
+  EXPECT(settings.address != "" && settings.has_round_settings);
   EXPECT(!settings.starts_automatically && settings.start.min_players == 4);
   EXPECT(settings.start.timer == std::chrono::seconds(90));
   EXPECT(settings.start.ready_timer == std::chrono::seconds(10));
@@ -104,6 +106,9 @@ order = "random"
                                                         mech3::find_dedicated_map("c1mp1"),
                                                         mech3::find_dedicated_map("c3mp4")};
   EXPECT(settings.rotation.maps == maps && settings.rotation.is_random);
+  EXPECT(!settings.has_late_join && settings.fits_maps_to_players);
+  const ServerSettings defaults;
+  EXPECT(defaults.has_late_join && !defaults.fits_maps_to_players);
 }
 
 TEST(server_settings_wrong_values_are_errors_with_their_line) {
@@ -125,6 +130,9 @@ TEST(server_settings_wrong_values_are_errors_with_their_line) {
       "[mechs]\nstock_variants = []",          "[mechs]\nstock_variants = \"none\"",
       "[maps]\nrotation = []",                "[maps]\nrotation = \"c1mp1\"",
       "[maps]\norder = \"shuffled\"",
+      "[start]\nlate_join = true",
+      "[start]\nlate_join = \"later\"",
+      "[maps]\nfit_players = \"yes\"",
   };
   for (const std::string& text : wrong_lines) {
     const size_t key_begin = text.find('\n') + 1;

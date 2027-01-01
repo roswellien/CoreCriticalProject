@@ -4,8 +4,8 @@
 // Ours (#1151): the mechs of a client in a dedicated server's round. The pilot's
 // own mech runs in this game at once, on the same controls that are sent to the
 // server, and is kept where the server has it (pose_correction.h). Its shots leave
-// at once too, but what any shot does to either mech is only the server's to say.
-// The other pilot's mech is dedicated_opponent.h's.
+// at once too, but what any shot does to any mech is only the server's to say.
+// The other pilots' mechs are dedicated_opponent.h's.
 // None of the original player-to-player messages are used.
 //
 // No mech.h here: the briefing and the app's states include this too, and their
@@ -26,7 +26,7 @@ void dedicated_drive_begin();
 bool dedicated_drive_is_running();
 // The server isn't heard from: the pilot's mech stands with its controls at rest.
 bool dedicated_drive_is_resting();
-// The round's mechs are over: the other pilot's is deleted. Must come before the
+// The round's mechs are over: those of the other pilots are deleted. Must come before the
 // mission is unloaded. Does nothing when there is no round.
 void dedicated_drive_end();
 

@@ -3298,9 +3298,7 @@ int play_session(const Args& a, sdlfe::SdlWindow& window, platform::VideoForWind
     o.port = static_cast<uint16_t>(a.net_port >= 0 ? a.net_port : sdlfe::kDefaultPort);
     o.discovery_port = a.net_discovery;
     o.dedicated_client = true;
-#ifdef MW3_DEDICATED_WORLD_DEV
     o.dedicated_rounds = true;
-#endif
     menu_net = std::make_unique<sdlfe::EnetTransport>(o);
     if (!menu_net->ok()) {
       o.port = 0;

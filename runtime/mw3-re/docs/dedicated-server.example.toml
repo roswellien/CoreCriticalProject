@@ -4,14 +4,16 @@
 #   mw3server --config FILE [options]  options on the command line take precedence
 #
 # Anything unknown or out of range stops the start, with the line and the reason.
-# Rounds are still in development: [start], [rules], [mechs] and [maps] need a build with
-# MW3_DEDICATED_WORLD_DEV and the option --world-check.
+# How to set up a server: dedicated-server.md.
 
 [server]
-address = "127.0.0.1"       # an IPv4 address of this computer; rounds only on this one yet
+address = "127.0.0.1"       # the IPv4 address of this computer that players reach
 port = 27930                # UDP
 name = "MW3 Server"
-max_players = 2             # 2 to 8; rounds only with 2 yet
+max_players = 8             # 2 to 8
+# The folder of the original game's files, which the server needs for rounds. It has the
+# folder zbd in it.
+game_dir = "/path/to/MechWarrior 3"
 
 [start]
 automatic = true            # false: only the operator's command "load" starts a round
@@ -20,6 +22,10 @@ timer_seconds = 60          # 5 to 3600
 ready_seconds = 5           # 1 to 60; what is left at most once everyone is ready
 load_stall_seconds = 30     # 10 to 600; does not wait for a game that is silent about its load for this long
 load_limit_minutes = 5      # 1 to 60; does not wait for any load for longer than this
+# Who joins while a round runs: "immediate" gives them a mech. "next-round" lets them wait
+# in the lobby until it is over. They always wait if respawn is off and the round has begun.
+# A player who only lost the connection can always come back.
+late_join = "immediate"
 
 [rules]
 game_type = "free-for-all"
@@ -40,11 +46,13 @@ custom_variants = true      # whether pilots may bring variants of their own
 stock_variants = "all"
 
 [maps]
-# "all", or a list like ["c1mp1", "c3mp3"]. A map that is in it twice is played twice as often.
+# "all", which needs the files of all ten, or a list like ["c1mp1", "c3mp3"]. A map that is
+# in the list twice is played twice as often.
 # With the recommended number of players:
 #   Medium (8):  c1mp1 Beachhead, c1mp2 River Valley, c2mp1 Lake Bed, c2mp2 The Villa,
 #                c3mp2 Pyramids, c3mp3 Durgan City
 #   Large (16):  c3mp1 Dropship, c3mp4 Spaceport, c4mp1 Train Station
 #   XL (24):     c4mp2 The Gorge
-rotation = ["c1mp1"]
+rotation = "all"
 order = "sequential"        # or "random": every entry once before any comes again
+fit_players = false         # true: leaves out maps recommended for fewer players than are there
