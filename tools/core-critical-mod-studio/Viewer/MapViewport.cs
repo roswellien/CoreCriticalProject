@@ -115,13 +115,16 @@ public sealed class MapViewport : ContentControl, IDisposable
         }
     }
 
+    /// <summary>Makes the renderer. A check replaces it to draw without a graphics card.</summary>
+    internal static Func<DefaultEffectsManager> CreateEffects { get; set; } = () => new();
+
     public void Start()
     {
         if (disposed || renderingFailed || viewport is not null) return;
         try
         {
             // Assign each owned object before configuring it, so a failure can release it.
-            effects = new DefaultEffectsManager();
+            effects = CreateEffects();
             viewport = new Viewport3DX();
             viewport.RenderExceptionOccurred += (_, e) =>
             {
@@ -510,7 +513,7 @@ public sealed class MapViewport : ContentControl, IDisposable
         return groundMaterials[file] = new PhongMaterial
         {
             DiffuseColor = new Color4(1, 1, 1, 1), SpecularColor = new Color4(0, 0, 0, 1),
-            DiffuseMap = new TextureModel(new MemoryStream(File.ReadAllBytes(file)), true)
+            DiffuseMap = ImageTexture.Create(File.ReadAllBytes(file))
         };
     }
 
@@ -578,8 +581,7 @@ public sealed class MapViewport : ContentControl, IDisposable
             Material = new DiffuseMaterial
             {
                 DiffuseColor = new Color4(1, 1, 1, 0.88f), EnableUnLit = true,
-                DiffuseMap = new TextureModel(
-                    new MemoryStream(File.ReadAllBytes(recon.ImageFile)), true)
+                DiffuseMap = ImageTexture.Create(File.ReadAllBytes(recon.ImageFile))
             },
             IsTransparent = true, CullMode = SharpDX.Direct3D11.CullMode.None
         });
