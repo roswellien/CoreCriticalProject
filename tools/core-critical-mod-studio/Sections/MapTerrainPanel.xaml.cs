@@ -4,6 +4,7 @@ using System.Numerics;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Threading;
 using CoreCriticalModStudio.Core;
 
@@ -57,7 +58,11 @@ public partial class MapTerrainPanel : UserControl
         {
             Interval = TimeSpan.FromMilliseconds(16)
         };
-        paintTimer.Tick += (_, _) => Paint();
+        paintTimer.Tick += (_, _) =>
+        {
+            if (IsButtonHeld()) Paint();
+            else Release();
+        };
         AskToReset = ShowResetQuestion;
         ShowSettings(new BrushSettings(BrushMode.Raise, 60, 15));
         Show(null);
@@ -83,6 +88,8 @@ public partial class MapTerrainPanel : UserControl
 
     // Checks replace these, which otherwise need a person, and Python with the game's files.
     internal Func<bool> AskToReset { get; set; }
+    internal Func<bool> IsButtonHeld { get; set; } =
+        () => Mouse.LeftButton == MouseButtonState.Pressed;
 
     /// <summary>Runs the builder on a project document. Null when it can't be run.</summary>
     internal Func<JsonObject, CancellationToken, Task<(MapTerrainCheck Check, MapTerrain Ground)>>?

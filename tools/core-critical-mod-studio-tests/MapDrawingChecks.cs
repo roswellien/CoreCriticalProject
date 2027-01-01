@@ -47,6 +47,8 @@ internal static class MapDrawingChecks
                 MapProject.NewDocument("slope", "Slope", "c1")));
             section.LoadBaseInView();
             int before = await GroundPixelsAsync(view);
+            // No real button is down, and the panel would end the stroke.
+            section.TerrainPanel.IsButtonHeld = () => true;
             section.TerrainPanel.Press(new Vector3(90, 45, 10));
             section.TerrainPanel.Paint(0.1);
             int during = await GroundPixelsAsync(view);
