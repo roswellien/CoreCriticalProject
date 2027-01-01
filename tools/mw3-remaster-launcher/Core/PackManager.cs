@@ -132,7 +132,31 @@ namespace MW3RemasterLauncher.Core
         public void SetEntryTick(PackManifest pack, PackCampaignEntry entry, bool ticked)
         {
             RequireLibrary();
-            EntryTicks.SetTick(pack, entry, ticked);
+            EntryTicks.RequireGameClosed();
+            using (var gate = GameUpdateGate.Acquire(_dataRoot))
+            using (var storageLock = PackStorage.Lock(_modsRoot))
+            {
+                // Unticking remains possible when a previously discovered development
+                // pack has lost its receipt. Enabling must admit the current on-disk bytes.
+                if (ticked)
+                {
+                    var knownDevelopment = pack.IsLocalStudioDevelopment
+                        || PackCheck.IsReservedEngineVersion(pack.MinEngineVersion);
+                    try
+                    {
+                        LocalStudioDevelopment.ReadAdmittedManifest(_modsRoot, pack.DirectoryPath,
+                            knownDevelopment: knownDevelopment);
+                    }
+                    catch (Exception error) when (!knownDevelopment
+                        && PackEntryTicks.IsDiscoveryFailure(error)
+                        && !(error is InvalidDataException refusal && LocalStudioDevelopment.IsDevelopmentRefusal(refusal)))
+                    {
+                        // Ordinary rows always allowed tick edits without reopening optional metadata.
+                        // Known development failures are converted to admission refusals by the reader.
+                    }
+                }
+                EntryTicks.SetTickUnderGate(pack, entry, ticked);
+            }
             _ = RefreshContentReportAsync();
         }
 
@@ -175,6 +199,13 @@ namespace MW3RemasterLauncher.Core
             if (!IsAvailable) throw new InvalidOperationException(UnavailableMessage);
         }
 
+        /// <summary>
+        /// Reads an installed pack's manifest. A reserved development pack (0.0.0) is admitted
+        /// only through a valid local Mod Studio development receipt; otherwise it is refused.
+        /// </summary>
+        internal static PackManifest ReadDiscoveredManifest(string modsRoot, string directory)
+            => LocalStudioDevelopment.ReadAdmittedManifest(modsRoot, directory);
+
         /// <summary>Rescan directories/archives, then restore the requested enabled order.</summary>
         /// <remarks>Null and an empty list both start stock; existing explicit choices persist.</remarks>
         public void RefreshPacks(List<string>? activeOrder = null)
@@ -185,6 +216,7 @@ namespace MW3RemasterLauncher.Core
 
             using var storageLock = PackStorage.Lock(_modsRoot);
             PackStorage.Recover(_modsRoot);
+            LocalStudioDevelopment.CleanPending(_modsRoot);
             // Loose archives require an explicit import. Startup never overwrites installed content.
             var discovered = new List<PackManifest>();
 
@@ -197,10 +229,15 @@ namespace MW3RemasterLauncher.Core
                 {
                     try
                     {
-                        var manifest = PackStorage.ReadManifest(manifestFile);
+                        var manifest = ReadDiscoveredManifest(_modsRoot, dir);
                         GameCatalog.RequirePackTarget(manifest.GameId, GameId);
                         if (!string.Equals(Path.GetFileName(dir), manifest.Id, StringComparison.Ordinal))
                             throw new InvalidDataException("Installed directory and pack ID disagree.");
+                        if (!PackCheck.IsReservedEngineVersion(manifest.MinEngineVersion))
+                            // A released pack never keeps an active development receipt; remove a
+                            // stale one left by an interrupted replacement. A rollback copy of a
+                            // replaced development pack stays, so rollback can restore it.
+                            LocalStudioDevelopment.DeleteActive(_modsRoot, manifest.Id);
                         if (manifest != null && !string.IsNullOrWhiteSpace(manifest.Id))
                         {
                             manifest.DirectoryPath = dir;
@@ -279,31 +316,64 @@ namespace MW3RemasterLauncher.Core
             return RegisterInstalled(manifest, archivePath, false);
         }
 
-        private PackManifest InstallStoredPack(string archivePath, IProgress<PackInstallProgress>? progress)
+        /// <summary>
+        /// Installs a local Mod Studio development pack (reserved min_engine_version 0.0.0)
+        /// with its verified receipt evidence. Ordinary InstallPack/InstallPackAsync and every
+        /// import, download or update refuse the reserved value instead.
+        /// </summary>
+        public async System.Threading.Tasks.Task<PackManifest> InstallLocalModStudioDevelopmentAsync(
+            string archivePath, LocalStudioDevelopmentRequest development,
+            IProgress<PackInstallProgress>? progress = null)
+        {
+            RequireLibrary();
+            if (!File.Exists(archivePath))
+            {
+                throw new FileNotFoundException("Asset pack file not found", archivePath);
+            }
+            development.Validate();
+            var manifest = await System.Threading.Tasks.Task.Run(
+                () => InstallStoredPack(archivePath, progress, development));
+            return RegisterInstalled(manifest, archivePath, false);
+        }
+
+        private PackManifest InstallStoredPack(string archivePath, IProgress<PackInstallProgress>? progress,
+            LocalStudioDevelopmentRequest? development = null)
         {
             EntryTicks.RequireGameClosed();
             using var gate = GameUpdateGate.Acquire(_dataRoot);
             EntryTicks.RequireGameClosed();
-            return PackStorage.Install(_modsRoot, archivePath, GameId, progress,
-                activated: (pack, replacing) =>
-                {
-                    if (replacing || !pack.HasGameplay)
+            try
+            {
+                return PackStorage.Install(_modsRoot, archivePath, GameId, progress,
+                    development: development,
+                    activated: (pack, replacing) =>
                     {
-                        UpdateInstalledVisuals(pack, replacing);
-                        return;
-                    }
-                    var sourceWarnings = new List<PackEntryWarning>();
-                    var skipped = EntryTicks.InstallDefaults(pack,
-                        InstalledGameplayPacks(sourceWarnings),
-                        () => UpdateInstalledVisuals(pack, replacing));
-                    // One entry may fail discovery and tick editing for different reasons.
-                    // Show it once after install while keeping every explanation.
-                    pack.DefaultTickWarnings = sourceWarnings.Concat(skipped)
-                        .GroupBy(warning => warning.EntryId, StringComparer.OrdinalIgnoreCase)
-                        .Select(entry => new PackEntryWarning(entry.Key,
-                            string.Join(" ", entry.Select(warning => warning.Reason).Distinct())))
-                        .ToArray();
-                });
+                        if (replacing || !pack.HasGameplay)
+                        {
+                            UpdateInstalledVisuals(pack, replacing);
+                            return;
+                        }
+                        var sourceWarnings = new List<PackEntryWarning>();
+                        var skipped = EntryTicks.InstallDefaults(pack,
+                            InstalledGameplayPacks(sourceWarnings),
+                            () => UpdateInstalledVisuals(pack, replacing));
+                        // One entry may fail discovery and tick editing for different reasons.
+                        // Show it once after install while keeping every explanation.
+                        pack.DefaultTickWarnings = sourceWarnings.Concat(skipped)
+                            .GroupBy(warning => warning.EntryId, StringComparer.OrdinalIgnoreCase)
+                            .Select(entry => new PackEntryWarning(entry.Key,
+                                string.Join(" ", entry.Select(warning => warning.Reason).Distinct())))
+                            .ToArray();
+                    });
+            }
+            catch (InvalidDataException error) when (development is null && error.Message.StartsWith(
+                PackCheck.ReservedEngineVersionCode + ":", StringComparison.Ordinal))
+            {
+                // Plain guidance for the person holding a local test build.
+                throw new InvalidDataException(error.Message +
+                    " This is a local Mod Studio test build, not a released pack: ask for a released pack, " +
+                    "or build and test the pack in your own Mod Studio.", error);
+            }
         }
 
         private static List<PackManifest> OrderVisualSlots(IEnumerable<PackManifest> packs,
@@ -375,7 +445,7 @@ namespace MW3RemasterLauncher.Core
                 if (Path.GetFileName(directory).StartsWith('.')) continue;
                 try
                 {
-                    var pack = PackStorage.ReadManifest(Path.Combine(directory, "pack.json"));
+                    var pack = ReadDiscoveredManifest(_modsRoot, directory);
                     GameCatalog.RequirePackTarget(pack.GameId, GameId);
                     if (pack.Id != Path.GetFileName(directory)) continue;
                     pack.DirectoryPath = directory;
@@ -411,6 +481,8 @@ namespace MW3RemasterLauncher.Core
             var installed = InstalledVisualPacks();
             if (!installed.Any(item => item.Id == pack.Id && item.HasVisuals))
                 throw new InvalidOperationException("This installed pack has no visuals section.");
+            // A reserved development pack is revalidated before its visuals are turned on or off.
+            LocalStudioDevelopment.RequireAdmittedIfReserved(_modsRoot, pack.DirectoryPath);
             var selected = Visuals.Read(installed).ToList();
             if (enabled && !selected.Contains(pack.Id, StringComparer.Ordinal))
                 selected.Add(pack.Id);
@@ -430,7 +502,7 @@ namespace MW3RemasterLauncher.Core
                 {
                     var path = Path.Combine(directory, "pack.json");
                     if (!File.Exists(path)) continue;
-                    manifest = PackStorage.ReadManifest(path);
+                    manifest = ReadDiscoveredManifest(_modsRoot, directory);
                     GameCatalog.RequirePackTarget(manifest.GameId, GameId);
                     if (Path.GetFileName(directory) != manifest.Id)
                         throw new InvalidDataException("Installed directory and pack ID disagree.");
@@ -514,6 +586,7 @@ namespace MW3RemasterLauncher.Core
                 throw new InvalidDataException("Cannot uninstall content outside its owned pack directory.");
             using (var storageLock = PackStorage.Lock(_modsRoot))
             {
+                PackStorage.Recover(_modsRoot);
                 List<PackManifest>? installed = null;
                 List<string>? enabled = null;
                 if (GameId == GameCatalog.Mw3 && Visuals.Exists)
@@ -525,16 +598,33 @@ namespace MW3RemasterLauncher.Core
                 // Only a gameplay pack ever owned tick lines. For any other pack a mod= line with
                 // its ID is a player mod of the same name, which uninstall must leave alone.
                 if (GameId == GameCatalog.Mw3 && pack.HasGameplay)
+                {
+                    PackStorage.FaultStep("uninstall-ticks");
                     EntryWarnings.AddRange(EntryTicks.RemovePack(pack.Id));
+                }
                 var previous = PackStorage.Resolve(_modsRoot, ".rollback-" + pack.Id);
+                var transaction = LocalStudioDevelopment.Transaction.Begin(_modsRoot, "uninstall", pack.Id);
+                if (transaction is not null)
+                {
+                    LocalStudioDevelopment.DeleteAll(_modsRoot, pack.Id);
+                    PackStorage.TransactionBoundary("uninstall-authorization-revoked");
+                }
+                PackStorage.FaultStep("uninstall-delete-rollback");
                 if (Directory.Exists(previous)) PackStorage.DeleteOwnedTree(previous);
+                if (transaction is not null) PackStorage.TransactionBoundary("uninstall-rollback-deleted");
+                PackStorage.FaultStep("uninstall-delete-target");
                 if (Directory.Exists(target)) PackStorage.DeleteOwnedTree(target);
+                if (transaction is not null) PackStorage.TransactionBoundary("uninstall-target-deleted");
+                // The receipt leaves with the pack, in the same transaction.
+                PackStorage.FaultStep("uninstall-receipt");
+                LocalStudioDevelopment.DeleteAll(_modsRoot, pack.Id);
                 _packs.Remove(pack);
                 for (int i = 0; i < _packs.Count; i++) _packs[i].Priority = i;
                 // Skipped tick cleanup retains the prior selection. A stale visual line is a
                 // safe unknown-pack warning, while rewriting after a failed tick step is not.
                 if (installed != null && enabled != null && EntryWarnings.Count == 0)
                     WriteVisualsSelection(installed, enabled);
+                LocalStudioDevelopment.Transaction.Complete(_modsRoot, transaction);
             }
 
             _ = RefreshContentReportAsync();
@@ -549,30 +639,77 @@ namespace MW3RemasterLauncher.Core
             using var gate = GameUpdateGate.Acquire(_dataRoot);
             EntryTicks.RequireGameClosed();
             using var storageLock = PackStorage.Lock(_modsRoot);
+            PackStorage.Recover(_modsRoot);
             var target = PackStorage.Resolve(_modsRoot, PackStorage.ValidateId(pack.Id));
             var previous = PackStorage.Resolve(_modsRoot, ".rollback-" + pack.Id);
             if (!Directory.Exists(previous)) throw new InvalidOperationException("No previous version is available.");
-            var restored = PackStorage.ReadManifest(Path.Combine(previous, "pack.json"));
-            GameCatalog.RequirePackTarget(restored.GameId, GameId);
-            if (restored.Id != pack.Id) throw new InvalidDataException("Rollback identity mismatch.");
-            // Keep the previous directory until it has been activated; a failed move restores it.
-            var swap = PackStorage.Resolve(_modsRoot, ".staging-" + Guid.NewGuid().ToString("N"));
-            Directory.Move(target, swap);
+            // The previous version may itself be a local development pack, so read its
+            // manifest in the development context when the reserved value refuses it.
+            PackManifest restored;
+            var previousManifest = Path.Combine(previous, "pack.json");
             try
             {
+                restored = PackStorage.ReadManifest(previousManifest);
+            }
+            catch (InvalidDataException error) when (error.Message.StartsWith(
+                PackCheck.ReservedEngineVersionCode + ":", StringComparison.Ordinal))
+            {
+                restored = PackStorage.ReadManifest(previousManifest, LocalModStudioDevelopment.Development);
+            }
+            GameCatalog.RequirePackTarget(restored.GameId, GameId);
+            if (restored.Id != pack.Id) throw new InvalidDataException("Rollback identity mismatch.");
+            bool restoredIsReserved = PackCheck.IsReservedEngineVersion(restored.MinEngineVersion);
+            // Keep the previous directory until it has been activated; a failed move restores it.
+            var swap = PackStorage.Resolve(_modsRoot, ".staging-" + Guid.NewGuid().ToString("N"));
+            var transaction = LocalStudioDevelopment.Transaction.Begin(_modsRoot, "rollback", pack.Id, swap);
+            PackStorage.FaultStep("rollback-swap-out");
+            Directory.Move(target, swap);
+            PackStorage.TransactionBoundary("rollback-active-held");
+            bool receiptsSwapped = false;
+            try
+            {
+                // Both versions stay on disk after a rollback, so each keeps its own receipt.
+                // A release has none, and the exchange leaves its slot empty.
+                PackStorage.FaultStep("rollback-receipt-swap");
+                LocalStudioDevelopment.SwapReceiptsForRollback(_modsRoot, pack.Id);
+                receiptsSwapped = true;
+                PackStorage.FaultStep("rollback-swap-in");
                 Directory.Move(previous, target);
-                try { UpdateInstalledVisuals(restored, replacing: true); }
+                PackStorage.TransactionBoundary("rollback-previous-activated");
+                try
+                {
+                    // Check while both moves can still be undone.
+                    if (restoredIsReserved)
+                        LocalStudioDevelopment.RequireAdmitted(_modsRoot, target, pack.Id);
+                    UpdateInstalledVisuals(restored, replacing: true);
+                }
                 catch
                 {
                     Directory.Move(target, previous);
                     throw;
                 }
             }
-            catch { Directory.Move(swap, target); throw; }
+            catch
+            {
+                if (transaction is not null)
+                {
+                    transaction.Abort(_modsRoot);
+                    throw;
+                }
+                Directory.Move(swap, target);
+                if (receiptsSwapped)
+                    LocalStudioDevelopment.SwapReceiptsForRollback(_modsRoot, pack.Id);
+                throw;
+            }
+            transaction?.Commit(_modsRoot);
+            PackStorage.FaultStep("rollback-finish");
             Directory.Move(swap, previous);
+            PackStorage.TransactionBoundary("rollback-held-retained");
+            LocalStudioDevelopment.Transaction.Complete(_modsRoot, transaction);
             restored.DirectoryPath = target;
             restored.IsEnabled = pack.IsEnabled;
             restored.Priority = pack.Priority;
+            restored.IsLocalStudioDevelopment = restoredIsReserved;
             _packs[_packs.IndexOf(pack)] = restored;
             RefreshVisualsSelection();
             _ = RefreshContentReportAsync();

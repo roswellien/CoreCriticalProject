@@ -228,16 +228,38 @@ public sealed class BridgeClient
     public static readonly TimeSpan BuildTimeout = TimeSpan.FromMinutes(12);
     public static readonly TimeSpan CheckTimeout = TimeSpan.FromMinutes(6);
 
-    public async Task<string> BuildPackAsync(string source, string output, string runtime,
-        string stock, CancellationToken cancellation = default)
+    public Task<string> BuildPackAsync(string source, string output, string runtime,
+        string stock, CancellationToken cancellation = default, bool localModStudio = false)
+    {
+        if (localModStudio)
+            throw new InvalidDataException("Development build requires verified Studio preparation evidence.");
+        return BuildPackCoreAsync(source, output, runtime, stock, cancellation, false);
+    }
+
+    internal Task<string> BuildDevelopmentPackAsync(string source, string output, LauncherInputs inputs,
+        DevelopmentPreparation preparation, CancellationToken cancellation)
+    {
+        preparation.RequireCurrent(inputs);
+        ExportSource.RequireSameInventory(preparation.SourceInventory, ExportSource.Inventory(source, 10000, PackStorage.MaxExpandedBytes),
+            "The staged development source differs from its preparation.");
+        ExportSource.RequireUnlinkedPath(output, allowMissing: true);
+        if (Path.Exists(output)) throw new InvalidDataException("Development build output must be fresh.");
+        return BuildPackCoreAsync(source, output, inputs.RuntimeExecutable, inputs.StockRoot, cancellation, true);
+    }
+
+    private async Task<string> BuildPackCoreAsync(string source, string output, string runtime,
+        string stock, CancellationToken cancellation, bool localModStudio)
     {
         var expectedOutput = Path.TrimEndingDirectorySeparator(Path.GetFullPath(output));
-        var arguments = new[]
+        var arguments = new List<string>
         {
             "-I", "-B", bridgePath, "build-pack", "--source", Path.GetFullPath(source),
             "--output", expectedOutput, "--runtime", Path.GetFullPath(runtime),
             "--install", Path.GetFullPath(stock)
         };
+        // The explicit local Mod Studio development context: only this flag lets the bridge
+        // build a pack carrying the reserved development min_engine_version 0.0.0.
+        if (localModStudio) arguments.Add("--local-mod-studio");
         var result = await SendPackAsync(arguments, BuildTimeout, cancellation);
         var archive = ResponsePath(result, "archive");
         var prefix = Path.EndsInDirectorySeparator(expectedOutput)
@@ -248,15 +270,33 @@ public sealed class BridgeClient
         return archive;
     }
 
-    public async Task<string> CheckPackAsync(string pack, string runtime, string stock,
-        CancellationToken cancellation = default)
+    public Task<string> CheckPackAsync(string pack, string runtime, string stock,
+        CancellationToken cancellation = default, bool localModStudio = false)
+    {
+        if (localModStudio)
+            throw new InvalidDataException("Development checking requires an archive built by this Studio process.");
+        return CheckPackCoreAsync(pack, runtime, stock, cancellation, false);
+    }
+
+    internal Task<string> CheckDevelopmentPackAsync(string pack, LauncherInputs inputs,
+        DevelopmentBuild built, CancellationToken cancellation)
+    {
+        built.RequireCurrent(inputs);
+        if (!Path.GetFullPath(pack).Equals(built.Archive, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("The development check is for a different archive.");
+        return CheckPackCoreAsync(pack, inputs.RuntimeExecutable, inputs.StockRoot, cancellation, true);
+    }
+
+    private async Task<string> CheckPackCoreAsync(string pack, string runtime, string stock,
+        CancellationToken cancellation, bool localModStudio)
     {
         var expectedPack = Path.GetFullPath(pack);
-        var arguments = new[]
+        var arguments = new List<string>
         {
             "-I", "-B", bridgePath, "check-pack", "--pack", expectedPack,
             "--runtime", Path.GetFullPath(runtime), "--install", Path.GetFullPath(stock)
         };
+        if (localModStudio) arguments.Add("--local-mod-studio");
         var result = await SendPackAsync(arguments, CheckTimeout, cancellation);
         if (!ResponsePath(result, "pack").Equals(expectedPack, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("The bridge checked an unexpected pack path.");

@@ -886,7 +886,7 @@ public partial class MechSection : UserControl
         public void Report(PackInstallProgress value) => report(value);
     }
 
-    private sealed class WindowPackInstaller(PackManager manager, Action starting)
+    public sealed class WindowPackInstaller(PackManager manager, Action starting)
         : IStudioPackInstaller
     {
         public void Refresh(List<string> activePacks) => manager.RefreshPacks(activePacks);
@@ -895,6 +895,14 @@ public partial class MechSection : UserControl
         {
             starting();
             return manager.InstallPackAsync(archive, progress);
+        }
+        public Task<PackManifest> InstallAsync(ExportRun export, LocalStudioDevelopmentRequest? development,
+            IProgress<PackInstallProgress>? progress)
+        {
+            starting();
+            return development is null
+                ? manager.InstallPackAsync(export.Archive, progress)
+                : manager.InstallLocalModStudioDevelopmentAsync(export.Archive, development, progress);
         }
     }
 

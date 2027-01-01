@@ -431,9 +431,15 @@ public sealed class PackEntryTicks
 
     public void SetTick(PackManifest pack, PackCampaignEntry entry, bool ticked)
     {
-        if (!pack.HasGameplay) throw new InvalidOperationException("Visual-only packs have no gameplay ticks.");
         RequireGameClosed();
         using var gate = GameUpdateGate.Acquire(dataRoot);
+        SetTickUnderGate(pack, entry, ticked);
+    }
+
+    // PackManager also holds storage while admitting a development pack and writing its tick.
+    internal void SetTickUnderGate(PackManifest pack, PackCampaignEntry entry, bool ticked)
+    {
+        if (!pack.HasGameplay) throw new InvalidOperationException("Visual-only packs have no gameplay ticks.");
         RequireGameClosed();
         WriteTick(entry, pack.Id, ticked);
     }

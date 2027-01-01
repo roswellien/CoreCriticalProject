@@ -96,6 +96,15 @@ int passed = 0;
 WpfTestApplication? wpf = null;
 try
 {
+    if (args.Contains("--p10-regressions-only")) return await LocalDevelopmentPackChecks.RunP10RegressionsAsync(root);
+    if (args.Contains("--p10-window-installer-probe"))
+    {
+        await LocalDevelopmentPackChecks.WindowInstallerDevelopment(root);
+        Console.WriteLine("{\"ok\":true}");
+        return 0;
+    }
+    // Uses the shared fixtures, so it runs here, after the temporary root exists.
+    if (args.Contains("--local-development-export-probe")) return await LocalDevelopmentExportProbe();
     wpf = await WpfTestApplication.StartAsync();
     await CheckAsync("Studio uses the shared launcher theme, embedded fonts and named styles",
         () => wpf.RunAsync("Studio theme", ThemeChecks.CheckStudio, TimeSpan.FromSeconds(20)));
@@ -184,6 +193,8 @@ try
     await CheckAsync("install admission refuses unsafe inputs before creating storage", InstallAdmissionRefusals);
     await CheckAsync("checked authored packs install through the real temporary library", RealStudioInstallation);
     await CheckAsync("install cancellation, launch argv, warnings and pack order stay session-local", InstallTransactionContract);
+    await CheckAsync("local Mod Studio development exports and installs", () => LocalDevelopmentPackChecks.CheckAsync(root));
+    await CheckAsync("development export forwards the local context behind the donor guard", LocalDevelopmentPackChecks.ProbeAsync);
     await CheckAsync("Studio observes delayed and faulted sessions and disposes exactly once", StudioSessionObservation);
     Console.WriteLine($"Mod Studio checks: {passed} passed.");
     return 0;
@@ -3286,7 +3297,7 @@ async Task RealStudioInstallation()
             runningGames: () => Array.Empty<int>(),
             // The owner may be playing MW3. Suppress only this test fixture's global
             // game-presence probe; the real PackManager transaction still handles authored bytes.
-            createInstaller: (data, resolvedLibrary) => new StudioRealInstaller(new PackManager(data,
+            createInstaller: (data, resolvedLibrary) => new InstallAndTest.LauncherPackInstaller(new PackManager(data,
                 entryTicks: new PackEntryTicks(data, gameIsRunning: () => false), packLibraryRoot: resolvedLibrary)),
             launch: (saved, directories, _, arguments) =>
             {
@@ -3462,6 +3473,11 @@ async Task StudioSessionObservation()
             "Faulted observation was not caught and logged.");
     }
 }
+
+// Child-process probe for the local Mod Studio development export: spawned with the donor
+// import feature enabled, so PackExports accepts the development context and must forward
+// --local-mod-studio on both pack commands.
+Task<int> LocalDevelopmentExportProbe() => LocalDevelopmentPackChecks.RunEvidenceProbeAsync(root);
 
 bool TryCreateDirLink(string linkPath, string targetPath, out string? reason)
 {
@@ -3705,10 +3721,3 @@ internal sealed class StudioProgress : IProgress<PackInstallProgress>
     public void Report(PackInstallProgress value) => Values.Add(value);
 }
 
-internal sealed class StudioRealInstaller(PackManager manager) : IStudioPackInstaller
-{
-    public void Refresh(List<string> activePacks) => manager.RefreshPacks(activePacks);
-    public IReadOnlyList<string> ActiveDirectories => manager.GetActivePackDirectories();
-    public Task<PackManifest> InstallAsync(string archive, IProgress<PackInstallProgress>? progress) =>
-        manager.InstallPackAsync(archive, progress);
-}
