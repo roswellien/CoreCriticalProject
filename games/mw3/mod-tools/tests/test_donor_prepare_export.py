@@ -77,6 +77,20 @@ class PreparationTests(unittest.TestCase):
         self.root.mkdir()
         self.request, self.runtime, self.stock = fixture(self.root)
         self.order = []
+        self.ranges = dict(saved=dict(run=[.8, 1.]), capped=dict(run=1.45))
+        self.movements = {gait: dict(scale=1., hip_drop=.1, reduction=.05) for gait in prepare.GAITS}
+        self.accept_movements(self.movements)
+
+    def accept_movements(self, movements):
+        """Record these movements as the ones shown in the accepted fit."""
+        run = self.root/'fit/run-002'
+        report = json.loads((run/'fit-report.json').read_text())
+        item = save_json(run/report['gaits']['path'], dict(movements=movements))
+        report['gaits'].update({key: item[key] for key in ('sha256', 'bytes') if key in report['gaits']})
+        save_json(run/'fit-report.json', report)
+        settings = json.loads((self.root/'fit.json').read_text())
+        settings['accepted']['report_sha256'] = digest(run/'fit-report.json')['sha256']
+        save_json(self.root/'fit.json', settings)
 
     def components(self, name):
         if name == 'donor_bases':
@@ -98,8 +112,8 @@ class PreparationTests(unittest.TestCase):
                 for gait in prepare.GAITS:
                     source = ROOT/f'tests/fixtures/complete-mech/payload/mod/zbd/motion/bastion_{gait}.json'
                     shutil.copyfile(source, output/f'{project["model"]}_{gait}.json')
-                return dict(accepted=True, complete=True, confirmation_required=False,
-                            movements=dict.fromkeys(prepare.GAITS, {}))
+                return dict(accepted=True, complete=True, confirmation_required=True,
+                            transitions=self.ranges, movements=copy.deepcopy(self.movements))
             return types.SimpleNamespace(prepare_gaits=gaits, __file__=__file__)
         raise AssertionError('Unexpected component '+name)
 
@@ -145,6 +159,20 @@ class PreparationTests(unittest.TestCase):
         for name, expected in before.items():
             if not expected['directory']:
                 self.assertEqual(digest(self.root/name), expected, name)
+
+    def test_too_high_speed_ranges_are_lowered_in_the_definition_only_where_needed(self):
+        source = Path(self.run_prepare()['prepared_source'])
+        definition = json.loads(next((source/'payload/mod/zbd/reader').glob('dfn_*.json')).read_text())
+        motion = get(get(definition[0], 'animations'), 'motion')
+        self.assertEqual(get(get(motion, 'run'), 'trans'), [.8, 1.])
+        original = json.loads((self.root/'stock/definition.json').read_text())
+        before = get(get(original[0], 'animations'), 'motion')
+        self.assertEqual(get(get(motion, 'walk'), 'trans'), get(get(before, 'walk'), 'trans'))
+
+    def test_movements_other_than_the_accepted_ones_are_refused(self):
+        self.movements['trot']['hip_drop'] = .2
+        with self.assertRaisesRegex(ValueError, 'trot movement differs'):
+            self.run_prepare()
 
     def test_failure_does_not_publish_or_change_authored_inputs(self):
         before = inventory(self.root)

@@ -232,6 +232,25 @@ def read_inputs(request_path, runtime, stock):
     return request, inputs, project, settings, run, summary, imported, loadout, conversion
 
 
+def require_confirmed_movements(fit_report, run, prepared):
+    """Export only the movements that the person saw in the report of the fit they accepted."""
+    changes = ('scale', 'hip_drop', 'reduction')
+    shown = decode(relative(run, fit_report['gaits']['path']).read_bytes())
+    require(digest(relative(run, fit_report['gaits']['path']))['sha256'] == fit_report['gaits']['sha256'],
+            'The movement report of the accepted fit changed.')
+    for gait, movement in prepared['movements'].items():
+        before = shown['movements'].get(gait)
+        require(before is not None and all(before[key] == movement[key] for key in changes),
+                f'The {gait} movement differs from the accepted fit. Fit and accept the mech again.')
+
+
+def cap_movement_ranges(definition, ranges):
+    """Lower speed ranges the game's pack check refuses; the fit report lists each of them."""
+    motion = get(get(definition[0], 'animations'), 'motion')
+    for gait in ranges['capped']:
+        put(get(motion, gait), 'trans', list(ranges['saved'][gait]))
+
+
 def verify_marks(markers, required, fit_hash, loadout_hash, mesh_hashes):
     if not required:
         return [{}, {}]
@@ -425,9 +444,9 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
                                                 stage/'gaits', definition=original_definition)
         require(gait_report.get('accepted') is True and gait_report.get('complete') is True
                 and set(gait_report['movements']) == set(GAITS), 'donor_gaits.py did not qualify all six movements.')
-        require(not gait_report.get('confirmation_required'),
-                'Gait scale or hip correction needs a newly confirmed fit before export.')
+        require_confirmed_movements(inputs.read(run/'fit-report.json'), run, gait_report)
         definition = prepare_definition(Path(request['definition']).read_bytes(), loadout, model)
+        cap_movement_ranges(definition, gait_report['transitions'])
         omissions = list(loadout['omissions'])
         required = required_firepoints(definition)
         markers = inputs.read(Path(request['markers'])) if request['markers'] else None

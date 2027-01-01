@@ -67,11 +67,16 @@ def write_provenance(source, imported, summary, inputs, tools, settings_hash, om
     containers = copy.deepcopy(imported.get("containers", {}))
     indices = copy.deepcopy(imported.get("indices", {}))
     members = copy.deepcopy(imported.get("members", {}))
+    # MW5's one archive is over 100 GB. The importer hashes its index and every file it
+    # reads from it, which identifies the source without reading the whole archive.
+    unhashed = set()
     for identity, member in members.items():
-        require(member["container"] in containers,
-                f"Provenance is missing source container {member['container']} for {identity}. Reimport with container hashes.")
         require(member.get("index") is None or member["index"] in indices,
                 f"Provenance is missing source index for {identity}.")
+        if member["container"] not in containers:
+            require(member.get("index") is not None,
+                    f"Provenance can't identify source file {member['container']} for {identity}. Import the mech again.")
+            unhashed.add(member["container"])
     # Prefix MW3 identities so they cannot collide with the imported game's banks.
     containers.update({"mw3_" + key: copy.deepcopy(value) for key, value in summary["containers"].items()})
     for identity, item in summary["members"].items():
@@ -85,6 +90,10 @@ def write_provenance(source, imported, summary, inputs, tools, settings_hash, om
         if len(key) > 128:
             key = 'import_' + hashlib.sha256(identity.encode()).hexdigest()
         omission_records[key] = copy.deepcopy(item)
+    for container in sorted(unhashed):
+        omission_records['container_hash_' + container] = dict(
+            reason='The whole archive was not hashed. Its index and every file read from it were.',
+            context='prepare-export')
     omission_records.update({key: dict(reason=value, context='prepare-export') for key, value in omissions.items()})
     transformations = list(transformations or [])
     transformations.append(dict(operation='prepare-export',
