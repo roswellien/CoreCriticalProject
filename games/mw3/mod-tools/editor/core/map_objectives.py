@@ -24,9 +24,11 @@ MAX_MINES = 120
 # The HUD draws a message into a fixed 512-byte buffer whose end is not guaranteed a
 # terminator, so authored text stays well inside it.
 MAX_TEXT_CHARS = 255
-# Scenery with no destruction animation of its own: nothing in a mission can watch it
-# break, so a goal on it could never be met.
-UNDESTROYABLE_OBJECTS = frozenset({"repair_station"})
+# Scenery whose copy gets no destruction animation: nothing in a mission can watch it
+# break, so a goal on it could never be met. The base's factory breaks through the animations
+# of its two towers, and place_objects only copies those of an object's top node. The Studio's
+# MapMission.WhyNoGoal names the same types.
+UNDESTROYABLE_OBJECTS = frozenset({"repair_station", "factory"})
 
 
 def trigger_action(asset: Any) -> str:

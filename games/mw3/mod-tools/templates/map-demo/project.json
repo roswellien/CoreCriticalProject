@@ -31,8 +31,8 @@
     "secondary": [
       {
         "id": "obj_sec_1",
-        "desc": "Destroy the factory",
-        "target": "factory_1",
+        "desc": "Destroy the garrison block",
+        "target": "garrison_1",
         "completed": false
       }
     ],
@@ -73,8 +73,7 @@
       "z": -2060,
       "yaw_deg": 180,
       "faction": "enemy",
-      "health": 300,
-      "is_objective": true
+      "health": 300
     },
     {
       "asset_id": "garrison_1",
@@ -85,7 +84,8 @@
       "z": -1960,
       "yaw_deg": 0,
       "faction": "enemy",
-      "health": 180
+      "health": 180,
+      "is_objective": true
     },
     {
       "asset_id": "garrison_2",

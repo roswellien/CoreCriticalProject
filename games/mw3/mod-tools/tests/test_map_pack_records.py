@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
+import re
 import sys
 import tempfile
 import unittest
@@ -989,12 +991,30 @@ class ObjectiveTriggerTests(unittest.TestCase):
         with self.assertRaisesRegex(RecordError, "objectives.zrd: m1 is not a list"):
             self.compile()
 
-    def test_a_repair_station_cannot_be_a_goal_target(self) -> None:
-        self.project.assets = [MapAsset("r1", "repair_station", "Repair", 0.0, 0.0, 0.0)]
-        self.goal("r1")
-        self.assertIn("can't be destroyed", " ".join(map_objectives.check_objectives(self.project)))
-        with self.assertRaisesRegex(RecordError, "can't be destroyed"):
-            self.compile()
+    def test_an_object_that_cannot_be_destroyed_cannot_be_a_goal_target(self) -> None:
+        for kind in ("repair_station", "factory"):
+            with self.subTest(kind):
+                self.project.assets = [MapAsset("r1", kind, "Building", 0.0, 0.0, 0.0)]
+                self.goal("r1")
+                problems = " ".join(map_objectives.check_objectives(self.project))
+                self.assertIn("can't be destroyed", problems)
+                with self.assertRaisesRegex(RecordError, "can't be destroyed"):
+                    self.compile()
+
+    def test_the_studio_refuses_the_same_goal_targets(self) -> None:
+        source = Path(__file__).resolve().parents[4] / (
+            "tools/core-critical-mod-studio/Core/MapMission.cs")
+        reasons = source.read_text(encoding="utf-8").split("string? WhyNoGoal(", 1)[1]
+        reasons = reasons.split("};", 1)[0]
+        named = set(re.findall(r'^\s*"(\w+)" =>', reasons, re.MULTILINE))
+        self.assertEqual(named, set(map_objectives.UNDESTROYABLE_OBJECTS))
+
+    def test_the_demo_map_has_goals_that_can_be_met(self) -> None:
+        template = Path(__file__).resolve().parents[1] / "templates/map-demo/project.json"
+        demo = json.loads(template.read_text(encoding="utf-8"))
+        types = {item["asset_id"]: item["asset_type"] for item in demo["assets"]}
+        for goal in demo["objectives"]["primary"] + demo["objectives"]["secondary"]:
+            self.assertNotIn(types.get(goal["target"]), map_objectives.UNDESTROYABLE_OBJECTS)
 
     def test_a_goal_on_an_object_without_a_destruction_animation_is_refused(self) -> None:
         self.project.assets = [MapAsset("b1", "bunker", "Bunker", 0.0, 0.0, 0.0)]
