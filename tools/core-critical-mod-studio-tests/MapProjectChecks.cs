@@ -61,6 +61,7 @@ internal static class MapProjectChecks
         CheckBaseAliases(root);
         CheckRenamesKeepLaterIds(root);
         CheckNullsAndJoinedEdits(root);
+        CheckFailedCreateKeepsForeignFiles(root);
         CheckSharedValues(root);
     }
 
@@ -89,6 +90,16 @@ internal static class MapProjectChecks
         project.History.Undo();
         Require(project.Document.ContainsKey("drop_config")
             && project.Document["drop_config"] is null, "Undo didn't bring back a null.");
+
+        // Numbers made in code have their own types, and all of them are numbers.
+        var placed = project.Add(new JsonObject
+        {
+            ["asset_id"] = "crate_1", ["asset_type"] = "crate", ["x"] = 3, ["y"] = 1.5f,
+            ["z"] = 2.25m, ["health"] = 80L
+        });
+        Require(placed is { X: 3, Y: 1.5, Z: 2.25, Health: 80 },
+            "A whole number made in code isn't read as a number.");
+        project.History.Undo();
 
         // Typing and deleting the same letter leaves nothing to undo.
         project.Title = "AB";
@@ -129,6 +140,31 @@ internal static class MapProjectChecks
             "A damaged map was only refused after choosing a folder.");
     }
 
+    private static void CheckFailedCreateKeepsForeignFiles(string root)
+    {
+        var folder = Path.Combine(root, "create-race");
+        var projectPath = Path.Combine(folder, "project.json");
+        var hooks = new ProjectFileAccess.FileAccessHooks
+        {
+            // Another program writes both files between this program's two writes.
+            AfterTempWriteBeforePublish = (_, _) =>
+            {
+                if (!File.Exists(projectPath)) return;
+                File.WriteAllText(projectPath, "theirs");
+                File.WriteAllText(Path.Combine(folder, "studio.json"), "theirs");
+            }
+        };
+        bool wasRefused = false;
+        try
+        {
+            MapProject.CreateInternal(
+                folder, MapProject.NewDocument("race", "Race", "c1"), installRoot: null, hooks);
+        }
+        catch (IOException) { wasRefused = true; }
+        Require(wasRefused && File.ReadAllText(projectPath) == "theirs",
+            "A failed new project deleted another program's file.");
+    }
+
     private static void CheckSharedValues(string root)
     {
         var folder = Folder(root, "shared-values");
@@ -163,8 +199,9 @@ internal static class MapProjectChecks
         var projectBytes = File.ReadAllBytes(projectPath);
 
         var opened = StudioProject.Open(folder);
-        Require(opened is MapProject map && map.Kind == ProjectKind.Map && !map.IsDirty,
-            "StudioProject.Open did not return a clean MapProject.");
+        var map = opened as MapProject
+            ?? throw new Exception("StudioProject.Open did not return a MapProject.");
+        Require(map.Kind == ProjectKind.Map && !map.IsDirty, "An opened map isn't clean.");
         Require(!File.Exists(Path.Combine(folder, "studio.json")),
             "Opening a browser map project created studio.json.");
         Require(map.OpeningNotes.Count == 0, "A clean project got opening notes.");

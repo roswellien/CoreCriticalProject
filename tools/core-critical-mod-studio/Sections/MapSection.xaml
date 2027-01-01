@@ -48,7 +48,8 @@
                                   VerticalScrollBarVisibility="Auto"
                                   HorizontalScrollBarVisibility="Disabled"
                                   AutomationProperties.Name="Map project panel">
-                        <StackPanel x:Name="FieldsPanel" IsEnabled="False">
+                        <StackPanel x:Name="FieldsPanel" IsEnabled="False"
+                                    AutomationProperties.Name="Map details">
                             <StackPanel Margin="0,0,0,10">
                                 <Label Content="Title" Target="{Binding ElementName=TitleEditor}"
                                        Style="{StaticResource StudioLabel}" />

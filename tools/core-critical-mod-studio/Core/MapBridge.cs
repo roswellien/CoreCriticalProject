@@ -134,7 +134,7 @@ public sealed class MapBridge
 
     private static List<MapPackMission> ReadMissions(BridgeReply reply) =>
         reply.Items("missions").Select(mission =>
-            new MapPackMission(mission.Text("world"), mission.WholeNumber("number"))).ToList();
+            new MapPackMission(mission.Text("world", allowEmpty: true), mission.WholeNumber("number"))).ToList();
 
     private static List<MapProblem> ReadProblems(BridgeReply reply, string field) =>
         reply.Items(field).Select(problem => new MapProblem(problem.Text("code"),

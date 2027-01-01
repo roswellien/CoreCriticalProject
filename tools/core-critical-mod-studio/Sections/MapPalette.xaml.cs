@@ -68,7 +68,8 @@ public partial class MapPalette : UserControl
         if (editor is null || support is null) return new Row(type.Id, type.Name, type.Category);
         var baseOperation = editor.Project.BaseOperation;
         int placed = editor.Project.Objects.Count(item => item.AssetType == type.Id);
-        var problem = MapObjectCatalog.WhyNotInGame(type.Id, baseOperation, support, placed);
+        var problem = MapObjectCatalog.WhyNotInGame(type.Id, baseOperation, support, placed,
+            editor.Project.Objects.Count(MapObjectCatalog.Counts));
         int? limit = support.ObjectsByBase.GetValueOrDefault(baseOperation)
             ?.GetValueOrDefault(type.Id);
         var used = limit is { } most ? $"{placed} of {most} used" : $"{placed} placed";

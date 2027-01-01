@@ -63,6 +63,7 @@ public partial class MapOutliner : UserControl
         if (editor is null) return [];
         var outside = editor.OutsideArea().ToHashSet();
         var placed = new Dictionary<string, int>();
+        int allPlaced = 0;
         var rows = new List<Row>();
         foreach (var item in editor.Project.Objects)
         {
@@ -71,7 +72,8 @@ public partial class MapOutliner : UserControl
             var problem = outside.Contains(item) ? "Outside the area in which the game holds objects."
                 : support is null ? null
                 : MapObjectCatalog.WhyNotInGame(
-                    item.AssetType, editor.Project.BaseOperation, support, before);
+                    item.AssetType, editor.Project.BaseOperation, support, before, allPlaced);
+            if (problem is null && MapObjectCatalog.Counts(item)) allPlaced++;
             rows.Add(new Row(item, problem));
         }
         return rows;

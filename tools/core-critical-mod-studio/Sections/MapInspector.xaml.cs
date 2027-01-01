@@ -261,11 +261,13 @@ public partial class MapInspector : UserControl
 
     private static void ShowChoice(ComboBox picker, string? value)
     {
+        foreach (var old in picker.Items.Cast<ComboBoxItem>()
+            .Where(option => option.Name == "Unknown").ToList()) picker.Items.Remove(old);
         var options = picker.Items.Cast<ComboBoxItem>().ToList();
         // A value from another tool is shown as it is, and stays until someone picks another.
         if (!string.IsNullOrEmpty(value) && options.All(option => (string)option.Tag != value))
         {
-            var unknown = new ComboBoxItem { Content = value, Tag = value };
+            var unknown = new ComboBoxItem { Name = "Unknown", Content = value, Tag = value };
             picker.Items.Add(unknown);
             options.Add(unknown);
         }
