@@ -202,7 +202,10 @@ class SkinBuilderTests(unittest.TestCase):
                         self.assertEqual(skins.main(arguments), 0)
                 self.assertTrue(check.call_args_list)
                 for call in check.call_args_list:
-                    self.assertEqual(call.kwargs, {"native_runtime": runtime, "stock_root": stock})
+                    options = dict(call.kwargs)
+                    # A skin is made to be shared, so the development exception stays off.
+                    self.assertIs(options.pop("local_mod_studio", False), False)
+                    self.assertEqual(options, {"native_runtime": runtime, "stock_root": stock})
 
     @unittest.skipUnless(os.environ.get("MW3_STOCK_SHARE_RUNTIME"), "requires built native runtime")
     def test_stock_shares_read_build_and_update_with_native_verification(self):
