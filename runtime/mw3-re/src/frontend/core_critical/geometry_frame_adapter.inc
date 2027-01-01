@@ -105,18 +105,28 @@ void draw_deferred_model_geometry(
     const auto bind_owned = [&](const auto &texture) {
         if (!texture)
             return -1;
+        // A current texture is then bound like any other: changing it flushes this
+        // scene first, so a later draw cannot add its new version here.
+        const auto remember = [&](int slot) {
+            if (is_current_texture(texture)) {
+                auto &entry = textures_[(texture->key - 1) / 2];
+                const bool sharp = (texture->key - 1) % 2 != 0;
+                (sharp ? entry.sharp_index : entry.scene_index) = unsigned(slot);
+            }
+            return slot;
+        };
         const auto found = std::find_if(
             scene_.textures.begin(), scene_.textures.end(), [&](const auto &candidate) {
                 return candidate.key == texture->key && candidate.hash == texture->hash &&
                        candidate.width == texture->width && candidate.height == texture->height;
             });
         if (found != scene_.textures.end())
-            return int(found - scene_.textures.begin());
+            return remember(int(found - scene_.textures.begin()));
         const auto slot = int(scene_.textures.size());
         auto binding = static_cast<const vk::TextureRef &>(*texture);
         binding.pixels32 = texture->kept.expand();
         scene_.textures.push_back(std::move(binding));
-        return slot;
+        return remember(slot);
     };
     draw.texture = bind_owned(owned->texture);
     draw.normal_texture = bind_owned(owned->normal);

@@ -1071,6 +1071,11 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
     const auto startup = cc_mw3_re::testing::native_alpha_state_for_test(*renderer);
     require(startup.ready && startup.pipelines == std::array<unsigned, 4>{0, 0, 1, 1},
             "Production alpha did not build exactly its two polygon pipelines at startup");
+    // What mission loading does: no blended model may make the driver compile in play.
+    cc_mw3_re::testing::warm_scene_pipelines_for_test(*renderer);
+    const auto warmed = cc_mw3_re::testing::native_alpha_state_for_test(*renderer);
+    require(warmed.ready && warmed.scene_pipelines > 0,
+            "Mission loading built no pipeline for blended models");
     if (omission_check) {
         // Device capabilities are published by a completed ordinary scene.
         renderer->begin_scene();
@@ -2549,6 +2554,9 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                 }
                                 ++scenarios;
                             }
+    require(cc_mw3_re::testing::native_alpha_state_for_test(*renderer).scene_pipelines ==
+                warmed.scene_pipelines,
+            "A blended model built a scene pipeline after mission loading");
     zvid::set_render3d(saved_renderer);
     if (constant_cache_check)
         std::printf(

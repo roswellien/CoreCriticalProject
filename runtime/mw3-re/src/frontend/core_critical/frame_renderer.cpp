@@ -2473,8 +2473,10 @@ public:
   testing::NativeAlphaTestState native_alpha_state_for_test() {
     drain();
     return {renderer_->native_alpha_pipeline_creations_for_test(),
-            renderer_->native_hypot_contract_checks_for_test(), renderer_->native_alpha_ready()};
+            renderer_->native_hypot_contract_checks_for_test(), renderer_->native_alpha_ready(),
+            renderer_->native_alpha_scene_pipelines_for_test()};
   }
+  void warm_scene_pipelines_for_test() { warm_scene_pipelines(); }
   void set_native_alpha_storage_limit_for_test(std::size_t bytes) {
     drain();
     renderer_->set_native_alpha_storage_limit_for_test(bytes);
@@ -6468,6 +6470,13 @@ testing::NativeAlphaTestState testing::native_alpha_state_for_test(VulkanFrameRe
     if (!typed)
         throw std::runtime_error("Renderer is not a FrameRenderer");
     return typed->native_alpha_state_for_test();
+}
+
+void testing::warm_scene_pipelines_for_test(VulkanFrameRenderer &renderer) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->warm_scene_pipelines_for_test();
 }
 
 void testing::set_native_alpha_storage_limit_for_test(VulkanFrameRenderer &renderer, std::size_t bytes) {

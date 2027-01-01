@@ -6976,13 +6976,35 @@ public:
     const bool lit = flag(59);
     if (lit && !lighting_settings.enabled)
       return true;
+    // Without the compute passes these models take the CPU route and its pipelines.
+    const bool native_transparent = flag(63);
+    if (native_transparent && !native_alpha_ready())
+      return true;
     warming_scene_pipelines_ = true;
     struct Finished {
       bool &warming;
       ~Finished() { warming = false; }
     } finished{warming_scene_pipelines_};
-    pipeline(PipelineKey::unpacked(key), flag(57), flag(58), lit, flag(61), flag(62), flag(60));
+    const auto build = [&] {
+      pipeline(PipelineKey::unpacked(key), flag(57), flag(58), lit, flag(61), flag(62), flag(60),
+               native_transparent);
+    };
+    if (!native_transparent) {
+      build();
+      return true;
+    }
+    try {
+      build();
+    } catch (const std::exception &error) {
+      // No model is admitted yet, so all of them can still take the CPU route.
+      native_alpha_ready_.store(false);
+      MW3_LOG(W, "Native alpha unavailable: %s; retaining CPU model admission\n", error.what());
+    }
     return true;
+  }
+  unsigned native_alpha_scene_pipelines_for_test() const {
+    return unsigned(std::count_if(pipelines.begin(), pipelines.end(),
+                                  [](const auto &entry) { return (entry.first >> 63) != 0; }));
   }
   void flush_preload() {
     cc_mw3_re::frame_trace::ScopedEvent aux_scope(

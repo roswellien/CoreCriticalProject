@@ -53,8 +53,8 @@ opaque/alpha models remain counted `transparent-native-state` refusals. The raw
 arithmetic fixture separately qualifies native clipping, including float colours
 rounded after interpolation. Production does not read continuation state,
 descriptors, vertices or indices back from the GPU, and emits no CPU TL stream.
-The older uniform-constant route remains available to backends without this
-producer. Raw alpha strips remain counted CPU work.
+The older uniform-constant route serves only backends without this producer;
+this renderer keeps such models on the CPU when the producer is unavailable. Raw alpha strips remain counted CPU work.
 `MW34_DEBUG_ALPHA_KEYS=1` enables a development cross-check
 against the full native textured producer; it is off by default.
 
@@ -79,7 +79,8 @@ arithmetic producer. The CPU runs the original transform, normal rotation,
 model-needs and fog-factor/send code before queuing owned inputs. It performs
 no admitted-model colour calculation or TL emission. Device capability publication
 is atomic: renderer initialization must build both production polygon pipelines
-before source admission. A failed build retains counted native rendering.
+before source admission. Mission loading also builds the scene pipelines that
+draw the result, so the first blended model does not make the driver compile. A failed build retains counted native rendering.
 
 Point/spot/multiple lights, tint, projected-light combinations and strips keep
 `transparent-native-lighting` or `transparent-native-state` refusals. Production

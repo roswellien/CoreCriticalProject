@@ -131,8 +131,10 @@ struct NativeAlphaTestState {
   std::array<unsigned, 4> pipelines{};
   unsigned hypot_contract_checks{};
   bool ready{};
+  unsigned scene_pipelines{};
 };
 NativeAlphaTestState native_alpha_state_for_test(VulkanFrameRenderer &renderer);
+void warm_scene_pipelines_for_test(VulkanFrameRenderer &renderer);
 void set_native_alpha_storage_limit_for_test(VulkanFrameRenderer &renderer, std::size_t bytes);
 void set_native_hypot_contract_for_test(VulkanFrameRenderer &renderer, std::optional<bool> qualified);
 void set_screen_2d_capacity_for_test(VulkanFrameRenderer &renderer, std::size_t max_records);

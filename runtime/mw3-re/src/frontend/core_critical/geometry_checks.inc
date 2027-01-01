@@ -2650,6 +2650,68 @@ void check_sorted_model_alpha(SDL_Window *window, sdlfe::RendererBackend backend
         require(version_images[0] == version_images[1],
                 "Retained texture versions differ from independent exact TL pixels");
     }
+    {
+        // A queued piece drawn into a scene that started after it was queued, then its texture
+        // changes and an ordinary draw uses the new version.
+        sdlfe::CoreCriticalAssets options;
+        options.geometry = "partial";
+        auto renderer = make_check_renderer(window, backend, {}, options);
+        renderer->set_viewport(0, 0, 32, 32);
+        zvid::set_render3d(renderer.get());
+        renderer->begin_scene();
+        renderer->clear(true, 0, 0, 255);
+        const uint8_t red[]{255, 0, 0, 255};
+        const uint8_t green[]{0, 255, 0, 255};
+        const auto handle = renderer->create_texture(1, 1, red, 0);
+        const auto other = renderer->create_texture(1, 1, red, 0);
+        const auto draw_quad = [&](int texture, float centre) {
+            const platform::TLVertex vertices[]{
+                {centre - 4, 12, .5f, .5f, 0xffffffff, 0xff000000, 0, 0},
+                {centre + 4, 12, .5f, .5f, 0xffffffff, 0xff000000, 1, 0},
+                {centre + 4, 20, .5f, .5f, 0xffffffff, 0xff000000, 1, 1},
+                {centre - 4, 20, .5f, .5f, 0xffffffff, 0xff000000, 0, 1}};
+            platform::DrawState draw;
+            draw.texture = texture;
+            draw.blend = draw.alpha_modulate = true;
+            draw.depth_write = false;
+            draw.queue = platform::DrawQueue::Transparent;
+            renderer->draw(platform::Primitive::kFan, vertices, 4, draw);
+        };
+        const float positions[]{-.5f, -.5f, 2, .5f, -.5f, 2, .5f, .5f, 2, -.5f, .5f, 2};
+        const uint32_t indices[]{3, 2, 1, 0};
+        const float uv[]{0, 0, 1, 0, 1, 1, 0, 1};
+        auto resource = cc::geometry::register_resource(positions, 4, nullptr, 0,
+                                                        {{4, indices, nullptr, uv, false, true}});
+        std::array<float, 12> matrix{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+        platform::ModelDrawContext context;
+        context.model_to_camera = context.model_to_world = matrix.data();
+        context.ordinary = true;
+        context.near_z = context.clip_near = 1;
+        context.far_z = 10;
+        context.fx_near = context.fy_near = context.cy = 16;
+        context.cx = 8;
+        const std::vector<cc::geometry::TransparentPiece> pieces{{0, 0, 6, 4, 0x3f000000}};
+        context.transparent_pieces = &pieces;
+        cc::geometry::Material material;
+        material.texture = handle;
+        material.transparent = true;
+        material.color = 0xffffffff;
+        require(renderer->submit_model_geometry(resource, context, {material}, {}) ==
+                    cc::geometry::Submission::submitted,
+                "Texture change witness did not queue its model");
+        draw_quad(other, 24);
+        renderer->update_texture(other, 1, 1, red); // starts a new scene
+        zvid::flush_transparent();
+        renderer->update_texture(handle, 1, 1, green);
+        draw_quad(handle, 24);
+        renderer->end_scene();
+        std::vector<uint32_t> image;
+        int width{}, height{};
+        require(renderer->read_back(&image, &width, &height) && width == 32 && height == 32 &&
+                    image[16 * 32 + 8] == 0xffff0000 && image[16 * 32 + 24] == 0xff00ff00,
+                "A texture change after a queued piece was drawn changed that piece");
+        zvid::set_render3d(nullptr);
+    }
     std::puts("Retained texture versions: red/update/green and differently sized handle reuse exact");
     if (!versions_only)
     std::puts("Sorted model alpha: exact independent CPU pixels, 0/85/255 texels, queue capacity "
