@@ -84,8 +84,11 @@ public static class MapObjectCatalog
     /// What keeps one more object of a type out of the game, or null when it works there. Every
     /// type can still be placed and saved.
     /// </summary>
+    /// <param name="alreadyPlaced">Objects of this type before this one.</param>
+    /// <param name="allPlaced">Objects of every type before this one.</param>
     public static string? WhyNotInGame(
-        string type, string baseOperation, MapSupport support, int alreadyPlaced)
+        string type, string baseOperation, MapSupport support, int alreadyPlaced,
+        int allPlaced = 0)
     {
         ArgumentNullException.ThrowIfNull(support);
         string saved = support.States.GetValueOrDefault("saved", "Saved, not used in game yet.");
@@ -95,9 +98,14 @@ public static class MapObjectCatalog
         if (!support.ObjectsByBase.TryGetValue(baseOperation, out var counts)
             || !counts.TryGetValue(type, out var limit))
             return $"The game can't place this on {baseOperation} yet. It is only saved.";
-        return limit is { } most && alreadyPlaced >= most
-            ? $"{baseOperation} has room for {most}, and all are used." : null;
+        if (limit is { } most && alreadyPlaced >= most)
+            return $"{baseOperation} has room for {most}, and all are used.";
+        return support.ObjectLimit is { } total && allPlaced >= total
+            ? $"A map has room for {total} objects, and all are used." : null;
     }
+
+    /// <summary>Whether an object counts towards the most objects that one map can have.</summary>
+    public static bool Counts(MapObject item) => !item.IsSpawn && !item.IsNav && !item.IsTrigger;
 
     private static bool Works(MapSupport support, string field) =>
         support.Fields.TryGetValue(field, out var state) && state.WorksInGame;

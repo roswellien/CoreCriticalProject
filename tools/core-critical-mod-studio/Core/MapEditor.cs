@@ -78,6 +78,8 @@ public sealed class MapEditor
 
     public void PointerDown(Vector3? ground, MapObject? item, bool addToSelection)
     {
+        // The button can have been let go outside the window, where nobody saw the last drag end.
+        PointerUp();
         if (PlacingType is { } type)
         {
             if (ground is not { } place)
