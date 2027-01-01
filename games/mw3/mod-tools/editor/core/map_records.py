@@ -85,8 +85,9 @@ def _value_place(record: list[Any], name: str) -> int | None:
 def move_player_start(document: Any, position: Position, yaw: float) -> None:
     """Put the player and the free camera, `stealth`, of an aiv.zrd at a position.
 
-    The yaw is the project's own: a mech turns the same way as scenery does. Everything
-    else of both records stays, such as the player's valve regions.
+    The yaw is the project's own, in degrees: a mech turns the same way as scenery does,
+    and both face -z at 0 and -x at 90. Everything else of both records stays, such as the
+    player's valve regions.
     """
     record = _record(document)
     for name in ("player", "stealth"):
