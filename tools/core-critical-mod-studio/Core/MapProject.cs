@@ -259,9 +259,9 @@ public sealed class MapProject : StudioProject
             // The pins above block delete-sharing, so they are released now; remove only the
             // files this call wrote and the folder it created, leaving anything else alone.
             if (wroteStudio)
-                TryDeleteQuietly(Path.Combine(folder, "studio.json"));
+                DeleteIfUnchanged(Path.Combine(folder, "studio.json"), studioCandidate.Bytes);
             if (wroteProject)
-                TryDeleteQuietly(Path.Combine(folder, "project.json"));
+                DeleteIfUnchanged(Path.Combine(folder, "project.json"), projectCandidate.Bytes);
             if (createdFolder)
             {
                 try { Directory.Delete(folder, recursive: false); }
@@ -1010,11 +1010,12 @@ public sealed class MapProject : StudioProject
         }
     }
 
-    private static void TryDeleteQuietly(string path)
+    // Another program can have changed the file since this one wrote it. Then it is theirs.
+    private static void DeleteIfUnchanged(string path, byte[] written)
     {
         try
         {
-            if (File.Exists(path))
+            if (File.Exists(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(written))
                 File.Delete(path);
         }
         catch (IOException) { }
