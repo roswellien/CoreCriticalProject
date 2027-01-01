@@ -21,6 +21,7 @@ import pack_builder
 
 from . import formats, map_cache, map_records, map_scenery
 from .exporter import compute_sha256
+from .environment import EnvironmentConfig, encode_mw34env1, validate_environment
 
 PACK_ID_PATTERN = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,31}\Z")
 VERSION_PATTERN = re.compile(
@@ -205,6 +206,16 @@ def _validate_project_inputs(
         raise MapExportError(
             f"base: Unsupported base operation {base!r}; expected one of {allowed}."
         )
+
+    # Ours (#1019): fail before cache reads or staging, even for fields only saved in the file.
+    lighting = getattr(project, "lighting", None)
+    if lighting is not None:
+        if not isinstance(lighting, EnvironmentConfig):
+            raise MapExportError("lighting: Expected an environment object or null.")
+        try:
+            validate_environment(lighting)
+        except ValueError as error:
+            raise MapExportError(f"lighting: {error}.") from error
 
     drop_config = getattr(project, "drop_config", None)
     if drop_config is not None:
@@ -661,6 +672,23 @@ def build_mw3pack(
         except map_records.RecordError as error:
             raise MapExportError(f"records: {error}.") from error
 
+        # Ours (#1019): keep presence distinct from the default preset's numeric values.
+        lighting_bytes = None
+        if project.lighting is not None:
+            cameras = [
+                node.get("data", {}).get("Camera", {})
+                for node in nodes if node.get("name") == "camera1"
+            ]
+            world_far = cameras[0].get("clip_far") if len(cameras) == 1 else None
+            try:
+                world_document = load_record("reader", "world.zrd")
+                map_records.write_map_lighting(world_document, project.lighting, world_far)
+                reader_edits.setdefault("reader", {})["world.zrd"] = world_document
+                # The entry's label is not a lookup key: its folder owns this one profile.
+                lighting_bytes = encode_mw34env1("map", project.lighting)
+            except (map_records.RecordError, ValueError) as error:
+                raise MapExportError(f"lighting: {error}.") from error
+
         # (5) Lock the output folder, taking the lock only once when it is the cache folder.
         same_lock_folder = cache_root.resolve() == output_folder.resolve()
         output_lock = (
@@ -692,6 +720,8 @@ def build_mw3pack(
                 mod_root = pack_source / "mod"
                 world_dir = mod_root / "zbd" / pack_id
                 world_dir.mkdir(parents=True)
+                if lighting_bytes is not None:
+                    (world_dir / "mission-lighting.bin").write_bytes(lighting_bytes)
 
                 # Copy the cached GameZ generation before editing and repacking so the
                 # immutable cache folder is never written to.

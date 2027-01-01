@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from editor.core import map_records, map_scenery, map_world
 from editor.core.map_pack import MapAsset, MapPackProject
 from editor.core.map_records import NavPoint, RecordError
+from editor.core.environment import EnvironmentConfig
 from test_map_pack_scenery import make_terrain_model, make_terrain_node, make_world_node
 
 
@@ -69,6 +70,51 @@ def make_objectives_document() -> list:
             ["primary", ["valve_change", ["nav", ["Baker"], "valve", ["ia"], "value", [1]]]],
         ]
     ]
+
+
+# Ours (#1019): authored world records preserve unrelated weather and mission properties.
+def make_lighting_document() -> list:
+    return [[
+        "m1", ["sun", ["orientation", [1.0, 2.0, 3.0], "ambient", [0.25]],
+               "fog", ["color", [0.1, 0.2, 0.3], "range", [50.0, 1000.0],
+                       "hwrange", [100.0, 1200.0], "node", ["clouds"],
+                       "altitude", [10.0, 30.0], "state", [1]],
+               "weather", ["type", ["RAIN"]]],
+        "ia1", ["sun", ["orientation", [4.0, 5.0, 6.0]]],
+        "m4", ["ambient_temperature", [30.0]],
+        "mp1", ["sun", ["orientation", [7.0, 8.0, 9.0]]],
+    ]]
+
+
+class MapLightingRecordTests(unittest.TestCase):
+    def test_sun_and_fog_reach_all_missions_and_ia_with_clipped_distance(self):
+        for distance, expected in ((250.0, 250.0), (1500.0, 900.0)):
+            document = make_lighting_document()
+            original = copy.deepcopy(document)
+            environment = EnvironmentConfig(azimuth=115.0, elevation=35.0,
+                                            haze_color=[0.3, 0.5, 0.7], fog_distance=distance)
+            map_records.write_map_lighting(document, environment, 900.0)
+            blocks = pairs(document[0])
+            for name in ("m1", "m4", "ia1"):
+                block = pairs(blocks[name])
+                self.assertEqual(pairs(block["sun"])["orientation"], [-35.0, -25.0, 0.0])
+                fog = pairs(block["fog"])
+                self.assertEqual(fog["color"], [0.3, 0.5, 0.7])
+                self.assertEqual(fog["range"], [expected * 0.5, expected])
+                self.assertEqual(fog["hwrange"], fog["range"])
+            self.assertEqual(blocks["mp1"], pairs(original[0])["mp1"])
+            first = pairs(blocks["m1"])
+            self.assertEqual(first["weather"], pairs(pairs(original[0])["m1"])["weather"])
+            self.assertEqual(pairs(first["sun"])["ambient"], [0.25])
+            self.assertEqual(pairs(first["fog"])["node"], ["clouds"])
+            self.assertEqual(pairs(first["fog"])["altitude"], [10.0, 30.0])
+
+    def test_bad_world_ranges_and_record_shapes_are_refused(self):
+        for far in (None, True, 0.0, -1.0, float("nan"), float("inf"), 1000001.0):
+            with self.subTest(far=far), self.assertRaises(RecordError):
+                map_records.write_map_lighting(make_lighting_document(), EnvironmentConfig(), far)
+        with self.assertRaises(RecordError):
+            map_records.write_map_lighting([["m1", ["sun", [1]]]], EnvironmentConfig(), 900.0)
 
 
 class PlayerStartTests(unittest.TestCase):

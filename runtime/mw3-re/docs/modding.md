@@ -589,6 +589,49 @@ Initialize accepts the unpacked folder in fact needs a run of zStudio on the ref
 
 ### Map packs
 
+**A map's lighting (#1019):** a project with no `lighting`, or with `"lighting": null`,
+keeps the base world's lighting. A `lighting` object selects the map's own profile, even
+when it contains only the default values. Saving and loading a project preserves this
+difference. The builder writes `mod/zbd/<id>/mission-lighting.bin` in MW34ENV1 form.
+One profile belongs to that world folder and covers all its missions and Instant Action.
+Stock worlds (indices 0 through 8) never read it. A missing file inherits the base; a
+malformed file logs the problem and inherits the base without retaining a preceding map's light.
+
+With Enhanced lighting, the map supplies sun direction, colour and strength, ambient colour
+and strength, night world gain, sky tint/brightness/glow/grade, horizon and haze colour.
+The stock base's sealed-interior policy and mission-keyed environment-pack overrides do
+not replace the map profile. `is_interior` suppresses its sun and sky. Arena time of day
+takes precedence; Daytime Lighting replaces an outdoor map's lighting and brightens an
+interior's fill. Daytime Lighting keeps the map's own rain. Rain intensity works with
+Enhanced lighting and the player's **World Rain** switched on; interiors stay dry.
+An authored zero rain intensity also suppresses inherited stock rain. Terrain materials
+continue to use the base world's identity and HD packs.
+
+Original lighting, including older runtimes, reads the generated `world.zrd` instead:
+the builder writes sun orientation, fog colour from `haze_color`, and fog ranges from
+`fog_distance` in every `m<n>` and `ia<n>` block. The fog interval begins at half that
+distance and ends at the distance capped to `camera1`'s own far clip. The existing
+draw-distance option still scales the interval, with the render path capping it to the
+active far plane. Other original sun, sky and weather properties stay the base's own.
+
+Stored `azimuth` is the game's number in degrees: **0 = +X, 90 = +Z**, increasing from
++X toward +Z, then -X and -Z. It is not a compass bearing. `solve_time_of_day` and
+`get_environment_preset` accept an optional final `base_world` argument, defaulting to
+`"c1"`. The solver's dawn (06:00), noon (12:00) and sunset (18:00) mean east, south and
+west on that base's compass. For `c1`, `c2` and `t1`, the game azimuth is compass + 90;
+for `c3`, `c4` and `c4b`, it is compass + 270, modulo 360. This conversion applies only
+when generating a preset or solving a time. Typed and saved azimuths are never converted.
+The hour and preset name are labels; editing either alone does not recompute saved values.
+
+These fields remain saved authoring data with no map-profile consumer in the renderer:
+`wet_reflection`, `has_lightning`, `valley_fog_altitude`, `valley_fog_density`,
+`dust_intensity`, `smog_intensity`, `heat_shimmer`, `volcanic_ash`, `lava_glow`,
+`shadows`, `shadow_range`, `shadow_bias`, `shadow_darkness`, `env_lights` and `haze_scale`.
+They still must satisfy the format's bounds. The builder refuses non-finite or
+out-of-range numbers, malformed vectors, invalid flags and invalid horizon intervals
+instead of clamping them. The support table groups unused editor controls under weather;
+its notes identify the conditions for the fields that reach the game.
+
 The mod tools can export a map project as a standalone schema 3 `.mw3pack` that adds its own world
 without replacing any original operation:
 

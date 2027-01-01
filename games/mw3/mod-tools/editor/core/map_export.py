@@ -44,10 +44,6 @@ LIGHTING_GROUPS = {
         "ambient_color",
         "ambient_strength",
         "night_world_gain",
-        "shadows",
-        "shadow_range",
-        "shadow_bias",
-        "shadow_darkness",
     ),
     "sky": (
         "sky_tint",
@@ -59,10 +55,16 @@ LIGHTING_GROUPS = {
         "horizon_low",
         "horizon_high",
     ),
-    "haze": ("haze_color", "haze_scale"),
+    "haze": ("haze_color",),
     "fog": ("fog_distance",),
     "rain": ("rain_intensity",),
     "weather": (
+        # Ours (#1019): these profile fields have no renderer consumer.
+        "shadows",
+        "shadow_range",
+        "shadow_bias",
+        "shadow_darkness",
+        "haze_scale",
         "wet_reflection",
         "has_lightning",
         "valley_fog_altitude",
@@ -136,6 +138,8 @@ def read_project_document(project_folder: Path) -> dict[str, Any]:
         ("lighting", dict, "an object"),
         ("objectives", dict, "an object"),
     ):
+        if name == "lighting" and document.get(name) is None:
+            continue  # Ours (#1019): null keeps the base's own lighting.
         if name in document and not isinstance(document[name], expected):
             raise ValueError(f"project: {name} must be {described}.")
     for number, asset in enumerate(document.get("assets", []), start=1):
@@ -242,7 +246,7 @@ def _not_in_game(
     """Name the parts this project uses that are saved but don't reach the game."""
     objects = [item for item in project.assets if not item.asset_type.startswith("trig_")]
     objectives = document.get("objectives", {})
-    lighting = document.get("lighting", {})
+    lighting = document.get("lighting") or {}
     drop_config = project.drop_config if isinstance(project.drop_config, dict) else {}
     used = {
         "objects.combat": any(

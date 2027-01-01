@@ -2,6 +2,7 @@
 // in mw3.cfg's order, the player's own files never served from a mod, a
 // mod's loose .zrd over its archive's entry, nothing changed without mods.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <cstdint>
@@ -10,12 +11,14 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "check.h"
+#include "mech3/map_lighting.hpp"  // Ours (#1019).
 #include "mods_game_mw3.h"
 #include "upgrades/mods/campaign_entries.h"
 #include "upgrades/mods/found_worlds.h"
@@ -1379,7 +1382,138 @@ struct SavedWorldBases {
     mech3::mod_world_bases() = bases;
   }
 };
+
+// Ours (#1019): a single authored MW34ENV1 entry, independent of installed game data.
+std::vector<uint8_t> authored_map_lighting() {
+  std::vector<uint8_t> bytes{'M', 'W', '3', '4', 'E', 'N', 'V', '1'};
+  const auto append_integer = [&](uint32_t value) {
+    for (unsigned shift = 0; shift < 32; shift += 8)
+      bytes.push_back(static_cast<uint8_t>(value >> shift));
+  };
+  append_integer(1);
+  append_integer(3);
+  bytes.insert(bytes.end(), {'m', 'a', 'p'});
+  const std::array<float, 47> values{
+      115.f, 35.f, .9f, .8f, .7f, 1.5f, .1f, .2f, .3f, .25f, .4f,
+      .5f, .6f, .7f, 1.f, .7f, .6f, .5f, .8f, 3.f, .1f, .2f, .3f, .1f, .6f,
+      .2f, .3f, .4f, 1.f, 1.f, 1.f, 1200.f, 0.f, 400.f, .005f, .75f,
+      .65f, .5f, 0.f, -10.f, .2f, .1f, .1f, .1f, .1f, .1f, 0.f};
+  for (float value : values) {
+    uint32_t bits;
+    std::memcpy(&bits, &value, 4);
+    append_integer(bits);
+  }
+  append_integer(0);
+  return bytes;
+}
+
+void map_lighting_float(std::vector<uint8_t>& bytes, size_t index, float value) {
+  uint32_t bits;
+  std::memcpy(&bits, &value, 4);
+  for (unsigned part = 0; part < 4; ++part)
+    bytes[19 + index * 4 + part] = static_cast<uint8_t>(bits >> (part * 8));
+}
 }  // namespace
+
+TEST(mods_map_lighting_wire_rejects_malformed_values_and_sizes) {
+  const auto valid = authored_map_lighting();
+  const auto environment = platform::decode_map_lighting(valid);
+  EXPECT(environment.azimuth == 115.f && environment.elevation == 35.f);
+  EXPECT(environment.sun_color[0] == .9f && environment.ambient_strength == .25f);
+  EXPECT(environment.sky_glow_focus == 3.f && environment.haze_color[2] == .4f);
+  EXPECT(environment.rain_intensity == .65f && environment.fog_distance == 1200.f);
+  const auto refused = [](const std::vector<uint8_t>& bytes) {
+    try {
+      platform::decode_map_lighting(bytes);
+      return false;
+    } catch (const std::runtime_error&) {
+      return true;
+    }
+  };
+  for (size_t size = 0; size < valid.size(); ++size)
+    EXPECT(refused(std::vector<uint8_t>(valid.begin(), valid.begin() + size)));
+  auto changed = valid;
+  changed.push_back(0);
+  EXPECT(refused(changed));
+  for (size_t position : {size_t{0}, size_t{8}, size_t{12}, size_t{16}, valid.size() - 4}) {
+    changed = valid;
+    changed[position] = 255;
+    EXPECT(refused(changed));
+  }
+  for (size_t index = 0; index < 47; ++index) {
+    for (float value : {std::numeric_limits<float>::quiet_NaN(),
+                        std::numeric_limits<float>::infinity(),
+                        -std::numeric_limits<float>::infinity(), -1000001.f, 1000001.f}) {
+      changed = valid;
+      map_lighting_float(changed, index, value);
+      EXPECT(refused(changed));
+    }
+  }
+  changed = valid;
+  map_lighting_float(changed, 23, .7f);
+  EXPECT(refused(changed));
+  changed = valid;
+  for (size_t index : {size_t{32}, size_t{38}, size_t{46}})
+    changed[19 + index * 4] = 1;
+  const auto flagged = platform::decode_map_lighting(changed);
+  EXPECT(flagged.shadows && flagged.has_lightning && flagged.is_interior);
+  changed = valid;
+  changed[valid.size() - 4] = 1;
+  changed.resize(valid.size() + 48, 0);
+  EXPECT(platform::decode_map_lighting(changed).env_lights.size() == 1);
+  for (size_t component = 0; component < 12; ++component) {
+    auto malformed = changed;
+    // The emitter's first float follows the count, so it is word 48 of this fixture.
+    map_lighting_float(malformed, 48 + component,
+                       std::numeric_limits<float>::quiet_NaN());
+    EXPECT(refused(malformed));
+  }
+}
+
+TEST(mods_map_lighting_stays_in_its_world_and_clears_on_stock_failure_and_absence) {
+  SavedMounts keep_mounts;
+  SavedWorldBases keep_worlds;
+  const auto previous = platform::map_lighting();
+  struct RestoreLighting {
+    std::optional<mw34::campaign::MissionEnvironment> previous;
+    ~RestoreLighting() { platform::map_lighting() = previous; }
+  } keep_lighting{previous};
+  const std::string root = tmp("mods-map-lighting");
+  zutl::mounts() = {};
+  zutl::mount(root);
+  mech3::mod_worlds() = {"coast", "ridge", "missing"};
+  mech3::mod_world_bases() = {{"coast", 0}, {"ridge", 0}, {"missing", 0}};
+  const auto write_profile = [&](const std::string& world, float azimuth) {
+    auto bytes = authored_map_lighting();
+    map_lighting_float(bytes, 0, azimuth);
+    put(fs::path(root) / "zbd" / world / "mission-lighting.bin",
+        std::string(bytes.begin(), bytes.end()));
+  };
+  write_profile("coast", 25.f);
+  write_profile("ridge", 200.f);
+  write_profile("c1", 300.f);
+  for (const auto& row : std::vector<std::pair<int32_t, float>>{{9, 25.f}, {10, 200.f}}) {
+    mech3::load_map_lighting(row.first, true);
+    EXPECT(platform::map_lighting() && platform::map_lighting()->azimuth == row.second);
+    const auto identity = mech3::mission_renderer_identity(1, row.first, 1, true);
+    EXPECT(identity.world_index == 0);
+  }
+  for (int32_t index = 0; index < 9; ++index) {
+    mech3::load_map_lighting(9, true);
+    mech3::load_map_lighting(index, true);
+    EXPECT(!platform::map_lighting());
+  }
+  mech3::load_map_lighting(9, true);
+  mech3::load_map_lighting(9, false);
+  EXPECT(!platform::map_lighting());
+  mech3::load_map_lighting(9, true);
+  mech3::load_map_lighting(11, true);
+  EXPECT(!platform::map_lighting());
+  mech3::load_map_lighting(9, true);
+  put(fs::path(root) / "zbd/ridge/mission-lighting.bin", "broken");
+  mech3::load_map_lighting(10, true);
+  EXPECT(!platform::map_lighting());
+}
 
 TEST(mods_world_bases_validate_whole_rows_and_first_declaration) {
   mech3::ModInfo valid;

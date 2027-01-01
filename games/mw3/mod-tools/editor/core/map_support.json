@@ -17,12 +17,21 @@
     "briefing": { "state": "saved", "issue": 1020 },
     "drop_config.player": { "state": "saved", "issue": 1346 },
     "drop_config.lance": { "state": "saved", "issue": 1346 },
-    "lighting.time_of_day": { "state": "saved", "issue": 1019 },
-    "lighting.sun": { "state": "saved", "issue": 1019 },
-    "lighting.sky": { "state": "saved", "issue": 1019 },
-    "lighting.haze": { "state": "saved", "issue": 1019 },
-    "lighting.fog": { "state": "saved", "issue": 1019 },
-    "lighting.rain": { "state": "saved", "issue": 1019 },
+    "lighting.time_of_day": {
+      "state": "game",
+      "note": "Presets and the solver set sun and sky values; an hour label alone changes no light."
+    },
+    "lighting.sun": {
+      "state": "game",
+      "note": "Enhanced lighting; Original lighting reads sun orientation only. Player and arena lighting choices take precedence."
+    },
+    "lighting.sky": { "state": "game", "note": "Enhanced lighting only; interiors suppress sky." },
+    "lighting.haze": { "state": "game" },
+    "lighting.fog": {
+      "state": "game",
+      "note": "Original lighting distance; capped at the world's far range and scaled by draw distance."
+    },
+    "lighting.rain": { "state": "game", "note": "Enhanced lighting with the player's World Rain on; interiors stay dry." },
     "lighting.weather": { "state": "saved", "issue": 1019 },
     "textures": { "state": "game" }
   },

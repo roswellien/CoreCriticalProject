@@ -173,7 +173,8 @@ class MapExportTests(unittest.TestCase):
         self.write(
             assets=[an_object("bunker", health=250, is_objective=True), an_object("trig_evac")],
             objectives={"primary": [{"desc": "Win"}], "briefing_text": "Go"},
-            lighting={"time_of_day": 6.0, "fog_distance": 800, "rain_intensity": 0.5},
+            lighting={"time_of_day": 6.0, "fog_distance": 800, "rain_intensity": 0.5,
+                      "wet_reflection": 0.5, "shadow_range": 500.0},
         )
         fields = {note["field"] for note in map_export.check_project(self.folder)["not_in_game"]}
         self.assertEqual(
@@ -184,9 +185,7 @@ class MapExportTests(unittest.TestCase):
                 "triggers",
                 "objectives",
                 "briefing",
-                "lighting.time_of_day",
-                "lighting.fog",
-                "lighting.rain",
+                "lighting.weather",
             },
         )
 

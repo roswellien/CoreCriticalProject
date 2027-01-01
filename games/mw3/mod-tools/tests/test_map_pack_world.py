@@ -37,6 +37,7 @@ from test_map_pack_records import (  # noqa: E402
     make_objectives_document,
     make_waynet_document,
     pairs,
+    make_lighting_document,
 )
 from test_map_pack_scenery import (  # noqa: E402
     make_object_node,
@@ -44,6 +45,7 @@ from test_map_pack_scenery import (  # noqa: E402
     make_terrain_node,
     make_world_node,
 )
+from editor.core.environment import EnvironmentConfig, encode_mw34env1
 
 
 class ConversionPaths(unittest.TestCase):
@@ -403,6 +405,7 @@ class MapWorldBuilderTests(unittest.TestCase):
                 points = ("Able", "Baker", "Charlie")
                 documents[f"{name}.zrd"] = make_waynet_document(name, points)
             documents["objectives.zrd"] = make_objectives_document()
+            documents["world.zrd"] = make_lighting_document()
         elif source.name.startswith("reader"):
             documents["aiv.zrd"] = make_aiv_document()
         for name, document in documents.items():
@@ -412,6 +415,8 @@ class MapWorldBuilderTests(unittest.TestCase):
     def _stub_unpack_gamez_zbd(self, source, folder, *, mech3ax_dir):
         folder.mkdir(parents=True, exist_ok=True)
         nodes, models = _sample_gamez_scene()
+        if getattr(self, "lighting_camera", False):
+            nodes.append({"name": "camera1", "data": {"Camera": {"clip_far": 900.0}}})
         (folder / "nodes.json").write_text(json.dumps(nodes), encoding="utf-8")
         (folder / "models.json").write_text(json.dumps(models), encoding="utf-8")
         (folder / "materials.json").write_text("[]", encoding="utf-8")
@@ -478,6 +483,7 @@ class MapWorldBuilderTests(unittest.TestCase):
             version="1.2.3",
             description="Authored test map.",
             base_operation=base,
+            lighting=None,
             terrain=TerrainConfig(height_modifications={"10.0,20.0": 18.5}),
             drop_config={},
             assets=assets,
@@ -624,6 +630,61 @@ class MapWorldBuilderTests(unittest.TestCase):
         self.assertEqual(c1_nodes[-1]["area_partition"], {"x": 2, "z": 1})
         self.assertEqual(c1_nodes[1], _sample_gamez_scene()[0][1])
         self.assertEqual(c1_models[0]["vertices"][0]["y"], 18.5)
+
+    # Ours (#1019): a present default profile is exported, not mistaken for inheritance.
+    def test_lighting_presence_round_trips_without_changing_saved_angles(self) -> None:
+        for document in ({}, {"lighting": None}, {"lighting": {}},
+                         {"lighting": {"azimuth": -27.5}}):
+            with self.subTest(document=document):
+                project = MapPackProject.from_dict(document)
+                saved = project.to_dict()
+                restored = MapPackProject.from_dict(saved)
+                if document.get("lighting") is None:
+                    self.assertIsNone(project.lighting)
+                    self.assertIsNone(saved["lighting"])
+                    self.assertIsNone(restored.lighting)
+                else:
+                    self.assertIsNotNone(restored.lighting)
+                    self.assertEqual(restored.lighting.azimuth,
+                                     document["lighting"].get("azimuth", 235.0))
+
+    def test_two_map_profiles_are_world_scoped_and_repack_original_lighting(self) -> None:
+        self.lighting_camera = True
+        self._prepare("c1")
+        for pack_id, lighting in (("own-default", EnvironmentConfig()),
+                                  ("own-night", EnvironmentConfig(azimuth=-27.5,
+                                                                  rain_intensity=0.7))):
+            project = self._sample_project(pack_id=pack_id)
+            project.lighting = lighting
+            output = self.output_dir / f"{pack_id}.mw3pack"
+            map_world.build_mw3pack(project, output, game_root=self.install,
+                                   mech3ax_dir=self.tools, cache_dir=self.cache)
+            with zipfile.ZipFile(output) as archive:
+                lighting_name = f"mod/zbd/{pack_id}/mission-lighting.bin"
+                self.assertEqual(archive.read(lighting_name), encode_mw34env1("map", lighting))
+                self.assertEqual([name for name in archive.namelist()
+                                  if name.endswith("mission-lighting.bin")], [lighting_name])
+                for filename in ("readerm1.zbd", "readeria1.zbd"):
+                    self.assertEqual(archive.read(f"mod/zbd/{pack_id}/{filename}"),
+                                     (self.install / "zbd/c1" / filename).read_bytes())
+            world = self.packed_reader_payloads["reader.zbd"]["world.zrd.json"]
+            for block_name in ("m1", "m4", "ia1"):
+                block = pairs(pairs(world[0])[block_name])
+                self.assertEqual(pairs(block["sun"])["orientation"],
+                                 [-lighting.elevation, 90.0 - lighting.azimuth, 0.0])
+                self.assertEqual(pairs(block["fog"])["hwrange"], [450.0, 900.0])
+
+    def test_invalid_lighting_is_refused_before_cache_access_or_output_writes(self) -> None:
+        project = self._sample_project()
+        project.lighting = EnvironmentConfig(sun_strength=float("nan"))
+        before = _folder_snapshot(self.output_dir)
+        with mock.patch.object(map_cache, "check_map_caches_with_hashes") as caches:
+            with self.assertRaisesRegex(map_world.MapExportError, "sun_strength"):
+                map_world.build_mw3pack(project, self.output_dir / "bad.mw3pack",
+                                       game_root=self.install, mech3ax_dir=self.tools,
+                                       cache_dir=self.cache)
+        caches.assert_not_called()
+        self.assertEqual(_folder_snapshot(self.output_dir), before)
 
     def test_two_maps_on_one_base_share_no_conflicting_world_files(self) -> None:
         self._prepare("c1")
