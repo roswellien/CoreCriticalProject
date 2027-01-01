@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import tempfile
 from collections import Counter
@@ -19,7 +20,7 @@ import pack_builder
 from . import extract_assets_3d, formats, map_cache, map_scenery
 from .exporter import compute_sha256
 
-ASSETS_EXTRACTOR_VERSION = "map-assets-3"
+ASSETS_EXTRACTOR_VERSION = "map-assets-4"
 
 
 def _find_texture_archives(game_root: Path, base: str) -> tuple[Path, list[tuple[str, Path]]]:
@@ -146,6 +147,28 @@ def _node_heights_can_change(
     return model_use_count == 1 and only_moved
 
 
+def _stacked_vertices(vertices: list[list[float]], places: list[list[float]]) -> set[int]:
+    """Points with another point right above or below, as on a cliff or a bridge.
+
+    A height change names only x and z, so it would move both to one height.
+    """
+    reach = map_scenery.TERRAIN_MATCH_TOLERANCE
+    cells: dict[tuple[int, int], list[int]] = {}
+    for index, (x, z) in enumerate(places):
+        cells.setdefault((math.floor(x), math.floor(z)), []).append(index)
+    stacked: set[int] = set()
+    for index, (x, z) in enumerate(places):
+        column, row = math.floor(x), math.floor(z)
+        for other_column in range(column - 1, column + 2):
+            for other_row in range(row - 1, row + 2):
+                for other in cells.get((other_column, other_row), ()):
+                    other_x, other_z = places[other]
+                    same_place = abs(other_x - x) <= reach and abs(other_z - z) <= reach
+                    if same_place and abs(vertices[other][1] - vertices[index][1]) > 0.15:
+                        stacked.add(index)
+    return stacked
+
+
 def _extract_terrain_with_textures(
     nodes: list[dict[str, Any]],
     models: list[dict[str, Any]],
@@ -154,14 +177,19 @@ def _extract_terrain_with_textures(
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Build welded terrain with per-face texture stems and the needed terrain textures map.
 
-    `locked_vertices` lists the points whose height the map builder refuses to change, so an
-    editor can leave them alone. Vertex welding and polygon triangulation match extract_assets_3d.extract_welded_terrain,
+    `locked_vertices` lists the points an editor must leave alone: the map builder refuses to
+    change their height, or a height change would also move ground above or below them.
+    `vertex_places` holds each point's x and z as the game has them. Height changes name a point
+    by these, because the rounded position of a vertex can be nearer to another point.
+
+    Vertex welding and polygon triangulation match extract_assets_3d.extract_welded_terrain,
     which ignores a node's rotation and scale. Here they are applied.
     """
     all_verts: list[list[float]] = []
     all_faces: list[list[int]] = []
     face_textures: list[str | None] = []
     face_uvs: list[list[list[float]] | None] = []
+    vertex_places: list[list[float]] = []
     locked_vertices: set[int] = set()
     vert_map: dict[tuple[float, float, float], int] = {}
     needed_textures: dict[str, str] = {}
@@ -189,14 +217,15 @@ def _extract_terrain_with_textures(
         local_to_global: list[int] = []
         for vertex in model.get("vertices", []):
             local = (vertex["x"], vertex["y"], vertex["z"], 1.0)
-            gx, gy, gz = (
-                round(sum(factor * value for factor, value in zip(row, local)), 1)
-                for row in placement[:3]
-            )
+            exact = [
+                sum(factor * value for factor, value in zip(row, local)) for row in placement[:3]
+            ]
+            gx, gy, gz = (round(value, 1) for value in exact)
             key = (gx, gy, gz)
             if key not in vert_map:
                 vert_map[key] = len(all_verts)
                 all_verts.append([gx, gy, gz])
+                vertex_places.append([round(exact[0], 4), round(exact[2], 4)])
             local_to_global.append(vert_map[key])
             if not heights_can_change:
                 locked_vertices.add(vert_map[key])
@@ -217,8 +246,10 @@ def _extract_terrain_with_textures(
                 face_textures.append(stem)
                 face_uvs.append(None if uvs is None else [uvs[position] for position in triangle])
 
+    locked_vertices |= _stacked_vertices(all_verts, vertex_places)
     terrain_document = {
         "vertices": all_verts,
+        "vertex_places": vertex_places,
         "faces": all_faces,
         "face_textures": face_textures,
         "face_uvs": face_uvs,
@@ -285,6 +316,21 @@ def _read_optional_json_list(path: Path) -> list[Any]:
         return []
     data = json.loads(path.read_text(encoding="utf-8"))
     return data if isinstance(data, list) else []
+
+
+def read_prepared_ground(base: str, cache_dir: Path) -> dict[str, list[Any]]:
+    """The nodes, models, materials and textures an earlier preparation read from the game.
+
+    It takes no lock and checks no game file, so it is quick enough to run while someone edits.
+    An export still checks that the prepared files match the game.
+    """
+    generation = map_cache.current_generation(Path(cache_dir).absolute(), f"{base}_gamez")
+    if generation is None:
+        raise map_cache.CacheError(f"cache: The map data of {base} has not been prepared yet.")
+    return {
+        name: _read_optional_json_list(generation / f"{name}.json")
+        for name in ("nodes", "models", "materials", "textures")
+    }
 
 
 def _replace_damaged_generation(

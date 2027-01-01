@@ -22,6 +22,7 @@
     "games/mw3/mod-tools/editor/core/map_pack.py",
     "games/mw3/mod-tools/editor/core/map_scenery.py",
     "games/mw3/mod-tools/editor/core/map_support.json",
+    "games/mw3/mod-tools/editor/core/map_terrain_check.py",
     "games/mw3/mod-tools/editor/core/map_world.py",
     "games/mw3/mod-tools/editor/core/mission_loader.py",
     "games/mw3/mod-tools/editor/core/project.py",

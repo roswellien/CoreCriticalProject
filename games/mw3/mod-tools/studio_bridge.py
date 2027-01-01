@@ -22,6 +22,7 @@ Commands:
 - `map-prepare`: prepare immutable map caches for one base operation.
 - `map-extract-assets`: extract preview terrain, objects and textures into a map cache generation.
 - `map-check-project`: list what stops a map project's export, without reading the game.
+- `map-check-terrain`: try a map project's height changes on prepared ground.
 - `map-build-pack`: export a map project as an archive in an existing folder.
 
 Area handlers live in fixed sibling modules (such as `studio_bridge_mech.py`) loaded
@@ -271,6 +272,13 @@ def build_parser() -> _BridgeParser:
     )
     map_check_parser.add_argument("--project", type=Path, required=True)
 
+    map_terrain_parser = subparsers.add_parser(
+        "map-check-terrain", help="try a map project's height changes on prepared ground"
+    )
+    map_terrain_parser.add_argument("--project", type=Path, required=True)
+    map_terrain_parser.add_argument("--output", type=Path, required=True)
+    map_terrain_parser.add_argument("--cache-dir", type=Path, required=True)
+
     map_build_parser = subparsers.add_parser(
         "map-build-pack", help="export a map project as an archive in an existing folder"
     )
@@ -349,6 +357,11 @@ def main(arguments: list[str] | None = None) -> int:
         elif args.command == "map-check-project":
             map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
             payload = map_area.map_check_project(args.project)
+        elif args.command == "map-check-terrain":
+            map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
+            payload = map_area.map_check_terrain(
+                args.project, args.output, cache_dir=args.cache_dir
+            )
         elif args.command == "map-build-pack":
             map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
             payload = map_area.map_build_pack(

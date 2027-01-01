@@ -13,7 +13,7 @@ import io
 from pathlib import Path
 from typing import Any
 
-from editor.core import map_assets, map_cache, map_export
+from editor.core import map_assets, map_cache, map_export, map_terrain_check
 
 
 def map_prepare(
@@ -69,6 +69,14 @@ def map_extract_assets(
 def map_check_project(project: Path) -> dict[str, Any]:
     """List what stops a map project's export, without reading the game."""
     return {"ok": True, **map_export.check_project(project)}
+
+
+def map_check_terrain(project: Path, output: Path, *, cache_dir: Path) -> dict[str, Any]:
+    """Write the ground an export would have, and list the height changes it refuses."""
+    return {
+        "ok": True,
+        **map_terrain_check.check_terrain(project, output, cache_dir=cache_dir),
+    }
 
 
 def map_build_pack(
