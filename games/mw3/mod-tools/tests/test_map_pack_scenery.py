@@ -355,14 +355,53 @@ class ObjectPlacementTests(unittest.TestCase):
         self.assertIsNone(copied["RotateTranslateScale"]["original"])
         self.assertEqual(template["original"], {"r00": 1.0})
 
-    def test_damaged_template_data_is_refused_by_name(self) -> None:
-        bunker = [MapAsset("bad", "bunker", "Rejected", 0.0, 0.0, 0.0)]
-        transform = self.nodes[1]["data"]["Object3d"]["transform"]["RotateTranslateScale"]
-        scale = transform["scale"]
-        transform["scale"] = {"x": 1.0}
-        with self.assertRaisesRegex(SceneryError, "Rejected.*scale"):
+    def test_a_template_seen_in_every_zone_is_copied_but_not_one_in_a_tunnel(self) -> None:
+        bunker = [MapAsset("first", "bunker", "First", 0.0, 0.0, 0.0)]
+        for node in self.nodes[1:3]:
+            node["zone_id"] = -1  # As c1's repair stations, which are in no zone of their own.
+        nodes = copy.deepcopy(self.nodes)
+        placed = self.place(bunker, nodes=nodes)[0]
+        self.assertEqual(nodes[placed["node_index"]]["zone_id"], -1)
+        for node in self.nodes[1:3]:
+            node["zone_id"] = 71
+        with self.assertRaisesRegex(SceneryError, "no surface template"):
             self.place(bunker)
-        transform["scale"] = scale
+
+    def test_a_part_drawn_at_a_distance_is_copied(self) -> None:
+        detail = {"Lod": {"range": {"min": 0.0, "max": 100.0}}}
+        self.nodes[4]["data"] = detail
+        placed = self.place([MapAsset("first", "bunker", "First", 0.0, 0.0, 0.0)])[0]
+        copied = self.nodes[self.nodes[placed["node_index"]]["child_indices"][0]]
+        self.assertEqual(copied["data"], detail)
+        self.assertIsNot(copied["data"], detail)
+
+    def test_only_a_copy_without_a_destruction_animation_hides_its_wreck(self) -> None:
+        self.nodes[4]["name"] = "destroyed"
+        self.nodes[4].setdefault("flags", {})["active"] = True
+        for definitions, is_drawn in ((self.definitions, True), ([], False)):
+            self.definitions = definitions
+            nodes = copy.deepcopy(self.nodes)
+            placed = self.place(
+                [MapAsset("first", "bunker", "First", 0.0, 0.0, 0.0)], nodes=nodes
+            )[0]
+            wreck = nodes[nodes[placed["node_index"]]["child_indices"][0]]
+            self.assertEqual(wreck["flags"]["active"], is_drawn)
+            self.assertTrue(nodes[4]["flags"]["active"])  # The base's own stays as it was.
+
+    def test_a_template_with_a_damaged_scale_is_passed_over(self) -> None:
+        bunker = [MapAsset("first", "bunker", "First", 0.0, 0.0, 0.0)]
+        for index in (1, 2):
+            data = self.nodes[index]["data"]["Object3d"]
+            data["transform"]["RotateTranslateScale"]["scale"] = {"x": 1.0}
+            nodes = copy.deepcopy(self.nodes)
+            if index == 1:  # The second bunker is still sound, so it is the one copied.
+                self.assertEqual(self.place(bunker, nodes=nodes)[0]["name"], "rbunk03")
+            else:
+                with self.assertRaisesRegex(SceneryError, "no surface template"):
+                    self.place(bunker, nodes=nodes)
+
+    def test_a_destruction_animation_without_a_name_is_refused(self) -> None:
+        bunker = [MapAsset("bad", "bunker", "Rejected", 0.0, 0.0, 0.0)]
         del self.definitions[0]["anim_name"]
         with self.assertRaisesRegex(SceneryError, "Rejected.*animation"):
             self.place(bunker)

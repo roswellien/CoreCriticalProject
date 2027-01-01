@@ -39,6 +39,16 @@ TERRAIN_TOO_NARROW = (
     "Undo one of them, or move the points beside it by the same amount."
 )
 
+# The zones whose objects can be copied to the surface: 1 is the open ground, and -1 is drawn
+# and hit in every zone, as c1's repair stations are. Any other zone is a room or a tunnel, and
+# its objects are left out while the camera is on the surface.
+# Evidence: zone_visible in the runtime's gmod_cull.cpp, where -1 is the byte 0xff.
+SURFACE_ZONES = (1, -1)
+
+# The kinds of parts a copy may have. A Lod is the distance its parts are drawn at, as in c1's
+# crates, and holds no node numbers.
+COPIED_PARTS = {"Object3d", "Lod"}
+
 # Ours (#1363): resolve a surface template from each named family in the owner's cache.
 # Whole objects only: comcntr and tripod guns leave their separate bodies behind.
 OBJECT_TEMPLATES: dict[str, dict[str, str]] = {
@@ -440,7 +450,7 @@ def _template_index(nodes: list[dict], family: str, kind: str,
         name = node.get("name", "")
         if not isinstance(name, str) or not pattern.fullmatch(name):
             continue
-        if node.get("parent_indices") != [0] or node.get("zone_id") != 1:
+        if node.get("parent_indices") != [0] or node.get("zone_id") not in SURFACE_ZONES:
             continue
         transform = _extract_node_transform(node)
         data = node.get("data")
@@ -478,7 +488,7 @@ def _subtree_indices(nodes: list[dict], root: int, label: str) -> list[int]:
         node = nodes[index]
         if node.get("data") == "Empty":
             raise SceneryError(f"object: {label}: template links to a free node.")
-        if "Object3d" not in node["data"]:
+        if not COPIED_PARTS.intersection(node["data"]):
             # A light, sound or camera holds node numbers of its own, which a copy would share.
             raise SceneryError(f"object: {label}: template has a part that can't be copied.")
         children = node.get("child_indices")
@@ -613,10 +623,15 @@ def place_objects(
                 )
             copied["anim_name"] = _new_name(animation_name, names, 31)
             copied_definitions.append(copied)
+        # A destruction animation switches the wreck off when the mission starts. The repair
+        # station has none of its own, and its copy would show the wreck inside the station.
+        has_loose_wreck = not copied_definitions and not kind.startswith("turret_")
         for index in indices:
             node = copy.deepcopy(nodes[index])
             if index == root:
                 node["name"] = root_name
+            elif has_loose_wreck and node.get("name") == "destroyed":
+                node.setdefault("flags", {})["active"] = False
             node["child_indices"] = [remapped[child] for child in node["child_indices"]]
             node["parent_indices"] = (
                 [0] if index == root else [remapped[parent] for parent in node["parent_indices"]]
@@ -642,10 +657,7 @@ def place_objects(
                 raise SceneryError(f"object: {label}: template has an invalid area_partition.")
             copied_root["area_partition"] = {"x": column, "z": row}
         scale = transform.get("scale") or {"x": 1.0, "y": 1.0, "z": 1.0}
-        scale_y = _as_finite_float(scale.get("y"))
-        if scale_y is None:
-            raise SceneryError(f"object: {label}: template has an invalid scale.")
-        minimum_y, maximum_y = _node_world_y_range(copied_root, y, scale_y)
+        minimum_y, maximum_y = _node_world_y_range(copied_root, y, scale["y"])
         links.append((row, column, in_cell, in_children, minimum_y, maximum_y))
         records.append({
             "asset_id": str(getattr(asset, "asset_id", "")), "asset_type": kind,
