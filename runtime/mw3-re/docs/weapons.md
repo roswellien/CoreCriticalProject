@@ -232,6 +232,19 @@ When the mech takes a configuration (0x414501..0x414732, mech code, ported as
 4. Equipment counts; TAG mounts weapon 0x20 into group 5 through 0x4b0460
    (no 16-weapon check); the AMS gets 100 rounds per AMS (0x4146f9).
 
+### Ammo multiplier (ours, #1446)
+
+Native-only fields: `AmmoBin::loaded_unscaled` / `loaded_scaled` and
+`Ams::rounds_scaled` (`mech3/weapon.h`). `mech3::configure_weapons` itself is
+unchanged; the scaling runs after it at `launch_player`
+(`mech3/mission_launch.cpp`), the `mech_set_config` hook override in
+`mech3/app_mission.cpp` (campaign lancemates), `program_pilot_set_mech` and
+`salvage_weapons` (`mech3/app_mech.cpp`), and `Mech::repair`
+(`mech3/mech_repair.cpp`). Scaled rounds are rounded up (at least 1 where the
+loadout had rounds); a field base charges the stock the original rounds rounded
+up, and leftovers returned to the stock convert back rounded down, never more
+than was loaded.
+
 ### Sixteen weapons
 
 A manager holds 16 weapons, and neither add in the exe checks: 0x4b0400 and 0x4b0460 write the next
