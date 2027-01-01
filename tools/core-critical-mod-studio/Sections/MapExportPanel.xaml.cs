@@ -9,7 +9,6 @@ namespace CoreCriticalModStudio.Sections;
 public partial class MapExportPanel : UserControl
 {
     private static readonly TimeSpan LoadLimit = TimeSpan.FromMinutes(5);
-    private static readonly TimeSpan ReportTimeout = TimeSpan.FromSeconds(30);
 
     private MapProject? project;
     private MapExports? exports;
@@ -273,14 +272,10 @@ public partial class MapExportPanel : UserControl
             createInstaller: (data, library) => new NotifyingInstaller(
                 new PackManager(data, packLibraryRoot: library), ForbidCancel));
         var result = await Task.Run(() => service.InstallAsync(made.Run, cancellation: cancellation,
-            chooseLaunch: async (inputs, library, token) =>
+            chooseLaunch: async (inputs, modsRoot, token) =>
             {
-                var report = await new ContentReportReader(timeout: ReportTimeout).ReadAsync(
-                    () => NativeGameRunner.CreateContentReportCommand(inputs.RuntimeExecutable,
-                        inputs.StockRoot, NativeGameRunner.StandardWriteDirectory(dataRoot), library),
-                    () => NativeGameRunner.RunningGamesOrNone(dataRoot, null).Count > 0, token);
-                if (report.Report is null) throw new InvalidOperationException(report.Reason);
-                var mission = MapPlay.FindMission(report.Report, made.Build);
+                var mission = await MapPlay.AskGameAsync(
+                    inputs, modsRoot, dataRoot, made.Build, token);
                 // Its stamp is taken before the game starts, so an older log can't count.
                 log = new MapLaunchLog(NativeGameRunner.StandardWriteDirectory(dataRoot),
                     made.Build.PackId, mission.World);

@@ -53,10 +53,11 @@ public sealed class MapExports
         if (!Path.IsPathFullyQualified(dataRoot))
             throw new ArgumentException(
                 "The launcher data root must be an absolute path.", nameof(dataRoot));
-        var settings = new ModStudioSettings();
         return new MapExports(project, new MapBridge(layout),
             () => LauncherSettingsSnapshot.Resolve(layout, dataRoot),
-            () => MapTools.Find(settings, dataRoot, MapTools.CacheFolder, layout.InstallRoot),
+            // Read again for each export, because Mech3AX can be chosen while the map is open.
+            () => MapTools.Find(
+                new ModStudioSettings(), dataRoot, MapTools.CacheFolder, layout.InstallRoot),
             (archive, inputs, cancellation) => new BridgeClient(layout).CheckPackAsync(
                 archive, inputs.RuntimeExecutable, inputs.StockRoot, cancellation));
     }

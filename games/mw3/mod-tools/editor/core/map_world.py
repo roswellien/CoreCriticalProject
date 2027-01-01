@@ -798,14 +798,19 @@ def build_mw3pack(
                 if not replace:
                     raise MapExportError(f"output: Output already exists: {resolved_out}.")
 
-            # (6) Stage beside the output so the final move is an atomic same-drive rename.
-            with tempfile.TemporaryDirectory(
-                prefix=TEMP_EXPORT_PREFIX, dir=output_folder
-            ) as temporary:
+            # (6) The archive is written beside the output, so the final move is an atomic
+            # same-drive rename. Everything else goes to the system's temporary folder: its deep
+            # folders below a long project path would pass Windows' limit of 260 characters.
+            with (
+                tempfile.TemporaryDirectory(
+                    prefix=TEMP_EXPORT_PREFIX, dir=output_folder
+                ) as beside_output,
+                tempfile.TemporaryDirectory(prefix="mw3map-") as temporary,
+            ):
                 temp_root = Path(temporary)
                 gamez_work = temp_root / "gamez"
                 pack_source = temp_root / "source"
-                pack_out = temp_root / "built"
+                pack_out = Path(beside_output) / "built"
                 pack_tmp = temp_root / "pack_tmp"
                 pack_out.mkdir()
                 pack_tmp.mkdir()

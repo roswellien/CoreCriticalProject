@@ -101,6 +101,8 @@ try
         () => MapExportChecks.RunLogAsync(Folder("map-log")));
     await CheckAsync("a refused map stays installed and doesn't start",
         () => MapExportChecks.RunPlayAsync(Folder("map-play")));
+    await CheckAsync("the real game uses a map that Studio installed",
+        () => MapExportChecks.RunRealGameAsync(Folder("map-real-game"), AppContext.BaseDirectory));
     Check("settings shared between sections",
         () => MapViewChecks.RunSettings(Folder("map-settings")));
     await CheckAsync("map bridge replies",
