@@ -40,6 +40,11 @@ public partial class MechSection : UserControl
             var dialog = new DonorImportWindow(studioSettings) { Owner = OwnerWindow };
             return dialog.ShowDialog() == true ? dialog.Options : null;
         };
+        ShowDonorFit = window =>
+        {
+            window.Owner = OwnerWindow;
+            window.ShowDialog();
+        };
         SceneView.ItemPicked += item => ObjectList.SelectedItem = item;
         SceneView.RenderingFailed += ShowError;
     }
@@ -57,6 +62,7 @@ public partial class MechSection : UserControl
         set => studioSettings = value ?? throw new ArgumentNullException(nameof(value));
     }
     internal Func<DonorImportOptions?> AskDonorImport { get; set; }
+    internal Action<DonorFitWindow> ShowDonorFit { get; set; }
     internal bool HasUnsavedChanges { get; set; }
     internal bool IsBusy { get; private set; }
     internal bool IsClosed { get; private set; }
@@ -327,6 +333,24 @@ public partial class MechSection : UserControl
         }
     }
 
+    private async void FitDonor(object sender, RoutedEventArgs e) => await FitDonorAsync();
+
+    /// <summary>Opens the fitting window, then reads the project again if it was saved there.</summary>
+    internal async Task FitDonorAsync()
+    {
+        if (!FitDonorButton.IsEnabled || Project is not { } current || !SaveProject()) return;
+        try
+        {
+            Layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
+            var window = new DonorFitWindow(current, CreateBridge(Layout), studioSettings);
+            ShowDonorFit(window);
+            if (!window.ProjectChanged) return;
+            await UseProjectAsync(MechProject.Open(current.Folder, Layout.InstallRoot));
+            if (window.Confirmed) Status.Text = "Fit confirmed. You can convert this mech now.";
+        }
+        catch (Exception error) { ShowError(error); }
+    }
+
     private void ApplyDonorPreview(DonorImportLoaded loaded)
     {
         donorSummary = loaded.Summary;
@@ -468,6 +492,8 @@ public partial class MechSection : UserControl
         IsBusy = value;
         ImportDonorButton.Visibility = DonorImportFeature.Enabled ? Visibility.Visible : Visibility.Collapsed;
         ImportDonorButton.IsEnabled = DonorImportFeature.Enabled && !value && Project is { IsPending: true };
+        FitDonorButton.Visibility = ImportDonorButton.Visibility;
+        FitDonorButton.IsEnabled = ImportDonorButton.IsEnabled && donorSummary is not null;
         ImportButton.IsEnabled = !value && Project is { IsPending: false };
         LodTabs.IsEnabled = !value;
         ProjectFields.IsEnabled = !value && Project is not null;

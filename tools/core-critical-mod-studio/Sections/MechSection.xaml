@@ -73,6 +73,10 @@
                             Click="ImportDonor" Padding="12,5" Margin="8,0,0,4"
                             Visibility="Collapsed" IsEnabled="False"
                             Style="{StaticResource StudioButton}" />
+                    <Button x:Name="FitDonorButton" Content="Fit to an MW3 mech…"
+                            Click="FitDonor" Padding="12,5" Margin="8,0,0,4"
+                            Visibility="Collapsed" IsEnabled="False"
+                            Style="{StaticResource StudioButton}" />
                     <Button x:Name="ImportButton" Content="Import source…"
                             Click="ImportSource" Padding="12,5" Margin="8,0,0,4" IsEnabled="False"
                             Style="{StaticResource StudioButton}" />
