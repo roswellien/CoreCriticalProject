@@ -222,12 +222,22 @@ struct AnswerLimit {
     uint32_t start = 0;
     int count = 0;
   };
+  static constexpr size_t kMostHosts = 4096;  // in one second
   std::map<uint32_t, Window> by_host;
+  uint32_t cleaned_at = 0;
   bool allow(const ENetAddress& from) {
     const uint32_t now = now_ms();
-    if (by_host.size() > 256)  // forget the quiet ones
-      for (auto it = by_host.begin(); it != by_host.end();)
-        it = static_cast<int32_t>(now - it->second.start) >= 1000 ? by_host.erase(it) : std::next(it);
+    // Forget the quiet ones, but not at every probe: a flood with forged addresses would
+    // make that slow.
+    const bool is_time_to_clean = static_cast<int32_t>(now - cleaned_at) >= 1000;
+    if (by_host.size() > 256 && is_time_to_clean) {
+      cleaned_at = now;
+      for (auto it = by_host.begin(); it != by_host.end();) {
+        const bool is_quiet = static_cast<int32_t>(now - it->second.start) >= 1000;
+        it = is_quiet ? by_host.erase(it) : std::next(it);
+      }
+    }
+    if (by_host.size() >= kMostHosts && by_host.count(from.host) == 0) return false;
     Window& w = by_host[from.host];
     if (w.count == 0 || static_cast<int32_t>(now - w.start) >= 1000) w.start = now, w.count = 0;
     return ++w.count <= kAnswersPerSecond;
@@ -655,6 +665,11 @@ bool EnetTransport::host_dedicated(const znet::SessionDesc& d) {
                         m.o.dedicated_late_join)) {
     return false;
   }
+  // ENet's own limits let every peer, even one not admitted, fill 64 MB of memory. No
+  // message to a dedicated server is longer than this.
+  constexpr size_t kMostWaitingBytes = 256 * 1024;  // of one peer
+  m.host->maximumPacketSize = kDedicatedMaxPacketBytes;
+  m.host->maximumWaitingData = kMostWaitingBytes;
   m.opened = m.hosting = true;
   m.session_mode = znet::SessionMode::kDedicatedServer;
   m.desc = m.dedicated.desc();
@@ -910,8 +925,18 @@ std::vector<uint32_t> EnetTransport::Impl::disconnect_pilots(const std::vector<v
   return pilot_ids;
 }
 
-std::vector<uint32_t> EnetTransport::disconnect_pilots_without_rounds() {
-  return impl_->disconnect_pilots(impl_->dedicated.peers_without_rounds());
+std::vector<uint32_t> EnetTransport::pilots_without_rounds() const {
+  std::vector<uint32_t> pilot_ids;
+  for (void* peer : impl_->dedicated.peers_without_rounds()) {
+    pilot_ids.push_back(impl_->dedicated.peer_player_id(peer));
+  }
+  return pilot_ids;
+}
+
+std::vector<uint32_t> EnetTransport::disconnect_pilots_without_rounds(
+    std::chrono::milliseconds stay) {
+  const uint32_t stay_ms = static_cast<uint32_t>(stay.count());
+  return impl_->disconnect_pilots(impl_->dedicated.peers_without_rounds_for(stay_ms, now_ms()));
 }
 
 std::vector<uint32_t> EnetTransport::disconnect_owing_pilots() {

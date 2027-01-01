@@ -8,7 +8,7 @@ round goes on without them until then.
 
 Every player needs a game version that fits the server's. With another one, the lobby says
 "This server needs another game version.", and the server sends the player away after 15
-seconds, because no round can start until then.
+seconds. The others play on without that player.
 
 1. Start the game and choose MULTIPLAYER.
 2. Enter your name. Two players on a server cannot have the same one.
@@ -37,7 +37,7 @@ server and packs it. On Windows, build `mw3server`; `mw3world.exe` is built besi
 
 **Game files.** The server reads the game's folder `zbd` and `Mech3Msg.dll`. Copy them from
 your own installed copy. They are not in the package, and must not be passed on.
-`mw3server --check-content DIR` says which maps are there.
+The server says at its start if files are missing.
 
 **Settings.** Copy `server.example.toml` to `server.toml` and change what you need. At least:
 
@@ -53,7 +53,8 @@ Leave the lines out whose default values suit you. Check the file with
 otherwise. Open it in the computer's firewall, and forward it on the router if the players come
 over the internet.
 
-**Starting.** `mw3server --config server.toml` runs until Ctrl+C. As a service on Linux, with
+**Starting.** `mw3server --config server.toml` runs until Ctrl+C. If another program starts it
+with a pipe as its input, it takes commands from there, and stops when that pipe closes. As a service on Linux, with
 the package unpacked to `~/mw3server` in an ordinary account (not root):
 
 ```sh
@@ -80,8 +81,11 @@ again; all players then need the same new version.
 | `Pilot Away 4 7`, `Pilot Returned 4 7` | Pilot 7 has lost the connection to round 4; is back |
 | `Round Result 4 winner 7 ...` | Who has won, and the scores |
 | `World Ended 4 kill_limit` | Round 4 is over, and why |
+| `Pilot Dropped 7 other_version` | Pilot 7's game does not fit this server |
+| `Map Rotation Stopped` | No map could be loaded; look at the game files and restart |
 
 A round whose world fails ends with `World Failed`, and the next one starts as usual.
 
 **Limits for now.** Free-for-all only; up to 8 players; only the game's own ten multiplayer
-maps; no password, no list of servers and no way to remove a player.
+maps; no password, no list of servers and no way to remove a player. Somebody who means harm
+can take up all places. So give the address only to people you know, and do not publish it.

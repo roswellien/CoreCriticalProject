@@ -176,7 +176,6 @@ class RoundSupervisor {
   // Since when a load of a round that is over holds up the next one.
   std::optional<RoundHost::TimePoint> past_load_since_;
   // Since when somebody is in the lobby whose game cannot take part in rounds.
-  std::optional<LobbyStart::TimePoint> unsupported_since_;
   // What the operator and the pilots were last told of the lobby, and when.
   bool was_timer_running_ = false;
   bool was_shortened_ = false;

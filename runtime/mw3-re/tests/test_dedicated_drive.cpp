@@ -583,7 +583,15 @@ TEST(dedicated_drive_shows_everyone_who_is_there) {
     state.mechs[kLeaving] = {};
     send();
   });
-  game.program.then("one has left", game.has_sent(40), [&] {
+  game.program.then("the target has left", game.has_sent(27), [&] {
+    EXPECT(ScriptedPilot::count_shots() > 0);
+    state.mechs[0] = {};  // the shooter, with its missiles still in the air
+    send();
+  });
+  game.program.then("the shooter too", game.has_sent(30), [&] {
+    EXPECT(ScriptedPilot::count_shots() == 0);
+  });
+  game.program.then("both have left", game.has_sent(40), [&] {
     expect_shown();
     put_pilot(kNewPlace);
     send();

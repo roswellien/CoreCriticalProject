@@ -417,9 +417,18 @@ def test_runs_as_a_service(dev_srv: Path, peer_bin: Path, game_root: Path, work_
 
         wait_for(f"Listening 127.0.0.2:{port} 0/8", SHORT_S)
         address = f"127.0.0.2:{port}"
-        with (ManagedProcess(peer_bin, [address, "Alpha"], work_dir),
-              ManagedProcess(peer_bin, [address, "Bravo"], work_dir)):
+        with (ManagedProcess(peer_bin, [address, "Alpha"], work_dir) as p1,
+              ManagedProcess(peer_bin, [address, "Bravo"], work_dir) as p2):
             wait_for("World Loading 1", 20)
+            for peer in (p1, p2):
+                parse_joined(peer.read_line())
+                assert peer.read_line().startswith("Round Load 1 ")
+                peer.send("loaded")
+            wait_for("Round Active 1", READY_S)
+            # A world that hangs ends its round, and the next one starts.
+            os.kill(find_world_child(server.pid), signal.SIGSTOP)
+            wait_for("World Failed 1 child_failed", 30)
+            wait_for("World Loading 2", 20)
             world = find_world_child(server.pid)
             server.send_signal(signal.SIGTERM)
             assert server.wait(SHORT_S) == 0, log.read_text()
@@ -1296,6 +1305,7 @@ rotation = ["c1mp1"]
             with ManagedProcess(peer_bin, [str(port), "Old", "v1"], work_dir) as old:
                 old_id = parse_joined(old.read_line())
                 assert srv.read_line() == "Players 2/2"
+                srv.assert_quiet(5)  # it starts no timer either
                 dropped = {srv.read_line(timeout_s=20), srv.read_line()}
                 assert dropped == {f"Pilot Dropped {old_id} other_version", "Players 1/2"}
             with ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
@@ -1486,6 +1496,10 @@ def test_map_rotation(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: 
         (partial / "zbd" / "c1").mkdir(parents=True, exist_ok=True)
         (partial / "zbd" / "c1" / file).write_bytes(b"x")
     args = ["--config", str(write_settings(work_dir / "two.toml", '[maps]\nrotation = ["c1mp1", "c4mp2"]\n')), *plain_world_args(port, partial)]
+    refused = run_short(dev_srv, args, work_dir, pipe_stdin=True)
+    assert refused.returncode != 0 and "Mech3Msg.dll" in refused.stderr
+    for file in (partial / "Mech3Msg.dll", partial / "zbd" / "reader.zbd"):
+        file.write_bytes(b"x")
     refused = run_short(dev_srv, args, work_dir, pipe_stdin=True)
     assert refused.returncode != 0 and "c4mp2" in refused.stderr
 

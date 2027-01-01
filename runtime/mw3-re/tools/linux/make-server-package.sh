@@ -16,8 +16,10 @@ source_dir=$(cd "$(dirname "$0")/../.." && pwd)
 build_dir=$1
 output=$2
 
-# The C++ library goes into the programs: the host may have an older one.
+# The C++ library goes into the programs: the host may have an older one. The prefix map keeps
+# this computer's folders out of them.
 cmake -S "$source_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release -DMW3_DEDICATED_ROUNDS=ON \
+  -DCMAKE_CXX_FLAGS="-ffile-prefix-map=$source_dir=." \
   -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
 cmake --build "$build_dir" --parallel "${JOBS:-4}" --target mw3server mw3world
 

@@ -164,7 +164,7 @@ WorldProcessState WorldProcess::poll() {
       finish_reaped_child();
       clear_ready_state();
       state_ = WorldProcessState::kFailed;
-    } else if (!send_waiting_orders() || !read_reports()) {
+    } else if (!send_waiting_orders() || !read_reports() || has_hung()) {
       clear_ready_state();
       state_ = WorldProcessState::kFailed;
       begin_child_teardown();
@@ -342,10 +342,17 @@ void WorldProcess::clear_ready_state() {
   has_new_state_ = false;
   craters_.clear();
   place_mechs_ = {};
+  is_stepping_ = false;
+}
+
+bool WorldProcess::has_hung() const {
+  return is_stepping_ && Clock::now() - last_report_at_ >= kMostSilence;
 }
 
 void WorldProcess::start_steps() {
   if (state_ != WorldProcessState::kReady) return;
+  is_stepping_ = true;
+  last_report_at_ = Clock::now();
   append_world_order(WorldOrder{WorldOrderKind::kStart, 0, 0, {}, {}}, &waiting_orders_);
 }
 
@@ -417,6 +424,7 @@ bool WorldProcess::read_reports() {
     }
     if (is_closed) return false;
     if (bytes_read == 0) return true;
+    last_report_at_ = Clock::now();
 
     unread_report_.insert(unread_report_.end(), buffer, buffer + bytes_read);
     size_t used = 0;

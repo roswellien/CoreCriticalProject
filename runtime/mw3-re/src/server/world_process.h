@@ -132,6 +132,10 @@ class WorldProcess {
   // under way goes on: poll() stops its child once there is one.
   void cancel();
 
+  // A world that steps reports many times a second. One that says nothing for so long has
+  // hung, and has failed. Far longer than a busy computer holds up a program.
+  static constexpr std::chrono::seconds kMostSilence{20};
+
   // In kReady: the world begins to step. Once per round.
   void start_steps();
   // The place's pilot went away or came back: its mech stops, and its step numbers
@@ -182,6 +186,7 @@ class WorldProcess {
   void clear_ready_state();
   bool send_waiting_orders();
   bool read_reports();
+  bool has_hung() const;
 
   std::unique_ptr<detail::WorldStarter> starter_;
   WorldProcessState state_ = WorldProcessState::kIdle;
@@ -200,6 +205,8 @@ class WorldProcess {
   bool start_failed_ = false;
   bool stop_deadline_set_ = false;
   bool force_terminated_ = false;
+  bool is_stepping_ = false;
+  TimePoint last_report_at_{};  // or the start of the steps
   TimePoint stop_deadline_{};
 };
 

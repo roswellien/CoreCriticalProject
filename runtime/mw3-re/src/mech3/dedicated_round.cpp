@@ -39,6 +39,8 @@ struct ClientRound {
   std::string own_reason;
   bool session_has_rounds = false;
   znet::DedicatedReturnTicket return_ticket;
+  // Made once, because the winner's name is not known any more after they have left.
+  std::string result_text;
   bool has_missed_end = false;  // the round was over when the connection came back
   znet::RefusalReason return_refusal = znet::RefusalReason::kNone;
 };
@@ -244,6 +246,7 @@ const StockMpMap* dedicated_round_poll_lobby() {
   g_round.load_failure.clear();
   g_round.load_began = std::chrono::steady_clock::now();
   g_round.has_missed_end = false;
+  g_round.result_text.clear();
   remember_return_ticket(status.load);
   std::printf("mw3: dedicated round %llu: loading map 0x%x\n",
               static_cast<unsigned long long>(generation), status.load.map_key);
@@ -263,7 +266,11 @@ namespace {
 std::string result_of(const znet::DedicatedRoundStatus& status) {
   const bool is_decided = status.end_reason == znet::DedicatedRoundEnd::kTimeLimit ||
                           status.end_reason == znet::DedicatedRoundEnd::kKillLimit;
-  return is_decided ? " " + dedicated_result_text(status.final_scores) : "";
+  if (!is_decided) return "";
+  if (g_round.result_text.empty()) {
+    g_round.result_text = dedicated_result_text(status.final_scores);
+  }
+  return " " + g_round.result_text;
 }
 
 std::string ended_round_line(const znet::DedicatedRoundStatus& status) {

@@ -293,6 +293,7 @@ void DedicatedOpponent::show_falls(const DedicatedMechState& state) {
 void DedicatedOpponent::remove() {
   if (mech_ == nullptr) return;
   end_effects_of_old_mech(*mech_);
+  zwep::kill_shots_of(mech_->node);
   if (net_calls().forget) net_calls().forget(*mech_);
   if (net_calls().free) {
     net_calls().free(mech_);

@@ -371,6 +371,15 @@ std::vector<void*> DedicatedSession::peers_without_rounds() const {
   return out;
 }
 
+std::vector<void*> DedicatedSession::peers_without_rounds_for(uint32_t stay_ms,
+                                                              uint32_t now_ms) const {
+  std::vector<void*> out;
+  for (void* peer : peers_without_rounds()) {
+    if (now_ms - peers_.at(peer).connected_at_ms >= stay_ms) out.push_back(peer);
+  }
+  return out;
+}
+
 bool DedicatedSession::load_result_owed() const {
   for (const auto& [peer, state] : peers_) {
     (void)peer;

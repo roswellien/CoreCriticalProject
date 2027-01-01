@@ -40,15 +40,25 @@ constexpr std::chrono::seconds kRepeatInterval{1};
 constexpr std::chrono::milliseconds kChangeInterval{100};
 // The same for the server's own output, which someone keeps in a log.
 constexpr std::chrono::milliseconds kTimerReportInterval{250};
-// A client says only after it has joined that it can take part in rounds. For
-// this long, its silence does not stop the start timer.
-constexpr std::chrono::seconds kProtocolAnswerTime{2};
-// No round can start with such a client in the lobby. One that stays is sent away after
-// this time, in which its player can read in the lobby that the versions differ.
+// A game that cannot take part in rounds is sent away after this time, in which its player
+// can read in the lobby that the versions differ.
 constexpr std::chrono::seconds kUnsupportedStay{15};
 
 void emit_line(std::ostream& out, std::string_view line) {
   out << line << "\n" << std::flush;
+}
+
+// Who can take part in the next round. Without the clients of other versions, and those who
+// have just joined and not said yet; they must not hold up the others.
+std::vector<znet::DedicatedLobbyPlayer> players_for_a_round(
+    const sdlfe::EnetTransport& transport) {
+  std::vector<znet::DedicatedLobbyPlayer> players = transport.lobby_players();
+  const std::vector<uint32_t> left_out = transport.pilots_without_rounds();
+  const auto is_left_out = [&left_out](const znet::DedicatedLobbyPlayer& player) {
+    return std::find(left_out.begin(), left_out.end(), player.pilot_id) != left_out.end();
+  };
+  players.erase(std::remove_if(players.begin(), players.end(), is_left_out), players.end());
+  return players;
 }
 
 const char* abort_reason_text(HostResult result) {
@@ -279,6 +289,13 @@ std::unique_ptr<RoundSupervisor> RoundSupervisor::create(
   if (!inspection.root_valid) {
     if (error != nullptr) {
       *error = "This is no folder with the game's files: " + root_dir;
+    }
+    return nullptr;
+  }
+  if (!has_common_game_files(root_dir)) {
+    if (error != nullptr) {
+      *error = "Mech3Msg.dll or zbd/reader.zbd is not in " + root_dir +
+               ". Copy them from an installed game.";
     }
     return nullptr;
   }
@@ -658,8 +675,7 @@ void RoundSupervisor::end_deserted_round(sdlfe::EnetTransport& transport,
                                       [](uint32_t pilot_id) { return pilot_id != 0; });
   if (!is_world_stepping() || has_pilots) return;
   // Who has just connected may still come into the round, until the protocol is agreed on.
-  const bool is_somebody_waiting =
-      !transport.lobby_players().empty() && transport.all_players_support_rounds();
+  const bool is_somebody_waiting = !players_for_a_round(transport).empty();
   if (!is_somebody_waiting) return;
   end_round(transport, out, round_host_.match().generation(), "Ended", "everybody_left",
             znet::DedicatedRoundEnd::kPilotLeft);
@@ -761,26 +777,14 @@ void RoundSupervisor::drop_pilots_stuck_in_past_load(sdlfe::EnetTransport& trans
 
 void RoundSupervisor::run_lobby(sdlfe::EnetTransport& transport, std::ostream& out) {
   const LobbyStart::TimePoint now = LobbyStart::TimePoint::clock::now();
-  const std::vector<znet::DedicatedLobbyPlayer> players = transport.lobby_players();
-  const bool all_support_rounds = transport.all_players_support_rounds();
-  if (all_support_rounds) {
-    unsupported_since_.reset();
-  } else if (!unsupported_since_) {
-    unsupported_since_ = now;
-  }
-  const bool has_stayed_too_long =
-      unsupported_since_ && now - *unsupported_since_ >= kUnsupportedStay;
-  if (settings_.starts_automatically && has_stayed_too_long) {
-    for (uint32_t pilot_id : transport.disconnect_pilots_without_rounds()) {
+  if (settings_.starts_automatically) {
+    for (uint32_t pilot_id : transport.disconnect_pilots_without_rounds(kUnsupportedStay)) {
       emit_line(out, "Pilot Dropped " + std::to_string(pilot_id) + " other_version");
     }
-    return;  // the next tick goes on without them
   }
-  const bool may_still_answer = lobby_start_.is_timer_running() && unsupported_since_ &&
-                                now - *unsupported_since_ < kProtocolAnswerTime;
+  const std::vector<znet::DedicatedLobbyPlayer> players = players_for_a_round(transport);
   const bool can_run = settings_.starts_automatically && !rotation_.has_given_up() &&
-                       can_start_round(transport) &&
-                       (all_support_rounds || may_still_answer);
+                       can_start_round(transport);
   if (can_run) {
     const bool is_everyone_ready =
         std::all_of(players.begin(), players.end(),
@@ -799,7 +803,7 @@ void RoundSupervisor::run_lobby(sdlfe::EnetTransport& transport, std::ostream& o
     return;
   }
 
-  if (all_support_rounds && lobby_start_.is_due(now)) {
+  if (lobby_start_.is_due(now)) {
     start_round(transport, out);
     // Else a start that fails at once would be tried again every few seconds.
     if (!is_round_running()) transport.clear_ready();
@@ -853,12 +857,14 @@ void RoundSupervisor::start_round(sdlfe::EnetTransport& transport, std::ostream&
   lobby_start_.stop();
   was_timer_running_ = false;
   was_shortened_ = false;
-  if (!transport.all_players_support_rounds()) {
-    emit_line(out, "World Rejected client_unsupported");
+  const std::vector<uint32_t> left_out = transport.pilots_without_rounds();
+  if (!settings_.starts_automatically && !left_out.empty()) {
+    emit_line(out, "World Rejected client_unsupported");  // the operator decides what to do
     return;
   }
 
-  const HostResult load_result = round_host_.request_load(transport, RoundHost::Clock::now());
+  const HostResult load_result =
+      round_host_.request_load(transport, RoundHost::Clock::now(), left_out);
   if (load_result != HostResult::kOk) {
     emit_line(out, std::string("World Rejected ") + reject_reason_text(load_result));
     return;
