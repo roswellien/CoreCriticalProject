@@ -1409,6 +1409,19 @@ TEST(mods_world_bases_validate_whole_rows_and_first_declaration) {
   }
 }
 
+// Ours (#1347): a made world takes the map of its base's mission, which also turns its compass.
+TEST(mods_world_takes_the_mission_map_of_its_base) {
+  SavedWorldBases keep_worlds;
+  mech3::mod_worlds() = {"coast", "ridge", "unbased"};
+  mech3::mod_world_bases() = {{"coast", 0}, {"ridge", 4}};
+  const bool is_instant_action = true;
+  EXPECT(mech3::mission_base_map_name(9, 1, false) == "c1m1");
+  EXPECT(mech3::mission_base_map_name(9, 2, is_instant_action) == "c1ia");
+  EXPECT(mech3::mission_base_map_name(10, 4, false) == "c4m4");  // c4b's maps go by c4
+  EXPECT(mech3::mission_base_map_name(11, 1, false).empty());
+  EXPECT(mech3::mission_base_map_name(0, 1, false).empty());  // c1 names its own
+}
+
 TEST(mods_world_base_identity_and_texture_search_order) {
   SavedWorldBases keep_worlds;
   mech3::mod_worlds() = {"Coast", "ridge", "unbased"};
@@ -1449,6 +1462,9 @@ TEST(mods_world_base_texture_mount_reaches_hd_alias) {
   put(hd, "authored HD bank placeholder");
   put(early + "/zbd/rtexture.zbd", "common");
   zutl::mounts() = zutl::Mounts{};
+  // As in a mission, the roots come first: a bank's replacement is found under its root.
+  zutl::mount(early);
+  zutl::mount(late);
   for (const auto& folder : mech3::mission_texture_folders({early, late}, "coast", "c1"))
     zutl::mount(folder);
   const auto previous = zutl::set_bank_overrides(std::make_shared<const zutl::BankOverrides>(
@@ -2270,6 +2286,64 @@ TEST(mods_anim_def_files_merge_on_every_world) {
     EXPECT(keys);
   }
   EXPECT(worlds == 6 && good == worlds);
+}
+
+// Ours (#1363): a mounted map's defs and node files are invisible to every stock world.
+TEST(mods_map_animation_folder_is_scoped_and_precedes_its_base) {
+  SavedMounts keep_mounts;
+  SavedWorldBases keep_worlds;
+  const std::string directory = tmp("mods_map_animation_folder");
+  const std::string mod = directory + "/map";
+  const std::string definition = R"({
+    "name": "box02", "anim_name": "hit_box02", "anim_root_name": "healthy",
+    "has_callbacks": false, "auto_reset_node_states": false, "local_nodes_only": false,
+    "proximity_damage": false, "active": true, "activation": "WeaponHit",
+    "execution": "None", "network_log": null, "save_log": null,
+    "reset_time": null, "health": 12, "activ_prereq_min_to_satisfy": 0,
+    "objects": null, "nodes": null, "lights": null, "puffers": null,
+    "dynamic_sounds": null, "static_sounds": null, "effects": null,
+    "activ_prereqs": null, "anim_refs": null, "reset_state": null,
+    "sequences": null, "ptrs": null
+  })";
+  const std::string metadata = R"({"mission": "MwT1V12De", "gravity": -9.8,
+    "anim_def_names": [], "script_names": [], "anim_list": []})";
+  std::vector<uint8_t> base;
+  std::string why;
+  EXPECT(zeff::anim_from_json(
+      [&](const std::string& name) { return name == "metadata.json" ? metadata : std::string(); },
+      &base, nullptr, &why));
+  put(mod + "/zbd/coast/anim/box02-hit_box02-healthy.json", definition);
+  put(mod + "/zbd/coast/anim/probe.flt.json", "{");
+  zutl::mounts() = zutl::Mounts{};
+  zutl::mounts().mods = {mod};
+  mech3::mod_worlds() = {"coast", "unbased"};
+  mech3::mod_world_bases() = {{"coast", 0}};
+  for (int32_t index = 0; index < 9; ++index) {
+    const std::string path = "zbd/" + std::string(mech3::mission_dir(index)) + "/anim.zbd";
+    std::vector<std::string> notes;
+    const auto definitions = mech3::anim_defs::mod_def_files(path.c_str(), base, &notes, index);
+    EXPECT(definitions.empty());
+    EXPECT(mech3::anim_defs::with_defs(base, definitions, &why) == base);
+    mech3::anim_defs::load_mod_node_files(path.c_str(), &notes, index);
+    EXPECT(notes.empty());
+  }
+  std::vector<std::string> notes;
+  const auto definitions =
+      mech3::anim_defs::mod_def_files("zbd/c1/anim.zbd", base, &notes, 9);
+  EXPECT(definitions.size() == 1 && definitions[0].key == "box02-hit_box02-healthy");
+  EXPECT(notes.empty());
+  EXPECT(mech3::anim_defs::with_defs(base, definitions, &why) != base);
+  mech3::anim_defs::load_mod_node_files("zbd/c1/anim.zbd", &notes, 9);
+  EXPECT(notes.size() == 1 && notes[0].find("probe.flt.json") != std::string::npos);
+  EXPECT(mech3::anim_defs::mod_def_files("zbd/c1/anim.zbd", base, nullptr, 10).empty());
+  put(mod + "/zbd/c1/anim/box02-hit_box02-healthy.json",
+      json_with(definition, "health", "99"));
+  notes.clear();
+  const auto preferred =
+      mech3::anim_defs::mod_def_files("zbd/c1/anim.zbd", base, &notes, 9);
+  EXPECT(preferred.size() == 1 && definitions.size() == 1 &&
+         preferred[0].bytes == definitions[0].bytes);
+  EXPECT(notes.size() == 1 && notes[0].find("comes first") != std::string::npos);
 }
 
 // The mods' def files for a world (docs/modding.md, Animations a def at a time), on t1: per key the first mod wins, a

@@ -26,7 +26,7 @@ def make_aiv_document() -> list:
     return [
         [
             "player",
-            [0, [10.0, 0.0, -20.0], 90.0, 1, "vlist", [[1.0, 2.0, 3.0, 4.0]]],
+            [0, [10.0, 0.0, -20.0], 90.0, 1, "vlist", [watch("reg_other", inside=1)]],
             "stealth",
             [0, [1.0, 2.0, 3.0], 45.0],
             "enemy_01",
@@ -142,6 +142,124 @@ class NavPointTests(unittest.TestCase):
             map_records.write_nav_points(document, None, [point])
 
 
+def make_region(name: str, *corners: tuple[float, float]) -> list:
+    """The form of the game's region files; corners are (x, z), in the game's order."""
+    record: list = ["version", [108], "name", [name]]
+    for number, (x, z) in enumerate(corners):
+        following = [(number + 1) % len(corners)]
+        record += [f"node_{number:02d}", [12, [x, 1.0, z], following]]
+    return [record]
+
+
+def square(name: str, left: float, top: float, right: float, bottom: float) -> list:
+    return make_region(name, (left, top), (left, bottom), (right, bottom), (right, top))
+
+
+def watch(region: str, *, inside: int = 0, outside: int = 0) -> list:
+    """One entry of the player's vlist, in the game's form."""
+    return [1, 0, 0.25, 0, 0, 0.1, 0, 0.8, inside, region, 0, 0.0, 0, 60.0, 1, "valve", outside]
+
+
+def holds(region: list, x: float, z: float) -> bool:
+    """The runtime's own region test, written out: never on the outer side of an edge."""
+    nodes = [value for name, value in pairs(region[0]).items() if name.startswith("node_")]
+    for _, (first_x, _, first_z), (following,) in nodes:
+        second_x, _, second_z = nodes[following][1]
+        normal_x, normal_z = second_z - first_z, -(second_x - first_x)
+        if (x - first_x) * normal_x + (z - first_z) * normal_z < 0:
+            return False
+    return True
+
+
+class RegionTests(unittest.TestCase):
+    """The base mission's own regions around the start and the play area."""
+
+    def setUp(self) -> None:
+        aiv = make_aiv_document()
+        aiv[0][1][5] = [
+            watch("reg_p1", inside=1),
+            watch("reg_inside_x", outside=1),
+            watch("reg_outside_x", outside=1),
+        ]
+        self.base = {
+            "aiv.zrd": aiv,
+            "waynet_4.zrd": make_waynet_document("waynet_4"),
+            "objectives.zrd": make_objectives_document(),
+            "reg_p1.zrd": square("reg_p1", 0.0, -30.0, 20.0, -10.0),
+            "reg_inside_x.zrd": square("reg_inside_x", -500.0, -500.0, 500.0, 500.0),
+            "reg_outside_x.zrd": square("reg_outside_x", -900.0, -900.0, 900.0, 900.0),
+        }
+
+    def edits(self, start: list[float]) -> dict:
+        edits = map_records.plan_edits(
+            lambda archive, name: self.base[name],
+            mission_number=4,
+            has_instant_action=False,
+            start=start,
+            yaw=0.0,
+            points=[],
+        )
+        return edits["readerm4"]
+
+    def test_the_fixture_squares_hold_their_middle(self) -> None:
+        self.assertTrue(holds(self.base["reg_inside_x.zrd"], 0.0, 0.0))
+        self.assertFalse(holds(self.base["reg_inside_x.zrd"], 501.0, 0.0))
+
+    def test_the_start_region_moves_with_the_start(self) -> None:
+        region = self.edits([110.0, 5.0, 80.0])["reg_p1.zrd"]
+        self.assertEqual(region[0][5][1], [100.0, 6.0, 70.0])
+        self.assertTrue(holds(region, 110.0, 80.0))
+
+    def test_a_region_that_is_somewhere_else_stays(self) -> None:
+        self.base["reg_p1.zrd"] = square("reg_p1", 200.0, 200.0, 220.0, 220.0)
+        self.assertNotIn("reg_p1.zrd", self.edits([110.0, 5.0, 80.0]))
+
+    def test_a_boundary_that_holds_the_start_stays(self) -> None:
+        self.assertEqual(set(self.edits([110.0, 5.0, 80.0])), {"aiv.zrd", "reg_p1.zrd"})
+
+    def test_a_boundary_widens_around_a_start_outside_it(self) -> None:
+        edits = self.edits([2000.0, 5.0, 0.0])
+        warning, loss = edits["reg_inside_x.zrd"], edits["reg_outside_x.zrd"]
+        for region in (warning, loss):
+            self.assertTrue(holds(region, 2000.0, 0.0))
+            self.assertTrue(holds(region, -400.0, -400.0), "the base's area must stay inside")
+            self.assertTrue(holds(region, 1000.0, 0.0), "the way between must be inside")
+        # Walking on, the player is warned first and loses later.
+        self.assertFalse(holds(warning, 2300.0, 0.0))
+        self.assertTrue(holds(loss, 2300.0, 0.0))
+        self.assertFalse(holds(loss, 2700.0, 0.0))
+
+    def test_the_warning_still_comes_before_the_loss_just_past_the_warning_edge(self) -> None:
+        # 800 lies between the two edges: the warning grows to 1000, so the loss at 900 must too.
+        edits = self.edits([800.0, 5.0, 0.0])
+        self.assertTrue(holds(edits["reg_inside_x.zrd"], 999.0, 0.0))
+        self.assertTrue(holds(edits["reg_outside_x.zrd"], 1399.0, 0.0))
+
+    def test_a_player_who_watches_nothing_keeps_every_region(self) -> None:
+        # An empty list in a converted file is null.
+        self.base["aiv.zrd"][0][1][5] = None
+        self.assertEqual(set(self.edits([2000.0, 5.0, 0.0])), {"aiv.zrd"})
+
+    def test_a_damaged_player_record_is_refused_with_the_name_of_its_file(self) -> None:
+        self.base["aiv.zrd"][0][1][5] = [[1, 0]]  # Too short for an entry that watches a region.
+        with self.assertRaisesRegex(RecordError, "readerm4.zbd, aiv.zrd: the player's record"):
+            self.edits([110.0, 5.0, 80.0])
+
+    def test_a_start_in_a_region_to_stay_out_of_is_refused(self) -> None:
+        # As on c4b: going into the first region warns the player, and into the second one loses.
+        self.base["aiv.zrd"][0][1][5] = [
+            watch("reg_p1", inside=1),
+            watch("reg_inside_x", inside=1),
+            watch("reg_outside_x", inside=1),
+        ]
+        self.base["reg_inside_x.zrd"] = square("reg_inside_x", 50.0, 0.0, 400.0, 400.0)
+        self.base["reg_outside_x.zrd"] = square("reg_outside_x", 100.0, 50.0, 300.0, 300.0)
+        for x, z in ((110.0, 80.0), (60.0, 10.0)):
+            with self.assertRaisesRegex(RecordError, f"x {x:.0f}, z {z:.0f} lies where"):
+                self.edits([x, 5.0, z])
+        self.assertEqual(set(self.edits([-300.0, 5.0, 80.0])), {"aiv.zrd", "reg_p1.zrd"})
+
+
 class PlanTests(unittest.TestCase):
     """What changes in which archive; the base has missions the map doesn't use."""
 
@@ -247,6 +365,12 @@ class SpawnNavValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(map_world.MapExportError, r"object: Foe Start: .*faction"):
             self._validate(project)
 
+    def test_an_enemy_spawn_does_not_use_up_the_one_start(self) -> None:
+        enemy = MapAsset("e1", "spawn", "Enemy", 0.0, 0.0, 0.0, faction="enemy")
+        player = MapAsset("p1", "spawn", "Start", 0.0, 0.0, 0.0, faction="player")
+        problems = map_world.point_problems([enemy, player])
+        self.assertEqual([asset.asset_id for asset, _message in problems], ["e1"])
+
     def test_two_player_spawns_are_refused(self) -> None:
         project = self._project(
             [
@@ -321,6 +445,20 @@ class GroundLookupTests(unittest.TestCase):
         nodes, models = make_ground_scene()
         self.assertEqual(map_scenery.ground_height(nodes, models, 0.0, 0.0, 5.0, "Nav"), 6.0)
         self.assertEqual(map_scenery.ground_height(nodes, models, 0.0, 0.0, 1.0, "Nav"), 0.0)
+
+    def test_a_point_over_water_stands_on_the_bed(self) -> None:
+        nodes, models = make_ground_scene()
+        models[1]["polygons"][0]["materials"] = [{"material_index": 1, "uv_coords": []}]
+        water = map_scenery.water_material_indexes(
+            [{"Textured": {"soil": "Default"}}, {"Textured": {"soil": "Water"}}]
+        )
+        height = map_scenery.ground_height(nodes, models, 0.0, 0.0, 6.0, "Nav", water)
+        self.assertEqual(height, 0.0)
+
+    def test_a_node_the_game_skips_for_ground_is_skipped(self) -> None:
+        nodes, models = make_ground_scene()
+        nodes[2]["flags"]["altitude_surface"] = False
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 0.0, 0.0), [0.0])
 
     def test_outside_the_ground_is_refused_naming_the_asset(self) -> None:
         nodes, models = make_ground_scene()

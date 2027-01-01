@@ -82,12 +82,15 @@ class MapExportTests(unittest.TestCase):
             )
         return result, builder
 
-    def test_table_has_the_builders_own_slot_counts(self) -> None:
+    # Ours (#1363): the editor and builder must offer the same copyable types.
+    def test_table_has_the_builders_own_templates_and_limits(self) -> None:
         table = map_export.load_support()
         self.assertEqual(set(table["objects"]), set(map_cache.BASE_WORLDS))
+        self.assertEqual(table["object_limit"], 200)
+        self.assertEqual(table["fields"]["objects.placement"]["state"], "game")
         for base, counts in table["objects"].items():
-            slots = map_scenery.OBJECT_SLOTS.get(base, {})
-            self.assertEqual(counts, {kind: len(nodes) for kind, nodes in slots.items()})
+            templates = map_scenery.OBJECT_TEMPLATES[base]
+            self.assertEqual(counts, {kind: None for kind in templates})
 
     def test_empty_map_has_no_problem_and_names_its_mission(self) -> None:
         result = map_export.check_project(self.write())
@@ -122,7 +125,6 @@ class MapExportTests(unittest.TestCase):
         self.assertEqual(
             [(item["code"], item["asset_id"]) for item in result["left_out"]],
             [
-                ("object_count", "factory_2"),
                 ("spawn", "spawn_1"),
                 ("nav", "nav_1"),
                 ("object_type", "dock_1"),
@@ -130,7 +132,9 @@ class MapExportTests(unittest.TestCase):
             ],
         )
         exported = builder.call_args.args[0]
-        self.assertEqual([item.asset_id for item in exported.assets], ["factory_1", "trig_evac_1"])
+        self.assertEqual(
+            [item.asset_id for item in exported.assets], ["factory_1", "factory_2", "trig_evac_1"]
+        )
         self.assertEqual(exported.drop_config, {})
         self.assertEqual((self.folder / "project.json").read_bytes(), before)
         self.assertEqual(Path(result["archive"]).name, "test_map-1.0.0.mw3pack")
@@ -139,7 +143,10 @@ class MapExportTests(unittest.TestCase):
     def test_objects_that_share_an_id_are_told_apart(self) -> None:
         factories = [an_object("factory"), an_object("factory")]
         self.write(assets=factories)
-        result, builder = self.build(skip_unsupported=True)
+        table = map_export.load_support()
+        table["object_limit"] = 1
+        with mock.patch.object(map_export, "load_support", return_value=table):
+            result, builder = self.build(skip_unsupported=True)
         self.assertEqual(len(result["left_out"]), 1)
         self.assertEqual(len(builder.call_args.args[0].assets), 1)
 

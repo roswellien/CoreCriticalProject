@@ -81,6 +81,14 @@ int32_t mission_base_index(int32_t index) {
 
 const char* mission_base_dir(int32_t index) { return mission_dir(mission_base_index(index)); }
 
+// Ours (#1347): the maps of c4b's missions go by c4, as their briefings have them.
+std::string mission_base_map_name(int32_t index, int32_t number, bool is_instant_action) {
+  if (mission_base_index(index) == index) return "";
+  std::string world = mission_base_dir(index);
+  if (world == "c4b") world = "c4";
+  return world + (is_instant_action ? std::string("ia") : "m" + std::to_string(number));
+}
+
 std::vector<std::string> mission_texture_folders(const std::vector<std::string>& roots,
                                                 const std::string& world,
                                                 const std::string& base) {

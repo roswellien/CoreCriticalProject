@@ -208,6 +208,7 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
         for base, definition in map_cache.BASE_WORLDS.items():
             for relative in (
                 "gamez.zbd",
+                "anim.zbd",
                 "reader.zbd",
                 f"readerm{definition.mission_number}.zbd",
                 "rtexture.zbd",
@@ -279,6 +280,8 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
             },
             {
                 "name": "rbunk01",
+                "zone_id": 1,
+                "parent_indices": [0],
                 "flags": {"active": True, "terrain": False},
                 "model_index": 1,
                 "child_indices": [],
@@ -333,6 +336,15 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
             output.write_text('[{"name":"c1.gs","lines":["Quit"]}]', encoding="utf-8")
             return output
 
+        # Ours (#1363): the preview reads template eligibility from prepared animation data.
+        def noisy_unpack_anim(source, folder, *, mech3ax_dir):
+            print("noisy anim converter stdout")
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "metadata.json").write_text(
+                '{"anim_def_names": [], "script_names": []}', encoding="utf-8"
+            )
+            return folder
+
         def noisy_single_texture(source, bitmap, output, *, mech3ax_dir):
             print("noisy recon stdout")
             output.write_bytes(b"authored recon")
@@ -347,14 +359,15 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
                 archive.writestr("txground01.png", b"PNG-GROUND")
             return subprocess.CompletedProcess(command, 0, "converter stdout noise", "converter err")
 
-        slots = {"c1": {"bunker": ((2, "rbunk01"),)}}
+        templates = {"c1": {"bunker": "rbunk"}}
         with (
             mock.patch.object(formats, "unpack_reader_zbd", side_effect=noisy_unpack_reader),
             mock.patch.object(formats, "unpack_gamez_zbd", side_effect=noisy_unpack_gamez),
+            mock.patch.object(formats, "unpack_anim_zbd", side_effect=noisy_unpack_anim),
             mock.patch.object(formats, "unpack_interp_zbd", side_effect=noisy_unpack_interp),
             mock.patch.object(formats, "extract_single_texture", side_effect=noisy_single_texture),
             mock.patch.object(formats.subprocess, "run", side_effect=noisy_texture_converter),
-            mock.patch.object(map_scenery, "OBJECT_SLOTS", slots),
+            mock.patch.object(map_scenery, "OBJECT_TEMPLATES", templates),
         ):
             # 1. map-prepare for c1 and c4b
             for base in ("c1", "c4b"):

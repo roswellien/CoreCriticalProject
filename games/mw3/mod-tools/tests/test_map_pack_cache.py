@@ -42,13 +42,13 @@ class MapCaches(unittest.TestCase):
         for relative in ("reader.zbd", "interp.zbd", "rimage.zbd"):
             self.source(relative)
         for base, definition in map_cache.BASE_WORLDS.items():
-            for relative in ("gamez.zbd", "reader.zbd",
+            for relative in ("gamez.zbd", "anim.zbd", "reader.zbd",
                              f"readerm{definition.mission_number}.zbd"):
                 self.source(f"{base}/{relative}")
             if definition.has_instant_action:
                 self.source(f"{base}/readeria1.zbd")
         self.conversions = []
-        for name in ("unpack_gamez_zbd", "unpack_reader_zbd", "unpack_interp_zbd",
+        for name in ("unpack_gamez_zbd", "unpack_anim_zbd", "unpack_reader_zbd", "unpack_interp_zbd",
                      "extract_single_texture"):
             patch = mock.patch.object(formats, name, side_effect=getattr(self, name))
             patch.start()
@@ -73,6 +73,14 @@ class MapCaches(unittest.TestCase):
         self.conversions.append(source)
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "nodes.json").write_text("[]")
+        return folder
+
+    # Ours (#1363): cache conversion keeps animation data outside the install too.
+    def unpack_anim_zbd(self, source, folder, *, mech3ax_dir):
+        self.assertEqual(mech3ax_dir, self.tools)
+        self.conversions.append(source)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "metadata.json").write_text('{"anim_def_names": [], "script_names": []}')
         return folder
 
     def unpack_interp_zbd(self, source, output, *, mech3ax_dir):
@@ -101,7 +109,7 @@ class MapCaches(unittest.TestCase):
             with self.subTest(base=base):
                 prepared = self.prepare(base)
                 expected = {
-                    f"{base}_gamez", f"{base}_reader", "global_reader", "interp",
+                    f"{base}_gamez", f"{base}_anim", f"{base}_reader", "global_reader", "interp",
                     f"{base}_readerm{definition.mission_number}", f"{base}_recon",
                 }
                 if definition.has_instant_action:
@@ -147,6 +155,16 @@ class MapCaches(unittest.TestCase):
             counts[path] = counts.get(path, 0) + 1
         self.assertTrue(counts)
         self.assertTrue(all(count <= 2 for count in counts.values()), counts)
+
+    # Ours (#1363): an old anim generation must never supply copies for a changed base.
+    def test_animation_source_changes_invalidate_its_generation(self):
+        previous = self.prepare()
+        self.source("c1/anim.zbd").write_bytes(b"changed authored animation bank")
+        with self.assertRaisesRegex(map_cache.CacheError, "map-prepare needed: .*c1_anim"):
+            self.check()
+        refreshed = self.prepare()
+        self.assertNotEqual(refreshed["c1_anim"], previous["c1_anim"])
+        self.assertEqual(refreshed["c1_gamez"], previous["c1_gamez"])
 
     def test_changed_during_conversion_keeps_all_old_pointers(self):
         previous = self.prepare()

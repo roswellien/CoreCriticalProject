@@ -175,6 +175,8 @@ def required_sources(base, game_root, mech3ax_dir) -> dict[str, CacheSource]:
         descriptions[name] = CacheSource(kind, sources)
 
     add(f"{base}_gamez", "gamez", [f"zbd/{base}/gamez.zbd"])
+    # Ours (#1363): definitions are extracted from the same base as the object templates.
+    add(f"{base}_anim", "anim", [f"zbd/{base}/anim.zbd"])
     add(f"{base}_reader", "reader", [f"zbd/{base}/reader.zbd"])
     mission_reader = f"readerm{definition.mission_number}"
     add(f"{base}_{mission_reader}", "reader", [f"zbd/{base}/{mission_reader}.zbd"])
@@ -347,6 +349,8 @@ def _fill_cache(name, description, folder, *, base, mech3ax_dir, global_reader):
     source = description.sources[0][1]
     if description.kind == "gamez":
         formats.unpack_gamez_zbd(source, folder, mech3ax_dir=mech3ax_dir)
+    elif description.kind == "anim":
+        formats.unpack_anim_zbd(source, folder, mech3ax_dir=mech3ax_dir)
     elif description.kind == "reader":
         formats.unpack_reader_zbd(source, folder, mech3ax_dir=mech3ax_dir)
     elif description.kind == "interp":

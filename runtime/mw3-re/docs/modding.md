@@ -599,6 +599,7 @@ mod/mod.txt                  name, version, author, for=mw3 1.2, kind=assets, wo
                              ia_world=<id> <title> (only on bases with Instant Action)
 mod/<id>.gs                  generated world script pointing at <id>\gamez.zbd and <base>\anim.zbd
 mod/zbd/<id>/gamez.zbd       edited scenery (objects and terrain heights)
+mod/zbd/<id>/anim/<key>.json copied objects' individual animation definitions
 mod/zbd/<id>/reader.zbd      base world records
 mod/zbd/<id>/readerm<n>.zbd  base first mission (c1-c4: 1; c4b: 4)
 mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c4b)
@@ -607,10 +608,32 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
 **Current limits:**
 
 - Five base worlds are supported: `c1`, `c2`, `c3`, `c4` and `c4b` (`t1` and `"flat"` are refused).
-- Object placement is supported on `c1` only (from verified world-root object slots); other bases
-  export terrain height edits only. C1 has 25 slots: 9 city buildings, 8 SRM turrets, 4 repair
-  stations, 3 bunkers and 1 factory. Its communications centre and tripod turrets are refused,
-  because the building or the legs under them are separate scenery that would stay behind.
+- Objects are added as deep copies of surface templates from the selected base. Models are shared;
+  child and parent links are remapped, the root keeps its template's world-link kind and zone,
+  and partition bounds grow to include the copy. The allocator's free chain skips the added nodes.
+  All base objects stay in place, including on `c1`. A previously built pack keeps its existing
+  scenery; rebuilding its project now adds copies instead of moving the base's objects.
+- A map may add 200 objects and 4,000 nodes in total, with no separate limit per type. A refusal
+  names the object that exceeds a limit. Supported types are:
+
+  | Base | Types |
+  | --- | --- |
+  | `c1` | `bunker`, `city_building`, `factory`, `repair_station`, `crate`, `barrels`, `turret_srm`, `turret_streak` |
+  | `c2` | `boat`, `cabin`, `crate`, `farm`, `turret_lbx`, `turret_small_laser`, `turret_srm` |
+  | `c3` | `turret_ams`, `turret_laser`, `turret_srm`, `turret_ultra` |
+  | `c4` | `hangar`, `turret_ams`, `turret_lrm`, `turret_ppc`, `turret_srm`, `turret_ultra` |
+  | `c4b` | `crate`, `turret_ultra` |
+
+  The communications centre, tripod turrets, wall-mounted PPC turret and c2's underground
+  templates are excluded: copying them alone would leave parts behind or hide them below ground.
+- Names keep the template's stem and continue above numbers used by nodes, definitions and records
+  in the base (two digits, then three; node names at most 19 characters). Only the object itself is
+  renamed: the game finds its parts, such as `healthy` and `gun`, by their usual names inside it.
+  Each definition that destroys the template when it is hit is copied, with the object's new name
+  and a unique animation name. Existing definitions,
+  animation references, events and saved pointer values stay as extracted. The runtime binds by
+  name. Map-specific definitions and effect nodes are read before the inherited animation folders
+  only for an added world with `world_base=`; stock worlds keep their existing lookup paths.
 - An object is placed at the height it is given. Only the start and nav points move to the ground.
 - A terrain edit splits the ground polygons it bends into triangles, and adds corners where a moved
   point lies on a neighbour's edge. The engine draws or hides a whole polygon by its last three
@@ -623,6 +646,10 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   the HUD shows: 1 to 32 plain characters, not starting with `MSG_`. The game speaks the first five
   as Able to Echo whatever their name is, and is silent for the rest. An objective marked on a nav
   point that is gone loses the mark, not the objective. Without `nav` assets, the base's points stay.
+- The base's opening events are set off around its start (`reg_p1`), so that region moves with the
+  start. The base warns the player outside one region and ends the mission outside another. Both are
+  widened when they leave out the start or a nav point. On `c4b` the region that ends the mission is
+  one to stay out of, and a point in it is refused.
 - The start and nav points go to the ground of the edited map below or above them, the surface
   nearest to their own height. A place outside the ground is refused.
 - A reader archive with a changed record is packed again from the builder's cache. The others are
@@ -669,9 +696,15 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   textures, sounds and lighting, and the HD packs for that world
   ([a map world's stock base](#a-map-worlds-stock-base-1345)). A runtime from before that row shows
   a red and green checker pattern instead.
+- The radar and the compass use the mission map of the base's same mission, which also decides where
+  north is: +Z in maps of c1 and c2, -Z in maps of c3, c4 and c4b.
 
 **Building from Python:** prepare the base caches once (or after install changes), then build the
 archive into a folder outside the game install:
+
+Preparation also extracts `<base>_anim` with `unzbd anim`. Templates, definitions and any required
+animation scripts are read from the owner's extracted caches at build time. No game data belongs
+in the source repository. Existing caches need preparation again to add the animation generation.
 
 ```python
 from pathlib import Path

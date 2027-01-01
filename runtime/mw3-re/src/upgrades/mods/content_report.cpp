@@ -272,6 +272,8 @@ void prepare_rows(ModInfo &mod) {
     for (const auto &[kind, count] :
          std::vector<std::pair<std::string, size_t>>{{"campaign", mod.campaigns.size()},
                                                      {"world", mod.worlds.size()},
+                                                     {"world_base", mod.world_bases.size() +
+                                                                        mod.world_base_warnings.size()},
                                                      {"ia_world", mod.ia_worlds.size()},
                                                      {"mech", mod.mechs.size()},
                                                      {"weapon", mod.weapons.size()},

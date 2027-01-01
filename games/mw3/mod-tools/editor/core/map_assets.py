@@ -18,7 +18,7 @@ import pack_builder
 from . import extract_assets_3d, formats, map_cache, map_scenery
 from .exporter import compute_sha256
 
-ASSETS_EXTRACTOR_VERSION = "map-assets-2"
+ASSETS_EXTRACTOR_VERSION = "map-assets-3"
 
 
 def _find_texture_archives(game_root: Path, base: str) -> tuple[Path, list[tuple[str, Path]]]:
@@ -168,23 +168,18 @@ def _extract_terrain_with_textures(
 
 
 def _extract_object_meshes(
-    base: str, nodes: list[dict[str, Any]], models: list[dict[str, Any]]
+    base: str, nodes: list[dict[str, Any]], models: list[dict[str, Any]],
+    definitions: list[dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
     """Extract one preview mesh per verified object archetype for the base operation."""
-    base_slots = map_scenery.OBJECT_SLOTS.get(base, {})
+    # Ours (#1363): previews and exports must choose the same surface template.
+    base_templates = map_scenery.OBJECT_TEMPLATES.get(base, {})
     meshes: dict[str, dict[str, Any]] = {}
-    for asset_type, slots in base_slots.items():
-        root_index, expected_name = slots[0]
-        if not (0 <= root_index < len(nodes)) or not isinstance(nodes[root_index], dict):
-            raise map_cache.CacheError(
-                f"{base}_assets: Missing object slot {asset_type} (node {root_index})."
-            )
-        actual_name = nodes[root_index].get("name")
-        if actual_name != expected_name:
-            raise map_cache.CacheError(
-                f"{base}_assets: Object slot {asset_type} node {root_index} is named "
-                f"{actual_name!r}, expected {expected_name!r}."
-            )
+    for asset_type, family in base_templates.items():
+        try:
+            root_index = map_scenery._template_index(nodes, family, asset_type, definitions)
+        except map_scenery.SceneryError as error:
+            raise map_cache.CacheError(f"{base}_assets: {error}") from error
         meshes[asset_type] = extract_assets_3d.extract_gamez_node(
             nodes, models, root_index, split_ngons=True
         )
@@ -204,6 +199,7 @@ def _assets_identity(
     base: str,
     *,
     gamez_identity: str,
+    animation_identity: str,
     converter: Path,
     texture_archives: list[tuple[str, Path]],
     hashes: dict[Path, str],
@@ -212,6 +208,7 @@ def _assets_identity(
         "name": f"{base}_assets",
         "assets_version": ASSETS_EXTRACTOR_VERSION,
         "gamez_identity": gamez_identity,
+        "animation_identity": animation_identity,
         "converter": ["unzbd.exe", hashes[converter]],
         "texture_archives": sorted((rel, hashes[path]) for rel, path in texture_archives),
     }
@@ -282,8 +279,19 @@ def extract_map_assets_locked(
         raise map_cache.CacheError(f"converter: {error}.") from error
 
     gamez_path, texture_archives = _find_texture_archives(game_root, base)
-    all_inputs = [converter, gamez_path, *(path for _, path in texture_archives)]
+    animation_path = map_cache.find_install_file(game_root, f"zbd/{base}/anim.zbd")
+    all_inputs = [converter, gamez_path, animation_path, *(path for _, path in texture_archives)]
     before = _hash_paths(all_inputs)
+
+    animation_name = f"{base}_anim"
+    animation_source = map_cache.CacheSource("anim", ((f"zbd/{base}/anim.zbd", animation_path),))
+    animation_identity = map_cache._cache_identity(
+        animation_name, animation_source, before, converter
+    )
+    animation_generation = map_cache.current_generation(cache_root, animation_name)
+    if animation_generation is None or animation_generation.name != animation_identity:
+        raise map_cache.CacheError(f"cache: map-prepare needed: {animation_name}.")
+    map_cache._check_generation_tree(animation_generation)
 
     gamez_name = f"{base}_gamez"
     gamez_source = map_cache.CacheSource("gamez", ((f"zbd/{base}/gamez.zbd", gamez_path),))
@@ -328,6 +336,7 @@ def extract_map_assets_locked(
     assets_identity = _assets_identity(
         base,
         gamez_identity=gamez_identity,
+        animation_identity=animation_identity,
         converter=converter,
         texture_archives=texture_archives,
         hashes=before,
@@ -370,6 +379,13 @@ def extract_map_assets_locked(
             models = json.loads((gamez_generation / "models.json").read_text(encoding="utf-8"))
             materials = _read_optional_json_list(gamez_generation / "materials.json")
             textures = _read_optional_json_list(gamez_generation / "textures.json")
+            animation_metadata = json.loads(
+                (animation_generation / "metadata.json").read_text(encoding="utf-8")
+            )
+            definitions = [
+                json.loads((animation_generation / f"{key}.json").read_text(encoding="utf-8"))
+                for key in animation_metadata["anim_def_names"]
+            ]
         except (OSError, ValueError) as error:
             raise map_cache.CacheError(
                 f"{assets_name}: Could not read GameZ JSON: {error}."
@@ -378,7 +394,7 @@ def extract_map_assets_locked(
         terrain_document, needed_textures = _extract_terrain_with_textures(
             nodes, models, materials, textures
         )
-        object_meshes = _extract_object_meshes(base, nodes, models)
+        object_meshes = _extract_object_meshes(base, nodes, models, definitions)
 
         textures_staging = temporary / "textures"
         textures_staging.mkdir()
