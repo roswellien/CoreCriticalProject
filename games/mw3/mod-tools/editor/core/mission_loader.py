@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 
 from .formats import unpack_reader_zbd, unpack_gamez_zbd, extract_single_texture
+from .map_catalog import parse_maps_catalog
 from ..config import cache_directory
 
 
@@ -168,18 +169,7 @@ class MissionLoader:
         if maps_json.is_file():
             try:
                 data = json.loads(maps_json.read_text(encoding="utf-8"))
-                for item in data[0][1]:
-                    m_dict = {}
-                    for i in range(0, len(item), 2):
-                        m_dict[item[i]] = item[i + 1]
-                    name = m_dict.get("name", [""])[0]
-                    if name:
-                        self._maps_catalog[name.lower()] = {
-                            "name": name,
-                            "bitmap": m_dict.get("bitmap", [name])[0],
-                            "mpp": float(m_dict.get("mpp", [3.5])[0]),
-                            "offset": [float(x) for x in m_dict.get("offset", [0.0, 0.0, 0.0])],
-                        }
+                parse_maps_catalog(data, catalog=self._maps_catalog)
             except Exception as e:
                 print(f"Warning: could not parse maps.zrd: {e}")
 
