@@ -415,6 +415,11 @@ class ReleaseToolsTests(unittest.TestCase):
         "donor-import-engine-gates",
     )
 
+    def test_donor_closure_module_inventory(self):
+        inventory = json.loads((ROOT / "tools/release/mod-tools-files.json").read_text())["files"]
+        for name in ("donor_definition.py", "donor_closure.py", "donor_provenance.py"):
+            self.assertIn("games/mw3/mod-tools/" + name, inventory)
+
     def test_donor_schema_inventory_and_closed_contracts(self):
         bundled = json.loads(builder.MANIFEST.read_text(encoding="utf-8"))["files"]
 
@@ -909,7 +914,7 @@ class ReleaseToolsTests(unittest.TestCase):
     def test_pack_validation_precedes_writes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            for pack_id in ("../escape", "nested/path", "x&echo", "", "a" * 65, "é"):
+            for pack_id in ("../escape", "nested/path", "x&echo", "", "a" * 65, "Ã©"):
                 with self.assertRaises(ValueError):
                     pack_directory(root, pack_id)
             self.assertEqual(

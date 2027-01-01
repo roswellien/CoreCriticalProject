@@ -1,0 +1,79 @@
+"""Native inventory outcomes must be complete before they become a recipe."""
+
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(TOOLS), str(TOOLS.parents[2] / "tools/packs")]
+from donor_closure import EFFECTS, inventory, recipe_from_inventory, relative, shares
+from donor_definition import identities, prepare_definition, get, roster_text
+
+
+class ClosureTests(unittest.TestCase):
+    def test_model_names_cannot_enter_reserved_namespaces(self):
+        for value in ("soil", "icon", "Bad", "has-dash", "a" * 16):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                identities(value)
+        for value in ("bushwacker", "a" * 15):
+            roster, model = identities(value)
+            self.assertLessEqual(len(model), 15)
+            self.assertLessEqual(len(roster), 19)
+            self.assertNotEqual(model, value)
+
+    def test_stock_shares_are_exact_and_gaits_are_owned(self):
+        rows = shares("new", "new", "thor", [], [])['shares']
+        self.assertEqual(len(EFFECTS), 33)
+        self.assertEqual(len(rows), 46)
+        self.assertEqual({r['slot'] for r in rows if r['kind'] == 'motion'},
+                         {'fallf', 'fallb', 'landf', 'landb', 'getupf', 'getupb', 'collapser'})
+        self.assertEqual(len([r for r in rows if r['kind'] == 'effect']), 33)
+        self.assertFalse(any(r['kind'] == 'voice' for r in shares('new', 'new', 'thor', ['chassis_voice'], [])['shares']))
+
+    def test_paths_and_case_collisions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ('../a', '/a', 'a//b', 'a\\b', 'x:y', './a'):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    relative(root, name)
+            (root/'file').write_bytes(b'one')
+            before = inventory(root)
+            (root/'file').write_bytes(b'two')
+            self.assertNotEqual(before, inventory(root))
+
+    def test_definition_edits_preserve_gameplay_and_remove_images(self):
+        from donor_definition import put
+        document = [["clan", ["false"], "max_mass", [50], "weight_class", ["medium"],
+                     "skins", ["Stock", ["stock_image"]], "damage", ["stock_damage"],
+                     "animations", ["canned", ["narc", ["narc_shroud"]],
+                                    "motion", ["walk", ["trans", [.1, .9]]]],
+                     "configurations", ["primary", ["equipment", [["sink", "head"]],
+                                                     "armor", ["head", [5]]]]]]
+        raw = json.dumps(document).encode()
+        import hashlib
+        loadout = dict(version=1, definition_sha256=hashlib.sha256(raw).hexdigest(),
+                       configurations={"primary": {"armor": {"head": 8}}},
+                       equipment={"item": dict(configuration="primary", kind="sink", location="head", count=2, remove=False)},
+                       canned_effects={}, omissions=["narc_visual"])
+        prepared = prepare_definition(raw, loadout, "new")
+        self.assertEqual(get(prepared[0], 'skins'), ['Imported', []])
+        self.assertIsNone(get(prepared[0], 'damage'))
+        animations = get(prepared[0], 'animations')
+        self.assertEqual(get(get(get(animations, 'motion'), 'walk'), 'trans'), [.1, .9])
+        self.assertEqual(get(get(get(animations, 'motion'), 'walk'), 'anim'), ['new_walk'])
+        self.assertIsNone(get(get(animations, 'canned'), 'narc'))
+        configuration = get(get(prepared[0], 'configurations'), 'primary')
+        self.assertEqual(get(configuration, 'equipment'), [['sink', 'head'], ['sink', 'head']])
+        self.assertEqual(get(get(configuration, 'armor'), 'head'), [8])
+        self.assertIn('mech=new', roster_text(prepared, 'new', 'new'))
+        self.assertEqual(json.loads(raw), document)
+        loadout['definition_sha256'] = '0'*64
+        with self.assertRaisesRegex(ValueError, 'digest'):
+            prepare_definition(raw, loadout, 'new')
+
+
+if __name__ == '__main__':
+    unittest.main()
