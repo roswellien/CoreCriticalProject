@@ -793,7 +793,7 @@ internal static class MapSectionChecks
 
         // A base without a known centre refuses layouts with a reason.
         var error = RequireThrows<InvalidOperationException>(
-            () => MapTemplates.CreateDocument("x", "X", "c2", MapTemplates.Blank, support),
+            () => MapTemplates.CreateDocument("x", "X", "c2", MapTemplates.Outpost, support),
             "A base without a known centre accepted a layout.");
         Require(error.Message.Contains("no known centre", StringComparison.Ordinal),
             "The refusal must give the reason.");
