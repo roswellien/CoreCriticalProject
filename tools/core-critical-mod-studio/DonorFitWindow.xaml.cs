@@ -14,7 +14,10 @@ namespace CoreCriticalModStudio;
 /// <summary>A part in the list, with the colour its bone has in the view.</summary>
 internal sealed record DonorFitPartRow(DonorFitPart Part, SolidColorBrush Swatch)
 {
-    public string Description => $"{Part.Bone} · {Part.Triangles:N0} triangles";
+    public string Description => $"{Part.Triangles:N0} triangles";
+
+    /// <summary>The names in the files, for someone who looks there.</summary>
+    public string RawNames => $"{Part.Name} (bone {Part.Bone})";
 }
 
 /// <summary>
@@ -42,7 +45,8 @@ public partial class DonorFitWindow : Window
     private bool busy;
     private bool closeWhenIdle;
     private bool isClosed;
-    private bool showsSide;
+    private Vector3D look = AngleLook;
+    private DonorSuggestion? suggestion;
 
     public DonorFitWindow(MechProject project, BridgeClient bridge, ModStudioSettings settings)
     {
@@ -77,7 +81,7 @@ public partial class DonorFitWindow : Window
     /// </summary>
     internal async Task LoadAsync()
     {
-        await RunBusyAsync("Looking for your MW3 mechs…", async _ =>
+        await RunBusyAsync("Looking for your MW3 mechs…", async token =>
         {
             string stockRoot = bridge.ResolveDonorInputs().StockRoot;
             installedMechs = await Task.Run(() => Mw3MotionDonors.Read(stockRoot));
@@ -85,15 +89,53 @@ public partial class DonorFitWindow : Window
             ShowSavedChoices();
             var current = await Task.Run(() => DonorFitFlow.LoadCurrent(project));
             if (isClosed) return;
-            if (current is null)
-            {
-                StatusText.Text =
-                    "Choose the MW3 mech that moves most like your model, then press Fit.";
-                return;
-            }
-            ShowRun(current);
-            StatusText.Text =
-                $"Showing {current.Id}. Confirm it, or change something and press Fit.";
+            if (current is not null) ShowRun(current);
+            await SuggestAsync(token);
+            if (isClosed) return;
+            StatusText.Text = current is null
+                ? "Choose the MW3 mech that your model should move like, then press Fit."
+                : $"Showing {current.Id}. Confirm it, or change something and press Fit.";
+        });
+    }
+
+    /// <summary>
+    /// Marks the mech that suits the model best, and picks it unless one was chosen before.
+    /// </summary>
+    private async Task SuggestAsync(CancellationToken token)
+    {
+        StatusText.Text = "Comparing your model with your MW3 mechs. "
+            + "The first time this can take half a minute…";
+        try
+        {
+            string? facing = (FacingPicker.SelectedItem as ComboBoxItem)?.Tag as string;
+            suggestion = await DonorSuggestion.FindAsync(
+                project, bridge, settings, facing, installedMechs, token);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            // A suggestion only helps to choose, so the person can go on without one.
+            if (!isClosed) SuggestionText.Text = "No suggestion: " + DonorFitFlow.Explain(error);
+            return;
+        }
+        if (isClosed) return;
+        SuggestionText.Text = suggestion.Explanation;
+        string? chosen = (MechPicker.SelectedItem as Mw3MotionDonor)?.Name;
+        var marked = suggestion.Mark(installedMechs);
+        MechPicker.ItemsSource = marked;
+        // A mech that was chosen earlier stays chosen, unless it turns out to be unusable.
+        MechPicker.SelectedItem =
+            marked.FirstOrDefault(mech => mech.Name == chosen && mech.CanBeChosen)
+            ?? marked.FirstOrDefault(mech => mech.IsSuggested);
+    }
+
+    private async void FacingChanged(object sender, SelectionChangedEventArgs e)
+    {
+        ChoicesChanged(sender, e);
+        if (busy || suggestion is not { NeedsDirection: true }) return;
+        await RunBusyAsync("Comparing your model with your MW3 mechs…", async token =>
+        {
+            await SuggestAsync(token);
+            StatusText.Text = "Choose the MW3 mech that your model should move like, then press Fit.";
         });
     }
 
@@ -130,7 +172,7 @@ public partial class DonorFitWindow : Window
             if (!isHeight)
             {
                 problem = "Height must be a number above zero. "
-                    + "Leave it empty to use the MW3 mech's height.";
+                    + "Leave it empty to make the body as tall as the MW3 mech's.";
                 return null;
             }
             height = typed;
@@ -282,8 +324,9 @@ public partial class DonorFitWindow : Window
 
     private void UpdateLegend() => LegendText.Text = run is null
         ? ""
-        : $"In colour: your model. Grey: the MW3 {run.MotionDonor}. Dots are joints, and lines "
-            + "show what each one hangs from. In MW3 the feet hang from the hips, not from the legs.";
+        : $"In colour: your model. Grey: the MW3 {BoneNames.Capitalise(run.MotionDonor)}. Dots are "
+            + "joints, and lines show what each one hangs from. In MW3 the feet hang from the hips, "
+            + "not from the legs.\nDrag with the right mouse button to turn, and use the wheel to zoom.";
 
     private void ShowError(string? message)
     {
@@ -299,7 +342,7 @@ public partial class DonorFitWindow : Window
         LodTabs.SelectedIndex = 0;
         SceneView.BeginProject(savedView: null);
         ShowParts();
-        SceneView.FrameAlong(showsSide ? SideLook : AngleLook);
+        SceneView.FrameAlong(look);
         UpdateButtons();
     }
 
@@ -314,10 +357,9 @@ public partial class DonorFitWindow : Window
     private void ShowSide(object sender, RoutedEventArgs e) => ShowFrom(SideLook);
     private void ShowAngle(object sender, RoutedEventArgs e) => ShowFrom(AngleLook);
 
-    private void ShowFrom(Vector3D look)
+    private void ShowFrom(Vector3D direction)
     {
-        // From the side, mechs standing shoulder to shoulder would hide each other.
-        showsSide = look == SideLook;
+        look = direction;
         ShowScene();
         SceneView.FrameAlong(look);
     }
@@ -329,8 +371,8 @@ public partial class DonorFitWindow : Window
         string? selected = (PartList.SelectedItem as DonorFitPartRow)?.Part.Name;
         var colours = ColourBones(run!.Joints.Select(joint => joint.Bone).ToList());
         var rows = CurrentLod.Parts
-            .OrderBy(part => part.Bone, StringComparer.Ordinal)
-                .ThenByDescending(part => part.Triangles)
+            .OrderBy(part => BoneNames.Describe(part.Bone), StringComparer.CurrentCulture)
+                .ThenBy(part => part.Label.Length).ThenBy(part => part.Label, StringComparer.Ordinal)
             .Select(part => new DonorFitPartRow(part, new SolidColorBrush(colours[part.Bone])))
                 .ToList();
         PartsHeading.Text = $"Parts ({rows.Count})";
@@ -362,23 +404,38 @@ public partial class DonorFitWindow : Window
         SceneView.SelectItem(PartList.SelectedItem);
     }
 
-    /// <summary>Moves a copy of the MW3 mech next to the model, on the same ground.</summary>
+    /// <summary>
+    /// Moves a copy of the MW3 mech next to the model, on the same ground. Both are equally far
+    /// from the camera, so the one that looks larger is larger.
+    /// </summary>
     private MeshGeometry3D PlaceBeside(MeshGeometry3D mech, IEnumerable<MeshGeometry3D> model)
     {
-        // Side by side means along Z when seen from the front, and along X from the side.
-        Func<Vector3, float> along = showsSide ? point => point.X : point => -point.Z;
+        const float gapShare = 0.08f;
+        var ahead = Vector3.Normalize(new Vector3((float)look.X, 0, (float)look.Z));
+        var right = Vector3.Cross(ahead, Vector3.UnitY);
         var modelPoints = model.SelectMany(geometry => geometry.Positions!).ToList();
-        float modelEnd = modelPoints.Max(along);
-        float gap = 0.15f * (modelEnd - modelPoints.Min(along));
-        float distance = modelEnd + gap - mech.Positions!.Min(along);
-        float drop = modelPoints.Min(point => point.Y) - mech.Positions!.Min(point => point.Y);
-        var move = showsSide ? new Vector3(distance, drop, 0) : new Vector3(0, drop, -distance);
+        var (modelLeft, modelRight) = Extent(modelPoints, right);
+        var (modelNear, modelFar) = Extent(modelPoints, ahead);
+        var (mechLeft, _) = Extent(mech.Positions!, right);
+        var (mechNear, mechFar) = Extent(mech.Positions!, ahead);
+        float gap = gapShare * (modelRight - modelLeft);
+        var move = right * (modelRight + gap - mechLeft)
+            + ahead * ((modelNear + modelFar - mechNear - mechFar) / 2)
+            + Vector3.UnitY * (Extent(modelPoints, Vector3.UnitY).Lowest
+                - Extent(mech.Positions!, Vector3.UnitY).Lowest);
         return new MeshGeometry3D
         {
             Positions = new(mech.Positions!.Select(point => point + move)),
             Normals = mech.Normals,
             Indices = mech.Indices
         };
+    }
+
+    private static (float Lowest, float Highest) Extent(
+        IEnumerable<Vector3> points, Vector3 direction)
+    {
+        var places = points.Select(point => Vector3.Dot(point, direction)).ToList();
+        return (places.Min(), places.Max());
     }
 
     private static ViewerSkeleton DrawJoints(IReadOnlyList<DonorFitJoint> joints)

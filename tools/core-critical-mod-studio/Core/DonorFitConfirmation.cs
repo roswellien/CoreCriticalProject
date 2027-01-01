@@ -36,7 +36,7 @@ internal static class DonorFitConfirmation
             var candidateRecord = HoldRecorded(
                 held, runFolder, report["candidate"], "fitted project");
             for (int lod = 0; lod < 2; lod++)
-                HoldRecorded(held, runFolder, report["lods"]?[lod], $"LOD {lod}");
+                HoldRecorded(held, runFolder, report["lods"]?[lod], DonorFitView.DescribeLod(lod));
             if (report["cockpit"] is not null)
                 HoldRecorded(held, runFolder, report["cockpit"], "cockpit");
             var presetRecord = HoldRecorded(held, runFolder, report["preset"], "fitting preset");

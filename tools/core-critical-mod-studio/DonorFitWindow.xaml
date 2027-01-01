@@ -33,15 +33,38 @@
             </DockPanel>
         </Border>
 
-        <DockPanel DockPanel.Dock="Left" Width="300" Margin="16,14,0,14">
+        <DockPanel DockPanel.Dock="Left" Width="280" Margin="16,14,0,14">
             <StackPanel x:Name="ChoicesPanel" DockPanel.Dock="Top">
                 <TextBlock Text="Fit to an MW3 mech" FontFamily="{StaticResource FontDisplay}"
                            FontSize="20" Margin="0,0,0,10" />
                 <Label Content="_Moves like this MW3 mech" Target="{Binding ElementName=MechPicker}"
                        Style="{StaticResource StudioLabel}" />
-                <ComboBox x:Name="MechPicker" DisplayMemberPath="Label" SelectionChanged="ChoicesChanged"
-                          Style="{StaticResource StudioComboBox}" Margin="0,0,0,8" />
-                <Label Content="_Height (empty: same as the MW3 mech)" Target="{Binding ElementName=HeightBox}"
+                <ComboBox x:Name="MechPicker" SelectionChanged="ChoicesChanged"
+                          Style="{StaticResource StudioComboBox}" Margin="0,0,0,4">
+                    <ComboBox.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel MaxWidth="250" HorizontalAlignment="Left">
+                                <TextBlock Text="{Binding Label, Mode=OneWay}" />
+                                <TextBlock Text="{Binding Details, Mode=OneWay}" FontSize="11" TextWrapping="Wrap"
+                                           Foreground="{StaticResource BrushMuted}" />
+                            </StackPanel>
+                        </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                    <ComboBox.ItemContainerStyle>
+                        <Style TargetType="ComboBoxItem" BasedOn="{StaticResource {x:Type ComboBoxItem}}">
+                            <Setter Property="IsEnabled" Value="{Binding CanBeChosen, Mode=OneWay}" />
+                            <Style.Triggers>
+                                <!-- Dimmed, but the reason must stay readable. -->
+                                <Trigger Property="IsEnabled" Value="False">
+                                    <Setter Property="Opacity" Value="0.6" />
+                                </Trigger>
+                            </Style.Triggers>
+                        </Style>
+                    </ComboBox.ItemContainerStyle>
+                </ComboBox>
+                <TextBlock x:Name="SuggestionText" TextWrapping="Wrap" FontSize="11" Margin="0,0,0,8"
+                           Foreground="{StaticResource BrushMuted}" AutomationProperties.LiveSetting="Polite" />
+                <Label Content="Body _height (empty: same as the MW3 mech)" Target="{Binding ElementName=HeightBox}"
                        Style="{StaticResource StudioLabel}" />
                 <TextBox x:Name="HeightBox" TextChanged="ChoicesChanged" Margin="0,0,0,8"
                          Style="{StaticResource StudioTextBox}" />
@@ -51,7 +74,7 @@
                          Style="{StaticResource StudioTextBox}" />
                 <Label Content="Model _faces" Target="{Binding ElementName=FacingPicker}"
                        Style="{StaticResource StudioLabel}" />
-                <ComboBox x:Name="FacingPicker" SelectedIndex="0" SelectionChanged="ChoicesChanged"
+                <ComboBox x:Name="FacingPicker" SelectedIndex="0" SelectionChanged="FacingChanged"
                           Style="{StaticResource StudioComboBox}" Margin="0,0,0,10">
                     <ComboBoxItem Content="The direction in the file" />
                     <ComboBoxItem Tag="+X" Content="+X" />
@@ -65,10 +88,11 @@
                      AutomationProperties.Name="Fitted parts" Style="{StaticResource StudioListBox}">
                 <ListBox.ItemTemplate>
                     <DataTemplate>
-                        <StackPanel Orientation="Horizontal" Margin="2">
+                        <StackPanel Orientation="Horizontal" Margin="2" ToolTip="{Binding RawNames}"
+                                    Background="Transparent">
                             <Rectangle Width="12" Height="26" Margin="0,0,8,0" Fill="{Binding Swatch}" />
                             <StackPanel>
-                                <TextBlock Text="{Binding Part.Name}" />
+                                <TextBlock Text="{Binding Part.Label}" />
                                 <TextBlock Text="{Binding Description}" FontSize="11"
                                            Foreground="{StaticResource BrushMuted}" />
                             </StackPanel>
@@ -78,7 +102,7 @@
             </ListBox>
         </DockPanel>
 
-        <DockPanel DockPanel.Dock="Right" Width="330" Margin="0,14,16,14">
+        <DockPanel DockPanel.Dock="Right" Width="300" Margin="0,14,16,14">
             <TextBlock DockPanel.Dock="Top" Text="Fit report" FontWeight="SemiBold" Margin="0,0,0,8" />
             <TextBlock x:Name="ErrorText" DockPanel.Dock="Top" Margin="0,0,0,10" TextWrapping="Wrap"
                        Visibility="Collapsed" Style="{StaticResource StudioErrorText}"
@@ -88,12 +112,12 @@
                      AutomationProperties.Name="Fit report" Style="{StaticResource StudioTextBox}" />
         </DockPanel>
 
-        <DockPanel Margin="14">
+        <DockPanel Margin="12,14">
             <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8" LastChildFill="False">
                 <TabControl x:Name="LodTabs" DockPanel.Dock="Left" Width="260" SelectionChanged="LodChanged"
                             Style="{StaticResource StudioTabControl}">
-                    <TabItem Header="Close (LOD 0)" Style="{StaticResource StudioTabItem}" />
-                    <TabItem Header="Far (LOD 1)" Style="{StaticResource StudioTabItem}" />
+                    <TabItem Header="Close up" Style="{StaticResource StudioTabItem}" />
+                    <TabItem Header="Far away" Style="{StaticResource StudioTabItem}" />
                 </TabControl>
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                     <Button x:Name="FrontButton" Content="Front" Click="ShowFront" Padding="10,4"
@@ -108,14 +132,11 @@
                        Foreground="{StaticResource BrushMuted}" />
             <WrapPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
                 <CheckBox x:Name="BoneColoursBox" Content="Bone colours" IsChecked="True"
-                          Click="DisplayChanged" Margin="0,0,14,0" VerticalContentAlignment="Center"
-                          Foreground="{StaticResource BrushInk}" />
+                          Click="DisplayChanged" Margin="0,0,14,0" VerticalContentAlignment="Center" />
                 <CheckBox x:Name="JointsBox" Content="Joints" IsChecked="True"
-                          Click="DisplayChanged" Margin="0,0,14,0" VerticalContentAlignment="Center"
-                          Foreground="{StaticResource BrushInk}" />
+                          Click="DisplayChanged" Margin="0,0,14,0" VerticalContentAlignment="Center" />
                 <CheckBox x:Name="MotionDonorBox" Content="MW3 mech" IsChecked="True"
-                          Click="DisplayChanged" VerticalContentAlignment="Center"
-                          Foreground="{StaticResource BrushInk}" />
+                          Click="DisplayChanged" VerticalContentAlignment="Center" />
             </WrapPanel>
             <viewer:StudioViewport x:Name="SceneView" />
         </DockPanel>

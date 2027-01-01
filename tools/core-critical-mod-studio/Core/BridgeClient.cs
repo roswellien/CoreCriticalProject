@@ -68,6 +68,10 @@ public sealed class BridgeClient
         CancellationToken cancellation = default) =>
         SendDonorAsync("mw3-read-controller", request, true, null, cancellation);
 
+    public Task<JsonObject> SuggestDonorAsync(string request,
+        CancellationToken cancellation = default) =>
+        SendDonorAsync("donor-suggest", request, true, null, cancellation);
+
     public Task<JsonObject> FitDonorAsync(string request, string? blender = null,
         CancellationToken cancellation = default) =>
         SendDonorAsync("donor-fit", request, false, blender, cancellation);

@@ -7,7 +7,22 @@ namespace CoreCriticalModStudio.Core;
 /// <summary>One mech of the installed game. Its knees decide which models it can move.</summary>
 public sealed record Mw3MotionDonor(string Name, bool ReverseKnees)
 {
-    public string Label => $"{Name} ({(ReverseKnees ? "reverse" : "forward")} knees)";
+    /// <summary>True for the mech that Studio thinks fits the imported model best.</summary>
+    public bool IsSuggested { get; init; }
+
+    /// <summary>Why an import can't move like this mech yet; null when it can.</summary>
+    public string? Refusal { get; init; }
+
+    public bool CanBeChosen => Refusal is null;
+
+    public string Label => BoneNames.Capitalise(Name) + (IsSuggested ? " – suggested" : "");
+
+    public string Details => Refusal is null
+        ? $"Knees bend {(ReverseKnees ? "backwards" : "forwards")}"
+        : Refusal;
+
+    // Screen readers and typing in the list use this text.
+    public override string ToString() => $"{Label}. {Details}";
 }
 
 /// <summary>

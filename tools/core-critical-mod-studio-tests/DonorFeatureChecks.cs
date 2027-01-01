@@ -77,20 +77,22 @@ internal static class DonorFeatureChecks
         foreach (var operation in new Func<Task<JsonObject>>[]
         {
             () => bridge.ImportDonorAsync(request), () => bridge.ReadControllerAsync(request),
-            () => bridge.FitDonorAsync(request), () => bridge.PrepareExportAsync(request)
+            () => bridge.SuggestDonorAsync(request), () => bridge.FitDonorAsync(request),
+            () => bridge.PrepareExportAsync(request)
         })
         {
             try { await operation(); throw new Exception("Unavailable donor operation returned success."); }
             catch (BridgeException) when (enabled) { }
             catch (InvalidOperationException) when (!enabled) { }
         }
-        Require(calls.Count == (enabled ? 4 : 0) && resolutions == (enabled ? 2 : 0),
+        Require(calls.Count == (enabled ? 5 : 0) && resolutions == (enabled ? 3 : 0),
             "Disabled command reached a child, or machine inputs were resolved for the wrong operation.");
         foreach (var arguments in calls)
         {
             Require(arguments[4] == "--request" && arguments[5] == request,
                 "Donor request path was not passed as a CLI argument.");
-            bool needsStock = arguments[3] is "mw3-read-controller" or "prepare-export";
+            bool needsStock = arguments[3]
+                is "mw3-read-controller" or "donor-suggest" or "prepare-export";
             Require(arguments.Contains("--runtime") == needsStock
                 && arguments.Contains("--install") == needsStock && !arguments.Contains("--blender"),
                 "Donor machine arguments were missing or Blender was required unnecessarily.");

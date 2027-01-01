@@ -86,6 +86,8 @@ internal sealed class DonorFitFixture
                 CopyMotionDonor(request["output"]!.GetValue<string>());
                 return new JsonObject { ["ok"] = true };
             }
+            if (operation == "donor-suggest")
+                return Suggest(JsonNode.Parse(File.ReadAllText(arguments[5]))!);
             if (operation == "donor-fit" && beforeFit is not null)
                 await beforeFit(arguments[5], cancellation);
             return await client.RunAsync(
@@ -105,6 +107,41 @@ internal sealed class DonorFitFixture
         var extents = Read("standing.json");
         return (Read("stock", "controller-0.json"), Read("stock", "stand.json"),
             Point(extents["minimum"]), Point(extents["maximum"]));
+    }
+
+    /// <summary>The last question for a suggestion.</summary>
+    public JsonNode? SuggestionRequest { get; private set; }
+
+    /// <summary>When set, the model's direction must be chosen before anything is suggested.</summary>
+    public bool DirectionIsUnknown { get; set; }
+
+    /// <summary>The mech that an import can't move like yet.</summary>
+    public string RefusedMech { get; set; } = "straight";
+
+    // How mechs are compared is checked in Python. Here only the window's part matters.
+    private JsonObject Suggest(JsonNode request)
+    {
+        SuggestionRequest = request;
+        var answer = new JsonObject
+        {
+            ["ok"] = true, ["reverse_knees"] = true, ["problem"] = null,
+            ["ranking"] = new JsonArray(
+                new JsonObject { ["name"] = MotionDonor, ["difference"] = 0.03 }),
+            ["refusals"] = new JsonArray(
+                new JsonObject { ["name"] = RefusedMech, ["reason"] = "An authored reason." })
+        };
+        string? problem = null;
+        if (RefusedMech == MotionDonor) problem = "refused";
+        else if (DirectionIsUnknown && request["source_basis"] is null) problem = "basis";
+        if (problem is not null)
+        {
+            answer["ranking"] = new JsonArray();
+            answer["problem"] = new JsonObject
+            {
+                ["context"] = problem, ["message"] = "An authored problem."
+            };
+        }
+        return answer;
     }
 
     private void CopyMotionDonor(string output)

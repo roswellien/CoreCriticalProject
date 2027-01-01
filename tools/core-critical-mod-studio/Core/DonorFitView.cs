@@ -5,8 +5,12 @@ using MeshGeometry3D = HelixToolkit.SharpDX.MeshGeometry3D;
 
 namespace CoreCriticalModStudio.Core;
 
-/// <summary>A group of faces that one bone moves. Geometry is in the viewport's frame.</summary>
-public sealed record DonorFitPart(string Name, string Bone, int Triangles, MeshGeometry3D Geometry);
+/// <summary>
+/// A group of faces that one bone moves. Name is the fitter's own; Label is for people, such as
+/// "Left calf 2". Geometry is in the viewport's frame.
+/// </summary>
+public sealed record DonorFitPart(
+    string Name, string Bone, int Triangles, MeshGeometry3D Geometry, string Label = "");
 
 /// <summary>Where a bone turns, and the bone it hangs from.</summary>
 public sealed record DonorFitJoint(string Bone, string? Parent, Vector3 Position);
@@ -14,49 +18,59 @@ public sealed record DonorFitJoint(string Bone, string? Parent, Vector3 Position
 /// <summary>One level of detail, with the MW3 mech it is compared with.</summary>
 public sealed record DonorFitLod(IReadOnlyList<DonorFitPart> Parts, MeshGeometry3D MotionDonor);
 
+/// <summary>How tall a mech stands: its body, and with antennas and other thin parts.</summary>
+public sealed record DonorFitHeights(double Body, double Full);
+
 /// <summary>A finished fit that the person can look at and confirm.</summary>
 public sealed record DonorFitRun(
     string Id,
     string ReportSha256,
     string MotionDonor,
-    double Height,
-    double MotionDonorHeight,
+    DonorFitHeights Heights,
+    DonorFitHeights MotionDonorHeights,
     double HeightError,
     int SourceTriangles,
     IReadOnlyList<DonorFitLod> Lods,
     IReadOnlyList<DonorFitJoint> Joints,
     IReadOnlyList<string> Warnings,
+    IReadOnlyList<string> Notes,
     bool HasCockpit)
 {
     public string RelativePath => $"{DonorFitFlow.FitFolder}/{Id}";
 
     public string FormatReport()
     {
+        string mech = "MW3 " + BoneNames.Capitalise(MotionDonor);
         var lines = new List<string>
         {
-            $"Fit {Id}, moved like the MW3 {MotionDonor}",
+            $"Fit {Id}, moved like the {mech}",
             "",
-            $"Height: {Height:0.00} units (the {MotionDonor} stands {MotionDonorHeight:0.00})",
-            $"Largest height error: {HeightError:P2}",
+            $"Body height: {Heights.Body:0.00} ({mech}: {MotionDonorHeights.Body:0.00})",
+            $"With antennas and other thin parts: {Heights.Full:0.00} "
+                + $"({mech}: {MotionDonorHeights.Full:0.00})",
+            $"Height lost by simplifying: {HeightError:P2} at most",
             $"Imported model: {SourceTriangles:N0} triangles",
         };
+        string[] distances = ["Close up", "Far away"];
         for (int lod = 0; lod < Lods.Count; lod++)
         {
-            string use = lod == 0 ? "close up" : "far away";
             int triangles = Lods[lod].Parts.Sum(part => part.Triangles);
-            int parts = Lods[lod].Parts.Count;
-            lines.Add($"LOD {lod} ({use}): {triangles:N0} triangles in {parts} parts");
+            lines.Add(
+                $"{distances[lod]}: {triangles:N0} triangles in {Lods[lod].Parts.Count} parts");
         }
         lines.Add($"Joints: {Joints.Count}");
         lines.Add($"Cockpit: {(HasCockpit ? "fitted" : "none in the import")}");
-        lines.Add("");
-        if (Warnings.Count == 0) lines.Add("No warnings.");
-        else
-        {
-            lines.Add($"Warnings ({Warnings.Count}):");
-            foreach (string warning in Warnings) lines.Add("• " + warning);
-        }
+        AddList(lines, "Warnings", Warnings);
+        if (Warnings.Count == 0) lines.AddRange(["", "No warnings."]);
+        AddList(lines, "Notes", Notes);
         return string.Join("\n", lines);
+    }
+
+    private static void AddList(List<string> lines, string heading, IReadOnlyList<string> items)
+    {
+        if (items.Count == 0) return;
+        lines.AddRange(["", $"{heading} ({items.Count})"]);
+        foreach (string item in items) lines.Add("• " + item);
     }
 }
 
@@ -91,22 +105,28 @@ internal static class DonorFitView
         for (int lod = 0; lod < 2; lod++)
         {
             var sceneBytes = DonorRunFiles.ReadVerified(runFolder,
-                RecordedFile.Read(report["lods"]?[lod], $"LOD {lod}"), SceneFile.MaximumBytes);
+                RecordedFile.Read(report["lods"]?[lod], DescribeLod(lod)), SceneFile.MaximumBytes);
             var controller = ReadRecorded(readFolder, summary["controllers"]?[lod], "MW3 skeleton");
             lods.Add(new DonorFitLod(
                 ReadParts(SceneFile.Read(sceneBytes), report["preview"]?[lod]?["parts"], candidate),
                 Mw3StandingMech.Build(controller, stand)));
         }
 
+        LabelParts(lods);
         return new DonorFitRun(runId, DonorRunFiles.Hash(reportBytes),
             candidate["motion_donor"]!.GetValue<string>(),
-            report["height"]!.GetValue<double>(), candidate["donor_height"]!.GetValue<double>(),
+            new DonorFitHeights(report["body_height"]!.GetValue<double>(),
+                report["height"]!.GetValue<double>()),
+            new DonorFitHeights(report["donor_body_height"]!.GetValue<double>(),
+                candidate["donor_height"]!.GetValue<double>()),
             report["height_error"]!.GetValue<double>(),
             report["counts"]!["source_triangles"]!.GetValue<int>(), lods,
             ReadJoints(report["preview"]?[0]?["joints"], candidate),
-            report["warnings"]!.AsArray().Select(warning => warning!.GetValue<string>()).ToList(),
+            ReadTexts(report["warnings"]), ReadTexts(report["notes"]),
             report["cockpit"] is JsonObject);
     }
+
+    public static string DescribeLod(int lod) => lod == 0 ? "close-up model" : "far-away model";
 
     public static byte[] ReadReport(string runFolder)
     {
@@ -146,6 +166,34 @@ internal static class DonorFitView
         }
         return parts;
     }
+
+    /// <summary>
+    /// Names every part after its bone, and numbers them when a bone has several. The largest is
+    /// number 1, and a part has the same number close up and far away.
+    /// </summary>
+    private static void LabelParts(List<DonorFitLod> lods)
+    {
+        var labels = new Dictionary<string, string>();
+        var parts = lods.SelectMany(lod => lod.Parts).DistinctBy(part => part.Name);
+        foreach (var bone in parts.GroupBy(part => part.Bone))
+        {
+            var ordered = bone.OrderByDescending(part => part.Triangles)
+                .ThenBy(part => part.Name, StringComparer.Ordinal).ToList();
+            string name = BoneNames.Describe(bone.Key);
+            for (int index = 0; index < ordered.Count; index++)
+                labels[ordered[index].Name] =
+                    ordered.Count == 1 ? name : $"{name} {index + 1}";
+        }
+        for (int lod = 0; lod < lods.Count; lod++)
+            lods[lod] = lods[lod] with
+            {
+                Parts = lods[lod].Parts
+                    .Select(part => part with { Label = labels[part.Name] }).ToList()
+            };
+    }
+
+    private static List<string> ReadTexts(JsonNode? list) =>
+        list!.AsArray().Select(text => text!.GetValue<string>()).ToList();
 
     private static List<DonorFitJoint> ReadJoints(JsonNode? preview, JsonObject candidate)
     {

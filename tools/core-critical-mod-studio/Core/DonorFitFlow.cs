@@ -83,6 +83,8 @@ public static class DonorFitFlow
             if (!File.Exists(Path.Combine(folder, DonorFitView.ReportName))) continue;
             var report = DonorRunFiles.ParseObject(
                 DonorFitView.ReadReport(folder), DonorFitView.ReportName);
+            // Runs from before bodies were matched would show a size that Fit no longer gives.
+            if (report["body_height"] is null) continue;
             if (RecordedFile.Read(report["inputs"]?["settings"], "fit settings")
                 .Sha256 == settingsHash)
                 return DonorFitView.Read(project.Folder, name);
@@ -190,7 +192,7 @@ public static class DonorFitFlow
         }
     }
 
-    private static JsonObject DescribeDirection(MechProject project, string forward)
+    internal static JsonObject DescribeDirection(MechProject project, string forward)
     {
         var reference = (JsonObject)project.Fit!["donor_import"]!;
         var bytes = File.ReadAllBytes(ResolveReference(project, reference, "imported model"));
@@ -236,14 +238,20 @@ public static class DonorFitFlow
     private static string[] UnfinishedFolders(string parent, string prefix) =>
         Directory.Exists(parent) ? Directory.GetDirectories(parent, prefix + "*") : [];
 
+    // These only name the step that refused. The sentence after them is clear without it.
+    private static readonly string[] UnnamedContexts =
+    [
+        "", "donor-fit", "mw3-read-controller", "donor-suggest", "basis", "height", "knees",
+        "skeleton", "suggestion", "target_height"
+    ];
+
     /// <summary>Explains a refusal: what it is about, what is wrong, and what was named.</summary>
     public static string Explain(Exception error)
     {
         if (error is not BridgeException refusal) return error.Message;
         var named = refusal.Ids.Where(id => id != refusal.Context && !refusal.Detail.Contains(id))
             .ToList();
-        string message = refusal.Context.Length == 0
-            || refusal.Context is "donor-fit" or "mw3-read-controller"
+        string message = UnnamedContexts.Contains(refusal.Context)
             ? refusal.Detail
             : $"{refusal.Context}: {refusal.Detail}";
         return named.Count == 0 ? message : $"{message}\nThis is about: {string.Join(", ", named)}";

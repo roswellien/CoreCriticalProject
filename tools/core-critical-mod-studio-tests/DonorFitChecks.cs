@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -56,6 +57,7 @@ internal static class DonorFitChecks
         {
             CheckInstalledMechs(fixture);
             CheckStandingMech(fixture);
+            CheckBoneNames(fixture);
             await CheckWindowAsync(fixture, layout, root);
         }
     });
@@ -123,6 +125,22 @@ internal static class DonorFitChecks
             "The authored mech must reach further one way, or a backwards one would pass.");
     }
 
+    /// <summary>The window and the fitter's messages must call a bone the same.</summary>
+    private static void CheckBoneNames(DonorFitFixture fixture)
+    {
+        string path = Path.Combine(
+            fixture.ToolsFolder, "donor_data", "joints", "canonical-v1.json");
+        var bones = JsonNode.Parse(File.ReadAllText(path))!["bones"]!.AsArray();
+        foreach (var bone in bones)
+        {
+            string name = bone!["name"]!.GetValue<string>();
+            string label = BoneNames.Capitalise(bone["label"]!.GetValue<string>());
+            Require(BoneNames.Describe(name) == label,
+                $"{name} is {BoneNames.Describe(name)} in the window but {label} in messages.");
+        }
+        Require(BoneNames.Describe("Calf_Left") == "Left calf", "Calf_Left needs a plain name.");
+    }
+
     private static async Task CheckWindowAsync(
         DonorFitFixture fixture, ModStudioLayout layout, string root)
     {
@@ -140,6 +158,7 @@ internal static class DonorFitChecks
                 "An imported donor must offer the fitting window.");
             Require(!editor.ConvertButton.IsEnabled, "Convert must wait for a confirmed fit.");
 
+            await CheckSuggestionAsync(fixture, project, settings);
             await CheckCancelAsync(fixture, project, settings);
 
             // First visit: fit and close without confirming.
@@ -155,6 +174,86 @@ internal static class DonorFitChecks
             await ConvertAndReopenAsync(editor, layout, partsPerLod: null);
         }
         finally { mainWindow.Close(); }
+    }
+
+    private static async Task CheckSuggestionAsync(
+        DonorFitFixture fixture, MechProject project, ModStudioSettings settings)
+    {
+        var window = await OpenAsync(project, fixture.CreateBridge(), settings);
+        try
+        {
+            var mechs = window.MechPicker.Items.Cast<Mw3MotionDonor>().ToList();
+            var suggested = mechs.Single(mech => mech.IsSuggested);
+            Require(suggested.Name == DonorFitFixture.MotionDonor && suggested.CanBeChosen
+                && suggested.Label == "Bastion – suggested"
+                && suggested.Details == "Knees bend backwards"
+                && suggested.Equals(window.MechPicker.SelectedItem),
+                "The suggested mech must be marked and already chosen.");
+            Require(window.SuggestionText.Text.StartsWith("Suggested: Bastion. Its knees bend back"),
+                "The suggestion is not explained: " + window.SuggestionText.Text);
+
+            var refused = mechs.Single(mech => mech.Name == fixture.RefusedMech);
+            Require(refused.Details == "An authored reason.",
+                "The list must say why a mech can't be used.");
+            Require(!RowOf(window.MechPicker, refused).IsEnabled
+                && RowOf(window.MechPicker, suggested).IsEnabled,
+                "Only the mech that can't be used must be impossible to pick.");
+            var asked = fixture.SuggestionRequest!;
+            Require(asked["motion_donors"]!.AsArray().Count == 2
+                && asked["measurements"]!.GetValue<string>().StartsWith(
+                    Path.GetDirectoryName(settings.FilePath)!, StringComparison.OrdinalIgnoreCase),
+                "Every installed mech must be compared, and measurements kept outside the project.");
+        }
+        finally { window.Close(); }
+
+        // Without a known direction there is no suggestion, until the person chooses one.
+        fixture.DirectionIsUnknown = true;
+        window = await OpenAsync(project, fixture.CreateBridge(), settings);
+        try
+        {
+            Require(window.MechPicker.SelectedItem is null
+                && window.ErrorText.Visibility == Visibility.Collapsed
+                && window.SuggestionText.Text.StartsWith("Choose which way")
+                && window.MechPicker.Items.Cast<Mw3MotionDonor>().Any(mech => !mech.CanBeChosen),
+                "A missing direction must be asked for, with the refused mechs already marked.");
+            window.FacingPicker.SelectedIndex = 1;
+            await WaitUntilIdleAsync(window, TimeSpan.FromSeconds(30));
+            Require(window.MechPicker.SelectedItem is Mw3MotionDonor { IsSuggested: true },
+                "Choosing the direction must bring the suggestion.");
+        }
+        finally { window.Close(); }
+        fixture.DirectionIsUnknown = false;
+
+        // A project can hold a mech that was chosen before Studio knew it can't be used.
+        string usuallyRefused = fixture.RefusedMech;
+        fixture.RefusedMech = DonorFitFixture.MotionDonor;
+        var chosenBefore = project.Fit!["motion_donor"]?.DeepClone();
+        project.Fit["motion_donor"] = DonorFitFixture.MotionDonor;
+        window = await OpenAsync(project, fixture.CreateBridge(), settings);
+        try
+        {
+            Require(window.MechPicker.SelectedItem is null && !window.FitButton.IsEnabled
+                && window.SuggestionText.Text == "No suggestion: An authored problem.",
+                "A refused mech must not stay chosen or be fitted.");
+        }
+        finally { window.Close(); }
+        project.Fit["motion_donor"] = chosenBefore;
+        fixture.RefusedMech = usuallyRefused;
+    }
+
+    /// <summary>Makes the list's row for an item, as opening the list would.</summary>
+    private static ComboBoxItem RowOf(ComboBox list, object item)
+    {
+        var generator = (IItemContainerGenerator)list.ItemContainerGenerator;
+        var position = generator.GeneratorPositionFromIndex(list.Items.IndexOf(item));
+        using (generator.StartAt(position, GeneratorDirection.Forward, allowStartAtRealizedItem: true))
+        {
+            var row = (ComboBoxItem)generator.GenerateNext();
+            row.DataContext = item;
+            generator.PrepareItemContainer(row);
+            row.Measure(new Size(300, 100));
+            return row;
+        }
     }
 
     private static async Task CheckCancelAsync(
@@ -214,8 +313,8 @@ internal static class DonorFitChecks
         await WaitUntilIdleAsync(window, TimeSpan.FromMinutes(2));
         Require(window.Run is null && !window.ConfirmButton.IsEnabled
             && window.ErrorText.Text.Contains(
-                "target_height: Height must be 0.5", StringComparison.Ordinal),
-            "A refusal must name its subject and reason, not: " + window.ErrorText.Text);
+                "The body must be between", StringComparison.Ordinal),
+            "A refusal must say which heights are possible, not: " + window.ErrorText.Text);
 
         window.HeightBox.Text = "";
         SectionChecks.Click(window.FitButton);
@@ -224,6 +323,11 @@ internal static class DonorFitChecks
         CheckShownMech(window);
         CheckAuthoredMech(window);
         CheckControls(window);
+        CheckFilledViews(window);
+        Require(window.Run!.Heights.Body == window.Run.MotionDonorHeights.Body
+            && window.ReportText.Text.Contains("Body height: ")
+            && window.ReportText.Text.Contains("With antennas and other thin parts: "),
+            "Without a typed height the bodies must be equally tall, and the report must say so.");
         Require(Directory.Exists(Path.Combine(folder, "mw3", "read-001"))
             && !Directory.Exists(Path.Combine(folder, "mw3", "read-002")),
             "The same MW3 mech must be read from the game only once.");
@@ -255,18 +359,21 @@ internal static class DonorFitChecks
         var model = shown.Where(mesh => mesh.Item is DonorFitPartRow).ToList();
         var motionDonor = shown.Single(mesh => mesh.Item is not DonorFitPartRow).Geometry;
         var modelPoints = model.SelectMany(mesh => mesh.Geometry.Positions!).ToList();
-        float tolerance = (float)run.MotionDonorHeight * 0.011f;
+        float tolerance = (float)run.MotionDonorHeights.Full * 0.011f;
         float ground = modelPoints.Min(point => point.Y);
         float modelHeight = modelPoints.Max(point => point.Y) - ground;
-        Require(Math.Abs(modelHeight - run.Height) <= tolerance,
-            $"The model is {modelHeight} tall instead of {run.Height}.");
+        Require(Math.Abs(modelHeight - run.Heights.Full) <= tolerance,
+            $"The model is {modelHeight} tall instead of {run.Heights.Full}.");
         float motionDonorHeight = Mw3StandingMech.HeightOf(motionDonor);
-        Require(Math.Abs(motionDonorHeight - run.MotionDonorHeight) <= tolerance,
+        Require(Math.Abs(motionDonorHeight - run.MotionDonorHeights.Full) <= tolerance,
             "The MW3 mech beside the model has the wrong height.");
         Require(Math.Abs(motionDonor.Positions!.Min(point => point.Y) - ground) <= tolerance,
             "The two mechs don't stand on the same ground.");
-        float motionDonorEnd = motionDonor.Positions!.Max(point => point.Z);
-        bool apart = motionDonorEnd < modelPoints.Min(point => point.Z);
+        // To the right on the screen, as the camera sees it.
+        var ahead = window.SceneView.Camera.LookDirection;
+        var screenRight = Vector3.Normalize(new Vector3((float)-ahead.Z, 0, (float)ahead.X));
+        bool apart = motionDonor.Positions!.Min(point => Vector3.Dot(point, screenRight))
+            > modelPoints.Max(point => Vector3.Dot(point, screenRight));
         Require(apart, "The MW3 mech overlaps the model.");
 
         // The left side is +Y in the fitter, which is -Z in the view.
@@ -318,8 +425,10 @@ internal static class DonorFitChecks
         window.PartList.SelectedItem = rows[^1];
         Require(ReferenceEquals(window.SceneView.SelectedItem, rows[^1]),
             "The picked part is not highlighted.");
-        Require(rows[^1].Description.Contains(rows[^1].Part.Bone),
-            "The list must name the part's bone.");
+        Require(rows.Any(row => row.Part.Label == "Left calf")
+            && rows.All(row => row.Part.Label == BoneNames.Describe(row.Part.Bone)
+                && row.RawNames.Contains(row.Part.Name) && row.RawNames.Contains(row.Part.Bone)),
+            "The list must name parts plainly and keep the raw names for the tooltip.");
 
         Require(window.SceneView.ShownSkeleton!.Joints.Count == window.Run!.Joints.Count,
             "Joints are missing.");
@@ -335,6 +444,24 @@ internal static class DonorFitChecks
             .Sum(mesh => mesh.Geometry.Indices!.Count / 3);
         Require(window.Run.Lods[0].Parts.Sum(part => part.Triangles) == 146 && farTriangles == 144,
             "The far tab doesn't show the far-away model.");
+        window.LodTabs.SelectedIndex = 0;
+    }
+
+    /// <summary>Both mechs must fill the view from every direction, size and distance.</summary>
+    internal static void CheckFilledViews(DonorFitWindow window)
+    {
+        var content = (FrameworkElement)window.Content;
+        foreach (var size in new[] { new Size(1900, 1000), new Size(1000, 640), new Size(1280, 800) })
+            foreach (int lod in new[] { 0, 1 })
+                foreach (var button in new[] { window.FrontButton, window.SideButton, window.AngleButton })
+                {
+                    window.LodTabs.SelectedIndex = lod;
+                    SectionChecks.Click(button);
+                    // Also after the size changes, as when someone enlarges the window.
+                    ViewerChecks.Resize(content, size);
+                    ViewerChecks.RequireFilled(
+                        window.SceneView, $"{button.Content}, LOD {lod}, {size.Width}x{size.Height}");
+                }
         window.LodTabs.SelectedIndex = 0;
     }
 
@@ -411,8 +538,9 @@ internal static class DonorFitChecks
             int parts = 0;
             await VisitThroughPageAsync(editor, async window =>
             {
-                window.MechPicker.SelectedItem = window.MechPicker.Items.Cast<Mw3MotionDonor>()
-                    .Single(mech => mech.Name == Text("motion_donor"));
+                Console.Error.WriteLine(window.SuggestionText.Text);
+                Require(((Mw3MotionDonor)window.MechPicker.SelectedItem).Name == Text("motion_donor"),
+                    "The suggested mech is not the expected one.");
                 var started = DateTime.UtcNow;
                 SectionChecks.Click(window.FitButton);
                 await WaitUntilIdleAsync(window, TimeSpan.FromMinutes(40));
@@ -422,6 +550,7 @@ internal static class DonorFitChecks
                 Console.Error.WriteLine(window.ReportText.Text);
                 parts = window.Run!.Lods[0].Parts.Count;
                 SavePictures(window, Text("pictures"), Text("model"));
+                CheckFilledViews(window);
                 CheckShownMech(window);
                 SectionChecks.Click(window.ConfirmButton);
                 await WaitUntilIdleAsync(window, TimeSpan.FromMinutes(5));
@@ -464,6 +593,8 @@ internal static class DonorFitChecks
         window.LodTabs.SelectedIndex = 1;
         SectionChecks.Click(window.AngleButton);
         Save("far-angle");
+        SectionChecks.Click(window.SideButton);
+        Save("far-side");
         window.LodTabs.SelectedIndex = 0;
         window.PartList.SelectedIndex = window.PartList.Items.Count / 2;
         SectionChecks.Click(window.AngleButton);
