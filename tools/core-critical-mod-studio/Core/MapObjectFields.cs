@@ -41,9 +41,9 @@ public static class MapObjectFields
     public static readonly IReadOnlyList<MapObjectField> All =
     [
         new(MapFields.Name, "Name", MapFieldKind.Text, Position, Placement),
-        new(MapFields.X, "X, east (m)", MapFieldKind.Number, Position, Placement),
+        new(MapFields.X, "X (m)", MapFieldKind.Number, Position, Placement),
         new(MapFields.Y, "Y, height (m)", MapFieldKind.Number, Position, Placement),
-        new(MapFields.Z, "Z, south (m)", MapFieldKind.Number, Position, Placement),
+        new(MapFields.Z, "Z (m)", MapFieldKind.Number, Position, Placement),
         new(MapFields.YawDegrees, "Turned by (degrees)", MapFieldKind.Number, Position, Placement,
             -360, 360),
         new(MapFields.HeightOffset, "Above the ground (m)", MapFieldKind.Number, Position,
