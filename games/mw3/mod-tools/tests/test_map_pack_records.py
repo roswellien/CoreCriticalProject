@@ -364,7 +364,7 @@ class SpawnNavValidationTests(unittest.TestCase):
         enemy = MapAsset("e1", "spawn", "Enemy", 0.0, 0.0, 0.0, faction="enemy")
         player = MapAsset("p1", "spawn", "Start", 0.0, 0.0, 0.0, faction="player")
         problems = map_world.point_problems([enemy, player])
-        self.assertEqual([asset.id for asset, _message in problems], ["e1"])
+        self.assertEqual([asset.asset_id for asset, _message in problems], ["e1"])
 
     def test_two_player_spawns_are_refused(self) -> None:
         project = self._project(
