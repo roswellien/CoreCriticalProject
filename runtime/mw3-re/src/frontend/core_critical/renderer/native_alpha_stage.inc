@@ -2,7 +2,8 @@
 // queues owned inputs and records compute in its existing scene submission.
 bool native_alpha_available() const noexcept {
     const auto &p = screen_2d_float_controls_;
-    return screen_2d_rounding_supported(p) && enabled_device_features_.shaderInt64 &&
+    return queue_supports_compute_ && screen_2d_rounding_supported(p) &&
+           enabled_device_features_.shaderInt64 &&
            enabled_device_features_.shaderFloat64 && p.shaderRoundingModeRTEFloat32 &&
            p.shaderRoundingModeRTEFloat64 && p.shaderDenormPreserveFloat32 &&
            p.shaderDenormPreserveFloat64 && p.shaderSignedZeroInfNanPreserveFloat32 &&
