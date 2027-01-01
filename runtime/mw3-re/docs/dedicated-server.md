@@ -7,7 +7,7 @@ round goes on without them until then.
 ## Playing on one
 
 Every player needs a game version that fits the server's. With another one, the lobby says
-"This server needs another game version.", and the server sends the player away after 15
+"Server needs another game version.", and the server sends the player away after 15
 seconds. The others play on without that player.
 
 1. Start the game and choose MULTIPLAYER.

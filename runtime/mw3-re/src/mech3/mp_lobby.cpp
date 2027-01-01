@@ -78,7 +78,7 @@ std::string dedicated_status_text() {
     case znet::MatchAvailabilityReason::kMissingInputs:
       return "Lobby only. Server files missing.";
     case znet::MatchAvailabilityReason::kIncompatibleProtocol:
-      return "This server needs another game version.";
+      return "Server needs another game version.";
     case znet::MatchAvailabilityReason::kSimulationUnavailable:
       return "Lobby only. No match simulation.";
     case znet::MatchAvailabilityReason::kUnknown:

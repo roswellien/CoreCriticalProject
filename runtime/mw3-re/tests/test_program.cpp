@@ -8344,9 +8344,9 @@ TEST(net_lobby_dedicated_connect_roster_actions_loss_and_host) {
     fake.availability = {true, 0, znet::MatchAvailabilityReason::kIncompatibleProtocol};
     l->update(0.1f);
     EXPECT(l->chat_log.history.size() == 2);
-    EXPECT(l->chat_log.history.back().find("This server needs another game version.") !=
+    EXPECT(l->chat_log.history.back().find("Server needs another game version.") !=
            std::string::npos);
-    expect_visible_status("This server needs another game version.");
+    expect_visible_status("Server needs another game version.");
 
     fake.availability = {true, 0, znet::MatchAvailabilityReason::kSimulationUnavailable};
     l->update(0.1f);
