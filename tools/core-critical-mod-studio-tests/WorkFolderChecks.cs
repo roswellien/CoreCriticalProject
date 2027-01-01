@@ -62,7 +62,7 @@ internal static class WorkFolderChecks
         var context = MakeContext(baseDir);
         var reasons = new List<string>();
 
-        string? Reason(string folder, WorkFolderContext? ctx = null)
+        string? Reason(string? folder, WorkFolderContext? ctx = null)
         {
             var reason = WorkFolder.Check(folder, ctx ?? context);
             if (reason is not null)

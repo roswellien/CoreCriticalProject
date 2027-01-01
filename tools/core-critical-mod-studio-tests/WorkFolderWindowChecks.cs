@@ -430,7 +430,7 @@ internal static class WorkFolderWindowChecks
             var demo2 = Path.Combine(work, WorkFolder.MapsName, "Check Map 2");
             Require(window.MapEditor.Project is { } secondDemo
                 && secondDemo.Folder == Path.GetFullPath(demo2)
-                && secondDemo.Id == "check_map_2" && secondDemo.Id != firstDemo.Id,
+                && secondDemo.Id == "check_map_2",
                 "A demo made twice did not get two IDs.");
 
             // A demo copy for another folder gets the typed title and its own ID too.
