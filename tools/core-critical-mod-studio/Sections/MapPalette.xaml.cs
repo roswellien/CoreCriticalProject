@@ -22,12 +22,13 @@ public partial class MapPalette : UserControl
         Show(null, null);
     }
 
-    public void Show(MapEditor? shown, MapSupport? shownSupport)
+    public void Show(MapEditor? shown, MapSupport? shownSupport, string? problem = null)
     {
+        SupportProblem.Text = problem ?? "";
         if (editor is not null)
         {
             editor.PlacingChanged -= ShowPlacing;
-            editor.Project.Changed -= Refresh;
+            editor.Project.Changed -= OnProjectChanged;
         }
         editor = shown;
         support = shownSupport;
@@ -35,9 +36,15 @@ public partial class MapPalette : UserControl
         if (editor is not null)
         {
             editor.PlacingChanged += ShowPlacing;
-            editor.Project.Changed += Refresh;
+            editor.Project.Changed += OnProjectChanged;
         }
         Refresh();
+    }
+
+    private void OnProjectChanged()
+    {
+        // Moving objects changes nothing here.
+        if (!editor!.IsDragging) Refresh();
     }
 
     private void Refresh()

@@ -114,7 +114,7 @@ internal static class MapSectionChecks
             Require(section.BasePicker.SelectedItem is MapBaseOption option
                 && option.Entry.Id == "c1",
                 "The base operation did not load into the picker.");
-            Require(section.ObjectList.Items.Count == 2, "The object list did not load.");
+            Require(section.Outliner.ObjectList.Items.Count == 2, "The object list did not load.");
             Require(section.Status.Text.Contains("renamed", StringComparison.Ordinal),
                 "The opening notes were not shown in the status line.");
             Require(section.Details.Text.Contains("renamed", StringComparison.Ordinal),
@@ -228,6 +228,7 @@ internal static class MapSectionChecks
                 "Typing after the field lost focus merged into the earlier step.");
 
             // Changing the base goes through the project as one undo step.
+            section.AskToChangeBase = _ => true;
             SelectBase(section, "c2");
             Require(project.BaseOperation == "c2"
                 && project.Document["terrain"]!["biome"]!.GetValue<string>() == "c2"
@@ -260,13 +261,13 @@ internal static class MapSectionChecks
                 ["y"] = 0,
                 ["z"] = 0
             }, label: "Add bunker");
-            Require(section.ObjectList.Items.Count == 4,
+            Require(section.Outliner.ObjectList.Items.Count == 4,
                 "The object list did not show the added object.");
             SectionChecks.Click(section.UndoButton);
-            Require(project.Objects.Count == 3 && section.ObjectList.Items.Count == 3,
+            Require(project.Objects.Count == 3 && section.Outliner.ObjectList.Items.Count == 3,
                 "Undo did not refresh the object list.");
             SectionChecks.Click(section.RedoButton);
-            Require(project.Objects.Count == 4 && section.ObjectList.Items.Count == 4,
+            Require(project.Objects.Count == 4 && section.Outliner.ObjectList.Items.Count == 4,
                 "Redo did not refresh the object list.");
             section.UndoStep();
 
@@ -325,21 +326,21 @@ internal static class MapSectionChecks
         try
         {
             await section.UseProjectAsync(MapProject.Open(folder));
-            Require(section.ObjectList.Items.Count == 3, "The object list did not load.");
+            Require(section.Outliner.ObjectList.Items.Count == 3, "The object list did not load.");
 
-            section.FilterBox.Text = "bunker";
-            Require(section.ObjectList.Items.Count == 2, "Filtering by type failed.");
-            section.FilterBox.Text = "enemy";
-            Require(section.ObjectList.Items.Count == 2, "Filtering by side failed.");
-            section.FilterBox.Text = "turret";
-            Require(section.ObjectList.Items.Count == 1, "Filtering by name fragment failed.");
-            section.FilterBox.Text = "zzz";
-            Require(section.ObjectList.Items.Count == 0, "A filter with no matches did not empty the list.");
-            section.FilterBox.Text = "";
-            Require(section.ObjectList.Items.Count == 3, "Clearing the filter did not restore the list.");
+            section.Outliner.FilterBox.Text = "bunker";
+            Require(section.Outliner.ObjectList.Items.Count == 2, "Filtering by type failed.");
+            section.Outliner.FilterBox.Text = "enemy";
+            Require(section.Outliner.ObjectList.Items.Count == 2, "Filtering by side failed.");
+            section.Outliner.FilterBox.Text = "turret";
+            Require(section.Outliner.ObjectList.Items.Count == 1, "Filtering by name fragment failed.");
+            section.Outliner.FilterBox.Text = "zzz";
+            Require(section.Outliner.ObjectList.Items.Count == 0, "A filter with no matches did not empty the list.");
+            section.Outliner.FilterBox.Text = "";
+            Require(section.Outliner.ObjectList.Items.Count == 3, "Clearing the filter did not restore the list.");
 
-            var row = (MapSection.MapObjectRow)section.ObjectList.Items[0]!;
-            Require(row.Name == "Bunker" && row.Type == "bunker" && row.Side == "enemy",
+            var row = (MapOutliner.Row)section.Outliner.ObjectList.Items[0]!;
+            Require(row.Item.Name == "Bunker" && row.Details.Contains("enemy"),
                 "A row does not show the object's name, type and side.");
         }
         finally { window.Close(); }
@@ -400,6 +401,53 @@ internal static class MapSectionChecks
             && (restored.Position - pose.Position).Length < 0.01
             && Math.Abs(restored.Width - pose.Width) < 0.01,
             "The saved view didn't come back.");
+        section.Shutdown();
+    }
+
+    /// <summary>A click on the map, the palette, the list and the keys all edit one project.</summary>
+    public static async Task CheckObjectEditing(Application application, string root)
+    {
+        var section = new MapSection();
+        var data = MapViewChecks.SlopeData(Path.Combine(root, "edit-data"));
+        section.MapView.LoadGround = (_, _, _) => Task.FromResult(data);
+        var folder = CreateMapFolder(root, "edit", CleanMapJson);
+        await section.UseProjectAsync(MapProject.Open(folder));
+        section.LoadBaseInView();
+        var project = section.Project!;
+        var editor = section.Editor!;
+        Require(editor.Ground is not null && section.Palette.SupportProblem.Text.Length > 0,
+            "The editor has no ground, or hides that the game support is unknown.");
+
+        editor.StartPlacing("bunker");
+        editor.PointerDown(data.Terrain.Mesh.Vertices[0], null, false);
+        editor.PointerUp();
+        Require(project.Objects.Count == 4 && section.Outliner.ObjectList.Items.Count == 4,
+            "A click on the map didn't place an object.");
+        Require(section.HandleEditKey(Key.Escape, ModifierKeys.None, isTyping: false)
+            && editor.PlacingType is null, "Esc didn't stop placing.");
+
+        editor.Select([project.Objects[0]]);
+        Require(section.ObjectTab.IsSelected
+            && section.Outliner.ObjectList.SelectedItems.Count == 1,
+            "The selection isn't shown in the list and beside the map.");
+        Require(!section.HandleEditKey(Key.Delete, ModifierKeys.None, isTyping: true)
+            && project.Objects.Count == 4, "Delete in a text box deleted an object.");
+        Require(section.HandleEditKey(Key.Delete, ModifierKeys.None, isTyping: false)
+            && project.Objects.Count == 3, "Delete didn't delete the selected object.");
+        section.UndoStep();
+        Require(project.Objects.Count == 4, "Undo didn't bring the object back.");
+
+        // The objects keep their places on another base, so the change is asked about.
+        string? asked = null;
+        section.AskToChangeBase = title =>
+        {
+            asked = title;
+            return false;
+        };
+        SelectBase(section, "c2");
+        Require(asked is not null && project.BaseOperation == "c1"
+            && ((MapBaseOption)section.BasePicker.SelectedItem).Entry.Id == "c1",
+            "A refused base change went through.");
         section.Shutdown();
     }
 
@@ -729,8 +777,8 @@ internal static class MapSectionChecks
 
             foreach (var control in new DependencyObject[]
             {
-                section.StatusStrip, section.Status, section.Details, section.FilterBox,
-                section.ObjectList, section.MapView.View, section.MapView.ModeSelector,
+                section.StatusStrip, section.Status, section.Details, section.Outliner.FilterBox,
+                section.Outliner.ObjectList, section.MapView.View, section.MapView.ModeSelector,
                 section.ProjectPanel, section.FieldsPanel, section.TitleEditor,
                 section.TitleError, section.PackIdEditor, section.PackIdError,
                 section.AuthorEditor, section.AuthorError, section.VersionEditor,
@@ -766,7 +814,7 @@ internal static class MapSectionChecks
                 new Size(window.MinWidth, window.MinHeight));
             foreach (var element in new FrameworkElement[]
             {
-                section.FilterBox, section.ObjectList, section.MapView,
+                section.Outliner.FilterBox, section.Outliner.ObjectList, section.MapView,
                 section.ProjectPanel, section.TitleEditor, section.PackIdEditor,
                 section.AuthorEditor, section.VersionEditor, section.DescriptionEditor,
                 section.BasePicker, section.UndoButton, section.RedoButton

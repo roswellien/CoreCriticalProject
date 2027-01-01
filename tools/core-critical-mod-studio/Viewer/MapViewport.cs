@@ -49,6 +49,7 @@ public sealed class MapViewport : ContentControl, IDisposable
     private readonly GroupModel3D picture = new() { IsHitTestVisible = false };
     private readonly GroupModel3D objects = new() { IsHitTestVisible = false };
     private readonly GroupModel3D overlay = new() { IsHitTestVisible = false };
+    private readonly GroupModel3D ghost = new() { IsHitTestVisible = false };
     private readonly TopMostGroup3D raised = new() { EnableTopMost = false };
     private readonly AmbientLight3D ambient = new() { Color = Colors.DimGray };
     private readonly DirectionalLight3D sun = new()
@@ -77,6 +78,7 @@ public sealed class MapViewport : ContentControl, IDisposable
         VerticalContentAlignment = VerticalAlignment.Stretch;
         raised.Children.Add(objects);
         raised.Children.Add(overlay);
+        raised.Children.Add(ghost);
         SizeChanged += (_, _) => ShowPose(CurrentOrFittedPose());
     }
 
@@ -222,6 +224,22 @@ public sealed class MapViewport : ContentControl, IDisposable
                 Color = group.Key, Size = new Size(9, 9), Figure = PointFigure.Ellipse
             });
         }
+    }
+
+    /// <summary>Shows where the next object would go, or nothing.</summary>
+    public void ShowGhost(MapViewItem? item)
+    {
+        ghost.Children.Clear();
+        if (item is null || disposed || renderingFailed) return;
+        ghost.Children.Add(new MeshGeometryModel3D
+        {
+            Geometry = ShapeFor(item.Type), Transform = PlacementOf(item), IsTransparent = true,
+            Material = new PhongMaterial
+            {
+                DiffuseColor = new Color4(item.Colour.R / 255f, item.Colour.G / 255f,
+                    item.Colour.B / 255f, 0.5f)
+            }
+        });
     }
 
     /// <summary>Joins points with a line, for the route from the start to each nav point.</summary>

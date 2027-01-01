@@ -162,6 +162,10 @@ try
         () => wpf.RunAsync("Map view and project",
             application => MapSectionChecks.CheckMapView(application, Folder("map-ui-view")),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("map objects are edited from the map, the list and the keys",
+        () => wpf.RunAsync("Map object editing",
+            application => MapSectionChecks.CheckObjectEditing(application, Folder("map-ui-edit")),
+            TimeSpan.FromSeconds(30)));
     await CheckAsync("map object list filter",
         () => wpf.RunAsync("Map filter",
             application => MapSectionChecks.CheckListFilter(application, Folder("map-ui-filter")),

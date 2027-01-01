@@ -26,7 +26,7 @@ public partial class MapOutliner : UserControl
         if (editor is not null)
         {
             editor.SelectionChanged -= ShowSelection;
-            editor.Project.Changed -= Refresh;
+            editor.Project.Changed -= OnProjectChanged;
         }
         editor = shown;
         support = shownSupport;
@@ -34,12 +34,17 @@ public partial class MapOutliner : UserControl
         if (editor is not null)
         {
             editor.SelectionChanged += ShowSelection;
-            editor.Project.Changed += Refresh;
+            editor.Project.Changed += OnProjectChanged;
         }
         Refresh();
     }
 
-    /// <summary>Reads the list again, for when the area of the base has become known.</summary>
+    private void OnProjectChanged()
+    {
+        if (!editor!.IsDragging) Refresh();
+    }
+
+    /// <summary>Reads the list again, for when a drag has ended, or when the area of the base has become known.</summary>
     public void Refresh()
     {
         isRefreshing = true;

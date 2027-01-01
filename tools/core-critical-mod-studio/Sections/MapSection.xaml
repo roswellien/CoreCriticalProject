@@ -23,31 +23,15 @@
                 <ColumnDefinition Width="280" MinWidth="230" />
             </Grid.ColumnDefinitions>
 
-            <!-- Left: the object list with its filter box. -->
-            <DockPanel Grid.Column="0">
-                <TextBlock DockPanel.Dock="Top" Text="Objects" FontWeight="SemiBold"
-                           Margin="0,0,0,6" AutomationProperties.Name="Objects heading" />
-                <TextBox x:Name="FilterBox" DockPanel.Dock="Top" Margin="0,0,0,8"
-                         TextChanged="FilterChanged" IsEnabled="False"
-                         AutomationProperties.Name="Filter objects"
-                         Style="{StaticResource StudioTextBox}" />
-                <ListBox x:Name="ObjectList" IsEnabled="False"
-                         AutomationProperties.Name="Map objects"
-                         Style="{StaticResource StudioListBox}">
-                    <ListBox.ItemTemplate>
-                        <DataTemplate>
-                            <StackPanel Margin="4">
-                                <TextBlock Text="{Binding Name}" FontWeight="SemiBold"
-                                           TextWrapping="Wrap" />
-                                <TextBlock Text="{Binding Type}"
-                                           Foreground="{StaticResource BrushMuted}" />
-                                <TextBlock Text="{Binding Side}"
-                                           Foreground="{StaticResource BrushMuted}" />
-                            </StackPanel>
-                        </DataTemplate>
-                    </ListBox.ItemTemplate>
-                </ListBox>
-            </DockPanel>
+            <TabControl x:Name="LeftTabs" Grid.Column="0" Style="{StaticResource StudioTabControl}"
+                        AutomationProperties.Name="Objects and palette">
+                <TabItem Header="Objects" Style="{StaticResource StudioTabItem}">
+                    <sections:MapOutliner x:Name="Outliner" Margin="0,8,0,0" />
+                </TabItem>
+                <TabItem Header="Place" Style="{StaticResource StudioTabItem}">
+                    <sections:MapPalette x:Name="Palette" Margin="0,8,0,0" />
+                </TabItem>
+            </TabControl>
 
             <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Stretch"
                           Style="{StaticResource StudioGridSplitter}" />
@@ -57,102 +41,109 @@
             <GridSplitter Grid.Column="3" Width="6" HorizontalAlignment="Stretch"
                           Style="{StaticResource StudioGridSplitter}" />
 
-            <!-- Right: the project panel. -->
-            <ScrollViewer x:Name="ProjectPanel" Grid.Column="4"
-                          VerticalScrollBarVisibility="Auto"
-                          HorizontalScrollBarVisibility="Disabled"
-                          AutomationProperties.Name="Map project panel">
-                <StackPanel x:Name="FieldsPanel" IsEnabled="False">
-                    <StackPanel Margin="0,0,0,10">
-                        <Label Content="Title" Target="{Binding ElementName=TitleEditor}"
-                               Style="{StaticResource StudioLabel}" />
-                        <TextBox x:Name="TitleEditor" TextChanged="FieldEdited"
-                                 LostFocus="FieldLostFocus" AutomationProperties.Name="Map title"
-                                 Style="{StaticResource StudioTextBox}" />
-                        <TextBlock x:Name="TitleError" Style="{StaticResource StudioErrorText}"
-                                   AutomationProperties.Name="Map title error" />
-                    </StackPanel>
+            <TabControl x:Name="RightTabs" Grid.Column="4" Style="{StaticResource StudioTabControl}"
+                        AutomationProperties.Name="Map and object details">
+                <TabItem x:Name="MapTab" Header="Map" Style="{StaticResource StudioTabItem}">
+                    <ScrollViewer x:Name="ProjectPanel"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  AutomationProperties.Name="Map project panel">
+                        <StackPanel x:Name="FieldsPanel" IsEnabled="False">
+                            <StackPanel Margin="0,0,0,10">
+                                <Label Content="Title" Target="{Binding ElementName=TitleEditor}"
+                                       Style="{StaticResource StudioLabel}" />
+                                <TextBox x:Name="TitleEditor" TextChanged="FieldEdited"
+                                         LostFocus="FieldLostFocus" AutomationProperties.Name="Map title"
+                                         Style="{StaticResource StudioTextBox}" />
+                                <TextBlock x:Name="TitleError" Style="{StaticResource StudioErrorText}"
+                                           AutomationProperties.Name="Map title error" />
+                            </StackPanel>
 
-                    <StackPanel Margin="0,0,0,10">
-                        <Label Content="Pack ID" Target="{Binding ElementName=PackIdEditor}"
-                               Style="{StaticResource StudioLabel}" />
-                        <TextBox x:Name="PackIdEditor" TextChanged="FieldEdited"
-                                 LostFocus="FieldLostFocus"
-                                 AutomationProperties.Name="Map pack ID"
-                                 Style="{StaticResource StudioTextBox}" />
-                        <TextBlock x:Name="PackIdError" Style="{StaticResource StudioErrorText}"
-                                   AutomationProperties.Name="Map pack ID error" />
-                    </StackPanel>
+                            <StackPanel Margin="0,0,0,10">
+                                <Label Content="Pack ID" Target="{Binding ElementName=PackIdEditor}"
+                                       Style="{StaticResource StudioLabel}" />
+                                <TextBox x:Name="PackIdEditor" TextChanged="FieldEdited"
+                                         LostFocus="FieldLostFocus"
+                                         AutomationProperties.Name="Map pack ID"
+                                         Style="{StaticResource StudioTextBox}" />
+                                <TextBlock x:Name="PackIdError" Style="{StaticResource StudioErrorText}"
+                                           AutomationProperties.Name="Map pack ID error" />
+                            </StackPanel>
 
-                    <StackPanel Margin="0,0,0,10">
-                        <Label Content="Author" Target="{Binding ElementName=AuthorEditor}"
-                               Style="{StaticResource StudioLabel}" />
-                        <TextBox x:Name="AuthorEditor" TextChanged="FieldEdited"
-                                 LostFocus="FieldLostFocus" AutomationProperties.Name="Map author"
-                                 Style="{StaticResource StudioTextBox}" />
-                        <TextBlock x:Name="AuthorError" Style="{StaticResource StudioErrorText}"
-                                   AutomationProperties.Name="Map author error" />
-                    </StackPanel>
+                            <StackPanel Margin="0,0,0,10">
+                                <Label Content="Author" Target="{Binding ElementName=AuthorEditor}"
+                                       Style="{StaticResource StudioLabel}" />
+                                <TextBox x:Name="AuthorEditor" TextChanged="FieldEdited"
+                                         LostFocus="FieldLostFocus" AutomationProperties.Name="Map author"
+                                         Style="{StaticResource StudioTextBox}" />
+                                <TextBlock x:Name="AuthorError" Style="{StaticResource StudioErrorText}"
+                                           AutomationProperties.Name="Map author error" />
+                            </StackPanel>
 
-                    <StackPanel Margin="0,0,0,10">
-                        <Label Content="Version" Target="{Binding ElementName=VersionEditor}"
-                               Style="{StaticResource StudioLabel}" />
-                        <TextBox x:Name="VersionEditor" TextChanged="FieldEdited"
-                                 LostFocus="FieldLostFocus"
-                                 AutomationProperties.Name="Map version"
-                                 Style="{StaticResource StudioTextBox}" />
-                        <TextBlock x:Name="VersionError" Style="{StaticResource StudioErrorText}"
-                                   AutomationProperties.Name="Map version error" />
-                    </StackPanel>
+                            <StackPanel Margin="0,0,0,10">
+                                <Label Content="Version" Target="{Binding ElementName=VersionEditor}"
+                                       Style="{StaticResource StudioLabel}" />
+                                <TextBox x:Name="VersionEditor" TextChanged="FieldEdited"
+                                         LostFocus="FieldLostFocus"
+                                         AutomationProperties.Name="Map version"
+                                         Style="{StaticResource StudioTextBox}" />
+                                <TextBlock x:Name="VersionError" Style="{StaticResource StudioErrorText}"
+                                           AutomationProperties.Name="Map version error" />
+                            </StackPanel>
 
-                    <StackPanel Margin="0,0,0,10">
-                        <Label Content="Description"
-                               Target="{Binding ElementName=DescriptionEditor}"
-                               Style="{StaticResource StudioLabel}" />
-                        <TextBox x:Name="DescriptionEditor" Height="64" AcceptsReturn="True"
-                                 TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
-                                 TextChanged="FieldEdited" LostFocus="FieldLostFocus"
-                                 AutomationProperties.Name="Map description"
-                                 Style="{StaticResource StudioTextBox}" />
-                        <TextBlock x:Name="DescriptionError"
-                                   Style="{StaticResource StudioErrorText}"
-                                   AutomationProperties.Name="Map description error" />
-                    </StackPanel>
+                            <StackPanel Margin="0,0,0,10">
+                                <Label Content="Description"
+                                       Target="{Binding ElementName=DescriptionEditor}"
+                                       Style="{StaticResource StudioLabel}" />
+                                <TextBox x:Name="DescriptionEditor" Height="64" AcceptsReturn="True"
+                                         TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                         TextChanged="FieldEdited" LostFocus="FieldLostFocus"
+                                         AutomationProperties.Name="Map description"
+                                         Style="{StaticResource StudioTextBox}" />
+                                <TextBlock x:Name="DescriptionError"
+                                           Style="{StaticResource StudioErrorText}"
+                                           AutomationProperties.Name="Map description error" />
+                            </StackPanel>
 
-                    <StackPanel Margin="0,0,0,10">
-                        <Label Content="Base operation" Target="{Binding ElementName=BasePicker}"
-                               Style="{StaticResource StudioLabel}" />
-                        <ComboBox x:Name="BasePicker" IsEnabled="False"
-                                  SelectionChanged="BaseSelectionChanged"
-                                  AutomationProperties.Name="Base operation"
-                                  Style="{StaticResource StudioComboBox}">
-                            <ComboBox.ItemContainerStyle>
-                                <Style TargetType="ComboBoxItem"
-                                       BasedOn="{StaticResource {x:Type ComboBoxItem}}">
-                                    <!-- Bases that are not available stay listed but disabled,
-                                         with their reason as the tooltip. -->
-                                    <Setter Property="IsEnabled"
-                                            Value="{Binding Entry.Available}" />
-                                    <Setter Property="ToolTip" Value="{Binding Entry.Reason}" />
-                                </Style>
-                            </ComboBox.ItemContainerStyle>
-                        </ComboBox>
-                        <TextBlock x:Name="BaseError" Style="{StaticResource StudioErrorText}"
-                                   AutomationProperties.Name="Base operation error" />
-                    </StackPanel>
+                            <StackPanel Margin="0,0,0,10">
+                                <Label Content="Base operation" Target="{Binding ElementName=BasePicker}"
+                                       Style="{StaticResource StudioLabel}" />
+                                <ComboBox x:Name="BasePicker" IsEnabled="False"
+                                          SelectionChanged="BaseSelectionChanged"
+                                          AutomationProperties.Name="Base operation"
+                                          Style="{StaticResource StudioComboBox}">
+                                    <ComboBox.ItemContainerStyle>
+                                        <Style TargetType="ComboBoxItem"
+                                               BasedOn="{StaticResource {x:Type ComboBoxItem}}">
+                                            <!-- Bases that are not available stay listed but disabled,
+                                                 with their reason as the tooltip. -->
+                                            <Setter Property="IsEnabled"
+                                                    Value="{Binding Entry.Available}" />
+                                            <Setter Property="ToolTip" Value="{Binding Entry.Reason}" />
+                                        </Style>
+                                    </ComboBox.ItemContainerStyle>
+                                </ComboBox>
+                                <TextBlock x:Name="BaseError" Style="{StaticResource StudioErrorText}"
+                                           AutomationProperties.Name="Base operation error" />
+                            </StackPanel>
 
-                    <WrapPanel Margin="0,2,0,0">
-                        <Button x:Name="UndoButton" Content="Undo" Click="UndoClick"
-                                Padding="10,4" Margin="0,0,8,4" IsEnabled="False"
-                                AutomationProperties.Name="Undo map edit"
-                                Style="{StaticResource StudioButton}" />
-                        <Button x:Name="RedoButton" Content="Redo" Click="RedoClick"
-                                Padding="10,4" Margin="0,0,0,4" IsEnabled="False"
-                                AutomationProperties.Name="Redo map edit"
-                                Style="{StaticResource StudioButton}" />
-                    </WrapPanel>
-                </StackPanel>
-            </ScrollViewer>
+                            <WrapPanel Margin="0,2,0,0">
+                                <Button x:Name="UndoButton" Content="Undo" Click="UndoClick"
+                                        Padding="10,4" Margin="0,0,8,4" IsEnabled="False"
+                                        AutomationProperties.Name="Undo map edit"
+                                        Style="{StaticResource StudioButton}" />
+                                <Button x:Name="RedoButton" Content="Redo" Click="RedoClick"
+                                        Padding="10,4" Margin="0,0,0,4" IsEnabled="False"
+                                        AutomationProperties.Name="Redo map edit"
+                                        Style="{StaticResource StudioButton}" />
+                            </WrapPanel>
+                        </StackPanel>
+                    </ScrollViewer>
+                </TabItem>
+                <TabItem x:Name="ObjectTab" Header="Object" Style="{StaticResource StudioTabItem}">
+                    <sections:MapInspector x:Name="Inspector" Margin="0,8,0,0" />
+                </TabItem>
+            </TabControl>
         </Grid>
     </DockPanel>
 </UserControl>

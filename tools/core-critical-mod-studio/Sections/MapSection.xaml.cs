@@ -1,9 +1,12 @@
-using System.Collections.ObjectModel;
+using System.IO;
+using System.Numerics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Media;
 using CoreCriticalModStudio.Core;
+using CoreCriticalModStudio.Viewer;
 
 namespace CoreCriticalModStudio.Sections;
 
@@ -14,10 +17,11 @@ namespace CoreCriticalModStudio.Sections;
 /// </summary>
 public partial class MapSection : UserControl, IStudioSection
 {
-    private readonly ObservableCollection<MapObjectRow> objectRows = new();
     private bool loadingEditors;
     private bool writingFromEditor;
 
+    private MapEditor? editor;
+    private bool putsObjectsOnGround;
     private bool isActive;
     private string? baseInView;
     private bool restoresSavedView;
@@ -25,9 +29,13 @@ public partial class MapSection : UserControl, IStudioSection
     public MapSection()
     {
         InitializeComponent();
-        ObjectList.ItemsSource = objectRows;
         PopulateBasePicker();
         MapView.GroundChanged += GroundChanged;
+        MapView.View.PointerPressed += PointerPressed;
+        MapView.View.PointerMoved += PointerMoved;
+        MapView.View.PointerReleased += _ => EndDrag();
+        Outliner.ZoomRequested += ShowSelectionInView;
+        AskToChangeBase = ShowBaseQuestion;
     }
 
     public event Action? BusyChanged;
@@ -39,6 +47,12 @@ public partial class MapSection : UserControl, IStudioSection
     internal event Action? UndoStateChanged;
 
     internal MapProject? Project { get; private set; }
+
+    /// <summary>Selects, places and moves the objects of the open project.</summary>
+    internal MapEditor? Editor => editor;
+
+    // Checks replace this dialog, which would otherwise wait for a person.
+    internal Func<string, bool> AskToChangeBase { get; set; }
     public StudioProject? OpenProject => Project;
     public bool HasUnsavedChanges => Project?.IsDirty ?? false;
     public bool IsBusy => false;
@@ -79,7 +93,11 @@ public partial class MapSection : UserControl, IStudioSection
         MapView.View.Dispose();
     }
 
-    internal Task UseProjectAsync(MapProject opened, IReadOnlyList<string>? importNotes = null)
+    /// <param name="isNew">
+    /// A new map's objects have no height yet, so they go onto the ground once it is loaded.
+    /// </param>
+    internal Task UseProjectAsync(
+        MapProject opened, IReadOnlyList<string>? importNotes = null, bool isNew = false)
     {
         ArgumentNullException.ThrowIfNull(opened);
         DetachProject();
@@ -87,8 +105,9 @@ public partial class MapSection : UserControl, IStudioSection
         opened.Changed += ProjectChanged;
         baseInView = null;
         restoresSavedView = true;
+        putsObjectsOnGround = isNew && opened.Objects.Count > 0;
+        UseEditor(new MapEditor(opened));
         LoadProjectEditors();
-        ReloadObjectList();
         UpdateUndoRedo();
         ShowOpeningNotes(importNotes);
         ShowBaseInView();
@@ -103,9 +122,9 @@ public partial class MapSection : UserControl, IStudioSection
         if (Project is null) return;
         DetachProject();
         Project = null;
+        UseEditor(null);
         ShowBaseInView();
         LoadProjectEditors();
-        ReloadObjectList();
         UpdateUndoRedo();
         Details.Text = "";
         Status.Text = "Create or open a map project to begin.";
@@ -117,6 +136,7 @@ public partial class MapSection : UserControl, IStudioSection
         if (Project is null) return true;
         try
         {
+            Inspector.CommitPending();
             StoreView();
             // MapRules problems stay visible but do not block saving; they stop a later export.
             Project.Save();
@@ -175,8 +195,102 @@ public partial class MapSection : UserControl, IStudioSection
         _ = MapView.ShowBaseAsync(MapBases.Find(baseInView));
     }
 
+    private void UseEditor(MapEditor? next)
+    {
+        if (editor is not null)
+        {
+            editor.SelectionChanged -= SelectionChanged;
+            editor.PlacingChanged -= PlacingChanged;
+            editor.Refused -= ShowStatus;
+        }
+        editor = next;
+        MapSupport? support = null;
+        string? supportProblem = null;
+        if (editor is not null)
+        {
+            editor.SelectionChanged += SelectionChanged;
+            editor.PlacingChanged += PlacingChanged;
+            editor.Refused += ShowStatus;
+            try { support = MapSupport.Load(RequireLayout()); }
+            catch (Exception error) when (error is IOException or InvalidDataException
+                or InvalidOperationException)
+            {
+                // The map can still be edited, but nothing may claim to work in the game.
+                supportProblem = "Studio can't tell what works in the game. " + error.Message;
+            }
+        }
+        Palette.Show(editor, support, supportProblem);
+        Outliner.Show(editor, support);
+        Inspector.Show(editor, support);
+    }
+
+    private ModStudioLayout RequireLayout() =>
+        Layout ?? throw new InvalidOperationException("Mod Tools were not found.");
+
+    private void SelectionChanged()
+    {
+        ShowObjects();
+        if (editor!.Selection.Count > 0) ObjectTab.IsSelected = true;
+    }
+
+    private void PlacingChanged()
+    {
+        if (editor?.PlacingType is null) MapView.View.ShowGhost(null);
+    }
+
+    private void PointerPressed(MapPointer pointer) => editor?.PointerDown(pointer.Ground,
+        pointer.Item as MapObject,
+        (pointer.Modifiers & (ModifierKeys.Shift | ModifierKeys.Control)) != 0);
+
+    private void PointerMoved(MapPointer pointer)
+    {
+        if (editor is null) return;
+        if (editor.PlacingType is { } type)
+        {
+            MapView.View.ShowGhost(pointer.Ground is { } place
+                ? new MapViewItem(type, type, place, 0, Colors.Cyan, false) : null);
+            return;
+        }
+        // The button can be let go outside the window, where no event tells of it.
+        if (Mouse.LeftButton == MouseButtonState.Released) EndDrag();
+        else editor.PointerMove(pointer.Ground);
+    }
+
+    private void EndDrag()
+    {
+        if (editor is null) return;
+        bool hasDragged = editor.IsDragging;
+        editor.PointerUp();
+        if (!hasDragged) return;
+        // The list waits for the end of a drag, because filling it takes longer than a mouse move.
+        Outliner.Refresh();
+    }
+
+    internal void ShowSelectionInView()
+    {
+        if (editor is not { Selection.Count: > 0 }) return;
+        var places = editor.Selection.Select(MapViewPanel.PositionOf).ToList();
+        var least = places.Aggregate(Vector3.Min);
+        var most = places.Aggregate(Vector3.Max);
+        const double leastSize = 80;
+        MapView.View.LookAt((least + most) / 2,
+            Math.Max(leastSize, Math.Max(most.X - least.X, most.Z - least.Z) * 1.5));
+    }
+
     private void GroundChanged()
     {
+        if (editor is not null)
+        {
+            editor.Ground = MapView.View.Ground;
+            editor.Area = MapView.Data?.Terrain.Area;
+            if (putsObjectsOnGround && editor.Ground is not null)
+            {
+                putsObjectsOnGround = false;
+                editor.SetOnGround(editor.Project.Objects);
+            }
+        }
+        Inspector.RefreshGround();
+        Outliner.Refresh();
         ShowObjects();
         // A camera only fits the ground it was saved over, so it waits for that ground.
         if (!restoresSavedView || Project is null || MapView.Data is null) return;
@@ -200,7 +314,8 @@ public partial class MapSection : UserControl, IStudioSection
     private void ShowObjects()
     {
         var objects = Project?.Objects ?? [];
-        MapView.View.ShowItems(objects.Select(item => MapViewPanel.ItemFor(item, false)).ToList());
+        MapView.View.ShowItems(objects.Select(item => MapViewPanel.ItemFor(
+            item, editor?.Selection.Contains(item) == true)).ToList());
         var route = objects.Where(item => item.IsSpawn).Take(1)
             .Concat(objects.Where(item => item.IsNav)
                 .OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase));
@@ -210,6 +325,7 @@ public partial class MapSection : UserControl, IStudioSection
     private void DetachProject()
     {
         if (Project is not null) Project.Changed -= ProjectChanged;
+        editor?.Close();
     }
 
     private void PopulateBasePicker()
@@ -294,35 +410,12 @@ public partial class MapSection : UserControl, IStudioSection
             && option.Entry.Available
             && option.Entry.Id != Project.BaseOperation)
         {
-            Project.SetBaseOperation(option.Entry.Id);
+            if (Project.Objects.Count == 0 || AskToChangeBase(option.Entry.Title))
+                Project.SetBaseOperation(option.Entry.Id);
+            else
+                LoadProjectEditors();
         }
         UpdateFieldErrors();
-    }
-
-    private void FilterChanged(object sender, TextChangedEventArgs e) => ReloadObjectList();
-
-    private void ReloadObjectList()
-    {
-        objectRows.Clear();
-        if (Project is null) return;
-        var filter = FilterBox.Text;
-        foreach (var obj in Project.Objects)
-        {
-            if (MatchesFilter(filter, obj))
-                objectRows.Add(new MapObjectRow(obj));
-        }
-    }
-
-    private static bool MatchesFilter(string filter, MapObject obj)
-    {
-        if (string.IsNullOrWhiteSpace(filter)) return true;
-        return Contains(obj.AssetId, filter)
-            || Contains(obj.Name, filter)
-            || Contains(obj.AssetType, filter)
-            || Contains(obj.Faction, filter);
-
-        static bool Contains(string value, string part) =>
-            value.Contains(part, StringComparison.OrdinalIgnoreCase);
     }
 
     private void ProjectChanged()
@@ -332,8 +425,7 @@ public partial class MapSection : UserControl, IStudioSection
             // Undo, redo and the menu/keyboard edits refresh the editors and the object list
             // from the project without recording new steps.
             LoadProjectEditors();
-            ReloadObjectList();
-            ShowBaseInView();
+                ShowBaseInView();
             ShowObjects();
         }
         UpdateUndoRedo();
@@ -349,8 +441,6 @@ public partial class MapSection : UserControl, IStudioSection
         RedoButton.ToolTip = canRedo ? $"Redo: {Project!.History.RedoLabel}" : "Nothing to redo";
         bool hasProject = Project is not null;
         FieldsPanel.IsEnabled = hasProject;
-        FilterBox.IsEnabled = hasProject;
-        ObjectList.IsEnabled = hasProject;
         BasePicker.IsEnabled = hasProject;
         UndoStateChanged?.Invoke();
     }
@@ -371,6 +461,11 @@ public partial class MapSection : UserControl, IStudioSection
         Details.Text = string.Join(Environment.NewLine, notes);
     }
 
+    private bool ShowBaseQuestion(string title) => MessageBox.Show(Window.GetWindow(this),
+        $"Change the base to {title}? The objects keep their positions, so some can end up outside "
+            + "the new ground. You can undo this.", "Change base operation",
+        MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;
+
     private void UndoClick(object sender, RoutedEventArgs e) => UndoStep();
 
     private void RedoClick(object sender, RoutedEventArgs e) => RedoStep();
@@ -380,7 +475,9 @@ public partial class MapSection : UserControl, IStudioSection
     private void SectionPreviewKeyDown(object sender, KeyEventArgs e)
     {
         bool isPlainKey = Keyboard.Modifiers == ModifierKeys.None;
-        if (HandleShortcut(e.Key, Keyboard.Modifiers) || isPlainKey && HandleViewKey(
+        if (HandleShortcut(e.Key, Keyboard.Modifiers)
+            || HandleEditKey(e.Key, Keyboard.Modifiers, e.OriginalSource is TextBoxBase)
+            || isPlainKey && HandleViewKey(
             e.Key, TakesLetters(e.OriginalSource), MapView.View.IsKeyboardFocusWithin))
             e.Handled = true;
     }
@@ -407,6 +504,27 @@ public partial class MapSection : UserControl, IStudioSection
         return false;
     }
 
+    /// <summary>Does what a key means for the selected objects.</summary>
+    internal bool HandleEditKey(Key key, ModifierKeys modifiers, bool isTyping)
+    {
+        // In a text box these keys edit the text.
+        if (editor is null || isTyping) return false;
+        switch (key)
+        {
+            case Key.D when modifiers == ModifierKeys.Control:
+                editor.DuplicateSelection();
+                return true;
+            case Key.Delete when modifiers == ModifierKeys.None:
+                editor.DeleteSelection();
+                return true;
+            case Key.Escape when modifiers == ModifierKeys.None:
+                editor.Cancel();
+                return true;
+            default:
+                return false;
+        }
+    }
+
     /// <summary>Does what a key means for the map view. Returns false when it means nothing.</summary>
     internal bool HandleViewKey(Key key, bool isTyping, bool isViewFocused)
     {
@@ -421,6 +539,9 @@ public partial class MapSection : UserControl, IStudioSection
                 return true;
             case Key.I:
                 MapView.SetMode(MapViewMode.Isometric);
+                return true;
+            case Key.F:
+                ShowSelectionInView();
                 return true;
             case Key.M:
                 MapView.TogglePicture();
@@ -438,16 +559,4 @@ public partial class MapSection : UserControl, IStudioSection
     // A letter typed in one of these belongs to it: text, or the first letter of an entry.
     private static bool TakesLetters(object source) =>
         source is TextBoxBase or ComboBox or ComboBoxItem or ListBox or ListBoxItem;
-
-    /// <summary>One row of the object list: name, type and side.</summary>
-    internal sealed class MapObjectRow
-    {
-        public MapObjectRow(MapObject obj) => Object = obj;
-
-        public MapObject Object { get; }
-
-        public string Name => string.IsNullOrEmpty(Object.Name) ? Object.AssetId : Object.Name;
-        public string Type => Object.AssetType;
-        public string Side => Object.Faction;
-    }
 }

@@ -186,7 +186,9 @@ public sealed class MapEditor
     }
 
     /// <summary>Puts the selected objects on the ground, plus their height offset.</summary>
-    public void SetOnGround()
+    public void SetOnGround() => SetOnGround(selection);
+
+    public void SetOnGround(IReadOnlyCollection<MapObject> objects)
     {
         if (Ground is null)
         {
@@ -194,13 +196,13 @@ public sealed class MapEditor
             return;
         }
         var places = new Dictionary<MapObject, (double X, double Y, double Z)>();
-        foreach (var item in selection)
+        foreach (var item in objects)
         {
             if (Ground.HeightAt(item.X, item.Z) is { } height)
                 places[item] = (item.X, Rounded(height + item.HeightOffset), item.Z);
         }
-        if (places.Count < selection.Count)
-            Refused?.Invoke($"{selection.Count - places.Count} of the objects stand beside the ground.");
+        if (places.Count < objects.Count)
+            Refused?.Invoke($"{objects.Count - places.Count} of the objects stand beside the ground.");
         if (places.Count > 0) Project.Move(places);
     }
 

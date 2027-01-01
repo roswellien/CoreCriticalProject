@@ -141,7 +141,7 @@ public partial class MainWindow : Window
             var document = MapTemplates.CreateDocument(
                 choice.PackId, choice.Title, choice.BaseOperation, choice.Layout, support);
             var replacement = MapProject.Create(folder, document, layout.InstallRoot);
-            await OpenInSectionAsync(replacement);
+            await MapEditor.UseProjectAsync(replacement, isNew: true);
         }
         catch (Exception error) { VisibleSection.Section.ShowError(error); }
     }
