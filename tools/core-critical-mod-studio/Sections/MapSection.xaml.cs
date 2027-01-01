@@ -192,7 +192,7 @@ public partial class MapSection : UserControl, IStudioSection
 
     internal void UndoStep()
     {
-        if (Project is null || !Project.History.CanUndo) return;
+        if (Project is null || !CanUndo) return;
         // Undo and Redo move the history without recording a new step; the Changed handler
         // below refreshes the fields from the project.
         Project.History.Undo();
@@ -200,7 +200,7 @@ public partial class MapSection : UserControl, IStudioSection
 
     internal void RedoStep()
     {
-        if (Project is null || !Project.History.CanRedo) return;
+        if (Project is null || !CanRedo) return;
         Project.History.Redo();
     }
 
@@ -725,8 +725,9 @@ public partial class MapSection : UserControl, IStudioSection
 
     // A letter typed in one of these belongs to it: text, or the first letter of an entry.
     // In these, Delete and Esc belong to the control. In the object list they mean the objects.
-    private static bool HasOwnKeys(object source) =>
-        source is TextBoxBase or ComboBox or ComboBoxItem;
+    internal bool HasOwnKeys(object source) =>
+        source is TextBoxBase or ComboBox or ComboBoxItem
+        || source is Visual part && ExportPanel.IsAncestorOf(part);
 
     private static bool TakesLetters(object source) =>
         source is TextBoxBase or ComboBox or ComboBoxItem or ListBox or ListBoxItem;

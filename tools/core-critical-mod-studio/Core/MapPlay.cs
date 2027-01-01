@@ -78,6 +78,7 @@ public sealed class MapLaunchLog
     private const int MaxLogBytes = 16 * 1024 * 1024;
     private readonly string file;
     private readonly (DateTime Written, long Length) before;
+    private readonly byte[] earlier;
     private readonly (string Name, string Text)[] steps;
 
     /// <summary>Call this before the game starts, so an older log can't count.</summary>
@@ -85,6 +86,7 @@ public sealed class MapLaunchLog
     {
         file = Path.Combine(writeFolder, "mw3.log");
         before = Stamp();
+        earlier = File.Exists(file) ? ReadBytes() : [];
         // The game writes these lines. Each name is followed by what comes after it there, so
         // that one map can't count for another whose name starts with the same letters.
         steps =
@@ -144,11 +146,20 @@ public sealed class MapLaunchLog
 
     private string ReadLog()
     {
+        // The game normally starts a new log. When it can't move the last one away, it writes
+        // below the old lines, and those must not count for this start.
+        var bytes = ReadBytes();
+        int start = earlier.Length > 0 && bytes.AsSpan().StartsWith(earlier) ? earlier.Length : 0;
+        return Encoding.UTF8.GetString(bytes, start, bytes.Length - start);
+    }
+
+    private byte[] ReadBytes()
+    {
         // The game keeps the file open while it runs.
         using var stream = new FileStream(
             file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         var bytes = new byte[Math.Min(stream.Length, MaxLogBytes)];
         int count = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
-        return Encoding.UTF8.GetString(bytes, 0, count);
+        return bytes[..count];
     }
 }
