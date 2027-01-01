@@ -101,6 +101,8 @@ bool anim_file_unread(const std::string& low) {
 
 bool mod_parse(const std::string& text, ModInfo* out) {
   std::istringstream in(text);
+  // Ours (#1345): resolve after all world rows so declaration order does not matter.
+  std::vector<std::string> base_rows;
   for (std::string line; std::getline(in, line);) {
     line = trim(line);
     if (line.empty() || line[0] == '#') continue;
@@ -113,6 +115,7 @@ bool mod_parse(const std::string& text, ModInfo* out) {
     else if (upgrades::reference::key_is(key, "for")) out->game = value;
     else if (upgrades::reference::key_is(key, "description")) out->description = value;
     else if (upgrades::reference::key_is(key, "world") && !value.empty()) out->worlds.push_back(value);
+    else if (upgrades::reference::key_is(key, "world_base")) base_rows.push_back(value);
     else if (upgrades::reference::key_is(key, "mech") && !value.empty()) out->mechs.push_back(value);
     else if (upgrades::reference::key_is(key, "weapon") && !value.empty()) out->weapons.push_back(value);
     else if (upgrades::reference::key_is(key, "campaign") && !value.empty()) out->campaigns.push_back(value);
@@ -136,6 +139,29 @@ bool mod_parse(const std::string& text, ModInfo* out) {
       const size_t sp = value.find_first_of(" \t");
       out->ia_worlds.emplace_back(value.substr(0, sp), sp == std::string::npos ? std::string() : trim(value.substr(sp)));
     }
+  }
+  std::set<std::string> based_worlds;
+  for (const std::string& value : base_rows) {
+    std::istringstream words(value);
+    std::string world, base, extra;
+    words >> world >> base;
+    world = lower(world);
+    base = lower(base);
+    std::string why;
+    const bool first = based_worlds.insert(world).second;
+    const bool own = std::any_of(out->worlds.begin(), out->worlds.end(),
+                                 [&](const std::string& name) { return lower(name) == world; });
+    int32_t base_index = -1;
+    for (int32_t index = 0; index < 6; ++index)
+      if (base == mission_dir(index)) base_index = index;
+    if (world.empty() || base.empty() || words >> extra)
+      why = "expected <world> <stock>";
+    else if (!first) why = "the first row for this world already counts";
+    else if (!own || !world_name_ok(world) || game_world_name(world))
+      why = "the world must be this mod's own world= row";
+    else if (base_index < 0) why = "the base must be c1, c2, c3, c4, c4b or t1";
+    if (why.empty()) out->world_bases.emplace(world, base_index);
+    else out->world_base_warnings.push_back("world_base=" + value + ": " + why);
   }
   if (out->name.empty()) out->error = "mod.txt has no name= line";
   // The first word exactly (a version may follow): "mw3pm" is Pirate's Moon's, "mw3" MechWarrior 3's.
@@ -465,6 +491,10 @@ std::vector<std::string> mods_mount(const std::string& write_dir, const std::vec
     log.push_back("mod " + want + " (" + it->name + (it->version.empty() ? "" : " " + it->version) + ") mounted" +
                   (it->from_pack ? " [pack]" : ""));
     // Its new worlds: a folder no world has yet, with its files in the mod.
+    for (const std::string& warning : it->world_base_warnings) {
+      log.push_back("  " + warning + ", left out");
+      left(want, warning);
+    }
     for (const std::string& w : it->worlds) {
       std::error_code wec;
       if (mission_dir_index(w.c_str()) >= 0) {
@@ -475,6 +505,11 @@ std::vector<std::string> mods_mount(const std::string& write_dir, const std::vec
         left(want, "world " + w + ": there is no zbd/" + w + "/gamez.zbd in the mod");
       } else {
         mod_worlds().push_back(w);
+        // Ours (#1345): remounting a name without a base must discard its old mapping.
+        const std::string world = lower(w);
+        mod_world_bases().erase(world);
+        const auto base = it->world_bases.find(world);
+        if (base != it->world_bases.end()) mod_world_bases()[world] = base->second;
         log.push_back("  world " + w + " added (world " + std::to_string(mission_dir_count() - 1) + ")");
       }
     }
@@ -1207,7 +1242,8 @@ std::vector<std::string> mod_check(const std::string& dir, const std::string& in
     else error("mod.txt: " + m.error);
   }
   // Ours (found_worlds.h): the mod's world folders the game does not have, by their files.
-  const std::vector<FoundWorld> found = found_worlds(dir);
+  for (const std::string& warning : m.world_base_warnings) row("mod.txt", warning);
+  const std::vector<FoundWorld> found = found_worlds(dir, m.world_bases);
   auto found_of = [&](const std::string& w) -> const FoundWorld* {
     for (const FoundWorld& f : found)
       if (lower(f.folder) == lower(w)) return &f;

@@ -369,6 +369,7 @@ def generate_world_script(interp_document: Any, base: str, pack_id: str) -> byte
 def _render_mod_txt(
     *,
     pack_id: str,
+    base: str,
     title: str,
     author: str,
     version: str,
@@ -381,6 +382,7 @@ def _render_mod_txt(
         "for=mw3 1.2",
         "kind=assets",
         f"world={pack_id}",
+        f"world_base={pack_id} {base}",  # Ours (#1345): inherit without shipping stock banks.
     ]
     if has_instant_action:
         rows.append(f"ia_world={pack_id} {title}")
@@ -557,6 +559,7 @@ def build_mw3pack(
                 (mod_root / "mod.txt").write_text(
                     _render_mod_txt(
                         pack_id=pack_id,
+                        base=base,
                         title=title,
                         author=author,
                         version=version,

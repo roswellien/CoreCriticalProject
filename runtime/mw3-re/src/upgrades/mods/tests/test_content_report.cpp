@@ -954,6 +954,33 @@ TEST(content_report_world_missions_without_a_campaign) {
     shape(report, schema, schema);
 }
 
+// Ours (#1345): inheriting resources keeps maps usable and bad base rows stay visible.
+TEST(content_report_names_a_worlds_stock_base) {
+    Library test;
+    test.pack("maps", {{"gameplay", {{"root", "mod"}}}},
+              {{"mod/mod.txt", "name=Maps\nworld=coast\nworld=ridge\n"
+                               "world_base=COAST C1\nworld_base=ridge lab\n"},
+               {"mod/coast.gs", "set DB coast\n"},
+               {"mod/zbd/coast/gamez.zbd", "authored world"},
+               {"mod/zbd/coast/readerm1.zbd", "authored mission"},
+               {"mod/ridge.gs", "set DB ridge\n"},
+               {"mod/zbd/ridge/gamez.zbd", "authored world"}});
+    const auto report = Json::parse(test.report());
+    const auto &maps = source(report, "maps");
+    EXPECT(maps["used"] == true);
+    EXPECT(has_code(maps, "mod-world-base"));
+    EXPECT(has_code(maps, "mod-world-base-invalid"));
+    EXPECT(!has_code(maps, "mod-world-invalid"));
+    EXPECT(items_text(maps, "missions") == "coast/1+|");
+    bool base_named = false;
+    for (const auto &problem : maps["problems"])
+        base_named = base_named ||
+                     (problem["code"] == "mod-world-base" &&
+                      problem["message"] ==
+                          "The world coast uses c1's textures, sounds and lighting.");
+    EXPECT(base_named);
+}
+
 TEST(content_report_complete_campaign_replaces_world_missions) {
     Library test;
     mission_mod(test, "m", "world=coast\ncampaign=story.txt\n", world_files("coast", {1, 3}));

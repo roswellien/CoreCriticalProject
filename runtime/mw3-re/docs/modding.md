@@ -421,6 +421,50 @@ an id left out, nothing without mods) and `mod_world_plays_in_instant_action_hea
 (a mod world of c1's files linked, `source c1.gs`, Instant Action on world
 9: its readers read from `zbd\mymap\`, the player's mech in play).
 
+### A map world's stock base (#1345)
+
+A map can inherit stock resources with a separate row in mod.txt:
+
+```ini
+world=iron-ridge
+world_base=iron-ridge c1
+```
+
+Both names ignore case. The map must have a `world=` row in the same mod; its base must
+be `c1`, `c2`, `c3`, `c4`, `c4b` or `t1`. Rows can appear in either order. The first
+`world_base=` row for a world counts, even if it is invalid. Invalid rows are left out
+with a mount log line and a check finding; the world itself stays available. A base
+cannot be another map. The game's nine stock worlds retain their existing behavior.
+
+Textures are searched in every mounted root's `zbd/<map>` folder, then every root's
+`zbd/<base>` folder, then every root's common `zbd` folder, in root order within each
+group. A map's own textures win over base and common textures. The base's logical
+texture-bank path also reaches selected HD banks; maps need no texture archives in
+their packs. The map builder writes this row automatically.
+
+The renderer uses the base world with the map's mission number for sun, sky, fog
+colour, rain, interior policy and height region. If that stock mission number has no
+profile, the existing missing-profile warning applies. Instant Action has no campaign
+lighting profile, just as on the base world. This changes presentation identity only:
+the map's geometry, readers, objectives and gameplay mission remain its own.
+
+Colour, normal maps and catalog heights follow their textures on moved ground. Heights
+authenticated for an exact stock model do not apply to a map's unproven model; it uses
+catalog heights or none. Edited terrain keeps its own shape rather than stretching a
+stock model to fit.
+
+The map's world and mission sound sets load first, followed by the base's matching
+sets. Cleanup releases the base's mission voice set alongside the map's; world sets
+retain the existing stock lifetime. Pool sizing reads `support\<base>size.gw` first,
+then the map's optional `support\<map>size.gw`. A debug launch uses the base's map
+picture. The base declaration does not redirect animation loading: the map script
+must explicitly select the base archive when needed. INFO and `--check-mod` recognise
+that archive and inherited textures, and the content report names the resource base.
+
+Keep `world_base=` separate from `world=`. Older runtimes skip the unknown row and
+still load the map with their previous resource behavior. Removing the row restores
+that behavior on current runtimes too.
+
 ### A world the game does not have, found at IMPORT (Z2, 2026-11-11)
 
 2026-11-11: making things is zStudio's ([Vorta/zStudio](https://github.com/Vorta/zStudio)), which

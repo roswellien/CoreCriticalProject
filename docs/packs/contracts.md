@@ -388,6 +388,11 @@ Existing whole-bank overrides still replace whole banks.
 
 - `mod.txt` stays the authored file for gameplay. The runtime, its reference and its
   editor already read and write it, and a second form would have to be kept in step.
+  A map's `world_base=<world> <stock>` row names one of `c1`, `c2`, `c3`, `c4`, `c4b`
+  or `t1` for its own `world=` row (names ignore case; first base row counts). It
+  inherits textures, sounds, renderer lighting identity, pool sizes and the debug map
+  picture without packing stock texture archives. Invalid base rows are warned about
+  and left out while the world stays. See [map world bases](../../runtime/mw3-re/docs/modding.md#a-map-worlds-stock-base-1345).
 - A visual that dresses something its own pack adds sets `needs_gameplay: true`. The
   runtime then uses it only where the pack's gameplay payload is mounted, and only when
   the pack is listed in `visuals.txt` under [contract 2](#2-installed-layout).

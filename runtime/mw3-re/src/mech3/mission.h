@@ -2,9 +2,11 @@
 #include <vector>
 #include <cstdint>
 #include <string>
+#include <map>
 
 #include "gamez/zgame/unported.h"
 #include "mech3/mission_world.h"
+#include "platform/producer_view.h"
 
 // C:\zipper\Mech3\mission.cpp: bringing a mission up (docs/mission-load.md).
 // The missions object (0x006098d0) loads the world 0x0048faf0 (the interp
@@ -27,6 +29,16 @@ const char* mission_dir(int32_t index);
 std::vector<std::string>& mod_worlds();
 int32_t mission_dir_count();
 int32_t mission_dir_index(const char* dir);  // any case; -1 when no world has it
+
+// Ours (#1345): only added worlds inherit stock resources; stock indices keep their meaning.
+std::map<std::string, int32_t>& mod_world_bases();  // lower-case world to stock index
+int32_t mission_base_index(int32_t index);
+const char* mission_base_dir(int32_t index);
+std::vector<std::string> mission_texture_folders(const std::vector<std::string>& roots,
+                                                const std::string& world,
+                                                const std::string& base);
+platform::MissionIdentity mission_renderer_identity(int32_t type, int32_t index, int32_t number,
+                                                     bool loaded);
 
 // The calls out of mission.cpp, by the original's address.
 class MissionHooks : public zgame::Unported {

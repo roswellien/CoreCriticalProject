@@ -1,5 +1,7 @@
 #pragma once
 #include <filesystem>
+#include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -23,6 +25,7 @@ struct FoundWorld {
   // The folder its script reads the scenery from (its DB: gamez.zbd and anim.zbd), when the script
   // names another world's ("source c1.gs", "set DB c1"); "" for its own.
   std::string reads_from;
+  std::string base;  // Ours (#1345): validated stock resource base, independent of script DB
   std::vector<std::string> lacks;           // the files a mission on it reads from its folder that it has not
 };
 
@@ -44,7 +47,8 @@ std::vector<std::string> interp_archive_names_bounded(const std::filesystem::pat
 // archive has no such script (any case) or it does not read inside the file.
 std::vector<std::vector<std::string>> interp_archive_script(const std::string& file, const std::string& name);
 // The mod's new worlds under `root`, by folder name. Never reads outside `root`.
-std::vector<FoundWorld> found_worlds(const std::string& root);
+std::vector<FoundWorld> found_worlds(
+    const std::string& root, const std::map<std::string, int32_t>& bases = {});
 
 // IMPORT (a mod with no mod.txt of its own): the lines for its new worlds, each world's campaign file written
 // at `root` when it has missions (its file and id from the world's name, a name no file at the root has), and
