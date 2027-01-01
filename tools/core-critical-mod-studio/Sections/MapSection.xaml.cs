@@ -54,6 +54,7 @@ public partial class MapSection : UserControl, IStudioSection
         MissionPanel.ObjectRequested += SelectObject;
         MissionPanel.SelectedObject = () => editor?.Selection is [var only] ? only : null;
         ExportPanel.BusyChanged += ShowBusy;
+        MapView.View.RenderingFailed += ShowError;
     }
 
     public event Action? BusyChanged;
@@ -442,10 +443,7 @@ public partial class MapSection : UserControl, IStudioSection
     }
 
     /// <summary>Asks where Mech3AX is. It works without a project, like the Blender setting.</summary>
-    internal async Task SetMech3AxAsync()
-    {
-        if (await MapView.SetMech3AxAsync() is { } message) Status.Text = message;
-    }
+    internal Task<string?> SetMech3AxAsync() => MapView.SetMech3AxAsync();
 
     private void StoreView()
     {
