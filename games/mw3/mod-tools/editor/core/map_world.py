@@ -19,7 +19,15 @@ from typing import Any
 
 import pack_builder
 
-from . import formats, map_cache, map_loadout, map_objectives, map_records, map_scenery
+from . import (
+    formats,
+    map_briefing,
+    map_cache,
+    map_loadout,
+    map_objectives,
+    map_records,
+    map_scenery,
+)
 from .exporter import compute_sha256
 from .environment import EnvironmentConfig, encode_mw34env1, validate_environment
 
@@ -752,6 +760,27 @@ def build_mw3pack(
         if loadout_record is not None:
             for archive in mission_archives:
                 reader_edits.setdefault(archive, {})[map_loadout.RECORD_NAME] = [loadout_record]
+
+        # Ours (#1020): the map's own briefing text, as a new map_briefing.zrd record in
+        # the world's own reader archive (the briefing screen is built from that archive,
+        # never from a mission archive's). Empty text writes no record, and the cached
+        # briefing.zrd is read only when there is text to write (validation already ran).
+        objectives = getattr(project, "objectives", None)
+        briefing_text = objectives.get("briefing_text") if isinstance(objectives, dict) else None
+        if isinstance(briefing_text, str) and briefing_text.strip():
+            try:
+                briefing_record = map_briefing.compile_briefing(
+                    briefing_text,
+                    _load_reader_document(
+                        generations["global_reader"], "briefing.zrd.json", "global reader"
+                    ),
+                    base=base,
+                    mission_number=definition.mission_number,
+                    has_instant_action=definition.has_instant_action,
+                )
+            except map_briefing.BriefingError as error:
+                raise MapExportError(str(error)) from error
+            reader_edits.setdefault("reader", {})[map_briefing.RECORD_NAME] = [briefing_record]
 
         # (5) Lock the output folder, taking the lock only once when it is the cache folder.
         same_lock_folder = cache_root.resolve() == output_folder.resolve()

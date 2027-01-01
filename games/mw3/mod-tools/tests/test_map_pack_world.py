@@ -25,12 +25,14 @@ from editor import config  # noqa: E402
 from editor.core import (  # noqa: E402
     extract_assets_3d,
     formats,
+    map_briefing,
     map_cache,
     map_pack,
     map_scenery,
     map_world,
 )
 from editor.core.map_pack import MapAsset, MapPackProject, TerrainConfig  # noqa: E402
+from test_map_briefing import make_briefing_document  # noqa: E402
 from test_map_pack_cache import LOCK_SCRIPT, authored_maps  # noqa: E402
 from test_map_pack_records import (  # noqa: E402
     make_aiv_document,
@@ -873,6 +875,63 @@ class MapWorldBuilderTests(unittest.TestCase):
         for archive in manifests:
             packed = self.packed_reader_payloads[archive]["player_loadout.zrd.json"]
             self.assertEqual(packed, [record])
+
+    # Ours (#1020): the map's briefing text is a listed record of the world's own reader.
+    def test_a_map_briefing_is_a_listed_record_of_the_worlds_own_reader(self) -> None:
+        project = self._sample_project()
+        project.assets = []
+        project.objectives = {
+            "primary": [],
+            "secondary": [],
+            "briefing_text": "Hold the ridge.\nWait for the evac.",
+        }
+        listed = {
+            "name": "aiv.zrd", "flags": 7, "info": {"Valid": {"comment": "c", "datetime": "d"}},
+        }
+        manifests = {}
+
+        def unpack(source, folder, *, mech3ax_dir):
+            self._stub_unpack_reader_zbd(source, folder, mech3ax_dir=mech3ax_dir)
+            (folder / "manifest.json").write_text(json.dumps([listed]), encoding="utf-8")
+            if source.resolve() == (self.install / "zbd/reader.zbd").resolve():
+                (folder / "briefing.zrd.json").write_text(
+                    json.dumps(make_briefing_document()), encoding="utf-8"
+                )
+            return folder
+
+        def pack(source_dir, output_zbd, *, mech3ax_dir):
+            manifest = json.loads((Path(source_dir) / "manifest.json").read_text(encoding="utf-8"))
+            manifests[Path(output_zbd).name] = [entry["name"] for entry in manifest]
+            return self._stub_pack_reader_zbd(source_dir, output_zbd, mech3ax_dir=mech3ax_dir)
+
+        # The briefing's own rules have their tests; here only its way into the pack counts.
+        with (
+            mock.patch.object(formats, "unpack_reader_zbd", side_effect=unpack),
+            mock.patch.object(formats, "pack_reader_zbd", side_effect=pack),
+        ):
+            self._prepare("c1")
+            map_pack.build_mw3pack(
+                project,
+                self.output_dir / "briefing.mw3pack",
+                game_root=self.install,
+                mech3ax_dir=self.tools,
+                cache_dir=self.cache,
+            )
+        # Only the world's own reader carries the record, and the manifest lists it;
+        # the mission archives stay untouched copies of the install's files.
+        self.assertEqual(manifests, {"reader.zbd": ["aiv.zrd", "map_briefing.zrd"]})
+        self.assertEqual(set(self.packed_reader_payloads), {"reader.zbd"})
+        document = self.packed_reader_payloads["reader.zbd"]["map_briefing.zrd.json"]
+        self.assertEqual(len(document), 1)  # one record in the document
+        self.assertEqual(document[0][0], map_briefing.SECTION_NAME)
+        section = pairs(document[0][1])
+        self.assertEqual(section["MAP"], ["c1m1"])
+        self.assertEqual(section["BACKGROUND_TEXT"], [
+            ["Hold the ridge.", 40, 40, 2],
+            ["Wait for the evac.", 40, 58, 2],
+        ])
+        self.assertEqual(section["FONTS"][-1], [2, "Arial", 16, [255, 255, 255], 1])
+        self.assertNotIn("SOUND", section)
 
     def test_spawn_and_nav_work_on_c4b_mission_4_without_instant_action(self) -> None:
         self._prepare("c4b")

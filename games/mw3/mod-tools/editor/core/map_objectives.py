@@ -11,7 +11,7 @@ import math
 from collections.abc import Callable
 from typing import Any
 
-from . import map_records, map_scenery
+from . import map_briefing, map_records, map_scenery
 
 AUDIO_NAMES = {
     "betty_alarm": "mech_warning",
@@ -107,7 +107,8 @@ def _goals(project: Any) -> tuple[list[tuple[str, dict]], list[str]]:
 
 
 def check_objectives(project: Any) -> list[str]:
-    """Return one message per invalid goal, plus trigger errors; read no game files."""
+    """Return one message per invalid goal, the briefing text's faults, plus trigger
+    errors; read no game files."""
     goals, problems = _goals(project)
     for group, goal in goals:
         # The text is what an editor shows. The id is only a name inside the file.
@@ -154,6 +155,8 @@ def check_objectives(project: Any) -> list[str]:
             faults.append(f"trigger_message {fault}")
         if faults:
             problems.append(f"Trigger {map_scenery._asset_label(asset)}: {'; '.join(faults)}.")
+    # The briefing text is checked here too, so the Studio refuses it as the export does.
+    problems += map_briefing.briefing_problems(getattr(project, "objectives", {}))
     return problems
 
 
