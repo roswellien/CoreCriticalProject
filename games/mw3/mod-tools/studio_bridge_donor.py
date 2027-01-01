@@ -16,7 +16,17 @@ from typing import Any
 
 FEATURE_ENVIRONMENT = "CORE_CRITICAL_STUDIO_DONOR_IMPORT"
 ENABLED = os.environ.get(FEATURE_ENVIRONMENT) == "1"
-OPERATIONS = ("donor-import", "mw3-read-controller", "donor-fit", "prepare-export")
+OPERATIONS = (
+    "donor-import",
+    "mw3-read-controller",
+    "donor-suggest",
+    "donor-fit",
+    "prepare-export",
+)
+# These read the installed game, so they need the runtime and the game folder.
+STOCK_OPERATIONS = ("mw3-read-controller", "donor-suggest", "prepare-export")
+# These never start Blender.
+OPERATIONS_WITHOUT_BLENDER = ("mw3-read-controller", "donor-suggest")
 MOD_TOOLS_DIR = Path(__file__).resolve().parent
 DONOR_IMPORT_PATH = MOD_TOOLS_DIR / "donor_import.py"
 
@@ -25,6 +35,7 @@ DONOR_IMPORT_PATH = MOD_TOOLS_DIR / "donor_import.py"
 RESULT_FIELDS = {
     "donor-import": ("import", "skeleton", "exterior", "cockpit"),
     "mw3-read-controller": ("definition", "controllers", "motions", "summary"),
+    "donor-suggest": ("reverse_knees", "ranking"),
     "donor-fit": ("candidate", "report", "lods", "cockpit"),
     "prepare-export": ("prepared_source", "report", "inventory", "provenance"),
 }
@@ -37,6 +48,7 @@ def capabilities() -> dict[str, str]:
     return {
         "donor-import": "available",
         "mw3-read-controller": "available",
+        "donor-suggest": "available",
         "donor-fit": "available",
         "prepare-export": "unavailable",
     }
@@ -48,13 +60,14 @@ def register_commands(subparsers: Any) -> None:
         help_text = {
             "donor-import": "import a local model file or decoded MW5 inventory into an immutable run",
             "mw3-read-controller": "decode an installed MW3 mech's definition, skeletons and gaits",
+            "donor-suggest": "rank the installed MW3 mechs by how well an import could move like them",
         }.get(operation, "donor operation (not available yet)")
         parser = subparsers.add_parser(operation, help=help_text)
         parser.add_argument("--request", type=Path, required=True)
-        if operation in ("mw3-read-controller", "prepare-export"):
+        if operation in STOCK_OPERATIONS:
             parser.add_argument("--runtime", type=Path, required=True)
             parser.add_argument("--install", type=Path, required=True)
-        if operation != "mw3-read-controller":
+        if operation not in OPERATIONS_WITHOUT_BLENDER:
             parser.add_argument("--blender", type=Path, default=None)
         if operation == "donor-import":
             parser.add_argument("--plain-color", type=str, default=None)
@@ -89,7 +102,7 @@ def dispatch(arguments: Any) -> dict[str, Any]:
         message = "Donor import is disabled in this bridge process."
     elif not _absolute_local(arguments.request):
         message = "--request must name an absolute local JSON file."
-    elif operation in ("mw3-read-controller", "prepare-export") and (
+    elif operation in STOCK_OPERATIONS and (
         not _absolute_local(arguments.runtime) or not _absolute_local(arguments.install)
     ):
         message = "--runtime and --install must be absolute machine-setting paths."
@@ -125,6 +138,17 @@ def dispatch(arguments: Any) -> dict[str, Any]:
             valid = ids and all(isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}",value) for value in ids)
             result["ids"] = ids if valid else [fallback]
             return result
+    elif operation == "donor-suggest":
+        try:
+            if not arguments.request.is_file():
+                raise FileNotFoundError(f"Request file is missing: {arguments.request}")
+            suggester = _load_fixed_sibling("donor_suggest", MOD_TOOLS_DIR / "donor_suggest.py")
+            return suggester.run_donor_suggest(
+                arguments.request, arguments.runtime, arguments.install
+            )
+        except Exception as error:
+            context = getattr(error, "context", operation)
+            return {"ok": False, "context": context, "message": getattr(error, "detail", str(error))}
     elif operation == "mw3-read-controller":
         # The dispatcher installs only fixed sibling import paths, including
         # packaged pack tools. Executable paths are never read from JSON.

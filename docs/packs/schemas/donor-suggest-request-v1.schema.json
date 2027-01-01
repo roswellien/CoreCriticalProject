@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "donor-suggest-request-v1.schema.json",
+  "title": "donor-suggest-request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "import",
+    "source_basis",
+    "motion_donors",
+    "measurements"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "import": {
+      "$ref": "#/$defs/absolute_path"
+    },
+    "source_basis": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "forward": {
+              "enum": [
+                "+X",
+                "-Z"
+              ]
+            },
+            "up": {
+              "enum": [
+                "+Y",
+                "+Z"
+              ]
+            },
+            "storage": {
+              "const": "row-major"
+            },
+            "vectors": {
+              "const": "column"
+            },
+            "units": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1000000000000.0
+            }
+          },
+          "required": [
+            "forward",
+            "up",
+            "storage",
+            "vectors",
+            "units"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The direction a person chose, or null for the one in the import."
+    },
+    "motion_donors": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/model"
+      }
+    },
+    "measurements": {
+      "$ref": "#/$defs/absolute_path",
+      "description": "Where the sizes of the installed mechs are kept between runs."
+    }
+  },
+  "$defs": {
+    "absolute_path": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 32767,
+      "pattern": "^(?!.*(?:^|[\\\\/])\\.{1,2}(?:[\\\\/]|$))(?:[A-Za-z]:[\\\\/]|/(?!/))[^\\x00-\\x1f]+$",
+      "description": "Local absolute path. A consumer must verify ownership and refuse UNC, reparse points and changing inputs."
+    },
+    "model": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,14}$",
+      "not": {
+        "enum": [
+          "soil",
+          "icon"
+        ]
+      }
+    }
+  }
+}

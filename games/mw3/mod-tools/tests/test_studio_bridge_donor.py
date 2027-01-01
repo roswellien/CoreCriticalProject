@@ -13,7 +13,7 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parents[1]
 FLAG = "CORE_CRITICAL_STUDIO_DONOR_IMPORT"
-OPERATIONS = ("donor-import", "mw3-read-controller", "donor-fit", "prepare-export")
+OPERATIONS = ("donor-import", "mw3-read-controller", "donor-suggest", "donor-fit", "prepare-export")
 
 
 class DonorBridgeTests(unittest.TestCase):
@@ -42,7 +42,7 @@ class DonorBridgeTests(unittest.TestCase):
 
     def arguments(self, operation):
         arguments = [operation, "--request", str(self.root / "missing-request.json")]
-        if operation in ("mw3-read-controller", "prepare-export"):
+        if operation in ("mw3-read-controller", "donor-suggest", "prepare-export"):
             arguments += ["--runtime", str(self.root / "unused-runtime.exe"),
                           "--install", str(self.root / "unused-stock")]
         return arguments
@@ -55,6 +55,7 @@ class DonorBridgeTests(unittest.TestCase):
                     {
                         "donor-import": "available",
                         "mw3-read-controller": "available",
+                        "donor-suggest": "available",
                         "donor-fit": "available",
                         "prepare-export": "unavailable",
                     }
@@ -77,14 +78,14 @@ class DonorBridgeTests(unittest.TestCase):
                         self.assertIn("not found", payload["message"])
                     elif operation == "mw3-read-controller":
                         self.assertIn("Request", payload["message"])
-                    elif operation == "donor-fit":
+                    elif operation in ("donor-suggest", "donor-fit"):
                         self.assertIn("missing-request.json", payload["message"])
                     else:
                         self.assertIn("unavailable", payload["message"])
                 self.assertEqual(list(self.root.iterdir()), [])
 
     def test_required_machine_arguments_and_absolute_request(self):
-        for operation in ("mw3-read-controller", "prepare-export"):
+        for operation in ("mw3-read-controller", "donor-suggest", "prepare-export"):
             for missing in ("--runtime", "--install"):
                 arguments = self.arguments(operation)
                 index = arguments.index(missing)
@@ -162,6 +163,7 @@ class DonorBridgeTests(unittest.TestCase):
             {
                 "donor-import": "available",
                 "mw3-read-controller": "available",
+                "donor-suggest": "available",
                 "donor-fit": "available",
                 "prepare-export": "unavailable",
             },

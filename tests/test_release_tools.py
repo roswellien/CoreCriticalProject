@@ -357,6 +357,7 @@ class ReleaseToolsTests(unittest.TestCase):
         "donor-provenance", "donor-loadout", "stock-summary", "stock-inventory-input",
         "stock-inventory", "prepare-export-report", "donor-import-request",
         "mw3-read-controller-request", "donor-fit-request", "prepare-export-request",
+        "donor-suggest-request",
     )
 
     def test_donor_schema_inventory_and_closed_contracts(self):
@@ -408,6 +409,8 @@ class ReleaseToolsTests(unittest.TestCase):
             "donor-import-request": {"version", "source_kind", "input", "output"},
             "mw3-read-controller-request": {"version", "motion_donor", "output"},
             "donor-fit-request": {"version", "import", "summary", "settings", "output"},
+            "donor-suggest-request": {"version", "import", "source_basis", "motion_donors",
+                                      "measurements"},
             "prepare-export-request": {"version", "project", "source", "summary", "definition",
                                        "loadout", "settings", "conversion", "normal_recipe",
                                        "markers", "engine_mode", "output"},
@@ -603,6 +606,7 @@ class ReleaseToolsTests(unittest.TestCase):
                     "games/mw3/mod-tools/donor_file_import.py",
                     "games/mw3/mod-tools/donor_body_height.py",
                     "games/mw3/mod-tools/donor_fit.py",
+                    "games/mw3/mod-tools/donor_suggest.py",
                     "games/mw3/mod-tools/donor_lod.py",
                     "games/mw3/mod-tools/donor_lod_blender.py",
                     "games/mw3/mod-tools/donor_data/joints/canonical-v1.json",

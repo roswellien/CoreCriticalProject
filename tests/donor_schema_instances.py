@@ -131,6 +131,8 @@ def contract_instances(root):
         "mw3-read-controller-request": dict(version=1, motion_donor="orion", output="D:/A/mw3/1"),
         "donor-fit-request": dict(version=1, **{"import": "D:/A/donor/1/donor-import.json"}, summary="D:/A/mw3/1/stock-summary.json",
                                   settings="D:/A/fit.json", output="D:/A/fit/1"),
+        "donor-suggest-request": dict(version=1, **{"import": "D:/A/donor/1/donor-import.json"}, source_basis=None,
+                                      motion_donors=["orion"], measurements="D:/Studio/mw3-mechs.json"),
         "prepare-export-request": dict(version=1, project="D:/A/project.json", source=None, summary="D:/A/mw3/1/stock-summary.json",
                                        definition="D:/A/mw3/1/definition.json", loadout="D:/A/loadout.json", settings="D:/A/fit.json",
                                        conversion="D:/A/build/convert-001/report.json", normal_recipe=None, markers=None,
