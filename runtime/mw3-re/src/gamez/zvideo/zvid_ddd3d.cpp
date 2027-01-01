@@ -466,6 +466,31 @@ uint8_t expand(uint32_t p, uint32_t mask) {
   return static_cast<uint8_t>(r >> (filled - 8));
 }
 
+// expand() for one channel of a whole image. Every value the channel can have is worked out
+// once, so a pixel costs a lookup instead of finding the channel's bits again.
+class ChannelExpander {
+ public:
+  explicit ChannelExpander(uint32_t mask) : mask_(mask) {
+    if (mask == 0) return;  // the table stays 0, as expand() returns
+    int bits = 0;
+    while (!(mask >> shift_ & 1)) ++shift_;
+    while (mask >> (shift_ + bits) & 1) ++bits;
+    // A channel wider than 8 bits keeps its top 8, as in expand().
+    if (bits > 8) {
+      shift_ += bits - 8;
+      bits = 8;
+    }
+    for (uint32_t value = 0; value < (1u << bits); ++value)
+      expanded_[value] = expand(value << shift_, mask);
+  }
+  uint8_t operator()(uint32_t pixel) const { return expanded_[(pixel & mask_) >> shift_ & 0xff]; }
+
+ private:
+  uint32_t mask_;
+  int shift_ = 0;
+  uint8_t expanded_[256] = {};
+};
+
 bool is_pow2(int32_t n) {  // 0x0057e9e0: starts at 2, so 1 is not a power of two
   int32_t p = 1;
   do p *= 2;
@@ -1433,28 +1458,36 @@ void texture_rgba(const zimg::Texture& image, int32_t alpha, uint8_t* rgba) {
   // Timed for the load's phase report; about 9 s of a c2m1 load at 3440x1440.
   platform::loading::Measure timing(platform::loading::Work::texture,
                                     n > 0 ? static_cast<std::size_t>(n) * 4 : 0);
+  if (alpha == 0) {  // the display format, copied
+    const ChannelExpander red(m.r), green(m.g), blue(m.b);
+    for (int32_t i = 0; i < n; ++i) {
+      if (i % 65536 == 0) platform::loading::checkpoint();
+      const uint32_t p = px[i];
+      uint8_t* o = rgba + 4 * i;
+      o[0] = red(p), o[1] = green(p), o[2] = blue(p), o[3] = 0xff;
+    }
+    return;
+  }
+  const bool one_bit_alpha = !plane || g_display.alpha_4444 == 0;
+  const ChannelExpander red(one_bit_alpha ? 0x7c00 : 0xf00);
+  const ChannelExpander green(one_bit_alpha ? 0x3e0 : 0xf0);
+  const ChannelExpander blue(one_bit_alpha ? 0x1f : 0xf);
+  const ChannelExpander alpha_bits(one_bit_alpha ? 0x8000 : 0xf000);
   for (int32_t i = 0; i < n; ++i) {
     if (i % 65536 == 0) platform::loading::checkpoint();
     const uint32_t p = px[i];
     uint8_t* o = rgba + 4 * i;
-    if (alpha == 0) {  // the display format, copied
-      o[0] = expand(p, m.r), o[1] = expand(p, m.g), o[2] = expand(p, m.b), o[3] = 0xff;
-      continue;
-    }
     uint32_t q;
-    uint32_t ra, ga, ba, aa;
-    if (!plane || g_display.alpha_4444 == 0) {
+    if (one_bit_alpha) {
       // ARGB1555: green's low bit lands in blue's top bit (a quirk of the >> 1).
       q = (p & m.b) | ((p & (m.r | m.g)) >> 1) | (plane ? (plane[i] & 0x80u) << 8 : p != 0 ? 0x8000u : 0);
-      ra = 0x7c00, ga = 0x3e0, ba = 0x1f, aa = 0x8000;
     } else {
       const bool g6 = pixel_format().g_bits == 6;
       const uint32_t rm = g6 ? 0xf000 : 0x7800, gm = g6 ? 0x780 : 0x3c0;
       q = ((p & m.b) >> 1) | ((gm & p) >> (g6 ? 3 : 2)) | ((rm & p) >> (g6 ? 4 : 3)) | (plane[i] & 0xf0u) << 8;
-      ra = 0xf00, ga = 0xf0, ba = 0xf, aa = 0xf000;
     }
     q &= 0xffff;
-    o[0] = expand(q, ra), o[1] = expand(q, ga), o[2] = expand(q, ba), o[3] = expand(q, aa);
+    o[0] = red(q), o[1] = green(q), o[2] = blue(q), o[3] = alpha_bits(q);
   }
 }
 

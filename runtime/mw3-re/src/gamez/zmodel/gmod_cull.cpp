@@ -222,16 +222,16 @@ T header(const uint8_t* h, int off) {
   return v;
 }
 
-// 0x00543330's body.
-void shadow_model_of(const Model& m) {
+// 0x00543330's body, with the two header fields that a level of detail changes passed in.
+void shadow_model_of(const Model& m, uint32_t flags, float morph_factor) {
   const uint8_t* h = m.header;
   if (header<uint32_t>(h, 0x10) == 0) return;
   float (*cam)[3] = draw_buffers().cam;  // [0x0074639c]
   const uint32_t nverts = header<uint32_t>(h, 0x14);
-  const float f = header<float>(h, 0x24);
-  if ((header<uint32_t>(h, 8) & 8) && (f < 0.0f || f > 0.0f) && header<uint32_t>(h, 0x1c) != 0) {
+  if ((flags & 8) && (morph_factor < 0.0f || morph_factor > 0.0f) && header<uint32_t>(h, 0x1c) != 0) {
     zmth::morph(reinterpret_cast<zmth::Vec3*>(cam), reinterpret_cast<const zmth::Vec3*>(m.vertices),
-                reinterpret_cast<const zmth::Vec3*>(m.morphs), header<uint32_t>(h, 0x1c), f);
+                reinterpret_cast<const zmth::Vec3*>(m.morphs), header<uint32_t>(h, 0x1c),
+                morph_factor);
     zmth::transform_points(reinterpret_cast<zmth::Vec3*>(cam), nverts);
   } else if (nverts != 0) {
     zmth::transform_points_to(reinterpret_cast<const zmth::Vec3*>(m.vertices), reinterpret_cast<zmth::Vec3*>(cam),
@@ -281,6 +281,28 @@ void shadow_model_of(const Model& m) {
       if (facing()) zrndr::fill_polygon(&poly[0][0], k, 1, g_shadow.precision);
     }
   }
+}
+
+// Walks the caster's node, giving each of its models to shadow_model.
+void walk_caster(ShadowCaster* c) {
+  zmth::Mat34 m;
+  zmth::push(&m);
+  zcls::Node* parent = c->node->parents ? c->node->parents[0] : nullptr;
+  if (parent) zcls::node_to_world(parent, 3);
+  else zmth::load_identity();
+  g_shadow.current = c;
+  shadow_node(c->node);
+  zmth::pop();
+}
+
+// Makes the caster's image the fillers' target, and clears it.
+void begin_image(const ShadowCaster* c) {
+  const zimg::Texture& img = *image_of(c);
+  const int32_t w = img.width, h = img.height;
+  const int32_t rect[4] = {0, 0, w - 1, h - 1};
+  zrndr::set_target(static_cast<uint8_t*>(img.pixels), rect, 0x10, w * 2);
+  std::memset(img.pixels, 0, static_cast<size_t>(w) * h * 2);
+  zrndr::soft_target().winding = 1;
 }
 }  // namespace
 
@@ -392,7 +414,10 @@ void shadow_enable(ShadowCaster* c, int32_t on) { c->enabled = on; }
 // is the highest corner + 2 (before the slide). Then the subtree's polygons
 // fill the cleared image with 1s, a 3x3 sum makes 0..9 of each pixel and a
 // ramp of 10 greys from white down to the caster's colour replaces it.
-int32_t shadow_draw(ShadowCaster* c, const float light[3], float ground) {
+//
+// Ours (#1150): in three steps, so that an image nobody uses need not be painted. This is the
+// first, the box.
+static int32_t place_shadow(ShadowCaster* c, const float light[3], float ground) {
   if (!c->enabled || !c->image) return 1;
   if (light[1] >= 0.0f) return 1;  // x87 "below": NaN goes on
   const float inv = 1.0f / light[1];
@@ -439,21 +464,13 @@ int32_t shadow_draw(ShadowCaster* c, const float light[3], float ground) {
   c->box_max[1] = c->box_max[1] - -2.0f;  // 0x005ce240
   c->scale[0] = 1.0f / (c->box_max[0] - c->box_min[0]);
   c->scale[1] = 1.0f / (c->box_max[2] - c->box_min[2]);
+  return 0;
+}
 
-  zimg::Texture& img = *image_of(c);
+// The last step: softens the silhouette in the image and gives it the shadow's greys.
+static void finish_image(const ShadowCaster* c) {
+  const zimg::Texture& img = *image_of(c);
   const int32_t w = img.width, h = img.height;
-  const int32_t rect[4] = {0, 0, w - 1, h - 1};
-  zrndr::set_target(static_cast<uint8_t*>(img.pixels), rect, 0x10, w * 2);
-  std::memset(img.pixels, 0, static_cast<size_t>(w) * h * 2);
-  zmth::push(&m);
-  zcls::Node* parent = c->node->parents ? c->node->parents[0] : nullptr;
-  if (parent) zcls::node_to_world(parent, 3);
-  else zmth::load_identity();
-  g_shadow.current = c;
-  zrndr::soft_target().winding = 1;
-  shadow_node(c->node);
-  zmth::pop();
-
   uint16_t ramp[10];
   const uint32_t step = ~c->color & 0x1f;
   for (uint32_t i = 0, acc = 0; i < 10; ++i, acc += step) {
@@ -473,7 +490,56 @@ int32_t shadow_draw(ShadowCaster* c, const float light[3], float ground) {
     }
   }
   for (int32_t i = w * h - 1; i >= 0; --i) px[i] = ramp[(static_cast<int16_t>(px[i]) & ~1) >> 1];
+}
+
+int32_t shadow_draw(ShadowCaster* c, const float light[3], float ground) {
+  if (place_shadow(c, light, ground) != 0) return 1;
+  c->plan.waiting = false;  // an older plan must not replace this image
+  begin_image(c);
+  walk_caster(c);
+  finish_image(c);
   return 0;
+}
+
+int32_t shadow_plan(ShadowCaster* c, const float light[3], float ground) {
+  // Parts of an earlier plan may be gone by now, so without a new one the old image stays.
+  c->plan.waiting = false;
+  c->plan.parts.clear();
+  if (place_shadow(c, light, ground) != 0) return 1;
+  g_shadow.planning = true;
+  walk_caster(c);
+  g_shadow.planning = false;
+  c->plan.waiting = true;
+  return 0;
+}
+
+void shadow_use_image(ShadowCaster* c) {
+  if (!c->plan.waiting) return;
+  c->plan.waiting = false;
+  // The model whose polygon asked for this image is in the middle of being drawn. Painting uses
+  // the same buffers, so what it has in them is put back afterwards.
+  DrawBuffers& model = draw_buffers();
+  Clip3dBuffers& polygon = clip3d_buffers();
+  static float saved_model[kModelVerts][3];  // 12 KB, kept off the stack
+  float saved_polygon[Clip3dBuffers::kVerts][3];
+  std::memcpy(saved_model, model.cam, sizeof saved_model);
+  std::memcpy(saved_polygon, polygon.cam, sizeof saved_polygon);
+  const zrndr::SoftTarget saved_target = zrndr::soft_target();
+
+  begin_image(c);
+  g_shadow.current = c;
+  for (ShadowPlan::Part& part : c->plan.parts) {
+    zmth::push(&part.to_world);
+    zmth::matrix_stack().is_identity() = part.is_identity;
+    shadow_model_of(*part.model, part.model_flags, part.morph_factor);
+    zmth::pop();
+  }
+  finish_image(c);
+  shadow_upload(c);
+
+  zrndr::soft_target() = saved_target;
+  std::memcpy(model.cam, saved_model, sizeof saved_model);
+  std::memcpy(polygon.cam, saved_polygon, sizeof saved_polygon);
 }
 
 // Mech3.exe 1.2 @ 0x005432d0. Classes 1 and 7..11 cast nothing; 2..4 and
@@ -489,7 +555,20 @@ void shadow_node(zcls::Node* node) {
 
 // Mech3.exe 1.2 @ 0x00543330
 void shadow_model(zcls::Node* node) {
-  if (node->model) shadow_model_of(*node->model);
+  if (!node->model) return;
+  const Model& m = *node->model;
+  const uint32_t flags = header<uint32_t>(m.header, 8);
+  const float morph_factor = header<float>(m.header, 0x24);
+  if (!g_shadow.planning) {
+    shadow_model_of(m, flags, morph_factor);
+    return;
+  }
+  ShadowPlan::Part& part = g_shadow.current->plan.parts.emplace_back();
+  part.model = &m;
+  part.to_world = zmth::matrix_stack().matrix();
+  part.is_identity = zmth::matrix_stack().is_identity() != 0;
+  part.model_flags = flags;
+  part.morph_factor = morph_factor;
 }
 
 }  // namespace zmod
