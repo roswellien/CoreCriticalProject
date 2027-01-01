@@ -1,0 +1,57 @@
+<UserControl x:Class="CoreCriticalModStudio.Sections.MapTerrainPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel>
+            <Label Content="Brush" Target="{Binding ElementName=ModePicker}"
+                   Style="{StaticResource StudioLabel}" />
+            <ComboBox x:Name="ModePicker" SelectionChanged="SettingChanged"
+                      AutomationProperties.Name="Brush" Style="{StaticResource StudioComboBox}" />
+            <TextBlock x:Name="ModeHelp" TextWrapping="Wrap" FontSize="11" Margin="0,2,0,6"
+                       Foreground="{StaticResource BrushMuted}"
+                       AutomationProperties.Name="What the brush does" />
+            <TextBlock x:Name="RadiusText" AutomationProperties.Name="Brush radius in metres" />
+            <Slider x:Name="RadiusSlider" ValueChanged="SliderChanged" SmallChange="5"
+                    LargeChange="25" ToolTip="[ and ] change it too"
+                    AutomationProperties.Name="Brush radius" />
+            <TextBlock x:Name="StrengthText" Margin="0,6,0,0"
+                       AutomationProperties.Name="Brush strength value" />
+            <Slider x:Name="StrengthSlider" ValueChanged="SliderChanged" SmallChange="1"
+                    LargeChange="5" AutomationProperties.Name="Brush strength" />
+            <Label Content="Edge" Target="{Binding ElementName=FalloffPicker}"
+                   Style="{StaticResource StudioLabel}" />
+            <ComboBox x:Name="FalloffPicker" SelectionChanged="SettingChanged"
+                      AutomationProperties.Name="Brush edge"
+                      Style="{StaticResource StudioComboBox}" />
+            <StackPanel x:Name="NoiseFields" Margin="0,6,0,0">
+                <TextBlock x:Name="NoiseSizeText"
+                           AutomationProperties.Name="Size of one bump in metres" />
+                <Slider x:Name="NoiseSizeSlider" ValueChanged="SliderChanged" Minimum="10"
+                        Maximum="200" SmallChange="5" LargeChange="20"
+                        AutomationProperties.Name="Size of one bump" />
+            </StackPanel>
+            <TextBlock x:Name="CountText" TextWrapping="Wrap" Margin="0,12,0,0"
+                       AutomationProperties.Name="Changed ground points" />
+            <TextBlock x:Name="CheckText" TextWrapping="Wrap" Margin="0,6,0,0"
+                       AutomationProperties.Name="Ground check"
+                       AutomationProperties.LiveSetting="Polite" />
+            <ItemsControl x:Name="RefusalList" Margin="0,4,0,0"
+                          AutomationProperties.Name="Ground the game can't have">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="0,0,0,4"
+                                   Style="{StaticResource StudioErrorText}" />
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+            <Button x:Name="RemoveButton" Content="Put these points back" Click="RemoveRefused"
+                    Padding="10,4" Margin="0,4,0,0"
+                    AutomationProperties.Name="Put the refused points back"
+                    Style="{StaticResource StudioButton}" />
+            <Button x:Name="ResetButton" Content="Reset the ground…" Click="ResetClicked"
+                    Padding="10,4" Margin="0,8,0,0"
+                    AutomationProperties.Name="Reset the ground to the original"
+                    Style="{StaticResource StudioButton}" />
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

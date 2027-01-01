@@ -30,7 +30,9 @@ manifest's display-only `provides`. The report reads only `pack.json`, `mod.txt`
 campaign text files and entry tick files. For payloads it checks directory metadata: every
 declared file exists, is a regular file rather than a link, and has its stated
 size; every file on disk is declared. A size difference is `file-hash-mismatch`.
-It never opens payload contents, including model/definition archive tables.
+It never opens payload contents, including model/definition archive tables, with
+one exception: to find a campaign world's build script it may read the list of
+names in `interp.zbd` (at most 1 MiB), never the scripts themselves.
 The launcher verifies SHA-256 at install before moving a pack into place;
 rehashing multi-gigabyte HD packs whenever this screen opens would be too slow.
 Same-size payload corruption therefore remains an install/load-time concern.
@@ -44,11 +46,31 @@ the runtime's entry builder for both fields. Entries appear even without ticks;
 an entry with a campaign-file load error remains listed with `used: false` and
 its problem, using the id and displayed name supplied by that builder.
 
-In `adds.missions`, `name` remains `<world>/<number>` from a campaign's mission
-row. It identifies the mission itself, independently of the campaign entry id;
-the campaign entry prefix is not part of this name. Several entries can use the
-same mission, so matching mission items are deduplicated within a source. The
-report does not add a separate campaign-to-mission association field.
+In `adds.missions`, `name` is `<world>/<number>`. It identifies the mission
+itself, independently of the campaign entry id; the campaign entry prefix is not
+part of this name. Several entries can use the same mission, so matching mission
+items are deduplicated within a source. The report does not add a separate
+campaign-to-mission association field.
+
+A campaign counts only when a start would keep it: every mission needs a world
+the game has or a valid `world=` row adds, that world's build script and the
+mission's own file. If one mission lacks something, the whole campaign has
+`used: false`, and `mod-campaign-invalid` names the first such mission. When a
+source has no complete campaign, the report also lists the missions in its own
+`world=` worlds: `zbd/<world>/readerm<number>.zbd`, 1 to 99 with no leading zero,
+for a world whose `<world>.gs` is a loose file in the mod. A script only in
+`interp.zbd` is enough for a campaign, but not for this list.
+
+A start reads one `interp.zbd` only, so the report looks in the first one that
+campaign's start would mount: its own mod's, then those of the campaigns it was
+copied from (`base=`), the mods these need (`needs=`), the mods ticked for that
+campaign in their order, the 1.2 patch and the game. A mod ticked only for Instant
+Action or another campaign does not affect it.
+
+A mission name the launcher could not show safely, or longer than 80 characters,
+is left out and never shortened. One `mod-mission-name-omitted` warning gives the
+number left out; what the game loads does not change. The full rules are under
+"Missions" in contract 3.
 
 Each pack's directory walk inspects at most 65,536 entries, counting directories
 as well as files (including `pack.json`). A larger tree is reported as unreadable
@@ -399,6 +421,50 @@ an id left out, nothing without mods) and `mod_world_plays_in_instant_action_hea
 (a mod world of c1's files linked, `source c1.gs`, Instant Action on world
 9: its readers read from `zbd\mymap\`, the player's mech in play).
 
+### A map world's stock base (#1345)
+
+A map can inherit stock resources with a separate row in mod.txt:
+
+```ini
+world=iron-ridge
+world_base=iron-ridge c1
+```
+
+Both names ignore case. The map must have a `world=` row in the same mod; its base must
+be `c1`, `c2`, `c3`, `c4`, `c4b` or `t1`. Rows can appear in either order. The first
+`world_base=` row for a world counts, even if it is invalid. Invalid rows are left out
+with a mount log line and a check finding; the world itself stays available. A base
+cannot be another map. The game's nine stock worlds retain their existing behavior.
+
+Textures are searched in every mounted root's `zbd/<map>` folder, then every root's
+`zbd/<base>` folder, then every root's common `zbd` folder, in root order within each
+group. A map's own textures win over base and common textures. The base's logical
+texture-bank path also reaches selected HD banks; maps need no texture archives in
+their packs. The map builder writes this row automatically.
+
+The renderer uses the base world with the map's mission number for sun, sky, fog
+colour, rain, interior policy and height region. If that stock mission number has no
+profile, the existing missing-profile warning applies. Instant Action has no campaign
+lighting profile, just as on the base world. This changes presentation identity only:
+the map's geometry, readers, objectives and gameplay mission remain its own.
+
+Colour, normal maps and catalog heights follow their textures on moved ground. Heights
+authenticated for an exact stock model do not apply to a map's unproven model; it uses
+catalog heights or none. Edited terrain keeps its own shape rather than stretching a
+stock model to fit.
+
+The map's world and mission sound sets load first, followed by the base's matching
+sets. Cleanup releases the base's mission voice set alongside the map's; world sets
+retain the existing stock lifetime. Pool sizing reads `support\<base>size.gw` first,
+then the map's optional `support\<map>size.gw`. A debug launch uses the base's map
+picture. The base declaration does not redirect animation loading: the map script
+must explicitly select the base archive when needed. INFO and `--check-mod` recognise
+that archive and inherited textures, and the content report names the resource base.
+
+Keep `world_base=` separate from `world=`. Older runtimes skip the unknown row and
+still load the map with their previous resource behavior. Removing the row restores
+that behavior on current runtimes too.
+
 ### A world the game does not have, found at IMPORT (Z2, 2026-11-11)
 
 2026-11-11: making things is zStudio's ([Vorta/zStudio](https://github.com/Vorta/zStudio)), which
@@ -520,6 +586,268 @@ outside `interp.zbd`. A world made by zStudio and exported by us carries zStudio
 as zStudio's own export is; a mod world without its own `anim.zbd` (which the game plays, taking the
 scenery's) is refused too ("needs each campaign's original world and animation package"). Whether
 Initialize accepts the unpacked folder in fact needs a run of zStudio on the reference PC.
+
+### Map packs
+
+**A map's lighting (#1019):** a project with no `lighting`, or with `"lighting": null`,
+keeps the base world's lighting. A `lighting` object selects the map's own profile, even
+when it contains only the default values. Saving and loading a project preserves this
+difference. The builder writes `mod/zbd/<id>/mission-lighting.bin` in MW34ENV1 form.
+One profile belongs to that world folder and covers all its missions and Instant Action.
+Stock worlds (indices 0 through 8) never read it. A missing file inherits the base; a
+malformed file logs the problem and inherits the base without retaining a preceding map's light.
+
+With Enhanced lighting, the map supplies sun direction, colour and strength, ambient colour
+and strength, night world gain, sky tint/brightness/glow/grade, horizon and haze colour.
+The stock base's sealed-interior policy and mission-keyed environment-pack overrides do
+not replace the map profile. `is_interior` suppresses its sun and sky. Arena time of day
+takes precedence; Daytime Lighting replaces an outdoor map's lighting and brightens an
+interior's fill. Daytime Lighting keeps the map's own rain. Rain intensity works with
+Enhanced lighting and the player's **World Rain** switched on; interiors stay dry.
+An authored zero rain intensity also suppresses inherited stock rain. Terrain materials
+continue to use the base world's identity and HD packs.
+
+Original lighting, including older runtimes, reads the generated `world.zrd` instead:
+the builder writes sun orientation, fog colour from `haze_color`, and fog ranges from
+`fog_distance` in every `m<n>` and `ia<n>` block. The fog interval begins at half that
+distance and ends at the distance capped to `camera1`'s own far clip. The existing
+draw-distance option still scales the interval, with the render path capping it to the
+active far plane. Other original sun, sky and weather properties stay the base's own.
+
+Stored `azimuth` is the game's number in degrees: **0 = +X, 90 = +Z**, increasing from
++X toward +Z, then -X and -Z. It is not a compass bearing. `solve_time_of_day` and
+`get_environment_preset` accept an optional final `base_world` argument, defaulting to
+`"c1"`. The solver's dawn (06:00), noon (12:00) and sunset (18:00) mean east, south and
+west on that base's compass. For `c1`, `c2` and `t1`, the game azimuth is compass + 90;
+for `c3`, `c4` and `c4b`, it is compass + 270, modulo 360. This conversion applies only
+when generating a preset or solving a time. Typed and saved azimuths are never converted.
+The hour and preset name are labels; editing either alone does not recompute saved values.
+
+These fields remain saved authoring data with no map-profile consumer in the renderer:
+`wet_reflection`, `has_lightning`, `valley_fog_altitude`, `valley_fog_density`,
+`dust_intensity`, `smog_intensity`, `heat_shimmer`, `volcanic_ash`, `lava_glow`,
+`shadows`, `shadow_range`, `shadow_bias`, `shadow_darkness`, `env_lights` and `haze_scale`.
+They still must satisfy the format's bounds. The builder refuses non-finite or
+out-of-range numbers, malformed vectors, invalid flags and invalid horizon intervals
+instead of clamping them. The support table groups unused editor controls under weather;
+its notes identify the conditions for the fields that reach the game.
+
+The mod tools can export a map project as a standalone schema 3 `.mw3pack` that adds its own world
+without replacing any original operation:
+
+```text
+pack.json                    schema 3 manifest (gameplay.root "mod", provides maps + missions)
+mod/mod.txt                  name, version, author, for=mw3 1.2, kind=assets, world=<id>,
+                             world_base=<id> <base>,
+                             ia_world=<id> <title> (only on bases with Instant Action)
+mod/<id>.gs                  generated world script pointing at <id>\gamez.zbd and <base>\anim.zbd
+mod/zbd/<id>/gamez.zbd       edited scenery (objects and terrain heights)
+mod/zbd/<id>/anim/<key>.json copied objects' individual animation definitions
+mod/zbd/<id>/reader.zbd      base world records
+mod/zbd/<id>/readerm<n>.zbd  base first mission (c1-c4: 1; c4b: 4)
+mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c4b)
+```
+
+**Current limits:**
+
+- Five base worlds are supported: `c1`, `c2`, `c3`, `c4` and `c4b` (`t1` and `"flat"` are refused).
+- Objects are added as deep copies of surface templates from the selected base. Models are shared;
+  child and parent links are remapped, the root keeps its template's world-link kind and zone,
+  and partition bounds grow to include the copy. The allocator's free chain skips the added nodes.
+  All base objects stay in place, including on `c1`. A previously built pack keeps its existing
+  scenery; rebuilding its project now adds copies instead of moving the base's objects.
+- A map may add 200 objects and 4,000 nodes in total, with no separate limit per type. A refusal
+  names the object that exceeds a limit. Supported types are:
+
+  | Base | Types |
+  | --- | --- |
+  | `c1` | `bunker`, `city_building`, `factory`, `repair_station`, `crate`, `barrels`, `turret_srm`, `turret_streak` |
+  | `c2` | `boat`, `cabin`, `crate`, `farm`, `turret_lbx`, `turret_small_laser`, `turret_srm` |
+  | `c3` | `turret_ams`, `turret_laser`, `turret_srm`, `turret_ultra` |
+  | `c4` | `hangar`, `turret_ams`, `turret_lrm`, `turret_ppc`, `turret_srm`, `turret_ultra` |
+  | `c4b` | `crate`, `turret_ultra` |
+
+  The communications centre, tripod turrets, wall-mounted PPC turret and c2's underground
+  templates are excluded: copying them alone would leave parts behind or hide them below ground.
+- A `repair_station` is scenery in a mission and in Instant Action. The game repairs at a station only
+  in multiplayer, and hides the base world's own ones when a mission starts. A copy stays visible, with
+  its wreck switched off, because a station has no destruction animation that would do that.
+- Names keep the template's stem and continue above numbers used by nodes, definitions and records
+  in the base (two digits, then three; node names at most 19 characters). Only the object itself is
+  renamed: the game finds its parts, such as `healthy` and `gun`, by their usual names inside it.
+  Each definition that destroys the template when it is hit is copied, with the object's new name
+  and a unique animation name. Existing definitions,
+  animation references, events and saved pointer values stay as extracted. The runtime binds by
+  name. Map-specific definitions and effect nodes are read before the inherited animation folders
+  only for an added world with `world_base=`; stock worlds keep their existing lookup paths.
+- An object is placed at the height it is given. Only the start and nav points move to the ground.
+- A terrain edit splits the ground polygons it bends into triangles, and adds corners where a moved
+  point lies on a neighbour's edge. The engine draws or hides a whole polygon by its last three
+  corners, so a bent one would leave a hole in the ground. An edit that can't be split is refused.
+  Steep edits can still leave a gap up to about 0.3 m wide beside an existing corner or on a sliver.
+- One `spawn` asset with the faction `player` is the start of the mission and of Instant Action: the
+  player's mech and its free camera in `aiv.zrd`. A second one, or another faction, is refused.
+  Without one, the base's start stays.
+- Up to 10 `nav` assets, in project order, replace the base's nav points in both. The name is what
+  the HUD shows: 1 to 32 plain characters, not starting with `MSG_`. The game speaks the first five
+  as Able to Echo whatever their name is, and is silent for the rest. An objective marked on a nav
+  point that is gone loses the mark, not the objective. Without `nav` assets, the base's points stay.
+- The base's opening events are set off around its start (`reg_p1`), so that region moves with the
+  start. The base warns the player outside one region and ends the mission outside another. Both are
+  widened when they leave out the start or a nav point. On `c4b` the region that ends the mission is
+  one to stay out of, and a point in it is refused.
+- The start and nav points go to the ground of the edited map, the surface nearest to their own
+  height. The game lifts a mech onto any surface up to 10 m above it, so a start under a low bridge
+  or roof is written on top of it, where the game would put it. Nav points stay. A place outside
+  the ground is refused. What counts as ground is the game's own rule: active nodes with the
+  altitude flag, faces that look up, and no water.
+- A reader archive with a changed record is packed again from the builder's cache. The others are
+  copies of the install's own files. A record the pack adds (below) gets a manifest entry: the same
+  flags as the archive's own records, the comment "Made by Mod Studio", and a fixed datetime, so a
+  build repeats byte for byte.
+- A map's own drop loadout is written as a new record `player_loadout.zrd` in the mission's own
+  archives, `readerm<n>.zbd` and `readeria1.zbd` (never `reader.zbd`, never a `dfn_*.zrd`): being in
+  the map's own mission archive, it can't reach any other mission, and the original never asks for
+  that name. The record is `["version",[1],"mech",["madcat"],"configuration",[<a loadout body exactly
+  as in dfn_*.zrd>]]`, starting from the mech's primary loadout of the cached `dfn_<mech>.zrd`. The
+  `drop_config` keys that reach the game are `player_mech` (`mech_<name>`, one of the game's own
+  mechs), `weapons` (part to a weapon name or a list of names), `armor_tons`, `heatsinks` and
+  `jump_jets`; a key that is
+  absent keeps the stock value, and `weapons` replaces the primary loadout's weapons as a whole.
+  `lancemates`, `drop_type` and `tonnage` are accepted and ignored (they are listed as project values
+  the map doesn't use): lancemates are made in a campaign only, and the chassis decides the tonnage.
+  An unknown weapon or part is refused, naming it. A weapon the mech's tech can't carry is refused
+  ("it is a Clan weapon." / "an Inner Sphere weapon."), a part with no mount is refused, and there
+  are at most 16 weapons: a part's weapons go to its firepoints in the file's order, starting again
+  at the first when there are more weapons than mounts. Each weapon that needs ammunition gets one
+  ton of it (its rounds per ton), in its own part or the first of left torso, right torso, centre
+  torso, left arm, right arm, left leg, right leg, head with a free slot; with none free it is
+  refused. CASE in a part that has no ammunition left goes. `heatsinks` counts the 10 in the engine
+  too (under 10 is refused); only the difference from the stock body changes: the last ones are
+  removed, or new ones of the body's own kind are added to the first of left torso, right torso, left
+  arm, right arm, left leg, right leg, centre torso, head with enough free slots. `jump_jets` the same
+  way in right leg, left leg, centre torso, left torso, right torso, never negative and never over the
+  mech's limit. `armor_tons` is above 0 in steps of 0.5 and at most what the mech can carry; the record
+  holds one number for both arms, both legs and both side torsos, so the points stay symmetrical and
+  add up to exactly the tons' points. A part or the whole mech with no room left, or a loadout heavier
+  than the mech, is refused. Every refusal is one `drop_config.<key>: ...` sentence naming the part,
+  weapon or number a map maker can change.
+  At run time the record is read only on an added world (index 9 up, never a stock one with the same
+  record mounted), and only for Instant Action or a single mission — never a network game, never a
+  campaign, where the pilot's own mech and store decide (the log says the loadout was left out). The
+  body is read by the same code as a stock loadout, then checked as a pilot's loadout: a fault leaves
+  the pilot's own mech in place and the log names the cause. When it applies, the log says
+  `mw3: map loadout: <mech>, <n> weapons (<world>)`; the slot is never written, so the pilot's choice
+  is back after the mission, and the mech's first skin is used when its chassis isn't the slot's. The
+  Studio lists what a map may set through the bridge's `map-loadout-options` command, so it offers
+  nothing the builder refuses.
+- Ours (#1020): authored objectives replace the map mission's `primary`, `secondary`, `final`
+  and `fail` groups in `objectives.zrd`, in its own `m<n>` block. Other missions stay unchanged.
+  Empty primary and secondary lists keep the base goals unless a placed object has
+  `is_objective`; that adds a primary destruction goal with its `objective_desc`, after listed
+  goals, unless a listed goal already targets that object. `completed` is ignored. New projects
+  start with empty objective lists and an empty `drop_config`.
+- Ours (#1020): `objectives.briefing_text` is written as a new record `map_briefing.zrd` in the
+  map's own `reader.zbd` (never a mission archive's), listed in that archive's manifest like any
+  added record. The record holds one section, `map_briefing`, in briefing.zrd's own form: the base
+  world's briefing section (the mission's `brief_<base><n>`, else Instant Action's `brief_ia<base>1`,
+  else `default`) lends its `IMAGE_PATH`, `MAP` picture, `BACKGROUND_IMAGES`, `BUTTONS` and `CURSOR` copied whole,
+  and its `FONTS` plus one of our own; the text's lines become `BACKGROUND_TEXT` entries. There is
+  no `SOUND`, so the screen plays no voice and shows no map steps. The text is plain ASCII
+  (characters 0x20 to 0x7E), wrapped at a space to 80 characters per line and at most 20 lines after that (a longer word is refused) — the menus' screen
+  is 640x480, about 8 pixels per character at a 16-pixel font, and 18 pixels per line above the
+  buttons — with no `%` (the screen draws a text as a format string) and no line starting with
+  `MSG_` (read as one of the game's message ids). Empty text writes no record. A refusal is one
+  `Briefing text ...` sentence, and `check_objectives` reports the same one.
+  At run time the section is used only on an added world (index 9 up) whose pack has the record:
+  never a stock world, never multiplayer (mpinfo.zrd's section), and never a campaign line that
+  names its own `briefing=` block.
+- An objective's `target` must be `any_enemy`, a supported placed object's `asset_id`, a trigger's
+  `asset_id`, a nav point's `asset_id`, or a trigger type such as `trig_evac` that identifies
+  exactly one trigger. `any_enemy` names every team 2 record in that mission's `aiv.zrd` (including
+  records whose omitted team defaults to 2). No matching enemies is refused at build time.
+  Unknown, ambiguous and unsupported targets are refused with the goal's name.
+  A map whose goals are all secondary is refused, because the game wins a mission only through its
+  primary goals. So is a goal on a trigger that the player's start lies in, which would be met at once.
+- Turret goals use `destroy_entity`; other supported objects watch the `healthy` child becoming
+  inactive with `node_change`. The root stays active after destruction. `node_change` checks
+  the current state, rather than requiring a recorded transition. `destroy_entity` arguments
+  put the description before the positional entity names, as the reader requires.
+  Nav goals use `reach_area`, the nav's auxname, and a 50 m radius. Trigger goals watch their
+  entry valve. Primary evacuation goals go into `final` after the other primary goals; an evac
+  alone is primary. The base failure group stays only if all its conditions watch surviving
+  valves, including those made by player region watches. The engine also checks player death
+  and retains its campaign mobile-field-base failure rule.
+- Each trigger adds a 16-sided convex region, a uniquely named `map_trigger_<n>` valve and a
+  player `vlist` entry in both the mission and Instant Action archives. Its radius is 5–500 m;
+  the region's winding keeps its centre inside every edge. Entering sets and holds the valve at
+  1, so it fires once. Existing player watches and start/nav edits stay in place.
+  `evac_complete` supplies the valve watched by a goal. `sound_alarm` and `radio_callout` play
+  `trigger_audio` once: `betty_alarm` → `mech_warning`, `radio_clan_incoming` →
+  `Enemy_Male1_Engage1`, `hq_roger` → `affirmative`, `dropship_inbound` → `com_mech`.
+  `custom_file` is refused because the project has no field holding an audio file.
+- `trigger_message` writes the runtime's additional valve tag `message (text value)`; it shows
+  literal text once on the objective HUD message line for five seconds. Messages and objective
+  descriptions need one line of plain ASCII text. Stock files have no `message` tag, and the
+  original executable ignores it. See [valve records](ai.md#13-valves-at-run-time).
+- `trig_minefield` or `minefield_detonate` adds grounded mines on 15 m rings, capped at 120 per
+  field; large fields are thinned evenly. Existing mines, the weapon and the shared detonation
+  radius stay. An absent mine file gets `weapon (LANDMINE)` and `radius (20.0)`. The mine reader
+  requires a weapon and float coordinates. Mines are armed at load and detonate when a mech
+  approaches; the action does not cause immediate detonation on entering the trigger. The
+  mission setup reads `m<n>` for mines even in Instant Action, where the first map reads `m1`.
+- Instant Action keeps its own wave goals; authored goals apply to the map mission only.
+  Triggers and mines apply to both. Placed enemy mechs remain unsupported; `spawn_ambush` is
+  refused, and the support table keeps it marked as saved.
+  `audio_track` does not override the world's CD track. The game-free `check_objectives(project)`
+  supplies the same goal, trigger and briefing refusals to export and `map-check-project`.
+- Packs never copy stock texture archives. The `world_base=` row gives the map its base world's
+  textures, sounds and lighting, and the HD packs for that world
+  ([a map world's stock base](#a-map-worlds-stock-base-1345)). A runtime from before that row shows
+  a red and green checker pattern instead.
+- The radar and the compass use the mission map of the base's same mission, which also decides where
+  north is: +Z in maps of c1 and c2, -Z in maps of c3, c4 and c4b.
+
+**Building from Python:** prepare the base caches once (or after install changes), then build the
+archive into a folder outside the game install:
+
+Preparation also extracts `<base>_anim` with `unzbd anim`. Templates, definitions and any required
+animation scripts are read from the owner's extracted caches at build time. No game data belongs
+in the source repository. Existing caches need preparation again to add the animation generation.
+
+```python
+from pathlib import Path
+from editor.core import map_cache, map_pack
+
+map_cache.prepare_map_caches("c1", game_root=install, mech3ax_dir=tools, cache_dir=cache)
+map_pack.build_mw3pack(
+    project,
+    Path("my-map.mw3pack"),
+    game_root=install,
+    mech3ax_dir=tools,
+    cache_dir=cache,
+)
+```
+
+**Starting a map pack:** install the `.mw3pack` into your pack library, tick it for `ia`, and run:
+
+```text
+mw3 --pack-library <library> --entry ia --entry-mission <id> <n>
+```
+
+where `<id>` is the pack ID and `<n>` is `1` for `c1`–`c4` or `4` for `c4b`. On bases with Instant
+Action, the map also appears on the Instant Action map list under its title.
+
+**When a briefing shows at all:** every mission start goes through the Load state, which builds
+the briefing screen while the mission loads — a campaign mission (after its briefing movie, when
+it has one), a start from the Instant Action screen, a training or multiplayer lobby start, a
+`--action-chain` case (the chain waits on the briefing and then clicks LAUNCH), and the
+`--entry ia --entry-mission <id> <n>` MODS TEST start. So on an added world the map's
+`briefing_text` is seen on the briefing screen of an Instant Action start (from the screen,
+`--action-chain` or `--entry ia --entry-mission`), of a single-mission start, and of a campaign line
+that does not name its own `briefing=` block. It is never seen on a stock world (indices 0 to 8), in
+multiplayer (the screen takes mpinfo.zrd's `briefing` section there), on a campaign line that names
+its own `briefing=` block, or when the pack has no `map_briefing.zrd` record (empty text).
 
 ## New mechs and weapons (after PM, items 1 and 2, 2026-11-08)
 

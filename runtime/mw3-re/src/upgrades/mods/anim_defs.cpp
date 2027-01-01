@@ -24,6 +24,7 @@
 #include "gamez/zutil/zutl_json.h"
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/mods.h"
+#include "mech3/mission.h"
 
 namespace mech3::anim_defs {
 
@@ -49,6 +50,19 @@ bool ends(const std::string& s, const char* tail) {
 }
 // A def file's name (lower case): a .json that is no script (si-script-*) and no node file (*.flt.json).
 bool is_def_name(const std::string& n) { return ends(n, ".json") && n.rfind("si-script-", 0) != 0 && !ends(n, ".flt.json"); }
+
+// Ours (#1363): stock indices never add a folder, even when a map pack is mounted.
+std::vector<std::string> animation_folders(const std::string& dir, const std::string& up,
+                                          const std::string& stem, int32_t world_index) {
+  std::vector<std::string> folders;
+  if (stem == "anim" && world_index >= 9 && world_index < mission_dir_count() &&
+      mission_base_index(world_index) != world_index) {
+    folders.push_back("zbd/" + std::string(mission_dir(world_index)) + "/anim/");
+  }
+  folders.push_back(dir + stem + "/");
+  folders.push_back(up + stem + "/");
+  return folders;
+}
 
 // A JSON value as text again (the node file's materials list for the materials reader).
 std::string json_text(const zutl_json::Value& v) {
@@ -168,7 +182,8 @@ std::vector<uint8_t> with_defs(const std::vector<uint8_t>& base, const std::vect
   return out;
 }
 
-std::vector<DefFile> mod_def_files(const char* game_path, const std::vector<uint8_t>& base, std::vector<std::string>* notes) {
+std::vector<DefFile> mod_def_files(const char* game_path, const std::vector<uint8_t>& base,
+                                 std::vector<std::string>* notes, int32_t world_index) {
   std::vector<DefFile> out;
   const zutl::Mounts& mt = zutl::mounts();
   if (mt.mods.empty() || !game_path || !game_path[0]) return out;
@@ -194,10 +209,10 @@ std::vector<DefFile> mod_def_files(const char* game_path, const std::vector<uint
     for (const DefSpan& s : spans) base_keys.insert(s.key);
   std::error_code ec;
   for (size_t m = 0; m < mt.mods.size(); ++m) {
-    for (const std::string& folder : {dir + stem + "/", up + stem + "/"}) {
+    for (const std::string& folder : animation_folders(dir, up, stem, world_index)) {
       const fs::path at = fs::path(mt.mods[m]) / folder;
       if (!fs::is_directory(at, ec)) continue;
-      if (folder == dir + stem + "/" && fs::exists(at / "metadata.json", ec)) continue;  // the world's whole JSON
+      if (folder != up + stem + "/" && fs::exists(at / "metadata.json", ec)) continue;
       std::vector<fs::path> files;
       for (const auto& e : fs::directory_iterator(at, ec)) {
         const std::string n = lower(e.path().filename().string());
@@ -426,7 +441,8 @@ zcls::Node* load_node_file(const std::string& path, std::string* why) {
   return root;
 }
 
-void load_mod_node_files(const char* game_path, std::vector<std::string>* notes) {
+void load_mod_node_files(const char* game_path, std::vector<std::string>* notes,
+                         int32_t world_index) {
   const zutl::Mounts& mt = zutl::mounts();
   if (mt.mods.empty() || !game_path) return;
   std::string dir = zutl::host(game_path);
@@ -440,7 +456,7 @@ void load_mod_node_files(const char* game_path, std::vector<std::string>* notes)
   std::set<std::string> done;
   std::error_code ec;
   for (size_t m = 0; m < mt.mods.size(); ++m)
-    for (const std::string& folder : {dir + stem + "/", up + stem + "/"}) {
+    for (const std::string& folder : animation_folders(dir, up, stem, world_index)) {
       const fs::path at = fs::path(mt.mods[m]) / folder;
       if (!fs::is_directory(at, ec)) continue;
       std::vector<fs::path> files;

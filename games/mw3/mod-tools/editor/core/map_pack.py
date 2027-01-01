@@ -20,7 +20,10 @@ from typing import Dict, Any, List, Optional, Tuple
 
 from .formats import pack_gamez_zbd, pack_reader_zbd
 from .exporter import compute_sha256, build_bank_file
-from .environment import EnvironmentConfig, encode_mw34env1, get_environment_preset
+from .environment import (
+    EnvironmentConfig, encode_mw34env1, get_environment_preset, validate_environment,
+)
+from .map_scenery import SceneryError, apply_terrain_edits
 from ..config import cache_directory, game_directory
 
 ROOT = Path(__file__).resolve().parents[5]
@@ -91,38 +94,11 @@ class MapPackProject:
     description: str = "Custom standalone map pack for MechWarrior 3"
     base_operation: str = "c1"  # Base operation environment template
     terrain: TerrainConfig = field(default_factory=TerrainConfig)
-    lighting: LightingConfig = field(default_factory=LightingConfig)
+    lighting: Optional[LightingConfig] = field(default_factory=LightingConfig)
     assets: List[MapAsset] = field(default_factory=list)
-    objectives: Dict[str, Any] = field(default_factory=lambda: {
-        "primary": [
-            {"id": "obj_pri_1", "desc": "Neutralize Clan Smoke Jaguar defenders", "target": "any_enemy", "completed": False},
-            {"id": "obj_pri_2", "desc": "Proceed to designated Extraction Zone", "target": "trig_evac", "completed": False}
-        ],
-        "secondary": [
-            {"id": "obj_sec_1", "desc": "Destroy auxiliary fuel storage silos", "target": "fuel_tank", "completed": False}
-        ],
-        "briefing_text": "Satellite recon has confirmed hostile Clan Smoke Jaguar activity in this sector. Neutralize all perimeter defenses and eliminate the patrol lance before proceeding to extraction.",
-        "audio_track": "action_theme_1",
-    })
-    drop_config: Dict[str, Any] = field(default_factory=lambda: {
-        "player_mech": "mech_madcat",
-        "drop_type": "orbital_drop_pod",
-        "tonnage": 75.0,
-        "armor_tons": 14.0,
-        "heatsinks": 16,
-        "jump_jets": 0,
-        "weapons": {
-            "left_arm": "ER PPC",
-            "right_arm": "ER PPC",
-            "left_torso": "Clan LRM-20",
-            "right_torso": "Clan LRM-20",
-            "center_torso": "Medium Pulse Laser"
-        },
-        "lancemates": [
-            {"name": "Lt. Alan Mattila", "mech": "mech_bushwacker", "orders": "escort"},
-            {"name": "Sgt. Epona Rhi", "mech": "mech_shadowcat", "orders": "free_fire"}
-        ]
-    })
+    # Ours (#1020): an untouched map inherits its base mission's goals.
+    objectives: Dict[str, Any] = field(default_factory=lambda: {"primary": [], "secondary": []})
+    drop_config: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -142,7 +118,7 @@ class MapPackProject:
                 "roughness": self.terrain.roughness,
                 "height_modifications": self.terrain.height_modifications,
             },
-            "lighting": self.lighting.to_dict(),
+            "lighting": self.lighting.to_dict() if self.lighting is not None else None,
             "objectives": self.objectives,
             "drop_config": self.drop_config,
             "assets": [
@@ -176,7 +152,9 @@ class MapPackProject:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "MapPackProject":
         tc = data.get("terrain", {})
-        lc = data.get("lighting", {})
+        lc = data.get("lighting")  # Ours (#1019): absent and null inherit the base.
+        if lc is not None and not isinstance(lc, dict):
+            raise ValueError("lighting must be an object or null")
         assets = [
             MapAsset(
                 asset_id=a.get("asset_id", ""),
@@ -203,6 +181,8 @@ class MapPackProject:
             )
             for a in data.get("assets", [])
         ]
+        raw_drop_config = data.get("drop_config")
+        drop_config = {} if raw_drop_config is None else raw_drop_config
         return cls(
             pack_id=data.get("pack_id", "custom_pack"),
             pack_title=data.get("pack_title", "Custom Map"),
@@ -219,37 +199,9 @@ class MapPackProject:
                 roughness=float(tc.get("roughness", 0.5)),
                 height_modifications=tc.get("height_modifications", {}),
             ),
-            lighting=EnvironmentConfig.from_dict(lc) if isinstance(lc, dict) else EnvironmentConfig(),
-            objectives=data.get("objectives", {
-                "primary": [
-                    {"id": "obj_pri_1", "desc": "Neutralize Clan Smoke Jaguar defenders", "target": "any_enemy", "completed": False},
-                    {"id": "obj_pri_2", "desc": "Proceed to designated Extraction Zone", "target": "trig_evac", "completed": False}
-                ],
-                "secondary": [
-                    {"id": "obj_sec_1", "desc": "Destroy auxiliary fuel storage silos", "target": "fuel_tank", "completed": False}
-                ],
-                "briefing_text": "Satellite recon has confirmed hostile Clan Smoke Jaguar activity in this sector. Neutralize all perimeter defenses and eliminate the patrol lance before proceeding to extraction.",
-                "audio_track": "action_theme_1",
-            }),
-            drop_config=data.get("drop_config", {
-                "player_mech": "mech_madcat",
-                "drop_type": "orbital_drop_pod",
-                "tonnage": 75.0,
-                "armor_tons": 14.0,
-                "heatsinks": 16,
-                "jump_jets": 0,
-                "weapons": {
-                    "left_arm": "ER PPC",
-                    "right_arm": "ER PPC",
-                    "left_torso": "Clan LRM-20",
-                    "right_torso": "Clan LRM-20",
-                    "center_torso": "Medium Pulse Laser"
-                },
-                "lancemates": [
-                    {"name": "Lt. Alan Mattila", "mech": "mech_bushwacker", "orders": "escort"},
-                    {"name": "Sgt. Epona Rhi", "mech": "mech_shadowcat", "orders": "free_fire"}
-                ]
-            }),
+            lighting=EnvironmentConfig.from_dict(lc) if lc is not None else None,
+            objectives=data.get("objectives", {"primary": [], "secondary": []}),
+            drop_config=drop_config,
             assets=assets,
         )
 
@@ -270,86 +222,21 @@ def bake_terrain_heights(temp_gamez: Path, height_modifications: Dict[str, float
     models = json.loads(models_path.read_text(encoding="utf-8"))
     nodes = json.loads(nodes_path.read_text(encoding="utf-8"))
 
-    mod_lookup: Dict[Tuple[float, float], float] = {}
-    for k, v in height_modifications.items():
-        try:
-            parts = k.split(",")
-            kx = round(float(parts[0]), 1)
-            kz = round(float(parts[1]), 1)
-            mod_lookup[(kx, kz)] = float(v)
-        except Exception:
-            continue
-
-    if not mod_lookup:
-        return 0
-
+    # Keep the web editor working if some requests hit a rotated node or a shared model: drop
+    # only the refused ones. The rest stay together, because edits to a model that several
+    # nodes share are only valid as a group.
+    remaining = dict(height_modifications)
     modified_count = 0
-    models_modified = set()
-
-    for node in nodes:
-        flags = node.get("flags", {})
-        if not flags.get("terrain"):
-            continue
-        mi = node.get("model_index")
-        if mi is None or mi < 0 or mi >= len(models):
-            continue
-
-        m = models[mi]
-        verts = m.get("vertices", [])
-        if not verts:
-            continue
-
-        tr = node.get("data", {}).get("Object3d", {}).get("transform")
-        tx, ty, tz = 0.0, 0.0, 0.0
-        if isinstance(tr, dict) and "RotateTranslateScale" in tr:
-            trans = tr["RotateTranslateScale"].get("translate", {})
-            tx = float(trans.get("x", 0.0))
-            ty = float(trans.get("y", 0.0))
-            tz = float(trans.get("z", 0.0))
-
-        node_modified = False
-        min_y = float("inf")
-        max_y = float("-inf")
-
-        for v in verts:
-            gx = round(v["x"] + tx, 1)
-            gz = round(v["z"] + tz, 1)
-
-            new_gy = mod_lookup.get((gx, gz))
-            if new_gy is None:
-                # Tolerance check for small precision differences
-                for dx in (-0.1, 0.1):
-                    for dz in (-0.1, 0.1):
-                        alt_k = (round(gx + dx, 1), round(gz + dz, 1))
-                        if alt_k in mod_lookup:
-                            new_gy = mod_lookup[alt_k]
-                            break
-                    if new_gy is not None:
-                        break
-
-            if new_gy is not None:
-                new_vy = new_gy - ty
-                if abs(v["y"] - new_vy) > 1e-4:
-                    v["y"] = new_vy
-                    modified_count += 1
-                    node_modified = True
-                    models_modified.add(mi)
-
-            if v["y"] < min_y:
-                min_y = v["y"]
-            if v["y"] > max_y:
-                max_y = v["y"]
-
-        if node_modified:
-            for bbox_key in ("node_bbox", "model_bbox", "active_bbox"):
-                bbox = node.get(bbox_key)
-                if isinstance(bbox, dict):
-                    if "min" in bbox and isinstance(bbox["min"], dict):
-                        if min_y + ty < bbox["min"].get("y", 0.0):
-                            bbox["min"]["y"] = min_y + ty
-                    if "max" in bbox and isinstance(bbox["max"], dict):
-                        if max_y + ty > bbox["max"].get("y", 0.0):
-                            bbox["max"]["y"] = max_y + ty
+    while remaining:
+        try:
+            modified_count = apply_terrain_edits(nodes, models, remaining).changed_vertices
+            break
+        except SceneryError as error:
+            if not error.request_keys:
+                break
+            # Drop one at a time, latest first: without it the earlier ones may be valid.
+            refused = [key for key in remaining if key in error.request_keys]
+            del remaining[refused[-1]]
 
     if modified_count > 0:
         models_path.write_text(json.dumps(models), encoding="utf-8")
@@ -577,6 +464,8 @@ class MapPackBuilder:
 
     def build(self, project: MapPackProject) -> Path:
         """Compile project assets and data into an isolated map pack folder."""
+        # Ours (#1019): the prototype's summary also accepts inherited lighting.
+        lighting = project.lighting or EnvironmentConfig(preset_name="base")
         if project.base_operation == "flat":
             project.base_operation = "t1"
         pack_folder = pack_directory(self.packs_root, project.pack_id)
@@ -585,13 +474,14 @@ class MapPackBuilder:
         # These values enter a CMD launcher. Require real finite numbers before
         # creating any files; labels and arbitrary strings never become shell text.
         for value in (
-            project.lighting.azimuth,
-            project.lighting.elevation,
-            project.lighting.strength,
-            project.lighting.ambient,
+            lighting.azimuth,
+            lighting.elevation,
+            lighting.strength,
+            lighting.ambient,
         ):
             if type(value) not in (int, float) or not math.isfinite(value):
                 raise ValueError("Launcher lighting values must be finite numbers.")
+        validate_environment(lighting)
         pack_folder.mkdir(parents=True, exist_ok=True)
         zbd_folder = pack_folder / f"zbd/{project.base_operation}"
         zbd_folder.mkdir(parents=True, exist_ok=True)
@@ -757,8 +647,7 @@ class MapPackBuilder:
                         a
                         for a in project.assets
                         if a.asset_type == "nav"
-                        and "able" in a.name.lower()
-                        or "alpha" in a.name.lower()
+                        and ("able" in a.name.lower() or "alpha" in a.name.lower())
                     ),
                     None,
                 )
@@ -767,8 +656,7 @@ class MapPackBuilder:
                         a
                         for a in project.assets
                         if a.asset_type == "nav"
-                        and "baker" in a.name.lower()
-                        or "beta" in a.name.lower()
+                        and ("baker" in a.name.lower() or "beta" in a.name.lower())
                     ),
                     None,
                 )
@@ -871,17 +759,17 @@ class MapPackBuilder:
                 "sculpted_vertices_count": len(project.terrain.height_modifications),
             },
             "lighting_summary": {
-                "preset": project.lighting.preset_name,
-                "time_of_day": project.lighting.time_of_day,
-                "sun_azimuth": project.lighting.azimuth,
-                "sun_elevation": project.lighting.elevation,
+                "preset": lighting.preset_name,
+                "time_of_day": lighting.time_of_day,
+                "sun_azimuth": lighting.azimuth,
+                "sun_elevation": lighting.elevation,
                 "weather": {
-                    "rain": project.lighting.rain_intensity,
-                    "wetness": project.lighting.wet_reflection,
-                    "lightning": project.lighting.has_lightning,
-                    "dust": project.lighting.dust_intensity,
-                    "smog": project.lighting.smog_intensity,
-                    "is_interior": project.lighting.is_interior,
+                    "rain": lighting.rain_intensity,
+                    "wetness": lighting.wet_reflection,
+                    "lightning": lighting.has_lightning,
+                    "dust": lighting.dust_intensity,
+                    "smog": lighting.smog_intensity,
+                    "is_interior": lighting.is_interior,
                 },
             },
             "objectives_summary": {
@@ -913,21 +801,26 @@ class MapPackBuilder:
 
         # 5. Compile MW34ENV1 Native Binary Lighting & Weather Catalog
         env_file = pack_folder / "environment.json"
-        env_file.write_text(json.dumps(project.lighting.to_dict(), indent=2), encoding="utf-8")
+        environment_data = project.lighting.to_dict() if project.lighting is not None else None
+        env_file.write_text(json.dumps(environment_data, indent=2), encoding="utf-8")
 
         mission_lighting_bin = pack_folder / "mission-lighting.bin"
         mission_ident = f"{project.base_operation}m1"
-        try:
+        if project.lighting is None:
+            # An incremental prototype export must not keep an older authored profile.
+            mission_lighting_bin.unlink(missing_ok=True)
+        else:
             raw_env_bytes = encode_mw34env1(mission_ident, project.lighting)
             mission_lighting_bin.write_bytes(raw_env_bytes)
             modified_records.append({
                 "target": "mission-lighting.bin",
                 "size_bytes": len(raw_env_bytes),
                 "sha256": compute_sha256(mission_lighting_bin),
-                "summary": f"MW34ENV1 binary catalog ({project.lighting.preset_name}, ToD {project.lighting.time_of_day:.1f}h)",
+                "summary": (
+                    f"MW34ENV1 binary catalog ({lighting.preset_name}, "
+                    f"ToD {lighting.time_of_day:.1f}h)"
+                ),
             })
-        except Exception as e:
-            print(f"Warning: could not encode MW34ENV1 catalog: {e}")
 
         # 6. Generate Tactical Briefing Text Dossier
         briefing_file = pack_folder / "briefing.txt"
@@ -1000,7 +893,7 @@ echo ======================================================================
 echo   MECHWARRIOR 3 - CUSTOM MISSION LAUNCH
 echo   Map Title: {project.pack_title} [{project.pack_id}]
 echo   Operation: {project.base_operation.upper()} - Biome: {project.terrain.biome}
-echo   Atmosphere: {project.lighting.preset_name.upper()} - Time: {project.lighting.time_of_day:.1f}h
+echo   Atmosphere: {lighting.preset_name.upper()} - Time: {lighting.time_of_day:.1f}h
 echo ======================================================================
 echo.
 if exist "%MAP_DIR%briefing.txt" type "%MAP_DIR%briefing.txt"
@@ -1032,3 +925,29 @@ if errorlevel 1 (
         run_cmd.write_text(cmd_content, encoding="utf-8")
 
         return pack_folder
+
+
+def build_mw3pack(
+    project: MapPackProject,
+    out_path: Path,
+    *,
+    game_root: Path,
+    mech3ax_dir: Path,
+    cache_dir: Path,
+    replace: bool = False,
+) -> Path:
+    """Build a schema-3 map pack that adds its own world.
+
+    Thin entry point into map_world.build_mw3pack; reads no settings and takes
+    every directory explicitly.
+    """
+    from . import map_world
+
+    return map_world.build_mw3pack(
+        project,
+        out_path,
+        game_root=game_root,
+        mech3ax_dir=mech3ax_dir,
+        cache_dir=cache_dir,
+        replace=replace,
+    )
