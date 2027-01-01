@@ -690,12 +690,17 @@ public sealed class MapViewport : ContentControl, IDisposable
             var triangles = group.SelectMany(part => Enumerable.Range(
                     part.FirstTriangle * 3, part.TriangleCount * 3)
                 .Select(corner => original.Mesh.Triangles[corner])).ToArray();
+            var colour = group.Key ? UncertainPartColour : CertainPartColour;
             originalParts.Children.Add(new MeshGeometryModel3D
             {
                 Geometry = ToGeometry(new MapMesh(vertices, triangles)),
                 Material = new PhongMaterial
                 {
-                    DiffuseColor = group.Key ? UncertainPartColour : CertainPartColour,
+                    DiffuseColor = colour,
+                    // As for the placed objects: a wall that faces away from the sun would
+                    // otherwise be pure black.
+                    EmissiveColor = new Color4(
+                        colour.Red / 4, colour.Green / 4, colour.Blue / 4, 1),
                     SpecularColor = new Color4(0, 0, 0, 1)
                 },
                 CullMode = SharpDX.Direct3D11.CullMode.None
