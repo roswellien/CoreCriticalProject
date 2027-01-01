@@ -16,7 +16,7 @@ Read from Windows and the graphics drivers on January 1, 2027.
 | Drive type | NVMe SSD | NVMe SSD |
 | Windows | 11 Pro, 10.0.26300 | 11 Pro, 10.0.26300 |
 | Power plan | High performance | High performance |
-| Screen | 3440×1440, 144 Hz | 2560×1080, 59 Hz |
+| Screen | 3440×1440, 144 Hz | 2560×1080, 75 Hz |
 
 The two screens have different sizes, so the same mission draws fewer pixels on the
 NVIDIA PC. **Don't compare one PC's frame rate with the other's.** Compare an old and a
