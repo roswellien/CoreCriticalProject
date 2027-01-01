@@ -9,8 +9,8 @@ namespace CoreCriticalModStudio.Viewer;
 public sealed record MapCameraPose(Point3D Position, Vector3D Look, Vector3D Up, double Width);
 
 /// <summary>
-/// Camera and overlay positions for a map, without a graphics device. Y is up, north is -Z and
-/// east is +X, as in the game.
+/// Camera and overlay positions for a map, without a graphics device. Y is up. North
+/// is +Z with east at -X, or -Z with east at +X, as <see cref="MapRecon.IsNorthPositiveZ"/> tells.
 /// </summary>
 public static class MapCamera
 {
@@ -22,8 +22,9 @@ public static class MapCamera
 
     /// <summary>A view that shows the whole area in a window of this width-to-height ratio.</summary>
     public static MapCameraPose Fit(MapViewMode mode, MapArea area, double groundHeight,
-        double aspect)
+        double aspect, bool isNorthPositiveZ)
     {
+        double north = isNorthPositiveZ ? 1 : -1;
         double width = area.MaxX - area.MinX, depth = area.MaxZ - area.MinZ;
         double usableAspect = aspect > 0 && double.IsFinite(aspect) ? aspect : 1;
         var centre = new Point3D(
@@ -31,12 +32,12 @@ public static class MapCamera
         if (mode == MapViewMode.Top)
         {
             return new MapCameraPose(new Point3D(centre.X, groundHeight + TopHeight, centre.Z),
-                new Vector3D(0, -TopHeight, 0), new Vector3D(0, 0, -1),
+                new Vector3D(0, -TopHeight, 0), new Vector3D(0, 0, north),
                 Math.Max(width, depth * usableAspect) * Margin);
         }
         // From the south: north stays at the top of the picture, as in the top view.
         var direction = mode == MapViewMode.Isometric
-            ? new Vector3D(-1, -0.816, -1) : new Vector3D(0, -0.8, -1);
+            ? new Vector3D(north, -0.816, north) : new Vector3D(0, -0.8, north);
         direction.Normalize();
         double radius = Math.Sqrt(width * width + depth * depth) / 2 * Margin;
         double halfVertical = FieldOfView / 2 * Math.PI / 180;
@@ -132,15 +133,15 @@ public static class MapCamera
     public static Point3D[] ReconCorners(MapRecon recon, int pixelWidth, int pixelHeight,
         double height)
     {
-        // With a negative scale both sides swap, which turns the picture by 180 degrees.
-        double halfWidth = pixelWidth * recon.MetresPerPixel / 2;
-        double halfDepth = pixelHeight * recon.MetresPerPixel / 2;
+        double left = recon.OffsetX, top = recon.OffsetZ;
+        double right = left - pixelWidth * recon.MetresPerPixel;
+        double bottom = top - pixelHeight * recon.MetresPerPixel;
         return
         [
-            new(recon.CentreX - halfWidth, height, recon.CentreZ - halfDepth),
-            new(recon.CentreX + halfWidth, height, recon.CentreZ - halfDepth),
-            new(recon.CentreX + halfWidth, height, recon.CentreZ + halfDepth),
-            new(recon.CentreX - halfWidth, height, recon.CentreZ + halfDepth)
+            new(left, height, top),
+            new(right, height, top),
+            new(right, height, bottom),
+            new(left, height, bottom)
         ];
     }
 }
