@@ -38,7 +38,7 @@ enum class TemporalReactiveMode : std::uint32_t {
   alpha = 1,       // source-alpha blending
   light = 2,       // added, brightening or subtracted light
   multiply = 3,    // darkens what is behind it
-  procedural = 4,  // the colour shader draws the shape; only vertex alpha is known here
+  procedural = 4,  // the colour shader draws the shape; this pass uses vertex alpha
 };
 
 // Reactive replay target: coverage of the blended draws, combined with MAX.
@@ -56,7 +56,7 @@ VkImageLayout temporal_fsr_motion_layout_{VK_IMAGE_LAYOUT_UNDEFINED};
 VkImageLayout temporal_fsr_reactive_layout_{VK_IMAGE_LAYOUT_UNDEFINED};
 VkImageLayout temporal_fallback_reason_layout_{VK_IMAGE_LAYOUT_UNDEFINED};
 // Per view role: no usable camera pair this frame, so an upscaler must reset.
-std::array<bool, 2> temporal_reset_required_{};
+std::array<bool, 2> temporal_reset_required_{true, true};
 
 struct TemporalObjectUniform {
   std::array<float, 4> prev_world0{};
@@ -574,7 +574,7 @@ void destroy_temporal_targets() noexcept {
   temporal_fsr_motion_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
   temporal_fsr_reactive_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
   temporal_fallback_reason_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
-  temporal_reset_required_ = {};
+  temporal_reset_required_ = {true, true};
   temporal_depth_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
   temporal_owner_mask_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
   temporal_prev_pos_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1368,7 +1368,10 @@ void transition_temporal_owner_targets(bool first_this_frame) {
           prev_depth_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
               ? VK_ACCESS_SHADER_READ_BIT
               : prev_depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-              ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+              // The reactive pass only tests this depth, but its store op still
+              // counts as a write.
+              ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
               : prev_depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
               ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
               : 0,
@@ -1506,9 +1509,6 @@ void replay_temporal_draws(const Scene &s,
     if (!d.count || !d.scissor.extent.width || !d.scissor.extent.height)
       continue;
     if (model_skipped_this_frame(d))
-      continue;
-    // GPU 2D batches index screen_2d_records, not the vertex buffer replayed here.
-    if (d.screen_2d)
       continue;
     // Ownership describes the surface that owns the depth. A blended draw that
     // writes no depth leaves that surface, and its motion, in place; the

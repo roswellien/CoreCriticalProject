@@ -509,6 +509,7 @@ struct EffectQuad {
   bool static_scenery{};
   std::uint32_t flags{}; // push.mode[0]
   bool textured{};
+  float first_u{}; // rain shapes are told apart by where u starts
 };
 
 mw34::vkscene::Scene effect_scene(int width, int height) {
@@ -534,7 +535,7 @@ mw34::vkscene::Draw &add_effect_quad(mw34::vkscene::Scene &scene,
                               1.f,
                               quad.color,
                               0,
-                              right ? 1.f : 0.f,
+                              quad.first_u + (right ? 1.f : 0.f),
                               bottom ? 1.f : 0.f};
   };
   const platform::TLVertex vertices[6]{corner(false, false), corner(true, false),
@@ -630,6 +631,11 @@ void check_temporal_effect_masks(unsigned scale_percent, bool jitter) {
   const auto half = effect(0x80ffffffu, kSourceAlpha, kInvAlpha);
   auto occluded = half;
   occluded.depth = .03f;
+  const auto rain = [&](float first_u) {
+    auto shape = effect(0x60ffffffu, kOne, kOne, mw34::world_rain::kRainFlag);
+    shape.first_u = first_u;
+    return shape;
+  };
   const std::vector<Cell> cells{
       {"no effect", 0, {}},
       {"50% alpha", 128, {half}},
@@ -643,8 +649,11 @@ void check_temporal_effect_masks(unsigned scale_percent, bool jitter) {
       {"opaque alpha is capped", kCapped, {effect(0xffffffffu, kSourceAlpha, kInvAlpha)}},
       {"occluded effect", 0, {occluded}},
       {"textured alpha", 64, {effect(0x80ffffffu, kSourceAlpha, kInvAlpha, 0, true)}},
-      {"rain streak", 0x60,
-       {effect(0x60ffffffu, kOne, kOne, mw34::world_rain::kRainFlag)}},
+      {"rain streak", 0x60, {rain(0.f)}},
+      {"rain streak cluster", 0x60, {rain(4.f)}},
+      // Covers the ground but shows only small impacts, so it is left unmarked.
+      {"rain ground patch", 0, {rain(6.f)}},
+      {"lightning bolt", 0x60, {rain(8.f)}},
       {"missile exhaust", 0x50,
        {effect(0x50ffffffu, kOne, kOne, mw34::missile_exhaust::kExhaustFlag)}},
   };
@@ -661,8 +670,14 @@ void check_temporal_effect_masks(unsigned scale_percent, bool jitter) {
     }
 
   // The bottom row: a scissored effect, a colour clear over an effect, a blended
-  // draw that owns the depth, and an opaque moving box without an object history.
-  const std::size_t scissor_cell = 18, cleared_cell = 19, blended_owner_cell = 20, box_cell = 21;
+  // draw that owns the depth, an opaque moving box without an object history, and a
+  // projected shadow: a multiplying pass that repeats the ground's depth and writes it.
+  const std::size_t scissor_cell = 18, cleared_cell = 19, blended_owner_cell = 20, box_cell = 21,
+                    shadow_cell = 22;
+  static_assert(kColumns * 3 == 18, "the bottom row starts at cell 18");
+  require(cells.size() <= scissor_cell, "the effect cells reached the bottom row");
+  add_effect_quad(scene, after, {cell_rect(shadow_cell), kPlaneDepth, 0xffc050ffu, kZero,
+                                 kSourceColor, true, false});
   auto scissored = half;
   scissored.rect = cell_rect(scissor_cell);
   add_effect_quad(scene, after, scissored).scissor = {{0, 48}, {8, 16}};
@@ -681,6 +696,9 @@ void check_temporal_effect_masks(unsigned scale_percent, bool jitter) {
   scene.clears.push_back(color_clear);
   scene.order.push_back({true, 1});
 
+  const auto untouched = renderer.temporal_inputs_readback_for_test();
+  require(untouched.reset_required[0] && untouched.reset_required[1],
+          "a renderer without any frame did not ask for a reset");
   mw34::temporal::DrawnFrame frame;
   const auto first = render_effect_frame(renderer, frame, scene, {before});
   const std::size_t pixel_count = std::size_t(first.width) * first.height;
@@ -740,12 +758,19 @@ void check_temporal_effect_masks(unsigned scale_percent, bool jitter) {
 
   // Untrusted surfaces: nothing is claimed in the diagnostic planes, and the
   // upscaler gets the camera's motion at that depth with the strongest marking.
-  for (const std::size_t cell : {blended_owner_cell, box_cell}) {
+  struct Untrusted {
+    std::size_t cell;
+    double world_z;
+  };
+  // The shadow is a known gap: it hides the ground's trusted motion although the
+  // ground is still what is seen.
+  for (const auto [cell, world_z] : {Untrusted{blended_owner_cell, 5.0}, Untrusted{box_cell, 5.0},
+                                     Untrusted{shadow_cell, 20.0}}) {
     const auto pixel = center_of(cell);
     const auto at = index_of(pixel);
     require(planes.validity[at] == 0 && planes.motion[at] == std::array<float, 2>{},
             "a surface without trusted motion was reported as valid");
-    require(effect_motion_matches(planes.fsr_motion[at], oracle(pixel, 5.0)),
+    require(effect_motion_matches(planes.fsr_motion[at], oracle(pixel, world_z)),
             "fallback motion is not the camera motion at the surface's depth");
     require(std::abs(planes.fsr_motion[at][0]) > 1.f && planes.fsr_reactive[at] == kCapped &&
                 planes.fallback_reason[at] == 1,
@@ -1820,7 +1845,8 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
                                        {}, {1, 1, 1, false}, false, {}, false, off_cfg);
     const auto off_cam = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f,
                                                  kWidth, kHeight, {0, 0, kWidth, kHeight});
-    const platform::TLVertex two_quads[12]{
+    // Two opaque quads, and a blended one that the reactive pass would replay.
+    const platform::TLVertex off_vertices[18]{
         {4.f, 8.f, .25f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
         {44.f, 8.f, .25f, 1.f, 0xffffffffu, 0, 1.f, 0.f},
         {44.f, 56.f, .25f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
@@ -1833,6 +1859,12 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
         {48.f, 8.f, .25f, 1.f, 0xffffffffu, 0, 0.f, 0.f},
         {92.f, 56.f, .25f, 1.f, 0xffffffffu, 0, 1.f, 1.f},
         {48.f, 56.f, .25f, 1.f, 0xffffffffu, 0, 0.f, 1.f},
+        {4.f, 58.f, .25f, 1.f, 0x80ffffffu, 0, 0.f, 0.f},
+        {44.f, 58.f, .25f, 1.f, 0x80ffffffu, 0, 1.f, 0.f},
+        {44.f, 63.f, .25f, 1.f, 0x80ffffffu, 0, 1.f, 1.f},
+        {4.f, 58.f, .25f, 1.f, 0x80ffffffu, 0, 0.f, 0.f},
+        {44.f, 63.f, .25f, 1.f, 0x80ffffffu, 0, 1.f, 1.f},
+        {4.f, 63.f, .25f, 1.f, 0x80ffffffu, 0, 0.f, 1.f},
     };
     mw34::vkscene::Scene off_scene{};
     off_scene.width = kWidth;
@@ -1844,8 +1876,8 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     off_clear.rects.push_back({{0, 0}, {kWidth, kHeight}});
     off_scene.clears.push_back(off_clear);
     off_scene.order.push_back({true, 0});
-    off_scene.vertices.resize(sizeof(two_quads));
-    std::memcpy(off_scene.vertices.data(), two_quads, sizeof(two_quads));
+    off_scene.vertices.resize(sizeof(off_vertices));
+    std::memcpy(off_scene.vertices.data(), off_vertices, sizeof(off_vertices));
     mw34::vkscene::Draw off_d0{};
     off_d0.first = 0;
     off_d0.count = 6;
@@ -1860,9 +1892,16 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
     mw34::vkscene::Draw off_d1 = off_d0;
     off_d1.first = 6;
     off_d1.static_scenery = false;
-    off_scene.draws = {off_d0, off_d1};
+    mw34::vkscene::Draw off_blended = off_d1;
+    off_blended.first = 12;
+    off_blended.key.blend = 1;
+    off_blended.key.src = 5; // source alpha over inverse source alpha
+    off_blended.key.dst = 6;
+    off_blended.key.zwrite = 0;
+    off_scene.draws = {off_d0, off_d1, off_blended};
     off_scene.order.push_back({false, 0});
     off_scene.order.push_back({false, 1});
+    off_scene.order.push_back({false, 2});
 
     mw34::temporal::DrawnFrame off_frame;
     // Frame 1: warm up device, targets, initial layout transitions, and pipeline cache.
@@ -1897,9 +1936,11 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
                 actual.last_viewport.height == float(kHeight) &&
                 actual.last_viewport.minDepth == 0.f && actual.last_viewport.maxDepth == 1.f,
             "temporal-off steady-state frame emitted extra or shifted viewport commands");
-    require(actual.set_scissor == 1u && actual.bind_graphics_pipeline == 1u &&
+    // The opaque quads are combined into one draw; the blended one needs its own. Each
+    // submitted draw binds its pipeline and sets its scissor.
+    require(actual.set_scissor == 2u && actual.bind_graphics_pipeline == 2u &&
                 actual.bind_compute_pipeline == 0u && actual.clear_attachments == 1u &&
-                actual.draw == 1u && actual.draw_vertex_sum == 12u,
+                actual.draw == 2u && actual.draw_vertex_sum == 18u,
             "temporal-off steady-state frame altered pipeline/draw/combine command counts");
     require(actual.dispatch == 0u && actual.pipeline_barrier == 2u &&
                 actual.copy_image_to_buffer == 0u && actual.copy_buffer_to_image == 0u &&
@@ -2210,8 +2251,8 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
         //     -> visible foreground effect, marks its footprint as reactive and leaves the
         //     depth and motion of the plane behind it alone.
         rect_quad(6.f, 38.f, 26.f, 58.f, 0.25f, 0x80ffff00u, effect_state);
-        // (c) The other blend modes as the game sets them, along the top edge. They
-        //     check that the renderer's blend factors select the intended coverage.
+        // (c) The other blend modes, along the top edge, without depth writes. They check
+        //     that the renderer's blend factors select the intended coverage.
         platform::DrawState light_state = effect_state;
         light_state.additive = true;
         rect_quad(28.f, 2.f, 36.f, 14.f, 0.25f, 0x20a04010u, light_state);
@@ -2224,6 +2265,11 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
         platform::DrawState shadow_state = effect_state;
         shadow_state.multiply = true;
         rect_quad(52.f, 2.f, 60.f, 14.f, 0.25f, 0x20c050ffu, shadow_state);
+        // (d) The game's only multiplying draws are projected shadows. They repeat the
+        //     ground polygon at its own depth and leave depth writes on.
+        rect_quad(68.f, 20.f, 90.f, 34.f, 0.1f, 0xff40a0c0u, static_fg);
+        shadow_state.depth_write = true;
+        rect_quad(79.f, 20.f, 90.f, 34.f, 0.1f, 0xffc050ffu, shadow_state);
         renderer->restore_producer_view(token);
       }
       renderer->end_scene();
@@ -2273,7 +2319,13 @@ void check_temporal_inputs_gpu(SDL_Window *window, sdlfe::RendererBackend backen
                   effect_byte_matches(reactive_at(40.f, 8.f), 0x70) &&
                   effect_byte_matches(reactive_at(48.f, 8.f), 0x90) &&
                   effect_byte_matches(reactive_at(56.f, 8.f), 255 - 0x50),
-              "a game blend state selected the wrong reactive coverage");
+              "a blend state selected the wrong reactive coverage");
+      const std::size_t lit_ground = sample_at(73.f / float(kWidth), 27.f / float(kHeight));
+      const std::size_t shadowed_ground = sample_at(85.f / float(kWidth), 27.f / float(kHeight));
+      require(rb3.validity[lit_ground] == 255 && rb3.fsr_reactive[lit_ground] == 0 &&
+                  rb3.validity[shadowed_ground] == 0 && rb3.fsr_reactive[shadowed_ground] == 230 &&
+                  rb3.fallback_reason[shadowed_ground] == 1,
+              "a depth-writing projected shadow was not resolved as an untrusted surface");
       // Top-right: untouched static background outside all unknown footprints -> stays valid!
       const std::size_t tr_idx = sample_at(79.f / float(kWidth), 14.f / float(kHeight));
       require(rb3.validity[tr_idx] == 255,
@@ -3145,11 +3197,11 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
   const auto want_case = [&](std::string_view name) {
     return selected_case.empty() || selected_case == "all" || selected_case == name;
   };
-  constexpr std::array<std::string_view, 15> kKnownCases{
+  constexpr std::array<std::string_view, 16> kKnownCases{
       "all",            "off",        "rigid_motion", "camera_object",
       "occlusion",      "reuse",      "source_rev",   "appearance",
       "geometry_swap",  "model_ptr_swap", "reset",    "zoom",
-      "skinned",        "diagnostics", "pom"};
+      "skinned",        "diagnostics", "pom",         "blended_model"};
   require(selected_case.empty() ||
               std::find(kKnownCases.begin(), kKnownCases.end(), selected_case) != kKnownCases.end(),
           "Unknown MW3_TEST_TEMPORAL_P3A_CASE selector");
@@ -3301,6 +3353,75 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
   mat_solid.color = 0xff40a0e0u;
   mat_solid.texture = -1;
   cc::geometry::Fog no_fog{};
+
+  // Case "blended_model": a fading prepared GPU model over static scenery leaves the
+  // scenery's motion valid and marks itself with its opacity, lit or unlit.
+  if (want_case("blended_model")) {
+    local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
+    local_light_test_env("MW34_TEMPORAL_JITTER", "0");
+    const auto cam_before =
+        temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+    const auto cam_after =
+        temporal_camera_fixture(0, {2.f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+    const auto m2w = make_m2w({1.f, 0.f, 15.f}, 0.f);
+    platform::prepared::Batch batch{};
+    batch.color = 0xffffffffu;
+    batch.vertices = {
+        {-3.f, 3.f, 0.f, 0.f, 0.f, -1.f, 0.f, 0.f}, {3.f, 3.f, 0.f, 0.f, 0.f, -1.f, 1.f, 0.f},
+        {3.f, -3.f, 0.f, 0.f, 0.f, -1.f, 1.f, 1.f}, {-3.f, 3.f, 0.f, 0.f, 0.f, -1.f, 0.f, 0.f},
+        {3.f, -3.f, 0.f, 0.f, 0.f, -1.f, 1.f, 1.f}, {-3.f, -3.f, 0.f, 0.f, 0.f, -1.f, 0.f, 1.f},
+    };
+    platform::prepared::Image image{};
+    image.width = image.height = 2;
+    image.pixels.assign(4, 0x07e0u);
+    for (const char *lighting : {"flat", "normal"}) {
+      sdlfe::CoreCriticalAssets assets{};
+      assets.geometry = "partial";
+      assets.lighting = lighting;
+      auto renderer = make_check_renderer(window, backend, {}, assets);
+      renderer->set_viewport(0, 0, kWidth, kHeight);
+      for (const auto &cam : {cam_before, cam_after}) {
+        const auto m2c = compose_m2c(m2w, cam);
+        std::array<float, 12> w2c{};
+        for (unsigned i = 0; i < 12; ++i)
+          w2c[i] = std::bit_cast<float>(cam.inverse[i]);
+        auto context =
+            make_model_context(cam, m2w, m2c, w2c, prepared_node, 303, 3, 1, 0x1003, true);
+        context.opacity = 128.f / 255.f;
+        cc_mw3_re::PreparedBatchDraw model{};
+        model.batch = &batch;
+        model.texture = &image;
+        model.world = {1, 0, 0, m2w[9], 0, 1, 0, m2w[10], 0, 0, 1, m2w[11], 0, 0, 0, 1};
+        model.camera = {1, 0, 0, m2c[9], 0, 1, 0, m2c[10], 0, 0, 1, m2c[11], 0, 0, 0, 1};
+        renderer->begin_drawn_frame(42, 1);
+        renderer->capture_drawn_camera(cam);
+        renderer->begin_gameplay_world();
+        renderer->clear(true, 0, 0, 0);
+        renderer->begin_scene();
+        draw_world_plane(*renderer, cam, 20.0, 0xff306090u, true);
+        auto token = renderer->exchange_producer_view(cam.view);
+        cc_mw3_re::testing::emit_prepared_batch_for_test(*renderer, model, context);
+        renderer->restore_producer_view(token);
+        renderer->end_scene();
+        renderer->end_gameplay_world();
+        renderer->end_drawn_frame(true);
+      }
+      const auto planes = cc_mw3_re::testing::temporal_inputs_readback(*renderer);
+      const unsigned model_x = kWidth / 2 - 4, row = kHeight / 2;
+      const auto on_model = std::size_t(row) * kWidth + model_x;
+      const auto beside_model = std::size_t(row) * kWidth + 4;
+      require(effect_byte_matches(planes.reactive[on_model], 128) &&
+                  planes.reactive[beside_model] == 0,
+              "a fading GPU model did not mark its own pixels with its opacity");
+      const auto expected = ray_plane_oracle(cam_before, cam_after, model_x, row, kWidth, kHeight,
+                                             {}, 20.0);
+      require(planes.validity[on_model] == 255 &&
+                  effect_motion_matches(planes.motion[on_model], expected),
+              "a fading GPU model hid the motion of the scenery behind it");
+    }
+    std::fprintf(stderr, "temporal-inputs: blended GPU model coverage (%s) passed\n",
+                 threaded_checks ? "render-thread" : "inline");
+  }
 
   // Case "off": Temporal OFF -> zero temporal allocation and byte-identical
   // output comparing temporal metadata present vs absent on identical ordinary
