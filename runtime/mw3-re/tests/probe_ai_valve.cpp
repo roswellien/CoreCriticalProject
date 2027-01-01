@@ -201,6 +201,14 @@ void put_reaction(Out& o, const Reaction* r, int depth = 0) {
       o.u(valve_token(s->target)), o.u(fb(s->time)), o.u(uint32_t(s->value));
       break;
     }
+    // Ours (#1020): retain extension state without changing any stock action's bytes.
+    case ValveAction::Message: {
+      const auto* message = static_cast<const MessageAction*>(a);
+      o.s(message->text.c_str());
+      o.u(static_cast<uint32_t>(message->value));
+      o.u(message->shown);
+      break;
+    }
   }
 }
 
