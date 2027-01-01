@@ -91,6 +91,16 @@ internal static class MapProjectChecks
         Require(project.Document.ContainsKey("drop_config")
             && project.Document["drop_config"] is null, "Undo didn't bring back a null.");
 
+        // Numbers made in code have their own types, and all of them are numbers.
+        var placed = project.Add(new JsonObject
+        {
+            ["asset_id"] = "crate_1", ["asset_type"] = "crate", ["x"] = 3, ["y"] = 1.5f,
+            ["z"] = 2.25m, ["health"] = 80L
+        });
+        Require(placed is { X: 3, Y: 1.5, Z: 2.25, Health: 80 },
+            "A whole number made in code isn't read as a number.");
+        project.History.Undo();
+
         // Typing and deleting the same letter leaves nothing to undo.
         project.Title = "AB";
         project.Title = "A";

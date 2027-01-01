@@ -424,7 +424,10 @@ public partial class MapSection : UserControl, IStudioSection
             if (putsObjectsOnGround && editor.Ground is not null)
             {
                 putsObjectsOnGround = false;
+                bool isUntouched = !editor.Project.History.CanUndo;
                 editor.SetOnGround(editor.Project.Objects);
+                // This finishes making the map, so it isn't an edit that the user could undo.
+                if (isUntouched) editor.Project.History.Clear();
             }
         }
         Inspector.RefreshGround();
@@ -624,7 +627,7 @@ public partial class MapSection : UserControl, IStudioSection
         bool isPlainKey = Keyboard.Modifiers == ModifierKeys.None;
         // The filter isn't part of the map, so it keeps the undo of its own text.
         if (!Outliner.FilterBox.IsKeyboardFocusWithin && HandleShortcut(e.Key, Keyboard.Modifiers)
-            || HandleEditKey(e.Key, Keyboard.Modifiers, e.OriginalSource is TextBoxBase)
+            || HandleEditKey(e.Key, Keyboard.Modifiers, HasOwnKeys(e.OriginalSource))
             || isPlainKey && HandleViewKey(
                 e.Key, TakesLetters(e.OriginalSource), MapView.View.IsKeyboardFocusWithin))
             e.Handled = true;
@@ -711,6 +714,10 @@ public partial class MapSection : UserControl, IStudioSection
     }
 
     // A letter typed in one of these belongs to it: text, or the first letter of an entry.
+    // In these, Delete and Esc belong to the control. In the object list they mean the objects.
+    private static bool HasOwnKeys(object source) =>
+        source is TextBoxBase or ComboBox or ComboBoxItem;
+
     private static bool TakesLetters(object source) =>
         source is TextBoxBase or ComboBox or ComboBoxItem or ListBox or ListBoxItem;
 }
