@@ -59,6 +59,9 @@ try
         MapViewChecks.RunSavedView();
         MapViewChecks.RunPicking();
     });
+    await CheckAsync("the isometric view turns with a fixed tilt",
+        () => wpf.RunAsync("Isometric view",
+            _ => MapViewChecks.RunIsometricTurnAsync(), TimeSpan.FromSeconds(30)));
     Check("map palette matches the browser and the builder", () => MapEditorChecks.RunCatalog());
     Check("placing, moving, copying and deleting map objects",
         () => MapEditorChecks.RunEditing(Folder("map-editing")));

@@ -23,6 +23,13 @@ public static class MapCamera
     // A narrow window would need more distance than the view draws. The map's edges are cut there.
     private const double MaxFreeDistance = 25000;
 
+    // How far the isometric view falls for each metre it looks sideways. The author turns this view,
+    // but its tilt never changes.
+    private static readonly double IsometricDrop = 0.816 / Math.Sqrt(2);
+
+    // Two views within this angle have the same tilt. Saved numbers are rounded.
+    private const double SameTiltDegrees = 0.01;
+
     /// <summary>A view that shows the whole area in a window of this width-to-height ratio.</summary>
     public static MapCameraPose Fit(MapViewMode mode, MapArea area, double groundHeight,
         double aspect, bool isNorthPositiveZ)
@@ -40,7 +47,7 @@ public static class MapCamera
         }
         // From the south: north stays at the top of the picture, as in the top view.
         var direction = mode == MapViewMode.Isometric
-            ? new Vector3D(north, -0.816, north) : new Vector3D(0, -0.8, north);
+            ? IsometricLook(new Vector3D(north, 0, north)) : new Vector3D(0, -0.8, north);
         direction.Normalize();
         double radius = Math.Sqrt(width * width + depth * depth) / 2 * Margin;
         double halfVertical = FieldOfView / 2 * Math.PI / 180;
@@ -69,6 +76,49 @@ public static class MapCamera
         {
             Position = target - direction * distance, Look = direction * distance, Width = size
         };
+    }
+
+    /// <summary>
+    /// The view with the isometric tilt and without any roll, still turned the same way and aimed
+    /// at the same place. A view that already has both stays as it is.
+    /// </summary>
+    public static MapCameraPose LockIsometricTilt(MapCameraPose pose)
+    {
+        var up = new Vector3D(0, 1, 0);
+        var heading = new Vector3D(pose.Look.X, 0, pose.Look.Z);
+        // Straight down has no heading of its own, but the top of the picture shows one.
+        if (heading.Length < 1e-6 * pose.Look.Length)
+            heading = new Vector3D(pose.Up.X, 0, pose.Up.Z);
+        if (heading.Length == 0) heading = new Vector3D(1, 0, 1);
+        var look = IsometricLook(heading);
+        if (Vector3D.AngleBetween(look, pose.Look) < SameTiltDegrees) return pose with { Up = up };
+
+        var target = pose.Position + pose.Look;
+        double distance = Math.Max(pose.Look.Length, TopHeight);
+        look *= distance;
+        return new MapCameraPose(target - look, look, up, pose.Width);
+    }
+
+    /// <summary>
+    /// The view after turning around the vertical line through <paramref name="middle"/>. A
+    /// positive angle moves what lies in front of the middle to the left.
+    /// </summary>
+    public static MapCameraPose Turn(MapCameraPose pose, Point3D middle, double degrees)
+    {
+        var turn = new RotateTransform3D(
+            new AxisAngleRotation3D(new Vector3D(0, 1, 0), degrees), middle);
+        return pose with
+        {
+            Position = turn.Transform(pose.Position), Look = turn.Transform(pose.Look)
+        };
+    }
+
+    private static Vector3D IsometricLook(Vector3D heading)
+    {
+        heading.Normalize();
+        var look = new Vector3D(heading.X, -IsometricDrop, heading.Z);
+        look.Normalize();
+        return look;
     }
 
     /// <summary>The line of sight through a point of the window, in world metres.</summary>

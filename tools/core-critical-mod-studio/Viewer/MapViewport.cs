@@ -38,6 +38,9 @@ public sealed class MapViewport : ContentControl, IDisposable
     private const double FarPlane = 30000;
     private const double PickDistancePixels = 12;
     private const double PlainGridSize = 4000;
+
+    // The same speed as the 3D view's own turning.
+    private const double TurnDegreesPerUnit = 0.5;
     private const int RingSegments = 64;
 
     private static readonly PhongMaterial PlainGround = new()
@@ -70,6 +73,9 @@ public sealed class MapViewport : ContentControl, IDisposable
     private bool showPictureInOthers;
     private bool renderingFailed;
     private bool disposed;
+
+    // The isometric view while the author turns it: where the drag began, and around what.
+    private (double X, MapCameraPose Pose, Point3D Middle)? turning;
 
     public MapViewport()
     {
@@ -139,6 +145,17 @@ public sealed class MapViewport : ContentControl, IDisposable
             viewport.UseDefaultGestures = false;
             foreach (var item in new Element3D[] { ambient, sun, ground, picture, raised })
                 viewport.Items.Add(item);
+            viewport.PreviewMouseRightButtonDown += (_, e) =>
+            {
+                if (mode != MapViewMode.Isometric) return;
+                Focus();
+                BeginTurn(e.GetPosition(viewport).X);
+                viewport.CaptureMouse();
+                e.Handled = true;
+            };
+            viewport.PreviewMouseRightButtonUp += (_, _) => EndTurn();
+            viewport.LostMouseCapture += (_, _) => turning = null;
+            viewport.PreviewMouseMove += (_, e) => TurnTo(e.GetPosition(viewport).X);
             viewport.MouseMove += (_, e) => PointerMoved?.Invoke(PointerAt(e.GetPosition(viewport)));
             viewport.PreviewMouseLeftButtonDown += (_, e) =>
             {
@@ -286,9 +303,48 @@ public sealed class MapViewport : ContentControl, IDisposable
         });
     }
 
+    /// <summary>
+    /// Starts turning the isometric view around the middle of what it shows. Only the pointer's
+    /// way across the window counts, so the tilt can't change.
+    /// </summary>
+    internal void BeginTurn(double pointerX)
+    {
+        if (mode != MapViewMode.Isometric) return;
+        var pose = CurrentPose;
+        turning = (pointerX, pose, MiddleOf(pose));
+    }
+
+    internal void TurnTo(double pointerX)
+    {
+        if (turning is not { } start) return;
+        // From the pose at the start of the drag, so that rounding can't add up.
+        ShowPose(MapCamera.Turn(
+            start.Pose, start.Middle, (start.X - pointerX) * TurnDegreesPerUnit));
+    }
+
+    internal void EndTurn()
+    {
+        if (turning is null) return;
+        turning = null;
+        viewport?.ReleaseMouseCapture();
+    }
+
+    // Where the middle line of sight meets the ground, or sea level beside the map.
+    private Point3D MiddleOf(MapCameraPose pose)
+    {
+        var origin = new Vector3(
+            (float)pose.Position.X, (float)pose.Position.Y, (float)pose.Position.Z);
+        var direction = Vector3.Normalize(
+            new Vector3((float)pose.Look.X, (float)pose.Look.Y, (float)pose.Look.Z));
+        var middle = terrain?.FirstHit(origin, direction) ?? HitPlainGrid(origin, direction);
+        return middle is { } hit
+            ? new Point3D(hit.X, hit.Y, hit.Z) : pose.Position + pose.Look;
+    }
+
     public void SetMode(MapViewMode next)
     {
         if (disposed || next == mode) return;
+        EndTurn();
         RememberPose();
         mode = next;
         PlacePicture();
@@ -316,8 +372,9 @@ public sealed class MapViewport : ContentControl, IDisposable
     public void Restore(MapViewMode savedMode, MapCameraPose pose)
     {
         if (disposed) return;
+        EndTurn();
         mode = savedMode;
-        lastPoses[savedMode] = pose;
+        lastPoses[savedMode] = WithLockedTilt(pose);
         PlacePicture();
         ApplyMode();
     }
@@ -397,12 +454,16 @@ public sealed class MapViewport : ContentControl, IDisposable
         raised.EnableTopMost = mode == MapViewMode.Top;
         ApplyLight();
         if (viewport is null) return;
-        bool top = mode == MapViewMode.Top;
-        viewport.IsRotationEnabled = !top;
+        // The library's own turning also tilts, so only the 3D view uses it.
+        bool isFree = mode == MapViewMode.Free;
+        viewport.IsRotationEnabled = viewport.IsTouchRotateEnabled = isFree;
         viewport.InputBindings.Clear();
-        viewport.InputBindings.Add(new MouseBinding(
-            top ? ViewportCommands.Pan : ViewportCommands.Rotate,
-            new MouseGesture(MouseAction.RightClick)));
+        if (mode != MapViewMode.Isometric)
+        {
+            viewport.InputBindings.Add(new MouseBinding(
+                isFree ? ViewportCommands.Rotate : ViewportCommands.Pan,
+                new MouseGesture(MouseAction.RightClick)));
+        }
         viewport.InputBindings.Add(new MouseBinding(
             ViewportCommands.Pan, new MouseGesture(MouseAction.MiddleClick)));
         viewport.Camera = mode == MapViewMode.Free
@@ -450,8 +511,13 @@ public sealed class MapViewport : ContentControl, IDisposable
             data?.Recon.IsNorthPositiveZ ?? true);
     }
 
+    // An older project can hold an isometric view that was tilted by hand.
+    private MapCameraPose WithLockedTilt(MapCameraPose pose) =>
+        mode == MapViewMode.Isometric ? MapCamera.LockIsometricTilt(pose) : pose;
+
     private void ShowPose(MapCameraPose pose)
     {
+        pose = WithLockedTilt(pose);
         // Before the control has a size, a fitted view would be wrong and then be remembered.
         if (ActualWidth > 0 && ActualHeight > 0) lastPoses[mode] = pose;
         if (viewport?.Camera is not ProjectionCamera camera) return;
