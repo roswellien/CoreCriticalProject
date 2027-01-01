@@ -754,7 +754,7 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   else `default`) lends its `IMAGE_PATH`, `MAP` picture, `BACKGROUND_IMAGES`, `BUTTONS` and `CURSOR` copied whole,
   and its `FONTS` plus one of our own; the text's lines become `BACKGROUND_TEXT` entries. There is
   no `SOUND`, so the screen plays no voice and shows no map steps. The text is plain ASCII
-  (characters 0x20 to 0x7E), at most 80 characters per line and at most 20 lines — the menus' screen
+  (characters 0x20 to 0x7E), wrapped at a space to 80 characters per line and at most 20 lines after that (a longer word is refused) — the menus' screen
   is 640x480, about 8 pixels per character at a 16-pixel font, and 18 pixels per line above the
   buttons — with no `%` (the screen draws a text as a format string) and no line starting with
   `MSG_` (read as one of the game's message ids). Empty text writes no record. A refusal is one

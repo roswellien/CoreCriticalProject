@@ -13,6 +13,7 @@ there, and a leading MSG_ would be read as one of the game's own message ids.
 from __future__ import annotations
 
 import copy
+import textwrap
 from typing import Any
 
 # Ours: the record's name in the map's own reader.zbd, and its one section's name.
@@ -43,31 +44,48 @@ class BriefingError(Exception):
     """A refusal of a map's briefing text: one of briefing_problems' sentences."""
 
 
-def _lines_problems(lines: list[str]) -> list[str]:
-    """Why the text's lines are refused, each sentence naming its line."""
-    problems: list[str] = []
-    if len(lines) > MAX_LINES:
-        problems.append(
-            f"Briefing text has {len(lines)} lines; the screen shows at most {MAX_LINES}."
+def screen_lines(text: str) -> list[str]:
+    """The text as the screen shows it: the typed line breaks, and long lines wrapped at a space.
+
+    The screen itself doesn't wrap. A word longer than a line stays whole, so that
+    _lines_problems can name it.
+    """
+    lines: list[str] = []
+    for typed_line in text.split("\n"):
+        wrapped = textwrap.wrap(
+            typed_line, MAX_LINE_CHARS, break_long_words=False, break_on_hyphens=False
         )
-    for number, line in enumerate(lines, start=1):
-        if len(line) > MAX_LINE_CHARS:
+        lines += wrapped or [""]  # A blank line wraps to nothing, but keeps its gap.
+    return lines
+
+
+def _lines_problems(text: str) -> list[str]:
+    """Why the text is refused. The sentences count the lines as the user typed them."""
+    problems: list[str] = []
+    for number, typed_line in enumerate(text.split("\n"), start=1):
+        longest_word = max(map(len, typed_line.split()), default=0)
+        if longest_word > MAX_LINE_CHARS:
             problems.append(
-                f"Briefing text line {number} has {len(line)} characters; "
+                f"Briefing text line {number} has a word of {longest_word} characters; "
                 f"at most {MAX_LINE_CHARS} fit the 640-pixel screen."
             )
         # The stock fonts and reader strings have no Unicode contract.
-        if any(not 0x20 <= ord(character) <= 0x7E for character in line):
+        if any(not 0x20 <= ord(character) <= 0x7E for character in typed_line):
             problems.append(
                 f"Briefing text line {number} needs plain ASCII text (characters 0x20 to 0x7E)."
             )
-        if "%" in line:
+        if "%" in typed_line:
             # The screen's set_text takes the text as a printf format (briefing.cpp's
             # log FIX): a '%' would read arguments that are not there.
             problems.append(f"Briefing text line {number} must not contain '%'.")
-        if line.startswith("MSG_"):
+        if any(line.startswith("MSG_") for line in screen_lines(typed_line)):
             # The screen reads such a line as the id of one of its own texts.
             problems.append(f"Briefing text line {number} must not start with 'MSG_'.")
+    line_count = len(screen_lines(text))
+    if line_count > MAX_LINES:
+        problems.append(
+            f"Briefing text takes {line_count} lines on the screen; it shows at most {MAX_LINES}."
+        )
     return problems
 
 
@@ -79,7 +97,7 @@ def _text_problems(text: Any) -> list[str]:
         return ["Briefing text must be a string."]
     if not text.strip():
         return []
-    return _lines_problems(text.split("\n"))
+    return _lines_problems(text)
 
 
 def briefing_problems(objectives: Any) -> list[str]:
@@ -173,7 +191,7 @@ def compile_briefing(
     # The last item is the shadow, which keeps the text readable over the map picture.
     our_font = [our_font_id, FONT_FACE, FONT_HEIGHT, list(FONT_COLOR), 1]
     record += ["FONTS", [*copy.deepcopy(fonts), our_font]]
-    lines = text.split("\n")
+    lines = screen_lines(text)
     record += [
         "BACKGROUND_TEXT",
         [
