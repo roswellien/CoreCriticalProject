@@ -660,6 +660,9 @@ void BriefingScreen::end_dedicated_round(bool leave_server) {
 void BriefingScreen::read_script(zrdr::Node* section) {
   zrdr::Node* sound = zrdr::find(section, "SOUND");
   if (!sound) return;
+  // Ours: a map's own briefing text may hold the line "SOUND", which the search takes
+  // for the field. What follows it is then a number, not the voice's list.
+  if (sound->type != zrdr::List || sound->list[0].i < 2 || sound->list[1].type != zrdr::String) return;
   Engine& e = engine();
   script.steps.push_back(new BriefingVoice(e, sound->list[1].s));
   zrdr::Node* markers = zrdr::find(sound, "MARKERS");

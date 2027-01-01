@@ -18790,6 +18790,107 @@ TEST(map_loadout_is_used_by_a_mission_started_at_once_headless) {
   mech3::options() = mech3::Options{};
 }
 
+// Ours: the whole briefing screen on an added world, built from the map's own record. One of
+// its lines is exactly "SOUND", the name of the field that holds a stock briefing's voice:
+// the screen shows the line, and plays no voice. The builder stores such a line with a space
+// after it; a record made by hand may not, and must not crash either.
+TEST(map_briefing_screen_shows_a_line_named_like_a_field_headless) {
+  if (!have_game()) return;
+  namespace fs = std::filesystem;
+  const auto word_node = [](int32_t type, uint32_t value) {
+    const uint32_t words[2] = {static_cast<uint32_t>(type), value};
+    return std::string(reinterpret_cast<const char*>(words), sizeof words);
+  };
+  const auto text_node = [&](const std::string& text) {
+    return word_node(zrdr::String, static_cast<uint32_t>(text.size())) + text;
+  };
+  const auto number_node = [&](uint32_t value) { return word_node(zrdr::Int, value); };
+  const auto list_node = [&](uint32_t items) { return word_node(zrdr::List, items + 1); };
+  const auto line_node = [&](const std::string& text, uint32_t y) {
+    return list_node(4) + text_node(text) + number_node(40) + number_node(y) + number_node(1);
+  };
+  for (const std::string stored_line : {"SOUND ", "SOUND"}) {
+    SavedMounts keep;
+    const std::string write_dir = temp_dir("map_briefing_write");
+    const fs::path mod = fs::path(write_dir) / "mods" / "mymap";
+    const fs::path world = mod / "zbd" / "mymap";
+    std::error_code ec;
+    fs::create_directories(world, ec);
+    for (const auto& file : fs::directory_iterator(fs::path(MW3_GAME_DIR) / "zbd" / "c1", ec)) {
+      if (file.path().filename() == "reader.zbd") continue;  // written below, never through a link
+      std::error_code copy_error;
+      EXPECT(mirror_fixture_entry(file.path(), world / file.path().filename(), copy_error));
+    }
+    const std::string record =
+        list_node(1) + list_node(2) + text_node("map_briefing") + list_node(4) + text_node("FONTS") +
+        list_node(1) + list_node(5) + number_node(1) + text_node("Arial") + number_node(16) +
+        list_node(3) + number_node(255) + number_node(255) + number_node(255) + number_node(1) +
+        text_node("BACKGROUND_TEXT") + list_node(2) + line_node(stored_line, 40) +
+        line_node("Hold && defend", 58);
+    std::ifstream stock_reader(fs::path(MW3_GAME_DIR) / "zbd" / "c1" / "reader.zbd", std::ios::binary);
+    const std::string reader(std::istreambuf_iterator<char>(stock_reader), {});
+    std::ofstream(world / "reader.zbd", std::ios::binary)
+        << with_reader_record(reader, "map_briefing.zrd", record);
+    std::ofstream(mod / "mod.txt") << "name=My Map\nworld=mymap\n";
+    std::ofstream(mod / "mymap.gs") << "source c1.gs\n";
+    zutl::mounts() = zutl::Mounts{};
+    zutl::set_write_dir(write_dir);
+    mech3::mod_worlds().clear(), mech3::mod_ia_worlds().clear();
+    mech3::mods_mount(write_dir, {"mymap"}, {MW3_GAME_DIR});
+    zutl::mount(MW3_GAME_DIR);
+    mech3::reset_states();
+    reset_process_state();
+    mech3::missions() = mech3::Missions{};
+    mech3::mech_types_forget();
+    mech3::player_controls_instance() = nullptr;
+    mech3::options() = mech3::Options{};
+    FakeWindow window;
+    FakeAlert alert;
+    FakeClock clock;
+    FakeScreen screen;
+    platform::SilentSoundOutput sound;
+    mech3::MountFiles files;
+    mech3::Platform p;
+    p.window = &window, p.alert = &alert, p.clock = &clock, p.movie_clock = &fast_movie_clock();
+    p.screen = &screen, p.sound = &sound, p.files = &files;
+    bool is_built = false;
+    {
+      mech3::GameEngine engine(p, "mech3.exe -nofmv");
+      engine.quiet = true;
+      mech3::Mech3App app(&engine);
+      mech3::set_app(&app);
+      EXPECT(app.init_instance());
+      mech3::GameEngine::Launch launch;  // mission 1 of the added world
+      launch.index = 9;
+      engine.set_launch(launch);
+      app.post_intro_ = &mech3::states().load;
+      engine.on_present = [&](int) {
+        if (app.current() != &mech3::states().core || is_built) return;
+        is_built = true;
+        // The world is loaded, so its records are read just as the Load state reads them.
+        mech3::BriefingScreen briefing(engine, "brief_c11", false);
+        EXPECT(std::string(briefing.texts[0].text()) == stored_line);
+        EXPECT(std::string(briefing.texts[1].text()) == "Hold && defend");
+        EXPECT(briefing.script.steps.empty());  // no voice and no map steps
+      };
+      CountingPump pump;
+      pump.limit = 300;
+      pump.stop = [&] { return is_built; };
+      app.run(pump);
+      mech3::missions().cleanup(false);
+      app.stop_game();
+      app.exit_instance();
+      mech3::set_app(nullptr);
+    }
+    EXPECT(is_built);
+    mech3::mod_worlds().clear(), mech3::mod_ia_worlds().clear();
+    zrdr::close_archives(true);
+    mech3::reset_states();
+    reset_process_state();
+    mech3::options() = mech3::Options{};
+  }
+}
+
 // A mod's new world (docs/modding.md, M2): mods\mymap declares world=mymap
 // (its zbd\mymap\ the c1 world's files, linked; its mymap.gs sourcing
 // c1.gs) and ia_world=mymap; Instant Action on it (world 9) loads from the
