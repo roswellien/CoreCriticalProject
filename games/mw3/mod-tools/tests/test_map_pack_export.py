@@ -93,7 +93,7 @@ class MapExportTests(unittest.TestCase):
         result = map_export.check_project(self.write())
         self.assertEqual(result["problems"], [])
         self.assertEqual(result["missions"], [{"world": "test_map", "number": 1}])
-        self.assertEqual([note["field"] for note in result["not_in_game"]], ["textures"])
+        self.assertEqual(result["not_in_game"], [])
 
     def test_bad_details_are_named_and_never_skippable(self) -> None:
         self.write(pack_id="c1", pack_title="", version="1", base_operation="t1")
@@ -178,7 +178,6 @@ class MapExportTests(unittest.TestCase):
                 "lighting.time_of_day",
                 "lighting.fog",
                 "lighting.rain",
-                "textures",
             },
         )
 

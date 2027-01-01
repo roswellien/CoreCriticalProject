@@ -595,6 +595,7 @@ without replacing any original operation:
 ```text
 pack.json                    schema 3 manifest (gameplay.root "mod", provides maps + missions)
 mod/mod.txt                  name, version, author, for=mw3 1.2, kind=assets, world=<id>,
+                             world_base=<id> <base>,
                              ia_world=<id> <title> (only on bases with Instant Action)
 mod/<id>.gs                  generated world script pointing at <id>\gamez.zbd and <base>\anim.zbd
 mod/zbd/<id>/gamez.zbd       edited scenery (objects and terrain heights)
@@ -617,11 +618,10 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   Steep edits can still leave a gap up to about 0.3 m wide beside an existing corner or on a sliver.
 - Spawn and nav-point edits are refused in this version (missions keep the base start).
 - Custom drop loadouts are refused (`drop_config` must be absent, `null`, or `{}`).
-- Maps render untextured for now: packs never copy stock texture archives, and reading textures and
-  HD data from the base world is separate runtime work.
-- Because the generated script loads `anim.zbd` from the base world in the install instead of
-  copying it into the pack, INFO and startup logs will note that `<id>\anim.zbd` is missing even
-  though animations play from the base world.
+- Packs never copy stock texture archives. The `world_base=` row gives the map its base world's
+  textures, sounds and lighting, and the HD packs for that world
+  ([a map world's stock base](#a-map-worlds-stock-base-1345)). A runtime from before that row shows
+  a red and green checker pattern instead.
 
 **Building from Python:** prepare the base caches once (or after install changes), then build the
 archive into a folder outside the game install:

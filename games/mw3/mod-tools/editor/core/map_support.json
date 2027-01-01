@@ -24,7 +24,7 @@
     "lighting.fog": { "state": "saved", "issue": 1019 },
     "lighting.rain": { "state": "saved", "issue": 1019 },
     "lighting.weather": { "state": "saved", "issue": 1019 },
-    "textures": { "state": "saved", "issue": 1345 }
+    "textures": { "state": "game" }
   },
   "object_limit": null,
   "objects": {
