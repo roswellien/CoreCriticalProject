@@ -12,6 +12,8 @@ VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR fsr_derivative_features_{
 std::unique_ptr<mw34::fsr::Upscaler> fsr_;
 Image fsr_color_{};  // render size, R8G8B8A8_UNORM copy of the world colour
 Image fsr_output_{}; // output size, R8G8B8A8_UNORM storage image
+static constexpr VkImageUsageFlags kFsrOutputUsage =
+    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 VkExtent2D fsr_render_size_{}, fsr_output_size_{};
 // The history continues only when consecutive drawn frames were upscaled.
 std::uint64_t fsr_last_frame_{};
@@ -74,6 +76,24 @@ void destroy_fsr() noexcept {
   destroy_fsr_targets();
 }
 
+void ensure_fsr_targets(const mw34::fsr::Frame &frame) {
+  const auto same = [](VkExtent2D a, VkExtent2D b) {
+    return a.width == b.width && a.height == b.height;
+  };
+  if (same(fsr_render_size_, frame.render_size) && same(fsr_output_size_, frame.output_size))
+    return;
+  destroy_fsr_targets();
+  image(fsr_color_.image, fsr_color_.memory, fsr_color_.view, frame.render_size.width,
+        frame.render_size.height, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+        1, nullptr, TargetFaultKind::none, false);
+  image(fsr_output_.image, fsr_output_.memory, fsr_output_.view, frame.output_size.width,
+        frame.output_size.height, VK_FORMAT_R8G8B8A8_UNORM, kFsrOutputUsage,
+        VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::none, false);
+  fsr_render_size_ = frame.render_size;
+  fsr_output_size_ = frame.output_size;
+}
+
 // The caller has waited for all submitted work.
 void ensure_fsr(mw34::fsr::Frame &frame) {
   if (!fsr_) {
@@ -89,23 +109,7 @@ void ensure_fsr(mw34::fsr::Frame &frame) {
     fsr_ = std::make_unique<mw34::fsr::Upscaler>(
         mw34::fsr::Device{gpu, device, f.vkGetDeviceProcAddr}, generation);
   }
-  const auto same = [](VkExtent2D a, VkExtent2D b) {
-    return a.width == b.width && a.height == b.height;
-  };
-  if (!same(fsr_render_size_, frame.render_size) || !same(fsr_output_size_, frame.output_size)) {
-    destroy_fsr_targets();
-    image(fsr_color_.image, fsr_color_.memory, fsr_color_.view, frame.render_size.width,
-          frame.render_size.height, VK_FORMAT_R8G8B8A8_UNORM,
-          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
-          1, nullptr, TargetFaultKind::none, false);
-    image(fsr_output_.image, fsr_output_.memory, fsr_output_.view, frame.output_size.width,
-          frame.output_size.height, VK_FORMAT_R8G8B8A8_UNORM,
-          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-              VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-          VK_IMAGE_ASPECT_COLOR_BIT, 1, nullptr, TargetFaultKind::none, false);
-    fsr_render_size_ = frame.render_size;
-    fsr_output_size_ = frame.output_size;
-  }
+  ensure_fsr_targets(frame);
   if (fsr_->prepare(frame.render_size, frame.output_size)) {
     frame.reset = true;
     MW3_LOG(I, "[FSR] FSR %s on: world %ux%u, output %ux%u\n", fsr_->version().c_str(),
