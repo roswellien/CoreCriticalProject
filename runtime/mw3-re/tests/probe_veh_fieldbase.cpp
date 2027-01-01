@@ -24,6 +24,18 @@ extern "C" void probe_vb_bind(void* v, uint32_t addr);
 namespace {
 namespace m3 = mech3;
 
+// EngineSound::drop() reads its entry, so the port needs a real one: the emulator's
+// address for it is kept beside it, to compare with the original's field.
+m3::EngineSoundEntry g_engine_entry;
+uint32_t g_engine_entry_address = 0;
+m3::EngineSoundEntry* engine_entry_at(uint32_t address) {
+  g_engine_entry_address = address;
+  return address ? &g_engine_entry : nullptr;
+}
+uint32_t engine_entry_address(const m3::EngineSoundEntry* entry) {
+  return entry ? g_engine_entry_address : 0;
+}
+
 uint32_t lo(const void* p) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)); }
 m3::Handle hd(uint32_t v) { return reinterpret_cast<m3::Handle>(static_cast<uintptr_t>(v)); }
 uint32_t peek(uint32_t a) { return probe_app::call("peek32", {a}); }
@@ -76,7 +88,7 @@ struct Hooks : m3::FieldBaseHooks {
     unported("0x004ac530", {ref(&v), lo(ctl), lo(node)});
     v.active = true;
     v.node = nullptr;
-    v.engine.entry = reinterpret_cast<m3::EngineSoundEntry*>(static_cast<uintptr_t>(0x5151));
+    v.engine.entry = engine_entry_at(0x5151);
   }
   void base_setup(m3::BasicVehicle& v, zrdr::Node* def, const char* name, int32_t kind) override {
     unported("0x0049ec00", {ref(&v), lo(def), name, kind});
@@ -230,7 +242,7 @@ int probe_fb_create(uint32_t addr, uint32_t ctl, const char* type, const char* n
 }
 // +0x08 active, +0x68 height (bits), +0xec engine entry, +0x104 the steps, +0x108, +0x15c.
 void probe_fb_image(uint32_t* out) {
-  out[0] = g_b->active, out[1] = zgame::bits(g_b->height), out[2] = lo(g_b->engine.entry);
+  out[0] = g_b->active, out[1] = zgame::bits(g_b->height), out[2] = engine_entry_address(g_b->engine.entry);
   out[3] = static_cast<uint32_t>(g_b->actions.size()), out[4] = g_b->begin_next, out[5] = lo(g_b->anim);
 }
 
@@ -283,7 +295,7 @@ void probe_fb_frame_setup(uint32_t v, uint32_t ctl, uint32_t node, int32_t steps
   c.throttle = throttle;
   b->controls = &c;
   b->node = hd(node);
-  b->engine.entry = entry ? reinterpret_cast<m3::EngineSoundEntry*>(static_cast<uintptr_t>(entry)) : nullptr;
+  b->engine.entry = engine_entry_at(entry);
   b->motion.anim = hd(anim);
   b->begin_next = begin_next != 0;
   for (int i = 0; i < steps; ++i) {
@@ -308,7 +320,7 @@ void probe_fb_arms(float dt) { m3::field_base_arms_step(*g_b, dt); }
 int probe_fb_frame_image(uint32_t* out) {
   const m3::FieldBase& b = *g_b;
   int k = 0;
-  out[k++] = b.active, out[k++] = lo(b.engine.entry), out[k++] = lo(b.motion.anim);
+  out[k++] = b.active, out[k++] = engine_entry_address(b.engine.entry), out[k++] = lo(b.motion.anim);
   out[k++] = zgame::bits(b.controls->throttle);
   out[k++] = b.arms ? zgame::bits(b.arms->now) : 0, out[k++] = b.arms ? zgame::bits(b.arms->rate) : 0;
   out[k++] = b.begin_next;

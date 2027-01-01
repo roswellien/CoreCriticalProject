@@ -101,7 +101,7 @@ def make_object_node(
     return {
         "name": name,
         "zone_id": 1,
-        "flags": {"active": False, "terrain": True},
+        "flags": {"active": False, "terrain": True, "altitude_surface": True},
         "model_index": -1,
         "area_partition": {"x": cell_x, "z": cell_z},
         "parent_indices": [0] if parent_indices is None else parent_indices,
@@ -178,7 +178,7 @@ def make_terrain_node(
     return {
         "name": name,
         "zone_id": 1,
-        "flags": {"active": True, "terrain": is_terrain},
+        "flags": {"active": True, "terrain": is_terrain, "altitude_surface": is_terrain},
         "model_index": model_index,
         "area_partition": {"x": cell_x, "z": cell_z},
         "parent_indices": [0],

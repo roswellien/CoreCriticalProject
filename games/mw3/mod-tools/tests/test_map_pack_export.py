@@ -58,7 +58,7 @@ class MapExportTests(unittest.TestCase):
         return self.folder
 
     def set_state(self, field: str, state: str) -> None:
-        table = map_export.load_support()
+        table = copy.deepcopy(map_export.load_support())
         table["fields"][field]["state"] = state
         patch = mock.patch.object(map_export, "load_support", return_value=table)
         patch.start()
@@ -110,6 +110,8 @@ class MapExportTests(unittest.TestCase):
             self.build(skip_unsupported=True)
 
     def test_parts_the_game_cannot_use_stop_the_export_until_left_out(self) -> None:
+        self.set_state("spawn", "saved")
+        self.set_state("nav", "saved")
         factories = [an_object("factory", number) for number in (1, 2)]
         others = [an_object("spawn"), an_object("nav"), an_object("dock"), an_object("trig_evac")]
         self.write(assets=factories + others, drop_config={"player_mech": "mech_madcat"})
@@ -218,13 +220,13 @@ class MapExportTests(unittest.TestCase):
             map_export.check_project(self.folder)
 
     def test_bridge_commands_reply_with_one_json_object(self) -> None:
-        self.write(assets=[an_object("spawn")])
+        self.write(assets=[an_object("dock")])
         bridge = [sys.executable, "-B", "-I", str(MOD_TOOLS_DIR / "studio_bridge.py")]
         folder = str(self.folder)
         checked = subprocess.run(
             [*bridge, "map-check-project", "--project", folder], capture_output=True, text=True
         )
-        self.assertEqual(json.loads(checked.stdout)["problems"][0]["code"], "spawn")
+        self.assertEqual(json.loads(checked.stdout)["problems"][0]["code"], "object_type")
         folders = [
             word
             for name in ("--project", "--output", "--game-root", "--mech3ax-dir", "--cache-dir")

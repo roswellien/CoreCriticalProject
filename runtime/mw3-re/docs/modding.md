@@ -634,12 +634,26 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   animation references, events and saved pointer values stay as extracted. The runtime binds by
   name. Map-specific definitions and effect nodes are read before the inherited animation folders
   only for an added world with `world_base=`; stock worlds keep their existing lookup paths.
-- An object is placed at the height it is given. It isn't moved to the ground.
+- An object is placed at the height it is given. Only the start and nav points move to the ground.
 - A terrain edit splits the ground polygons it bends into triangles, and adds corners where a moved
   point lies on a neighbour's edge. The engine draws or hides a whole polygon by its last three
   corners, so a bent one would leave a hole in the ground. An edit that can't be split is refused.
   Steep edits can still leave a gap up to about 0.3 m wide beside an existing corner or on a sliver.
-- Spawn and nav-point edits are refused in this version (missions keep the base start).
+- One `spawn` asset with the faction `player` is the start of the mission and of Instant Action: the
+  player's mech and its free camera in `aiv.zrd`. A second one, or another faction, is refused.
+  Without one, the base's start stays.
+- Up to 10 `nav` assets, in project order, replace the base's nav points in both. The name is what
+  the HUD shows: 1 to 32 plain characters, not starting with `MSG_`. The game speaks the first five
+  as Able to Echo whatever their name is, and is silent for the rest. An objective marked on a nav
+  point that is gone loses the mark, not the objective. Without `nav` assets, the base's points stay.
+- The base's opening events are set off around its start (`reg_p1`), so that region moves with the
+  start. The base warns the player outside one region and ends the mission outside another. Both are
+  widened when they leave out the start or a nav point. On `c4b` the region that ends the mission is
+  one to stay out of, and a point in it is refused.
+- The start and nav points go to the ground of the edited map below or above them, the surface
+  nearest to their own height. A place outside the ground is refused.
+- A reader archive with a changed record is packed again from the builder's cache. The others are
+  copies of the install's own files.
 - Custom drop loadouts are refused (`drop_config` must be absent, `null`, or `{}`).
 - Packs never copy stock texture archives. The `world_base=` row gives the map its base world's
   textures, sounds and lighting, and the HD packs for that world
