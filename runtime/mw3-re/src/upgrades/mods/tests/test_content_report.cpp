@@ -979,6 +979,13 @@ TEST(content_report_names_a_worlds_stock_base) {
                       problem["message"] ==
                           "The world coast uses c1's textures, sounds and lighting.");
     EXPECT(base_named);
+    bool bad_row_named = false;
+    for (const auto &problem : maps["problems"])
+        bad_row_named = bad_row_named ||
+                        (problem["code"] == "mod-world-base-invalid" &&
+                         problem["message"] ==
+                             "world_base=ridge lab (the base must be c1, c2, c3, c4, c4b or t1)");
+    EXPECT(bad_row_named);
 }
 
 TEST(content_report_complete_campaign_replaces_world_missions) {

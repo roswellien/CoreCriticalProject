@@ -1449,6 +1449,9 @@ TEST(mods_world_base_texture_mount_reaches_hd_alias) {
   put(hd, "authored HD bank placeholder");
   put(early + "/zbd/rtexture.zbd", "common");
   zutl::mounts() = zutl::Mounts{};
+  // As in a mission, the roots come first: a bank's replacement is found under its root.
+  zutl::mount(early);
+  zutl::mount(late);
   for (const auto& folder : mech3::mission_texture_folders({early, late}, "coast", "c1"))
     zutl::mount(folder);
   const auto previous = zutl::set_bank_overrides(std::make_shared<const zutl::BankOverrides>(

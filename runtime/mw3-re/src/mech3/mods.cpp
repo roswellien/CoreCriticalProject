@@ -161,7 +161,7 @@ bool mod_parse(const std::string& text, ModInfo* out) {
       why = "the world must be this mod's own world= row";
     else if (base_index < 0) why = "the base must be c1, c2, c3, c4, c4b or t1";
     if (why.empty()) out->world_bases.emplace(world, base_index);
-    else out->world_base_warnings.push_back("world_base=" + value + ": " + why);
+    else out->world_base_warnings.push_back("world_base=" + value + " (" + why + ")");
   }
   if (out->name.empty()) out->error = "mod.txt has no name= line";
   // The first word exactly (a version may follow): "mw3pm" is Pirate's Moon's, "mw3" MechWarrior 3's.
