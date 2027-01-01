@@ -52,7 +52,8 @@ class DescribeLightingTests(unittest.TestCase):
         )
 
     def test_presets_leave_the_maps_own_lights_alone(self) -> None:
-        for values in [self.reply["defaults"], *self.reply["day"]]:
+        presets = [preset["values"] for preset in self.reply["presets"]]
+        for values in [self.reply["defaults"], *presets, *self.reply["day"]]:
             self.assertNotIn("env_lights", values)
 
 

@@ -16,13 +16,15 @@ public partial class MapAtmospherePanel : UserControl
     private MapLighting? lighting;
     private MapSupport? support;
     private bool isRefreshing;
-    private int drags;
 
     public MapAtmospherePanel()
     {
         InitializeComponent();
-        // One drag of the slider is one undo step, and the next drag is another.
-        TimeSlider.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler((_, _) => drags++));
+        // One drag, click or held key is one undo step, and the next is another.
+        TimeSlider.AddHandler(
+            Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) => lighting?.EndMerge()));
+        TimeSlider.PreviewMouseUp += (_, _) => lighting?.EndMerge();
+        TimeSlider.PreviewKeyUp += (_, _) => lighting?.EndMerge();
         Show(null, null);
     }
 
@@ -35,7 +37,7 @@ public partial class MapAtmospherePanel : UserControl
     /// <summary>The light to show in the map view. Null means the view's own.</summary>
     public event Action<MapLight?>? LightChanged;
 
-    /// <param name="problem">Why the lighting can't be edited, or null.</param>
+    /// <param name="problem">What to say about the lighting above its values, or null.</param>
     public void Show(MapLighting? shown, MapSupport? shownSupport, string? problem = null)
     {
         lighting = shown;
@@ -259,7 +261,7 @@ public partial class MapAtmospherePanel : UserControl
         if (isRefreshing || lighting is null) return;
         int step = (int)Math.Round(TimeSlider.Value / lighting.Choices.HoursPerStep);
         lighting.Apply(lighting.Choices.Day[Math.Clamp(step, 0, lighting.Choices.Day.Count - 1)],
-            "Change the time of day", $"time-of-day-{drags}");
+            "Change the time of day", "time-of-day");
         Refresh();
     }
 }

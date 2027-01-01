@@ -476,9 +476,10 @@ def _subtree_indices(nodes: list[dict], root: int, label: str) -> list[int]:
         if not _is_int(index) or not 0 < index < len(nodes) or index in visited:
             raise SceneryError(f"object: {label}: template has invalid or repeated child links.")
         node = nodes[index]
-        if node.get("data") == "Empty":
+        data = node.get("data")
+        if data == "Empty":
             raise SceneryError(f"object: {label}: template links to a free node.")
-        if "Object3d" not in node["data"]:
+        if not isinstance(data, dict) or "Object3d" not in data:
             # A light, sound or camera holds node numbers of its own, which a copy would share.
             raise SceneryError(f"object: {label}: template has a part that can't be copied.")
         children = node.get("child_indices")
