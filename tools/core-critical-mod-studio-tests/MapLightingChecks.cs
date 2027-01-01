@@ -96,7 +96,7 @@ internal static class MapLightingChecks
 
     public static void RunDirection()
     {
-        // The same as u.direction in the game's sun_lighting.hpp: X is east and Z is south.
+        // The same as u.direction in the game's sun_lighting.hpp: 0 degrees is +X and 90 is +Z.
         foreach (var (azimuth, x, z) in new[]
             { (0.0, 1.0, 0.0), (90.0, 0.0, 1.0), (180.0, -1.0, 0.0), (270.0, 0.0, -1.0) })
         {

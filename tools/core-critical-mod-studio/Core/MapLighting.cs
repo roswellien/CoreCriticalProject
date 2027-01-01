@@ -208,8 +208,8 @@ public sealed record MapLight(
     }
 
     /// <summary>
-    /// As the game does it in sun_lighting.hpp: 0 degrees is +X, which is east, and 90 is +Z,
-    /// which is south.
+    /// As the game does it in sun_lighting.hpp: 0 degrees is +X and 90 is +Z. Where the
+    /// compass points depends on the world, see <see cref="MapRecon.IsNorthPositiveZ"/>.
     /// </summary>
     public static (double X, double Y, double Z) Direction(double azimuth, double elevation)
     {
