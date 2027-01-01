@@ -535,6 +535,8 @@ class MapPackBuilder:
             for asset in project.assets:
                 if asset.asset_type in ("spawn", "nav"):
                     continue  # Handled in reader location.zrd and waynet
+                if asset.asset_type.startswith("mech_"):
+                    continue  # A placed enemy mech is an aiv.zrd record, not scenery.
 
                 pool = archetype_pools.get(asset.asset_type)
                 if not pool:

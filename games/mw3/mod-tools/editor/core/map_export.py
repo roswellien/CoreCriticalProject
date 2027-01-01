@@ -282,6 +282,8 @@ def _split_objects(
                 code = "trigger_action"
                 named = TRIGGER_ACTION_TITLES.get(action, f"the action {action!r}")
                 message = f"{label}: {named} isn't used in game yet."
+        elif kind.startswith("mech_") and _reaches_game(table, "enemies"):
+            pass  # Ours (#1020): enemies are reader records too; check_enemies judges them.
         elif kind in ("spawn", "nav"):
             if not _reaches_game(table, kind):
                 described = "start position" if kind == "spawn" else "nav point"
@@ -320,7 +322,10 @@ def _not_in_game(
     document: dict[str, Any], project: MapPackProject, table: dict[str, Any]
 ) -> list[dict[str, Any]]:
     """Name the parts this project uses that are saved but don't reach the game."""
-    objects = [item for item in project.assets if not item.asset_type.startswith("trig_")]
+    enemies = [item for item in project.assets if item.asset_type.startswith("mech_")]
+    objects = [
+        item for item in project.assets if not item.asset_type.startswith(("trig_", "mech_"))
+    ]
     objectives = document.get("objectives", {})
     # Compared with the defaults, because 0 and false are choices too: midnight, or no shadows.
     default_lighting = EnvironmentConfig()
@@ -332,7 +337,13 @@ def _not_in_game(
             for item in objects
             for name, value in COMBAT_DEFAULTS.items()
         ),
-        "objects.objective": any(item.is_objective for item in objects),
+        # A placed mech has its chassis's own armour; the record holds no health.
+        "enemies.health": any(item.health != COMBAT_DEFAULTS["health"] for item in enemies),
+        "enemies.skill": any(item.ai_skill != COMBAT_DEFAULTS["ai_skill"] for item in enemies),
+        "enemies.retreat": any(
+            item.ai_retreat_health != COMBAT_DEFAULTS["ai_retreat_health"] for item in enemies
+        ),
+        "objects.objective": any(item.is_objective for item in objects + enemies),
         "triggers": any(item.asset_type.startswith("trig_") for item in project.assets),
         "objectives": bool(objectives.get("primary") or objectives.get("secondary")),
         "briefing": bool(objectives.get("briefing_text")),
@@ -361,6 +372,16 @@ def _not_in_game(
     ]
 
 
+def _named_asset_id(message: str, project: MapPackProject) -> str | None:
+    """The object that a problem starts with, when exactly one object has that name."""
+    named = [
+        asset.asset_id
+        for asset in project.assets
+        if message.removeprefix("Trigger ").startswith(f"{map_scenery._asset_label(asset)}: ")
+    ]
+    return named[0] if len(named) == 1 else None
+
+
 def _check(document: dict[str, Any], project: MapPackProject) -> tuple[dict[str, Any], list]:
     """The public summary, and the objects that can be exported."""
     table = load_support()
@@ -374,7 +395,12 @@ def _check(document: dict[str, Any], project: MapPackProject) -> tuple[dict[str,
         if not asset.asset_type.startswith("trig_") or any(asset is item for item in kept)
     ]
     problems.extend(
-        _problem("objectives", message, field="objectives")
+        _problem(
+            "objectives",
+            message,
+            field="objectives",
+            asset_id=_named_asset_id(message, project),
+        )
         for message in map_objectives.check_objectives(with_usable_triggers)
     )
     if project.drop_config and not _reaches_game(table, "drop_config.player"):

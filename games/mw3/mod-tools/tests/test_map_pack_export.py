@@ -288,6 +288,18 @@ class MapExportTests(unittest.TestCase):
             },
         )
 
+    def test_a_placed_enemy_exports_and_names_what_is_only_saved(self) -> None:
+        self.write(assets=[an_object("mech_madcat", faction="enemy")])
+        result = map_export.check_project(self.folder)
+        self.assertEqual(result["problems"], [])
+        self.assertEqual([note["field"] for note in result["not_in_game"]], [])
+        self.write(assets=[an_object("mech_madcat", faction="enemy", health=250, ai_skill="elite",
+                                     ai_retreat_health=40, ai_stance="free_fire")])
+        result = map_export.check_project(self.folder)
+        self.assertEqual(result["problems"], [])
+        self.assertEqual({note["field"] for note in result["not_in_game"]},
+                         {"enemies.health", "enemies.skill", "enemies.retreat"})
+
     # Ours (#1020): the CLI's check path shares the builder's exact, unskippable refusals.
     def test_goal_and_trigger_errors_match_builder_validation(self) -> None:
         self.write(
@@ -300,6 +312,7 @@ class MapExportTests(unittest.TestCase):
         summary = map_export.check_project(self.folder)
         self.assertEqual([item["message"] for item in summary["problems"]], expected)
         self.assertTrue(all(not item["skippable"] for item in summary["problems"]))
+        self.assertNotIn("triggers.spawn_ambush", [item["field"] for item in summary["not_in_game"]])
         with self.assertRaisesRegex(map_world.MapExportError, "Goal 'Find it': 'lost' isn't on this map"):
             self.build(skip_unsupported=True)
         with self.assertRaises(map_world.MapExportError) as caught:
@@ -309,7 +322,14 @@ class MapExportTests(unittest.TestCase):
             )
         self.assertEqual(str(caught.exception), "objectives: " + " ".join(expected))
 
+    def saved_ambushes(self):
+        """A support table from before ambushes worked, for the rule that saved parts follow."""
+        table = copy.deepcopy(map_export.load_support())
+        table["fields"]["triggers.spawn_ambush"] = {"state": "saved", "issue": 1020}
+        return mock.patch.object(map_export, "load_support", return_value=table)
+
     def test_a_trigger_the_game_cannot_run_yet_can_be_left_out(self) -> None:
+        self.enterContext(self.saved_ambushes())
         # An empty action on an ambush trigger means the same as spawn_ambush.
         ambushes = [an_object("trig_ambush", trigger_action=action) for action in ("", "spawn_ambush")]
         for ambush in ambushes:
@@ -329,7 +349,23 @@ class MapExportTests(unittest.TestCase):
             self.assertEqual([item.asset_id for item in exported.assets], ["trig_sensor_1"])
             (self.folder / "test_map-1.0.0.mw3pack").unlink(missing_ok=True)
 
+    def test_a_problem_with_an_enemy_or_its_trigger_leads_to_the_object(self) -> None:
+        enemy = an_object("mech_madcat", faction="enemy", ai_stance="ambush", name="Sniper")
+        self.write(assets=[enemy, an_object("trig_sensor", trigger_radius=1.0, name="Grid")])
+        problems = map_export.check_project(self.folder)["problems"]
+        self.assertEqual(
+            [(item["asset_id"], item["skippable"]) for item in problems],
+            [("trig_sensor_1", False), ("mech_madcat_1", False)],
+        )
+        self.assertIn("Sniper: it waits for an ambush trigger", problems[1]["message"])
+        # Two objects with one name: the message can't say which one it means.
+        twin = {**enemy, "asset_id": "twin"}
+        self.write(assets=[enemy, twin])
+        problems = map_export.check_project(self.folder)["problems"]
+        self.assertEqual([item["asset_id"] for item in problems], [None, None])
+
     def test_a_goal_must_not_aim_at_a_trigger_that_is_left_out(self) -> None:
+        self.enterContext(self.saved_ambushes())
         self.write(
             assets=[an_object("trig_ambush", trigger_action="spawn_ambush")],
             objectives={"primary": [{"desc": "Spring it", "target": "trig_ambush_1"}]},
@@ -346,7 +382,7 @@ class MapExportTests(unittest.TestCase):
         table = map_export.load_support()
         for action in ("evac_complete", "sound_alarm", "radio_callout", "minefield_detonate"):
             self.assertEqual(table["fields"][f"triggers.{action}"]["state"], "game")
-        self.assertEqual(table["fields"]["triggers.spawn_ambush"]["state"], "saved")
+        self.assertEqual(table["fields"]["triggers.spawn_ambush"]["state"], "game")
         self.assertEqual(table["fields"]["briefing"]["state"], "game")
         self.write(assets=[an_object("trig_sensor", trigger_action="future_action")])
         result = map_export.check_project(self.folder)

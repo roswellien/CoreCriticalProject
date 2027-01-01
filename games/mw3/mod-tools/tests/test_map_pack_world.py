@@ -1138,7 +1138,7 @@ class MapWorldBuilderTests(unittest.TestCase):
             ),
             (
                 "unknown asset type",
-                make_bad(lambda p: p.assets.append(MapAsset("u1", "mech_madcat", "Bad", 0.0, 0.0, 0.0))),
+                make_bad(lambda p: p.assets.append(MapAsset("u1", "hovercraft", "Bad", 0.0, 0.0, 0.0))),
                 export_err,
                 "unsupported object type",
             ),
