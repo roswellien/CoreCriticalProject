@@ -67,8 +67,8 @@ STRONGEST_SUN = 3.2
 # 1 by day, about 0.24 at night in the game's own missions).
 LOW_LIGHT = (
     (5.5, 0.24, 0.17, 1.0),     # 17:30, the sun still stands 10 degrees high
-    (6.0, 0.04, 0.18, 0.9),     # 18:00, the sun sets
-    (7.5, 0.05, 0.15, 0.6),     # 19:30, dusk
+    (6.0, 0.04, 0.26, 0.9),     # 18:00, the sun sets and the sky still lights the ground
+    (8.0, 0.184, 0.136, 0.6),   # 20:00, dusk: darker than sunset, brighter than night
     (9.5, 0.17, 0.095, 0.24),   # 21:30, full moonlight, as in the night mission c1m2
     (17.0, 0.17, 0.095, 0.24),  # 05:00
     (18.0, 0.04, 0.19, 0.8),    # 06:00, the sun rises

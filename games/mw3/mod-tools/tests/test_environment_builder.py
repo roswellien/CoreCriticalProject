@@ -72,10 +72,11 @@ class TestEnvironmentBuilder(unittest.TestCase):
     def test_presets_keep_a_clear_order_of_brightness(self):
         light = {name: light_on_open_ground(get_environment_preset(name))[0]
                  for name in ALL_PRESETS}
-        self.assertLess(light["pitch_black"], 0.7 * light["dusk"])
+        order = ("noon", "sunset", "dusk", "night", "pitch_black")
+        for brighter, darker in zip(order, order[1:]):
+            self.assertGreater(light[brighter], 1.15 * light[darker], (brighter, darker))
         for name in ("dawn", "sunset", "dusk"):
             self.assertGreater(light[name], 1.5 * LEAST_OPEN_LIGHT)
-        self.assertGreater(light["sunset"], 1.3 * light["night"])
         self.assertGreater(light["noon"], light["morning"])
         self.assertGreater(light["morning"], light["sunset"])
 
