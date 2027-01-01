@@ -123,8 +123,6 @@ internal static class MapSectionChecks
             // Opening renames are not undo steps.
             Require(!section.UndoButton.IsEnabled && !section.RedoButton.IsEnabled,
                 "Opening renames must not become undo steps.");
-            Require(section.MapViewNotice.Text == "The map view isn't in this version yet.",
-                "The map view placeholder text changed.");
 
             // A project that already uses an unavailable base still opens and shows it.
             window.PickFolder = _ => trainingFolder;

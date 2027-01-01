@@ -163,8 +163,9 @@ internal static class MapProjectChecks
         var projectBytes = File.ReadAllBytes(projectPath);
 
         var opened = StudioProject.Open(folder);
-        Require(opened is MapProject map && map.Kind == ProjectKind.Map && !map.IsDirty,
-            "StudioProject.Open did not return a clean MapProject.");
+        var map = opened as MapProject
+            ?? throw new Exception("StudioProject.Open did not return a MapProject.");
+        Require(map.Kind == ProjectKind.Map && !map.IsDirty, "An opened map isn't clean.");
         Require(!File.Exists(Path.Combine(folder, "studio.json")),
             "Opening a browser map project created studio.json.");
         Require(map.OpeningNotes.Count == 0, "A clean project got opening notes.");
