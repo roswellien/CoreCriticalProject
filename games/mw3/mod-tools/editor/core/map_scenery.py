@@ -1334,3 +1334,126 @@ def apply_terrain_edits(
         unmatched=unmatched,
         malformed=malformed,
     )
+
+
+def _point_in_polygon_xz(points: list[tuple[float, float, float]], x: float, z: float) -> bool:
+    """Even-odd containment of (x, z) in a polygon projected onto the xz plane."""
+    inside = False
+    previous = points[-1]
+    for current in points:
+        x1, z1 = previous[0], previous[2]
+        x2, z2 = current[0], current[2]
+        if (z1 > z) != (z2 > z):
+            crossing = (x2 - x1) * (z - z1) / (z2 - z1) + x1
+            if x < crossing:
+                inside = not inside
+        previous = current
+    return inside
+
+
+def _plane_height_at(
+    points: list[tuple[float, float, float]], x: float, z: float
+) -> float | None:
+    """The y of a polygon's plane at (x, z), or None for a vertical polygon."""
+    normal = _polygon_normal(points)
+    if abs(normal[1]) <= 1e-12:
+        return None  # A vertical polygon is a wall, not ground.
+    center = [sum(point[axis] for point in points) / len(points) for axis in range(3)]
+    return center[1] - (normal[0] * (x - center[0]) + normal[2] * (z - center[2])) / normal[1]
+
+
+def ground_heights(
+    nodes: list[Any],
+    models: list[Any],
+    x: float,
+    z: float,
+) -> list[float]:
+    """All world heights of ground polygons over (x, z).
+
+    Only terrain-flagged nodes count, and only those whose transform is a
+    pure translation (or absent): those are the same nodes apply_terrain_edits
+    can edit, and each vertex is moved by its node's translation the same way.
+    A polygon's height at (x, z) comes from its plane, so a polygon bent by an
+    edit still reports one height. Call this after apply_terrain_edits to see
+    the edited ground.
+    """
+    if not isinstance(nodes, list) or not isinstance(models, list):
+        raise SceneryError("terrain: GameZ nodes and models must be lists.")
+    heights: list[float] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        flags = node.get("flags")
+        if not isinstance(flags, dict) or not flags.get("terrain"):
+            continue
+        model_index = node.get("model_index")
+        if not _is_int(model_index) or not (0 <= model_index < len(models)):
+            continue
+        model = models[model_index]
+        vertices = model.get("vertices") if isinstance(model, dict) else None
+        polygons = model.get("polygons") if isinstance(model, dict) else None
+        if not isinstance(vertices, list) or not isinstance(polygons, list):
+            continue
+        transform = _extract_node_transform(node)
+        if transform is None or not transform.is_translation_only:
+            # A rotated or scaled terrain node is a separate prop, and
+            # apply_terrain_edits refuses to move it too, so its polygons are
+            # not the editable ground.
+            continue
+        for polygon in polygons:
+            if not isinstance(polygon, dict):
+                continue
+            indices = polygon.get("vertex_indices")
+            if not isinstance(indices, list) or len(indices) < 3:
+                continue
+            corners: list[tuple[float, float, float]] = []
+            for vertex_index in indices:
+                if not _is_int(vertex_index) or not (0 <= vertex_index < len(vertices)):
+                    corners = []
+                    break
+                coords = _vec3_values(vertices[vertex_index])
+                if coords is None:
+                    corners = []
+                    break
+                corners.append(
+                    (
+                        coords[0] + transform.tx,
+                        coords[1] + transform.ty,
+                        coords[2] + transform.tz,
+                    )
+                )
+            if not corners:
+                continue
+            if isinstance(polygon.get("flags"), dict) and polygon["flags"].get("tri_strip"):
+                # A strip's triangles are consecutive triples, not one polygon.
+                triangles = [
+                    [corners[i], corners[i + 1], corners[i + 2]] for i in range(len(corners) - 2)
+                ]
+            else:
+                triangles = [corners]
+            for triangle in triangles:
+                if _point_in_polygon_xz(triangle, x, z):
+                    height = _plane_height_at(triangle, x, z)
+                    if height is not None:
+                        heights.append(height)
+    return heights
+
+
+def ground_height(
+    nodes: list[Any],
+    models: list[Any],
+    x: float,
+    z: float,
+    authored_y: float,
+    label: str,
+) -> float:
+    """The ground height at (x, z) nearest the authored height.
+
+    Of several surfaces over (x, z), the one nearest `authored_y` wins, so a
+    start or nav point lands on the surface its author meant. With no ground
+    there at all, refuse, naming the asset.
+    """
+    heights = ground_heights(nodes, models, x, z)
+    if not heights:
+        raise SceneryError(f"object: {label}: position ({x}, {z}) is outside the ground.")
+    return min(heights, key=lambda height: abs(height - authored_y))

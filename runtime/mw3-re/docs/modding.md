@@ -566,12 +566,29 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   export terrain height edits only. C1 has 25 slots: 9 city buildings, 8 SRM turrets, 4 repair
   stations, 3 bunkers and 1 factory. Its communications centre and tripod turrets are refused,
   because the building or the legs under them are separate scenery that would stay behind.
-- An object is placed at the height it is given. It isn't moved to the ground.
+- A placed scenery object is placed at the height it is given; it isn't moved to the ground.
+  (Only the start and the nav points below are put on the ground.)
 - A terrain edit splits the ground polygons it bends into triangles, and adds corners where a moved
   point lies on a neighbour's edge. The engine draws or hides a whole polygon by its last three
   corners, so a bent one would leave a hole in the ground. An edit that can't be split is refused.
   Steep edits can still leave a gap up to about 0.3 m wide beside an existing corner or on a sliver.
-- Spawn and nav-point edits are refused in this version (missions keep the base start).
+- One `spawn` asset with faction `player` is the start, for the mission and for Instant Action:
+  it moves the `player` and `stealth` records of `aiv.zrd` in `readerm<n>.zbd` and `readeria1.zbd`.
+  A second spawn, or a spawn of another faction, is refused with the asset named. With no spawn,
+  the base's start stays.
+- `nav` assets, in project order and at most 10, replace every nav point after the start in every
+  `waynet_*.zrd` of the world's own `reader.zbd`, chained from the start with a null link at the
+  end. Each point's `auxname` is assigned by place (Able, Baker, Charlie, Dog, Echo, then the
+  silent Foxtrot, Golf, Hotel, India, Juliet) and its shown `name` is the author's name: 1-32
+  printable ASCII characters after trimming, not starting with `MSG_`. With no `nav` asset, the
+  base's points stay and only point 0 follows a moved start.
+- The start and the nav points are put on the ground of the edited map at their x, z; of several
+  surfaces there, the one nearest the authored height is taken. A position with no ground under
+  it is refused ("outside the ground").
+- An objective whose `nav` names a nav point that the new points removed keeps everything but its
+  `nav` key.
+- A reader archive a change touches is repacked from the builder's cached generation; the others
+  are still copied from the install byte for byte.
 - Custom drop loadouts are refused (`drop_config` must be absent, `null`, or `{}`).
 - Maps render untextured for now: packs never copy stock texture archives, and reading textures and
   HD data from the base world is separate runtime work.
