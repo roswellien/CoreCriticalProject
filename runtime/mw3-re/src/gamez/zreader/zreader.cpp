@@ -260,6 +260,11 @@ void make_notes(bool none) {
 }  // namespace
 
 const std::vector<mech3::ModWarning>& load_notes() { return g_notes; }
+std::vector<mech3::ModWarning> swap_load_notes(std::vector<mech3::ModWarning> notes) {
+  std::vector<mech3::ModWarning> previous = std::move(g_notes);
+  g_notes = std::move(notes);
+  return previous;
+}
 
 // Mech3.exe 1.2 @ 0x00557180. Returns the bytes read.
 // The exe reads nodes from the file until every list's count is met and knows no end: an entry whose list
@@ -938,9 +943,17 @@ Node* parse_text(std::FILE* file) {
 // zutl::open, the write dir then the mounts, for the original's _access and
 // search path, and read with stdio.
 LoadHook g_load_hook = nullptr;
-void set_load_hook(LoadHook hook) { g_load_hook = hook; }
+LoadHook set_load_hook(LoadHook hook) {
+  const auto saved = g_load_hook;
+  g_load_hook = hook;
+  return saved;
+}
 MissingHook g_missing_hook = nullptr;
-void set_missing_hook(MissingHook hook) { g_missing_hook = hook; }
+MissingHook set_missing_hook(MissingHook hook) {
+  const auto saved = g_missing_hook;
+  g_missing_hook = hook;
+  return saved;
+}
 
 // Ours (docs/modding.md, Readable files read directly): a mod's own copy of
 // an archive's entry, at the archive's own folder (zbd\\c1\\ for the c1

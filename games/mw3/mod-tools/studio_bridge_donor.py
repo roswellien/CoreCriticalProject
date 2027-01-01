@@ -1,4 +1,4 @@
-"""Default-off donor bridge contracts for files and decoded MW5 inventories.
+"""Default-off donor bridge contracts for imports and the native MW3 snapshot handler.
 
 The flag is resolved once from the process environment. Requests and projects cannot
 enable it. Later donor modules extend these fixed sibling entry points.
@@ -35,7 +35,7 @@ def capabilities() -> dict[str, str]:
         return dict.fromkeys(OPERATIONS, "guarded")
     return {
         "donor-import": "available",
-        "mw3-read-controller": "unavailable",
+        "mw3-read-controller": "available",
         "donor-fit": "unavailable",
         "prepare-export": "unavailable",
     }
@@ -44,11 +44,10 @@ def capabilities() -> dict[str, str]:
 def register_commands(subparsers: Any) -> None:
     """Keep executable selection on the CLI, outside request/project data."""
     for operation in OPERATIONS:
-        help_text = (
-            "import a local model file or decoded MW5 inventory into an immutable run"
-            if operation == "donor-import"
-            else "donor operation (not available yet)"
-        )
+        help_text = {
+            "donor-import": "import a local model file or decoded MW5 inventory into an immutable run",
+            "mw3-read-controller": "decode an installed MW3 mech's definition, skeletons and gaits",
+        }.get(operation, "donor operation (not available yet)")
         parser = subparsers.add_parser(operation, help=help_text)
         parser.add_argument("--request", type=Path, required=True)
         if operation in ("mw3-read-controller", "prepare-export"):
@@ -108,6 +107,15 @@ def dispatch(arguments: Any) -> dict[str, Any]:
             context = getattr(error, "context", operation)
             detail = getattr(error, "detail", str(error))
             return {"ok": False, "context": context, "message": detail}
+    elif operation == "mw3-read-controller":
+        # The dispatcher installs only fixed sibling import paths, including
+        # packaged pack tools. Executable paths are never read from JSON.
+        from mw3_donor import read_controller
+
+        try:
+            return read_controller(arguments.request, arguments.runtime, arguments.install)
+        except Exception as error:
+            return {"ok": False, "context": operation, "message": str(error)}
     else:
         message = "This donor operation is unavailable in this build. No files were read or written."
     return {"ok": False, "context": operation, "message": message}

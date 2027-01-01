@@ -11,9 +11,13 @@ using CoreCriticalModStudio.Core;
 using Microsoft.Win32.SafeHandles;
 using MW3RemasterLauncher.Core;
 
+// These checks exercise WPF contracts without competing with GPU playtests.
+System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+
 if (args.Contains("__donor_env_1__") || args.Contains("__donor_env_0__"))
     return DonorFeatureChecks.EnvironmentProbe(args);
 if (args.Contains("--donor-contract-probe")) return await DonorFeatureChecks.ProbeAsync();
+if (args.Contains("--mw3-donor-check")) return await Mw3DonorChecks.ProbeAsync();
 if (args.Length == 2 && args[0] == "--donor-window-probe")
     return await DonorFeatureChecks.WindowProbeAsync(args[1]);
 if (args.Length == 2 && args[0] == DonorFileImportChecks.ProbeArgument)
@@ -105,6 +109,7 @@ try
     Check("pending transactions preserve bytes, conflicts and writer locks", () => DonorProjectChecks.Transactions(Folder("donor-transactions")));
     Check("array insertions and removals preserve nested bytes, BOM and newlines", () => DonorProjectChecks.Arrays(Folder("donor-arrays")));
     await CheckAsync("donor guard resolves once and propagates explicit child environments", DonorFeatureChecks.ProcessesAsync);
+    await CheckAsync("MW3 donor bridge requires resolved runtime and stock inputs", Mw3DonorChecks.RunAsync);
     await CheckAsync("New project choices and pending UI block unavailable operations",
         () => wpf.RunAsync("Pending donor UI", _ => DonorFeatureChecks.WindowAsync(root), TimeSpan.FromSeconds(30)));
     await CheckAsync("ordinary-file donor import stages immutable runs, previews and reports behind the guard",

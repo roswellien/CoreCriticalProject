@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,9 @@ bool mechlib_materials_from_json(const std::string& json, std::vector<uint8_t>* 
 // `<model>.flt.json`: {"nodes": [...], "models": [...]}, the tree from node 0
 // down, each node's record, its object3d and its model.
 bool mechlib_model_from_json(const std::string& json, std::vector<uint8_t>* entry, std::string* why);
+// Bounded inverse of the mechlib member writer. It does not allocate native
+// scene nodes or resolve textures; malformed/trailing bytes refuse atomically.
+bool mechlib_model_to_json(const uint8_t* entry, size_t size, std::string* json, std::string* why);
 
 // One model's JSON (unzbd's, as in a mechlib tree or gamez's models.json) as its 0x5c record and its data
 // (vertices, normals, morphs, lights, polygons): for gamez's model array, which keeps them apart. `path`

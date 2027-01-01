@@ -25,7 +25,8 @@
       "maximum": 1
     },
     "basis": {
-      "$ref": "#/$defs/native_basis"
+      "$ref": "#/$defs/native_basis",
+      "description": "Basis for reference matrices. Native node data retains its named row-vector Mat34 fields for the native writer and build_mech_base; consumers explicitly transpose those fields when computing column-vector references."
     },
     "nodes": {
       "type": "array",

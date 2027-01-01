@@ -1,4 +1,4 @@
-"""Asset-free contract tests; every donor operation remains a visible refusal."""
+"""Asset-free guard and command contracts; only the native MW3 reader is available."""
 
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ class DonorBridgeTests(unittest.TestCase):
                 expected_caps = (
                     {
                         "donor-import": "available",
-                        "mw3-read-controller": "unavailable",
+                        "mw3-read-controller": "available",
                         "donor-fit": "unavailable",
                         "prepare-export": "unavailable",
                     }
@@ -71,6 +71,8 @@ class DonorBridgeTests(unittest.TestCase):
                         self.assertIn("disabled", payload["message"])
                     elif operation == "donor-import":
                         self.assertIn("not found", payload["message"])
+                    elif operation == "mw3-read-controller":
+                        self.assertIn("Request", payload["message"])
                     else:
                         self.assertIn("unavailable", payload["message"])
                 self.assertEqual(list(self.root.iterdir()), [])
@@ -153,7 +155,7 @@ class DonorBridgeTests(unittest.TestCase):
             payload["capabilities"],
             {
                 "donor-import": "available",
-                "mw3-read-controller": "unavailable",
+                "mw3-read-controller": "available",
                 "donor-fit": "unavailable",
                 "prepare-export": "unavailable",
             },

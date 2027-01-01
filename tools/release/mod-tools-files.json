@@ -58,6 +58,7 @@
     "games/mw3/mod-tools/donor_mw5_import.py",
     "games/mw3/mod-tools/donor_blend_scan.py",
     "games/mw3/mod-tools/donor_blender_import.py",
+    "games/mw3/mod-tools/mw3_donor.py",
     "tools/packs/check_pack.py",
     "tools/packs/fill_file_table.py",
     "tools/packs/json_schema_subset.py",

@@ -33,6 +33,15 @@ CHECKED_KEYWORDS = {
     "minItems",
     "maxItems",
     "uniqueItems",
+    "not",
+    "propertyNames",
+    "minProperties",
+    "maxProperties",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
 }
 
 
@@ -75,6 +84,10 @@ def _resolve_reference(reference: str, root_schema: dict[str, Any]) -> dict[str,
 def _is_type(value: Any, type_name: str) -> bool:
     # bool is a subclass of int in Python, but true is not a number in JSON Schema.
     is_boolean = isinstance(value, bool)
+    if isinstance(type_name, list):
+        return any(_is_type(value, candidate) for candidate in type_name)
+    if type_name == "null":
+        return value is None
     if type_name == "object":
         return isinstance(value, dict)
     if type_name == "array":
@@ -173,6 +186,27 @@ def _check(
     if "$ref" in schema:
         referenced = _resolve_reference(schema["$ref"], root_schema)
         _check(value, referenced, root_schema, path, violations)
+    if "not" in schema:
+        rejected: list[Violation] = []
+        _check(value, schema["not"], root_schema, path, rejected)
+        if not rejected:
+            report("not", "matches a forbidden value")
+    for keyword in ("anyOf", "oneOf", "allOf"):
+        if keyword not in schema:
+            continue
+        matches = 0
+        for branch in schema[keyword]:
+            branch_violations: list[Violation] = []
+            _check(value, branch, root_schema, path, branch_violations)
+            matches += not branch_violations
+        if keyword == "anyOf":
+            valid = matches >= 1
+        elif keyword == "oneOf":
+            valid = matches == 1
+        else:
+            valid = matches == len(schema[keyword])
+        if not valid:
+            report(keyword, f"matched {matches} branches")
 
     if "type" in schema and not _is_type(value, schema["type"]):
         report("type", f"expected {schema['type']}")
@@ -195,6 +229,10 @@ def _check(
             report("minimum", f"less than {schema['minimum']}")
         if "maximum" in schema and value > schema["maximum"]:
             report("maximum", f"more than {schema['maximum']}")
+        if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
+            report("exclusiveMinimum", f"not above {schema['exclusiveMinimum']}")
+        if "exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"]:
+            report("exclusiveMaximum", f"not below {schema['exclusiveMaximum']}")
     elif isinstance(value, list):
         _check_array(value, schema, root_schema, path, violations, report)
     elif isinstance(value, dict):
@@ -237,6 +275,13 @@ def _check_object(
     violations: list[Violation],
     report: Any,
 ) -> None:
+    if "minProperties" in schema and len(value) < schema["minProperties"]:
+        report("minProperties", f"fewer than {schema['minProperties']} properties")
+    if "maxProperties" in schema and len(value) > schema["maxProperties"]:
+        report("maxProperties", f"more than {schema['maxProperties']} properties")
+    if "propertyNames" in schema:
+        for name in value:
+            _check(name, schema["propertyNames"], root_schema, f"{path}/{name}", violations)
     for name in schema.get("required", []):
         if name not in value:
             report("required", f"missing {name}")

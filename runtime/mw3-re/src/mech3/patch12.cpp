@@ -85,6 +85,8 @@ bool is_10(const std::string& path) {
 }
 
 void forget_files() { g_is_10.clear(); }
+FileVersionScope::FileVersionScope() : saved_(std::move(g_is_10)) { g_is_10.clear(); }
+FileVersionScope::~FileVersionScope() { g_is_10 = std::move(saved_); }
 
 int provide_files() {
   int n = 0;
