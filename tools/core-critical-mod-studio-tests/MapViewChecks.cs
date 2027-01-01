@@ -105,6 +105,11 @@ internal static class MapViewChecks
         CheckDamaged(root, "area", terrain => terrain["area"]!["max_x"] = 0, "area is empty");
         CheckDamaged(root, "type", terrain => terrain["vertices"] = "none", "terrain.json");
         CheckDamaged(root, "locked", terrain => terrain["locked_vertices"]![0] = 99, "out of range");
+
+        var files = WritePreview(Path.Combine(root, "twice"), SlopeDocument());
+        const string shape = """{"vertices": [[0,0,0],[4,0,0],[0,3,0]], "faces": [[0,1,2]]}""";
+        File.WriteAllText(files.ObjectsFile, $$"""{"bunker": {{shape}}, "bunker": {{shape}}}""");
+        Expect<InvalidDataException>(() => MapData.Read(files), "objects.json");
     }
 
     private static void CheckDamaged(
@@ -264,6 +269,15 @@ internal static class MapViewChecks
             var toPlace = new Vector3((float)place.X, (float)place.Y, (float)place.Z) - origin;
             double miss = Vector3.Cross(toPlace, direction).Length();
             Require(miss < 1, $"{mode}: the line of sight passes {miss} m beside {place}.");
+
+            // One window unit to the right must be as many metres as the editor says.
+            var sideways = Vector3D.CrossProduct(pose.Look, new Vector3D(0, 1, 0));
+            if (sideways.Length < 1e-6) continue;
+            sideways.Normalize();
+            double metres = MapCamera.MetresPerUnit(pose, mode, place, window);
+            var beside = MapCamera.ToScreen(pose, mode, place + sideways * metres, window)!.Value;
+            Require(Math.Abs((beside - shown).Length - 1) < 0.01,
+                $"{mode}: the size of a window unit at {place} is wrong.");
         }
         Require(mode != MapViewMode.Free || MapCamera.ToScreen(pose, mode,
             pose.Position - pose.Look, window) is null, "A place behind the camera shows.");
