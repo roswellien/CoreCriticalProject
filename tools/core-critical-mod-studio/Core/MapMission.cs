@@ -106,6 +106,9 @@ public sealed class MapMission(MapProject project)
         int ofType = project.Objects.Count(item => item.IsTrigger && item.AssetType == target);
         if (ofType == 1) return null;
         if (ofType > 1) return "The map has more than one trigger of this type. Choose one.";
+        // The browser editor could aim at a type of object, which the map builder doesn't know.
+        if (project.Objects.Any(item => item.AssetType == target))
+            return "A goal aims at one object, not at a type. Choose one of them.";
         return target.Length == 0 ? "Choose a target."
             : $"\"{target}\" isn't on this map. Choose another target.";
     }

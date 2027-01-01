@@ -52,6 +52,7 @@ public partial class MapSection : UserControl, IStudioSection
         ExportPanel.Failed += ShowError;
         ExportPanel.ObjectRequested += SelectObject;
         MissionPanel.ObjectRequested += SelectObject;
+        MissionPanel.Refused += ShowStatus;
         MissionPanel.SelectedObject = () => editor?.Selection is [var only] ? only : null;
         ExportPanel.BusyChanged += ShowBusy;
         MapView.View.RenderingFailed += ShowError;

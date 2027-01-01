@@ -48,7 +48,7 @@ internal static class MapMissionChecks
             .SequenceEqual([MapMission.AnyEnemy, "trig_evac", "bunker_1", "zone"]),
             "The list of targets is wrong.");
         foreach (var (target, isGood) in new[]
-            { ("bunker_1", true), ("trig_evac", true), ("fuel_tank", false), ("p_spawn", false) })
+            { ("bunker_1", true), ("trig_evac", true), ("fuel_tank", false), ("p_spawn", false), ("bunker", false) })
         {
             mission.SetTarget(MapMission.Primary, 0, target);
             Require(mission.Goals(MapMission.Primary)[0].Problem is null == isGood,
@@ -97,8 +97,12 @@ internal static class MapMissionChecks
         Require(mission.Goals(MapMission.Primary)[0].Text == "New goal",
             "Typing isn't one undo step.");
 
-        panel.SelectedObject = () => project.Objects[1];
         var buttons = (WrapPanel)((StackPanel)panel.PrimaryGoals.Children[0]).Children[2];
+        string? refusal = null;
+        panel.Refused += message => refusal = message;
+        SectionChecks.Click((Button)buttons.Children[0]);
+        Require(refusal is not null, "Nothing says that no object is selected.");
+        panel.SelectedObject = () => project.Objects[1];
         SectionChecks.Click((Button)buttons.Children[0]);
         Require(mission.Goals(MapMission.Primary)[0] is { Target: "bunker_1", Problem: null },
             "The selected object didn't become the target.");

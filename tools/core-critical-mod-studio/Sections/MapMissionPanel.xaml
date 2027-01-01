@@ -6,7 +6,7 @@
             <TextBlock Text="Goals" FontWeight="SemiBold" />
             <TextBlock TextWrapping="Wrap" FontSize="11" Margin="0,2,0,4"
                        Foreground="{StaticResource BrushMuted}"
-                       Text="Goals count when the map is played as a single mission. Instant Action keeps its own waves. Without goals here, the map keeps those of its base mission." />
+                       Text="Goals belong to the map as a single mission. Instant Action keeps its own waves. Without goals here, the map keeps those of its base mission." />
             <TextBlock x:Name="GoalsNote" TextWrapping="Wrap" FontSize="11" Margin="0,0,0,4"
                        Foreground="{StaticResource BrushMuted}"
                        AutomationProperties.Name="Goals in the game" />

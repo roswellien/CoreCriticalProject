@@ -28,6 +28,9 @@ public partial class MapMissionPanel : UserControl
     /// <summary>Asks for an object to be selected, by its id.</summary>
     public event Action<string>? ObjectRequested;
 
+    /// <summary>Says why something that was asked for wasn't done.</summary>
+    public event Action<string>? Refused;
+
     /// <summary>Gives the one selected object, which can become the target of a goal.</summary>
     public Func<MapObject?> SelectedObject { get; set; } = () => null;
 
@@ -173,6 +176,8 @@ public partial class MapMissionPanel : UserControl
     {
         if (SelectedObject() is { IsSpawn: false } item)
             mission!.SetTarget(kind, index, item.AssetId);
+        else
+            Refused?.Invoke("Select one object on the map first. The start position can't be a goal.");
     }
 
     // All letters typed in a row in one box are one undo step.
