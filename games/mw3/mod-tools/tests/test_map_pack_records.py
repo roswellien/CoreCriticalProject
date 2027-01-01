@@ -869,18 +869,35 @@ class ObjectiveTriggerTests(unittest.TestCase):
         groups = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
         self.assertEqual(groups["fail"], [])
 
-    def test_a_one_word_text_is_never_one_of_the_games_field_names(self) -> None:
+    def test_no_text_is_stored_as_a_field_name_the_game_knows(self) -> None:
         # The game searches the whole record for a field's name, the texts included.
-        self.project.assets = [MapAsset("s1", "trig_sensor", "Sensor", 300.0, 2.0, 5.0,
-                                        trigger_action="radio_callout", trigger_audio="hq_roger",
-                                        trigger_message="shutdown")]
-        self.goal("any_enemy")
-        self.project.objectives["primary"][0]["desc"] = "cond_salvage"
-        result = self.compile()
-        goal = pairs(pairs(result["reader"]["objectives.zrd"][0])["m1"])["primary"]
-        self.assertEqual(goal[1][:2], ["desc", ["cond_salvage "]])
-        valve = pairs(result["readerm1"]["valves.zrd"][0])["map_trigger_1"]
-        self.assertEqual(valve[-2:], ["message", ["shutdown ", 1]])
+        # Every name mech_objective.cpp and zrdrvalve.cpp look for:
+        goal_fields = (
+            "active button cmd cond_salvage desc entity fail final goal_count group key list m1 "
+            "nav node part persist point primary radius salvage secondary set_valve silent "
+            "simultaneous sound state test value valve velocity visible weapon"
+        ).split()
+        valve_fields = (
+            "all_nonzero all_zero animation animation_once any_nonzero any_zero attack_strategy "
+            "canleave delayupdate destroy message missionabort missioncomplete missionreset "
+            "namelist scan_aim scan_hit scan_time setteam shutdown sound sound_once teleport "
+            "update value"
+        ).split()
+        for name in sorted({*goal_fields, *valve_fields}):
+            with self.subTest(text=name):
+                self.project.assets = [
+                    MapAsset("s1", "trig_sensor", "Sensor", 300.0, 2.0, 5.0,
+                             trigger_action="radio_callout", trigger_audio="hq_roger",
+                             trigger_message=name),
+                ]
+                self.project.objectives = {
+                    "primary": [{"desc": name, "target": "any_enemy"}], "secondary": [],
+                }
+                result = self.compile()
+                goal = pairs(pairs(result["reader"]["objectives.zrd"][0])["m1"])["primary"]
+                self.assertEqual(goal[1][:2], ["desc", [f"{name} "]])
+                valve = pairs(result["readerm1"]["valves.zrd"][0])["map_trigger_1"]
+                self.assertEqual(valve[-2:], ["message", [f"{name} ", 1]])
 
     def test_mines_use_float_ground_points_keep_base_mines_and_only_m_blocks(self) -> None:
         self.project.assets = [MapAsset("m1", "trig_minefield", "Mines", 0.0, 9.0, 0.0,
