@@ -225,17 +225,16 @@ def integrate_velocity(velocities, start, end, duration):
     return total
 
 
-# How far a sole may be from the ground, as a share of the mech's height: about one
-# centimetre up close, where MW3's own Bushwacker stands half a centimetre too deep.
-# The far-away model is simplified, which moves its soles by up to seven centimetres.
-CONTACT_TOLERANCE = (0.0015, 0.01)
-# A planted foot may slide no more than the MW3 mech's own, at the import's size. The one
-# percent covers the few millimetres by which transfer() may move a foot (keep_loop_start).
+# How far a sole may be from the ground, as a share of the mech's height: six millimetres
+# for a mech of this size. MW3's own Bushwacker stands that much too deep.
+CONTACT_TOLERANCE = 0.0007
+# A planted foot may slide no more than the MW3 mech's own, at the import's size. The
+# one percent covers the few millimetres by which transfer() may move a foot (keep_loop_start).
 SLIP_ALLOWANCE = 1.01
 # In a trot or run MW3's mechs leave the ground for a moment. A foot of another shape leaves
 # it slightly sooner or later: by up to this share of the loop, and two centimetres in height.
 LIFT_OFF_WINDOW = 0.025
-LIFT_OFF_TOLERANCE = (0.0025, 0.01)
+LIFT_OFF_TOLERANCE = 0.0025
 
 
 def nearby_lift(places, lowest_soles, index):
@@ -269,7 +268,7 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
         soles = {s: [name for name in vertices if name in ("Foot0_"+s, "Toe_"+s)] for s in ("Left", "Right")}
         require(all(soles.values()), "Both fitted feet need sole geometry.")
         standing_low = [min(float(vertices[name][:, 2].min()) for name in soles[s]) for s in ("Left", "Right")]
-        contact = CONTACT_TOLERANCE[lod]*project["target_height"]
+        contact = CONTACT_TOLERANCE*project["target_height"]
         require(max(map(abs, standing_low)) <= contact, "Standing sole is not on the ground.",
                 gait, lod=lod, soles=standing_low)
         full_height = max(points[:, 2].max() for points in vertices.values())-min(points[:, 2].min() for points in vertices.values())
@@ -326,10 +325,12 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
         # Stock sole penetration is a measured baseline, not an invented plane.
         # Its geometry is provided separately so fitted drawables cannot hide it.
         require('stock_soles' in refs, "Stock sole measurements are missing.")
-        stock_soles = refs['stock_soles'][lod]
+        # Both models follow the same movement, so both are compared with MW3's close-up
+        # model. MW3's simpler far-away feet don't reach as deep.
+        stock_soles = refs['stock_soles'][0]
         stock_low = []
         for time in times:
-            current = control_pose(refs["donor"][lod], stock["tracks"], time, duration,gait)
+            current = control_pose(refs["donor"][0], stock["tracks"], time, duration,gait)
             minima = []
             for side in "lr":
                 points = [float((vertices_ @ (AXIS.T@current[name]@AXIS).T)[:, 1].min())
@@ -349,7 +350,7 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                     failures.append(dict(lod=lod, check="sole_penetration", frame=frame_number,
                                          side=side, measured=float(low[i, side]), stock=float(stock_low[i, side])))
             stock_lift = nearby_lift(places, stock_support, i)
-            lift_tolerance = LIFT_OFF_TOLERANCE[lod]*project["target_height"]
+            lift_tolerance = LIFT_OFF_TOLERANCE*project["target_height"]
             if gait in MOVING and min(low[i]) > stock_lift+lift_tolerance:
                 failures.append(dict(lod=lod, check="ground_support", frame=frame_number, error=float(min(low[i]))))
         slip, slip_failures = [], []
