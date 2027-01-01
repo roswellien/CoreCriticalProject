@@ -788,7 +788,7 @@ internal static partial class ProjectKindChecks
     private static MechProject InvokeMechCreate(
         string folder, string templateFolder, string? installRoot, object hooks) =>
         (MechProject)InvokeInternal(typeof(MechProject), "CreateInternal", null,
-            [folder, templateFolder, installRoot, hooks])!;
+            [folder, templateFolder, installRoot, hooks, false])!;
 
     private static void InvokeMechSaveStudio(MechProject project, object hooks) =>
         InvokeInternal(typeof(MechProject), "SaveStudioInternal", project, [hooks]);
