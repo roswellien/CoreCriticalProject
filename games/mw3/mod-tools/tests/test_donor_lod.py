@@ -1,0 +1,104 @@
+"""Protected partition checks are independent of Blender's modifier claims."""
+
+import copy
+import os
+import sys
+import unittest
+from pathlib import Path
+
+TOOLS=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(TOOLS))
+sys.path.insert(0,str(TOOLS.parents[2]/'tools/packs'))
+from donor_lod import minimum_triangles,partitions,reduce_scene,validate_partition
+from mech_model_converter.data import ConversionError
+
+
+def vertex(position,uv=None):
+    return dict(position=position,normal=[0,0,1],uv=uv or [position[0],position[1]],weights=[['Pelvis',1.0]])
+
+
+class DonorLodTests(unittest.TestCase):
+    def scene(self):
+        return {'version':1,'objects':[{'name':'part','material':'white','vertices':[
+            vertex([0,0,0]),vertex([1,0,0]),vertex([1,1,0]),
+            vertex([0,0,0]),vertex([1,1,0]),vertex([0,1,0])]}]}
+
+    def test_connected_quad_has_four_protected_edges(self):
+        parts=partitions(self.scene())
+        self.assertEqual(len(parts),1)
+        self.assertEqual(len(parts[0]['boundary']),4)
+        validate_partition(parts[0],copy.deepcopy(parts[0]),1)
+
+    def test_boundary_only_quad_cannot_lose_a_face(self):
+        part=partitions(self.scene())[0]
+        self.assertEqual(minimum_triangles(part),2)
+        after=copy.deepcopy(part)
+        after['faces'].pop()
+        after['boundary']=[[0,1],[1,2],[0,2]]
+        with self.assertRaises(ConversionError):
+            validate_partition(part,after,1)
+
+    def test_ambiguous_coincident_edge_keeps_every_face_in_protected_islands(self):
+        from collections import Counter
+        scene={'version':1,'objects':[{'name':'sheets','material':'white','vertices':[
+            vertex([0,0,0]),vertex([1,0,0]),vertex([0,1,0]),
+            vertex([1,0,0]),vertex([0,0,0]),vertex([0,-1,0]),
+            vertex([0,0,0]),vertex([1,0,0]),vertex([0,.5,0])]}]}
+        parts=partitions(scene)
+        self.assertEqual(len(parts),3)
+        self.assertTrue(all(len(part['faces'])==1 and len(part['boundary'])==3 for part in parts))
+        before=Counter(tuple(corner['position']) for corner in scene['objects'][0]['vertices'])
+        after=Counter(tuple(part['vertices'][index]['position']) for part in parts for face in part['faces'] for index in face)
+        self.assertEqual(before,after)
+        self.assertEqual(sum(part['protected_junction_faces'] for part in parts),3)
+
+    def test_uv_hard_normal_and_owner_boundaries_cannot_weld(self):
+        for attribute,replacement in [('uv',[.2,.3]),('normal',[0,1,0])]:
+            scene=self.scene()
+            for corner in scene['objects'][0]['vertices'][3:]: corner[attribute]=replacement
+            self.assertEqual(len(partitions(scene)),2)
+        scene=self.scene();scene['objects'].append(copy.deepcopy(scene['objects'][0]))
+        scene['objects'][1]['name']='other_owner'
+        self.assertEqual(len(partitions(scene)),2)
+
+    def test_every_protected_delta_refuses(self):
+        before=partitions(self.scene())[0]
+        for field,value in [('position',[.01,0,0]),('uv',[.01,0]),('normal',[0,1,0]),('weights',[['Torso_Twist',1.]])]:
+            after=copy.deepcopy(before);after['vertices'][0][field]=value
+            with self.subTest(field=field),self.assertRaises(ConversionError):
+                validate_partition(before,after,1)
+
+    def test_boundary_loss_new_boundary_and_identity_changes_refuse(self):
+        before=partitions(self.scene())[0]
+        for mutation in ('loss','new','owner','material','name'):
+            after=copy.deepcopy(before)
+            if mutation=='loss': after['boundary'].pop()
+            elif mutation=='new': after['boundary'].append([0,2])
+            else: after[mutation]='changed'
+            with self.subTest(mutation=mutation),self.assertRaises(ConversionError):
+                validate_partition(before,after,1)
+
+    def test_no_blender_needed_for_already_small_lod(self):
+        scene=self.scene();result,report=reduce_scene(scene,2,1)
+        self.assertIs(result,scene)
+        self.assertEqual(report['triangles'],2)
+
+    def test_reduction_requires_machine_blender(self):
+        with self.assertRaisesRegex(ConversionError,'Set Blender'):
+            reduce_scene(self.scene(),1,1)
+
+    @unittest.skipUnless(os.environ.get('DONOR_TEST_BLENDER'),'Set DONOR_TEST_BLENDER for CPU background modifier qualification.')
+    def test_blender_collapse_qualifies_protected_planar_grid(self):
+        vertices=[]
+        size=10
+        for y in range(size):
+            for x in range(size):
+                a,b,c,d=([x,y,0],[x+1,y,0],[x+1,y+1,0],[x,y+1,0])
+                vertices.extend(vertex(position) for position in (a,b,c,a,c,d))
+        scene={'version':1,'objects':[{'name':'grid','material':'white','vertices':vertices}]}
+        output,report=reduce_scene(scene,120,1,blender=Path(os.environ['DONOR_TEST_BLENDER']))
+        self.assertLessEqual(sum(len(obj['vertices'])//3 for obj in output['objects']),120)
+        self.assertEqual(report['blender'].split()[0],'5.2.2')
+
+
+if __name__=='__main__': unittest.main()

@@ -153,8 +153,8 @@ class StudioBridgeDonorFileTests(unittest.TestCase):
             ver["capabilities"],
             {
                 "donor-import": "available",
-                "mw3-read-controller": "unavailable",
-                "donor-fit": "unavailable",
+                "mw3-read-controller": "available",
+                "donor-fit": "available",
                 "prepare-export": "unavailable",
             },
         )

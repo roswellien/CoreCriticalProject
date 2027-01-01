@@ -36,7 +36,7 @@ def capabilities() -> dict[str, str]:
     return {
         "donor-import": "available",
         "mw3-read-controller": "available",
-        "donor-fit": "unavailable",
+        "donor-fit": "available",
         "prepare-export": "unavailable",
     }
 
@@ -107,6 +107,18 @@ def dispatch(arguments: Any) -> dict[str, Any]:
             context = getattr(error, "context", operation)
             detail = getattr(error, "detail", str(error))
             return {"ok": False, "context": context, "message": detail}
+    elif operation == "donor-fit":
+        try:
+            if not arguments.request.is_file():
+                raise FileNotFoundError(f"Request file is missing: {arguments.request}")
+            fitter = _load_fixed_sibling("donor_fit", MOD_TOOLS_DIR / "donor_fit.py")
+            return fitter.run_donor_fit(arguments.request, blender=getattr(arguments, "blender", None))
+        except Exception as error:
+            result = {"ok": False, "context": getattr(error, "context", operation),
+                      "message": getattr(error, "detail", str(error))}
+            if getattr(error, "ids", None):
+                result["ids"] = error.ids
+            return result
     elif operation == "mw3-read-controller":
         # The dispatcher installs only fixed sibling import paths, including
         # packaged pack tools. Executable paths are never read from JSON.

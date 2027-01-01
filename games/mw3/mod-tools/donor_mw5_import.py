@@ -370,7 +370,7 @@ def _apply_texture_bindings(
     """Validate and apply trusted neutral texture bindings onto P03 embedded texture entries."""
     if not bindings:
         return
-    scene = Glb(glb_path).scene()
+    scene = Glb(glb_path, lazy_accessors=True).scene()
     glb_materials = {obj["material"] for obj in scene.get("objects", []) if obj.get("material")}
     glb_materials_folded = {mat.casefold(): mat for mat in glb_materials}
     by_image_idx: dict[int, dict[str, Any]] = {}
@@ -793,6 +793,7 @@ def import_donor_mw5(
                 blender=None,
                 plain_color=validated_color,
                 uv_generation=validated_uv,
+                write_preview=False,
             )
             cockpit_entry = _merge_cockpit_outputs(
                 cockpit_run_dir,

@@ -24,16 +24,41 @@ MAX_DEPTH = 128
 MAX_PRIMITIVES = 4096
 
 
+class AccessorRows:
+    """Read a validated binary attribute without retaining scene-sized row arrays."""
+
+    def __init__(self, data, offset, stride, count, fmt, maximum):
+        self.data, self.offset, self.stride = data, offset, stride
+        self.count, self.fmt, self.maximum = count, fmt, maximum
+
+    def __len__(self):
+        return self.count
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(self.count))]
+        if index < 0:
+            index += self.count
+        if not 0 <= index < self.count:
+            raise IndexError(index)
+        row = list(struct.unpack_from(self.fmt, self.data, self.offset + index*self.stride))
+        require(all(math.isfinite(value) for value in row), "accessor", "nonfinite attribute")
+        if self.maximum is not None:
+            row = [value/self.maximum for value in row]
+        return row
+
+
 class Glb:
     def item(self, key, index):
         values = self.doc.get(key, [])
         require(type(index) is int and 0 <= index < len(values), key, "invalid index")
         return values[index]
 
-    def __init__(self, path, budget=None):
+    def __init__(self, path, budget=None, *, lazy_accessors=False):
         self.budget = budget if budget is not None else Budget()
+        self.lazy_accessors = lazy_accessors
         require(path.stat().st_size <= 512 * 1024 * 1024, path, "GLB exceeds 512 MiB")
-        self.budget.allocate(path.stat().st_size * 3, path)
+        self.budget.allocate(path.stat().st_size * (1 if lazy_accessors else 3), path)
         data = path.read_bytes()
         require(len(data) >= 20, path, "truncated GLB")
         magic, version, size = struct.unpack_from("<4sII", data)
@@ -45,14 +70,17 @@ class Glb:
             size, kind = struct.unpack_from("<II", data, offset)
             offset += 8
             require(size % 4 == 0 and offset + size <= len(data), path, "invalid chunk length")
-            chunks.append((kind, data[offset : offset + size]))
+            # Donor reads keep a view into one immutable file buffer. The
+            # converter's existing eager path and reservations remain unchanged.
+            chunk = memoryview(data)[offset : offset + size] if lazy_accessors else data[offset : offset + size]
+            chunks.append((kind, chunk))
             offset += size
         require(
             [k for k, _ in chunks] == [0x4E4F534A, 0x004E4942], path, "expected JSON and BIN chunks"
         )
         self.budget.allocate(len(chunks[0][1]) * 32, "GLB JSON")
         self.doc = json.loads(
-            chunks[0][1],
+            bytes(chunks[0][1]) if lazy_accessors else chunks[0][1],
             object_pairs_hook=unique_pairs,
             parse_constant=lambda value: number(float(value), str(path)),
         )
@@ -127,6 +155,12 @@ class Glb:
             f"accessor {index}",
             "out of bounds",
         )
+        if self.lazy_accessors:
+            # A binary view and its current row coexist with expanded corners;
+            # whole-accessor row/scalar arrays never exist on this path.
+            self.budget.allocate(2048, f"accessor {index} view")
+            maximum = (255 if component == 5121 else 65535) if accessor.get("normalized") else None
+            return AccessorRows(data, offset, stride, count, fmt, maximum)
         # Includes Python row/scalar overhead and normalized conversion copies.
         self.budget.allocate(count * (128 + width * 64), f"accessor {index}")
         values = [list(struct.unpack_from(fmt, data, offset + i * stride)) for i in range(count)]

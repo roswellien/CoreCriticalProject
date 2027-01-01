@@ -601,6 +601,14 @@ class ReleaseToolsTests(unittest.TestCase):
                 for donor_file in (
                     "games/mw3/mod-tools/donor_import.py",
                     "games/mw3/mod-tools/donor_file_import.py",
+                    "games/mw3/mod-tools/donor_fit.py",
+                    "games/mw3/mod-tools/donor_lod.py",
+                    "games/mw3/mod-tools/donor_lod_blender.py",
+                    "games/mw3/mod-tools/donor_data/joints/canonical-v1.json",
+                    "games/mw3/mod-tools/donor_data/joints/file-v1.json",
+                    "games/mw3/mod-tools/donor_data/joints/mw5-v1.json",
+                    "games/mw3/mod-tools/donor_data/presets/default-v1.json",
+                    "games/mw3/mod-tools/donor_data/presets/mw5-v1.json",
                     "games/mw3/mod-tools/donor_mw5_import.py",
                     "games/mw3/mod-tools/donor_blend_scan.py",
                     "games/mw3/mod-tools/donor_blender_import.py",
@@ -732,7 +740,7 @@ class ReleaseToolsTests(unittest.TestCase):
                  str(output / "missing-request.json")], cwd=output, env=environment,
                 capture_output=True, text=True, timeout=15)
             self.assertEqual(unimpl_result.returncode, 1, unimpl_result.stdout + unimpl_result.stderr)
-            self.assertIn("unavailable", json.loads(unimpl_result.stdout)["message"])
+            self.assertIn("missing-request.json", json.loads(unimpl_result.stdout)["message"])
             # Exercise the packaged reader handler and schema imports under -I
             # outside the checkout, without starting an executable or reading stock.
             result = subprocess.run(

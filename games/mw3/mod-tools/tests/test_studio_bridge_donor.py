@@ -55,7 +55,7 @@ class DonorBridgeTests(unittest.TestCase):
                     {
                         "donor-import": "available",
                         "mw3-read-controller": "available",
-                        "donor-fit": "unavailable",
+                        "donor-fit": "available",
                         "prepare-export": "unavailable",
                     }
                     if flag == "1"
@@ -73,6 +73,8 @@ class DonorBridgeTests(unittest.TestCase):
                         self.assertIn("not found", payload["message"])
                     elif operation == "mw3-read-controller":
                         self.assertIn("Request", payload["message"])
+                    elif operation == "donor-fit":
+                        self.assertIn("missing-request.json", payload["message"])
                     else:
                         self.assertIn("unavailable", payload["message"])
                 self.assertEqual(list(self.root.iterdir()), [])
@@ -156,7 +158,7 @@ class DonorBridgeTests(unittest.TestCase):
             {
                 "donor-import": "available",
                 "mw3-read-controller": "available",
-                "donor-fit": "unavailable",
+                "donor-fit": "available",
                 "prepare-export": "unavailable",
             },
         )

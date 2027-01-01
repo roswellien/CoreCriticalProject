@@ -1,0 +1,361 @@
+"""Numerical donor-fit regressions, using only authored surfaces and skeletons."""
+
+import copy
+import hashlib
+import json
+import math
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+TOOLS = Path(__file__).resolve().parents[1]
+ROOT = TOOLS.parents[2]
+sys.path.insert(0,str(TOOLS))
+sys.path.insert(0,str(ROOT/'tools/packs'))
+from donor_fit import (FitError,NATIVE_TO_DONOR,_array,_knee_kind,_preflight,_quaternion,
+                       _controller_geometry,controller_standing,map_joints,pose_source,
+                       rigid_triangles,run_donor_fit,seed_rigid_attachments,source_basis)
+from donor_file_import import _build_glb_bytes,import_donor_file
+from mech_model_converter.core import convert,validate_project
+from mech_model_converter.data import ConversionError
+from mw3_donor import _schema
+
+
+def corner(position,weights):
+    return dict(position=position,normal=[0,0,1],uv=[0,0],weights=weights)
+
+
+def save_json(path,value):
+    path.write_text(json.dumps(value),encoding='utf-8')
+    return dict(path=path.name,sha256=hashlib.sha256(path.read_bytes()).hexdigest(),bytes=path.stat().st_size)
+
+
+def authored_rig_glb(path,*,missing_arms=False):
+    """One visible triangle plus authored rest joints, all in donor +Z-up space."""
+    positions=[[0,0,0],[0,1,0],[0,0,4]]
+    raw=_build_glb_bytes([dict(name='shell',primitives=[dict(positions=positions,normals=[[1,0,0]]*3,
+        uvs=[[0,0],[1,0],[0,1]],indices=[0,1,2],material='white')])],[dict(name='white',base_color=[.2,.4,.8])])
+    json_size=struct.unpack_from('<I',raw,12)[0]
+    doc=json.loads(raw[20:20+json_size]);binary=bytearray(raw[28+json_size:])
+    doc['materials'][0]['extras']={'slotName':'white','note':'Authored import provenance.'}
+    canonical=json.loads((TOOLS/'donor_data/joints/canonical-v1.json').read_text())
+    locations={'Pelvis':[0,0,2],'Torso_Twist':[0,0,3],'Torso_Pitch':[0,0,3.2]}
+    for side,sign in [('Left',1),('Right',-1)]:
+        locations.update({f'Upperarm_{side}':[0,sign,3],f'Forearm_{side}':[0,sign*2,3],
+                          f'Hand_{side}':[0,sign*2.5,3],f'Thigh_{side}':[0,sign*.5,2],
+                          f'Calf_{side}':[-.4,sign*.5,1],f'Foot0_{side}':[0,sign*.5,0],
+                          f'Toe_{side}':[.3,sign*.5,0]})
+    rows=[row for row in canonical['bones'] if not (missing_arms and row['name'].startswith(('Forearm','Hand')))]
+    indices={row['name']:index+1 for index,row in enumerate(rows)}
+    for row in rows:
+        name,parent=row['name'],row['parent'];location=np.asarray(locations[name])
+        if parent is not None: location=location-np.asarray(locations[parent])
+        node=dict(name=name,translation=location.tolist())
+        children=[indices[child['name']] for child in rows if child['parent']==name]
+        if children: node['children']=children
+        doc['nodes'].append(node)
+    doc['scenes'][0]['nodes'].append(indices['Pelvis'])
+    def accessor(values,kind,fmt,width,component):
+        while len(binary)%4: binary.append(0)
+        offset=len(binary)
+        for row in values: binary.extend(struct.pack('<'+fmt*width,*row))
+        view=len(doc['bufferViews']);doc['bufferViews'].append(dict(buffer=0,byteOffset=offset,byteLength=len(binary)-offset))
+        index=len(doc['accessors']);doc['accessors'].append(dict(bufferView=view,componentType=component,count=len(values),type=kind))
+        return index
+    binds=[]
+    for row in rows:
+        bind=np.eye(4);bind[:3,3]=-np.asarray(locations[row['name']]);binds.append(bind.T.reshape(-1).tolist())
+    bind_accessor=accessor(binds,'MAT4','f',16,5126)
+    joint_accessor=accessor([[0,0,0,0]]*3,'VEC4','H',4,5123)
+    weight_accessor=accessor([[1,0,0,0]]*3,'VEC4','f',4,5126)
+    doc['skins']=[dict(joints=list(indices.values()),inverseBindMatrices=bind_accessor,skeleton=indices['Pelvis'])]
+    doc['nodes'][0]['skin']=0
+    doc['meshes'][0]['primitives'][0]['attributes'].update(JOINTS_0=joint_accessor,WEIGHTS_0=weight_accessor)
+    doc['buffers']=[dict(byteLength=len(binary))]
+    encoded=json.dumps(doc).encode();encoded+=b' '*(-len(encoded)%4)
+    binary+=b'\0'*(-len(binary)%4)
+    path.write_bytes(struct.pack('<4sII',b'glTF',2,28+len(encoded)+len(binary))+
+                     struct.pack('<II',len(encoded),0x4E4F534A)+encoded+
+                     struct.pack('<II',len(binary),0x004E4942)+binary)
+    return positions
+
+
+def authored_project(root,*,missing_arms=False,chicken=True):
+    """Exercise the actual file importer and both real authored controller trees."""
+    source=root/'source.glb';authored_rig_glb(source,missing_arms=missing_arms)
+    donor=root/'donor';import_donor_file(source,donor)
+    imported=json.loads((donor/'donor-import.json').read_text())
+    imported['basis']=dict(forward='+X',up='+Z',storage='row-major',vectors='column',units=1)
+    save_json(donor/'donor-import.json',imported)
+    skeleton=json.loads((donor/'skeleton.json').read_text());skeleton['basis']=imported['basis']
+    skeleton_record=save_json(donor/'skeleton.json',skeleton)
+    imported['skeleton']=skeleton_record;save_json(donor/'donor-import.json',imported)
+    stock=root/'stock';stock.mkdir()
+    controls=['hip','torso','head','larm','rarm','lhand','rhand','lthigh','rthigh','lcalf','rcalf','lfoot','rfoot']
+    controllers=[]
+    for lod,name in enumerate(('mech_bastion.flt.json','mech_bastion_1.flt.json')):
+        controller=json.loads((ROOT/'tests/fixtures/complete-mech/payload/mod/zbd/mechlib'/name).read_text())
+        controller.update(version=1,lod=lod,basis=dict(forward='-Z',up='+Y',storage='row-major',vectors='column',units=1),
+                          controls=controls,emitters=['firepoint01','firepoint02'],references={})
+        controllers.append(save_json(stock/f'controller-{lod}.json',controller))
+    motion=dict(parts=[],loop_time=1)
+    motion_record=save_json(stock/'stand.json',motion)
+    definition=save_json(stock/'definition.json',[['chicken',['true' if chicken else 'false']]])
+    dummy=dict(path='authored.bin',sha256='a'*64,bytes=1)
+    summary=dict(version=1,run='authored_read',motion_donor='bastion',stock_build='authored',runtime=dummy,
+                 stock_inputs={},containers={},members={},definition=definition,controllers=controllers,
+                 motions={key:motion_record for key in ('stand','step','walk','trot','run','limp')})
+    save_json(stock/'stock-summary.json',summary)
+    controller=json.loads((stock/'controller-0.json').read_text())
+    _,worlds=controller_standing(controller,motion)
+    height=float(np.ptp(_controller_geometry(controller,worlds)[:,2]))
+    lod_scene=dict(version=1,objects=[dict(name='part_0_Pelvis',material='white',vertices=[
+        dict(position=[coordinate*height/4 for coordinate in position],normal=[1,0,0],uv=uv,weights=[['Pelvis',1.]])
+        for position,uv in zip(([0,0,0],[0,1,0],[0,0,4]),([0,0],[1,0],[0,1]))])])
+    authored_lod=save_json(root/'authored-lod1.json',lod_scene)
+    settings=dict(version=1,model='authored',motion_donor='bastion',target_height=height,donor_import=None,
+                  stock_summary=None,loadout_sha256=None,accepted=None,authored_lod1={key:authored_lod[key] for key in ('path','sha256')})
+    save_json(root/'fit.json',settings)
+    request=dict(version=1,**{'import':str(donor/'donor-import.json')},summary=str(stock/'stock-summary.json'),
+                 settings=str(root/'fit.json'),output=str(root/'fit'/'run-002'))
+    save_json(root/'request.json',request)
+    return root/'request.json',settings
+
+
+class DonorFitTests(unittest.TestCase):
+    def setUp(self):
+        self.skeleton=json.loads((ROOT/'tests/fixtures/donor-fit/asymmetric.json').read_text())
+        self.table=json.loads((TOOLS/'donor_data/joints/mw5-v1.json').read_text())
+        self.original={key:_array(row['rest']) for key,row in self.skeleton['joints'].items()}
+        self.direct,self.mapping,self.names=map_joints(self.skeleton,self.table['aliases'],{})
+
+    def surface(self,weights):
+        return {'version':1,'objects':[{'name':'shell','material':'white','vertices':[
+            corner([0,2,5],weights),corner([1,2,5],weights),corner([0,3,5],weights)]}]}
+
+    def test_structural_joint_table_has_no_chassis_names(self):
+        self.assertEqual(self.mapping['aux'],'Upperarm_Left')
+        self.assertNotIn('Weapon_Weld',self.table['aliases'])
+        self.assertNotIn('bushwacker',json.dumps(self.table).lower())
+
+    def test_pose_before_owner_split_uses_every_original_weight(self):
+        posed={key:value.copy() for key,value in self.original.items()}
+        posed['left'][0,3]+=2
+        scene,faces,_=rigid_triangles(self.surface([['Upperarm_Left',.75],['Torso_Twist',.25]]),
+            self.skeleton,self.original,posed,self.mapping,self.names,{})
+        first=scene['objects'][0]['vertices'][0]
+        self.assertAlmostEqual(first['position'][0],1.5)
+        self.assertEqual(first['weights'],[['Upperarm_Left',1.0]])
+        self.assertEqual(faces,{'face_0_0':{'part':'part_0_Upperarm_Left','owner':'Upperarm_Left'}})
+        self.assertEqual(len(scene['objects'][0]['vertices']),3)
+
+    def test_alias_weights_sum_before_triangle_owner(self):
+        scene,_,_=rigid_triangles(self.surface([['Weapon_Weld',.3],['Upperarm_Left',.3],['Torso_Twist',.4]]),
+            self.skeleton,self.original,self.original,self.mapping,self.names,{})
+        self.assertEqual(scene['objects'][0]['vertices'][0]['weights'],[['Upperarm_Left',1.0]])
+
+    def test_ties_refuse_with_stable_face_and_bone_ids(self):
+        with self.assertRaises(FitError) as result:
+            rigid_triangles(self.surface([['Upperarm_Left',.5],['Torso_Twist',.5]]),
+                self.skeleton,self.original,self.original,self.mapping,self.names,{})
+        self.assertEqual(result.exception.context,'face_0_0')
+        self.assertIn('Torso_Twist',result.exception.ids)
+
+    def test_zero_unmapped_and_nonfinite_weights_refuse(self):
+        for weights in ([],[['unknown',1]],[['Upperarm_Left',math.nan]],[['Upperarm_Left',0]]):
+            with self.subTest(weights=weights),self.assertRaises(FitError):
+                rigid_triangles(self.surface(weights),self.skeleton,self.original,self.original,self.mapping,self.names,{})
+
+    def test_nonidentity_bind_rotation_preserves_rest_surface(self):
+        scene,_,_=rigid_triangles(self.surface([['Torso_Twist',1]]),
+            self.skeleton,self.original,self.original,self.mapping,self.names,{})
+        self.assertEqual(scene['objects'][0]['vertices'][1]['position'],[1,2,5])
+        np.testing.assert_allclose(scene['objects'][0]['vertices'][1]['normal'],[0,0,1])
+
+    def test_unskinned_nested_attachment_follows_its_actual_posed_joint(self):
+        from types import SimpleNamespace
+        reader=SimpleNamespace(doc={
+            'nodes':[{'name':'Upperarm_Left','children':[1]},
+                     {'name':'offset','children':[2]},
+                     {'name':'third_person_cockpit','mesh':0},
+                     {'name':'unparented','mesh':1}],
+            'skins':[{'joints':[0]}]})
+        # Positions/normals are already in source world, including both nested
+        # mesh transforms, exactly as Glb.scene supplies unskinned geometry.
+        scene={'version':1,'objects':[dict(name='third_person_cockpit',material='white',vertices=[
+            corner([1,2,5],[]),corner([2,2,5],[]),corner([1,3,5],[])]),
+            dict(name='unparented',material='white',vertices=[
+                corner([8,0,0],[]),corner([9,0,0],[]),corner([8,1,0],[])])]}
+        assignments=seed_rigid_attachments(scene,reader,self.skeleton)
+        self.assertEqual(assignments['face_0_0']['joint'],'left')
+        self.assertNotIn('face_1_0',assignments)
+        self.assertEqual(scene['objects'][1]['vertices'][0]['weights'],[])
+        scene['objects'].pop()
+        posed={key:value.copy() for key,value in self.original.items()}
+        rotation=_quaternion([0,math.sin(math.pi/4),0,math.cos(math.pi/4)],'left')
+        posed['left']=self.original['left']@rotation
+        fitted,faces,_=rigid_triangles(scene,self.skeleton,self.original,posed,self.mapping,self.names,{})
+        vertex=fitted['objects'][0]['vertices'][0]
+        np.testing.assert_allclose(vertex['position'],[0,2,4],atol=1e-7)
+        np.testing.assert_allclose(vertex['normal'],[1,0,0],atol=1e-7)
+        self.assertEqual(faces['face_0_0']['owner'],'Upperarm_Left')
+        self.assertEqual(len(fitted['objects'][0]['vertices']),3)
+
+    def test_skeletonless_requires_each_face_assignment(self):
+        scene=json.loads((ROOT/'tests/fixtures/donor-fit/skeletonless.json').read_text())
+        with self.assertRaisesRegex(FitError,'explicit part'):
+            rigid_triangles(scene,{'joints':{}},{},{},{},{},{})
+        fitted,faces,_=rigid_triangles(scene,{'joints':{}},{},{},{},{},{
+            'part_assignments':{'shell':{'joint':'Pelvis','faces':['face_0_0']}}})
+        self.assertEqual(faces['face_0_0']['owner'],'Pelvis')
+        self.assertEqual(fitted['objects'][0]['vertices'][1]['position'],[1,0,0])
+
+    def test_asymmetric_joint_positions_are_not_mirrored(self):
+        self.assertEqual(self.original['left'][1,3],2)
+        self.assertEqual(self.original['right'][1,3],-3)
+
+    def test_source_basis_preserves_forward_and_has_proper_handedness(self):
+        basis=source_basis({'forward':'+X','up':'+Y'})
+        np.testing.assert_allclose((basis@np.array([1,0,0,0]))[:3],[1,0,0])
+        np.testing.assert_allclose((basis@np.array([0,1,0,0]))[:3],[0,0,1])
+        self.assertAlmostEqual(np.linalg.det(basis),1)
+        np.testing.assert_allclose((NATIVE_TO_DONOR@np.array([1,2,3,1]))[:3],[-3,-1,2])
+
+    def test_knee_direction_detects_reverse_and_forward(self):
+        selected={};worlds={}
+        for side in ('Left','Right'):
+            for part,position in [('Thigh',[0,1,4]),('Calf',[-1,1,2]),('Foot0',[0,1,0])]:
+                key=f'{part}_{side}';selected[key]=key
+                worlds[key]=np.eye(4);worlds[key][:3,3]=position
+        self.assertTrue(_knee_kind(selected,worlds,np.eye(4)))
+        for side in ('Left','Right'): worlds['Calf_'+side][0,3]=1
+        self.assertFalse(_knee_kind(selected,worlds,np.eye(4)))
+
+    def test_budget_includes_source_and_prepared_without_material_decoding(self):
+        scene={'objects':[{'material':'used','vertices':range(420000)}]}
+        with self.assertRaisesRegex(ConversionError,'allocation budget'):
+            _preflight(scene,{'used':{'color':[1,1,1]},'unused':{'image':'missing.png'}},ROOT)
+        scene['objects'][0]['vertices']=range(3)
+        budget=_preflight(scene,{'used':{'color':[1,1,1]},'unused':{'image':'missing.png'}},ROOT)
+        self.assertEqual(budget['reserved_bytes'],3*1280+72)
+
+    def test_motion_quaternion_scalar_first_is_identity(self):
+        controller={'nodes':[{'name':'hip','parent_indices':[],'child_indices':[], 'data':{}}]}
+        motion={'parts':[{'name':'hip','frames':[{'translation':dict(x=1,y=2,z=3),'rotation':dict(x=1,y=0,z=0,w=0)}]}]}
+        refs,worlds=controller_standing(controller,motion)
+        np.testing.assert_allclose(worlds[0][:3,:3],np.eye(3))
+        np.testing.assert_allclose(refs['hip'][:3,3],[-3,-1,2])
+
+    def test_source_pose_preserves_every_joint_segment_length(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);request_path,_=authored_project(root)
+            skeleton=json.loads((root/'donor/skeleton.json').read_text())
+            controller=json.loads((root/'stock/controller-0.json').read_text())
+            references,_=controller_standing(controller,{'parts':[]})
+            canonical=json.loads((TOOLS/'donor_data/joints/canonical-v1.json').read_text())
+            table=json.loads((TOOLS/'donor_data/joints/file-v1.json').read_text())
+            direct,_,_=map_joints(skeleton,table['aliases'],{})
+            original,posed,_=pose_source(skeleton,direct,canonical,references,np.eye(4),{
+                'pose_rotations':{'Torso_Twist':[0,0,math.sin(.15),math.cos(.15)]}})
+            moved=False
+            for key,joint in skeleton['joints'].items():
+                parent=joint['parent']
+                if parent is not None:
+                    before=np.linalg.norm(original[key][:3,3]-original[parent][:3,3])
+                    after=np.linalg.norm(posed[key][:3,3]-posed[parent][:3,3])
+                    self.assertAlmostEqual(before,after,places=7)
+                moved=moved or np.linalg.norm(posed[key][:3,3]-original[key][:3,3])>1e-4
+            self.assertTrue(moved,'Fixture must actually articulate before checking preservation.')
+
+    def test_full_authored_fit_converts_and_preserves_accepted_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);request_path,_=authored_project(root)
+            accepted=b'{"accepted":"leave exactly these bytes"}\r\n'
+            (root/'project.json').write_bytes(accepted)
+            prior=root/'fit/run-001';prior.mkdir(parents=True)
+            (prior/'original.json').write_bytes(b'immutable previous generation')
+            result=run_donor_fit(request_path)
+            self.assertTrue(result['ok'])
+            candidate=Path(result['candidate'])
+            project=json.loads(candidate.read_text());validate_project(project)
+            report=json.loads(Path(result['report']).read_text());_schema(report,'donor-fit-report')
+            self.assertEqual(report['counts']['source_triangles'],1)
+            self.assertEqual(set(report['faces']),{'face_0_0'})
+            scene=json.loads(Path(result['lods'][0]).read_text())
+            self.assertEqual(len(scene['objects'][0]['vertices']),3)
+            self.assertGreater(scene['objects'][0]['vertices'][2]['position'][2],0)
+            converted=convert(candidate,root/'converted')
+            self.assertEqual([row['triangles'] for row in converted['lods']],[1,1])
+            self.assertEqual((root/'project.json').read_bytes(),accepted)
+            self.assertEqual((prior/'original.json').read_bytes(),b'immutable previous generation')
+            with self.assertRaisesRegex(FitError,'new fit run'):
+                run_donor_fit(request_path)
+
+    def test_missing_lower_arms_and_hands_get_usable_nearest_joint_rests(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);request_path,_=authored_project(root,missing_arms=True)
+            result=run_donor_fit(request_path)
+            project=json.loads(Path(result['candidate']).read_text())
+            validate_project(project)
+            report=json.loads(Path(result['report']).read_text())
+            bones={row['name']:np.asarray(row['rest']).reshape(4,4) for row in project['rig']['bones']}
+            for side in ('Left','Right'):
+                for part in ('Forearm','Hand'):
+                    np.testing.assert_allclose(bones[f'{part}_{side}'][:3,3],bones[f'Upperarm_{side}'][:3,3])
+                    self.assertTrue(any(f'{part}_{side}' in warning and 'nearest' in warning for warning in report['warnings']))
+            converted=convert(Path(result['candidate']),root/'converted')
+            self.assertEqual([row['triangles'] for row in converted['lods']],[1,1])
+
+    def test_colour_fit_preserves_source_material_metadata_and_surface_colour(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);request_path,_=authored_project(root)
+            exterior=root/'donor/exterior.glb'
+            before=exterior.read_bytes()
+            result=run_donor_fit(request_path)
+            candidate=json.loads(Path(result['candidate']).read_text())
+            np.testing.assert_allclose(candidate['materials']['white']['color'],[.2,.4,.8])
+            self.assertEqual(exterior.read_bytes(),before)
+
+    def test_mismatched_knees_name_compatible_motion_donors(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);request_path,settings=authored_project(root,chicken=False)
+            settings['compatible_donors']=[dict(name='reverse_match',chicken=True),dict(name='forward_match',chicken=False)]
+            save_json(root/'fit.json',settings)
+            with self.assertRaises(FitError) as error:
+                run_donor_fit(request_path)
+            self.assertEqual(error.exception.ids,['Calf_Left','Calf_Right'])
+            self.assertIn('reverse_match',error.exception.detail)
+            self.assertNotIn('forward_match',error.exception.detail)
+            self.assertFalse((root/'fit/run-002').exists())
+
+    def test_changed_import_digest_refuses_without_overwriting_accepted_project(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);request_path,_=authored_project(root)
+            (root/'project.json').write_bytes(b'accepted')
+            imported=json.loads((root/'donor/donor-import.json').read_text())
+            imported['exterior']['sha256']='0'*64
+            save_json(root/'donor/donor-import.json',imported)
+            with self.assertRaisesRegex(FitError,'Input changed'):
+                run_donor_fit(request_path)
+            self.assertEqual((root/'project.json').read_bytes(),b'accepted')
+            self.assertFalse((root/'fit/run-002').exists())
+
+    def test_unused_material_image_is_never_decoded_by_actual_conversion(self):
+        from test_mech_model_converter import fixture
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);project,scene=fixture()
+            project['materials']['unused']={'image':'must-not-be-opened.png'}
+            save_json(root/'scene.json',scene);save_json(root/'project.json',project)
+            with mock.patch.object(Image,'open',side_effect=AssertionError('Unused image was decoded')):
+                report=convert(root/'project.json',root/'converted')
+            self.assertEqual([row['triangles'] for row in report['lods']],[1,1])
+
+
+if __name__=='__main__':
+    unittest.main()

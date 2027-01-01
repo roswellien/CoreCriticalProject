@@ -117,7 +117,7 @@
           "faces": {
             "type": "array",
             "minItems": 0,
-            "maxItems": 139810,
+            "maxItems": 1000000,
             "items": {
               "$ref": "#/$defs/stable_id"
             },
@@ -146,6 +146,107 @@
           "type": "null"
         }
       ]
+    },
+    "pivots": {
+      "type": "object",
+      "maxProperties": 256,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "number",
+          "minimum": -1000000000000.0,
+          "maximum": 1000000000000.0
+        },
+        "minItems": 3,
+        "maxItems": 3
+      }
+    },
+    "pose_rotations": {
+      "type": "object",
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "number",
+          "minimum": -1000000000000.0,
+          "maximum": 1000000000000.0
+        },
+        "minItems": 4,
+        "maxItems": 4
+      }
+    },
+    "source_basis": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "forward": {
+          "enum": [
+            "+X",
+            "-Z"
+          ]
+        },
+        "up": {
+          "enum": [
+            "+Y",
+            "+Z"
+          ]
+        },
+        "storage": {
+          "const": "row-major"
+        },
+        "vectors": {
+          "const": "column"
+        },
+        "units": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000000000.0
+        }
+      },
+      "required": [
+        "forward",
+        "up",
+        "storage",
+        "vectors",
+        "units"
+      ]
+    },
+    "lod0_target_triangles": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000
+    },
+    "lod1_target_triangles": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000
+    },
+    "compatible_donors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "$ref": "#/$defs/model"
+          },
+          "chicken": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "chicken"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 256
     }
   },
   "$defs": {

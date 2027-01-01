@@ -732,7 +732,7 @@ def _extract_glb_metadata_and_skeleton(
         preparation, reused_reader = _prepare_neutral_glb(
             glb_path, budget, plain_color, uv_generation
         )
-        reader = reused_reader if reused_reader is not None else Glb(glb_path, budget)
+        reader = reused_reader if reused_reader is not None else Glb(glb_path, budget, lazy_accessors=True)
     except ConversionError as error:
         raise DonorFileImportError("glb", str(error)) from error
 
@@ -775,10 +775,9 @@ def _extract_glb_metadata_and_skeleton(
         if obj["name"] not in object_names:
             object_names.append(obj["name"])
 
-    try:
-        budget.corners(total_corners, "glb", "prepared")
-    except ConversionError as error:
-        raise DonorFileImportError("budget", str(error)) from error
+    # Import retains a source surface, not converter-prepared/native corners.
+    # Conversion independently reserves both representations under its unchanged
+    # 512 MiB per-LOD budget after the user has chosen any required reduction.
 
     worlds: dict[int, list[float]] = {}
     parents: dict[int, int | None] = {}
@@ -932,7 +931,7 @@ def _extract_glb_metadata_and_skeleton(
 
 def _prepare_neutral_glb(path: Path, budget: Budget, plain_color, uv_generation):
     """Preserve supplied attributes; normalize weights and apply selected missing-data fallbacks."""
-    reader = Glb(path, budget)
+    reader = Glb(path, budget, lazy_accessors=True)
     doc = reader.doc
     require(
         not any("uri" in image for image in doc.get("images", [])),
@@ -1086,7 +1085,8 @@ def _write_preview(path: Path, scene: dict, budget: Budget):
             encoded = chunk.encode("utf-8")
             total += len(encoded)
             require(total <= MAX_PREVIEW_BYTES, "preview", "preview exceeds 64 MiB budget")
-            budget.allocate(len(encoded) * 2, "preview serialization")
+            # iterencode emits bounded fragments directly to disk; no complete
+            # output string or growing byte array coexists with the source scene.
             stream.write(encoded)
     return {"path": path.name, "sha256": _sha256_file(path), "bytes": total}
 
@@ -2107,6 +2107,7 @@ def import_donor_file(
     plain_color: list[float] | None = None,
     uv_generation: str | None = None,
     after_stage_hook: Callable[[Path], None] | None = None,
+    write_preview: bool = True,
 ) -> dict[str, Any]:
     """Import a local model file into a new immutable project-owned donor run directory."""
     try:
@@ -2470,7 +2471,8 @@ def import_donor_file(
                 ),
                 "context": src.name,
             }
-        preview_entry = _write_preview(stage_publish / "preview.json", glb_summary["scene"], budget)
+        preview_entry = (_write_preview(stage_publish / "preview.json", glb_summary["scene"], budget)
+                         if write_preview else None)
 
         # Copy approved local textures into publish/textures/ preserving approved
         # relative paths and refusing any case-insensitive destination collisions.
@@ -2556,6 +2558,11 @@ def import_donor_file(
             },
         }
         import_path = stage_publish / "donor-import.json"
+        if preview_entry is None:
+            # Separate interiors are not the pending-project exterior preview.
+            # Keep their full GLB, skeleton and inventory without serializing a
+            # second, unused preview surface.
+            import_doc.pop("preview")
         import_bytes = json.dumps(import_doc, indent=2, allow_nan=False).encode("utf-8") + b"\n"
         import_path.write_bytes(import_bytes)
 
