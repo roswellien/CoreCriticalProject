@@ -48,6 +48,7 @@ public partial class CampaignSection : UserControl
         InitializeComponent();
         MissionList.ItemsSource = missionRows;
         PickPictureFile = ShowPicturePicker;
+        CardMenuNote.Text = CardShownMessage;
     }
 
     internal event Action? BusyChanged;
