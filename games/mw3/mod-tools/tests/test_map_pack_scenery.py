@@ -360,6 +360,16 @@ class ObjectPlacementTests(unittest.TestCase):
         with self.assertRaisesRegex(SceneryError, "metadata"):
             place_objects(self.nodes, [MapAsset("bad", "bunker", "Bad", 0.0, 0.0, 0.0)], "c1")
 
+    def test_a_definition_that_starts_at_the_object_itself_follows_the_copy(self) -> None:
+        self.definitions[0]["anim_root_name"] = "rbunk01"
+        record = self.place([MapAsset("first", "bunker", "First", 25.0, 4.0, -40.0)])[0]
+        self.assertEqual(record["definitions"][0]["anim_root_name"], record["name"])
+
+    def test_a_template_with_a_light_is_refused(self) -> None:
+        self.nodes[4]["data"] = {"Light": {"parent_indices": [1]}}
+        with self.assertRaisesRegex(SceneryError, "can't be copied"):
+            self.place([MapAsset("first", "bunker", "First", 25.0, 4.0, -40.0)])
+
     def test_a_name_too_long_for_the_game_is_refused(self) -> None:
         with self.assertRaisesRegex(SceneryError, "at most 19 characters"):
             map_scenery._new_name("name_of_18_letters01", set())

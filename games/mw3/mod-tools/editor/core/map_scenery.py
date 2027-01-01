@@ -478,6 +478,9 @@ def _subtree_indices(nodes: list[dict], root: int, label: str) -> list[int]:
         node = nodes[index]
         if node.get("data") == "Empty":
             raise SceneryError(f"object: {label}: template links to a free node.")
+        if "Object3d" not in node["data"]:
+            # A light, sound or camera holds node numbers of its own, which a copy would share.
+            raise SceneryError(f"object: {label}: template has a part that can't be copied.")
         children = node.get("child_indices")
         parents = node.get("parent_indices")
         if not isinstance(children, list) or not isinstance(parents, list):
@@ -578,6 +581,8 @@ def place_objects(
                 continue
             copied = copy.deepcopy(definition)
             copied["name"] = root_name
+            if copied.get("anim_root_name") == template_name:
+                copied["anim_root_name"] = root_name  # Else it would start at the base's object.
             copied["anim_name"] = _new_name(definition["anim_name"], names, 31)
             copied_definitions.append(copied)
         for index in indices:
