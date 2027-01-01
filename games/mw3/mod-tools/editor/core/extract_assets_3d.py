@@ -89,12 +89,15 @@ def transform_pt(m, pt):
     return [round(x, 3), round(y, 3), round(z, 3)]
 
 
-def extract_gamez_node(nodes, models, root_idx, ignore=None):
+def extract_gamez_node(nodes, models, root_idx, ignore=None, *, split_ngons=False):
     """Flatten a chosen node subtree into a centred preview triangle mesh.
 
     Node/model indices belong to the selected extraction. Ignored visual names
     exclude destroyed/debris/shadow variants; this is a static preview extraction,
     not an exporter of gameplay hierarchy, collision or animation behavior.
+    When `split_ngons` is true, polygons with more than four corners and triangle
+    strips are triangulated via `polygon_triangles`; the default keeps legacy
+    web-editor output unchanged.
     """
     if ignore is None:
         ignore = ["destr", "debris", "smoke", "shadow"]
@@ -134,7 +137,12 @@ def extract_gamez_node(nodes, models, root_idx, ignore=None):
                 all_verts.append(transform_pt(cur_mat, v))
             for p in m.get("polygons", []):
                 idx_list = p.get("vertex_indices", [])
-                if len(idx_list) == 3:
+                if split_ngons:
+                    flags = p.get("flags") or {}
+                    is_strip = flags.get("tri_strip", False)
+                    for triangle in polygon_triangles(idx_list, is_strip):
+                        all_faces.append([corner + v_offset for corner in triangle])
+                elif len(idx_list) == 3:
                     all_faces.append(
                         [idx_list[0] + v_offset, idx_list[1] + v_offset, idx_list[2] + v_offset]
                     )

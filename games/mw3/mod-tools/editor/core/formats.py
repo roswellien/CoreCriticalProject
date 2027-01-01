@@ -213,3 +213,62 @@ def extract_single_texture(rimage_zbd: Path, texture_name: str, output_png: Path
             converted.write_bytes(archive.read(candidates[0]))
             os.replace(converted, output_png)
     return True
+
+
+def extract_textures_subset(
+    texture_zbd: Path,
+    targets: dict[str, str],
+    output_dir: Path,
+    *,
+    mech3ax_dir: Path | None = None,
+) -> set[str]:
+    """Extract requested textures from one texture archive as <stem>.png into output_dir.
+
+    `targets` maps lowercase output stem -> original texture name from GameZ.
+    Returns the set of output stems extracted from this archive.
+    """
+    if not targets:
+        return set()
+    converter = converter_path("unzbd.exe", mech3ax_dir=mech3ax_dir)
+    output_dir = Path(output_dir)
+    _refuse_links(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    extracted: set[str] = set()
+    with tempfile.TemporaryDirectory(prefix=".map-convert-", dir=output_dir.parent) as temporary:
+        temporary = Path(temporary)
+        archive_path = temporary / "textures.zip"
+        _run_converter(converter, "textures", texture_zbd, archive_path)
+        with zipfile.ZipFile(archive_path) as archive:
+            by_name: dict[str, str] = {}
+            for entry in archive.infolist():
+                member = Path(entry.filename.replace("\\", "/"))
+                mode = entry.external_attr >> 16
+                if (
+                    member.is_absolute()
+                    or ".." in member.parts
+                    or ":" in entry.filename
+                    or stat.S_ISLNK(mode)
+                ):
+                    raise ValueError(f"Unsafe converter ZIP member: {entry.filename}")
+                if entry.is_dir():
+                    continue
+                by_name.setdefault(member.name.lower(), entry.filename)
+
+            for stem, raw_name in targets.items():
+                raw_leaf = Path(raw_name.replace("\\", "/")).name.lower()
+                candidates = (
+                    f"{stem}.png",
+                    raw_leaf,
+                    f"{raw_leaf}.png",
+                    stem,
+                )
+                matched = next((by_name[name] for name in candidates if name in by_name), None)
+                if matched is None:
+                    continue
+                destination = output_dir / f"{stem}.png"
+                _refuse_links(destination)
+                staged = temporary / f"{stem}.png"
+                staged.write_bytes(archive.read(matched))
+                os.replace(staged, destination)
+                extracted.add(stem)
+    return extracted
