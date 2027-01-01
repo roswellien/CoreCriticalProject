@@ -104,6 +104,13 @@ internal static class NewProjectFolderChecks
             .Select(Path.GetFileName).OrderBy(name => name, StringComparer.Ordinal).ToArray();
         Require(before.SequenceEqual(after), "Choose changed the chosen folder's entries.");
 
+        // A path through a file is refused like any other folder, so the picker opens again.
+        var file = Path.Combine(occupied, "in the way.txt");
+        File.WriteAllText(file, "text");
+        RequireThrows<IOException>(
+            () => NewProjectFolder.Choose(Path.Combine(file, "New map"), "My Map", install),
+            "A folder inside a file was not refused as a folder problem.");
+
         // A project really created in the chosen child leaves the existing file's bytes alone.
         var target = Folder(suiteRoot, "create-target");
         var existing = Path.Combine(target, "existing.bin");

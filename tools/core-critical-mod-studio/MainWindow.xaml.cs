@@ -228,8 +228,9 @@ public partial class MainWindow : Window
             var file = findFile(layout);
             var imported = MapImport.Read(file);
             // The new folder is named after the map's title, or after the file when it has none.
-            var projectName = MapProject.ReadString(imported.Document, "pack_title")
-                ?? Path.GetFileNameWithoutExtension(file);
+            var title = MapProject.ReadString(imported.Document, "pack_title");
+            var projectName = string.IsNullOrWhiteSpace(title)
+                ? Path.GetFileNameWithoutExtension(file) : title;
             await CreateInChosenFolderAsync(pickerTitle, projectName, layout,
                 folder => MapProject.Create(folder, imported.Document, layout.InstallRoot),
                 created => MapEditor.UseProjectAsync(created, imported.Notes, isNew: putOnGround,

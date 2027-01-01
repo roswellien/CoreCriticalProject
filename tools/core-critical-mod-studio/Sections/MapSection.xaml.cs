@@ -216,6 +216,12 @@ public partial class MapSection : UserControl, IStudioSection
             StoreView();
             // MapRules problems stay visible but do not block saving; they stop a later export.
             Project.Save();
+            // Technical details only show with an error, which is over now. Import notes stay.
+            if (TechnicalDetails.Visibility == Visibility.Visible)
+            {
+                Details.Text = "";
+                ErrorDetails.SetTechnicalText("", TechnicalDetails, TechnicalDetailsText);
+            }
             Status.Text = "Map saved.";
             return true;
         }

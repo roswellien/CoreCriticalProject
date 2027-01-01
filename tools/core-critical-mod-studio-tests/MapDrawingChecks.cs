@@ -30,7 +30,32 @@ internal static class MapDrawingChecks
             view.Stop();
             view.Start();
             RequireSameGround(before, await GroundPixelsAsync(view), "leaving the section");
+            CheckTurningWithMouse(view);
         });
+    }
+
+    // No check holds a real mouse button. This looks at how the view is wired instead, and sends
+    // the move that comes when the button went up without the view noticing.
+    private static void CheckTurningWithMouse(MapViewport view)
+    {
+        var viewport = (Viewport3DX)view.Content;
+        view.SetMode(MapViewMode.Isometric);
+        bool hasRightButton = viewport.InputBindings.OfType<MouseBinding>().Any(binding =>
+            binding.Gesture is MouseGesture { MouseAction: MouseAction.RightClick });
+        if (hasRightButton || viewport.IsRotationEnabled || viewport.IsTouchRotateEnabled
+            || viewport.UseDefaultGestures || viewport.ShowViewCube)
+            throw new Exception("The library can turn the isometric view, and so tilt it.");
+        view.BeginTurn(0);
+        view.TurnTo(40);
+        var turned = view.CurrentPose;
+        viewport.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice, 0)
+        {
+            RoutedEvent = Mouse.PreviewMouseMoveEvent
+        });
+        view.TurnTo(300);
+        if (view.CurrentPose != turned)
+            throw new Exception("The view goes on turning with no button held.");
+        view.SetMode(MapViewMode.Top);
     }
 
     /// <summary>A stroke with the brush shows the sculpted ground, and then the checked one.</summary>

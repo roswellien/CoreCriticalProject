@@ -148,17 +148,24 @@ public sealed class MapViewport : ContentControl, IDisposable
             viewport.PreviewMouseRightButtonDown += (_, e) =>
             {
                 if (mode != MapViewMode.Isometric) return;
-                Focus();
-                BeginTurn(e.GetPosition(viewport).X);
-                viewport.CaptureMouse();
                 e.Handled = true;
+                // Both buttons share the mouse capture, so a turn would end a stroke or a drag.
+                if (e.LeftButton == MouseButtonState.Pressed) return;
+                Focus();
+                // Without the capture, letting go outside the view would go unnoticed.
+                if (viewport.CaptureMouse()) BeginTurn(e.GetPosition(viewport).X);
             };
             viewport.PreviewMouseRightButtonUp += (_, _) => EndTurn();
             viewport.LostMouseCapture += (_, _) => turning = null;
-            viewport.PreviewMouseMove += (_, e) => TurnTo(e.GetPosition(viewport).X);
+            viewport.PreviewMouseMove += (_, e) =>
+            {
+                if (e.RightButton == MouseButtonState.Pressed) TurnTo(e.GetPosition(viewport).X);
+                else EndTurn();
+            };
             viewport.MouseMove += (_, e) => PointerMoved?.Invoke(PointerAt(e.GetPosition(viewport)));
             viewport.PreviewMouseLeftButtonDown += (_, e) =>
             {
+                if (IgnoreWhileTurning(e)) return;
                 Focus();
                 // The button can be let go outside the view, which must end a stroke or a drag too.
                 viewport.CaptureMouse();
@@ -166,6 +173,7 @@ public sealed class MapViewport : ContentControl, IDisposable
             };
             viewport.PreviewMouseLeftButtonUp += (_, e) =>
             {
+                if (IgnoreWhileTurning(e)) return;
                 PointerReleased?.Invoke(PointerAt(e.GetPosition(viewport)));
                 viewport.ReleaseMouseCapture();
             };
@@ -330,6 +338,14 @@ public sealed class MapViewport : ContentControl, IDisposable
         // From the pose at the start of the drag, so that rounding can't add up.
         ShowPose(MapCamera.Turn(
             start.Pose, start.Middle, (start.X - pointerX) * TurnDegreesPerUnit));
+    }
+
+    // The left button edits the map, which must not happen in the middle of a turn.
+    private bool IgnoreWhileTurning(MouseButtonEventArgs e)
+    {
+        if (turning is null) return false;
+        e.Handled = true;
+        return true;
     }
 
     internal void EndTurn()
