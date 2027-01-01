@@ -2112,6 +2112,11 @@ void GpuHud::span(const uint16_t* destination, uint32_t count, uint16_t colour) 
 namespace {
 // How many bytes one pixel takes: a palette index, or a 16-bit colour.
 size_t source_pixel_bytes(const zimg::Texture& source) { return source.palette ? 1 : 2; }
+// How many palette colours a pixel can use. An index is one byte, and palettes are allocated with
+// 256 entries, so a file that claims more must not make us read past them.
+size_t used_palette_entries(const zimg::Texture& source) {
+  return std::min<size_t>(source.palette_count, 256);
+}
 bool rows_match(const std::vector<uint8_t>& saved, const void* plane, size_t row_bytes,
                 size_t stride_bytes, size_t rows) {
   if (saved.size() != row_bytes * rows) return false;
@@ -2141,7 +2146,7 @@ GpuHud::SourceSnapshot* GpuHud::unchanged_source(const zimg::Texture* source, ui
                              saved.palette.empty() == !source->palette;
   if (!same_settings || (want_identity && !saved.has_identity)) return nullptr;
   if (source->palette && !std::equal(saved.palette.begin(), saved.palette.end(), source->palette,
-                                     source->palette + source->palette_count))
+                                     source->palette + used_palette_entries(*source)))
     return nullptr;
   const size_t width = source->width, stride = source->width_again, rows = source->height;
   if (source->alpha && !rows_match(saved.alpha, source->alpha, width, stride, rows))
@@ -2153,7 +2158,9 @@ GpuHud::SourceSnapshot* GpuHud::unchanged_source(const zimg::Texture* source, ui
 }
 GpuHud::SourceSnapshot& GpuHud::remember_source(const zimg::Texture* source, uint16_t key,
                                                 bool has_identity, uint64_t identity) {
-  SourceSnapshot& saved = source_snapshots_[source];
+  // Filled completely before it replaces the old one, so running out of memory half way can't
+  // leave old pixels next to a new identity.
+  SourceSnapshot saved;
   saved.width = source->width;
   saved.height = source->height;
   saved.key = key;
@@ -2161,16 +2168,13 @@ GpuHud::SourceSnapshot& GpuHud::remember_source(const zimg::Texture* source, uin
   saved.menu_mode = menu_mode_;
   saved.has_identity = has_identity;
   saved.identity = identity;
-  saved.image.reset();
   const size_t width = source->width, stride = source->width_again, rows = source->height;
   const size_t pixel_bytes = source_pixel_bytes(*source);
   copy_rows(saved.pixels, source->pixels, width * pixel_bytes, stride * pixel_bytes, rows);
-  saved.alpha.clear();
   if (source->alpha) copy_rows(saved.alpha, source->alpha, width, stride, rows);
-  saved.palette.clear();
   if (source->palette)
-    saved.palette.assign(source->palette, source->palette + source->palette_count);
-  return saved;
+    saved.palette.assign(source->palette, source->palette + used_palette_entries(*source));
+  return source_snapshots_[source] = std::move(saved);
 }
 bool GpuHud::read_source(const zimg::Texture* source, uint16_t key, bool want_identity,
                          SourceReading& reading) {
@@ -2373,9 +2377,11 @@ void GpuHud::image(const zimg::Texture* source, int32_t x, int32_t y, uint16_t k
   if (!selected && !snapshot->image) {
     // Unchanged, but until now other artwork stood in for it, so its conversion was not kept.
     if (!was_read && !read_source(source, key, false, reading)) return;
-    const auto cached = sources_.find(source);
-    if (!reading.image && cached->second.hash != reading.hash)
-      reading.image = std::make_shared<platform::HudImage>(*cached->second.image);
+    // No new image means read_source found the converted pixels already in sources_. A different
+    // hash still gets its own copy, as before: the original colours differ even though the
+    // converted ones match.
+    if (!reading.image && sources_.at(source).hash != reading.hash)
+      reading.image = std::make_shared<platform::HudImage>(*sources_.at(source).image);
     if (reading.image) sources_[source] = {reading.hash, std::move(reading.image)};
     snapshot->image = sources_.at(source).image;
   }

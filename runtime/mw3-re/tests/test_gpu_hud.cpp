@@ -1312,7 +1312,8 @@ void unchanged_image_checks() {
     Recorder new_recorder;
     sdlfe::GpuHud new_hud(new_recorder, options);
     const std::string step = change;
-    require(kept == drawn_pixels(new_hud, new_recorder), (step + ": HUD image is out of date").c_str());
+    require(kept == drawn_pixels(new_hud, new_recorder),
+            (step + ": HUD image is out of date").c_str());
     const bool was_read = kept_hud.source_reads() != reads_before;
     require(was_read == must_read,
             (step + (must_read ? ": changed image was not read" : ": unchanged image was read"))
@@ -1345,10 +1346,35 @@ void unchanged_image_checks() {
   check("palette colour", true);
   indices[1] = 2;
   check("palette index", true);
+  // A file can claim more colours than a one-byte index reaches. Those must not even be read:
+  // the game allocates 256.
+  std::array<uint16_t, 300> long_palette{};
+  std::copy(palette.begin(), palette.end(), long_palette.begin());
+  source.palette = long_palette.data();
+  source.palette_count = 300;
+  check("long palette", true);
+  long_palette[299] = 0x4321;
+  check("colour no index reaches", false);
   source.width = 1;
   check("width", true);
   source.height = 1;
   check("height", true);
+
+  // A menu may draw the layer's own erase colour; a mission frame must still fall back on it,
+  // although the image is the one the menu just drew.
+  uint16_t erase_colour[] = {0xf81f, 0x07e0, 0x001f, 0xffff};
+  zimg::Texture erasing{};
+  erasing.width = erasing.height = erasing.width_again = 2;
+  erasing.pixels = erase_colour;
+  erasing.flags = zimg::kTwoBytes;
+  require(kept_hud.begin_menu(canvas.data(), 8, 6, 16, 18), "Menu frame did not start");
+  kept_hud.image(&erasing, 1, 1, 0, nullptr);
+  require(kept_hud.seal_menu(), "Menu did not accept the erase colour");
+  kept_hud.begin(canvas.data(), 8, 6, 16, 18);
+  kept_hud.image(&erasing, 1, 1, 0, nullptr);
+  require(!kept_hud.finish() &&
+              kept_hud.frame_stats().shadow_reasons.count("unkeyed layer erase") == 1,
+          "Mission frame reused a menu image that it has to refuse");
   zrndr::target2d() = previous_target;
 }
 void drawing_checks() {
@@ -2952,6 +2978,26 @@ void text_checks(const char* fonts) {
   host.DrawTextA(dc, "MW3", -1, &clip, 0);
   require(host.hud_text_image(image, 3, 0xf81f) == enhanced,
           "Unchanged native text accumulated recipes");
+  {
+    // The same text over another background is another picture.
+    auto* label = host.image_new(64, 32);
+    const auto label_dc = host.image_dc(label);
+    host.SelectObject(label_dc, font);
+    host.SetTextColor(label_dc, 0x0000ff);
+    host.SetBkMode(label_dc, 1);
+    const auto background_pixel = [&](uint16_t background) {
+      std::fill_n(static_cast<uint16_t*>(label->pixels), 64 * 32, background);
+      host.DrawTextA(label_dc, "MW3", -1, &clip, 0);
+      const auto drawn = host.hud_text_image(label, 3, 0xf81f);
+      require(drawn != nullptr, "Label has no HD text");
+      return drawn->pixels[0];
+    };
+    const uint32_t first_background = background_pixel(0x001f);
+    require(background_pixel(0x07e0) != first_background,
+            "HD text kept the background of an earlier label");
+    host.DeleteDC(label_dc);
+    host.texture_free(label);
+  }
   {
     const auto previous_target = zrndr::target2d();
     Recorder recorder;
