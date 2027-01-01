@@ -271,6 +271,13 @@ internal static class SculptChecks
         Require(panel.Settings.Radius > radius && editor.Settings == panel.Settings,
             "The brush keys don't change the brush.");
         Require(!panel.CancelStroke(), "Esc took back a stroke that had ended.");
+
+        // The button was let go where no event tells of it, so the stroke ends by itself.
+        panel.IsButtonHeld = () => false;
+        panel.Press(Start);
+        panel.Paint(0.1);
+        await MapLoadoutChecks.WaitAsync(() => !panel.IsPainting);
+        Require(!panel.IsPainting && answers.Count == 3, "A stroke goes on after the button is up.");
         panel.Stop();
     }
 }

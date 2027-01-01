@@ -158,6 +158,18 @@ internal static class MapLightingChecks
         panel.BoxesFor("sun_color")[1].Text = "0,75";
         panel.CommitPending();
         Require(lighting.Numbers("sun_color") is [1, 0.75, 0.25], "A typed colour wasn't stored.");
+
+        // Undoing the own lighting hides the box that is typed in, which must not store its text.
+        panel.BaseSwitch.IsChecked = true;
+        SectionChecks.Click(panel.BaseSwitch);
+        panel.BaseSwitch.IsChecked = false;
+        SectionChecks.Click(panel.BaseSwitch);
+        panel.BoxesFor("elevation")[0].Text = "60";
+        Require(panel.HasTyping, "Typed text doesn't count as a change.");
+        project.History.Undo();
+        panel.CommitPending();
+        Require(!lighting.IsOwn && !panel.HasTyping,
+            "Typed text turned the own lighting on again after an undo.");
         return Task.CompletedTask;
     }
 
