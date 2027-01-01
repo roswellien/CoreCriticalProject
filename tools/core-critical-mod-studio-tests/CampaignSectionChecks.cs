@@ -1742,12 +1742,16 @@ internal static class CampaignSectionChecks
 
         // The project is closed while the install runs: nothing is applied to it.
         {
+            // The first case left the pack installed, and an installed pack isn't installed again.
+            packs = new JsonArray();
+            bool installRan = false;
             var (window, section) = await OpenCampaignAsync("flow-replaced");
             section.AskChoiceQuestion = (_, _, _) => 0;
             section.AskYesNoQuestion = (_, _) => true;
             section.InstallOnlyPack = (run, _, _, _) =>
             {
                 packs = PackReply();
+                installRan = true;
                 // The fake runs on a background thread; the project is closed on the UI thread.
                 application.Dispatcher.Invoke(() => section.CloseProject());
                 return Task.FromResult(new InstallAndTestResult(
@@ -1757,6 +1761,7 @@ internal static class CampaignSectionChecks
             try
             {
                 await section.AddFromMapProjectAsync();
+                Require(installRan, "The install that closes the project did not run.");
                 Require(section.Project is null && section.Rows.Count == 0 && !section.IsBusy,
                     "A project closed during the install was still written to.");
             }
