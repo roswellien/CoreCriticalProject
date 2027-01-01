@@ -3,7 +3,9 @@ using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using CoreCriticalModStudio.Core;
 using CoreCriticalModStudio.Sections;
 
@@ -230,28 +232,30 @@ internal static class MapLightingChecks
 
         // Leaving one box of a colour for another box of the same row doesn't commit yet, so the
         // three boxes are one undo step.
-        var window = new Window { Content = panel, ShowActivated = false, ShowInTaskbar = false };
-        window.Show();
+        // A window of a check never gets the keyboard, so the event is sent instead.
+        static void Leave(TextBox box, TextBox next) => box.RaiseEvent(
+            new KeyboardFocusChangedEventArgs(Keyboard.PrimaryDevice, 0, box, next)
+            {
+                RoutedEvent = Keyboard.LostKeyboardFocusEvent
+            });
         var colour = panel.BoxesFor("sun_color");
         project.Document["lighting"]!.AsObject()["sun_color"] = new JsonArray(1.0, 0.75, 0.25);
         panel.Refresh();
         var colourBefore = lighting.Numbers("sun_color");
         Require(colourBefore is [1, 0.75, 0.25], "A readable colour wasn't read back.");
-        colour[0].Focus();
         colour[0].Text = "0.9";
-        colour[1].Focus();
+        Leave(colour[0], colour[1]);
         Require(lighting.Numbers("sun_color")!.SequenceEqual(colourBefore!),
             "Moving inside one colour's boxes committed too early.");
         colour[1].Text = "0,6";
+        Leave(colour[1], colour[2]);
         colour[2].Text = "0.1";
-        colour[2].Focus();
-        panel.BoxesFor("elevation")[0].Focus();
+        Leave(colour[2], panel.BoxesFor("elevation")[0]);
         Require(lighting.Numbers("sun_color") is [0.9, 0.6, 0.1],
             "Leaving the colour's row didn't store its three boxes.");
         project.History.Undo();
         Require(lighting.Numbers("sun_color")!.SequenceEqual(colourBefore!),
             "A colour's three boxes weren't one undo step.");
-        window.Close();
 
         // Undoing the own lighting hides the box that is typed in, which must not store its text.
         panel.BaseSwitch.IsChecked = true;

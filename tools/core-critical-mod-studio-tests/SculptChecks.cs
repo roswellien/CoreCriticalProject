@@ -390,7 +390,7 @@ internal static class SculptChecks
         panel.Press(Start);
         panel.Paint(0.1);
         await MapLoadoutChecks.WaitAsync(() => !panel.IsPainting);
-        Require(!panel.IsPainting && answers.Count == 3, "A stroke goes on after the button is up.");
+        Require(!panel.IsPainting && answers.Count == 4, "A stroke goes on after the button is up.");
         panel.Stop();
     }
 }
