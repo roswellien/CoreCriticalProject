@@ -400,6 +400,30 @@ class DonorFitTests(unittest.TestCase):
             with self.assertRaisesRegex(FitError,'new fit run'):
                 run_donor_fit(request_path)
 
+    def test_the_hip_stands_over_the_origin_whatever_the_files_origin_is(self):
+        for how in ('joints','pivot'):
+            with self.subTest(how=how),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary);request_path,settings=authored_project(root)
+                # The hand-made distance model stands at the old origin, so this fit makes its own.
+                settings['authored_lod1']=None
+                if how=='pivot':
+                    settings['pivots']={'Pelvis':[.5,-.25,2.0]}
+                save_json(root/'fit.json',settings)
+                if how=='joints':
+                    imported=json.loads((root/'donor/donor-import.json').read_text())
+                    skeleton=json.loads((root/'donor/skeleton.json').read_text())
+                    for joint in skeleton['joints'].values():
+                        rest=_array(joint['rest']);rest[:2,3]+=[.5,-.25]
+                        joint['rest']=rest.ravel().tolist()
+                        joint['inverse_bind']=np.linalg.inv(rest).ravel().tolist()
+                    imported['skeleton']=save_json(root/'donor/skeleton.json',skeleton)
+                    save_json(root/'donor/donor-import.json',imported)
+                result=run_donor_fit(request_path)
+                controller=json.loads((Path(result['candidate']).parent/'controller-0.json').read_text())
+                hip=_array(controller['references']['hip'])
+                np.testing.assert_allclose(hip[:2,3],[0,0],atol=1e-9)
+                self.assertGreater(hip[2,3],0)
+
     def test_references_use_the_form_the_game_compares_live_frames_with(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);request_path,_=authored_project(root)
