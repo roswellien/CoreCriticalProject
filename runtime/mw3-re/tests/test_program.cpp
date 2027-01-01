@@ -4338,6 +4338,13 @@ TEST(mission_end_frees_what_the_next_does_not_need_headless) {
   mech3::options() = mech3::Options{};
 }
 
+// Ours (#1345): an engine for tests without a game copy. The game ends the program when it
+// finds no message DLL, as the original does.
+struct NoMessagesEngine : mech3::GameEngine {
+  using GameEngine::GameEngine;
+  uint32_t message_dll_load(const char*) override { return 1; }
+};
+
 // Ours (#1345): empty authored sound sets exercise mission reset without original game data.
 TEST(mission_base_sound_sets_load_with_map_sets) {
   SavedMounts keep_mounts;
@@ -4362,7 +4369,7 @@ TEST(mission_base_sound_sets_load_with_map_sets) {
   zsnd::state().sets = {&map, &map_mission, &base, &base_mission};
   {
     mech3::Platform platform;
-    mech3::GameEngine engine(platform, "mech3.exe -nofmv");
+    NoMessagesEngine engine(platform, "mech3.exe -nofmv");
     mech3::Mech3App app(&engine);
     mech3::set_app(&app);
     app.set_defaults();

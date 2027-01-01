@@ -106,6 +106,22 @@ struct DedicatedSpawn {
 void set_dedicated_spawn(const DedicatedSpawn& spawn);
 void clear_dedicated_spawn();
 
+// Ours (#1346): whether the current launch keeps the chosen pilot (a start from the
+// menus) or runs on the stand-in pilot a mission started at once gets. GameEngine
+// sets it before every launch; a single mission never settles the player's own slot.
+void set_launch_keep_pilot(bool keep_pilot);
+// Ours (#1346): whether this launch reads the map's own drop loadout: only an added
+// world (index 9 up) has one, and only Instant Action (type 2) or a single mission
+// (type 1 on the stand-in pilot). Never a network game (3) or a campaign (type 1 on
+// the chosen pilot), where the pilot's own mech and store decide.
+bool launch_reads_map_loadout(int32_t world_index, int32_t type);
+// Ours (#1346): the world the launch is in, its directory name, and whether it is an
+// added one. Declared here because mech3/mission.h cannot be included beside
+// mech3/mech.h (the two Handle types clash); mech3/mission.cpp defines them.
+int32_t launch_world_index();
+const char* launch_world_dir(int32_t index);
+bool launch_world_is_added(int32_t index);
+
 // Mech3.exe 1.2 @ 0x00491150, on the missions object: false (and no mech)
 // without a `player` record in aiv.zrd or when the mech is not made.
 bool launch_player();

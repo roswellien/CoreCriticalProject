@@ -19,7 +19,7 @@ from typing import Any
 
 import pack_builder
 
-from . import formats, map_cache, map_records, map_scenery
+from . import formats, map_cache, map_loadout, map_objectives, map_records, map_scenery
 from .exporter import compute_sha256
 from .environment import EnvironmentConfig, encode_mw34env1, validate_environment
 
@@ -222,11 +222,9 @@ def _validate_project_inputs(
     drop_config = getattr(project, "drop_config", None)
     if drop_config is not None:
         if not isinstance(drop_config, dict):
-            raise MapExportError(
-                "drop_config: drop_config must be absent, null, or an empty object."
-            )
-        if drop_config:
-            raise MapExportError("drop_config: Drop loadouts can't be exported yet. Use an empty drop_config.")
+            raise MapExportError("drop_config: drop_config must be absent, null, or an object.")
+        for problem in map_loadout.shape_problems(drop_config):
+            raise MapExportError(problem)
 
     assets = getattr(project, "assets", None)
     if not isinstance(assets, list):
@@ -259,6 +257,11 @@ def _validate_project_inputs(
     bad_points = point_problems(assets)
     if bad_points:
         raise MapExportError(f"object: {bad_points[0][1]}")
+
+    # Ours (#1020): use the same refusals as the game-free project checker.
+    objective_problems = map_objectives.check_objectives(project)
+    if objective_problems:
+        raise MapExportError("objectives: " + " ".join(objective_problems))
 
     terrain = getattr(project, "terrain", None)
     if terrain is None:
@@ -539,6 +542,22 @@ def _load_reader_document(generation: Path, filename: str, context: str) -> Any:
         raise MapExportError(f"{context}: Could not read cached {filename}: {error}.") from error
 
 
+def _list_added_records(manifest_path: Path, names: list[str], archive: str) -> None:
+    """Give each new record an entry in the archive's manifest: a record the manifest
+    does not list is not packed."""
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for name in names:
+            map_records.add_manifest_entry(manifest, name)
+    except (OSError, ValueError, map_records.RecordError) as error:
+        raise MapExportError(
+            f"reader: The cached manifest of {archive}.zbd can't be used: {error}."
+        ) from error
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
+
+
 def build_mw3pack(
     project: Any,
     out_path: Path,
@@ -621,7 +640,7 @@ def build_mw3pack(
         ]
         definitions, animation_documents, reserved_names = _object_animation_data(generations, base)
         records = map_scenery.place_objects(
-            nodes, placeable_assets, base, metadata=metadata,
+            nodes, placeable_assets, base, metadata=metadata, models=models,
             definitions=definitions, reserved_names=reserved_names,
         )
 
@@ -660,6 +679,11 @@ def build_mw3pack(
                 nav_points.append(map_records.NavPoint(asset.name.strip(), position))
 
         def load_record(archive: str, name: str) -> Any:
+            # Ours (#1020): landmines are optional; a new field still needs a weapon.
+            if name == "landmines.zrd":
+                path = generations[f"{base}_{archive}"] / f"{name}.json"
+                if not path.exists():
+                    return [["weapon", ["LANDMINE"], "radius", [20.0]]]
             return _load_reader_document(generations[f"{base}_{archive}"], f"{name}.json", archive)
 
         try:
@@ -670,6 +694,19 @@ def build_mw3pack(
                 start=start_position,
                 yaw=start_yaw,
                 points=nav_points,
+            )
+            # Ours (#1020): goals and triggers share the copied start/nav documents.
+            reader_edits = map_objectives.plan_edits(
+                project,
+                load_record,
+                mission_number=definition.mission_number,
+                has_instant_action=definition.has_instant_action,
+                objects=records,
+                edits=reader_edits,
+                reserved_names=reserved_names,
+                ground=lambda point, label: map_scenery.ground_height(
+                    nodes, models, point[0], point[2], point[1], label, water
+                ),
             )
         except map_records.RecordError as error:
             raise MapExportError(f"records: {error}.") from error
@@ -690,6 +727,24 @@ def build_mw3pack(
                 lighting_bytes = encode_mw34env1("map", project.lighting)
             except (map_records.RecordError, ValueError) as error:
                 raise MapExportError(f"lighting: {error}.") from error
+
+        # Ours (#1346): the map's own drop loadout, as a new player_loadout.zrd record
+        # in the mission's and Instant Action's own reader archives (never the base
+        # reader, and never a dfn: the pilot's own mech stays theirs). A key that is
+        # absent keeps the stock value; a refusal stops the export.
+        mission_archives = [f"readerm{definition.mission_number}"]
+        if definition.has_instant_action:
+            mission_archives.append("readeria1")
+        drop_config = getattr(project, "drop_config", None) or {}
+        try:
+            loadout_record = map_loadout.compile_loadout(
+                drop_config, generations["global_reader"]
+            )
+        except map_loadout.LoadoutError as error:
+            raise MapExportError(str(error)) from error
+        if loadout_record is not None:
+            for archive in mission_archives:
+                reader_edits.setdefault(archive, {})[map_loadout.RECORD_NAME] = [loadout_record]
 
         # (5) Lock the output folder, taking the lock only once when it is the cache folder.
         same_lock_folder = cache_root.resolve() == output_folder.resolve()
@@ -760,10 +815,15 @@ def build_mw3pack(
                         continue
                     edited_reader = temp_root / "edited-readers" / archive
                     shutil.copytree(generations[f"{base}_{archive}"], edited_reader)
+                    added = [
+                        name for name in edits if not (edited_reader / f"{name}.json").is_file()
+                    ]
                     for name, document in edits.items():
                         (edited_reader / f"{name}.json").write_text(
                             json.dumps(document, allow_nan=False), encoding="utf-8"
                         )
+                    if added:
+                        _list_added_records(edited_reader / "manifest.json", added, archive)
                     try:
                         formats.pack_reader_zbd(
                             edited_reader, destination, mech3ax_dir=mech3ax_dir

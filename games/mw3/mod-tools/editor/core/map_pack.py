@@ -96,17 +96,8 @@ class MapPackProject:
     terrain: TerrainConfig = field(default_factory=TerrainConfig)
     lighting: Optional[LightingConfig] = field(default_factory=LightingConfig)
     assets: List[MapAsset] = field(default_factory=list)
-    objectives: Dict[str, Any] = field(default_factory=lambda: {
-        "primary": [
-            {"id": "obj_pri_1", "desc": "Neutralize Clan Smoke Jaguar defenders", "target": "any_enemy", "completed": False},
-            {"id": "obj_pri_2", "desc": "Proceed to designated Extraction Zone", "target": "trig_evac", "completed": False}
-        ],
-        "secondary": [
-            {"id": "obj_sec_1", "desc": "Destroy auxiliary fuel storage silos", "target": "fuel_tank", "completed": False}
-        ],
-        "briefing_text": "Satellite recon has confirmed hostile Clan Smoke Jaguar activity in this sector. Neutralize all perimeter defenses and eliminate the patrol lance before proceeding to extraction.",
-        "audio_track": "action_theme_1",
-    })
+    # Ours (#1020): an untouched map inherits its base mission's goals.
+    objectives: Dict[str, Any] = field(default_factory=lambda: {"primary": [], "secondary": []})
     drop_config: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -209,17 +200,7 @@ class MapPackProject:
                 height_modifications=tc.get("height_modifications", {}),
             ),
             lighting=EnvironmentConfig.from_dict(lc) if lc is not None else None,
-            objectives=data.get("objectives", {
-                "primary": [
-                    {"id": "obj_pri_1", "desc": "Neutralize Clan Smoke Jaguar defenders", "target": "any_enemy", "completed": False},
-                    {"id": "obj_pri_2", "desc": "Proceed to designated Extraction Zone", "target": "trig_evac", "completed": False}
-                ],
-                "secondary": [
-                    {"id": "obj_sec_1", "desc": "Destroy auxiliary fuel storage silos", "target": "fuel_tank", "completed": False}
-                ],
-                "briefing_text": "Satellite recon has confirmed hostile Clan Smoke Jaguar activity in this sector. Neutralize all perimeter defenses and eliminate the patrol lance before proceeding to extraction.",
-                "audio_track": "action_theme_1",
-            }),
+            objectives=data.get("objectives", {"primary": [], "secondary": []}),
             drop_config=drop_config,
             assets=assets,
         )

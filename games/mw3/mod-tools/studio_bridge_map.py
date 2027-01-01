@@ -13,7 +13,7 @@ import io
 from pathlib import Path
 from typing import Any
 
-from editor.core import map_assets, map_cache, map_export
+from editor.core import map_assets, map_cache, map_export, map_loadout
 
 
 def map_prepare(
@@ -69,6 +69,25 @@ def map_extract_assets(
 def map_check_project(project: Path) -> dict[str, Any]:
     """List what stops a map project's export, without reading the game."""
     return {"ok": True, **map_export.check_project(project)}
+
+
+def map_loadout_options(
+    *,
+    game_root: Path,
+    mech3ax_dir: Path,
+    cache_dir: Path,
+) -> dict[str, Any]:
+    """What a map's drop loadout may use, from the prepared global reader cache."""
+    # The cache was prepared from game_root with mech3ax_dir's converters; only the
+    # cache is read here, so the options match what a build of it would accept.
+    del game_root, mech3ax_dir
+    generation = map_cache.current_generation(cache_dir, "global_reader")
+    if generation is None:
+        raise ValueError(
+            "cache: no prepared global reader cache in the cache folder; run map-prepare first."
+        )
+    options = map_loadout.loadout_options(generation)
+    return {"ok": True, "cache": str(generation), "options": options}
 
 
 def map_build_pack(

@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace zrdr { struct Node; }
@@ -12,6 +13,7 @@ namespace mech3 {
 
 struct SkinSet;
 struct ConfigList;
+struct Config;
 
 struct Firepoint {                 // 0x20 bytes
   const char* name;                // +0x00  borrowed from the reader tree
@@ -65,6 +67,19 @@ bool read_head(MechDfn& dfn, HeadValues* out);   // 0x0046ba95..0x0046be07, fals
 void read_firepoints(MechDfn& dfn);   // 0x0046bfd8..0x0046c13a
 void read_part_slots(MechDfn& dfn);   // 0x0046c13a..0x0046c1f0
 bool read_configurations(MechDfn& dfn, const HeadValues& head);  // 0x0046c1f0..0x0046cb3c, false without any
+
+// Ours (#1346): a map's own drop loadout. The record `player_loadout.zrd` of the
+// open mission archives holds one flat record, ["version",[1],"mech",["madcat"],
+// "configuration",[<a loadout body exactly as in dfn_<mech>.zrd>]]; being in the
+// map's own mission archive, it can't reach any other mission, and the original
+// never asks for that name.
+constexpr const char* kMapLoadoutRecord = "player_loadout.zrd";
+// True when an open archive has that record.
+bool map_loadout_record_exists();
+// The record read as one of the named mech's loadout bodies, by the same code as a
+// stock one. Null when there is no record (fault stays empty) or the record is not
+// one of the game's own mechs' loadouts (fault says why). The caller owns the Config.
+Config* read_map_loadout(std::string* fault);
 
 bool read_dfn(MechDfn& dfn);                 // 0x0046ba40, the blocks in order
 MechDfn* load_dfn(int32_t mech);             // 0x0046b7a0, 0 when missing or bad

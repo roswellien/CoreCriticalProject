@@ -972,6 +972,13 @@ adding to it. The record (0x4e2330 into the 0xc8-byte block at the file's
 The tag lookup searches nested lists (as every reader file's), and the
 second of a pair wins (`sound_once` after `sound`).
 
+**Ours (#1020):** `message (text value)` adds a literal HUD line when the valve first fires at
+`value`. It uses the objective completion line's HUD hook, displays for five seconds, and owns
+its text after the reader is freed. Further updates or resets of that valve do not repeat the
+line; loading the next mission creates a new action. The tag requires a non-empty string and an
+integer value. Malformed tags are ignored. The original executable ignores this extra tag,
+and stock valve files do not contain it; their action chains and ordering stay unchanged.
+
 **The build** (0x4e44b0): the valve found or made (0x4d3c40); a condition
 tag needs a non-empty namelist ("Expected non empty namelist"), a namelist
 without one is reported ("Expected no namelist") and ignored; a valve that
