@@ -1,0 +1,154 @@
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using MW3RemasterLauncher.Core;
+
+namespace CoreCriticalModStudio.Core;
+
+/// <summary>Chooses how to start a map that was just installed.</summary>
+public static class MapPlay
+{
+    public const string InstantAction = "ia";
+
+    public static IReadOnlyList<string> Arguments(MapPackMission mission) =>
+        ["--entry", InstantAction, "--entry-mission", mission.World,
+            mission.Number.ToString(CultureInfo.InvariantCulture)];
+
+    /// <summary>
+    /// Makes sure that the game would start this pack's own map, and no other with the same name.
+    /// Throws with what the player can do about it.
+    /// </summary>
+    public static MapPackMission FindMission(ContentReport report, MapBuildResult built)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        ArgumentNullException.ThrowIfNull(built);
+        var source = report.Sources.FirstOrDefault(entry => !entry.IsPlayerMod
+            && entry.Id.Equals(built.PackId, StringComparison.OrdinalIgnoreCase));
+        if (source is null || !source.Used)
+            throw new InvalidOperationException($"The game doesn't use the pack {built.PackId}. "
+                + "Look at it on the launcher's MODS & PACKS tab.");
+        if (!IsTicked(source))
+            throw new InvalidOperationException($"{built.Title} isn't ticked for Instant Action. "
+                + "Tick it on the launcher's MODS & PACKS tab, then play again.");
+
+        var listed = NamesOf(source, "missions", kind: null)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var missions = built.Missions.Where(
+            mission => listed.Contains($"{mission.World}/{mission.Number}")).ToList();
+        if (missions.Count != 1)
+            throw new InvalidOperationException(missions.Count == 0
+                ? "The game doesn't list this map's mission. This needs a newer game version."
+                : "The pack holds several missions, and Studio can only start one.");
+
+        var mission = missions[0];
+        var rival = report.Sources.FirstOrDefault(other => other.Used && IsTicked(other)
+            && !other.Id.Equals(source.Id, StringComparison.OrdinalIgnoreCase)
+            && NamesOf(other, "maps", "world").Contains(
+                mission.World, StringComparer.OrdinalIgnoreCase));
+        if (rival is not null)
+            throw new InvalidOperationException($"{rival.Name} also adds a map named "
+                + $"{mission.World}, so the game could start that one. Untick it for Instant Action.");
+        return mission;
+    }
+
+    private static bool IsTicked(ContentSource source) =>
+        source.TickedFor.Contains(InstantAction, StringComparer.OrdinalIgnoreCase);
+
+    private static IEnumerable<string> NamesOf(ContentSource source, string category, string? kind)
+    {
+        if (!source.Document.GetProperty("adds").TryGetProperty(category, out var items)) yield break;
+        foreach (var item in items.EnumerateArray())
+        {
+            if (item.TryGetProperty("used", out var used) && used.ValueKind == JsonValueKind.False)
+                continue;
+            if (kind is not null && (!item.TryGetProperty("kind", out var found)
+                || found.GetString() != kind)) continue;
+            yield return item.GetProperty("name").GetString()!;
+        }
+    }
+}
+
+/// <summary>
+/// Follows the log of a game that was just started. A map counts as running only when the log shows
+/// that its pack was mounted, its world was added and its mission finished loading, in that order.
+/// </summary>
+public sealed class MapLaunchLog
+{
+    private const int MaxLogBytes = 16 * 1024 * 1024;
+    private readonly string file;
+    private readonly (DateTime Written, long Length) before;
+    private readonly (string Name, string Text)[] steps;
+
+    /// <summary>Call this before the game starts, so an older log can't count.</summary>
+    public MapLaunchLog(string writeFolder, string packId, string world)
+    {
+        file = Path.Combine(writeFolder, "mw3.log");
+        before = Stamp();
+        // The game writes these lines. Each name is followed by what comes after it there, so
+        // that one map can't count for another whose name starts with the same letters.
+        steps =
+        [
+            ("the pack was mounted", $"mw3: mod {packId} ("),
+            ("the map was added", $"mw3:   world {world} added"),
+            ("the map started to load", $"Loading [ {world} ]"),
+            ("the mission finished loading", "mw3: phase end mission-load")
+        ];
+    }
+
+    /// <summary>The first thing the log doesn't show yet, or null when the map is running.</summary>
+    public string? FindMissing()
+    {
+        if (!File.Exists(file) || Stamp() == before) return "the game started its log";
+        int from = 0;
+        var text = ReadLog();
+        foreach (var (name, expected) in steps)
+        {
+            int found = text.IndexOf(expected, from, StringComparison.OrdinalIgnoreCase);
+            if (found < 0) return name;
+            from = found + expected.Length;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Waits until the map runs. Cancelling stops the waiting, not the game. Throws when the game
+    /// ends first or takes too long, and says what the log didn't show.
+    /// </summary>
+    public async Task WaitAsync(Task? gameEnded, TimeSpan limit, TimeSpan interval,
+        CancellationToken cancellation)
+    {
+        var deadline = DateTime.UtcNow + limit;
+        while (true)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            // Asked before the log is read, because a game can write its last lines and end
+            // between the two.
+            bool hasEnded = gameEnded?.IsCompleted == true;
+            if (FindMissing() is not { } missing) return;
+            if (hasEnded)
+                throw new InvalidOperationException(
+                    $"The game closed too early. Its log doesn't show that {missing}: {file}");
+            if (DateTime.UtcNow >= deadline)
+                throw new TimeoutException("The map hasn't started after "
+                    + $"{limit.TotalMinutes:0} minutes. The log doesn't show that {missing}: {file}");
+            await Task.Delay(interval, cancellation);
+        }
+    }
+
+    private (DateTime Written, long Length) Stamp()
+    {
+        var info = new FileInfo(file);
+        return info.Exists ? (info.LastWriteTimeUtc, info.Length) : default;
+    }
+
+    private string ReadLog()
+    {
+        // The game keeps the file open while it runs.
+        using var stream = new FileStream(
+            file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var bytes = new byte[Math.Min(stream.Length, MaxLogBytes)];
+        int count = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+        return Encoding.UTF8.GetString(bytes, 0, count);
+    }
+}

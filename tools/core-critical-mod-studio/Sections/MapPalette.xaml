@@ -14,6 +14,9 @@
                    Foreground="{StaticResource BrushMuted}"
                    AutomationProperties.Name="Placing help"
                    AutomationProperties.LiveSetting="Polite" />
+        <TextBlock x:Name="SupportProblem" DockPanel.Dock="Bottom"
+                   AutomationProperties.Name="Game support problem"
+                   Style="{StaticResource StudioErrorText}" />
         <ListBox x:Name="TypeList" SelectionChanged="TypeSelected"
                  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                  AutomationProperties.Name="Object types" Style="{StaticResource StudioListBox}">

@@ -84,9 +84,15 @@ public sealed class InstallAndTest
         return (library.Root, PackLibrary.ModsRoot(library.Root, GameCatalog.Mw3));
     }
 
+    /// <param name="chooseLaunch">
+    /// Gets the pack folder after the installation. It returns the launch arguments, or throws to
+    /// keep the game from starting. Without it the constructor's arguments are used.
+    /// </param>
     public async Task<InstallAndTestResult> InstallAsync(ExportRun export,
         IProgress<PackInstallProgress>? progress = null, Action<string>? log = null,
-        CancellationToken cancellation = default)
+        CancellationToken cancellation = default,
+        Func<LauncherInputs, string, CancellationToken, Task<IReadOnlyList<string>>>? chooseLaunch
+            = null)
     {
         cancellation.ThrowIfCancellationRequested();
         var inputs = loadInputs();
@@ -131,7 +137,15 @@ public sealed class InstallAndTest
             var directories = activeDirectories.Where(directory => !Path.GetFullPath(directory)
                 .Equals(installedDirectory, StringComparison.OrdinalIgnoreCase)).ToList();
             directories.Add(installed.DirectoryPath);
-            var started = launch(settings, directories, log, launchArguments);
+            var arguments = launchArguments;
+            if (chooseLaunch is not null)
+            {
+                arguments = await chooseLaunch(inputs, libraryRoot, cancellation);
+                // Choosing takes a moment, in which someone can start a game or cancel.
+                RequireGameClosed();
+                cancellation.ThrowIfCancellationRequested();
+            }
+            var started = launch(settings, directories, log, arguments);
             // Capture completion at launch, before a later launch could replace a runner's property.
             var observation = ObserveSessionAsync(started, log);
             return new InstallAndTestResult(installed, true, false, installedMessage,

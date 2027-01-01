@@ -45,6 +45,9 @@ internal static class MapViewChecks
         }
         """)!.AsObject();
 
+    internal static MapData SlopeData(string folder) =>
+        MapData.Read(WritePreview(folder, SlopeDocument()));
+
     private static MapPreviewFiles WritePreview(string folder, JsonObject terrain)
     {
         Directory.CreateDirectory(Path.Combine(folder, "textures"));

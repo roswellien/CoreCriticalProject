@@ -81,6 +81,7 @@
     "games/mw3/mod-tools/templates/hatamoto-26t/source/payload/mod/mod.txt",
     "games/mw3/mod-tools/templates/hatamoto-26t/source/payload/mod/zbd/dfn_hatamoto.zrd",
     "games/mw3/mod-tools/templates/hatamoto-26t/source/payload/mod/zbd/mech-stock-shares.json",
-    "games/mw3/mod-tools/templates/hatamoto-26t/source/payload/pack.json"
+    "games/mw3/mod-tools/templates/hatamoto-26t/source/payload/pack.json",
+    "games/mw3/mod-tools/templates/map-demo/project.json"
   ]
 }

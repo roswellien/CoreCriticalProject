@@ -10,10 +10,13 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
 from . import map_cache, map_scenery, map_world
+from .environment import EnvironmentConfig
 from .exporter import compute_sha256
 from .map_pack import MapAsset, MapPackProject
 
@@ -75,6 +78,8 @@ LIGHTING_GROUPS = {
     ),
 }
 
+TERRAIN_NUMBERS = ("width", "depth", "height_scale", "water_level", "roughness")
+
 
 def load_support() -> dict[str, Any]:
     """Read the support table and check its states, because it is edited by hand."""
@@ -111,20 +116,56 @@ def _finite_float(text: str) -> float:
     return number
 
 
+def _whole_number(text: str) -> int:
+    # Python refuses to read very long integers, and no field can hold one as a float.
+    try:
+        number = int(text)
+        float(number)
+    except (ValueError, OverflowError) as error:
+        raise ValueError(
+            f"project: project.json has the number {text[:20]}..., which is too large."
+        ) from error
+    return number
+
+
+def _read_regular_file(path: Path) -> bytes:
+    """Read a bounded file through one handle, so it can't be swapped between two checks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        # A device or pipe would block in open(), so the kind is also checked before it.
+        if not path.is_file():
+            raise ValueError(f"project: {path} was not found.")
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError(f"project: {path} is not a file.")
+            raw = stream.read(MAX_PROJECT_BYTES + 1)
+    except OSError as error:
+        reason = error.strerror or error
+        raise ValueError(f"project: project.json could not be read. {reason}") from error
+    if len(raw) > MAX_PROJECT_BYTES:
+        raise ValueError("project: project.json is larger than 16 MiB.")
+    return raw
+
+
+def _require_finite_fields(owner: dict[str, Any], names: tuple[str, ...], label: str) -> None:
+    """Refuse a number the builder refuses. It reads text as a number too, such as "NaN"."""
+    for name in names:
+        if name in owner and map_scenery._as_finite_float(owner[name]) is None:
+            raise ValueError(f"{label}: {name} must be a finite number.")
+
+
 def read_project_document(project_folder: Path) -> dict[str, Any]:
     """Read project.json with the checks the pack checker uses for a manifest."""
     path = Path(project_folder).absolute() / "project.json"
     map_world._refuse_links(path, "project")
-    if not path.is_file():
-        raise ValueError(f"project: {path} was not found.")
-    if path.stat().st_size > MAX_PROJECT_BYTES:
-        raise ValueError("project: project.json is larger than 16 MiB.")
+    raw = _read_regular_file(path)
     try:
         document = json.loads(
-            path.read_text(encoding="utf-8-sig"),
+            raw.decode("utf-8-sig"),
             object_pairs_hook=_unique_keys,
             parse_constant=_refuse_constant,
             parse_float=_finite_float,
+            parse_int=_whole_number,
         )
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as error:
         raise ValueError(f"project: project.json is not valid JSON: {error}") from error
@@ -138,19 +179,33 @@ def read_project_document(project_folder: Path) -> dict[str, Any]:
     ):
         if name in document and not isinstance(document[name], expected):
             raise ValueError(f"project: {name} must be {described}.")
+    drop_config = document.get("drop_config")
+    if drop_config is not None and not isinstance(drop_config, dict):
+        raise ValueError("project: drop_config must be an object.")
+    if not isinstance(document.get("base_operation", ""), str):
+        raise ValueError("project: base_operation must be text.")
+    terrain = document.get("terrain", {})
+    _require_finite_fields(terrain, TERRAIN_NUMBERS, "terrain")
+    heights = terrain.get("height_modifications")
+    if heights is not None and not isinstance(heights, dict):
+        raise ValueError("terrain: height_modifications must be an object.")
+    for key, height in (heights or {}).items():
+        if map_scenery._parse_height_request(key, height) is None:
+            raise ValueError(f"terrain: The height change {key!r} is not usable.")
     for number, asset in enumerate(document.get("assets", []), start=1):
         if not isinstance(asset, dict):
             raise ValueError(f"object: Object {number} must be an object.")
         for name in ("asset_id", "asset_type", "name"):
             if not isinstance(asset.get(name, ""), str):
                 raise ValueError(f"object: Object {number}: {name} must be text.")
+        _require_finite_fields(asset, ("x", "y", "z", "yaw_deg"), f"object: Object {number}")
     return document
 
 
 def _load_project(document: dict[str, Any]) -> MapPackProject:
     try:
         return MapPackProject.from_dict(document)
-    except (TypeError, ValueError, AttributeError) as error:
+    except (TypeError, ValueError, AttributeError, OverflowError) as error:
         raise ValueError(f"project: project.json has a value of the wrong type: {error}") from error
 
 
@@ -224,16 +279,18 @@ def _split_objects(
             message = f"{label}: the game can't place {kind!r} on {project.base_operation} yet."
         else:
             limit = counts[kind]
-            placed[kind] = placed.get(kind, 0) + 1
-            if limit is not None and placed[kind] > limit:
+            if limit is not None and placed.get(kind, 0) >= limit:
                 code = "object_count"
                 message = (
                     f"{label}: {project.base_operation} has room for {limit} {kind!r}, "
                     "and earlier objects use them all."
                 )
-            elif object_limit is not None and sum(placed.values()) > object_limit:
+            elif object_limit is not None and sum(placed.values()) >= object_limit:
                 code = "object_count"
                 message = f"{label}: a map has room for {object_limit} objects."
+            else:
+                # Only a kept object takes a place. One that is left out must not stop the next.
+                placed[kind] = placed.get(kind, 0) + 1
         if code is None:
             kept.append(asset)
         else:
@@ -249,7 +306,9 @@ def _not_in_game(
     """Name the parts this project uses that are saved but don't reach the game."""
     objects = [item for item in project.assets if not item.asset_type.startswith("trig_")]
     objectives = document.get("objectives", {})
-    lighting = document.get("lighting", {})
+    # Compared with the defaults, because 0 and false are choices too: midnight, or no shadows.
+    default_lighting = EnvironmentConfig()
+    lighting = project.lighting if document.get("lighting") else default_lighting
     drop_config = project.drop_config if isinstance(project.drop_config, dict) else {}
     used = {
         "objects.combat": any(
@@ -263,7 +322,9 @@ def _not_in_game(
         "briefing": bool(objectives.get("briefing_text")),
         "drop_config.lance": bool(drop_config.get("lancemates")),
         **{
-            f"lighting.{group}": any(lighting.get(name) for name in names)
+            f"lighting.{group}": any(
+                getattr(lighting, name) != getattr(default_lighting, name) for name in names
+            )
             for group, names in LIGHTING_GROUPS.items()
         },
         "textures": True,  # Every map has ground, so this always applies.
