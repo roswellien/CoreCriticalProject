@@ -197,6 +197,10 @@ class ManagedProcess:
                     self.close_stdin()
                 except OSError:
                     pass
+                # A server stops by itself then, and its world with it. Of a killed one, the
+                # world can still hold its folder when the test wants to delete that.
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.proc.wait(timeout=3.0)
                 if self.proc.poll() is None:
                     self.proc.terminate()
                     try:
