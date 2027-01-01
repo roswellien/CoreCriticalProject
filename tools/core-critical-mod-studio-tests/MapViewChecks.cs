@@ -39,6 +39,7 @@ internal static class MapViewChecks
           "faces": [[0, 1, 2], [0, 2, 3]],
           "face_textures": ["grass", null],
           "face_uvs": [[[0, 0], [1, 0], [1, 1]], null],
+          "vertex_places": [[0, 0], [100, 0], [100, 100], [0.0312, 100]],
           "locked_vertices": [3],
           "area": {"min_x": 0, "max_x": 100, "min_z": 0, "max_z": 100}
         }

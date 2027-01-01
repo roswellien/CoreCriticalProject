@@ -16,11 +16,12 @@ public sealed record MapMesh(Vector3[] Vertices, int[] Triangles);
 
 /// <summary>
 /// The stock ground of one base operation. Textures and texture coordinates belong to triangles,
-/// because neighbouring triangles that share a vertex can use different ones.
+/// because neighbouring triangles that share a vertex can use different ones. A height change names
+/// a point by its place, which is more exact than the vertex.
 /// </summary>
 public sealed record MapTerrain(
     MapMesh Mesh, string?[] TriangleTextures, Vector2[]?[] TriangleTextureCoordinates,
-    IReadOnlySet<int> LockedVertices, MapArea Area);
+    IReadOnlySet<int> LockedVertices, MapArea Area, (double X, double Z)[] Places);
 
 /// <summary>
 /// The mission map picture. Its size in the world is pixels times the absolute metres per pixel,
@@ -61,6 +62,9 @@ public sealed record MapData(
         return File.Exists(path) ? path : null;
     }
 
+    /// <summary>Reads only the ground, as the height check writes it.</summary>
+    public static MapTerrain ReadTerrainFile(string file) => ReadDocument(file, ReadTerrain);
+
     private static MapTerrain ReadTerrain(JsonElement root)
     {
         var mesh = ReadMesh(root);
@@ -76,7 +80,11 @@ public sealed record MapData(
             Number(area, "min_z"), Number(area, "max_z"));
         if (limits.MinX >= limits.MaxX || limits.MinZ >= limits.MaxZ)
             throw new InvalidDataException("the map area is empty");
-        return new MapTerrain(mesh, textures, coordinates, locked, limits);
+        var places = Items(root, "vertex_places", mesh.Vertices.Length).Select(item =>
+            item.GetArrayLength() == 2
+                ? (PlaceNumber(item[0]), PlaceNumber(item[1]))
+                : throw new InvalidDataException("a vertex place is not a pair")).ToArray();
+        return new MapTerrain(mesh, textures, coordinates, locked, limits, places);
     }
 
     private static MapMesh ReadMesh(JsonElement root)
@@ -150,7 +158,7 @@ public sealed record MapData(
     {
         var items = root.GetProperty(name);
         if (items.GetArrayLength() != count)
-            throw new InvalidDataException($"{name} doesn't have one entry for each triangle");
+            throw new InvalidDataException($"{name} has the wrong number of entries");
         return items.EnumerateArray();
     }
 
@@ -163,6 +171,14 @@ public sealed record MapData(
 
     private static double Number(JsonElement root, string name) =>
         Coordinate(root.GetProperty(name));
+
+    // Kept as a double, because a float can't hold 0.0001 m at the size of a map.
+    private static double PlaceNumber(JsonElement item)
+    {
+        double value = item.GetDouble();
+        return Math.Abs(value) <= MaxCoordinate
+            ? value : throw new InvalidDataException("a number is out of range");
+    }
 
     private static float Coordinate(JsonElement item)
     {
