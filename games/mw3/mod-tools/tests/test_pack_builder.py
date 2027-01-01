@@ -525,17 +525,20 @@ class PackBuilderTests(unittest.TestCase):
         # junction or symbolic link through FILE_ATTRIBUTE_REPARSE_POINT in lstat.
         reparse_point = unittest.mock.Mock(st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
         plain_file = unittest.mock.Mock(st_file_attributes=stat.FILE_ATTRIBUTE_ARCHIVE)
+        # Made before os.name is patched: older Pythons pick the Path class from it, and
+        # refuse to make the other platform's.
+        path = Path("some/entry")
         with unittest.mock.patch("os.name", "nt"):
             with unittest.mock.patch("os.lstat", return_value=reparse_point):
-                self.assertTrue(pack_builder._is_link(Path("some/junction")))
+                self.assertTrue(pack_builder._is_link(path))
             with unittest.mock.patch("os.lstat", return_value=plain_file):
-                self.assertFalse(pack_builder._is_link(Path("some/folder")))
+                self.assertFalse(pack_builder._is_link(path))
         # Other platforms keep using os.path.islink.
         with (
             unittest.mock.patch("os.name", "posix"),
             unittest.mock.patch("os.path.islink", return_value=True),
         ):
-            self.assertTrue(pack_builder._is_link(Path("some/link")))
+            self.assertTrue(pack_builder._is_link(path))
 
     def test_case_clash_helper_names_both_paths(self) -> None:
         # The launcher's installer compares entry names without regard to case, so a
@@ -1002,6 +1005,41 @@ class PackBuilderTests(unittest.TestCase):
             pack_builder.discover_missions(interp_only, "mod"),
             [("coast", 1), ("ridge", 4)],
         )
+
+    def test_campaign_rows_split_only_where_the_runtime_splits_them(self) -> None:
+        # The runtime reads one name= row here, so this campaign has no mission and doesn't load.
+        for separator in ("\f", "\r", "\u2028", "\x85"):
+            with self.subTest(separator=repr(separator)):
+                campaign = self.root / "story.txt"
+                campaign.write_bytes(f"name=Story{separator}mission=c1 1\n".encode("utf-8"))
+                self.assertIsNone(pack_builder._parse_campaign_missions(campaign))
+                self.assertEqual(
+                    pack_builder._mod_file_rows(campaign),
+                    [("name", f"Story{separator}mission=c1 1")],
+                )
+        # Windows line ends still work, and a Unicode space doesn't separate two words.
+        campaign.write_bytes(b"name=Story\r\nmission=c1 1\r\n")
+        self.assertEqual(pack_builder._parse_campaign_missions(campaign), [("c1", 1)])
+        campaign.write_bytes("name=Story\nmission=c1\u00a01\n".encode("utf-8"))
+        self.assertIsNone(pack_builder._parse_campaign_missions(campaign))
+
+    def test_campaign_reference_is_normalized_like_the_runtime(self) -> None:
+        story = {"mod/campaigns/story.txt": "name=Story\nmission=c1 1\n"}
+        for number, reference in enumerate(
+            ("./campaigns/story.txt", "campaigns//story.txt", ".\\campaigns\\.\\story.txt")
+        ):
+            with self.subTest(reference=reference):
+                source = self._gameplay_source(
+                    f"normalized-{number}", f"campaign={reference}\n", story
+                )
+                manifest, _, _ = self._built_manifest(source, f"normalized-{number}")
+                self.assertEqual(
+                    manifest["provides"], {"missions": ["c1/1"], "campaigns": ["Story"]}
+                )
+        source = self._gameplay_source(
+            "traversal", "campaign=campaigns/../campaigns/story.txt\n", story
+        )
+        self.assertEqual(pack_builder.discover_missions(source, "mod"), [])
 
     def test_discover_missions_campaign_id_collision_ignores_case(self) -> None:
         base_files = {

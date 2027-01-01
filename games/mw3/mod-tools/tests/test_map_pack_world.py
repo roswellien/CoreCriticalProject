@@ -125,6 +125,20 @@ class ConversionPaths(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(list(folder.iterdir()), [folder / "nodes.json"])
 
+    def test_packing_refuses_a_linked_folder(self):
+        folder = self.root / "gamez"
+        linked = folder / "linked"
+        linked.mkdir(parents=True)
+        (folder / "nodes.json").write_bytes(b"[]")
+        # Creating a real link needs a privilege many Windows accounts don't have.
+        with (
+            mock.patch.object(formats, "_is_link", side_effect=lambda path: path == linked),
+            mock.patch.object(formats.subprocess, "run") as run,
+        ):
+            with self.assertRaisesRegex(ValueError, "link"):
+                formats.pack_gamez_zbd(folder, self.root / "out.zbd", mech3ax_dir=self.tools)
+        run.assert_not_called()
+
     def test_rooted_zip_members_are_refused(self):
         for filename in ("/nodes.json", "\\nodes.json"):
 

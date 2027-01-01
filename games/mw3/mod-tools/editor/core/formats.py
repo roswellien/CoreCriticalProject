@@ -158,7 +158,11 @@ def _pack_archive(source_dir, output_zbd, kind, mech3ax_dir):
         temporary = Path(temporary)
         archive_path = temporary / "input.zip"
         with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            for root, _, files in os.walk(source_dir):
+            _refuse_links(source_dir)
+            for root, folders, files in os.walk(source_dir):
+                # os.walk leaves out a linked folder's content without saying so.
+                for folder in folders:
+                    _refuse_links(Path(root) / folder)
                 for filename in files:
                     if filename.startswith("_temp_"):
                         continue

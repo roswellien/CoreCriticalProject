@@ -15,6 +15,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from editor.core import map_cache, map_pack, map_scenery
+from editor.core import map_scenery
 from editor.core.map_pack import MapAsset, MapPackBuilder, MapPackProject, bake_terrain_heights
 from editor.core.map_scenery import OBJECT_SLOTS, SceneryError, apply_terrain_edits, place_objects
 
@@ -581,6 +582,53 @@ class TerrainEditTests(unittest.TestCase):
             apply_terrain_edits(nodes, models, {"0.0,0.0": 5.0})
         self.assertEqual(nodes, before_nodes)
         self.assertEqual(models, before_models)
+
+    def test_bake_keeps_a_shared_model_group_when_another_request_is_refused(self) -> None:
+        def placed(model_index: int, x: float, y: float, yaw: float) -> dict:
+            transform = {
+                "RotateTranslateScale": {
+                    "rotate": {"x": 0.0, "y": yaw, "z": 0.0},
+                    "translate": {"x": x, "y": y, "z": 0.0},
+                    "scale": {"x": 1.0, "y": 1.0, "z": 1.0},
+                }
+            }
+            return {
+                "flags": {"terrain": True},
+                "model_index": model_index,
+                "data": {"Object3d": {"transform": transform}},
+            }
+
+        # Two nodes share model 0, one node turns model 1, and two more share model 2.
+        nodes = [
+            placed(0, 0.0, 0.0, 0.0),
+            placed(0, 40.0, 10.0, 0.0),
+            placed(1, 80.0, 0.0, 1.0),
+            placed(2, 120.0, 0.0, 0.0),
+            placed(2, 160.0, 0.0, 0.0),
+        ]
+        models = [{"vertices": [{"x": 0.0, "y": 0.0, "z": 0.0}]} for _ in range(3)]
+        with tempfile.TemporaryDirectory() as td:
+            gamez_dir = Path(td)
+            (gamez_dir / "nodes.json").write_text(json.dumps(nodes), encoding="utf-8")
+            (gamez_dir / "models.json").write_text(json.dumps(models), encoding="utf-8")
+            count = bake_terrain_heights(
+                gamez_dir,
+                {
+                    "0,0": 5.0,
+                    "40,0": 15.0,
+                    "80,0": 9.0,  # hits the turned node
+                    "120,0": 7.0,  # asks for only one of model 2's two places
+                },
+            )
+            saved = json.loads((gamez_dir / "models.json").read_text(encoding="utf-8"))
+        self.assertEqual(count, 1)
+        self.assertEqual([model["vertices"][0]["y"] for model in saved], [5.0, 0.0, 0.0])
+
+    def test_model_box_counts_toward_the_cell_height(self) -> None:
+        unused = {"a": {"x": 0.0, "y": 0.0, "z": 0.0}, "b": {"x": 0.0, "y": 0.0, "z": 0.0}}
+        model_box = {"a": {"x": 0.0, "y": -2.0, "z": 0.0}, "b": {"x": 0.0, "y": 100.0, "z": 0.0}}
+        node = {"node_bbox": unused, "child_bbox": unused, "model_bbox": model_box}
+        self.assertEqual(map_scenery._node_world_y_range(node, 20.0, 2.0), (16.0, 220.0))
 
     def test_bake_terrain_heights_handles_minimal_nodes_and_skips_refusals(self) -> None:
         minimal_nodes = [

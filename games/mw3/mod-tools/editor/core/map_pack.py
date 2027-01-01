@@ -237,19 +237,20 @@ def bake_terrain_heights(temp_gamez: Path, height_modifications: Dict[str, float
     models = json.loads(models_path.read_text(encoding="utf-8"))
     nodes = json.loads(nodes_path.read_text(encoding="utf-8"))
 
-    try:
-        result = apply_terrain_edits(nodes, models, height_modifications)
-        modified_count = result.changed_vertices
-    except SceneryError:
-        # Keep the web editor working if one request hits a rotated/scaled node
-        # or a shared model: skip refusing requests and apply the rest in order.
-        modified_count = 0
-        for key, value in height_modifications.items():
-            try:
-                single = apply_terrain_edits(nodes, models, {key: value})
-                modified_count += single.changed_vertices
-            except SceneryError:
-                continue
+    # Keep the web editor working if some requests hit a rotated node or a shared model: drop
+    # only the refused ones. The rest stay together, because edits to a model that several
+    # nodes share are only valid as a group.
+    remaining = dict(height_modifications)
+    modified_count = 0
+    while remaining:
+        try:
+            modified_count = apply_terrain_edits(nodes, models, remaining).changed_vertices
+            break
+        except SceneryError as error:
+            if not error.request_keys:
+                break
+            for key in error.request_keys:
+                del remaining[key]
 
     if modified_count > 0:
         models_path.write_text(json.dumps(models), encoding="utf-8")

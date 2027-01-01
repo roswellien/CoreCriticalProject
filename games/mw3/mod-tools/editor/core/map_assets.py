@@ -11,14 +11,14 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pack_builder
 
 from . import extract_assets_3d, formats, map_cache, map_scenery
 from .exporter import compute_sha256
 
-ASSETS_EXTRACTOR_VERSION = "map-assets-1"
+ASSETS_EXTRACTOR_VERSION = "map-assets-2"
 
 
 def _find_texture_archives(game_root: Path, base: str) -> tuple[Path, list[tuple[str, Path]]]:
@@ -89,6 +89,20 @@ def _safe_texture_stem(raw_name: str) -> str | None:
     return stem
 
 
+def _terrain_placement(node: dict[str, Any]) -> list[list[float]]:
+    """Return the matrix that moves a terrain node's model into the world."""
+    translate = {"x": 0.0, "y": 0.0, "z": 0.0}
+    rotate = {"x": 0.0, "y": 0.0, "z": 0.0}
+    scale = {"x": 1.0, "y": 1.0, "z": 1.0}
+    transform = node.get("data", {}).get("Object3d", {}).get("transform", {})
+    if isinstance(transform, dict) and isinstance(transform.get("RotateTranslateScale"), dict):
+        parts = transform["RotateTranslateScale"]
+        translate = parts.get("translate") or translate
+        rotate = parts.get("rotate") or rotate
+        scale = parts.get("scale") or scale
+    return extract_assets_3d.make_transform_matrix(translate, rotate, scale)
+
+
 def _extract_terrain_with_textures(
     nodes: list[dict[str, Any]],
     models: list[dict[str, Any]],
@@ -97,8 +111,8 @@ def _extract_terrain_with_textures(
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Build welded terrain with per-face texture stems and the needed terrain textures map.
 
-    Vertex welding and polygon triangulation match extract_assets_3d.extract_welded_terrain
-    so viewers get identical geometry plus optional per-face texture stems.
+    Vertex welding and polygon triangulation match extract_assets_3d.extract_welded_terrain,
+    which ignores a node's rotation and scale. Here they are applied.
     """
     all_verts: list[list[float]] = []
     all_faces: list[list[int]] = []
@@ -117,16 +131,16 @@ def _extract_terrain_with_textures(
 
     for node in terrain_nodes:
         model = models[node["model_index"]]
-        transform = node.get("data", {}).get("Object3d", {}).get("transform", {})
-        translate = {"x": 0.0, "y": 0.0, "z": 0.0}
-        if isinstance(transform, dict) and isinstance(transform.get("RotateTranslateScale"), dict):
-            translate = transform["RotateTranslateScale"].get("translate", translate)
+        # c4 turns some of its terrain nodes, so moving the vertices alone is not enough.
+        placement = _terrain_placement(node)
 
         local_to_global: list[int] = []
         for vertex in model.get("vertices", []):
-            gx = round(vertex["x"] + translate["x"], 1)
-            gy = round(vertex["y"] + translate["y"], 1)
-            gz = round(vertex["z"] + translate["z"], 1)
+            local = (vertex["x"], vertex["y"], vertex["z"], 1.0)
+            gx, gy, gz = (
+                round(sum(factor * value for factor, value in zip(row, local)), 1)
+                for row in placement[:3]
+            )
             key = (gx, gy, gz)
             if key not in vert_map:
                 vert_map[key] = len(all_verts)
@@ -212,6 +226,28 @@ def _read_optional_json_list(path: Path) -> list[Any]:
     return data if isinstance(data, list) else []
 
 
+def _replace_damaged_generation(
+    cache_root: Path, name: str, damaged: Path, fill: Callable[[Path], None]
+) -> Path:
+    """Publish over a generation that lost files, putting it back if publishing fails.
+
+    Publishing reuses a folder that already has the identity, so the damaged one must be out
+    of the way first. Its temporary home has the staging prefix, so publishing cleans it up.
+    """
+    retired_home = Path(
+        tempfile.mkdtemp(prefix=map_cache.STAGING_PREFIX, dir=damaged.parent)
+    )
+    retired = retired_home / "damaged"
+    try:
+        os.rename(damaged, retired)
+        return map_cache.publish_generation(cache_root, name, damaged.name, fill)
+    except BaseException:
+        if retired.exists() and not damaged.exists():
+            os.rename(retired, damaged)
+        map_cache._remove_owned_child(damaged.parent, retired_home)
+        raise
+
+
 def extract_map_assets(
     base: str,
     *,
@@ -285,6 +321,8 @@ def extract_map_assets_locked(
                 map_cache._remove_owned_child(cache_root, gamez_temp)
             except (OSError, map_cache.CacheError):
                 pass
+    else:
+        map_cache._check_generation_tree(gamez_generation)
 
     assets_name = f"{base}_assets"
     assets_identity = _assets_identity(
@@ -296,7 +334,9 @@ def extract_map_assets_locked(
     )
 
     existing = map_cache.current_generation(cache_root, assets_name)
+    damaged = None
     if existing is not None and existing.name == assets_identity:
+        map_cache._check_generation_tree(existing)
         metadata_path = existing / "metadata.json"
         terrain_path = existing / "terrain.json"
         objects_path = existing / "objects.json"
@@ -321,9 +361,7 @@ def extract_map_assets_locked(
                     }
             except (OSError, ValueError):
                 pass
-        # Publishing reuses a folder that already has this identity, so an incomplete one has
-        # to go first or it would be published again as it is.
-        map_cache._remove_owned_child(existing.parent, existing)
+        damaged = existing
 
     temporary = Path(tempfile.mkdtemp(prefix=map_cache.STAGING_PREFIX, dir=cache_root))
     try:
@@ -381,9 +419,14 @@ def extract_map_assets_locked(
             for child in source_folder.iterdir():
                 os.replace(child, staging / child.name)
 
-        generation = map_cache.publish_generation(
-            cache_root, assets_name, assets_identity, fill_assets
-        )
+        if damaged is None:
+            generation = map_cache.publish_generation(
+                cache_root, assets_name, assets_identity, fill_assets
+            )
+        else:
+            generation = _replace_damaged_generation(
+                cache_root, assets_name, damaged, fill_assets
+            )
     finally:
         try:
             map_cache._remove_owned_child(cache_root, temporary)

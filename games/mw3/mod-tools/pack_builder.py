@@ -41,6 +41,7 @@ import errno
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -212,6 +213,38 @@ def archive_name(manifest: dict[str, Any]) -> str:
     return f"{pack_id}-{version}{ARCHIVE_SUFFIX}"
 
 
+# What std::isspace accepts, in the C locale. Python's own strip() and split() also take
+# Unicode spaces, which the runtime keeps as part of a value.
+_RUNTIME_WHITESPACE = " \t\n\v\f\r"
+
+
+def _read_runtime_lines(path: Path) -> list[str]:
+    """A text file's trimmed lines, split where the runtime's std::getline splits them.
+
+    str.splitlines() and universal newlines would also split at a lone carriage return, a
+    form feed or U+2028, and so find rows the runtime reads as part of another row.
+    """
+    text = path.read_bytes().decode("utf-8-sig")
+    return [line.strip(_RUNTIME_WHITESPACE) for line in text.split("\n")]
+
+
+def _runtime_words(value: str) -> list[str]:
+    """Split at the whitespace the runtime's `stream >> word` splits at, ASCII only."""
+    return [word for word in re.split(f"[{_RUNTIME_WHITESPACE}]+", value) if word]
+
+
+def _campaign_reference(value: str) -> str:
+    """A `campaign=` row's path with the harmless `.` parts and doubled slashes removed.
+
+    The runtime normalizes the path before opening it. It refuses any `..`, so a reference
+    that has one is returned as it is, for the pack path check to refuse.
+    """
+    reference = value.replace("\\", "/")
+    if not reference or reference[0] == "/" or reference[-1] == "/" or ".." in reference:
+        return reference
+    return posixpath.normpath(reference)
+
+
 def _mod_file_rows(path: Path) -> list[tuple[str, str]]:
     """The `key=value` rows of a mod.txt-style file, with keys lowercased.
 
@@ -220,12 +253,13 @@ def _mod_file_rows(path: Path) -> list[tuple[str, str]]:
     begin with a UTF-8 mark (runtime/mw3-re/docs/modding-reference.md).
     """
     rows: list[tuple[str, str]] = []
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
-        stripped = line.strip()
+    for stripped in _read_runtime_lines(path):
         if not stripped or stripped.startswith("#") or "=" not in stripped:
             continue
         key, _, value = stripped.partition("=")
-        rows.append((key.strip().lower(), value.strip()))
+        rows.append(
+            (key.strip(_RUNTIME_WHITESPACE).lower(), value.strip(_RUNTIME_WHITESPACE))
+        )
     return rows
 
 
@@ -411,7 +445,7 @@ def _take_campaign_bases(words: list[str]) -> tuple[bool, list[str]]:
 def _parse_campaign_missions(path: Path) -> list[tuple[str, int]] | None:
     """Parse a campaign file using mod_campaign.cpp's rules; None when it would not load."""
     try:
-        text = path.read_text(encoding="utf-8-sig")
+        lines = _read_runtime_lines(path)
     except (OSError, UnicodeDecodeError):
         return None
 
@@ -421,15 +455,14 @@ def _parse_campaign_missions(path: Path) -> list[tuple[str, int]] | None:
     waiting_for_op_mission = False
     missions: list[tuple[str, int]] = []
 
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
+    for line in lines:
         if not line or line.startswith("#"):
             continue
         if "=" not in line:
             return None
         raw_key, _, raw_value = line.partition("=")
-        key = _ascii_lower(raw_key.strip())
-        value = raw_value.strip()
+        key = _ascii_lower(raw_key.strip(_RUNTIME_WHITESPACE))
+        value = raw_value.strip(_RUNTIME_WHITESPACE)
 
         if key in ("name", "movie_start", "movie_end", "stock"):
             if not value:
@@ -450,12 +483,12 @@ def _parse_campaign_missions(path: Path) -> list[tuple[str, int]] | None:
                 if _ascii_lower(value) != "default":
                     return None
         elif key == "op":
-            ok, words = _take_campaign_bases(value.split())
+            ok, words = _take_campaign_bases(_runtime_words(value))
             if not ok or not words or waiting_for_op_mission:
                 return None
             waiting_for_op_mission = True
         elif key == "mission":
-            ok, words = _take_campaign_bases(value.split())
+            ok, words = _take_campaign_bases(_runtime_words(value))
             if not ok or len(words) < 2 or len(words) > 4:
                 return None
             world = words[0]
@@ -536,8 +569,7 @@ def discover_missions(source_folder: Path, gameplay_root: str) -> list[tuple[str
                 valid_worlds.append(value)
                 valid_worlds_lower.add(world_lower)
         elif key == "campaign":
-            # Normalize Windows backslash separators before checking pack paths.
-            reference = value.replace("\\", "/")
+            reference = _campaign_reference(value)
             full_relative = f"{gameplay_root}/{reference}"
             if check_pack.path_is_safe(full_relative):
                 norm_key = _ascii_lower(PurePosixPath(reference).as_posix())
@@ -670,7 +702,7 @@ def build_provides(source_folder: Path, manifest: dict[str, Any]) -> dict[str, l
                     # The runtime's mod loader also accepts backslash separators in
                     # a campaign reference on Windows; normalize before the pack-path
                     # check, or the campaign would be dropped.
-                    campaign_reference = value.replace("\\", "/")
+                    campaign_reference = _campaign_reference(value)
                     campaign = _file_inside(source_folder, f"{root}/{campaign_reference}")
                     if campaign is None:
                         continue

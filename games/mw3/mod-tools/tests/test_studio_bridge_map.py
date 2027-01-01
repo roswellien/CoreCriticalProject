@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import os
 import subprocess
 import sys
@@ -23,7 +24,13 @@ for _import_dir in (str(MOD_TOOLS_DIR), str(TESTS_DIR)):
         sys.path.insert(0, _import_dir)
 
 import studio_bridge  # noqa: E402
-from editor.core import extract_assets_3d, formats, map_cache, map_scenery  # noqa: E402
+from editor.core import (  # noqa: E402
+    extract_assets_3d,
+    formats,
+    map_assets,
+    map_cache,
+    map_scenery,
+)
 from test_map_pack_cache import LOCK_SCRIPT, authored_maps  # noqa: E402
 
 
@@ -431,8 +438,46 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
             self.assertEqual(payload2, payload)
             self.assertEqual(texture_calls, calls_before)
 
-            # A generation that lost a file is extracted again, not handed out as it is.
+            assets_arguments = {
+                "game_root": self.install,
+                "mech3ax_dir": self.tools,
+                "cache_dir": self.cache,
+            }
+            # Linked content in a cached folder is refused, not read.
+            # Creating a real link needs a privilege many Windows accounts don't have.
+            is_link = map_cache._is_link
+            gamez_folder = map_cache.current_generation(self.cache, "c1_gamez")
+            for linked in (Path(payload["terrain"]), gamez_folder / "nodes.json"):
+                with self.subTest(linked=linked.name):
+                    with mock.patch.object(
+                        map_cache,
+                        "_is_link",
+                        side_effect=lambda path: path == linked or is_link(path),
+                    ):
+                        with self.assertRaisesRegex(map_cache.CacheError, "linked"):
+                            map_assets.extract_map_assets("c1", **assets_arguments)
+
+            # A generation that lost a file keeps its other files if the repair fails.
             Path(payload["terrain"]).unlink()
+            failures = (
+                mock.patch.object(
+                    formats, "extract_textures_subset", side_effect=RuntimeError("authored")
+                ),
+                mock.patch.object(
+                    map_cache, "publish_generation", side_effect=map_cache.CacheError("authored")
+                ),
+            )
+            for failure in failures:
+                with failure, self.assertRaises(map_cache.CacheError):
+                    map_assets.extract_map_assets("c1", **assets_arguments)
+                assets_folder = Path(payload["folder"])
+                self.assertTrue((assets_folder / "objects.json").is_file())
+                self.assertEqual(list(assets_folder.parent.iterdir()), [assets_folder])
+                self.assertEqual(
+                    map_cache.current_generation(self.cache, "c1_assets"), assets_folder
+                )
+
+            # The next run extracts it again instead of handing it out as it is.
             code_repaired, repaired = self._run_main(
                 [
                     "map-extract-assets",
@@ -489,6 +534,30 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
             self.assertEqual(
                 json.loads(Path(payload_c4b["objects"]).read_text(encoding="utf-8")), {}
             )
+
+    def test_terrain_preview_applies_rotation_and_scale(self) -> None:
+        model = {
+            "vertices": [
+                {"x": 1.0, "y": 0.0, "z": 0.0},
+                {"x": 0.0, "y": 1.0, "z": 0.0},
+                {"x": 0.0, "y": 0.0, "z": 1.0},
+            ],
+            "polygons": [{"vertex_indices": [0, 1, 2]}],
+        }
+        transform = {
+            "translate": {"x": 10.0, "y": 20.0, "z": 30.0},
+            "rotate": {"x": 0.0, "y": math.pi / 2, "z": 0.0},
+            "scale": {"x": 2.0, "y": 3.0, "z": 1.0},
+        }
+        node = {
+            "flags": {"terrain": True},
+            "model_index": 0,
+            "data": {"Object3d": {"transform": {"RotateTranslateScale": transform}}},
+        }
+        document, _ = map_assets._extract_terrain_with_textures([node], [model], [], [])
+        self.assertEqual(
+            document["vertices"], [[10.0, 20.0, 28.0], [10.0, 23.0, 30.0], [11.0, 20.0, 30.0]]
+        )
 
     def test_extract_gamez_node_split_ngons_default_off_and_opt_in(self) -> None:
         nodes = [

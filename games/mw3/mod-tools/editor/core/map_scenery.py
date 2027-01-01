@@ -77,7 +77,14 @@ OBJECT_SLOTS: dict[str, dict[str, tuple[tuple[int, str], ...]]] = {
 
 
 class SceneryError(Exception):
-    """A '<context>: <message>' refusal for object or terrain scenery edits."""
+    """A '<context>: <message>' refusal for object or terrain scenery edits.
+
+    For a terrain refusal, `request_keys` names the requests that caused it.
+    """
+
+    def __init__(self, message: str, request_keys: Iterable[str] = ()) -> None:
+        super().__init__(message)
+        self.request_keys = tuple(request_keys)
 
 
 @dataclass
@@ -373,12 +380,12 @@ def _node_world_y_range(node: dict[str, Any], y: float, scale_y: float) -> tuple
     """Compute world y range for a node placed at height y with scale_y.
 
     Because placed objects only rotate around the vertical Y axis, rotation does
-    not change vertical extents; only local boxes (node_bbox and child_bbox when
-    used) scaled by scale_y and shifted by y contribute.
+    not change vertical extents; only local boxes (node, model and child boxes
+    when used) scaled by scale_y and shifted by y contribute.
     """
     world_min_y = y
     world_max_y = y
-    for box_key in ("node_bbox", "child_bbox"):
+    for box_key in ("node_bbox", "model_bbox", "child_bbox"):
         box = node.get(box_key)
         if not _box_is_used(box):
             continue
@@ -782,6 +789,9 @@ def apply_terrain_edits(
     unmatched: list[str] = []
     # (model_index, vertex_index) -> {node_index: desired_local_y}
     requested_heights: dict[tuple[int, int], dict[int, float]] = {}
+    # The request keys behind each of those vertices and models, for a refusal to name.
+    vertex_request_keys: dict[tuple[int, int], set[str]] = {}
+    model_request_keys: dict[int, set[str]] = {}
 
     for key, req_x, req_z, req_y in valid_requests:
         base_bx = math.floor(req_x / TERRAIN_HASH_CELL_SIZE)
@@ -805,31 +815,37 @@ def apply_terrain_edits(
             if transform is None or not transform.is_translation_only:
                 raise SceneryError(
                     f"terrain: request {key!r} hits terrain node {node_index} whose "
-                    "transform has rotation or non-unit scale."
+                    "transform has rotation or non-unit scale.",
+                    [key],
                 )
             desired_local_y = req_y - transform.ty
             per_node = requested_heights.setdefault((model_index, vertex_index), {})
             # Requests are processed in mapping order so later requests win.
             per_node[node_index] = desired_local_y
+            vertex_request_keys.setdefault((model_index, vertex_index), set()).add(key)
+            model_request_keys.setdefault(model_index, set()).add(key)
 
     # Validate shared-model constraints before any mutation.
     final_vertex_heights: dict[tuple[int, int], float] = {}
     affected_models: set[int] = set()
     for (model_index, vertex_index), per_node in requested_heights.items():
         users = model_users[model_index]
+        request_keys = vertex_request_keys[(model_index, vertex_index)]
         if len(users) > 1:
             missing_users = [idx for idx in users if idx not in per_node]
             if missing_users:
                 raise SceneryError(
                     f"terrain: model {model_index} is shared by nodes {users}; "
-                    f"edit did not request all uses (missing {missing_users})."
+                    f"edit did not request all uses (missing {missing_users}).",
+                    request_keys,
                 )
             heights = list(per_node.values())
             reference_height = heights[0]
             if any(abs(height - reference_height) > HEIGHT_CHANGE_EPSILON for height in heights):
                 raise SceneryError(
                     f"terrain: model {model_index} vertex {vertex_index} requires "
-                    f"conflicting local heights across shared nodes {users}."
+                    f"conflicting local heights across shared nodes {users}.",
+                    request_keys,
                 )
             final_vertex_heights[(model_index, vertex_index)] = reference_height
         else:
@@ -853,7 +869,8 @@ def apply_terrain_edits(
                     or not _cell_is_valid(partitions[partition["z"]][partition["x"]])
                 ):
                     raise SceneryError(
-                        f"terrain: terrain node {node_index} has an invalid area_partition."
+                        f"terrain: terrain node {node_index} has an invalid area_partition.",
+                        model_request_keys[model_index],
                     )
 
     # All checks passed; apply vertex, model-sphere, node-box, and cell updates.
