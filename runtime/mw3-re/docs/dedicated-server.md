@@ -10,6 +10,9 @@ Every player needs a game version that fits the server's. With another one, the 
 "Server needs another game version.", and the server sends the player away after 15
 seconds. The others play on without that player.
 
+Mods that change the gameplay must be turned off. Those that only change how the game looks
+or sounds can stay on.
+
 1. Start the game and choose MULTIPLAYER.
 2. Enter your name. Two players on a server cannot have the same one.
 3. Type the server's address as `address:port` (the host tells you, for example
@@ -54,8 +57,8 @@ otherwise. Open it in the computer's firewall, and forward it on the router if t
 over the internet.
 
 **Starting.** `mw3server --config server.toml` runs until Ctrl+C. If another program starts it
-with a pipe as its input, it takes commands from there, and stops when that pipe closes. As a service on Linux, with
-the package unpacked to `~/mw3server` in an ordinary account (not root):
+with a pipe as its input, it takes commands from there, and stops when that pipe closes. As a
+service on Linux, with the package unpacked to `~/mw3server` in an ordinary account (not root):
 
 ```sh
 mkdir -p ~/.config/systemd/user
