@@ -381,6 +381,7 @@ class ObjectPlacementTests(unittest.TestCase):
             lambda n: n[1].__setitem__("parent_indices", [2]),
             lambda n: n[1].__setitem__("area_partition", {"x": 99, "z": 0}),
             lambda n: n[1]["data"]["Object3d"].__setitem__("transform", "Initial"),
+            lambda n: n[1].__setitem__("flags", None),
         ]
         with mock.patch.object(map_scenery, "OBJECT_SLOTS", self.slots):
             for mutate in mutations:

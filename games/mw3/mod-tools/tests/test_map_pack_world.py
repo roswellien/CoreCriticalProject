@@ -149,6 +149,19 @@ class ConversionPaths(unittest.TestCase):
                 else:
                     self.assertFalse(output.exists())
 
+    def test_packing_refuses_a_link_to_a_file_outside_the_folder(self):
+        folder = self.root / "gamez"
+        folder.mkdir()
+        outside = self.root / "outside.json"
+        outside.write_text("private")
+        try:
+            (folder / "nodes.json").symlink_to(outside)
+        except OSError as error:
+            self.skipTest(f"Creating links is unavailable: {error}")
+        with self.assertRaisesRegex(ValueError, "link"):
+            formats.pack_gamez_zbd(folder, self.root / "gamez.zbd", mech3ax_dir=self.tools)
+        self.assertFalse((self.root / "gamez.zbd").exists())
+
     def test_bad_zip_does_not_leave_partial_folder_or_overwrite_own_files(self):
         def broken_archive(command, **kwargs):
             with zipfile.ZipFile(command[-1], "w") as archive:

@@ -55,10 +55,10 @@ def _run_converter(converter: Path, kind: str, source: Path, output: Path) -> No
 def _refuse_links(path: Path) -> None:
     for candidate in (path, *path.parents):
         if candidate.is_symlink():
-            raise ValueError(f"Output path is a link: {candidate}")
+            raise ValueError(f"Path is a link: {candidate}")
         if os.name == "nt" and candidate.exists():
             if candidate.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise ValueError(f"Output path is a reparse point: {candidate}")
+                raise ValueError(f"Path is a reparse point: {candidate}")
 
 
 def _publish_documents(staging: Path, output_dir: Path, backup: Path) -> None:
@@ -154,6 +154,8 @@ def _pack_archive(source_dir, output_zbd, kind, mech3ax_dir):
                     if filename.startswith("_temp_"):
                         continue
                     path = Path(root) / filename
+                    # A link could bring a file from outside the folder into the archive.
+                    _refuse_links(path)
                     archive.write(path, path.relative_to(source_dir).as_posix())
         converted = temporary / "output.zbd"
         _run_converter(converter, kind, archive_path, converted)

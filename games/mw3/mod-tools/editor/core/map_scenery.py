@@ -447,8 +447,8 @@ def _validate_slot_node(
             )
         scale_y = scale_vec[1]
 
-    flags = node.get("flags")
-    if flags is not None and not isinstance(flags, dict):
+    # A null value must be refused here too: it would fail only while moving the node.
+    if "flags" in node and not isinstance(node["flags"], dict):
         raise SceneryError(
             f"object: {label}: slot node {node_index} ({expected_name}) has invalid flags."
         )
