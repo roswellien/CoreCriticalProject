@@ -45,7 +45,8 @@ internal sealed record SetField(
     {
         if (HadBefore)
         {
-            if (Before!.Parent is not null)
+            // A JSON null is a null reference here, and it is a value of its own.
+            if (Before?.Parent is not null)
                 throw new InvalidOperationException(
                     "The restored value still has a JSON parent; detach it first.");
             Owner[Key] = Before;
@@ -180,6 +181,13 @@ public sealed class MapHistory
                     last.Changes.Add(change);
                 }
             }
+            last.Changes.RemoveAll(IsBackToStart);
+            if (last.Changes.Count == 0)
+            {
+                undoSteps.RemoveAt(undoSteps.Count - 1);
+                // The next edit must not join the step before this one.
+                openMergeKey = null;
+            }
         }
         else
         {
@@ -197,8 +205,9 @@ public sealed class MapHistory
         if (undoSteps.Count == 0)
             throw new InvalidOperationException("Nothing to undo.");
         var step = undoSteps[^1];
-        undoSteps.RemoveAt(undoSteps.Count - 1);
+        // A step that can't be reverted stays where it is.
         RevertAll(step);
+        undoSteps.RemoveAt(undoSteps.Count - 1);
         redoSteps.Add(step);
         openMergeKey = null;
         Changed?.Invoke();
@@ -209,7 +218,6 @@ public sealed class MapHistory
         if (redoSteps.Count == 0)
             throw new InvalidOperationException("Nothing to redo.");
         var step = redoSteps[^1];
-        redoSteps.RemoveAt(redoSteps.Count - 1);
         int applied = 0;
         try
         {
@@ -225,6 +233,7 @@ public sealed class MapHistory
                 step.Changes[i].Revert();
             throw;
         }
+        redoSteps.RemoveAt(redoSteps.Count - 1);
         undoSteps.Add(step);
         openMergeKey = null;
         Changed?.Invoke();
@@ -260,6 +269,11 @@ public sealed class MapHistory
             throw;
         }
     }
+
+    // Only for plain values: later steps can refer to the nodes inside a container.
+    private static bool IsBackToStart(MapChange change) => change is SetField field
+        && field.HadBefore == field.HasAfter && field.Before is (null or JsonValue)
+        && field.After is (null or JsonValue) && JsonNode.DeepEquals(field.Before, field.After);
 
     private static bool IsNoOp(MapChange change) => change is SetField setField && IsNoOp(setField);
 
