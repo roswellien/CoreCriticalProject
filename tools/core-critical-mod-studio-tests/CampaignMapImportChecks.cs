@@ -586,7 +586,7 @@ internal static class CampaignMapImportChecks
             "Answering Yes did not save the opening repairs before checking.");
     }
 
-    private static void CheckReplaceQuestionAsync(string root)
+    private static async Task CheckReplaceQuestionAsync(string root)
     {
         // A different version is installed: the question says it replaces version X with Y.
         var f = NewFixture(root, "replace-no");
@@ -887,7 +887,7 @@ internal static class CampaignMapImportChecks
     }
 
     private static CampaignMapLibrary Library(params CampaignMap[] packs) =>
-        new(false, false, packs);
+        new(false, false, true, packs);
 
     // ----- pack archives and helpers -----
 
