@@ -16,6 +16,7 @@ import importlib.util
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -176,6 +177,17 @@ switch ($Case) {
         $staged = Invoke-Stage $staging @{ 'pillow' = $config.Wheels.pillow; 'numpy' = $config.Wheels.numpy }
         Set-Content -LiteralPath (Join-Path $staging.Site 'extra.py') -Value 'extra'
         Assert-Refusal 'inventory-extra' ({ Assert-WheelInventory -Root $staging.Site -Inventory @($staged | ForEach-Object { $_.Inventory }) }) 'inventory count differs'
+        break
+    }
+    'bundled-python' {
+        $staging = New-Staging
+        $staged = Invoke-Stage $staging @{ 'pillow' = $config.Wheels.pillow; 'numpy' = $config.Wheels.numpy }
+        Test-BundledPythonPackages -Python $config.Python -SitePackagesRoot $staging.Site -Wheels $staged
+        $empty = Join-Path $config.Root 'no packages here'
+        $null = New-Item -ItemType Directory -Force -Path $empty
+        Assert-Refusal 'bundled-python-missing' ({ Test-BundledPythonPackages -Python $config.Python -SitePackagesRoot $empty -Wheels $staged }) 'package check failed'
+        Set-Content -LiteralPath (Join-Path $staging.Site 'numpy/__init__.py') -Value "__version__ = '1.0.0'"
+        Assert-Refusal 'bundled-python-version' ({ Test-BundledPythonPackages -Python $config.Python -SitePackagesRoot $staging.Site -Wheels $staged }) 'package check failed'
         break
     }
     'inventory-renamed' {
@@ -465,6 +477,7 @@ class WheelHelperTests(unittest.TestCase):
                 "site-packages/numpy/shipped.py",
             ],
             "PinVersion": PIN_VERSION,
+            "Python": sys.executable,
         }
         config_path = self.root / "config.json"
         config_path.write_text(json.dumps(config), encoding="utf-8")
@@ -527,6 +540,10 @@ class WheelHelperTests(unittest.TestCase):
 
     def test_extraction_refuses_an_existing_root_without_the_shared_flag(self):
         self.assert_case_passes("extract-existing-root", "PASS extract-existing-root")
+
+    def test_bundled_python_finds_only_the_staged_packages(self):
+        self.assert_case_passes("bundled-python", "PASS bundled-python-version")
+        self.assert_case_passes("bundled-python", "PASS bundled-python-missing")
 
     def test_one_wheel_inventory_is_checked_and_listed(self):
         self.assert_case_passes("single-inventory", "PASS single-inventory")

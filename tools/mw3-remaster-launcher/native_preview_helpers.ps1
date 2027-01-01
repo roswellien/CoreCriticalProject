@@ -291,6 +291,37 @@ function Assert-WheelLicenseFiles {
     return $licenseFiles
 }
 
+function Invoke-BundledPython {
+    param(
+        [Parameter(Mandatory = $true)][string]$Python,
+        [Parameter(Mandatory = $true)][string]$SitePackagesRoot,
+        [Parameter(Mandatory = $true)][string]$Code
+    )
+    # -I ignores PYTHONPATH, the user's packages and the current folder, so the
+    # bundled folder has to be added by hand, as studio_bridge.py does.
+    # The path travels as an argument, because quoting it inside the code is fragile.
+    & $Python -I -B -c ('import sys; sys.path.insert(0, sys.argv[1]); ' + $Code) $SitePackagesRoot
+    if ($LASTEXITCODE) { throw "Bundled Python package check failed (exit $LASTEXITCODE)" }
+}
+
+function Test-BundledPythonPackages {
+    param(
+        [Parameter(Mandatory = $true)][string]$Python,
+        [Parameter(Mandatory = $true)][string]$SitePackagesRoot,
+        [Parameter(Mandatory = $true)][object[]]$Wheels
+    )
+    foreach ($wheel in $Wheels) {
+        $module = $wheel.Pin.ModuleName
+        # Checking where the module came from stops a copy elsewhere on the build PC from passing.
+        Invoke-BundledPython -Python $Python -SitePackagesRoot $SitePackagesRoot -Code (@(
+                'import os'
+                "import $module"
+                "assert $module.__version__ == '$($wheel.Pin.Version)', $module.__version__"
+                "assert os.path.samefile(os.path.dirname(os.path.dirname($module.__file__)), sys.argv[1]), $module.__file__"
+            ) -join '; ')
+    }
+}
+
 function Assert-ModToolsPeFiles {
     param(
         [Parameter(Mandatory = $true)][string]$PublishDirectory,

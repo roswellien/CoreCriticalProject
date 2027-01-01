@@ -496,7 +496,8 @@ these hash-pinned wheels from tools/release/mod-tools-requirements.txt.
 
 Pillow 12.3.0
 Copyright (c) 2010 Jeffrey A. Clark and contributors
-License: MIT-CMU (the MIT License text above applies, with this copyright notice)
+License: MIT-CMU. This is not the MIT License above: the full terms and every copyright
+holder are in the bundled file pillow-12.3.0.dist-info/licenses/LICENSE.
 Source: https://github.com/python-pillow/Pillow/tree/12.3.0
 PyPI: https://pypi.org/project/pillow/12.3.0/
 Purpose: image operations in the bundled Mod Tools Python environment.

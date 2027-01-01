@@ -629,21 +629,15 @@ if ($MyInvocation.InvocationName -ne '.') {
                 throw "Bundled studio_bridge.py did not report pinned $($staged.Pin.Name) $($staged.Pin.Version): $bridgeText"
             }
         }
-        # Synthetic array/image smoke test against the installed bundle alone:
-        # no checkout, PYTHONPATH or current-directory dependency (python -I -B).
-        $smokeLines = New-Object 'System.Collections.Generic.List[string]'
-        $null = $smokeLines.Add('import ' + (($stagedWheels | ForEach-Object { $_.Pin.ModuleName }) -join ', '))
-        $null = $smokeLines.Add('from PIL import Image')
-        $null = $smokeLines.Add('array = numpy.arange(6, dtype=numpy.float32).reshape(2, 3)')
-        $null = $smokeLines.Add('assert array.sum() == 15.0 and array[1, 2] == 5.0')
-        $null = $smokeLines.Add("assert Image.new('RGB', (2, 2)).getpixel((0, 0)) == (0, 0, 0)")
-        foreach ($staged in $stagedWheels) {
-            $null = $smokeLines.Add("assert $($staged.Pin.ModuleName).__version__ == '$($staged.Pin.Version)'")
-        }
-        & $bundledPython -I -B -c ($smokeLines -join '; ')
-        if ($LASTEXITCODE) {
-            throw "Bundled Pillow/NumPy array/image smoke test failed (exit $LASTEXITCODE)"
-        }
+        Test-BundledPythonPackages -Python $bundledPython -SitePackagesRoot $sitePackagesRoot -Wheels $stagedWheels
+        # Use both packages together: a wheel can import and still have broken binaries.
+        Invoke-BundledPython -Python $bundledPython -SitePackagesRoot $sitePackagesRoot -Code (@(
+                'import numpy'
+                'from PIL import Image'
+                'array = numpy.arange(6, dtype=numpy.float32).reshape(2, 3)'
+                'assert array.sum() == 15.0 and array[1, 2] == 5.0'
+                "assert Image.new('RGB', (2, 2)).getpixel((0, 0)) == (0, 0, 0)"
+            ) -join '; ')
         $modToolsStaged = $true
     }
     if ($wheelInventories.Count -gt 0) { Assert-WheelInventory -Root $sitePackagesRoot -Inventory $wheelInventories.ToArray() }
