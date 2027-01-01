@@ -1409,6 +1409,19 @@ TEST(mods_world_bases_validate_whole_rows_and_first_declaration) {
   }
 }
 
+// Ours (#1347): a made world takes the map of its base's mission, which also turns its compass.
+TEST(mods_world_takes_the_mission_map_of_its_base) {
+  SavedWorldBases keep_worlds;
+  mech3::mod_worlds() = {"coast", "ridge", "unbased"};
+  mech3::mod_world_bases() = {{"coast", 0}, {"ridge", 4}};
+  const bool is_instant_action = true;
+  EXPECT(mech3::mission_base_map_name(9, 1, false) == "c1m1");
+  EXPECT(mech3::mission_base_map_name(9, 2, is_instant_action) == "c1ia");
+  EXPECT(mech3::mission_base_map_name(10, 4, false) == "c4m4");  // c4b's maps go by c4
+  EXPECT(mech3::mission_base_map_name(11, 1, false).empty());
+  EXPECT(mech3::mission_base_map_name(0, 1, false).empty());  // c1 names its own
+}
+
 TEST(mods_world_base_identity_and_texture_search_order) {
   SavedWorldBases keep_worlds;
   mech3::mod_worlds() = {"Coast", "ridge", "unbased"};
