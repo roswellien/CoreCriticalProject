@@ -454,6 +454,9 @@ bool Pilot::record_mission(bool next) {
       delete g;
       g = static_cast<CampaignGame*>(*it);
       filed = false;
+      // Ours (#1020): the kept game may itself come from an earlier win of this session (+0xb0 still 1). It goes
+      // on from its save like one read from the file, or the world just won would be played on as if it were its own.
+      if (entered_campaign()) g->b0 = 0;
     }
     if (fix && filed) pilot_hooks().save_world(g->path(), 2);
     // Ours (#1020): a campaign that branches can file a game again that is not the last one. The last
