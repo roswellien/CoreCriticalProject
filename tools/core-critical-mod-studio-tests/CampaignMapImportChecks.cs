@@ -877,6 +877,8 @@ internal static class CampaignMapImportChecks
                         ["base"] = "c1",
                         ["terrain"] = MakeFile(f.Cache, "terrain.json"),
                         ["objects"] = MakeFile(f.Cache, "objects.json"),
+                        // Map tools that also read the game's own buildings must name their file.
+                        ["scenery"] = MakeFile(f.Cache, "scenery.json"),
                         ["textures"] = MakeFolder(f.Cache, "textures"),
                         ["missing_textures"] = new JsonArray()
                     });
