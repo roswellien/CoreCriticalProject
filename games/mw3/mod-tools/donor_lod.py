@@ -367,6 +367,18 @@ def _reduce_as_far_as_possible(parts, minimums, height, blender, temporary_root)
     return accepted, kept, version
 
 
+def keep_above_ground(source, reduced):
+    """Lift corners that simplifying pushed below the source's lowest point.
+
+    A fitted mech stands on that point, so one such corner puts a foot into the ground.
+    """
+    ground = min(vertex["position"][2] for obj in source["objects"] for vertex in obj["vertices"])
+    for obj in reduced["objects"]:
+        for vertex in obj["vertices"]:
+            x, y, z = vertex["position"]
+            vertex["position"] = [x, y, max(z, ground)]
+
+
 def reduce_scene(scene, target, height, *, blender=None, temporary_root=None, automatic=False):
     """Simplify each protected piece, and refuse a target the model cannot reach.
 
@@ -378,7 +390,7 @@ def reduce_scene(scene, target, height, *, blender=None, temporary_root=None, au
     require(type(target) is int and target > 0, "lod target", "Expected a positive triangle target.")
     if count <= target:
         return scene, {"source_triangles": count, "target_triangles": target, "triangles": count,
-                       "partitions": 0, "blender": None}
+                       "partitions": 0, "pieces_kept_whole": 0, "blender": None}
     require(blender is not None, "blender", "Set Blender to generate the distance LOD, or select an authored LOD 1.")
     from mw3_donor import local_path
     blender = local_path(Path(blender))
@@ -403,6 +415,7 @@ def reduce_scene(scene, target, height, *, blender=None, temporary_root=None, au
         require(lowest <= target, "lod target",
                 f"This model of {count} triangles cannot go down to {target}: its {len(parts)} protected pieces need "
                 f"{lowest}. Set the target to {lowest} or more, or select an authored LOD 1.")
+    keep_above_ground(scene, reduced)
     actual = _face_count(reduced)
     script = Path(__file__).with_name("donor_lod_blender.py")
     return reduced, {"source_triangles": count, "target_triangles": target, "triangles": actual,
