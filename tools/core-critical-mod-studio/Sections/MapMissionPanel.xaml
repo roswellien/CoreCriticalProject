@@ -33,6 +33,8 @@
                              VerticalScrollBarVisibility="Auto" TextChanged="BriefingChanged"
                              LostKeyboardFocus="EndTyping" AutomationProperties.Name="Briefing text"
                              Style="{StaticResource StudioTextBox}" />
+                    <TextBlock x:Name="BriefingProblem" Style="{StaticResource StudioErrorText}"
+                               AutomationProperties.Name="Briefing problem" />
                 </StackPanel>
             </Expander>
             <Expander x:Name="MusicSection" Header="Music" Style="{StaticResource StudioExpander}">

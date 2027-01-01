@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
@@ -118,12 +119,29 @@ internal static class MapMissionChecks
 
         panel.BriefingBox.Text = "Find the bunker.";
         Require(mission.Briefing == "Find the bunker.", "The briefing wasn't stored.");
+        panel.BriefingBox.Text = "One\r\n" + new string('x', MapMission.BriefingLineLength + 1);
+        Require(!mission.Briefing.Contains('\r') && panel.BriefingProblem.Text.Contains("Line 2"),
+            "The game would refuse the line ends, or a line that is too long isn't named.");
+        panel.BriefingBox.Text = string.Concat(Enumerable.Repeat("x\r\n", MapMission.BriefingLines));
+        Require(panel.BriefingProblem.Text.Contains("21"), "Too many lines aren't named.");
+        panel.BriefingBox.Text = "Short.";
+        Require(panel.BriefingProblem.Text.Length == 0, "A problem stays after it was fixed.");
         string? wanted = null;
         panel.ObjectRequested += id => wanted = id;
         panel.SpecialList.SelectedIndex = 0;
         Require(panel.SpecialList.Items.Count == 1 && wanted == "zone",
             "A trigger isn't listed, or doesn't lead to its object.");
         return Task.CompletedTask;
+    }
+
+    /// <summary>The briefing's limits are the same as in the map tools.</summary>
+    public static void RunBriefingLimits([CallerFilePath] string thisFile = "")
+    {
+        var source = File.ReadAllText(Path.GetFullPath(Path.Combine(Path.GetDirectoryName(thisFile)!,
+            "..", "..", "games", "mw3", "mod-tools", "editor", "core", "map_briefing.py")));
+        Require(source.Contains($"MAX_LINES = {MapMission.BriefingLines}\n")
+            && source.Contains($"MAX_LINE_CHARS = {MapMission.BriefingLineLength}\n"),
+            "The briefing's limits changed in the map tools.");
     }
 
     public static void RunTriggerLabels()

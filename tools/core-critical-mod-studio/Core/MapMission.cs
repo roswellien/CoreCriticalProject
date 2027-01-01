@@ -38,8 +38,29 @@ public sealed class MapMission(MapProject project)
     public string Briefing => Text(Section, BriefingField);
     public string Music => Text(Section, MusicField);
 
+    // A text box ends its lines with two characters, and the game's briefing screen with one.
     public void SetBriefing(string text, string? mergeKey = null) =>
-        SetField(BriefingField, text, "Change the briefing", mergeKey);
+        SetField(BriefingField, text.ReplaceLineEndings("\n"), "Change the briefing", mergeKey);
+
+    // The same limits as map_briefing.py, whose full check runs before an export.
+    public const int BriefingLines = 20;
+    public const int BriefingLineLength = 80;
+
+    /// <summary>Why the briefing doesn't fit the game's screen, or null when it does.</summary>
+    public string? BriefingProblem
+    {
+        get
+        {
+            if (string.IsNullOrWhiteSpace(Briefing)) return null;
+            var lines = Briefing.Split('\n');
+            if (lines.Length > BriefingLines)
+                return $"The game shows {BriefingLines} lines. The briefing has {lines.Length}.";
+            int tooLong = Array.FindIndex(lines, line => line.Length > BriefingLineLength);
+            return tooLong < 0 ? null
+                : $"Line {tooLong + 1} has {lines[tooLong].Length} characters, and "
+                    + $"{BriefingLineLength} fit. Press Enter to start a new line.";
+        }
+    }
 
     public void SetMusic(string track) => SetField(MusicField, track, "Change the music", null);
 

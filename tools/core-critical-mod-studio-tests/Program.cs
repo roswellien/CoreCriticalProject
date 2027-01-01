@@ -58,6 +58,7 @@ try
         () => SculptChecks.RunEditing(Folder("terrain-editing")));
     Check("mission goals", () => MapMissionChecks.RunGoals(Folder("map-goals")));
     Check("triggers are labelled by their action", MapMissionChecks.RunTriggerLabels);
+    Check("the briefing's limits", () => MapMissionChecks.RunBriefingLimits());
     await CheckAsync("the mission tab",
         () => wpf.RunAsync("Mission tab",
             application => MapMissionChecks.RunPanelAsync(application, Folder("map-ui-mission")),

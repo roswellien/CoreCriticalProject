@@ -43,7 +43,7 @@ public partial class MapMissionPanel : UserControl
         support = shownSupport;
         IsEnabled = mission is not null;
         GoalsNote.Text = UnusedNote("objectives");
-        BriefingNote.Text = UnusedNote("briefing");
+        BriefingNote.Text = NoteOf("briefing");
         // No row of the support table names the music, because the game doesn't read it yet.
         MusicNote.Text = UnusedNote("music");
         Refresh();
@@ -57,7 +57,8 @@ public partial class MapMissionPanel : UserControl
         isRefreshing = true;
         ShowGoals(MapMission.Primary, PrimaryGoals);
         ShowGoals(MapMission.Secondary, SecondaryGoals);
-        if (BriefingBox.Text != (mission?.Briefing ?? "")) BriefingBox.Text = mission?.Briefing ?? "";
+        var briefing = (mission?.Briefing ?? "").ReplaceLineEndings();
+        if (BriefingBox.Text != briefing) BriefingBox.Text = briefing;
         ShowChoice(MusicPicker, mission?.Music ?? "");
         SpecialList.ItemsSource = mission is null ? null : Specials(mission.Project).ToList();
         ShowHeadings();
@@ -77,15 +78,21 @@ public partial class MapMissionPanel : UserControl
         GoalsSection.Header = MapLoadoutPanel.Heading(
             "Goals", primary.Count + secondary.Count, hasProblem, GoalsNote.Text);
         BriefingSection.Header = MapLoadoutPanel.Heading(
-            "Briefing", mission is { Briefing.Length: > 0 } ? 1 : 0, false, BriefingNote.Text);
+            "Briefing", 0, mission?.BriefingProblem is not null, UnusedNote("briefing"));
+        BriefingProblem.Text = mission?.BriefingProblem ?? "";
         MusicSection.Header = MapLoadoutPanel.Heading(
-            "Music", mission is { Music.Length: > 0 } ? 1 : 0, false, MusicNote.Text);
+            "Music", 0, false, MusicNote.Text);
         TriggersSection.Header = MapLoadoutPanel.Heading(
             "Triggers and marked objects", SpecialList.Items.Count, false, "");
     }
 
     /// <summary>Stores the loadout numbers that are still being typed.</summary>
     public void CommitPending() => LoadoutEditor.CommitPending();
+
+    /// <summary>What the game does with this part, or an empty text when it simply works.</summary>
+    private string NoteOf(string row) =>
+        support is not null && support.Fields.TryGetValue(row, out var state)
+            && state.Note != support.States.GetValueOrDefault("game") ? state.Note : UnusedNote(row);
 
     private string UnusedNote(string row) =>
         support is null || support.Fields.TryGetValue(row, out var state) && state.WorksInGame
@@ -218,8 +225,11 @@ public partial class MapMissionPanel : UserControl
 
     private void EndTyping(object sender, KeyboardFocusChangedEventArgs e) => typingRuns++;
 
-    private void BriefingChanged(object sender, TextChangedEventArgs e) =>
+    private void BriefingChanged(object sender, TextChangedEventArgs e)
+    {
         StoreTyped(() => mission!.SetBriefing(BriefingBox.Text, $"briefing-{typingRuns}"));
+        if (!isRefreshing) ShowHeadings();
+    }
 
     private void MusicSelected(object sender, SelectionChangedEventArgs e)
     {
