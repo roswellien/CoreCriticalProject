@@ -77,6 +77,11 @@ class DescribeLightingTests(unittest.TestCase):
             reply = map_lighting.describe_lighting(base)
             offered = [preset["values"] for preset in reply["presets"]]
             offered += [reply["defaults"], *reply["day"]]
+            # An old map can still have a preset that is no longer offered.
+            offered += [
+                map_lighting._values(environment.get_environment_preset(name, base))
+                for name, _ in old_lighting.RETIRED_PRESET_TITLES
+            ]
             for entry in reply["replaced"]:
                 with self.subTest(base=base, title=entry["title"]):
                     self.assertEqual(entry["old"].keys(), entry["new"].keys())
