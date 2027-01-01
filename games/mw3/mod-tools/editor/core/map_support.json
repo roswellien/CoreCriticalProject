@@ -23,6 +23,7 @@
     "triggers.spawn_ambush": { "state": "saved", "issue": 1020 },
     "objectives": { "state": "game", "note": "Mission goals; Instant Action keeps wave goals." },
     "briefing": { "state": "saved", "issue": 1020 },
+    "music": { "state": "saved", "issue": 1020 },
     "drop_config.player": { "state": "game" },
     "drop_config.lance": { "state": "saved", "issue": 1346 },
     "drop_config.drop_type": { "state": "saved", "issue": 1346 },

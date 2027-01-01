@@ -657,9 +657,10 @@ def build_mw3pack(
                 f"{_format_terrain_list(terrain_result.unmatched)}."
             )
 
-        # A start and nav points stand on the edited ground. Where the map has several
-        # surfaces above each other, they take the one nearest to their own height.
+        # The start and nav points stand on the edited ground. One Ground serves the whole
+        # map, built after the edits above.
         water = map_scenery.water_material_indexes(materials)
+        ground = map_scenery.Ground(nodes, models, water)
         start_position: list[float] | None = None
         start_yaw = 0.0
         nav_points: list[map_records.NavPoint] = []
@@ -671,7 +672,13 @@ def build_mw3pack(
                 for value in (asset.x, asset.y, asset.z, asset.yaw_deg)
             )
             label = map_scenery._asset_label(asset)
-            height = map_scenery.ground_height(nodes, models, x, z, y, label, water)
+            # The game lifts a mech it places onto a surface just above; a nav point stays.
+            step = (
+                map_scenery.MECH_GROUND_STEP
+                if asset.asset_type == "spawn"
+                else map_scenery.KEEP_SURFACE
+            )
+            height = ground.place(x, z, y, label, step)
             position = [x, height, z]
             if asset.asset_type == "spawn":
                 start_position, start_yaw = position, yaw
