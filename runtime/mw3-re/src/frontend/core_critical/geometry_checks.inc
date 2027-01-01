@@ -1113,6 +1113,61 @@ void check_strict_geometry(SDL_Window *window, sdlfe::RendererBackend backend) {
     }
 }
 
+// Each scene start looks at only 64 entries of the native geometry cache. This uses more than
+// two such slices to show that cleanup moves on to later entries and then starts again.
+void check_geometry_cleanup_slices(SDL_Window *window, sdlfe::RendererBackend backend) {
+    sdlfe::CoreCriticalAssets options;
+    options.geometry = "partial";
+    auto renderer = make_check_renderer(window, backend, {}, options);
+    renderer->set_viewport(0, 0, 32, 32);
+    const std::array<float, 12> matrix{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    platform::ModelDrawContext context;
+    context.model_to_camera = context.model_to_world = matrix.data();
+    context.ordinary = true;
+    context.near_z = context.clip_near = 1;
+    context.far_z = 10;
+    context.fx_near = context.fy_near = 16;
+    context.cx = context.cy = 16;
+    const float positions[]{-1, -1, 3, 1, -1, 3, 0, 1, 3};
+    const std::uint32_t indices[]{2, 1, 0};
+    cc::geometry::Material material;
+    material.color = 0xffff0000;
+
+    constexpr std::size_t resource_count = 130;
+    std::vector<std::shared_ptr<const cc::geometry::Resource>> resources;
+    renderer->begin_scene();
+    for (std::size_t index = 0; index < resource_count; ++index) {
+        resources.push_back(cc::geometry::register_resource(
+            positions, 3, nullptr, 0, {{3, indices, nullptr, nullptr, false, false}}));
+        require(renderer->submit_model_geometry(resources.back(), context, {material}, {}) ==
+                    cc::geometry::Submission::submitted,
+                "Cleanup fixture geometry was rejected");
+    }
+    renderer->end_scene();
+    renderer->drain(); // The drawn packet must not keep a resource alive.
+
+    const auto cached_entries = [&] {
+        return renderer->asset_statistics().native_geometry_cache_entries;
+    };
+    const auto run_one_cleanup_pass = [&] {
+        constexpr std::size_t scenes = resource_count / 64 + 2;
+        for (std::size_t scene = 0; scene < scenes; ++scene) {
+            renderer->begin_scene();
+            renderer->end_scene();
+        }
+    };
+    require(cached_entries() == resource_count, "Cleanup fixture did not fill the cache");
+    // Keys rise with each registration, so the last resource is in the last slice.
+    resources.back().reset();
+    run_one_cleanup_pass();
+    require(cached_entries() == resource_count - 1,
+            "Scene cleanup did not reach an expired entry in a later slice");
+    resources.front().reset();
+    run_one_cleanup_pass();
+    require(cached_entries() == resource_count - 2,
+            "Scene cleanup did not return to the first entries after the last");
+}
+
 std::vector<std::vector<std::uint32_t>> check_native_geometry(SDL_Window *window,
                                                               sdlfe::RendererBackend backend,
                                                               bool cpu_reference = false) {
@@ -1659,6 +1714,15 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
         }
     } guard;
 
+    // configure_bridge() forces temporal inputs off in a player build, even with
+    // MW34_TEMPORAL_INPUTS=1. Use the build type, not the renderer's own setting, so a
+    // development build that loses its temporal inputs still fails.
+#ifdef MW3_PACKAGE_BUILD
+    constexpr bool build_allows_temporal_inputs = false;
+#else
+    constexpr bool build_allows_temporal_inputs = true;
+#endif
+
     constexpr int width = 64, height = 64, pitch = width * 2;
     // The adapter runner's shared window is 32x32. Use an owned target large
     // enough for every authored primitive instead of clipping half the fixture.
@@ -1821,8 +1885,12 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
             require(renderer->asset_statistics().lit_draws >= 2,
                     "Panel fixture did not exercise lit receiver and directional haze panels");
             auto temporal = cc_mw3_re::testing::temporal_inputs_readback(*renderer);
-            require(temporal.allocated && !temporal.depth.empty(),
-                    "Panel fixture did not allocate and write temporal inputs");
+            if (build_allows_temporal_inputs)
+                require(temporal.allocated && !temporal.depth.empty(),
+                        "Panel fixture did not allocate and write temporal inputs");
+            else
+                require(!temporal.allocated && temporal.allocation_count == 0,
+                        "Player build allocated temporal inputs for the panel fixture");
             if (out_temporal)
                 *out_temporal = std::move(temporal);
         }
@@ -1974,7 +2042,10 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
         require(atmosphere_stats.screen_2d.fallbacks == 2 &&
                 atmosphere_stats.cpu_census.at(Reason::screen_2d_hud_panel).draws == 2,
                 "World panels escaped the counted CPU atmosphere/temporal route");
-        std::fprintf(stderr, "Lit sky/temporal world panel comparison: zero differences, 2 fallbacks\n");
+        std::fprintf(stderr,
+                     "Lit sky/temporal world panel comparison: zero differences, 2 fallbacks, "
+                     "temporal inputs %s\n",
+                     build_allows_temporal_inputs ? "compared" : "off in a player build");
     }
 
     // Fractional output densities expose half-pixel clip boundaries, rounded

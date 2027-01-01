@@ -1250,12 +1250,132 @@ void artwork_checks(const std::filesystem::path& directory) {
             "Conflicting HUD artwork did not keep the first pack's pixels");
     require(recorder.draws.size() == 1 && recorder.draws[0].state.texture == 0,
             "Conflicting HUD artwork did not draw the uploaded winning texture");
+    // An unchanged image keeps its replacement without being read again. A changed one is read.
+    const auto draw_again = [&] {
+      hud.begin(shadow.data(), 2, 1, 4, 3);
+      zrndr::blit16(&source, 0, 0, 0, nullptr);
+      recorder.draws.clear();
+      require(hud.finish(), "Repeated HUD artwork did not draw");
+      return recorder.images.at(size_t(recorder.draws.at(0).state.texture));
+    };
+    const std::vector<uint32_t> replacement{0x80193264, 0};
+    require(draw_again() == replacement && hud.source_reads() == 1,
+            "Unchanged HUD artwork was read again or lost its replacement");
+    opaque[0] = 0x001f;
+    require(draw_again() == std::vector<uint32_t>{0xffff0000, 0xff000000} &&
+                hud.source_reads() == 2,
+            "Changed HUD image kept its old replacement");
+    opaque[0] = 0xf800;
+    require(draw_again() == replacement && hud.source_reads() == 3,
+            "Restored HUD image did not get its replacement back");
     zrndr::target2d() = {};
   }
   const auto expected = "GPU HUD: conflicting identity daa81911a07d967e; keeping " +
                         first_root.string() + ", skipping " + second_root.string();
   require(diagnostics.text().find(expected) != std::string::npos,
           "Conflicting HUD artwork did not report the identity and winning/skipped packs");
+}
+// The HUD skips reading an image that has not changed. Every input that can change the result is
+// altered in turn here, and the long-lived HUD must draw what a new HUD draws.
+void unchanged_image_checks() {
+  sdlfe::HudOptions options;
+  options.mode = "core-critical";
+  options.text = false;
+  std::array<uint16_t, 48> canvas{};
+  const auto previous_target = zrndr::target2d();
+  zrndr::target2d() = {reinterpret_cast<uint8_t*>(canvas.data()), 8, 6, 16, 6};
+  // Three pixels a row with two used: the third is padding and must not matter.
+  std::array<uint16_t, 6> colours{0xf800, 0x07e0, 0x1111, 0x001f, 0xffff, 0x2222};
+  std::array<uint8_t, 6> indices{0, 1, 0, 2, 3, 0};
+  std::array<uint8_t, 6> alpha{255, 128, 0, 64, 255, 0};
+  std::array<uint16_t, 4> palette{0xf800, 0x07e0, 0x001f, 0xffff};
+  zimg::Texture source{};
+  source.width = source.height = 2;
+  source.width_again = 3;
+  source.pixels = colours.data();
+  source.flags = zimg::kTwoBytes;
+  uint16_t key = 0;
+
+  Recorder kept_recorder;
+  sdlfe::GpuHud kept_hud(kept_recorder, options);
+  const auto drawn_pixels = [&](sdlfe::GpuHud& hud, Recorder& recorder) {
+    hud.begin(canvas.data(), 8, 6, 16, 18);
+    // Called directly, because blit16 sends mission images with an alpha plane another way.
+    hud.image(&source, 1, 1, key, nullptr);
+    recorder.draws.clear();
+    require(hud.finish(), "Unchanged-image fixture did not draw");
+    return recorder.images.at(size_t(recorder.draws.at(0).state.texture));
+  };
+  const auto check = [&](const char* change, bool must_read) {
+    const uint64_t reads_before = kept_hud.source_reads();
+    const auto kept = drawn_pixels(kept_hud, kept_recorder);
+    Recorder new_recorder;
+    sdlfe::GpuHud new_hud(new_recorder, options);
+    const std::string step = change;
+    require(kept == drawn_pixels(new_hud, new_recorder),
+            (step + ": HUD image is out of date").c_str());
+    const bool was_read = kept_hud.source_reads() != reads_before;
+    require(was_read == must_read,
+            (step + (must_read ? ": changed image was not read" : ": unchanged image was read"))
+                .c_str());
+  };
+  check("first draw", true);
+  check("same image", false);
+  colours[2] = 0x3333;
+  check("row padding", false);
+  colours[4] = 0x8410;
+  check("last pixel", true);
+  source.flags |= zimg::kAlpha;
+  check("transparency flag", true);
+  key = 0x07e0;
+  check("transparent colour", true);
+  source.alpha = alpha.data();
+  check("alpha added", true);
+  check("same image with alpha", false);
+  alpha[4] = 100;
+  check("alpha value", true);
+  source.alpha = nullptr;
+  check("alpha removed", true);
+  source.pixels = indices.data();
+  source.palette = palette.data();
+  source.palette_count = 4;
+  source.flags = 0;
+  check("palette image", true);
+  check("same palette image", false);
+  palette[3] = 0x1234;
+  check("palette colour", true);
+  indices[1] = 2;
+  check("palette index", true);
+  // A file can claim more colours than a one-byte index reaches. Those must not even be read:
+  // the game allocates 256.
+  std::array<uint16_t, 300> long_palette{};
+  std::copy(palette.begin(), palette.end(), long_palette.begin());
+  source.palette = long_palette.data();
+  source.palette_count = 300;
+  check("long palette", true);
+  long_palette[299] = 0x4321;
+  check("colour no index reaches", false);
+  source.width = 1;
+  check("width", true);
+  source.height = 1;
+  check("height", true);
+
+  // A menu may draw the layer's own erase colour; a mission frame must still fall back on it,
+  // although the image is the one the menu just drew.
+  uint16_t erase_colour[] = {0xf81f, 0x07e0, 0x001f, 0xffff};
+  zimg::Texture erasing{};
+  erasing.width = erasing.height = erasing.width_again = 2;
+  erasing.pixels = erase_colour;
+  erasing.flags = zimg::kTwoBytes;
+  require(kept_hud.begin_menu(canvas.data(), 8, 6, 16, 18), "Menu frame did not start");
+  kept_hud.image(&erasing, 1, 1, 0, nullptr);
+  require(kept_hud.seal_menu(), "Menu did not accept the erase colour");
+  kept_hud.begin(canvas.data(), 8, 6, 16, 18);
+  kept_hud.image(&erasing, 1, 1, 0, nullptr);
+  require(!kept_hud.finish() &&
+              kept_hud.frame_stats().shadow_reasons.count("unkeyed layer erase") == 1,
+          "Mission frame reused a menu image that it has to refuse");
+  zrndr::target2d() = previous_target;
 }
 void drawing_checks() {
   Recorder recorder;
@@ -2859,6 +2979,26 @@ void text_checks(const char* fonts) {
   require(host.hud_text_image(image, 3, 0xf81f) == enhanced,
           "Unchanged native text accumulated recipes");
   {
+    // The same text over another background is another picture.
+    auto* label = host.image_new(64, 32);
+    const auto label_dc = host.image_dc(label);
+    host.SelectObject(label_dc, font);
+    host.SetTextColor(label_dc, 0x0000ff);
+    host.SetBkMode(label_dc, 1);
+    const auto background_pixel = [&](uint16_t background) {
+      std::fill_n(static_cast<uint16_t*>(label->pixels), 64 * 32, background);
+      host.DrawTextA(label_dc, "MW3", -1, &clip, 0);
+      const auto drawn = host.hud_text_image(label, 3, 0xf81f);
+      require(drawn != nullptr, "Label has no HD text");
+      return drawn->pixels[0];
+    };
+    const uint32_t first_background = background_pixel(0x001f);
+    require(background_pixel(0x07e0) != first_background,
+            "HD text kept the background of an earlier label");
+    host.DeleteDC(label_dc);
+    host.texture_free(label);
+  }
+  {
     const auto previous_target = zrndr::target2d();
     Recorder recorder;
     sdlfe::HudOptions options;
@@ -2883,6 +3023,38 @@ void text_checks(const char* fonts) {
             "Observation counted or rasterised menu text");
     require(recorder.draws.empty() && recorder.images.empty() && !zrndr::draw_observer(),
             "Menu text observation submitted GPU draws, allocated textures or left a stale observer");
+    zrndr::target2d() = previous_target;
+  }
+  {
+    // HD text stands in for a label's own image, so that image is only needed once HD text stops.
+    // At one output pixel per native pixel it does, without any change to the label.
+    const auto previous_target = zrndr::target2d();
+    ztwod::Host& previous_host = ztwod::host();
+    ztwod::set_host(&host);
+    std::array<uint16_t, 64 * 32> canvas{};
+    zrndr::target2d() = {reinterpret_cast<uint8_t*>(canvas.data()), 64, 32, 64 * 2, 6};
+    sdlfe::HudOptions options;
+    options.mode = "core-critical";
+    {
+      Recorder recorder;
+      sdlfe::GpuHud hud(recorder, options);
+      const auto draw_label = [&](int output_height) {
+        hud.begin(canvas.data(), 64, 32, 64 * 2, output_height);
+        zrndr::blit16(image, 0, 0, 0xf81f, nullptr);
+        recorder.draws.clear();
+        require(hud.finish(), "Label was not drawn");
+        return recorder.image_records.at(size_t(recorder.draws.at(0).state.texture));
+      };
+      require(draw_label(96).width == 192 && draw_label(96).width == 192 &&
+                  hud.source_reads() == 1,
+              "Unchanged label with HD text was read again");
+      const auto native = draw_label(32);
+      require(native.width == 64 && native.height == 32 && hud.source_reads() == 2,
+              "Label did not return to its own image");
+      require(draw_label(32).width == 64 && hud.source_reads() == 2,
+              "Unchanged label without HD text was read again");
+    }
+    ztwod::set_host(&previous_host);
     zrndr::target2d() = previous_target;
   }
   host.SetTextColor(dc, 0xff0000);
@@ -5858,6 +6030,7 @@ int main(int argc, char **argv) {
             } else {
                 named_artwork_checks(directory);
                 artwork_checks(directory);
+                unchanged_image_checks();
                 drawing_checks();
                 geometry_canvas_checks();
                 geometry_drawing_checks();
