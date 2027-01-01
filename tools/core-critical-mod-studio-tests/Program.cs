@@ -18,6 +18,7 @@ if (args.Contains("__donor_env_1__") || args.Contains("__donor_env_0__"))
     return DonorFeatureChecks.EnvironmentProbe(args);
 if (args.Contains("--donor-contract-probe")) return await DonorFeatureChecks.ProbeAsync();
 if (args.Contains("--mw3-donor-check")) return await Mw3DonorChecks.ProbeAsync();
+if (args.Length > 0 && args[0] == "--donor-export-evidence") return await DonorExportChecks.ExportEvidenceAsync(args);
 if (args.Length == 2 && args[0] == "--donor-window-probe")
     return await DonorFeatureChecks.WindowProbeAsync(args[1]);
 if (args.Length == 2 && args[0] == DonorFileImportChecks.ProbeArgument)
@@ -96,6 +97,7 @@ int passed = 0;
 WpfTestApplication? wpf = null;
 try
 {
+    if (args.Contains("--donor-export-checks")) return await DonorExportChecks.RunAsync(root);
     if (args.Contains("--p10-regressions-only")) return await LocalDevelopmentPackChecks.RunP10RegressionsAsync(root);
     if (args.Contains("--p10-window-installer-probe"))
     {

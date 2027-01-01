@@ -21,6 +21,9 @@ public sealed class ExportSource
     private readonly ConversionRuns conversions;
     private readonly Func<DateTimeOffset> utcNow;
     private readonly Action<string, string> copyFile;
+    internal bool IsDonor => project.Fit is not null;
+    internal MechProject Project => project;
+    internal ConversionRuns Conversions => conversions;
 
     public ExportSource(
         MechProject project,
@@ -36,7 +39,8 @@ public sealed class ExportSource
 
     internal sealed record PreparedStage(string Directory, string Source, string Output);
 
-    internal static PreparedStage StagePreparedDevelopment(DevelopmentPreparation preparation, LauncherInputs inputs)
+    internal static PreparedStage StagePreparedDevelopment(DevelopmentPreparation preparation, LauncherInputs inputs,
+        CancellationToken cancellation = default, ProjectFileAccess.FileAccessHooks? hooks = null)
     {
         preparation.RequireCurrent(inputs);
         var run = Path.Combine(preparation.ProjectDirectory, "build", "pack-" + Guid.NewGuid().ToString("N"));
@@ -46,8 +50,10 @@ public sealed class ExportSource
             throw new IOException("The prepared build directory overlaps the stock installation.");
         var source = Path.Combine(run, "source");
         System.IO.Directory.CreateDirectory(source);
+        using var pinnedStage = ProjectFileAccess.PinDirectory(source);
         foreach (var (relative, entry) in preparation.SourceInventory.OrderBy(item => item.Key, StringComparer.Ordinal))
         {
+            cancellation.ThrowIfCancellationRequested();
             var original = Path.Combine(preparation.SourceDirectory, relative);
             var destination = Path.Combine(source, relative);
             RequireUnlinkedPath(original);
@@ -56,17 +62,41 @@ public sealed class ExportSource
             else
             {
                 System.IO.Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                File.Copy(original, destination);
+                if (preparation.IsDonor)
+                {
+                    if (entry.Bytes > 512L * 1024 * 1024)
+                        throw new InvalidDataException("A donor artifact exceeds its per-file limit.");
+                    using var pinnedInput = ProjectFileAccess.PinDirectory(Path.GetDirectoryName(original)!);
+                    using var input = ProjectFileAccess.TryOpenRegularFileForRead(pinnedInput,
+                        Path.GetFileName(original), relative, hooks)
+                        ?? throw new IOException("The prepared input disappeared.");
+                    var bytes = new byte[checked((int)entry.Bytes)];
+                    using (var stream = new FileStream(input, FileAccess.Read))
+                    {
+                        stream.ReadExactly(bytes);
+                        if (stream.ReadByte() != -1)
+                            throw new InvalidDataException("The prepared artifact grew while copying.");
+                    }
+                    if (bytes.LongLength != entry.Bytes || Convert.ToHexString(SHA256.HashData(bytes)) != entry.Sha256)
+                        throw new InvalidDataException("The prepared artifact changed while copying.");
+                    using var pinnedOutput = ProjectFileAccess.PinDirectory(Path.GetDirectoryName(destination)!);
+                    ProjectFileAccess.WriteAtomicallyInPinnedDirectory(pinnedOutput, Path.GetFileName(destination),
+                        bytes, expectedContentMatcher: null, expectExisting: false, hooks);
+                }
+                else File.Copy(original, destination);
                 RequireUnlinkedPath(destination);
             }
         }
         preparation.RequireCurrent(inputs);
+        cancellation.ThrowIfCancellationRequested();
         RequireSameInventory(preparation.SourceInventory, Inventory(source, 10000, PackStorage.MaxExpandedBytes), "The prepared source copy changed during staging.");
         return new(run, source, Path.Combine(run, "output"));
     }
 
     public StagedExportSource Stage(string stockInstallRoot)
     {
+        if (IsDonor)
+            throw new InvalidDataException("Donor export requires verified preparation before staging.");
         project.RequireActive();
         PackLibrary.RequireOrdinaryPath(stockInstallRoot);
         if (!Path.IsPathFullyQualified(stockInstallRoot))

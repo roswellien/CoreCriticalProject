@@ -44,6 +44,16 @@ roles and byte digests; a separate development preparation report supplies the
 verified desktop intake contract. Neither report nor provenance asserts rights
 acknowledgement or installation authority. Preparation creates no archive.
 
+Studio verifies the complete artifact report, snapshots its independently selected
+inputs, then stages the source into a fresh pack run with pinned file access and
+atomic file writes. The existing build/check path receives that staged source and
+the same explicit runtime/stock selection. A donor project cannot use ordinary
+authored-source staging. Production donor archive creation requires an installed
+rights acknowledgement provider; the feature opt-in alone cannot grant it.
+Checked development archives retain the process-owned preparation evidence used
+by the launcher's installation transaction. Copying reports or reopening an
+archive does not recreate that evidence.
+
 Project-root `markers.json` version 1 binds `fit_sha256` to the accepted fit report,
 `loadout_sha256` to saved edits, and two ordered `lods` records to each converted
 `mesh_sha256`. Each record has `lod` and `marks`, keyed by definition firepoint ID.

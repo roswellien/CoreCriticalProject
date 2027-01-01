@@ -27,6 +27,8 @@ public sealed record ExportRun(string Directory, string Archive, string Sha256,
 /// </summary>
 public sealed class DevelopmentPreparation
 {
+    internal DonorExportPreparation? Donor { get; set; }
+    internal bool IsDonor => project.Fit is not null;
     private readonly MechProject project;
     private readonly string runtime;
     private readonly string stock;
@@ -114,6 +116,7 @@ public sealed class DevelopmentPreparation
         }
         ExportSource.RequireSameInventory(SourceInventory, ExportSource.Inventory(SourceDirectory, 10000, PackStorage.MaxExpandedBytes),
             "The prepared source changed. Prepare and export again.");
+        Donor?.RequireCurrent(inputs);
     }
 
     private static HashSet<string> RequiredInputs(string projectRoot, LauncherInputs inputs, IEnumerable<string> additional)
@@ -210,14 +213,17 @@ public sealed class PackExports
     private readonly ExportSource source;
     private readonly BridgeClient bridge;
     private readonly Func<LauncherInputs> resolveInputs;
+    private readonly IDonorExportAcknowledgement? acknowledgement;
     public ExportRun? CheckedExport { get; private set; }
 
     public PackExports(ExportSource source, BridgeClient bridge, ModStudioLayout layout,
-        string dataRoot, Func<LauncherInputs>? resolveInputs = null)
+        string dataRoot, Func<LauncherInputs>? resolveInputs = null,
+        IDonorExportAcknowledgement? acknowledgement = null)
     {
         this.source = source;
         this.bridge = bridge;
         this.resolveInputs = resolveInputs ?? (() => LauncherSettingsSnapshot.Resolve(layout, dataRoot));
+        this.acknowledgement = acknowledgement;
     }
 
     public async Task<ExportRun> ExportAsync(CancellationToken cancellation = default,
@@ -237,10 +243,28 @@ public sealed class PackExports
         var inputs = resolveInputs();
         cancellation.ThrowIfCancellationRequested();
         status?.Invoke("Preparing");
+        if (source?.IsDonor == true && preparation is null)
+        {
+            var donor = await DonorExportPreparation.PrepareAsync(source.Project,
+                source.Conversions, bridge, inputs, cancellation);
+            preparation = donor.Development;
+            localModStudioDevelopment = true;
+        }
+        if (preparation?.IsDonor == true)
+        {
+            if (preparation.Donor is not { } donor)
+                throw new InvalidDataException("Donor export needs its complete verified artifact report.");
+            if (acknowledgement is null)
+                throw new InvalidDataException("Donor export requires the rights acknowledgement component. Install it before exporting.");
+            if (!await acknowledgement.AcknowledgeAsync(donor, cancellation))
+                throw new OperationCanceledException("Donor export acknowledgement cancelled.", cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            preparation.RequireCurrent(inputs);
+        }
         if (preparation is not null)
         {
             preparation.RequireCurrent(inputs);
-            var staged = ExportSource.StagePreparedDevelopment(preparation, inputs);
+            var staged = ExportSource.StagePreparedDevelopment(preparation, inputs, cancellation);
             cancellation.ThrowIfCancellationRequested();
             status?.Invoke("Building");
             // A fresh output directory makes a preexisting or copied archive response inadmissible.
@@ -257,7 +281,8 @@ public sealed class PackExports
         }
         else
         {
-            var staged = source.Stage(inputs.StockRoot);
+            var authored = source ?? throw new InvalidDataException("Ordinary export requires an authored source.");
+            var staged = authored.Stage(inputs.StockRoot);
             cancellation.ThrowIfCancellationRequested();
             status?.Invoke("Building");
             var archive = await bridge.BuildPackAsync(staged.Source, staged.Output,

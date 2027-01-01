@@ -91,8 +91,9 @@ class PreparationTests(unittest.TestCase):
                 return dict(ok=True, bases=[str(output/'close.json'), str(output/'distance.json')], materials=str(output/'materials.json'))
             return types.SimpleNamespace(build_native_bases=bases, __file__=__file__)
         if name == 'donor_gaits':
-            def gaits(project, donors, targets, motions, chicken, scenes, output):
+            def gaits(project, donors, targets, motions, chicken, scenes, output, *, definition):
                 self.order.append('gaits')
+                self.assertEqual(get(definition[0], 'max_mass'), [50])
                 output.mkdir()
                 for gait in prepare.GAITS:
                     source = ROOT/f'tests/fixtures/complete-mech/payload/mod/zbd/motion/bastion_{gait}.json'

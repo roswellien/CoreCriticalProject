@@ -421,7 +421,8 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
         scenes = [inputs.read(relative(root, row['source'])) for row in project['lods']]
         original_definition = inputs.read(Path(request['definition']))
         chicken = str(scalar(original_definition[0], 'chicken')).lower() in {'true', '1'}
-        gait_report = gaits_module.prepare_gaits(project, donors, targets, motions, chicken, scenes, stage/'gaits')
+        gait_report = gaits_module.prepare_gaits(project, donors, targets, motions, chicken, scenes,
+                                                stage/'gaits', definition=original_definition)
         require(gait_report.get('accepted') is True and gait_report.get('complete') is True
                 and set(gait_report['movements']) == set(GAITS), 'donor_gaits.py did not qualify all six movements.')
         require(not gait_report.get('confirmation_required'),
