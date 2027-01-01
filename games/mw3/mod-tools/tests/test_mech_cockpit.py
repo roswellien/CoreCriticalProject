@@ -1250,5 +1250,27 @@ class BastionFixtureTests(unittest.TestCase):
             self.assertEqual(generated, checked_in, f"{message} (value at {where})")
 
 
+class PackagedLayoutTests(unittest.TestCase):
+    def test_cockpit_and_normal_entrypoints_use_fixed_layout_imports(self):
+        # P13: the packaged cockpit/normal tools must load under python -I -B from the
+        # installed bundle, so they resolve siblings from their own fixed directory and
+        # never rely on the muzzle-marker studio path or the cwd.
+        mod_tools = REPO / "games/mw3/mod-tools"
+        for name in ("prepare_mech_normals.py", "convert_mech_cockpit.py",
+                     "donor_surfaces.py", "donor_cockpit.py"):
+            source = (mod_tools / name).read_text(encoding="utf-8")
+            with self.subTest(module=name):
+                self.assertIn("MOD_TOOLS_DIR = Path(__file__).resolve().parent", source)
+                self.assertNotIn("muzzle-marker-studio", source)
+                self.assertNotIn("extract_assets_3d", source)
+        prepare = (mod_tools / "prepare_mech_normals.py").read_text(encoding="utf-8")
+        self.assertIn("from mech_controller_io import read_json", prepare)
+        self.assertIn('"tools" / "remaster-launcher"', prepare)
+        # The converter package itself needs no path bootstrap: it is a package
+        # imported relative to the mod-tools directory its callers insert.
+        self.assertTrue((mod_tools / "mech_model_converter" / "cockpit.py").is_file())
+        self.assertTrue((mod_tools / "mech_model_converter" / "cockpit_base.py").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
