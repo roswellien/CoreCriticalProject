@@ -56,6 +56,16 @@ def _tree_digest(folder: Path) -> str:
     return digest.hexdigest()
 
 
+def _fold_ascii(text: str) -> str:
+    """Lowercase ASCII letters only, like the game's byte-wise std::tolower.
+
+    Python's str.lower() also folds non-ASCII letters (U+212A KELVIN SIGN becomes
+    "k"), which the game's byte-wise fold never does, so targets are folded here
+    with this instead.
+    """
+    return "".join(chr(ord(ch) + 32) if "A" <= ch <= "Z" else ch for ch in text)
+
+
 def _parse_campaign_file(
     text: str, *, allow_card_keys: bool = False, allow_branches: bool = False
 ) -> dict[str, Any]:
@@ -142,9 +152,13 @@ def _parse_campaign_file(
                 raise ValueError(f"line {line_no}: next= before any mission= line")
             if not value:
                 raise ValueError(f"line {line_no}: empty next=")
+            words = value.split()
+            # The game requires words.size() == 1: a target is one word.
+            if len(words) != 1:
+                raise ValueError(f"line {line_no}: next= takes exactly one target word")
             if nexts[current_mission] is not None:
                 raise ValueError(f"line {line_no}: a second next= for this mission")
-            nexts[current_mission] = value
+            nexts[current_mission] = words[0]
         elif key == "branch":
             if not allow_branches:
                 raise ValueError(f"line {line_no}: unknown key {key!r}")
@@ -162,6 +176,9 @@ def _parse_campaign_file(
         elif key == "op":
             if not value:
                 raise ValueError(f"line {line_no}: empty op=")
+            # The game resets its pending mission on op=, so a next= or branch= after
+            # an op= line belongs to no mission.
+            current_mission = -1
         else:
             raise ValueError(f"line {line_no}: unknown key {key!r}")
 
@@ -172,21 +189,24 @@ def _parse_campaign_file(
                 continue
             if not mission_id_pattern.fullmatch(mission_id):
                 raise ValueError(f"invalid mission id {mission_id!r}")
-            if mission_id.lower() == "end":
+            if _fold_ascii(mission_id) == "end":
                 raise ValueError("a mission id must never be 'end'")
-            if mission_id.lower() in seen_ids:
+            if _fold_ascii(mission_id) in seen_ids:
                 raise ValueError(f"duplicate mission id {mission_id!r}")
-            seen_ids.add(mission_id.lower())
-        folded_ids = [mission_id.lower() if mission_id else "" for mission_id in mission_ids]
+            seen_ids.add(_fold_ascii(mission_id))
+        folded_ids = [
+            _fold_ascii(mission_id) if mission_id else "" for mission_id in mission_ids
+        ]
         for index in range(len(missions)):
             targets = ([] if nexts[index] is None else [nexts[index]])
             targets.extend(branches[index].values())
             for target in targets:
-                if target.lower() == "end":
+                folded_target = _fold_ascii(target)
+                if folded_target == "end":
                     continue
-                if target.lower() not in seen_ids:
+                if folded_target not in seen_ids:
                     raise ValueError(f"target {target!r} names no mission in the file")
-                if folded_ids.index(target.lower()) <= index:
+                if folded_ids.index(folded_target) <= index:
                     raise ValueError(f"target {target!r} is not a later mission")
 
     if not name:
@@ -2109,6 +2129,89 @@ class CampaignCompilerTests(unittest.TestCase):
         missions[2]["mission_id"] = original_id
         self.assertEqual(codes(), [])
 
+    def test_malformed_earlier_entries_do_not_shift_later_targets(self) -> None:
+        # A malformed or ID-less earlier mission must not shift the later-mission window:
+        # mission 2's target "m3" is valid even when mission 1 has no usable ID.
+        pack_a = _make_pack(
+            "map_a",
+            worlds=("alpha",),
+            missions=tuple(campaign.MapMission("alpha", number) for number in (1, 2, 3)),
+        )
+        owners = {"alpha": ["map_a"]}
+
+        def _mission(mission_id: str, number: int, **extra: Any) -> dict[str, Any]:
+            return {
+                "mission_id": mission_id,
+                "pack_id": "map_a",
+                "world": "alpha",
+                "mission_number": number,
+                "pack_version": "1.0.0",
+                "pack_fingerprint": "a" * 64,
+                **extra,
+            }
+
+        for label, first in (("empty-id", _mission("", 1)), ("malformed", "not-a-dict")):
+            with self.subTest(case=label):
+                project = _sample_project(
+                    missions=[
+                        first,
+                        _mission(
+                            "m2",
+                            2,
+                            next_mission_id="m3",
+                            branch_conditions={"on_secondary_complete": "m3"},
+                        ),
+                        _mission("m3", 3),
+                    ]
+                )
+                problems = campaign.campaign_problems(
+                    project, [pack_a], owners, branches_supported=True
+                )
+                self.assertNotIn(
+                    "branch-target", [p["code"] for p in problems], problems
+                )
+
+    def test_non_ascii_target_is_never_a_valid_id(self) -> None:
+        # U+212A KELVIN SIGN lowercases to "k" in Python, but the game folds byte-wise,
+        # so "\u212a1" can never name mission "k1".
+        pack_a = _make_pack(
+            "map_a",
+            worlds=("alpha",),
+            missions=(campaign.MapMission("alpha", 1), campaign.MapMission("alpha", 2)),
+        )
+        owners = {"alpha": ["map_a"]}
+        kelvin = "\u212a"
+
+        def _mission(mission_id: str, number: int, **extra: Any) -> dict[str, Any]:
+            return {
+                "mission_id": mission_id,
+                "pack_id": "map_a",
+                "world": "alpha",
+                "mission_number": number,
+                "pack_version": "1.0.0",
+                "pack_fingerprint": "a" * 64,
+                **extra,
+            }
+
+        project = _sample_project(
+            missions=[
+                _mission("m1", 1, next_mission_id=kelvin + "1"),
+                _mission("k1", 2),
+            ]
+        )
+        problems = campaign.campaign_problems(
+            project, [pack_a], owners, branches_supported=True
+        )
+        self.assertEqual([p["code"] for p in problems], ["branch-target"])
+        self.assertIn(kelvin + "1", problems[0]["message"])
+
+        # The exported file would carry the target verbatim, and the runtime's
+        # byte-wise parser refuses it.
+        text = campaign.campaign_file_text(project, False, True)
+        self.assertIn(f"next={kelvin}1\n", text)
+        with self.assertRaises(ValueError):
+            _parse_campaign_file(text, allow_branches=True)
+
     def test_campaign_file_text_branch_lines_and_plain_unchanged(self) -> None:
         project, packs, owners, _missions = self._branch_fixture()
 
@@ -2236,8 +2339,109 @@ class CampaignBridgeTests(unittest.TestCase):
                 self.assertEqual(
                     result,
                     {"ok": True, "card_keys_supported": False, "branches_supported": False,
-                     "packs": []},
+                     "runtime_queried": False, "packs": []},
                 )
+
+    def test_branches_unsupported_only_when_the_game_was_asked(self) -> None:
+        # A branching project whose map pack is not installed: with an empty library the
+        # runtime is never asked, so validate must not claim the game cannot play
+        # branches (it reports the missing map instead), while export still refuses.
+        project = _sample_project(
+            campaign_id="asked_camp",
+            title="Asked Camp",
+            missions=[
+                {
+                    "mission_id": "m1",
+                    "pack_id": "map_a",
+                    "world": "alpha",
+                    "mission_number": 1,
+                    "pack_version": "1.0.0",
+                    "pack_fingerprint": "a" * 64,
+                    "next_mission_id": "m2",
+                },
+                {
+                    "mission_id": "m2",
+                    "pack_id": "map_a",
+                    "world": "alpha",
+                    "mission_number": 2,
+                    "pack_version": "1.0.0",
+                    "pack_fingerprint": "a" * 64,
+                },
+            ],
+        )
+        project_path = self.root / "asked-campaign.json"
+        project_path.write_text(json.dumps(project, indent=2), encoding="utf-8")
+
+        with patch.object(
+            pack_checker,
+            "run_content_report",
+            side_effect=AssertionError("runtime must not be called for empty library"),
+        ):
+            validated = studio_bridge_campaign.validate(
+                project_path, self.runtime, self.install, self.library
+            )
+            self.assertNotIn(
+                "branches-unsupported", [p["code"] for p in validated["problems"]]
+            )
+            self.assertIn("map-missing", [p["code"] for p in validated["problems"]])
+            with self.assertRaises(RuntimeError) as raised:
+                studio_bridge_campaign.build(
+                    project_path,
+                    self.root / "asked-out",
+                    self.runtime,
+                    self.install,
+                    self.library,
+                )
+        # Export still refuses: the capability is not confirmed.
+        self.assertIn("cannot play", str(raised.exception))
+        self.assertFalse((self.root / "asked-out").exists())
+
+        # A library with only a non-map gameplay pack still asks the game: list_maps
+        # reports runtime_queried and no packs, and validate blames the game's answer.
+        _install_non_campaign_pack(self.library, "mech_only")
+        fake_runtime = FakeContentReportRuntime(allow_branches=True)
+        with patch.object(pack_checker, "run_content_report", fake_runtime):
+            maps = studio_bridge_campaign.list_maps(self.runtime, self.install, self.library)
+            self.assertEqual(maps["packs"], [])
+            self.assertTrue(maps["runtime_queried"])
+            self.assertFalse(maps["branches_supported"])
+            validated = studio_bridge_campaign.validate(
+                project_path, self.runtime, self.install, self.library
+            )
+        self.assertIn("branches-unsupported", [p["code"] for p in validated["problems"]])
+        self.assertEqual(len(fake_runtime.calls), 2)
+
+        # With the capability reported, the same validate is clean of that problem.
+        with _patch_report_with_capabilities(
+            fake_runtime, {campaign.BRANCHES_CAPABILITY: [1]}
+        ):
+            validated = studio_bridge_campaign.validate(
+                project_path, self.runtime, self.install, self.library
+            )
+        self.assertNotIn(
+            "branches-unsupported", [p["code"] for p in validated["problems"]]
+        )
+
+    def test_parse_campaign_file_matches_the_game_on_next_and_op(self) -> None:
+        base = "name=T\nmission=alpha 1\n"
+        # next= with more than one word is refused (the game requires words.size() == 1).
+        with self.assertRaisesRegex(ValueError, "exactly one target word"):
+            _parse_campaign_file(
+                "name=T\nmission=alpha 1\nnext=m2 m3\nmission=alpha 2 id=m2\n",
+                allow_branches=True,
+            )
+        # op= ends the mission block: a next= after it belongs to no mission.
+        with self.assertRaisesRegex(ValueError, "before any mission"):
+            _parse_campaign_file(base + "op=One\nnext=m2\n", allow_branches=True)
+        # A single-word next= after a mission still parses.
+        parsed = _parse_campaign_file(base + "next=end\n", allow_branches=True)
+        self.assertEqual(parsed["nexts"], ["end"])
+        # A non-ASCII target does not fold to an ASCII id the way Python's .lower() would.
+        with self.assertRaisesRegex(ValueError, "names no mission"):
+            _parse_campaign_file(
+                "name=T\nmission=alpha 1 id=m1\nnext=\u212a1\nmission=alpha 2 id=k1\n",
+                allow_branches=True,
+            )
 
     def test_list_maps_standalone_discovery_and_adds_missions(self) -> None:
         # Case-mixed standalone files + invalid readerm names that must be ignored.
@@ -3268,7 +3472,8 @@ class CampaignBridgeTests(unittest.TestCase):
         self.assertEqual(code, 0, payload)
         self.assertEqual(
             payload,
-            {"ok": True, "card_keys_supported": False, "branches_supported": False, "packs": []},
+            {"ok": True, "card_keys_supported": False, "branches_supported": False,
+             "runtime_queried": False, "packs": []},
         )
 
 

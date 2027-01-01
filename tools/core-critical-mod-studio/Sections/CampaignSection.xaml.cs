@@ -51,6 +51,7 @@ public partial class CampaignSection : UserControl, IStudioSection
     private bool loadingProjectEditors;
     private bool loadingMissionEditors;
     private bool branchesSupported;
+    private bool mapsRuntimeQueried;
 
     public CampaignSection()
     {
@@ -108,6 +109,12 @@ public partial class CampaignSection : UserControl, IStudioSection
     internal bool BranchesSupported => branchesSupported;
 
     /// <summary>
+    /// Whether the last campaign-maps reply came from a runtime that was actually asked
+    /// (false when the pack library held no gameplay packs and the game never ran).
+    /// </summary>
+    internal bool MapsRuntimeQueried => mapsRuntimeQueried;
+
+    /// <summary>
     /// Releases cancellation resources. Called once the window is certain to close.
     /// </summary>
     public void Shutdown()
@@ -128,6 +135,7 @@ public partial class CampaignSection : UserControl, IStudioSection
         ClearFeedback();
         loadedMaps.Clear();
         branchesSupported = false;
+        mapsRuntimeQueried = false;
         PopulateMapPickers();
         CardMenuNote.Text = CardShownMessage;
 
@@ -159,6 +167,7 @@ public partial class CampaignSection : UserControl, IStudioSection
         HasUnsavedChanges = false;
         loadedMaps.Clear();
         branchesSupported = false;
+        mapsRuntimeQueried = false;
         PopulateMapPickers();
         missionRows.Clear();
         ClearEditors();
@@ -547,6 +556,7 @@ public partial class CampaignSection : UserControl, IStudioSection
         loadedMaps.Clear();
         loadedMaps.AddRange(library.Packs);
         branchesSupported = library.BranchesSupported;
+        mapsRuntimeQueried = library.RuntimeQueried;
         // Without an installed map the game isn't asked, so its answer means nothing then.
         var cardIsLeftOut = loadedMaps.Count > 0 && !library.CardKeysSupported;
         CardMenuNote.Text = cardIsLeftOut ? CardNotShownMessage : CardShownMessage;
@@ -673,6 +683,10 @@ public partial class CampaignSection : UserControl, IStudioSection
         {
             var row = MissionList.SelectedItem as MissionRow;
             bool canEdit = row is not null && !IsBusy && Project is not null;
+            // A branch_conditions value that is not a JSON object is never overwritten,
+            // so its pickers stay disabled: no choice there can change the project.
+            bool branchConditionsEditable =
+                row is not null && row.Entry.BranchConditionsIsEditable;
 
             var laterOptions = new List<BranchTargetOption>();
             if (row is not null)
@@ -680,8 +694,17 @@ public partial class CampaignSection : UserControl, IStudioSection
                 for (int index = row.Index + 1; index < missionRows.Count; index++)
                 {
                     var later = missionRows[index];
+                    var laterId = later.Entry.MissionId;
+                    // A later mission with no usable ID (empty, or the reserved "end"
+                    // in any case) can never be a target, so it is not offered.
+                    if (string.IsNullOrWhiteSpace(laterId)
+                        || string.Equals(laterId, CampaignMissionEntry.EndTarget,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
                     laterOptions.Add(new BranchTargetOption(
-                        $"{later.Position}: {MissionLabel(later)}", later.Entry.MissionId));
+                        $"{later.Position}: {MissionLabel(later)}", laterId));
                 }
             }
 
@@ -696,24 +719,25 @@ public partial class CampaignSection : UserControl, IStudioSection
             PopulateTargetPicker(
                 SecondaryCompletePicker,
                 completeOptions,
-                row?.Entry.GetBranchConditionTarget(
+                row?.Entry.GetBranchConditionDisplayTarget(
                     CampaignMissionEntry.SecondaryCompleteCondition),
-                canEdit);
+                canEdit && branchConditionsEditable);
 
             var failedOptions = NewBranchOptions(laterOptions);
             PopulateTargetPicker(
                 SecondaryFailedPicker,
                 failedOptions,
-                row?.Entry.GetBranchConditionTarget(
+                row?.Entry.GetBranchConditionDisplayTarget(
                     CampaignMissionEntry.SecondaryFailedCondition),
-                canEdit);
+                canEdit && branchConditionsEditable);
 
             BranchConditionsError.Text =
                 row is null ? "" : UnknownBranchConditionsMessage(row.Entry);
             BranchesUnsupportedNote.Text = BranchesUnsupportedMessage;
             BranchesUnsupportedNote.Visibility =
-                // Without an installed map the game isn't asked, so its answer means nothing then.
-                !branchesSupported && loadedMaps.Count > 0
+                // The game is only asked when the library holds gameplay packs; without
+                // an answer, a missing capability says nothing about the installed game.
+                !branchesSupported && mapsRuntimeQueried
                     && Project is not null && ProjectUsesBranches(Project)
                     ? Visibility.Visible
                     : Visibility.Collapsed;
@@ -767,12 +791,23 @@ public partial class CampaignSection : UserControl, IStudioSection
                 + "the saved value is kept. The game knows on_secondary_complete and "
                 + "on_secondary_failed.";
         }
+        var messages = new List<string>();
+        var nonText = entry.NonTextBranchConditions();
+        if (nonText.Count > 0)
+        {
+            messages.Add(
+                $"Branch condition '{string.Join("', '", nonText)}' does not hold a text "
+                + "target; choose a target, or 'No branch' to clear it.");
+        }
         var unknown = entry.UnknownBranchConditionNames();
-        if (unknown.Count == 0)
-            return "";
-        return $"The game does not know branch condition '{string.Join("', '", unknown)}'; it is "
-            + "kept in the file. The two conditions are on_secondary_complete and "
-            + "on_secondary_failed.";
+        if (unknown.Count > 0)
+        {
+            messages.Add(
+                $"The game does not know branch condition '{string.Join("', '", unknown)}'; "
+                + "it is kept in the file. The two conditions are on_secondary_complete and "
+                + "on_secondary_failed.");
+        }
+        return string.Join(" ", messages);
     }
 
     private static bool ProjectUsesBranches(CampaignProject project)
@@ -1215,18 +1250,18 @@ public partial class CampaignSection : UserControl, IStudioSection
     {
         if (loadingMissionEditors || Project is null || IsBusy) return;
         if (MissionList.SelectedItem is not MissionRow row) return;
+        // A branch_conditions value that is not a JSON object is never overwritten, so a
+        // selection on it changes nothing and must not mark the project edited.
+        if (!row.Entry.BranchConditionsIsEditable) return;
 
         string condition;
-        string? stored;
         if (ReferenceEquals(sender, SecondaryCompletePicker))
         {
             condition = CampaignMissionEntry.SecondaryCompleteCondition;
-            stored = row.Entry.SecondaryCompleteTarget;
         }
         else if (ReferenceEquals(sender, SecondaryFailedPicker))
         {
             condition = CampaignMissionEntry.SecondaryFailedCondition;
-            stored = row.Entry.SecondaryFailedTarget;
         }
         else
         {
@@ -1238,6 +1273,9 @@ public partial class CampaignSection : UserControl, IStudioSection
         {
             return;
         }
+        // The display target keeps a non-text stored value visible as an invalid entry,
+        // so choosing "No branch" clears it instead of being a no-op.
+        string? stored = row.Entry.GetBranchConditionDisplayTarget(condition);
         if (option.Value == (string.IsNullOrEmpty(stored) ? null : stored)) return;
         row.Entry.SetBranchConditionTarget(condition, option.Value);
         MarkProjectEdited();
