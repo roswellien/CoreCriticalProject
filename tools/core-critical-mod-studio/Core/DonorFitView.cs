@@ -50,11 +50,22 @@ public sealed record DonorFitRun(
         lines.Add($"Joints: {Joints.Count}");
         lines.Add($"Cockpit: {(HasCockpit ? "fitted" : "none in the import")}");
         lines.Add("");
-        if (Warnings.Count == 0) lines.Add("No warnings.");
+        const string movementNote = "Movement note: ";
+        var notes = Warnings.Where(warning => warning.StartsWith(movementNote,
+            StringComparison.Ordinal)).ToList();
+        var warnings = Warnings.Where(warning => !warning.StartsWith(movementNote,
+            StringComparison.Ordinal)).ToList();
+        if (notes.Count != 0)
+        {
+            lines.Add("Notes:");
+            foreach (string note in notes) lines.Add("• " + note[movementNote.Length..]);
+            lines.Add("");
+        }
+        if (warnings.Count == 0) lines.Add("No warnings.");
         else
         {
-            lines.Add($"Warnings ({Warnings.Count}):");
-            foreach (string warning in Warnings) lines.Add("• " + warning);
+            lines.Add($"Fit and movement checks ({warnings.Count}):");
+            foreach (string warning in warnings) lines.Add("• " + warning);
         }
         return string.Join("\n", lines);
     }

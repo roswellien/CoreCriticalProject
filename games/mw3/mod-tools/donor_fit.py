@@ -1018,6 +1018,44 @@ def run_donor_fit(request_path, *, blender=None):
                       source_assignments=source_assignments)
         if cockpit_record:
             report["cockpit_to_fit"] = cockpit_transform.reshape(-1).tolist()
+        # A successful geometry fit is not proof that the differently sized
+        # legs can play the donor's motions. Keep the diagnosis with every fit;
+        # preparation must require an accepted six-movement proposal.
+        from donor_gaits import GaitError, prepare_gaits
+        gait_folder = stage/"gaits"
+        try:
+            gait_report = prepare_gaits(
+                project, controllers,
+                [decode((stage/f"controller-{lod}.json").read_bytes()) for lod in (0, 1)],
+                {key:decode(path.read_bytes()) for key,path in motion_paths.items()},
+                str(_definition_value(definition,"chicken")).lower() in ("true","1"),
+                [scene,lod1], gait_folder, definition=definition)
+        except GaitError as error:
+            gait_folder.mkdir(exist_ok=True)
+            gait_report = dict(version=1,accepted=False,movements={},attempts=[error.record])
+            _write(gait_folder/"gait-report.json",gait_report)
+        report["gaits"] = _file(gait_folder/"gait-report.json",stage)
+        for movement, upper in (gait_report.get("transitions") or {}).get("capped",{}).items():
+            warnings.append(f"Movement note: {movement} upper speed range capped from {upper:g} to 1; lower bound kept.")
+        parts_by_reason = {}
+        for parts in gait_report.get("left_out",{}).values():
+            for name, reason in parts.items():
+                parts_by_reason.setdefault(reason,set()).add(name)
+        for reason, names in sorted(parts_by_reason.items()):
+            warnings.append(f"Movement note: {', '.join(sorted(names))} will not move: {reason}.")
+        if not gait_report["accepted"]:
+            failures = ([gait_report["transition_refusal"]] if gait_report.get("transition_refusal")
+                        else gait_report["attempts"][-1:])
+            for failure in failures:
+                warnings.append(f"Movement {failure['gait']}, {failure['side']}, frame {failure['frame']:g}: "
+                                f"{failure['message']} Gait export refused; refit the pivots or choose another motion donor.")
+        else:
+            for movement, result in gait_report["movements"].items():
+                warnings.append(f"Movement {movement}: scale {result['scale']:.6g}, stride {result['stride']:.6g}, "
+                                f"hip drop {result['hip_drop']:.6g}; {result['reduction']:.0%} stride reduction. "
+                                "Review the movement before confirming the fit.")
+        report["tools"].extend(dict(name=name,version="1",sha256=_hash(Path(__file__).with_name(name+".py")))
+                               for name in ("donor_gaits","donor_gait_check"))
         _schema(report,"donor-fit-report")
         _write(stage/"fit-report.json",report)
         for key,digest in snapshot.items():
