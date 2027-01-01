@@ -366,13 +366,16 @@ def select_joints(skeleton, aliases, direct, canonical_data, settings):
     A joint match says which bone owns a joint's faces. Several joints may share a
     bone, but only one of them can be its turning point: the joint that carries
     the bone's own name. To turn around another joint, match that named joint to a
-    different bone or set a pivot.
+    different bone or set a pivot. MW5 feet have several toe joints with the same
+    owner; the name listed first in the joint table wins, whatever the file's order.
     """
     selected = {}
+    preference = {alias: place for place, alias in enumerate(aliases)}
     for bone in canonical_data["bones"]:
         name = bone["name"]
         matches = [key for key, owner in direct.items() if owner == name]
         named = [key for key in matches if aliases.get(skeleton["joints"][key]["name"]) == name]
+        named.sort(key=lambda key: preference[skeleton["joints"][key]["name"]])
         # Guessing between unnamed joints could quietly move a hip to the ground.
         _check(bool(named) or len(matches) <= 1 or name in settings.get("pivots", {}), name,
                f"Joints {', '.join(matches)} all belong to this bone. Keep one, or give the bone a pivot.", matches)

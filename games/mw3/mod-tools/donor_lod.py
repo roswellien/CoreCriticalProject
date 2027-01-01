@@ -378,7 +378,7 @@ def reduce_scene(scene, target, height, *, blender=None, temporary_root=None, au
     require(type(target) is int and target > 0, "lod target", "Expected a positive triangle target.")
     if count <= target:
         return scene, {"source_triangles": count, "target_triangles": target, "triangles": count,
-                       "partitions": 0, "blender": None}
+                       "partitions": 0, "pieces_kept_whole": 0, "blender": None}
     require(blender is not None, "blender", "Set Blender to generate the distance LOD, or select an authored LOD 1.")
     from mw3_donor import local_path
     blender = local_path(Path(blender))
