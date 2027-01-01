@@ -309,7 +309,12 @@ int32_t set_count();                                 // 0x0056f660
 Set* find_set(const char* name);                     // 0x0056f680
 Object* find_stock(const char* name);
 bool stock_sound_definition(const char* name, Sound* sound);
-bool read_stock_wave(const Sound& sound, Wave& wave);
+// Optional authoring evidence distinguishes a missing member from corrupt data.
+// Playback callers retain their existing high/medium/low fallback behavior.
+struct StockWaveEvidence {
+  std::string error, container, member;
+};
+bool read_stock_wave(const Sound& sound, Wave& wave, StockWaveEvidence* evidence = nullptr);
 Object* find(const char* name);                      // 0x0056f6f0
 const char* name_of(Object* obj);                    // 0x0056f740
 int32_t load_set(Set* set);                          // 0x0056fbf0

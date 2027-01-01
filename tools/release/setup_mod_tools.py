@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import struct
 import sys
@@ -52,6 +53,35 @@ def validate_inputs(game_root: Path, tool_dir: Path) -> None:
             raise ValueError(
                 f"{name} does not match the recorded v0.7.0-rc3 build. See docs/setup-mod-tools.md."
             )
+
+
+def pinned_versions(requirements: Path) -> dict[str, str]:
+    """Return {lowercased package name: pinned version} from the requirements file.
+
+    The reviewed requirements file is the single source of truth for the bundled
+    dependency versions, so the import probe below cannot drift from the pin.
+    """
+    logical_lines = []
+    buffer = ""
+    for raw_line in requirements.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        if stripped.endswith("\\"):
+            buffer += " " + stripped[:-1].strip()
+            continue
+        logical_lines.append((buffer + " " + stripped).strip())
+        buffer = ""
+    if buffer:
+        logical_lines.append(buffer)
+    pins: dict[str, str] = {}
+    for line in logical_lines:
+        match = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([0-9]+(?:\.[0-9]+)+)\b", line)
+        if match:
+            pins[match.group(1).lower()] = match.group(2)
+    if set(pins) != {"pillow", "numpy"}:
+        raise ValueError(f"Expected exactly Pillow and NumPy pins in {requirements}")
+    return pins
 
 
 def write_settings(path: Path, data: dict) -> None:
@@ -143,17 +173,17 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(
                 "The Mod Tools Python environment is missing. Run setup without --check first."
             )
-        subprocess.run(
-            [
-                str(python),
-                "-I",
-                "-c",
-                "import tkinter, PIL; from PIL import Image; "
-                "assert PIL.__version__ == '12.3.0'; "
-                "assert Image.new('RGB', (1, 1)).getpixel((0, 0)) == (0, 0, 0)",
-            ],
-            check=True,
+        # Probe the installed bundle itself: a real array and image operation, plus
+        # the exact pinned versions, under isolated mode (no user site-packages).
+        pins = pinned_versions(Path(__file__).with_name("mod-tools-requirements.txt"))
+        probe = (
+            "import tkinter, numpy, PIL; from PIL import Image; "
+            "array = numpy.arange(4); assert array.tolist() == [0, 1, 2, 3]; "
+            f"assert numpy.__version__ == {pins['numpy']!r}; "
+            f"assert PIL.__version__ == {pins['pillow']!r}; "
+            "assert Image.new('RGB', (1, 1)).getpixel((0, 0)) == (0, 0, 0)"
         )
+        subprocess.run([str(python), "-I", "-c", probe], check=True)
         if not args.check:
             write_settings(
                 settings_file,

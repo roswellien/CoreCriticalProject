@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "first_release": {
+    "stock_shares_v1": null,
+    "cockpit_visual_v1": null
+  },
+  "evidence": {
+    "stock_shares_v1": {
+      "commit": null,
+      "notes": "Unassigned: the release maintainer assigns the first release containing mech stock sharing v1, with its supporting commit, before shipping. The reserved development value 0.0.0 is never a real release."
+    },
+    "cockpit_visual_v1": {
+      "commit": null,
+      "notes": "Unassigned: the release maintainer assigns the first release supporting cockpit visuals, with its supporting commit, before shipping. The reserved development value 0.0.0 is never a real release."
+    }
+  }
+}

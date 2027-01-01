@@ -34,6 +34,7 @@ sys.path.insert(0, str(MOD_TOOLS_DIR))
 sys.path.insert(0, str(REPO_ROOT / "tools" / "packs"))
 
 import check_pack
+import fill_file_table
 import pack_builder
 import pack_checker
 
@@ -1313,6 +1314,94 @@ class PackCheckerTests(unittest.TestCase):
             pack_checker.run_content_report(
                 self.root / "no-such-mw3.exe", install_dir, write_dir, pack_library
             )
+
+    def development_source(self, min_version: str = "0.0.0") -> Path:
+        """A build source whose pack.json carries the given min_engine_version."""
+        source = self.root / f"dev-src-{min_version}-{len(list(self.root.iterdir()))}"
+        (source / "mod").mkdir(parents=True)
+        (source / "mod" / "mod.txt").write_text("name=Dev pack\n", encoding="utf-8")
+        manifest = {
+            "schema_version": 3,
+            "game_id": "mw3",
+            "id": "dev-pack",
+            "name": "Dev pack",
+            "version": "0.1.0",
+            "gameplay": {"root": "mod"},
+            "min_engine_version": min_version,
+        }
+        (source / "pack.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        return source
+
+    def development_pack(self, min_version: str = "0.0.0") -> Path:
+        """A checkable pack folder (correct files table) with the given version."""
+        source = self.development_source(min_version)
+        pack = self.root / f"dev-pack-{min_version}"
+        shutil.copytree(source, pack)
+        manifest = json.loads((pack / "pack.json").read_text(encoding="utf-8"))
+        manifest["files"] = fill_file_table.build_file_table(pack, {})
+        (pack / "pack.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        return pack
+
+    def test_reserved_development_version_refused_by_default_on_folder_and_archive(self) -> None:
+        pack = self.development_pack()
+        source = self.development_source()
+        archive = pack_builder.build_pack(source, self.root / "out", local_mod_studio=True)
+        for argument in (str(pack), str(archive)):
+            with self.subTest(argument=argument):
+                exit_code, output = self.run_checker([argument])
+                self.assertEqual(exit_code, 1)
+                self.assertIn("min-engine-version-reserved:", output)
+                self.assertIn("the game was not asked", output)
+                exit_code, output = self.run_checker([argument, "--local-mod-studio"])
+                self.assertEqual(exit_code, 0)
+                self.assertIn("the pack passes the contract 1 check", output)
+        # check_pack_folder takes the same keyword.
+        printed = io.StringIO()
+        with redirect_stdout(printed):
+            self.assertEqual(pack_checker.check_pack_folder(pack, None, None), 1)
+        self.assertIn("min-engine-version-reserved", printed.getvalue())
+        printed = io.StringIO()
+        with redirect_stdout(printed):
+            self.assertEqual(
+                pack_checker.check_pack_folder(pack, None, None, local_mod_studio=True), 0
+            )
+
+    def test_forged_flag_and_unknown_version_formats_through_the_checker(self) -> None:
+        # A payload file claiming local origin does not grant the context.
+        source = self.development_source()
+        (source / "mod" / "local-development.json").write_text(
+            json.dumps({"local_mod_studio": True}), encoding="utf-8"
+        )
+        pack = self.development_pack()
+        shutil.copyfile(source / "mod" / "local-development.json", pack / "mod" / "local-development.json")
+        manifest = json.loads((pack / "pack.json").read_text(encoding="utf-8"))
+        manifest["files"] = fill_file_table.build_file_table(pack, {})
+        (pack / "pack.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        exit_code, output = self.run_checker([str(pack)])
+        self.assertEqual(exit_code, 1)
+        self.assertIn("min-engine-version-reserved:", output)
+        # A manifest field cannot carry it either: the closed schema refuses it
+        # even with the local switch, which relaxes no other check.
+        source = self.development_source()
+        manifest = json.loads((source / "pack.json").read_text(encoding="utf-8"))
+        manifest["local_mod_studio"] = True
+        (source / "pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+        pack = self.root / "dev-forged-field"
+        shutil.copytree(source, pack)
+        manifest = json.loads((pack / "pack.json").read_text(encoding="utf-8"))
+        manifest["files"] = fill_file_table.build_file_table(pack, {})
+        (pack / "pack.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        exit_code, output = self.run_checker([str(pack), "--local-mod-studio"])
+        self.assertEqual(exit_code, 1)
+        self.assertIn("manifest-unknown-field:", output)
+        # Unknown version formats are refused even in the local context.
+        for bad in ("1.0", "1.0.0.0", "0.0.0-dev"):
+            with self.subTest(version=bad):
+                exit_code, output = self.run_checker(
+                    [str(self.development_pack(bad)), "--local-mod-studio"]
+                )
+                self.assertEqual(exit_code, 1)
+                self.assertIn("manifest-invalid:", output)
 
 
 class PrintablePaths(unittest.TestCase):

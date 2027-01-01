@@ -8,7 +8,8 @@ The desktop editing slice is further along than Studio's map-play workflow.
 ## Requirements
 
 - Windows x64 and CPython 3.11–3.14, including Tkinter and the Python launcher
-  or `python` on PATH. The initial setup needs Internet access to PyPI for Pillow.
+  or `python` on PATH. The initial setup needs Internet access to PyPI for
+  Pillow and NumPy.
 - Your legally obtained MW3 installation, outside the extracted tools folder.
   Setup checks for `zbd/reader.zbd` and `zbd/rimage.zbd`; mission operations need
   their own GameZ/reader archives. This archive check is not native game admission.
@@ -32,10 +33,11 @@ From the extracted folder, open a terminal and run:
 
 Use the actual folders on your machine. Setup creates only a dedicated
 `.venv-mod-tools` Python environment and `local/mod-tools/settings.json`. It
-installs hash-pinned Pillow 12.3.0 Windows wheels in that environment, tests a
-real image operation and checks Tkinter. It does not change global Python,
-extract game content or write to your original installation. Existing source
-archives and working developer game/launcher profiles are untouched.
+installs hash-pinned Pillow 12.3.0 and NumPy 2.3.5 Windows wheels in that
+environment, tests a real image and array operation and checks Tkinter. It
+does not change global Python, extract game content or write to your original
+installation. Existing source archives and working developer game/launcher
+profiles are untouched.
 
 Check an existing setup without installing or changing settings:
 
