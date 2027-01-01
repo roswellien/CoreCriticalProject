@@ -340,10 +340,14 @@ Same development-only switch as P2b and P3a. Nothing consumes these planes yet.
   frame and follows colour clears.
 - **Coverage.** Alpha blending gives the source alpha; additive, brightening and
   subtracting draws give their largest colour channel; multiplying draws give one
-  minus their smallest channel; missile exhaust, blasts and rain streaks give vertex
-  alpha, because only the colour shader knows their shape. Values stop at `230/255`
-  (0.9). Fog and soft edges are ignored, and an effect later covered by an opaque
-  draw stays marked, so the mask can be too strong but not too weak in those cases.
+  minus their smallest channel; missile exhaust, blasts, falling rain, single rain
+  splashes and lightning bolts give vertex alpha, because this pass does not evaluate the shape that the colour shader draws
+  from UVs or an explosion sheet. Fire and exhaust keep vertex alpha at 1 and fade
+  through colour, so their whole square stays at the cap until they end. Values stop at
+  `230/255` (0.9). Soft edges are ignored and an effect later covered by an opaque draw
+  stays marked; both can only make the mask too strong. Fog is ignored too: it changes
+  colour, not alpha. It could add light to additive and multiplying draws, but the game
+  turns fog off for those.
 - **Resolve.** `temporal_motion.comp` writes `fsr_motion` (`R32G32_SFLOAT`),
   `fsr_reactive` (`R8_UNORM`) and a fallback reason. A valid pixel keeps its motion and
   mask. An invalid pixel gets camera motion from its depth and `230/255`; without a
@@ -353,14 +357,28 @@ Same development-only switch as P2b and P3a. Nothing consumes these planes yet.
   2 depth mismatch, 3 object history, 4 projection, 5 no camera pair, 6 unusable depth.
 - **Zoom view.** Owner code `32/255` marks a zoom surface without trusted motion, so
   its fallback uses the zoom camera.
-- **Reset.** `reset_required` is set per view when the frame has no usable camera pair.
+- **Reset.** `reset_required` is set per view when the frame has no usable camera pair,
+  and for both views until the first resolve after the targets are created or destroyed.
 - **Dump.** `MW34_TEMPORAL_DUMP` also writes `reactive` (the resolved mask) and
   `fsr_motion` per view, 15 files instead of 9, and counts fallback pixels by reason.
 - **Known gaps.** The full-screen rain passes (wet screen, effects reflection, canopy
-  glass) are not marked, because their vertex alpha would mark every pixel. Blended
-  draws that write depth stay invalid. Sky pixels have no depth and resolve to zero
-  motion. Sun glare, sky motion, motion for CPU/TL-transformed models and preparing
-  these inputs before the HUD are later work.
+  glass) and the flat rain patches on the ground are not marked, because their vertex
+  alpha would mark far more pixels than they change. Blended draws that write depth
+  stay invalid. That includes projected shadows, the game's only multiplying draws:
+  they repeat the ground polygon at its own depth, so the whole polygon loses its
+  trusted motion and resolves to camera motion and `230/255`, not only the dark part.
+  Sun glare, sky motion, motion for CPU/TL-transformed models and preparing these
+  inputs before the HUD are later work.
+- **Sky.** The sky dome has a finite depth and no trusted owner. Up to the far clip it
+  gets camera motion, including the camera's translation (reason 1); beyond the far
+  clip it gets zero motion (reason 4). Both are `230/255`. Only a pixel where nothing
+  was drawn has no depth (reason 6). The far clip is the camera's authored one (800 m
+  for the player) or the requested view distance when that is larger (1200, 1600, 2400
+  or 3200 m). In the earlier `c2m1` dumps, taken at 1200 m, the sky lies between about
+  730 and 1,740 m (near plane 0.1), and 12-18% of all pixels are beyond the clip. So at
+  800, 1200 and 1600 m the clip cuts through that sky, and a moving camera gives a seam
+  between camera motion and zero motion. At 2400 and 3200 m the whole sky is inside.
+  Other missions were not measured.
 
 ### P4 first dispatch
 

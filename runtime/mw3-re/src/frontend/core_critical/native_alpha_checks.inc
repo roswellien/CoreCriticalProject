@@ -1009,7 +1009,7 @@ void check_native_alpha_temporal(const std::vector<uint32_t> &input, bool atmosp
 // draw table, then verify the production source handoff and state continuation.
 void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend backend,
                                  bool omission_check = false, unsigned constant_cache_check = 0,
-                                 bool patterned_check = false) {
+                                 bool patterned_check = false, bool review_only = false) {
     namespace abi = cc::geometry::alpha;
     const auto saved_model_state = zmod::draw_state();
     const auto saved_draw = zmod::draw_buffers();
@@ -1076,6 +1076,14 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
     }
     auto renderer = make_check_renderer(window, backend, quality, options);
     renderer->set_viewport(0, 0, 32, 32);
+    const auto startup = cc_mw3_re::testing::native_alpha_state_for_test(*renderer);
+    require(startup.ready && startup.pipelines == std::array<unsigned, 4>{0, 0, 1, 1},
+            "Production alpha did not build exactly its two polygon pipelines at startup");
+    // What mission loading does: no blended model may make the driver compile in play.
+    cc_mw3_re::testing::warm_scene_pipelines_for_test(*renderer);
+    const auto warmed = cc_mw3_re::testing::native_alpha_state_for_test(*renderer);
+    require(warmed.ready && warmed.scene_pipelines > 0,
+            "Mission loading built no pipeline for blended models");
     if (omission_check) {
         // Device capabilities are published by a completed ordinary scene.
         renderer->begin_scene();
@@ -1091,15 +1099,26 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                                 texel.data(), 0);
     unsigned scenarios = 0;
     for (bool lit : {false, true})
-        for (unsigned light_variant : {0u, 1u, 2u, 3u, 4u, 5u, 6u})
+        for (unsigned light_variant : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u})
             for (bool fogged : {false, true})
                 for (bool vertex_normals : {false, true})
                     for (bool varying_colour : {false, true})
-                        for (unsigned fog_variant : {0u, 1u, 2u, 3u, 4u})
+                        for (unsigned fog_variant : {0u, 1u, 2u, 3u, 4u, 5u})
                             for (unsigned clipping : {0u, 1u, 2u, 3u, 4u, 5u}) {
+                                if (review_only &&
+                                    !(light_variant == 0 && !lit && !vertex_normals &&
+                                      !varying_colour && !clipping &&
+                                      (fog_variant == 0 || fog_variant == 5)) &&
+                                    light_variant != 7 && light_variant != 8)
+                                    continue;
+                                if (light_variant == 8 &&
+                                    (lit || fogged || !vertex_normals || varying_colour || fog_variant || clipping))
+                                    continue;
                                 if (patterned_check && (light_variant || fog_variant || clipping))
                                     continue;
-                                if (light_variant && !lit)
+                                if (light_variant == 7 && (lit || fogged || vertex_normals || varying_colour || fog_variant || clipping))
+                                    continue;
+                                if (light_variant && light_variant != 7 && light_variant != 8 && !lit)
                                     continue;
                                 if (fog_variant &&
                                     (!fogged || lit || vertex_normals || varying_colour))
@@ -1107,7 +1126,7 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                 if (clipping == 4 &&
                                     (lit || fogged || vertex_normals || varying_colour))
                                     continue;
-                                if (fog_variant == 3 && clipping)
+                                if ((fog_variant == 3 || fog_variant == 5) && clipping)
                                     continue;
                                 const bool screen_witness = clipping == 4;
                                 const unsigned clip_mask = clipping == 5 ? 0u : 0x3fu;
@@ -1189,6 +1208,11 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                 if (constant_cache_check == 2)
                                     polygon.flags |= 256;
                                 polygon.vertex_indices = polygon.normal_indices = indices.data();
+                                std::array<uint32_t, 3> unused_normal_indices{UINT32_MAX, UINT32_MAX, UINT32_MAX};
+                                if (light_variant == 7 || light_variant == 8) {
+                                    polygon.flags |= 512;
+                                    polygon.normal_indices = unused_normal_indices.data();
+                                }
                                 polygon.uvs = uv.data();
                                 polygon.colors = colours.data();
                                 polygon.scratch = scratch.data();
@@ -1205,7 +1229,7 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                 field(8, flags);
                                 field(0x10, 1u);
                                 field(0x14, 3u);
-                                field(0x18, 3u);
+                                field(0x18, light_variant == 8 ? 0u : 3u);
                                 field(0x50, 2.f);
                                 field(0x54, 10.f);
                                 zcls::Node node{};
@@ -1326,7 +1350,7 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                     fog.inv_range = 1.f / (fog.far_range - fog.near_range);
                                 }
                                 std::unique_ptr<zmod::ScopedRenderFog> fog_scope;
-                                if (fogged)
+                                if (fogged && fog_variant != 5)
                                     fog_scope = std::make_unique<zmod::ScopedRenderFog>(
                                         fog_variant == 3 ? 800.f : 8.f, fog_variant == 1   ? 1e9f
                                                                         : fog_variant == 2 ? 10000.f
@@ -1548,7 +1572,7 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                 u(abi::stateful, 1);
                                 u(abi::model_flags, flags);
                                 u(abi::vertices, 3);
-                                u(abi::normals, 3);
+                                u(abi::normals, light_variant == 8 ? 0u : 3u);
                                 u(abi::polygons, 1);
                                 u(abi::clip_mask, screen_witness ? 15u : clip_mask);
                                 u(abi::screen_input, screen_witness);
@@ -1658,14 +1682,65 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                                 cc::geometry::CpuReason::transparent_native_state,
                                         "Clipped retained-state variant escaped no-wait admission");
                                 }
-                                if (!scenarios)
+                                if (!scenarios && !review_only)
                                     check_native_alpha_parallel_batches(words);
+                                if (fog_variant == 5) {
+                                    require(edge.inverse_range == 0, "Unscoped fog witness unexpectedly has a scope");
+                                    words[abi::native_inputs] = 1;
+                                    words[abi::needs] = zmod::prepare_alpha_model(model);
+                                    std::memcpy(words.data() + words[abi::camera_offset], zmod::draw_buffers().cam, 36);
+                                    std::memcpy(words.data() + words[abi::rotated_offset], zmod::draw_buffers().normals, 36);
+                                    std::memcpy(words.data() + words[abi::factor_offset], zmod::fog_calc().factor, 12);
+                                }
                                 auto compact_case = compact_native_alpha_fixture(words);
                                 require(renderer->compute_native_alpha(words),
                                         "Native alpha polygon kernel unavailable");
                                 require(renderer->compute_native_alpha(compact_case),
                                         "Compact raw-case serial/parallel oracle unavailable");
                                 if (!scenarios) {
+                                    // Changing vertex-shading or fresh-bake inputs would change
+                                    // the oracle itself. Only poison indices already unread here.
+                                    if (!words[abi::vertex_shading] && !words[abi::refresh_cache]) {
+                                        for (auto count : {0u, words[abi::normals]}) {
+                                            auto unused_normals = words;
+                                            unused_normals[p + abi::flags] |= 512;
+                                            unused_normals[abi::normals] = count;
+                                            std::fill_n(unused_normals.data() + unused_normals[p + abi::normal_indices], 3, UINT32_MAX);
+                                            require(renderer->compute_native_alpha(unused_normals) &&
+                                                        unused_normals[p + abi::output_count] == words[p + abi::output_count] &&
+                                                        !std::memcmp(unused_normals.data() + unused_normals[p + abi::output],
+                                                                     words.data() + words[p + abi::output],
+                                                                     words[p + abi::output_count] * 32),
+                                                    "Unused normal indices changed native alpha admission/output");
+                                        }
+                                    }
+                                    auto guarded = words;
+                                    guarded[abi::native_inputs] = 1;
+                                    guarded[p + abi::skip_native] = 1;
+                                    guarded[p + abi::reserved_indices] = 6;
+                                    std::fill_n(guarded.data() + guarded[p + abi::output_indices], 6, 0xdeadbeefu);
+                                    std::fill_n(guarded.data() + guarded[p + abi::output], 8, 0xdeadbeefu);
+                                    require(renderer->compute_native_alpha(guarded) &&
+                                                std::all_of(guarded.begin() + guarded[p + abi::output_indices],
+                                                            guarded.begin() + guarded[p + abi::output_indices] + 6,
+                                                            [](auto index) { return index == 0; }) &&
+                                                guarded[guarded[p + abi::output]] == 0 &&
+                                                guarded[guarded[p + abi::output] + 3] == 0x3f800000u,
+                                            "Culled alpha retained drawable words from a dirty arena");
+                                    cc_mw3_re::testing::set_native_hypot_contract_for_test(*renderer, false);
+                                    auto diagnostic_hypot = words;
+                                    diagnostic_hypot[abi::native_inputs] = 0;
+                                    diagnostic_hypot[abi::model_flags] = 2;
+                                    diagnostic_hypot[abi::fog_enabled] = 1;
+                                    diagnostic_hypot[abi::edge_inv] = std::bit_cast<uint32_t>(.125f);
+                                    bool diagnostic_refused = false;
+                                    try {
+                                        (void)renderer->compute_native_alpha(diagnostic_hypot);
+                                    } catch (const std::runtime_error &error) {
+                                        diagnostic_refused = std::string_view(error.what()).find("qualified UCRT hypotf") != std::string_view::npos;
+                                    }
+                                    require(diagnostic_refused, "GPU hypot diagnostic lost its runtime qualification");
+                                    cc_mw3_re::testing::set_native_hypot_contract_for_test(*renderer, std::nullopt);
                                     auto prelude = words;
                                     prelude[abi::native_inputs] = 1;
                                     for (unsigned i = 0; i < 9; ++i)
@@ -1702,6 +1777,7 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                     clipping == 0) {
                                     auto refused = words;
                                     refused[abi::edge_inv] = 0;
+                                    refused[abi::native_inputs] = 0;
                                     refused[abi::status] = 0;
                                     require(!renderer->compute_native_alpha(refused) &&
                                                 refused[abi::status] == 1,
@@ -1861,6 +1937,8 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                         zvid::set_render3d(renderer.get());
                                         reset_production_state();
                                     }
+                                    cc_mw3_re::testing::set_native_hypot_contract_for_test(*renderer, false);
+                                    const auto host_checks = cc_mw3_re::testing::native_alpha_state_for_test(*renderer).hypot_contract_checks;
                                     renderer->begin_scene();
                                     renderer->clear(true, 0, 0, 255);
                                     const auto before = renderer->geometry_statistics();
@@ -2004,6 +2082,9 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                     require(
                                         read && production_pixels == pixels[0],
                                         "Production GPU-resident alpha differs from native pixels");
+                                    require(cc_mw3_re::testing::native_alpha_state_for_test(*renderer).hypot_contract_checks == host_checks,
+                                            "Production alpha consulted the diagnostic UCRT contract");
+                                    cc_mw3_re::testing::set_native_hypot_contract_for_test(*renderer, std::nullopt);
                                     // The next real CPU producer must initialize the omitted TL
                                     // scratch before consuming it and observe the continued state.
                                     for (auto &work : zmod::clip2d().work) {
@@ -2029,8 +2110,13 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                     zvid::set_render3d(renderer.get());
                                     if (!scenarios && !constant_cache_check && !patterned_check) {
                                         const auto refused = [&](auto change,
-                                                                 cc::geometry::CpuReason expected) {
+                                                                 cc::geometry::CpuReason expected,
+                                                                 uint32_t refusal_mask = 0x3f) {
                                             const auto keep_state = zmod::draw_state();
+                                            const auto keep_buffers = zmod::draw_buffers();
+                                            const auto keep_work = zmod::clip2d();
+                                            const auto keep_camera = zmod::clip3d_buffers();
+                                            const auto keep_calc = zmod::fog_calc();
                                             const auto keep_lighting = zmod::lighting();
                                             const auto keep_list = zmod::light_list();
                                             const auto keep_fog = zmod::fog();
@@ -2041,6 +2127,18 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                             const auto keep_stamp = node.get<uint32_t>(0xc0);
                                             const int rounding = std::fegetround();
                                             change();
+                                            const auto expected_state = zmod::draw_state();
+                                            const auto expected_lighting = zmod::lighting();
+                                            const auto expected_list = zmod::light_list();
+                                            const auto expected_buffers = zmod::draw_buffers();
+                                            const auto expected_work = zmod::clip2d();
+                                            const auto expected_camera = zmod::clip3d_buffers();
+                                            const auto expected_calc = zmod::fog_calc();
+                                            const auto expected_device = zrndr::device_fog();
+                                            const auto expected_scratch = scratch;
+                                            const auto expected_stamp = node.get<uint32_t>(0xc0);
+                                            const auto expected_queue_count = zvid::transparent_queue().count;
+                                            const auto expected_queue_vertices = zvid::transparent_queue().vertex_count;
                                             zmth::Mat34 local;
                                             zmth::push(&local);
                                             zmth::load_model_view();
@@ -2050,10 +2148,28 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                                 zvid::ProducerWorldScope world;
                                                 world.begin_emission();
                                                 submitted =
-                                                    zmod::submit_geometry(node, &diagnostic, 0x3f);
+                                                    zmod::submit_geometry(node, &diagnostic, refusal_mask);
                                             }
                                             zmth::pop();
+                                            // This assertion deliberately precedes every restore.
+                                            require(!submitted && diagnostic.reason == expected &&
+                                                !std::memcmp(&zmod::draw_state(), &expected_state, sizeof(expected_state)) &&
+                                                !std::memcmp(&zmod::lighting(), &expected_lighting, sizeof(expected_lighting)) &&
+                                                !std::memcmp(&zmod::light_list(), &expected_list, sizeof(expected_list)) &&
+                                                !std::memcmp(&zmod::draw_buffers(), &expected_buffers, sizeof(expected_buffers)) &&
+                                                !std::memcmp(&zmod::clip2d(), &expected_work, sizeof(expected_work)) &&
+                                                !std::memcmp(&zmod::clip3d_buffers(), &expected_camera, sizeof(expected_camera)) &&
+                                                !std::memcmp(&zmod::fog_calc(), &expected_calc, sizeof(expected_calc)) &&
+                                                !std::memcmp(&zrndr::device_fog(), &expected_device, sizeof(expected_device)) &&
+                                                scratch == expected_scratch && node.get<uint32_t>(0xc0) == expected_stamp &&
+                                                zvid::transparent_queue().count == expected_queue_count &&
+                                                zvid::transparent_queue().vertex_count == expected_queue_vertices,
+                                                "Native alpha refusal mutated state before restoration");
                                             zmod::draw_state() = keep_state;
+                                            zmod::draw_buffers() = keep_buffers;
+                                            zmod::clip2d() = keep_work;
+                                            zmod::clip3d_buffers() = keep_camera;
+                                            zmod::fog_calc() = keep_calc;
                                             zmod::lighting() = keep_lighting;
                                             zmod::light_list() = keep_list;
                                             zmod::fog() = keep_fog;
@@ -2065,7 +2181,7 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                             field(8, flags);
                                             std::fesetround(rounding);
                                             require(!submitted && diagnostic.reason == expected &&
-                                                        zvid::transparent_queue().count == 0,
+                                                        zvid::transparent_queue().count == expected_queue_count,
                                                     "Native alpha unsupported variant escaped "
                                                     "atomic admission");
                                         };
@@ -2119,12 +2235,82 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                             Reason::transparent_native_lighting);
                                         refused([&] { polygon.flags |= 1024; },
                                                 Reason::transparent_native_state);
-                                        refused(
-                                            [&] {
-                                                field(8, 2u);
-                                                zmod::fog().on = 1;
-                                            },
-                                            Reason::transparent_native_fog);
+                                        {
+                                            const auto keep_positions = positions;
+                                            for (uint32_t partial_mask : {1u, 2u, 4u, 8u}) {
+                                                // Every partial mask must still reject clipping at
+                                                // an edge absent from that mask with retained point.
+                                                positions = partial_mask == 1 ? std::array<float, 9>{-1, -1, 2, 1, -1, 2, 0, 5, 2}
+                                                                              : std::array<float, 9>{-5, -1, 2, 1, -1, 2, 0, 1, 2};
+                                                model.invalidate_render_geometry();
+                                                refused([] {}, Reason::transparent_native_state, partial_mask);
+                                                const auto mask_state = zmod::draw_state();
+                                                const auto mask_work = zmod::clip2d();
+                                                const auto mask_buffers = zmod::draw_buffers();
+                                                const auto mask_calc = zmod::fog_calc();
+                                                const auto mask_device = zrndr::device_fog();
+                                                const auto mask_fog = zmod::fog();
+                                                std::array<float, 64> native_points{};
+                                                std::vector<platform::TLVertex> following;
+                                                for (unsigned route = 0; route < 2; ++route) {
+                                                    zmod::draw_state() = mask_state;
+                                                    zmod::clip2d() = mask_work;
+                                                    zmod::draw_buffers() = mask_buffers;
+                                                    zmod::fog_calc() = mask_calc;
+                                                    zrndr::device_fog() = mask_device;
+                                                    zmod::fog() = mask_fog;
+                                                    zmod::fog().on = 1;
+                                                    field(8, 2u);
+                                                    zvid::set_render3d(route ? renderer.get() : nullptr);
+                                                    model.invalidate_render_geometry();
+                                                    zmod::draw_model(&node, partial_mask);
+                                                    require(zvid::transparent_queue().count == 1 &&
+                                                                zvid::transparent_queue().polys[0].verts,
+                                                            "Partial-mask retained-point oracle did not take the native clipper");
+                                                    zvid::reset_producer_transport();
+                                                    positions = keep_positions;
+                                                    zvid::set_render3d(nullptr);
+                                                    zmod::draw_model(&node, 0);
+                                                    const auto &next = zvid::transparent_queue().polys[0];
+                                                    require(zvid::transparent_queue().count == 1 && next.verts,
+                                                            "Following-model state oracle did not emit native vertices");
+                                                    if (!route) {
+                                                        following.assign(next.verts, next.verts + next.count);
+                                                        for (unsigned i = 0; i < 64; ++i)
+                                                            native_points[i] = zmod::clip2d().work[i].light[1];
+                                                    } else {
+                                                        require(next.count == int(following.size()) &&
+                                                                    !std::memcmp(next.verts, following.data(), following.size() * sizeof(following[0])),
+                                                                "Partial-mask alpha changed the following model's native output");
+                                                        for (unsigned i = 0; i < 64; ++i)
+                                                            require(std::bit_cast<uint32_t>(native_points[i]) ==
+                                                                        std::bit_cast<uint32_t>(zmod::clip2d().work[i].light[1]),
+                                                                    "Partial-mask alpha changed following-model point state");
+                                                    }
+                                                    zvid::reset_producer_transport();
+                                                    positions = partial_mask == 1 ? std::array<float, 9>{-1, -1, 2, 1, -1, 2, 0, 5, 2}
+                                                                                  : std::array<float, 9>{-5, -1, 2, 1, -1, 2, 0, 1, 2};
+                                                }
+                                                zmod::draw_state() = mask_state;
+                                                zmod::clip2d() = mask_work;
+                                                zmod::draw_buffers() = mask_buffers;
+                                                zmod::fog_calc() = mask_calc;
+                                                zrndr::device_fog() = mask_device;
+                                                zmod::fog() = mask_fog;
+                                                field(8, flags);
+                                                zvid::set_render3d(renderer.get());
+                                            }
+                                            positions = keep_positions;
+                                            model.invalidate_render_geometry();
+                                        }
+                                        zvid::transparent_queue().count = zvid::TransparentQueue::kMaxPolys;
+                                        refused([] { std::fill_n(&zmod::draw_buffers().cam[0][0], 9, -12345.f); },
+                                                Reason::transparent_queue_capacity);
+                                        zvid::transparent_queue().count = 0;
+                                        cc_mw3_re::testing::set_native_alpha_storage_limit_for_test(*renderer, 1);
+                                        refused([] { std::fill_n(&zmod::draw_buffers().cam[0][0], 9, -12345.f); },
+                                                Reason::transparent_clip_capacity);
+                                        cc_mw3_re::testing::set_native_alpha_storage_limit_for_test(*renderer, 0);
                                         refused([&] { std::fesetround(FE_UPWARD); },
                                                 Reason::transparent_native_state);
                                         refused([&] { zrndr::device_fog().send = [] {}; },
@@ -2140,6 +2326,93 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                                     [](void *, zmod::Model *, zcls::Node *) {};
                                             },
                                             Reason::transparent_native_cache);
+                                        {
+                                            const std::size_t packet_limit = 4 *
+                                                (abi::header_words + 64 + 7 * 3 + 6 * 3 + abi::polygon_words + 8 * 3 +
+                                                 2 * abi::capacity * 8 + (abi::capacity - 2) * 3);
+                                            cc_mw3_re::testing::set_native_alpha_storage_limit_for_test(*renderer, packet_limit);
+                                            const auto before_batch = renderer->geometry_statistics();
+                                            renderer->begin_scene();
+                                            renderer->clear(true, 0, 0, 255);
+                                            {
+                                                zvid::ProducerWorldScope world;
+                                                world.begin_emission();
+                                                zmod::draw_model(&node, 0);
+                                                zmod::draw_model(&node, 0);
+                                                require(zvid::transparent_queue().count == 2,
+                                                        "Aggregate alpha limit refused a model that fits alone");
+                                                zvid::flush_transparent();
+                                            }
+                                            renderer->end_scene();
+                                            renderer->drain();
+                                            const auto after_batch = renderer->geometry_statistics();
+                                            require(after_batch.alpha_batches == before_batch.alpha_batches + 2 &&
+                                                        after_batch.alpha_fence_waits == before_batch.alpha_fence_waits &&
+                                                        after_batch.alpha_host_readbacks == before_batch.alpha_host_readbacks,
+                                                    "Aggregate alpha capacity did not split ordered scenes without alpha waits/readbacks");
+                                            cc_mw3_re::testing::set_native_alpha_storage_limit_for_test(*renderer, 0);
+                                        }
+                                        {
+                                            auto *keep_indices = polygon.normal_indices;
+                                            refused([&] {
+                                                field(8, 1u);
+                                                polygon.flags = 3 | 512;
+                                                polygon.normal_indices = unused_normal_indices.data();
+                                                state.vertex_shading = 0;
+                                                state.static_lights = 1;
+                                                node.put<uint32_t>(0xc0, 0);
+                                                light.put<uint32_t>(0xb0, 8 | 256 | 512);
+                                            }, Reason::transparent_native_cache);
+                                            polygon.normal_indices = keep_indices;
+                                        }
+                                        enum class AlphaFailure { compute_pipeline, scene_pipeline, queue };
+                                        for (const auto failure : {AlphaFailure::compute_pipeline, AlphaFailure::scene_pipeline, AlphaFailure::queue})
+                                        for (const auto mode : {"partial", "gpu"}) {
+                                            sdlfe::CoreCriticalAssets failed_options;
+                                            failed_options.geometry = mode;
+                                            struct PipelineFailureReset {
+                                                ~PipelineFailureReset() {
+                                                    mw34::vkscene::native_alpha_pipeline_failure_for_test.store(VK_SUCCESS);
+                                                    mw34::vkscene::native_alpha_scene_pipeline_failure_for_test.store(VK_SUCCESS);
+                                                    mw34::vkscene::graphics_queue_without_compute_for_test.store(false);
+                                                }
+                                            } reset_failure;
+                                            if (failure == AlphaFailure::compute_pipeline)
+                                                mw34::vkscene::native_alpha_pipeline_failure_for_test.store(VK_ERROR_INITIALIZATION_FAILED);
+                                            else if (failure == AlphaFailure::scene_pipeline)
+                                                mw34::vkscene::native_alpha_scene_pipeline_failure_for_test.store(VK_ERROR_INITIALIZATION_FAILED);
+                                            else
+                                                mw34::vkscene::graphics_queue_without_compute_for_test.store(true);
+                                            auto failed = make_check_renderer(window, backend, {}, failed_options);
+                                            require(failed->supports_native_alpha() == (failure == AlphaFailure::scene_pipeline),
+                                                    "Native alpha support did not follow the startup failure");
+                                            cc_mw3_re::testing::warm_scene_pipelines_for_test(*failed);
+                                            require(!failed->supports_native_alpha() && !failed->supports_sorted_model_geometry(),
+                                                    "A missing queue or pipeline advertised native alpha support");
+                                            zvid::set_render3d(failed.get());
+                                            const auto before_state = zmod::draw_state();
+                                            const auto before_buffers = zmod::draw_buffers();
+                                            platform::CpuDrawDiagnostic diagnostic;
+                                            bool threw = false, submitted = false;
+                                            zmth::Mat34 local;
+                                            zmth::push(&local);
+                                            zmth::load_model_view();
+                                            try {
+                                                zvid::ProducerWorldScope world;
+                                                world.begin_emission();
+                                                submitted = zmod::submit_geometry(node, &diagnostic, 0x3f);
+                                            } catch (const std::runtime_error &error) {
+                                                threw = std::string_view(error.what()).starts_with("Strict GPU geometry:");
+                                            }
+                                            zmth::pop();
+                                            require(!submitted && threw == (std::string_view(mode) == "gpu") &&
+                                                        diagnostic.reason == Reason::texture_alpha_type &&
+                                                        failed->geometry_statistics().unsupported_models == 1 &&
+                                                        !std::memcmp(&zmod::draw_state(), &before_state, sizeof(before_state)) &&
+                                                        !std::memcmp(&zmod::draw_buffers(), &before_buffers, sizeof(before_buffers)),
+                                                    "Pipeline build failure lost counted CPU/strict admission or changed native state");
+                                        }
+                                        zvid::set_render3d(renderer.get());
                                         sdlfe::CoreCriticalAssets strict_options;
                                         strict_options.geometry = "gpu";
                                         auto strict = make_check_renderer(window, backend, {},
@@ -2149,6 +2422,41 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                         texture.handle =
                                             strict->create_texture(1, 1, texel.data(), 0);
                                         zvid::set_render3d(strict.get());
+                                        for (bool full_queue : {false, true}) {
+                                            const auto keep = zmod::draw_buffers();
+                                            std::fill_n(&zmod::draw_buffers().cam[0][0], 9, -12345.f);
+                                            const auto before_buffers = zmod::draw_buffers();
+                                            const auto before_state = zmod::draw_state();
+                                            const auto before_light = zmod::lighting();
+                                            const auto before_list = zmod::light_list();
+                                            const auto before_calc = zmod::fog_calc();
+                                            const auto before_device = zrndr::device_fog();
+                                            zvid::transparent_queue().count = full_queue ? zvid::TransparentQueue::kMaxPolys : 0;
+                                            cc_mw3_re::testing::set_native_alpha_storage_limit_for_test(*strict, full_queue ? 0 : 1);
+                                            bool threw = false;
+                                            zmth::Mat34 local;
+                                            zmth::push(&local);
+                                            zmth::load_model_view();
+                                            try {
+                                                zvid::ProducerWorldScope world;
+                                                world.begin_emission();
+                                                (void)zmod::submit_geometry(node, nullptr, 0x3f);
+                                            } catch (const std::runtime_error &error) {
+                                                threw = std::string_view(error.what()).starts_with("Strict GPU geometry:");
+                                            }
+                                            zmth::pop();
+                                            require(threw &&
+                                                        !std::memcmp(&zmod::draw_buffers(), &before_buffers, sizeof(before_buffers)) &&
+                                                        !std::memcmp(&zmod::draw_state(), &before_state, sizeof(before_state)) &&
+                                                        !std::memcmp(&zmod::lighting(), &before_light, sizeof(before_light)) &&
+                                                        !std::memcmp(&zmod::light_list(), &before_list, sizeof(before_list)) &&
+                                                        !std::memcmp(&zmod::fog_calc(), &before_calc, sizeof(before_calc)) &&
+                                                        !std::memcmp(&zrndr::device_fog(), &before_device, sizeof(before_device)),
+                                                    "Strict backend capacity refusal changed native state before restoration");
+                                            zmod::draw_buffers() = keep;
+                                            zvid::transparent_queue().count = 0;
+                                            cc_mw3_re::testing::set_native_alpha_storage_limit_for_test(*strict, 0);
+                                        }
                                         strict->begin_scene();
                                         strict->clear(true, 0, 0, 255);
                                         {
@@ -2171,8 +2479,8 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                             "Strict GPU raw alpha pixel mismatch");
                                         zvid::set_render3d(renderer.get());
                                         texture.handle = old_handle;
-                                        std::puts("Native alpha: partial/strict source admission "
-                                                  "and nine atomic variant refusals passed");
+                                        std::puts("Native alpha: partial/strict source admission; "
+                                                  "pre-restore state, capacity and pipeline failure witnesses passed");
                                         const auto keep_positions = positions;
                                         const auto keep_polygon_flags = polygon.flags;
                                         const auto keep_light_flags = light.get<uint32_t>(0xb0);
@@ -2234,7 +2542,7 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                                   "cache/stamp and pre-cull work");
                                     }
                                 }
-                                if (!scenarios && !constant_cache_check && !patterned_check) {
+                                if (!scenarios && !constant_cache_check && !patterned_check && !review_only) {
                                     check_native_alpha_atmosphere(words);
                                     check_native_alpha_temporal(words);
                                     check_native_alpha_temporal(words, true);
@@ -2267,6 +2575,9 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                 }
                                 ++scenarios;
                             }
+    require(cc_mw3_re::testing::native_alpha_state_for_test(*renderer).scene_pipelines ==
+                warmed.scene_pipelines,
+            "A blended model built a scene pipeline after mission loading");
     zvid::set_render3d(saved_renderer);
     if (constant_cache_check)
         std::printf(

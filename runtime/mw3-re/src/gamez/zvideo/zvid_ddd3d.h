@@ -101,6 +101,10 @@ bool submit_prepared_cockpit_for_current_view(platform::Render3D* receiver,
                                               const platform::ModelDrawContext& context,
                                               const cc::geometry::Fog& fog,
                                               const platform::CockpitLiveState& live);
+cc::geometry::CpuReason preflight_model_geometry_for_current_view(
+    platform::Render3D* receiver, std::shared_ptr<const cc::geometry::Resource> source,
+    const platform::ModelDrawContext& context,
+    const std::vector<cc::geometry::Material>& materials);
 cc::geometry::Submission submit_model_geometry_for_current_view(
     platform::Render3D* receiver,
     std::shared_ptr<const cc::geometry::Resource> source,
@@ -175,6 +179,7 @@ struct TransparentQueue {
 TransparentQueue& transparent_queue();
 // Atomic host-only batch; shares native slot and vertex budgets and flushes.
 bool can_queue_model_geometry(const std::vector<platform::QueuedModelGeometry> &packets) noexcept;
+bool can_queue_model_pieces(const std::vector<cc::geometry::TransparentPiece> &pieces) noexcept;
 bool queue_model_geometry(const std::vector<platform::QueuedModelGeometry> &packets);
 
 // Node flag 0x800000 polygons, drawn last with no depth test (0x0057e4c0).

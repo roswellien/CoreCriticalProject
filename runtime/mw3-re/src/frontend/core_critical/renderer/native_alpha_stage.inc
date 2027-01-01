@@ -2,11 +2,66 @@
 // queues owned inputs and records compute in its existing scene submission.
 bool native_alpha_available() const noexcept {
     const auto &p = screen_2d_float_controls_;
-    return screen_2d_rounding_supported(p) && enabled_device_features_.shaderInt64 &&
+    return queue_supports_compute_ && screen_2d_rounding_supported(p) &&
+           enabled_device_features_.shaderInt64 &&
            enabled_device_features_.shaderFloat64 && p.shaderRoundingModeRTEFloat32 &&
            p.shaderRoundingModeRTEFloat64 && p.shaderDenormPreserveFloat32 &&
            p.shaderDenormPreserveFloat64 && p.shaderSignedZeroInfNanPreserveFloat32 &&
            p.shaderSignedZeroInfNanPreserveFloat64;
+}
+std::optional<bool> native_hypot_contract_override_for_test_;
+unsigned native_hypot_contract_checks_for_test_{};
+void require_native_hypot_diagnostic_contract(const std::vector<std::uint32_t> &words) {
+    if (!cc::geometry::alpha::diagnostic_uses_native_hypot(words))
+        return;
+    ++native_hypot_contract_checks_for_test_;
+    const auto qualified_runtime = [] {
+#if defined(_WIN32) && defined(_M_X64)
+        const auto module = GetModuleHandleW(L"ucrtbase.dll");
+        wchar_t path[32768]{};
+        const auto length = module ? GetModuleFileNameW(module, path, 32768) : 0;
+        if (!length || length >= 32768 || !GetProcAddress(module, "_hypotf"))
+            return false;
+        try {
+            return ::platform::integrity::sha256_file(std::filesystem::path(path)) ==
+                   "451c810612d344d6727d165bf859ac11b5519cd0b771d6adbad38abea30d06a2";
+        } catch (const std::exception &) {
+            return false;
+        }
+#else
+        return false;
+#endif
+    };
+    bool qualified;
+    if (native_hypot_contract_override_for_test_)
+        qualified = *native_hypot_contract_override_for_test_;
+    else {
+        static const bool runtime_qualified = qualified_runtime();
+        qualified = runtime_qualified;
+    }
+    if (!qualified)
+        throw std::runtime_error("Native alpha diagnostic requires the qualified UCRT hypotf");
+}
+void set_native_hypot_contract_for_test(std::optional<bool> qualified) {
+    native_hypot_contract_override_for_test_ = qualified;
+}
+unsigned native_hypot_contract_checks_for_test() const {
+    return native_hypot_contract_checks_for_test_;
+}
+void ensure_native_alpha_draw_modules() {
+    const auto create = [&](const std::uint32_t *code, std::size_t bytes) {
+        VkShaderModuleCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        info.codeSize = bytes;
+        info.pCode = code;
+        VkShaderModule shader{};
+        check(f.vkCreateShaderModule(device, &info, nullptr, &shader), "native alpha draw module");
+        return shader;
+    };
+    if (!nativeAlphaVert)
+        nativeAlphaVert = create(native_alpha_vert_spv, sizeof(native_alpha_vert_spv));
+    if (lighting_settings.enabled && !sunNativeAlphaVert)
+        sunNativeAlphaVert = create(sun_native_alpha_vert_spv, sizeof(sun_native_alpha_vert_spv));
 }
 std::atomic<bool> native_alpha_ready_{};
 bool native_alpha_ready() const noexcept { return native_alpha_ready_.load(); }
@@ -59,6 +114,7 @@ std::size_t pending_native_alpha_retirements_for_test() const {
 std::shared_ptr<NativeAlphaOutput> compute_native_alpha_output(std::vector<std::uint32_t> &words,
                                                                bool retained = true) {
     cc::geometry::alpha::validate_words(words);
+    require_native_hypot_diagnostic_contract(words);
     cc::geometry::alpha::materialize_diagnostic_words(words);
     const bool arithmetic = words[0] == 5985 || words[0] == 5986;
     if (retained && arithmetic)
@@ -337,6 +393,16 @@ unsigned native_alpha_scene_draws_{};
 VkDeviceSize native_alpha_batch_bytes_{}, native_alpha_max_arena_bytes_{};
 VkDeviceSize native_alpha_packet_bytes_{}, native_alpha_table_offset_{}, native_alpha_table_bytes_{};
 VkDeviceSize native_alpha_storage_alignment_{1};
+VkDeviceSize native_alpha_storage_limit_override_for_test_{};
+void set_native_alpha_storage_limit_for_test(VkDeviceSize bytes) {
+    native_alpha_storage_limit_override_for_test_ = bytes;
+}
+bool native_alpha_batch_fits(std::uint64_t packet_bytes, std::uint64_t table_bytes) const {
+    const auto limit = native_alpha_storage_limit_override_for_test_
+                           ? native_alpha_storage_limit_override_for_test_
+                           : native_alpha_max_arena_bytes_;
+    return packet_bytes <= limit && table_bytes <= limit;
+}
 std::uint64_t native_alpha_arena_allocations_{}, native_alpha_arena_reuses_{},
     native_alpha_arena_detaches_{}, native_alpha_batch_copies_{},
     native_alpha_upload_barriers_{}, native_alpha_dispatches_{}, native_alpha_arena_reclaims_{};
@@ -353,8 +419,13 @@ std::array<std::uint64_t, 7> native_alpha_arena_counters_for_test() const {
             native_alpha_arena_detaches_, native_alpha_batch_copies_,
             native_alpha_upload_barriers_, native_alpha_dispatches_, native_alpha_arena_reclaims_};
 }
-void ensure_native_alpha_batch_pipeline() {
-    if (native_alpha_batch_pipelines_[0])
+std::array<unsigned, 4> native_alpha_pipeline_creations_{};
+std::array<unsigned, 4> native_alpha_pipeline_creations_for_test() const {
+    return native_alpha_pipeline_creations_;
+}
+void ensure_native_alpha_batch_pipeline(bool diagnostic = false) {
+    if (native_alpha_batch_pipelines_[2] && native_alpha_batch_pipelines_[3] &&
+        (!diagnostic || (native_alpha_batch_pipelines_[0] && native_alpha_batch_pipelines_[1])))
         return;
     if (!native_alpha_available())
         throw std::runtime_error("Native alpha float controls unavailable for queued scene");
@@ -365,32 +436,38 @@ void ensure_native_alpha_batch_pipeline() {
     native_alpha_max_groups_ = properties.limits.maxComputeWorkGroupCount[0];
     if (native_alpha_retirements_->closed)
         native_alpha_retirements_ = std::make_shared<NativeAlphaRetirementQueue>();
+    const bool new_layout = !native_alpha_batch_layout_;
+    std::array<bool, 4> created{};
     VkShaderModule module{};
     try {
-        const std::array<VkDescriptorSetLayoutBinding, 2> bindings{{
-            {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        }};
-        VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        sl.bindingCount = unsigned(bindings.size());
-        sl.pBindings = bindings.data();
-        check(f.vkCreateDescriptorSetLayout(device, &sl, nullptr, &native_alpha_batch_set_layout_),
-              "native alpha batch set layout");
-        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pl.setLayoutCount = 1;
-        pl.pSetLayouts = &native_alpha_batch_set_layout_;
-        const VkPushConstantRange packet{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
-        pl.pushConstantRangeCount = 1;
-        pl.pPushConstantRanges = &packet;
-        check(f.vkCreatePipelineLayout(device, &pl, nullptr, &native_alpha_batch_layout_),
-              "native alpha batch layout");
+        if (new_layout) {
+            const std::array<VkDescriptorSetLayoutBinding, 2> bindings{{
+                {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            }};
+            VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            sl.bindingCount = unsigned(bindings.size());
+            sl.pBindings = bindings.data();
+            check(f.vkCreateDescriptorSetLayout(device, &sl, nullptr, &native_alpha_batch_set_layout_),
+                  "native alpha batch set layout");
+            VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            pl.setLayoutCount = 1;
+            pl.pSetLayouts = &native_alpha_batch_set_layout_;
+            const VkPushConstantRange packet{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+            pl.pushConstantRangeCount = 1;
+            pl.pPushConstantRanges = &packet;
+            check(f.vkCreatePipelineLayout(device, &pl, nullptr, &native_alpha_batch_layout_),
+                  "native alpha batch layout");
+        }
         const std::array<std::pair<const std::uint32_t *, std::size_t>, 4> shaders{{
             {native_alpha_init_comp_spv, sizeof(native_alpha_init_comp_spv)},
             {native_alpha_elements_comp_spv, sizeof(native_alpha_elements_comp_spv)},
             {native_alpha_small_comp_spv, sizeof(native_alpha_small_comp_spv)},
             {native_alpha_large_comp_spv, sizeof(native_alpha_large_comp_spv)},
         }};
-        for (unsigned i = 0; i < shaders.size(); ++i) {
+        for (unsigned i = diagnostic ? 0 : 2; i < shaders.size(); ++i) {
+            if (native_alpha_batch_pipelines_[i])
+                continue;
             VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             sm.codeSize = shaders[i].second;
             sm.pCode = shaders[i].first;
@@ -401,25 +478,33 @@ void ensure_native_alpha_batch_pipeline() {
             cp.stage.module = module;
             cp.stage.pName = "main";
             cp.layout = native_alpha_batch_layout_;
-            const auto result = f.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp, nullptr,
-                                                          &native_alpha_batch_pipelines_[i]);
+            const auto injected = native_alpha_pipeline_failure_for_test.load();
+            const auto result = injected != VK_SUCCESS ? injected :
+                f.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp, nullptr,
+                                          &native_alpha_batch_pipelines_[i]);
             f.vkDestroyShaderModule(device, module, nullptr);
             module = {};
+            created[i] = native_alpha_batch_pipelines_[i] != VK_NULL_HANDLE;
             check(result, "native alpha batch pipeline");
+            ++native_alpha_pipeline_creations_[i];
         }
     } catch (...) {
         if (module)
             f.vkDestroyShaderModule(device, module, nullptr);
-        for (auto pipeline : native_alpha_batch_pipelines_)
-            if (pipeline)
-                f.vkDestroyPipeline(device, pipeline, nullptr);
-        if (native_alpha_batch_layout_)
-            f.vkDestroyPipelineLayout(device, native_alpha_batch_layout_, nullptr);
-        if (native_alpha_batch_set_layout_)
-            f.vkDestroyDescriptorSetLayout(device, native_alpha_batch_set_layout_, nullptr);
-        native_alpha_batch_pipelines_ = {};
-        native_alpha_batch_layout_ = {};
-        native_alpha_batch_set_layout_ = {};
+        // A diagnostic failure cannot destroy production pipelines still used by a scene slot.
+        for (unsigned i = 0; i < created.size(); ++i)
+            if (created[i]) {
+                f.vkDestroyPipeline(device, native_alpha_batch_pipelines_[i], nullptr);
+                native_alpha_batch_pipelines_[i] = {};
+            }
+        if (new_layout) {
+            if (native_alpha_batch_layout_)
+                f.vkDestroyPipelineLayout(device, native_alpha_batch_layout_, nullptr);
+            if (native_alpha_batch_set_layout_)
+                f.vkDestroyDescriptorSetLayout(device, native_alpha_batch_set_layout_, nullptr);
+            native_alpha_batch_layout_ = {};
+            native_alpha_batch_set_layout_ = {};
+        }
         throw;
     }
 }
@@ -632,6 +717,8 @@ void prepare_native_alpha_batch(const Scene &scene) {
         output->prepare_owner = this;
         output->prepare_epoch = native_alpha_prepare_epoch_;
     }
+    if (native_alpha_scene_draws_)
+        ensure_native_alpha_draw_modules();
     // First appearance fixes arena offsets independently of host allocation
     // addresses. Neither packet deduplication nor dispatch changes draw order.
     if (native_alpha_pending_.empty())
@@ -643,6 +730,7 @@ void prepare_native_alpha_batch(const Scene &scene) {
     cc::geometry::alpha::profile::Scope table_timer(cc::geometry::alpha::profile::table_build);
     native_alpha_work_.clear();
     for (auto *output : native_alpha_pending_) {
+        require_native_hypot_diagnostic_contract(output->input);
         const VkDeviceSize bytes =
             cc::geometry::alpha::packet_words(output->input) * sizeof(std::uint32_t);
         if (bytes > native_alpha_max_arena_bytes_ - native_alpha_batch_bytes_)
@@ -656,6 +744,8 @@ void prepare_native_alpha_batch(const Scene &scene) {
         native_alpha_work_.append(output->input, std::uint32_t(native_alpha_batch_bytes_ / 4));
         native_alpha_batch_bytes_ += bytes;
     }
+    if (!native_alpha_work_.passes[0].empty() || !native_alpha_work_.passes[1].empty())
+        ensure_native_alpha_batch_pipeline(true);
     native_alpha_packet_bytes_ = native_alpha_batch_bytes_;
     native_alpha_table_bytes_ = native_alpha_work_.layout(0) * 4;
     if (native_alpha_table_bytes_ > native_alpha_max_arena_bytes_)
@@ -781,10 +871,7 @@ void record_native_alpha_batch(const Scene &) {
                                    0, nullptr, 0, nullptr);
         }
     }
-    for (auto *output : native_alpha_pending_) {
-        output->recorded = true;
-        ++native_alpha_models_;
-    }
+    native_alpha_models_ += native_alpha_pending_.size();
     VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     ready.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;

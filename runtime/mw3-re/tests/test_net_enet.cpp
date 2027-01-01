@@ -1598,6 +1598,8 @@ std::vector<uint8_t> round_frame(uint8_t kind, uint8_t version, uint64_t generat
 std::vector<uint8_t> load_frame(uint64_t generation, uint32_t first_pilot, uint32_t second_pilot) {
   WireBuilder fields;
   fields.u32(kRoundMapKey);
+  fields.u8(3);  // the first two places have a pilot
+  fields.u8(0);
   fields.u32(first_pilot);
   fields.u32(second_pilot);
   for (uint8_t i = 1; i <= 16; ++i) fields.u8(i);  // the return key
@@ -1605,11 +1607,11 @@ std::vector<uint8_t> load_frame(uint64_t generation, uint32_t first_pilot, uint3
   return round_frame(20, 1, generation, fields.bytes);
 }
 
-// The state, the reason of an end, and the scores of both places.
+// The state, the reason of an end, and the scores of nobody.
 std::vector<uint8_t> state_frame(uint8_t version, uint64_t generation, uint8_t state,
                                  uint8_t reason) {
   std::vector<uint8_t> fields = {state, reason};
-  fields.resize(fields.size() + znet::kDedicatedFinalScoresBytes);
+  fields.push_back(0);
   return round_frame(22, version, generation, fields);
 }
 
@@ -1877,7 +1879,10 @@ TEST(net_enet_dedicated_rounds_carry_choices_rules_and_mechs) {
   EXPECT(pump({&server, &a}, [&] { return server.t->mech_choice(id_a) == a_loadout(17); }));
 
   // The round's mechs come once to each pilot, and only for the place's present pilot.
-  EXPECT(server.t->send_round_load({7, kRoundMapKey, {id_a, id_raw}}));
+  constexpr uint8_t kLastPlace = znet::kDedicatedPlaces - 1;
+  znet::DedicatedPilotIds pilots = {id_a};
+  pilots[kLastPlace] = id_raw;
+  EXPECT(server.t->send_round_load({7, kRoundMapKey, pilots}));
   EXPECT(!a.t->place_mech(0));
   raw.received.clear();
   const auto mechs_heard_by_raw = [&] {
@@ -1886,18 +1891,18 @@ TEST(net_enet_dedicated_rounds_carry_choices_rules_and_mechs) {
   };
   for (int i = 0; i < 3; ++i) {
     server.t->send_place_mech(7, 0, {id_a, true, a_loadout(17)});
-    server.t->send_place_mech(7, 1, {id_raw + 5, true, a_loadout(4)});
+    server.t->send_place_mech(7, kLastPlace, {id_raw + 5, true, a_loadout(4)});
     server.t->send_place_mech(7, 2, {id_raw, true, a_loadout(4)});
-    server.t->send_place_mech(8, 1, {id_raw, true, a_loadout(4)});
+    server.t->send_place_mech(8, kLastPlace, {id_raw, true, a_loadout(4)});
   }
   EXPECT(pump({&server, &a}, [&] { return a.t->place_mech(0).has_value(); }));
   pump_raw(&server, &raw, [&] { return false; });
-  EXPECT(mechs_heard_by_raw() == 1 && !a.t->place_mech(1) && !a.t->place_mech(2));
+  EXPECT(mechs_heard_by_raw() == 1 && !a.t->place_mech(kLastPlace) && !a.t->place_mech(2));
   EXPECT(a.t->place_mech(0)->pilot_id == id_a && a.t->place_mech(0)->is_own_choice);
   EXPECT(a.t->place_mech(0)->loadout == a_loadout(17));
-  server.t->send_place_mech(7, 1, {id_raw, false, a_loadout(4)});
-  EXPECT(pump({&server, &a}, [&] { return a.t->place_mech(1).has_value(); }));
-  EXPECT(!a.t->place_mech(1)->is_own_choice);
+  server.t->send_place_mech(7, kLastPlace, {id_raw, false, a_loadout(4)});
+  EXPECT(pump({&server, &a}, [&] { return a.t->place_mech(kLastPlace).has_value(); }));
+  EXPECT(!a.t->place_mech(kLastPlace)->is_own_choice);
 
   // The next round has its own.
   EXPECT(a.t->send_load_result(7, LoadOutcome::kLoaded));
@@ -1907,7 +1912,7 @@ TEST(net_enet_dedicated_rounds_carry_choices_rules_and_mechs) {
   EXPECT(pump({&server, &a}, [&] { return !server.t->load_result_owed(); }));
   EXPECT(server.t->send_round_load({8, kRoundMapKey, {id_a, id_raw}}));
   EXPECT(pump({&server, &a}, [&] { return a.t->round_status().load.generation == 8; }));
-  EXPECT(!a.t->place_mech(0) && !a.t->place_mech(1));
+  EXPECT(!a.t->place_mech(0) && !a.t->place_mech(kLastPlace));
   EXPECT(server.t->mech_choice(id_a) == a_loadout(17));  // it holds for every round
 }
 
@@ -1928,7 +1933,7 @@ TEST(net_enet_dedicated_new_pilots_choice_outlives_the_connection) {
   znet::DedicatedPlaceChange change;
   EXPECT(pump({&server, &b}, [&] {
     return server.t->receive_place_change(&change) &&
-           change.event == znet::DedicatedPlaceEvent::kPlaceOpen;
+           change.event == znet::DedicatedPlaceEvent::kPilotLeft;
   }));
   EXPECT(!change.mech_choice);
 
@@ -1947,8 +1952,8 @@ TEST(net_enet_dedicated_new_pilots_choice_outlives_the_connection) {
   }
   EXPECT(pump({&server, &b}, [&] { return !server.t->mech_choice(id_c); }));
   EXPECT(server.t->receive_place_change(&change));
-  EXPECT(change.event == znet::DedicatedPlaceEvent::kPlaceTaken && change.pilot_id == id_c);
-  EXPECT(change.previous_pilot_id == id_a && change.mech_choice == own_mech);
+  EXPECT(change.event == znet::DedicatedPlaceEvent::kPilotJoined && change.pilot_id == id_c);
+  EXPECT(change.place == 0 && change.mech_choice == own_mech);
 }
 
 TEST(net_enet_dedicated_rounds_host_ignores_bad_results) {
@@ -2206,7 +2211,8 @@ TEST(net_enet_dedicated_lobby_client_ignores_bad_messages) {
   server.settle(&client);
 
   // The next map is 0x100. One player: number 1, ready.
-  const std::vector<uint8_t> good = {29, 1, 2, 1, 0x88, 0x13, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 1};
+  const std::vector<uint8_t> good = {29, 1,    2, 1, 0, 0x88, 0x13, 0, 0, 0,
+                                     1,  0, 0, 1, 1, 0,    0,    0, 1};
   const auto with = [&](size_t at, uint8_t value) {
     std::vector<uint8_t> frame = good;
     frame[at] = value;
@@ -2215,17 +2221,18 @@ TEST(net_enet_dedicated_lobby_client_ignores_bad_messages) {
   std::vector<uint8_t> too_long = good;
   too_long.push_back(0);
   std::vector<uint8_t> too_many = good;
-  too_many[12] = 65;
+  too_many[13] = 65;
   for (int i = 1; i < 65; ++i) too_many.insert(too_many.end(), good.end() - 5, good.end());
   const std::vector<std::vector<uint8_t>> bad_states = {
       {29}, {29, 1}, {good.begin(), good.end() - 1}, too_long,
       with(1, 2),    // version
       with(3, 2),    // timer running
-      with(12, 2),   // more players than there are
-      with(12, 0),   // fewer
+      with(4, 2),    // round running
+      with(13, 2),   // more players than there are
+      with(13, 0),   // fewer
       too_many,      // each of them complete
-      with(13, 0),   // pilot 0
-      with(17, 3),   // no known activity
+      with(14, 0),   // pilot 0
+      with(18, 3),   // no known activity
   };
   for (const std::vector<uint8_t>& frame : bad_states) {
     server.link.send_reliable(frame);
@@ -2513,8 +2520,7 @@ TEST(net_enet_dedicated_rounds_take_lost_pilots_back_and_let_new_ones_in) {
   EXPECT(a.t->send_load_result(5, LoadOutcome::kLoaded));
 
   using PlaceEvent = znet::DedicatedPlaceEvent;
-  const auto next_change_is = [&](Machine* pilot, PlaceEvent event, uint32_t pilot_id,
-                                  uint32_t previous_id = 0) {
+  const auto next_change_is = [&](Machine* pilot, PlaceEvent event, uint32_t pilot_id) {
     znet::DedicatedPlaceChange change;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(kTestSilenceMs * 3);
@@ -2523,7 +2529,7 @@ TEST(net_enet_dedicated_rounds_take_lost_pilots_back_and_let_new_ones_in) {
       run(pilot, [&] { return has_change = server.t->receive_place_change(&change); });
     }
     return has_change && change.event == event && change.generation == 5 &&
-           change.pilot_id == pilot_id && change.previous_pilot_id == previous_id;
+           change.pilot_id == pilot_id && change.place == 1;
   };
   const auto beta_returns = [&] {
     auto returned = std::make_unique<Machine>(round_client_options(&server));
@@ -2572,18 +2578,18 @@ TEST(net_enet_dedicated_rounds_take_lost_pilots_back_and_let_new_ones_in) {
   // It quits, and a stranger takes the place, but not the identity.
   third_b->t->close();
   EXPECT(next_change_is(nullptr, PlaceEvent::kPilotAway, id_b));
-  EXPECT(next_change_is(nullptr, PlaceEvent::kPlaceOpen, id_b));
+  EXPECT(next_change_is(nullptr, PlaceEvent::kPilotLeft, id_b));
   EXPECT(stranger.t->join(address));
   const uint32_t id_c = stranger.t->create_player("Gamma", "Gamma");
   EXPECT(id_c != 0 && id_c != id_a && id_c != id_b);
-  EXPECT(next_change_is(&stranger, PlaceEvent::kPlaceTaken, id_c, id_b));
+  EXPECT(next_change_is(&stranger, PlaceEvent::kPilotJoined, id_c));
   EXPECT(run(&stranger, [&] { return is_loading(&stranger); }));
   const znet::DedicatedRoundLoad load = stranger.t->round_status().load;
   EXPECT(load.pilot_ids[0] == id_a && load.pilot_ids[1] == id_c && load.return_key != beta_key);
 
-  // It is lost and stays away, so the server opens the place by itself.
+  // It is lost and stays away, so the server frees the place by itself.
   EXPECT(next_change_is(nullptr, PlaceEvent::kPilotAway, id_c));
-  EXPECT(next_change_is(nullptr, PlaceEvent::kPlaceOpen, id_c));
+  EXPECT(next_change_is(nullptr, PlaceEvent::kPilotLeft, id_c));
   EXPECT(a.t->round_status().phase == RoundPhase::kActive);
 }
 
@@ -2787,7 +2793,7 @@ TEST(net_enet_dedicated_client_is_a_newcomer_after_its_round) {
     znet::DedicatedPlaceChange change;
     EXPECT(pump({&round.server, &second}, [&] {
       return round.server.t->receive_place_change(&change) &&
-             change.event == znet::DedicatedPlaceEvent::kPlaceOpen;
+             change.event == znet::DedicatedPlaceEvent::kPilotLeft;
     }));
     EXPECT(round.client->t->start_return(round.ticket));
     EXPECT(round.run(milliseconds(5000), true) == ReturnState::kNewcomer);
@@ -3025,6 +3031,19 @@ TEST(net_enet_dedicated_controls_and_states_cross_the_network) {
     EXPECT(state.cockpits[0].heat == (is_pilot_1 ? 1.5f : 0.0f));  // never the other's
     EXPECT(state.cockpits[1].heat == (is_pilot_1 ? 0.0f : 0.5f));
     EXPECT(!pilot->t->receive_world_state(&state));
+  }
+  // With a mech in every place it takes more than one datagram.
+  znet::DedicatedWorldState full = world_state(12);
+  for (size_t place = 2; place < full.mechs.size(); ++place) {
+    full.mechs[place] = full.mechs[1];
+    full.mechs[place].pilot_id = 1000 + static_cast<uint32_t>(place);
+  }
+  round.server.t->send_world_state(ActiveRound::kGeneration, full);
+  round.settle();
+  for (Machine* pilot : {round.a.get(), round.b.get()}) {
+    znet::DedicatedWorldState received_state;
+    EXPECT(pilot->t->receive_world_state(&received_state) && received_state.step == 12);
+    EXPECT(received_state.mechs[15].pilot_id == 1015);
   }
   // One that was overtaken on its way
   round.server.t->send_world_state(ActiveRound::kGeneration, world_state(9));

@@ -43,7 +43,7 @@ class RoundRules {
   // How often the place's mech has come back, modulo 256.
   uint8_t respawns(size_t place) const { return places_[place].respawns; }
 
-  // A new pilot has the place. The other one's score stays.
+  // The place's pilot has left, or a new one has it. The others' scores stay.
   void forget_score(size_t place);
 
   const znet::DedicatedScoreboard& board() const { return board_; }

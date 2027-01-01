@@ -1,0 +1,16 @@
+# The dedicated server as a service of an ordinary account; see README.md beside this file.
+# Expects the package in ~/mw3server, with the settings in ~/mw3server/server.toml.
+[Unit]
+Description=MechWarrior 3 dedicated server
+
+[Service]
+ExecStart=%h/mw3server/mw3server --config %h/mw3server/server.toml
+# Without a pipe here, the server takes no commands and runs until it is stopped.
+StandardInput=null
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+MemoryMax=1G
+
+[Install]
+WantedBy=default.target

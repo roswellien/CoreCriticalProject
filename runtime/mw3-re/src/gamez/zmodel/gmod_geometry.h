@@ -26,8 +26,8 @@ struct RegisteredRigidSource {
 };
 
 bool rigid_source_supported(const Model &model, const RigidGeometryEligibility &eligibility);
-std::size_t preflight_rigid_source_bytes(const Model &model);
-RegisteredRigidSource register_rigid_source(const Model &model);
+std::size_t preflight_rigid_source_bytes(const Model &model, bool include_normal_indices = true);
+RegisteredRigidSource register_rigid_source(const Model &model, bool include_normal_indices = true);
 std::vector<cc::geometry::Material> copy_rigid_materials(const Model &model,
                                                          const cc::geometry::Resource &resource,
                                                          bool raw_alpha = false);

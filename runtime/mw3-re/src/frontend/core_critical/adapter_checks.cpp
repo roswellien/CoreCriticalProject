@@ -8378,6 +8378,7 @@ int main(int argc, char **argv) {
   bool fsr_upscale_check = false;
   std::filesystem::path fsr_sdk_folder, fsr_pin_file;
   bool native_alpha_omission_check = false;
+  bool native_alpha_review_check = false, alpha_accounting_check = false, alpha_versions_check = false;
   bool native_alpha_arithmetic_check = false, native_alpha_check = false, geometry_check = false, sorted_alpha_check = false, screen_2d_check = false,
        ultrawide_check = false;
   bool native_wsi = false, quality_check = false, prepared_check = false, material_check = false,
@@ -8411,6 +8412,12 @@ int main(int argc, char **argv) {
       prepared_check = true;
     else if (option == "--native-alpha-arithmetic")
         native_alpha_arithmetic_check = true;
+    else if (option == "--alpha-review")
+        native_alpha_review_check = true;
+    else if (option == "--alpha-accounting")
+        alpha_accounting_check = true;
+    else if (option == "--alpha-versions")
+        alpha_versions_check = true;
     else if (option == "--native-alpha")
         native_alpha_check = true;
     else if (option == "--native-alpha-omission")
@@ -8610,6 +8617,12 @@ int main(int argc, char **argv) {
       check_ultrawide(window, backend);
     else if (screen_2d_check)
       check_gpu_screen_2d(window, backend);
+    else if (alpha_accounting_check)
+        check_native_alpha_packet_bytes();
+    else if (alpha_versions_check)
+        check_sorted_model_alpha(window, backend, true);
+    else if (native_alpha_review_check)
+        check_native_alpha_polygons(window, backend, false, 0, false, true);
     else if (native_alpha_arithmetic_check) {
         check_native_alpha_contract();
         check_native_alpha_arithmetic(window, backend);
@@ -8629,6 +8642,7 @@ int main(int argc, char **argv) {
         check_sorted_model_alpha(window, backend);
         check_native_transparent_colours(window, backend);
     } else if (geometry_check) {
+        check_native_alpha_packet_bytes();
         check_native_alpha_contract();
         check_native_alpha_arithmetic(window, backend);
         check_sorted_model_alpha(window, backend);

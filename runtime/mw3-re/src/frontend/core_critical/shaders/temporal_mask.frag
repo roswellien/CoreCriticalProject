@@ -74,12 +74,27 @@ vec4 operation(uint word) {
     return mix(b, a, draw.factor.a);
 }
 
-// The draw's colour before blending. Fog, soft edges and range fading are left
-// out: they only weaken an effect, so leaving them out can only mark it too much.
+vec2 drawUv(uint flags) {
+    return (flags & 2u) != 0u ? uvPerspective : uvAffine;
+}
+
+// A flat patch of ground hit by rain: u 6 to 8, as in d3d_scene.frag. The colour
+// shader draws only a few small impacts on it, often none, so its vertex alpha says
+// nothing about what is visible. Procedural draws are never models, so bit 256 is
+// the rain flag here.
+bool rainGroundPatch(uint flags) {
+    float u = drawUv(flags).x;
+    return (flags & 256u) != 0u && u >= 6.0 && u < 8.0;
+}
+
+// The draw's colour before blending. Soft edges and range fading are left out:
+// they only weaken an effect. Fog is left out because it changes colour, not alpha.
+// It could add light to an additive or multiplying draw, but the game turns fog off
+// for those.
 vec4 shadedColour(uint flags) {
     diffuse = (flags & 1u) != 0u ? colorFlat : colorSmooth;
     specular = (flags & 1u) != 0u ? specularFlat : specularSmooth;
-    vec2 uv = (flags & 2u) != 0u ? uvPerspective : uvAffine;
+    vec2 uv = drawUv(flags);
     texel = (flags & 4u) != 0u ? texture(image, uv) : vec4(1.0);
     bool tinted = (flags & 128u) != 0u;
     if (!tinted) return vec4(operation(draw.mode.y).rgb, operation(draw.mode.z).a);
@@ -90,14 +105,14 @@ vec4 shadedColour(uint flags) {
     return vec4(rgb, (flags & 512u) != 0u ? texel.a : diffuse.a);
 }
 
-float reactiveCoverage(vec4 colour) {
+float reactiveCoverage(vec4 colour, uint flags) {
     float coverage = colour.a;
     if (kReactiveMode == kReactiveLight)
         coverage = max(colour.r, max(colour.g, colour.b));
     else if (kReactiveMode == kReactiveMultiply)
         coverage = 1.0 - min(colour.r, min(colour.g, colour.b));
     else if (kReactiveMode == kReactiveProcedural)
-        coverage = diffuse.a;
+        coverage = rainGroundPatch(flags) ? 0.0 : diffuse.a;
     return clamp(coverage, 0.0, kMaxReactive);
 }
 
@@ -117,7 +132,7 @@ void main() {
                     (f == 6u && alpha != r) || (f == 7u && alpha >= r);
         if (!pass) discard;
     }
-    outOwner = reactive ? reactiveCoverage(colour) : kOwnerValue;
+    outOwner = reactive ? reactiveCoverage(colour, flags) : kOwnerValue;
 #ifdef MW34_TEMPORAL_OBJECT
     outPrevPos = vec4(prevWorldPos, float(temporalObjectId));
 #else

@@ -304,6 +304,16 @@ void shadePolygon(uint poly,uint needs,uint cam,uint rotated,uint factors) {
 #endif
         uint p=data.w[packet.base_word + 68]+16u*poly, flags=data.w[packet.base_word + p];
         data.w[packet.base_word + p+7]=data.w[packet.base_word + p+8]=data.w[packet.base_word + p+9]=data.w[packet.base_word + p+10]=0u;
+        if(data.w[packet.base_word + 82]!=0u) {
+            // The CPU draw count is authoritative. Any unwritten tail stays
+            // degenerate, even if a later shader refusal disagrees with it.
+            uint reserved=data.w[packet.base_word + 113]!=0u ? data.w[packet.base_word + p+13] : 378u;
+            [[dont_unroll]] for(uint i=0u;i<reserved;++i)
+                data.w[packet.base_word + data.w[packet.base_word + p+11]+i]=0u;
+            uint first=data.w[packet.base_word + p+6];
+            [[dont_unroll]] for(uint i=0u;i<8u;++i) data.w[packet.base_word + first+i]=0u;
+            put(first+3u,1.0);
+        }
         // The native omission control skips polygon work after model prelude/bake.
         if(data.w[packet.base_word + p+12]!=0u) return;
         int count=int(flags&255u);

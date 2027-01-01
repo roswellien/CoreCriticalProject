@@ -1,9 +1,10 @@
 """Reviewed exact archive locks for the official MW3 Remastered Models pack.
 
-Two independent locks are defined here:
-- ``OFFICIAL_MECH_RELEASE`` (1.5.6): official public signed catalog lock.
-- ``PROTECTED_MECH_RELEASE`` (1.5.7): protected-website-only archive lock with no
-  public catalog metadata fields, so it cannot emit or validate public catalog data.
+- ``OFFICIAL_MECH_RELEASE`` (1.5.7): the signed catalog entry launchers update to.
+- ``PREVIOUS_OFFICIAL_MECH_RELEASE`` (1.5.6): the entry of the catalog that is live until
+  1.5.7 is promoted. The gate accepts it too, so the Worker can be deployed first.
+- ``PROTECTED_MECH_RELEASE`` (1.5.7): upload, read-back and protected page listing of the
+  same archive. It has no catalog fields, so it cannot validate catalog data.
 """
 
 from __future__ import annotations
@@ -74,10 +75,13 @@ class _ProtectedListingLock:
 
 @dataclass(frozen=True, slots=True)
 class MechReleaseLock(_ProtectedListingLock):
-    """Independent reviewed exact lock for the official 1.5.6 MW3 Remastered Models store."""
+    """Reviewed exact lock for one signed catalog entry of the MW3 Remastered Models store."""
 
     catalog_origin: str
     bundled_runtime_capabilities: Mapping[str, int]
+    minimum_runtime_version: str
+    # SHA-256 of pack.json in every installed pack version that may upgrade in place.
+    installed_manifest_sha256s: tuple[str, ...]
 
     @property
     def signed_catalog_url(self) -> str:
@@ -86,11 +90,11 @@ class MechReleaseLock(_ProtectedListingLock):
 
 @dataclass(frozen=True, slots=True)
 class ProtectedMechReleaseLock(_ProtectedListingLock):
-    """Independent reviewed lock for a protected-website-only MW3 Remastered Models archive.
+    """Reviewed lock for uploading and listing an MW3 Remastered Models archive.
 
     Intentionally omits public catalog fields (catalog_origin, signed_catalog_url,
-    bundled_runtime_capabilities) so a protected-only release cannot be used to emit
-    or validate public signed catalog metadata.
+    bundled_runtime_capabilities) so the upload path cannot be used to emit or validate
+    public signed catalog metadata.
     """
 
     etag: str | None
@@ -98,8 +102,9 @@ class ProtectedMechReleaseLock(_ProtectedListingLock):
 
 # Independent reviewed exact archive lock for the complete 1.5.6 store file
 # (87 precise lamp placements, complete R4 torso/collar/lowered guards at both LODs).
-# Remains the official public signed catalog lock.
-OFFICIAL_MECH_RELEASE = MechReleaseLock(
+# The live signed catalog points here until 1.5.7 is promoted. Remove this lock in a reviewed
+# change once 1.5.7 is live and no rollback to 1.5.6 is wanted.
+PREVIOUS_OFFICIAL_MECH_RELEASE = MechReleaseLock(
     pack_id="com.mw3remaster.mw5-mechs",
     game_id="mw3",
     version="1.5.6",
@@ -130,10 +135,19 @@ OFFICIAL_MECH_RELEASE = MechReleaseLock(
             "mech-headlights": 2,
         }
     ),
+    minimum_runtime_version="1.0.72",
+    installed_manifest_sha256s=(
+        "1960eae900483b570f0ec2c91743068be0dc9b152ac96122f5c6fe2070e361a6",  # 1.4.0
+        "269961f27e218e6887e124ec983d703c90c415d9ab4458d7814d973f8ad0543c",  # 1.3.0
+        "25a8c05dcb9b0e8c5fb8e4290386aefb6deb4d8d6b06d2ba3b298150bb29ed1b",  # 1.5.0
+        "0ae652e865ea0c6088e45dcfa81e1b377c6164eb0c97f41b06dd06098c9caadb",  # 1.5.1
+        "9721c44ae673be2af0f1c2e0c4b82ccec821b4d5595b459141ccb0ac0006d7db",  # 1.5.2
+        "34751d60bdf9239b08702f937f8a4d804d191b66509f81aebdcb258733b9e1f2",  # 1.5.3
+    ),
 )
 
-# Independent reviewed exact archive lock for the protected-website-only 1.5.7 store file
-# (manual download only on playtest.corecritical.dev; never exposed in the public catalog).
+# Reviewed exact archive lock for uploading the 1.5.7 store file and listing it on the
+# protected playtest page.
 PROTECTED_MECH_RELEASE = ProtectedMechReleaseLock(
     pack_id="com.mw3remaster.mw5-mechs",
     game_id="mw3",
@@ -146,11 +160,9 @@ PROTECTED_MECH_RELEASE = ProtectedMechReleaseLock(
     ),
     install_note=(
         "Includes 87 headlights across 18 mechs, the full R4 Orion torso, collar and "
-        "lowered hip guards, and corrected Thor arm and barrel alignment. Manual download "
-        "only from the protected playtest site; not published in the public signed catalog. "
-        "Enable headlights in the launcher and press L in game with the default controls. "
-        "Requires a compatible 1.0.78-preview launcher and runtime with pack store support, "
-        "mech headlights v2, and thor-visual-muzzle v1."
+        "lowered hip guards, and corrected Thor arm and barrel alignment. Use Mods & Packs "
+        "to update. Enable headlights in the launcher and press L in game with the default "
+        "controls. Requires Core Critical 1.0.79-preview or newer."
     ),
     size_label="1.82 GB",
     bucket="core-critical-playtests",
@@ -160,4 +172,37 @@ PROTECTED_MECH_RELEASE = ProtectedMechReleaseLock(
     sha256="5f408eda1b3cb20ba4343c4b035ccce827e8c58eeb502c97a766df2c7c1a113a",
     etag="89bd10a60b897bcd1431236e2942848f-28",
     protected_site_origin="https://playtest.corecritical.dev",
+)
+
+# Signed catalog lock for the same 1.5.7 archive. The archive identity comes from the upload
+# lock above, so the file that was uploaded and the file the catalog offers cannot differ.
+OFFICIAL_MECH_RELEASE = MechReleaseLock(
+    pack_id=PROTECTED_MECH_RELEASE.pack_id,
+    game_id=PROTECTED_MECH_RELEASE.game_id,
+    version=PROTECTED_MECH_RELEASE.version,
+    name=PROTECTED_MECH_RELEASE.name,
+    category=PROTECTED_MECH_RELEASE.category,
+    description=PROTECTED_MECH_RELEASE.description,
+    install_note=PROTECTED_MECH_RELEASE.install_note,
+    size_label=PROTECTED_MECH_RELEASE.size_label,
+    bucket=PROTECTED_MECH_RELEASE.bucket,
+    release_prefix=PROTECTED_MECH_RELEASE.release_prefix,
+    filename=PROTECTED_MECH_RELEASE.filename,
+    bytes=PROTECTED_MECH_RELEASE.bytes,
+    sha256=PROTECTED_MECH_RELEASE.sha256,
+    catalog_origin=PREVIOUS_OFFICIAL_MECH_RELEASE.catalog_origin,
+    protected_site_origin=PROTECTED_MECH_RELEASE.protected_site_origin,
+    bundled_runtime_capabilities=MappingProxyType(
+        {
+            **PREVIOUS_OFFICIAL_MECH_RELEASE.bundled_runtime_capabilities,
+            # Launchers up to 1.0.77 lack this, so they are never offered this pack.
+            "thor-visual-muzzle": 1,
+        }
+    ),
+    # Launchers without a bundled runtime compare only this version, not the capabilities.
+    minimum_runtime_version="1.0.79",
+    installed_manifest_sha256s=(
+        *PREVIOUS_OFFICIAL_MECH_RELEASE.installed_manifest_sha256s,
+        "278e4d125e5d333906cee046ad3e91b0a41f6a963f941c1520ef93bf73202ec8",  # 1.5.6
+    ),
 )

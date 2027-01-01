@@ -1275,9 +1275,9 @@ bool alpha_model_wait_free(const Model &m, uint32_t mask) {
             const float w = projection.near_z / v[2];
             const float x = (projection.fx_near * v[0]) * w + projection.cx;
             const float y = (v[1] * projection.fy_near) * w + projection.cy;
-            const bool inside = (!(mask & 1) || x >= rect.left) &&
-                                (!(mask & 2) || x < rect.right) && (!(mask & 4) || y >= rect.top) &&
-                                (!(mask & 8) || y < rect.bottom);
+            // The clipper tests every edge whenever any screen bit invokes it.
+            const bool inside = x >= rect.left && x < rect.right && y >= rect.top &&
+                                y < rect.bottom;
             if (!inside && !zero_points)
                 return false;
         }
