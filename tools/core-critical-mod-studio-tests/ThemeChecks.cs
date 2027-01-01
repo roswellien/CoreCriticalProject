@@ -95,7 +95,7 @@ internal static class ThemeChecks
 
         // The window is never shown, so no graphics device or tool discovery is involved.
         // Laying out its content still applies every control template.
-        var window = new CoreCriticalModStudio.MainWindow();
+        var window = CheckWindows.CreateWindow();
         try
         {
             var content = (FrameworkElement)window.Content;

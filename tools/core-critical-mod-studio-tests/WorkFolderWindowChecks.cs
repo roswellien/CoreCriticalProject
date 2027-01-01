@@ -18,8 +18,9 @@ internal static class CheckWindows
 {
     public static MainWindow CreateWindow(string? root = null)
     {
-        root ??= Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),
-            "studio-window-" + Guid.NewGuid().ToString("N"))).FullName;
+        // Without a folder nothing is made: only a check that saves settings would make this one.
+        root ??= Path.Combine(
+            Path.GetTempPath(), "studio-window-" + Guid.NewGuid().ToString("N"));
         var settingsFile = Path.Combine(root,
             "window-settings-" + Guid.NewGuid().ToString("N") + ".json");
         return new MainWindow(new ModStudioSettings(settingsFile), () => FakeContext(root));

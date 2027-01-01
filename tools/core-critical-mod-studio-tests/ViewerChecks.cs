@@ -76,7 +76,7 @@ internal static class ViewerChecks
             return WriteInspection(arguments);
         });
 
-        var window = new CoreCriticalModStudio.MainWindow();
+        var window = CheckWindows.CreateWindow();
         // A check that fails with unsaved edits must not wait for a person to answer.
         window.AskToSaveChanges = () => MessageBoxResult.No;
         var section = window.MechEditor;
