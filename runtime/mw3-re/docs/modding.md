@@ -797,8 +797,8 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   approaches; the action does not cause immediate detonation on entering the trigger. The
   mission setup reads `m<n>` for mines even in Instant Action, where the first map reads `m1`.
 - Instant Action keeps its own wave goals; authored goals apply to the map mission only.
-  Triggers and mines apply to both. Placed enemy mechs remain unsupported; `spawn_ambush` is
-  refused, and the support table keeps it marked as saved.
+  Triggers and mines apply to both. Placed enemy mechs are new `aiv.zrd` records of the map
+  mission's archive, as [Map packs: placed enemies](#map-packs-placed-enemies) describes.
   `audio_track` does not override the world's CD track. The game-free `check_objectives(project)`
   supplies the same goal, trigger and briefing refusals to export and `map-check-project`.
 - Packs never copy stock texture archives. The `world_base=` row gives the map its base world's
@@ -3874,3 +3874,79 @@ animations come from point 2 of "Animations a def at a time".
   change to the source. What exe patches were used for (weapon rows, limits, the
   resolution) becomes data or a setting instead, so mods stay combinable and
   multiplayer can compare them.
+
+## Map packs: placed enemies
+
+A Mod Studio map pack can place its own enemy mechs. An asset `mech_<name>` with
+faction `enemy` becomes one new `aiv.zrd` record of the map's mission archive
+(`readerm<n>` of its own world; never `readeria1`, where Instant Action makes
+its own waves). `<name>` must be one of the game's own mechs (the same list the
+drop loadout offers, minus the Elemental). The mech a record makes comes from
+its `p12` tag, not its record name (`src/mech3/zrdraiv.cpp`, `AivRecord::parse`:
+p12's first item goes through `mech_index` into AiParams +0xc4;
+`docs/mission-start.md` section 3 builds an AI mech from that index).
+
+The new records are named `mapfoe_01`, `mapfoe_02`, ... in the order of the
+assets, skipping the names the archive already holds. The game splits a record
+name at its first `_` and a suffix starting with `mech` makes a vehicle
+AI-driven (`docs/mission-start.md` section 9), so the names start with
+`mapfoe` and are generated rather than taken from the asset's id. At most 24
+enemies can be placed: our limit, near the most vehicles a stock mission holds
+(22 in c4's first).
+
+Once a map places at least one enemy, the base mission's own team 2 records
+(mechs and vehicles) leave its `aiv.zrd`, and its objectives block is always
+replaced: a `destroy_entity` whose entity is never found counts as met at once
+(`src/mech3/mech_objective.cpp`, `DestroyObjective::check`), so the base's
+goals would end the mission the moment it starts. When the map has no goals of
+its own, it gets one primary goal, "Destroy all enemies", whose `any_enemy`
+covers exactly the placed enemies. With no enemy placed, the pack's archives
+stay the base's own files.
+
+Each enemy needs its own AI net: the game compiles nets 1..99 only
+(`docs/mission-start.md` section 2), and an AI mech whose net number has no
+compiled net is not made (section 4). The builder gives each enemy a free
+`net_NN.zrd` of the mission archive (version 106, positioned nodes
+`node_XX (12 (x y z) (links...))`). A standing mech (guard, free_fire, ambush)
+has one node with no links — `["node_00", [12, [x, y, z], null]]`, as in the
+stock files. A patrol walks its own place, then the map's nav points, there and
+back, as one loop: with places A B C the nodes are A B C B, each linking to the
+next and the last to the first; with two places, A B. Each node's height is the
+ground there.
+
+The record's tags are copied from a team 2 mech record of the base mission that
+has a `p12` and is not the elemental — one of the same mech when there is one,
+else the first — with `p10`'s second item set to 0 (+0xbc picks one of the
+mech's own configurations, so another mech's number would be wrong).
+
+| ai_stance | What the record gets |
+| --- | --- |
+| guard | canleave 1 with a 150 m leash: it may attack, but not roam past the leash |
+| patrol | canleave 1 with a 250 m leash, and the net above |
+| free_fire | canleave 1, no leash |
+| ambush | `p12 (mech 0 1)`: the mech starts powered down (`docs/mission-start.md` section 4, p12's second flag), until a `spawn_ambush` trigger wakes it |
+
+`params` item 2 is canleave (+0x3c): whether the pilot may break off its net to
+attack — at 0 it still fires, but never moves to fight (`may_engage` and
+`must_break_off`, `docs/ai.md` 17.3), so every stance gets 1. `params` item 4
+(+0x24) is a leash in metres from the home point, used only when p2's second
+item (+0xcc bit 0) is 1 — `src/mech3/zrdraiv.cpp`, `AivRecord::parse`:
+`set_bit(0xcc, 0, nz(f, 2)), set_bit(0xcc, 1, nz(f, 3)), set_bit(0xcc, 2, nz(f, 4));`.
+The leash distances are our choice within the stock spread (the Owens' is
+130 m). ai_range writes `params` item 1 (+0x1c, the sight range, used squared in
+`Brain::frame`, `src/mech3/zai_brain.cpp`) and item 3 (+0x20, the attack
+range): short 500/300 m, medium 1000/500 m, long 2000/1000 m. The stock enemies
+see 500 to 2000 m and attack from 100 to 1000 m, so the engine's own defaults
+of 500/100 (`src/mech3/zai_params.cpp` kDefaults) are too small.
+ai_skill and ai_retreat_health have no proven field in the record and stay
+saved in the project only.
+
+A `spawn_ambush` trigger's valve gets one `shutdown (name 0 1)` action per
+ambush mech it wakes — those inside its radius, else the nearest one — written
+where the trigger's valve is built, in the mission archive only (Instant Action
+has no placed enemies). `shutdown` powers the named mech up when the valve holds
+1 and the flag is 0 (`src/mech3/zrdrvalve.cpp`, `ValveDef::parse`'s
+`named(shutdown, 3, 2, true)` and `ShutdownAction::fire`). An ambush mech that no
+trigger wakes, or a spawn_ambush trigger with no ambush mech, is refused. An
+`any_enemy` goal counts the placed enemies, and an enemy can be an objective
+target through `destroy_entity` on its record name.

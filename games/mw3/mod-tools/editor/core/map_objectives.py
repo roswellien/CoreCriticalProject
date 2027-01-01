@@ -11,7 +11,7 @@ import math
 from collections.abc import Callable
 from typing import Any
 
-from . import map_briefing, map_records, map_scenery
+from . import map_briefing, map_enemies, map_records, map_scenery
 
 AUDIO_NAMES = {
     "betty_alarm": "mech_warning",
@@ -19,7 +19,9 @@ AUDIO_NAMES = {
     "hq_roger": "affirmative",
     "dropship_inbound": "com_mech",
 }
-TRIGGER_ACTIONS = {"", "evac_complete", "sound_alarm", "radio_callout", "minefield_detonate"}
+TRIGGER_ACTIONS = {
+    "", "evac_complete", "sound_alarm", "radio_callout", "minefield_detonate", "spawn_ambush",
+}
 MAX_MINES = 120
 
 
@@ -61,6 +63,8 @@ def _resolve_target(project: Any, target: Any) -> Any | None:
         return asset
     if kind.startswith("trig_"):
         return asset
+    if kind.startswith("mech_"):
+        return asset  # A placed enemy: its objective is a destroy_entity on its record.
     templates = map_scenery.OBJECT_TEMPLATES.get(project.base_operation, {})
     if kind not in templates:
         raise ValueError(
@@ -137,9 +141,7 @@ def check_objectives(project: Any) -> list[str]:
             if map_scenery._as_finite_float(getattr(asset, field, None)) is None:
                 faults.append(f"{field} must be a finite number")
         action = trigger_action(asset)
-        if action == "spawn_ambush":
-            faults.append("spawn_ambush needs placed enemies, which are not supported yet")
-        elif not isinstance(action, str) or action not in TRIGGER_ACTIONS:
+        if not isinstance(action, str) or action not in TRIGGER_ACTIONS:
             faults.append(f"unsupported trigger action {action!r}")
         audio = getattr(asset, "trigger_audio", "betty_alarm")
         if audio == "custom_file":
@@ -152,6 +154,9 @@ def check_objectives(project: Any) -> list[str]:
             faults.append(f"trigger_message {fault}")
         if faults:
             problems.append(f"Trigger {map_scenery._asset_label(asset)}: {'; '.join(faults)}.")
+    # Placed enemies and their spawn_ambush triggers are checked here too, so the
+    # Studio refuses them as the export does.
+    problems += map_enemies.check_enemies(project)
     # The briefing text is checked here too, so the Studio refuses it as the export does.
     problems += map_briefing.briefing_problems(getattr(project, "objectives", {}))
     return problems
@@ -232,10 +237,20 @@ def _enemy_names(aiv: Any) -> list[str]:
     return enemies
 
 
-def _condition(project: Any, goal: dict, aiv: Any, objects: dict, triggers: dict) -> list:
+def _condition(
+    project: Any,
+    goal: dict,
+    aiv: Any,
+    objects: dict,
+    triggers: dict,
+    enemy_names: list[tuple[Any, str]],
+) -> list:
     description = ["desc", [goal["desc"]]]
     asset = _resolve_target(project, goal["target"])
     if asset is None:
+        if enemy_names:
+            # any_enemy covers exactly the placed enemies.
+            return ["destroy_entity", description + [name for _item, name in enemy_names]]
         enemies = _enemy_names(aiv)
         if not enemies:
             raise map_records.RecordError(
@@ -245,6 +260,14 @@ def _condition(project: Any, goal: dict, aiv: Any, objects: dict, triggers: dict
         return ["destroy_entity", description + enemies]
     if asset.asset_type.startswith("trig_"):
         return ["valve_change", description + ["valve", [triggers[asset.asset_id]], "value", [1]]]
+    if asset.asset_type.startswith("mech_"):
+        # The enemy's aiv.zrd record name is its generated mapfoe_ name (map_enemies).
+        for item, name in enemy_names:
+            if item is asset:
+                return ["destroy_entity", description + [name]]
+        raise map_records.RecordError(
+            f"Objective target {asset.asset_id!r} is not a placed enemy"
+        )
     if asset.asset_type == "nav":
         points = [item for item in project.assets if item.asset_type == "nav"]
         number = next(index for index, point in enumerate(points) if point is asset)
@@ -330,9 +353,18 @@ def plan_edits(
         raise map_records.RecordError(" ".join(problems))
     goals, _ = _goals(project)
     trigger_assets = [asset for asset in project.assets if asset.asset_type.startswith("trig_")]
-    if not goals and not trigger_assets:
+    enemies = map_enemies.enemy_assets(project)
+    if not goals and not trigger_assets and not enemies:
         return edits
     result = copy.deepcopy(edits)
+    mission_archive = f"readerm{mission_number}"
+    # Each placed enemy's record name, from the base's own aiv.zrd: the names the
+    # builder gives them skip the names that file already holds.
+    enemy_names = (
+        list(zip(enemies, map_enemies.record_names(load(mission_archive, "aiv.zrd"), enemies)))
+        if enemies else []
+    )
+    ambush = [asset for asset in enemies if getattr(asset, "ai_stance", "") == "ambush"]
 
     def document(archive: str, name: str) -> Any:
         changed = result.setdefault(archive, {})
@@ -378,6 +410,13 @@ def plan_edits(
                 actions += ["sound_once", [AUDIO_NAMES[asset.trigger_audio], 1]]
             if asset.trigger_message:
                 actions += ["message", [asset.trigger_message, 1]]
+            if action == "spawn_ambush" and archive == mission_archive:
+                # The mission archive only: Instant Action has no placed enemies.
+                # The stock form powers the named mech up when the valve holds 1
+                # and the flag is 0.
+                for woken in map_enemies.woken_by(asset, ambush):
+                    woken_name = next(name for item, name in enemy_names if item is woken)
+                    actions += ["shutdown", [woken_name, 0, 1]]
             valves.extend([valve, actions])
         _put(tags, "vlist", watches)
         player[4:] = tags
@@ -399,8 +438,8 @@ def plan_edits(
             raise map_records.RecordError(f"landmines.zrd: {block} is not a list")
         _put(mines, block, existing + points)
 
-    if goals:
-        archive = f"readerm{mission_number}"
+    if goals or enemies:
+        archive = mission_archive
         aiv = result.get(archive, {}).get("aiv.zrd")
         if aiv is None:
             aiv = load(archive, "aiv.zrd")
@@ -416,6 +455,12 @@ def plan_edits(
         secondary: list = []
         final: list = []
         objects_by_id = {placed["asset_id"]: placed for placed in objects}
+        if not goals:
+            # The map places enemies but has no goals of its own: with the base
+            # mission's enemies gone from its aiv.zrd, its own goals would count
+            # as met at once, so the block gets one primary goal on any_enemy,
+            # which covers exactly the placed enemies.
+            goals = [("primary", {"desc": "Destroy all enemies", "target": "any_enemy"})]
         for group, goal in goals:
             asset = _resolve_target(project, goal["target"])
             if group.startswith("secondary"):
@@ -424,7 +469,9 @@ def plan_edits(
                 destination = final
             else:
                 destination = primary
-            destination.extend(_condition(project, goal, aiv, objects_by_id, triggers))
+            destination.extend(
+                _condition(project, goal, aiv, objects_by_id, triggers, enemy_names)
+            )
         if not primary:
             primary, final = final, []
         failure = _value(previous, "fail", [])

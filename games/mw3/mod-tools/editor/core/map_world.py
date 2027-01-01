@@ -23,6 +23,7 @@ from . import (
     formats,
     map_briefing,
     map_cache,
+    map_enemies,
     map_loadout,
     map_objectives,
     map_records,
@@ -254,6 +255,8 @@ def _validate_project_inputs(
             continue
         if asset_type in ("spawn", "nav"):
             continue  # Records, not scenery: every base has them. Checked below.
+        if asset_type.startswith("mech_"):
+            continue  # An enemy mech: an aiv.zrd record, not scenery. Checked with the objectives.
         if not base_templates:
             raise MapExportError(
                 f"object: {label}: base {base!r} does not support object placement."
@@ -640,11 +643,14 @@ def build_mw3pack(
             raise MapExportError(f"gamez: Could not read cached GameZ JSON: {error}.") from error
 
         # Spawn and nav assets are records in the reader archives, not
-        # scenery, so place_objects never sees them (it refuses them).
+        # scenery, so place_objects never sees them (it refuses them), and it
+        # skips triggers itself; a placed enemy mech is an aiv.zrd record too,
+        # so it stays out of this call as well.
         placeable_assets = [
             asset
             for asset in project.assets
             if getattr(asset, "asset_type", "") not in ("spawn", "nav")
+            and not getattr(asset, "asset_type", "").startswith("mech_")
         ]
         definitions, animation_documents, reserved_names = _object_animation_data(generations, base)
         records = map_scenery.place_objects(
@@ -701,6 +707,15 @@ def build_mw3pack(
                     return [["weapon", ["LANDMINE"], "radius", [20.0]]]
             return _load_reader_document(generations[f"{base}_{archive}"], f"{name}.json", archive)
 
+        # A free AI net number is one whose net_NN.zrd file the mission archive's
+        # cache generation does not already hold.
+        mission_generation = generations[f"{base}_readerm{definition.mission_number}"]
+        taken_net_numbers = {
+            int(match.group(1))
+            for path in mission_generation.iterdir()
+            if (match := re.fullmatch(r"net_(\d+)\.zrd\.json", path.name))
+        }
+
         try:
             reader_edits = map_records.plan_edits(
                 load_record,
@@ -711,6 +726,21 @@ def build_mw3pack(
                 points=nav_points,
             )
             # Ours (#1020): goals and triggers share the copied start/nav documents.
+            # Ours (#1020): the map's own enemies go in before the goals, so an
+            # any_enemy goal counts the placed enemies, not the base mission's. The
+            # ground step is the mech's own for an enemy's place and the nav
+            # points' KEEP_SURFACE for a patrol's other nodes.
+            reader_edits = map_enemies.plan_edits(
+                project,
+                load_record,
+                mission_number=definition.mission_number,
+                edits=reader_edits,
+                nav_points=nav_points,
+                taken_net_numbers=taken_net_numbers,
+                ground=lambda point, label, step: ground.place(
+                    point[0], point[2], point[1], label, step
+                ),
+            )
             reader_edits = map_objectives.plan_edits(
                 project,
                 load_record,

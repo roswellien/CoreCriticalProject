@@ -211,6 +211,8 @@ def _split_objects(
         code = message = None
         if kind.startswith("trig_"):
             pass  # Ours (#1020): triggers are reader records, not scenery templates.
+        elif kind.startswith("mech_") and _reaches_game(table, "enemies"):
+            pass  # Ours (#1020): enemies are reader records too; check_enemies judges them.
         elif kind in ("spawn", "nav"):
             if not _reaches_game(table, kind):
                 described = "start position" if kind == "spawn" else "nav point"
@@ -244,7 +246,10 @@ def _not_in_game(
     document: dict[str, Any], project: MapPackProject, table: dict[str, Any]
 ) -> list[dict[str, Any]]:
     """Name the parts this project uses that are saved but don't reach the game."""
-    objects = [item for item in project.assets if not item.asset_type.startswith("trig_")]
+    enemies = [item for item in project.assets if item.asset_type.startswith("mech_")]
+    objects = [
+        item for item in project.assets if not item.asset_type.startswith(("trig_", "mech_"))
+    ]
     objectives = document.get("objectives", {})
     lighting = document.get("lighting") or {}
     drop_config = project.drop_config if isinstance(project.drop_config, dict) else {}
@@ -254,7 +259,13 @@ def _not_in_game(
             for item in objects
             for name, value in COMBAT_DEFAULTS.items()
         ),
-        "objects.objective": any(item.is_objective for item in objects),
+        # A placed mech has its chassis's own armour; the record holds no health.
+        "enemies.health": any(item.health != COMBAT_DEFAULTS["health"] for item in enemies),
+        "enemies.skill": any(item.ai_skill != COMBAT_DEFAULTS["ai_skill"] for item in enemies),
+        "enemies.retreat": any(
+            item.ai_retreat_health != COMBAT_DEFAULTS["ai_retreat_health"] for item in enemies
+        ),
+        "objects.objective": any(item.is_objective for item in objects + enemies),
         "triggers": any(item.asset_type.startswith("trig_") for item in project.assets),
         "objectives": bool(objectives.get("primary") or objectives.get("secondary")),
         "briefing": bool(objectives.get("briefing_text")),
