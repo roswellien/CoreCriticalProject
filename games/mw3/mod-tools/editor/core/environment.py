@@ -62,17 +62,21 @@ LEAST_SHADOW_LIGHT = 0.09
 # horizon lights flat ground very little, however strong it is.
 STRONGEST_SUN = 3.2
 
+# The sun's colour times its strength, against the light in shadow. A low sun shines flat on tanks,
+# walls and the cockpit: much above this they glare while the ground stays dark.
+MOST_SUN_TO_SHADOW = 7.0
+
 # The light from sunset to sunrise: hours after noon, the sun's or moon's light on open ground,
 # the light in shadow, and the brightness of surfaces the sun doesn't light (night_world_gain:
 # 1 by day, about 0.24 at night in the game's own missions).
 LOW_LIGHT = (
-    (5.5, 0.24, 0.17, 1.0),     # 17:30, the sun still stands 10 degrees high
+    (5.5, 0.27, 0.26, 1.0),     # 17:30, the sun still stands 10 degrees high
     (6.0, 0.04, 0.26, 0.9),     # 18:00, the sun sets and the sky still lights the ground
     (8.0, 0.184, 0.136, 0.6),   # 20:00, dusk: darker than sunset, brighter than night
     (9.5, 0.17, 0.095, 0.24),   # 21:30, full moonlight, as in the night mission c1m2
     (17.0, 0.17, 0.095, 0.24),  # 05:00
     (18.0, 0.04, 0.19, 0.8),    # 06:00, the sun rises
-    (19.0, 0.28, 0.165, 1.0),   # 07:00, the morning's own light
+    (19.0, 0.34, 0.26, 1.0),    # 07:00, the morning's own light
 )
 
 
@@ -94,17 +98,19 @@ class EnvironmentConfig:
     night_world_gain: float = 1.0
 
     # Sky & Horizon
-    sky_tint: List[float] = field(default_factory=lambda: [0.38, 0.28, 0.48])
+    sky_tint: List[float] = field(default_factory=lambda: [0.75, 0.84, 0.98])
     sky_brightness: float = 1.0
-    sky_glow_color: List[float] = field(default_factory=lambda: [1.0, 0.55, 0.25])
-    sky_glow_strength: float = 1.2
-    sky_glow_focus: float = 3.5
-    sky_grade: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
-    horizon_low: float = 0.0
-    horizon_high: float = 0.45
+    sky_glow_color: List[float] = field(default_factory=lambda: [1.0, 0.95, 0.85])
+    sky_glow_strength: float = 0.4
+    sky_glow_focus: float = 2.0
+    # Brightness, saturation and haze of the sky away from the sun: with 0 it is black there.
+    sky_grade: List[float] = field(default_factory=lambda: [0.85, 0.85, 0.95])
+    horizon_low: float = 0.03
+    horizon_high: float = 0.28
 
     # Haze & Distance Fog
-    haze_color: List[float] = field(default_factory=lambda: [0.65, 0.45, 0.35])
+    # The horizon, the far ground, and every part of the sky without painted clouds.
+    haze_color: List[float] = field(default_factory=lambda: [0.52, 0.58, 0.68])
     haze_scale: List[float] = field(default_factory=lambda: [1.0, 1.0, 1.0])
     fog_distance: float = 1200.0
 
@@ -211,15 +217,15 @@ class EnvironmentConfig:
             ambient_color=list(data.get("ambient_color", [0.38, 0.32, 0.45])),
             ambient_strength=float(data.get("ambient_strength", data.get("ambient", 0.22))),
             night_world_gain=float(data.get("night_world_gain", 1.0)),
-            sky_tint=list(data.get("sky_tint", [0.38, 0.28, 0.48])),
+            sky_tint=list(data.get("sky_tint", [0.75, 0.84, 0.98])),
             sky_brightness=float(data.get("sky_brightness", 1.0)),
-            sky_glow_color=list(data.get("sky_glow_color", [1.0, 0.55, 0.25])),
-            sky_glow_strength=float(data.get("sky_glow_strength", 1.2)),
-            sky_glow_focus=float(data.get("sky_glow_focus", 3.5)),
-            sky_grade=list(data.get("sky_grade", [0.0, 0.0, 0.0])),
-            horizon_low=float(data.get("horizon_low", 0.0)),
-            horizon_high=float(data.get("horizon_high", 0.45)),
-            haze_color=list(data.get("haze_color", [0.65, 0.45, 0.35])),
+            sky_glow_color=list(data.get("sky_glow_color", [1.0, 0.95, 0.85])),
+            sky_glow_strength=float(data.get("sky_glow_strength", 0.4)),
+            sky_glow_focus=float(data.get("sky_glow_focus", 2.0)),
+            sky_grade=list(data.get("sky_grade", [0.85, 0.85, 0.95])),
+            horizon_low=float(data.get("horizon_low", 0.03)),
+            horizon_high=float(data.get("horizon_high", 0.28)),
+            haze_color=list(data.get("haze_color", [0.52, 0.58, 0.68])),
             haze_scale=list(data.get("haze_scale", [1.0, 1.0, 1.0])),
             fog_distance=float(data.get("fog_distance", 1200.0)),
             shadows=bool(data.get("shadows", True)),
@@ -262,10 +268,53 @@ def light_on_open_ground(env: EnvironmentConfig) -> Tuple[float, float]:
     return shadow + sun, shadow
 
 
+def horizon_color(env: EnvironmentConfig, toward_sun: bool) -> List[float]:
+    """The sky just above the horizon, on the sun's side or opposite it, as the game draws it.
+
+    The same sum as hazeColor in sun_scene.frag, where the sun's side counts as 1 and the
+    opposite side as 0. An indoor map has no sky.
+    """
+    if env.is_interior:
+        return [0.0, 0.0, 0.0]
+    elevation = math.radians(env.elevation)
+    if toward_sun:
+        glow = math.exp(-elevation * env.sky_glow_focus) + 0.35
+        haze = 1.0
+    else:
+        glow = math.exp(-(math.pi - elevation) * env.sky_glow_focus)
+        haze = env.sky_grade[2]
+    return [
+        min(1.0, color * haze + 0.6 * env.sky_glow_strength * glow * glow_color)
+        for color, glow_color in zip(env.haze_color, env.sky_glow_color)
+    ]
+
+
+def _set_sky(
+    env: EnvironmentConfig,
+    *,
+    tint: List[float],
+    brightness: float,
+    haze: List[float],
+    glow: List[float],
+    glow_strength: float,
+    grade: List[float],
+) -> None:
+    """Set every value of the sky at once, so that no preset keeps another one's by mistake."""
+    env.sky_tint = tint
+    env.sky_brightness = brightness
+    env.haze_color = haze
+    env.sky_glow_color = glow
+    env.sky_glow_strength = glow_strength
+    env.sky_grade = grade
+
+
 def _set_light(env: EnvironmentConfig, sun: float, shadow: float) -> None:
     """Choose the strengths that give this light on open ground, whatever the colours and height."""
     height = math.sin(math.radians(env.elevation))
-    env.sun_strength = min(STRONGEST_SUN, sun / (_brightness(env.sun_color) * height))
+    color = _brightness(env.sun_color)
+    env.sun_strength = min(
+        STRONGEST_SUN, MOST_SUN_TO_SHADOW * shadow / color, sun / (color * height)
+    )
     env.ambient_strength = shadow / (_brightness(env.ambient_color) * SDR_AMBIENT_GAIN)
 
 
@@ -319,35 +368,48 @@ def solve_time_of_day(
         cfg.preset_name = "dawn"
         cfg.sun_color = [1.0, 0.55 + t * 0.25, 0.3 + t * 0.3]
         cfg.ambient_color = [0.45, 0.35, 0.60]
-        cfg.sky_tint = [0.40, 0.30, 0.55]
-        cfg.sky_glow_color = [1.0, 0.45, 0.20]
+        # The yardsticks here are the game's own missions: c1m1 and c4m4 for a low sun.
+        _set_sky(
+            cfg, tint=[0.72, 0.55, 0.66], brightness=0.85, haze=[0.44, 0.34, 0.36],
+            glow=[1.0, 0.62, 0.38], glow_strength=0.7, grade=[0.65, 0.6, 0.75],
+        )
         cfg.fog_distance = 1100.0
     elif 7.0 <= h < 11.0:
         # Morning
         cfg.preset_name = "morning"
-        cfg.sun_strength = 0.95
         cfg.sun_color = [1.0, 0.92, 0.80]
-        cfg.ambient_strength = 0.28
-        cfg.ambient_color = [0.40, 0.50, 0.65]
-        cfg.sky_tint = [0.42, 0.62, 0.90]
+        cfg.ambient_color = [0.60, 0.66, 0.78]
+        # Full daylight by nine o'clock.
+        _set_light(cfg, 0.34 + 0.46 * min(1.0, (h - 7.0) / 2.0), 0.36)
+        # c4m6, a clear morning.
+        _set_sky(
+            cfg, tint=[0.75, 0.84, 0.98], brightness=1.0, haze=[0.54, 0.58, 0.66],
+            glow=[1.0, 0.92, 0.76], glow_strength=0.5, grade=[0.85, 0.85, 0.95],
+        )
         cfg.fog_distance = 1800.0
     elif 11.0 <= h < 15.0:
         # High Noon
         cfg.preset_name = "noon"
-        cfg.sun_strength = 1.15
-        cfg.sun_color = [1.0, 1.0, 0.95]
-        cfg.ambient_strength = 0.35
-        cfg.ambient_color = [0.45, 0.55, 0.70]
-        cfg.sky_tint = [0.45, 0.65, 0.95]
+        cfg.sun_color = [1.0, 0.98, 0.93]
+        cfg.ambient_color = [0.66, 0.72, 0.82]
+        _set_light(cfg, 1.15, 0.45)
+        _set_sky(
+            cfg, tint=[0.75, 0.84, 0.98], brightness=1.1, haze=[0.52, 0.58, 0.68],
+            glow=[1.0, 0.95, 0.85], glow_strength=0.4, grade=[0.85, 0.85, 0.95],
+        )
         cfg.fog_distance = 2500.0
     elif 15.0 <= h < 17.5:
         # Afternoon
         cfg.preset_name = "afternoon"
-        cfg.sun_strength = 1.0
         cfg.sun_color = [1.0, 0.90, 0.75]
-        cfg.ambient_strength = 0.30
-        cfg.ambient_color = [0.42, 0.48, 0.62]
-        cfg.sky_tint = [0.40, 0.58, 0.88]
+        cfg.ambient_color = [0.64, 0.64, 0.70]
+        # The sun sinks: from 0.95 at 15:00 to the sunset's first value at 17:30.
+        _set_light(cfg, 0.95 - 0.68 * (h - 15.0) / 2.5, 0.40 - 0.14 * (h - 15.0) / 2.5)
+        # c2m1 and c3m2, a warm afternoon.
+        _set_sky(
+            cfg, tint=[0.78, 0.82, 0.92], brightness=1.0, haze=[0.57, 0.56, 0.58],
+            glow=[1.0, 0.88, 0.66], glow_strength=0.5, grade=[0.8, 0.8, 0.9],
+        )
         cfg.fog_distance = 1900.0
     elif 17.5 <= h < 19.5:
         # Golden Hour / Sunset
@@ -355,22 +417,33 @@ def solve_time_of_day(
         cfg.preset_name = "sunset"
         cfg.sun_color = [1.0, 0.70 - t * 0.3, 0.40 - t * 0.2]
         cfg.ambient_color = [0.45, 0.30, 0.45]
-        cfg.sky_tint = [0.38, 0.28, 0.48]
-        cfg.sky_glow_color = [1.0, 0.50, 0.20]
+        # c1m1 and c3m3.
+        _set_sky(
+            cfg, tint=[0.72, 0.46, 0.58], brightness=0.8, haze=[0.44, 0.29, 0.28],
+            glow=[1.0, 0.52, 0.24], glow_strength=0.8, grade=[0.55, 0.5, 0.7],
+        )
         cfg.fog_distance = 1200.0
     elif 19.5 <= h < 21.5:
         # Dusk / Twilight
         cfg.preset_name = "dusk"
         cfg.sun_color = [0.65, 0.35, 0.45]
         cfg.ambient_color = [0.22, 0.22, 0.38]
-        cfg.sky_tint = [0.18, 0.16, 0.30]
+        # c3m4. The glow is the rising moon's here: the sun is already gone.
+        _set_sky(
+            cfg, tint=[0.45, 0.36, 0.52], brightness=0.55, haze=[0.24, 0.19, 0.27],
+            glow=[0.75, 0.55, 0.55], glow_strength=0.25, grade=[0.7, 0.6, 0.85],
+        )
         cfg.fog_distance = 900.0
     else:
         # Night / Midnight
         cfg.preset_name = "night"
         cfg.sun_color = [0.55, 0.65, 0.85]
         cfg.ambient_color = [0.12, 0.15, 0.25]
-        cfg.sky_tint = [0.08, 0.10, 0.18]
+        # c1m2 and c3m5.
+        _set_sky(
+            cfg, tint=[0.3, 0.38, 0.58], brightness=0.4, haze=[0.065, 0.085, 0.135],
+            glow=[0.4, 0.5, 0.72], glow_strength=0.12, grade=[0.8, 0.75, 0.9],
+        )
         cfg.fog_distance = 800.0
 
     if not 7.0 <= h < 17.5:
@@ -382,7 +455,8 @@ def get_environment_preset(name: str, base_world: str = "c1") -> EnvironmentConf
     """Return configured atmosphere & weather for a named preset."""
     n = name.lower().strip()
     if n == "dawn":
-        return solve_time_of_day(6.0, base_world=base_world)
+        # Half an hour after sunrise, when the sun reaches the ground.
+        return solve_time_of_day(6.5, base_world=base_world)
     elif n == "morning":
         return solve_time_of_day(9.0, base_world=base_world)
     elif n == "noon":
@@ -399,20 +473,26 @@ def get_environment_preset(name: str, base_world: str = "c1") -> EnvironmentConf
     elif n in ("pitch_black", "stealth"):
         cfg = solve_time_of_day(1.0, base_world=base_world)
         cfg.preset_name = "pitch_black"
-        # As dark as a map may be. The name stays for old files; nobody can play in the dark.
-        _set_light(cfg, LEAST_OPEN_LIGHT - LEAST_SHADOW_LIGHT + 0.003, LEAST_SHADOW_LIGHT + 0.002)
+        # Dark, but the ground can just be seen. The name stays for old files.
+        _set_light(cfg, 0.075, 0.11)
         cfg.night_world_gain = 0.2
-        cfg.sky_tint = [0.03, 0.04, 0.07]
+        _set_sky(
+            cfg, tint=[0.25, 0.32, 0.48], brightness=0.28, haze=[0.04, 0.052, 0.085],
+            glow=[0.36, 0.45, 0.66], glow_strength=0.08, grade=[0.8, 0.75, 0.9],
+        )
         cfg.fog_distance = 500.0
         return cfg
     elif n in ("rain", "storm", "thunderstorm"):
         cfg = solve_time_of_day(14.0, base_world=base_world)
         cfg.preset_name = "storm"
-        cfg.sun_strength = 0.45
         cfg.sun_color = [0.75, 0.80, 0.85]
-        cfg.ambient_strength = 0.25
-        cfg.ambient_color = [0.35, 0.40, 0.45]
-        cfg.sky_tint = [0.25, 0.30, 0.38]
+        cfg.ambient_color = [0.50, 0.56, 0.64]
+        _set_light(cfg, 0.25, 0.30)  # Most light comes from the clouds.
+        # Darker than c1m4, the overcast mission.
+        _set_sky(
+            cfg, tint=[0.48, 0.53, 0.6], brightness=0.7, haze=[0.33, 0.36, 0.41],
+            glow=[0.7, 0.76, 0.85], glow_strength=0.15, grade=[0.85, 0.8, 0.95],
+        )
         cfg.fog_distance = 700.0
         cfg.rain_intensity = 0.85
         cfg.wet_reflection = 0.90
@@ -421,11 +501,14 @@ def get_environment_preset(name: str, base_world: str = "c1") -> EnvironmentConf
     elif n in ("dust", "sandstorm"):
         cfg = solve_time_of_day(13.0, base_world=base_world)
         cfg.preset_name = "dust"
-        cfg.sun_strength = 0.55
         cfg.sun_color = [1.0, 0.85, 0.60]
-        cfg.ambient_strength = 0.35
-        cfg.ambient_color = [0.65, 0.50, 0.35]
-        cfg.sky_tint = [0.60, 0.48, 0.32]
+        cfg.ambient_color = [0.65, 0.54, 0.40]
+        _set_light(cfg, 0.45, 0.35)
+        # c2m3, with less red: sand, not a sunset.
+        _set_sky(
+            cfg, tint=[0.72, 0.62, 0.46], brightness=0.85, haze=[0.56, 0.48, 0.37],
+            glow=[0.95, 0.8, 0.55], glow_strength=0.35, grade=[0.75, 0.75, 0.85],
+        )
         cfg.fog_distance = 450.0
         cfg.dust_intensity = 0.80
         cfg.heat_shimmer = 0.50
@@ -433,11 +516,13 @@ def get_environment_preset(name: str, base_world: str = "c1") -> EnvironmentConf
     elif n in ("smog", "industrial"):
         cfg = solve_time_of_day(11.0, base_world=base_world)
         cfg.preset_name = "smog"
-        cfg.sun_strength = 0.50
         cfg.sun_color = [0.85, 0.80, 0.65]
-        cfg.ambient_strength = 0.28
-        cfg.ambient_color = [0.42, 0.45, 0.38]
-        cfg.sky_tint = [0.35, 0.38, 0.32]
+        cfg.ambient_color = [0.52, 0.54, 0.46]
+        _set_light(cfg, 0.38, 0.28)
+        _set_sky(
+            cfg, tint=[0.6, 0.62, 0.52], brightness=0.75, haze=[0.42, 0.42, 0.35],
+            glow=[0.85, 0.82, 0.62], glow_strength=0.2, grade=[0.8, 0.75, 0.9],
+        )
         cfg.fog_distance = 600.0
         cfg.smog_intensity = 0.75
         cfg.wet_reflection = 0.40
@@ -447,8 +532,11 @@ def get_environment_preset(name: str, base_world: str = "c1") -> EnvironmentConf
         cfg.preset_name = "volcanic"
         cfg.sun_color = [1.0, 0.50, 0.25]
         cfg.ambient_color = [0.35, 0.22, 0.20]
-        _set_light(cfg, 0.10, 0.13)
-        cfg.sky_tint = [0.22, 0.15, 0.15]
+        _set_light(cfg, 0.10, 0.17)
+        _set_sky(
+            cfg, tint=[0.52, 0.34, 0.3], brightness=0.6, haze=[0.27, 0.16, 0.13],
+            glow=[1.0, 0.42, 0.18], glow_strength=0.5, grade=[0.65, 0.6, 0.8],
+        )
         cfg.fog_distance = 650.0
         cfg.volcanic_ash = 0.70
         cfg.lava_glow = 0.85
@@ -459,7 +547,11 @@ def get_environment_preset(name: str, base_world: str = "c1") -> EnvironmentConf
         cfg.ambient_strength = 0.35  # About the light of the game's indoor mission c2m2.
         cfg.ambient_color = [0.30, 0.32, 0.35]
         cfg.night_world_gain = 0.0  # As in the game's indoor missions: only lamps light these.
-        cfg.sky_tint = [0.0, 0.0, 0.0]
+        # No sky and no haze, as in c2m2 and c2m4.
+        _set_sky(
+            cfg, tint=[0.0, 0.0, 0.0], brightness=0.0, haze=[0.0, 0.0, 0.0],
+            glow=[0.0, 0.0, 0.0], glow_strength=0.0, grade=[1.0, 1.0, 1.0],
+        )
         cfg.fog_distance = 300.0
         cfg.horizon_low = 0.0
         cfg.horizon_high = 0.0

@@ -25,6 +25,7 @@
     "games/mw3/mod-tools/editor/core/map_scenery.py",
     "games/mw3/mod-tools/editor/core/map_support.json",
     "games/mw3/mod-tools/editor/core/map_world.py",
+    "games/mw3/mod-tools/editor/core/old_lighting.json",
     "games/mw3/mod-tools/editor/core/old_lighting.py",
     "games/mw3/mod-tools/editor/core/mission_loader.py",
     "games/mw3/mod-tools/editor/core/project.py",
