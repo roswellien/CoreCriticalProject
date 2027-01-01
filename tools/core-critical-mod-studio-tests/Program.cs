@@ -41,6 +41,7 @@ try
     Check("project file handles and concurrent creation", () => ProjectFileAccessChecks.Run(Folder("file-access")));
     Check("project storage and directory creation", () => ProjectKindChecks.RunStorage(Folder("project-storage")));
     Check("project kinds and durable JSON edits", () => ProjectKindChecks.Run(Folder("project-kind-checks")));
+    Check("the folder for a new project", () => NewProjectFolderChecks.Run(Folder("new-project-folder")));
     Check("a texture can be loaded again", MapViewChecks.RunTextures);
     await CheckAsync("the map ground is drawn again after leaving the section",
         () => wpf.RunAsync("Ground after leaving",
@@ -209,6 +210,10 @@ try
     await CheckAsync("map section opens a map project and shows its notes",
         () => wpf.RunAsync("Map open",
             application => MapSectionChecks.CheckOpen(application, Folder("map-ui-open")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map section shows an error's message and its technical details",
+        () => wpf.RunAsync("Map error details",
+            application => MapSectionChecks.CheckErrorDetails(application, Folder("map-ui-error")),
             TimeSpan.FromSeconds(30)));
     await CheckAsync("map section edits each field with live rule errors",
         () => wpf.RunAsync("Map fields",
