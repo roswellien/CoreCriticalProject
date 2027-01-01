@@ -864,8 +864,12 @@ internal static class MapSectionChecks
         provider.Select();
     }
 
-    private static void Click(MenuItem item) =>
-        item.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+    private static void Click(MenuItem item)
+    {
+        // A real click runs the command itself; raising the event alone doesn't.
+        if (item.Command is RoutedCommand command) command.Execute(null, item.CommandTarget);
+        else item.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+    }
 
     private static void Require(bool condition, string message)
     {
