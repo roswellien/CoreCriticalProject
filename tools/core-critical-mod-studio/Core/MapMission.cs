@@ -122,9 +122,9 @@ public sealed class MapMission(MapProject project)
     /// <summary>What a goal can aim at on this map: the same three kinds as the map builder.</summary>
     public IReadOnlyList<MapGoalTarget> Targets()
     {
-        var targets = new List<MapGoalTarget> { new(AnyEnemy, "All enemies") };
+        var targets = new List<MapGoalTarget> { new(AnyEnemy, "All enemy mechs") };
         // A trigger's type is enough while the map has only one of it. The builder looks for an
-        // object with that ID first, and always reads "any_enemy" as all enemies.
+        // object with that ID first, and always reads "any_enemy" as all enemy mechs.
         targets.AddRange(project.Objects.Where(item => item.IsTrigger)
             .GroupBy(item => item.AssetType).Where(group => group.Count() == 1
                 && !project.Objects.Any(item => item.AssetId == group.Key))
@@ -188,7 +188,7 @@ public sealed class MapMission(MapProject project)
     {
         _ when item.IsSpawn => "The start position can't be a goal.",
         _ when item.AssetId == AnyEnemy =>
-            $"The builder reads the ID \"{AnyEnemy}\" as all enemies, so this can't be a goal.",
+            $"The builder reads the ID \"{AnyEnemy}\" as all enemy mechs, so this can't be a goal.",
         // The types of map_objectives.UNDESTROYABLE_OBJECTS; a Python test compares the two.
         "repair_station" => "A repair station can't be destroyed, so it can't be a goal.",
         "factory" =>
