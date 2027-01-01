@@ -69,6 +69,11 @@ public partial class MechSection : UserControl, IStudioSection
         else SceneView.Stop();
     }
 
+    public void StopWork()
+    {
+        if (!IsClosed) lifetime.Cancel();
+    }
+
     /// <summary>Releases the viewer. The window calls this once it is certain to close.</summary>
     public void Shutdown()
     {

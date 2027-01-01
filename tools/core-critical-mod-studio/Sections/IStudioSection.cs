@@ -32,6 +32,12 @@ public interface IStudioSection
     /// </summary>
     void SetActive(bool active);
 
+    /// <summary>
+    /// Stops background work and an unfinished mouse action. The window calls this for all sections
+    /// before it releases the first one, because releasing a 3D view can take seconds.
+    /// </summary>
+    void StopWork();
+
     /// <summary>Releases everything. The window calls this once it is certain to close.</summary>
     void Shutdown();
 }

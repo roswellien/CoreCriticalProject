@@ -1048,27 +1048,48 @@ internal static class MapSectionChecks
         };
         var section = window.MapEditor;
         section.Layout = MakeLayout(root);
-        bool isSaved = false, isVisible = true, isStillOpen = false;
+        bool isSaved = false, isVisible = true, isStillOpen = false, isWorking = true;
+        var loadCancelled = new TaskCompletionSource<MapData>();
+        section.MapView.LoadGround = (_, _, cancellation) =>
+        {
+            cancellation.Register(() => loadCancelled.TrySetCanceled());
+            return loadCancelled.Task;
+        };
         var leaveScreen = window.LeaveScreen;
         window.LeaveScreen = () =>
         {
             isSaved = File.ReadAllText(Path.Combine(folder, "project.json")).Contains("Saved last");
-            isStillOpen = !section.IsClosed;
+            isStillOpen = !window.MechEditor.IsClosed && !section.IsClosed
+                && !window.CampaignEditor.IsClosed;
+            isWorking = !loadCancelled.Task.IsCompleted;
             leaveScreen();
             isVisible = IsWindowVisible(new WindowInteropHelper(window).Handle);
         };
         try
         {
-            // Shown by Windows alone, far off the screen: WPF's Show() would start the 3D view.
+            // Shown by Windows alone: WPF's Show() would start the 3D view. WPF hasn't placed the
+            // window then, so it is moved off the screen here.
             const int showWithoutFocus = 8;
             var handle = new WindowInteropHelper(window).EnsureHandle();
+            const uint withoutFocusOrOrder = 0x0010 | 0x0004;
+            Require(SetWindowPos(handle, IntPtr.Zero, -20000, -20000, 1, 1, withoutFocusOrOrder),
+                "The window could not be moved off the screen.");
             ShowWindow(handle, showWithoutFocus);
             Require(IsWindowVisible(handle), "The window did not open.");
             await section.UseProjectAsync(MapProject.Open(folder));
             section.TitleEditor.Text = "Saved last";
+            window.AskToSaveChanges = () => MessageBoxResult.Cancel;
+            window.Close();
+            Require(IsWindowVisible(handle) && !section.IsClosed,
+                "Cancelling the question took the window off the screen.");
+            window.AskToSaveChanges = () => MessageBoxResult.Yes;
+            var loading = section.MapView.ShowBaseAsync(MapBases.Find("c1"));
+            Require(section.MapView.IsLoading, "The ground did not start loading.");
             window.Close();
             Require(isSaved && isStillOpen,
                 "The 3D views were released before the project was saved.");
+            Require(!isWorking, "The ground was still loading when the window went.");
+            await loading;
             Require(!isVisible && section.IsClosed,
                 "The window stayed on the screen while the 3D views were released.");
         }
@@ -1081,6 +1102,10 @@ internal static class MapSectionChecks
 
     [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(
+        IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
 
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr window, int command);

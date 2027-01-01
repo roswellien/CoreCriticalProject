@@ -66,15 +66,21 @@ public partial class CampaignSection : UserControl, IStudioSection
     internal IReadOnlyList<MissionRow> Rows => missionRows;
     internal IReadOnlyList<CampaignMap> LoadedMaps => loadedMaps;
 
+    public void StopWork()
+    {
+        if (IsClosed) return;
+        CancelBackgroundMapLoad();
+        lifetime.Cancel();
+    }
+
     /// <summary>
     /// Releases cancellation resources. Called once the window is certain to close.
     /// </summary>
     public void Shutdown()
     {
         if (IsClosed) return;
+        StopWork();
         IsClosed = true;
-        CancelBackgroundMapLoad();
-        lifetime.Cancel();
         lifetime.Dispose();
     }
 

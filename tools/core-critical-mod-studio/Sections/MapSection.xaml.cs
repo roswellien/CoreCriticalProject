@@ -137,6 +137,12 @@ public partial class MapSection : UserControl, IStudioSection
         ShowBaseInView();
     }
 
+    public void StopWork()
+    {
+        TerrainPanel.Stop();
+        MapView.CancelLoading();
+    }
+
     /// <summary>Releases the section. The window calls this once it is certain to close.</summary>
     public void Shutdown()
     {
@@ -145,8 +151,7 @@ public partial class MapSection : UserControl, IStudioSection
         DetachProject();
         MissionPanel.Loadout.Close();
         ExportPanel.Close();
-        TerrainPanel.Stop();
-        MapView.CancelLoading();
+        StopWork();
         MapView.View.Dispose();
         Project = null;
     }

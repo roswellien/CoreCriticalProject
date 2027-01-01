@@ -524,6 +524,9 @@ public partial class MainWindow : Window
         if (!ConfirmDiscard()) { e.Cancel = true; return; }
         // Freeing the 3D views waits for the display driver, which can take seconds while other
         // programs use the graphics card. Nothing is left to ask or save, so the window goes first.
+        // The work stops before that: a Studio started again at once needs the map tools, and hiding
+        // the window ends a brush stroke as if the button had been let go.
+        foreach (var place in sections) place.Section.StopWork();
         LeaveScreen();
         foreach (var place in sections) place.Section.Shutdown();
     }
