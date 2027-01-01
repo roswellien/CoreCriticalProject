@@ -411,7 +411,9 @@ class DonorFitTests(unittest.TestCase):
             size=struct.unpack_from('<I',raw,12)[0]
             document=json.loads(raw[20:20+size]);binary=raw[28+size:]
             index=len(document['nodes'])
-            document['nodes'].append(dict(name='cockpit_eye',translation=[.1,.9,.2],rotation=[math.sin(.15),0,0,math.cos(.15)]))
+            camera_rotation=[math.cos(math.pi/4)*math.sin(.15),math.sin(math.pi/4)*math.sin(.15),
+                             math.sin(math.pi/4)*math.cos(.15),math.cos(math.pi/4)*math.cos(.15)]
+            document['nodes'].append(dict(name='cockpit_eye',translation=[.1,.9,.2],rotation=camera_rotation))
             document['scenes'][0]['nodes'].append(index)
             mount=len(document['nodes'])
             document['nodes'].append(dict(name='display_mount',translation=[.4,.2,-.3],
@@ -436,14 +438,21 @@ class DonorFitTests(unittest.TestCase):
             np.testing.assert_allclose(np.asarray(socket['transform']).reshape(4,4)[:3,3],eye,atol=1e-8)
             self.assertGreater(eye[2],.8*report['height'])
             scale=report['height']/4
+            inverse_view=_quaternion(camera_rotation,'authored camera')[:3,:3].T
             for key,source_position in [('cockpit_HUD',[.4,.4,-.3]),('cockpit_TargetInfo',[.3,.2,-.3])]:
                 attachment=report['sockets'][key]
                 self.assertEqual(attachment['owner'],'Torso_Pitch')
                 self.assertEqual(attachment['kind'],'other')
-                np.testing.assert_allclose(attachment['position'],np.asarray(eye)+(np.asarray(source_position)-[.1,.9,.2])*scale,atol=1e-7)
+                np.testing.assert_allclose(attachment['position'],np.asarray(eye)+inverse_view@(np.asarray(source_position)-[.1,.9,.2])*scale,atol=1e-7)
             self.assertNotIn('cockpit_cockpit_eye',report['sockets'])
             np.testing.assert_allclose(np.asarray(socket['transform']).reshape(4,4)[:3,:3],
-                _quaternion([math.sin(.15),0,0,math.cos(.15)],'authored camera')[:3,:3]*scale,atol=1e-7)
+                np.eye(3)*scale,atol=1e-7)
+            np.testing.assert_allclose(np.asarray(report['cockpit_to_fit']).reshape(4,4)[:3,:3],inverse_view*scale,atol=1e-7)
+            fitted_cockpit=json.loads(Path(result['cockpit']).read_text())
+            corners=fitted_cockpit['objects'][0]['vertices']
+            for corner,position in zip(corners,[[0,0,0],[0,1,0],[0,0,1]]):
+                np.testing.assert_allclose(corner['position'],np.asarray(eye)+inverse_view@(np.asarray(position)-[.1,.9,.2])*scale,atol=1e-7)
+                np.testing.assert_allclose(corner['normal'],inverse_view@np.array([1,0,0]),atol=1e-7)
 
     def test_colour_fit_preserves_source_material_metadata_and_surface_colour(self):
         with tempfile.TemporaryDirectory() as temporary:

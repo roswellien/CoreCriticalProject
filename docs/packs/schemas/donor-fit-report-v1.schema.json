@@ -522,6 +522,17 @@
           }
         }
       }
+    },
+    "cockpit_to_fit": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": -1000000000000.0,
+        "maximum": 1000000000000.0
+      },
+      "minItems": 16,
+      "maxItems": 16,
+      "description": "View-local cockpit to fitted space, including camera-frame alignment; absent for older reports or no cockpit."
     }
   },
   "$defs": {

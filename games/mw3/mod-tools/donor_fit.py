@@ -571,7 +571,8 @@ def cockpit_sockets(reader, transform, owner, occupied):
         kind = extras.get("donorSocketKind") if isinstance(extras,dict) else None
         primary = node.get("name") == "cockpit_eye"
         if kind is not None or primary:
-            kind = kind or "cockpit-eye"
+            if kind is None:
+                kind = "cockpit-eye"
             _check(kind in ("weapon","cockpit-eye","other"),key,"Unsupported cockpit socket kind.")
             if primary:
                 _check(kind == "cockpit-eye",key,"The primary camera must be marked cockpit-eye.")
@@ -769,9 +770,22 @@ def run_donor_fit(request_path, *, blender=None):
             anchors = [key for key,joint in skeleton["joints"].items() if joint["name"]=="Cockpit"]
             if anchors:
                 anchor = (source_to_fit @ posed[anchors[0]])[:3,3]
-                cockpit_transform = source_to_fit.copy()
+                source_camera = _array(cockpit_sockets(cockpit_reader,np.eye(4),"Torso_Pitch",set())["cockpit_scene_eye"]["transform"])
+                rotation = source_camera[:3,:3].copy()
+                lengths = np.linalg.norm(rotation,axis=0)
+                _check(bool(np.all(lengths>1e-10)),"cockpit_scene_eye","The source camera has a singular frame.")
+                rotation /= lengths
+                _check(np.max(np.abs(rotation.T @ rotation-np.eye(3)))<1e-4 and np.linalg.det(rotation)>.999,
+                       "cockpit_scene_eye","The source camera frame has shear or reflection; provide a proper camera rotation.")
+                # A first-person actor has its own forward/up frame. Align that
+                # view frame, not the arbitrary axes of the exterior joint.
+                # This rotates every interior point without changing its size.
+                pose_delta = posed[anchors[0]] @ np.linalg.inv(originals[anchors[0]])
+                alignment = np.eye(4)
+                alignment[:3,:3] = pose_delta[:3,:3] @ rotation.T
+                cockpit_transform = source_to_fit @ alignment
                 cockpit_transform[:3,3] += anchor-(cockpit_transform @ np.append(cockpit_eye,1))[:3]
-                warnings.append("Source cockpit camera anchored to the fitted exterior Cockpit joint; interior remains a separate scene.")
+                warnings.append("Source cockpit camera frame aligned to fitted forward/up and anchored to the exterior Cockpit joint; interior remains a separate scene.")
             else:
                 cockpit_transform = source_to_fit.copy()
                 warnings.append("No exterior Cockpit joint; source cockpit keeps its supplied world placement.")
@@ -863,6 +877,8 @@ def run_donor_fit(request_path, *, blender=None):
                       preview=previews,sockets=sockets,faces=face_ids,budgets=[budget0,budget1],reductions=[reduction0,reduction1],
                       source_to_fit=source_to_fit.reshape(-1).tolist(),segment_lengths_preserved=True,
                       source_assignments=source_assignments)
+        if cockpit_record:
+            report["cockpit_to_fit"] = cockpit_transform.reshape(-1).tolist()
         _schema(report,"donor-fit-report")
         _write(stage/"fit-report.json",report)
         for key,digest in snapshot.items():
