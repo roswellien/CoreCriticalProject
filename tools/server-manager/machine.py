@@ -153,8 +153,12 @@ class Machine:
             self._servers[server_id] = server
             return server
 
-    def change_settings(self, server_id: str, given: object) -> None:
-        """Stores new settings. A running server takes them when it is started again."""
+    def change_settings(self, server_id: str, given: object, before: object = None) -> None:
+        """Stores new settings. A running server takes them when it is started again.
+
+        `before` is what the sender changed them from, if known: somebody else may have stored
+        others since, which must not be lost without a word.
+        """
         server = self.server(server_id)
         settings = server_settings.merge(given)
         port = settings["server"]["port"]
@@ -162,6 +166,8 @@ class Machine:
             # It can have been removed in the meantime.
             if self._servers.get(server_id) is not server:
                 raise GameServerError("This server does not exist any more.")
+            if before is not None and before != server.settings:
+                raise GameServerError("Somebody else has changed them. Open the settings again.")
             if port not in self.config.game_ports:
                 raise server_settings.SettingsError(
                     f"Port {port} is not for game servers on this machine"
@@ -187,8 +193,5 @@ class Machine:
         server_settings.write(path, text, self.config.program)
 
     def _used_ports(self, except_for: str = "") -> set[int]:
-        return {
-            server.settings["server"]["port"]
-            for server in self._servers.values()
-            if server.id != except_for
-        }
+        others = [server for server in self._servers.values() if server.id != except_for]
+        return set().union(*(server.ports() for server in others))

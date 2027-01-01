@@ -153,6 +153,7 @@ async function act(server, action, value, doneText) {
 }
 
 byId("add-server").addEventListener("click", async () => {
+    byId("add-server").disabled = true;
     try {
         const { id } = await post("/api/servers", {});
         chosenId = id;
@@ -161,6 +162,7 @@ byId("add-server").addEventListener("click", async () => {
     } catch (problem) {
         showMessage(problem.message, true);
     }
+    byId("add-server").disabled = false;
     await refresh();
 });
 
@@ -283,9 +285,11 @@ function buildOverview(panel, server) {
     );
     const endRound = element("button", { id: "end-round", class: "secondary" }, "End the round");
     endRound.addEventListener("click", async () => {
+        // Not chosen() after the question: in the meantime that can be another server.
+        const shown = chosen();
         const text = "Everybody goes back to the lobby, and nobody has won.";
         if (await askFirst("End this round?", text, "End the round")) {
-            act(chosen(), "end_round", null, "The round is over.");
+            act(shown, "end_round", null, "The round is over.");
         }
     });
     row.append(startRound, endRound);
@@ -410,12 +414,17 @@ function fillPlayers(server) {
         kick.addEventListener("click", async () => {
             const text = "The player can join again by hand.";
             if (!(await askFirst(`Remove ${player.name}?`, text, "Remove"))) return;
-            act(chosen(), "kick", player.id, `${player.name} is removed.`);
+            // A server that was started again gives the numbers to other players.
+            const now = servers.find((other) => other.id === server.id);
+            const isHere = now?.players.some(
+                (other) => other.id === player.id && other.name === player.name,
+            );
+            if (isHere) act(now, "kick", player.id, `${player.name} is removed.`);
+            else showMessage(`${player.name} has already left.`, true);
         });
         const name = element("span", {}, player.name);
         if (player.away) name.append(element("span", { class: "amber" }, " (connection lost)"));
-        // Without a connection there is nothing to cut; the server gives the place up by itself.
-        return element("div", { class: "row player" }, player.away ? [name] : [name, kick]);
+        return element("div", { class: "row player" }, [name, kick]);
     });
     box.replaceChildren(...rows);
 }
@@ -447,10 +456,11 @@ function fillResult(result) {
 }
 
 async function refreshLog() {
-    const id = chosenId;
-    const answer = await get(`/api/servers/${id}/log?after=${shownLogCount}`);
     const log = byId("log");
-    if (!log || id !== chosenId) return;
+    const after = shownLogCount;
+    const answer = await get(`/api/servers/${chosenId}/log?after=${after}`);
+    // Another answer was faster, or another log is shown by now.
+    if (!log || log !== byId("log") || after !== shownLogCount) return;
     // The machine's program was started again and counts from the beginning.
     if (answer.count < shownLogCount) {
         shownLogCount = 0;

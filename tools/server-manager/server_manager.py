@@ -74,6 +74,8 @@ def main(arguments: list[str]) -> int:
     if len(arguments) != 2 or arguments[0] not in commands:
         print(__doc__, file=sys.stderr)
         return 2
+    # A character that the journal cannot show must not stop a game server.
+    sys.stdout.reconfigure(errors="backslashreplace")
     try:
         config = read_config(Path(arguments[1]).resolve())
     except ConfigError as error:

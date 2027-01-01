@@ -120,6 +120,14 @@ class SettingsTest(MachineTestCase):
         path.write_text(text, encoding="utf-8")
         self.assertEqual(server_settings.read(path), settings)
 
+    def test_reads_files_written_by_hand(self) -> None:
+        path = self.folder / "server.toml"
+        text = '\ufeff[server]\naddress = "1.2.3.4"\n[rules]\ngame_type = "free-for-all"\n'
+        text += '[mechs]\nstock_variants = ["Mad Cat: Primary", "thor:alternate b"]\n'
+        path.write_text(text, encoding="utf-8")
+        variants = server_settings.read(path)["mechs"]["stock_variants"]
+        self.assertEqual(variants, ["Madcat: Primary", "Thor: Alternate B"])
+
     def test_refuses_what_it_does_not_know(self) -> None:
         for given in (
             None,
@@ -220,6 +228,19 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(status.last_result["winner"], "")
         self.assertEqual(status.last_result["scores"][0]["name"], "Pilot 9")
 
+    def test_asks_for_the_players_once_at_a_time(self) -> None:
+        status = Status()
+        for line, questions in (
+            ("Listening 1.2.3.4:5 0/8", ["maps", "players"]),
+            ("Players 1/8", []),
+            ("Players 2/8", []),
+            ("Players Listed 0", ["players"]),
+            ("Players Listed 2", []),
+            ("Players 1/8", ["players"]),
+            ("Players Listed 1", []),
+        ):
+            self.assertEqual(status.read_line(line, 0.0), questions, line)
+
     def test_timer_stops(self) -> None:
         self.assertIsNone(self.read("Lobby Timer 60", "Lobby Timer Stopped").timer_ends_at)
 
@@ -286,6 +307,18 @@ class GameServerTest(MachineTestCase):
             server.stop()
         self.assertEqual(server.describe()["state"], "stopped")
 
+    @unittest.skipIf(os.name == "nt", "the stand-in's .cmd file would be killed, not the stand-in")
+    def test_one_that_reads_nothing_holds_up_nobody(self) -> None:
+        with mock.patch.object(game_server, "STOP_TIMEOUT_S", 0.5):
+            server = self.start_server("deaf")
+            wait_until(lambda: server.describe()["state"] == "running")
+            with self.assertRaisesRegex(GameServerError, "does not answer"):
+                for _ in range(100_000):
+                    server.send("players")
+            self.assertEqual(server.describe()["state"], "running")
+            server.stop()
+        self.assertEqual(server.describe()["state"], "stopped")
+
     def test_start_and_stop_at_the_same_time(self) -> None:
         server = self.start_server()
         changes = [server.restart, server.stop, server.start] * 4
@@ -320,6 +353,24 @@ class MachineTest(MachineTestCase):
             with self.subTest(port=port), self.assertRaises(server_settings.SettingsError):
                 self.machine.change_settings(second.id, settings)
 
+    def test_port_is_taken_until_the_next_start(self) -> None:
+        server = self.start_server()
+        wait_until(lambda: server.describe()["state"] == "running")
+        settings = server_settings.merge(server.settings)
+        settings["server"]["port"] = 27941
+        self.machine.change_settings(server.id, settings)
+        self.assertEqual(self.machine.create().settings["server"]["port"], 27940)
+        with self.assertRaisesRegex(GameServerError, "All ports"):
+            self.machine.create()
+
+    def test_two_people_change_settings(self) -> None:
+        server = self.machine.create()
+        before = server.settings
+        self.rename(server, "First")
+        with self.assertRaisesRegex(GameServerError, "Somebody else"):
+            self.machine.change_settings(server.id, before, before)
+        self.machine.change_settings(server.id, before, server.settings)
+
     def test_same_servers_after_a_restart_of_the_machine(self) -> None:
         running, stopped = self.start_server("One"), self.start_server("Two")
         stopped.stop()
@@ -345,9 +396,10 @@ class MachineTest(MachineTestCase):
 
     def test_broken_settings_leave_the_others_alone(self) -> None:
         good, bad = self.machine.create(), self.machine.create()
-        bad.settings_path.write_text("[server", encoding="utf-8")
-        self.machine = Machine(self.config)
-        self.assertEqual([server.id for server in self.machine.servers()], [good.id])
+        for content in ("[server", "server = 5", "rules = 1", "maps = []"):
+            bad.settings_path.write_text(content, encoding="utf-8")
+            self.machine = Machine(self.config)
+            self.assertEqual([server.id for server in self.machine.servers()], [good.id])
 
     def test_wrong_machine_file(self) -> None:
         for changes in (
@@ -463,6 +515,58 @@ class WebTest(MachineTestCase):
     def test_other_networks_get_no_answer(self) -> None:
         for address, is_allowed in (("127.0.0.9", True), ("10.10.10.5", False), ("8.8.8.8", False)):
             self.assertEqual(self.page.verify_request(None, (address, 1)), is_allowed)
+
+    def test_no_request_inside_another(self) -> None:
+        def sent(first_lines: str) -> bytes:
+            inner_body = json.dumps({"password": "wrong"})
+            inner = f"POST /api/sign-in HTTP/1.1\r\nHost: {self.host}\r\nX-MW3-Control: 1\r\n"
+            inner += f"Content-Length: {len(inner_body)}\r\n\r\n{inner_body}"
+            request = f"{first_lines}\r\nContent-Length: {len(inner)}\r\n\r\n{inner}"
+            with socket.create_connection(("127.0.0.1", self.config.port), 10) as connection:
+                connection.sendall(request.encode())
+                answer = b""
+                with contextlib.suppress(ConnectionError):
+                    while part := connection.recv(65536):
+                        answer += part
+                return answer
+
+        for first_lines in (
+            "POST / HTTP/1.1\r\nHost: evil.example",
+            f"GET /api/start HTTP/1.1\r\nHost: {self.host}",
+            f"POST / HTTP/1.1\r\nHost: {self.host}\r\nTransfer-Encoding: chunked",
+        ):
+            self.assertEqual(sent(first_lines).count(b"HTTP/1.1 "), 1, first_lines)
+        self.assertFalse(self.page.sign_ins._wrong_tries)
+
+    def test_several_requests_on_one_connection(self) -> None:
+        connection = http.client.HTTPConnection("127.0.0.1", self.config.port, timeout=10)
+        self.addCleanup(connection.close)
+        for _ in range(3):
+            headers = {"X-MW3-Control": "1"}
+            connection.request("POST", "/api/sign-in", '{"password": "no"}', headers)
+            response = connection.getresponse()
+            response.read()
+            self.assertEqual(response.status, 403)
+            self.assertFalse(response.will_close)
+
+    def test_cookies_of_other_programs(self) -> None:
+        self.sign_in()
+        own = self.cookie
+        for others in ('prefs={"a":1}; %s', "x[y]=1; %s", "flag; %s", "%s; a b=c", "\xe9=1;%s"):
+            self.cookie = others % own
+            self.assertEqual(self.ask("GET", "/api/servers")[0], 200, others)
+        self.cookie = "not_" + own
+        self.assertEqual(self.ask("GET", "/api/servers")[0], 401)
+
+    def test_one_computer_cannot_take_all_connections(self) -> None:
+        address = ("127.0.0.1", self.config.port)
+        idle = [socket.create_connection(address, 10) for _ in range(web.MOST_CONNECTIONS)]
+        with socket.create_connection(address, 10, ("127.0.0.2", 0)) as other:
+            other.sendall(f"GET /api/start HTTP/1.1\r\nHost: {self.host}\r\n\r\n".encode())
+            self.assertTrue(other.recv(100).startswith(b"HTTP/1.1 200"))
+        for connection in idle:
+            connection.close()
+        wait_until(lambda: not self.page._connections)
 
     def test_bad_requests(self) -> None:
         self.sign_in()

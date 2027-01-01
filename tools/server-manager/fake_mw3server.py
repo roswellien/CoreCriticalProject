@@ -1,7 +1,7 @@
 """Stands in for mw3server in the tests: the same lines and commands, without a game.
 
 The name in the settings tells it to misbehave: "crash" ends it at once, "stuck" ignores the
-end of its input. Commands that only exist here: "join ID NAME" and "print TEXT".
+end of its input, and "deaf" reads none of it. Commands that only exist here: "join ID NAME" and "print TEXT".
 """
 
 import sys
@@ -28,6 +28,8 @@ def main() -> int:
         return 1
     say(f"Listening {settings['address']}:{settings['port']} 0/{settings['max_players']}")
     say("Next Map c1mp1")
+    while settings["name"] == "deaf":
+        time.sleep(1)
     players: dict[str, str] = {}
     for raw_line in sys.stdin.buffer:
         words = raw_line.decode().strip().split(" ", 2)

@@ -8,6 +8,8 @@ outlives this program.
 from __future__ import annotations
 
 import collections
+import io
+import os
 import subprocess
 import threading
 import time
@@ -60,6 +62,10 @@ class Status:
         self.refusal = ""
         self.refusal_count = 0
         self._listed: dict[int, str] = {}
+        # One question for the players at a time: mw3server takes only a few commands at once,
+        # and refuses more, which could then be one of the operator's.
+        self._is_list_awaited = False
+        self._is_list_outdated = False
 
     def read_line(self, line: str, now: float) -> list[str]:
         """Learns from a line, and returns the commands that ask for more."""
@@ -67,12 +73,19 @@ class Status:
         two_words = " ".join(words[:2])
         if words[0] == "Listening":
             self.is_up = True
+            self._is_list_awaited = True
             return ["maps", "players"]
         if two_words == "Players Listed":
             self.players, self._listed = self._listed, {}
+            self._is_list_awaited = self._is_list_outdated
+            self._is_list_outdated = False
+            return ["players"] if self._is_list_awaited else []
         elif words[0] == "Players":
             self.player_count = int(words[1].split("/")[0])
-            return ["players"]
+            self._is_list_outdated = self._is_list_awaited
+            is_first_question = not self._is_list_awaited
+            self._is_list_awaited = True
+            return ["players"] if is_first_question else []
         elif words[0] == "Player":
             self._remember_player(int(words[1]), " ".join(words[2:]))
         elif two_words == "Lobby Timer":
@@ -211,11 +224,18 @@ class GameServer:
         with self._lock:
             if self._process is None or not self._status.is_up:
                 raise GameServerError("The server is not running.")
-            self._write(command)
+            if not self._write(command):
+                raise GameServerError("The server does not answer. Restart it.")
 
     def set_settings(self, settings: dict[str, dict]) -> None:
         with self._lock:
             self.settings = settings
+
+    def ports(self) -> set[int]:
+        """Its port, and the one it still has until its next start if that was changed."""
+        with self._lock:
+            used = [self.settings, self._process_settings or self.settings]
+            return {settings["server"]["port"] for settings in used}
 
     def describe(self) -> dict:
         """Everything the page shows about the server."""
@@ -304,21 +324,25 @@ class GameServer:
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
+                    bufsize=0,
                 )
             except OSError as error:
                 return f"The server's program could not be started: {error}."
+            # A program that hangs must not hold up this one: see _write().
+            os.set_blocking(process.stdin.fileno(), False)
             self._process = process
             self._process_settings = self.settings
             self._status = Status()
         last_line = ""
+        output = io.BufferedReader(process.stdout)
         try:
-            while raw_line := process.stdout.readline(MOST_LINE_BYTES):
+            while raw_line := output.readline(MOST_LINE_BYTES):
                 last_line = raw_line.decode("utf-8", "replace").rstrip("\r\n")
                 self._take_line(last_line)
         finally:
             _close_quietly(process.stdin)
             exit_code = process.wait()
-            process.stdout.close()
+            output.close()
             with self._lock:
                 self._process = None
                 self._process_settings = None
@@ -334,24 +358,38 @@ class GameServer:
                 questions = []
             if self._status.is_up:
                 self._problem = ""
+            if line.startswith("Listening "):
+                self._note_used_settings()
             for question in questions:
                 self._write(question)
         if not line.startswith(_ANSWERS):
             self._add_log(line)
 
-    def _write(self, command: str) -> None:
+    def _note_used_settings(self) -> None:
+        """What the program has read, should the file have changed just while it started."""
         try:
-            self._process.stdin.write(command.encode("ascii") + b"\n")
-            self._process.stdin.flush()
+            self._process_settings = server_settings.read(self.settings_path)
+        except server_settings.SettingsError:
+            pass  # Then self.settings, taken before, is as good as anything.
+
+    def _write(self, command: str) -> bool:
+        """False if the program takes no more commands, because it hangs or is ending."""
+        line = command.encode("ascii") + b"\n"
+        try:
+            # Far less than a pipe takes in one piece, so never only a part of the line.
+            return self._process.stdin.write(line) == len(line)
         except (OSError, ValueError):
-            pass  # The program is ending, which _run_once() notices and reports.
+            return False
 
     def _add_log(self, text: str) -> None:
         with self._lock:
             self._log_count += 1
             self._log.append((self._log_count, time.time(), text))
         # For the journal of the machine, which keeps more than the page shows.
-        print(f"[{self.id}] {text}", flush=True)
+        try:
+            print(f"[{self.id}] {text}", flush=True)
+        except OSError:
+            pass  # Without a journal the game goes on all the same.
 
 
 def _seconds_until(moment: float | None, now: float) -> int | None:

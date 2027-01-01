@@ -2,7 +2,8 @@
 
 The names must be the ones that mw3server takes in its settings file. Its own lists are in
 runtime/mw3-re: docs/dedicated-server.example.toml, src/mech3/dedicated_maps.h and
-src/server/stock_variants.cpp. test_real_server.py compares them with a real mw3server.
+src/server/stock_variants.cpp. test_server_manager.py compares
+them with a real mw3server if it gets one.
 """
 
 from __future__ import annotations

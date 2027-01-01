@@ -23,6 +23,8 @@ export async function showSettings(panel, server, machine, showMessage, refresh)
         panel.append(element("p", { class: "error" }, problem.message));
         return;
     }
+    // What is stored, to notice if somebody else stores other settings in the meantime.
+    let before = structuredClone(settings);
     const form = new SettingsForm(settings, machine);
     const error = element("p", { class: "error", role: "alert" });
     const save = element("button", { class: "primary" }, "SAVE");
@@ -32,7 +34,9 @@ export async function showSettings(panel, server, machine, showMessage, refresh)
         error.textContent = "";
         save.disabled = true;
         try {
-            await post(`/api/servers/${server.id}/settings`, { settings: form.settings });
+            const saved = structuredClone(form.settings);
+            await post(`/api/servers/${server.id}/settings`, { settings: saved, before });
+            before = saved;
             showMessage("Saved. The settings count from the next start of the server.");
             await refresh();
         } catch (problem) {

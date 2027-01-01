@@ -5,7 +5,7 @@ in the home network: start, stop, settings, map rotation, next map, ending a rou
 player, scores and the log. The game servers themselves are described in
 [dedicated-server.md](../../runtime/mw3-re/docs/dedicated-server.md).
 
-It needs Python 3.11 or newer and nothing else. `mw3server` must be new enough to have the
+It needs Python 3.11 or newer (3.12 on Windows) and nothing else. `mw3server` must be new enough to have the
 commands `players` and `kick`.
 
 ## Safety
@@ -32,6 +32,7 @@ copy of the game's files in `~/mw3server/game`:
 5. Start it:
 
     ```sh
+    mkdir -p ~/.config/systemd/user
     cp ~/server-manager/mw3-server-manager.service ~/.config/systemd/user/
     loginctl enable-linger
     systemctl --user daemon-reload
@@ -42,6 +43,31 @@ copy of the game's files in `~/mw3server/game`:
    port (UDP) for the players.
 
 Then open `http://ADDRESS:27980/`.
+
+## Installing it in a container
+
+Put this folder and the unpacked game server package (`mw3server`) beside each other, and build
+the image there: `docker build -t mw3-server-manager -f server-manager/Dockerfile .`
+
+Make a folder for the data that belongs to the account of the container (here 1000:1000), with
+your copy of the game's files in `game`, and in `machine.toml`:
+
+```toml
+program = "/mw3server/mw3server"
+game_dir = "/data/game"
+data_dir = "/data"
+```
+
+```sh
+docker run -d --name mw3-servers --restart unless-stopped --init --network host \
+  --user 1000:1000 --read-only --tmpfs /tmp:mode=1777,size=256m --cap-drop ALL \
+  --security-opt no-new-privileges --memory 5g --stop-timeout 30 \
+  --log-opt max-size=10m --log-opt max-file=3 \
+  -v /path/to/data:/data mw3-server-manager
+docker exec -it mw3-servers python3 /server-manager/server_manager.py set-password /data/machine.toml
+```
+
+`/tmp` must be writable for the account, or the lobby works and every round fails.
 
 ## Good to know
 

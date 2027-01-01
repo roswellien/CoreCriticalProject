@@ -7,7 +7,7 @@ a name at it); a request that changes something comes from this page; the sender
 
 from __future__ import annotations
 
-import http.cookies
+import collections
 import http.server
 import ipaddress
 import json
@@ -25,9 +25,12 @@ from server_settings import SettingsError
 COOKIE = "mw3_control"
 MOST_BODY_BYTES = 64 * 1024
 MOST_CONNECTIONS = 64
+# So that one computer cannot keep the others from the page.
+MOST_CONNECTIONS_FROM_ONE = 16
 IDLE_TIMEOUT_S = 20
 # A foreign page cannot add a header of its own to a request to this one.
 PAGE_HEADER = "X-MW3-Control"
+LOCKED_OUT = "Too many wrong tries. Wait 15 minutes."
 
 _PAGE_DIR = Path(__file__).resolve().parent / "page"
 _CONTENT_TYPES = {
@@ -49,6 +52,9 @@ _SECURITY_HEADERS = {
     "Referrer-Policy": "no-referrer",
 }
 _SERVER_PATH = re.compile(r"/api/servers/([a-z0-9-]{1,32})/(log|settings|action)")
+# Other programs on this machine share their cookies with this page, whatever is in them. So
+# only the own one is looked for.
+_COOKIE = re.compile(rf"(?:^|;\s*){COOKIE}=([\w-]+)", re.ASCII)
 _PILOT_ID = re.compile(r"[0-9]{1,10}")
 
 
@@ -80,27 +86,44 @@ class ControlServer(http.server.ThreadingHTTPServer):
         config = machine.config
         names = (config.address, *config.host_names)
         self.allowed_hosts = {f"{name}:{config.port}" for name in names}
-        self._free_connections = threading.BoundedSemaphore(MOST_CONNECTIONS)
+        if config.port == 80:  # Browsers leave this one out.
+            self.allowed_hosts |= set(names)
+        self._connection_lock = threading.Lock()
+        self._connections: collections.Counter[str] = collections.Counter()  # by address
         super().__init__((config.address, config.port), _Handler)
 
     def verify_request(self, request, client_address) -> bool:
         return ipaddress.ip_address(client_address[0]) in self.machine.config.allowed_network
 
     def process_request(self, request, client_address) -> None:
-        if not self._free_connections.acquire(blocking=False):
+        address = client_address[0]
+        with self._connection_lock:
+            is_refused = (
+                self._connections.total() >= MOST_CONNECTIONS
+                or self._connections[address] >= MOST_CONNECTIONS_FROM_ONE
+            )
+            if not is_refused:
+                self._connections[address] += 1
+        if is_refused:
             self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
         except BaseException:
-            self._free_connections.release()
+            self._count_end(address)
             raise
 
     def process_request_thread(self, request, client_address) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._free_connections.release()
+            self._count_end(client_address[0])
+
+    def _count_end(self, address: str) -> None:
+        with self._connection_lock:
+            self._connections[address] -= 1
+            if self._connections[address] == 0:
+                del self._connections[address]
 
     def handle_error(self, request, client_address) -> None:
         pass  # A browser that went away. What fails in an answer itself is reported there.
@@ -124,6 +147,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._answer(self._post)
 
     def _answer(self, handle) -> None:
+        # What a request brings along and nobody reads would be taken for the next request. A
+        # foreign page could write one of its own that way. _read_body() allows more requests.
+        has_body = "Content-Length" in self.headers or "Transfer-Encoding" in self.headers
+        if has_body:
+            self.close_connection = True
         try:
             if self.headers.get("Host", "").lower() not in self.server.allowed_hosts:
                 raise RequestError(HTTPStatus.MISDIRECTED_REQUEST, "Unknown name of this machine")
@@ -182,7 +210,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._send_json({"id": machine.create().id})
             return
         if match and match[2] == "settings":
-            machine.change_settings(match[1], body.get("settings"))
+            machine.change_settings(match[1], body.get("settings"), body.get("before"))
         elif match and match[2] == "action":
             self._act(match[1], body.get("action"), body.get("value"))
         else:
@@ -235,6 +263,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         password = body.get("password")
         if not isinstance(password, str):
             raise RequestError(HTTPStatus.BAD_REQUEST, "The password is missing.")
+        if self.server.sign_ins.is_locked_out(address):
+            raise RequestError(HTTPStatus.TOO_MANY_REQUESTS, LOCKED_OUT)
         token = self.server.sign_ins.sign_in(address, password)
         if token is not None:
             print(f"[page] signed in from {address}", flush=True)
@@ -242,17 +272,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return
         print(f"[page] wrong password from {address}", flush=True)
         if self.server.sign_ins.is_locked_out(address):
-            raise RequestError(
-                HTTPStatus.TOO_MANY_REQUESTS, "Too many wrong tries. Wait 15 minutes."
-            )
+            raise RequestError(HTTPStatus.TOO_MANY_REQUESTS, LOCKED_OUT)
         raise RequestError(HTTPStatus.FORBIDDEN, "The password is wrong.")
 
     def _token(self) -> str:
-        try:
-            cookies = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
-        except http.cookies.CookieError:
-            return ""
-        return cookies[COOKIE].value if COOKIE in cookies else ""
+        match = _COOKIE.search(self.headers.get("Cookie", ""))
+        return match[1] if match else ""
 
     def _is_signed_in(self) -> bool:
         return self.server.sign_ins.is_signed_in(self._token())
@@ -263,12 +288,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _read_body(self) -> dict:
         length_text = self.headers.get("Content-Length", "")
+        keep_alive = self.headers.get("Connection", "").lower() != "close"
         is_length = length_text.isascii() and length_text.isdigit() and len(length_text) < 10
         if not is_length or int(length_text) > MOST_BODY_BYTES:
-            self.close_connection = True  # What it sent is still unread.
             raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "The request is too long.")
         try:
-            body = json.loads(self.rfile.read(int(length_text)) or b"{}")
+            content = self.rfile.read(int(length_text))
+            is_all_read = "Transfer-Encoding" not in self.headers
+            self.close_connection = not (keep_alive and is_all_read)
+            body = json.loads(content or b"{}")
         except (ValueError, RecursionError) as error:
             raise RequestError(HTTPStatus.BAD_REQUEST, "This is no JSON.") from error
         if not isinstance(body, dict):

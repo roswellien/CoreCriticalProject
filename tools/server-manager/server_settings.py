@@ -123,15 +123,28 @@ def to_toml(settings: dict[str, dict], address: str, game_dir: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _spelled_like_the_game(names: object) -> object:
+    """mw3server takes "Mad Cat: Primary" for "Madcat: Primary". The page knows one spelling."""
+    if not isinstance(names, list):
+        return names
+    known = {variant.replace(" ", "").lower(): variant for variant in VARIANTS}
+    return [known.get(str(name).replace(" ", "").lower(), name) for name in names]
+
+
 def read(path: Path) -> dict[str, dict]:
     """The settings in a file, also in one that was written by hand."""
     try:
-        content = tomllib.loads(path.read_text(encoding="utf-8"))
+        content = tomllib.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as error:
         raise SettingsError(f"Cannot read {path.name}: {error}") from error
-    content.get("server", {}).pop("address", None)
-    content.get("server", {}).pop("game_dir", None)
-    content.get("rules", {}).pop("game_type", None)  # there is only one so far
+    not_for_the_page = {"server": ("address", "game_dir"), "rules": ("game_type",)}
+    for section, keys in not_for_the_page.items():
+        if isinstance(content.get(section), dict):
+            for key in keys:
+                content[section].pop(key, None)
+    mechs = content.get("mechs")
+    if isinstance(mechs, dict) and "stock_variants" in mechs:
+        mechs["stock_variants"] = _spelled_like_the_game(mechs["stock_variants"])
     return merge(content)
 
 
