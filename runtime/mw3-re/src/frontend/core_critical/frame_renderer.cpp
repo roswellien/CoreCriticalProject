@@ -1760,7 +1760,14 @@ public:
     }
     const auto cell = std::make_tuple(zcls::world_source_epoch(), std::uint32_t(world), x, z);
     const bool changed = streamed_height_cell_ != cell;
-    if (!changed && (streamed_height_deferred_.empty() || budget->used() >= streamed_height_sample_))
+    // The mission's first cell is read here, before play, so the opening view has its
+    // relief. Later cells are read by the cache's loader thread: until one arrives, its
+    // ground is drawn without relief, as when memory is short.
+    const bool first_cell = !streamed_height_cell_;
+    const std::size_t arrived = streamed_height_cache_->collect();
+    const bool room_for_deferred =
+        !streamed_height_deferred_.empty() && budget->used() < streamed_height_sample_;
+    if (!changed && !arrived && !room_for_deferred)
       return;
     if (changed) {
       std::vector<std::size_t> desired;
@@ -1782,18 +1789,28 @@ public:
     }
     std::size_t admitted = 0;
     std::vector<std::size_t> deferred;
+    using Request = mw34::materials::StreamedHeightCache::Request;
     for (auto id : streamed_height_deferred_) {
-      if (streamed_height_cache_->acquire(id))
+      if (first_cell) {
+        if (streamed_height_cache_->acquire(id))
+          ++admitted;
+        else
+          deferred.push_back(id);
+        continue;
+      }
+      const Request request = streamed_height_cache_->request(id);
+      if (request == Request::ready)
         ++admitted;
-      else
+      else if (request == Request::no_room)
         deferred.push_back(id);
     }
     streamed_height_deferred_.swap(deferred);
     streamed_height_sample_ = budget->used();
     MW3_LOG(I,
-                 "[C1_HEIGHT_STREAM] world=%d cell=%d,%d available=%zu deferred=%zu "
+                 "[C1_HEIGHT_STREAM] world=%d cell=%d,%d available=%zu loading=%zu deferred=%zu "
                  "decoded_bytes=%llu peak_decoded_bytes=%llu\n",
-                 world, x, z, admitted, streamed_height_deferred_.size(),
+                 world, x, z, admitted + arrived, streamed_height_cache_->loading(),
+                 streamed_height_deferred_.size(),
                  static_cast<unsigned long long>(streamed_height_sample_),
                  static_cast<unsigned long long>(budget->peak()));
   }
