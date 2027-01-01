@@ -134,6 +134,22 @@ void check_live_hierarchy_cache() {
     expect(false, "Hierarchy differs after a failed update");
     cache.clear();
     expect(false, "Cleared hierarchy differs");
+
+    // The layout is kept over the scenes, whatever moves between them.
+    cache.start_scene();
+    place(torso);
+    expect(true, "Hierarchy of the scene before hid a moved part");
+    cache.start_scene();
+    zcls::node_set_name(arm, "rarm");
+    expect(false, "Hierarchy of the scene before hid a renamed part");
+    zcls::node_set_name(arm, "larm");
+    expect(false, "Hierarchy missed a renamed part");
+    for (std::uint64_t scene = 0; scene < lh::Cache::kScenesKept; ++scene)
+        cache.start_scene();
+    expect(true, "Hierarchy was forgotten too early");
+    for (std::uint64_t scene = 0; scene <= lh::Cache::kScenesKept; ++scene)
+        cache.start_scene();
+    expect(false, "Hierarchy of a mech that is no longer drawn was kept");
 }
 
 // The scope must put back the flags and rounding it found.

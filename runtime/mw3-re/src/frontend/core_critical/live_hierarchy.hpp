@@ -130,8 +130,9 @@ inline Hierarchy build(const Node *root, std::vector<Step> *steps = nullptr) {
 }
 
 // Main thread only. The game draws a mech one part at a time, and every part needs the
-// whole mech's hierarchy. This keeps it between the parts of one scene. Each use walks the
-// live mech again: a moved part gets its new matrix, worked out exactly as build() does,
+// whole mech's hierarchy. This keeps it between the parts of one scene, and from one scene
+// to the next. A kept node is only read after the walk from the live root has reached it, so
+// one that was freed in between is never touched. Each use walks the live mech again: a moved part gets its new matrix, worked out exactly as build() does,
 // and any other difference builds the hierarchy anew. A SourceAsset's own name counts are
 // not compared: they are fixed once the asset is loaded.
 class Cache {
@@ -155,6 +156,7 @@ class Cache {
         // Keeps the asset's address from being reused by another one.
         std::shared_ptr<const zcls::SourceAsset> asset;
         unsigned rounding{};
+        std::uint64_t last_used_scene{};
     };
 
     Entry &resolve(const Node *root) {
@@ -178,11 +180,23 @@ class Cache {
             entry.structure = ++last_structure_;
             entry.steps = std::move(steps);
         }
+        entry.last_used_scene = scene_;
         return entry;
     }
 
-    // At the start of a scene, so no node or model outlives its use here.
+    // Forgets the mechs that have not been drawn for a while: they may be gone. A frame has
+    // several scenes, and some of them draw no mech.
+    void start_scene() {
+        ++scene_;
+        std::erase_if(entries_, [&](const auto &entry) {
+            return scene_ - entry.second.last_used_scene > kScenesKept;
+        });
+    }
+
+    // When the chosen models change: what was found out about them no longer holds.
     void clear() noexcept { entries_.clear(); }
+
+    static constexpr std::uint64_t kScenesKept = 16;
 
   private:
     // Matrices are only kept while the rounding and other control bits stay the same.
@@ -230,6 +244,7 @@ class Cache {
 
     std::map<const Node *, Entry> entries_;
     std::uint64_t last_structure_{};
+    std::uint64_t scene_{};
 };
 
 } // namespace cc_mw3_re::live_hierarchy
