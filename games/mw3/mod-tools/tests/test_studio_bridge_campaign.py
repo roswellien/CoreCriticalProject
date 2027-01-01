@@ -243,12 +243,17 @@ class FakeContentReportRuntime:
         emit_map_missions: bool = False,
         errored_packs: dict[str, str] | None = None,
         unused_campaigns: set[str] | None = None,
+        unused_missions: dict[str, set[str]] | None = None,
         noisy_output: bool = False,
     ) -> None:
         self.allow_card_keys = allow_card_keys
         self.emit_map_missions = emit_map_missions
         self.errored_packs = dict(errored_packs or {})
         self.unused_campaigns = set(unused_campaigns or set())
+        self.unused_missions = {
+            pack_id: {name.casefold() for name in names}
+            for pack_id, names in (unused_missions or {}).items()
+        }
         self.noisy_output = noisy_output
         self.calls: list[dict[str, Any]] = []
 
@@ -298,15 +303,17 @@ class FakeContentReportRuntime:
                 continue
             gameplay = manifest.get("gameplay")
             rows: list[tuple[str, str]] = []
+            pack_id = manifest.get("id")
             if isinstance(gameplay, dict) and isinstance(gameplay.get("root"), str):
                 mod_txt = folder / gameplay["root"] / "mod.txt"
                 if mod_txt.is_file():
                     rows = pack_builder._mod_file_rows(mod_txt)
-                    for key, value in rows:
-                        if key == "world" and self._has_world_file(
-                            folder / gameplay["root"], value
-                        ):
-                            available_worlds.add(value.casefold())
+                    if pack_id not in self.errored_packs:
+                        for key, value in rows:
+                            if key == "world" and self._has_world_file(
+                                folder / gameplay["root"], value
+                            ):
+                                available_worlds.add(value.casefold())
             parsed_packs.append((folder, manifest, rows))
 
         sources: list[dict[str, Any]] = []
@@ -322,7 +329,13 @@ class FakeContentReportRuntime:
             problems: list[dict[str, Any]] = []
             used = True
 
+            map_items: list[dict[str, Any]] = []
+            mission_items: list[dict[str, Any]] = []
+            campaign_items: list[dict[str, Any]] = []
+
             if pack_id in self.errored_packs:
+                # Mirror content_report.cpp: a pack with manifest or mod.txt errors is
+                # marked unused and leaves adds empty.
                 used = False
                 problems.append(
                     {
@@ -332,85 +345,90 @@ class FakeContentReportRuntime:
                         "file": "mod.txt",
                     }
                 )
-
-            map_items: list[dict[str, Any]] = []
-            mission_items: list[dict[str, Any]] = []
-            campaign_items: list[dict[str, Any]] = []
-
-            for key, value in rows:
-                if key == "world" and gameplay_dir is not None:
-                    world_ok = self._has_world_file(gameplay_dir, value)
-                    map_items.append({"name": value, "kind": "world", "used": used and world_ok})
-                    if not world_ok:
-                        problems.append(
-                            {
-                                "code": "mod-world-invalid",
-                                "severity": "error",
-                                "message": "A world row has no usable world file.",
-                                "file": "mod.txt",
-                            }
+            else:
+                for key, value in rows:
+                    if key == "world" and gameplay_dir is not None:
+                        world_ok = self._has_world_file(gameplay_dir, value)
+                        map_items.append(
+                            {"name": value, "kind": "world", "used": used and world_ok}
                         )
-                    elif self.emit_map_missions:
-                        for number in self._world_mission_numbers(gameplay_dir, value):
-                            mission_items.append({"name": f"{value}/{number}", "used": used})
-                elif key == "campaign" and gameplay_dir is not None:
-                    campaign_path = gameplay_dir / value
-                    stem = Path(value).stem
-                    entry_name = f"{pack_id}~{stem}"
-                    if not campaign_path.is_file():
+                        if not world_ok:
+                            problems.append(
+                                {
+                                    "code": "mod-world-invalid",
+                                    "severity": "error",
+                                    "message": "A world row has no usable world file.",
+                                    "file": "mod.txt",
+                                }
+                            )
+                        elif self.emit_map_missions:
+                            rejected = self.unused_missions.get(pack_id, set())
+                            for number in self._world_mission_numbers(gameplay_dir, value):
+                                mission_name = f"{value}/{number}"
+                                mission_used = used and mission_name.casefold() not in rejected
+                                mission_items.append(
+                                    {"name": mission_name, "used": mission_used}
+                                )
+                    elif key == "campaign" and gameplay_dir is not None:
+                        campaign_path = gameplay_dir / value
+                        stem = Path(value).stem
+                        entry_name = f"{pack_id}~{stem}"
+                        if not campaign_path.is_file():
+                            campaign_items.append(
+                                {"name": entry_name, "title": manifest["name"], "used": False}
+                            )
+                            problems.append(
+                                {
+                                    "code": "mod-campaign-invalid",
+                                    "severity": "error",
+                                    "message": "Campaign file is missing.",
+                                    "file": "mod.txt",
+                                }
+                            )
+                            continue
+                        try:
+                            parsed = _parse_campaign_file(
+                                campaign_path.read_text(encoding="utf-8"),
+                                allow_card_keys=self.allow_card_keys,
+                            )
+                        except ValueError as error:
+                            campaign_items.append(
+                                {"name": entry_name, "title": manifest["name"], "used": False}
+                            )
+                            problems.append(
+                                {
+                                    "code": "mod-campaign-invalid",
+                                    "severity": "error",
+                                    "message": f"Campaign file failed to parse ({error}).",
+                                    "file": "mod.txt",
+                                }
+                            )
+                            continue
+                        missing_world = any(
+                            world.casefold() not in available_worlds
+                            for world, _number in parsed["missions"]
+                        )
+                        campaign_used = (
+                            used
+                            and not missing_world
+                            and pack_id not in self.unused_campaigns
+                        )
+                        if missing_world:
+                            problems.append(
+                                {
+                                    "code": "mod-campaign-invalid",
+                                    "severity": "error",
+                                    "message": "A campaign mission names an unavailable world.",
+                                    "file": "mod.txt",
+                                }
+                            )
                         campaign_items.append(
-                            {"name": entry_name, "title": manifest["name"], "used": False}
+                            {"name": entry_name, "title": parsed["name"], "used": campaign_used}
                         )
-                        problems.append(
-                            {
-                                "code": "mod-campaign-invalid",
-                                "severity": "error",
-                                "message": "Campaign file is missing.",
-                                "file": "mod.txt",
-                            }
-                        )
-                        continue
-                    try:
-                        parsed = _parse_campaign_file(
-                            campaign_path.read_text(encoding="utf-8"),
-                            allow_card_keys=self.allow_card_keys,
-                        )
-                    except ValueError as error:
-                        campaign_items.append(
-                            {"name": entry_name, "title": manifest["name"], "used": False}
-                        )
-                        problems.append(
-                            {
-                                "code": "mod-campaign-invalid",
-                                "severity": "error",
-                                "message": f"Campaign file failed to parse ({error}).",
-                                "file": "mod.txt",
-                            }
-                        )
-                        continue
-                    missing_world = any(
-                        world.casefold() not in available_worlds
-                        for world, _number in parsed["missions"]
-                    )
-                    campaign_used = (
-                        used
-                        and not missing_world
-                        and pack_id not in self.unused_campaigns
-                    )
-                    if missing_world:
-                        problems.append(
-                            {
-                                "code": "mod-campaign-invalid",
-                                "severity": "error",
-                                "message": "A campaign mission names an unavailable world.",
-                                "file": "mod.txt",
-                            }
-                        )
-                    campaign_items.append(
-                        {"name": entry_name, "title": parsed["name"], "used": campaign_used}
-                    )
-                    for world, number in parsed["missions"]:
-                        mission_items.append({"name": f"{world}/{number}", "used": campaign_used})
+                        for world, number in parsed["missions"]:
+                            mission_items.append(
+                                {"name": f"{world}/{number}", "used": campaign_used}
+                            )
 
             if map_items:
                 adds["maps"] = sorted(map_items, key=lambda item: item["name"])
@@ -1291,14 +1309,43 @@ class CampaignCompilerTests(unittest.TestCase):
         self.assertEqual(parsed["author"], "Pilot One")
         self.assertEqual(parsed["description"], "One concise card line.")
 
-        # Empty author/description are left out even when card keys are supported.
-        empty_cards_project = _sample_project(author="", description="   ")
-        empty_cards_text = campaign.campaign_file_text(empty_cards_project, True)
+        # Empty or whitespace-only descriptions (even with line breaks) and padded text
+        # that fits once stripped are accepted when card keys are supported.
+        whitespace_desc_project = _sample_project(author="", description="  \n  ")
+        self.assertEqual(
+            campaign.campaign_problems(
+                whitespace_desc_project, [pack_a], owners, card_keys_supported=True
+            ),
+            [],
+        )
+        empty_cards_text = campaign.campaign_file_text(whitespace_desc_project, True)
         self.assertNotIn("author=", empty_cards_text)
         self.assertNotIn("description=", empty_cards_text)
 
-        # Card-key violations (multi-line description, >300 UTF-8 bytes description,
-        # >80 UTF-8 bytes multi-byte author) pass campaign_problems but fail build_mw3pack.
+        padded_exact_project = _sample_project(
+            author="  " + "é" * 40 + "  ",
+            description="  " + "x" * 300 + "  ",
+        )
+        self.assertEqual(
+            campaign.campaign_problems(
+                padded_exact_project, [pack_a], owners, card_keys_supported=True
+            ),
+            [],
+        )
+        padded_archive = campaign.build_mw3pack(
+            padded_exact_project,
+            [pack_a],
+            owners,
+            self.root / "padded-cards",
+            card_keys_supported=True,
+        )
+        with zipfile.ZipFile(padded_archive) as zf:
+            padded_text = zf.read("mod/iron_march.txt").decode("utf-8")
+        self.assertIn("author=" + "é" * 40 + "\n", padded_text)
+        self.assertIn("description=" + "x" * 300 + "\n", padded_text)
+
+        # Card-key violations pass without the capability, fail campaign_problems when
+        # card_keys_supported=True, and are reported once (not duplicated) by build_mw3pack.
         card_limit_cases = [
             ("multiline-desc", multiline_project, {"campaign-description"}),
             ("long-ascii-desc", _sample_project(description="x" * 301), {"campaign-description"}),
@@ -1311,6 +1358,11 @@ class CampaignCompilerTests(unittest.TestCase):
                     campaign.campaign_problems(bad_project, [pack_a], owners),
                     [],
                 )
+                card_problems = campaign.campaign_problems(
+                    bad_project, [pack_a], owners, card_keys_supported=True
+                )
+                self.assertEqual(len(card_problems), len(expected_codes))
+                self.assertEqual({p["code"] for p in card_problems}, expected_codes)
                 out_dir = self.root / f"refused-{label}"
                 with self.assertRaises(campaign.CampaignProblemsError) as raised:
                     campaign.build_mw3pack(
@@ -1320,6 +1372,7 @@ class CampaignCompilerTests(unittest.TestCase):
                         out_dir,
                         card_keys_supported=True,
                     )
+                self.assertEqual(len(raised.exception.problems), len(expected_codes))
                 self.assertEqual({p["code"] for p in raised.exception.problems}, expected_codes)
                 self.assertFalse(out_dir.exists())
 
@@ -1694,6 +1747,50 @@ class CampaignBridgeTests(unittest.TestCase):
             self.assertIn("author=Pilot Author\n", text_yes)
             self.assertIn("description=Single line card summary.\n", text_yes)
 
+        # validate() enforces card-key limits when the runtime advertises capability [1].
+        over_limit_project = _sample_project(
+            campaign_id="card_bad",
+            title="Card Bad",
+            author="é" * 41,
+            description="Line one.\nLine two.",
+            missions=project["missions"],
+        )
+        over_limit_path = self.root / "card-bad.json"
+        over_limit_path.write_text(json.dumps(over_limit_project, indent=2), encoding="utf-8")
+        with patch.object(pack_checker, "run_content_report", runtime_no_cards):
+            validated_no_cards = studio_bridge_campaign.validate(
+                over_limit_path, self.runtime, self.install, self.library
+            )
+            self.assertEqual(validated_no_cards, {"ok": True, "problems": []})
+        with _patch_report_with_capabilities(runtime_cards, {campaign.CARD_KEYS_CAPABILITY: [1]}):
+            validated_with_cards = studio_bridge_campaign.validate(
+                over_limit_path, self.runtime, self.install, self.library
+            )
+            self.assertEqual(
+                {problem["code"] for problem in validated_with_cards["problems"]},
+                {"campaign-author", "campaign-description"},
+            )
+
+        whitespace_desc_path = self.root / "card-whitespace.json"
+        whitespace_desc_path.write_text(
+            json.dumps(
+                _sample_project(
+                    campaign_id="card_ws",
+                    title="Card Whitespace",
+                    author="Pilot Author",
+                    description="  \n  ",
+                    missions=project["missions"],
+                ),
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        with _patch_report_with_capabilities(runtime_cards, {campaign.CARD_KEYS_CAPABILITY: [1]}):
+            validated_ws = studio_bridge_campaign.validate(
+                whitespace_desc_path, self.runtime, self.install, self.library
+            )
+            self.assertEqual(validated_ws, {"ok": True, "problems": []})
+
         # Defensive parsing: non-dict, non-list, bool True, or wrong version all mean False.
         for bad_caps in (
             None,
@@ -1709,6 +1806,293 @@ class CampaignBridgeTests(unittest.TestCase):
                         self.runtime, self.install, self.library
                     )
                     self.assertFalse(maps["card_keys_supported"])
+
+    def test_errored_map_pack_without_adds_is_kept_as_unusable(self) -> None:
+        _, fp_mod = _install_map_pack(self.library, "map_mod_world", worlds={"alpha": [1]})
+        provides_folder, _ = _install_map_pack(
+            self.library, "map_provides", worlds={"bravo": [1]}
+        )
+        manifest_path = provides_folder / "pack.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["provides"] = {"maps": ["bravo"]}
+        manifest_path.write_bytes((json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
+        # Simulate a damaged mod.txt with no world= row; provides.maps still identifies it.
+        (provides_folder / "mod" / "mod.txt").write_bytes(b"damaged\n")
+        _rewrite_manifest_files(provides_folder)
+        _install_non_campaign_pack(self.library, "mech_broken")
+
+        errored_runtime = FakeContentReportRuntime(
+            errored_packs={
+                "map_mod_world": "bad mod.txt",
+                "map_provides": "missing declared file",
+                "mech_broken": "bad mech",
+            }
+        )
+        with patch.object(pack_checker, "run_content_report", errored_runtime):
+            listed = studio_bridge_campaign.list_maps(self.runtime, self.install, self.library)
+            packs_by_id = {pack["id"]: pack for pack in listed["packs"]}
+            self.assertEqual(set(packs_by_id), {"map_mod_world", "map_provides"})
+            self.assertFalse(packs_by_id["map_mod_world"]["usable"])
+            self.assertIn("bad mod.txt", packs_by_id["map_mod_world"]["problem"])
+            self.assertEqual(packs_by_id["map_mod_world"]["missions"], [])
+            self.assertFalse(packs_by_id["map_provides"]["usable"])
+            self.assertIn("missing declared file", packs_by_id["map_provides"]["problem"])
+            self.assertEqual(packs_by_id["map_provides"]["missions"], [])
+
+            project_path = self.root / "errored-map-campaign.json"
+            project_path.write_text(
+                json.dumps(
+                    _sample_project(
+                        missions=[
+                            {
+                                "mission_id": "m1",
+                                "pack_id": "map_mod_world",
+                                "world": "alpha",
+                                "mission_number": 1,
+                                "pack_version": "1.0.0",
+                                "pack_fingerprint": fp_mod,
+                            }
+                        ]
+                    )
+                ),
+                encoding="utf-8",
+            )
+            validated = studio_bridge_campaign.validate(
+                project_path, self.runtime, self.install, self.library
+            )
+            self.assertEqual(
+                [problem["code"] for problem in validated["problems"]], ["map-unusable"]
+            )
+            self.assertIn("bad mod.txt", validated["problems"][0]["message"])
+
+    def test_source_missions_verifies_on_disk_files_and_keeps_unlisted_standalone(self) -> None:
+        folder, _ = _install_map_pack(
+            self.library,
+            "map_hybrid",
+            worlds={"alpha": [1, 2]},
+            extra_files={
+                "mod/hybrid_camp.txt": b"name=Hybrid\nmission=alpha 1\nmission=alpha 3\n",
+            },
+        )
+        mod_txt = folder / "mod" / "mod.txt"
+        mod_txt.write_bytes(mod_txt.read_bytes() + b"campaign=hybrid_camp.txt\n")
+        fp = _rewrite_manifest_files(folder)
+
+        # adds.missions reports alpha/1 and missing alpha/3, omitting standalone alpha/2.
+        # Only on-disk standalone missions (1 and 2) should be offered.
+        with patch.object(pack_checker, "run_content_report", FakeContentReportRuntime()):
+            listed = studio_bridge_campaign.list_maps(self.runtime, self.install, self.library)
+            packs_by_id = {pack["id"]: pack for pack in listed["packs"]}
+            self.assertEqual(
+                packs_by_id["map_hybrid"]["missions"],
+                [{"world": "alpha", "number": 1}, {"world": "alpha", "number": 2}],
+            )
+
+            project_path = self.root / "missing-reported-mission.json"
+            project_path.write_text(
+                json.dumps(
+                    _sample_project(
+                        missions=[
+                            {
+                                "mission_id": "m1",
+                                "pack_id": "map_hybrid",
+                                "world": "alpha",
+                                "mission_number": 3,
+                                "pack_version": "1.0.0",
+                                "pack_fingerprint": fp,
+                            }
+                        ]
+                    )
+                ),
+                encoding="utf-8",
+            )
+            validated = studio_bridge_campaign.validate(
+                project_path, self.runtime, self.install, self.library
+            )
+            self.assertEqual(
+                [problem["code"] for problem in validated["problems"]],
+                ["map-mission-missing"],
+            )
+
+        # When adds.missions explicitly marks a standalone mission used:false, omit it.
+        runtime_rejects_m2 = FakeContentReportRuntime(
+            emit_map_missions=True,
+            unused_missions={"map_hybrid": {"alpha/2"}},
+        )
+        with patch.object(pack_checker, "run_content_report", runtime_rejects_m2):
+            listed_filtered = studio_bridge_campaign.list_maps(
+                self.runtime, self.install, self.library
+            )
+            filtered_by_id = {pack["id"]: pack for pack in listed_filtered["packs"]}
+            self.assertEqual(
+                filtered_by_id["map_hybrid"]["missions"],
+                [{"world": "alpha", "number": 1}],
+            )
+
+    def test_check_requires_needs_rows_and_refuses_installed_world_clash(self) -> None:
+        _, fp_a = _install_map_pack(self.library, "map_a", version="1.0.0", worlds={"alpha": [1]})
+        project = _sample_project(
+            campaign_id="needs_camp",
+            title="Needs Campaign",
+            missions=[
+                {
+                    "mission_id": "m1",
+                    "pack_id": "map_a",
+                    "world": "alpha",
+                    "mission_number": 1,
+                    "pack_version": "1.0.0",
+                    "pack_fingerprint": fp_a,
+                }
+            ],
+        )
+        project_path = self.root / "needs-campaign.json"
+        project_path.write_text(json.dumps(project, indent=2), encoding="utf-8")
+
+        fake_runtime = FakeContentReportRuntime()
+        with patch.object(pack_checker, "run_content_report", fake_runtime):
+            built = studio_bridge_campaign.build(
+                project_path, self.root / "needs-out", self.runtime, self.install, self.library
+            )
+        archive = Path(built["archive"])
+
+        def _repack_mod_txt(label: str, mod_text: str) -> Path:
+            staging = self.root / f"repack-{label}"
+            with zipfile.ZipFile(archive) as zf:
+                zf.extractall(staging)
+            (staging / "mod" / "mod.txt").write_bytes(mod_text.encode("utf-8"))
+            return pack_builder.build_pack(staging, self.root / f"repack-out-{label}")
+
+        base_mod_lines = [
+            "name=Needs Campaign",
+            "version=1.0.0",
+            "for=mw3 1.2",
+            "kind=campaign",
+            "campaign=needs_camp.txt",
+        ]
+
+        # Omitted or misspelled needs= row is refused even when pack.json dependencies list it.
+        for label, extra_lines in (
+            ("missing", []),
+            ("misspelled", ["needs=map_wrong 1.0.0"]),
+        ):
+            repacked = _repack_mod_txt(label, "\n".join(base_mod_lines + extra_lines) + "\n")
+            with (
+                self.subTest(needs_case=label),
+                patch.object(pack_checker, "run_content_report", fake_runtime),
+                self.assertRaisesRegex(RuntimeError, r"^campaign:.*needs= row"),
+            ):
+                studio_bridge_campaign.check(
+                    repacked, self.runtime, self.install, self.library
+                )
+
+        # needs= without a version or with a v-prefixed version is accepted.
+        for label, needs_line in (
+            ("no-version", "needs=map_a"),
+            ("v-version", "needs=map_a v1.0.0"),
+        ):
+            repacked = _repack_mod_txt(label, "\n".join(base_mod_lines + [needs_line]) + "\n")
+            with (
+                self.subTest(needs_case=label),
+                patch.object(pack_checker, "run_content_report", fake_runtime),
+            ):
+                checked = studio_bridge_campaign.check(
+                    repacked, self.runtime, self.install, self.library
+                )
+                self.assertTrue(checked["ok"])
+
+        # A conflicting pack declaring the same world installed after export is refused.
+        clash_folder, _ = _install_map_pack(
+            self.library, "map_b", version="1.0.0", worlds={"alpha": [2]}
+        )
+        with (
+            patch.object(pack_checker, "run_content_report", fake_runtime),
+            self.assertRaisesRegex(RuntimeError, r"^campaign:.*map_a.*map_b"),
+        ):
+            studio_bridge_campaign.check(archive, self.runtime, self.install, self.library)
+
+        # Two dependencies both declaring world=alpha are also refused.
+        shared_staging = self.root / "shared-world-staging"
+        (shared_staging / "mod").mkdir(parents=True)
+        (shared_staging / "pack.json").write_bytes(
+            (
+                json.dumps(
+                    {
+                        "schema_version": 3,
+                        "game_id": "mw3",
+                        "id": "shared_camp",
+                        "name": "Shared World Campaign",
+                        "version": "1.0.0",
+                        "gameplay": {"root": "mod"},
+                        "dependencies": [
+                            {"id": "map_a", "min_version": "1.0.0"},
+                            {"id": "map_b", "min_version": "1.0.0"},
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        (shared_staging / "mod" / "mod.txt").write_bytes(
+            (
+                "name=Shared World Campaign\n"
+                "version=1.0.0\n"
+                "for=mw3 1.2\n"
+                "kind=campaign\n"
+                "campaign=shared_camp.txt\n"
+                "needs=map_a 1.0.0\n"
+                "needs=map_b 1.0.0\n"
+            ).encode("utf-8")
+        )
+        (shared_staging / "mod" / "shared_camp.txt").write_bytes(
+            b"name=Shared World Campaign\nmission=alpha 1\nmission=alpha 2\n"
+        )
+        shared_archive = pack_builder.build_pack(shared_staging, self.root / "shared-out")
+        with (
+            patch.object(pack_checker, "run_content_report", fake_runtime),
+            self.assertRaisesRegex(RuntimeError, r"^campaign:.*map_a.*map_b"),
+        ):
+            studio_bridge_campaign.check(
+                shared_archive, self.runtime, self.install, self.library
+            )
+        shutil.rmtree(clash_folder)
+
+        # An unreadable unrelated pack in pack_library is skipped during world scanning.
+        unreadable = self.library / "unreadable_pack"
+        (unreadable / "mod").mkdir(parents=True)
+        (unreadable / "pack.json").write_bytes(
+            json.dumps(
+                {
+                    "schema_version": 3,
+                    "game_id": "mw3",
+                    "id": "unreadable_pack",
+                    "name": "Unreadable",
+                    "version": "1.0.0",
+                    "gameplay": {"root": "mod"},
+                }
+            ).encode("utf-8")
+        )
+        (unreadable / "mod" / "mod.txt").write_bytes(b"\xff\xfeinvalid")
+        with patch.object(pack_checker, "run_content_report", fake_runtime):
+            checked = studio_bridge_campaign.check(
+                archive, self.runtime, self.install, self.library
+            )
+            self.assertTrue(checked["ok"])
+        shutil.rmtree(unreadable)
+
+        # The campaign's own installed older copy does not count toward world clashes.
+        older_copy = self.library / "needs_camp"
+        with zipfile.ZipFile(archive) as zf:
+            zf.extractall(older_copy)
+        older_mod = older_copy / "mod" / "mod.txt"
+        older_mod.write_bytes(older_mod.read_bytes() + b"world=alpha\n")
+        _rewrite_manifest_files(older_copy)
+        with patch.object(pack_checker, "run_content_report", fake_runtime):
+            checked = studio_bridge_campaign.check(
+                archive, self.runtime, self.install, self.library
+            )
+            self.assertTrue(checked["ok"])
+        shutil.rmtree(older_copy)
 
     def test_check_refuses_a_map_without_its_mission_file_or_script(self) -> None:
         # The report calls such a campaign used, but the game leaves it out at start.

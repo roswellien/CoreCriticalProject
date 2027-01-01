@@ -452,11 +452,18 @@ public partial class CampaignSection : UserControl
 
     private void DetachRunningOperation()
     {
+        var previous = operationCancellation;
+        bool wasStarting = launchStarting;
         operationCancellation = null;
         installationInProgress = false;
         launchStarting = false;
         OperationProgress.Visibility = Visibility.Collapsed;
         CancellationNote.Text = "";
+        if (previous is not null && !wasStarting)
+        {
+            try { previous.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
     }
 
     private void LoadProjectEditors(CampaignProject project)
@@ -987,7 +994,7 @@ public partial class CampaignSection : UserControl
     private static string FormatBranchConditions(JsonNode? node)
     {
         if (node is null) return "";
-        if (node is JsonObject obj && AllStringValues(obj))
+        if (node is JsonObject obj && CanFormatAsBranchLines(obj))
         {
             return string.Join(Environment.NewLine,
                 obj.Select(pair => $"{pair.Key} = {pair.Value!.GetValue<string>()}"));
@@ -995,19 +1002,55 @@ public partial class CampaignSection : UserControl
         return node.ToJsonString(PrettyJson);
     }
 
-    private static bool AllStringValues(JsonObject obj)
+    // Use the shorthand "name = mission id" form only when every key and value survives a
+    // round-trip through TryParseBranchConditions without losing characters or whitespace.
+    private static bool CanFormatAsBranchLines(JsonObject obj)
     {
-        foreach (var (_, value) in obj)
+        foreach (var (key, value) in obj)
         {
+            if (!IsBranchLineToken(key, isKey: true)) return false;
             if (value is not JsonValue scalar || scalar.GetValueKind() != JsonValueKind.String)
                 return false;
+            if (!IsBranchLineToken(scalar.GetValue<string>(), isKey: false)) return false;
         }
+        return true;
+    }
+
+    private static bool IsBranchLineToken(string text, bool isKey)
+    {
+        if (text.Length == 0 || text.Trim().Length != text.Length) return false;
+        if (text.Contains('\n') || text.Contains('\r')) return false;
+        if (isKey && (text.Contains('=') || text.StartsWith('{'))) return false;
         return true;
     }
 
     private static bool TryParseBranchConditions(
         string text, out JsonObject? parsed, out string? error)
     {
+        if (text.TrimStart().StartsWith('{'))
+        {
+            try
+            {
+                var node = JsonNode.Parse(text);
+                if (node is not JsonObject obj)
+                {
+                    parsed = null;
+                    error = "Branch conditions JSON must be an object.";
+                    return false;
+                }
+                MaterializeJsonNode(obj);
+                parsed = obj;
+                error = null;
+                return true;
+            }
+            catch (Exception parseError) when (parseError is JsonException or ArgumentException)
+            {
+                parsed = null;
+                error = $"Branch conditions must be valid JSON: {parseError.Message}";
+                return false;
+            }
+        }
+
         var result = new JsonObject();
         var lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
         for (int index = 0; index < lines.Length; index++)

@@ -175,8 +175,19 @@ public partial class MainWindow : Window
 
     private bool SaveOpenProject()
     {
-        if (CampaignEditor.Project is not null) return CampaignEditor.SaveProject();
-        if (MechEditor.Project is not null) return MechEditor.SaveProject();
+        if (CampaignEditor.Project is not null)
+        {
+            if (CampaignEditor.SaveProject()) return true;
+            // Switch back to the campaign section so its save or validation error is visible.
+            CampaignRailItem.IsChecked = true;
+            return false;
+        }
+        if (MechEditor.Project is not null)
+        {
+            if (MechEditor.SaveProject()) return true;
+            MechRailItem.IsChecked = true;
+            return false;
+        }
         return true;
     }
 
@@ -236,8 +247,16 @@ public partial class MainWindow : Window
         {
             e.Cancel = true;
             const string waitMessage = "Wait for the current operation to finish before closing.";
-            if (CampaignEditor.IsBusy) CampaignEditor.Status.Text = waitMessage;
-            else MechEditor.Status.Text = waitMessage;
+            if (CampaignEditor.IsBusy)
+            {
+                CampaignRailItem.IsChecked = true;
+                CampaignEditor.Status.Text = waitMessage;
+            }
+            else
+            {
+                MechRailItem.IsChecked = true;
+                MechEditor.Status.Text = waitMessage;
+            }
             return;
         }
         if (!ConfirmDiscard()) { e.Cancel = true; return; }

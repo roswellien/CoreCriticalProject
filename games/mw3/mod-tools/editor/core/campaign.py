@@ -542,41 +542,47 @@ def _card_key_problems(
 ) -> list[dict[str, Any]]:
     """Validate campaign-file card key limits when the runtime supports card keys.
 
-    campaign_problems cannot know whether the target runtime accepts description= and
-    author= inside the campaign file, so these tighter limits are checked at build time
-    only when card_keys_supported is True.
+    Checks the stripped text that campaign_file_text actually writes, so a
+    whitespace-only description is omitted without error.
     """
     problems: list[dict[str, Any]] = []
     if "campaign-author" not in existing_codes:
         author = project.get("author", "")
-        if isinstance(author, str) and author.strip():
-            author_bytes = len(author.encode("utf-8"))
-            if _has_control_character(author) or author_bytes > MAX_CARD_AUTHOR_BYTES:
-                problems.append(
-                    _problem(
-                        "campaign-author",
-                        "Campaign card author must be one line of at most 80 UTF-8 bytes; "
-                        "shorten the author field.",
+        if isinstance(author, str):
+            stripped_author = author.strip()
+            if stripped_author:
+                author_bytes = len(stripped_author.encode("utf-8"))
+                if (
+                    _has_control_character(stripped_author)
+                    or author_bytes > MAX_CARD_AUTHOR_BYTES
+                ):
+                    problems.append(
+                        _problem(
+                            "campaign-author",
+                            "Campaign card author must be one line of at most 80 UTF-8 bytes; "
+                            "shorten the author field.",
+                        )
                     )
-                )
 
     if "campaign-description" not in existing_codes:
         description = project.get("description", "")
-        if isinstance(description, str) and description:
-            description_bytes = len(description.encode("utf-8"))
-            has_line_break = "\n" in description or "\r" in description
-            if (
-                has_line_break
-                or _has_control_character(description)
-                or description_bytes > MAX_CARD_DESCRIPTION_BYTES
-            ):
-                problems.append(
-                    _problem(
-                        "campaign-description",
-                        "Campaign card description must be one line of at most 300 UTF-8 "
-                        "bytes; shorten it or remove line breaks.",
+        if isinstance(description, str):
+            stripped_description = description.strip()
+            if stripped_description:
+                description_bytes = len(stripped_description.encode("utf-8"))
+                has_line_break = "\n" in stripped_description or "\r" in stripped_description
+                if (
+                    has_line_break
+                    or _has_control_character(stripped_description)
+                    or description_bytes > MAX_CARD_DESCRIPTION_BYTES
+                ):
+                    problems.append(
+                        _problem(
+                            "campaign-description",
+                            "Campaign card description must be one line of at most 300 UTF-8 "
+                            "bytes; shorten it or remove line breaks.",
+                        )
                     )
-                )
     return problems
 
 
@@ -783,13 +789,15 @@ def campaign_problems(
     project: dict[str, Any],
     packs: list[InstalledMapPack],
     world_owners: dict[str, list[str]],
+    card_keys_supported: bool = False,
 ) -> list[dict[str, Any]]:
     """Collect every validation problem in a campaign project without raising.
 
     Returns a list of ``{"code": str, "message": str, "mission": int | None}`` dicts
     where ``mission`` is a zero-based index or ``None`` for campaign-wide issues.
     ``world_owners`` maps each casefolded world name to the IDs of all installed
-    sources declaring that world.
+    sources declaring that world. When ``card_keys_supported`` is True, tighter
+    campaign-file card key limits are checked too.
     """
     problems: list[dict[str, Any]] = []
     project_data = project if isinstance(project, dict) else {}
@@ -798,6 +806,9 @@ def campaign_problems(
     used_pack_ids = _unique_mission_pack_ids(missions_list)
 
     _validate_campaign_header(project_data, used_pack_ids, problems)
+    if card_keys_supported:
+        existing_codes = {problem["code"] for problem in problems}
+        problems.extend(_card_key_problems(project_data, existing_codes))
 
     if not isinstance(raw_missions, list) or not raw_missions:
         problems.append(
@@ -946,10 +957,12 @@ def build_mw3pack(
     card_keys_supported: bool,
 ) -> Path:
     """Validate and compile a campaign project into a schema 3 ``.mw3pack`` archive."""
-    problems = campaign_problems(project, packs, world_owners)
-    if card_keys_supported and isinstance(project, dict):
-        existing_codes = {problem["code"] for problem in problems}
-        problems.extend(_card_key_problems(project, existing_codes))
+    problems = campaign_problems(
+        project,
+        packs,
+        world_owners,
+        card_keys_supported=card_keys_supported,
+    )
     if problems:
         raise CampaignProblemsError(problems)
 

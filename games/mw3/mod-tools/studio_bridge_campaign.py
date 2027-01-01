@@ -225,37 +225,33 @@ def _source_missions(
     used_worlds: tuple[str, ...],
     gameplay_dir: Path,
 ) -> tuple[campaign.MapMission, ...]:
-    """Return a map pack's missions from adds.missions or the standalone file scan."""
-    worlds_by_fold = {world.casefold(): world for world in used_worlds}
-    from_report: list[campaign.MapMission] = []
-    seen: set[tuple[str, int]] = set()
+    """Return a map pack's standalone missions, dropping any adds.missions marks unused.
+
+    The content report currently lists campaign missions without checking readerm<n>.zbd
+    on disk and omits standalone map missions, so on-disk standalone discovery decides
+    what exists while adds.missions can still exclude missions the runtime rejected.
+    """
+    excluded: set[tuple[str, int]] = set()
     adds = source.get("adds", {})
     for item in adds.get("missions", []):
-        if item.get("used") is False:
+        if item.get("used") is not False:
             continue
         name = item.get("name")
         if not isinstance(name, str) or "/" not in name:
             continue
         world_part, _, number_part = name.partition("/")
-        if "/" in number_part:
+        if "/" in number_part or not MISSION_NUMBER_PATTERN.fullmatch(number_part):
             continue
-        canonical_world = worlds_by_fold.get(world_part.casefold())
-        if canonical_world is None:
-            continue
-        if not MISSION_NUMBER_PATTERN.fullmatch(number_part):
-            continue
-        number = int(number_part)
-        key = (canonical_world.casefold(), number)
-        if key in seen:
-            continue
-        seen.add(key)
-        has_script = _world_has_script(gameplay_dir, canonical_world)
-        from_report.append(
-            campaign.MapMission(world=canonical_world, number=number, has_script=has_script)
-        )
-    if from_report:
-        return tuple(from_report)
-    return _standalone_missions(gameplay_dir, used_worlds)
+        excluded.add((world_part.casefold(), int(number_part)))
+
+    standalone = _standalone_missions(gameplay_dir, used_worlds)
+    if not excluded:
+        return standalone
+    return tuple(
+        mission
+        for mission in standalone
+        if (mission.world.casefold(), mission.number) not in excluded
+    )
 
 
 def _supports_card_keys(report: dict[str, Any]) -> bool:
@@ -363,6 +359,34 @@ def _write_ia_ticks(write_dir: Path, pack_ids: list[str]) -> None:
     ticks_path.write_bytes(text.encode("utf-8"))
 
 
+def _looks_like_map_pack(
+    candidate: _InstalledGameplayPack,
+    gameplay_dir: Path | None,
+) -> bool:
+    """Return True if an errored pack declares maps in pack.json or world= in mod.txt.
+
+    The runtime omits adds when a pack fails manifest, file-table or mod.txt checks, so
+    this keeps broken map packs visible as unusable instead of misreporting them missing.
+    """
+    provides = candidate.manifest.get("provides")
+    if isinstance(provides, dict):
+        provided_maps = provides.get("maps")
+        if isinstance(provided_maps, list) and len(provided_maps) > 0:
+            return True
+
+    if gameplay_dir is None:
+        return False
+    mod_txt = gameplay_dir / "mod.txt"
+    if not _is_regular_non_link_file(mod_txt):
+        return False
+    try:
+        _read_bounded_bytes(mod_txt, MAX_MOD_TXT_BYTES, "mod.txt")
+        rows = pack_builder._mod_file_rows(mod_txt)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    return any(key == "world" and bool(value) for key, value in rows)
+
+
 def _discover_installed_packs(
     runtime: Path,
     install: Path,
@@ -391,8 +415,9 @@ def _discover_installed_packs(
 
     card_keys_supported = _supports_card_keys(report)
 
-    # Record every installed usable source declaring each world (casefolded) so
-    # world-clash catches duplicates across both packs and player mods.
+    # Record every usable source declaring each world (casefolded). write_dir is a
+    # fresh temporary folder, so this checks packs in pack_library only; player mods
+    # in the real profile are left to the runtime's own refusal at start.
     world_owners: dict[str, list[str]] = {}
     for source in report.get("sources", []):
         if not source.get("used"):
@@ -413,13 +438,6 @@ def _discover_installed_packs(
         pack_id = source.get("id")
         if pack_id not in candidates:
             continue
-        world_items = [
-            item
-            for item in source.get("adds", {}).get("maps", [])
-            if item.get("kind") == "world"
-        ]
-        if not world_items:
-            continue
 
         candidate = candidates[pack_id]
         gameplay_dir = _safe_gameplay_dir(candidate.folder, candidate.gameplay_root)
@@ -428,6 +446,16 @@ def _discover_installed_packs(
             for problem in source.get("problems", [])
             if problem.get("severity") == "error"
         ]
+        world_items = [
+            item
+            for item in source.get("adds", {}).get("maps", [])
+            if item.get("kind") == "world"
+        ]
+        source_rejected = not source.get("used") or bool(error_problems)
+        if not world_items and not (
+            source_rejected and _looks_like_map_pack(candidate, gameplay_dir)
+        ):
+            continue
 
         seen_worlds: set[str] = set()
         used_worlds_list: list[str] = []
@@ -614,58 +642,161 @@ def _resolve_dependencies(
     return resolved
 
 
+def _parse_needs_id(value: str) -> str:
+    """Return the mod ID from a mod.txt needs= value, stripping any trailing version.
+
+    Matches runtime mod_parse: the last space/tab-separated word is a version when it
+    starts with an ASCII digit, or 'v'/'V' followed by an ASCII digit.
+    """
+    stripped = value.strip()
+    if not stripped:
+        return ""
+    last_sep = max(stripped.rfind(" "), stripped.rfind("\t"))
+    if last_sep < 0:
+        return stripped
+    last_word = stripped[last_sep + 1 :]
+    starts_with_digit = bool(last_word) and last_word[0].isascii() and last_word[0].isdigit()
+    starts_with_v_digit = (
+        len(last_word) > 1
+        and last_word[0] in ("v", "V")
+        and last_word[1].isascii()
+        and last_word[1].isdigit()
+    )
+    if starts_with_digit or starts_with_v_digit:
+        return stripped[:last_sep].strip()
+    return stripped
+
+
+def _installed_world_owners(
+    pack_library: Path,
+    *,
+    exclude_pack_id: str,
+) -> dict[str, list[str]]:
+    """Map each casefolded world name to installed gameplay pack IDs declaring world=.
+
+    Uses bounded plain file reads with link guards and skips unreadable packs so one
+    damaged unrelated pack does not block checking other campaigns. Excludes the
+    campaign's own installed older copy because installing the checked pack replaces it.
+    """
+    owners: dict[str, list[str]] = {}
+    exclude_fold = exclude_pack_id.casefold()
+    for installed in _scan_gameplay_packs(pack_library).values():
+        if installed.id.casefold() == exclude_fold:
+            continue
+        gameplay_dir = _safe_gameplay_dir(installed.folder, installed.gameplay_root)
+        if gameplay_dir is None:
+            continue
+        mod_txt = gameplay_dir / "mod.txt"
+        if not _is_regular_non_link_file(mod_txt):
+            continue
+        try:
+            _read_bounded_bytes(mod_txt, MAX_MOD_TXT_BYTES, "mod.txt")
+            rows = pack_builder._mod_file_rows(mod_txt)
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+        for key, value in rows:
+            if key == "world" and value:
+                bucket = owners.setdefault(value.casefold(), [])
+                if installed.id not in bucket:
+                    bucket.append(installed.id)
+    return owners
+
+
 def _require_mission_files(
     pack_folder: Path,
     manifest: dict[str, Any],
     dependencies: list[tuple[str, Path]],
+    pack_library: Path,
 ) -> None:
-    """Refuse a campaign whose maps lack a mission's build script or mission file.
+    """Refuse a campaign missing scripts, mission files, needs= rows or unique worlds.
 
-    The content report checks only that a campaign's worlds exist. The game leaves the
-    whole campaign out at start when a script or mission file is missing, so without this
-    the check could pass a campaign that cannot be played.
+    The content report checks only that a campaign's worlds exist and does not model
+    --entry-play's needs= mounting or conflicting world= declarations in pack_library.
+    The game leaves the campaign out at start when any of these fail, so check them here.
     """
-    available: dict[tuple[str, int], campaign.MapMission] = {}
-    for _dep_id, dep_folder in dependencies:
+    available: dict[tuple[str, int], tuple[str, campaign.MapMission]] = {}
+    for dep_id, dep_folder in dependencies:
         installed = _read_installed_gameplay_pack(dep_folder)
         gameplay_dir = (
             _safe_gameplay_dir(installed.folder, installed.gameplay_root) if installed else None
         )
         if gameplay_dir is None:
             continue
-        mod_rows = pack_builder._mod_file_rows(gameplay_dir / "mod.txt")
+        dep_mod_txt = gameplay_dir / "mod.txt"
+        if not _is_regular_non_link_file(dep_mod_txt):
+            continue
+        _read_bounded_bytes(dep_mod_txt, MAX_MOD_TXT_BYTES, "mod.txt")
+        mod_rows = pack_builder._mod_file_rows(dep_mod_txt)
         worlds = tuple(value for key, value in mod_rows if key == "world" and value)
         for mission in _standalone_missions(gameplay_dir, worlds):
-            available[(mission.world.casefold(), mission.number)] = mission
+            available[(mission.world.casefold(), mission.number)] = (dep_id, mission)
 
     campaign_root = _safe_gameplay_dir(pack_folder, manifest["gameplay"]["root"])
     if campaign_root is None:
         raise RuntimeError("pack: the campaign pack's gameplay root is unsafe or missing")
+    campaign_mod_txt = campaign_root / "mod.txt"
+    if not _is_regular_non_link_file(campaign_mod_txt):
+        raise RuntimeError("pack: the campaign pack has no readable mod.txt")
+    _read_bounded_bytes(campaign_mod_txt, MAX_MOD_TXT_BYTES, "mod.txt")
+    campaign_mod_rows = pack_builder._mod_file_rows(campaign_mod_txt)
     campaign_files = [
-        value
-        for key, value in pack_builder._mod_file_rows(campaign_root / "mod.txt")
-        if key == "campaign" and value
+        value for key, value in campaign_mod_rows if key == "campaign" and value
     ]
     if len(campaign_files) != 1 or not check_pack.path_is_safe(campaign_files[0]):
         raise RuntimeError("pack: the campaign pack must name exactly one campaign file")
+    campaign_file = campaign_root / campaign_files[0]
+    if not _is_regular_non_link_file(campaign_file):
+        raise RuntimeError("pack: the campaign pack's campaign file is missing or linked")
+    _read_bounded_bytes(campaign_file, MAX_MOD_TXT_BYTES, campaign_files[0])
 
-    campaign_rows = pack_builder._mod_file_rows(campaign_root / campaign_files[0])
+    needed_ids = {
+        needed.casefold()
+        for key, value in campaign_mod_rows
+        if key == "needs"
+        for needed in (_parse_needs_id(value),)
+        if needed
+    }
+    library_world_owners = _installed_world_owners(
+        pack_library, exclude_pack_id=manifest["id"]
+    )
+
+    campaign_rows = pack_builder._mod_file_rows(campaign_file)
     mission_values = [value for key, value in campaign_rows if key == "mission"]
     problems: list[str] = []
+    seen_missing_needs: set[str] = set()
+    seen_clashed_worlds: set[str] = set()
     for position, value in enumerate(mission_values, start=1):
         words = value.split()
         if len(words) < 2 or not MISSION_NUMBER_PATTERN.fullmatch(words[1]):
             problems.append(f"Mission {position} has an invalid mission row")
             continue
         world, number = words[0], int(words[1])
-        mission = available.get((world.casefold(), number))
-        if mission is None:
+        world_fold = world.casefold()
+        owners = library_world_owners.get(world_fold, [])
+        if len(owners) > 1 and world_fold not in seen_clashed_worlds:
+            seen_clashed_worlds.add(world_fold)
+            owner_list = ", ".join(owners)
+            problems.append(
+                f"World '{world}' is declared by more than one installed pack ({owner_list})"
+            )
+        provided = available.get((world_fold, number))
+        if provided is None:
             problems.append(
                 f"Mission {position} needs mission {number} of world '{world}', which no "
                 "required map pack provides"
             )
-        elif not mission.has_script:
-            problems.append(f"Mission {position} needs '{world}.gs', which its map pack lacks")
+        else:
+            provider_id, mission = provided
+            if not mission.has_script:
+                problems.append(
+                    f"Mission {position} needs '{world}.gs', which its map pack lacks"
+                )
+            if provider_id.casefold() not in needed_ids and provider_id not in seen_missing_needs:
+                seen_missing_needs.add(provider_id)
+                problems.append(
+                    f"Map pack '{provider_id}' provides a campaign mission but has no "
+                    "needs= row in mod.txt"
+                )
     if problems:
         raise RuntimeError("campaign: " + "\n".join(problems))
 
@@ -709,8 +840,8 @@ def _check_impl(
             _check_replacement_safety(pack_id, library)
             dependencies = _resolve_dependencies(manifest, library)
             try:
-                _require_mission_files(pack_folder, manifest, dependencies)
-            except (OSError, UnicodeDecodeError) as error:
+                _require_mission_files(pack_folder, manifest, dependencies, library)
+            except (OSError, UnicodeDecodeError, ValueError) as error:
                 raise RuntimeError(f"pack: could not read the mission files: {error}") from error
 
             install_dir = Path(install)
@@ -855,10 +986,15 @@ def validate(
 
     def _run() -> dict[str, Any]:
         project = _load_project(project_path)
-        packs, world_owners, _card_keys_supported = _discover_installed_packs(
+        packs, world_owners, card_keys_supported = _discover_installed_packs(
             runtime, install, pack_library
         )
-        problems = campaign.campaign_problems(project, packs, world_owners)
+        problems = campaign.campaign_problems(
+            project,
+            packs,
+            world_owners,
+            card_keys_supported=card_keys_supported,
+        )
         return {"ok": True, "problems": problems}
 
     return _run_capturing_diagnostics(_run)

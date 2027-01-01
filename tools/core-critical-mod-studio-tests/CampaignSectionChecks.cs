@@ -50,7 +50,8 @@ internal static class CampaignSectionChecks
                 section.RefreshMapsButton, section.CheckButton, section.ExportButton,
                 section.InstallButton, section.CancelButton, section.AddMissionButton,
                 section.FromMapProjectButton, section.RemoveButton, section.MoveUpButton,
-                section.MoveDownButton, section.AcceptMapUpdateButton
+                section.MoveDownButton, section.AcceptMapUpdateButton,
+                section.UseChosenMapButton
             })
             {
                 var bounds = button.TransformToAncestor(section)
@@ -70,10 +71,11 @@ internal static class CampaignSectionChecks
                 section.DescriptionEditor, section.MapPackPicker, section.MapMissionPicker,
                 section.AddMissionButton, section.FromMapProjectButton, section.RemoveButton,
                 section.MoveUpButton, section.MoveDownButton, section.AcceptMapUpdateButton,
-                section.MissionList, section.SavedOnlyHeading, section.MissionTitleEditor,
-                section.BriefingEditor, section.NextMissionEditor, section.BranchConditionsEditor,
-                section.BranchConditionsError, section.SalvageEditor, section.SalvageError,
-                section.PilotRosterEditor, section.PilotRosterError
+                section.UseChosenMapButton, section.MissionList, section.SavedOnlyHeading,
+                section.MissionTitleEditor, section.BriefingEditor, section.NextMissionEditor,
+                section.BranchConditionsEditor, section.BranchConditionsError,
+                section.SalvageEditor, section.SalvageError, section.PilotRosterEditor,
+                section.PilotRosterError
             })
             {
                 var name = AutomationProperties.GetName(control);
@@ -368,6 +370,75 @@ internal static class CampaignSectionChecks
                     JsonNode.Parse("""{ "unexpected_object": true }""")),
                 "Untouched odd JSON in branch_conditions, salvage or pilot_roster was altered.");
 
+            // Branch conditions whose keys or values cannot survive "name = mission id"
+            // stay in JSON form and can be edited and saved as a JSON object without loss.
+            var specialBranchFolder = Folder(root, "special-branches");
+            const string specialBranchJson = """
+                {
+                  "format": "MW3_CAMPAIGN_V1",
+                  "campaign_id": "branch_campaign",
+                  "campaign_title": "Branch Shapes",
+                  "version": "1.0.0",
+                  "missions": [
+                    {
+                      "mission_id": "m01",
+                      "title": "Equals Key",
+                      "pack_id": "map_a",
+                      "world": "alpha",
+                      "mission_number": 1,
+                      "pack_version": "1.1.0",
+                      "pack_fingerprint": "fp-a2",
+                      "branch_conditions": { "score=100": "m02", "alt": "m03" }
+                    },
+                    {
+                      "mission_id": "m02",
+                      "title": "Empty Target",
+                      "pack_id": "map_a",
+                      "world": "alpha",
+                      "mission_number": 1,
+                      "pack_version": "1.1.0",
+                      "pack_fingerprint": "fp-a2",
+                      "branch_conditions": { "skip": "", "alt": "m03" }
+                    }
+                  ]
+                }
+                """;
+            File.WriteAllText(Path.Combine(specialBranchFolder, "campaign.json"),
+                specialBranchJson);
+            await section.UseProjectAsync(CampaignProject.Open(specialBranchFolder));
+
+            section.MissionList.SelectedIndex = 0;
+            Require(section.BranchConditionsEditor.Text.TrimStart().StartsWith('{'),
+                "Branch key with '=' did not stay in JSON form.");
+            section.BranchConditionsEditor.Text =
+                """{ "score=100": "m02", "alt": "m04", "meta": { "tier": 2 } }""";
+            Require(section.BranchConditionsError.Text == "",
+                "Valid JSON branch_conditions object was rejected.");
+
+            section.MissionList.SelectedIndex = 1;
+            Require(section.BranchConditionsEditor.Text.TrimStart().StartsWith('{'),
+                "Branch with empty target did not stay in JSON form.");
+            section.BranchConditionsEditor.Text = """{ "skip": "", "alt": "m04" }""";
+            Require(section.BranchConditionsError.Text == "",
+                "Editing JSON branch_conditions with an empty target failed.");
+
+            section.BranchConditionsEditor.Text = "{not valid json";
+            Require(section.BranchConditionsError.Text.Contains("valid JSON")
+                && !section.SaveProject(),
+                "Malformed JSON branch_conditions did not block Save.");
+            section.BranchConditionsEditor.Text = """{ "skip": "", "alt": "m04" }""";
+            Require(section.SaveProject(), "Saving valid JSON branch_conditions failed.");
+
+            var reopenedBranches = CampaignProject.Open(specialBranchFolder);
+            var expectedBranch0 = JsonNode.Parse(
+                """{ "score=100": "m02", "alt": "m04", "meta": { "tier": 2 } }""");
+            var expectedBranch1 = JsonNode.Parse("""{ "skip": "", "alt": "m04" }""");
+            Require(JsonNode.DeepEquals(
+                    reopenedBranches.Missions[0].BranchConditions, expectedBranch0)
+                && JsonNode.DeepEquals(
+                    reopenedBranches.Missions[1].BranchConditions, expectedBranch1),
+                "Edited JSON branch_conditions did not round-trip unchanged.");
+
             // A mission with no recorded map mission can take the chosen one and keep its text.
             var browserFolder = Folder(root, "browser-made");
             File.WriteAllText(Path.Combine(browserFolder, "campaign.json"),
@@ -472,6 +543,25 @@ internal static class CampaignSectionChecks
                 && CampaignProject.Open(campaignFirst).Title == "Edited First",
                 "File > Save did not save the open campaign while viewing the Mech rail.");
 
+            // Failed File > Save selects the open project's rail so its error is visible.
+            var savedCampaignPath = Path.Combine(campaignFirst, "campaign.json");
+            var savedCampaignBytes = File.ReadAllBytes(savedCampaignPath);
+            try
+            {
+                File.WriteAllText(savedCampaignPath, """{ "external": true }""");
+                campaign.TitleEditor.Text = "Blocked Save";
+                Click(window.SaveMenuItem);
+                Require(window.CampaignRailItem.IsChecked == true
+                    && window.CampaignEditor.Visibility == Visibility.Visible
+                    && campaign.HasUnsavedChanges
+                    && campaign.Status.Text.Contains("changed on disk"),
+                    "Failed File > Save did not switch to the campaign rail or show its error.");
+            }
+            finally
+            {
+                File.WriteAllBytes(savedCampaignPath, savedCampaignBytes);
+            }
+
             // Save question Yes saves the campaign before opening the next campaign.
             campaign.TitleEditor.Text = "Edited Again";
             answer = MessageBoxResult.Yes;
@@ -541,6 +631,7 @@ internal static class CampaignSectionChecks
         bool failBuild = false;
         var buildEntered = NewSignal();
         TaskCompletionSource? releaseBuild = null;
+        CancellationToken lateBuildToken = default;
         var calls = new List<string>();
 
         var bridge = new CampaignBridge("bridge.py", async (arguments, _, token) =>
@@ -559,6 +650,7 @@ internal static class CampaignSectionChecks
             {
                 if (holdBuild)
                 {
+                    lateBuildToken = token;
                     buildEntered.TrySetResult();
                     if (releaseBuild is not null) await releaseBuild.Task;
                     else await Task.Delay(Timeout.InfiniteTimeSpan, token);
@@ -652,15 +744,19 @@ internal static class CampaignSectionChecks
                 "Failed export did not report its error or kept CheckedExport.");
             failBuild = false;
 
-            // Late export result after another project opened is ignored.
+            // Late export result after another project opened is cancelled and ignored.
             holdBuild = true;
             buildEntered = NewSignal();
             releaseBuild = NewSignal();
+            lateBuildToken = default;
             var lateExport = section.ExportCurrentAsync();
             await buildEntered.Task;
             await section.UseProjectAsync(CampaignProject.Open(secondFolder));
+            bool cancelledOnDetach = lateBuildToken.IsCancellationRequested;
             releaseBuild.SetResult();
             await lateExport;
+            Require(cancelledOnDetach,
+                "Detaching a running export did not cancel its background operation.");
             Require(section.Project!.Folder == Path.GetFullPath(secondFolder)
                 && section.CheckedExport is null && !section.InstallButton.IsEnabled
                 && !section.Details.Text.Contains("iron_march.mw3pack"),
@@ -737,9 +833,12 @@ internal static class CampaignSectionChecks
                 Require(!section.OperationProgress.IsIndeterminate
                     && section.OperationProgress.Value == 40,
                     "Install progress did not drive OperationProgress.");
+                SelectRail(window.MechRailItem);
                 window.Close();
-                Require(!section.IsClosed && section.Status.Text.Contains("before closing"),
-                    "Window closed while installation was running.");
+                Require(!section.IsClosed && window.CampaignRailItem.IsChecked == true
+                    && window.CampaignEditor.Visibility == Visibility.Visible
+                    && section.Status.Text.Contains("before closing"),
+                    "Window closed while busy or did not reveal the busy campaign section.");
                 if (mode == "cancel")
                 {
                     SectionChecks.Click(section.CancelButton);
@@ -773,11 +872,13 @@ internal static class CampaignSectionChecks
             Require(section.Details.Text.Contains("Campaign game log while open."),
                 "Session log did not appear while Studio was open.");
 
-            // Late install result after another project opened is ignored.
+            // Late install result after another project opened is cancelled and ignored.
             var lateInstallEntered = NewSignal();
             var lateInstallFinish = NewSignal();
-            section.InstallPack = async (_, _, _, _) =>
+            CancellationToken lateInstallToken = default;
+            section.InstallPack = async (_, _, _, token) =>
             {
+                lateInstallToken = token;
                 lateInstallEntered.SetResult();
                 await lateInstallFinish.Task;
                 return new InstallAndTestResult(installed, true, false,
@@ -787,12 +888,38 @@ internal static class CampaignSectionChecks
             var lateInstall = section.InstallCurrentAsync();
             await lateInstallEntered.Task;
             await section.UseProjectAsync(CampaignProject.Open(secondFolder));
+            bool installCancelledOnDetach = lateInstallToken.IsCancellationRequested;
             lateInstallFinish.SetResult();
             await lateInstall;
+            Require(installCancelledOnDetach,
+                "Detaching a running install before launch did not cancel its token.");
             Require(section.Project!.Folder == Path.GetFullPath(secondFolder)
                 && !section.Status.Text.Contains("Late install result.")
                 && !section.Details.Text.Contains("Late install result."),
                 "A late install result touched the newly opened campaign.");
+
+            // Detaching once the game is already starting leaves the token uncancelled.
+            var startingEntered = NewSignal();
+            var startingFinish = NewSignal();
+            CancellationToken startingToken = default;
+            section.InstallPack = async (_, _, _, token) =>
+            {
+                startingToken = token;
+                section.ShowPhase("Starting");
+                startingEntered.SetResult();
+                await startingFinish.Task;
+                return new InstallAndTestResult(installed, true, false,
+                    "Started.", null, null);
+            };
+            section.AcceptCheckedExport(checkedExport);
+            var startingInstall = section.InstallCurrentAsync();
+            await startingEntered.Task;
+            await section.UseProjectAsync(CampaignProject.Open(firstFolder));
+            bool cancelledWhileStarting = startingToken.IsCancellationRequested;
+            startingFinish.SetResult();
+            await startingInstall;
+            Require(!cancelledWhileStarting,
+                "Detaching while game launch was starting cancelled the operation.");
 
             window.Close();
             Require(section.IsClosed, "Closing an idle campaign window failed.");
