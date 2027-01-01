@@ -702,6 +702,12 @@ def build_mw3pack(
                     point[0], point[2], point[1], label, map_scenery.KEEP_SURFACE
                 ),
             )
+            reader_edits = map_objectives.put_title(
+                title,
+                load_record,
+                mission_number=definition.mission_number,
+                edits=reader_edits,
+            )
         except map_records.RecordError as error:
             raise MapExportError(f"records: {error}.") from error
 

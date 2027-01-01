@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import math
+import unicodedata
 from collections.abc import Callable
 from typing import Any
 
@@ -523,4 +524,44 @@ def plan_edits(
             if key not in ("primary", "secondary", "final", "fail"):
                 replacement.extend([key, value])
         _put(record, block, replacement)
+    return result
+
+
+def _shown_title(title: str) -> str:
+    """The title in the characters of the game's own fonts, or nothing if none are left."""
+    plain = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode("ascii")
+    return " ".join(plain.split())
+
+
+def put_title(
+    title: str,
+    load: Callable[[str, str], Any],
+    *,
+    mission_number: int,
+    edits: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Return the edits with the map's title heading its mission's objectives.
+
+    Without a text of its own the objectives screen names the base's place in the campaign,
+    such as "Operation 4, Mission 1", which would be wrong on any added map.
+    """
+    shown = _shown_title(title)
+    if not shown:
+        return edits
+    result = copy.deepcopy(edits)
+    changed = result.setdefault("reader", {})
+    if "objectives.zrd" not in changed:
+        changed["objectives.zrd"] = copy.deepcopy(load("reader", "objectives.zrd"))
+    record = map_records._record(changed["objectives.zrd"])
+    block = f"m{mission_number}"
+    previous = _list_value(record, block)
+    if not isinstance(previous, list) or len(previous) % 2 != 0:
+        raise map_records.RecordError(
+            f"objectives.zrd: {block} is not a list of names and values"
+        )
+    replacement: list = ["desc", [_stored_text(shown)]]
+    for key, value in zip(previous[::2], previous[1::2], strict=True):
+        if key != "desc":
+            replacement.extend([key, value])
+    _put(record, block, replacement)
     return result

@@ -722,6 +722,39 @@ class ObjectiveTriggerTests(unittest.TestCase):
         self.project.objectives[group].append({"desc": f"Reach {target}", "target": target,
                                                **fields})
 
+    def titled(self, title: str, edits=None, mission: int = 1) -> dict:
+        return map_objectives.put_title(
+            title, lambda archive, name: self.base[archive, name],
+            mission_number=mission, edits=edits or {},
+        )
+
+    def test_the_maps_title_heads_its_mission_and_everything_else_stays(self) -> None:
+        before = copy.deepcopy(self.base)
+        stock = pairs(before["reader", "objectives.zrd"][0])
+        blocks = pairs(self.titled("Frozen Pass")["reader"]["objectives.zrd"][0])
+        self.assertEqual(blocks["m1"][:2], ["desc", ["Frozen Pass"]])
+        self.assertEqual(pairs(blocks["m1"][2:]), pairs(stock["m1"]))
+        self.assertEqual({name: value for name, value in blocks.items() if name != "m1"},
+                         {name: value for name, value in stock.items() if name != "m1"})
+        self.assertEqual(self.base, before)
+
+    def test_the_title_keeps_the_maps_own_goals_and_replaces_an_older_title(self) -> None:
+        self.goal("any_enemy")
+        compiled = self.compile()
+        once = self.titled("First", compiled)
+        block = pairs(self.titled("Second Name", once)["reader"]["objectives.zrd"][0])["m1"]
+        self.assertEqual(block.count("desc"), 1)
+        goals = pairs(compiled["reader"]["objectives.zrd"][0])["m1"]
+        self.assertEqual(pairs(block), {"desc": ["Second Name"], **pairs(goals)})
+
+    def test_a_title_is_stored_as_text_the_game_can_show_and_not_mistake(self) -> None:
+        for title, stored in (("primary", "primary "), ("Zürich  Nord", "Zurich Nord")):
+            with self.subTest(title=title):
+                block = pairs(self.titled(title)["reader"]["objectives.zrd"][0])["m1"]
+                self.assertEqual(block[:2], ["desc", [stored]])
+        # Nothing of this title is in the game's fonts, so the base's own heading stays.
+        self.assertEqual(self.titled("\u5c71\u9053"), {})
+
     def test_each_target_compiles_to_the_readers_form_and_other_blocks_stay(self) -> None:
         self.project.assets = [
             MapAsset("b1", "bunker", "Bunker", 0.0, 0.0, 0.0),
