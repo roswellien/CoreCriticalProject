@@ -531,6 +531,15 @@ internal static class MapSectionChecks
         // A refused folder is reported through this, because a real message box would block.
         var folderProblems = new List<string>();
         window.ShowFolderProblem = folderProblems.Add;
+        // The folders the Studio offered to open instead; the answer is "Choose another folder"
+        // until openExisting is set.
+        var offered = new List<string>();
+        bool openExisting = false;
+        window.AskToOpenExisting = offeredFolder =>
+        {
+            offered.Add(offeredFolder);
+            return openExisting;
+        };
         try
         {
             // Open a first map so failures land in the map section and have a project to keep.
@@ -641,8 +650,8 @@ internal static class MapSectionChecks
                 "A non-empty folder got no child folder for the new map, or its file changed.");
             kept = section.Project;
 
-            // A folder that already holds a project is refused with one message, and the picker
-            // asks again: the New Map dialog runs only once, so nothing typed is lost.
+            // "Choose another folder" for a folder that already holds a project asks for a folder
+            // again: the New Map dialog runs only once, so nothing typed is lost.
             var takenFolder = CreateMapFolder(root, "new-taken", CleanMapJson);
             var goodFolder = Path.Combine(root, "new-good");
             var pickerTitles = new List<string>();
@@ -660,15 +669,14 @@ internal static class MapSectionChecks
                 return new NewMapChoice("Retry Map", "retry_map", "c1", MapTemplates.Blank);
             };
             Click(window.NewMapMenuItem);
-            Require(folderProblems.Count == 1
-                && folderProblems[0].Contains(
-                    "already holds a Studio project", StringComparison.Ordinal)
+            Require(folderProblems.Count == 0
+                && offered.SequenceEqual([Path.GetFullPath(takenFolder)])
                 && pickerTitles.Count == 2
                 && pickerTitles.All(title => title == "Choose where to keep your new map")
                 && dialogs == 1
                 && section.Project is not null
                 && section.Project.Folder == Path.GetFullPath(goodFolder),
-                "A refused folder did not re-ask for a folder without repeating the dialog.");
+                "Choosing another folder did not ask for one without repeating the dialog.");
             kept = section.Project;
 
             // Refusing a folder and then cancelling the picker keeps the open project.
@@ -679,9 +687,48 @@ internal static class MapSectionChecks
                 return picks == 1 ? takenFolder : null;
             };
             Click(window.NewMapMenuItem);
-            Require(folderProblems.Count == 2 && picks == 2
+            Require(offered.Count == 2 && picks == 2
                 && ReferenceEquals(section.Project, kept),
                 "Cancelling after a refused folder replaced the open project.");
+
+            // A damaged project can't be opened: one message, and the picker asks again.
+            openExisting = true;
+            var damagedFolder = Path.Combine(root, "new-damaged");
+            Directory.CreateDirectory(damagedFolder);
+            File.WriteAllText(Path.Combine(damagedFolder, "project.json"), "{");
+            picks = 0;
+            window.PickFolder = _ =>
+            {
+                picks++;
+                return picks == 1 ? damagedFolder : null;
+            };
+            Click(window.NewMapMenuItem);
+            Require(folderProblems.Count == 1 && picks == 2
+                && folderProblems[0].Contains("can't be opened", StringComparison.Ordinal)
+                && ReferenceEquals(section.Project, kept),
+                "A damaged project was not reported, or it replaced the open one.");
+
+            // "Open it" opens the project that is there and leaves its files alone.
+            var takenBytes = File.ReadAllBytes(Path.Combine(takenFolder, "project.json"));
+            window.PickFolder = _ => takenFolder;
+            Click(window.NewMapMenuItem);
+            Require(section.Project is not null
+                && section.Project.Folder == Path.GetFullPath(takenFolder)
+                && File.ReadAllBytes(Path.Combine(takenFolder, "project.json"))
+                    .SequenceEqual(takenBytes),
+                "Open it did not open the project in the chosen folder.");
+
+            // It works for every kind of project, here a campaign.
+            var campaignFolder = Path.Combine(root, "new-campaign-there");
+            CampaignProject.Create(campaignFolder, "campaign_there", "Campaign There");
+            window.CampaignEditor.ResolveLauncherInputs = () =>
+                throw new InvalidDataException("No launcher settings in this check.");
+            window.PickFolder = _ => campaignFolder;
+            Click(window.NewMapMenuItem);
+            Require(window.CampaignEditor.Project?.Folder == Path.GetFullPath(campaignFolder)
+                && section.Project is null && window.CampaignRailItem.IsChecked == true,
+                "Open it did not open a campaign that was in the chosen folder.");
+            openExisting = false;
 
             // The demo map also gets a child folder in a non-empty folder.
             var demoFile = section.Layout!.MapDemoPath;
@@ -861,6 +908,33 @@ internal static class MapSectionChecks
                 $"The base {option.Entry.Id} is offered wrongly.");
         }
         dialog.Close();
+        return Task.CompletedTask;
+    }
+
+    // The real question, answered with its own buttons. ShowDialog waits, so the answer is given
+    // once the window has been drawn.
+    public static Task CheckOpenExistingWindow()
+    {
+        foreach (bool openIt in new[] { true, false })
+        {
+            var dialog = new OpenExistingProjectWindow(@"C:\Maps\Dust Bowl");
+            Require(dialog.Question.Text
+                    == "This folder already has a project in it. Do you want to open it?"
+                && dialog.FolderText.Text == @"C:\Maps\Dust Bowl"
+                && (string)dialog.OpenButton.Content == "Open it"
+                && (string)dialog.OtherFolderButton.Content == "Choose another folder"
+                && dialog.OtherFolderButton.IsCancel,
+                "The question about the project in the folder has the wrong texts or buttons.");
+            dialog.ContentRendered += (_, _) =>
+            {
+                // IsCancel closes the window only for a real click, so that answer is given by
+                // closing the window, which means the same.
+                if (openIt) SectionChecks.Click(dialog.OpenButton);
+                else dialog.Close();
+            };
+            Require((dialog.ShowDialog() == true) == openIt,
+                "The question did not return the answer that was given.");
+        }
         return Task.CompletedTask;
     }
 

@@ -52,10 +52,10 @@ internal static class NewProjectFolderChecks
         {
             var project = Folder(suiteRoot, "project-" + manifest);
             File.WriteAllText(Path.Combine(project, manifest), "{}");
-            var error = RequireThrows<IOException>(
+            var error = RequireThrows<ExistingProjectException>(
                 () => NewProjectFolder.Choose(project, "My Map", install),
                 $"A folder holding {manifest} was not refused.");
-            Require(error.Message.Contains(
+            Require(error.Folder == Path.GetFullPath(project) && error.Message.Contains(
                     "already holds a Studio project", StringComparison.Ordinal)
                 && error.Message.Contains(Path.GetFullPath(project), StringComparison.Ordinal),
                 $"The {manifest} refusal lost its message: " + error.Message);

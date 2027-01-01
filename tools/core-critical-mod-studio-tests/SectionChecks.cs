@@ -99,9 +99,36 @@ internal static class SectionChecks
                 RequireUnchanged($"Opening {problem}");
             }
 
-            window.PickFolder = _ => second;
+            // Without the template no folder would work, so none is asked for.
+            window.PickFolder = _ => throw new Exception("A folder was asked for.");
+            section.Status.Text = "";
             Click(window.NewMechMenuItem);
-            RequireUnchanged("Creating a project that was refused");
+            Require(section.Status.Text.Contains("template is missing"),
+                "The missing mech template was not reported.");
+            RequireUnchanged("Creating a mech without the template");
+
+            // A folder with a project in it, "Choose another folder", then a cancelled picker.
+            var template = section.Layout!.TemplatePath;
+            Directory.CreateDirectory(template);
+            File.Copy(Path.Combine(second, "project.json"),
+                Path.Combine(template, "project.example.json"));
+            bool openExisting = false;
+            var offered = new List<string>();
+            window.AskToOpenExisting = offeredFolder =>
+            {
+                offered.Add(offeredFolder);
+                return openExisting;
+            };
+            int picks = 0;
+            window.PickFolder = _ =>
+            {
+                picks++;
+                return picks == 1 ? second : null;
+            };
+            Click(window.NewMechMenuItem);
+            Require(picks == 2 && offered.SequenceEqual([Path.GetFullPath(second)]),
+                "New mech did not ask about the project in the folder, then for another folder.");
+            RequireUnchanged("Choosing another folder and cancelling");
 
             window.PickFolder = _ => null;
             Click(window.OpenMenuItem);
@@ -124,6 +151,26 @@ internal static class SectionChecks
                 "Opening another project kept state from the previous one.");
             Require(MechProject.Open(first).Project["model"]!.GetValue<string>() == "hatamoto_x",
                 "Answering Yes did not save the previous project.");
+
+            // "Open it" opens the mech that is in the folder.
+            openExisting = true;
+            var third = ViewerChecks.CreateProject(
+                root, "section-third", withSources: false, studio: null);
+            window.PickFolder = _ => third;
+            Click(window.NewMechMenuItem);
+            Require(section.Project!.Folder == Path.GetFullPath(third),
+                "Open it did not open the mech in the chosen folder.");
+
+            // A folder with other files gets a new folder inside it, and its files stay.
+            var occupied = Path.Combine(root, "mech-occupied");
+            Directory.CreateDirectory(occupied);
+            File.WriteAllText(Path.Combine(occupied, "keep.txt"), "keep");
+            window.PickFolder = _ => occupied;
+            Click(window.NewMechMenuItem);
+            var newMech = Path.GetFullPath(Path.Combine(occupied, "New Mech"));
+            Require(section.Project!.Folder == newMech && section.Status.Text.Contains(newMech)
+                && File.ReadAllText(Path.Combine(occupied, "keep.txt")) == "keep",
+                "New mech did not use a new folder inside the chosen one.");
 
             int questionsWithEdits = questions;
             window.Close();

@@ -5,6 +5,17 @@ using System.Text.RegularExpressions;
 namespace CoreCriticalModStudio.Core;
 
 /// <summary>
+/// The folder chosen for a new project already holds one. It has its own type so that the
+/// Studio can offer to open that project instead.
+/// </summary>
+public sealed class ExistingProjectException(string folder) : IOException(
+    $"This folder already holds a Studio project: {folder}. "
+    + "Choose another folder for the new one.")
+{
+    public string Folder { get; } = folder;
+}
+
+/// <summary>
 /// Chooses the folder a new project is created in without touching the disk: the project's own
 /// Create makes the folder. A chosen folder that already holds files gets a free child folder
 /// named after the project, so a refusal never costs the user what they typed.
@@ -50,9 +61,7 @@ public static class NewProjectFolder
         foreach (var manifest in new[] { "studio.json", "project.json", "campaign.json" })
         {
             if (File.Exists(Path.Combine(folder, manifest)))
-                throw new IOException(
-                    $"This folder already holds a Studio project: {folder}. "
-                    + "Choose another folder for the new one.");
+                throw new ExistingProjectException(folder);
         }
         var safeName = SafeName(projectName);
         for (int n = 1; n <= MaxChildTries; n++)

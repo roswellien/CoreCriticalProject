@@ -251,6 +251,9 @@ try
     await CheckAsync("the New Map dialog",
         () => wpf.RunAsync("New Map dialog", _ => MapSectionChecks.CheckNewMapWindow(),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("the question about a project that is already in the folder",
+        () => wpf.RunAsync("Open existing project dialog",
+            _ => MapSectionChecks.CheckOpenExistingWindow(), TimeSpan.FromSeconds(30)));
     await CheckAsync("map import with its cancels and failures",
         () => wpf.RunAsync("Map import",
             application => MapSectionChecks.CheckImport(application, Folder("map-ui-import")),
