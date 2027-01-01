@@ -638,7 +638,7 @@ internal static class MapSectionChecks
                 && section.Status.Text.Contains(
                     Path.GetFullPath(occupiedChild), StringComparison.Ordinal)
                 && File.ReadAllText(Path.Combine(occupied, "keep.txt")) == "keep",
-                "A non-empty folder did not get a child folder for the new map, or its file changed.");
+                "A non-empty folder got no child folder for the new map, or its file changed.");
             kept = section.Project;
 
             // A folder that already holds a project is refused with one message, and the picker

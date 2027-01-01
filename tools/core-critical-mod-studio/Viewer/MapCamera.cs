@@ -23,7 +23,8 @@ public static class MapCamera
     // A narrow window would need more distance than the view draws. The map's edges are cut there.
     private const double MaxFreeDistance = 25000;
 
-    // How far the isometric view falls for each metre it looks sideways. The author turns this view,
+    // How far the isometric view falls for each metre it looks sideways. The author turns this
+    // view,
     // but its tilt never changes.
     private static readonly double IsometricDrop = 0.816 / Math.Sqrt(2);
 

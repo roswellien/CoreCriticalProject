@@ -41,7 +41,8 @@ try
     Check("project file handles and concurrent creation", () => ProjectFileAccessChecks.Run(Folder("file-access")));
     Check("project storage and directory creation", () => ProjectKindChecks.RunStorage(Folder("project-storage")));
     Check("project kinds and durable JSON edits", () => ProjectKindChecks.Run(Folder("project-kind-checks")));
-    Check("the folder for a new project", () => NewProjectFolderChecks.Run(Folder("new-project-folder")));
+    Check("the folder for a new project",
+        () => NewProjectFolderChecks.Run(Folder("new-project-folder")));
     Check("a texture can be loaded again", MapViewChecks.RunTextures);
     await CheckAsync("the map ground is drawn again after leaving the section",
         () => wpf.RunAsync("Ground after leaving",

@@ -299,7 +299,7 @@ internal static class MapViewChecks
             pose.Position - pose.Look, window) is null, "A place behind the camera shows.");
     }
 
-    /// <summary>The isometric view turns around the map's middle, and its tilt never changes.</summary>
+    /// <summary>The isometric view turns around the map, and its tilt never changes.</summary>
     public static Task RunIsometricTurnAsync()
     {
         var area = new MapArea(-2000, 2000, -2000, 2000);
@@ -307,7 +307,7 @@ internal static class MapViewChecks
         double tilt = TiltOf(fitted);
         Require(MapCamera.LockIsometricTilt(fitted) == fitted, "A right view was corrected.");
 
-        // North starts at the top of the picture, is at the bottom after half a turn, and comes back.
+        // North starts at the top, is at the bottom after half a turn, and comes back.
         var window = new Size(900, 600);
         var middle = new Point3D(0, 0, 0);
         double NorthOnScreen(MapCameraPose pose) =>
@@ -321,7 +321,8 @@ internal static class MapViewChecks
         // Poses from a project that was saved before the tilt was locked.
         foreach (var look in new Vector3D[] { new(0, -3000, 0), new(100, -50, 0), new(5, 80, -60) })
         {
-            var saved = new MapCameraPose(new Point3D(10, 900, 20), look, new Vector3D(0.3, 1, 0), 700);
+            var saved = new MapCameraPose(
+                new Point3D(10, 900, 20), look, new Vector3D(0.3, 1, 0), 700);
             var corrected = MapCamera.LockIsometricTilt(saved);
             var moved = corrected.Position + corrected.Look - (saved.Position + saved.Look);
             Require(Near(TiltOf(corrected), tilt, 0.01) && corrected.Up == new Vector3D(0, 1, 0)
