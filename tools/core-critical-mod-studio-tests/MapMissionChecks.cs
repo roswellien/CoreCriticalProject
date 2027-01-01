@@ -222,6 +222,8 @@ internal static class MapMissionChecks
         Require(panel.BriefingProblem.Text.Length == 0, "A problem stays after it was fixed.");
         string? requested = null;
         panel.ObjectRequested += id => requested = id;
+        // The row is still chosen from before, and choosing it again raises no event.
+        panel.ShowSelected(null);
         panel.SpecialList.SelectedIndex = 0;
         Require(panel.SpecialList.Items.Count == 1 && requested == "zone",
             "A trigger isn't listed, or doesn't lead to its object.");
