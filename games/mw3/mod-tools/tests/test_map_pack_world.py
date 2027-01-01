@@ -421,6 +421,7 @@ class MapWorldBuilderTests(unittest.TestCase):
         nodes, models = _sample_gamez_scene()
         (folder / "nodes.json").write_text(json.dumps(nodes), encoding="utf-8")
         (folder / "models.json").write_text(json.dumps(models), encoding="utf-8")
+        (folder / "materials.json").write_text("[]", encoding="utf-8")
         return folder
 
     def _stub_unpack_interp_zbd(self, source, output, *, mech3ax_dir):

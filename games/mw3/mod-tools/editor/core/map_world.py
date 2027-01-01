@@ -168,11 +168,12 @@ def point_problems(assets: list[Any]) -> list[tuple[Any, str]]:
         kind = getattr(asset, "asset_type", None)
         fault = None
         if kind == "spawn":
-            starts += 1
             if getattr(asset, "faction", "") != "player":
                 fault = "a start position must have the faction player"
-            elif starts > 1:
-                fault = "a map has one start position, and another object is it already"
+            else:
+                starts += 1
+                if starts > 1:
+                    fault = "a map has one start position, and another object is it already"
         elif kind == "nav":
             nav_points += 1
             fault = _nav_name_fault(getattr(asset, "name", None))
@@ -519,6 +520,9 @@ def build_mw3pack(
         try:
             nodes = json.loads((gamez_generation / "nodes.json").read_text(encoding="utf-8"))
             models = json.loads((gamez_generation / "models.json").read_text(encoding="utf-8"))
+            materials = json.loads(
+                (gamez_generation / "materials.json").read_text(encoding="utf-8")
+            )
         except (OSError, ValueError) as error:
             raise MapExportError(f"gamez: Could not read cached GameZ JSON: {error}.") from error
 
@@ -546,6 +550,7 @@ def build_mw3pack(
 
         # A start and nav points stand on the edited ground. Where the map has several
         # surfaces above each other, they take the one nearest to their own height.
+        water = map_scenery.water_material_indexes(materials)
         start_position: list[float] | None = None
         start_yaw = 0.0
         nav_points: list[map_records.NavPoint] = []
@@ -557,7 +562,8 @@ def build_mw3pack(
                 for value in (asset.x, asset.y, asset.z, asset.yaw_deg)
             )
             label = map_scenery._asset_label(asset)
-            position = [x, map_scenery.ground_height(nodes, models, x, z, y, label), z]
+            height = map_scenery.ground_height(nodes, models, x, z, y, label, water)
+            position = [x, height, z]
             if asset.asset_type == "spawn":
                 start_position, start_yaw = position, yaw
             else:

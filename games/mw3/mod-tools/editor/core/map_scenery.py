@@ -1362,13 +1362,33 @@ def _plane_height_at(
     return center[1] - (normal[0] * (x - center[0]) + normal[2] * (z - center[2])) / normal[1]
 
 
+def water_material_indexes(materials: list[Any]) -> frozenset[int]:
+    """Which entries of a world's materials.json are water."""
+    water: set[int] = set()
+    for index, material in enumerate(materials):
+        # Each entry is {"Textured": {...}} or {"Colored": {...}}.
+        for values in material.values():
+            if isinstance(values, dict) and values.get("soil") == "Water":
+                water.add(index)
+    return frozenset(water)
+
+
+def _first_material(polygon: dict[str, Any]) -> int | None:
+    materials = polygon.get("materials")
+    return materials[0].get("material_index") if materials else None
+
+
 def ground_heights(
     nodes: list[Any],
     models: list[Any],
     x: float,
     z: float,
+    water_materials: frozenset[int] = frozenset(),
 ) -> list[float]:
     """All world heights of ground polygons over (x, z).
+
+    Water is no ground: a mech stands on the bed below it. Nor are nodes without the
+    altitude_surface flag, which the game leaves out when it looks for ground.
 
     Only terrain-flagged nodes count, and only those whose transform is a
     pure translation (or absent): those are the same nodes apply_terrain_edits
@@ -1386,6 +1406,8 @@ def ground_heights(
         flags = node.get("flags")
         if not isinstance(flags, dict) or not flags.get("terrain"):
             continue
+        if not flags.get("altitude_surface"):
+            continue
         model_index = node.get("model_index")
         if not _is_int(model_index) or not (0 <= model_index < len(models)):
             continue
@@ -1402,6 +1424,8 @@ def ground_heights(
             continue
         for polygon in polygons:
             if not isinstance(polygon, dict):
+                continue
+            if _first_material(polygon) in water_materials:
                 continue
             indices = polygon.get("vertex_indices")
             if not isinstance(indices, list) or len(indices) < 3:
@@ -1446,6 +1470,7 @@ def ground_height(
     z: float,
     authored_y: float,
     label: str,
+    water_materials: frozenset[int] = frozenset(),
 ) -> float:
     """The ground height at (x, z) nearest the authored height.
 
@@ -1453,7 +1478,9 @@ def ground_height(
     start or nav point lands on the surface its author meant. With no ground
     there at all, refuse, naming the asset.
     """
-    heights = ground_heights(nodes, models, x, z)
+    heights = ground_heights(nodes, models, x, z, water_materials)
     if not heights:
-        raise SceneryError(f"object: {label}: position ({x}, {z}) is outside the ground.")
+        raise SceneryError(
+            f"object: {label}: position ({x}, {z}) is outside the ground. Move it onto the map."
+        )
     return min(heights, key=lambda height: abs(height - authored_y))

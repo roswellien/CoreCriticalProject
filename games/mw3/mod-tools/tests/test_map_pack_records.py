@@ -229,12 +229,29 @@ class RegionTests(unittest.TestCase):
         self.assertTrue(holds(loss, 2300.0, 0.0))
         self.assertFalse(holds(loss, 2700.0, 0.0))
 
-    def test_a_start_where_the_base_mission_is_lost_is_refused(self) -> None:
-        # As on c4b: both regions lie away from the start, and the second one is to stay out of.
+    def test_the_warning_still_comes_before_the_loss_just_past_the_warning_edge(self) -> None:
+        # 800 lies between the two edges: the warning grows to 1000, so the loss at 900 must too.
+        edits = self.edits([800.0, 5.0, 0.0])
+        self.assertTrue(holds(edits["reg_inside_x.zrd"], 999.0, 0.0))
+        self.assertTrue(holds(edits["reg_outside_x.zrd"], 1399.0, 0.0))
+
+    def test_a_player_who_watches_nothing_keeps_every_region(self) -> None:
+        # An empty list in a converted file is null.
+        self.base["aiv.zrd"][0][1][5] = None
+        self.assertEqual(set(self.edits([2000.0, 5.0, 0.0])), {"aiv.zrd"})
+
+    def test_a_start_in_a_region_to_stay_out_of_is_refused(self) -> None:
+        # As on c4b: going into the first region warns the player, and into the second one loses.
+        self.base["aiv.zrd"][0][1][5] = [
+            watch("reg_p1", inside=1),
+            watch("reg_inside_x", inside=1),
+            watch("reg_outside_x", inside=1),
+        ]
         self.base["reg_inside_x.zrd"] = square("reg_inside_x", 50.0, 0.0, 400.0, 400.0)
         self.base["reg_outside_x.zrd"] = square("reg_outside_x", 100.0, 50.0, 300.0, 300.0)
-        with self.assertRaisesRegex(RecordError, "x 110, z 80 lies where"):
-            self.edits([110.0, 5.0, 80.0])
+        for x, z in ((110.0, 80.0), (60.0, 10.0)):
+            with self.assertRaisesRegex(RecordError, f"x {x:.0f}, z {z:.0f} lies where"):
+                self.edits([x, 5.0, z])
         self.assertEqual(set(self.edits([-300.0, 5.0, 80.0])), {"aiv.zrd", "reg_p1.zrd"})
 
 
@@ -343,6 +360,12 @@ class SpawnNavValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(map_world.MapExportError, r"object: Foe Start: .*faction"):
             self._validate(project)
 
+    def test_an_enemy_spawn_does_not_use_up_the_one_start(self) -> None:
+        enemy = MapAsset("e1", "spawn", "Enemy", 0.0, 0.0, 0.0, faction="enemy")
+        player = MapAsset("p1", "spawn", "Start", 0.0, 0.0, 0.0, faction="player")
+        problems = map_world.point_problems([enemy, player])
+        self.assertEqual([asset.id for asset, _message in problems], ["e1"])
+
     def test_two_player_spawns_are_refused(self) -> None:
         project = self._project(
             [
@@ -417,6 +440,20 @@ class GroundLookupTests(unittest.TestCase):
         nodes, models = make_ground_scene()
         self.assertEqual(map_scenery.ground_height(nodes, models, 0.0, 0.0, 5.0, "Nav"), 6.0)
         self.assertEqual(map_scenery.ground_height(nodes, models, 0.0, 0.0, 1.0, "Nav"), 0.0)
+
+    def test_a_point_over_water_stands_on_the_bed(self) -> None:
+        nodes, models = make_ground_scene()
+        models[1]["polygons"][0]["materials"] = [{"material_index": 1, "uv_coords": []}]
+        water = map_scenery.water_material_indexes(
+            [{"Textured": {"soil": "Default"}}, {"Textured": {"soil": "Water"}}]
+        )
+        height = map_scenery.ground_height(nodes, models, 0.0, 0.0, 6.0, "Nav", water)
+        self.assertEqual(height, 0.0)
+
+    def test_a_node_the_game_skips_for_ground_is_skipped(self) -> None:
+        nodes, models = make_ground_scene()
+        nodes[2]["flags"]["altitude_surface"] = False
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 0.0, 0.0), [0.0])
 
     def test_outside_the_ground_is_refused_naming_the_asset(self) -> None:
         nodes, models = make_ground_scene()
