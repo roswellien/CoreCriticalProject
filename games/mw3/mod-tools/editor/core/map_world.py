@@ -698,8 +698,8 @@ def build_mw3pack(
                 objects=records,
                 edits=reader_edits,
                 reserved_names=reserved_names,
-                ground=lambda point, label: map_scenery.ground_height(
-                    nodes, models, point[0], point[2], point[1], label, water
+                ground=lambda point, label: ground.place(
+                    point[0], point[2], point[1], label, map_scenery.KEEP_SURFACE
                 ),
             )
         except map_records.RecordError as error:
