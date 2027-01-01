@@ -57,6 +57,9 @@ bool lightReachesTile(uint index, vec4 planes[4], float radiusScale, float trans
   radius *= radiusScale;
   // Include both operands of world-to-camera cancellation, not just the result.
   radius += 1e-5 * (1.0 + length(world) + translationLength + length(center) + radius);
+  // Draws sharing this view may have cameras up to depth.z away on each axis (repeated map
+  // blocks, tiled::same_view). Twice that is more than its length over all three axes.
+  radius += 2.0 * view.depth.z;
   return center.z + radius >= view.depth.x && center.z - radius <= view.depth.y &&
          intersects(planes[0], center, radius) && intersects(planes[1], center, radius) &&
          intersects(planes[2], center, radius) && intersects(planes[3], center, radius);

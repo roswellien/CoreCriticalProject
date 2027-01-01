@@ -5107,7 +5107,7 @@ void check_hemisphere_display_ambient() {
 }
 
 void check_hemisphere_uniform_layout() {
-  require(sizeof(mw34::sun::Uniform) == 1104 &&
+  require(sizeof(mw34::sun::Uniform) == 1120 &&
               offsetof(mw34::sun::Uniform, skin) == 1072 &&
               offsetof(mw34::sun::Uniform, hemisphere) == 1056,
           "Hemisphere ground fill must append one std140 vec4 to the sun uniform");
@@ -5239,7 +5239,7 @@ void check_campaign_lighting_and_policy() {
              a.emission_regions == b.emission_regions &&
              a.geometry_fog0 == b.geometry_fog0 &&
              a.geometry_fog1 == b.geometry_fog1 &&
-             a.tiled_lights == b.tiled_lights &&
+             a.tiled_lights == b.tiled_lights && a.wrap_offset == b.wrap_offset &&
              a.pom_params == b.pom_params && a.pom_uv == b.pom_uv &&
              a.pom_atlas == b.pom_atlas && a.pom_policy == b.pom_policy &&
              a.hemisphere == b.hemisphere;

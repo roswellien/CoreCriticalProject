@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_fog.h"
+#include "gamez/zmodel/gmod_light.h"
 #include <vector>
 
 #include "crt/msvc_math.h"
@@ -605,6 +606,7 @@ platform::ProducerView capture_producer_view() {
 #undef PROJECTION_OFFSET
   std::memcpy(&result.projection, &zmth::projection(), sizeof(result.projection));
   std::memcpy(result.camera, zmth::view().camera.m, sizeof(result.camera));
+  std::memcpy(result.wrap_offset, zmod::lighting().camera_offset, sizeof(result.wrap_offset));
   std::memcpy(&result.clip_near, &zmod::draw_state().clip.near_z, sizeof(result.clip_near));
   result.canvas_available = g_canvas_available;
   result.canvas = g_producer_canvas;
