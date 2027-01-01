@@ -53,6 +53,7 @@ try
         () => MapViewChecks.RunSettings(Folder("map-settings")));
     await CheckAsync("map bridge replies",
         () => MapViewChecks.RunBridgeAsync(Folder("map-bridge")));
+    Check("map project document model, history, rules and import", () => MapProjectChecks.Run(Folder("map-project")));
     Check("new project template and non-empty folder refusal", NewProject);
     Check("projects refuse launcher install folders before reading or copying", ProjectInstallLocation);
     await CheckAsync("WPF checked exports, read-only input guards and installation lifecycle", WindowExportLifecycle);

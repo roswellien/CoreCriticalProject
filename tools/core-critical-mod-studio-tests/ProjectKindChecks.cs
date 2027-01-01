@@ -256,8 +256,9 @@ internal static partial class ProjectKindChecks
 
         var mapFolder = Folder(root, "open-map");
         File.WriteAllText(Path.Combine(mapFolder, "project.json"), ValidMapProjectJson);
-        Expect<NotSupportedException>(() => StudioProject.Open(mapFolder),
-            "StudioProject.Open unexpectedly opened an unsupported map project.");
+        StudioProject openedMap = StudioProject.Open(mapFolder);
+        Require(openedMap is MapProject && openedMap.Kind == ProjectKind.Map && !openedMap.IsDirty,
+            "StudioProject.Open did not return a clean MapProject.");
         Expect<InvalidDataException>(() => MechProject.Open(mapFolder),
             "MechProject.Open accepted a map project.");
 
