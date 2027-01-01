@@ -103,6 +103,7 @@ using Handle = void*;
 struct Vec3f { float x, y, z; };
 struct Weapon;
 struct WeaponManager;
+struct Mech;
 
 // A pool of rounds, shared by every weapon of one type on a manager; a beam's
 // own bin holds its charge. 0x18 bytes.
@@ -248,6 +249,9 @@ struct WeaponManager {                 // 0x94 bytes, Vehicle +0xd4
   bool online = true;                  // +0x89
   float ammo_value = 0;                // +0x8c  sum of ammo x damage over the bins
   float ammo_value_inv = 0;            // +0x90  1 / the largest that sum has been
+  // Ours (#1151): a dedicated server has no views, so the pilot's controls say which
+  // arm's weapons may fire: the arm's part number, -1 for all weapons.
+  int32_t dedicated_arm_side = -1;
 
   explicit WeaponManager(Handle vehicle);                  // 0x004b00d0
   ~WeaponManager();                                        // 0x004b01d0
@@ -282,6 +286,8 @@ struct WeaponManager {                 // 0x94 bytes, Vehicle +0xd4
   void part_lost(int32_t part);                            // 0x004b1040
   void destroy_all();                                      // 0x004b1110
   bool arm_restriction();                                  // 0x004b2da0
+  // Ours (#1151): the side that arm_restriction() goes by; -1 for all weapons.
+  int32_t arm_side() const;
   void refresh_hud() const;   // the "owner is the player: redraw the groups" tail many methods share
   void ammo_gauge() const;                                 // 0x004b0d80 (its argument is unused)
 
@@ -341,6 +347,9 @@ struct Ams {
   int32_t rounds = 0;                  // +0x18
   Ams(float range, float period, int32_t rounds);           // 0x004b3ab0
   bool find(int32_t side, const zwep::Vec3f3* at);          // 0x004b3ae0 (a first argument unused)
+  // Ours (#1151): the same, with the shooter asked for instead of one mark for all.
+  using IsEnemyShot = bool (*)(const Mech& ams_mech, const zwep::Projectile& shot);
+  bool find_enemy_shot(const Mech& own_mech, const zwep::Vec3f3& at, IsEnemyShot is_enemy_shot);
   const zwep::Vec3f3* target_at() const;                     // 0x004b3ba0
   void fire(int32_t count);                                  // 0x004b3bb0
 };

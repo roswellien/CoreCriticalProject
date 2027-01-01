@@ -5,6 +5,9 @@ set(MW3_PAIR_SEED "1")
 set(MW3_PAIR_CHILD_TIMEOUT 20)
 set(MW3_PAIR_MAX_LINE_LEN 256)
 
+include("${CMAKE_CURRENT_LIST_DIR}/physics_scheduler_checks.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/physics_shots_checks.cmake")
+
 # Safely remove only a freshly-created per-run scratch directory.
 function(mw3_pair_cleanup run_root scratch_base)
   if("${run_root}" STREQUAL "" OR "${scratch_base}" STREQUAL "")
@@ -42,7 +45,11 @@ function(mw3_pair_expected_record_count scenario_name out_count)
       OR "${scenario_name}" STREQUAL "work_shot_3000_v1")
     set(${out_count} 19 PARENT_SCOPE)
   else()
-    set(${out_count} -1 PARENT_SCOPE)
+    mw3_sched_expected_record_count("${scenario_name}" count)
+    if(count LESS 0)
+      mw3_shots_expected_record_count("${scenario_name}" count)
+    endif()
+    set(${out_count} ${count} PARENT_SCOPE)
   endif()
 endfunction()
 
@@ -636,10 +643,12 @@ if(EXISTS "${run_root}")
 endif()
 file(MAKE_DIRECTORY "${run_root}")
 
-macro(mw3_pair_fail msg)
+# A function, not a macro: a macro reads the message as code again, and the
+# backslashes of a Windows path in it are then a syntax error.
+function(mw3_pair_fail msg)
   mw3_pair_cleanup("${run_root}" "${scratch_base}")
   message(FATAL_ERROR "${msg}")
-endmacro()
+endfunction()
 
 set(inv_counter 0)
 
@@ -951,5 +960,9 @@ mw3_pair_expect_equal_corrupt_oracle(
   "^oracle plate movement mismatch:"
 )
 
+# 5. The test-only scheduler against the original's action lists.
+mw3_sched_run_all()
+mw3_shots_run_all()
+
 mw3_pair_cleanup("${run_root}" "${scratch_base}")
-message(STATUS "mw3physics_pair passed: ${inv_counter} isolated runs (clock + 2 interaction schedules + 6 work cases); 18 negative controls rejected")
+message(STATUS "mw3physics_pair passed: ${inv_counter} isolated runs (clock + 2 interaction schedules + 6 work cases + 3 scheduler orders + 6 scheduler work cases + 17 weapon scenarios + 12 weapon work cases); 18 negative and ${sched_controls} scheduler and weapon controls rejected")

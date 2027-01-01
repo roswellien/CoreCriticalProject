@@ -53,10 +53,9 @@ placed it (below): the same player camera pose the exe's zoom pass used, but a
 reticle point one step older, since the exe's software and hardware paths ran
 the zoom pass after the frame's lists and before `world_tick`. So through the
 zoom window, at the window's very edge, the lock can differ from the exe's by
-one step of reticle motion (alike at every frame rate). The bracket and lead
-circle stay where the last step placed them while the world is drawn blended,
-so at high frame rates they move in 30 Hz steps (the triangle's cut at the zoom
-window's edge follows the window as drawn).
+one step of reticle motion (alike at every frame rate). Those places are the
+lock's; a frame drawn between steps draws the bracket, the lead circle and the
+edge arrow at its own (below, #1156).
 
 The pocket commander's pick request (`PocketControls` +0x184) is set by the
 panel's buttons and read by `pocket_frame` in the step; the original cleared it
@@ -147,10 +146,10 @@ window, whether or not the last draw drew it, just after the player view's
 camera, where the draw's zoom pass draws it. The step that opens the window and
 the steps after it then see the same camera at every frame rate (a draw between
 two steps, or none). `interp` blends the zoom camera between its last two step
-poses like any camera, and while a frame is drawn between steps the window
-leaves it there instead of placing it again (`HudZoomWindow::place_camera`,
-while its `draw_begin` has the window blended), so the zoom picture is as
-smooth as the main view; the exact pose is put back after the draw. While the
+poses like any camera. While a frame is drawn between steps the window places it once
+more, at the player camera as drawn and through the reticle as drawn
+(`HudZoomWindow::place_drawn_camera`, #1156), so the picture follows the mouse
+as the window's frame does; the exact pose is put back after the draw. While the
 window is shut its camera keeps an old pose, so the first step that places it
 again takes that pose for both ends of its record (a cut), and the first draw
 after the window opens doesn't swing from the old one. A step that places a
@@ -166,10 +165,26 @@ too (#860): the mouse moves the reticle once a step (`HudReticle::place`), so
 drawn at the step's place the reticle and the window hopped at 30 Hz across a
 world drawn at the frame rate. Both are drawn at the blend of their last two
 step places and put back after the draw; a window reopened after a shut step
-starts at its new place. The lock, the bracket and the lead circle
-stay once a step. Other cameras a draw moves (the
+starts at its new place. The lock stays once a step. Other cameras a draw moves (the
 debug and arena cameras, the HUD's MFD views, which draw one model, not the
 world) keep their new place, as before; none of them is prepared for the steps.
+
+What the HUD marks in the world is drawn at the frame rate too (#1156). Each
+step, `HudTarget::track` places the bracket, the lead circle and the edge arrow
+for the lock, and keeps the world points it used (`HudTarget::MarkerStep`). A
+frame drawn between steps blends the last two steps' points, projects them
+through its own cameras (`place_drawn_markers`), draws the markers there and
+puts the step's own back. A new target, or one that moved over 50 m in a step,
+is drawn at its new place at once. The compass and the radar turn at the blend
+of their last two steps' directions (`Hud::draw_begin`), the radar's blips with
+them; how far off a blip lies stays the step's.
+
+The canvas is 480 lines high at every resolution, so one of its pixels is 3 of
+a 1440-line screen's. The mouse's place keeps the fraction of a pixel its reads
+carry (`place_from_fractions`), the shot is aimed through the unrounded place
+(`HudReticle::exact_middle`), and the GPU HUD draws the reticle, the zoom window
+and the markers at theirs (`zrndr::ScopedDrawOffset`). This does not change the
+mouse's speed. With the fixes off the original's whole pixels are kept.
 
 The camera's move in a draw (`horizon_follow`) also runs the class lists'
 frame update (`frame_update`, 0x004f7f70): the sequences and animates by the
@@ -317,9 +332,7 @@ in his was moved into this one:
   `--pin-start` also sets `frames().step` and restarts our step totals.
 - **Aim preview (BT-50).** In a blended draw, what the mouse has moved since
   the last step is drawn as the next step will take it: the reticle in mouse
-  mode 2, and the torso and cockpit camera in modes 0 and 3 with PRECISE
-  MOUSE. The torso node and camera are changed through `interp::hold` and
-  `interp::held`, so `restore` puts the step's own transforms back after the
+  mode 2. It is put back after the
   draw; the motion stays in the input for the next step, so no step's result
   changes. Off with `--no-aim-preview`.
 - **Per-second fixes.** `zfix::step_fixes()` holds under this step, so the

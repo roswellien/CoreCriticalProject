@@ -1602,7 +1602,7 @@ TEST(scene_walk_zoom_camera_marks_the_world_horizon_as_sky) {
     zcls::node_delete(world_node);
 }
 
-// Recording runs between the simulation and aim_step. Host cut detection must
+// Recording runs between the simulation and the drawing. Host cut detection must
 // not change the rounding mode or exception flags that gameplay sees next.
 TEST(interp_camera_record_preserves_guest_fp) {
   CameraHistoryEnableScope enable_camera_history(true);

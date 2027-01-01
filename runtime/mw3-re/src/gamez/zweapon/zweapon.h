@@ -287,6 +287,9 @@ void kill_all();                                                           // 0x
 // Ours, FIX (A) (Pirate's Moon's 0x005a35f0; docs/fixes.md): every live shot locked on `entity` forgets the lock
 // (its entity, place and velocity); the count. For a mech going away: the exe left the shots pointing into it.
 int32_t forget_lock(Handle entity);
+// Ours: takes the shots of this shooter's node out of the air, without an impact. For a mech that goes away while
+// the mission runs: its shots keep its node, and through that the mech, as the one who hits.
+void kill_shots_of(Handle owner);
 int32_t pool_objects(int32_t create);                                      // 0x005847c0
 Handle model_take(WeaponDef* def);                                         // 0x005830b0
 void model_return(WeaponDef* def, Projectile* p);                          // 0x005830e0

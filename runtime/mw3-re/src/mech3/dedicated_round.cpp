@@ -4,7 +4,11 @@
 #include <cstdio>
 
 #include "gamez/znetwork/znet_dplay.h"
+#include "mech3/dedicated_lobby_view.h"
+#include "mech3/dedicated_map_text.h"
+#include "mech3/dedicated_maps.h"
 #include "mech3/dedicated_return_file.h"
+#include "mech3/dedicated_score.h"
 #include "mech3/mods.h"
 
 namespace mech3 {
@@ -12,9 +16,6 @@ namespace mech3 {
 namespace {
 using znet::DedicatedLoadOutcome;
 using znet::DedicatedRoundPhase;
-
-// The one map a dedicated round can load so far (c1mp1).
-constexpr uint32_t kRoundMapKey = 0x100;
 
 enum class Step : uint8_t {
   kIdle,       // in the lobby, or in no dedicated session
@@ -28,6 +29,7 @@ struct ClientRound {
   Step step = Step::kIdle;
   uint64_t started_generation = 0;
   uint32_t requested_map_key = 0;
+  std::string map_name;
   bool has_loaded = false;
   std::string load_failure;
   std::chrono::steady_clock::time_point load_began;
@@ -37,6 +39,8 @@ struct ClientRound {
   std::string own_reason;
   bool session_has_rounds = false;
   znet::DedicatedReturnTicket return_ticket;
+  // Made once, because the winner's name is not known any more after they have left.
+  std::string result_text;
   bool has_missed_end = false;  // the round was over when the connection came back
   znet::RefusalReason return_refusal = znet::RefusalReason::kNone;
 };
@@ -53,8 +57,15 @@ const char* outcome_name(DedicatedLoadOutcome outcome) {
   return "none";
 }
 
-std::string load_failure_line(const std::string& reason) {
-  return "This map could not be loaded: " + reason + ".";
+// Only for use in the lobby, as dedicated_map_name().
+std::string map_name_of(uint32_t map_key) {
+  const DedicatedMap* const map = find_dedicated_map(map_key);
+  return map != nullptr ? dedicated_map_name(*map) : "This map";
+}
+
+// The lobby names the next map meanwhile, so this says which one it was.
+std::string load_failure_line(const std::string& map_name, const std::string& reason) {
+  return map_name + " could not be loaded: " + reason + ".";
 }
 
 void keep_own_reason(uint64_t generation, std::string line) {
@@ -158,28 +169,30 @@ LobbyRoundAction choose_lobby_round_action(const znet::DedicatedRoundStatus& sta
   if (status.phase == DedicatedRoundPhase::kEnded) return LobbyRoundAction::kAnswerAlreadyEnded;
   if (status.load.generation == started_generation) return LobbyRoundAction::kAnswerAlreadyStarted;
   if (has_gameplay_mods) return LobbyRoundAction::kAnswerModsActive;
-  if (status.load.map_key != kRoundMapKey) return LobbyRoundAction::kAnswerWrongMap;
+  if (!find_dedicated_map(status.load.map_key)) return LobbyRoundAction::kAnswerWrongMap;
   return LobbyRoundAction::kStartLoading;
 }
 
 DedicatedLoadOutcome judge_round_load(const RoundLoadCheck& check, uint32_t requested_map_key) {
   if (!check.is_loaded || check.has_failed) return DedicatedLoadOutcome::kLoadFailed;
-  const StockMpMap* requested = find_stock_mp_map(static_cast<int32_t>(requested_map_key));
-  const bool is_requested_map = requested && check.folder_index == requested->folder_index &&
-                                check.map_number == requested->map_number;
+  const DedicatedMap* requested = find_dedicated_map(requested_map_key);
+  const bool is_requested_map = requested && check.folder_index == requested->map.folder_index &&
+                                check.map_number == requested->map.map_number;
   return is_requested_map ? DedicatedLoadOutcome::kLoaded : DedicatedLoadOutcome::kWrongMap;
 }
 
 const char* round_end_text(znet::DedicatedRoundEnd reason) {
   switch (reason) {
     case znet::DedicatedRoundEnd::kOperator: return "Round ended by the server.";
-    case znet::DedicatedRoundEnd::kPilotLeft: return "Round ended. The other pilot left.";
+    case znet::DedicatedRoundEnd::kPilotLeft: return "Round ended. Nobody was left in it.";
     case znet::DedicatedRoundEnd::kPilotLoadFailed:
       return "Round ended. A pilot could not load the map.";
     case znet::DedicatedRoundEnd::kServerWorldFailed:
       return "Round ended. The server's world failed.";
     case znet::DedicatedRoundEnd::kDeadline: return "Round ended. Loading took too long.";
     case znet::DedicatedRoundEnd::kServerStopping: return "The server is stopping.";
+    case znet::DedicatedRoundEnd::kTimeLimit: return "Round over. The time is up.";
+    case znet::DedicatedRoundEnd::kKillLimit: return "Round over. The kill limit was reached.";
     case znet::DedicatedRoundEnd::kNone: break;
   }
   return "Round ended.";
@@ -209,7 +222,7 @@ const StockMpMap* dedicated_round_poll_lobby() {
       answer_load(generation, DedicatedLoadOutcome::kLoadFailed);
       return nullptr;
     case LobbyRoundAction::kAnswerAlreadyStarted:
-      keep_own_reason(generation, load_failure_line("the load did not finish"));
+      keep_own_reason(generation, load_failure_line(g_round.map_name, "the load did not finish"));
       answer_load(generation, DedicatedLoadOutcome::kLoadFailed);
       return nullptr;
     case LobbyRoundAction::kAnswerModsActive:
@@ -217,7 +230,8 @@ const StockMpMap* dedicated_round_poll_lobby() {
       answer_load(generation, DedicatedLoadOutcome::kModsActive);
       return nullptr;
     case LobbyRoundAction::kAnswerWrongMap:
-      keep_own_reason(generation, load_failure_line("this game cannot play it on a server yet"));
+      keep_own_reason(generation, load_failure_line("This map",
+                                                    "this game cannot play it on a server yet"));
       answer_load(generation, DedicatedLoadOutcome::kWrongMap);
       return nullptr;
     case LobbyRoundAction::kStartLoading:
@@ -227,16 +241,47 @@ const StockMpMap* dedicated_round_poll_lobby() {
   g_round.step = Step::kLoading;
   g_round.started_generation = generation;
   g_round.requested_map_key = status.load.map_key;
+  g_round.map_name = map_name_of(status.load.map_key);
   g_round.has_loaded = false;
   g_round.load_failure.clear();
   g_round.load_began = std::chrono::steady_clock::now();
   g_round.has_missed_end = false;
+  g_round.result_text.clear();
   remember_return_ticket(status.load);
   std::printf("mw3: dedicated round %llu: loading map 0x%x\n",
               static_cast<unsigned long long>(generation), status.load.map_key);
   std::fflush(stdout);
-  return find_stock_mp_map(static_cast<int32_t>(status.load.map_key));
+  return &find_dedicated_map(status.load.map_key)->map;
 }
+
+bool dedicated_round_needs_lobby() {
+  if (is_connection_lost()) return true;
+  const bool has_gameplay_mods = mods_identity().mp_hash != 0;
+  return choose_lobby_round_action(znet::dedicated_round_status(), g_round.started_generation,
+                                   has_gameplay_mods) != LobbyRoundAction::kNone;
+}
+
+namespace {
+// Only a round that has reached a limit has a winner.
+std::string result_of(const znet::DedicatedRoundStatus& status) {
+  const bool is_decided = status.end_reason == znet::DedicatedRoundEnd::kTimeLimit ||
+                          status.end_reason == znet::DedicatedRoundEnd::kKillLimit;
+  if (!is_decided) return "";
+  if (g_round.result_text.empty()) {
+    g_round.result_text = dedicated_result_text(status.final_scores);
+  }
+  return " " + g_round.result_text;
+}
+
+std::string ended_round_line(const znet::DedicatedRoundStatus& status) {
+  const bool has_failed_to_load =
+      status.end_reason == znet::DedicatedRoundEnd::kServerWorldFailed && !status.has_begun;
+  if (has_failed_to_load) {
+    return "The server could not load " + map_name_of(status.load.map_key) + ".";
+  }
+  return round_end_text(status.end_reason) + result_of(status);
+}
+}  // namespace
 
 std::string dedicated_round_lobby_line() {
   if (!znet::is_dedicated_session()) return {};
@@ -248,13 +293,17 @@ std::string dedicated_round_lobby_line() {
       if (g_round.has_missed_end) return "That round is over. Waiting for the next one.";
       const uint8_t protocol = znet::dedicated_match_availability().supported_protocol;
       const bool has_rounds = protocol == znet::kDedicatedRoundProtocol;
-      return has_rounds ? "Waiting for the server to start a round." : "";
+      if (!has_rounds) return "";
+      const bool has_timer = znet::dedicated_lobby_state().min_players > 0;
+      return has_timer ? "The round starts sooner if all are READY."
+                       : "Waiting for the server to start a round.";
     }
     case DedicatedRoundPhase::kLoading:
     case DedicatedRoundPhase::kActive:
       return has_own_reason ? g_round.own_reason : "The server is starting a round.";
     case DedicatedRoundPhase::kEnded:
-      return has_own_reason ? g_round.own_reason : round_end_text(status.end_reason);
+      if (has_own_reason) return g_round.own_reason;
+      return ended_round_line(status);
   }
   return {};
 }
@@ -274,7 +323,7 @@ void dedicated_round_finish_load(const RoundLoadCheck& check) {
     const bool is_wrong_map = outcome == DedicatedLoadOutcome::kWrongMap;
     std::string reason = is_wrong_map ? "a different map was loaded" : g_round.load_failure;
     if (reason.empty()) reason = "its files are incomplete";
-    keep_own_reason(g_round.started_generation, load_failure_line(reason));
+    keep_own_reason(g_round.started_generation, load_failure_line(g_round.map_name, reason));
   }
   const std::chrono::duration<double> load_time =
       std::chrono::steady_clock::now() - g_round.load_began;
@@ -320,10 +369,12 @@ bool dedicated_round_take_return() {
 
 bool dedicated_round_is_reconnecting() { return g_round.step == Step::kReturning; }
 
-const char* dedicated_round_waiting_text() {
+std::string dedicated_round_waiting_text() {
   if (g_round.step == Step::kReturning) return "Connection lost. Reconnecting...";
-  const bool is_active = znet::dedicated_round_status().phase == DedicatedRoundPhase::kActive;
-  return is_active ? "Round active." : "Loaded. Waiting for the server.";
+  const znet::DedicatedRoundStatus status = znet::dedicated_round_status();
+  if (status.phase == DedicatedRoundPhase::kActive) return "Round active.";
+  const std::string load_line = dedicated_load_line(status.pilot_loads);
+  return load_line.empty() ? "Loaded. Waiting for the server." : load_line;
 }
 
 const char* dedicated_round_lost_text() {

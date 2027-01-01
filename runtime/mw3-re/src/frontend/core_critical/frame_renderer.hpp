@@ -101,6 +101,8 @@ struct StagingTestState {
   std::size_t oversized_packets{}, oversized_log_lines{};
 };
 StagingTestState staging_state(VulkanFrameRenderer &renderer);
+// Whether this renderer prepares scenes while the GPU draws earlier ones (#1150).
+bool scene_overlap(VulkanFrameRenderer &renderer);
 // True when the lighting the renderer submits equals its configured stock lighting
 // (no mission campaign profile applied).
 bool display_lighting_is_stock(VulkanFrameRenderer &renderer);
@@ -122,6 +124,12 @@ void emit_prepared_batch_for_test(VulkanFrameRenderer &renderer, const PreparedB
 void emit_prepared_for_test(VulkanFrameRenderer &renderer, const PreparedBatchDraw &draw,
                             const ::platform::ModelDrawContext &context,
                             std::size_t batch_count = 1);
+// #598: exercise screen-2D buffer-full and unavailable-pipeline handling in
+// partial (counted CPU fallback) and strict gpu (visible failure) modes.
+void set_screen_2d_capacity_for_test(VulkanFrameRenderer &renderer, std::size_t max_records);
+void set_screen_2d_pipeline_unavailable_for_test(VulkanFrameRenderer &renderer, bool unavailable);
+// Remove RTE support or independent FP32 rounding from the queried device properties.
+void set_screen_2d_rounding_unsupported_for_test(VulkanFrameRenderer &renderer, bool independence);
 // Skin texture slots not yet released (queued stale slots and slots without an owner).
 std::size_t pending_skin_retirements(VulkanFrameRenderer &renderer);
 // The projection {near, ax, ay, cx, cy, far} of the producer scene's last GPU model draw.

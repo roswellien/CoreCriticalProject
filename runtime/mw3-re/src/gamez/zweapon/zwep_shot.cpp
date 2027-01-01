@@ -11,6 +11,8 @@
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zutil/zfix.h"
 #include "gamez/zweapon/zweapon.h"
+#include "gamez/zweapon/zwep_presentation.h"
+#include "mech3/shot_presentation.h"
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -164,6 +166,7 @@ Projectile* pool_take(WeaponDef* def) {
 // Mech3.exe 1.2 @ 0x00584e60: back on the free list, once stopped.
 void pool_release(WeaponDef* def, Projectile* p) {
   if (p->speed > 0.0f) return;
+  observe_projectile_retire(p);
   while (parents(p->node)) remove_child(g_rh.first_parent(p->node), p->node);
   if (Handle m = def->flyout.model) {
     if (!p->model) {
@@ -215,6 +218,22 @@ int32_t forget_lock(Handle entity) {
   return n;
 }
 
+// Ours. The beams belong to their weapons and go with them.
+void kill_shots_of(Handle owner) {
+  for (WeaponDef& def : state().defs) {
+    if (def.flags & kBeam) continue;
+    Projectile** link = &def.active;
+    while (Projectile* shot = *link) {
+      if (shot->owner == owner) {
+        *link = shot->next;
+        kill(&def, shot);
+      } else {
+        link = &shot->next;
+      }
+    }
+  }
+}
+
 // Mech3.exe 1.2 @ 0x00584fe0. FIX (A): the original runs this on the BEAM
 // defs too, taking a firing beam (0x150 bytes) for a projectile (0x5d8):
 // it writes past the beam and stops its sound handles as animations. Beams
@@ -229,6 +248,7 @@ void kill_all() {
 int32_t pool_objects(int32_t create) {
   State& s = state();
   if (create == 0 && g_rs.pool_objects) {
+    mech3::shot_presentation::observe_reset();
     kill_all();
     for (WeaponDef& d : s.defs) {
       while (Handle m = d.model_pool) {
@@ -346,6 +366,8 @@ Projectile* spawn(WeaponDef* def, Handle owner, const uint32_t* zone, const Vec3
     p->velocity = {v.x - t.x, v.y - t.y, v.z - t.z};
   }
   Effect& fire = def->fire;
+  Handle fire_anim = nullptr;
+  Handle used_attach_node = nullptr;
   if (fire.sound_choice != -1 && g_rh.sound_at) g_rh.sound_at(fire.sounds[fire.sound_choice], &p->position, 1.0f);
   if (fire.effect) {
     if (hit_hooks().impact_effect) hit_hooks().impact_effect(fire.effect, &p->position);
@@ -354,7 +376,8 @@ Projectile* spawn(WeaponDef* def, Handle owner, const uint32_t* zone, const Vec3
     if (a) {
       const float roll = (fire.flags & 1) ? rand_angle() : 0.0f;
       if (fire.attach_node) {
-        if (g_rh.anim_attached) g_rh.anim_attached(a, fire.attach_node, fire.attach_offset);
+        used_attach_node = fire.attach_node;
+        if (g_rh.anim_attached) fire_anim = g_rh.anim_attached(a, fire.attach_node, fire.attach_offset);
         fire.attach_node = nullptr;
       } else {
         const float yaw = yaw_of(*dir);
@@ -403,6 +426,7 @@ Projectile* spawn(WeaponDef* def, Handle owner, const uint32_t* zone, const Vec3
   fire.sound_choice = 0;
   fire.animation_choice = 0;
   def->flyout.animation_choice = 0;
+  observe_projectile_spawn(def, p, fire_anim, used_attach_node);
   return p;
 }
 
@@ -497,6 +521,7 @@ void commit_one(WeaponDef* def, Projectile* p) {
   }
   p->age = hit_state().dt + p->age;
   set_translation(p->node, p->position);
+  observe_projectile_commit(p);
   p->position = p->next_position;
 }
 
@@ -508,8 +533,12 @@ void retire(WeaponDef* def, Projectile* p) {
   stop_anim(&p->flyout_anim);
   stop_anim(&p->flyout_attached);
   remove_child(state().world, p->node);
-  if (!(def->flags & kTetherGuided)) pool_release(def, p);
-  else p->owner = nullptr;
+  if (!(def->flags & kTetherGuided)) {
+    pool_release(def, p);
+  } else {
+    p->owner = nullptr;
+    observe_projectile_retire(p);
+  }
 }
 
 // Mech3.exe 1.2 @ 0x00585900: a locked shot turns toward its target, at most

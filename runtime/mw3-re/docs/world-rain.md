@@ -127,11 +127,24 @@ world rain off the field is zero and the shader skips the layer. The older
 
 ## Puddles and reflections
 
-Puddles build over several minutes of game time. A screen pass uses the
-scene colour and depth to reflect the sky and visible scenery. A second
-copy after the effects have drawn adds reflections of flashes and blasts.
-Without a usable depth copy, the renderer skips the reflection pass.
+Puddles fill for about six minutes, less deeply in light rain, then stop. Full
+puddles cover about 12% of flat ground and 24% of low ground, so they stay
+separate pools. A quarter to a half of a puddle's colour is reflection, the
+most at low angles; the darkened ground shows through the rest. A screen pass
+uses the scene colour and depth to reflect the sky and visible scenery. A
+second copy after the effects have drawn adds reflections of flashes and
+blasts. Without a usable depth copy, the renderer skips the reflection pass.
 Pausing freezes the wetness clock. Loading a mission resets the wetness.
+
+Two things are worked out once per frame instead of for each pixel (#1338,
+`renderer/wet_ground_stage.inc`). A small compute step averages the sky's
+colour, for reflected rays that leave the screen. The CPU marks which 64-pixel
+tiles of the screen the effects' light sprites touch (`wet_light_tiles.hpp`).
+The second pass skips every pixel whose reflected ray passes no marked tile,
+since it could not find any light. This does not change the picture.
+
+Sharing the puddles' shapes between the two passes was tried and left out: it
+saved about 0.01 ms and needed another image at render size.
 
 ## Drops on the cockpit glass
 

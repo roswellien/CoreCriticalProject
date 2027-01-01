@@ -370,7 +370,7 @@ void UpgradesScreen::apply(int32_t to_options) {
     if (!hosts)
       for (size_t k = 0; k < sw.size(); ++k) save((std::string("upgrade_") + sw[k].key).c_str(), o.*sw[k].field);
     save("widemenus", o.wide_menus);
-    save("precisemouse", o.precise_mouse);
+    save(zfix::kPreciseMouseKey, o.precise_mouse);
     save("mousevector", o.mouse_vector);
     save("labdrag", o.lab_drag);
   }

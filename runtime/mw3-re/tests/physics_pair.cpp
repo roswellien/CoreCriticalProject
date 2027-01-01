@@ -2,6 +2,8 @@
 #include "crt/msvc_rand.h"
 #include "gamez/zweapon/zweapon.h"
 #include "mech3/fixed_step.h"
+#include "physics_scheduler_pair.h"
+#include "physics_shots_pair.h"
 
 #include <cfenv>
 #include <cinttypes>
@@ -695,6 +697,19 @@ void RunWorkScenario(TraceEmitter& trace, uint32_t sample_count, bool with_shot)
   trace.sample_count = 1u;
 }
 
+// The scheduler's and the weapons' scenarios write through a callback, so the
+// trace format stays here.
+bool RunRecordedScenario(TraceEmitter& trace, const std::string& scenario, const char* role) {
+  const bool is_candidate = std::strcmp(role, "candidate") == 0;
+  const auto record = [&trace](uint32_t observation, const char* phase, const char* object,
+                               const char* field, uint32_t bits) {
+    trace.RecordU32(observation, phase, object, field, bits);
+    trace.sample_count = observation + 1u;
+  };
+  return physics_scheduler_pair::run_scenario(scenario, is_candidate, record) ||
+         physics_shots_pair::run_paired(scenario, is_candidate, record);
+}
+
 void RunPairScenario(const char* role) {
   std::setlocale(LC_ALL, "C");
   std::locale::global(std::locale::classic());
@@ -751,7 +766,7 @@ void RunPairScenario(const char* role) {
     RunWorkScenario(trace, 300u, true);
   } else if (scenario == kScenarioWorkShot3000) {
     RunWorkScenario(trace, 3000u, true);
-  } else {
+  } else if (!RunRecordedScenario(trace, scenario, role)) {
     EXPECT(false);
     return;
   }

@@ -163,3 +163,22 @@ TEST(pose_correction_gives_the_speed_at_once_and_once) {
   const MechPose again = correction.take_change();
   EXPECT(again.push[0] == 0 && again.push[1] == 0 && again.throttle == 0 && again.turn == 0);
 }
+
+// Where a mech is in its stride decides how it limps on.
+TEST(pose_correction_brings_the_stride_into_line) {
+  PoseCorrection correction;
+  MechPose own, server;
+  own.gait = server.gait = 2;
+  own.stride = 0.9f;
+  server.stride = 0.1f;
+  correction.remember(1, own);
+  correction.compare(1, server);
+  const float change = correction.take_change().stride;
+  EXPECT(is_near(change, 0.2f));  // on through the end of the stride, not back
+  EXPECT(correction.take_change().stride == 0);
+  // The server still walks, or limps already: nothing to compare.
+  server.gait = 3;
+  correction.remember(2, own);
+  correction.compare(2, server);
+  EXPECT(correction.take_change().stride == 0);
+}

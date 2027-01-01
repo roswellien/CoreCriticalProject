@@ -2,6 +2,7 @@
 #include <cstdint>
 
 #include "gamez/zgame/unported.h"
+#include "gamez/znetwork/dedicated_loadout.h"
 #include "mech3/mech.h"
 #include "mech3/spectator_seat.h"
 
@@ -95,10 +96,10 @@ void set_launch_hooks(LaunchHooks* h);
 LaunchHooks& launch_hooks();
 
 // Ours (#1151): the next network launch is a dedicated server's round. The mech
-// is the server's stock one, stands where the server has it and is powered up;
+// is the one that the server has, stands where the server has it and is powered up;
 // nothing of player-to-player play is set up: no player data, no pilot save.
 struct DedicatedSpawn {
-  int32_t roster = 0;
+  znet::DedicatedLoadout mech;
   float position[3] = {};
   float yaw = 0;
 };

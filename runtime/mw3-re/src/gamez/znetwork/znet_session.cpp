@@ -224,6 +224,44 @@ bool send_dedicated_load_result(uint64_t generation, DedicatedLoadOutcome outcom
   return s.transport->send_load_result(generation, outcome);
 }
 
+DedicatedLobbyState dedicated_lobby_state() {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return {};
+  return s.transport->lobby_state();
+}
+
+bool set_dedicated_ready(bool is_ready) {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return false;
+  return s.transport->set_ready(is_ready);
+}
+
+bool set_dedicated_in_mech_lab(bool is_there) {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return false;
+  return s.transport->set_in_mech_lab(is_there);
+}
+
+void set_dedicated_mech_choice(const DedicatedLoadoutChoice& choice) {
+  if (Transport* transport = session().transport) transport->set_mech_choice(choice);
+}
+
+std::optional<DedicatedMechRules> dedicated_mech_rules() {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return std::nullopt;
+  return s.transport->mech_rules();
+}
+
+std::optional<DedicatedPlaceMech> dedicated_mech_of(uint32_t pilot_id) {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return std::nullopt;
+  for (size_t place = 0; place < kDedicatedPlaces; ++place) {
+    const std::optional<DedicatedPlaceMech> mech = s.transport->place_mech(place);
+    if (mech.has_value() && mech->pilot_id == pilot_id) return mech;
+  }
+  return std::nullopt;
+}
+
 uint32_t send_dedicated_controls(const DedicatedControls& controls) {
   const Session& s = session();
   if (!is_dedicated_session() || !s.transport) return 0;
@@ -234,6 +272,12 @@ bool receive_dedicated_world_state(DedicatedWorldState* out) {
   const Session& s = session();
   if (!is_dedicated_session() || !s.transport) return false;
   return s.transport->receive_world_state(out);
+}
+
+bool receive_dedicated_crater(DedicatedCrater* out) {
+  const Session& s = session();
+  if (!is_dedicated_session() || !s.transport) return false;
+  return s.transport->receive_crater(out);
 }
 
 bool is_following_dedicated_controls() {
@@ -271,10 +315,10 @@ DedicatedReturnState continue_dedicated_return() {
   return state;
 }
 
-void answer_while_loading_dedicated_round() {
+void answer_while_loading_dedicated_round(int percent) {
   const Session& s = session();
   if (!s.open || s.mode != SessionMode::kDedicatedServer || !s.transport) return;
-  s.transport->answer_while_loading_round();
+  s.transport->answer_while_loading_round(percent);
 }
 
 // Mech3.exe 1.2 @ 0x005888a0: SendEx from the local player, DPSEND_GUARANTEED

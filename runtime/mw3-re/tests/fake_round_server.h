@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -6,9 +7,10 @@
 #include <vector>
 
 #include "gamez/znetwork/znet_session.h"
+#include "mech3/dedicated_loadout.h"
 
 constexpr uint32_t kC1mp1 = 0x100;
-constexpr uint32_t kC2mp1 = 0x101;
+constexpr uint32_t kNoSuchMap = 0x501;
 
 // A server's side of a dedicated session, driven by the test.
 struct FakeRoundServer : znet::Transport {
@@ -26,10 +28,24 @@ struct FakeRoundServer : znet::Transport {
   znet::DedicatedReturnKey joined_with{};  // the key of the last join, if any
   znet::RefusalReason refusal = znet::RefusalReason::kNone;
   uint32_t client_id = 2;
+  std::vector<Member> roster;  // empty: the client only knows itself
+  znet::DedicatedRules rules;  // of the rounds that begin
   // The arena: what the client sent, one per step, and the state it gets next.
   std::vector<znet::DedicatedControls> controls_sent;
   std::function<void()> on_controls;  // before a step's controls are taken
+  std::function<void()> after_controls;  // once controls_sent has them
   std::optional<znet::DedicatedWorldState> next_world_state;
+  std::vector<znet::DedicatedCrater> next_craters;  // the client gets them in this order
+  znet::DedicatedLobbyState lobby;
+  std::vector<bool> ready_presses;  // what the client sent, in order
+  bool takes_ready = true;          // else a press never reaches the server
+  std::optional<znet::DedicatedMechRules> rules_for_mechs = znet::DedicatedMechRules{};
+  std::vector<znet::DedicatedLoadout> mech_choices;  // what the client sent, in order
+  // The mechs of the round's places. A place without one has the Mad Cat.
+  std::array<std::optional<znet::DedicatedLoadout>, znet::kDedicatedPlaces> place_mechs;
+  bool has_told_mechs = true;
+  bool gave_client_another_mech = false;
+  std::array<uint32_t, znet::kDedicatedPlaces> pilots_by_place = {};  // of the last state
   bool is_following = true;  // else it no longer hears the client's controls
 
   void begin(uint64_t generation, uint32_t map_key = kC1mp1) {
@@ -37,9 +53,11 @@ struct FakeRoundServer : znet::Transport {
     status.phase = znet::DedicatedRoundPhase::kLoading;
     status.load.generation = generation;
     status.load.map_key = map_key;
+    status.load.rules = rules;
     status.load.return_key = {static_cast<uint8_t>(generation), 0xab};
   }
   void end(znet::DedicatedRoundEnd reason) {
+    if (status.phase == znet::DedicatedRoundPhase::kActive) status.has_begun = true;
     status.phase = znet::DedicatedRoundPhase::kEnded;
     status.end_reason = reason;
   }
@@ -90,20 +108,66 @@ struct FakeRoundServer : znet::Transport {
     return false;
   }
   bool receive(znet::Packet*) override { return false; }
-  void answer_while_loading_round() override { ++answers_while_loading; }
+  void answer_while_loading_round(int) override { ++answers_while_loading; }
   znet::SessionMode session_mode() const override { return znet::SessionMode::kDedicatedServer; }
   znet::MatchAvailability match_availability() const override { return availability; }
   znet::DedicatedRoundStatus round_status() const override { return status; }
+  znet::DedicatedLobbyState lobby_state() const override { return lobby; }
+  bool set_ready(bool is_ready) override {
+    ready_presses.push_back(is_ready);
+    for (znet::DedicatedLobbyPlayer& player : lobby.players) {
+      if (!takes_ready || player.pilot_id != client_id) continue;
+      player.activity = is_ready ? znet::DedicatedLobbyActivity::kReady
+                                 : znet::DedicatedLobbyActivity::kNotReady;
+    }
+    return true;
+  }
+  bool set_in_mech_lab(bool is_there) override {
+    for (znet::DedicatedLobbyPlayer& player : lobby.players) {
+      if (player.pilot_id != client_id) continue;
+      player.activity = is_there ? znet::DedicatedLobbyActivity::kInMechLab
+                                 : znet::DedicatedLobbyActivity::kNotReady;
+    }
+    return true;
+  }
+  bool players(std::vector<Member>* out) override {
+    *out = roster;
+    return !roster.empty();
+  }
   uint32_t send_controls(const znet::DedicatedControls& controls) override {
     if (status.phase != znet::DedicatedRoundPhase::kActive) return 0;
     if (on_controls) on_controls();
     controls_sent.push_back(controls);
+    if (after_controls) after_controls();
     return static_cast<uint32_t>(controls_sent.size());
   }
   bool receive_world_state(znet::DedicatedWorldState* out) override {
     if (!next_world_state) return false;
     *out = *next_world_state;
+    for (size_t i = 0; i < pilots_by_place.size(); ++i) {
+      pilots_by_place[i] = next_world_state->mechs[i].pilot_id;
+    }
     next_world_state.reset();
+    return true;
+  }
+  std::optional<znet::DedicatedMechRules> mech_rules() const override { return rules_for_mechs; }
+  void set_mech_choice(const znet::DedicatedLoadoutChoice& choice) override {
+    if (choice.has_value()) mech_choices.push_back(*choice);
+  }
+  std::optional<znet::DedicatedPlaceMech> place_mech(size_t place) const override {
+    constexpr int32_t kMadCat = 9;
+    if (!has_told_mechs || place >= place_mechs.size()) return std::nullopt;
+    const auto loadout =
+        place_mechs[place].has_value() ? place_mechs[place] : mech3::stock_loadout(kMadCat, 0);
+    if (!loadout.has_value()) return std::nullopt;
+    const uint32_t pilot_id = pilots_by_place[place];
+    const bool is_own_choice = pilot_id != client_id || !gave_client_another_mech;
+    return znet::DedicatedPlaceMech{pilot_id, is_own_choice, *loadout};
+  }
+  bool receive_crater(znet::DedicatedCrater* out) override {
+    if (next_craters.empty()) return false;
+    *out = next_craters.front();
+    next_craters.erase(next_craters.begin());
     return true;
   }
   bool is_following_controls() const override { return is_following; }

@@ -304,7 +304,7 @@ namespace MW3RemasterLauncher.Core
             var headlightSupport = profile["native"]!["stock_presentation_versions"] is JsonArray presentationVersions &&
                 presentationVersions.Any(v => v?.GetValue<int>() == 2);
             if (settings.Headlights && settings.DynamicLighting && !headlightSupport)
-                throw new InvalidOperationException("Install the headlights game runtime update, or turn off Headlights in Display.");
+                throw new InvalidOperationException("Install the headlights game runtime update, or turn off Headlights on the Gameplay tab in Settings.");
             var presentation = new JsonObject
             {
                 ["schema_version"] = headlightSupport ? 2 : 1,

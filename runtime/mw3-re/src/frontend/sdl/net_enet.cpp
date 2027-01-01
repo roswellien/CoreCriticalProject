@@ -39,19 +39,36 @@ enum Kind : uint8_t {
   kDedicatedMatchQuery = 18,   // admitted client -> dedicated host: [18, version=1, requested]
   kDedicatedMatchAnswer = 19,  // the host's answer to it: [19, version=1, supported, reason]
   // Match protocol kDedicatedRoundProtocol only, each [kind, version=1, generation u64, ...]:
-  kDedicatedRoundLoad = 20,    // dedicated host -> pilot: map key u32, two pilot ids u32, return key [16]
+  kDedicatedRoundLoad = 20,    // dedicated host -> pilot: map key u32, write_pilot_ids(), return key [16], rules
   kDedicatedLoadResult = 21,   // pilot -> dedicated host: outcome u8
-  kDedicatedRoundState = 22,   // dedicated host -> both pilots: state u8, end reason u8
+  kDedicatedRoundState = 22,   // dedicated host -> the round's pilots: state u8, end reason u8, final scores
   // These two go unreliably, on channel 1:
   kDedicatedControls = 23,     // pilot -> dedicated host: newest step u32, count u8, steps (newest first)
-  kDedicatedWorldState = 24,   // dedicated host -> both pilots: dedicated_motion.h's world state
+  kDedicatedWorldState = 24,   // dedicated host -> a pilot: dedicated_motion.h's pilot view
+  // Reliably again, on channel 0:
+  kDedicatedCraters = 25,      // dedicated host -> the round's pilots: first number u16, count u8, craters
+  kDedicatedLoadProgress = 26, // pilot -> dedicated host: percent u8
+  kDedicatedPilotLoads = 27,   // dedicated host -> the round's pilots: write_pilot_loads()
+  // About the lobby, so without a generation:
+  // client -> dedicated host: [28, version=1, DedicatedLobbyActivity u8]
+  kDedicatedReady = 28,
+  kDedicatedLobbyState = 29,   // dedicated host -> clients: [29, version=1], write_lobby_state()
+  kDedicatedMechChoice = 30,   // client -> dedicated host: [30, version=1], write_loadout()
+  // About the round: [31, version=1, generation u64, place u8], write_place_mech()
+  kDedicatedPlaceMech = 31,    // dedicated host -> the round's pilots
+  // Before the answer that agrees to rounds: [32, version=1], write_mech_rules()
+  kDedicatedMechRules = 32,    // dedicated host -> client
 };
 constexpr uint8_t kRoundMessageVersion = 1;
-constexpr size_t kRoundLoadBytes = 38;
 constexpr size_t kLoadResultBytes = 11;
-constexpr size_t kRoundStateBytes = 12;
+constexpr size_t kPlaceMechFrameBytes = 11 + znet::kDedicatedPlaceMechBytes;
+constexpr size_t kLoadProgressBytes = 11;
+constexpr size_t kReadyBytes = 3;
+constexpr uint32_t kLoadProgressIntervalMs = 250;
 constexpr size_t kRoundHeaderBytes = 10;  // kind, version, generation
 constexpr size_t kControlsHeaderBytes = kRoundHeaderBytes + 5;
+constexpr size_t kCratersHeaderBytes = kRoundHeaderBytes + 3;
+constexpr size_t kMaxCratersPerMessage = 32;
 // Per pilot. A game sends far fewer between two ticks of the server.
 constexpr std::ptrdiff_t kMaxWaitingControls = 32;
 constexpr uint8_t kRoundStateActive = 1;
@@ -108,7 +125,7 @@ bool parse_load_outcome(uint8_t wire_code, znet::DedicatedLoadOutcome* out) {
 
 bool parse_round_end(uint8_t wire_code, znet::DedicatedRoundEnd* out) {
   const bool is_known = wire_code >= static_cast<uint8_t>(znet::DedicatedRoundEnd::kOperator) &&
-                        wire_code <= static_cast<uint8_t>(znet::DedicatedRoundEnd::kServerStopping);
+                        wire_code <= static_cast<uint8_t>(znet::DedicatedRoundEnd::kKillLimit);
   if (is_known) *out = static_cast<znet::DedicatedRoundEnd>(wire_code);
   return is_known;
 }
@@ -205,12 +222,22 @@ struct AnswerLimit {
     uint32_t start = 0;
     int count = 0;
   };
+  static constexpr size_t kMostHosts = 4096;  // in one second
   std::map<uint32_t, Window> by_host;
+  uint32_t cleaned_at = 0;
   bool allow(const ENetAddress& from) {
     const uint32_t now = now_ms();
-    if (by_host.size() > 256)  // forget the quiet ones
-      for (auto it = by_host.begin(); it != by_host.end();)
-        it = static_cast<int32_t>(now - it->second.start) >= 1000 ? by_host.erase(it) : std::next(it);
+    // Forget the quiet ones, but not at every probe: a flood with forged addresses would
+    // make that slow.
+    const bool is_time_to_clean = static_cast<int32_t>(now - cleaned_at) >= 1000;
+    if (by_host.size() > 256 && is_time_to_clean) {
+      cleaned_at = now;
+      for (auto it = by_host.begin(); it != by_host.end();) {
+        const bool is_quiet = static_cast<int32_t>(now - it->second.start) >= 1000;
+        it = is_quiet ? by_host.erase(it) : std::next(it);
+      }
+    }
+    if (by_host.size() >= kMostHosts && by_host.count(from.host) == 0) return false;
     Window& w = by_host[from.host];
     if (w.count == 0 || static_cast<int32_t>(now - w.start) >= 1000) w.start = now, w.count = 0;
     return ++w.count <= kAnswersPerSecond;
@@ -235,7 +262,6 @@ struct EnetTransport::Impl {
   };
   struct WatchedPeer {
     ENetPeer* peer = nullptr;
-    uint32_t received = 0;  // the peer's incomingDataTotal when it was last heard
     uint32_t heard_at_ms = 0;
   };
   struct RoundLink {  // dedicated rounds: the client's status, the host's results
@@ -247,7 +273,18 @@ struct EnetTransport::Impl {
     znet::DedicatedPilotControls sent_controls;
     znet::DedicatedWorldState world_state;
     bool has_new_world_state = false;
+    std::vector<znet::DedicatedCrater> craters;  // the client's, since this load
+    size_t craters_taken = 0;                    // by receive_crater()
     uint32_t followed_at_ms = 0;  // when a state last included this client's controls
+    std::map<uint32_t, znet::DedicatedLoadProgress> progress;  // the host's, the latest by pilot
+    // The client's.
+    bool has_sent_progress = false;  // about this load
+    uint32_t progress_sent_at_ms = 0;
+    znet::DedicatedLobbyState lobby;
+    uint32_t lobby_heard_at_ms = 0;
+    std::optional<znet::DedicatedMechRules> mech_rules;
+    std::array<std::optional<znet::DedicatedPlaceMech>, znet::kDedicatedPlaces>
+        place_mechs;  // since this load
   };
   // A client's way back into its round, one attempt after the other.
   struct WayBack {
@@ -283,6 +320,7 @@ struct EnetTransport::Impl {
   bool match_query_sent = false;
   znet::MatchAvailability match_availability;
   RoundLink rounds;
+  znet::DedicatedLoadoutChoice own_mech_choice;  // the client's; outlives its sessions
   znet::DedicatedReturnKey join_key = {};  // shown to the server when joining
   WayBack way_back;
   bool lost_running_round = false;  // what start_return() needs to know of the last session
@@ -332,8 +370,18 @@ struct EnetTransport::Impl {
   void on_round_state(const uint8_t* d, size_t n);
   void on_controls(ENetPeer* from, const uint8_t* d, size_t n);
   void on_world_state(const uint8_t* d, size_t n);
+  void on_craters(const uint8_t* d, size_t n);
+  std::vector<uint32_t> disconnect_pilots(const std::vector<void*>& peers);
+  void on_load_progress(ENetPeer* from, const uint8_t* d, size_t n);
+  void on_pilot_loads(const uint8_t* d, size_t n);
+  void on_lobby_state(const uint8_t* d, size_t n);
+  void on_mech_rules(const uint8_t* d, size_t n);
+  void on_place_mech(const uint8_t* d, size_t n);
+  void send_mech_choice();
+  bool send_activity(znet::DedicatedLobbyActivity activity);
   void send_round_load_to(ENetPeer* peer);
-  void send_round_state(uint64_t generation, uint8_t state, znet::DedicatedRoundEnd reason);
+  void send_round_state(uint64_t generation, uint8_t state, znet::DedicatedRoundEnd reason,
+                        const znet::DedicatedFinalScores& final_scores);
   void forget_connection(ENetPeer* peer, uint32_t player_id);
   void player_gone(uint32_t player_id);
   void watch_for_silence(ENetPeer* peer);
@@ -363,9 +411,20 @@ struct EnetTransport::Impl {
   void hold(znet::Packet&& p) { inbox.push_back(Held{now_ms() + o.delay_ms, std::move(p)}); }
 
   void put(ENetPeer* to, uint8_t channel, const std::vector<uint8_t>& frame) {
+    put_with_flags(to, channel, frame,
+                   channel == 0 ? ENET_PACKET_FLAG_RELIABLE : ENET_PACKET_FLAG_UNSEQUENCED);
+  }
+  // For what is outdated soon. A frame that needs more than one datagram (a world state
+  // with ten mechs or more) would be sent reliably by put(): ENet repeats its lost parts
+  // although newer states are on their way.
+  void put_unreliably(ENetPeer* to, uint8_t channel, const std::vector<uint8_t>& frame) {
+    put_with_flags(to, channel, frame,
+                   ENET_PACKET_FLAG_UNSEQUENCED | ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT);
+  }
+  void put_with_flags(ENetPeer* to, uint8_t channel, const std::vector<uint8_t>& frame,
+                      uint32_t flags) {
     if (!to) return;
-    ENetPacket* pk = enet_packet_create(frame.data(), frame.size(),
-                                        channel == 0 ? ENET_PACKET_FLAG_RELIABLE : ENET_PACKET_FLAG_UNSEQUENCED);
+    ENetPacket* pk = enet_packet_create(frame.data(), frame.size(), flags);
     enet_peer_send(to, channel, pk);
   }
   void to_player(Player& pl, uint8_t channel, const std::vector<uint8_t>& frame) {
@@ -602,9 +661,15 @@ bool EnetTransport::host_dedicated(const znet::SessionDesc& d) {
   m.match_availability = znet::MatchAvailability{};
   m.rounds = Impl::RoundLink{};
   m.to_host = nullptr;
-  if (!m.dedicated.open(d, m.o.dedicated_pending_timeout_ms, m.o.dedicated_place_hold_ms)) {
+  if (!m.dedicated.open(d, m.o.dedicated_pending_timeout_ms, m.o.dedicated_place_hold_ms,
+                        m.o.dedicated_late_join)) {
     return false;
   }
+  // ENet's own limits let every peer, even one not admitted, fill 64 MB of memory. No
+  // message to a dedicated server is longer than this.
+  constexpr size_t kMostWaitingBytes = 256 * 1024;  // of one peer
+  m.host->maximumPacketSize = kDedicatedMaxPacketBytes;
+  m.host->maximumWaitingData = kMostWaitingBytes;
   m.opened = m.hosting = true;
   m.session_mode = znet::SessionMode::kDedicatedServer;
   m.desc = m.dedicated.desc();
@@ -758,7 +823,16 @@ void EnetTransport::Impl::send_registration(const std::string& short_name,
   put(to_host, 0, w.b);
 }
 
+void EnetTransport::Impl::send_mech_choice() {
+  if (!o.dedicated_rounds || !own_mech_choice.has_value()) return;
+  Writer w;
+  w.u8(kDedicatedMechChoice), w.u8(kRoundMessageVersion);
+  znet::write_loadout(&w, *own_mech_choice);
+  put(to_host, 0, w.b);
+}
+
 void EnetTransport::Impl::send_match_query() {
+  send_mech_choice();  // first: the answer can put this pilot into a running round
   match_query_sent = true;
   match_availability = znet::MatchAvailability{};
   Writer query;
@@ -840,6 +914,35 @@ bool EnetTransport::all_players_support_rounds() const {
 
 bool EnetTransport::load_result_owed() const { return impl_->dedicated.load_result_owed(); }
 
+std::vector<uint32_t> EnetTransport::Impl::disconnect_pilots(const std::vector<void*>& peers) {
+  std::vector<uint32_t> pilot_ids;
+  for (void* raw_peer : peers) {
+    ENetPeer* peer = static_cast<ENetPeer*>(raw_peer);
+    pilot_ids.push_back(dedicated.peer_player_id(peer));
+    enet_peer_disconnect_now(peer, 0);  // makes no event, so tell the session here
+    on_disconnect(peer, 0);
+  }
+  return pilot_ids;
+}
+
+std::vector<uint32_t> EnetTransport::pilots_without_rounds() const {
+  std::vector<uint32_t> pilot_ids;
+  for (void* peer : impl_->dedicated.peers_without_rounds()) {
+    pilot_ids.push_back(impl_->dedicated.peer_player_id(peer));
+  }
+  return pilot_ids;
+}
+
+std::vector<uint32_t> EnetTransport::disconnect_pilots_without_rounds(
+    std::chrono::milliseconds stay) {
+  const uint32_t stay_ms = static_cast<uint32_t>(stay.count());
+  return impl_->disconnect_pilots(impl_->dedicated.peers_without_rounds_for(stay_ms, now_ms()));
+}
+
+std::vector<uint32_t> EnetTransport::disconnect_owing_pilots() {
+  return impl_->disconnect_pilots(impl_->dedicated.peers_owing_load_results());
+}
+
 bool EnetTransport::send_round_load(const znet::DedicatedRoundLoad& load) {
   Impl& m = *impl_;
   if (!m.is_dedicated_host() || !m.dedicated.begin_round_load(load)) return false;
@@ -855,8 +958,9 @@ void EnetTransport::Impl::send_round_load_to(ENetPeer* peer) {
   Writer w;
   w.u8(kDedicatedRoundLoad), w.u8(kRoundMessageVersion);
   w.u64(load.generation), w.u32(load.map_key);
-  for (uint32_t pilot_id : load.pilot_ids) w.u32(pilot_id);
+  znet::write_pilot_ids(&w, load.pilot_ids);
   w.return_key(load.return_key);
+  znet::write_rules(&w, load.rules);
   watch_for_silence(peer);
   put(peer, 0, w.b);
 }
@@ -866,20 +970,24 @@ bool EnetTransport::receive_place_change(znet::DedicatedPlaceChange* out) {
 }
 
 void EnetTransport::send_round_active(uint64_t generation) {
-  impl_->send_round_state(generation, kRoundStateActive, znet::DedicatedRoundEnd::kNone);
+  impl_->send_round_state(generation, kRoundStateActive, znet::DedicatedRoundEnd::kNone, {});
+  impl_->dedicated.note_round_begun(generation);
 }
 
-void EnetTransport::send_round_ended(uint64_t generation, znet::DedicatedRoundEnd reason) {
-  impl_->send_round_state(generation, kRoundStateEnded, reason);
+void EnetTransport::send_round_ended(uint64_t generation, znet::DedicatedRoundEnd reason,
+                                     const znet::DedicatedFinalScores& final_scores) {
+  impl_->send_round_state(generation, kRoundStateEnded, reason, final_scores);
   impl_->dedicated.end_round(generation);
 }
 
 void EnetTransport::Impl::send_round_state(uint64_t generation, uint8_t state,
-                                           znet::DedicatedRoundEnd reason) {
+                                           znet::DedicatedRoundEnd reason,
+                                           const znet::DedicatedFinalScores& final_scores) {
   if (!is_dedicated_host()) return;
   Writer w;
   w.u8(kDedicatedRoundState), w.u8(kRoundMessageVersion);
   w.u64(generation), w.u8(state), w.u8(static_cast<uint8_t>(reason));
+  znet::write_final_scores(&w, final_scores);
   for (void* raw_peer : dedicated.round_peers(generation)) {
     put(static_cast<ENetPeer*>(raw_peer), 0, w.b);
   }
@@ -905,13 +1013,35 @@ bool EnetTransport::receive_controls(znet::DedicatedPilotControls* out) {
 void EnetTransport::send_world_state(uint64_t generation, const znet::DedicatedWorldState& state) {
   Impl& m = *impl_;
   if (!m.is_dedicated_host()) return;
-  Writer w;
-  w.u8(kDedicatedWorldState), w.u8(kRoundMessageVersion), w.u64(generation);
-  znet::write_world_state(&w, state);
   for (void* raw_peer : m.dedicated.round_peers(generation)) {
-    if (m.dedicated.may_steer(raw_peer, generation)) m.put(static_cast<ENetPeer*>(raw_peer), 1, w.b);
+    if (!m.dedicated.may_steer(raw_peer, generation)) continue;
+    Writer w;
+    w.u8(kDedicatedWorldState), w.u8(kRoundMessageVersion), w.u64(generation);
+    const uint32_t pilot_id = m.dedicated.peer_player_id(raw_peer);
+    // Not for a pilot whose place this state still shows with the last pilot.
+    if (!znet::write_pilot_view(&w, state, pilot_id)) continue;
+    m.put_unreliably(static_cast<ENetPeer*>(raw_peer), 1, w.b);
   }
   enet_host_flush(m.host);
+}
+
+void EnetTransport::send_new_craters(uint64_t generation,
+                                     const std::vector<znet::DedicatedCrater>& craters) {
+  Impl& m = *impl_;
+  if (!m.is_dedicated_host()) return;
+  for (void* raw_peer : m.dedicated.round_peers(generation)) {
+    if (!m.dedicated.may_steer(raw_peer, generation)) continue;
+    size_t next = m.dedicated.note_craters_sent(raw_peer, craters.size());
+    while (next < craters.size()) {
+      const size_t count = std::min(craters.size() - next, kMaxCratersPerMessage);
+      Writer w;
+      w.u8(kDedicatedCraters), w.u8(kRoundMessageVersion), w.u64(generation);
+      w.u16(static_cast<uint16_t>(next)), w.u8(static_cast<uint8_t>(count));
+      for (size_t i = 0; i < count; ++i) znet::write_crater(&w, craters[next + i]);
+      m.put(static_cast<ENetPeer*>(raw_peer), 0, w.b);
+      next += count;
+    }
+  }
 }
 
 uint32_t EnetTransport::send_controls(const znet::DedicatedControls& controls) {
@@ -945,6 +1075,13 @@ bool EnetTransport::receive_world_state(znet::DedicatedWorldState* out) {
   return true;
 }
 
+bool EnetTransport::receive_crater(znet::DedicatedCrater* out) {
+  Impl::RoundLink& rounds = impl_->rounds;
+  if (rounds.craters_taken >= rounds.craters.size()) return false;
+  *out = rounds.craters[rounds.craters_taken++];
+  return true;
+}
+
 // By the clock and not by steps: after standing still for a moment, the game
 // makes many steps before the next answer can be here.
 bool EnetTransport::is_following_controls() const {
@@ -974,19 +1111,140 @@ bool EnetTransport::send_load_result(uint64_t generation, znet::DedicatedLoadOut
   return true;
 }
 
-void EnetTransport::answer_while_loading_round() {
+znet::DedicatedLoadoutChoice EnetTransport::mech_choice(uint32_t pilot_id) const {
+  return impl_->dedicated.mech_choice(pilot_id);
+}
+
+void EnetTransport::send_place_mech(uint64_t generation, uint8_t place,
+                                    const znet::DedicatedPlaceMech& mech) {
+  Impl& m = *impl_;
+  if (!m.is_dedicated_host() || place >= znet::kDedicatedPlaces) return;
+  Writer w;
+  w.u8(kDedicatedPlaceMech), w.u8(kRoundMessageVersion), w.u64(generation), w.u8(place);
+  znet::write_place_mech(&w, mech);
+  for (void* raw_peer : m.dedicated.round_peers(generation)) {
+    if (!m.dedicated.note_mech_sent(raw_peer, place, mech.pilot_id)) continue;
+    m.put(static_cast<ENetPeer*>(raw_peer), 0, w.b);
+  }
+}
+
+void EnetTransport::set_mech_choice(const znet::DedicatedLoadoutChoice& choice) {
+  Impl& m = *impl_;
+  m.own_mech_choice = choice;
+  // Else it goes out with the match query.
+  if (m.is_dedicated_client() && m.to_host && m.match_query_sent) m.send_mech_choice();
+}
+
+std::optional<znet::DedicatedMechRules> EnetTransport::mech_rules() const {
+  const bool has_rounds = impl_->is_dedicated_client() && impl_->match_availability.answered &&
+                          impl_->match_availability.supported_protocol != 0;
+  return has_rounds ? impl_->rounds.mech_rules : std::nullopt;
+}
+
+std::optional<znet::DedicatedPlaceMech> EnetTransport::place_mech(size_t place) const {
+  const auto& mechs = impl_->rounds.place_mechs;
+  return place < mechs.size() ? mechs[place] : std::nullopt;
+}
+
+std::vector<znet::DedicatedLobbyPlayer> EnetTransport::lobby_players() const {
+  return impl_->is_dedicated_host() ? impl_->dedicated.lobby_players()
+                                    : std::vector<znet::DedicatedLobbyPlayer>{};
+}
+
+void EnetTransport::clear_ready() { impl_->dedicated.clear_ready(); }
+
+void EnetTransport::send_lobby_state(const znet::DedicatedLobbyState& state) {
+  Impl& m = *impl_;
+  if (!m.is_dedicated_host()) return;
+  Writer w;
+  w.u8(kDedicatedLobbyState), w.u8(kRoundMessageVersion);
+  znet::write_lobby_state(&w, state);
+  for (void* raw_peer : m.dedicated.peers_in_lobby()) {
+    m.put(static_cast<ENetPeer*>(raw_peer), 0, w.b);
+  }
+  enet_host_flush(m.host);
+}
+
+bool EnetTransport::receive_load_progress(znet::DedicatedLoadProgress* out) {
+  auto& progress = impl_->rounds.progress;
+  if (progress.empty()) return false;
+  *out = progress.begin()->second;
+  progress.erase(progress.begin());
+  return true;
+}
+
+void EnetTransport::send_pilot_loads(uint64_t generation,
+                                     const std::vector<znet::DedicatedPilotLoad>& loads) {
+  Impl& m = *impl_;
+  if (!m.is_dedicated_host()) return;
+  Writer w;
+  w.u8(kDedicatedPilotLoads), w.u8(kRoundMessageVersion), w.u64(generation);
+  znet::write_pilot_loads(&w, loads);
+  for (void* raw_peer : m.dedicated.round_peers(generation)) {
+    m.put(static_cast<ENetPeer*>(raw_peer), 0, w.b);
+  }
+  enet_host_flush(m.host);
+}
+
+znet::DedicatedLobbyState EnetTransport::lobby_state() const {
+  if (!impl_->is_dedicated_client()) return {};
+  znet::DedicatedLobbyState state = impl_->rounds.lobby;
+  const uint32_t ms_since = now_ms() - impl_->rounds.lobby_heard_at_ms;
+  state.ms_left = state.ms_left > ms_since ? state.ms_left - ms_since : 0;
+  return state;
+}
+
+bool EnetTransport::set_ready(bool is_ready) {
+  using Activity = znet::DedicatedLobbyActivity;
+  return impl_->send_activity(is_ready ? Activity::kReady : Activity::kNotReady);
+}
+
+bool EnetTransport::set_in_mech_lab(bool is_there) {
+  using Activity = znet::DedicatedLobbyActivity;
+  return impl_->send_activity(is_there ? Activity::kInMechLab : Activity::kNotReady);
+}
+
+bool EnetTransport::Impl::send_activity(znet::DedicatedLobbyActivity activity) {
+  Impl& m = *this;
+  const bool agreed = m.match_availability.supported_protocol == kDedicatedRoundProtocolVersion;
+  const znet::DedicatedRoundPhase phase = m.rounds.status.phase;
+  const bool is_in_round = phase == znet::DedicatedRoundPhase::kLoading ||
+                           phase == znet::DedicatedRoundPhase::kActive;
+  if (!m.is_dedicated_client() || !m.to_host || !agreed || is_in_round) return false;
+  Writer w;
+  w.u8(kDedicatedReady), w.u8(kRoundMessageVersion), w.u8(static_cast<uint8_t>(activity));
+  m.put(m.to_host, 0, w.b);
+  enet_host_flush(m.host);
+  return true;
+}
+
+void EnetTransport::answer_while_loading_round(int percent) {
   // The round itself may be over already: this client loads until it answers.
   const znet::DedicatedRoundStatus status = round_status();
   const bool owes_result = status.phase != znet::DedicatedRoundPhase::kNone &&
                            status.result == znet::DedicatedLoadOutcome::kNone;
-  if (owes_result) impl_->service(0);
+  if (!owes_result) return;
+
+  Impl& m = *impl_;
+  const bool is_time_to_send = !m.rounds.has_sent_progress ||
+                               now_ms() - m.rounds.progress_sent_at_ms >= kLoadProgressIntervalMs;
+  if (m.to_host && is_time_to_send) {
+    Writer w;
+    w.u8(kDedicatedLoadProgress), w.u8(kRoundMessageVersion), w.u64(status.load.generation);
+    w.u8(static_cast<uint8_t>(std::clamp(percent, 0, 100)));
+    m.put(m.to_host, 0, w.b);
+    m.rounds.has_sent_progress = true;
+    m.rounds.progress_sent_at_ms = now_ms();
+  }
+  m.service(0);
 }
 
 void EnetTransport::Impl::watch_for_silence(ENetPeer* peer) {
   const auto is_peer = [peer](const WatchedPeer& watched) { return watched.peer == peer; };
   if (std::any_of(rounds.watched.begin(), rounds.watched.end(), is_peer)) return;
   enet_peer_timeout(peer, 0, kRoundEnetTimeoutMs, kRoundEnetTimeoutMs);
-  rounds.watched.push_back({peer, peer->incomingDataTotal, now_ms()});
+  peer->incomingDataTotal = 0;  // see drop_silent_peers
+  rounds.watched.push_back({peer, now_ms()});
 }
 
 // Runs after the socket has been read: an end that was itself stuck for a while
@@ -995,11 +1253,11 @@ void EnetTransport::Impl::drop_silent_peers() {
   const uint32_t now = now_ms();
   std::vector<ENetPeer*> silent;
   for (WatchedPeer& watched : rounds.watched) {
-    // ENet's own count of received bytes, which ENet sets back to 0 about once
-    // a second. That change is not a sign of life.
-    const uint32_t received = watched.peer->incomingDataTotal;
-    const bool has_heard = received != 0 && received != watched.received;
-    watched.received = received;
+    // ENet's count of received bytes. ENet itself only ever clears it, about once a
+    // second, so it is cleared here too: any other number is news since the last look.
+    // Comparing with the last number instead would miss a client that sends equal pings.
+    const bool has_heard = watched.peer->incomingDataTotal != 0;
+    watched.peer->incomingDataTotal = 0;
     if (has_heard) {
       watched.heard_at_ms = now;
     } else if (now - watched.heard_at_ms >= o.dedicated_silence_timeout_ms) {
@@ -1205,7 +1463,7 @@ void EnetTransport::Impl::service(uint32_t ms) {
     for (void* raw_peer : dedicated.collect_expired_pending(now_ms())) {
       send_refusal(static_cast<ENetPeer*>(raw_peer), znet::RefusalReason::kTimeout, true);
     }
-    dedicated.open_expired_places(now_ms());
+    dedicated.free_expired_places(now_ms());
   }
   drop_silent_peers();
   continue_way_back();
@@ -1339,6 +1597,12 @@ void EnetTransport::Impl::on_dedicated_host_frame(ENetPeer* from, uint8_t channe
                           ? znet::MatchAvailabilityReason::kIncompatibleProtocol
                           : sanitize_host_match_reason(o.dedicated_match_reason);
     }
+    if (accepts_rounds) {
+      Writer rules;
+      rules.u8(kDedicatedMechRules), rules.u8(kRoundMessageVersion);
+      znet::write_mech_rules(&rules, o.dedicated_mech_rules);
+      put(from, 0, rules.b);
+    }
     Writer w;
     w.u8(kDedicatedMatchAnswer);
     w.u8(kDedicatedMatchQueryVersion);
@@ -1349,6 +1613,30 @@ void EnetTransport::Impl::on_dedicated_host_frame(ENetPeer* from, uint8_t channe
     return;
   }
   if (kind == kDedicatedLoadResult) on_load_result(from, d, n);
+  if (kind == kDedicatedLoadProgress) on_load_progress(from, d, n);
+  if (kind == kDedicatedReady) {
+    const bool is_valid =
+        n == kReadyBytes && d[1] == kRoundMessageVersion && znet::is_known_activity(d[2]);
+    if (is_valid) dedicated.set_activity(from, static_cast<znet::DedicatedLobbyActivity>(d[2]));
+  }
+  if (kind == kDedicatedMechChoice && o.dedicated_rounds) {
+    // Only its form is checked here. The world knows whether there can be such a mech.
+    znet::DedicatedLoadout choice;
+    const bool is_valid = r.u8() == kRoundMessageVersion && znet::read_loadout(&r, &choice) &&
+                          r.remaining() == 0;
+    if (is_valid) dedicated.set_mech_choice(from, choice);
+  }
+}
+
+void EnetTransport::Impl::on_load_progress(ENetPeer* from, const uint8_t* d, size_t n) {
+  if (n != kLoadProgressBytes || d[1] != kRoundMessageVersion) return;
+  Reader r(d + 2, n - 2);
+  znet::DedicatedLoadProgress message;
+  message.generation = r.u64();
+  message.percent = r.u8();
+  if (message.percent > 100 || !dedicated.owes_load_result(from, message.generation)) return;
+  message.pilot_id = dedicated.peer_player_id(from);
+  rounds.progress[message.pilot_id] = message;
 }
 
 void EnetTransport::Impl::on_load_result(ENetPeer* from, const uint8_t* d, size_t n) {
@@ -1393,13 +1681,11 @@ void EnetTransport::Impl::on_controls(ENetPeer* from, const uint8_t* d, size_t n
 }
 
 void EnetTransport::Impl::on_world_state(const uint8_t* d, size_t n) {
-  if (n != kRoundHeaderBytes + znet::kDedicatedWorldStateBytes || d[1] != kRoundMessageVersion) {
-    return;
-  }
+  if (n < kRoundHeaderBytes || d[1] != kRoundMessageVersion) return;
   Reader r(d + 2, n - 2);
   const uint64_t generation = r.u64();
   znet::DedicatedWorldState state;
-  if (!znet::read_world_state(&r, &state)) return;
+  if (!znet::read_pilot_view(&r, local_id, &state) || r.remaining() != 0) return;
   const bool is_current = rounds.status.phase == znet::DedicatedRoundPhase::kActive &&
                           rounds.status.load.generation == generation;
   // Unreliable messages can overtake each other.
@@ -1411,25 +1697,86 @@ void EnetTransport::Impl::on_world_state(const uint8_t* d, size_t n) {
   }
 }
 
+void EnetTransport::Impl::on_craters(const uint8_t* d, size_t n) {
+  if (n < kCratersHeaderBytes || d[1] != kRoundMessageVersion) return;
+  Reader r(d + 2, n - 2);
+  const uint64_t generation = r.u64();
+  const size_t first = r.u16();
+  const size_t count = r.u8();
+  const znet::DedicatedRoundPhase phase = rounds.status.phase;
+  const bool is_current = (phase == znet::DedicatedRoundPhase::kLoading ||
+                           phase == znet::DedicatedRoundPhase::kActive) &&
+                          rounds.status.load.generation == generation;
+  const bool is_next = first == rounds.craters.size() && count >= 1 &&
+                       first + count <= znet::kDedicatedMaxCraters;
+  if (!is_current || !is_next || r.remaining() != count * znet::kDedicatedCraterBytes) return;
+  std::vector<znet::DedicatedCrater> received(count);
+  for (znet::DedicatedCrater& crater : received) {
+    if (!znet::read_crater(&r, &crater)) return;
+  }
+  rounds.craters.insert(rounds.craters.end(), received.begin(), received.end());
+}
+
+void EnetTransport::Impl::on_mech_rules(const uint8_t* d, size_t n) {
+  const bool is_awaited = o.dedicated_rounds && match_query_sent && !match_availability.answered;
+  if (!is_awaited || n < 2 || d[1] != kRoundMessageVersion) return;
+  Reader r(d + 2, n - 2);
+  znet::DedicatedMechRules rules;
+  if (znet::read_mech_rules(&r, &rules) && r.remaining() == 0) rounds.mech_rules = rules;
+}
+
+void EnetTransport::Impl::on_place_mech(const uint8_t* d, size_t n) {
+  if (n != kPlaceMechFrameBytes || d[1] != kRoundMessageVersion) return;
+  Reader r(d + 2, n - 2);
+  const uint64_t generation = r.u64();
+  const size_t place = r.u8();
+  const znet::DedicatedRoundPhase phase = rounds.status.phase;
+  const bool is_current = (phase == znet::DedicatedRoundPhase::kLoading ||
+                           phase == znet::DedicatedRoundPhase::kActive) &&
+                          rounds.status.load.generation == generation;
+  znet::DedicatedPlaceMech mech;
+  if (!is_current || place >= rounds.place_mechs.size()) return;
+  if (znet::read_place_mech(&r, &mech)) rounds.place_mechs[place] = mech;
+}
+
+void EnetTransport::Impl::on_pilot_loads(const uint8_t* d, size_t n) {
+  if (n < kRoundHeaderBytes || d[1] != kRoundMessageVersion) return;
+  Reader r(d + 2, n - 2);
+  const uint64_t generation = r.u64();
+  std::vector<znet::DedicatedPilotLoad> loads;
+  const bool is_current = rounds.status.phase == znet::DedicatedRoundPhase::kLoading &&
+                          rounds.status.load.generation == generation;
+  if (is_current && znet::read_pilot_loads(&r, &loads)) rounds.status.pilot_loads = loads;
+}
+
+void EnetTransport::Impl::on_lobby_state(const uint8_t* d, size_t n) {
+  if (n < 2 || d[1] != kRoundMessageVersion) return;
+  Reader r(d + 2, n - 2);
+  znet::DedicatedLobbyState state;
+  if (!znet::read_lobby_state(&r, &state)) return;
+  rounds.lobby = state;
+  rounds.lobby_heard_at_ms = now_ms();
+}
+
 void EnetTransport::Impl::on_round_load(const uint8_t* d, size_t n) {
-  if (n != kRoundLoadBytes || d[1] != kRoundMessageVersion) return;
+  if (n < kRoundHeaderBytes || d[1] != kRoundMessageVersion) return;
   Reader r(d + 2, n - 2);
   znet::DedicatedRoundLoad load;
   load.generation = r.u64();
   load.map_key = r.u32();
-  for (uint32_t& pilot_id : load.pilot_ids) pilot_id = r.u32();
+  if (!znet::read_pilot_ids(&r, &load.pilot_ids)) return;
   load.return_key = r.return_key();
+  if (!znet::read_rules(&r, &load.rules) || r.bad || r.remaining() != 0) return;
 
   const znet::DedicatedRoundStatus& last = rounds.status;
   const bool agreed = match_availability.supported_protocol == kDedicatedRoundProtocolVersion;
   const bool still_owes_result = last.phase != znet::DedicatedRoundPhase::kNone &&
                                  last.result == znet::DedicatedLoadOutcome::kNone;
   const bool is_newer = load.generation > last.load.generation;
-  const auto& [first_pilot, second_pilot] = load.pilot_ids;
-  const bool pilots_valid = first_pilot != 0 && second_pilot != 0 && first_pilot != second_pilot &&
-                            (first_pilot == local_id || second_pilot == local_id);
+  const auto own_id = std::find(load.pilot_ids.begin(), load.pilot_ids.end(), local_id);
+  const bool has_own_place = own_id != load.pilot_ids.end();
   const bool has_return_key = load.return_key != znet::DedicatedReturnKey{};
-  if (!agreed || still_owes_result || !is_newer || !pilots_valid || !has_return_key) return;
+  if (!agreed || still_owes_result || !is_newer || !has_own_place || !has_return_key) return;
 
   rounds.status = znet::DedicatedRoundStatus{};
   rounds.status.phase = znet::DedicatedRoundPhase::kLoading;
@@ -1437,15 +1784,22 @@ void EnetTransport::Impl::on_round_load(const uint8_t* d, size_t n) {
   rounds.sent_controls = znet::DedicatedPilotControls{};
   rounds.world_state = znet::DedicatedWorldState{};
   rounds.has_new_world_state = false;
+  rounds.craters.clear();
+  rounds.craters_taken = 0;
+  rounds.place_mechs = {};
+  rounds.has_sent_progress = false;
+  rounds.lobby = znet::DedicatedLobbyState{};  // the round takes the lobby's place
   watch_for_silence(to_host);
 }
 
 void EnetTransport::Impl::on_round_state(const uint8_t* d, size_t n) {
-  if (n != kRoundStateBytes || d[1] != kRoundMessageVersion) return;
+  if (n < kRoundHeaderBytes || d[1] != kRoundMessageVersion) return;
   Reader r(d + 2, n - 2);
   const uint64_t generation = r.u64();
   const uint8_t state = r.u8();
   const uint8_t reason_byte = r.u8();
+  znet::DedicatedFinalScores final_scores;
+  if (!znet::read_final_scores(&r, &final_scores) || r.remaining() != 0) return;
 
   znet::DedicatedRoundStatus& status = rounds.status;
   const bool is_loading = status.phase == znet::DedicatedRoundPhase::kLoading;
@@ -1453,16 +1807,17 @@ void EnetTransport::Impl::on_round_state(const uint8_t* d, size_t n) {
   if ((!is_loading && !is_active) || generation != status.load.generation) return;
 
   if (state == kRoundStateActive) {
+    if (reason_byte != 0) return;
+    status.has_begun = true;
     const bool has_loaded = status.result == znet::DedicatedLoadOutcome::kLoaded;
-    if (is_loading && has_loaded && reason_byte == 0) {
-      status.phase = znet::DedicatedRoundPhase::kActive;
-    }
+    if (is_loading && has_loaded) status.phase = znet::DedicatedRoundPhase::kActive;
     return;
   }
   znet::DedicatedRoundEnd reason = znet::DedicatedRoundEnd::kNone;
   if (state != kRoundStateEnded || !parse_round_end(reason_byte, &reason)) return;
   status.phase = znet::DedicatedRoundPhase::kEnded;
   status.end_reason = reason;
+  status.final_scores = final_scores;
 }
 
 void EnetTransport::Impl::on_dedicated_client_frame(ENetPeer* from, uint8_t channel,
@@ -1538,6 +1893,21 @@ void EnetTransport::Impl::on_dedicated_client_frame(ENetPeer* from, uint8_t chan
       return;
     case kDedicatedRoundState:
       on_round_state(d, n);
+      return;
+    case kDedicatedCraters:
+      on_craters(d, n);
+      return;
+    case kDedicatedMechRules:
+      on_mech_rules(d, n);
+      return;
+    case kDedicatedPlaceMech:
+      on_place_mech(d, n);
+      return;
+    case kDedicatedPilotLoads:
+      on_pilot_loads(d, n);
+      return;
+    case kDedicatedLobbyState:
+      on_lobby_state(d, n);
       return;
     default:
       return;
@@ -1857,6 +2227,7 @@ void EnetTransport::Impl::forget_connection(ENetPeer* peer, uint32_t player_id) 
   };
   std::deque<znet::DedicatedLoadResult>& results = rounds.results;
   results.erase(std::remove_if(results.begin(), results.end(), is_players), results.end());
+  rounds.progress.erase(player_id);
   // The pilot's step numbers begin again on its next connection.
   const auto steers = [player_id](const znet::DedicatedPilotControls& controls) {
     return controls.pilot_id == player_id;

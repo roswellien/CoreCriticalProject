@@ -32,14 +32,14 @@ struct EntryRun {
 };
 EntryRun& entry_run();
 
-// Launcher PLAY keeps the normal main menu. Mounts stay fixed for a process;
-// selecting a mode only needs another process when its ordered mounts differ.
+// Launcher PLAY keeps the normal main menu. Mounts stay fixed for a game session;
+// selecting a mode only needs another session when its ordered mounts differ.
 struct LauncherRun {
   enum Mode { kInstantAction, kMultiplayer, kCampaign, kTraining };
   bool enabled = false;
   bool open_campaign = false;
   std::vector<std::string> mounted;
-  // True only when a restart was requested; false lets the caller open the mode.
+  // True only when another session was requested; false lets the caller open the mode.
   std::function<bool(Mode)> select;
 };
 LauncherRun& launcher_run();

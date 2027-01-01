@@ -1,13 +1,16 @@
 #include "mech3/mission_launch.h"
 
 #include <cstring>
+#include <memory>
 #include <optional>
 
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zutil/zfix.h"
+#include "mech3/dedicated_loadout.h"
 #include "mech3/dedicated_mech.h"
 #include "mech3/mech3_interp.h"
 #include "mech3/mech_build.h"
+#include "mech3/mech_config.h"
 #include "mech3/mech_control.h"
 #include "mech3/mech_names.h"
 #include "mech3/mech_reader.h"
@@ -27,6 +30,9 @@ LaunchHooks* g_hooks = &g_default_hooks;
 Mech* g_launched = nullptr;
 bool g_spectator = false;  // ours (#287)
 std::optional<DedicatedSpawn> g_dedicated_spawn;  // ours (#1151)
+// The launched mech's, if its pilot made it. The mech uses it as long as it is there, so
+// it stays until the next such launch.
+std::unique_ptr<Config> g_dedicated_config;
 
 }  // namespace
 
@@ -142,12 +148,12 @@ bool launch_player() {
   const Handle slot = h.game_slot(game);
   // Ours (#1151): a dedicated round has the server's mech, not the pilot's own.
   const bool is_dedicated_launch = g_dedicated_spawn && h.game_type(game) == 3;
-  const int32_t index = is_dedicated_launch ? g_dedicated_spawn->roster
+  const int32_t index = is_dedicated_launch ? g_dedicated_spawn->mech.roster
                                             : static_cast<int32_t>(h.field32(slot, 0x04));
   MechData* data = b.mech_data(index, 1);
   Config* config = nullptr;
   if (!is_dedicated_launch) config = h.config_of(h.field32(slot, 0x08));
-  else if (data) config = mech_data_config(*data, 0);
+  else if (data) config = config_for(g_dedicated_spawn->mech, &g_dedicated_config);
   Mech* m = mech_new(data, ctl, config, "player");
   g_launched = m;
   if (!m) {

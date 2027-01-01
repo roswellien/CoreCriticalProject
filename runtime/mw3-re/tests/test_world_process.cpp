@@ -46,11 +46,12 @@ bool have_local_mw3() {
                                           ec);
 }
 
-WorldLoadRequest make_valid_request(uint64_t generation, std::array<uint32_t, 2> pilot_ids) {
+WorldLoadRequest make_valid_request(uint64_t generation,
+                                    const mw3server::WorldPilotIds& pilot_ids) {
   WorldLoadRequest request;
   request.generation = generation;
   request.pilot_ids = pilot_ids;
-  request.map_name = std::string(mw3server::kFixedWorldMap);
+  request.map_name = "c1mp1";
 #if defined(_WIN32)
   request.game_root = "C:\\mw3\\game";
   request.scratch_dir = "C:\\temp\\mw3world-scratch";
@@ -61,13 +62,18 @@ WorldLoadRequest make_valid_request(uint64_t generation, std::array<uint32_t, 2>
   return request;
 }
 
-WorldReadyReply make_valid_reply(uint64_t generation, std::array<uint32_t, 2> pilot_ids) {
+WorldReadyReply make_valid_reply(uint64_t generation,
+                                 const mw3server::WorldPilotIds& pilot_ids) {
   WorldReadyReply reply;
   reply.generation = generation;
-  reply.pilots[0].pilot_id = pilot_ids[0];
-  reply.pilots[0].spawn_position = {10.0f, 20.0f, 30.0f};
-  reply.pilots[1].pilot_id = pilot_ids[1];
-  reply.pilots[1].spawn_position = {110.0f, 20.0f, -45.0f};
+  for (size_t place = 0; place < pilot_ids.size(); ++place) {
+    if (pilot_ids[place] == 0) continue;
+    mw3server::WorldReadyPilot& pilot = reply.pilots[place];
+    pilot.pilot_id = pilot_ids[place];
+    const float distance = static_cast<float>(place);
+    pilot.spawn_position = {10.0f + 100.0f * distance, 20.0f, 30.0f - 75.0f * distance};
+    pilot.mech.pilot_id = pilot.pilot_id;
+  }
   return reply;
 }
 
@@ -279,9 +285,11 @@ TEST(world_process_reply_stream_rejects_malformed_and_partial) {
   // Identical spawn positions for both pilots.
   {
     auto same_spawn = frame;
-    mw3server::detail::write_f32_le(same_spawn.data() + 32, 10.0f);
-    mw3server::detail::write_f32_le(same_spawn.data() + 36, 20.0f);
-    mw3server::detail::write_f32_le(same_spawn.data() + 40, 30.0f);
+    // The second pilot's: after the first one's whole part, and its own id.
+    uint8_t* const spawn = same_spawn.data() + 32 + znet::kDedicatedPlaceMechBytes;
+    mw3server::detail::write_f32_le(spawn, 10.0f);
+    mw3server::detail::write_f32_le(spawn + 4, 20.0f);
+    mw3server::detail::write_f32_le(spawn + 8, 30.0f);
     WorldReplyAccumulator acc;
     acc.reset(request);
     EXPECT(acc.feed(same_spawn.data(), same_spawn.size()) == WorldReplyStatus::kMalformed);
@@ -338,6 +346,16 @@ TEST(world_process_reply_stream_rejects_mismatched_generation_and_pilots) {
     EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kMismatch);
   }
 
+  // A pilot in another place.
+  {
+    const WorldReadyReply moved = make_valid_reply(50, {100, 0, 200});
+    std::array<uint8_t, mw3server::kWorldReadyFrameBytes> frame = {};
+    EXPECT(mw3server::encode_world_ready(moved, &frame));
+    WorldReplyAccumulator acc;
+    acc.reset(request);
+    EXPECT(acc.feed(frame.data(), frame.size()) == WorldReplyStatus::kMismatch);
+  }
+
   // Different pilot ID.
   {
     const WorldReadyReply different = make_valid_reply(50, {100, 300});
@@ -349,6 +367,71 @@ TEST(world_process_reply_stream_rejects_mismatched_generation_and_pilots) {
   }
 }
 
+TEST(world_process_messages_carry_the_mechs) {
+  znet::DedicatedLoadout loadout;
+  loadout.roster = 17;
+  loadout.items.resize(znet::DedicatedLoadout::kMostItems);
+  for (znet::DedicatedLoadoutItem& item : loadout.items) item.place = 3;
+
+  WorldLoadRequest request = make_valid_request(7, {1, 2});
+  request.mechs.rules.max_tons = 70;
+  request.mechs.rules.stock_variants = {{9, 0}, {17, 4}};
+  request.mechs.choices[1] = loadout;
+  std::vector<uint8_t> frame;
+  EXPECT(mw3server::encode_world_request(request, &frame));
+  WorldLoadRequest decoded;
+  EXPECT(mw3server::decode_world_request_frame(frame.data(), frame.size(), &decoded));
+  EXPECT(decoded.mechs.rules == request.mechs.rules && !decoded.mechs.choices[0]);
+  EXPECT(decoded.mechs.choices[1] == loadout);
+  request.mechs.rules.max_tons = 71;
+  EXPECT(!mw3server::encode_world_request(request, &frame));
+
+  // The largest request that there can be, apart from the paths.
+  request.mechs.rules.max_tons = 70;
+  request.mechs.rules.stock_variants.resize(znet::DedicatedMechRules::kMostVariants);
+  request.mechs.choices.fill(loadout);
+  EXPECT(mw3server::encode_world_request(request, &frame));
+  EXPECT(frame.size() + 2 * 1024 < mw3server::kMaxWorldRequestFrameBytes);
+
+  using mw3server::WorldOrder;
+  using mw3server::WorldOrderKind;
+  WorldOrder order;
+  order.kind = WorldOrderKind::kNewPilot;
+  order.place = 1;
+  order.number = 5;
+  WorldOrder order_copy;
+  for (const znet::DedicatedLoadoutChoice& choice :
+       {znet::DedicatedLoadoutChoice{}, znet::DedicatedLoadoutChoice{loadout}}) {
+    order.choice = choice;
+    std::vector<uint8_t> bytes;
+    mw3server::append_world_order(order, &bytes);
+    EXPECT(bytes.size() == mw3server::world_order_frame_bytes(bytes[0]));
+    EXPECT(mw3server::decode_world_order(bytes.data(), bytes.size(), &order_copy));
+    EXPECT(order_copy.number == 5 && order_copy.place == 1 && order_copy.choice == choice);
+    EXPECT(!mw3server::decode_world_order(bytes.data(), bytes.size() - 1, &order_copy));
+  }
+
+  mw3server::WorldReport report;
+  report.state.mechs[0].pilot_id = 1;
+  report.state.mechs[1].pilot_id = 5;
+  report.mech_place = 1;
+  report.mech = {5, true, loadout};
+  std::vector<uint8_t> bytes = mw3server::encode_world_report(report);
+  constexpr size_t kPrefix = mw3server::kWorldReportPrefixBytes;
+  size_t payload_bytes = 0;
+  EXPECT(mw3server::read_world_report_prefix(bytes.data(), &payload_bytes));
+  EXPECT(bytes.size() == kPrefix + payload_bytes);
+  mw3server::WorldReport report_copy;
+  const auto is_accepted = [&] {
+    return mw3server::decode_world_report_payload(bytes.data() + kPrefix, payload_bytes,
+                                                  &report_copy);
+  };
+  EXPECT(is_accepted() && report_copy.mech_place == 1 && report_copy.mech.pilot_id == 5);
+  EXPECT(report_copy.mech.is_own_choice && report_copy.mech.loadout == loadout);
+  bytes[bytes.size() - znet::kDedicatedPlaceMechBytes - 1] = znet::kDedicatedPlaces;
+  EXPECT(!is_accepted());
+}
+
 TEST(world_process_rejects_invalid_start_arguments) {
   const std::filesystem::path valid_dir = make_test_dir("wp_invalid_args");
   WorldProcess proc;
@@ -358,7 +441,7 @@ TEST(world_process_rejects_invalid_start_arguments) {
   EXPECT(!proc.running());
   EXPECT(proc.ready_reply() == nullptr);
 
-  EXPECT(!proc.start(valid_dir, 1, {0, 2}));
+  EXPECT(!proc.start(valid_dir, 1, {}));  // nobody
   EXPECT(!proc.running());
 
   EXPECT(!proc.start(valid_dir, 1, {5, 5}));
@@ -589,7 +672,6 @@ TEST(world_process_reports_a_start_that_failed) {
 }
 
 TEST(world_process_real_load_and_cancel_when_assets_present) {
-  EXPECT(have_local_mw3());
   if (!have_local_mw3()) {
     return;
   }
@@ -629,15 +711,17 @@ TEST(world_process_steps_with_the_pilots_controls) {
   if (!have_local_mw3()) return;
   const std::filesystem::path game_dir = std::filesystem::weakly_canonical(MW3_GAME_DIR);
   WorldProcess proc;
-  EXPECT(proc.start(game_dir, 42, {701, 702}));
+  znet::DedicatedMechWishes mechs;
+  mechs.rules.stock_variants = {{9, 0}};  // Mad Cats, whose first weapon needs ammunition
+  EXPECT(proc.start(game_dir, 42, {701, 702}, mech3::kDedicatedMaps[0], {}, mechs));
   EXPECT(poll_until_not_in(proc, WorldProcessState::kLoading, std::chrono::seconds(60)) ==
          WorldProcessState::kReady);
   if (proc.state() != WorldProcessState::kReady) return;
   // The newest state after this many seconds, with a new step of controls 30 times a second.
   uint32_t controls_step = 0;
+  znet::DedicatedControls walk;
+  walk.throttle = znet::DedicatedControls::kFull;
   const auto run = [&](double seconds) {
-    znet::DedicatedControls walk;
-    walk.throttle = znet::DedicatedControls::kFull;
     znet::DedicatedWorldState newest;
     const int steps = static_cast<int>(seconds * znet::kDedicatedStepsPerSecond);
     for (int i = 0; i < steps; ++i) {
@@ -651,10 +735,25 @@ TEST(world_process_steps_with_the_pilots_controls) {
 
   EXPECT(run(0.5).step == 0);  // nothing moves before the start
   controls_step = 0;
-  proc.start_steps({701, 702});
+  EXPECT(proc.place_mechs()[0].pilot_id == 701 && proc.place_mechs()[1].pilot_id == 702);
+  // A place that changes hands before the start. The mech is known before the round begins.
+  proc.set_new_pilot(1, 704, std::nullopt);
+  EXPECT(run(1.0).step == 0 && proc.place_mechs()[1].pilot_id == 704);
+  proc.set_new_pilot(1, 702, std::nullopt);
+  controls_step = 0;
+  proc.start_steps();
   const znet::DedicatedWorldState first = run(3.0);
   EXPECT(first.step > 60 && first.mechs[0].pilot_id == 701 && first.mechs[1].pilot_id == 702);
   EXPECT(first.mechs[0].throttle > 0.3f && first.mechs[1].throttle == 0.0f);
+
+  EXPECT(first.mechs[0].shots[0] == 0);
+  walk.is_trigger_down = true;
+  walk.selected_weapons = 1;
+  walk.current_weapon = 0;
+  const znet::DedicatedWorldState fired = run(1.0);
+  EXPECT(fired.mechs[0].shots[0] > 0 && fired.mechs[1].shots[0] == 0);
+  EXPECT(fired.cockpits[0].ammo[0] < first.cockpits[0].ammo[0]);
+  walk.is_trigger_down = false;
 
   // This server stands still for longer than the pipe can take states. The world goes on, and
   // the server then hears of the present and not only of the past.
@@ -663,10 +762,12 @@ TEST(world_process_steps_with_the_pilots_controls) {
   EXPECT(proc.state() == WorldProcessState::kReady);
   EXPECT(after_pause.step > first.step + 4 * 25);
 
-  proc.set_pilot(0, 703);
+  proc.restart_controls(1, 702);
+  proc.set_new_pilot(0, 703, std::nullopt);
   controls_step = 0;
   const znet::DedicatedWorldState newcomer = run(0.5);
-  EXPECT(newcomer.mechs[0].pilot_id == 703);
+  EXPECT(newcomer.mechs[0].pilot_id == 703 && proc.place_mechs()[0].pilot_id == 703);
+  EXPECT(newcomer.mechs[0].destroyed_by == znet::kByServer);
   // Counted anew. The world may be a few steps ahead of a slow sender.
   EXPECT(newcomer.mechs[0].controls_step > 0 && newcomer.mechs[0].controls_step < 40);
   proc.cancel();

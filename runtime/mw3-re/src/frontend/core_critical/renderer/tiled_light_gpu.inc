@@ -16,28 +16,58 @@ bool tiledAffineFallbackReported{};
 // the tiled stage cannot use; a new renderer (device reset, another test) warns again.
 bool tiledProjectionFallbackReported{};
 
-void init_tiled() {
-  if (tiledPipeline)
+// Each scene slot has its own sets: the views and lists they name differ.
+void init_tiled_sets() {
+  if (tiledPool)
     return;
+  const unsigned n = unsigned(mw34::tiled::max_views);
+  const VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, n * 2},
+                                      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n}};
+  VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+  pi.maxSets = n;
+  pi.poolSizeCount = 2;
+  pi.pPoolSizes = sizes;
+  check(f.vkCreateDescriptorPool(device, &pi, nullptr, &tiledPool), "tiled descriptor pool");
+  std::vector<VkDescriptorSetLayout> layouts(n, tiledSetLayout);
+  tiledSets.resize(n);
+  VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+  ai.descriptorPool = tiledPool;
+  ai.descriptorSetCount = n;
+  ai.pSetLayouts = layouts.data();
+  const VkResult allocated = f.vkAllocateDescriptorSets(device, &ai, tiledSets.data());
+  if (allocated != VK_SUCCESS) {
+    // Without its sets the pool must not look ready to the next scene.
+    f.vkDestroyDescriptorPool(device, tiledPool, nullptr);
+    tiledPool = {};
+  }
+  check(allocated, "tiled descriptor sets");
+}
+void init_tiled() {
+  if (tiledPipeline) {
+    init_tiled_sets();
+    return;
+  }
   unsigned count = 0;
   f.vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, nullptr);
   std::vector<VkQueueFamilyProperties> families(count);
   f.vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, families.data());
   VkPhysicalDeviceProperties p{};
   f.vkGetPhysicalDeviceProperties(gpu, &p);
-  // One compute work group culls one tile, so the largest view needs this many groups
-  // per axis. Vulkan guarantees at least 65535, far above these.
-  const auto most_tiles_across = (mw34::tiled::max_width + mw34::tiled::tile_size - 1) /
-                                 mw34::tiled::tile_size;
-  const auto most_tiles_down = (mw34::tiled::max_height + mw34::tiled::tile_size - 1) /
-                               mw34::tiled::tile_size;
+  // The largest view needs this many work groups per axis. Vulkan guarantees at least
+  // 65535, far above these.
+  const auto most_groups_across = mw34::tiled::groups_for(std::uint32_t(
+      (mw34::tiled::max_width + mw34::tiled::tile_size - 1) / mw34::tiled::tile_size));
+  const auto most_groups_down = mw34::tiled::groups_for(std::uint32_t(
+      (mw34::tiled::max_height + mw34::tiled::tile_size - 1) / mw34::tiled::tile_size));
+  constexpr auto group_side = mw34::tiled::group_tiles;
   // 11232000 bytes is the light list of one 5120x2160 view; a device must hold at least
   // that. Larger views are admitted against the real range by ViewBudget.
   if (!(families.at(family).queueFlags & VK_QUEUE_COMPUTE_BIT) ||
-      p.limits.maxComputeWorkGroupInvocations < 64 || p.limits.maxComputeWorkGroupSize[0] < 64 ||
-      p.limits.maxComputeSharedMemorySize < 256 ||
-      p.limits.maxComputeWorkGroupCount[0] < most_tiles_across ||
-      p.limits.maxComputeWorkGroupCount[1] < most_tiles_down ||
+      p.limits.maxComputeWorkGroupInvocations < group_side * group_side ||
+      p.limits.maxComputeWorkGroupSize[0] < group_side ||
+      p.limits.maxComputeWorkGroupSize[1] < group_side ||
+      p.limits.maxComputeWorkGroupCount[0] < most_groups_across ||
+      p.limits.maxComputeWorkGroupCount[1] < most_groups_down ||
       p.limits.maxStorageBufferRange < 11232000)
     throw std::runtime_error("Tiled light compute device limits unavailable");
   const auto alignment = p.limits.minUniformBufferOffsetAlignment;
@@ -72,27 +102,15 @@ void init_tiled() {
         f.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp, nullptr, &tiledPipeline);
     f.vkDestroyShaderModule(device, module, nullptr);
     check(result, "tiled compute pipeline");
-    const unsigned n = unsigned(mw34::tiled::max_views);
-    const VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, n * 2},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, n}};
-    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pi.maxSets = n;
-    pi.poolSizeCount = 2;
-    pi.pPoolSizes = sizes;
-    check(f.vkCreateDescriptorPool(device, &pi, nullptr, &tiledPool), "tiled descriptor pool");
-    std::vector<VkDescriptorSetLayout> layouts(n, tiledSetLayout);
-    tiledSets.resize(n);
-    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = tiledPool;
-    ai.descriptorSetCount = n;
-    ai.pSetLayouts = layouts.data();
-    check(f.vkAllocateDescriptorSets(device, &ai, tiledSets.data()), "tiled descriptor sets");
+    init_tiled_sets();
   } catch (...) {
     destroy_tiled();
     throw;
   }
 }
 void destroy_tiled() {
+  // A failed first setup gets here while earlier scenes may still use the shared list.
+  wait_spare_slots_before_destroy();
   if (tiledPool)
     f.vkDestroyDescriptorPool(device, tiledPool, nullptr);
   if (tiledPipeline)
@@ -141,8 +159,14 @@ void prepare_tiled(const std::vector<mw34::tiled::View> &views) {
   }
   // A driver may recycle a destroyed buffer handle. Its old descriptors are
   // invalid even when the replacement gets the same handle, offset and range.
-  if (!tiledLists.buffer || tiledLists.size < total ||
-      (!views.empty() && (!tiledViews.buffer || tiledViews.size < tiledViewStride * views.size())))
+  if (!tiledLists.buffer || tiledLists.size < total) {
+    // Every scene set describes the one shared list.
+    tiledDescriptorInfo = {};
+    for (auto &slot : spare_slots_)
+      slot.tiled_info = {};
+  }
+  if (!views.empty() &&
+      (!tiledViews.buffer || tiledViews.size < tiledViewStride * views.size()))
     tiledDescriptorInfo = {};
   ensure_device_buffer(tiledLists, total,
                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -188,7 +212,8 @@ void record_tiled(const std::vector<mw34::tiled::View> &views) {
   for (size_t i = 0; i < views.size(); ++i) {
     f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tiledLayout, 0, 1, &tiledSets[i],
                               0, nullptr);
-    f.vkCmdDispatch(cmd, views[i].extent[2], views[i].extent[3], 1);
+    f.vkCmdDispatch(cmd, mw34::tiled::groups_for(views[i].extent[2]),
+                    mw34::tiled::groups_for(views[i].extent[3]), 1);
   }
   VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
   barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;

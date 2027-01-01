@@ -12,9 +12,8 @@
 // - Unrelated paths (installers, tools, Access endpoints, queries, etc.) pass through unchanged.
 // - Under /packs/, only directory indexes, one-level release listings (index.html, packs.json,
 //   SHA256SUMS.txt), exact approved pack keys, and the two existing pinned private setup
-//   objects are allowed; approved binary downloads verify
-//   the actual origin ETag and byte size (200 Content-Length, 206 Content-Range total) without
-//   buffering the response body.
+//   objects are allowed; approved binary downloads verify the actual origin ETag and byte
+//   size (200 Content-Length, 206 Content-Range total) without buffering the response body.
 //
 // ETag and size enforce storage identity at delivery time; the launcher still verifies the
 // archive's size and SHA-256 against the signed catalog before installing anything.

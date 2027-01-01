@@ -202,6 +202,11 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
   for (const auto &material : materials)
     if (material.texture >= 0)
       (void)textures_.at(std::size_t(material.texture));
+  // Surfaces of one colour share their description of the model; it never changes again.
+  // The first colour takes the description built above, so most models need no copy.
+  if (!materials.empty())
+    instance->color = materials.front().color;
+  std::shared_ptr<const vk::ModelInstance> material_instance = instance;
   for (std::size_t range_index = 0; range_index < source->ranges.size();
        ++range_index) {
     const auto &range = source->ranges[range_index];
@@ -209,14 +214,19 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     vk::Draw draw{};
     draw.producer_view = producer_view_;
     draw.geometry_debug_normals = geometry_debug_;
-    auto material_instance = std::make_shared<vk::ModelInstance>(*instance);
-    material_instance->color = material.color;
-    draw.model = std::move(material_instance);
+    if (material_instance->color != material.color) {
+      auto coloured = std::make_shared<vk::ModelInstance>(*instance);
+      coloured->color = material.color;
+      material_instance = std::move(coloured);
+    }
+    draw.model = material_instance;
     draw.first = range.first;
     draw.count = range.count;
     draw.texture =
         material.texture < 0 ? -1 : int(bind_texture(material.texture, false));
-    apply_native_geometry_admission(draw, admissions[range_index]);
+    draw.normal_texture = bind_admitted_normal(admissions[range_index]);
+    draw.height_binding = std::move(admissions[range_index].height_binding);
+    draw.surface_parameters = admissions[range_index].surface_parameters;
     if (draw.height_binding)
       draw.surface_eye = surface_eye;
     draw.static_scenery =
@@ -303,7 +313,7 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
       record_temporal_draw_diag(draw, diag);
     }
     scene_.order.push_back({false, unsigned(draw_index)});
-    scene_.draws.push_back(std::move(draw));
+    add_draw(std::move(draw));
   }
   ++geometry_statistics_.submitted_models;
   geometry_statistics_.skipped_vertices += source->source_vertices;

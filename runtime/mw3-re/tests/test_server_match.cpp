@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -84,8 +85,7 @@ TEST(server_match_initial_state_and_non_copyable) {
   EXPECT(!match.is_bound_pilot(0));
   EXPECT(!match.is_bound_pilot(1));
   EXPECT(!match.is_pilot_loaded(1));
-  const std::array<uint32_t, Match::kRequiredPilotCount> expected_empty = {0, 0};
-  EXPECT(match.bound_pilots() == expected_empty);
+  EXPECT(match.bound_pilots().empty());
 
   EXPECT(match.acknowledge_pilot_loaded(1, 1) == Result::kInvalidPhase);
   EXPECT(match.mark_world_ready(1) == Result::kInvalidPhase);
@@ -100,7 +100,9 @@ TEST(server_match_rejects_invalid_pilot_lists_without_changing_state) {
 
   EXPECT(match.begin_loading({}) == Result::kInvalidPilotCount);
   EXPECT(match.begin_loading({10}) == Result::kInvalidPilotCount);
-  EXPECT(match.begin_loading({10, 20, 30}) == Result::kInvalidPilotCount);
+  std::vector<uint32_t> too_many(Match::kMostPilots + 1);
+  std::iota(too_many.begin(), too_many.end(), 1);
+  EXPECT(match.begin_loading(too_many) == Result::kInvalidPilotCount);
   EXPECT(match.begin_loading({0, 20}) == Result::kInvalidPilotId);
   EXPECT(match.begin_loading({10, 0}) == Result::kInvalidPilotId);
   EXPECT(match.begin_loading({0, 0}) == Result::kInvalidPilotId);
@@ -128,8 +130,7 @@ TEST(server_match_activates_after_both_pilots_then_world_ready) {
   EXPECT(match.is_bound_pilot(22));
   EXPECT(!match.is_bound_pilot(33));
   EXPECT(!match.is_bound_pilot(0));
-  const std::array<uint32_t, Match::kRequiredPilotCount> expected_pilots = {11, 22};
-  EXPECT(match.bound_pilots() == expected_pilots);
+  EXPECT((match.bound_pilots() == std::vector<uint32_t>{11, 22}));
 
   EXPECT(match.acknowledge_pilot_loaded(1, 0) == Result::kInvalidPilotId);
   EXPECT(match.acknowledge_pilot_loaded(1, 33) == Result::kUnknownPilot);
@@ -159,7 +160,7 @@ TEST(server_match_activates_after_both_pilots_then_world_ready) {
   EXPECT(match.acknowledge_pilot_loaded(1, 11) == Result::kAlreadyAcknowledged);
 }
 
-TEST(server_match_activates_with_the_first_pilot_and_lets_the_second_join) {
+TEST(server_match_activates_only_when_every_pilot_has_loaded) {
   Match match;
 
   // World ready first, then pilots in reverse slot order.
@@ -172,7 +173,8 @@ TEST(server_match_activates_with_the_first_pilot_and_lets_the_second_join) {
   EXPECT(match.phase() == Phase::kLoading);
 
   EXPECT(match.acknowledge_pilot_loaded(1, 202) == Result::kOk);
-  EXPECT(match.phase() == Phase::kActive);
+  EXPECT(match.phase() == Phase::kLoading);
+  EXPECT(match.is_pilot_awaited(101) && !match.is_pilot_awaited(202));
   EXPECT(match.acknowledge_pilot_loaded(1, 202) == Result::kAlreadyAcknowledged);
   EXPECT(match.loaded_pilot_count() == 1);
 
@@ -195,22 +197,43 @@ TEST(server_match_activates_with_the_first_pilot_and_lets_the_second_join) {
   EXPECT(match.acknowledge_pilot_loaded(2, 101) == Result::kOk);
   EXPECT(match.phase() == Phase::kLoading);
   EXPECT(match.mark_world_ready(2) == Result::kOk);
-  EXPECT(match.phase() == Phase::kActive);
+  EXPECT(match.phase() == Phase::kLoading);
   EXPECT(match.acknowledge_pilot_loaded(2, 202) == Result::kOk);
   EXPECT(match.phase() == Phase::kActive);
 }
 
-TEST(server_match_starts_without_pilots_only_when_its_world_is_ready) {
+TEST(server_match_starts_without_pilots_it_was_told_not_to_wait_for) {
   Match match;
-  EXPECT(match.activate_without_pilots(1) == Result::kInvalidPhase);
+  EXPECT(match.stop_waiting_for(1, 11) == Result::kInvalidPhase);
   EXPECT(match.begin_loading({11, 22}) == Result::kOk);
-  EXPECT(match.activate_without_pilots(1) == Result::kInvalidPhase);
+  EXPECT(match.stop_waiting_for(2, 11) == Result::kStaleGeneration);
+  EXPECT(match.stop_waiting_for(1, 33) == Result::kUnknownPilot);
+  EXPECT(match.stop_waiting_for(1, 11) == Result::kOk);
+  EXPECT(!match.is_pilot_awaited(11) && match.is_pilot_awaited(22));
   EXPECT(match.mark_world_ready(1) == Result::kOk);
-  EXPECT(match.activate_without_pilots(2) == Result::kStaleGeneration);
   EXPECT(match.phase() == Phase::kLoading);
-  EXPECT(match.activate_without_pilots(1) == Result::kOk);
+  EXPECT(match.stop_waiting_for(1, 22) == Result::kOk);
   EXPECT(match.phase() == Phase::kActive && match.loaded_pilot_count() == 0);
+  EXPECT(match.stop_waiting_for(1, 22) == Result::kInvalidPhase);
+  EXPECT(match.acknowledge_pilot_loaded(1, 11) == Result::kOk);  // it joins
+}
+
+TEST(server_match_waits_for_departed_pilots_until_told_otherwise) {
+  Match match;
+  EXPECT(match.begin_loading({11, 22}) == Result::kOk);
+  EXPECT(match.mark_world_ready(1) == Result::kOk);
   EXPECT(match.acknowledge_pilot_loaded(1, 11) == Result::kOk);
+
+  // Gone and back.
+  EXPECT(match.record_pilot_departure(1, 22) == Result::kOk);
+  EXPECT(match.phase() == Phase::kLoading);
+  EXPECT(match.record_pilot_return(1, 22) == Result::kOk);
+  EXPECT(match.phase() == Phase::kLoading && match.is_pilot_awaited(22));
+
+  EXPECT(match.record_pilot_departure(1, 22) == Result::kOk);
+  EXPECT(match.phase() == Phase::kLoading);
+  EXPECT(match.stop_waiting_for(1, 22) == Result::kOk);
+  EXPECT(match.phase() == Phase::kActive);
 }
 
 TEST(server_match_goes_on_through_departures_returns_and_replacements) {
@@ -249,19 +272,70 @@ TEST(server_match_goes_on_through_departures_returns_and_replacements) {
     EXPECT(match.acknowledge_pilot_loaded(round, 11) == Result::kOk);
     if (is_active) EXPECT(match.admit_input(round, 11, 1) == Result::kOk);
 
-    // A new pilot takes the other place; the old id is unknown from then on.
-    EXPECT(match.replace_departed_pilot(round, 11, 33) == Result::kNotDeparted);
-    EXPECT(match.replace_departed_pilot(round, 22, 0) == Result::kInvalidPilotId);
-    EXPECT(match.replace_departed_pilot(round, 22, 11) == Result::kDuplicatePilotId);
-    EXPECT(match.replace_departed_pilot(round, 22, 33) == Result::kOk);
-    const std::array<uint32_t, Match::kRequiredPilotCount> expected_pilots = {11, 33};
-    EXPECT(match.bound_pilots() == expected_pilots);
+    // The other one leaves for good and a new one joins; the old id is unknown then.
+    EXPECT(match.remove_departed_pilot(round, 11) == Result::kNotDeparted);
+    EXPECT(match.remove_departed_pilot(round, 0) == Result::kInvalidPilotId);
+    EXPECT(match.remove_departed_pilot(round + 1, 22) == Result::kStaleGeneration);
+    EXPECT(match.remove_departed_pilot(round, 22) == Result::kOk);
+    EXPECT(match.remove_departed_pilot(round, 22) == Result::kUnknownPilot);
+    EXPECT(match.add_pilot(round, 0) == Result::kInvalidPilotId);
+    EXPECT(match.add_pilot(round, 11) == Result::kDuplicatePilotId);
+    EXPECT(match.add_pilot(round + 1, 33) == Result::kStaleGeneration);
+    EXPECT(match.add_pilot(round, 33) == Result::kOk);
+    EXPECT((match.bound_pilots() == std::vector<uint32_t>{11, 33}));
     EXPECT(match.record_pilot_return(round, 22) == Result::kUnknownPilot);
     EXPECT(match.acknowledge_pilot_loaded(round, 33) == Result::kOk);
     EXPECT(match.phase() == phase);
     EXPECT(match.cancel_round(round) == Result::kOk);
     EXPECT(match.record_pilot_return(round, 11) == Result::kInvalidPhase);
   }
+}
+
+TEST(server_match_starts_with_as_many_pilots_as_there_are) {
+  Match match;
+  std::vector<uint32_t> pilots(Match::kMostPilots);
+  std::iota(pilots.begin(), pilots.end(), 101);
+  EXPECT(match.begin_loading(pilots) == Result::kOk);
+  const uint64_t round = match.generation();
+  EXPECT(match.bound_pilots() == pilots);
+  EXPECT(match.add_pilot(round, 500) == Result::kInvalidPilotCount);
+  EXPECT(match.mark_world_ready(round) == Result::kOk);
+  // All but three have loaded. One is stuck, one comes back, and one leaves for good.
+  for (size_t i = 3; i < pilots.size(); ++i) {
+    EXPECT(match.acknowledge_pilot_loaded(round, pilots[i]) == Result::kOk);
+  }
+  EXPECT(match.stop_waiting_for(round, pilots[0]) == Result::kOk);
+  EXPECT(match.record_pilot_departure(round, pilots[1]) == Result::kOk);
+  EXPECT(match.record_pilot_return(round, pilots[1]) == Result::kOk);
+  EXPECT(match.acknowledge_pilot_loaded(round, pilots[1]) == Result::kOk);
+  EXPECT(match.record_pilot_departure(round, pilots[2]) == Result::kOk);
+  EXPECT(match.phase() == Phase::kLoading);  // it may still come back
+  EXPECT(match.remove_departed_pilot(round, pilots[2]) == Result::kOk);
+  EXPECT(match.phase() == Phase::kActive);
+  // One that joins now holds nothing up, and can win.
+  EXPECT(match.add_pilot(round, 500) == Result::kOk);
+  EXPECT(match.phase() == Phase::kActive && !match.is_pilot_loaded(500));
+  EXPECT(match.finish_with_winner(round, pilots[2]) == Result::kUnknownPilot);
+  EXPECT(match.finish_with_winner(round, 500) == Result::kOk);
+}
+
+// Returning is no moment without that pilot: the start must go on waiting for it.
+TEST(server_match_waits_for_the_last_pilot_that_returns) {
+  Match match;
+  EXPECT(match.begin_loading({1, 2}) == Result::kOk);
+  const uint64_t round = match.generation();
+  EXPECT(match.mark_world_ready(round) == Result::kOk);
+  EXPECT(match.acknowledge_pilot_loaded(round, 1) == Result::kOk);
+  EXPECT(match.record_pilot_departure(round, 2) == Result::kOk);
+  EXPECT(match.record_pilot_return(round, 2) == Result::kOk);
+  EXPECT(match.phase() == Phase::kLoading && match.is_pilot_awaited(2));
+  // A round that everybody has left goes on, and a new pilot can join it.
+  for (uint32_t pilot : {1u, 2u}) {
+    EXPECT(match.record_pilot_departure(round, pilot) == Result::kOk);
+    EXPECT(match.remove_departed_pilot(round, pilot) == Result::kOk);
+  }
+  EXPECT(match.phase() == Phase::kActive && match.bound_pilot_count() == 0);
+  EXPECT(match.add_pilot(round, 3) == Result::kOk);
 }
 
 TEST(server_match_fail_loading_before_and_after_client_readiness) {
@@ -936,20 +1010,26 @@ TEST(server_match_dedicated_session_admission_disconnect_and_slot_reuse) {
   EXPECT(session.roster().empty());
 }
 
-// A two-pilot session with a running round. Alpha and Beta are pilots 1 and 2.
+// A session with a running round. Alpha and Beta are pilots 1 and 2.
 struct RunningRound {
   static constexpr uint32_t kHoldMs = 1000;
   DedicatedSession session;
   int peers[8] = {};
   znet::DedicatedReturnKey alpha_key = {}, beta_key = {};
 
-  RunningRound() {
+  explicit RunningRound(uint32_t max_players = 2, bool has_late_join = true,
+                        bool has_respawn = true) {
     SessionDesc desc;
     desc.name = "Places";
-    desc.max_players = 2;
-    EXPECT(session.open(desc, 5000, kHoldMs));
+    desc.max_players = max_players;
+    EXPECT(session.open(desc, 5000, kHoldMs, has_late_join));
     EXPECT(admit(0, "Alpha") == 1 && admit(1, "Beta") == 2);
-    EXPECT(session.begin_round_load({7, 0x100, {1, 2}}));
+    znet::DedicatedRoundLoad load;
+    load.generation = 7;
+    load.map_key = 0x100;
+    load.pilot_ids = {1, 2};
+    load.rules.has_respawn = has_respawn;
+    EXPECT(session.begin_round_load(load));
     alpha_key = session.round_load_for(&peers[0]).return_key;
     beta_key = session.round_load_for(&peers[1]).return_key;
   }
@@ -973,16 +1053,15 @@ struct RunningRound {
   void leave(int peer, DedicatedSession::PeerExit exit, uint32_t now_ms) {
     session.on_disconnect(&peers[peer], exit, now_ms);
   }
-  // The changes since the last call, each as "event pilot previous".
+  // The changes since the last call, each as "event pilot place".
   std::string changes() {
     std::string text;
     znet::DedicatedPlaceChange change;
     while (session.receive_place_change(&change)) {
       EXPECT(change.generation == 7);
-      const char* const names[] = {"away", "returned", "open", "taken"};
+      const char* const names[] = {"away", "returned", "left", "joined"};
       text += std::string(names[static_cast<int>(change.event)]) + " " +
-              std::to_string(change.pilot_id) + " " + std::to_string(change.previous_pilot_id) +
-              ";";
+              std::to_string(change.pilot_id) + " " + std::to_string(change.place) + ";";
     }
     return text;
   }
@@ -1014,7 +1093,7 @@ TEST(server_match_dedicated_session_holds_the_place_of_a_lost_pilot) {
   EXPECT(round.changes().empty());
 
   round.leave(1, kLost, 5000);
-  EXPECT(round.changes() == "away 2 0;");
+  EXPECT(round.changes() == "away 2 1;");
   EXPECT(session.admitted_count() == 1);
 
   // Neither a stranger, nor the pilot's name, nor a wrong key gets the place.
@@ -1030,7 +1109,7 @@ TEST(server_match_dedicated_session_holds_the_place_of_a_lost_pilot) {
   EXPECT(session.roster().size() == 2 && session.roster()[1].short_name == "Beta");
   EXPECT(session.join_round(&round.peers[3]));
   EXPECT(!session.join_round(&round.peers[3]));  // once for each connection
-  EXPECT(round.changes() == "returned 2 0;");
+  EXPECT(round.changes() == "returned 2 1;");
   const znet::DedicatedRoundLoad load = session.round_load_for(&round.peers[3]);
   EXPECT(load.generation == 7 && load.map_key == 0x100);
   EXPECT(load.pilot_ids[0] == 1 && load.pilot_ids[1] == 2 && load.return_key == round.beta_key);
@@ -1040,62 +1119,139 @@ TEST(server_match_dedicated_session_holds_the_place_of_a_lost_pilot) {
   round.leave(3, kLost, 6000);
   round.leave(0, kLost, 6500);
   EXPECT(session.admitted_count() == 0);
-  session.open_expired_places(6999);
-  EXPECT(round.changes() == "away 2 0;away 1 0;");
-  session.open_expired_places(7000);
-  session.open_expired_places(7001);
-  EXPECT(round.changes() == "open 2 0;");
+  session.free_expired_places(6999);
+  EXPECT(round.changes() == "away 2 1;away 1 0;");
+  session.free_expired_places(7000);
+  session.free_expired_places(7001);
+  EXPECT(round.changes() == "left 2 1;");
   EXPECT(round.admit(4, "Alpha", round.alpha_key) == 1);
 }
 
-TEST(server_match_dedicated_session_gives_an_open_place_to_the_first_who_asks) {
-  // A pilot that quits opens its place at once.
+TEST(server_match_dedicated_session_gives_a_free_place_to_the_first_who_asks) {
+  // A pilot that quits frees its place at once.
   RunningRound round;
   DedicatedSession& session = round.session;
   round.leave(1, kQuit, 5000);
-  EXPECT(round.changes() == "away 2 0;open 2 0;");
+  EXPECT(round.changes() == "away 2 1;left 2 1;");
+  EXPECT((session.round_load_for(&round.peers[0]).pilot_ids == znet::DedicatedPilotIds{1}));
   EXPECT(round.admit(2, "Beta") == 3);  // its name is free too, but not its id
   EXPECT(session.join_round(&round.peers[2]));
-  EXPECT(round.changes() == "taken 3 2;");
+  EXPECT(round.changes() == "joined 3 1;");
   const znet::DedicatedRoundLoad load = session.round_load_for(&round.peers[2]);
   EXPECT(load.pilot_ids[0] == 1 && load.pilot_ids[1] == 3);
   EXPECT(load.return_key != round.beta_key && load.return_key != znet::DedicatedReturnKey{});
   // The old key is worth nothing now.
   EXPECT(round.join(3, "Beta", round.beta_key) == RefusalReason::kFull);
 
-  // Until somebody takes the open place, its last pilot can have it back.
+  // One that was away for too long is a new pilot like any other. Its mech and its
+  // score are gone.
   RunningRound late;
   late.leave(1, kLost, 5000);
-  late.session.open_expired_places(5000 + RunningRound::kHoldMs);
-  EXPECT(late.changes() == "away 2 0;open 2 0;");
-  EXPECT(late.admit(2, "Beta", late.beta_key) == 2);
+  late.session.free_expired_places(5000 + RunningRound::kHoldMs);
+  EXPECT(late.changes() == "away 2 1;left 2 1;");
+  EXPECT(late.admit(2, "Beta", late.beta_key) == 3);
   EXPECT(late.session.join_round(&late.peers[2]));
-  EXPECT(late.changes() == "returned 2 0;");
-
-  // Not a pilot that quit: quitting gives the key up.
-  late.leave(2, kQuit, 9000);
-  EXPECT(late.admit(3, "Beta", late.beta_key) == 3);
-  EXPECT(late.session.join_round(&late.peers[3]));
-  EXPECT(late.changes() == "away 2 0;open 2 0;taken 3 2;");
+  EXPECT(late.changes() == "joined 3 1;");
+  EXPECT(late.session.round_load_for(&late.peers[2]).return_key != late.beta_key);
 }
 
-TEST(server_match_dedicated_session_returns_a_pilot_whose_name_was_taken) {
-  // While Beta is away, a new pilot with the same name takes Alpha's open place.
-  RunningRound round;
-  round.leave(1, kLost, 5000);
-  round.session.open_expired_places(5000 + RunningRound::kHoldMs);
-  round.leave(0, kQuit, 6000);
-  EXPECT(round.admit(2, "Beta") == 3);
-  EXPECT(round.session.join_round(&round.peers[2]));
-  EXPECT(round.changes() == "away 2 0;open 2 0;away 1 0;open 1 0;taken 3 1;");
+// As many as the server allows, in the lowest places that nobody has had in this round.
+// Only then those that somebody has left.
+TEST(server_match_dedicated_session_lets_pilots_into_a_running_round) {
+  RunningRound round(4);
+  DedicatedSession& session = round.session;
+  EXPECT(round.admit(2, "Gamma") == 3);
+  EXPECT((session.peers_in_lobby() == std::vector<void*>{&round.peers[2]}));
+  EXPECT(session.join_round(&round.peers[2]));
+  EXPECT(session.peers_in_lobby().empty());
+  round.leave(0, kQuit, 5000);
+  EXPECT(round.admit(3, "Delta") == 4 && session.join_round(&round.peers[3]));
+  EXPECT(round.admit(4, "Epsilon") == 5 && session.join_round(&round.peers[4]));
+  EXPECT(round.changes() == "joined 3 2;away 1 0;left 1 0;joined 4 3;joined 5 0;");
+  EXPECT((session.round_load_for(&round.peers[4]).pilot_ids ==
+          znet::DedicatedPilotIds{5, 2, 3, 4}));
+  EXPECT(round.join(5, "Zeta") == RefusalReason::kFull);
 
-  EXPECT(round.join(3, "Beta", round.beta_key) == RefusalReason::kDuplicateName);
-  EXPECT(round.admit(4, "Beta2", round.beta_key) == 2);
-  EXPECT(round.session.roster()[0].short_name == "Beta2");
-  // The new name stays with the place.
-  round.leave(4, kLost, 7000);
-  EXPECT(round.admit(5, "Other", round.beta_key) == 2);
-  EXPECT(round.session.roster()[0].short_name == "Beta2");
+  // A held place counts as taken. A free one does not.
+  round.leave(2, kLost, 6000);
+  EXPECT(round.join(5, "Zeta") == RefusalReason::kFull);
+  session.free_expired_places(6000 + RunningRound::kHoldMs);
+  EXPECT(round.admit(5, "Zeta") == 6 && session.join_round(&round.peers[5]));
+  EXPECT(round.changes() == "away 3 2;left 3 2;joined 6 2;");
+}
+
+TEST(server_match_dedicated_session_can_keep_new_pilots_for_the_next_round) {
+  for (const bool has_respawn : {true, false}) {
+    // Without respawn nobody new gets in, whatever the setting says: the first mech would
+    // never come.
+    RunningRound round(4, !has_respawn, has_respawn);
+    DedicatedSession& session = round.session;
+    void* const gamma = &round.peers[2];
+    session.note_round_begun(6);  // another one
+    session.note_round_begun(7);
+    EXPECT(round.admit(2, "Gamma") == 3);
+    EXPECT(!session.join_round(gamma));
+    EXPECT((session.peers_in_lobby() == std::vector<void*>{gamma}));
+    EXPECT(session.round_peers(7).size() == 2 && !session.may_steer(gamma, 7));
+    // It can say that it is ready for the next one. Those in the round cannot.
+    session.set_activity(gamma, znet::DedicatedLobbyActivity::kReady);
+    session.set_activity(&round.peers[0], znet::DedicatedLobbyActivity::kReady);
+    EXPECT(session.lobby_players()[2].is_ready() && !session.lobby_players()[0].is_ready());
+
+    // Who only lost the connection returns, and even after a long time as a new pilot.
+    round.leave(1, kLost, 5000);
+    EXPECT(round.admit(3, "Beta", round.beta_key) == 2);
+    EXPECT(session.join_round(&round.peers[3]));
+    round.leave(3, kLost, 6000);
+    session.free_expired_places(6000 + RunningRound::kHoldMs);
+    EXPECT(round.admit(4, "Beta", round.beta_key) == 4);
+    EXPECT(session.join_round(&round.peers[4]) == has_respawn);
+    EXPECT(round.changes() == std::string("away 2 1;returned 2 1;away 2 1;left 2 1;") +
+                                  (has_respawn ? "joined 4 1;" : ""));
+    EXPECT(!session.join_round(gamma));
+
+    // The next round is for everybody.
+    session.end_round(7);
+    EXPECT(session.accept_load_result(&round.peers[0], 7, true));
+    EXPECT(session.accept_load_result(&round.peers[4], 7, true) == has_respawn);
+    EXPECT(session.begin_round_load({8, 0x100, {1, 3, 4}}));
+    EXPECT(session.round_peers(8).size() == 3);
+  }
+}
+
+// It keeps its place, for another try with its key, but it waits in the lobby like others.
+TEST(server_match_dedicated_session_has_pilots_whose_load_failed_in_the_lobby) {
+  RunningRound round;
+  DedicatedSession& session = round.session;
+  EXPECT(session.peers_in_lobby().empty());
+  EXPECT(session.accept_load_result(&round.peers[0], 7, true));
+  EXPECT(session.accept_load_result(&round.peers[1], 7, false));
+  EXPECT((session.peers_in_lobby() == std::vector<void*>{&round.peers[1]}));
+  session.set_activity(&round.peers[0], znet::DedicatedLobbyActivity::kReady);
+  session.set_activity(&round.peers[1], znet::DedicatedLobbyActivity::kReady);
+  EXPECT(!session.lobby_players()[0].is_ready() && session.lobby_players()[1].is_ready());
+}
+
+// Until the round begins, everybody gets a mech at once.
+TEST(server_match_dedicated_session_lets_pilots_into_a_loading_round_without_respawn) {
+  RunningRound round(4, true, false);
+  EXPECT(round.admit(2, "Gamma") == 3 && round.session.join_round(&round.peers[2]));
+  round.session.note_round_begun(7);
+  EXPECT(round.admit(3, "Delta") == 4 && !round.session.join_round(&round.peers[3]));
+}
+
+TEST(server_match_dedicated_session_begins_only_possible_rounds) {
+  RunningRound round(4);
+  DedicatedSession& session = round.session;
+  session.end_round(7);
+  EXPECT(session.accept_load_result(&round.peers[0], 7, true));
+  EXPECT(session.accept_load_result(&round.peers[1], 7, true));
+  EXPECT(!session.begin_round_load({8, 0x100, {}}));
+  EXPECT(!session.begin_round_load({8, 0x100, {1, 1}}));
+  EXPECT(!session.begin_round_load({8, 0x100, {1, 2, 3}}));  // there is no third one
+  EXPECT(session.begin_round_load({8, 0x100, {0, 2, 0, 1}}));
+  EXPECT((session.round_load_for(&round.peers[0]).pilot_ids ==
+          znet::DedicatedPilotIds{0, 2, 0, 1}));
 }
 
 TEST(server_match_dedicated_session_checks_a_key_again_when_the_pilot_registers) {
@@ -1108,10 +1264,10 @@ TEST(server_match_dedicated_session_checks_a_key_again_when_the_pilot_registers)
     return round.session.on_register(&round.peers[peer], name, name);
   };
 
-  // Somebody takes the open place between the hello and the names.
+  // Somebody takes the free place between the hello and the names.
   RunningRound taken;
   taken.leave(1, kLost, 5000);
-  taken.session.open_expired_places(5000 + RunningRound::kHoldMs);
+  taken.session.free_expired_places(5000 + RunningRound::kHoldMs);
   EXPECT(say_hello(taken, 2) == RefusalReason::kNone);
   EXPECT(taken.admit(3, "Gamma") == 3);
   EXPECT(taken.session.join_round(&taken.peers[3]));
@@ -1139,10 +1295,10 @@ TEST(server_match_dedicated_session_holds_places_across_the_clock_wrap) {
   RunningRound round;
   const uint32_t lost_at = UINT32_MAX - 10;
   round.leave(1, kLost, lost_at);
-  round.session.open_expired_places(lost_at + RunningRound::kHoldMs - 1);
-  EXPECT(round.changes() == "away 2 0;");
-  round.session.open_expired_places(lost_at + RunningRound::kHoldMs);
-  EXPECT(round.changes() == "open 2 0;");
+  round.session.free_expired_places(lost_at + RunningRound::kHoldMs - 1);
+  EXPECT(round.changes() == "away 2 1;");
+  round.session.free_expired_places(lost_at + RunningRound::kHoldMs);
+  EXPECT(round.changes() == "left 2 1;");
 }
 
 TEST(server_match_dedicated_session_lets_a_pilot_replace_its_own_connection) {
@@ -1158,7 +1314,7 @@ TEST(server_match_dedicated_session_lets_a_pilot_replace_its_own_connection) {
   EXPECT(!session.is_admitted_peer(&round.peers[1]) && session.admitted_count() == 2);
   EXPECT(session.on_match_query(&round.peers[2], sdlfe::kDedicatedRoundProtocolVersion));
   EXPECT(session.join_round(&round.peers[2]));
-  EXPECT(round.changes() == "away 2 0;returned 2 0;");
+  EXPECT(round.changes() == "away 2 1;returned 2 1;");
   // The late end of the old connection changes nothing.
   EXPECT(session.on_disconnect(&round.peers[1], kLost, 9000) == 0);
   EXPECT(round.changes().empty() && session.admitted_count() == 2);

@@ -1,4 +1,5 @@
 #include "prepared_models.hpp"
+#include "live_hierarchy.hpp"
 #include "prepared_model_nodes.hpp"
 #include "render_worker.hpp"
 
@@ -12,11 +13,14 @@
 #include "frontend/sdl/log.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <sstream>
 #include <string_view>
 
 namespace cc_mw3_re {
@@ -30,12 +34,6 @@ using prepared_nodes::from_native;
 using prepared_nodes::mech_asset_key;
 using prepared_nodes::source_root;
 
-std::string_view source_node_name(const Node *node, const Node *root) {
-    if (node == root && root->source_asset_root && !root->source_asset_root_name.empty())
-        return root->source_asset_root_name;
-    return node->name();
-}
-
 std::ifstream open(const std::string &path) {
     std::ifstream input(std::filesystem::u8path(path), std::ios::binary);
     if (!input)
@@ -43,57 +41,127 @@ std::ifstream open(const std::string &path) {
     return input;
 }
 
-Matrix local_object_transform(const Node &node) {
-    const auto *data = static_cast<const zcls::Object3d *>(node.data);
-    if (!data)
-        throw std::runtime_error("Prepared source control has no class data");
-    if (data->get<uint32_t>(0) & 8)
-        return math::identity();
-    float values[12];
-    std::memcpy(values, data->raw + 0x30, sizeof values);
-    return from_native(values);
-}
-
-using Poses = std::map<std::string, Matrix>;
-struct Hierarchy {
-    Poses poses;
-    std::map<const Node *, Matrix> nodes;
-    std::map<std::string, const Node *> targets;
-};
-
-Hierarchy hierarchy(const Node *root) {
-    Hierarchy output;
-    std::vector<const Node *> pending{root};
-    output.nodes.emplace(root, math::identity());
-    for (size_t i = 0; i < pending.size(); ++i) {
-        if (i >= 4096)
-            throw std::runtime_error("Prepared source hierarchy exceeds its node limit");
-        const auto *node = pending[i];
-        const auto current = output.nodes.at(node);
-        const auto name = source_node_name(node, root);
-        const auto canonical = root->source_asset->nodes.find(std::string(name));
-        if (canonical != root->source_asset->nodes.end() && canonical->second == 1) {
-            output.poses.emplace(std::string(name), current);
-            output.targets.emplace(std::string(name), node);
-        }
-        for (int child = 0; child < node->child_count(); ++child) {
-            const auto *next = node->children[child];
-            if (next->source_asset != root->source_asset || next->source_asset_root)
-                continue;
-            Matrix local = math::identity();
-            if (next->cls() == 5) {
-                local = local_object_transform(*next);
-            } else if (next->cls() != 6) {
-                throw std::runtime_error("Prepared source hierarchy contains an "
-                                         "unsupported transform class");
-            }
-            if (!output.nodes.emplace(next, math::product(current, local)).second)
-                throw std::runtime_error("Prepared source hierarchy is shared or cyclic");
-            pending.push_back(next);
+std::pair<std::string, std::shared_ptr<std::istream>>
+read_bounded_mesh_payload(const std::string &path) {
+    constexpr std::uint64_t kMaxMeshBytes = 512ULL * 1024 * 1024;
+    auto input = open(path);
+    platform::integrity::Sha256 sha;
+    std::string bytes;
+    std::array<char, 64 * 1024> buffer{};
+    std::uint64_t total = 0;
+    while (input) {
+        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        const std::streamsize got = input.gcount();
+        if (got > 0) {
+            const auto chunk = static_cast<std::uint64_t>(got);
+            if (chunk > kMaxMeshBytes - total)
+                throw std::runtime_error("Prepared visuals: invalid payload size");
+            total += chunk;
+            sha.update(buffer.data(), static_cast<std::size_t>(got));
+            bytes.append(buffer.data(), static_cast<std::size_t>(got));
         }
     }
-    return output;
+    if (input.bad() || (!input.eof() && input.fail()))
+        throw std::runtime_error("Cannot read prepared visual payload: " + path);
+    return {sha.hex(), std::make_shared<std::istringstream>(std::move(bytes), std::ios::binary)};
 }
+
+bool validate_thor_lod_layout(const platform::prepared::Mesh &mesh, bool distance_lod) {
+    if (mesh.version != 6)
+        return false;
+    const auto &weapon_indices = distance_lod ? thor_socket::kFarWeaponBatchIndices
+                                              : thor_socket::kCloseWeaponBatchIndices;
+    const std::size_t required_count =
+        std::max({thor_socket::kForearmBatchIndex, weapon_indices[0], weapon_indices[1]}) + 1;
+    if (mesh.batches.size() < required_count)
+        return false;
+    for (std::size_t i = 0; i < mesh.batches.size(); ++i) {
+        const auto &batch = mesh.batches[i];
+        const bool is_bound_lhand =
+            i == thor_socket::kForearmBatchIndex || i == weapon_indices[0] || i == weapon_indices[1];
+        if (is_bound_lhand) {
+            if (batch.owner != "lhand" || batch.visibility != "lhand")
+                return false;
+        } else {
+            if (batch.owner == "lhand" || batch.visibility == "lhand")
+                return false;
+        }
+    }
+    if (mesh.batches[thor_socket::kForearmBatchIndex].vertices.empty())
+        return false;
+    return mesh.batches[weapon_indices[0]].vertices.size() == thor_socket::kWeaponBatchVertexCounts[0] &&
+           mesh.batches[weapon_indices[1]].vertices.size() == thor_socket::kWeaponBatchVertexCounts[1];
+}
+
+bool node_is_active_and_healthy(const Node *node) {
+    constexpr std::uint32_t kNodeActiveFlag = 4u;
+    if (!node || (node->flags() & kNodeActiveFlag) == 0 || !node->data)
+        return false;
+    const auto cls = node->cls();
+    if (cls != 5 && cls != 6)
+        return false;
+    if (std::strcmp(node->name(), "destroyed") == 0)
+        return false;
+    if (cls == 5) {
+        const auto *object = static_cast<const zcls::Object3d *>(node->data);
+        if ((object->get<std::uint32_t>(0) & 2u) != 0 && !(object->get<float>(4) > 0.f))
+            return false;
+    }
+    if (node->fixture_life != 0) {
+        const auto proof = zcls::fixture_source_proof(node->fixture_life);
+        if (!proof || !proof->active || proof->destroyed_path || proof->destroyed_branch)
+            return false;
+    }
+    return true;
+}
+
+bool has_active_ancestry_to_root(const Node *node, const Node *root) {
+    if (!node || !root)
+        return false;
+    const Node *current = node;
+    for (unsigned depth = 0; depth < 64; ++depth) {
+        if (!node_is_active_and_healthy(current))
+            return false;
+        if (current == root)
+            return true;
+        if (current->parent_count() != 1 || !current->parents || !current->parents[0] ||
+            current->parents[0]->source_asset != root->source_asset)
+            return false;
+        current = current->parents[0];
+    }
+    return false;
+}
+
+// Preserves caller floating-point control and sticky exception flags across
+// read-only observation paths that may touch broken live poses.
+struct ScopedFloatState {
+    std::fenv_t env{};
+    bool has_env{};
+#if defined(__SSE__) || defined(_M_X64)
+    unsigned mxcsr{};
+#endif
+
+    ScopedFloatState() noexcept : has_env(std::fegetenv(&env) == 0) {
+#if defined(__SSE__) || defined(_M_X64)
+        mxcsr = _mm_getcsr();
+#endif
+    }
+
+    ~ScopedFloatState() noexcept {
+        if (has_env)
+            std::fesetenv(&env);
+#if defined(__SSE__) || defined(_M_X64)
+        _mm_setcsr(mxcsr);
+#endif
+    }
+
+    ScopedFloatState(const ScopedFloatState &) = delete;
+    ScopedFloatState &operator=(const ScopedFloatState &) = delete;
+};
+
+using live_hierarchy::Hierarchy;
+using live_hierarchy::Poses;
+using live_hierarchy::source_node_name;
 
 // A version 4 pack solves one pose from all of its mech's parts, undoing the
 // transforms of many. One part scaled flat leaves no pose to solve (#1203).
@@ -114,7 +182,7 @@ std::array<float, 2> orion_guard_weights(const Hierarchy &live, const mw34::orio
         if (thigh == live.targets.end() || thigh->second->cls() != 5 ||
             thigh->second->parent_count() != 1 || thigh->second->parents[0] != hip->second)
             return {}; // Detached or destroyed legs cannot inform the stock pose fit.
-        const auto transform = local_object_transform(*thigh->second);
+        const auto transform = live_hierarchy::object_transform(*thigh->second).matrix();
         for (size_t axis = 0; axis < 12; ++axis)
             key[side * 12 + axis] = static_cast<float>(transform[axis] * (axis % 4 == 3 ? 0.5 : 1.0));
     }
@@ -230,7 +298,7 @@ std::optional<Matrix> original_headlight_socket(const platform::ModelDrawContext
     const auto *root = source_root(node);
     if (!root)
         return std::nullopt;
-    const auto live = hierarchy(root);
+    const auto live = live_hierarchy::build(root);
     const auto socket = live.poses.find(attachment);
     if (socket == live.poses.end())
         return std::nullopt;
@@ -313,12 +381,18 @@ sdlfe::CoreCriticalAssets sanitize_prepared_assets(sdlfe::CoreCriticalAssets ass
     return assets;
 }
 
+void PreparedModels::reset_poses() const {
+    for (const auto &model : models_)
+        model.pose.reset();
+    hierarchies_->clear();
+}
+
 PreparedModels::LoadedAssets PreparedModels::loaded_assets() const {
     LoadedAssets result;
     result.lods = models_.size();
     for (const auto& model : models_) {
         result.pack_lods += !model.pack.empty();
-        result.normals += !model.normals.images.empty();
+        result.normals += !model.normals->images.empty();
         result.materials += bool(model.surface_materials);
         result.skins += model.skins.size();
     }
@@ -332,9 +406,6 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         auto input = open(options.textures);
         named_ = platform::prepared::read_textures(input);
     }
-    std::set<std::string> selected;
-    std::map<std::pair<std::string, std::string>, std::string> normals;
-    std::map<std::pair<std::string, std::string>, std::string> surface_materials;
     surface_budget_ = options.environment && options.environment->surface_budget
                           ? options.environment->surface_budget
                           : std::make_shared<mw34::materials::SurfaceDecodedBudget>();
@@ -345,6 +416,21 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
                                     target.pack->decoded_reservation->budget() != surface_budget_))
                     throw std::runtime_error("Foreign decoded target ownership domain");
     }
+    select(options, materials);
+}
+
+void PreparedModels::select(const sdlfe::CoreCriticalAssets &options,
+                            const std::vector<PreparedMaterialBinding> &materials) {
+    // Cached skins are found by their pack admission's address, which the kept models give up.
+    clear_skin_cache();
+    hierarchies_->clear();
+    std::move(models_.begin(), models_.end(), std::back_inserter(unselected_));
+    models_.clear();
+    // Growing would copy the models already chosen, and so change their addresses.
+    models_.reserve(options.models.size());
+    std::set<std::string> selected;
+    std::map<std::pair<std::string, std::string>, std::string> normals;
+    std::map<std::pair<std::string, std::string>, std::string> surface_materials;
     for (const auto &binding : materials)
         if (!surface_materials.emplace(std::make_pair(binding.chassis, binding.lod), binding.path)
                  .second)
@@ -380,6 +466,15 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
             return snapshot(path).sha256;
         return platform::integrity::sha256_file(std::filesystem::u8path(path));
     };
+    // Decoded files by pack and path. The near and distant models of a mech
+    // usually name the same texture and normal map files, which are most of what
+    // the prepared models keep in memory, so each file is decoded once (#1277).
+    using FileKey = std::pair<const platform::prepared::PackFileSet *, std::string>;
+    std::map<FileKey, std::shared_ptr<const platform::prepared::Textures>> loaded_textures;
+    // A normal file is checked against the texture set it is read with.
+    std::map<std::pair<FileKey, const platform::prepared::Textures *>,
+             std::shared_ptr<const platform::prepared::Normals>>
+        loaded_normals;
     const auto load_binding = [&](const auto &binding,
                                   const platform::prepared::PackModelSource *source) {
         optional_pack_failure = source != nullptr;
@@ -421,31 +516,81 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         if (!selected.insert(model.source_asset).second)
             throw std::runtime_error("Duplicate prepared model selection");
         const auto mat = surface_materials.find({binding.chassis, binding.lod});
-        if (options.mech_headlights || mat != surface_materials.end())
-            model.mesh_sha256 = hash_payload(binding.mesh, source != nullptr);
+        const auto normal = normals.find({binding.chassis, binding.lod});
+        model.files =
+            prepared_files({binding.mesh, binding.textures,
+                            normal == normals.end() ? std::string{} : normal->second,
+                            mat == surface_materials.end() ? std::string{} : mat->second,
+                            source && source->emission ? *source->emission : std::string{}},
+                           source);
+        const auto kept =
+            std::find_if(unselected_.begin(), unselected_.end(), [&](const Model &candidate) {
+                return candidate.source_asset == model.source_asset &&
+                       candidate.files == model.files;
+            });
+        if (kept != unselected_.end()) {
+            // The skins come from this selection's catalog; everything read from files stays.
+            model.mesh_sha256 = std::move(kept->mesh_sha256);
+            model.mesh = std::move(kept->mesh);
+            model.textures = std::move(kept->textures);
+            model.normals = std::move(kept->normals);
+            model.emissions = std::move(kept->emissions);
+            model.surface_materials = std::move(kept->surface_materials);
+            model.height_bindings = std::move(kept->height_bindings);
+            unselected_.erase(kept);
+            if (normal != normals.end())
+                normals.erase(normal);
+            if (mat != surface_materials.end())
+                surface_materials.erase(mat);
+            models_.push_back(std::move(model));
+            return;
+        }
+        const bool declared_thor_socket = options.thor_socket.has_value() && binding.chassis == "thor";
+        std::shared_ptr<std::istream> geometry;
+        if (declared_thor_socket && source == nullptr) {
+            auto [digest, stream] = read_bounded_mesh_payload(binding.mesh);
+            model.mesh_sha256 = std::move(digest);
+            geometry = std::move(stream);
+        } else {
+            if (declared_thor_socket || options.mech_headlights || mat != surface_materials.end())
+                model.mesh_sha256 = hash_payload(binding.mesh, source != nullptr);
+            geometry = open_payload(binding.mesh, source != nullptr);
+        }
         const auto &source_sha = model.mesh_sha256;
-        auto geometry = open_payload(binding.mesh, source != nullptr);
-        auto textures = open_payload(binding.textures, source != nullptr);
+        auto &shared_textures = loaded_textures[{active_files.get(), binding.textures}];
+        std::shared_ptr<std::istream> textures;
+        if (!shared_textures)
+            textures = open_payload(binding.textures, source != nullptr);
         model.mesh = platform::prepared::read_mesh(*geometry);
         if (model.mesh.guard_fit && binding.chassis != "orion")
             throw std::runtime_error("Orion guard fit requires the stock Orion chassis");
-        model.textures = platform::prepared::read_textures(*textures);
-        platform::prepared::validate_bindings(model.mesh, model.textures);
+        if (!shared_textures)
+            shared_textures = std::make_shared<const platform::prepared::Textures>(
+                platform::prepared::read_textures(*textures));
+        model.textures = shared_textures;
+        platform::prepared::validate_bindings(model.mesh, *model.textures);
         if (source && source->emission) {
             if (source->files->files.at(*source->emission) > mw34::emission::maximum_bytes)
                 throw std::runtime_error("Prepared model emission exceeds its byte limit");
             auto emission = open_payload(*source->emission, true);
             for (auto &record : platform::prepared::read_model_emission(*emission, model.mesh,
-                                                                        model.textures))
+                                                                        *model.textures))
                 model.emissions.emplace(record.batch, std::move(record));
         }
-        const auto normal = normals.find({binding.chassis, binding.lod});
         if (normal != normals.end()) {
-            auto input = open_payload(normal->second, source && source->normals && *source->normals == normal->second);
-            model.normals = platform::prepared::read_normals(*input, model.textures);
+            const bool from_pack = source && source->normals && *source->normals == normal->second;
+            const FileKey file{from_pack ? active_files.get() : nullptr, normal->second};
+            optional_pack_failure = from_pack;
+            auto &shared_normals = loaded_normals[{file, model.textures.get()}];
+            if (!shared_normals) {
+                auto input = open_payload(normal->second, from_pack);
+                shared_normals = std::make_shared<const platform::prepared::Normals>(
+                    platform::prepared::read_normals(*input, *model.textures));
+            }
+            model.normals = shared_normals;
             normals.erase(normal);
             MW3_LOG(I, "Prepared normals loaded: %s, %zu images\n",
-                         model.source_asset.c_str(), model.normals.images.size());
+                         model.source_asset.c_str(), model.normals->images.size());
         }
         if (mat != surface_materials.end()) {
             const bool from_pack = source && source->materials && *source->materials == mat->second;
@@ -458,7 +603,7 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
             auto input = open_payload(mat->second, from_pack);
             const std::string expected_asset_id =
                 binding.chassis + (binding.lod == "1" ? ":distance" : ":close");
-            auto loaded = load_surface_materials(model.mesh, model.textures, model.normals, *input,
+            auto loaded = load_surface_materials(model.mesh, *model.textures, *model.normals, *input,
                                                  sidecar_bytes, expected_asset_id, source_sha,
                                                  sidecar_sha, surface_budget_);
             model.surface_materials = std::move(loaded.pack);
@@ -479,7 +624,7 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         platform::prepared::validate_mech_rig(model.mesh);
         MW3_LOG(I, "Prepared model loaded: %s, BWMESH%u, %zu batches, %zu materials\n",
                      model.source_asset.c_str(), model.mesh.version, model.mesh.batches.size(),
-                     model.textures.images.size());
+                     model.textures->images.size());
         models_.push_back(std::move(model));
     };
     bool has_pack_models = false;
@@ -515,7 +660,7 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         throw std::runtime_error("A prepared surface-material selection has no matching model/LOD");
     if (!normals.empty())
         throw std::runtime_error("A prepared normal-map selection has no matching model/LOD");
-    cockpits_ = PreparedCockpits(options.cockpits, surface_budget_);
+    cockpits_.select(options.cockpits, surface_budget_);
     // Cockpits come only from packs (there is no --cc-cockpit), so a pack with
     // only a cockpit counts as pack visuals for the lighting checks.
     const bool has_pack_visuals = has_pack_models || !options.cockpits.empty();
@@ -537,6 +682,43 @@ PreparedModels::PreparedModels(const sdlfe::CoreCriticalAssets &options,
         if (!has_explicit_models && options.normals.empty())
             MW3_LOG(I, "Pack visuals: no model normal maps; default uses model vertex normals\n");
     }
+    thor_socket_.reset(); // checked again below, against the models now selected
+    if (options.thor_socket) {
+        const auto reject = [](const char *reason) {
+            MW3_LOG(W, "Prepared Thor socket rejected: %s\n", reason);
+        };
+        if (!thor_socket::is_valid(*options.thor_socket)) {
+            reject("invalid socket configuration");
+        } else {
+            const Model *close_thor = nullptr;
+            const Model *far_thor = nullptr;
+            for (const auto &model : models_) {
+                if (model.disabled)
+                    continue;
+                if (model.source_asset == "mech_thor.flt")
+                    close_thor = &model;
+                else if (model.source_asset == "mech_thor_1.flt")
+                    far_thor = &model;
+            }
+            if (!close_thor || !far_thor) {
+                reject("requires both Thor LOD 0 and LOD 1");
+            } else if (close_thor->mesh.version != 6 || far_thor->mesh.version != 6) {
+                reject("requires BWMESH6 for both Thor LODs");
+            } else if (close_thor->mesh_sha256 != options.thor_socket->sha256_lod0 ||
+                       far_thor->mesh_sha256 != options.thor_socket->sha256_lod1) {
+                reject("mesh SHA-256 mismatch");
+            } else if (!validate_thor_lod_layout(close_thor->mesh, false) ||
+                       !validate_thor_lod_layout(far_thor->mesh, true)) {
+                reject("unexpected Thor lhand batch layout");
+            } else {
+                thor_socket_ = *options.thor_socket;
+            }
+        }
+    }
+}
+
+bool PreparedModels::holds_all(const sdlfe::CoreCriticalAssets &options) const {
+    return models_.size() == options.models.size() && cockpits_.size() == options.cockpits.size();
 }
 
 const platform::prepared::Image *PreparedModels::named_texture(const char *name) const {
@@ -662,15 +844,15 @@ PreparedModels::resources_for_assets(const std::vector<std::string> &source_asse
 
         for (std::size_t batch_index = 0; batch_index < selected->mesh.batches.size();
              ++batch_index) {
-            const auto texture_index = selected->textures.bindings.at(batch_index);
-            const auto *texture = &selected->textures.images.at(texture_index);
+            const auto texture_index = selected->textures->bindings.at(batch_index);
+            const auto *texture = &selected->textures->images.at(texture_index);
             if (seen_textures.insert(texture).second)
                 resources.textures.push_back(texture);
 
-            if (!selected->normals.bindings.empty()) {
-                const auto normal_index = selected->normals.bindings.at(batch_index);
+            if (!selected->normals->bindings.empty()) {
+                const auto normal_index = selected->normals->bindings.at(batch_index);
                 if (normal_index != platform::prepared::no_normal) {
-                    const auto *normal = &selected->normals.images.at(normal_index);
+                    const auto *normal = &selected->normals->images.at(normal_index);
                     if (seen_normals.insert(normal).second)
                         resources.normals.push_back(normal);
                 }
@@ -737,6 +919,76 @@ std::optional<Matrix> PreparedModels::donor_headlight_socket(
     }
 }
 
+// Whether the live mech has every frame the model needs. The answer only changes with the
+// mech's parts, so it is kept with them.
+live_hierarchy::Cache::Entry::ModelCheck &
+PreparedModels::model_check(live_hierarchy::Cache::Entry &hierarchy, const Model &selected) {
+    for (auto &check : hierarchy.checks)
+        if (check.model == &selected)
+            return check;
+    const auto &poses = hierarchy.live.poses;
+    const auto &references = selected.mesh.rig.references;
+    const auto &batches = selected.mesh.batches;
+    auto &check = hierarchy.checks.emplace_back();
+    check.model = &selected;
+    check.missing_rig_frame =
+        std::any_of(references.begin(), references.end(),
+                    [&](const auto &reference) { return !poses.count(reference.name); });
+    check.missing_batch_frame =
+        std::any_of(batches.begin(), batches.end(),
+                    [&](const auto &batch) { return !batch_frames_present(batch, poses); });
+    return check;
+}
+
+// Throws when the model names a part its source mech does not have exactly once.
+void PreparedModels::require_model_sources(const Node &root, const Model &selected) {
+    const auto &references = selected.mesh.rig.references;
+    for (size_t b = 0; b < selected.mesh.batches.size(); ++b) {
+        const auto &batch = selected.mesh.batches[b];
+        require_batch_source(root, batch.owner, b, "owner");
+        require_batch_source(root, batch.visibility, b, "visibility");
+        require_batch_source(root, batch.placement_frame, b, "placement_frame");
+        require_batch_source(root, batch.joint_frame, b, "joint_frame");
+        require_batch_source(root, batch.anchor_control, b, "anchor_control");
+    }
+    for (size_t r = 0; r < references.size(); ++r) {
+        const auto &name = references[r].name;
+        const auto &nodes = root.source_asset->nodes;
+        const auto found = nodes.find(name);
+        if (found != nodes.end()) {
+            if (found->second != 1)
+                throw binding_error(root, name, r, nullptr,
+                                    "count " + std::to_string(found->second));
+            continue; // Canonical-present detached controls retain the existing solver behavior.
+        }
+        const bool toe = name == "ltoe01" || name == "ltoe02" || name == "ltoe03" ||
+                         name == "rtoe01" || name == "rtoe02" || name == "rtoe03";
+        if (selected.mesh.version != 4 || !selected.distance_lod || !toe)
+            throw binding_error(root, name, r, nullptr, "absent");
+
+        // Original distance trees omit these donor-only toes. Mandatory fields above
+        // already reject any batch using an absent toe; only visual solver references
+        // can reach this exception. Do not infer LOD from the source name spelling.
+        const char *foot = name.front() == 'l' ? "lfoot" : "rfoot";
+        for (const char *anchor : {foot, "torso"}) {
+            const auto canonical = nodes.find(anchor);
+            if (canonical == nodes.end())
+                throw binding_error(root, name, r, nullptr,
+                                    std::string("dependency ") + anchor + " absent");
+            if (canonical->second != 1)
+                throw binding_error(root, name, r, nullptr,
+                                    std::string("dependency ") + anchor + " count " +
+                                        std::to_string(canonical->second));
+            bool rest_found = false;
+            for (const auto &reference : references)
+                rest_found |= reference.name == anchor;
+            if (!rest_found)
+                throw binding_error(root, name, r, nullptr,
+                                    std::string("dependency ") + anchor + " rest absent");
+        }
+    }
+}
+
 PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &context,
                                        bool gpu_skinning, bool lab_preview) const {
     sdlfe::CpuInterval interval(cpu_profile_ ? &cpu_statistics_.selection_ticks : nullptr);
@@ -757,20 +1009,16 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
     const auto *root = source_root(node, true);
     if (!root)
         return output; // ambiguous ancestry keeps the ordinary native geometry
-    const auto live = hierarchy(root);
+    auto &hierarchy = hierarchies_->resolve(root);
+    const auto &live = hierarchy.live;
     const auto requested_asset = mech_asset_key(node->source_asset->name);
     const auto selected_asset = mech_asset_key(selected->source_asset);
     const bool cross_lod_fallback =
         requested_asset && selected_asset && requested_asset->chassis == selected_asset->chassis &&
         requested_asset->distance_lod != selected_asset->distance_lod;
-    const auto &references = selected->mesh.rig.references;
-    const bool missing_live_rig_frame = std::any_of(
-        references.begin(), references.end(), [&](const auto &reference) {
-            return !live.poses.count(reference.name);
-        });
-    bool missing_live_batch_frame = false;
-    for (const auto &batch : selected->mesh.batches)
-        missing_live_batch_frame |= !batch_frames_present(batch, live.poses);
+    auto &check = model_check(hierarchy, *selected);
+    const bool missing_live_rig_frame = check.missing_rig_frame;
+    const bool missing_live_batch_frame = check.missing_batch_frame;
 
     // A detached subtree and a cross-LOD selection can legitimately lack frames
     // required by the selected geometry. Decide those cases before strict source
@@ -791,49 +1039,9 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
     if (!root->source_asset_root && (missing_live_rig_frame || missing_live_batch_frame))
         return output;
 
-    for (size_t b = 0; b < selected->mesh.batches.size(); ++b) {
-        const auto &batch = selected->mesh.batches[b];
-        require_batch_source(*root, batch.owner, b, "owner");
-        require_batch_source(*root, batch.visibility, b, "visibility");
-        require_batch_source(*root, batch.placement_frame, b, "placement_frame");
-        require_batch_source(*root, batch.joint_frame, b, "joint_frame");
-        require_batch_source(*root, batch.anchor_control, b, "anchor_control");
-    }
-    for (size_t r = 0; r < references.size(); ++r) {
-        const auto &name = references[r].name;
-        const auto &nodes = root->source_asset->nodes;
-        const auto found = nodes.find(name);
-        if (found != nodes.end()) {
-            if (found->second != 1)
-                throw binding_error(*root, name, r, nullptr,
-                                    "count " + std::to_string(found->second));
-            continue; // Canonical-present detached controls retain the existing solver behavior.
-        }
-        const bool toe = name == "ltoe01" || name == "ltoe02" || name == "ltoe03" ||
-                         name == "rtoe01" || name == "rtoe02" || name == "rtoe03";
-        if (selected->mesh.version != 4 || !selected->distance_lod || !toe)
-            throw binding_error(*root, name, r, nullptr, "absent");
-
-        // Original distance trees omit these donor-only toes. Mandatory fields above
-        // already reject any batch using an absent toe; only visual solver references
-        // can reach this exception. Do not infer LOD from the source name spelling.
-        const char *foot = name.front() == 'l' ? "lfoot" : "rfoot";
-        for (const char *anchor : {foot, "torso"}) {
-            const auto canonical = nodes.find(anchor);
-            if (canonical == nodes.end())
-                throw binding_error(*root, name, r, nullptr,
-                                    std::string("dependency ") + anchor + " absent");
-            if (canonical->second != 1)
-                throw binding_error(*root, name, r, nullptr,
-                                    std::string("dependency ") + anchor + " count " +
-                                        std::to_string(canonical->second));
-            bool rest_found = false;
-            for (const auto &reference : references)
-                rest_found |= reference.name == anchor;
-            if (!rest_found)
-                throw binding_error(*root, name, r, nullptr,
-                                    std::string("dependency ") + anchor + " rest absent");
-        }
+    if (!check.sources_valid) {
+        require_model_sources(*root, *selected);
+        check.sources_valid = true;
     }
     // The pack's model is placed by undoing this part's own transform. A part
     // scaled flat has no way back, so the game's own model draws it (#1203).
@@ -868,9 +1076,9 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
     const auto skin = resolve_skin_visual(selected->source_asset, node->prepared_skin_index);
     const std::shared_ptr<const platform::prepared::Textures> skin_owner =
         skin ? std::shared_ptr<const platform::prepared::Textures>(skin, &skin->textures) : nullptr;
-    const auto &textures = skin ? skin->textures : selected->textures;
+    const auto &textures = skin ? skin->textures : *selected->textures;
     const auto &normals =
-        skin && !skin->normals.bindings.empty() ? skin->normals : selected->normals;
+        skin && !skin->normals.bindings.empty() ? skin->normals : *selected->normals;
     const std::set<size_t> *skin_emissions = nullptr;
     if (skin && !selected->emissions.empty()) {
         auto &entry = selected->skin_emissions[node->prepared_skin_index];
@@ -880,7 +1088,7 @@ PreparedModelDraw PreparedModels::draw_impl(const platform::ModelDrawContext &co
             std::set<size_t> matches;
             for (const auto &emission : selected->emissions) {
                 const auto index = emission.first;
-                const auto &base = selected->textures.images.at(selected->textures.bindings.at(index));
+                const auto &base = selected->textures->images.at(selected->textures->bindings.at(index));
                 const auto &paint = textures.images.at(textures.bindings.at(index));
                 if (base.name == paint.name && base.width == paint.width &&
                     base.height == paint.height && base.pixels == paint.pixels)
@@ -1006,7 +1214,7 @@ PreparedModels::donor_headlight_socket_impl(const platform::ModelDrawContext &co
     }
     if (bone_index < 0)
         return std::nullopt;
-    const auto live = hierarchy(root);
+    const auto live = live_hierarchy::build(root);
     const auto it_node = live.nodes.find(node);
     if (it_node == live.nodes.end())
         return std::nullopt;
@@ -1045,43 +1253,60 @@ std::string_view PreparedModels::headlight_mesh_identity(const std::string &sour
     return {};
 }
 
-std::optional<Matrix> PreparedModels::batch_headlight_socket(const platform::ModelDrawContext &context, std::size_t batch_index, std::vector<std::uintptr_t> *ancestry) const {
-    if (ancestry) ancestry->clear();
+std::optional<Matrix>
+PreparedModels::batch_socket_lookup(const platform::ModelDrawContext &context,
+                                    std::size_t batch_index,
+                                    BatchSocketFailurePolicy failure_policy,
+                                    std::vector<std::uintptr_t> *ancestry) const {
+    if (ancestry)
+        ancestry->clear();
     const auto *node = static_cast<const Node *>(context.node);
-    if (!node || !node->source_asset || !context.model_to_world || !context.ordinary || context.morphing || context.overlay || context.opacity != 1) {
+    if (!node || !node->source_asset || !context.model_to_world || !context.ordinary ||
+        context.morphing || context.overlay || context.opacity != 1) {
         return std::nullopt;
     }
 
     const auto *root = source_root(node);
-    if (!root) return std::nullopt;
+    if (!root)
+        return std::nullopt;
     const auto *selected = model_for_asset(node->source_asset->name);
-    if (!selected || selected->source_asset != node->source_asset->name || selected->mesh.version == 4 || batch_index >= selected->mesh.batches.size()) {
+    if (!selected || selected->source_asset != node->source_asset->name ||
+        selected->mesh.version == 4 || batch_index >= selected->mesh.batches.size()) {
         return std::nullopt;
     }
 
     try {
-        const auto live = hierarchy(root);
+        const auto live = live_hierarchy::build(root);
         const auto node_pose = live.nodes.find(node);
-        if (node_pose == live.nodes.end()) return std::nullopt;
-        if (mw34::sun::is_flattened(node_pose->second)) return std::nullopt; // As in original_headlight_socket.
+        if (node_pose == live.nodes.end())
+            return std::nullopt;
+        if (mw34::sun::is_flattened(node_pose->second))
+            return std::nullopt; // As in original_headlight_socket.
         const auto &batch = selected->mesh.batches[batch_index];
-        if (!batch_frames_present(batch, live.poses)) return std::nullopt;
+        if (!batch_frames_present(batch, live.poses))
+            return std::nullopt;
 
-        const auto receiver = live.targets.find(batch.visibility.empty() ? batch.owner : batch.visibility);
-        if (receiver == live.targets.end()) return std::nullopt;
+        const auto receiver =
+            live.targets.find(batch.visibility.empty() ? batch.owner : batch.visibility);
+        if (receiver == live.targets.end())
+            return std::nullopt;
         const Node *current = receiver->second;
         std::vector<std::uintptr_t> chain;
         while (current && chain.size() < 64) {
             chain.push_back(reinterpret_cast<std::uintptr_t>(current));
-            if (current == root) break;
-            if (current->parent_count() != 1 || !current->parents || !current->parents[0] || current->parents[0]->source_asset != root->source_asset) {
+            if (current == root)
+                break;
+            if (current->parent_count() != 1 || !current->parents || !current->parents[0] ||
+                current->parents[0]->source_asset != root->source_asset) {
                 return std::nullopt;
             }
             current = current->parents[0];
         }
-        if (!current || current != root) return std::nullopt;
+        if (!current || current != root)
+            return std::nullopt;
 
-        const auto root_world = math::product(from_native(context.model_to_world), math::inverse(node_pose->second));
+        const auto root_world =
+            math::product(from_native(context.model_to_world), math::inverse(node_pose->second));
         auto world = placed(root_world, live.poses, batch);
         if (selected->mesh.guard_fit && batch.guard_side) {
             const auto side = batch.guard_side - 1;
@@ -1089,13 +1314,97 @@ std::optional<Matrix> PreparedModels::batch_headlight_socket(const platform::Mod
             const auto weights = orion_guard_weights(live, fit);
             shift_orion_guard(world, fit.shifts[side], weights[side]);
         }
-        if (ancestry) *ancestry = std::move(chain);
+        if (ancestry)
+            *ancestry = std::move(chain);
         return world;
     } catch (const std::exception &error) {
-        if (selected->pack.empty()) throw;
+        if (failure_policy == BatchSocketFailurePolicy::ReadOnly) {
+            if (ancestry)
+                ancestry->clear();
+            return std::nullopt;
+        }
+        if (selected->pack.empty())
+            throw;
         disable_pack_model(*selected, error);
+        if (ancestry)
+            ancestry->clear();
         return std::nullopt;
+    } catch (...) {
+        if (failure_policy == BatchSocketFailurePolicy::ReadOnly) {
+            if (ancestry)
+                ancestry->clear();
+            return std::nullopt;
+        }
+        throw;
     }
+}
+
+std::optional<Matrix>
+PreparedModels::batch_headlight_socket(const platform::ModelDrawContext &context,
+                                       std::size_t batch_index,
+                                       std::vector<std::uintptr_t> *ancestry) const {
+    return batch_socket_lookup(context, batch_index, BatchSocketFailurePolicy::OrdinaryHeadlight,
+                               ancestry);
+}
+
+std::optional<std::array<float, 3>>
+PreparedModels::thor_muzzle(const platform::ModelDrawContext &context) const {
+    if (!thor_socket_)
+        return std::nullopt;
+    ScopedFloatState float_state;
+    const auto *node = static_cast<const Node *>(context.node);
+    if (!node || !node->source_asset || !context.model_to_world || !context.ordinary ||
+        context.morphing || context.overlay || context.opacity != 1.f)
+        return std::nullopt;
+    const bool is_close_thor = node->source_asset->name == "mech_thor.flt";
+    const bool is_far_thor = node->source_asset->name == "mech_thor_1.flt";
+    if (!is_close_thor && !is_far_thor)
+        return std::nullopt;
+    if (!node->model || node->source_model_vertices == 0 ||
+        node->model->count(0x14) != node->source_model_vertices)
+        return std::nullopt;
+    for (int i = 0; i < 12; ++i)
+        if (!std::isfinite(context.model_to_world[i]))
+            return std::nullopt;
+
+    const Model *selected = model_for_asset(node->source_asset->name);
+    if (!selected || selected->disabled || selected->source_asset != node->source_asset->name ||
+        selected->mesh.version != 6)
+        return std::nullopt;
+    const std::string &expected_sha =
+        is_far_thor ? thor_socket_->sha256_lod1 : thor_socket_->sha256_lod0;
+    if (selected->mesh_sha256 != expected_sha)
+        return std::nullopt;
+
+    const auto *root = source_root(node);
+    if (!root || source_node_name(node, root) != "lhand" ||
+        !has_active_ancestry_to_root(node, root))
+        return std::nullopt;
+
+    const auto &weapon_indices =
+        is_far_thor ? thor_socket::kFarWeaponBatchIndices : thor_socket::kCloseWeaponBatchIndices;
+    std::vector<std::uintptr_t> ancestry;
+    const auto socket_world = batch_socket_lookup(
+        context, weapon_indices[0], BatchSocketFailurePolicy::ReadOnly, &ancestry);
+    if (!socket_world || ancestry.empty() ||
+        ancestry.front() != reinterpret_cast<std::uintptr_t>(node) ||
+        ancestry.back() != reinterpret_cast<std::uintptr_t>(root))
+        return std::nullopt;
+    for (const std::uintptr_t address : ancestry) {
+        if (!node_is_active_and_healthy(reinterpret_cast<const Node *>(address)))
+            return std::nullopt;
+    }
+
+    const auto &local = thor_socket_->local_offset;
+    const auto world = math::point(*socket_world, {static_cast<double>(local[0]),
+                                                   static_cast<double>(local[1]),
+                                                   static_cast<double>(local[2])});
+    const std::array<float, 3> result{static_cast<float>(world[0]), static_cast<float>(world[1]),
+                                      static_cast<float>(world[2])};
+    for (const float coordinate : result)
+        if (!std::isfinite(coordinate))
+            return std::nullopt;
+    return result;
 }
 
 } // namespace cc_mw3_re

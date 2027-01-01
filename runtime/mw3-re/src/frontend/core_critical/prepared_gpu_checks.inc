@@ -151,7 +151,9 @@ void check_gpu_donor_toes(SDL_Window *window, sdlfe::RendererBackend backend) {
                         cc::geometry::Submission::submitted,
                     "A pack mech with a whole arm must use its pack model again");
         }
+        // The game never changes an asset after loading it, so the change needs a new scene.
         distance.asset->nodes["rtoe02"] = 2;
+        renderer->begin_scene();
         for (bool early : {false, true})
             submit(distance, early, true);
     }

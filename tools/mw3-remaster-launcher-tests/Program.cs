@@ -47,7 +47,51 @@ if (args.Length == 2 && args[0] == "--check-mods-layout")
     return;
 }
 
+if (args.Length == 2 && args[0] == "--check-settings-tabs")
+{
+    GraphicsSetupUiChecks.RunSettingsTabs(args[1]);
+    return;
+}
+
+// The default run's window checks alone. The default run stops before them while Steam is open.
+if (args.Length == 1 && args[0] == "--windows-only") { RunSharedWindowChecks(); return; }
+
+static void RunSharedWindowChecks()
+{
+    // Short names: the pack folder checks build folder paths that must stay within
+    // PackLibrary.MaxRootLength even when the Windows user name is long.
+    var tempUi = Directory.CreateTempSubdirectory("LUi-");
+    try
+    {
+        var tempHeadlights = tempUi.CreateSubdirectory("headlights");
+        var tempControls = tempUi.CreateSubdirectory("controls");
+        var tempPackFolder = tempUi.CreateSubdirectory("pf");
+        var tempPhotos = tempUi.CreateSubdirectory("photos");
+        GraphicsSetupUiChecks.RunDefaultUi(tempHeadlights.FullName, tempControls.FullName,
+            tempPhotos.FullName, tempPackFolder.FullName);
+    }
+    finally { tempUi.Delete(recursive: true); }
+}
+
 if(args.Length==1 && args[0]=="--benchmark-only") { BenchmarkRunnerChecks.Run(); BenchmarkUiChecks.Run(); return; }
+if (args.Length == 1 && args[0] == "--photo-only")
+{
+    PhotoLibraryChecks.Run();
+    var photoRoot = Directory.CreateTempSubdirectory("MW3PhotoUi-");
+    try { GraphicsSetupUiChecks.RunWithWpfApp(app => PhotoPageUiChecks.ExecuteUi(app, photoRoot.FullName)); }
+    finally { photoRoot.Delete(recursive: true); }
+    return;
+}
+
+// Manual check (#1282): save pictures of the photo page on a data folder.
+// Usage: --check-photo-page DATA_ROOT OUTPUT_DIR
+if (args.Length == 3 && args[0] == "--check-photo-page")
+{
+    GraphicsSetupUiChecks.RunWithWpfApp(app => PhotoPageUiChecks.CapturePage(app, args[1], args[2]));
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--movie-player-only") { MoviePlayerChecks.Run(); return; }
 if(args.Length==1 && args[0]=="--steam-only") { SteamShortcutChecks.Run(); return; }
 if(args.Length==4 && args[0]=="--add-steam-shortcut")
 {
@@ -549,21 +593,11 @@ OriginalSupportChecks.Run();
 PlayerRegistryChecks.Run();
 ControlProfileChecks.Run();
 NativeControlChecks.Run();
-// Short names: the pack folder checks build folder paths that must stay within
-// PackLibrary.MaxRootLength even when the Windows user name is long.
-var tempUi = Directory.CreateTempSubdirectory("LUi-");
-try
-{
-    var tempHeadlights = tempUi.CreateSubdirectory("headlights");
-    var tempControls = tempUi.CreateSubdirectory("controls");
-    var tempPackFolder = tempUi.CreateSubdirectory("pf");
-    GraphicsSetupUiChecks.RunControlsHeadlightsAndPackFolder(tempHeadlights.FullName, tempControls.FullName,
-        tempPackFolder.FullName);
-}
-finally { tempUi.Delete(recursive: true); }
+RunSharedWindowChecks();
 ControllerChecks.Run();
 JoystickSelectionChecks.Run();
 SaveBackupChecks.Run();
+PhotoLibraryChecks.Run();
 BenchmarkRunnerChecks.Run();
 ArenaSetupChecks.Run();
 NativeRuntimeLayoutChecks.Run();

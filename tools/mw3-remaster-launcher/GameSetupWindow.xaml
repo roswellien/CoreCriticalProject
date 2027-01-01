@@ -46,7 +46,7 @@
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="14">
                         <TextBlock Text="Choose your starting graphics settings" FontSize="20" Margin="0,0,0,10" />
-                        <TextBlock Text="Keep the starting choices or adjust them now. These become your saved defaults and can be changed later on the Display tab." TextWrapping="Wrap" Margin="0,0,0,18" />
+                        <TextBlock Text="Keep the starting choices or adjust them now. These become your saved defaults and can be changed later in Settings." TextWrapping="Wrap" Margin="0,0,0,18" />
                         <local:GraphicsPreferencesPanel x:Name="SetupGraphics" />
                     </StackPanel>
                 </ScrollViewer>
@@ -80,7 +80,7 @@
                     <TextBlock Text="UPDATES" Foreground="#EFA348" FontWeight="SemiBold" Margin="0,20,0,8" />
                     <CheckBox x:Name="SetupAutomaticUpdateChecks" Content="Automatically check for launcher and game updates"
                               Foreground="#ECE9DF" IsChecked="False" />
-                    <TextBlock Text="Optional. Check at startup and every 30 minutes while the launcher is idle. You choose when to download and install. Change this later in Settings &amp; Steam."
+                    <TextBlock Text="Optional. Check at startup and every 30 minutes while the launcher is idle. You choose when to download and install. Change this later in Settings, System."
                                TextWrapping="Wrap" Foreground="#B5BDB5" Margin="0,8,0,0" />
                 </StackPanel></ScrollViewer>
             </Grid>

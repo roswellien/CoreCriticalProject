@@ -8,6 +8,7 @@
 #include "gamez/znetwork/znet_session.h"
 #include "gamez/zutil/zutl_msgdll.h"
 #include "mech3/dedicated_return_file.h"
+#include "mech3/dedicated_mech_lab.h"
 #include "upgrades/mods/ia_mods_menu.h"
 #include "upgrades/mods/entry_run.h"
 #include "upgrades/mods/screen_fit.h"
@@ -281,7 +282,8 @@ void ConnectScreen::update(float dt) {
   t.hinted = over;
   const char* note = launcher_run().enabled && !launcher_run().mounted.empty()
       ? "Play multiplayer with mods. These mods are on now. Everyone needs the same mods."
-      : "Play multiplayer with mods. The game starts again to load them. Everyone needs the same mods.";
+      : launcher_run().enabled ? "Play multiplayer with mods. Loading them takes a few seconds. Everyone needs the same mods."
+                               : "Play multiplayer with mods. The game starts again to load them. Everyone needs the same mods.";
   const auto lines = over ? mods_note_lines(note,
                                             [&](const std::string& s) { return mods_text_fits(s, &t.hint, 420, 90); })
                           : std::pair<std::string, std::string>{};
@@ -409,6 +411,7 @@ void ConnectScreen::join() {
   // Ours: a game that stopped during a dedicated round gets its place back.
   const std::string server_address = znet::session().games[static_cast<size_t>(sel)].address;
   const znet::DedicatedReturnKey return_key = load_dedicated_return_key(server_address);
+  offer_dedicated_mech();
   if (znet::open_join(g, return_key) < 0) {
     const znet::RefusalReason reason = znet::last_refusal();
     znet::close_session();

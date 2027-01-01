@@ -1,6 +1,7 @@
 #pragma once
 
 #include "census.hpp"
+#include "../screen_2d.hpp"
 
 #include <algorithm>
 #include <array>
@@ -109,6 +110,11 @@ struct Statistics {
     std::uint64_t submitted_models{}, skipped_vertices{}, skipped_polygons{}, unsupported_models{};
     std::uint64_t cpu_draw_calls{};
     std::uint64_t cockpit_batches{}; // Ours (#971): HD cockpit draws, decals included.
+    // Ours (#598): GPU-expanded screen-2D submissions (counted in partial/gpu, never CPU census).
+    Screen2DStatistics screen_2d{};
+    // Ours (#598): diagnostic count for textured state.sharp CPU canvas draws
+    // currently excluded from cpu_census_ (does not change admission, sampling or path).
+    std::uint64_t sharp_cpu_canvas_draws{};
     CpuCensusSnapshot cpu_census{};
 };
 

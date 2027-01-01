@@ -1499,6 +1499,81 @@ class NativePreviewPlanTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "must be Boolean"):
                 self.plan(self.request(missile_exhaust=bad))
 
+    def test_night_visibility_level_needs_a_runtime_that_has_it(self):
+        # #1283: a runtime without the setting would refuse the flag, so it gets a reason instead.
+        def skipped(result):
+            return [item["feature"] for item in result["skipped_features"]]
+
+        for level in ("off", "low", "medium", "high"):
+            for lighting in (True, False):
+                with self.subTest(level=level, dynamic_lighting=lighting):
+                    result = self.plan(self.request(night_visibility=level, dynamic_lighting=lighting,
+                                                    supports_night_visibility=True))
+                    argv = result["argv"]
+                    self.assertEqual(argv[argv.index("--cc-night-visibility") + 1], level)
+                    self.assertNotIn("night_visibility", skipped(result))
+        older = self.plan(self.request(night_visibility="high"))
+        self.assertNotIn("--cc-night-visibility", older["argv"])
+        self.assertIn("night_visibility", skipped(older))
+        untouched = self.plan(self.request())
+        self.assertNotIn("--cc-night-visibility", untouched["argv"])
+        self.assertNotIn("night_visibility", skipped(untouched))
+        for bad in ("bright", "High", 1, None):
+            with (self.subTest(bad=bad),
+                  self.assertRaisesRegex(ValueError, "off, low, medium or high")):
+                self.plan(self.request(night_visibility=bad))
+        with self.assertRaisesRegex(ValueError, "must be Boolean"):
+            self.plan(self.request(supports_night_visibility=1))
+
+    def test_daytime_lighting_needs_a_runtime_that_has_it(self):
+        # #1287: like Night Visibility, an older runtime gets a reason instead of the flag.
+        def skipped(result):
+            return [item["feature"] for item in result["skipped_features"]]
+
+        for daytime in (True, False):
+            with self.subTest(daytime=daytime):
+                result = self.plan(self.request(daytime_lighting=daytime, dynamic_lighting=True,
+                                                supports_daytime_lighting=True))
+                argv = result["argv"]
+                self.assertEqual(argv[argv.index("--cc-daytime-lighting") + 1],
+                                 "1" if daytime else "0")
+                self.assertNotIn("daytime_lighting", skipped(result))
+        older = self.plan(self.request(daytime_lighting=True, dynamic_lighting=True))
+        self.assertNotIn("--cc-daytime-lighting", older["argv"])
+        self.assertIn("daytime_lighting", skipped(older))
+        untouched = self.plan(self.request())
+        self.assertNotIn("--cc-daytime-lighting", untouched["argv"])
+        self.assertNotIn("daytime_lighting", skipped(untouched))
+        with self.assertRaisesRegex(ValueError, "requires dynamic lighting"):
+            self.plan(self.request(daytime_lighting=True, dynamic_lighting=False,
+                                   supports_daytime_lighting=True))
+        for field in ("daytime_lighting", "supports_daytime_lighting"):
+            with (self.subTest(field=field),
+                  self.assertRaisesRegex(ValueError, "must be Boolean")):
+                self.plan(self.request(**{field: 1}))
+
+    def test_performance_monitor_choice_needs_a_runtime_that_has_it(self):
+        # #1262: a runtime without the monitor would refuse the flag, so it gets a reason instead.
+        def skipped(result):
+            return [item["feature"] for item in result["skipped_features"]]
+
+        for chosen, expected in ((True, "1"), (False, "0")):
+            with self.subTest(chosen=chosen):
+                result = self.plan(self.request(performance_monitor=chosen,
+                                                supports_performance_monitor=True))
+                argv = result["argv"]
+                self.assertEqual(argv[argv.index("--cc-performance-monitor") + 1], expected)
+                self.assertNotIn("performance_monitor", skipped(result))
+        older = self.plan(self.request(performance_monitor=True))
+        self.assertNotIn("--cc-performance-monitor", older["argv"])
+        self.assertIn("performance_monitor", skipped(older))
+        self.assertNotIn("--cc-performance-monitor", self.plan(self.request())["argv"])
+        for field in ("performance_monitor", "supports_performance_monitor"):
+            for bad in (1, "true", None):
+                with (self.subTest(field=field, bad=bad),
+                      self.assertRaisesRegex(ValueError, "must be Boolean")):
+                    self.plan(self.request(**{field: bad}))
+
     def test_surface_detail_does_not_relax_the_pom_lighting_requirement(self):
         request = self.request(water_detail=True)
         request["lighting"] = "flat"
@@ -1932,6 +2007,271 @@ class NativePreviewPlanTests(unittest.TestCase):
         for bad in (1, True, [], {}):
             with self.subTest(blast_sheets_type=bad), self.assertRaises(ValueError):
                 self.plan(self.request(blast_sheets=bad))
+
+    @staticmethod
+    def _thor_bwmesh6(lod_index, *, extra_lhand=False, weapon_counts=(234, 2817), tag=0.0):
+        from thor_test_fixtures import synthetic_thor_bwmesh6
+        return synthetic_thor_bwmesh6(
+            lod_index,
+            extra_lhand=extra_lhand,
+            weapon_counts=weapon_counts,
+            tag=tag,
+        )
+
+    def _thor_socket_pack(self, name, *, include_socket=True, require_cap=True,
+                          offset=None, skins="BCDEFGH", omit_lod1=False,
+                          lod0_bytes=None, lod1_bytes=None, socket_override=None,
+                          extra_models=(), tamper_registry_pin=False,
+                          pack_self_caps=False):
+        lod0 = lod0_bytes if lod0_bytes is not None else self._thor_bwmesh6(0, tag=1.0)
+        lod1 = lod1_bytes if lod1_bytes is not None else self._thor_bwmesh6(1, tag=2.0)
+        tex = b"BWTEX1\0\0" + name.encode()
+        nrm = b"BWNRM2\0\0" + name.encode()
+        files = {}
+        env = {}
+
+        def add_file(rel, data, fmt):
+            self.write(f"{name}/{rel}", data)
+            files[rel] = {
+                "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "format": fmt,
+            }
+
+        add_file("payload/thor_lod0.bin", lod0, "BWMESH6")
+        add_file("payload/thor_tex0.bin", tex, "BWTEX1")
+        add_file("payload/thor_nrm0.bin", nrm, "BWNRM2")
+        env["MW34_THOR_MESH"] = "payload/thor_lod0.bin"
+        env["MW34_THOR_TEXTURES"] = "payload/thor_tex0.bin"
+        env["MW34_THOR_NORMALS"] = "payload/thor_nrm0.bin"
+        if not omit_lod1:
+            add_file("payload/thor_lod1.bin", lod1, "BWMESH6")
+            add_file("payload/thor_tex1.bin", tex, "BWTEX1")
+            add_file("payload/thor_nrm1.bin", nrm, "BWNRM2")
+            env["MW34_THOR_LOD1_MESH"] = "payload/thor_lod1.bin"
+            env["MW34_THOR_LOD1_TEXTURES"] = "payload/thor_tex1.bin"
+            env["MW34_THOR_LOD1_NORMALS"] = "payload/thor_nrm1.bin"
+        for letter in skins:
+            rel0 = f"payload/thor_skin_{letter}_0.bin"
+            add_file(rel0, tex, "BWTEX1")
+            env[f"MW34_THOR_SKIN_{letter}_TEXTURES"] = rel0
+            if not omit_lod1:
+                rel1 = f"payload/thor_skin_{letter}_1.bin"
+                add_file(rel1, tex, "BWTEX1")
+                env[f"MW34_THOR_LOD1_SKIN_{letter}_TEXTURES"] = rel1
+
+        model = {
+            "id": "thor", "backend": "native", "status": "runtime-ready",
+            "environment": env,
+        }
+        sha0 = hashlib.sha256(lod0).hexdigest()
+        sha1 = hashlib.sha256(lod1).hexdigest()
+        if include_socket:
+            thor_socket = {
+                "version": 1,
+                "weapon": "LB10XAC",
+                "firepoint": "firepoint03",
+                "owner": "lhand",
+                "visibility": "lhand",
+                "offset": [0.25, -0.5, 1.5] if offset is None else offset,
+                "lods": [
+                    {"sha256": sha0, "batches": [15, 16]},
+                    {"sha256": sha1, "batches": [5, 6]},
+                ],
+            }
+            if socket_override is not None:
+                thor_socket = socket_override(thor_socket)
+            model["thor_socket"] = thor_socket
+
+        registry = {"schema_version": 2, "payload_profile": "prepared-native-v1",
+                    "models": [model, *extra_models]}
+        reg_bytes = json.dumps(registry).encode("utf-8")
+        self.write(f"{name}/models/models.json", reg_bytes)
+        files["models/models.json"] = {
+            "bytes": len(reg_bytes),
+            "sha256": ("0" * 64) if tamper_registry_pin else hashlib.sha256(reg_bytes).hexdigest(),
+        }
+        payload = {
+            "profile": "prepared-native-v1", "path_base": "pack-root",
+            "registry": "models/models.json",
+        }
+        if require_cap:
+            payload["required_capabilities"] = {"thor-visual-muzzle": 1}
+        if pack_self_caps:
+            payload["content_capabilities"] = {"prepared-mechs": [1], "thor-visual-muzzle": [1]}
+        manifest = {
+            "id": f"fixture.{name}", "schema_version": 2,
+            "native_payload": payload, "files": files,
+        }
+        self.write(f"{name}/pack.json", manifest)
+        return os.path.join(self.root, name), sha0, sha1
+
+    @unittest.skipUnless(os.name == "nt", "pack translation reads Windows paths")
+    def test_thor_socket_planning_direct_and_selected_runtime(self):
+        planner_module = importlib.import_module("mw3_re_launch")
+        runtime = os.path.join(self.root, "thor-runtime")
+        self.write("thor-runtime/runtime.json", {
+            "capabilities": {"prepared-mechs": [1], "thor-visual-muzzle": [1]},
+        })
+        old_runtime = os.path.join(self.root, "thor-old-runtime")
+        self.write("thor-old-runtime/runtime.json", {
+            "capabilities": {"prepared-mechs": [1]},
+        })
+
+        # Valid Thor pack with lights/headlights off and all 7 retail skins B-H.
+        pack, sha0, sha1 = self._thor_socket_pack("thor-ok", skins="BCDEFGH")
+        req = self.request(
+            model_packs=[pack],
+            dynamic_lighting=False,
+            headlights=False,
+            replacement_headlights=False,
+        )
+        req.update(runtime_root=runtime, executable=os.path.join(runtime, "bin", "mw3.exe"))
+        planned = self.plan(req)
+        self.assertTrue(planned["ok"])
+        argv = planned["argv"]
+        self.assertEqual(argv.count("--cc-thor-socket"), 1)
+        idx = argv.index("--cc-thor-socket")
+        self.assertEqual(argv[idx:idx + 6], ["--cc-thor-socket", sha0, sha1, "0.25", "-0.5", "1.5"])
+        self.assertEqual(len(self.skin_bindings(planned)), 14)
+
+        # Direct _model_pack_arguments with explicit host_capabilities matches plan_launch.
+        direct_args, overridden, skipped = planner_module._model_pack_arguments(
+            pack, host_capabilities={"prepared-mechs": [1], "thor-visual-muzzle": [1]})
+        self.assertEqual(overridden, [])
+        self.assertEqual(skipped, [])
+        self.assertEqual(direct_args.count("--cc-thor-socket"), 1)
+        didx = direct_args.index("--cc-thor-socket")
+        self.assertEqual(direct_args[didx:didx + 6], ["--cc-thor-socket", sha0, sha1, "0.25", "-0.5", "1.5"])
+
+        # Direct call without host_capabilities or with old host_capabilities rejects thor_socket.
+        with self.assertRaisesRegex(ValueError, "thor-visual-muzzle"):
+            planner_module._model_pack_arguments(pack)
+        with self.assertRaisesRegex(ValueError, "thor-visual-muzzle"):
+            planner_module._model_pack_arguments(pack, host_capabilities={"prepared-mechs": [1]})
+
+        # Old selected runtime rejects the pack; pack cannot self-authorize.
+        old_req = dict(req, runtime_root=old_runtime,
+                       executable=os.path.join(old_runtime, "bin", "mw3.exe"))
+        with self.assertRaisesRegex(ValueError, "thor-visual-muzzle"):
+            self.plan(old_req)
+        self_auth_pack, _, _ = self._thor_socket_pack("thor-self-auth", pack_self_caps=True)
+        old_self_req = dict(old_req, preview={**old_req["preview"], "model_packs": [self_auth_pack]})
+        with self.assertRaisesRegex(ValueError, "thor-visual-muzzle"):
+            self.plan(old_self_req)
+
+        # Absent thor_socket works on old runtime and emits no --cc-thor-socket.
+        plain_pack, _, _ = self._thor_socket_pack("thor-plain", include_socket=False, require_cap=False)
+        plain_req = dict(old_req, preview={**old_req["preview"], "model_packs": [plain_pack]})
+        plain_res = self.plan(plain_req)
+        self.assertTrue(plain_res["ok"])
+        self.assertNotIn("--cc-thor-socket", plain_res["argv"])
+
+        # Shadowed Thor: first winning pack controls --cc-thor-socket.
+        second_pack, sha0_b, sha1_b = self._thor_socket_pack(
+            "thor-second", offset=[1.0, 2.0, 3.0],
+            lod0_bytes=self._thor_bwmesh6(0, tag=5.0),
+            lod1_bytes=self._thor_bwmesh6(1, tag=6.0),
+        )
+        # Plain Thor first shadows socket Thor second -> no --cc-thor-socket emitted.
+        shadowed_none = self.plan(dict(req, preview={**req["preview"], "model_packs": [plain_pack, second_pack]}))
+        self.assertNotIn("--cc-thor-socket", shadowed_none["argv"])
+        self.assertEqual(shadowed_none["overridden_models"][0]["chassis"], "thor")
+        # Socket Thor first shadows second socket Thor -> emitted once for first only.
+        shadowed_first = self.plan(dict(req, preview={**req["preview"], "model_packs": [pack, second_pack]}))
+        self.assertEqual(shadowed_first["argv"].count("--cc-thor-socket"), 1)
+        sidx = shadowed_first["argv"].index("--cc-thor-socket")
+        self.assertEqual(shadowed_first["argv"][sidx + 1:sidx + 3], [sha0, sha1])
+        self.assertNotEqual([sha0, sha1], [sha0_b, sha1_b])
+
+    @unittest.skipUnless(os.name == "nt", "pack translation reads Windows paths")
+    def test_thor_socket_rejects_malformed_pins_lods_duplicates_and_paths(self):
+        runtime = os.path.join(self.root, "thor-neg-runtime")
+        self.write("thor-neg-runtime/runtime.json", {
+            "capabilities": {"prepared-mechs": [1], "thor-visual-muzzle": [1]},
+        })
+
+        def plan_pack(pack_root):
+            req = self.request(model_packs=[pack_root], dynamic_lighting=False, headlights=False)
+            req.update(runtime_root=runtime, executable=os.path.join(runtime, "bin", "mw3.exe"))
+            return self.plan(req)
+
+        # Bad registry pin.
+        bad_pin, _, _ = self._thor_socket_pack("thor-bad-pin", tamper_registry_pin=True)
+        with self.assertRaisesRegex(ValueError, "integrity"):
+            plan_pack(bad_pin)
+
+        # Null registry pin must not bypass integrity verification.
+        null_pin, _, _ = self._thor_socket_pack("thor-null-pin")
+        null_manifest_path = Path(null_pin) / "pack.json"
+        null_manifest = json.loads(null_manifest_path.read_text(encoding="utf-8"))
+        null_manifest["files"]["models/models.json"] = None
+        null_manifest_path.write_text(json.dumps(null_manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "integrity"):
+            plan_pack(null_pin)
+
+        # Missing LOD1.
+        missing_lod1, _, _ = self._thor_socket_pack("thor-no-lod1", omit_lod1=True)
+        with self.assertRaisesRegex(ValueError, "LOD"):
+            plan_pack(missing_lod1)
+
+        # Missing capability declaration when thor_socket is present, and vice versa.
+        no_cap, _, _ = self._thor_socket_pack("thor-no-cap", include_socket=True, require_cap=False)
+        with self.assertRaisesRegex(ValueError, "thor-visual-muzzle"):
+            plan_pack(no_cap)
+        no_decl, _, _ = self._thor_socket_pack("thor-no-decl", include_socket=False, require_cap=True)
+        with self.assertRaisesRegex(ValueError, "thor_socket"):
+            plan_pack(no_decl)
+
+        # Duplicate Thor entry in the same registry.
+        dup_model = {"id": "thor", "backend": "native", "status": "runtime-ready", "environment": {}}
+        dup_pack, _, _ = self._thor_socket_pack("thor-dup", extra_models=(dup_model,))
+        with self.assertRaisesRegex(ValueError, "Duplicate thor"):
+            plan_pack(dup_pack)
+
+        # Non-finite JSON value in registry.
+        nan_pack, _, _ = self._thor_socket_pack("thor-nan")
+        reg_path = Path(nan_pack) / "models" / "models.json"
+        nan_text = reg_path.read_text(encoding="utf-8").replace("0.25", "NaN")
+        nan_bytes = nan_text.encode("utf-8")
+        reg_path.write_bytes(nan_bytes)
+        manifest_path = Path(nan_pack) / "pack.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["files"]["models/models.json"] = {
+            "bytes": len(nan_bytes), "sha256": hashlib.sha256(nan_bytes).hexdigest(),
+        }
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Non-finite"):
+            plan_pack(nan_pack)
+
+        # Bool masquerading as int, bad digest, out-of-range offset, wrong batches.
+        for label, mutator in (
+            ("bool-version", lambda s: {**s, "version": True}),
+            ("bool-offset", lambda s: {**s, "offset": [True, 0.0, 0.0]}),
+            ("bool-batch", lambda s: {**s, "lods": [{**s["lods"][0], "batches": [True, 16]}, s["lods"][1]]}),
+            ("bad-digest", lambda s: {**s, "lods": [{**s["lods"][0], "sha256": "a" * 64}, s["lods"][1]]}),
+            ("norm-over-10", lambda s: {**s, "offset": [10.0, 0.01, 0.0]}),
+        ):
+            with self.subTest(case=label):
+                bad_pack, _, _ = self._thor_socket_pack(f"thor-mut-{label}", socket_override=mutator)
+                with self.assertRaises(ValueError):
+                    plan_pack(bad_pack)
+
+        # Rejected traversal path in Thor mesh binding.
+        esc_pack, _, _ = self._thor_socket_pack("thor-escape")
+        reg_path = Path(esc_pack) / "models" / "models.json"
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        reg["models"][0]["environment"]["MW34_THOR_MESH"] = "../outside.bin"
+        reg_bytes = json.dumps(reg).encode("utf-8")
+        reg_path.write_bytes(reg_bytes)
+        manifest_path = Path(esc_pack) / "pack.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["files"]["models/models.json"] = {
+            "bytes": len(reg_bytes), "sha256": hashlib.sha256(reg_bytes).hexdigest(),
+        }
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            plan_pack(esc_pack)
 
 
 if __name__ == "__main__":

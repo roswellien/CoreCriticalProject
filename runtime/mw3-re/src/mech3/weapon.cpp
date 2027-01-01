@@ -18,6 +18,7 @@
 #include "gamez/zweapon/zweapon.h"
 #include "mech3/mech_names.h"
 #include "mech3/cheats.h"
+#include "mech3/shot_presentation.h"
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -932,7 +933,15 @@ void WeaponManager::destroy_all() {
 // Mech3.exe 1.2 @ 0x004b2da0. In the side views, or in free look with the
 // torso turned more than 35 degrees from the view, only one arm's weapons fire.
 bool WeaponManager::arm_restriction() {
-  int32_t side = -1;
+  const int32_t side = arm_side();
+  bool changed = false;
+  for (uint32_t i = 0; i < count; ++i)
+    if (weapons[i]->set_enabled(side, false)) changed = true;
+  return changed;
+}
+
+int32_t WeaponManager::arm_side() const {
+  int32_t side = is_player(owner) ? -1 : dedicated_arm_side;
   if (is_player(owner)) {
     Handle v = g_calls.view ? g_calls.view() : nullptr;
     if (v) {
@@ -958,10 +967,7 @@ bool WeaponManager::arm_restriction() {
       }
     }
   }
-  bool changed = false;
-  for (uint32_t i = 0; i < count; ++i)
-    if (weapons[i]->set_enabled(side, false)) changed = true;
-  return changed;
+  return side;
 }
 
 // Mech3.exe 1.2 @ 0x004b2530
@@ -1277,6 +1283,20 @@ bool Ams::find(int32_t side, const zwep::Vec3f3* at) {
   return target != nullptr;
 }
 
+bool Ams::find_enemy_shot(const Mech& own_mech, const zwep::Vec3f3& at,
+                          IsEnemyShot is_enemy_shot) {
+  if (rounds <= 0) return false;
+  float nearest = range;
+  for (const RadarBlip* blip : g_blips) {
+    const zwep::Vec3f3& shot_at = blip->shot->position;
+    const float distance = std::fabs(shot_at.x - at.x) + std::fabs(shot_at.z - at.z);
+    if (distance >= nearest || !is_enemy_shot(own_mech, *blip->shot)) continue;
+    nearest = distance;
+    target = blip->shot;
+  }
+  return target != nullptr;
+}
+
 // Mech3.exe 1.2 @ 0x004b3ba0
 const zwep::Vec3f3* Ams::target_at() const { return target ? &target->position : nullptr; }
 
@@ -1488,9 +1508,31 @@ bool Weapon::fire(const Vec3f* velocity) {
   if ((def->fire.flags & 2) && firepoint) zwep::attach_fire(def, node, firepoint->position);
   const uint32_t team = g_calls.player_team ? g_calls.player_team() : 0;
   const uint32_t enemies = g_calls.entity_enemies ? g_calls.entity_enemies(e) : 0;
-  spawn_projectile(def, g_calls.entity_node ? g_calls.entity_node(e) : nullptr,
-                   g_calls.entity_x64 ? g_calls.entity_x64(e) : nullptr, &muzzle, &direction, velocity, 0, 0,
-                   (team & enemies) != 0);  // hostile to the player
+  Handle owner_node = g_calls.entity_node ? g_calls.entity_node(e) : nullptr;
+  if (shot_presentation::has_observer()) {
+    shot_presentation::FireContext fire_ctx{};
+    fire_ctx.weapon_key = def ? def->key : nullptr;
+    fire_ctx.weapon_name = def ? def->name : nullptr;
+    fire_ctx.firepoint_name = firepoint ? firepoint->name : nullptr;
+    fire_ctx.firepoint_part = firepoint ? firepoint->part : -1;
+    fire_ctx.firepoint_model_part = firepoint ? firepoint->model_part : -1;
+    if (firepoint) std::memcpy(fire_ctx.firepoint_offset, firepoint->position, sizeof fire_ctx.firepoint_offset);
+    fire_ctx.mount_node = node;
+    fire_ctx.owner_node = owner_node;
+    fire_ctx.native_muzzle[0] = muzzle.x;
+    fire_ctx.native_muzzle[1] = muzzle.y;
+    fire_ctx.native_muzzle[2] = muzzle.z;
+    fire_ctx.direction[0] = direction.x;
+    fire_ctx.direction[1] = direction.y;
+    fire_ctx.direction[2] = direction.z;
+    fire_ctx.has_attached_fire = def && (def->fire.flags & 2) && firepoint != nullptr;
+    shot_presentation::ScopedFire fire_scope(fire_ctx);
+    spawn_projectile(def, owner_node, g_calls.entity_x64 ? g_calls.entity_x64(e) : nullptr, &muzzle, &direction,
+                     velocity, 0, 0, (team & enemies) != 0);  // hostile to the player
+  } else {
+    spawn_projectile(def, owner_node, g_calls.entity_x64 ? g_calls.entity_x64(e) : nullptr, &muzzle, &direction,
+                     velocity, 0, 0, (team & enemies) != 0);  // hostile to the player
+  }
   if (owner == g_world.mission_player && g_world.force_feedback && g_calls.ff_weapon) g_calls.ff_weapon(index);
   if (g_calls.test_fired) g_calls.test_fired(*this);
   if (is_player(owner) && (def->flags & zwep::kLockOn) && salvo_left == 0 && g_calls.lock_shot) g_calls.lock_shot(*this);

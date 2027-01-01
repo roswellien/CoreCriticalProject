@@ -336,6 +336,15 @@ class Render3D {
   // outside this 3D eye radius before it can write color or depth.
   virtual unsigned opaque_world_range() const { return 0; }
   virtual cc::geometry::Mode geometry_mode() const { return cc::geometry::Mode::legacy; }
+  // Ours (#598): true only when the renderer routes eligible screen-2D primitives
+  // through submit_screen_2d() instead of CPU-built TLVertex lists (partial/gpu).
+  virtual bool supports_gpu_screen_2d() const noexcept { return false; }
+  virtual cc::geometry::Screen2DSubmission submit_screen_2d(
+      const cc::geometry::Screen2DRecord* /*records*/, std::size_t /*count*/,
+      const DrawState& /*state*/, cc::geometry::CpuReason /*family*/,
+      const cc::geometry::Screen2DClip& /*clip*/ = {}, bool /*hud_canvas*/ = false) {
+    return cc::geometry::Screen2DSubmission::unsupported;
+  }
   // Dedicated admission for a rigid replacement of a stock scenery facade.
   virtual bool wants_scenery_facade(const ModelDrawContext&) const { return false; }
   virtual cc::geometry::Submission submit_prepared_geometry(const ModelDrawContext&,

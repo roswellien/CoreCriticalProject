@@ -1,5 +1,6 @@
 #include "server/match.h"
 
+#include <algorithm>
 #include <limits>
 
 namespace mw3server {
@@ -27,7 +28,7 @@ Result Match::begin_loading(const std::vector<uint32_t>& pilot_ids) {
     return Result::kGenerationExhausted;
   }
 
-  if (pilot_ids.size() != kRequiredPilotCount) {
+  if (pilot_ids.size() < kFewestPilots || pilot_ids.size() > kMostPilots) {
     return Result::kInvalidPilotCount;
   }
 
@@ -51,11 +52,9 @@ Result Match::begin_loading(const std::vector<uint32_t>& pilot_ids) {
   world_ready_ = false;
   tick_ = 0;
   result_ = RoundResult{};
-  for (size_t i = 0; i < kRequiredPilotCount; ++i) {
+  pilots_ = {};
+  for (size_t i = 0; i < pilot_ids.size(); ++i) {
     pilots_[i].id = pilot_ids[i];
-    pilots_[i].loaded = false;
-    pilots_[i].departed = false;
-    pilots_[i].last_input_sequence = 0;
   }
   return Result::kOk;
 }
@@ -109,8 +108,8 @@ Result Match::mark_world_ready(uint64_t generation) {
   return Result::kOk;
 }
 
-Result Match::activate_without_pilots(uint64_t generation) {
-  if (phase_ != Phase::kLoading || !world_ready_) {
+Result Match::stop_waiting_for(uint64_t generation, uint32_t pilot_id) {
+  if (phase_ != Phase::kLoading) {
     return Result::kInvalidPhase;
   }
 
@@ -118,7 +117,13 @@ Result Match::activate_without_pilots(uint64_t generation) {
     return Result::kStaleGeneration;
   }
 
-  phase_ = Phase::kActive;
+  PilotSlot* slot = find_pilot_slot(pilot_id);
+  if (slot == nullptr) {
+    return Result::kUnknownPilot;
+  }
+
+  slot->is_given_up = true;
+  maybe_activate();
   return Result::kOk;
 }
 
@@ -306,11 +311,29 @@ Result Match::record_pilot_departure(uint64_t generation, uint32_t pilot_id) {
 }
 
 Result Match::record_pilot_return(uint64_t generation, uint32_t pilot_id) {
-  return replace_departed_pilot(generation, pilot_id, pilot_id);
+  const Result result = check_departed_pilot(generation, pilot_id);
+  if (result != Result::kOk) {
+    return result;
+  }
+
+  PilotSlot* slot = find_pilot_slot(pilot_id);
+  *slot = PilotSlot{};
+  slot->id = pilot_id;
+  return Result::kOk;
 }
 
-Result Match::replace_departed_pilot(uint64_t generation, uint32_t departed_id,
-                                     uint32_t new_id) {
+Result Match::remove_departed_pilot(uint64_t generation, uint32_t pilot_id) {
+  const Result result = check_departed_pilot(generation, pilot_id);
+  if (result != Result::kOk) {
+    return result;
+  }
+
+  *find_pilot_slot(pilot_id) = PilotSlot{};
+  maybe_activate();  // the start may have waited only for this one
+  return Result::kOk;
+}
+
+Result Match::check_departed_pilot(uint64_t generation, uint32_t pilot_id) const {
   if (!is_loading_or_active()) {
     return Result::kInvalidPhase;
   }
@@ -319,26 +342,42 @@ Result Match::replace_departed_pilot(uint64_t generation, uint32_t departed_id,
     return Result::kStaleGeneration;
   }
 
-  if (departed_id == 0 || new_id == 0) {
+  if (pilot_id == 0) {
     return Result::kInvalidPilotId;
   }
 
-  PilotSlot* slot = find_pilot_slot(departed_id);
+  const PilotSlot* slot = find_pilot_slot(pilot_id);
   if (slot == nullptr) {
     return Result::kUnknownPilot;
   }
 
-  if (!slot->departed) {
-    return Result::kNotDeparted;
+  return slot->departed ? Result::kOk : Result::kNotDeparted;
+}
+
+Result Match::add_pilot(uint64_t generation, uint32_t pilot_id) {
+  if (!is_loading_or_active()) {
+    return Result::kInvalidPhase;
   }
 
-  const bool is_other_pilots_id = new_id != departed_id && find_pilot_slot(new_id) != nullptr;
-  if (is_other_pilots_id) {
+  if (!is_current_generation(generation)) {
+    return Result::kStaleGeneration;
+  }
+
+  if (pilot_id == 0) {
+    return Result::kInvalidPilotId;
+  }
+
+  if (find_pilot_slot(pilot_id) != nullptr) {
     return Result::kDuplicatePilotId;
   }
 
-  *slot = PilotSlot{};
-  slot->id = new_id;
+  const auto is_empty = [](const PilotSlot& slot) { return slot.id == 0; };
+  const auto slot = std::find_if(pilots_.begin(), pilots_.end(), is_empty);
+  if (slot == pilots_.end()) {
+    return Result::kInvalidPilotCount;
+  }
+
+  slot->id = pilot_id;
   return Result::kOk;
 }
 
@@ -390,15 +429,20 @@ bool Match::is_pilot_departed(uint32_t pilot_id) const {
   return slot != nullptr && slot->departed;
 }
 
+bool Match::is_pilot_awaited(uint32_t pilot_id) const {
+  const PilotSlot* slot = find_pilot_slot(pilot_id);
+  return phase_ == Phase::kLoading && slot != nullptr && is_awaited(*slot);
+}
+
 uint64_t Match::last_input_sequence(uint32_t pilot_id) const {
   const PilotSlot* slot = find_pilot_slot(pilot_id);
   return slot != nullptr ? slot->last_input_sequence : 0;
 }
 
-std::array<uint32_t, Match::kRequiredPilotCount> Match::bound_pilots() const {
-  std::array<uint32_t, kRequiredPilotCount> ids{};
-  for (size_t i = 0; i < kRequiredPilotCount; ++i) {
-    ids[i] = pilots_[i].id;
+std::vector<uint32_t> Match::bound_pilots() const {
+  std::vector<uint32_t> ids;
+  for (const PilotSlot& slot : pilots_) {
+    if (slot.id != 0) ids.push_back(slot.id);
   }
   return ids;
 }
@@ -437,15 +481,20 @@ const Match::PilotSlot* Match::find_pilot_slot(uint32_t pilot_id) const {
 
 bool Match::all_pilots_departed() const {
   for (const PilotSlot& slot : pilots_) {
-    if (slot.id == 0 || !slot.departed) {
+    if (slot.id != 0 && !slot.departed) {
       return false;
     }
   }
   return true;
 }
 
+bool Match::is_awaited(const PilotSlot& slot) {
+  return slot.id != 0 && !slot.loaded && !slot.is_given_up;
+}
+
 void Match::maybe_activate() {
-  if (phase_ == Phase::kLoading && world_ready_ && loaded_pilot_count() > 0) {
+  const bool is_complete = std::none_of(pilots_.begin(), pilots_.end(), is_awaited);
+  if (phase_ == Phase::kLoading && world_ready_ && is_complete) {
     phase_ = Phase::kActive;
   }
 }
@@ -456,12 +505,7 @@ void Match::clear_transient_state() {
   world_ready_ = false;
   tick_ = 0;
   result_ = RoundResult{};
-  for (PilotSlot& slot : pilots_) {
-    slot.id = 0;
-    slot.loaded = false;
-    slot.departed = false;
-    slot.last_input_sequence = 0;
-  }
+  pilots_ = {};
 }
 
 }  // namespace mw3server

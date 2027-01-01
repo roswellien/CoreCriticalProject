@@ -89,6 +89,7 @@ namespace MW3RemasterLauncher
         {
             _dataRoot = dataRoot ?? LauncherPaths.DataRoot;
             InitializeComponent();
+            ShowSelectedSettingsTab();
 
             _basePath = AppDomain.CurrentDomain.BaseDirectory;
             _settingsMgr = new SettingsManager(_basePath, _dataRoot);
@@ -96,6 +97,7 @@ namespace MW3RemasterLauncher
             _nativeGameRunner = new NativeGameRunner(_basePath, _dataRoot);
             _d7vkRunner = new D7VkRunner(_basePath, _dataRoot);
             InitializePackFolderPrompts();
+            PhotoGallery.Connect(_dataRoot, ReadPhotoKeys, _photoActions);
             BuildPackManagers();
             CmbPackGame.ItemsSource = GameCatalog.Games;
             CmbPackGame.SelectedValue = GameCatalog.Mw3;
@@ -305,11 +307,7 @@ namespace MW3RemasterLauncher
                 RadioGfxRemaster.IsChecked = !isD7Vk;
                 RadioGfxD7vk.IsChecked = isD7Vk;
             }
-            if (PanelRemasterGraphics != null && PanelD7vkGraphics != null)
-            {
-                PanelRemasterGraphics.Visibility = !isD7Vk ? Visibility.Visible : Visibility.Collapsed;
-                PanelD7vkGraphics.Visibility = isD7Vk ? Visibility.Visible : Visibility.Collapsed;
-            }
+            ShowSelectedSettingsTab();
 
             // MW3-RE options
             DisplayGraphics.Load(s);
@@ -458,15 +456,69 @@ namespace MW3RemasterLauncher
 
         private void Tab_Checked(object sender, RoutedEventArgs e)
         {
-            if (ViewPlay == null || ViewGraphics == null || ViewMods == null || ViewPhotoReplay == null || ViewSettings == null) return;
+            if (ViewPlay == null || ViewMods == null || ViewPhotoReplay == null || ViewSettings == null) return;
 
             ViewPlay.Visibility = TabPlay.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-            ViewGraphics.Visibility = TabGraphics.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             ViewMods.Visibility = TabMods.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             ViewPhotoReplay.Visibility = TabPhotoReplay.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             ViewSettings.Visibility = TabSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             if (TabMods.IsChecked == true && _packMgr != null) _ = _packMgr.RefreshContentReportAsync();
         }
+
+        private void SettingsTab_Checked(object sender, RoutedEventArgs e)
+        {
+            // XAML checks the first tab before the rest of the page exists.
+            if (SettingsBenchmark == null) return;
+            ShowSelectedSettingsTab();
+            SettingsScroll.ScrollToTop();
+        }
+
+        /// <summary>
+        /// Shows the selected tab's settings for the engine in use. The original game has only
+        /// its own graphics settings, so the tabs that hold MW3-RE settings are hidden for it.
+        /// </summary>
+        private void ShowSelectedSettingsTab()
+        {
+            bool isOriginalGame = RadioGfxD7vk.IsChecked == true;
+            RadioButton[] nativeOnlyTabs =
+                [SettingsTabDisplay, SettingsTabEffects, SettingsTabGameplay, SettingsTabAccessibility];
+            foreach (var tab in nativeOnlyTabs)
+                tab.Visibility = VisibleWhen(!isOriginalGame);
+            if (isOriginalGame && nativeOnlyTabs.Any(tab => tab.IsChecked == true))
+            {
+                // Selecting the tab comes back here through SettingsTab_Checked.
+                SettingsTabGraphics.IsChecked = true;
+                return;
+            }
+
+            (RadioButton Tab, GraphicsSection Section)[] gameSettingsTabs =
+            [
+                (SettingsTabDisplay, GraphicsSection.Display),
+                (SettingsTabGraphics, GraphicsSection.Graphics),
+                (SettingsTabEffects, GraphicsSection.Effects),
+                (SettingsTabGameplay, GraphicsSection.Gameplay),
+                (SettingsTabAccessibility, GraphicsSection.Accessibility)
+            ];
+            // Stays null on System, Support and Benchmark, which are about the launcher.
+            GraphicsSection? section = null;
+            foreach (var entry in gameSettingsTabs)
+            {
+                if (entry.Tab.IsChecked != true) continue;
+                section = entry.Section;
+                DisplayGraphics.ShowSection(entry.Section);
+            }
+            SettingsEngineSelector.Visibility = VisibleWhen(section != null);
+            PanelRemasterGraphics.Visibility = VisibleWhen(section != null && !isOriginalGame);
+            PanelD7vkGraphics.Visibility = VisibleWhen(section != null && isOriginalGame);
+            SettingsDisplayExtras.Visibility = VisibleWhen(section == GraphicsSection.Display);
+            SettingsGraphicsExtras.Visibility = VisibleWhen(section == GraphicsSection.Graphics);
+            SettingsGameplayExtras.Visibility = VisibleWhen(section == GraphicsSection.Gameplay);
+            SettingsSystem.Visibility = VisibleWhen(SettingsTabSystem.IsChecked == true);
+            SettingsSupport.Visibility = VisibleWhen(SettingsTabSupport.IsChecked == true);
+            SettingsBenchmark.Visibility = VisibleWhen(SettingsTabBenchmark.IsChecked == true);
+        }
+
+        private static Visibility VisibleWhen(bool shown) => shown ? Visibility.Visible : Visibility.Collapsed;
 
         private void EngineRadio_Checked(object sender, RoutedEventArgs e)
         {
@@ -482,11 +534,7 @@ namespace MW3RemasterLauncher
                 RadioGfxRemaster.IsChecked = !isD7Vk;
                 RadioGfxD7vk.IsChecked = isD7Vk;
             }
-            if (PanelRemasterGraphics != null && PanelD7vkGraphics != null)
-            {
-                PanelRemasterGraphics.Visibility = !isD7Vk ? Visibility.Visible : Visibility.Collapsed;
-                PanelD7vkGraphics.Visibility = isD7Vk ? Visibility.Visible : Visibility.Collapsed;
-            }
+            ShowSelectedSettingsTab();
 
             UpdateSummaryDisplay();
         }
@@ -502,11 +550,7 @@ namespace MW3RemasterLauncher
                 RadioEngineRemaster.IsChecked = !isD7Vk;
                 RadioEngineD7vk.IsChecked = isD7Vk;
             }
-            if (PanelRemasterGraphics != null && PanelD7vkGraphics != null)
-            {
-                PanelRemasterGraphics.Visibility = !isD7Vk ? Visibility.Visible : Visibility.Collapsed;
-                PanelD7vkGraphics.Visibility = isD7Vk ? Visibility.Visible : Visibility.Collapsed;
-            }
+            ShowSelectedSettingsTab();
             _settingsMgr.Current.EngineMode = isD7Vk ? "d7vk" : "remaster";
             _settingsMgr.Save();
             UpdateSummaryDisplay();
@@ -1091,7 +1135,7 @@ namespace MW3RemasterLauncher
             {
                 ResetNativeLaunchControls();
                 TxtStatusReady.Text = "\u26A0 LAUNCH FAILED - OPEN LOGS FOR DETAILS";
-                MessageBox.Show($"Failed to launch MW3-RE:\n\n{error.Message}\n\nUse Open Logs or Export Report under Settings & Steam.",
+                MessageBox.Show($"Failed to launch MW3-RE:\n\n{error.Message}\n\nUse Open Logs or Export Report under Settings, Support.",
                     "Launch Error", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
@@ -1172,7 +1216,7 @@ namespace MW3RemasterLauncher
 
             if (!prompt.AlwaysAsk && _settingsMgr.Current.AutomaticCrashReports)
             {
-                MessageBox.Show(prompt.Summary + "\n\nUse Open Logs or Export Report under Settings & Steam.",
+                MessageBox.Show(prompt.Summary + "\n\nUse Open Logs or Export Report under Settings, Support.",
                     prompt.Title, MessageBoxButton.OK, MessageBoxImage.Error);
             }
             else
@@ -1204,7 +1248,7 @@ namespace MW3RemasterLauncher
             {
                 MessageBox.Show(this,
                     prompt.NotSentMessage + " Your logs remain on this PC. " + error.Message +
-                    "\n\nUse Export Report under Settings & Steam to save a local copy.",
+                    "\n\nUse Export Report under Settings, Support to save a local copy.",
                     prompt.NotSentTitle, MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
@@ -1323,6 +1367,9 @@ namespace MW3RemasterLauncher
                 LocalCdAudio = settings.LocalCdAudio,
                 InstantReplay = settings.InstantReplay,
                 PerformanceMonitor = settings.PerformanceMonitor,
+                NightVisibility = settings.NightVisibility,
+                DynamicLighting = settings.DynamicLighting,
+                DaytimeLighting = settings.DaytimeLighting,
                 RenderThread = settings.RenderThread,
                 Vsync = settings.Vsync,
                 UpscaledCutscenes = settings.UpscaledCutscenes,
@@ -1363,11 +1410,6 @@ namespace MW3RemasterLauncher
             }
             catch { inputDevices = new List<string>(); }
             return ReportHeader.ForSession(settings, packs, launchLog, basePath, inputDevices);
-        }
-
-        private void BtnOpenScreenshots_Click(object sender, RoutedEventArgs e)
-        {
-            OpenSubFolder("screenshots");
         }
 
         private void BtnOpenReplays_Click(object sender, RoutedEventArgs e)

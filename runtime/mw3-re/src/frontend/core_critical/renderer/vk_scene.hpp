@@ -35,6 +35,8 @@
 #include "d3d_scene_frag.h"
 #include "soft_scene_frag.h"
 #include "d3d_scene_vert.h"
+#include "screen_2d.hpp"
+#include "screen_2d_vert.h"
 #include "draw_emissions.hpp"
 #include "effect_lighting_settings.hpp"
 
@@ -46,6 +48,7 @@
 #include "frontend_canvas.hpp"
 #include "fxaa_frag.h"
 #include "fxaa_vert.h"
+#include "night_visibility_frag.h"
 #include "lens_flare.hpp"
 #include "lens_flare_frag.h"
 #include "lens_flare_vert.h"
@@ -54,6 +57,7 @@
 #include "geometry/terrain_detail.hpp"
 #include "launcher_display.hpp"
 #include "light_cull_tiled_comp.h"
+#include "wet_prepare_comp.h"
 #include "canopy_film_comp.h"
 #include "canopy_sim_comp.h"
 #include "canopy_render_comp.h"
@@ -63,6 +67,8 @@
 #include "model_scene_vert.h"
 #include "native_geometry_vert.h"
 #include "native_texture_identity.hpp"
+#include "normal_storage.hpp"
+#include "performance_monitor.hpp"
 #include "platform/rgb565.hpp"
 #include "platform/vk_loader.hpp"
 #include "platform/wsi_surface.hpp"
@@ -75,6 +81,7 @@
 #include "shadow_anchor.hpp"
 #include "status_model_fit.hpp"
 #include "sun_lighting.hpp"
+#include "wet_light_tiles.hpp"
 #include "world_rain.hpp"
 #include "sun_model_vert.h"
 #include "sun_shadow_vert.h"
@@ -90,6 +97,7 @@
 #include "world_fast_binding.hpp"
 #include "world_scene_vert.h"
 #include "vk_frame_trace.hpp"
+#include "warm_pipelines.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -169,6 +177,12 @@ struct PipelineKey {
            std::uint64_t(dst) << 16 | std::uint64_t(zenable) << 24 |
            std::uint64_t(zfunc) << 32 | std::uint64_t(zwrite) << 40 |
            std::uint64_t(cull) << 48 | std::uint64_t(points) << 56;
+  }
+  // The reverse of packed(); the bits above `points` are not part of this key.
+  static PipelineKey unpacked(std::uint64_t bits) {
+    const auto byte = [bits](unsigned shift) { return std::uint8_t(bits >> shift); };
+    return {byte(0),  byte(8),  byte(16), byte(24),
+            byte(32), byte(40), byte(48), std::uint8_t(byte(56) & 1)};
   }
 };
 // Shader ABI: these arrays and the model extension below must match the
@@ -333,6 +347,12 @@ struct Draw {
   bool effects_color{};
   // Ours (#107): positively identified static native terrain/scenery.
   bool static_scenery{};
+  // Ours (#598): GPU-expanded screen-2D primitive batch. When screen_2d is true,
+  // first/count index Scene::screen_2d_records (instances), not Scene::vertices.
+  bool screen_2d{};
+  cc::geometry::Screen2DKind screen_2d_kind{cc::geometry::Screen2DKind::rect};
+  std::uint32_t screen_2d_vertex_count{};
+  std::array<float, 4> screen_2d_clip{}, screen_2d_viewport{};
   std::array<float, 12> wet_camera{};
   std::array<float, 4> wet_state{};
 };
@@ -386,6 +406,8 @@ struct Scene {
   bool guest_surface_write{}; // DirectDraw surface operation outside the 3D
                               // command stream.
   std::vector<unsigned char> vertices; // 32-byte TL vertices, triangle list
+  // Ours (#598): compact 64-byte screen-2D records expanded in screen_2d.vert.
+  std::vector<cc::geometry::Screen2DRecord> screen_2d_records;
   std::vector<TextureRef> textures;
   std::vector<Draw> draws;
   std::vector<std::shared_ptr<const ModelGeometry>> model_warmup;
@@ -930,6 +952,7 @@ public:
     if (editor_frame)
       editor_finish_composition(swap_target);
 #endif
+    draw_performance_monitor(swap_target);
     if (dxgi.active())
       dxgi.release_image(presentCmd, f.vkCmdPipelineBarrier);
     else
@@ -1063,6 +1086,53 @@ public:
     if (child) {
       cc_mw3_re::platform::sync_present_child_size(hwnd, child);
     }
+  }
+  // The window was hidden or minimized since the last present (#1262).
+  void performance_monitor_interrupted() { performance_monitor_.interrupted(); }
+
+  // Ours (#1262): copies the performance monitor's panel onto the finished output
+  // image, so it is over menus and missions alike and never in a screenshot,
+  // which reads the resident target. The image must be in TRANSFER_DST layout.
+  // The caller has waited for the previous present, so the buffer is free.
+  void draw_performance_monitor(VkImage output) {
+    if (!bridge_config.performance_monitor)
+      return;
+    const VkFormat format = dxgi.active() ? VK_FORMAT_B8G8R8A8_UNORM : swapFormat;
+    // A raw copy needs the panel's own layout: one byte per channel.
+    if (format != VK_FORMAT_B8G8R8A8_UNORM && format != VK_FORMAT_B8G8R8A8_SRGB &&
+        format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB) {
+      if (!std::exchange(performance_monitor_refused_, true))
+        MW3_LOG(W, "Performance monitor: this display's format %d is not supported\n", int(format));
+      return;
+    }
+    const double now = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool repainted = performance_monitor_.frame(now, swapExtent.width, swapExtent.height);
+    const auto &panel = performance_monitor_.panel();
+    if (panel.pixels.empty())
+      return;
+    if (repainted) {
+      const VkDeviceSize bytes = panel.pixels.size() * sizeof(panel.pixels[0]);
+      ensure(performanceUpload, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+      std::memcpy(performanceUpload.mapped, panel.pixels.data(), std::size_t(bytes));
+    }
+    // The panel must land after the picture that was just copied here.
+    VkImageMemoryBarrier after_picture{};
+    after_picture.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    after_picture.srcAccessMask = after_picture.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    after_picture.oldLayout = after_picture.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    after_picture.srcQueueFamilyIndex = after_picture.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    after_picture.image = output;
+    after_picture.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    f.vkCmdPipelineBarrier(presentCmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                           &after_picture);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageOffset = {int32_t(panel.x), int32_t(panel.y), 0};
+    copy.imageExtent = {panel.width, panel.height, 1};
+    f.vkCmdCopyBufferToImage(presentCmd, performanceUpload.buffer, output,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
   }
   bool present_resident(cc_mw3_re::platform::NativeWindowHandle hwnd,
                         unsigned w, unsigned h, bool manage_window = true
@@ -1249,6 +1319,7 @@ public:
     if (editor_frame)
       editor_finish_composition(swap_target);
 #endif
+    draw_performance_monitor(swap_target);
     if (dxgi.active())
       dxgi.release_image(presentCmd, f.vkCmdPipelineBarrier);
     else if (read_strict_pixels) {
@@ -1743,6 +1814,8 @@ public:
                                    std::uint64_t(remaster_height()) * 4;
   }
   bool fxaa_enabled() const { return quality_settings.fxaa; }
+  bool night_visibility_enabled() const { return bridge_config.night_visibility_gain != 1.f; }
+  bool world_filter_enabled() const { return fxaa_enabled() || night_visibility_enabled(); }
   unsigned anisotropy() const { return quality_settings.anisotropy; }
   mw34::display::Samples sample_grid() const {
     return {quality_settings.samples_x, quality_settings.samples_y};
@@ -1750,6 +1823,8 @@ public:
   enum class WorldPromotionReason { world_phase, other };
   void begin_gameplay_world(bool temporal_active = false) {
     world_start_target_allocs_ = target_allocation_count_;
+    gameplay_world_open_ = true;
+    gameplay_world_drawn_ = false;
     zoom_captured_this_frame_ = false;
     if (bridge_config.temporal_inputs) {
       // Photo rendering has a world boundary but no drawn-camera frame.
@@ -1790,12 +1865,15 @@ public:
       finish_world(WorldPromotionReason::world_phase);
       reduced_world_phase_ = ReducedWorldPhase::after;
     }
-    if (gameplay_phase_ != GameplayPhase::world)
-      return;
-    gameplay_phase_ = GameplayPhase::hud;
-    finish_world();
+    gameplay_world_open_ = false;
+    if (gameplay_phase_ == GameplayPhase::world) {
+      gameplay_phase_ = GameplayPhase::hud;
+      finish_world();
+    }
+    apply_night_visibility();
   }
   void reset_gameplay_world() noexcept {
+    gameplay_world_open_ = gameplay_world_drawn_ = false;
     temporal_world_open_ = false;
     // A discarded 100% frame leaves its partly drawn output in place. Use the
     // ordinary promotion to do the same at reduced scale, with no separate
@@ -1822,6 +1900,8 @@ public:
     reset_zoom_flare_depth();
   }
   bool reduced_world_active_for_test() const noexcept { return reduced_world_active; }
+  // The buffer the last scene's GPU-expanded 2D shapes were written to.
+  VkBuffer screen_2d_buffer_for_test() const noexcept { return screen2dBuffer.buffer; }
   bool zoom_backdrop_resident_for_test() const noexcept {
     const auto &zoom = range_backdrops()[1];
     return zoom.view.present && zoom.resident;
@@ -1843,7 +1923,14 @@ public:
     if (gameplay_phase_ == GameplayPhase::world ||
         !fxaa_enabled() || !quality_world_dirty || !colorImage.image)
       return;
-    settle();
+    submit_world_filter([this] { record_fxaa(); });
+  }
+  // Records and submits one full-screen world pass in a submission of its own.
+  template <typename Record> void submit_world_filter(Record &&record) {
+    if (can_overlap_scenes())
+      advance_scene_slot();
+    else
+      settle();
     trace::VkFrameTrace::ScopedRecord quality_trace(
         vk_trace_, trace::Stream::Scene, trace::SubmissionKind::SeparateQuality);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset quality pool");
@@ -1852,7 +1939,8 @@ public:
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin quality");
     quality_trace.on_cmd_began(cmd);
-    record_fxaa();
+    record_wait_for_earlier_scenes();
+    record();
     quality_trace.on_before_cmd_end(cmd);
     const VkResult end_r = f.vkEndCommandBuffer(cmd);
     quality_trace.on_cmd_ended(end_r);
@@ -1869,6 +1957,7 @@ public:
     scene_pending = true;
   }
   std::uint64_t fxaa_passes{}, af_samplers{}, mip_levels_uploaded{}, menu_ripple_passes{};
+  std::uint64_t night_visibility_passes{};
   std::uint64_t soft_depth_copy_count{}; // depth copies for soft sprite edges (#892)
   std::uint64_t scene_color_copy_count{}; // colour copies for the world rain's glass (#997)
   // Ours (#1003, prototype): terrain that casts sun shadows. The game draws
@@ -2181,6 +2270,7 @@ public:
     settle();
     hud_id_ = 0;
     hud_count_ = 0;
+    reserved_hud_upload_ = 0;
   }
 
   bool reserve_hud(std::uint64_t id, const std::vector<TextureRef> &references) noexcept {
@@ -2203,6 +2293,9 @@ public:
         return false;
       }
     }
+    const VkDeviceSize hud_bytes = texUpload.size - remaining;
+    if (!reserve_hud_upload_in_spare_slots(hud_bytes))
+      return false;
     hud_id_ = id;
     hud_count_ = 0;
     for (const auto &r : references) {
@@ -2377,6 +2470,8 @@ public:
     profile_queries_pending = false;
   }
   void settle() {
+    ++full_waits_;
+    wait_spare_slots();
     if (!scene_pending)
       return;
     sdlfe::CpuInterval interval(profile_cpu ? &profile_wait_ticks : nullptr);
@@ -2659,7 +2754,11 @@ public:
   void render(Scene &s, bool upload_in = true, bool readback_out = true) {
     if (preload_active_ || preload_batch_recording_)
       throw std::runtime_error("Vulkan scene renderer: rendering during preload");
-    settle();
+    overlap_scene_ = can_overlap_scene(s, upload_in, readback_out);
+    if (overlap_scene_)
+      advance_scene_slot();
+    else
+      settle();
     retire_height_images();
     ++render_frame_;
     // Reset first so a frame that returns before the palette upload reports none.
@@ -2675,6 +2774,7 @@ public:
         ++it;
         continue;
       }
+      wait_spare_slots_before_destroy();
       for (Buffer *allocation : {&buffer.local, &buffer.staging,
                                  &buffer.indices, &buffer.index_staging}) {
         if (allocation->buffer)
@@ -2760,7 +2860,10 @@ private:
     }
   }
   void render_scene(Scene &s, bool upload_in, bool readback_out) {
-    settle();
+    if (!overlap_scene_)
+      settle();
+    else if (scene_pending) // render() took a set, and the sky backdrop has used it.
+      advance_scene_slot();
     if (!device)
       init();
     if (needs_target_update(s.width, s.height, s.frontend_canvas))
@@ -2815,6 +2918,15 @@ private:
 
     if (!s.vertices.empty())
       std::memcpy(vertexBuffer.mapped, s.vertices.data(), s.vertices.size());
+    const VkDeviceSize screen2dBytes = std::max<VkDeviceSize>(
+        VkDeviceSize(s.screen_2d_records.size()) *
+            sizeof(cc::geometry::Screen2DRecord),
+        sizeof(cc::geometry::Screen2DRecord));
+    ensure(screen2dBuffer, screen2dBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    if (!s.screen_2d_records.empty())
+      std::memcpy(screen2dBuffer.mapped, s.screen_2d_records.data(),
+                  s.screen_2d_records.size() *
+                      sizeof(cc::geometry::Screen2DRecord));
     const auto vertex_count = s.vertices.size() / 32;
     ensure(fogBuffer, std::max<VkDeviceSize>(vertex_count * 16, 16),
            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
@@ -3242,6 +3354,12 @@ private:
                                   s.detail_time);
           u.detail_motion[3] =
               draw.key.blend ? -1.f : environment.night_world_gain;
+          // Tells the shader to work out the normal's blue, which this image lacks (#1008).
+          const Tex *normal_map =
+              bound_normal_map(draw, bound, stand_in_slots, environment, s.detail_settings);
+          u.detail_motion[1] =
+              normal_map && normal_map->pack == mw34::texture_staging::Pack16::r8g8_normal ? 1.f
+                                                                                          : 0.f;
           s.emissions.apply(draw.emission_index, u);
           if (tiledDrawViews[at] == allEffectLights) {
             u.tiled_lights = {0, 0, 0, 2};
@@ -3339,25 +3457,15 @@ private:
     if (lighting_settings.enabled) {
       for (size_t i = 0; i < s.draws.size(); ++i) {
         const auto &d = s.draws[i];
-        const auto &normal_settings = environment;
-        const float normal_strength = uses_mech_normals(d)
-                                          ? normal_settings.normal_strength
-                                          : normal_settings.ground_normal_strength;
-        const bool normal_active =
-            (normal_strength > 0 ||
-             mw34::detail::enabled(d.detail_role, s.detail_settings));
-        if (normal_active && d.normal_texture >= 0 &&
+        if (normal_map_active(d, environment, s.detail_settings) && d.normal_texture >= 0 &&
             size_t(d.normal_texture) >= bound.size())
           throw std::runtime_error(
               "Scene normal texture slot out of range: draw=" +
               std::to_string(i) + " slot=" + std::to_string(d.normal_texture) +
               " textures=" + std::to_string(bound.size()));
-        // A normal map waiting for its pixels shades flat rather than white (#496).
-        const bool normal_bound = normal_active && d.normal_texture >= 0 &&
-                                  !stand_in_slots[size_t(d.normal_texture)];
-        Tex *t = normal_bound
-                     ? bound[size_t(d.normal_texture)]
-                     : &flatNormal;
+        Tex *normal_map =
+            bound_normal_map(d, bound, stand_in_slots, environment, s.detail_settings);
+        Tex *t = normal_map ? normal_map : &flatNormal;
         const unsigned normal_sampler =
             d.detail_role > 0 && d.detail_role < 3 ? 0x10113U : d.sampler;
         // A normal texture's cache hash is its immutable upload version. Height
@@ -3487,6 +3595,7 @@ private:
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(f.vkBeginCommandBuffer(cmd, &bi), "begin");
     scene_trace.on_cmd_began(cmd);
+    record_wait_for_earlier_scenes();
     record_height_uploads(pending_heights);
     record_tiled(tiledFrameViews);
     record_canopy(s, canopy_prep);
@@ -3547,18 +3656,21 @@ private:
       }
     }
     if (recording_backdrop) {
+      // An earlier scene may still be reading these images. Starting from the stages that
+      // write them, not from the top of the pipe, keeps their new contents behind the wait
+      // that record_wait_for_earlier_scenes() recorded.
       barrier(recording_backdrop->color.image, VK_IMAGE_LAYOUT_UNDEFINED,
               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               0,
               VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
               VK_IMAGE_ASPECT_COLOR_BIT);
       barrier(range_backdrop_sets[range_backdrop_set].depth.image, VK_IMAGE_LAYOUT_UNDEFINED,
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
               0,
               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_IMAGE_ASPECT_DEPTH_BIT);
     } else if (!upload_in) {
@@ -3758,7 +3870,8 @@ private:
                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_IMAGE_ASPECT_DEPTH_BIT);
     };
-    const auto copy_color_into = [&](Image &target, VkImageLayout &layout) {
+    // wet_near: the near plane when the copy is for the wet pass, else 0.
+    const auto copy_color_into = [&](Image &target, VkImageLayout &layout, float wet_near) {
       f.vkCmdEndRenderPass(cmd);
       barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -3784,12 +3897,14 @@ private:
               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      if (wet_near > 0.0f)
+        record_wet_prepare(wet_near, nullptr);
       sync_depth_across_split();
       f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
       f.vkCmdSetViewport(cmd, 0, 1, &vp);
     };
-    const auto copy_scene_color = [&] {
-      copy_color_into(sceneColorImage, sceneColorLayout);
+    const auto copy_scene_color = [&](float wet_near = 0.0f) {
+      copy_color_into(sceneColorImage, sceneColorLayout, wet_near);
       scene_color_copied = true;
       ++scene_color_copy_count;
     };
@@ -3828,8 +3943,10 @@ private:
           (pass_view.projection.near_z > 0.0f && std::isfinite(pass_view.projection.near_z))
               ? pass_view.projection.near_z
               : 0.0f;
+      WetLightTiles light_tiles{int(rw), int(rh)};
       for (const auto &item : effects_reflection_draws) {
         const auto &src_draw = s.draws[item.draw_index];
+        mark_wet_light(light_tiles, s, src_draw.first, item.vertex_count, item.push.base);
         // Only re-set the viewport under jitter, so the default command stream
         // stays exactly as it is on develop.
         if (bridge_config.temporal_jitter) {
@@ -3885,6 +4002,7 @@ private:
               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       effectsColorLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      record_wet_prepare(fallback_near, &light_tiles);
 
       // Restore the exact original scene from sceneColorImage back into colorImage.
       barrier(sceneColorImage.image, sceneColorLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -3923,7 +4041,8 @@ private:
     auto same_tl = [&](unsigned a, unsigned b) {
       const auto &left = s.draws[a];
       const auto &right = s.draws[b];
-      if (left.model || right.model || left.key.points || right.key.points ||
+      if (left.model || right.model || left.screen_2d || right.screen_2d ||
+          left.key.points || right.key.points ||
           !left.count || !right.count || left.count % 3 || right.count % 3 ||
           left.key.packed() != right.key.packed() ||
           left.native_sky != right.native_sky || left.sky != right.sky ||
@@ -3981,7 +4100,7 @@ private:
       if (model_skipped_this_frame(d))
         continue;
       unsigned vertexCount = d.count, logicalDraws = 1;
-      if (combine && !d.model && !d.key.points && d.count % 3 == 0) {
+      if (combine && !d.model && !d.screen_2d && !d.key.points && d.count % 3 == 0) {
         while (orderAt + 1 < s.order.size()) {
           const auto &next = s.order[orderAt + 1];
           if (next.clear)
@@ -4035,7 +4154,7 @@ private:
       // copy (no soft edges possible) its shader shows only a faint film.
       // The wet pass sampled the scene before the rain. Refresh it for the glass.
       if (d.scene_color && soft_edge && sceneColorImage.image && (!scene_color_copied || !d.wet_pass)) {
-        copy_scene_color();
+        copy_scene_color(d.wet_pass ? view.projection.near_z : 0.0f);
         current_vp_jitter = {0.f, 0.f};
       }
       if (d.effects_color) {
@@ -4064,7 +4183,8 @@ private:
           (model || lit) ? modelLayout : pipelineLayout;
       const auto draw_pipeline = pipeline(d.key, model, d.model && d.model->world, lit,
                                          d.model && d.model->gpu_vertices,
-                                         (d.push.mode[3] & 0x80000000U) != 0);
+                                         (d.push.mode[3] & 0x80000000U) != 0,
+                                         d.screen_2d);
       f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw_pipeline);
       f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
                                 1, &drawSets[o.index], 0, nullptr);
@@ -4138,6 +4258,26 @@ private:
         ++model_draws;
         if (i.world)
           ++world_gpu_draws;
+      } else if (d.screen_2d) {
+        if (d.first > s.screen_2d_records.size() ||
+            d.count > s.screen_2d_records.size() - d.first)
+          throw std::runtime_error("GPU screen-2D draw range mismatch");
+        if (boundVertices != screen2dBuffer.buffer) {
+          f.vkCmdBindVertexBuffers(cmd, 0, 1, &screen2dBuffer.buffer, &zero);
+          boundVertices = screen2dBuffer.buffer;
+        }
+        TlPush tl{d.push, {}, {}, {}, {}};
+        tl.soft_edge = d.screen_2d_clip;
+        tl.wet_camera1 = d.screen_2d_viewport;
+        tl.base.mode[0] |= visibility_flags[o.index];
+        tl.base.target[3] = 0;
+        f.vkCmdPushConstants(cmd, layout,
+                             VK_SHADER_STAGE_VERTEX_BIT |
+                                 VK_SHADER_STAGE_FRAGMENT_BIT,
+                             0, sizeof(tl), &tl);
+        f.vkCmdDraw(cmd, d.screen_2d_vertex_count, d.count, 0, d.first);
+        if (!recording_backdrop)
+          ++screen_2d_draws;
       } else { // A model draw binds its own VBO; ordinary TL draws must restore
                // theirs.
         // Every ordinary TL pipeline reads the raw fog at binding 2. Binding 0 is covered below:
@@ -4191,7 +4331,7 @@ private:
           tl.base.target[3] = 0;
           // Where the sky dome begins (an untextured rain draw has no fog,
           // so its fog colour slot is free).
-          tl.base.fog[0] = float(std::max(bridge_config.draw_distance, 400u)) * 1.1f;
+          tl.base.fog[0] = wet_sky_start();
           tl.base.mode[0] &= ~((1U << 14) | (1U << 15));
           tl.wet_camera1 = {c[3], c[4], c[5], c[10]};
           tl.wet_camera2 = {c[6], c[7], c[8], c[11]};
@@ -4214,7 +4354,9 @@ private:
           flare_sky_draws.push_back({tl, draw_pipeline, o.index, vertexCount, lit});
         }
       }
-      if (d.model && !d.model->geometry->indices.empty())
+      if (d.screen_2d) {
+        // Screen-2D instanced draw already emitted above.
+      } else if (d.model && !d.model->geometry->indices.empty())
         f.vkCmdDrawIndexed(cmd, vertexCount, 1, d.first, 0, 0);
       else
         f.vkCmdDraw(cmd, vertexCount, 1,
@@ -4264,6 +4406,8 @@ private:
     const bool writes_color =
         std::any_of(s.draws.begin(), s.draws.end(),
                     [](const Draw &draw) { return !draw.depth_only; });
+    if (!recording_backdrop && writes_color && gameplay_world_open_)
+      gameplay_world_drawn_ = true;
     // Tint and weather can be tagged as HUD by legacy draw state. The native
     // gameplay boundary includes them and excludes even depth-tested HUD panels.
     if (!recording_backdrop && writes_color &&
@@ -4637,11 +4781,11 @@ private:
     X(vkCreateImage) X(vkDestroyImage) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler) X(vkCreateDescriptorSetLayout) \
     X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) \
     X(vkUpdateDescriptorSets) X(vkCreateRenderPass) X(vkDestroyRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer) X(vkCreateShaderModule) \
-    X(vkDestroyShaderModule) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkDestroyPipeline) X(vkCreateCommandPool) \
+    X(vkDestroyShaderModule) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdUpdateBuffer) X(vkDestroyPipeline) X(vkCreateCommandPool) \
     X(vkDestroyCommandPool) X(vkResetCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdPipelineBarrier) \
     X(vkCmdCopyBuffer) X(vkCmdCopyImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
     X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdClearAttachments) X(vkCmdBindVertexBuffers) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCreateFence) \
-    X(vkDestroyFence) X(vkResetFences) X(vkQueueSubmit) X(vkWaitForFences) \
+    X(vkDestroyFence) X(vkResetFences) X(vkQueueSubmit) X(vkWaitForFences) X(vkGetFenceStatus) \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp)
 #define MW34_VK_DECL(n) PFN_##n n{};
         MW34_VK_FNS(MW34_VK_DECL) MW34_VK_DEV_FNS(MW34_VK_DECL) MW34_VK_WSI_FNS(MW34_VK_DECL) MW34_VK_SWAP_FNS(MW34_VK_DECL)
@@ -4682,7 +4826,8 @@ private:
     std::uint64_t last_used_frame{};
     // Set when the image is made; the texture memory line sums by it (#518).
     TextureSource source{};
-    // How the image stores texels: RGBA8, or one of the 16-bit formats (#518).
+    // How the image stores texels: RGBA8, one of the 16-bit formats (#518), or
+    // a normal map's red and green (#1008).
     mw34::texture_staging::Pack16 pack{};
   };
   // One texture a frame uploads: the format it was staged in and where its
@@ -5280,6 +5425,28 @@ private:
   }
 
 public:
+  static bool screen_2d_rounding_supported(const VkPhysicalDeviceFloatControlsProperties &p) {
+    // The module requests RTE only for FP32. Conservatively require independent
+    // FP32 control; never impose unqueried modes on other widths under NONE.
+    return p.shaderRoundingModeRTEFloat32 &&
+           (p.roundingModeIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY ||
+            p.roundingModeIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL);
+  }
+  void set_screen_2d_rounding_unsupported_for_test(bool independence) {
+    if (independence)
+      screen_2d_float_controls_.roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+    else
+      screen_2d_float_controls_.shaderRoundingModeRTEFloat32 = VK_FALSE;
+  }
+  const char *screen_2d_unavailable_reason() const noexcept {
+    if (!screen_2d_rounding_supported(screen_2d_float_controls_))
+      return "float32-rte-unsupported";
+    return screen2dVert ? nullptr : "pipeline-unavailable";
+  }
+  bool screen_2d_available() const noexcept {
+    return screen_2d_unavailable_reason() == nullptr;
+  }
+  std::uint64_t screen_2d_draws{};
   std::uint64_t sun_world_draws{}, sun_model_draws{}, sun_tl_draws{},
       sun_shadow_scenes{}, sun_shadow_casters{}, sun_shadow_reused{},
       sky_draws{}, sky_tinted{}, sky_untinted{}, haze_draws{}, horizon_draws{},
@@ -5326,7 +5493,10 @@ private:
   // pixels draw white. The flag keeps the common case to one atomic load.
   std::mutex freed_texture_mutex_;
   std::vector<std::uint64_t> freed_texture_keys_;
-  std::atomic<bool> freed_textures_waiting_{false};
+  // On its own cache line: the game thread reads it for every texture it binds, and must
+  // not wait each time the render worker writes a neighbouring member.
+  alignas(64) std::atomic<bool> freed_textures_waiting_{false};
+  alignas(64) char after_freed_textures_waiting_{};
   // Play-time video memory figures (#496), logged once and then at most once a minute.
   std::chrono::steady_clock::time_point video_memory_full_logged_at_{};
   std::size_t video_memory_full_log_count_{};
@@ -5353,22 +5523,27 @@ private:
   VkDescriptorPool softDepthPool{};
   VkDescriptorSet softDepthSet{};
   void create_soft_edge_set() {
-    const VkDescriptorSetLayoutBinding bindings[3] = {
-        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    // The wet ground's compute step (wet_ground_stage.inc) uses the same set.
+    constexpr VkShaderStageFlags stages =
+        VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+    const VkDescriptorSetLayoutBinding bindings[4] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stages, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stages, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stages, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr}};
     VkDescriptorSetLayoutCreateInfo li{};
     li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    li.bindingCount = 3;
+    li.bindingCount = 4;
     li.pBindings = bindings;
     check(f.vkCreateDescriptorSetLayout(device, &li, nullptr, &softDepthSetLayout),
           "soft edge descriptor layout");
-    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3};
+    const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3},
+                                           {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
     VkDescriptorPoolCreateInfo pi{};
     pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pi.maxSets = 1;
-    pi.poolSizeCount = 1;
-    pi.pPoolSizes = &size;
+    pi.poolSizeCount = 2;
+    pi.pPoolSizes = sizes;
     check(f.vkCreateDescriptorPool(device, &pi, nullptr, &softDepthPool),
           "soft edge descriptor pool");
     VkDescriptorSetAllocateInfo ai{};
@@ -5377,6 +5552,18 @@ private:
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &softDepthSetLayout;
     check(f.vkAllocateDescriptorSets(device, &ai, &softDepthSet), "soft edge descriptor set");
+    ensure_device_buffer(wet_frame_, kWetFrameBytes,
+                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const VkDescriptorBufferInfo wet_frame{wet_frame_.buffer, 0, kWetFrameBytes};
+    VkWriteDescriptorSet write{};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = softDepthSet;
+    write.dstBinding = 3;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &wet_frame;
+    f.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+    create_wet_prepare();
     update_soft_edge_set();
   }
   void update_soft_edge_set() noexcept {
@@ -5424,9 +5611,11 @@ private:
   VkDescriptorPool qualityPool{};
   VkDescriptorSet qualitySet{};
   VkPipelineLayout qualityLayout{};
-  VkPipeline qualityPipeline{};
-  VkShaderModule qualityVert{}, qualityFrag{};
+  VkPipeline qualityPipeline{}, nightVisibilityPipeline{};
+  VkShaderModule qualityVert{}, qualityFrag{}, nightVisibilityFrag{};
   bool quality_world_dirty{};
+  // Between begin_gameplay_world and end_gameplay_world, in every lighting mode.
+  bool gameplay_world_open_{}, gameplay_world_drawn_{};
   enum class GameplayPhase { implicit, world, hud };
   GameplayPhase gameplay_phase_{GameplayPhase::implicit};
   // Keep reduced targets separate: gameplay_phase_ is gated on the lens flare
@@ -5452,7 +5641,9 @@ private:
   VkDescriptorSetLayout setLayout{};
   VkDescriptorPool descriptorPool{};
   VkPipelineLayout pipelineLayout{}, modelLayout{};
-  VkShaderModule vert{}, frag{}, softFrag{}, modelVert{}, worldVert{};
+  VkShaderModule vert{}, frag{}, softFrag{}, modelVert{}, worldVert{}, screen2dVert{};
+  VkPhysicalDeviceFloatControlsProperties screen_2d_float_controls_{};
+  Buffer screen2dBuffer{};
   VkCommandPool commandPool{};
   VkCommandBuffer cmd{};
   VkFence fence{};
@@ -5475,6 +5666,10 @@ private:
   Image srcImage;
   unsigned srcWidth{}, srcHeight{};
   Buffer presentUpload;
+  // Ours (#1262): the player's performance monitor and its uploaded panel.
+  mw34::performance::Monitor performance_monitor_;
+  Buffer performanceUpload;
+  bool performance_monitor_refused_{};
 #if defined(_WIN32)
 #include "editor_overlay.inc"
 #endif
@@ -6565,6 +6760,12 @@ private:
     check(result, what);
   }
   void destroy_buffer(Buffer &buffer) noexcept {
+    if (buffer.buffer)
+      wait_spare_slots_before_destroy();
+    release_finished_buffer(buffer);
+  }
+  // For a buffer that no submitted scene uses any more.
+  void release_finished_buffer(Buffer &buffer) noexcept {
     if (buffer.memory && buffer.mapped)
       f.vkUnmapMemory(device, buffer.memory);
     if (buffer.buffer)
@@ -6620,7 +6821,30 @@ public:
     // phase's bound. Its fence is complete before releasing that allocation.
     if (texUpload.size > preload_batch_cap_)
       destroy_buffer(texUpload);
+    trim_spare_uploads();
     preload_active_ = true;
+  }
+  // Builds the scene pipeline at `index` of kWarmScenePipelines, and returns false past
+  // the end of the list. The first use of a pipeline makes the graphics driver compile
+  // its shaders, which can take 100 ms; done here, that wait is part of mission loading
+  // and not of the first shot fired. Call between begin_preload() and end_preload().
+  bool warm_scene_pipeline(std::size_t index) {
+    if (index >= kWarmScenePipelines.size())
+      return false;
+    if (!preload_active_)
+      throw std::runtime_error("Vulkan scene renderer: pipelines warmed outside preload");
+    const std::uint64_t key = kWarmScenePipelines[index];
+    const auto flag = [key](unsigned bit) { return (key >> bit & 1) != 0; };
+    const bool lit = flag(59);
+    if (lit && !lighting_settings.enabled)
+      return true;
+    warming_scene_pipelines_ = true;
+    struct Finished {
+      bool &warming;
+      ~Finished() { warming = false; }
+    } finished{warming_scene_pipelines_};
+    pipeline(PipelineKey::unpacked(key), flag(57), flag(58), lit, flag(61), flag(62), flag(60));
+    return true;
   }
   void flush_preload() {
     cc_mw3_re::frame_trace::ScopedEvent aux_scope(
@@ -7036,6 +7260,9 @@ public:
   // Keys of textures freed since the last call, for the frontend to drop their
   // upload receipts (#496). Safe to call from the game thread while render()
   // runs on the render worker.
+  bool freed_textures_waiting() const {
+    return freed_textures_waiting_.load(std::memory_order_acquire);
+  }
   std::vector<std::uint64_t> take_freed_texture_keys() {
     if (!freed_textures_waiting_.load(std::memory_order_acquire))
       return {};
@@ -7097,24 +7324,32 @@ private:
       ici.ppEnabledLayerNames = &layer;
     }
     std::vector<const char *> instanceExtensions;
+    auto enumerate = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+        get(nullptr, "vkEnumerateInstanceExtensionProperties"));
+    unsigned available_count = 0;
+    std::vector<VkExtensionProperties> available;
+    if (enumerate && enumerate(nullptr, &available_count, nullptr) == VK_SUCCESS) {
+      available.resize(available_count);
+      enumerate(nullptr, &available_count, available.data());
+    }
+    auto has = [&](const char *e) {
+      for (const auto &p : available)
+        if (!std::strcmp(p.extensionName, e))
+          return true;
+      return false;
+    };
+    // VK_EXT_full_screen_exclusive may only be enabled on a device whose instance has this one.
+    bool surface_capabilities2_enabled = false;
     if (surface_source.create) {
       instanceExtensions = surface_source.extensions;
+      const char *capabilities2 = VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME;
+      const bool already_listed =
+          std::any_of(instanceExtensions.begin(), instanceExtensions.end(),
+                      [&](const char *name) { return !std::strcmp(name, capabilities2); });
+      if (!already_listed && has(capabilities2))
+        instanceExtensions.push_back(capabilities2);
+      surface_capabilities2_enabled = already_listed || has(capabilities2);
     } else {
-      auto enumerate =
-          reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
-              get(nullptr, "vkEnumerateInstanceExtensionProperties"));
-      unsigned n = 0;
-      std::vector<VkExtensionProperties> props;
-      if (enumerate && enumerate(nullptr, &n, nullptr) == VK_SUCCESS) {
-        props.resize(n);
-        enumerate(nullptr, &n, props.data());
-      }
-      auto has = [&](const char *e) {
-        for (const auto &p : props)
-          if (!std::strcmp(p.extensionName, e))
-            return true;
-        return false;
-      };
       const char *plat_surface_ext =
           cc_mw3_re::platform::get_platform_surface_extension_name();
       if (plat_surface_ext && has(VK_KHR_SURFACE_EXTENSION_NAME) &&
@@ -7184,7 +7419,8 @@ private:
       for (unsigned i = 0; i < n; ++i)
         if (q[i].queueCount && (q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
             (!(effects_settings.enabled || bridge_config.lens_flare ||
-               bridge_config.canopy_drops || bridge_config.temporal_inputs) ||
+               bridge_config.canopy_drops || bridge_config.temporal_inputs ||
+               bridge_config.world_rain) ||
              (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
           if (forPresent && !bridge_requested) {
             VkBool32 ok = VK_FALSE;
@@ -7306,7 +7542,7 @@ private:
       dci.pEnabledFeatures = &enabled;
     }
     probe_pack16_formats();
-    if (fxaa_enabled()) {
+    if (world_filter_enabled()) {
       VkFormatProperties src{}, dst{};
       f.vkGetPhysicalDeviceFormatProperties(
           gpu, rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R5G6B5_UNORM_PACK16,
@@ -7320,7 +7556,7 @@ private:
               (VK_FORMAT_FEATURE_BLIT_DST_BIT |
                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
         throw std::runtime_error(
-            "GPU cannot provide the FXAA color-copy/sampling contract");
+            "GPU cannot provide the world filter color-copy/sampling contract");
     }
     const char *swapExt = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     const char *trace_calibrated_ext = nullptr;
@@ -7340,6 +7576,22 @@ private:
           deviceExtensions.push_back(trace_calibrated_ext);
       }
       for (const auto &p : props) {
+        // The instance is Vulkan 1.1: enable the extension explicitly even on
+        // devices exposing its promoted Vulkan 1.2 properties. No feature bit
+        // exists to enable: the property gates module creation and admission.
+        if (!std::strcmp(p.extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME)) {
+          const auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+              get(instance, "vkGetPhysicalDeviceProperties2"));
+          if (properties2) {
+            screen_2d_float_controls_.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+            VkPhysicalDeviceProperties2 properties{};
+            properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            properties.pNext = &screen_2d_float_controls_;
+            properties2(gpu, &properties);
+            if (screen_2d_rounding_supported(screen_2d_float_controls_))
+              deviceExtensions.push_back(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+          }
+        }
         if (memory_properties2_ && !std::strcmp(p.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
           memory_budget_supported_ = true;
           deviceExtensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -7364,6 +7616,9 @@ private:
         if (exclusiveRequested() &&
             exclusive_fullscreen_.is_extension(p.extensionName))
           exclusive_fullscreen_.set_device_exclusive(true);
+        if (!exclusiveRequested() && surface_capabilities2_enabled &&
+            exclusive_fullscreen_.is_extension(p.extensionName))
+          exclusive_fullscreen_.allow_driver_opt_out();
       }
       if (bridge_requested) {
         for (const auto *required :
@@ -7384,7 +7639,8 @@ private:
     }
     if (presentable) {
       deviceExtensions.push_back(swapExt);
-      if (exclusive_fullscreen_.is_device_exclusive())
+      if (exclusive_fullscreen_.is_device_exclusive() ||
+          exclusive_fullscreen_.can_opt_out_of_driver_exclusive())
         deviceExtensions.push_back(exclusive_fullscreen_.extension_name());
     }
     dci.enabledExtensionCount = unsigned(deviceExtensions.size());
@@ -7708,6 +7964,8 @@ private:
       return m;
     };
     vert = module(d3d_scene_vert_spv, sizeof(d3d_scene_vert_spv));
+    if (screen_2d_rounding_supported(screen_2d_float_controls_))
+      screen2dVert = module(screen_2d_vert_spv, sizeof(screen_2d_vert_spv));
     frag = module(d3d_scene_frag_spv, sizeof(d3d_scene_frag_spv));
     softFrag = module(soft_scene_frag_spv, sizeof(soft_scene_frag_spv));
     if (gpu_models()) {
@@ -7774,7 +8032,7 @@ private:
           sun.haze_manual ? sun.haze_color[1] : sun.haze_scale[1],
           sun.haze_manual ? sun.haze_color[2] : sun.haze_scale[2]);
     }
-    if (fxaa_enabled())
+    if (world_filter_enabled())
       init_quality();
     if (bridge_config.canopy_drops)
       init_canopy();
@@ -8286,6 +8544,8 @@ private:
     t.hash = 0;
   }
   void destroy(Tex &t) {
+    if (t.image)
+      wait_spare_slots_before_destroy();
     if (t.view)
       f.vkDestroyImageView(device, t.view, nullptr);
     if (t.image)
@@ -8465,14 +8725,19 @@ private:
     }
     return s;
   }
+  // Set while the mission loads: pipelines made then do not interrupt play.
+  bool warming_scene_pipelines_{};
   VkPipeline pipeline(const PipelineKey &k, bool model = false,
                       bool world = false, bool lit = false,
                       bool native_geometry = false,
-                      bool clockwise_front = false) {
-    // points uses bit56 (0/1); bit57 distinguishes this private model pipeline.
+                      bool clockwise_front = false,
+                      bool screen_2d = false) {
+    // points uses bit56 (0/1); bit57 distinguishes this private model pipeline;
+    // bit60 selects the instanced screen-2D vertex expansion pipeline.
     const std::uint64_t key =
         k.packed() | (model ? (1ULL << 57) : 0ULL) |
         (world ? (1ULL << 58) : 0ULL) | (lit ? (1ULL << 59) : 0ULL) |
+        (screen_2d ? (1ULL << 60) : 0ULL) |
         (native_geometry ? (1ULL << 61) : 0ULL) |
         (clockwise_front ? (1ULL << 62) : 0ULL);
     auto it = pipelines.find(key);
@@ -8485,17 +8750,39 @@ private:
       st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
       st[i].stage =
           i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
-      st[i].module =
-          lit ? (i ? sunFrag
-                   : (world ? sunWorldVert
-                            : (model ? sunModelVert : sunTlVert)))
-              : (i ? (model ? frag : softFrag)
-                   : (world ? worldVert : (model ? modelVert : vert)));
+      if (screen_2d) {
+        st[i].module = i ? softFrag : screen2dVert;
+      } else if (lit) {
+        if (i)
+          st[i].module = sunFrag;
+        else if (world)
+          st[i].module = sunWorldVert;
+        else if (model)
+          st[i].module = sunModelVert;
+        else
+          st[i].module = sunTlVert;
+      } else {
+        if (i)
+          st[i].module = model ? frag : softFrag;
+        else if (world)
+          st[i].module = worldVert;
+        else if (model)
+          st[i].module = modelVert;
+        else
+          st[i].module = vert;
+      }
       if (!i && native_geometry)
         st[i].module = nativeGeometryVert;
       st[i].pName = "main";
     }
     VkVertexInputBindingDescription vb{0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputBindingDescription screen2d_binding{
+        0, sizeof(cc::geometry::Screen2DRecord), VK_VERTEX_INPUT_RATE_INSTANCE};
+    const std::array<VkVertexInputAttributeDescription, 4> screen2d_attributes{
+        {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+         {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16},
+         {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 32},
+         {3, 0, VK_FORMAT_R32G32B32A32_UINT, 48}}};
     const std::array<VkVertexInputAttributeDescription, 4> va{
         {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
          {1, 0, VK_FORMAT_R32_UINT, 16},
@@ -8530,22 +8817,32 @@ private:
     const bool lit_tl = lit && !model;
     // The count must follow the SAME order as the pointer below, and come from the chosen array:
     // a world draw can also be lit_tl, and its two-element array must not be read as three.
-    vi.vertexBindingDescriptionCount = world    ? uint32_t(wb.size())
-                                       : lit_tl ? uint32_t(tb.size())
-                                       : model  ? 1u
-                                                : uint32_t(fog_bindings.size());
-    vi.pVertexBindingDescriptions = world    ? wb.data()
-                                    : lit_tl ? tb.data()
-                                    : model  ? &vb
-                                             : fog_bindings.data();
-    vi.vertexAttributeDescriptionCount = world    ? (lit ? 5u : 4u)
-                                         : model  ? 3u
-                                         : lit_tl ? uint32_t(ta.size())
-                                                  : uint32_t(fog_attributes.size());
-    vi.pVertexAttributeDescriptions = world    ? wa.data()
-                                      : model  ? ma.data()
-                                      : lit_tl ? ta.data()
-                                               : fog_attributes.data();
+    if (screen_2d) {
+      vi.vertexBindingDescriptionCount = 1u;
+      vi.pVertexBindingDescriptions = &screen2d_binding;
+      vi.vertexAttributeDescriptionCount = uint32_t(screen2d_attributes.size());
+      vi.pVertexAttributeDescriptions = screen2d_attributes.data();
+    } else if (world) {
+      vi.vertexBindingDescriptionCount = uint32_t(wb.size());
+      vi.pVertexBindingDescriptions = wb.data();
+      vi.vertexAttributeDescriptionCount = lit ? 5u : 4u;
+      vi.pVertexAttributeDescriptions = wa.data();
+    } else if (model) {
+      vi.vertexBindingDescriptionCount = 1u;
+      vi.pVertexBindingDescriptions = &vb;
+      vi.vertexAttributeDescriptionCount = 3u;
+      vi.pVertexAttributeDescriptions = ma.data();
+    } else if (lit_tl) {
+      vi.vertexBindingDescriptionCount = uint32_t(tb.size());
+      vi.pVertexBindingDescriptions = tb.data();
+      vi.vertexAttributeDescriptionCount = uint32_t(ta.size());
+      vi.pVertexAttributeDescriptions = ta.data();
+    } else {
+      vi.vertexBindingDescriptionCount = uint32_t(fog_bindings.size());
+      vi.pVertexBindingDescriptions = fog_bindings.data();
+      vi.vertexAttributeDescriptionCount = uint32_t(fog_attributes.size());
+      vi.pVertexAttributeDescriptions = fog_attributes.data();
+    }
     VkPipelineInputAssemblyStateCreateInfo ia{};
     ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     ia.topology = k.points ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
@@ -8634,6 +8931,9 @@ private:
     check(f.vkCreateGraphicsPipelines(device, pipelineCache, 1, &pi, nullptr,
                                       &p),
           "graphics pipeline");
+    if (gpu_resource_timing_.enabled && !warming_scene_pipelines_)
+      std::fprintf(stderr, "[PIPELINE] not warmed key=0x%016llx\n",
+                   static_cast<unsigned long long>(key));
     return pipelines[key] = p;
   }
   void barrier(VkImage img, VkImageLayout from, VkImageLayout to,
@@ -8900,6 +9200,8 @@ private:
         throw std::runtime_error("Exclusive fullscreen is not supported for "
                                  "this window and monitor");
       sc.pNext = exclusive_fullscreen_.swapchain_pnext();
+    } else if (exclusive_fullscreen_.can_opt_out_of_driver_exclusive()) {
+      sc.pNext = exclusive_fullscreen_.driver_opt_out_pnext();
     }
     sc.minImageCount = std::max(caps.minImageCount, 2u);
     if (caps.maxImageCount)
@@ -8965,6 +9267,16 @@ private:
           "swapchain");
     ++swapchain_generation;
     swapchain_mode = sc.presentMode;
+    static bool fullscreen_policy_told = false;
+    if (!fullscreen_policy_told) {
+      fullscreen_policy_told = true;
+      const char *policy = "left to the driver";
+      if (exclusive_fullscreen_.is_device_exclusive())
+        policy = "controlled by the game";
+      else if (exclusive_fullscreen_.can_opt_out_of_driver_exclusive())
+        policy = "refused (borderless and windowed)";
+      MW3_LOG(I, "Exclusive fullscreen: %s\n", policy);
+    }
     check(f.vkGetSwapchainImagesKHR(device, swapchain, &n, nullptr),
           "swapchain images");
     swapImages.resize(n);
@@ -9031,6 +9343,7 @@ private:
         trace::WaitKind::DeviceWaitIdleShutdown,
         [&] { return f.vkDeviceWaitIdle(device); });
     (void)shutdown_idle_result;
+    destroy_spare_slots();
     collect_profile_queries();
     if (profile_queries) {
       MW3_LOG(I,
@@ -9057,9 +9370,14 @@ private:
     destroy_menu_ripple_pipeline();
     destroy_lens_flare();
     destroy_canopy();
+    destroy_wet_prepare();
     destroy_temporal();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
+    if (nightVisibilityPipeline)
+      f.vkDestroyPipeline(device, nightVisibilityPipeline, nullptr);
+    if (nightVisibilityFrag)
+      f.vkDestroyShaderModule(device, nightVisibilityFrag, nullptr);
     if (qualityLayout)
       f.vkDestroyPipelineLayout(device, qualityLayout, nullptr);
     if (qualityPool)
@@ -9116,9 +9434,9 @@ private:
       f.vkDestroyFence(device, presentFence, nullptr);
     if (presentPool)
       f.vkDestroyCommandPool(device, presentPool, nullptr);
-    for (Buffer *b : {&upload, &readback, &vertexBuffer, &normalBuffer, &fogBuffer,
-                      &texUpload, &presentUpload, &sunBuffer, &skinBuffer,
-                      &effectBuffer, &height_upload})
+    for (Buffer *b : {&upload, &readback, &vertexBuffer, &screen2dBuffer,
+                      &normalBuffer, &fogBuffer, &texUpload, &presentUpload, &performanceUpload,
+                      &sunBuffer, &skinBuffer, &effectBuffer, &height_upload})
       if (b->buffer) {
         f.vkDestroyBuffer(device, b->buffer, nullptr);
         release_memory(device, b->memory, nullptr);
@@ -9209,6 +9527,8 @@ private:
       f.vkDestroyShaderModule(device, modelVert, nullptr);
     if (worldVert)
       f.vkDestroyShaderModule(device, worldVert, nullptr);
+    if (screen2dVert)
+      f.vkDestroyShaderModule(device, screen2dVert, nullptr);
     f.vkDestroyShaderModule(device, vert, nullptr);
     f.vkDestroyShaderModule(device, frag, nullptr);
     f.vkDestroyShaderModule(device, softFrag, nullptr);
@@ -9220,11 +9540,13 @@ private:
     loader.unload();
     device = {};
   }
+#include "scene_slots.inc"
 #include "menu_ripple_stage.inc"
 #include "quality_stage.inc"
 #include "range_backdrop.inc"
 #include "lens_flare_stage.inc"
 #include "canopy_drops_stage.inc"
+#include "wet_ground_stage.inc"
 #include "texture_formats.inc"
 #include "world_resolution_stage.inc"
 #include "temporal_stage.inc"
@@ -9423,7 +9745,7 @@ private:
   }
   void commit_target_descriptors() noexcept {
     update_soft_edge_set();
-    if (fxaa_enabled() && qualitySet && qualitySource.view) {
+    if (world_filter_enabled() && qualitySet && qualitySource.view) {
       const auto linear_it = samplers.find(3U | (3U << 4) | (3U << 8));
       if (linear_it == samplers.end())
         return;
@@ -9616,7 +9938,7 @@ private:
     fi.height = next_rh;
     fi.layers = 1;
     create_target_framebuffer(fi, dst.framebuffer, "framebuffer");
-    if (config.fxaa) {
+    if (config.fxaa || night_visibility_enabled()) {
       image(dst.qualitySource.image, dst.qualitySource.memory,
             dst.qualitySource.view, next_rw, next_rh, VK_FORMAT_R8G8B8A8_UNORM,
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,

@@ -133,7 +133,8 @@ Calf* Mech::calf(int leg) const { return legs[leg] ? legs[leg]->calf : nullptr; 
 // Mech3.exe 1.2 @ 0x00419190: the view's mech only; on, while the beep
 // sounds (state bits 0-1), sound 0x16 the first time and bit 24 set.
 void Mech::heat_override(bool on) {
-  if (this != g_world.player) return;
+  // Ours (#1151): on a dedicated server every mech is a player's, and none is viewed.
+  if (this != g_world.player && !in_dedicated_round) return;
   if (!on) {
     heat_state &= ~0x1000000u;
   } else if (heat_state & 3) {
@@ -167,13 +168,19 @@ bool update_ams(Mech& m) {
   // (World::arena_side_a_team). Projectiles carry one bit, hostile to side A
   // or not, which with two sides tells each AMS which shots are its enemy's.
   const bool arena_viewpoint = !p && g_world.arena_side_a_team != 0;
-  if (!p && !arena_viewpoint) return false;
+  const bool asks_shooters = g_world.is_enemy_shot != nullptr;
+  if (!p && !arena_viewpoint && !asks_shooters) return false;
   if (!(m.equipment[0] > 0) || !m.ams || !m.ams->on) return false;
   const uint32_t viewpoint_enemies = p ? p->enemies : g_world.arena_side_a_enemies;
   const Vec3 c = skis_calls().position ? *skis_calls().position(m)
                  : m.transform           ? Vec3{m.transform[9], m.transform[10], m.transform[11]}
                                          : Vec3{0, 0, 0};
   const zwep::Vec3f3 at{c.x, m.height + c.y, c.z};
+  if (asks_shooters) {
+    if (!m.ams->find_enemy_shot(m, at, g_world.is_enemy_shot)) return false;
+    m.ams->fire(m.equipment[0]);
+    return true;
+  }
   const int32_t side = (viewpoint_enemies & m.team) ? 0 : 1;  // vt+0x24's vt+0x28's +0xc0
   if (!m.ams->find(side, &at)) return false;
   m.ams->fire(m.equipment[0]);
@@ -356,6 +363,12 @@ void update_heat(Mech& m, float dt) {
       case 4:
       case kOverride | 4:
         if (!(w.time > m.shutdown_time)) break;
+        if (m.is_hurt_by_server_only) {
+          // Ours (#1151): whether the heat destroys something is the server's to roll.
+          m.shutdown_time = w.time + 3.0f;
+          s = next_shutdown(s, -1);
+          break;
+        }
         if (!critical && rand_unit() < 0.8f) {
           // Ride it out: maybe an ammo bin cooks off, then back to state 3.
           if (g_calls.ammo_explosion && g_calls.ammo_explosion(m) && player && g_calls.play_mech_sound)

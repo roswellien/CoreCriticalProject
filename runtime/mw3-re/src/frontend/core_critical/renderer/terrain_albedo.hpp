@@ -85,7 +85,7 @@ public:
       std::array<double, 3> linear_sum{};
       for (std::uint32_t texel : texels) {
         for (unsigned channel = 0; channel < 3; ++channel) {
-          // Texture::pixels is RGBA8 in byte order. Average reflected energy
+          // The texels are RGBA8 in byte order. Average reflected energy
           // in linear space; alpha describes coverage, not surface albedo.
           const double srgb = double((texel >> (8 * channel)) & 255u) / 255.;
           const double linear = srgb <= .04045 ? srgb / 12.92 :

@@ -189,24 +189,23 @@ bool read_request(int stdin_fd, mw3server::WorldLoadRequest* out) {
 }
 
 bool build_verified_reply(const mw3server::WorldLoadRequest& request,
-                          const mw3server::RoundWorldConfig& config,
                           const mw3server::RoundWorld& world,
                           mw3server::WorldReadyReply* out) {
   if (!world.is_loaded()) return false;
 
   const std::vector<mw3server::SpawnedPilot>& pilots = world.pilots();
-  if (pilots.size() != 2) return false;
-  if (pilots[0].mech == nullptr || pilots[1].mech == nullptr) return false;
-  if (pilots[0].mech == pilots[1].mech) return false;
+  if (pilots.size() != request.pilot_ids.size()) return false;
 
   mw3server::WorldReadyReply reply;
   reply.generation = request.generation;
-  for (size_t i = 0; i < 2; ++i) {
+  for (size_t i = 0; i < pilots.size(); ++i) {
     if (pilots[i].pilot_id != request.pilot_ids[i]) return false;
-    if (pilots[i].mech_roster != config.mech_roster) return false;
+    if (pilots[i].pilot_id == 0) continue;
+    if (pilots[i].mech == nullptr) return false;
     if (!std::isfinite(pilots[i].spawn_yaw)) return false;
     reply.pilots[i].pilot_id = pilots[i].pilot_id;
     reply.pilots[i].spawn_position = pilots[i].spawn_position;
+    reply.pilots[i].mech = mw3server::place_mech_of(pilots[i]);
   }
 
   if (!mw3server::world_ready_matches_request(request, reply)) return false;
@@ -239,27 +238,29 @@ int main(int argc, char* argv[]) {
   }
 
   mw3server::RoundWorldConfig config;
+  config.map = mech3::find_dedicated_map(request.map_name);  // known, or no valid request
   config.game_dir = std::filesystem::u8path(request.game_root);
   config.scratch_dir = std::filesystem::u8path(request.scratch_dir);
-  config.pilot_ids = {request.pilot_ids[0], request.pilot_ids[1]};
+  config.pilot_ids.assign(request.pilot_ids.begin(), request.pilot_ids.end());
+  config.wishes = request.mechs;
 
   mw3server::RoundWorld world;
   const mw3server::WorldResult load_result = world.load(config);
   if (load_result != mw3server::WorldResult::kOk) {
-    std::fprintf(stderr, "mw3world: world load failed (%u)\n",
-                 static_cast<unsigned>(load_result));
+    std::fprintf(stderr, "mw3world: %s could not be loaded (%u): %s\n", request.map_name.c_str(),
+                 static_cast<unsigned>(load_result), world.last_error().c_str());
     return 1;
   }
 
   mw3server::WorldReadyReply reply;
   std::array<uint8_t, mw3server::kWorldReadyFrameBytes> reply_frame = {};
-  if (!build_verified_reply(request, config, world, &reply) ||
+  if (!build_verified_reply(request, world, &reply) ||
       !mw3server::encode_world_ready(reply, &reply_frame)) {
     std::fprintf(stderr, "mw3world: post-load verification failed\n");
     return 1;
   }
 
-  mw3server::WorldLoop loop(&world, stdin_fd, reply_fd.get());
+  mw3server::WorldLoop loop(&world, request.rules, stdin_fd, reply_fd.get());
   if (!loop.make_pipes_nonblocking()) {
     std::fprintf(stderr, "mw3world: failed to prepare the pipes\n");
     return 1;
@@ -271,7 +272,7 @@ int main(int argc, char* argv[]) {
   }
 
   if (!loop.run(&g_stop_requested)) {
-    std::fprintf(stderr, "mw3world: the pipe to the server failed\n");
+    std::fprintf(stderr, "mw3world: the round cannot go on\n");
     return 1;
   }
   return 0;

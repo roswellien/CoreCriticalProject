@@ -50,7 +50,7 @@ internal static class BenchmarkRunnerChecks
             ["provenance"] = new JsonObject { ["source_commit"] = new string('a', 40),
                 ["build_id"] = "authored-build", ["builder"] = "fixture" },
             ["capabilities"] = new JsonObject { ["mech-normal-maps"] = new JsonArray(1),
-                ["missile-exhaust"] = new JsonArray(1) }
+                ["missile-exhaust"] = new JsonArray(1), ["performance-monitor"] = new JsonArray(1) }
         };
         File.WriteAllText(Path.Combine(runtime, "runtime.json"), descriptor.ToJsonString());
         var contract = Mw3ReRuntimeContract.ReadStructure(runtime);
@@ -68,13 +68,16 @@ internal static class BenchmarkRunnerChecks
         foreach (var fog in new[] { 0, 1100, 3200 })
         {
             var settings = new LauncherSettings { FogDistance = fog, DrawDistance = 1600,
-                PomQuality = "high", MechNormalMaps = "ultra", RenderThread = false, Vsync = true };
+                PomQuality = "high", MechNormalMaps = "ultra", RenderThread = false, Vsync = true,
+                PerformanceMonitor = true, NightVisibility = "high", DynamicLighting = true, DaytimeLighting = true };
             var play = NativeGameRunner.PlanningOptionsForSettings(settings, contract, 1600,
                 Array.Empty<string>(), Array.Empty<string>(),
                 Path.Combine(root, "mw3-re/profiles/native-preview/mw3-headlights.txt"), packs);
             var benchmark = BenchmarkRunner.PlanningOptions(settings, contract, packs, root);
             var expected = Mw3ReLaunchRequest.Create(contract,
-                play with { RenderThread = true, Vsync = false, DiskCache = false }, root, root, "native-preview");
+                play with { RenderThread = true, Vsync = false, DiskCache = false,
+                    Preview = play.Preview! with { PerformanceMonitor = false, NightVisibility = "off", DaytimeLighting = false } },
+                root, root, "native-preview");
             var actual = Mw3ReLaunchRequest.Create(contract, benchmark, root, root, "native-preview");
             Check(JsonNode.DeepEquals(JsonNode.Parse(expected), JsonNode.Parse(actual)), "Current request differs from Play");
             var preview = JsonNode.Parse(actual)!["preview"]!.AsObject();
@@ -82,6 +85,11 @@ internal static class BenchmarkRunnerChecks
             Check(packs.Length == 0 ? preview["hud_text"] == null : preview["hud_text"]!.GetValue<bool>(),
                 "UI packs must preserve Play HUD text");
             Check(preview["missile_exhaust"]!.GetValue<bool>(), "Current mode lost Play's missile exhaust choice");
+            Check(!preview["performance_monitor"]!.GetValue<bool>(), "The benchmark would show the performance monitor");
+            // The request leaves the level out when it is Off and the runtime lacks the feature.
+            var nightVisibility = preview["night_visibility"]?.GetValue<string>() ?? "off";
+            Check(nightVisibility == "off", "The benchmark would measure the Night Visibility pass");
+            Check(preview["daytime_lighting"]?.GetValue<bool>() != true, "The benchmark would run in Daytime Lighting");
         }
     }
 
