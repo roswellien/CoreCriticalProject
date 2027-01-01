@@ -103,16 +103,25 @@ public sealed class MapLighting(MapProject project, MapLightingChoices choices)
     public void Apply(JsonObject values, string label, string? mergeKey = null) =>
         Store(values.Select(pair => (pair.Key, pair.Value!.DeepClone())).ToList(), label, mergeKey);
 
+    /// <summary>Called when a drag or a held key ends, so that the next one is its own undo step.</summary>
+    public void EndMerge() => project.History.BreakMerge();
+
     /// <summary>What the game can't take. The map tools would change it without a word.</summary>
     public IReadOnlyList<string> Problems()
     {
         if (!IsOwn) return [];
         if (project.Document[Field] is not JsonObject) return ["The lighting isn't readable."];
         var problems = new List<string>();
-        foreach (var field in choices.Fields.Where(field => field.Count > 0))
+        foreach (var field in choices.Fields)
         {
-            var numbers = Numbers(field.Name);
             var name = MapLightingNames.Of(field.Name);
+            if (field.Count == 0)
+            {
+                if (Value(field.Name)?.GetValueKind() is not (JsonValueKind.True or JsonValueKind.False))
+                    problems.Add($"{name} isn't readable.");
+                continue;
+            }
+            var numbers = Numbers(field.Name);
             if (numbers?.Length != field.Count) problems.Add($"{name} isn't readable.");
             else if (numbers.Any(number => number < field.Least || number > field.Most))
                 problems.Add(string.Create(CultureInfo.InvariantCulture,
@@ -182,7 +191,7 @@ public static class MapLightingNames
     // A field that a newer version of the map tools adds still shows, under its own name.
     public static string Of(string field) => Fields.GetValueOrDefault(field, field);
     public static string OfGroup(string? group) =>
-        group is null ? "Place" : Groups.GetValueOrDefault(group, group);
+        group is null ? "Indoors" : Groups.GetValueOrDefault(group, group);
 }
 
 /// <summary>The direction and colours that the map view can show of a map's lighting.</summary>

@@ -253,10 +253,11 @@ public partial class MapSection : UserControl, IStudioSection
         Palette.Show(editor, support, supportProblem);
         Outliner.Show(editor, support);
         Inspector.Show(editor, support);
-        _ = ShowLightingAsync(editor, support);
+        _ = ShowLightingAsync(editor, support, supportProblem);
     }
 
-    private async Task ShowLightingAsync(MapEditor? shown, MapSupport? support)
+    private async Task ShowLightingAsync(
+        MapEditor? shown, MapSupport? support, string? supportProblem)
     {
         AtmospherePanel.Show(null, null);
         if (shown is null) return;
@@ -265,7 +266,8 @@ public partial class MapSection : UserControl, IStudioSection
             // They belong to the installed map tools, so they are read only once.
             lightingChoices ??= await LoadLightingChoices();
             if (editor == shown)
-                AtmospherePanel.Show(new MapLighting(shown.Project, lightingChoices), support);
+                AtmospherePanel.Show(
+                    new MapLighting(shown.Project, lightingChoices), support, supportProblem);
         }
         catch (Exception error)
         {

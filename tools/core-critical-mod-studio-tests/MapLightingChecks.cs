@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Windows;
+using System.Windows.Controls.Primitives;
 using CoreCriticalModStudio.Core;
 using CoreCriticalModStudio.Sections;
 
@@ -92,7 +93,8 @@ internal static class MapLightingChecks
         Require(lighting.Problems().Count == 0, "Indoors can't go without a horizon.");
         own["sun_color"] = "red";
         own["elevation"] = 95;
-        Require(lighting.Problems().Count == 2 && MapLight.From(lighting) is null,
+        own["is_interior"] = "no";
+        Require(lighting.Problems().Count == 3 && MapLight.From(lighting) is null,
             "A broken value isn't named, or is shown in the view.");
     }
 
@@ -136,6 +138,12 @@ internal static class MapLightingChecks
         project.History.Undo();
         Require(lighting.TimeOfDay == 12 && panel.TimeSlider.Value == 12,
             "Moving the time isn't one undo step.");
+        panel.TimeSlider.Value = 6;
+        panel.TimeSlider.RaiseEvent(new DragCompletedEventArgs(0, 0, false));
+        panel.TimeSlider.Value = 18;
+        project.History.Undo();
+        Require(lighting.TimeOfDay == 6, "Two drags of the time became one undo step.");
+        project.History.Undo();
 
         panel.BoxesFor("elevation")[0].Text = "95";
         panel.CommitPending();

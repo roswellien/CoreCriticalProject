@@ -366,9 +366,11 @@ class ObjectPlacementTests(unittest.TestCase):
         self.assertEqual(record["definitions"][0]["anim_root_name"], record["name"])
 
     def test_a_template_with_a_light_is_refused(self) -> None:
-        self.nodes[4]["data"] = {"Light": {"parent_indices": [1]}}
-        with self.assertRaisesRegex(SceneryError, "can't be copied"):
-            self.place([MapAsset("first", "bunker", "First", 25.0, 4.0, -40.0)])
+        for data in ({"Light": {"parent_indices": [1]}}, None):
+            with self.subTest(data=data):
+                self.nodes[4]["data"] = data
+                with self.assertRaisesRegex(SceneryError, "can't be copied"):
+                    self.place([MapAsset("first", "bunker", "First", 25.0, 4.0, -40.0)])
 
     def test_a_name_too_long_for_the_game_is_refused(self) -> None:
         with self.assertRaisesRegex(SceneryError, "at most 19 characters"):
