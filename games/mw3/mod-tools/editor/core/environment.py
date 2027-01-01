@@ -438,10 +438,11 @@ def solve_time_of_day(
         cfg.preset_name = "dusk"
         cfg.sun_color = [0.65, 0.35, 0.45]
         cfg.ambient_color = [0.22, 0.22, 0.38]
-        # c3m4. The glow is the rising moon's here: the sun is already gone.
+        # c3m4, but lighter: c3's own painted clouds are dark and looked nearly black.
+        # The glow is the rising moon's here: the sun is already gone.
         _set_sky(
-            cfg, tint=[0.45, 0.36, 0.52], brightness=0.55, haze=[0.24, 0.19, 0.27],
-            glow=[0.75, 0.55, 0.55], glow_strength=0.25, grade=[0.7, 0.6, 0.85],
+            cfg, tint=[0.45, 0.36, 0.52], brightness=0.8, haze=[0.30, 0.24, 0.34],
+            glow=[0.75, 0.55, 0.55], glow_strength=0.25, grade=[0.85, 0.75, 0.95],
         )
         cfg.fog_distance = 900.0
     else:
