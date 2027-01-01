@@ -314,7 +314,7 @@ class DonorGaitTests(unittest.TestCase):
             slips = result['movements']['walk']['visual']['lods'][0]['stance_slip']
             self.assertTrue(slips)
             self.assertTrue(all(row['slip'] <= row['allowed'] for row in slips))
-            for lift, accepted in ((.008,True),(.02,False)):
+            for lift, accepted in ((.003,True),(.006,False)):
                 lifted = copy.deepcopy(scene)
                 for point in lifted['objects'][0]['vertices']:
                     point['position'][2] += lift
