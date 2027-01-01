@@ -516,12 +516,34 @@ def animation_key(definition: Mapping[str, Any]) -> str:
     return f"{name}-{animation}" + (f"-{root}" if name != root else "")
 
 
+def _count_model_uses(
+    nodes: list[dict[str, Any]], models: list[dict[str, Any]] | None
+) -> dict[int, int]:
+    """How often the nodes use each model.
+
+    The game frees a model when its `parent_count` reaches 0, so copies that aren't counted
+    would take the model away from the objects that still show it.
+    """
+    uses: dict[int, int] = {}
+    for node in nodes:
+        model_index = node.get("model_index")
+        if not _is_int(model_index) or model_index < 0:
+            continue  # The node has no model.
+        if models is None or model_index >= len(models):
+            raise SceneryError(f"object: {node.get('name')}: its model isn't in GameZ.")
+        if not _is_int(models[model_index].get("parent_count")):
+            raise SceneryError(f"object: {node.get('name')}: its model has no use count.")
+        uses[model_index] = uses.get(model_index, 0) + 1
+    return uses
+
+
 def place_objects(
     nodes: list[dict[str, Any]],
     assets: Iterable[Any],
     base: str,
     *,
     metadata: dict[str, Any] | None = None,
+    models: list[dict[str, Any]] | None = None,
     definitions: Iterable[dict[str, Any]] = (),
     reserved_names: Iterable[str] = (),
 ) -> list[dict[str, Any]]:
@@ -566,7 +588,8 @@ def place_objects(
         root = indices[0]
         if len(additions) + len(indices) > ADDED_NODE_LIMIT:
             raise SceneryError(f"object: {label}: a map has room for {ADDED_NODE_LIMIT} added nodes.")
-        if len(nodes) + len(additions) + len(indices) > metadata["node_array_size"]:
+        # One place must stay free: the chain of free nodes has to end at a real one.
+        if len(nodes) + len(additions) + len(indices) >= metadata["node_array_size"]:
             raise SceneryError(f"object: {label}: added nodes exceed GameZ node capacity.")
         remapped = {index: len(nodes) + len(additions) + offset
                     for offset, index in enumerate(indices)}
@@ -584,7 +607,12 @@ def place_objects(
             copied["name"] = root_name
             if copied.get("anim_root_name") == template_name:
                 copied["anim_root_name"] = root_name  # Else it would start at the base's object.
-            copied["anim_name"] = _new_name(definition["anim_name"], names, 31)
+            animation_name = definition.get("anim_name")
+            if not isinstance(animation_name, str):
+                raise SceneryError(
+                    f"object: {label}: a destruction animation of {template_name} has no name."
+                )
+            copied["anim_name"] = _new_name(animation_name, names, 31)
             copied_definitions.append(copied)
         for index in indices:
             node = copy.deepcopy(nodes[index])
@@ -599,6 +627,8 @@ def place_objects(
         transform = copied_root["data"]["Object3d"]["transform"]["RotateTranslateScale"]
         transform["translate"] = {"x": x, "y": y, "z": z}
         transform["rotate"] = {"x": 0.0, "y": math.radians(yaw), "z": 0.0}
+        # The template's own matrix, where the file has one, would win over the new place.
+        transform["original"] = None
         copied_root.setdefault("flags", {})["active"] = True
         in_cell = any(root in cell["node_indices"] for cells in grid.partitions for cell in cells)
         in_children = root in nodes[0]["child_indices"]
@@ -613,7 +643,10 @@ def place_objects(
                 raise SceneryError(f"object: {label}: template has an invalid area_partition.")
             copied_root["area_partition"] = {"x": column, "z": row}
         scale = transform.get("scale") or {"x": 1.0, "y": 1.0, "z": 1.0}
-        minimum_y, maximum_y = _node_world_y_range(copied_root, y, scale["y"])
+        scale_y = _as_finite_float(scale.get("y"))
+        if scale_y is None:
+            raise SceneryError(f"object: {label}: template has an invalid scale.")
+        minimum_y, maximum_y = _node_world_y_range(copied_root, y, scale_y)
         links.append((row, column, in_cell, in_children, minimum_y, maximum_y))
         records.append({
             "asset_id": str(getattr(asset, "asset_id", "")), "asset_type": kind,
@@ -622,6 +655,7 @@ def place_objects(
         })
     if not additions:
         return []
+    added_model_uses = _count_model_uses(additions, models)
     # The allocator follows Empty.parent_indices, never the live-node links.
     new_length = len(nodes) + len(additions)
     if tail is None:
@@ -629,6 +663,8 @@ def place_objects(
     else:
         nodes[tail]["parent_indices"] = [new_length]
     nodes.extend(additions)
+    for model_index, uses in added_model_uses.items():
+        models[model_index]["parent_count"] += uses
     for record, (row, column, in_cell, in_children, minimum_y, maximum_y) in zip(records, links):
         if in_children:
             nodes[0]["child_indices"].append(record["node_index"])

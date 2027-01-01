@@ -13,7 +13,14 @@ import io
 from pathlib import Path
 from typing import Any
 
-from editor.core import map_assets, map_cache, map_export, map_lighting, map_terrain_check
+from editor.core import (
+    map_assets,
+    map_cache,
+    map_export,
+    map_lighting,
+    map_loadout,
+    map_terrain_check,
+)
 
 
 def map_prepare(
@@ -82,6 +89,25 @@ def map_check_terrain(project: Path, output: Path, *, cache_dir: Path) -> dict[s
 def map_describe_lighting() -> dict[str, Any]:
     """List what an editor needs to know about a map's lighting."""
     return {"ok": True, **map_lighting.describe_lighting()}
+
+
+def map_loadout_options(
+    *,
+    game_root: Path,
+    mech3ax_dir: Path,
+    cache_dir: Path,
+) -> dict[str, Any]:
+    """What a map's drop loadout may use, from the prepared global reader cache."""
+    # The cache was prepared from game_root with mech3ax_dir's converters; only the
+    # cache is read here, so the options match what a build of it would accept.
+    del game_root, mech3ax_dir
+    generation = map_cache.current_generation(cache_dir, "global_reader")
+    if generation is None:
+        raise ValueError(
+            "cache: no prepared global reader cache in the cache folder; run map-prepare first."
+        )
+    options = map_loadout.loadout_options(generation)
+    return {"ok": True, "cache": str(generation), "options": options}
 
 
 def map_build_pack(
