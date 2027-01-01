@@ -160,6 +160,9 @@ def required_sources(base, game_root, mech3ax_dir) -> dict[str, CacheSource]:
     """Describe every extraction a build reads, including recon's two dependencies."""
     if base not in BASE_WORLDS:
         raise CacheError(f"base: Unsupported base {base}.")
+    if mech3ax_dir is None:
+        # converter_path would fall back to the user's settings, which this module never reads.
+        raise CacheError("converter: No Mech3AX folder was given.")
     try:
         formats.converter_path("unzbd.exe", mech3ax_dir=mech3ax_dir)
     except OSError as error:
@@ -461,6 +464,7 @@ def check_map_caches_with_hashes(
                 raise CacheError(
                     f"map-prepare needed: Cache {name} is missing or out of date; run map-prepare."
                 )
+            _check_generation_tree(generation)
             result[name] = generation
             for relative, path in description.sources:
                 source_hashes[relative] = (path, hashes[path])

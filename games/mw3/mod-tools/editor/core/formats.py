@@ -11,7 +11,9 @@ import stat
 import subprocess
 import tempfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+from pack_builder import _is_link
 
 from ..config import tool_directory
 
@@ -53,12 +55,23 @@ def _run_converter(converter: Path, kind: str, source: Path, output: Path) -> No
 
 
 def _refuse_links(path: Path) -> None:
+    # The parents of a relative path stop at ".", which would hide a linked working folder.
+    path = Path(path).absolute()
     for candidate in (path, *path.parents):
-        if candidate.is_symlink():
+        if _is_link(candidate):
             raise ValueError(f"Path is a link: {candidate}")
-        if os.name == "nt" and candidate.exists():
-            if candidate.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise ValueError(f"Path is a reparse point: {candidate}")
+
+
+def _check_zip_member(entry: zipfile.ZipInfo) -> PurePosixPath:
+    """Return the member's path, refusing any that could leave the output folder."""
+    # Backslashes and drive names also have path meaning on Windows. A POSIX path is used
+    # because Windows doesn't count "/name", which has no drive, as absolute.
+    member = PurePosixPath(entry.filename.replace("\\", "/"))
+    mode = entry.external_attr >> 16
+    leaves_folder = member.is_absolute() or ".." in member.parts or ":" in entry.filename
+    if leaves_folder or stat.S_ISLNK(mode):
+        raise ValueError(f"Unsafe converter ZIP member: {entry.filename}")
+    return member
 
 
 def _publish_documents(staging: Path, output_dir: Path, backup: Path) -> None:
@@ -114,13 +127,8 @@ def _unpack_archive(zbd_path, output_dir, kind, mech3ax_dir):
         staging.mkdir()
         _run_converter(converter, kind, zbd_path, archive_path)
         with zipfile.ZipFile(archive_path) as archive:
-            # Backslashes and drive names also have path meaning on Windows.
             for entry in archive.infolist():
-                member = Path(entry.filename.replace("\\", "/"))
-                mode = entry.external_attr >> 16
-                if (member.is_absolute() or ".." in member.parts or ":" in entry.filename
-                        or stat.S_ISLNK(mode)):
-                    raise ValueError(f"Unsafe converter ZIP member: {entry.filename}")
+                _check_zip_member(entry)
             archive.extractall(staging)
         _publish_documents(staging, output_dir, temporary / "backup")
     return output_dir
@@ -143,10 +151,11 @@ def _pack_archive(source_dir, output_zbd, kind, mech3ax_dir):
     source_dir = Path(source_dir)
     output_zbd = Path(output_zbd)
     _refuse_links(output_zbd)
+    if output_zbd.resolve().is_relative_to(source_dir.resolve()):
+        raise ValueError(f"Output archive is inside its source folder: {output_zbd}")
     output_zbd.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".map-convert-", dir=output_zbd.parent) as temporary:
         temporary = Path(temporary)
-        # Keep the ZIP outside the input tree so it cannot include itself.
         archive_path = temporary / "input.zip"
         with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for root, _, files in os.walk(source_dir):
@@ -243,15 +252,7 @@ def extract_textures_subset(
         with zipfile.ZipFile(archive_path) as archive:
             by_name: dict[str, str] = {}
             for entry in archive.infolist():
-                member = Path(entry.filename.replace("\\", "/"))
-                mode = entry.external_attr >> 16
-                if (
-                    member.is_absolute()
-                    or ".." in member.parts
-                    or ":" in entry.filename
-                    or stat.S_ISLNK(mode)
-                ):
-                    raise ValueError(f"Unsafe converter ZIP member: {entry.filename}")
+                member = _check_zip_member(entry)
                 if entry.is_dir():
                     continue
                 by_name.setdefault(member.name.lower(), entry.filename)

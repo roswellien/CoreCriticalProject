@@ -115,6 +115,59 @@ class ConversionPaths(unittest.TestCase):
         self.assertNotEqual(run.call_args.args[0][-1], str(output))
         self.assertEqual(json.loads(output.read_text())[0]["name"], "c1.gs")
 
+    def test_output_inside_the_source_folder_is_refused(self):
+        folder = self.root / "gamez"
+        folder.mkdir()
+        (folder / "nodes.json").write_bytes(b"[]")
+        with mock.patch.object(formats.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "inside its source folder"):
+                formats.pack_gamez_zbd(folder, folder / "out.zbd", mech3ax_dir=self.tools)
+        run.assert_not_called()
+        self.assertEqual(list(folder.iterdir()), [folder / "nodes.json"])
+
+    def test_rooted_zip_members_are_refused(self):
+        for filename in ("/nodes.json", "\\nodes.json"):
+
+            def rooted(command, **kwargs):
+                entry = zipfile.ZipInfo("nodes.json")
+                # ZipInfo's constructor rewrites separators, so set the raw name afterwards.
+                entry.filename = filename
+                with zipfile.ZipFile(command[-1], "w") as archive:
+                    archive.writestr(entry, b"[]")
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            with self.subTest(filename=filename):
+                with mock.patch.object(formats.subprocess, "run", side_effect=rooted):
+                    with self.assertRaisesRegex(ValueError, "Unsafe converter ZIP member"):
+                        formats.unpack_gamez_zbd(
+                            self.source, self.root / "rooted", mech3ax_dir=self.tools
+                        )
+
+    def test_linked_parent_of_a_relative_path_is_refused(self):
+        linked_folder = Path.cwd().parent
+        with mock.patch.object(
+            formats, "_is_link", side_effect=lambda path: path == linked_folder
+        ):
+            with self.assertRaisesRegex(ValueError, "link"):
+                formats._refuse_links(Path("out"))
+
+    def test_failed_texture_extraction_keeps_the_existing_image(self):
+        image = self.root / "recon.png"
+        image.write_bytes(b"previous")
+
+        def fail(command, **kwargs):
+            Path(command[-1]).write_bytes(b"partial")
+            return subprocess.CompletedProcess(command, 1, "", "authored failure")
+
+        # A failed conversion, and a good archive that lacks the requested bitmap.
+        for converter, bitmap in ((fail, "recon"), (self.convert, "absent")):
+            with self.subTest(bitmap=bitmap):
+                with mock.patch.object(formats.subprocess, "run", side_effect=converter):
+                    self.assertFalse(formats.extract_single_texture(
+                        self.source, bitmap, image, mech3ax_dir=self.tools
+                    ))
+                self.assertEqual(image.read_bytes(), b"previous")
+
     def test_failed_conversions_preserve_existing_outputs(self):
         def fail(command, **kwargs):
             Path(command[-1]).write_bytes(b"partial")

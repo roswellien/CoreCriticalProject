@@ -197,8 +197,13 @@ class MapCaches(unittest.TestCase):
         never_fill.assert_not_called()
 
     def test_damaged_or_escaping_pointers_are_missing(self):
-        self.cache.mkdir()
+        # Every folder a bad pointer names exists, so only the pointer checks can refuse it.
+        good_identity = "a" * 64
+        (self.cache / "authored" / good_identity).mkdir(parents=True)
+        (self.cache / "outside").mkdir()
         pointer = self.cache / "authored.json"
+        pointer.write_text(json.dumps({"schema_version": 1, "identity": good_identity}))
+        self.assertIsNotNone(map_cache.current_generation(self.cache, "authored"))
         bad_values = [
             "not json", "[]", '{"schema_version":true,"identity":"' + "a" * 64 + '"}',
             json.dumps({"schema_version": 1, "identity": "../outside"}),
@@ -206,9 +211,34 @@ class MapCaches(unittest.TestCase):
         ]
         for value in bad_values:
             pointer.write_text(value)
-            self.assertIsNone(map_cache.current_generation(self.cache, "authored"))
-        with self.assertRaisesRegex(map_cache.CacheError, "map-prepare needed:"):
+            with self.subTest(pointer=value):
+                self.assertIsNone(map_cache.current_generation(self.cache, "authored"))
+
+    def test_damaged_pointer_of_a_prepared_cache_asks_for_map_prepare(self):
+        self.prepare()
+        (self.cache / "c1_gamez.json").write_text("not json")
+        with self.assertRaisesRegex(map_cache.CacheError, "map-prepare needed: .*c1_gamez"):
             self.check()
+
+    def test_missing_converter_folder_never_falls_back_to_settings(self):
+        self.tools = None
+        with mock.patch.object(formats, "tool_directory") as settings_lookup:
+            for operation in (self.prepare, self.check):
+                with self.assertRaisesRegex(map_cache.CacheError, "^converter: "):
+                    operation()
+        settings_lookup.assert_not_called()
+
+    def test_check_refuses_linked_cache_content(self):
+        prepared = self.prepare()
+        linked_file = prepared["c1_gamez"] / "nodes.json"
+        is_link = map_cache._is_link
+
+        # Creating a real link needs a privilege many Windows accounts don't have.
+        with mock.patch.object(
+            map_cache, "_is_link", side_effect=lambda path: path == linked_file or is_link(path)
+        ):
+            with self.assertRaisesRegex(map_cache.CacheError, "linked cache content"):
+                self.check()
 
     def test_cleanup_only_removes_owned_direct_children(self):
         prepared = self.prepare()
@@ -346,13 +376,12 @@ class ProcessLocks(unittest.TestCase):
             with self.assertRaisesRegex(map_cache.CacheError, "^busy: "):
                 with map_cache.folder_lock(folder, "parent"):
                     self.fail("overlapping lock acquired")
+            # Start both rivals first, so they race for the lock the killed process still held.
+            first = self.child(folder)
+            second = self.child(folder)
             holder.kill()
             holder.wait(timeout=10)
             self.assertTrue((folder / ".map-tools.lock").exists())
-            with map_cache.folder_lock(folder, "recovered"):
-                pass
-            first = self.child(folder)
-            second = self.child(folder)
             self.release_start(first)
             self.release_start(second)
             states = [first.stdout.readline().strip(), second.stdout.readline().strip()]
