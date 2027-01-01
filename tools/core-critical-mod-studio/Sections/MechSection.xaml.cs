@@ -680,7 +680,12 @@ public partial class MechSection : UserControl, IStudioSection
         using var cancellation = BeginOperation();
         ShowPhase("Checking");
         var progress = new InstallProgress(ShowInstallProgress);
-        void Log(string message) => OnUi(() => Details.AppendText(message + "\n"));
+        var installed = Project;
+        // The game's log goes on after the launch, when another project can already be open.
+        void Log(string message) => OnUi(() =>
+        {
+            if (ReferenceEquals(Project, installed)) Details.AppendText(message + "\n");
+        });
         try
         {
             var layout = Layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);

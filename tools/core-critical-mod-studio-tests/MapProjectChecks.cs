@@ -61,6 +61,7 @@ internal static class MapProjectChecks
         CheckBaseAliases(root);
         CheckRenamesKeepLaterIds(root);
         CheckNullsAndJoinedEdits(root);
+        CheckFailedCreateKeepsForeignFiles(root);
         CheckSharedValues(root);
     }
 
@@ -127,6 +128,31 @@ internal static class MapProjectChecks
         File.WriteAllText(loose, """{"pack_id":"bad","assets":[{"asset_id":"a","x":"bad"}]}""");
         RequireThrows<InvalidDataException>(() => MapImport.Read(loose),
             "A damaged map was only refused after choosing a folder.");
+    }
+
+    private static void CheckFailedCreateKeepsForeignFiles(string root)
+    {
+        var folder = Path.Combine(root, "create-race");
+        var projectPath = Path.Combine(folder, "project.json");
+        var hooks = new ProjectFileAccess.FileAccessHooks
+        {
+            // Another program writes both files between this program's two writes.
+            AfterTempWriteBeforePublish = (_, _) =>
+            {
+                if (!File.Exists(projectPath)) return;
+                File.WriteAllText(projectPath, "theirs");
+                File.WriteAllText(Path.Combine(folder, "studio.json"), "theirs");
+            }
+        };
+        bool wasRefused = false;
+        try
+        {
+            MapProject.CreateInternal(
+                folder, MapProject.NewDocument("race", "Race", "c1"), installRoot: null, hooks);
+        }
+        catch (IOException) { wasRefused = true; }
+        Require(wasRefused && File.ReadAllText(projectPath) == "theirs",
+            "A failed new project deleted another program's file.");
     }
 
     private static void CheckSharedValues(string root)
