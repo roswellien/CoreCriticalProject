@@ -1,8 +1,10 @@
 #include "mech3/mission_launch.h"
 
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zutil/zfix.h"
@@ -33,7 +35,57 @@ std::optional<DedicatedSpawn> g_dedicated_spawn;  // ours (#1151)
 // The launched mech's, if its pilot made it. The mech uses it as long as it is there, so
 // it stays until the next such launch.
 std::unique_ptr<Config> g_dedicated_config;
+// Ours (#1346): a map's own drop loadout, when the launch reads one. The made Config
+// outlives the mech, as g_dedicated_config does; the slot is never written, so the
+// pilot's own choice is back after the mission.
+std::unique_ptr<Config> g_map_config;
+bool g_launch_keep_pilot = true;
 
+}  // namespace
+
+void set_launch_keep_pilot(bool keep_pilot) { g_launch_keep_pilot = keep_pilot; }
+
+// Ours (#1346): the launch's world and game type decide whether the map's own drop
+// loadout is read (see mission_launch.h). A stock world never has the record read.
+bool launch_reads_map_loadout(int32_t world_index, int32_t type) {
+  if (!launch_world_is_added(world_index)) return false;
+  const bool is_instant_action = type == 2;
+  const bool is_single_mission = type == 1 && !g_launch_keep_pilot;
+  return is_instant_action || is_single_mission;
+}
+
+namespace {
+// Ours (#1346): the loadout the map gives its pilot, or null for the pilot's own. A fault
+// in the record never stops the mission; the log names it.
+Config* map_loadout_config(int32_t type) {
+  const int32_t world_index = launch_world_index();
+  if (!launch_world_is_added(world_index)) return nullptr;
+  const char* world = launch_world_dir(world_index);
+  if (!launch_reads_map_loadout(world_index, type)) {
+    const bool is_campaign = type == 1;
+    if (is_campaign && map_loadout_record_exists()) {
+      std::printf("mw3: map loadout: left out, in a campaign the pilot brings a mech (%s)\n", world);
+    }
+    return nullptr;
+  }
+  std::string fault;
+  const std::unique_ptr<Config> read(read_map_loadout(&fault));
+  if (read == nullptr && fault.empty()) return nullptr;  // the map has none
+  Config* config = nullptr;
+  if (read != nullptr) {
+    const std::optional<znet::DedicatedLoadout> loadout = loadout_of(*read);
+    fault = loadout ? find_loadout_fault(*loadout) : "it is no loadout a pilot could bring";
+    if (fault.empty()) config = config_for(*loadout, &g_map_config);
+    if (fault.empty() && config == nullptr) fault = "it could not be made";
+  }
+  if (config == nullptr) {
+    std::printf("mw3: map loadout: not used, %s (%s)\n", fault.c_str(), world);
+    return nullptr;
+  }
+  std::printf("mw3: map loadout: %s, %d weapons (%s)\n", mech_name(config->mech),
+              config->weapon_count(), world);
+  return config;
+}
 }  // namespace
 
 void set_launch_hooks(LaunchHooks* h) { g_hooks = h ? h : &g_default_hooks; }
@@ -146,13 +198,17 @@ bool launch_player() {
   }
   PlayerControls* ctl = player_controls(mode);
   const Handle slot = h.game_slot(game);
+  const int32_t type = h.game_type(game);
   // Ours (#1151): a dedicated round has the server's mech, not the pilot's own.
-  const bool is_dedicated_launch = g_dedicated_spawn && h.game_type(game) == 3;
-  const int32_t index = is_dedicated_launch ? g_dedicated_spawn->mech.roster
-                                            : static_cast<int32_t>(h.field32(slot, 0x04));
+  const bool is_dedicated_launch = g_dedicated_spawn && type == 3;
+  // Ours (#1346): the map's own drop loadout, if this launch uses one.
+  Config* map_config = is_dedicated_launch ? nullptr : map_loadout_config(type);
+  const int32_t slot_roster = is_dedicated_launch ? g_dedicated_spawn->mech.roster
+                                                  : static_cast<int32_t>(h.field32(slot, 0x04));
+  const int32_t index = map_config ? map_config->mech : slot_roster;
   MechData* data = b.mech_data(index, 1);
   Config* config = nullptr;
-  if (!is_dedicated_launch) config = h.config_of(h.field32(slot, 0x08));
+  if (!is_dedicated_launch) config = map_config ? map_config : h.config_of(h.field32(slot, 0x08));
   else if (data) config = config_for(g_dedicated_spawn->mech, &g_dedicated_config);
   Mech* m = mech_new(data, ctl, config, "player");
   g_launched = m;
@@ -161,9 +217,17 @@ bool launch_player() {
     return false;
   }
   // The slot's selected skin of the definition's; a definition without skins
-  // reads through null in the exe (every shipped one has them).
+  // reads through null in the exe (every shipped one has them). Ours (#1346): when
+  // the map's loadout brought its own chassis, that chassis' first skin is used.
   if (const SkinSet* skins = b.dfn(m->pilot->roster)->skins; skins && !is_dedicated_launch) {
-    if (Skin* skin = h.slot_skin(slot, *skins)) mech_set_skin(*m, skin);
+    Skin* skin = nullptr;
+    const bool is_another_chassis = map_config && map_config->mech != slot_roster;
+    if (is_another_chassis && !skins->skins.empty()) {
+      skin = skins->skins.front();
+    } else {
+      skin = h.slot_skin(slot, *skins);
+    }
+    if (skin) mech_set_skin(*m, skin);
   }
   // The team masks, as player.cpp sets them (0x0049f924).
   m->team = 1u << (team & 31);
@@ -188,7 +252,6 @@ bool launch_player() {
   h.hud_reset(h.mech_screen(m->pilot));
   h.controls_set_record(m->controls, r);
   h.set_camera_mode(h.camera_mode());
-  const int32_t type = h.game_type(game);
   // The cockpit's animated parts: each cpit_ani<x> node found runs its cycle script.
   if (const CockpitModel* cockpit = m->pilot->cockpit_model) {
     const Handle root = cockpit->node;

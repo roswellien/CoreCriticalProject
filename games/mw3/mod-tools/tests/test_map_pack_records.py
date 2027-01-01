@@ -1,0 +1,717 @@
+"""The start and nav points a map pack writes into the base world's reader records."""
+
+from __future__ import annotations
+
+import copy
+import math
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from editor.core import map_records, map_scenery, map_world
+from editor.core.map_pack import MapAsset, MapPackProject
+from editor.core.map_records import NavPoint, RecordError
+from test_map_pack_scenery import make_terrain_model, make_terrain_node, make_world_node
+
+
+def pairs(record: list) -> dict:
+    """A record's names and values as a dict, for readable assertions."""
+    return dict(zip(record[::2], record[1::2], strict=True))
+
+
+def make_aiv_document() -> list:
+    """The form of the game's aiv.zrd, with made-up values."""
+    return [
+        [
+            "player",
+            [0, [10.0, 0.0, -20.0], 90.0, 1, "vlist", [watch("reg_other", inside=1)]],
+            "stealth",
+            [0, [1.0, 2.0, 3.0], 45.0],
+            "enemy_01",
+            [2, [5.0, 0.0, 5.0], 0.0, 2],
+        ]
+    ]
+
+
+def make_waynet_document(name: str = "waynet_1", point_names: tuple = ("Able", "Baker")) -> list:
+    """The form of the game's waynet files: a header, then the start and the nav points."""
+    record: list = ["version", [107], "name", [name]]
+    for number, auxname in enumerate(("Start", *point_names)):
+        following = [number + 1] if number < len(point_names) else None
+        position = [10.0 * number, 1.0, 0.0]
+        label = [f"MSG_{auxname.upper()}"]
+        record += [
+            f"node_{number:02d}",
+            [12, position, following, "name", label, "auxname", [auxname]],
+        ]
+    return [record]
+
+
+def make_objectives_document() -> list:
+    """The form of the game's objectives.zrd, which holds every mission's block."""
+    return [
+        [
+            "m1",
+            [
+                "primary",
+                [
+                    "valve_change",
+                    ["desc", ["MSG_1"], "nav", ["Able"], "valve", ["tower_down"], "value", [1]],
+                    "valve_change",
+                    ["desc", ["MSG_2"], "nav", ["Baker"], "valve", ["reach"], "value", [1]],
+                ],
+            ],
+            "m2",
+            ["primary", ["valve_change", ["nav", ["Baker"], "valve", ["other"], "value", [1]]]],
+            "ia1",
+            ["primary", ["valve_change", ["nav", ["Baker"], "valve", ["ia"], "value", [1]]]],
+        ]
+    ]
+
+
+class PlayerStartTests(unittest.TestCase):
+    def test_only_the_place_and_yaw_of_player_and_stealth_change(self) -> None:
+        document = make_aiv_document()
+        map_records.move_player_start(document, [7.0, 8.0, 9.0], -35.0)
+        expected = make_aiv_document()
+        for place in (1, 3):
+            expected[0][place][1] = [7.0, 8.0, 9.0]
+            expected[0][place][2] = -35.0
+        self.assertEqual(document, expected)
+
+    def test_a_missing_start_is_refused(self) -> None:
+        for name in ("player", "stealth"):
+            document = make_aiv_document()
+            place = document[0].index(name)
+            del document[0][place : place + 2]
+            with self.subTest(name=name), self.assertRaisesRegex(RecordError, name):
+                map_records.move_player_start(document, [0.0, 0.0, 0.0], 0.0)
+
+
+class NavPointTests(unittest.TestCase):
+    def test_points_replace_the_bases_own_in_order(self) -> None:
+        document = make_waynet_document(point_names=("Able", "Baker", "Charlie"))
+        points = [NavPoint("Ridge", [1.0, 2.0, 3.0]), NavPoint("Gate", [4.0, 5.0, 6.0])]
+        gone = map_records.write_nav_points(document, [7.0, 8.0, 9.0], points)
+        self.assertEqual(gone, {"Charlie"})
+        self.assertEqual(
+            document,
+            [
+                [
+                    "version",
+                    [107],
+                    "name",
+                    ["waynet_1"],
+                    "node_00",
+                    [12, [7.0, 8.0, 9.0], [1], "name", ["MSG_START"], "auxname", ["Start"]],
+                    "node_01",
+                    [12, [1.0, 2.0, 3.0], [2], "name", ["Ridge"], "auxname", ["Able"]],
+                    "node_02",
+                    [12, [4.0, 5.0, 6.0], None, "name", ["Gate"], "auxname", ["Baker"]],
+                ]
+            ],
+        )
+
+    def test_a_start_alone_keeps_the_bases_points(self) -> None:
+        document = make_waynet_document()
+        self.assertEqual(map_records.write_nav_points(document, [7.0, 8.0, 9.0], []), set())
+        expected = make_waynet_document()
+        expected[0][5][1] = [7.0, 8.0, 9.0]
+        self.assertEqual(document, expected)
+
+    def test_points_can_be_added_to_a_net_with_only_a_start(self) -> None:
+        # Instant Action's first map has no nav points of its own.
+        document = make_waynet_document("waynet_ia1", point_names=())
+        points = [NavPoint(f"P{number}", [float(number), 0.0, 0.0]) for number in range(10)]
+        map_records.write_nav_points(document, None, points)
+        record = pairs(document[0])
+        self.assertEqual(record["node_00"][1:3], [[0.0, 1.0, 0.0], [1]])
+        self.assertEqual(record["node_10"][2], None)
+        names = [record[f"node_{number:02d}"][6][0] for number in range(1, 11)]
+        self.assertEqual(names, list(map_records.NAV_AUXNAMES))
+
+    def test_an_eleventh_point_and_a_net_without_a_start_are_refused(self) -> None:
+        point = NavPoint("P", [0.0, 0.0, 0.0])
+        with self.assertRaisesRegex(RecordError, "10 nav points"):
+            map_records.write_nav_points(make_waynet_document(), None, [point] * 11)
+        document = make_waynet_document()
+        del document[0][4:6]
+        with self.assertRaisesRegex(RecordError, "node_00"):
+            map_records.write_nav_points(document, None, [point])
+
+
+def make_region(name: str, *corners: tuple[float, float]) -> list:
+    """The form of the game's region files; corners are (x, z), in the game's order."""
+    record: list = ["version", [108], "name", [name]]
+    for number, (x, z) in enumerate(corners):
+        following = [(number + 1) % len(corners)]
+        record += [f"node_{number:02d}", [12, [x, 1.0, z], following]]
+    return [record]
+
+
+def square(name: str, left: float, top: float, right: float, bottom: float) -> list:
+    return make_region(name, (left, top), (left, bottom), (right, bottom), (right, top))
+
+
+def watch(region: str, *, inside: int = 0, outside: int = 0) -> list:
+    """One entry of the player's vlist, in the game's form."""
+    return [1, 0, 0.25, 0, 0, 0.1, 0, 0.8, inside, region, 0, 0.0, 0, 60.0, 1, "valve", outside]
+
+
+def holds(region: list, x: float, z: float) -> bool:
+    """The runtime's own region test, written out: never on the outer side of an edge."""
+    nodes = [value for name, value in pairs(region[0]).items() if name.startswith("node_")]
+    for _, (first_x, _, first_z), (following,) in nodes:
+        second_x, _, second_z = nodes[following][1]
+        normal_x, normal_z = second_z - first_z, -(second_x - first_x)
+        if (x - first_x) * normal_x + (z - first_z) * normal_z < 0:
+            return False
+    return True
+
+
+class RegionTests(unittest.TestCase):
+    """The base mission's own regions around the start and the play area."""
+
+    def setUp(self) -> None:
+        aiv = make_aiv_document()
+        aiv[0][1][5] = [
+            watch("reg_p1", inside=1),
+            watch("reg_inside_x", outside=1),
+            watch("reg_outside_x", outside=1),
+        ]
+        self.base = {
+            "aiv.zrd": aiv,
+            "waynet_4.zrd": make_waynet_document("waynet_4"),
+            "objectives.zrd": make_objectives_document(),
+            "reg_p1.zrd": square("reg_p1", 0.0, -30.0, 20.0, -10.0),
+            "reg_inside_x.zrd": square("reg_inside_x", -500.0, -500.0, 500.0, 500.0),
+            "reg_outside_x.zrd": square("reg_outside_x", -900.0, -900.0, 900.0, 900.0),
+        }
+
+    def edits(self, start: list[float]) -> dict:
+        edits = map_records.plan_edits(
+            lambda archive, name: self.base[name],
+            mission_number=4,
+            has_instant_action=False,
+            start=start,
+            yaw=0.0,
+            points=[],
+        )
+        return edits["readerm4"]
+
+    def test_the_fixture_squares_hold_their_middle(self) -> None:
+        self.assertTrue(holds(self.base["reg_inside_x.zrd"], 0.0, 0.0))
+        self.assertFalse(holds(self.base["reg_inside_x.zrd"], 501.0, 0.0))
+
+    def test_the_start_region_moves_with_the_start(self) -> None:
+        region = self.edits([110.0, 5.0, 80.0])["reg_p1.zrd"]
+        self.assertEqual(region[0][5][1], [100.0, 6.0, 70.0])
+        self.assertTrue(holds(region, 110.0, 80.0))
+
+    def test_a_region_that_is_somewhere_else_stays(self) -> None:
+        self.base["reg_p1.zrd"] = square("reg_p1", 200.0, 200.0, 220.0, 220.0)
+        self.assertNotIn("reg_p1.zrd", self.edits([110.0, 5.0, 80.0]))
+
+    def test_a_boundary_that_holds_the_start_stays(self) -> None:
+        self.assertEqual(set(self.edits([110.0, 5.0, 80.0])), {"aiv.zrd", "reg_p1.zrd"})
+
+    def test_a_boundary_widens_around_a_start_outside_it(self) -> None:
+        edits = self.edits([2000.0, 5.0, 0.0])
+        warning, loss = edits["reg_inside_x.zrd"], edits["reg_outside_x.zrd"]
+        for region in (warning, loss):
+            self.assertTrue(holds(region, 2000.0, 0.0))
+            self.assertTrue(holds(region, -400.0, -400.0), "the base's area must stay inside")
+            self.assertTrue(holds(region, 1000.0, 0.0), "the way between must be inside")
+        # Walking on, the player is warned first and loses later.
+        self.assertFalse(holds(warning, 2300.0, 0.0))
+        self.assertTrue(holds(loss, 2300.0, 0.0))
+        self.assertFalse(holds(loss, 2700.0, 0.0))
+
+    def test_the_warning_still_comes_before_the_loss_just_past_the_warning_edge(self) -> None:
+        # 800 lies between the two edges: the warning grows to 1000, so the loss at 900 must too.
+        edits = self.edits([800.0, 5.0, 0.0])
+        self.assertTrue(holds(edits["reg_inside_x.zrd"], 999.0, 0.0))
+        self.assertTrue(holds(edits["reg_outside_x.zrd"], 1399.0, 0.0))
+
+    def test_a_player_who_watches_nothing_keeps_every_region(self) -> None:
+        # An empty list in a converted file is null.
+        self.base["aiv.zrd"][0][1][5] = None
+        self.assertEqual(set(self.edits([2000.0, 5.0, 0.0])), {"aiv.zrd"})
+
+    def test_a_damaged_player_record_is_refused_with_the_name_of_its_file(self) -> None:
+        self.base["aiv.zrd"][0][1][5] = [[1, 0]]  # Too short for an entry that watches a region.
+        with self.assertRaisesRegex(RecordError, "readerm4.zbd, aiv.zrd: the player's record"):
+            self.edits([110.0, 5.0, 80.0])
+
+    def test_a_start_in_a_region_to_stay_out_of_is_refused(self) -> None:
+        # As on c4b: going into the first region warns the player, and into the second one loses.
+        self.base["aiv.zrd"][0][1][5] = [
+            watch("reg_p1", inside=1),
+            watch("reg_inside_x", inside=1),
+            watch("reg_outside_x", inside=1),
+        ]
+        self.base["reg_inside_x.zrd"] = square("reg_inside_x", 50.0, 0.0, 400.0, 400.0)
+        self.base["reg_outside_x.zrd"] = square("reg_outside_x", 100.0, 50.0, 300.0, 300.0)
+        for x, z in ((110.0, 80.0), (60.0, 10.0)):
+            with self.assertRaisesRegex(RecordError, f"x {x:.0f}, z {z:.0f} lies where"):
+                self.edits([x, 5.0, z])
+        self.assertEqual(set(self.edits([-300.0, 5.0, 80.0])), {"aiv.zrd", "reg_p1.zrd"})
+
+
+class PlanTests(unittest.TestCase):
+    """What changes in which archive; the base has missions the map doesn't use."""
+
+    def setUp(self) -> None:
+        self.base = {
+            ("readerm1", "aiv.zrd"): make_aiv_document(),
+            ("readeria1", "aiv.zrd"): make_aiv_document(),
+            ("reader", "waynet_1.zrd"): make_waynet_document(),
+            ("reader", "waynet_ia1.zrd"): make_waynet_document("waynet_ia1", ("Able",)),
+            ("reader", "objectives.zrd"): make_objectives_document(),
+        }
+
+    def plan(self, **changes: object) -> dict:
+        arguments = {
+            "mission_number": 1,
+            "has_instant_action": True,
+            "start": None,
+            "yaw": 0.0,
+            "points": [],
+        }
+        arguments.update(changes)
+        before = copy.deepcopy(self.base)
+        edits = map_records.plan_edits(lambda *key: self.base[key], **arguments)
+        self.assertEqual(self.base, before, "the base documents must not change")
+        return edits
+
+    def test_nothing_authored_changes_nothing(self) -> None:
+        self.base.clear()  # Not even read, so an unusual base still exports.
+        self.assertEqual(self.plan(), {})
+
+    def test_start_and_point_reach_the_mission_and_instant_action(self) -> None:
+        points = [NavPoint("Ridge", [1.0, 2.0, 3.0])]
+        edits = self.plan(start=[7.0, 8.0, 9.0], yaw=15.0, points=points)
+        self.assertEqual(set(edits), {"reader", "readerm1", "readeria1"})
+        self.assertEqual(
+            set(edits["reader"]), {"waynet_1.zrd", "waynet_ia1.zrd", "objectives.zrd"}
+        )
+        objectives = pairs(edits["reader"]["objectives.zrd"][0])
+        original = pairs(make_objectives_document()[0])
+        self.assertEqual(
+            objectives["m1"][1][3], ["desc", ["MSG_2"], "valve", ["reach"], "value", [1]]
+        )
+        self.assertEqual(objectives["m1"][1][1], original["m1"][1][1])
+        # Baker never existed in Instant Action's net, and mission 2 isn't part of the map.
+        self.assertEqual(objectives["ia1"], original["ia1"])
+        self.assertEqual(objectives["m2"], original["m2"])
+
+    def test_a_base_without_instant_action(self) -> None:
+        del self.base["readeria1", "aiv.zrd"], self.base["reader", "waynet_ia1.zrd"]
+        edits = self.plan(has_instant_action=False, start=[7.0, 8.0, 9.0])
+        self.assertEqual(set(edits), {"reader", "readerm1"})
+
+    def test_a_refusal_names_the_file(self) -> None:
+        self.base["readerm1", "aiv.zrd"] = [["stealth", [0, [0.0, 0.0, 0.0], 0.0]]]
+        with self.assertRaisesRegex(RecordError, r"readerm1\.zbd, aiv\.zrd: 'player'"):
+            self.plan(start=[7.0, 8.0, 9.0])
+
+
+class SpawnNavValidationTests(unittest.TestCase):
+    """What the project check accepts and refuses, on a base without object slots too."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.install = self.root / "install"
+        self.install.mkdir()
+        self.cache = self.root / "cache"
+        self.out_path = self.root / "out" / "map.mw3pack"
+        self.out_path.parent.mkdir()
+
+    def _validate(self, project: MapPackProject) -> tuple:
+        return map_world._validate_project_inputs(
+            project,
+            self.out_path,
+            game_root=self.install,
+            cache_dir=self.cache,
+            replace=False,
+        )
+
+    def _project(self, assets: list[MapAsset], base: str = "c4b") -> MapPackProject:
+        return MapPackProject(
+            pack_id="test-pack",
+            pack_title="Test",
+            author="test",
+            version="1.0.0",
+            description="",
+            base_operation=base,
+            assets=assets,
+        )
+
+    def test_spawn_and_nav_need_no_object_slots_on_c4b(self) -> None:
+        project = self._project(
+            [
+                MapAsset("s1", "spawn", "Start", 1.0, 0.0, 2.0, yaw_deg=90.0, faction="player"),
+                MapAsset("n1", "nav", "Alpha", 3.0, 0.0, 4.0),
+            ]
+        )
+        self.assertEqual(self._validate(project)[5], "c4b")
+
+    def test_enemy_spawn_is_refused_naming_the_asset(self) -> None:
+        project = self._project([MapAsset("s1", "spawn", "Foe Start", 0.0, 0.0, 0.0)])
+        with self.assertRaisesRegex(map_world.MapExportError, r"object: Foe Start: .*faction"):
+            self._validate(project)
+
+    def test_an_enemy_spawn_does_not_use_up_the_one_start(self) -> None:
+        enemy = MapAsset("e1", "spawn", "Enemy", 0.0, 0.0, 0.0, faction="enemy")
+        player = MapAsset("p1", "spawn", "Start", 0.0, 0.0, 0.0, faction="player")
+        problems = map_world.point_problems([enemy, player])
+        self.assertEqual([asset.asset_id for asset, _message in problems], ["e1"])
+
+    def test_two_player_spawns_are_refused(self) -> None:
+        project = self._project(
+            [
+                MapAsset("s1", "spawn", "First", 0.0, 0.0, 0.0, faction="player"),
+                MapAsset("s2", "spawn", "Second", 1.0, 0.0, 1.0, faction="player"),
+            ]
+        )
+        with self.assertRaisesRegex(map_world.MapExportError, "Second: a map has one start"):
+            self._validate(project)
+
+    def test_eleven_nav_points_are_refused(self) -> None:
+        assets = [MapAsset(f"n{i}", "nav", f"P{i}", 0.0, 0.0, 0.0) for i in range(11)]
+        with self.assertRaisesRegex(map_world.MapExportError, "room for 10 nav points"):
+            self._validate(self._project(assets))
+
+    def test_bad_nav_names_are_refused(self) -> None:
+        cases = (
+            ("", "1-32"),
+            ("   ", "1-32"),
+            ("A" * 33, "1-32"),
+            ("MSG_Hello", "MSG_"),
+            ("Nö", "plain letters"),
+            ("tab\tname", "plain letters"),
+        )
+        for name, fragment in cases:
+            with self.subTest(name=name):
+                project = self._project([MapAsset("n1", "nav", name, 0.0, 0.0, 0.0)])
+                with self.assertRaisesRegex(map_world.MapExportError, fragment):
+                    self._validate(project)
+
+
+def make_ground_scene() -> tuple[list[dict], list[dict]]:
+    """A floor quad at y=0 and a hill quad lifted to y=6 by its node's ty.
+
+    Every face winds so the game's directed edge test takes it as ground (its normal
+    points up): corner 0, then the corners counterclockwise seen from above.
+    """
+    world = make_world_node(
+        left=-100.0, top=-100.0, right=100.0, bottom=100.0, rows=1, columns=1
+    )
+    floor_model = make_terrain_model(
+        [
+            (-100.0, 0.0, -100.0),
+            (-100.0, 0.0, 100.0),
+            (100.0, 0.0, 100.0),
+            (100.0, 0.0, -100.0),
+        ]
+    )
+    floor_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
+    hill_model = make_terrain_model(
+        [(-10.0, 0.0, -10.0), (-10.0, 0.0, 10.0), (10.0, 0.0, 10.0), (10.0, 0.0, -10.0)]
+    )
+    hill_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
+    hill_transform = {
+        "RotateTranslateScale": {
+            "rotate": {"x": 0.0, "y": 0.0, "z": 0.0},
+            "translate": {"x": 0.0, "y": 6.0, "z": 0.0},
+            "scale": {"x": 1.0, "y": 1.0, "z": 1.0},
+        }
+    }
+    nodes = [
+        world,
+        make_terrain_node("floor", 0, floor_model, cell_x=0, cell_z=0),
+        make_terrain_node("hill", 1, hill_model, cell_x=0, cell_z=0, transform=hill_transform),
+    ]
+    return nodes, [floor_model, hill_model]
+
+
+def _make_two_surface_scene(top_y: float) -> tuple[list[dict], list[dict]]:
+    """A floor quad at y=0 over the whole area and one quad at top_y over (0, 0)."""
+    world = make_world_node(
+        left=-100.0, top=-100.0, right=100.0, bottom=100.0, rows=1, columns=1
+    )
+    floor_model = make_terrain_model(
+        [
+            (-100.0, 0.0, -100.0),
+            (-100.0, 0.0, 100.0),
+            (100.0, 0.0, 100.0),
+            (100.0, 0.0, -100.0),
+        ]
+    )
+    floor_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
+    top_model = make_terrain_model(
+        [(-5.0, top_y, -5.0), (-5.0, top_y, 5.0), (5.0, top_y, 5.0), (5.0, top_y, -5.0)]
+    )
+    top_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
+    nodes = [
+        world,
+        make_terrain_node("floor", 0, floor_model, cell_x=0, cell_z=0),
+        make_terrain_node("top", 1, top_model, cell_x=0, cell_z=0),
+    ]
+    return nodes, [floor_model, top_model]
+
+
+def _add_surface(
+    nodes: list[dict],
+    models: list[dict],
+    name: str,
+    corners: list[tuple[float, float, float]],
+    *,
+    strip: bool = False,
+    active: bool = True,
+    altitude_surface: bool = True,
+    terrain: bool = True,
+    parent: int = 0,
+    transform: object = "Initial",
+) -> dict:
+    """Append one node with one polygon over `corners` (wound up), and return the node."""
+    model = make_terrain_model(corners)
+    model["polygons"] = [
+        {"vertex_indices": list(range(len(corners))), "flags": {"tri_strip": strip}}
+    ]
+    node = make_terrain_node(name, len(models), model, cell_x=0, cell_z=0, transform=transform)
+    node["flags"]["active"] = active
+    node["flags"]["terrain"] = terrain
+    node["flags"]["altitude_surface"] = altitude_surface
+    node["parent_indices"] = [parent]
+    nodes.append(node)
+    models.append(model)
+    return node
+
+
+class GroundLookupTests(unittest.TestCase):
+    def test_all_surfaces_over_a_point_and_translation_honoured(self) -> None:
+        nodes, models = make_ground_scene()
+        self.assertEqual(sorted(map_scenery.ground_heights(nodes, models, 0.0, 0.0)), [0.0, 6.0])
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 50.0, 50.0), [0.0])
+
+    def test_nearest_surface_to_the_authored_height_wins(self) -> None:
+        nodes, models = make_ground_scene()
+        self.assertEqual(map_scenery.ground_height(nodes, models, 0.0, 0.0, 5.0, "Nav"), 6.0)
+        self.assertEqual(map_scenery.ground_height(nodes, models, 0.0, 0.0, 1.0, "Nav"), 0.0)
+
+    def test_a_point_over_water_stands_on_the_bed(self) -> None:
+        nodes, models = make_ground_scene()
+        models[1]["polygons"][0]["materials"] = [{"material_index": 1, "uv_coords": []}]
+        water = map_scenery.water_material_indexes(
+            [{"Textured": {"soil": "Default"}}, {"Textured": {"soil": "Water"}}]
+        )
+        height = map_scenery.ground_height(nodes, models, 0.0, 0.0, 6.0, "Nav", water)
+        self.assertEqual(height, 0.0)
+
+    def test_a_node_the_game_skips_for_ground_is_skipped(self) -> None:
+        nodes, models = make_ground_scene()
+        nodes[2]["flags"]["altitude_surface"] = False
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 0.0, 0.0), [0.0])
+
+    def test_outside_the_ground_is_refused_naming_the_asset(self) -> None:
+        nodes, models = make_ground_scene()
+        with self.assertRaisesRegex(
+            map_scenery.SceneryError, r"object: Far Point: .*outside the ground"
+        ):
+            map_scenery.ground_height(nodes, models, 500.0, 500.0, 0.0, "Far Point")
+
+    def test_non_terrain_nodes_are_not_ground(self) -> None:
+        nodes, models = make_ground_scene()
+        prop_model = make_terrain_model(
+            [
+                (-100.0, 99.0, -100.0),
+                (-100.0, 99.0, 100.0),
+                (100.0, 99.0, 100.0),
+                (100.0, 99.0, -100.0),
+            ]
+        )
+        prop_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
+        nodes.append(
+            make_terrain_node("prop", 2, prop_model, cell_x=0, cell_z=0, is_terrain=False)
+        )
+        models.append(prop_model)
+        self.assertEqual(sorted(map_scenery.ground_heights(nodes, models, 0.0, 0.0)), [0.0, 6.0])
+
+    def test_ground_reflects_terrain_edits(self) -> None:
+        nodes, models = make_ground_scene()
+        triangle_model = make_terrain_model(
+            [(0.0, 0.0, 0.0), (0.0, 0.0, 50.0), (50.0, 0.0, 0.0)]
+        )
+        triangle_model["polygons"] = [{"vertex_indices": [0, 1, 2], "flags": {}}]
+        nodes.append(make_terrain_node("tilt", 2, triangle_model, cell_x=0, cell_z=0))
+        models.append(triangle_model)
+        result = map_scenery.apply_terrain_edits(nodes, models, {"0.0,0.0": 30.0})
+        self.assertEqual(result.changed_vertices, 1)
+        # Plane through (0,30,0), (50,0,0), (0,0,50): y = 30 * (1 - x/50 - z/50).
+        heights = map_scenery.ground_heights(nodes, models, 25.0, 5.0)
+        self.assertEqual(len(heights), 2)
+        self.assertAlmostEqual(sorted(heights)[1], 12.0, delta=1e-6)
+        self.assertEqual(sorted(heights)[0], 0.0)
+
+    def test_a_face_seen_from_below_is_not_ground(self) -> None:
+        nodes, models = make_ground_scene()
+        # The same quad wound the other way faces down, and the game's directed edge
+        # test refuses it.
+        _add_surface(
+            nodes,
+            models,
+            "ceiling",
+            [(-20.0, 50.0, -20.0), (20.0, 50.0, -20.0), (20.0, 50.0, 20.0), (-20.0, 50.0, 20.0)],
+        )
+        self.assertEqual(sorted(map_scenery.ground_heights(nodes, models, 0.0, 0.0)), [0.0, 6.0])
+
+    def test_a_point_exactly_on_an_outer_edge_is_ground(self) -> None:
+        nodes, models = make_ground_scene()
+        # (-100, 0) lies exactly on the floor quad's edge; the game's 0.0001 tolerance
+        # keeps the point on the ground.
+        self.assertEqual(map_scenery.ground_heights(nodes, models, -100.0, 0.0), [0.0])
+
+    def test_a_strip_counts_with_the_games_corner_order(self) -> None:
+        nodes, models = make_ground_scene()
+        # point_polygon (gmod_hit.cpp 0x0054be40) cuts a strip into (v0, v1, v2) and
+        # (v1, v3, v2) — not consecutive triples, whose second triangle would wind
+        # down and count for nothing.
+        _add_surface(
+            nodes,
+            models,
+            "strip",
+            [(30.0, 7.0, 0.0), (30.0, 7.0, 10.0), (40.0, 7.0, 0.0), (40.0, 7.0, 10.0)],
+            strip=True,
+        )
+        # (32, 2) lies in the first triangle; (38, 8) only in the second.
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 32.0, 2.0), [0.0, 7.0])
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 38.0, 8.0), [0.0, 7.0])
+
+    def test_a_bridge_without_the_terrain_flag_counts(self) -> None:
+        nodes, models = make_ground_scene()
+        _add_surface(
+            nodes,
+            models,
+            "bridge",
+            [(-5.0, 9.0, -5.0), (-5.0, 9.0, 5.0), (5.0, 9.0, 5.0), (5.0, 9.0, -5.0)],
+            terrain=False,
+        )
+        self.assertEqual(
+            sorted(map_scenery.ground_heights(nodes, models, 0.0, 0.0)), [0.0, 6.0, 9.0]
+        )
+
+    def test_an_inactive_node_is_left_out(self) -> None:
+        nodes, models = make_ground_scene()
+        nodes[2]["flags"]["active"] = False  # the hill
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 0.0, 0.0), [0.0])
+
+    def test_a_child_inherits_its_parents_rotation(self) -> None:
+        nodes, models = make_ground_scene()
+        yaw_90 = {
+            "RotateTranslateScale": {
+                "rotate": {"x": 0.0, "y": math.pi / 2, "z": 0.0},
+                "translate": {"x": 0.0, "y": 0.0, "z": 0.0},
+                "scale": {"x": 1.0, "y": 1.0, "z": 1.0},
+            }
+        }
+        parent = make_terrain_node(
+            "rot_parent", 0, models[0], cell_x=0, cell_z=0, transform=yaw_90
+        )
+        parent["model_index"] = -1  # a grouping node: no model of its own
+        nodes.append(parent)
+        parent_index = len(nodes) - 1
+        # The runtime's matrix for a yaw of +90 degrees turns the child's +x axis
+        # toward -z (rotate_y, zmth_matrix.cpp 0x005207b0: Ry = [[c,0,s],[0,1,0],
+        # [-s,0,c]]), so this quad — local x in [10, 20], z in [0, 10] — lands at
+        # z = -x, over (0..10, -20..-10).
+        child = _add_surface(
+            nodes,
+            models,
+            "child_quad",
+            [(10.0, 5.0, 0.0), (10.0, 5.0, 10.0), (20.0, 5.0, 10.0), (20.0, 5.0, 0.0)],
+            parent=parent_index,
+        )
+        parent["child_indices"] = [nodes.index(child)]
+        self.assertEqual(
+            sorted(map_scenery.ground_heights(nodes, models, 5.0, -15.0)), [0.0, 5.0]
+        )
+        # Where the quad would sit without the rotation, only the floor is.
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 15.0, 5.0), [0.0])
+
+    def test_a_part_named_destroyed_does_not_count(self) -> None:
+        nodes, models = make_ground_scene()
+        _add_surface(
+            nodes,
+            models,
+            "destroyed",
+            [(-20.0, 99.0, -20.0), (-20.0, 99.0, 20.0), (20.0, 99.0, 20.0), (20.0, 99.0, -20.0)],
+        )
+        self.assertEqual(sorted(map_scenery.ground_heights(nodes, models, 0.0, 0.0)), [0.0, 6.0])
+
+    def test_a_node_with_a_damaged_transform_is_left_out(self) -> None:
+        nodes, models = make_ground_scene()
+        # A transform that is neither "Initial" nor a RotateTranslateScale is damaged.
+        _add_surface(
+            nodes,
+            models,
+            "broken",
+            [(-20.0, 40.0, -20.0), (-20.0, 40.0, 20.0), (20.0, 40.0, 20.0), (20.0, 40.0, -20.0)],
+            transform={"NotARotateTranslateScale": {}},
+        )
+        self.assertEqual(sorted(map_scenery.ground_heights(nodes, models, 0.0, 0.0)), [0.0, 6.0])
+
+    def test_a_start_under_a_surface_6m_up_is_placed_on_it(self) -> None:
+        nodes, models = _make_two_surface_scene(6.0)
+        ground = map_scenery.Ground(nodes, models)
+        self.assertEqual(
+            ground.place(0.0, 0.0, 0.0, "Start", map_scenery.MECH_GROUND_STEP), 6.0
+        )
+
+    def test_a_start_under_a_surface_15m_up_stays_below_it(self) -> None:
+        nodes, models = _make_two_surface_scene(15.0)
+        ground = map_scenery.Ground(nodes, models)
+        self.assertEqual(
+            ground.place(0.0, 0.0, 0.0, "Start", map_scenery.MECH_GROUND_STEP), 0.0
+        )
+
+    def test_a_nav_point_stays_below_a_surface_that_would_lift_a_start(self) -> None:
+        nodes, models = _make_two_surface_scene(6.0)
+        ground = map_scenery.Ground(nodes, models)
+        self.assertEqual(ground.place(0.0, 0.0, 0.0, "Nav", map_scenery.KEEP_SURFACE), 0.0)
+
+
+class ManifestEntryTests(unittest.TestCase):
+    """A record the pack adds to an archive is listed in its manifest, once, last."""
+
+    def test_a_new_record_is_appended_once_last_with_the_made_comment(self) -> None:
+        manifest = [
+            {"name": "aiv.zrd", "flags": 45991, "info": {"Valid": {"comment": "c", "datetime": "d"}}},
+            {"name": "waynet_1.zrd", "flags": 45991, "info": {"Valid": {"comment": "c", "datetime": "d"}}},
+        ]
+        self.assertTrue(map_records.add_manifest_entry(manifest, "player_loadout.zrd"))
+        self.assertEqual(len(manifest), 3)
+        self.assertEqual(manifest[-1]["name"], "player_loadout.zrd")
+        self.assertEqual(manifest[-1]["flags"], 45991)
+        self.assertEqual(
+            manifest[-1]["info"]["Valid"],
+            {"comment": "Made by Mod Studio", "datetime": map_records.MADE_DATETIME},
+        )
+        # Listed already: not added again, and the order stays.
+        self.assertFalse(map_records.add_manifest_entry(manifest, "player_loadout.zrd"))
+        self.assertEqual(len(manifest), 3)
+        self.assertFalse(map_records.add_manifest_entry(manifest, "aiv.zrd"))
+        self.assertEqual([entry["name"] for entry in manifest][-1], "player_loadout.zrd")
+
+    def test_a_manifest_that_is_not_a_list_is_refused(self) -> None:
+        with self.assertRaises(RecordError):
+            map_records.add_manifest_entry({"name": "x"}, "player_loadout.zrd")
+
+
+if __name__ == "__main__":
+    unittest.main()

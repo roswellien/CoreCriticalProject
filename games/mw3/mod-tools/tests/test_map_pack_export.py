@@ -1,0 +1,260 @@
+"""Asset-free tests for map_export: the support table, project checks and leaving parts out."""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+TESTS_DIR = Path(__file__).resolve().parent
+MOD_TOOLS_DIR = TESTS_DIR.parent
+REPO_ROOT = MOD_TOOLS_DIR.parents[2]
+for _import_dir in (str(MOD_TOOLS_DIR), str(REPO_ROOT / "tools" / "packs")):
+    if _import_dir not in sys.path:
+        sys.path.insert(0, _import_dir)
+
+from editor.core import environment, map_cache, map_export, map_scenery, map_world  # noqa: E402
+
+PROJECT = {
+    "format": "MW3_MAP_PACK_V1",
+    "pack_id": "test_map",
+    "pack_title": "Test Map",
+    "author": "Tester",
+    "version": "1.0.0",
+    "description": "",
+    "base_operation": "c1",
+    "assets": [],
+    "drop_config": {},
+}
+
+
+def an_object(kind: str, number: int = 1, **fields) -> dict:
+    return {
+        "asset_id": f"{kind}_{number}",
+        "asset_type": kind,
+        "name": f"{kind} {number}",
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0,
+        **fields,
+    }
+
+
+class MapExportTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name)
+
+    def write(self, **changes) -> Path:
+        document = {**copy.deepcopy(PROJECT), **changes}
+        (self.folder / "project.json").write_text(json.dumps(document), encoding="utf-8")
+        return self.folder
+
+    def set_state(self, field: str, state: str) -> None:
+        table = copy.deepcopy(map_export.load_support())
+        table["fields"][field]["state"] = state
+        patch = mock.patch.object(map_export, "load_support", return_value=table)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def build(self, **options) -> tuple[dict, mock.Mock]:
+        """Build with the real checks, but a stand-in for the part that needs the game."""
+
+        def fake_build(project, archive, **_):
+            archive.write_bytes(b"archive")
+            return archive
+
+        with mock.patch.object(map_world, "build_mw3pack", side_effect=fake_build) as builder:
+            result = map_export.build_project(
+                self.folder,
+                self.folder,
+                game_root=self.folder,
+                mech3ax_dir=self.folder,
+                cache_dir=self.folder,
+                **options,
+            )
+        return result, builder
+
+    # Ours (#1363): the editor and builder must offer the same copyable types.
+    def test_table_has_the_builders_own_templates_and_limits(self) -> None:
+        table = map_export.load_support()
+        self.assertEqual(set(table["objects"]), set(map_cache.BASE_WORLDS))
+        self.assertEqual(table["object_limit"], 200)
+        self.assertEqual(table["fields"]["objects.placement"]["state"], "game")
+        for base, counts in table["objects"].items():
+            templates = map_scenery.OBJECT_TEMPLATES[base]
+            self.assertEqual(counts, {kind: None for kind in templates})
+
+    def test_empty_map_has_no_problem_and_names_its_mission(self) -> None:
+        result = map_export.check_project(self.write())
+        self.assertEqual(result["problems"], [])
+        self.assertEqual(result["missions"], [{"world": "test_map", "number": 1}])
+        self.assertEqual(result["not_in_game"], [])
+
+    def test_bad_details_are_named_and_never_skippable(self) -> None:
+        self.write(pack_id="c1", pack_title="", version="1", base_operation="t1")
+        problems = map_export.check_project(self.folder)["problems"]
+        self.assertEqual(
+            [problem["field"] for problem in problems],
+            ["pack_id", "pack_title", "version", "base_operation"],
+        )
+        self.assertFalse(any(problem["skippable"] for problem in problems))
+        with self.assertRaisesRegex(map_world.MapExportError, "stock world"):
+            self.build(skip_unsupported=True)
+
+    def test_parts_the_game_cannot_use_stop_the_export_until_left_out(self) -> None:
+        self.set_state("spawn", "saved")
+        self.set_state("nav", "saved")
+        self.set_state("drop_config.player", "saved")
+        factories = [an_object("factory", number) for number in (1, 2)]
+        others = [an_object("spawn"), an_object("nav"), an_object("dock"), an_object("trig_evac")]
+        self.write(assets=factories + others, drop_config={"player_mech": "mech_madcat"})
+        before = (self.folder / "project.json").read_bytes()
+
+        with self.assertRaisesRegex(map_world.MapExportError, "can't be exported"):
+            self.build()
+        result, builder = self.build(skip_unsupported=True)
+
+        self.assertEqual(
+            [(item["code"], item["asset_id"]) for item in result["left_out"]],
+            [
+                ("spawn", "spawn_1"),
+                ("nav", "nav_1"),
+                ("object_type", "dock_1"),
+                ("drop_config", None),
+            ],
+        )
+        exported = builder.call_args.args[0]
+        self.assertEqual(
+            [item.asset_id for item in exported.assets], ["factory_1", "factory_2", "trig_evac_1"]
+        )
+        self.assertEqual(exported.drop_config, {})
+        self.assertEqual((self.folder / "project.json").read_bytes(), before)
+        self.assertEqual(Path(result["archive"]).name, "test_map-1.0.0.mw3pack")
+        self.assertNotIn("problems", result)
+
+    def test_objects_that_share_an_id_are_told_apart(self) -> None:
+        factories = [an_object("factory"), an_object("factory")]
+        self.write(assets=factories)
+        table = map_export.load_support()
+        table["object_limit"] = 1
+        with mock.patch.object(map_export, "load_support", return_value=table):
+            result, builder = self.build(skip_unsupported=True)
+        self.assertEqual(len(result["left_out"]), 1)
+        self.assertEqual(len(builder.call_args.args[0].assets), 1)
+
+    def test_null_count_means_no_limit(self) -> None:
+        table = map_export.load_support()
+        table["objects"]["c1"]["factory"] = None
+        self.write(assets=[an_object("factory", number) for number in range(50)])
+        with mock.patch.object(map_export, "load_support", return_value=table):
+            self.assertEqual(map_export.check_project(self.folder)["problems"], [])
+
+    def test_objects_past_the_map_limit_are_named(self) -> None:
+        table = map_export.load_support()
+        table["object_limit"] = 2
+        self.write(assets=[an_object("bunker", number) for number in (1, 2, 3)])
+        with mock.patch.object(map_export, "load_support", return_value=table):
+            problems = map_export.check_project(self.folder)["problems"]
+        self.assertEqual([item["asset_id"] for item in problems], ["bunker_3"])
+
+    def test_field_that_works_in_game_is_neither_stopped_nor_noted(self) -> None:
+        self.write(assets=[an_object("spawn")])
+        self.set_state("spawn", "game")
+        self.assertEqual(map_export.check_project(self.folder)["problems"], [])
+
+    def test_drop_config_shape_is_checked(self) -> None:
+        self.write(drop_config={"player_mech": "mech_madcat"})
+        self.assertEqual(map_export.check_project(self.folder)["problems"], [])
+        self.write(drop_config={"player_mech": "mech_madcat", "weapons": {"right_arm": 5}})
+        problems = map_export.check_project(self.folder)["problems"]
+        self.assertEqual([problem["field"] for problem in problems], ["drop_config"])
+        self.assertIn("must be a name, a list, or null", problems[0]["message"])
+        self.assertFalse(problems[0]["skippable"])
+        self.write(drop_config={"player_mech": "mech_madcat", "armor_tons": "lots"})
+        problems = map_export.check_project(self.folder)["problems"]
+        self.assertEqual(problems[0]["message"], "drop_config.armor_tons: it must be a number.")
+        self.assertFalse(problems[0]["skippable"])
+        self.write(drop_config=["mech_madcat"])
+        with self.assertRaisesRegex(ValueError, "drop_config must be an object or null"):
+            map_export.check_project(self.folder)
+
+    def test_used_fields_the_game_ignores_are_noted(self) -> None:
+        self.write(
+            assets=[an_object("bunker", health=250, is_objective=True), an_object("trig_evac")],
+            objectives={"primary": [{"desc": "Win"}], "briefing_text": "Go"},
+            lighting={"time_of_day": 6.0, "fog_distance": 800, "rain_intensity": 0.5},
+        )
+        fields = {note["field"] for note in map_export.check_project(self.folder)["not_in_game"]}
+        self.assertEqual(
+            fields,
+            {
+                "objects.combat",
+                "objects.objective",
+                "triggers",
+                "objectives",
+                "briefing",
+                "lighting.time_of_day",
+                "lighting.fog",
+                "lighting.rain",
+            },
+        )
+
+    def test_lighting_groups_match_the_table_and_the_lighting_fields(self) -> None:
+        rows = {name for name in map_export.load_support()["fields"] if name.startswith("lighting.")}
+        self.assertEqual(rows, {f"lighting.{group}" for group in map_export.LIGHTING_GROUPS})
+        known = {item.name for item in dataclasses.fields(environment.EnvironmentConfig)}
+        grouped = {name for names in map_export.LIGHTING_GROUPS.values() for name in names}
+        # These two have no editor: they describe lamps and indoor maps of the original game.
+        self.assertEqual(known - grouped, {"env_lights", "is_interior"})
+        self.assertEqual(grouped - known, set())
+
+    def test_unreadable_projects_are_refused_by_name(self) -> None:
+        cases = {
+            '{"format": "MW3_MAP_PACK_V1", "a": 1, "a": 2}': "'a' twice",
+            '{"format": "MW3_MAP_PACK_V1", "a": NaN}': "NaN",
+            '{"format": "MW3_MAP_PACK_V1", "a": 1e999}': "1e999",
+            '{"format": "MW3_MAP_PACK_V1", "assets": {}}': "assets must be a list",
+            '{"format": "MW3_MAP_PACK_V1", "assets": [1]}': "Object 1",
+            '{"format": "MW3_MAP_PACK_V1", "assets": [{"x": "far"}]}': "wrong type",
+            '{"format": "other"}': "not a map project",
+            "{": "not valid JSON",
+        }
+        for text, message in cases.items():
+            with self.subTest(text=text):
+                (self.folder / "project.json").write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, message):
+                    map_export.check_project(self.folder)
+        (self.folder / "project.json").unlink()
+        with self.assertRaisesRegex(ValueError, "not found"):
+            map_export.check_project(self.folder)
+
+    def test_bridge_commands_reply_with_one_json_object(self) -> None:
+        self.write(assets=[an_object("dock")])
+        bridge = [sys.executable, "-B", "-I", str(MOD_TOOLS_DIR / "studio_bridge.py")]
+        folder = str(self.folder)
+        checked = subprocess.run(
+            [*bridge, "map-check-project", "--project", folder], capture_output=True, text=True
+        )
+        self.assertEqual(json.loads(checked.stdout)["problems"][0]["code"], "object_type")
+        folders = [
+            word
+            for name in ("--project", "--output", "--game-root", "--mech3ax-dir", "--cache-dir")
+            for word in (name, folder)
+        ]
+        refused = subprocess.run(
+            [*bridge, "map-build-pack", *folders], capture_output=True, text=True
+        )
+        self.assertEqual(refused.returncode, 1)
+        self.assertEqual(json.loads(refused.stdout)["context"], "project")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2130,6 +2130,7 @@ void switch_mods(Args& a, const sdlfe::RestartTo& to) {
   mech3::set_pilots_folder("");
   mech3::set_configs_folder("");
   mech3::mod_worlds().clear();
+  mech3::mod_world_bases().clear();  // ours (#1345): the new mods name their own bases
   mech3::mod_ia_worlds().clear();
   zutl::mounts() = {};
   choose_entry(a);
