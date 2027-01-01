@@ -161,9 +161,11 @@ internal static class MapLoadoutChecks
         var loadout = new MapLoadout(project) { Choices = Choices() };
         foreach (var weapons in new JsonObject?[] { null, [] })
         {
-            var drop = new JsonObject { ["player_mech"] = "mech_madcat" };
+            // The builder doesn't mind the capitals, so Studio has to know the mech too.
+            var drop = new JsonObject { ["player_mech"] = "mech_MadCat" };
             if (weapons is not null) drop["weapons"] = weapons;
             project.Document["drop_config"] = drop;
+            var before = drop.DeepClone();
             Require(loadout.ArmorTons == 10 && loadout.HeatSinks == 12 && loadout.JumpJets == 0
                 && loadout.Weapons()["center_torso"].SequenceEqual(["MGUN"]),
                 "The stock values that the game uses aren't shown.");
@@ -173,7 +175,8 @@ internal static class MapLoadoutChecks
                 && drop["weapons"]!["center_torso"] is JsonArray,
                 "Adding a weapon dropped the stock ones.");
             project.History.Undo();
-            Require(loadout.Weapons().Count == 1, "Adding the first weapon isn't one undo step.");
+            Require(JsonNode.DeepEquals(before, project.Document["drop_config"])
+                && !project.History.CanUndo, "Adding the first weapon isn't one undo step.");
         }
         project.Document["drop_config"]!["armor_tons"] = "much";
         Require(loadout.ArmorTons is null, "An unreadable value is shown as the stock one.");
