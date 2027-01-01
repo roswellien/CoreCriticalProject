@@ -157,6 +157,7 @@ try
     Check("blend import preflight before the bridge", BlendPreflight);
     Check("cancellation versus bridge deadline status", CancellationStatus);
     Check("installed and source tool layouts", LayoutModes);
+    Check("the Mech3AX folder choice", Mech3AxChoice);
     Check("normalized scene and version, size and vertex limits", SceneLimits);
     Check("source normalization and Z-up to Y-up display frame", ViewFrameChecks);
     Check("top-level field edits follow converter constraints", FieldEdits);
@@ -1320,6 +1321,8 @@ void LayoutModes()
     Require(installed.IsInstalled && installed.InstallRoot == install
         && installed.ToolsRoot == tools
         && installed.PythonExecutable == python, "Installed layout used the wrong root.");
+    Require(installed.ShippedMech3AxPath == Path.Combine(tools, "third-party", "mech3ax"),
+        "The shipped Mech3AX path is not under Tools/ModTools/third-party/mech3ax.");
     File.Delete(python);
     Expect<FileNotFoundException>(() => ModStudioLayout.Discover(app));
 
@@ -1337,6 +1340,47 @@ void LayoutModes()
     Require(discovered.TemplatePath == Path.Combine(source, "games", "mw3", "mod-tools",
         "templates", "hatamoto-26t"), "Template layout is wrong.");
     Expect<FileNotFoundException>(() => ModStudioLayout.Discover(executableDirectory, () => null));
+}
+
+void Mech3AxChoice()
+{
+    var settingsFile = Path.Combine(Folder("mech3ax-settings"), "settings.json");
+    var settings = new ModStudioSettings(settingsFile);
+
+    // No folder set and no shipped copy: today's message stays.
+    var none = MapTools.ResolveMech3Ax(settings, null);
+    Require(none is { Folder: null, Problem: not null }
+        && none.Problem.Contains("File › Set Mech3AX…", StringComparison.Ordinal),
+        "A checkout without the shipped folder lost the old message.");
+    var incomplete = Folder("incomplete-mech3ax");
+    File.WriteAllText(Path.Combine(incomplete, "unzbd.exe"), "authored fixture");
+    Require(MapTools.ResolveMech3Ax(settings, incomplete).Problem is not null,
+        "An incomplete shipped folder was accepted.");
+
+    // The shipped copy is the default while no folder is set.
+    var shipped = Folder("shipped-mech3ax");
+    File.WriteAllText(Path.Combine(shipped, "unzbd.exe"), "authored fixture");
+    File.WriteAllText(Path.Combine(shipped, "rezbd.exe"), "authored fixture");
+    var choice = MapTools.ResolveMech3Ax(settings, shipped);
+    Require(choice is { Folder: not null, Problem: null } && choice.Folder == shipped,
+        "The shipped copy is not the default Mech3AX folder.");
+
+    // A set folder wins over the shipped copy.
+    var own = Folder("own-mech3ax");
+    File.WriteAllText(Path.Combine(own, "unzbd.exe"), "authored fixture");
+    File.WriteAllText(Path.Combine(own, "rezbd.exe"), "authored fixture");
+    settings.Mech3Ax = own;
+    Require(MapTools.ResolveMech3Ax(settings, shipped).Folder == own,
+        "A set folder did not win over the shipped copy.");
+
+    // A set folder that lost its programs is reported, names the menu and is not switched.
+    var broken = Folder("broken-mech3ax");
+    settings.Mech3Ax = broken;
+    var problem = MapTools.ResolveMech3Ax(settings, shipped);
+    Require(problem is { Folder: null, Problem: not null }
+        && problem.Problem.Contains("unzbd.exe", StringComparison.Ordinal)
+        && problem.Problem.Contains("File › Set Mech3AX…", StringComparison.Ordinal),
+        "A broken set folder was not reported in plain words with the menu name.");
 }
 
 void SceneLimits()

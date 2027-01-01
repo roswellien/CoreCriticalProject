@@ -33,6 +33,56 @@ def load_release_module(name):
 
 builder = load_release_module("build_mod_tools")
 setup = load_release_module("setup_mod_tools")
+mech3ax = load_release_module("mech3ax_package")
+
+
+def mech3ax_fixture(root: Path):
+    """Build a small authored Mech3AX archive, pins and side files; never the real one."""
+    folder = "mech3ax-fixture-v1"
+    contents = {
+        "unzbd.exe": b"fixture unzbd program",
+        "rezbd.exe": b"fixture rezbd program",
+        "LICENSE": b"fixture EUPL licence text",
+        "README.md": b"fixture readme",
+        "mech3ax-fixture.dll": b"runtime library, never shipped",
+    }
+    archive = root / "mech3ax-fixture.zip"
+    with zipfile.ZipFile(archive, "w") as package:
+        for name, data in contents.items():
+            package.writestr(f"{folder}/{name}", data)
+    source_zip = root / "source.zip"
+    source_zip.write_bytes(b"fixture source zip")
+    notices = root / "notices.txt"
+    notices.write_bytes(b"fixture library notices")
+    pins = {
+        "schema_version": 1,
+        "package": "Mech3AX",
+        "version": "v0.7.0-rc3",
+        "platform": "x86_64-pc-windows-msvc",
+        "licence": "EUPL-1.2",
+        "source_commit": "cbb838fd8b628417abe61dee6132c350a2375f33",
+        "archive_folder": folder,
+        "source_zip": {
+            "name": "source.zip",
+            "sha256": hashlib.sha256(b"fixture source zip").hexdigest(),
+        },
+        "library_notices": {
+            "name": "LIBRARY-NOTICES.txt",
+            "sha256": hashlib.sha256(b"fixture library notices").hexdigest(),
+        },
+        "files": [
+            {
+                "archive_name": name,
+                "name": name,
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+            for name, data in contents.items()
+            if name != "mech3ax-fixture.dll"
+        ],
+    }
+    pins_path = root / "mech3ax.json"
+    pins_path.write_text(json.dumps(pins, indent=2), encoding="utf-8")
+    return archive, source_zip, notices, pins_path, contents
 
 
 class InstallerBundleTests(unittest.TestCase):
@@ -84,7 +134,8 @@ class InstallerBundleTests(unittest.TestCase):
                 with self.subTest(studio=studio, runtime_only=runtime_only):
                     sections = self.inno_sections(IncludeModStudio=studio,
                         NativePreviewUpgradeOnly=runtime_only, NativePreviewIncluded=runtime_only,
-                        WindowsSigning=True, ModToolsWheelInclude=True)
+                        WindowsSigning=True, ModToolsWheelInclude=True,
+                        ModToolsMech3axInclude=True)
                     for section in ("[InstallDelete]", "[UninstallDelete]"):
                         cleanup = sections.get(section, "")
                         self.assertNotIn("ModStudio", cleanup)
@@ -114,9 +165,11 @@ class InstallerBundleTests(unittest.TestCase):
                             self.assertIn(f'Source: "{{#PublishDirectory}}\\{payload}"', files)
                             self.assertIn("," + payload, exclusions)
                         for payload in (r"ModStudio\hostfxr.dll", r"ModStudio\Core Critical Mod Studio.exe",
-                                        r"Tools\ModTools\site-packages\*"):
+                                        r"Tools\ModTools\site-packages\*",
+                                        r"Tools\ModTools\third-party\mech3ax\*"):
                             self.assertIn("," + payload, exclusions)
                         self.assertIn("#include ModToolsWheelInclude", files)
+                        self.assertIn("#include ModToolsMech3axInclude", files)
                     else:
                         self.assertEqual(exclusions, r",ModStudio\*,Tools\ModTools\*")
                         self.assertNotIn('Source: "{#PublishDirectory}\\ModStudio\\', files)
@@ -125,6 +178,8 @@ class InstallerBundleTests(unittest.TestCase):
                     self.assertIn("SignedUninstaller=yes", sections["[Setup]"])
         self.assertRegex(self.read("installer.iss"),
                          r"(?s)#ifndef ModToolsWheelInclude\s+#error")
+        self.assertRegex(self.read("installer.iss"),
+                         r"(?s)#ifndef ModToolsMech3axInclude\s+#error")
 
     def test_release_defaults_signing_order_and_receipt_forwarding(self):
         installer = self.read("build_installer.ps1")
@@ -186,26 +241,35 @@ foreach ($expected in @($true, $false)) {
             self.skipTest("PowerShell is unavailable")
         installer = str(self.launcher / "build_installer.ps1").replace("'", "''")
         cases = [
-            ("ordinary", "", "Select an installed Inno Setup"),
-            ("omitted", "IncludeModStudio=$false;", "Select an installed Inno Setup"),
+            ("ordinary", "", "Select an installed Inno Setup", None),
+            ("omitted", "IncludeModStudio=$false;", "Select an installed Inno Setup", None),
             ("runtime-default", "NativePreviewDirectory='unused';NativePreviewUpgradeOnly=$true;",
-             "Select an installed Inno Setup"),
+             "Select an installed Inno Setup", None),
             ("runtime-omitted", "NativePreviewDirectory='unused';NativePreviewUpgradeOnly=$true;IncludeModStudio=$false;",
-             "Select an installed Inno Setup"),
+             "Select an installed Inno Setup", None),
             ("runtime-explicit", "NativePreviewDirectory='unused';NativePreviewUpgradeOnly=$true;IncludeModStudio=$true;",
-             "Cannot combine"),
+             "Cannot combine", None),
             ("wheel-without-studio", "IncludeModStudio=$false;PillowWheel='unused';",
-             "Supply -IncludeModStudio"),
+             "Supply -IncludeModStudio", None),
+            ("mech3ax-without-studio", "IncludeModStudio=$false;Mech3AxArchive='unused';",
+             "Supply -IncludeModStudio", None),
+            ("studio-without-mech3ax", "",
+             "IncludeModStudio requires -Mech3AxArchive", "existing"),
         ]
         with tempfile.TemporaryDirectory() as temporary:
-            for name, options, expected in cases:
+            for name, options, expected, compiler in cases:
                 with self.subTest(name=name):
                     output = Path(temporary) / name
                     script = Path(temporary) / "options.ps1"
                     escaped_output = str(output).replace("'", "''")
+                    # An existing file stands in for the compiler so the Mech3AX check is reached.
+                    if compiler == "existing":
+                        compiler_value = f"'{installer}'"
+                    else:
+                        compiler_value = "'missing-compiler.exe'"
                     script.write_text(f"""
 $ErrorActionPreference = 'Stop'
-$arguments = @{{Compiler='missing-compiler.exe';OutputDirectory='{escaped_output}';{options}}}
+$arguments = @{{Compiler={compiler_value};OutputDirectory='{escaped_output}';{options}}}
 try {{ & '{installer}' @arguments; throw 'Unexpected installer success' }}
 catch {{ Write-Output $_.Exception.Message }}
 """, encoding="utf-8")
@@ -348,17 +412,168 @@ foreach ($expected in @($true, $false)) {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class Mech3AxPackageTests(unittest.TestCase):
+    """The pinned Mech3AX programs, collected from small authored fixture archives."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        (self.archive, self.source_zip, self.notices,
+         self.pins, self.contents) = mech3ax_fixture(self.root)
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def collect(self, archive=None, source_zip="keep", notices="keep"):
+        return mech3ax.collect(
+            archive or self.archive,
+            self.source_zip if source_zip == "keep" else source_zip,
+            self.notices if notices == "keep" else notices,
+            pins_path=self.pins,
+        )
+
+    def rewrite_archive(self, changes=None, drop=()):
+        changed = self.root / "changed.zip"
+        with zipfile.ZipFile(self.archive) as source, zipfile.ZipFile(changed, "w") as out:
+            for name in source.namelist():
+                leaf = name.split("/", 1)[1]
+                if leaf in drop:
+                    continue
+                out.writestr(name, (changes or {}).get(leaf, source.read(name)))
+        return changed
+
+    def rewrite_pins(self, edit):
+        document = json.loads(self.pins.read_text(encoding="utf-8"))
+        edit(document)
+        self.pins.write_text(json.dumps(document, indent=2), encoding="utf-8")
+
+    def test_collect_returns_exactly_the_pinned_files(self):
+        staged = self.collect()
+        self.assertEqual(set(staged), {
+            "third-party/mech3ax/unzbd.exe",
+            "third-party/mech3ax/rezbd.exe",
+            "third-party/mech3ax/LICENSE",
+            "third-party/mech3ax/README.md",
+            "third-party/mech3ax/source.zip",
+            "third-party/mech3ax/LIBRARY-NOTICES.txt",
+            "third-party/mech3ax/NOTICE.txt",
+        })
+        self.assertEqual(staged["third-party/mech3ax/unzbd.exe"], self.contents["unzbd.exe"])
+        self.assertEqual(staged["third-party/mech3ax/rezbd.exe"], self.contents["rezbd.exe"])
+        self.assertNotIn(b"never shipped", b"".join(staged.values()))
+
+    def test_changed_program_is_refused(self):
+        archive = self.rewrite_archive({"unzbd.exe": b"changed program"})
+        with self.assertRaisesRegex(ValueError, "unzbd.exe"):
+            self.collect(archive=archive)
+
+    def test_missing_licence_is_refused(self):
+        archive = self.rewrite_archive(drop=("LICENSE",))
+        with self.assertRaisesRegex(ValueError, "LICENSE"):
+            self.collect(archive=archive)
+
+    def test_missing_source_zip_stops_the_build(self):
+        with self.assertRaisesRegex(ValueError, "source ZIP"):
+            self.collect(source_zip=None)
+
+    def test_missing_library_notices_stops_the_build(self):
+        with self.assertRaisesRegex(ValueError, "library notices"):
+            self.collect(notices=None)
+
+    def test_null_pin_is_refused_and_names_the_missing_part(self):
+        self.rewrite_pins(lambda document: document["files"][2].update({"sha256": None}))
+        with self.assertRaisesRegex(ValueError, "LICENSE.*still missing"):
+            self.collect()
+        self.rewrite_pins(lambda document: (
+            document["files"][2].update(
+                {"sha256": hashlib.sha256(self.contents["LICENSE"]).hexdigest()}),
+            document["source_zip"].update({"sha256": None})))
+        with self.assertRaisesRegex(ValueError, "source_zip.*still missing"):
+            self.collect()
+
+    def test_dll_is_never_packed(self):
+        self.rewrite_pins(lambda document: document["files"].append({
+            "archive_name": "mech3ax-fixture.dll",
+            "name": "mech3ax-fixture.dll",
+            "sha256": hashlib.sha256(self.contents["mech3ax-fixture.dll"]).hexdigest(),
+        }))
+        with self.assertRaisesRegex(ValueError, "never packaged"):
+            mech3ax.read_pins(self.pins)
+
+    def test_duplicate_shipped_names_are_refused(self):
+        self.rewrite_pins(lambda document: document["files"].append(
+            dict(document["files"][0])))
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            self.collect()
+
+    def test_unknown_and_missing_pin_keys_are_errors(self):
+        self.rewrite_pins(lambda document: document.update({"extra": 1}))
+        with self.assertRaisesRegex(ValueError, "Unknown key"):
+            mech3ax.read_pins(self.pins)
+        self.rewrite_pins(lambda document: (document.pop("extra"), document.pop("licence")))
+        with self.assertRaisesRegex(ValueError, "Missing key"):
+            mech3ax.read_pins(self.pins)
+
+    def test_verify_accepts_a_staged_folder_and_refuses_extra_or_changed_files(self):
+        staged = self.root / "staged"
+        for relative, data in self.collect().items():
+            destination = staged / relative.removeprefix("third-party/mech3ax/")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(data)
+        mech3ax.verify(staged, pins_path=self.pins)
+        (staged / "extra.txt").write_bytes(b"extra")
+        with self.assertRaisesRegex(ValueError, "Unexpected file"):
+            mech3ax.verify(staged, pins_path=self.pins)
+        (staged / "extra.txt").unlink()
+        (staged / "unzbd.exe").write_bytes(b"changed program")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            mech3ax.verify(staged, pins_path=self.pins)
+
+    def test_command_line_stage_and_verify(self):
+        staged = self.root / "cli-staged"
+        script = Path(mech3ax.__file__)
+        stage = subprocess.run(
+            [sys.executable, "-I", "-B", str(script), "stage",
+             "--archive", str(self.archive), "--source-zip", str(self.source_zip),
+             "--library-notices", str(self.notices), "--pins", str(self.pins),
+             "--output", str(staged)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(stage.returncode, 0, stage.stdout + stage.stderr)
+        verify = subprocess.run(
+            [sys.executable, "-I", "-B", str(script), "verify",
+             "--folder", str(staged), "--pins", str(self.pins)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        (staged / "extra.txt").write_bytes(b"extra")
+        broken = subprocess.run(
+            [sys.executable, "-I", "-B", str(script), "verify",
+             "--folder", str(staged), "--pins", str(self.pins)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(broken.returncode, 1)
+        self.assertIn("Unexpected file", broken.stderr)
+
+
 class ReleaseToolsTests(unittest.TestCase):
     def test_package_exact_inventory_and_reproducibility(self):
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary)
-            first = builder.build(output / "first")
-            second = builder.build(output / "second")
+            archive, source_zip, notices, pins, _ = mech3ax_fixture(output)
+            inputs = dict(mech3ax_archive=archive, mech3ax_source=source_zip,
+                          mech3ax_notices=notices, mech3ax_pins=pins)
+            first = builder.build(output / "first", **inputs)
+            second = builder.build(output / "second", **inputs)
             self.assertEqual(first.read_bytes(), second.read_bytes())
             with zipfile.ZipFile(first) as package:
                 names = set(package.namelist())
                 manifest = json.loads(builder.MANIFEST.read_text())
-                self.assertEqual(names, set(manifest["files"]) | {"PACKAGE-CONTENTS.json"})
+                shipped = {f"third-party/mech3ax/{name}" for name in (
+                    "unzbd.exe", "rezbd.exe", "LICENSE", "README.md",
+                    "source.zip", "LIBRARY-NOTICES.txt", "NOTICE.txt")}
+                expected_names = set(manifest["files"]) | {"PACKAGE-CONTENTS.json"} | shipped
+                self.assertEqual(names, expected_names)
                 self.assertIn("games/mw3/mod-tools/studio_bridge.py", names)
                 self.assertIn("games/mw3/mod-tools/studio_bridge_map.py", names)
                 self.assertIn("games/mw3/mod-tools/studio_bridge_mech.py", names)
@@ -371,13 +586,22 @@ class ReleaseToolsTests(unittest.TestCase):
                     "games/mw3/mod-tools/editor/core/map_world.py",
                 ):
                     self.assertIn(expected, names)
+                # Exactly the two Mech3AX programs may be executables in the package.
+                programs = sorted(name for name in names if name.endswith((".exe", ".dll")))
+                self.assertEqual(programs, ["third-party/mech3ax/rezbd.exe",
+                                            "third-party/mech3ax/unzbd.exe"])
                 self.assertFalse(any(name.startswith(("local/", "MW3/", "reports/", "mods/"))
-                                     or name.endswith((".exe", ".dll", ".zbd", "game_assets_3d.json"))
+                                     or name.endswith((".zbd", "game_assets_3d.json"))
                                      for name in names))
                 for entry in json.loads(package.read("PACKAGE-CONTENTS.json"))["files"]:
                     self.assertEqual(hashlib.sha256(package.read(entry["path"])).hexdigest(), entry["sha256"])
             with self.assertRaisesRegex(ValueError, "already exist"):
-                builder.build(output / "first")
+                builder.build(output / "first", **inputs)
+
+    def test_package_requires_the_mech3ax_inputs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(ValueError, "--mech3ax-archive"):
+                builder.build(Path(temporary) / "out")
 
     def test_bundled_pack_checker_has_every_schema_it_reads(self):
         # check_pack.py ships in the bundle and reads these schemas at check time; a missing
@@ -485,6 +709,20 @@ class ReleaseToolsTests(unittest.TestCase):
                 settings.write_text('{"schema_version":99}')
                 with self.assertRaisesRegex(ValueError, "Unsupported"):
                     config.load_settings()
+
+    def test_shipped_converters_are_the_default_until_a_folder_is_saved(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            shipped = root / "third-party" / "mech3ax"
+            shipped.mkdir(parents=True)
+            (shipped / "unzbd.exe").write_bytes(b"authored fixture only")
+            settings = root / "settings.json"
+            with patch.dict(os.environ, {"MW34_MOD_TOOLS_CONFIG": str(settings)}), \
+                    patch.object(config, "SHIPPED_TOOL_DIR", shipped):
+                self.assertEqual(config.tool_directory(), shipped)
+                setup.write_settings(settings, {
+                    "schema_version": 1, "mech3ax_dir": str(root / "own tools")})
+                self.assertEqual(config.tool_directory(), root / "own tools")
 
     def test_setup_rejects_unknown_converter_without_executing_it(self):
         with tempfile.TemporaryDirectory() as temporary:

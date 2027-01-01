@@ -8,15 +8,22 @@ a GitHub release, change visibility or include original game content.
 From the repository root:
 
 ```powershell
-python -B tools/release/build_mod_tools.py --output-dir reports/releases/mod-tools-review-1
+python -B tools/release/build_mod_tools.py --output-dir reports/releases/mod-tools-review-1 `
+    --mech3ax-archive <path>\mech3ax-v0.7.0-rc3-windows.zip `
+    --mech3ax-source <path>\mech3ax-v0.7.0-rc3-source.zip `
+    --mech3ax-notices <path>\mech3ax-v0.7.0-rc3-library-notices.txt
 ```
 
 Use a fresh output folder. `mod-tools-files.json` is an explicit list of source,
 launch scripts, setup and notices. The builder checks the Three.js source hashes,
 rejects missing/external/duplicate paths, writes a repeatable ZIP, embeds the
 per-file `PACKAGE-CONTENTS.json`, and writes `SHA256SUMS.txt` alongside it. The
+Mech3AX v0.7.0-rc3 programs are never in Git: `mech3ax_package.py` takes them from
+the given archive and checks every SHA-256 pin in `mech3ax.json` (a null pin stops
+the build with the name of the missing part), landing them under
+`third-party/mech3ax/` in the ZIP. The
 ZIP does not include the checkout's `local/`, game archives, extracted preview
-geometry, exported maps, binaries or Python environment.
+geometry, exported maps, the Mech3AX DLL or Python environment.
 
 Extract the candidate outside the checkout into a folder with spaces. Follow
 `MOD_TOOLS_README.txt` and [setup](../../docs/setup-mod-tools.md), then verify

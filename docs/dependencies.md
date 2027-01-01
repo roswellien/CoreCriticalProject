@@ -132,7 +132,7 @@ These dependencies apply to the editor setup, not the asset-free C++ bootstrap.
 | Component | Pin and license | Use and distribution |
 | --- | --- | --- |
 | Pillow | 12.3.0; MIT-CMU | Desktop map images; installed into `.venv-mod-tools` from hash-pinned Windows x64 wheels in `tools/release/mod-tools-requirements.txt` |
-| Mech3AX | v0.7.0-rc3 Windows x64; EUPL-1.2 | Archive extraction/reconstruction; user installs separately; observed `unzbd.exe`/`rezbd.exe` SHA-256 pins are enforced by setup |
+| Mech3AX | v0.7.0-rc3 Windows x64; EUPL-1.2 | Archive extraction/reconstruction; ships with the Mod Tools under `third-party/mech3ax/` (pins in `tools/release/mech3ax.json`, notice in `mech3ax-NOTICE.txt`); setup also accepts a user-supplied copy of the same build, and its `unzbd.exe`/`rezbd.exe` SHA-256 pins are enforced |
 | Three.js | r128 / 0.128.0; MIT | Browser scene preview; included source hashes, official upstream URLs and license are recorded in `games/mw3/mod-tools/editor/web/static/js/third-party.json` |
 | Tkinter | Supplied with the user's CPython distribution | Desktop UI; setup checks its availability without fetching another GUI framework |
 
@@ -140,6 +140,9 @@ The Pillow pin matches the existing local editor environment, rather than tracki
 the latest release. Exact wheel hashes were read from
 [PyPI's version metadata](https://pypi.org/pypi/Pillow/12.3.0/json). The wheels keep
 their embedded dependency notices; the source-preview ZIP does not redistribute
-Python, Pillow wheels or Mech3AX binaries. The observed converter binary pins are
+Python or Pillow wheels. The Mech3AX v0.7.0-rc3 programs do ship in that ZIP, under
+`third-party/mech3ax/`, unchanged and under their own EUPL-1.2 licence, which the
+project's MIT licence does not cover; see `tools/release/mech3ax.json` and
+`tools/release/mech3ax-NOTICE.txt`. The observed converter binary pins are
 local identities, not independent verification of an upstream release signature.
 See [Mod Tools setup](setup-mod-tools.md) for requirements and remaining limits.

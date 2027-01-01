@@ -73,7 +73,7 @@ player files and clean-Windows distribution gates remain open.
 | --- | --- | --- |
 | GitHub project page | Clear README, announcement trailer, real gameplay, launcher and editor screenshots | README/gallery drafted; launcher and desktop editor captures still needed |
 | Game / Launcher download | Windows installer; user supplies an existing game or ISO and patch; first-run setup works without this checkout | External runtime and Training content tested locally; private build inputs, pack migration and clean-machine installer validation remain open |
-| Mod Tools download | Separate tools and setup; user supplies original archives and external conversion tools | Local source-preview ZIP and isolated setup tested; supported Studio export/play remains open |
+| Mod Tools download | Separate tools and setup; user supplies original archives; Mech3AX v0.7.0-rc3 ships with the tools under `third-party/mech3ax/` (EUPL-1.2) | Local source-preview ZIP and isolated setup tested; supported Studio export/play remains open |
 | Contribution guide | Explain source layout, evidence, tests, readability and content rules | Review draft in CONTRIBUTING.md |
 | Privacy and provenance | Review published refs/history, current changes, assets, logs and release payloads | First pattern/inventory pass complete; manual review open |
 | Code review | Review all authored subsystems and document contracts before publication | Inventory complete; subsystem review begun, not completed |
@@ -106,8 +106,10 @@ player files and clean-Windows distribution gates remain open.
    warnings as errors. The existing fixture and narrow MSVC/CTest checks pass
    locally. No push or new GitHub run was performed.
 5. **Mod Tools had development-only assumptions.** The new separate setup selects
-   the user's Mech3AX/game paths and keeps per-installation caches in the tools'
-   local workspace. The original development defaults remain available. Studio
+   the user's game path (Mech3AX now ships with the tools under `third-party/mech3ax`,
+   and a user-supplied copy of the same build is still accepted) and keeps
+   per-installation caches in the tools' local workspace. The original development
+   defaults remain available. Studio
    export needs extracted caches and its generated launcher selects private
    lighting profiles. Missing caches must be reported rather than shipped.
    Exported archives contain game-derived content and remain local.

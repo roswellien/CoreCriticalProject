@@ -12,17 +12,27 @@ param(
     [Parameter(Mandatory=$true)][string]$SigningMetadata,
     [switch]$IncludeModStudio = $true,
     [string]$PlannerPythonArchive = '',
-    [string]$PillowWheel = ''
+    [string]$PillowWheel = '',
+    [string]$Mech3AxArchive = '',
+    [string]$Mech3AxSource = '',
+    [string]$Mech3AxNotices = ''
 )
 # One release produces a full installer plus the separate launcher-only update.
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'native_preview_helpers.ps1')
 if ($PillowWheel -and -not $IncludeModStudio) { throw 'Supply -IncludeModStudio when providing -PillowWheel' }
+foreach ($mech3axInput in @($Mech3AxArchive, $Mech3AxSource, $Mech3AxNotices)) {
+    if ($mech3axInput -and -not $IncludeModStudio) {
+        throw 'Supply -IncludeModStudio when providing Mech3AX inputs'
+    }
+}
 foreach ($inputDirectory in @($PublishDirectory, $NativePreviewDirectory)) {
     if (-not (Test-Path -LiteralPath $inputDirectory -PathType Container)) { throw "Missing release input directory: $inputDirectory" }
     Assert-UnlinkedPath -Path $inputDirectory -IncludeParents
 }
-foreach ($inputFile in @($Compiler, $SigningKey, $WindowsSignTool, $SigningDlib, $SigningMetadata, $PlannerPythonArchive, $PillowWheel)) {
+$releaseInputFiles = @($Compiler, $SigningKey, $WindowsSignTool, $SigningDlib, $SigningMetadata,
+    $PlannerPythonArchive, $PillowWheel, $Mech3AxArchive, $Mech3AxSource, $Mech3AxNotices)
+foreach ($inputFile in $releaseInputFiles) {
     if (-not $inputFile) { continue }
     if (-not (Test-Path -LiteralPath $inputFile -PathType Leaf)) { throw "Missing release input file: $inputFile" }
     Assert-UnlinkedPath -Path $inputFile -IncludeParents
@@ -100,6 +110,7 @@ $common = @{
     Compiler=$Compiler; PublishDirectory=$PublishDirectory; InstallerVersion=$Version
     WindowsSignTool=$WindowsSignTool; SigningDlib=$SigningDlib; SigningMetadata=$SigningMetadata
     IncludeModStudio=$IncludeModStudio; PlannerPythonArchive=$PlannerPythonArchive; PillowWheel=$PillowWheel
+    Mech3AxArchive=$Mech3AxArchive; Mech3AxSource=$Mech3AxSource; Mech3AxNotices=$Mech3AxNotices
 }
 $launcherSetup = Join-Path $OutputDirectory 'LauncherSetup'
 $setupFilename = "corecriticalinstaller-$Version.exe"

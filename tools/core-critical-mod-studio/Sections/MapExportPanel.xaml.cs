@@ -271,7 +271,8 @@ public partial class MapExportPanel : UserControl
             () => LauncherSettingsSnapshot.Resolve(layout, LauncherPaths.DataRoot),
             // Read again for each export, because Mech3AX can be chosen while the map is open.
             () => MapTools.Find(
-                Settings, LauncherPaths.DataRoot, MapTools.CacheFolder, layout.InstallRoot),
+                Settings, LauncherPaths.DataRoot, MapTools.CacheFolder, layout.InstallRoot,
+                layout.ShippedMech3AxPath),
             (archive, inputs, cancellation) => new BridgeClient(layout).CheckPackAsync(
                 archive, inputs.RuntimeExecutable, inputs.StockRoot, cancellation));
     }

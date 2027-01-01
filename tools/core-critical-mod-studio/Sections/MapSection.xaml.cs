@@ -73,7 +73,7 @@ public partial class MapSection : UserControl, IStudioSection
             new MapBridge(RequireLayout()).DescribeLightingAsync(baseOperation);
         // Checks replace these, which need Python and the game.
         FindMapFolders = () => MapTools.Find(Settings, LauncherPaths.DataRoot,
-            MapTools.CacheFolder, RequireLayout().InstallRoot);
+            MapTools.CacheFolder, RequireLayout().InstallRoot, RequireLayout().ShippedMech3AxPath);
         LoadLoadoutChoices = (folders, cancellation) =>
             new MapBridge(RequireLayout()).LoadoutChoicesAsync(folders, cancellation);
         LoadoutCheck = CheckLoadoutAsync;

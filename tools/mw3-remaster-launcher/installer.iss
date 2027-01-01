@@ -83,7 +83,10 @@ Name: "addtosteam"; Description: "Add Core Critical Launcher to my Steam library
 #ifndef ModToolsWheelInclude
 #error IncludeModStudio requires a verified ModToolsWheelInclude
 #endif
-#define ModStudioExcludes ",ModStudio\hostfxr.dll,ModStudio\Core Critical Mod Studio.exe,Tools\PlannerPython\python.exe,Tools\ModTools\games\mw3\mod-tools\studio_bridge.py,Tools\ModTools\tools-version.json,Tools\ModTools\site-packages\*"
+#ifndef ModToolsMech3axInclude
+#error IncludeModStudio requires a verified ModToolsMech3axInclude
+#endif
+#define ModStudioExcludes ",ModStudio\hostfxr.dll,ModStudio\Core Critical Mod Studio.exe,Tools\PlannerPython\python.exe,Tools\ModTools\games\mw3\mod-tools\studio_bridge.py,Tools\ModTools\tools-version.json,Tools\ModTools\site-packages\*,Tools\ModTools\third-party\mech3ax\*"
 #else
 #define ModStudioExcludes ",ModStudio\*,Tools\ModTools\*"
 #endif
@@ -108,6 +111,9 @@ Source: "{#PublishDirectory}\Tools\ModTools\games\mw3\mod-tools\studio_bridge.py
 Source: "{#PublishDirectory}\Tools\ModTools\tools-version.json"; DestDir: "{app}\Tools\ModTools"; Flags: ignoreversion
 ; Every verified wheel member is copied explicitly without changing upstream signatures.
 #include ModToolsWheelInclude
+; The pinned Mech3AX files (programs, LICENSE, README, source ZIP, notices, NOTICE.txt)
+; are copied explicitly too, so a missing staged file is a compile error.
+#include ModToolsMech3axInclude
 #endif
 #ifndef NativePreviewIncluded
 ; A launcher-only upgrade preserves the installed native-runtime delivery marker.

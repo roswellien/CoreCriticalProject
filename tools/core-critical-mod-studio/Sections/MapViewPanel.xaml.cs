@@ -199,7 +199,7 @@ public partial class MapViewPanel : UserControl
         var layout = Layout ?? throw new InvalidOperationException("Mod Tools were not found.");
         // Finding the folders reads and hashes files, so it also stays off the window's thread.
         var folders = await Task.Run(() => MapTools.Find(Settings, LauncherPaths.DataRoot,
-            MapTools.CacheFolder, layout.InstallRoot), cancellation);
+            MapTools.CacheFolder, layout.InstallRoot, layout.ShippedMech3AxPath), cancellation);
         var files = await new MapBridge(layout).PreparePreviewAsync(
             baseOperation, folders, progress, cancellation);
         return await Task.Run(() => MapData.Read(files), cancellation);
@@ -220,8 +220,9 @@ public partial class MapViewPanel : UserControl
         MessagePanel.Visibility = Visibility.Visible;
         RetryButton.Visibility = canRetry ? Visibility.Visible : Visibility.Collapsed;
         CancelButton.Visibility = canCancel ? Visibility.Visible : Visibility.Collapsed;
+        // The button is only offered while no usable Mech3AX folder exists, shipped or set.
         bool needsMech3Ax = !canCancel && shownBase is { Available: true }
-            && MapTools.CheckMech3Ax(Settings.Mech3Ax) is not null;
+            && MapTools.ResolveMech3Ax(Settings, Layout?.ShippedMech3AxPath).Problem is not null;
         SetMech3AxButton.Visibility = needsMech3Ax ? Visibility.Visible : Visibility.Collapsed;
     }
 

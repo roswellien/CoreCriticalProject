@@ -14,6 +14,9 @@ public sealed record ModStudioLayout(string InstallRoot, string ToolsRoot, strin
     public string MapDemoPath => Path.Combine(ToolsRoot, "games", "mw3", "mod-tools", "templates",
         "map-demo", "project.json");
 
+    /// <summary>The Mech3AX copy that ships with the Mod Tools, used when no folder is set.</summary>
+    public string ShippedMech3AxPath => Path.Combine(ToolsRoot, "third-party", "mech3ax");
+
     public static ModStudioLayout Discover(string executableDirectory,
         Func<string?>? findPython = null)
     {

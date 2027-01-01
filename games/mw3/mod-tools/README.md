@@ -16,8 +16,10 @@ Home for MechWarrior 3 modding tools built on the native recompilation (`MW34Rec
 
 For a separate source-preview installation, follow
 [Mod Tools setup](../../../docs/setup-mod-tools.md). `launchers\Setup Mod Tools.cmd` at the
-package root selects your own game and Mech3AX folders and creates an isolated
-Python environment. Preview geometry and exported game-derived archives remain
+package root selects your own game folder and creates an isolated
+Python environment; Mech3AX v0.7.0-rc3 ships in the package under
+`third-party/mech3ax`, so no converter download is needed. Preview geometry and
+exported game-derived archives remain
 local; see the setup guide for Studio's additional prerequisites.
 
 Launch the editor using the launcher shortcut:
@@ -492,8 +494,9 @@ local Blender 4.2–5.x executable with **Set Blender…**: the path is stored p
 The **Map** section edits map projects, the same `project.json` that the browser map editor and
 [`pack_builder.py`](pack_builder.py) use. Saving keeps every field that the Studio doesn't show.
 
-1. **File > Set Mech3AX…** chooses the folder with the Mech3AX converters, once per computer. The
-   launcher must already know where your original game is.
+1. **File > Set Mech3AX…** chooses a different Mech3AX folder, once per computer. The
+   copy shipped with the Mod Tools (`third-party/mech3ax`) is used by default, so
+   nothing needs to be set. The launcher must already know where your original game is.
 2. **File > New project > Map…** starts a map on one of the game's base operations. **Map demo…**
    opens a copy of a small example. **Import map…** reads a file that the browser editor saved.
 3. The first time you use a base, its ground is read from your game. That takes a few minutes. The

@@ -14,7 +14,12 @@ param(
     [string]$SigningMetadata = '',
     [string]$InstallerId = '6B5D7A9E-3D8B-4C2E-99F1-23F7E5A4B101',
     [switch]$IncludeModStudio = $true,
-    [string]$PillowWheel = ''
+    [string]$PillowWheel = '',
+    # Mech3AX v0.7.0-rc3 ships with the Mod Tools; the release inputs are the original
+    # archive, its source ZIP and its library notices, all pinned in mech3ax.json.
+    [string]$Mech3AxArchive = '',
+    [string]$Mech3AxSource = '',
+    [string]$Mech3AxNotices = ''
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'native_preview_helpers.ps1')
@@ -346,6 +351,35 @@ function Write-ModToolsVersionManifest {
     [IO.File]::WriteAllText($manifestPath, $manifestJson, [Text.UTF8Encoding]::new($false))
 }
 
+function Write-Mech3AxInnoInclude {
+    param(
+        [Parameter(Mandatory = $true)][string]$ModToolsRoot,
+        [Parameter(Mandatory = $true)][string]$IncludePath
+    )
+    # One explicit Source line per staged file, so a missing Mech3AX file is a compile error.
+    $stageRoot = Join-Path $ModToolsRoot 'third-party\mech3ax'
+    $lines = [Collections.Generic.List[string]]::new()
+    foreach ($entry in @(Get-UnlinkedFiles -Root $stageRoot)) {
+        $inside = 'third-party\mech3ax\' + $entry.RelativePath.Replace('/', '\')
+        $source = (Join-Path $ModToolsRoot $inside).Replace('"', '""').Replace('{', '{{')
+        $lines.Add('Source: "' + $source + '"; DestDir: "{app}\Tools\ModTools\third-party\mech3ax"; ' +
+            'Flags: ignoreversion')
+    }
+    [IO.File]::WriteAllText($IncludePath, ($lines -join "`r`n") + "`r`n", [Text.UTF8Encoding]::new($false))
+}
+
+function Assert-StagedMech3Ax {
+    param(
+        [Parameter(Mandatory = $true)][string]$BundledPython,
+        [Parameter(Mandatory = $true)][string]$PackageScript,
+        [Parameter(Mandatory = $true)][string]$StageFolder
+    )
+    $lines = & $BundledPython -I -B $PackageScript 'verify' '--folder' $StageFolder
+    if ($LASTEXITCODE) {
+        throw "Staged Mech3AX folder verification failed (exit $LASTEXITCODE): $($lines -join "`n")"
+    }
+}
+
 if ($MyInvocation.InvocationName -ne '.') {
     if ([string]::IsNullOrWhiteSpace($Compiler) -or [string]::IsNullOrWhiteSpace($OutputDirectory)) {
         throw 'Specify -Compiler and -OutputDirectory'
@@ -356,7 +390,22 @@ if ($MyInvocation.InvocationName -ne '.') {
     if ($NativePreviewUpgradeOnly -and -not $PSBoundParameters.ContainsKey('IncludeModStudio')) { $IncludeModStudio = $false }
     if ($IncludeModStudio -and $NativePreviewUpgradeOnly) { throw 'Cannot combine -IncludeModStudio with -NativePreviewUpgradeOnly' }
     if ($PillowWheel -and !$IncludeModStudio) { throw 'Supply -IncludeModStudio when providing -PillowWheel' }
+    foreach ($mech3axInput in @($Mech3AxArchive, $Mech3AxSource, $Mech3AxNotices)) {
+        if ($mech3axInput -and !$IncludeModStudio) {
+            throw 'Supply -IncludeModStudio when providing Mech3AX inputs'
+        }
+    }
     if (!(Test-Path -LiteralPath $Compiler -PathType Leaf)) { throw 'Select an installed Inno Setup ISCC.exe compiler. No compiler is downloaded or installed by this build.' }
+    if ($IncludeModStudio -and (-not $Mech3AxArchive -or -not $Mech3AxSource -or
+            -not $Mech3AxNotices)) {
+        throw 'IncludeModStudio requires -Mech3AxArchive, -Mech3AxSource and -Mech3AxNotices: ' +
+            'the original Mech3AX archive, its source ZIP and its library notices'
+    }
+    foreach ($mech3axInput in @($Mech3AxArchive, $Mech3AxSource, $Mech3AxNotices)) {
+        if ($mech3axInput -and !(Test-Path -LiteralPath $mech3axInput -PathType Leaf)) {
+            throw "Missing Mech3AX input file: $mech3axInput"
+        }
+    }
     if ($InstallerVersion -notmatch '^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$') { throw 'Invalid installer version' }
     $id = [Guid]::Parse($InstallerId).ToString().ToUpperInvariant()
     $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
@@ -458,6 +507,9 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
     }
     $modToolsStaged = $false
+    $mech3axStaged = $false
+    $mech3axPackage = ''
+    $mech3axStage = ''
     $wheelInventory = $null
     $sitePackagesRoot = ''
     $wheelInclude = ''
@@ -504,6 +556,32 @@ if ($MyInvocation.InvocationName -ne '.') {
             -ManifestPath $manifestPath `
             -Destination $modToolsRoot
 
+        # The Mech3AX programs ship with the tools. Stage them from the given archive
+        # with the bundled Python and the pinned module, then verify the staged folder.
+        $mech3axPackage = Join-Path $repoRoot 'tools/release/mech3ax_package.py'
+        if (!(Test-Path -LiteralPath $mech3axPackage -PathType Leaf)) {
+            throw "Missing Mech3AX packaging module: $mech3axPackage"
+        }
+        $mech3axStage = Join-Path $modToolsRoot 'third-party\mech3ax'
+        $stageLines = & $bundledPython -I -B $mech3axPackage 'stage' `
+            '--archive' $Mech3AxArchive '--source-zip' $Mech3AxSource `
+            '--library-notices' $Mech3AxNotices '--output' $mech3axStage
+        if ($LASTEXITCODE) {
+            throw "Staging Mech3AX failed (exit $LASTEXITCODE): $($stageLines -join "`n")"
+        }
+        Assert-StagedMech3Ax -BundledPython $bundledPython -PackageScript $mech3axPackage `
+            -StageFolder $mech3axStage
+        # The two programs are third-party and are never signed or changed by us, so
+        # their hashes are pinned like the wheel's PE files.
+        foreach ($program in @('unzbd.exe', 'rezbd.exe')) {
+            $programHash = (Get-FileHash -LiteralPath (Join-Path $mech3axStage $program) `
+                -Algorithm SHA256).Hash.ToLowerInvariant()
+            $verifiedPeHashes.Add('Tools/ModTools/third-party/mech3ax/' + $program, $programHash)
+        }
+        $mech3axInclude = Join-Path $OutputDirectory 'mod-tools-mech3ax.iss'
+        Write-Mech3AxInnoInclude -ModToolsRoot $modToolsRoot -IncludePath $mech3axInclude
+        $mech3axStaged = $true
+
         $pillowPin = Get-PillowPin -RequirementsPath $requirementsPath
         $pillowWheelInfo = Resolve-PillowWheel `
             -PillowPin $pillowPin `
@@ -542,6 +620,10 @@ if ($MyInvocation.InvocationName -ne '.') {
     }
     if ($wheelInventory) { Assert-WheelInventory -Root $sitePackagesRoot -Inventory $wheelInventory }
     Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $verifiedPeHashes
+    if ($mech3axStaged) {
+        Assert-StagedMech3Ax -BundledPython $bundledPython -PackageScript $mech3axPackage `
+            -StageFolder $mech3axStage
+    }
     if ($WindowsSignTool -or $SigningDlib -or $SigningMetadata) {
         Invoke-ApplicationSigning -PublishDirectory $PublishDirectory -VerifiedPeHashes $verifiedPeHashes `
             -WheelInventory $wheelInventory -SitePackagesRoot $sitePackagesRoot `
@@ -551,6 +633,10 @@ if ($MyInvocation.InvocationName -ne '.') {
     }
     if ($wheelInventory) { Assert-WheelInventory -Root $sitePackagesRoot -Inventory $wheelInventory }
     Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $verifiedPeHashes
+    if ($mech3axStaged) {
+        Assert-StagedMech3Ax -BundledPython $bundledPython -PackageScript $mech3axPackage `
+            -StageFolder $mech3axStage
+    }
     & dotnet run --project (Join-Path $PSScriptRoot '../mw3-remaster-launcher-tests/LauncherChecks.csproj') -c Release "--property:BaseOutputPath=$checksOutput" -- --verify-media-tools (Join-Path $PublishDirectory 'Tools/Unshield')
     if ($LASTEXITCODE) { throw 'Published media extractor failed the actual launcher admission check after signing' }
     if ($NativePreviewDirectory) {
@@ -567,7 +653,10 @@ if ($MyInvocation.InvocationName -ne '.') {
     if ($PreparationBundle) { $arguments = @('/DSourcePreparationIncluded=1') + $arguments }
     if ($NativePreviewDirectory) { $arguments = @('/DNativePreviewIncluded=1') + $arguments }
     if ($NativePreviewUpgradeOnly) { $arguments = @('/DNativePreviewUpgradeOnly=1') + $arguments }
-    if ($IncludeModStudio) { $arguments = @('/DIncludeModStudio=1', ('/DModToolsWheelInclude=' + $wheelInclude)) + $arguments }
+    if ($IncludeModStudio) {
+        $arguments = @('/DIncludeModStudio=1', ('/DModToolsWheelInclude=' + $wheelInclude),
+            ('/DModToolsMech3axInclude=' + $mech3axInclude)) + $arguments
+    }
     if ($WindowsSignTool) {
         $signCommand = '$q' + [IO.Path]::GetFullPath($WindowsSignTool) + '$q sign /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /dlib $q' + [IO.Path]::GetFullPath($SigningDlib) + '$q /dmdf $q' + [IO.Path]::GetFullPath($SigningMetadata) + '$q $f'
         $arguments = @('/DWindowsSigning=1', ('/Sartifact-signing=' + $signCommand)) + $arguments
@@ -576,6 +665,10 @@ if ($MyInvocation.InvocationName -ne '.') {
     if ($LASTEXITCODE) { throw 'Inno Setup compilation failed' }
     if ($wheelInventory) { Assert-WheelInventory -Root $sitePackagesRoot -Inventory $wheelInventory }
     Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $verifiedPeHashes
+    if ($mech3axStaged) {
+        Assert-StagedMech3Ax -BundledPython $bundledPython -PackageScript $mech3axPackage `
+            -StageFolder $mech3axStage
+    }
     $setupFilename = "corecriticalinstaller-$InstallerVersion.exe"
     $setup = Join-Path $OutputDirectory $setupFilename
     if (!(Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'Compiler did not produce the expected installer' }

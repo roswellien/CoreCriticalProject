@@ -12,11 +12,13 @@ The desktop editing slice is further along than Studio's map-play workflow.
 - Your legally obtained MW3 installation, outside the extracted tools folder.
   Setup checks for `zbd/reader.zbd` and `zbd/rimage.zbd`; mission operations need
   their own GameZ/reader archives. This archive check is not native game admission.
-- The extracted Windows x64 **Mech3AX v0.7.0-rc3** conversion tools, obtained from
-  [TerranMechworks' releases](https://github.com/TerranMechworks/mech3ax/releases).
-  Keep its EUPL-1.2 license and distribution together. We do not bundle or download
-  these binaries automatically. Setup requires the recorded `unzbd.exe` and
-  `rezbd.exe` hashes; a different build fails instead of being silently accepted.
+- The **Mech3AX v0.7.0-rc3** conversion tools. They come with the Mod Tools in
+  `third-party/mech3ax/` under their own EUPL-1.2 licence (see its LICENSE and
+  NOTICE.txt), so nothing needs to be downloaded. Without `--mech3ax-dir`, setup
+  uses that shipped folder when it is there, and only `--game-root` is needed.
+  You can still point `--mech3ax-dir` at your own extracted copy of the same
+  build. Setup checks the recorded `unzbd.exe` and `rezbd.exe` hashes; a
+  different build fails instead of being silently accepted.
 
 The source preview preserves the repository layout so relative imports and
 documentation work. Extract it into a writable folder such as
@@ -27,10 +29,13 @@ documentation work. Extract it into a writable folder such as
 From the extracted folder, open a terminal and run:
 
 ```powershell
-& ".\launchers\Setup Mod Tools.cmd" --game-root "C:\Games\MechWarrior 3" --mech3ax-dir "C:\Tools\mech3ax-v0.7.0-rc3"
+& ".\launchers\Setup Mod Tools.cmd" --game-root "C:\Games\MechWarrior 3"
 ```
 
-Use the actual folders on your machine. Setup creates only a dedicated
+Mech3AX comes with the tools, so `--mech3ax-dir` is only needed for your own
+copy of the same build, for example
+`--mech3ax-dir "C:\Tools\mech3ax-v0.7.0-rc3"`. Use the actual folders on your
+machine. Setup creates only a dedicated
 `.venv-mod-tools` Python environment and `local/mod-tools/settings.json`. It
 installs hash-pinned Pillow 12.3.0 Windows wheels in that environment, tests a
 real image operation and checks Tkinter. It does not change global Python,
@@ -71,7 +76,7 @@ Close the editors before updating. Keep your `local/` folder and authored projec
 files; extract updated source separately if comparing versions. Rerun setup when
 dependency pins or paths change. Removing the extracted tools folder removes its
 environment/caches; save projects and exports elsewhere first. The original game
-and externally installed Mech3AX are independent and must not be removed by setup.
+is independent and must not be removed by setup.
 
 Exported ZBD archives incorporate game content and remain local under the
 [distribution policy](legal.md). Share only reviewed authored changes and
