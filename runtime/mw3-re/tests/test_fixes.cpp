@@ -2557,6 +2557,8 @@ TEST(fix_vehicle_motion_chas_roll_and_missing_lists) {
   // ("chas_pitch" (1 2 -3)) as zReader nodes: a list of the key and its values.
   zrdr::Node* values = zrdr::new_nodes(zrdr::Float, 4);
   values[0].type = zrdr::Int, values[0].i = 4;
+  // new_nodes sets the first type only, and zrdr::find follows a String or List it meets.
+  for (int k = 1; k < 4; ++k) values[k].type = zrdr::Float;
   values[1].f = 1.0f, values[2].f = 2.0f, values[3].f = -3.0f;
   zrdr::Node* items = zrdr::new_nodes(zrdr::Int, 3);
   items[0].i = 3;
