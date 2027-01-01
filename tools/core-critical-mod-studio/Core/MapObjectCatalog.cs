@@ -1,7 +1,9 @@
 namespace CoreCriticalModStudio.Core;
 
 /// <summary>A type of thing that can be placed on a map.</summary>
-public sealed record MapObjectType(string Id, string Name, string Category, string Side);
+/// <param name="Hint">What to know before placing it, or null.</param>
+public sealed record MapObjectType(
+    string Id, string Name, string Category, string Side, string? Hint = null);
 
 /// <summary>
 /// The palette: every type the browser Map Studio offered, and every type the game can place. What
@@ -15,6 +17,9 @@ public static class MapObjectCatalog
     public const string Props = "Environment and props";
     public const string Points = "Start and nav points";
     public const string Triggers = "Triggers";
+
+    /// <summary>The most enemy mechs on one map, the same as in map_enemies.py.</summary>
+    public const int MostEnemies = 24;
 
     public static readonly IReadOnlyList<string> Categories =
         [Mechs, Defenses, Facilities, Props, Points, Triggers];
@@ -38,6 +43,8 @@ public static class MapObjectCatalog
         new("mech_strider", "Strider", Mechs, "enemy"),
         new("mech_sunder", "Sunder", Mechs, "enemy"),
         new("mech_supernova", "Supernova", Mechs, "enemy"),
+        new("mech_owens", "Owens", Mechs, "enemy"),
+        new("mech_puma", "Puma / Adder", Mechs, "enemy"),
         new("mech_marauder", "Marauder", Mechs, "enemy"),
         new("turret_srm", "SRM turret", Defenses, "enemy"),
         new("turret_laser", "Laser turret", Defenses, "enemy"),
@@ -55,7 +62,9 @@ public static class MapObjectCatalog
         new("city_building", "City building", Facilities, "neutral"),
         // The game repairs at a station only in multiplayer.
         new("repair_station", "Repair station (scenery only)", Facilities, "neutral"),
-        new("factory", "Mech factory", Facilities, "neutral"),
+        // The game's own one stands with its back against a ridge.
+        new("factory", "Mech factory", Facilities, "neutral",
+            "Open at the back. Place it against a slope, or so that nobody sees its back."),
         new("hangar", "Hangar", Facilities, "neutral"),
         new("bridge_span", "Bridge span", Props, "neutral"),
         new("ramp", "Vehicle ramp", Props, "neutral"),
@@ -76,6 +85,9 @@ public static class MapObjectCatalog
         new("trig_minefield", "Minefield", Triggers, "neutral")
     ];
 
+    // The browser Map Studio offered this one, so older maps can hold it.
+    private const string NoGameMech = "mech_marauder";
+
     /// <summary>A known type, or one made up from the ID for a type only the project knows.</summary>
     public static MapObjectType Find(string id) =>
         All.FirstOrDefault(type => type.Id == id)
@@ -90,15 +102,23 @@ public static class MapObjectCatalog
     /// <param name="alreadyPlaced">Objects of this type before this one.</param>
     /// <param name="allPlaced">Objects of every type before this one.</param>
     /// <param name="triggerAction">What a placed trigger does. Null for one not placed yet.</param>
+    /// <param name="enemiesPlaced">Mechs of every type before this one.</param>
     public static string? WhyNotInGame(
         string type, string baseOperation, MapSupport support, int alreadyPlaced,
-        int allPlaced = 0, string? triggerAction = null)
+        int allPlaced = 0, string? triggerAction = null, int enemiesPlaced = 0)
     {
         ArgumentNullException.ThrowIfNull(support);
         string saved = support.States.GetValueOrDefault("saved", "Saved, not used in game yet.");
         if (type.StartsWith("trig_", StringComparison.Ordinal))
             return TriggerWorks(support, triggerAction) ? null : saved;
         if (type is "spawn" or "nav") return Works(support, type) ? null : saved;
+        if (IsMech(type))
+        {
+            if (!Works(support, "enemies")) return saved;
+            if (type == NoGameMech) return "The game has no such mech.";
+            return enemiesPlaced < MostEnemies ? null
+                : $"A map has room for {MostEnemies} enemy mechs, and all are used.";
+        }
         if (!support.ObjectsByBase.TryGetValue(baseOperation, out var counts)
             || !counts.TryGetValue(type, out var limit))
             return $"The game can't place this on {baseOperation} yet. It is only saved.";
@@ -109,7 +129,10 @@ public static class MapObjectCatalog
     }
 
     /// <summary>Whether an object counts towards the most objects that one map can have.</summary>
-    public static bool Counts(MapObject item) => !item.IsSpawn && !item.IsNav && !item.IsTrigger;
+    public static bool Counts(MapObject item) =>
+        !item.IsSpawn && !item.IsNav && !item.IsTrigger && !IsMech(item.AssetType);
+
+    public static bool IsMech(string type) => type.StartsWith("mech_", StringComparison.Ordinal);
 
     /// <summary>
     /// The support table has a row for each action that works. Any of them is enough for a trigger

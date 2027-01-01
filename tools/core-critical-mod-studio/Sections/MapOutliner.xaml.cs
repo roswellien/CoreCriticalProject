@@ -64,6 +64,7 @@ public partial class MapOutliner : UserControl
         var outside = editor.OutsideArea().ToHashSet();
         var placed = new Dictionary<string, int>();
         int allPlaced = 0;
+        int enemiesPlaced = 0;
         var rows = new List<Row>();
         foreach (var item in editor.Project.Objects)
         {
@@ -73,8 +74,9 @@ public partial class MapOutliner : UserControl
                 : support is null ? null
                 : MapObjectCatalog.WhyNotInGame(
                     item.AssetType, editor.Project.BaseOperation, support, before, allPlaced,
-                    item.IsTrigger ? item.TriggerAction : null);
+                    item.IsTrigger ? item.TriggerAction : null, enemiesPlaced);
             if (problem is null && MapObjectCatalog.Counts(item)) allPlaced++;
+            if (MapObjectCatalog.IsMech(item.AssetType)) enemiesPlaced++;
             rows.Add(new Row(item, problem));
         }
         return rows;

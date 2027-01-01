@@ -8,7 +8,10 @@
                 <StackPanel>
                     <TextBlock TextWrapping="Wrap" FontSize="11" Margin="0,2,0,4"
                                Foreground="{StaticResource BrushMuted}"
-                               Text="Goals belong to the map as a single mission. Instant Action keeps its own waves. Without goals here, the map keeps those of its base mission." />
+                               Text="Goals belong to the map as a single mission. Instant Action keeps its own waves." />
+                    <TextBlock x:Name="EnemiesNote" TextWrapping="Wrap" FontSize="11" Margin="0,0,0,4"
+                               Foreground="{StaticResource BrushMuted}"
+                               AutomationProperties.Name="Enemies and goals of the map" />
                     <TextBlock x:Name="GoalsNote" TextWrapping="Wrap" FontSize="11" Margin="0,0,0,4"
                                Foreground="{StaticResource BrushMuted}"
                                AutomationProperties.Name="Goals in the game" />

@@ -62,8 +62,23 @@ public partial class MapMissionPanel : UserControl
         ShowChoice(MusicPicker, mission?.Music ?? "");
         SpecialList.ItemsSource = mission is null ? null : Specials(mission.Project).ToList();
         ShowHeadings();
+        ShowEnemiesNote();
         LoadoutEditor.Refresh();
         isRefreshing = false;
+    }
+
+    // Placing one enemy changes more than that one object, so this says what else it does.
+    private void ShowEnemiesNote()
+    {
+        bool hasGoals = mission is not null && (mission.Goals(MapMission.Primary).Count > 0
+            || mission.Goals(MapMission.Secondary).Count > 0 || mission.HasMarkedObject);
+        bool placesEnemies = UnusedNote("enemies").Length == 0
+            && mission?.Project.Objects.Any(item => MapObjectCatalog.IsMech(item.AssetType)) == true;
+        EnemiesNote.Text = placesEnemies
+            ? "The enemy mechs of this map replace those of its base mission."
+                + (hasGoals ? "" : " Without goals here, the goal is to destroy them all.")
+            : "The map keeps the enemies of its base mission."
+                + (hasGoals ? "" : " Without goals here, it keeps its goals too.");
     }
 
     // A closed heading still says how much stands below it.

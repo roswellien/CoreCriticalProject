@@ -55,10 +55,14 @@ try
     {
         MapViewChecks.RunGround();
         MapViewChecks.RunCamera();
+        MapViewChecks.RunCompass();
         MapViewChecks.RunSavedView();
         MapViewChecks.RunPicking();
     });
     Check("map palette matches the browser and the builder", () => MapEditorChecks.RunCatalog());
+    Check("the demo map starts facing its outpost", () => MapEditorChecks.RunDemoMap());
+    Check("no corner of a base hangs in the air",
+        () => MapEditorChecks.RunFooting(Folder("map-footing")));
     Check("placing, moving, copying and deleting map objects",
         () => MapEditorChecks.RunEditing(Folder("map-editing")));
     Check("terrain brushes", SculptChecks.RunBrushes);
@@ -71,6 +75,10 @@ try
     await CheckAsync("the mission tab",
         () => wpf.RunAsync("Mission tab",
             application => MapMissionChecks.RunPanelAsync(application, Folder("map-ui-mission")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("enemies on the mission tab and in the inspector",
+        () => wpf.RunAsync("Map enemies",
+            application => MapMissionChecks.RunEnemiesAsync(application, Folder("map-ui-enemies")),
             TimeSpan.FromSeconds(30)));
     Check("the player's mech loadout", () => MapLoadoutChecks.RunDocument(Folder("map-loadout")));
     await CheckAsync("map loadout bridge replies",

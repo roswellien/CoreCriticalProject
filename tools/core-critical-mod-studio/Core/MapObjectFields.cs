@@ -65,13 +65,13 @@ public static class MapObjectFields
         ]),
         new(MapFields.AiStance, "Behaviour", MapFieldKind.Choice, Pilot, Combat, Choices:
         [
-            new("guard", "Guard"), new("patrol", "Patrol the nav points"),
+            new("guard", "Guard its place"), new("patrol", "Patrol the nav points"),
             new("ambush", "Wait for a trigger"), new("free_fire", "Seek and destroy")
         ]),
         new(MapFields.AiRange, "Fighting range", MapFieldKind.Choice, Pilot, Combat, Choices:
         [
-            new("short", "Short, up to 200 m"), new("medium", "Medium, 200 to 500 m"),
-            new("long", "Long, over 500 m")
+            new("short", "Short, up to 300 m"), new("medium", "Medium, up to 500 m"),
+            new("long", "Long, up to 1000 m")
         ]),
         new(MapFields.AiRetreatHealth, "Retreat at health (%)", MapFieldKind.WholeNumber, Pilot,
             Combat, 0, 50),
@@ -101,7 +101,7 @@ public static class MapObjectFields
         return field.Group switch
         {
             Trigger => isTrigger,
-            Pilot => type.StartsWith("mech_", StringComparison.Ordinal)
+            Pilot => MapObjectCatalog.IsMech(type)
                 || type.StartsWith("turret_", StringComparison.Ordinal),
             Side or Objective => !isTrigger && !isPoint,
             _ => true
@@ -111,6 +111,15 @@ public static class MapObjectFields
     /// <summary>The map_support.json row that says whether the game uses a field of an object.</summary>
     public static string SupportRow(MapObjectField field, string type)
     {
+        if (MapObjectCatalog.IsMech(type)) return field.Key switch
+        {
+            MapFields.Health => "enemies.health",
+            MapFields.AiSkill => "enemies.skill",
+            MapFields.AiStance => "enemies.stance",
+            MapFields.AiRange => "enemies.range",
+            MapFields.AiRetreatHealth => "enemies.retreat",
+            _ => field.Group == Objective ? field.Support : "enemies"
+        };
         if (field.Support != Placement) return field.Support;
         if (type is "spawn" or "nav") return type;
         return type.StartsWith("trig_", StringComparison.Ordinal) ? "triggers" : Placement;

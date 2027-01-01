@@ -65,15 +65,19 @@ public partial class MapPalette : UserControl
 
     private Row ToRow(MapObjectType type)
     {
-        if (editor is null || support is null) return new Row(type.Id, type.Name, type.Category);
+        var hint = type.Hint is null ? "" : $". {type.Hint}";
+        if (editor is null || support is null)
+            return new Row(type.Id, type.Name, type.Category + hint);
         var baseOperation = editor.Project.BaseOperation;
         int placed = editor.Project.Objects.Count(item => item.AssetType == type.Id);
         var problem = MapObjectCatalog.WhyNotInGame(type.Id, baseOperation, support, placed,
-            editor.Project.Objects.Count(MapObjectCatalog.Counts));
+            editor.Project.Objects.Count(MapObjectCatalog.Counts),
+            enemiesPlaced: editor.Project.Objects.Count(
+                item => MapObjectCatalog.IsMech(item.AssetType)));
         int? limit = support.ObjectsByBase.GetValueOrDefault(baseOperation)
             ?.GetValueOrDefault(type.Id);
         var used = limit is { } most ? $"{placed} of {most} used" : $"{placed} placed";
-        return new Row(type.Id, type.Name, problem ?? used);
+        return new Row(type.Id, type.Name, problem ?? used + hint);
     }
 
     private void ShowPlacing()

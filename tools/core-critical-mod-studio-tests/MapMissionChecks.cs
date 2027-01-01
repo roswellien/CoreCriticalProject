@@ -155,6 +155,47 @@ internal static class MapMissionChecks
             "The briefing's limits changed in the map tools.");
     }
 
+    /// <summary>Placing an enemy changes the mission, and only some of its fields work.</summary>
+    public static Task RunEnemiesAsync(
+        Application application, string root, [CallerFilePath] string thisFile = "")
+    {
+        var support = MapSupport.LoadFile(MapSupport.PathFromToolsRoot(Path.GetFullPath(
+            Path.Combine(Path.GetDirectoryName(thisFile)!, "..", ".."))));
+        var project = MapProject.Create(
+            Path.Combine(root, "enemies"), MapProject.NewDocument("enemy_map", "Enemies", "c1"));
+        var panel = new MapMissionPanel();
+        var mission = new MapMission(project);
+        panel.Show(mission, support);
+        project.Changed += panel.Refresh;
+        Require(panel.EnemiesNote.Text.Contains("keeps the enemies"),
+            "Nothing says whose enemies an empty map has.");
+
+        var editor = new MapEditor(project);
+        var inspector = new MapInspector();
+        inspector.Show(editor, support);
+        editor.Place("mech_owens", default);
+        Require(panel.EnemiesNote.Text.Contains("replace")
+            && panel.EnemiesNote.Text.Contains("destroy them all"),
+            "Nothing says what an enemy does to the mission.");
+        mission.Add(MapMission.Primary);
+        Require(!panel.EnemiesNote.Text.Contains("destroy them all"),
+            "The note names a goal that the map's own goals replace.");
+
+        var notes = inspector.Fields.Children.OfType<TextBlock>().Select(text => text.Text).ToList();
+        Require(notes.Any(text => text.StartsWith("Skill, Retreat", StringComparison.Ordinal))
+            && notes.Any(text => text.StartsWith("Health: ", StringComparison.Ordinal))
+            && !notes.Any(text => text.Contains("Behaviour") || text.Contains("range")),
+            "The unused fields of an enemy aren't named: " + string.Join(" | ", notes));
+        string[] Hints() => inspector.Fields.Children.OfType<StackPanel>()
+            .SelectMany(row => row.Children.OfType<TextBlock>()).Select(text => text.Text).ToArray();
+        Require(!Hints().Any(text => text.Contains("compass")),
+            "A compass direction is named before north is known.");
+        inspector.IsNorthPositiveZ = true;
+        editor.SetYaw(90);
+        Require(Hints().Any(text => text.Contains("Turned to E ")), "The turn has no compass letter.");
+        return Task.CompletedTask;
+    }
+
     public static void RunTriggerLabels()
     {
         var support = MapSupport.Parse("""
