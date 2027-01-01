@@ -89,7 +89,7 @@ bool WorldLoop::run(const volatile std::sig_atomic_t* stop_requested) {
 }
 
 WorldLoop::PipeResult WorldLoop::take_orders() {
-  // More than both pilots can send in a step, but bounded: a flood of orders
+  // More than all pilots can send in a step, but bounded: a flood of orders
   // must not hold up the simulation.
   constexpr int kMaxReadsPerStep = 8;
   for (int i = 0; i < kMaxReadsPerStep; ++i) {
@@ -136,6 +136,14 @@ bool WorldLoop::obey(const WorldOrder& order) {
       rules_.forget_score(order.place);
       queues_[order.place].reset();
       has_new_mech_[order.place] = true;
+      return true;
+    case WorldOrderKind::kPilotLeft:
+      if (world_->pilots()[order.place].pilot_id != order.number) return false;
+      world_->remove_pilot(order.place);
+      rules_.forget_score(order.place);
+      queues_[order.place].reset();
+      // A pilot who quits at once may leave before anybody was told of the new mech.
+      has_new_mech_[order.place] = false;
       return true;
     case WorldOrderKind::kControls:
       queues_[order.place].add(order.number, order.controls);

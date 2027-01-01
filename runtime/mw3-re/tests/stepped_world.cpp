@@ -19,6 +19,7 @@ void write_start(znet::WireWriter* out, const SteppedWorldStart& start) {
   out->f32(start.duel_distance);
   out->u8(start.has_rules ? 1 : 0);
   write_rules(out, start.rules);
+  out->u32(start.random_seed);
 }
 
 bool read_start(znet::WireReader* in, SteppedWorldStart* out) {
@@ -37,7 +38,9 @@ bool read_start(znet::WireReader* in, SteppedWorldStart* out) {
   for (znet::DedicatedLoadout& mech : out->mechs) is_valid = read_loadout(in, &mech) && is_valid;
   out->duel_distance = in->f32();
   out->has_rules = in->u8() != 0;
-  return read_rules(in, &out->rules) && is_valid && !in->bad;
+  is_valid = read_rules(in, &out->rules) && is_valid;
+  out->random_seed = in->u32();
+  return is_valid && !in->bad;
 }
 
 void write_order(znet::WireWriter* out, const SteppedWorldOrder& order) {

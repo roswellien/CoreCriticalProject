@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "check.h"
+#include "crt/msvc_rand.h"
 #include "mech3/dedicated_loadout.h"
 #include "mech3/dedicated_mech_choice.h"
 #include "round_program.h"
@@ -76,6 +77,9 @@ struct Scenario {
   MechsOfPilots mechs;
   // Without rules, a destroyed mech stays destroyed and nothing is counted.
   std::optional<znet::DedicatedRules> rules;
+  // Each side has its own chance, as in a real round. A seed for the client, and the next
+  // one for the server.
+  uint32_t random_seed = 1;
   // Fills in the second pilot's controls for a step, given the state before it.
   std::function<void(int step, const DedicatedWorldState& state, SteppedWorldOrder* order)> second;
   // In the client after each step, with the server's state after the same step.
@@ -92,6 +96,18 @@ struct Comparison {
   std::vector<std::string> lobby_scores;
 };
 
+// While it exists, the game begins its random numbers with this and not with the time.
+class FixedRandomSeed {
+ public:
+  explicit FixedRandomSeed(uint32_t seed) { crt::rand_fixed_seed() = seed; }
+  ~FixedRandomSeed() { crt::rand_fixed_seed() = last_; }
+  FixedRandomSeed(const FixedRandomSeed&) = delete;
+  FixedRandomSeed& operator=(const FixedRandomSeed&) = delete;
+
+ private:
+  std::optional<uint32_t> last_ = crt::rand_fixed_seed();
+};
+
 // A client that drives, and the server's world that gets the same controls.
 inline Comparison compare(const Scenario& scenario) {
   Comparison result;
@@ -104,6 +120,8 @@ inline Comparison compare(const Scenario& scenario) {
   start.duel_distance = scenario.duel_distance;
   start.has_rules = scenario.rules.has_value();
   start.rules = scenario.rules.value_or(znet::DedicatedRules{});
+  start.random_seed = scenario.random_seed + 1;
+  const FixedRandomSeed fixed_seed(scenario.random_seed);
   RoundProgram game("dedicated_compare_client");
   start.mechs = {scenario.mechs.own.loadout(), scenario.mechs.other.loadout()};
   SteppedWorld world;
@@ -179,6 +197,7 @@ inline Comparison compare(const Scenario& scenario) {
       "driven", [&] { return step > scenario.steps; },
       [&] {
         const DedicatedWorldState& last = result.server.back();
+        // The places with a pilot are the first ones here, as in the message.
         for (size_t i = 0; i < last.mechs.size(); ++i) {
           server.status.final_scores[i] = {last.mechs[i].pilot_id, last.board.scores[i]};
         }
