@@ -218,7 +218,7 @@ public static class MapLightingNames
         ["azimuth"] = "Sun direction (degrees)", ["elevation"] = "Sun height (degrees)",
         ["sun_color"] = "Sun colour", ["sun_strength"] = "Sun strength",
         ["ambient_color"] = "Ambient colour", ["ambient_strength"] = "Ambient strength",
-        ["night_world_gain"] = "Night darkness", ["shadows"] = "Shadows",
+        ["night_world_gain"] = "Brightness of unlit surfaces", ["shadows"] = "Shadows",
         ["shadow_range"] = "Shadow range (m)", ["shadow_bias"] = "Shadow bias",
         ["shadow_darkness"] = "Shadow darkness", ["sky_tint"] = "Sky colour",
         ["sky_brightness"] = "Sky brightness", ["sky_glow_color"] = "Glow colour",

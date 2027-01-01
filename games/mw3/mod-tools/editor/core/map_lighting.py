@@ -10,6 +10,7 @@ from typing import Any
 
 from .environment import ENV_FIELDS, EnvironmentConfig, get_environment_preset, solve_time_of_day
 from .map_export import LIGHTING_GROUPS
+from .old_lighting import replaced_lighting
 
 # The names the browser editor uses, in the order an editor should show them.
 PRESETS = (
@@ -20,7 +21,7 @@ PRESETS = (
     ("sunset", "Sunset"),
     ("dusk", "Dusk"),
     ("night", "Night"),
-    ("pitch_black", "Darkest night"),
+    ("pitch_black", "Very dark night"),
     ("storm", "Thunderstorm"),
     ("dust", "Dust storm"),
     ("smog", "Smog"),
@@ -40,11 +41,16 @@ def _values(environment: EnvironmentConfig) -> dict[str, Any]:
 
 
 def describe_lighting(base_world: str = "c1") -> dict[str, Any]:
-    """Return the fields with their limits and groups, the defaults, presets and day.
+    """Return the fields with their limits and groups, the defaults, presets and day, and what
+    earlier versions set instead (`replaced`, and `old_defaults` for a field that isn't saved).
 
     Presets and the day depend on the base, because compass north isn't the same in each world.
     """
     group_of = {name: group for group, names in LIGHTING_GROUPS.items() for name in names}
+    replaced = replaced_lighting(base_world)
+    old_defaults = next(
+        entry["old"] for entry in replaced if entry["title"] == "the default lighting"
+    )
     return {
         "fields": [
             {
@@ -58,6 +64,8 @@ def describe_lighting(base_world: str = "c1") -> dict[str, Any]:
             for name, count, least, most in ENV_FIELDS
         ],
         "defaults": _values(EnvironmentConfig()),
+        "old_defaults": old_defaults,
+        "replaced": replaced,
         "presets": [
             {
                 "id": name,
