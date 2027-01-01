@@ -201,6 +201,10 @@ def _split_objects(
     counts = table["objects"].get(project.base_operation, {})
     object_limit = table["object_limit"]
     placed: dict[str, int] = {}
+    # By identity, because two objects can hold equal values.
+    point_faults = {
+        id(asset): message for asset, message in map_world.point_problems(project.assets)
+    }
     for asset in project.assets:
         kind = asset.asset_type
         label = map_scenery._asset_label(asset)
@@ -212,6 +216,9 @@ def _split_objects(
                 described = "start position" if kind == "spawn" else "nav point"
                 code = kind
                 message = f"{label}: a {described} isn't used in game yet."
+            elif id(asset) in point_faults:
+                code = kind
+                message = point_faults[id(asset)]
         elif kind not in counts:
             code = "object_type"
             message = f"{label}: the game can't place {kind!r} on {project.base_operation} yet."

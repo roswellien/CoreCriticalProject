@@ -1,6 +1,7 @@
 using System.IO;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using CoreCriticalModStudio.Core;
 
@@ -33,6 +34,11 @@ internal static class MapEditorChecks
             "The palette differs from the browser's and the builder's types: "
             + string.Join(", ", known.Except(expected).Concat(expected.Except(known))));
 
+        // The real table has no limits for single types now, so this copy gets one.
+        var table = JsonNode.Parse(File.ReadAllText(
+            Path.Combine(modTools, "editor", "core", "map_support.json")))!;
+        table["objects"]!["c1"]!["bunker"] = 3;
+        support = MapSupport.Parse(table.ToJsonString());
         Require(MapObjectCatalog.WhyNotInGame("bunker", "c1", support, 0) is null
             && MapObjectCatalog.WhyNotInGame("bunker", "c1", support, 3) is not null
             && MapObjectCatalog.WhyNotInGame("bunker", "c2", support, 0) is not null

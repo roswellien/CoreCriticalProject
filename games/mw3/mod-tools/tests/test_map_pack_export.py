@@ -165,9 +165,25 @@ class MapExportTests(unittest.TestCase):
         self.assertEqual([item["asset_id"] for item in problems], ["bunker_3"])
 
     def test_field_that_works_in_game_is_neither_stopped_nor_noted(self) -> None:
-        self.write(assets=[an_object("spawn")])
+        self.write(assets=[an_object("spawn", faction="player")])
         self.set_state("spawn", "game")
         self.assertEqual(map_export.check_project(self.folder)["problems"], [])
+
+    def test_points_the_builder_refuses_are_named_and_can_be_left_out(self) -> None:
+        self.write(
+            assets=[
+                an_object("spawn", asset_id="wrong_side", faction="enemy"),
+                an_object("spawn", asset_id="start", faction="player"),
+                an_object("spawn", asset_id="second", faction="player"),
+                an_object("nav", asset_id="nameless", name=""),
+                an_object("nav", asset_id="good", name="Able"),
+            ]
+        )
+        problems = map_export.check_project(self.folder)["problems"]
+        self.assertEqual(
+            [(problem["code"], problem["asset_id"], problem["skippable"]) for problem in problems],
+            [("spawn", "wrong_side", True), ("spawn", "second", True), ("nav", "nameless", True)],
+        )
 
     def test_used_fields_the_game_ignores_are_noted(self) -> None:
         self.write(
