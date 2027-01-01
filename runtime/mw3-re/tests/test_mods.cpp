@@ -3073,6 +3073,30 @@ TEST(mods_campaign_branches) {
     EXPECT(mg->last() && mg->advance(op, m, bases) && m == 5);  // the win's end, the same answer
   }
   mech3::campaign_leave();
+  // An end before the list's last line: last() and advance() follow the keys, not the place.
+  mech3::ModCampaign early;
+  EXPECT(mech3::campaign_parse("name=X\nmission=c1 1 id=a\nbranch=secondary_failed end\n"
+                               "mission=c1 2 id=b\nnext=end\nmission=c1 3 id=c\n", &early));
+  early.mod = "m", early.id = "early", early.file = "early.txt";
+  EXPECT(mech3::campaign_enter(early, &enter_why));
+  {
+    auto g = game_at(1);
+    auto* mg = dynamic_cast<mech3::ModCampaignGame*>(g.get());
+    int32_t op = 0, m = 0, bases = 0;
+    mg->set_win_outcome(mech3::SecondaryOutcome::kNotAllDone);
+    EXPECT(mg->last() && mg->advance(op, m, bases));
+    mg->set_win_outcome(mech3::SecondaryOutcome::kAllDone);
+    EXPECT(!mg->last() && !mg->advance(op, m, bases) && m == 2);
+    mg->set_win_outcome(mech3::SecondaryOutcome::kNone);  // no secondary objectives: no branch taken
+    EXPECT(!mg->last() && !mg->advance(op, m, bases) && m == 2);
+  }
+  {
+    auto g = game_at(2);
+    auto* mg = dynamic_cast<mech3::ModCampaignGame*>(g.get());
+    int32_t op = 0, m = 0, bases = 0;
+    EXPECT(mg->last() && mg->advance(op, m, bases));
+  }
+  mech3::campaign_leave();
   mech3::set_pilot_hooks(nullptr);
 }
 

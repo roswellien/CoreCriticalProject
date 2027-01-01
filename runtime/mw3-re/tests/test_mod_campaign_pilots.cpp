@@ -21,7 +21,8 @@ namespace fs = std::filesystem;
 struct CampaignHooks : mech3::PilotHooks {
   std::vector<std::string> saved, loaded;
   uint32_t unported(const char*, std::initializer_list<zgame::Arg>) override { return 0; }
-  int32_t message_box(int32_t, int32_t, int32_t) override { return 1; }
+  int32_t answer = 1;  // 1 is Yes
+  int32_t message_box(int32_t, int32_t, int32_t) override { return answer; }
   void save_world(const char* path, int32_t) override {
     saved.push_back(path);
     std::ofstream(zutl::write_path(path)) << "world";
@@ -186,6 +187,35 @@ TEST(mod_campaign_resumes_on_the_branch_chosen_last) {
   p = mech3::find_pilot("Fork");
   EXPECT(p != nullptr);
   if (p) EXPECT(resumed() == 3);
+  mech3::campaign_leave();
+  drop_all();
+  mech3::set_pilot_hooks(nullptr);
+}
+
+// #1020: No to replacing a saved game goes on from that older save. Its world must be loaded clean,
+// not onto the one the win just left, whose wrecks and craters would stay.
+TEST(mod_campaign_kept_save_needs_a_clean_world) {
+  zutl::mounts().read.clear();
+  zutl::set_write_dir(tmp("mod_campaign_kept_save"));
+  CampaignHooks h;
+  mech3::set_pilot_hooks(&h);
+  mech3::ModCampaign c;
+  c.mod = "m", c.id = "kept", c.file = "kept.txt";
+  EXPECT(mech3::campaign_parse("name=Kept\nmission=c1 1\nmission=c1 2\n", &c));
+  std::string why;
+  EXPECT(mech3::campaign_enter(c, &why));
+  mech3::Pilot* p = mech3::create_pilot("Kept");
+  mech3::current_pilot() = p;
+  auto win_first = [&]() -> mech3::ModCampaignGame* {
+    EXPECT(p->select_campaign(0));
+    EXPECT(!p->record_mission(true));
+    return dynamic_cast<mech3::ModCampaignGame*>(p->current);
+  };
+  mech3::ModCampaignGame* g = win_first();
+  EXPECT(g && g->mission == 2 && !g->world_start() && !g->needs_clean_world());  // just filed: plays on
+  h.answer = 2;                                                                   // No
+  g = win_first();
+  EXPECT(g && g->mission == 2 && !g->world_start() && g->needs_clean_world());
   mech3::campaign_leave();
   drop_all();
   mech3::set_pilot_hooks(nullptr);

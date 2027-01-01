@@ -258,6 +258,9 @@ class ModCampaignGame : public CampaignGame {
   const char* briefing() const;      // the line's briefing, null for the original's brief_<world><n>
   const char* movie() const;         // the line's movie before its briefing, null for none
   bool world_start() const;          // the first line, or one several worlds can lead to
+  // The mission must not go on in the world a won mission left loaded: it starts its world
+  // afresh, or the player kept its old save (b0 is 1 only for a game the win just filed).
+  bool needs_clean_world() const { return world_start() || !b0; }
   bool last() const;                 // the win chose the end, else the list's last line
   const struct CampaignMission* entry() const;  // its line, null past the list
   // Ours (#1020): the win's outcome (WinState::enter hands it over
