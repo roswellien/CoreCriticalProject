@@ -321,6 +321,9 @@ def extract_map_assets_locked(
                     }
             except (OSError, ValueError):
                 pass
+        # Publishing reuses a folder that already has this identity, so an incomplete one has
+        # to go first or it would be published again as it is.
+        map_cache._remove_owned_child(existing.parent, existing)
 
     temporary = Path(tempfile.mkdtemp(prefix=map_cache.STAGING_PREFIX, dir=cache_root))
     try:

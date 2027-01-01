@@ -431,6 +431,27 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
             self.assertEqual(payload2, payload)
             self.assertEqual(texture_calls, calls_before)
 
+            # A generation that lost a file is extracted again, not handed out as it is.
+            Path(payload["terrain"]).unlink()
+            code_repaired, repaired = self._run_main(
+                [
+                    "map-extract-assets",
+                    "--base",
+                    "c1",
+                    "--game-root",
+                    str(self.install),
+                    "--mech3ax-dir",
+                    str(self.tools),
+                    "--cache-dir",
+                    str(self.cache),
+                ]
+            )
+            self.assertEqual(code_repaired, 0, repaired)
+            self.assertEqual(repaired, payload)
+            self.assertEqual(
+                json.loads(Path(repaired["terrain"]).read_text(encoding="utf-8")), terrain_doc
+            )
+
             # Changing a texture archive invalidates the generation.
             (self.install / "zbd/c1/rtexture.zbd").write_bytes(b"updated texture archive")
             code3, payload3 = self._run_main(

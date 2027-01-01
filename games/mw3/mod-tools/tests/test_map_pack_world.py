@@ -527,6 +527,8 @@ class MapWorldBuilderTests(unittest.TestCase):
 
     def test_two_maps_on_one_base_share_no_conflicting_world_files(self) -> None:
         self._prepare("c1")
+        cache_before = _folder_snapshot(self.cache)
+        install_before = _folder_snapshot(self.install)
         out_a = self.output_dir / "map-a.mw3pack"
         out_b = self.output_dir / "map-b.mw3pack"
         map_pack.build_mw3pack(
@@ -547,6 +549,9 @@ class MapWorldBuilderTests(unittest.TestCase):
             world_a = {n for n in zip_a.namelist() if n not in ("pack.json", "mod/mod.txt")}
             world_b = {n for n in zip_b.namelist() if n not in ("pack.json", "mod/mod.txt")}
         self.assertEqual(world_a & world_b, set())
+        # Each build edits its own copy: map B must not start from map A's terrain.
+        self.assertEqual(_folder_snapshot(self.cache), cache_before)
+        self.assertEqual(_folder_snapshot(self.install), install_before)
 
     def test_refusals_leave_output_folder_byte_identical(self) -> None:
         self._prepare("c1")
