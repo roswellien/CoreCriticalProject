@@ -873,6 +873,35 @@ TEST(interp_a_still_node_gets_back_what_the_draw_found) {
   zcls::interp::clear();
 }
 
+// Nodes are compared by their bytes: a change in any one of a transform's twelve numbers counts,
+// even one as small as the sign of a zero, and a number that is not a number equals itself.
+TEST(interp_a_change_in_any_number_of_a_transform_is_noticed) {
+  zcls::interp::clear();
+  zcls::Node* node = zcls::object3d_create();
+  EXPECT(node != nullptr);
+  if (!node) return;
+  float* const local = local_of(node);
+  for (int i = 0; i < 12; ++i) {
+    local[i] = 0.0f;
+    zcls::interp::record();
+    zcls::interp::record();
+    zcls::interp::apply(0.5f);
+    local[i] = -0.0f;  // the draw writes to the node itself, so its value must stand
+    zcls::interp::restore();
+    EXPECT(std::signbit(local[i]));
+  }
+  // Unchanged, and so put back, although a NaN is never equal to itself as a number.
+  float* const world = static_cast<zcls::Object3d*>(node->data)->floats(0x60);
+  local[4] = std::nanf("");
+  world[9] = 12.0f;
+  zcls::interp::record();
+  zcls::interp::apply(0.5f);
+  world[9] = -1.0f;
+  zcls::interp::restore();
+  EXPECT(world[9] == 12.0f);
+  zcls::interp::clear();
+}
+
 // Random steps, several draws each, against a second and plain working-out of every place.
 TEST(interp_random_steps_blend_and_restore_as_worked_out_by_hand) {
   constexpr int kNodes = 40, kSteps = 120, kDraws = 3;

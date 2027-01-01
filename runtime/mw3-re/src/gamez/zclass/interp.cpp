@@ -105,13 +105,13 @@ constexpr std::size_t kNodesAhead = 12;
 // Asks the processor to have this memory at hand soon. Only a hint: it reads nothing, and an
 // address that has since been freed does no harm.
 void load_early(const void* start, std::size_t bytes) {
-  constexpr std::size_t kCacheLine = 64;
-  const char* const first = static_cast<const char*>(start);
-  for (std::size_t offset = 0; offset < bytes; offset += kCacheLine) {
+  // Memory arrives in whole lines. The start need not be on the edge of one, so go by lines.
+  constexpr std::uintptr_t kCacheLine = 64;
+  const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(start);
+  const std::uintptr_t end = first + bytes;
+  for (std::uintptr_t line = first - first % kCacheLine; line < end; line += kCacheLine) {
 #if defined(__GNUC__) || defined(__clang__)
-    __builtin_prefetch(first + offset);
-#else
-    (void)first;
+    __builtin_prefetch(reinterpret_cast<const void*>(line));
 #endif
   }
 }

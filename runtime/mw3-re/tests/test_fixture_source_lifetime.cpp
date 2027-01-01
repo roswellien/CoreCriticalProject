@@ -93,8 +93,8 @@ TEST(fixture_native_allocation_import_and_bulk_lifetime) {
   EXPECT(!zcls::fixture_source_proof(reset_id));
 }
 // The world walk leaves a proof alone while its node looks the same. Each thing a proof takes
-// from its node must still arrive with the next walk, also when it changes back, and a slot used
-// again must fill its new proof although the node looks as it did.
+// from its node must still arrive with the next walk, also when it changes back, and a new life
+// must fill its new proof although the node looks as it did.
 TEST(fixture_walk_brings_every_change_of_a_node_to_its_proof) {
   constexpr std::uint32_t kActive = 4;
   constexpr int kClassOffset = 0x34;
@@ -129,12 +129,14 @@ TEST(fixture_walk_brings_every_change_of_a_node_to_its_proof) {
   node->put<int32_t>(kClassOffset, 6);
   EXPECT(walk().node_class == 6);
 
-  // A new life on the same slot, with nothing about the node changed.
+  // A new life for the same node, with nothing about the node changed.
+  rename("healthy");
+  EXPECT(walk().healthy_branch);
   const auto old_life = node->fixture_life;
   zcls::fixture_source_begin(node);
   EXPECT(node->fixture_life != old_life);
   const auto fresh = *zcls::fixture_source_proof(node->fixture_life);
-  EXPECT(fresh.active && fresh.node_class == 6);
+  EXPECT(fresh.active && fresh.node_class == 6 && fresh.healthy_branch);
 }
 
 TEST(fixture_vehicle_native_branch_pose_and_byte_preservation) {
