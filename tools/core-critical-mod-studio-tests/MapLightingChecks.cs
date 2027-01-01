@@ -156,6 +156,37 @@ internal static class MapLightingChecks
         return Task.CompletedTask;
     }
 
+    /// <summary>The times of day belong to a base, so another base needs its own.</summary>
+    public static async Task RunBaseChangeAsync(Application application, string root)
+    {
+        var section = new MapSection();
+        var asked = new List<string>();
+        TaskCompletionSource? slow = null;
+        section.LoadLightingChoices = async baseOperation =>
+        {
+            asked.Add(baseOperation);
+            if (slow is not null) await slow.Task;
+            return Choices();
+        };
+        await section.UseProjectAsync(NewProject(Path.Combine(root, "bases")));
+        Require(section.AtmospherePanel.IsEnabled, "The lighting can't be edited.");
+        section.Project!.SetBaseOperation("c3");
+        section.Project.History.Undo();
+        Require(asked.SequenceEqual(["c1", "c3"]) && section.AtmospherePanel.IsEnabled,
+            "A base's times of day weren't read, or were read twice.");
+
+        // The answer for a base that was left again must not be shown.
+        slow = new TaskCompletionSource();
+        section.Project.SetBaseOperation("c2");
+        Require(!section.AtmospherePanel.IsEnabled, "The times of another base can still be chosen.");
+        section.Project.History.Undo();
+        slow.SetResult();
+        await System.Windows.Threading.Dispatcher.Yield();
+        Require(section.AtmospherePanel.IsEnabled && section.Project.BaseOperation == "c1",
+            "Going back to a base didn't bring its times back.");
+        section.Shutdown();
+    }
+
     /// <summary>Every field that the map tools describe has a name on the screen.</summary>
     public static void RunNames([CallerFilePath] string thisFile = "")
     {

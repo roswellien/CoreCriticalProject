@@ -26,12 +26,14 @@ public partial class MapSection : UserControl, IStudioSection
 
     private MapEditor? editor;
     private TerrainEditor? terrainEditor;
-    private MapLightingChoices? lightingChoices;
+    private readonly Dictionary<string, MapLightingChoices> lightingChoices = [];
+    private string? lightingBase;
     private MapLoadoutChoices? loadoutChoices;
     private bool loadoutChoicesTried;
     private bool putsObjectsOnGround;
     private bool isActive;
     private string? baseInView;
+    private Action? showLighting;
     private bool restoresSavedView;
 
     public MapSection()
@@ -50,7 +52,8 @@ public partial class MapSection : UserControl, IStudioSection
         TerrainPanel.TerrainChecked += ShowTerrain;
         TerrainPanel.RefusalsChanged += ShowObjects;
         AtmospherePanel.LightChanged += light => MapView.View.SetLight(light);
-        LoadLightingChoices = () => new MapBridge(RequireLayout()).DescribeLightingAsync();
+        LoadLightingChoices = baseOperation =>
+            new MapBridge(RequireLayout()).DescribeLightingAsync(baseOperation);
         // Checks replace these, which need Python and the game.
         FindMapFolders = () => MapTools.Find(new ModStudioSettings(), LauncherPaths.DataRoot,
             MapTools.CacheFolder, RequireLayout().InstallRoot);
@@ -86,7 +89,7 @@ public partial class MapSection : UserControl, IStudioSection
     internal Func<string, bool> AskToChangeBase { get; set; }
 
     // Checks replace this, because it needs Python.
-    internal Func<Task<MapLightingChoices>> LoadLightingChoices { get; set; }
+    internal Func<string, Task<MapLightingChoices>> LoadLightingChoices { get; set; }
 
     // Checks replace these, which need the game's folders, Python and the prepared cache.
     internal Func<MapToolFolders> FindMapFolders { get; set; }
@@ -317,25 +320,30 @@ public partial class MapSection : UserControl, IStudioSection
         MissionPanel.Show(editor is null ? null : new MapMission(editor.Project), support);
         MissionPanel.Loadout.Show(editor is null ? null : new MapLoadout(editor.Project), support,
             loadoutChoices);
-        _ = ShowLightingAsync(editor, support, supportProblem);
+        showLighting = () => _ = ShowLightingAsync(editor, support, supportProblem);
+        showLighting();
     }
 
     private async Task ShowLightingAsync(
         MapEditor? shown, MapSupport? support, string? supportProblem)
     {
         AtmospherePanel.Show(null, null);
-        if (shown is null) return;
+        lightingBase = shown?.Project.BaseOperation;
+        if (shown is null || lightingBase is not { } wantedBase) return;
+        // The base can change while its presets are still being read.
+        bool IsStillWanted() => editor == shown && lightingBase == wantedBase;
         try
         {
-            // They belong to the installed map tools, so they are read only once.
-            lightingChoices ??= await LoadLightingChoices();
-            if (editor == shown)
+            // They belong to the installed map tools, so they are read only once for each base.
+            if (!lightingChoices.TryGetValue(wantedBase, out var choices))
+                choices = lightingChoices[wantedBase] = await LoadLightingChoices(wantedBase);
+            if (IsStillWanted())
                 AtmospherePanel.Show(
-                    new MapLighting(shown.Project, lightingChoices), support, supportProblem);
+                    new MapLighting(shown.Project, choices), support, supportProblem);
         }
         catch (Exception error)
         {
-            if (editor == shown)
+            if (IsStillWanted())
                 AtmospherePanel.Show(null, null, "The lighting can't be edited. " + error.Message);
         }
     }
@@ -641,11 +649,13 @@ public partial class MapSection : UserControl, IStudioSection
             // Undo, redo and the menu/keyboard edits refresh the editors and the object list
             // from the project without recording new steps.
             LoadProjectEditors();
-                ShowBaseInView();
+            ShowBaseInView();
             ShowObjects();
             // Comparing the saved heights takes too long for each step of a drag.
             if (editor?.IsDragging != true) TerrainPanel.ProjectChanged();
-            AtmospherePanel.Refresh();
+            // A time of day puts the sun somewhere else on another base.
+            if (lightingBase != Project.BaseOperation) showLighting?.Invoke();
+            else AtmospherePanel.Refresh();
             if (editor?.IsDragging != true) MissionPanel.Refresh();
         }
         UpdateUndoRedo();

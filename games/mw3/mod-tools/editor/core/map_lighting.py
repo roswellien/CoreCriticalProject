@@ -39,8 +39,11 @@ def _values(environment: EnvironmentConfig) -> dict[str, Any]:
     return values
 
 
-def describe_lighting() -> dict[str, Any]:
-    """Return the fields with their limits and groups, the defaults, presets and day."""
+def describe_lighting(base_world: str = "c1") -> dict[str, Any]:
+    """Return the fields with their limits and groups, the defaults, presets and day.
+
+    Presets and the day depend on the base, because compass north isn't the same in each world.
+    """
     group_of = {name: group for group, names in LIGHTING_GROUPS.items() for name in names}
     return {
         "fields": [
@@ -56,11 +59,15 @@ def describe_lighting() -> dict[str, Any]:
         ],
         "defaults": _values(EnvironmentConfig()),
         "presets": [
-            {"id": name, "title": title, "values": _values(get_environment_preset(name))}
+            {
+                "id": name,
+                "title": title,
+                "values": _values(get_environment_preset(name, base_world)),
+            }
             for name, title in PRESETS
         ],
         "day": [
-            _values(solve_time_of_day(step / STEPS_PER_HOUR))
+            _values(solve_time_of_day(step / STEPS_PER_HOUR, base_world=base_world))
             for step in range(24 * STEPS_PER_HOUR)
         ],
     }

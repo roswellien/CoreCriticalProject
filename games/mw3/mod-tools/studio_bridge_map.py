@@ -87,9 +87,9 @@ def map_check_terrain(project: Path, output: Path, *, cache_dir: Path) -> dict[s
     }
 
 
-def map_describe_lighting() -> dict[str, Any]:
-    """List what an editor needs to know about a map's lighting."""
-    return {"ok": True, **map_lighting.describe_lighting()}
+def map_describe_lighting(base: str) -> dict[str, Any]:
+    """List what an editor needs to know about the lighting of a map on this base."""
+    return {"ok": True, **map_lighting.describe_lighting(base)}
 
 
 def map_loadout_options(

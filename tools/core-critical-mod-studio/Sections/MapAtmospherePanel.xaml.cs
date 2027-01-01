@@ -103,7 +103,7 @@ public partial class MapAtmospherePanel : UserControl
             Text = MapLightingNames.OfGroup(group), FontWeight = FontWeights.SemiBold,
             Margin = new Thickness(0, 10, 0, 4)
         });
-        if (UnusedNote(group) is { } note)
+        if (NoteFor(group) is { } note)
         {
             Groups.Children.Add(new TextBlock
             {
@@ -114,13 +114,15 @@ public partial class MapAtmospherePanel : UserControl
         foreach (var field in fields) AddRow(field);
     }
 
-    private string? UnusedNote(string? group)
+    /// <summary>Whether the game uses these fields, and what it needs for that.</summary>
+    private string? NoteFor(string? group)
     {
         if (support is null) return null;
         // A field without a row in the support table hasn't been shown to work.
-        bool isUsed = group is not null
-            && support.Fields.TryGetValue("lighting." + group, out var state) && state.WorksInGame;
-        return isUsed ? null : support.States.GetValueOrDefault("saved");
+        if (group is null || !support.Fields.TryGetValue("lighting." + group, out var state))
+            return support.States.GetValueOrDefault("saved");
+        // That it simply works needs no note.
+        return state.Note == support.States.GetValueOrDefault("game") ? null : state.Note;
     }
 
     private void AddRow(MapLightingField field)

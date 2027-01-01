@@ -119,12 +119,14 @@ public sealed class MapBridge
             reply.Texts("unmatched"));
     }
 
-    /// <summary>The lighting fields, their limits and presets. This doesn't read the game.</summary>
+    /// <summary>
+    /// The lighting fields, their limits, and the presets for a base. This doesn't read the game.
+    /// </summary>
     public async Task<MapLightingChoices> DescribeLightingAsync(
-        CancellationToken cancellation = default) =>
+        string baseOperation, CancellationToken cancellation = default) =>
         MapLightingChoices.Read(await client.SendPackAsync(
-            ["-I", "-B", bridgePath, "map-describe-lighting"], BridgeClient.CheckTimeout,
-            cancellation));
+            ["-I", "-B", bridgePath, "map-describe-lighting", "--base", baseOperation],
+            BridgeClient.CheckTimeout, cancellation));
 
     /// <summary>What a map's drop loadout may use, from the prepared global reader cache.</summary>
     public async Task<MapLoadoutChoices> LoadoutChoicesAsync(

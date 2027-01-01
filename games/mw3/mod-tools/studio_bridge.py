@@ -282,9 +282,10 @@ def build_parser() -> _BridgeParser:
     map_terrain_parser.add_argument("--output", type=Path, required=True)
     map_terrain_parser.add_argument("--cache-dir", type=Path, required=True)
 
-    subparsers.add_parser(
+    map_lighting_parser = subparsers.add_parser(
         "map-describe-lighting", help="list the lighting fields, their limits and presets"
     )
+    map_lighting_parser.add_argument("--base", required=True)
 
     map_build_parser = subparsers.add_parser(
         "map-build-pack", help="export a map project as an archive in an existing folder"
@@ -386,7 +387,7 @@ def main(arguments: list[str] | None = None) -> int:
             )
         elif args.command == "map-describe-lighting":
             map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
-            payload = map_area.map_describe_lighting()
+            payload = map_area.map_describe_lighting(args.base)
         elif args.command == "map-build-pack":
             map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
             payload = map_area.map_build_pack(

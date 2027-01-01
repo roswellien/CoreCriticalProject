@@ -51,6 +51,19 @@ class DescribeLightingTests(unittest.TestCase):
             [step / 4 for step in range(96)],
         )
 
+    def test_the_sun_follows_the_compass_of_the_base(self) -> None:
+        # North is the other way round in these worlds, so the sun is half a turn away.
+        for base in ("c3", "c4", "c4b"):
+            with self.subTest(base):
+                other = map_lighting.describe_lighting(base)
+                for here, there in zip(self.reply["day"], other["day"]):
+                    turn = (there["azimuth"] - here["azimuth"]) % 360
+                    self.assertAlmostEqual(turn, 180.0)
+
+    def test_an_unknown_base_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "c9"):
+            map_lighting.describe_lighting("c9")
+
     def test_presets_leave_the_maps_own_lights_alone(self) -> None:
         presets = [preset["values"] for preset in self.reply["presets"]]
         for values in [self.reply["defaults"], *presets, *self.reply["day"]]:
