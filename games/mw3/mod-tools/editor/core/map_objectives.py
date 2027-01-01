@@ -51,16 +51,6 @@ def _text_fault(value: Any, *, empty: bool = False) -> str | None:
     return None
 
 
-def _stored_text(text: str) -> str:
-    """An authored line as the records hold it.
-
-    The game finds a field by searching every string of a record, the texts included: a
-    goal described as just "salvage" would be taken for that field. No field's name has a
-    space, so an invisible one at the end keeps a one-word text apart.
-    """
-    return text if " " in text else text + " "
-
-
 def _resolve_target(project: Any, target: Any) -> Any | None:
     if target == "any_enemy":
         return None
@@ -293,7 +283,7 @@ def _enemy_names(aiv: Any) -> list[str]:
 
 
 def _condition(project: Any, goal: dict, aiv: Any, objects: dict, triggers: dict) -> list:
-    description = ["desc", [_stored_text(goal["desc"])]]
+    description = ["desc", [map_records.stored_text(goal["desc"])]]
     asset = _resolve_target(project, goal["target"])
     if asset is None:
         enemies = _enemy_names(aiv)
@@ -464,7 +454,7 @@ def plan_edits(
             if action in ("sound_alarm", "radio_callout"):
                 actions += ["sound_once", [AUDIO_NAMES[asset.trigger_audio], 1]]
             if asset.trigger_message:
-                actions += ["message", [_stored_text(asset.trigger_message), 1]]
+                actions += ["message", [map_records.stored_text(asset.trigger_message), 1]]
             valves.extend([valve, actions])
         _put(tags, "vlist", watches)
         player[4:] = tags
@@ -565,7 +555,7 @@ def put_title(
         raise map_records.RecordError(
             f"objectives.zrd: {block} is not a list of names and values"
         )
-    replacement: list = ["desc", [_stored_text(shown)]]
+    replacement: list = ["desc", [map_records.stored_text(shown)]]
     for key, value in zip(previous[::2], previous[1::2], strict=True):
         if key != "desc":
             replacement.extend([key, value])

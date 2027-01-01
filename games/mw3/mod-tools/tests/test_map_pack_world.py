@@ -723,7 +723,7 @@ class MapWorldBuilderTests(unittest.TestCase):
             net = pairs(reader[name][0])
             self.assertEqual(net["node_00"][1], [10.0, 6.0, 20.0])
             self.assertEqual(net["node_01"][1], [30.0, 0.0, -40.0])
-            self.assertEqual(net["node_02"][4], ["Beta"])
+            self.assertEqual(net["node_02"][4], ["Beta "])
             self.assertNotIn("node_03", net)
         # The other documents of a packed archive stay in it as they were.
         self.assertEqual(
@@ -851,7 +851,7 @@ class MapWorldBuilderTests(unittest.TestCase):
         self.assertEqual(aiv["player"][2], 45.0)
         net = pairs(payloads["reader.zbd"]["waynet_4.zrd.json"][0])
         self.assertEqual(net["node_00"][1], [10.0, 6.0, 20.0])
-        self.assertEqual(net["node_01"][4], ["Alpha"])
+        self.assertEqual(net["node_01"][4], ["Alpha "])
         self.assertNotIn("node_02", net)
 
     def test_spawn_outside_the_ground_is_refused(self) -> None:

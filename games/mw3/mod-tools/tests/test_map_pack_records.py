@@ -92,6 +92,13 @@ class PlayerStartTests(unittest.TestCase):
 
 
 class NavPointTests(unittest.TestCase):
+    def test_a_point_named_like_a_field_keeps_its_auxname(self) -> None:
+        # The game searches every string of a node for its fields, the name included.
+        document = make_waynet_document()
+        map_records.write_nav_points(document, None, [NavPoint("auxname", [1.0, 2.0, 3.0])])
+        node = pairs(document[0])["node_01"]
+        self.assertEqual(node[3:], ["name", ["auxname "], "auxname", ["Able"]])
+
     def test_points_replace_the_bases_own_in_order(self) -> None:
         document = make_waynet_document(point_names=("Able", "Baker", "Charlie"))
         points = [NavPoint("Ridge", [1.0, 2.0, 3.0]), NavPoint("Gate", [4.0, 5.0, 6.0])]
@@ -108,9 +115,9 @@ class NavPointTests(unittest.TestCase):
                     "node_00",
                     [12, [7.0, 8.0, 9.0], [1], "name", ["MSG_START"], "auxname", ["Start"]],
                     "node_01",
-                    [12, [1.0, 2.0, 3.0], [2], "name", ["Ridge"], "auxname", ["Able"]],
+                    [12, [1.0, 2.0, 3.0], [2], "name", ["Ridge "], "auxname", ["Able"]],
                     "node_02",
-                    [12, [4.0, 5.0, 6.0], None, "name", ["Gate"], "auxname", ["Baker"]],
+                    [12, [4.0, 5.0, 6.0], None, "name", ["Gate "], "auxname", ["Baker"]],
                 ]
             ],
         )
