@@ -375,6 +375,26 @@ class DonorFitTests(unittest.TestCase):
             self.assertEqual(error.exception.ids,['lod_0'])
             self.assertFalse((root/'fit/run-002').exists())
 
+    def test_both_lod_reductions_receive_the_owned_fit_staging_directory(self):
+        from donor_lod import reduce_scene
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);request_path,settings=authored_project(root)
+            settings.pop('authored_lod1');settings['lod0_target_triangles']=1
+            save_json(root/'fit.json',settings)
+            calls=[]
+            def checked(scene,target,height,*,blender=None,temporary_root=None):
+                self.assertIsNotNone(temporary_root)
+                self.assertTrue(temporary_root.is_relative_to(root/'fit'))
+                self.assertTrue(temporary_root.is_dir())
+                calls.append(temporary_root)
+                return reduce_scene(scene,target,height,blender=blender,temporary_root=temporary_root)
+            with mock.patch('donor_fit.reduce_scene',side_effect=checked):
+                result=run_donor_fit(request_path)
+            self.assertTrue(result['ok'])
+            self.assertEqual(len(calls),2)
+            self.assertEqual(calls[0],calls[1])
+            self.assertFalse(calls[0].exists())
+
     def test_view_local_cockpit_eye_is_reported_at_its_fitted_attachment(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);request_path,_=authored_project(root)
@@ -391,8 +411,14 @@ class DonorFitTests(unittest.TestCase):
             size=struct.unpack_from('<I',raw,12)[0]
             document=json.loads(raw[20:20+size]);binary=raw[28+size:]
             index=len(document['nodes'])
-            document['nodes'].append(dict(name='cockpit_eye',translation=[.1,.9,.2]))
+            document['nodes'].append(dict(name='cockpit_eye',translation=[.1,.9,.2],rotation=[math.sin(.15),0,0,math.cos(.15)]))
             document['scenes'][0]['nodes'].append(index)
+            mount=len(document['nodes'])
+            document['nodes'].append(dict(name='display_mount',translation=[.4,.2,-.3],
+                rotation=[0,0,math.sin(math.pi/4),math.cos(math.pi/4)],children=[mount+1,mount+2]))
+            document['nodes'].append(dict(name='HUD',translation=[.2,0,0],extras=dict(donorSocketKind='other')))
+            document['nodes'].append(dict(name='TargetInfo',translation=[0,.1,0],extras=dict(donorSocketKind='other')))
+            document['scenes'][0]['nodes'].append(mount)
             encoded=json.dumps(document).encode();encoded+=b' '*(-len(encoded)%4)
             cockpit=root/'donor/cockpit.glb'
             cockpit.write_bytes(struct.pack('<4sII',b'glTF',2,28+len(encoded)+len(binary))+
@@ -409,6 +435,15 @@ class DonorFitTests(unittest.TestCase):
             np.testing.assert_allclose(socket['position'],eye,atol=1e-8)
             np.testing.assert_allclose(np.asarray(socket['transform']).reshape(4,4)[:3,3],eye,atol=1e-8)
             self.assertGreater(eye[2],.8*report['height'])
+            scale=report['height']/4
+            for key,source_position in [('cockpit_HUD',[.4,.4,-.3]),('cockpit_TargetInfo',[.3,.2,-.3])]:
+                attachment=report['sockets'][key]
+                self.assertEqual(attachment['owner'],'Torso_Pitch')
+                self.assertEqual(attachment['kind'],'other')
+                np.testing.assert_allclose(attachment['position'],np.asarray(eye)+(np.asarray(source_position)-[.1,.9,.2])*scale,atol=1e-7)
+            self.assertNotIn('cockpit_cockpit_eye',report['sockets'])
+            np.testing.assert_allclose(np.asarray(socket['transform']).reshape(4,4)[:3,:3],
+                _quaternion([math.sin(.15),0,0,math.cos(.15)],'authored camera')[:3,:3]*scale,atol=1e-7)
 
     def test_colour_fit_preserves_source_material_metadata_and_surface_colour(self):
         with tempfile.TemporaryDirectory() as temporary:

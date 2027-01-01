@@ -4,6 +4,7 @@ import copy
 import math
 import os
 import sys
+import tempfile
 import unittest
 from unittest import mock
 from types import SimpleNamespace
@@ -21,6 +22,26 @@ def vertex(position,uv=None):
 
 
 class DonorLodTests(unittest.TestCase):
+    def test_reduction_work_files_stay_in_the_supplied_project_directory(self):
+        positions=[[1,0,0],[0,1,0],[-1,0,0],[0,-1,0],[0,0,1],[0,0,-1]]
+        faces=[[4,0,1],[4,1,2],[4,2,3],[4,3,0],[5,1,0],[5,2,1],[5,3,2],[5,0,3]]
+        scene={'version':1,'objects':[dict(name='closed',material='white',vertices=[
+            vertex(positions[index]) for face in faces for index in face])]}
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            seen=[]
+            def stop(command,**kwargs):
+                source,target=map(Path,command[-2:])
+                self.assertTrue(source.is_relative_to(root))
+                self.assertTrue(target.is_relative_to(root))
+                self.assertTrue(source.is_file())
+                seen.append(source)
+                raise RuntimeError('owned test stop')
+            with mock.patch('donor_lod.subprocess.run',side_effect=stop),self.assertRaisesRegex(RuntimeError,'owned test stop'):
+                reduce_scene(scene,7,2,blender=Path(sys.executable),temporary_root=root)
+            self.assertEqual(len(seen),1)
+            self.assertEqual(list(root.iterdir()),[])
+
     def test_discrete_partition_proposals_fit_the_global_cap(self):
         # A closed octahedron can collapse to a six-face bipyramid. A legal
         # discrete proposal can round an odd local target upward by one face.

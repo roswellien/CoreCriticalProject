@@ -24,7 +24,7 @@ from donor_lod import reduce_scene, partitions, validate_partition
 from mech_model_converter.data import (
     Budget, MAX_ALLOCATION_BYTES, fields, identity, matrix, normal, point, read_json, require,
 )
-from mech_model_converter.glb import Glb
+from mech_model_converter.glb import Glb, MAX_DEPTH
 from mw3_donor import _schema, decode, local_path
 
 DATA = Path(__file__).with_name("donor_data")
@@ -555,6 +555,43 @@ def _check_output_height(scene, target, tolerance, lod):
     return error
 
 
+def cockpit_sockets(reader, transform, owner, occupied):
+    """Keep normalized cockpit attachments, including HUD and target displays."""
+    nodes = reader.doc.get("nodes", [])
+    result, visited = {}, set()
+    def visit(index, parent, depth):
+        key = f"cockpit_socket_{index}"
+        _check(type(index) is int and 0 <= index < len(nodes) and depth < MAX_DEPTH,
+               key,"Invalid cockpit attachment hierarchy.")
+        _check(index not in visited,key,"Shared or cyclic cockpit attachment parent.")
+        visited.add(index)
+        node = nodes[index]
+        world = parent @ _array(reader.local(node))
+        extras = node.get("extras", {})
+        kind = extras.get("donorSocketKind") if isinstance(extras,dict) else None
+        primary = node.get("name") == "cockpit_eye"
+        if kind is not None or primary:
+            kind = kind or "cockpit-eye"
+            _check(kind in ("weapon","cockpit-eye","other"),key,"Unsupported cockpit socket kind.")
+            if primary:
+                _check(kind == "cockpit-eye",key,"The primary camera must be marked cockpit-eye.")
+                # Retain the camera's full source frame, not only its position.
+                key = "cockpit_scene_eye"
+            else:
+                preferred = "cockpit_" + node.get("name",str(index))
+                if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}",preferred) and preferred not in occupied and preferred not in result:
+                    key = preferred
+            _check((primary or key not in occupied) and key not in result,key,"Cockpit socket ID collision; rename the source marker.")
+            fitted = transform @ world
+            result[key] = dict(owner=owner,kind=kind,position=_position(fitted),transform=fitted.reshape(-1).tolist())
+        for child in node.get("children", []):
+            visit(child,world,depth+1)
+    scene = reader.doc["scenes"][reader.doc.get("scene",0)]
+    for root in scene["nodes"]:
+        visit(root,np.eye(4),0)
+    return result
+
+
 def run_donor_fit(request_path, *, blender=None):
     request_path = local_path(Path(request_path))
     request = decode(request_path.read_bytes(), 128*1024)
@@ -694,7 +731,7 @@ def run_donor_fit(request_path, *, blender=None):
                 materials[label] = {"image":copied[digest],"output_name":f"material_{index}"}
         source_count = sum(len(obj["vertices"])//3 for obj in scene["objects"])
         if settings.get("lod0_target_triangles") is not None:
-            scene, reduction0 = reduce_scene(scene,settings["lod0_target_triangles"],target_height,blender=blender)
+            scene, reduction0 = reduce_scene(scene,settings["lod0_target_triangles"],target_height,blender=blender,temporary_root=stage)
         else:
             reduction0 = None
         height_error0 = _check_output_height(scene,target_height,preset["height_tolerance"],0)
@@ -712,7 +749,7 @@ def run_donor_fit(request_path, *, blender=None):
                 validate_partition(before,after,target_height)
             reduction1 = dict(authored=True,target_triangles=target1)
         else:
-            lod1,reduction1 = reduce_scene(scene,target1,target_height,blender=blender)
+            lod1,reduction1 = reduce_scene(scene,target1,target_height,blender=blender,temporary_root=stage)
         height_error1 = _check_output_height(lod1,target_height,preset["height_tolerance"],1)
         budget1 = _preflight(lod1,materials,stage)
         for level,reduction in enumerate((reduction0,reduction1)):
@@ -786,6 +823,7 @@ def run_donor_fit(request_path, *, blender=None):
             transform = cockpit_transform @ _translation(cockpit_eye)
             sockets[key] = dict(owner=mapping.get(anchors[0],"Torso_Pitch") if anchors else "Torso_Pitch",
                                 kind="cockpit-eye",position=_position(transform),transform=transform.reshape(-1).tolist())
+            sockets.update(cockpit_sockets(cockpit_reader,cockpit_transform,sockets[key]["owner"],set(sockets)))
         seams = {}
         face_owners = {face["part"]:face["owner"] for face in face_ids.values()}
         for index,(parts,source_position,source_normal) in enumerate(source_seams):

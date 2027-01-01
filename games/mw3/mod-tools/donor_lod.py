@@ -156,7 +156,7 @@ def minimum_triangles(part):
     return max(closed_floor, topology_floor)
 
 
-def reduce_scene(scene, target, height, *, blender=None):
+def reduce_scene(scene, target, height, *, blender=None, temporary_root=None):
     """Apply Collapse per boundary partition, then refuse an unreachable target."""
     count = sum(len(obj["vertices"]) // 3 for obj in scene["objects"])
     require(type(target) is int and target > 0, "lod target", "Expected a positive triangle target.")
@@ -186,7 +186,7 @@ def reduce_scene(scene, target, height, *, blender=None):
     for part, allocation in zip(parts, allocations):
         part["target"] = min(len(part["faces"]), allocation)
     script = Path(__file__).with_name("donor_lod_blender.py")
-    with tempfile.TemporaryDirectory(prefix="donor-lod-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="donor-lod-",dir=temporary_root) as temporary:
         input_path, output_path = Path(temporary)/"input.json", Path(temporary)/"output.json"
         input_path.write_text(json.dumps({"version": 1, "partitions": parts}, allow_nan=False), encoding="utf-8")
         command = [str(blender), "--factory-startup", "--disable-autoexec", "--offline-mode", "--background",
