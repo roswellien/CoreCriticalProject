@@ -5,7 +5,7 @@ Run by hand, not by CTest: it needs the player's own game files, a GPU and a
 build with MW3_DEDICATED_WORLD_DEV=ON. The clients are hidden and are driven
 through their real menus by mw3's scripting options.
 
-    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJKLMNOPQ]
+    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJKLMNOPQR]
         [--default-client MW3_EXE]   (run F: a build without the option)
 
 A two rounds              B a client dies while loading   C a client dies while active
@@ -18,11 +18,13 @@ N three rounds that the start timer begins, without an operator
 O a round that both pilots start early with READY
 P both choose a mech in the MechLab; the timer then takes one of them out of it
 Q four players; one of them leaves the running round, and another one joins it
+R eight players, as many as a server takes
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import math
 import os
 import re
@@ -771,6 +773,24 @@ def run_pilots_come_and_go(setup: Setup) -> str:
     return "one left and one came, and everybody showed the same mechs"
 
 
+def run_full_server(setup: Setup) -> str:
+    names = ("test", "best", "set", "bet", "tee", "bee", "see", "beset")
+    with setup.server(players=len(names)) as server, contextlib.ExitStack() as stack:
+        clients = [stack.enter_context(setup.joining_client(name)) for name in names]
+        server.expect(r"^Players 8/8$", JOIN_S)
+        generation = begin_load(server)
+        finish_load(server, clients, generation)
+        for client in clients:
+            wait_for_arena(client)
+        expect_same_mechs(clients)
+        expect_walking(clients)
+        expect_same_mechs(clients)
+        unload(server, clients, generation)
+        shown = [damage_shown(client) for client in clients]
+        assert all(mechs == shown[0] for mechs in shown), f"different damage: {shown}"
+    return f"all {len(names)} showed the same mechs"
+
+
 def run_player_hosted(setup: Setup) -> str:
     search_port = free_port()
     host_clicks = ["--click-at", "421,406@180"]
@@ -810,7 +830,7 @@ def main() -> int:
     parser.add_argument("build", type=Path)
     parser.add_argument("game", type=Path)
     parser.add_argument("work", type=Path)
-    parser.add_argument("--runs", default="ABCDEGHIJKLMNOPQ")
+    parser.add_argument("--runs", default="ABCDEGHIJKLMNOPQR")
     parser.add_argument("--default-client", type=Path)
     options = parser.parse_args()
     if "F" in options.runs and not options.default_client:
@@ -834,6 +854,7 @@ def main() -> int:
         "O": run_round_by_ready,
         "P": run_mechs_from_the_lab,
         "Q": run_pilots_come_and_go,
+        "R": run_full_server,
     }
     failed = False
     # Three at a time: each run has its own port and folders, and the load
