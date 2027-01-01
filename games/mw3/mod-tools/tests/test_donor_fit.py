@@ -146,6 +146,12 @@ class DonorFitTests(unittest.TestCase):
         return {'version':1,'objects':[{'name':'shell','material':'white','vertices':[
             corner([0,2,5],weights),corner([1,2,5],weights),corner([0,3,5],weights)]}]}
 
+    def test_the_report_says_how_much_faster_the_mech_steps(self):
+        from donor_fit import step_rate_note
+        rates=dict(walk=1.33,run=1.4)
+        note=step_rate_note({name:dict(visual=dict(cadence_factor=rate)) for name,rate in rates.items()})
+        self.assertIn('1.3 times as fast walking and 1.4 times as fast running',note)
+
     def test_structural_joint_table_has_no_chassis_names(self):
         self.assertEqual(self.mapping['aux'],'Upperarm_Left')
         self.assertNotIn('Weapon_Weld',self.table['aliases'])

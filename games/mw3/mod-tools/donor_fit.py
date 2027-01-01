@@ -664,6 +664,16 @@ def _preflight(scene, materials, base):
             "decoded_image_bytes":budget.decoded, "limit_bytes":MAX_ALLOCATION_BYTES}
 
 
+def step_rate_note(movements):
+    """Say how much faster or slower the mech steps than the MW3 mech at the same speed."""
+    parts = []
+    for movement, words in (("walk", "walking"), ("run", "running")):
+        rate = movements[movement]["visual"]["cadence_factor"]
+        parts.append(f"{rate:.1f} times as fast {words}")
+    return ("Movement note: at this size the mech steps " + " and ".join(parts)
+            + ", compared with the MW3 mech at the same speed. A taller mech steps slower.")
+
+
 def _check_output_height(scene, target, tolerance, lod):
     # A closed part's extrema may be interior vertices. Boundary preservation
     # alone therefore cannot prove that a reduced standing model kept its height.
@@ -1065,6 +1075,7 @@ def run_donor_fit(request_path, *, blender=None):
                 warnings.append(f"Movement {movement}: scale {result['scale']:.6g}, stride {result['stride']:.6g}, "
                                 f"hip drop {result['hip_drop']:.6g}; {result['reduction']:.0%} stride reduction. "
                                 "Review the movement before confirming the fit.")
+            warnings.append(step_rate_note(gait_report["movements"]))
         report["tools"].extend(dict(name=name,version="1",sha256=_hash(Path(__file__).with_name(name+".py")))
                                for name in ("donor_gaits","donor_gait_check"))
         _schema(report,"donor-fit-report")
