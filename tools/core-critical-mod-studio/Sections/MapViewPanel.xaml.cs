@@ -162,18 +162,20 @@ public partial class MapViewPanel : UserControl
     }
 
     /// <summary>Asks for the Mech3AX folder, saves it for this computer and loads again.</summary>
-    public async Task SetMech3AxAsync()
+    /// <returns>What happened, or null when no folder was chosen.</returns>
+    public async Task<string?> SetMech3AxAsync()
     {
         var folder = PickMech3AxFolder();
-        if (folder is null) return;
+        if (folder is null) return null;
         if (MapTools.CheckMech3Ax(folder) is { } problem)
         {
             ShowMessage(problem, canRetry: false);
-            return;
+            return problem;
         }
         settings.Mech3Ax = folder;
         settings.Save();
         if (Data is null) await ShowBaseAsync(shownBase);
+        return "Mech3AX saved for this computer.";
     }
 
     private async Task<MapData> LoadGroundAsync(

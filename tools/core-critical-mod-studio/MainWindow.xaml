@@ -149,6 +149,7 @@
                               Style="{StaticResource StudioMenuItem}" />
                     <Separator Style="{StaticResource StudioMenuSeparator}" />
                     <MenuItem Header="Set _Blender…" Click="SetBlender" Style="{StaticResource StudioMenuItem}" />
+                    <MenuItem Header="Set Mech3_AX…" Click="SetMech3Ax" Style="{StaticResource StudioMenuItem}" />
                 </MenuItem>
                 <MenuItem Header="_Edit" Style="{StaticResource StudioMenuItem}">
                     <MenuItem x:Name="UndoMenuItem" Header="_Undo" Command="ApplicationCommands.Undo"

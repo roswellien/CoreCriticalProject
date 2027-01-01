@@ -184,6 +184,12 @@ public partial class MapSection : UserControl, IStudioSection
         MapView.RestoreView(MapViewState.Parse(Project.Studio));
     }
 
+    /// <summary>Asks where Mech3AX is. It works without a project, like the Blender setting.</summary>
+    internal async Task SetMech3AxAsync()
+    {
+        if (await MapView.SetMech3AxAsync() is { } message) Status.Text = message;
+    }
+
     private void StoreView()
     {
         // Without the ground the camera is not the one the project was saved with, so keep that.

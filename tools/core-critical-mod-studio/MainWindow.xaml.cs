@@ -300,6 +300,12 @@ public partial class MainWindow : Window
 
     private void SetBlender(object sender, RoutedEventArgs e) => MechEditor.SetBlender();
 
+    private async void SetMech3Ax(object sender, RoutedEventArgs e)
+    {
+        try { await MapEditor.SetMech3AxAsync(); }
+        catch (Exception error) { VisibleSection.Section.ShowError(error); }
+    }
+
     private void UpdateMenuAvailability()
     {
         ProjectMenu.IsEnabled = !IsAnyBusy;
