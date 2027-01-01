@@ -7,8 +7,8 @@
                 <ResourceDictionary Source="pack://application:,,,/Core%20Critical%20Launcher;component/Themes/CoreCritical.xaml" />
             </ResourceDictionary.MergedDictionaries>
 
-            <!-- Styles for controls the launcher does not use. Every one has a key and is
-                 applied by name, so none can restyle a launcher control. -->
+            <!-- Styles for controls the launcher does not use. All but three have a
+                 key and are applied by name, so none can restyle a launcher control. -->
 
             <!-- The launcher's dark surfaces need a lighter red than Firebrick to be readable. -->
             <SolidColorBrush x:Key="StudioErrorBrush" Color="#FF8A80" />
@@ -144,7 +144,8 @@
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="*" />
                                 </Grid.RowDefinitions>
-                                <TabPanel IsItemsHost="True" KeyboardNavigation.TabIndex="1" />
+                                <!-- A TabPanel would swap its rows when a tab in the back row is chosen. -->
+                                <WrapPanel IsItemsHost="True" KeyboardNavigation.TabIndex="1" />
                                 <ContentPresenter x:Name="PART_SelectedContentHost" Grid.Row="1"
                                                   ContentSource="SelectedContent" />
                             </Grid>
@@ -283,6 +284,158 @@
                             <ControlTemplate.Triggers>
                                 <Trigger Property="IsEnabled" Value="False">
                                     <Setter TargetName="Chrome" Property="Opacity" Value="0.45" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Scroll bars, sliders and check boxes. These have no key, because most of them stand
+                 inside other controls, where no name can be given. They apply to Studio only. -->
+            <Style x:Key="StudioScrollArea" TargetType="RepeatButton">
+                <Setter Property="Focusable" Value="False" />
+                <Setter Property="IsTabStop" Value="False" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="RepeatButton">
+                            <Border Background="Transparent" />
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+            <Style x:Key="StudioScrollThumb" TargetType="Thumb">
+                <Setter Property="Focusable" Value="False" />
+                <Setter Property="IsTabStop" Value="False" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Thumb">
+                            <Border x:Name="Chrome" Margin="2" CornerRadius="3"
+                                    Background="{StaticResource BrushRuleLight}" />
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Chrome" Property="Background" Value="{StaticResource BrushAmber}" />
+                                </Trigger>
+                                <Trigger Property="IsDragging" Value="True">
+                                    <Setter TargetName="Chrome" Property="Background" Value="{StaticResource BrushAmberHover}" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+            <ControlTemplate x:Key="StudioVerticalScrollBar" TargetType="ScrollBar">
+                <Border Background="{StaticResource BrushGroundDark}">
+                    <Track x:Name="PART_Track" IsDirectionReversed="True">
+                        <Track.DecreaseRepeatButton>
+                            <RepeatButton Command="ScrollBar.PageUpCommand" Style="{StaticResource StudioScrollArea}" />
+                        </Track.DecreaseRepeatButton>
+                        <Track.IncreaseRepeatButton>
+                            <RepeatButton Command="ScrollBar.PageDownCommand" Style="{StaticResource StudioScrollArea}" />
+                        </Track.IncreaseRepeatButton>
+                        <Track.Thumb>
+                            <Thumb MinHeight="28" Style="{StaticResource StudioScrollThumb}" />
+                        </Track.Thumb>
+                    </Track>
+                </Border>
+            </ControlTemplate>
+            <ControlTemplate x:Key="StudioHorizontalScrollBar" TargetType="ScrollBar">
+                <Border Background="{StaticResource BrushGroundDark}">
+                    <Track x:Name="PART_Track">
+                        <Track.DecreaseRepeatButton>
+                            <RepeatButton Command="ScrollBar.PageLeftCommand" Style="{StaticResource StudioScrollArea}" />
+                        </Track.DecreaseRepeatButton>
+                        <Track.IncreaseRepeatButton>
+                            <RepeatButton Command="ScrollBar.PageRightCommand" Style="{StaticResource StudioScrollArea}" />
+                        </Track.IncreaseRepeatButton>
+                        <Track.Thumb>
+                            <Thumb MinWidth="28" Style="{StaticResource StudioScrollThumb}" />
+                        </Track.Thumb>
+                    </Track>
+                </Border>
+            </ControlTemplate>
+            <Style TargetType="ScrollBar">
+                <Setter Property="Width" Value="12" />
+                <Setter Property="MinWidth" Value="12" />
+                <Setter Property="Template" Value="{StaticResource StudioVerticalScrollBar}" />
+                <Style.Triggers>
+                    <Trigger Property="Orientation" Value="Horizontal">
+                        <Setter Property="Width" Value="Auto" />
+                        <Setter Property="MinWidth" Value="0" />
+                        <Setter Property="Height" Value="12" />
+                        <Setter Property="MinHeight" Value="12" />
+                        <Setter Property="Template" Value="{StaticResource StudioHorizontalScrollBar}" />
+                    </Trigger>
+                </Style.Triggers>
+            </Style>
+            <!-- Studio has only horizontal sliders. -->
+            <Style TargetType="Slider">
+                <Setter Property="Foreground" Value="{StaticResource BrushAmber}" />
+                <Setter Property="FocusVisualStyle" Value="{StaticResource StudioFocusVisual}" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Slider">
+                            <Grid MinHeight="20" Background="Transparent">
+                                <Border Height="4" CornerRadius="2" VerticalAlignment="Center"
+                                        Background="{StaticResource BrushRule}" />
+                                <Track x:Name="PART_Track">
+                                    <Track.DecreaseRepeatButton>
+                                        <RepeatButton Command="Slider.DecreaseLarge" Style="{StaticResource StudioScrollArea}" />
+                                    </Track.DecreaseRepeatButton>
+                                    <Track.IncreaseRepeatButton>
+                                        <RepeatButton Command="Slider.IncreaseLarge" Style="{StaticResource StudioScrollArea}" />
+                                    </Track.IncreaseRepeatButton>
+                                    <Track.Thumb>
+                                        <Thumb>
+                                            <Thumb.Template>
+                                                <ControlTemplate TargetType="Thumb">
+                                                    <Border x:Name="Chrome" Width="10" Height="18" CornerRadius="2"
+                                                            Background="{StaticResource BrushAmber}" />
+                                                    <ControlTemplate.Triggers>
+                                                        <Trigger Property="IsMouseOver" Value="True">
+                                                            <Setter TargetName="Chrome" Property="Background"
+                                                                    Value="{StaticResource BrushAmberHover}" />
+                                                        </Trigger>
+                                                    </ControlTemplate.Triggers>
+                                                </ControlTemplate>
+                                            </Thumb.Template>
+                                        </Thumb>
+                                    </Track.Thumb>
+                                </Track>
+                            </Grid>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsEnabled" Value="False">
+                                    <Setter Property="Opacity" Value="0.45" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+            <Style TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
+                <Setter Property="FocusVisualStyle" Value="{StaticResource StudioFocusVisual}" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="CheckBox">
+                            <StackPanel Orientation="Horizontal" Background="Transparent">
+                                <Border x:Name="Box" Width="16" Height="16" CornerRadius="2" BorderThickness="1"
+                                        VerticalAlignment="Center" Background="{StaticResource BrushGroundLight}"
+                                        BorderBrush="{StaticResource BrushRuleLight}">
+                                    <Path x:Name="Mark" Data="M 3 7 L 6 10 L 11 4" StrokeThickness="2"
+                                          Stroke="{StaticResource BrushAmber}" Visibility="Collapsed" />
+                                </Border>
+                                <ContentPresenter Margin="6,0,0,0" VerticalAlignment="Center"
+                                                  RecognizesAccessKey="True" />
+                            </StackPanel>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsChecked" Value="True">
+                                    <Setter TargetName="Mark" Property="Visibility" Value="Visible" />
+                                </Trigger>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Box" Property="BorderBrush" Value="{StaticResource BrushAmber}" />
+                                </Trigger>
+                                <Trigger Property="IsEnabled" Value="False">
+                                    <Setter Property="Opacity" Value="0.45" />
                                 </Trigger>
                             </ControlTemplate.Triggers>
                         </ControlTemplate>
