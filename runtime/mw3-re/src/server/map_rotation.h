@@ -9,9 +9,11 @@
 
 namespace mw3server {
 
+std::vector<const mech3::DedicatedMap*> all_dedicated_maps();
+
 struct RotationSettings {
   // Never empty. A map that is in here more than once is played more often.
-  std::vector<const mech3::DedicatedMap*> maps = {&mech3::kDedicatedMaps[0]};
+  std::vector<const mech3::DedicatedMap*> maps = all_dedicated_maps();
   bool is_random = false;
 };
 
