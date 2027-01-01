@@ -68,14 +68,14 @@ internal static class DonorActivationChecks
             folder => File.WriteAllText(Path.Combine(folder, "project.json"), "{}"));
         const string run = "fit/run-001/";
         Refuse("edited report", "report changed", folder =>
-            Append(Path.Combine(folder, run + "fit-report.json")));
+            ChangeLastByte(Path.Combine(folder, run + "fit-report.json")));
         string[] runFiles = ["project.candidate.json", "lod0.json", "lod1.json", "preset.json"];
         foreach (string file in runFiles)
-            Refuse("edited " + file, file, folder => Append(Path.Combine(folder, run + file)));
+            Refuse("edited " + file, file, folder => ChangeLastByte(Path.Combine(folder, run + file)));
         Refuse("edited import", "donor-import.json",
-            folder => Append(Path.Combine(folder, "donor/import-001/donor-import.json")));
+            folder => ChangeLastByte(Path.Combine(folder, "donor/import-001/donor-import.json")));
         Refuse("edited MW3 mech", "stock-summary.json",
-            folder => Append(Path.Combine(folder, "mw3/read-001/stock-summary.json")));
+            folder => ChangeLastByte(Path.Combine(folder, "mw3/read-001/stock-summary.json")));
 
         string otherTools = Path.Combine(root, "other-tools");
         string presets = Path.Combine("donor_data", "presets");
@@ -150,6 +150,14 @@ internal static class DonorActivationChecks
         DonorFitChecks.RequireRefusal(
             () => DonorFitConfirmation.Confirm(active, reviewed, fixture.CreateBridge()),
             "already", "A confirmed project was confirmed again.");
+    }
+
+    /// <summary>Keeps the file's length, so that only its digest can show the change.</summary>
+    private static void ChangeLastByte(string path)
+    {
+        var bytes = File.ReadAllBytes(path);
+        bytes[^1] ^= 1;
+        File.WriteAllBytes(path, bytes);
     }
 
     private static void Append(string path) => File.AppendAllText(path, " ");

@@ -36,11 +36,18 @@ def save_json(path,value):
     return dict(path=path.name,sha256=hashlib.sha256(path.read_bytes()).hexdigest(),bytes=path.stat().st_size)
 
 
-def authored_rig_glb(path,*,missing_arms=False):
-    """One visible triangle plus authored rest joints, all in donor +Z-up space."""
-    positions=[[0,0,0],[0,1,0],[0,0,4]]
-    raw=_build_glb_bytes([dict(name='shell',primitives=[dict(positions=positions,normals=[[1,0,0]]*3,
-        uvs=[[0,0],[1,0],[0,1]],indices=[0,1,2],material='white')])],[dict(name='white',base_color=[.2,.4,.8])])
+def authored_rig_glb(path,*,missing_arms=False,surface=None):
+    """One visible triangle plus authored rest joints, all in donor +Z-up space.
+
+    surface replaces the triangle: corners with a position, normal, uv and the one bone that
+    moves them, three to a face.
+    """
+    surface=surface or [dict(position=position,normal=[1,0,0],uv=uv,bone='Pelvis')
+                        for position,uv in zip(([0,0,0],[0,1,0],[0,0,4]),([0,0],[1,0],[0,1]))]
+    positions=[corner['position'] for corner in surface]
+    raw=_build_glb_bytes([dict(name='shell',primitives=[dict(positions=positions,
+        normals=[corner['normal'] for corner in surface],uvs=[corner['uv'] for corner in surface],
+        indices=list(range(len(surface))),material='white')])],[dict(name='white',base_color=[.2,.4,.8])])
     json_size=struct.unpack_from('<I',raw,12)[0]
     doc=json.loads(raw[20:20+json_size]);binary=bytearray(raw[28+json_size:])
     doc['materials'][0]['extras']={'slotName':'white','note':'Authored import provenance.'}
@@ -72,8 +79,8 @@ def authored_rig_glb(path,*,missing_arms=False):
     for row in rows:
         bind=np.eye(4);bind[:3,3]=-np.asarray(locations[row['name']]);binds.append(bind.T.reshape(-1).tolist())
     bind_accessor=accessor(binds,'MAT4','f',16,5126)
-    joint_accessor=accessor([[0,0,0,0]]*3,'VEC4','H',4,5123)
-    weight_accessor=accessor([[1,0,0,0]]*3,'VEC4','f',4,5126)
+    joint_accessor=accessor([[indices[corner['bone']]-1,0,0,0] for corner in surface],'VEC4','H',4,5123)
+    weight_accessor=accessor([[1,0,0,0]]*len(surface),'VEC4','f',4,5126)
     doc['skins']=[dict(joints=list(indices.values()),inverseBindMatrices=bind_accessor,skeleton=indices['Pelvis'])]
     doc['nodes'][0]['skin']=0
     doc['meshes'][0]['primitives'][0]['attributes'].update(JOINTS_0=joint_accessor,WEIGHTS_0=weight_accessor)
@@ -86,9 +93,9 @@ def authored_rig_glb(path,*,missing_arms=False):
     return positions
 
 
-def authored_project(root,*,missing_arms=False,chicken=True):
+def authored_project(root,*,missing_arms=False,chicken=True,surface=None):
     """Exercise the actual file importer and both real authored controller trees."""
-    source=root/'source.glb';authored_rig_glb(source,missing_arms=missing_arms)
+    source=root/'source.glb';authored_rig_glb(source,missing_arms=missing_arms,surface=surface)
     donor=root/'donor';import_donor_file(source,donor)
     imported=json.loads((donor/'donor-import.json').read_text())
     imported['basis']=dict(forward='+X',up='+Z',storage='row-major',vectors='column',units=1)

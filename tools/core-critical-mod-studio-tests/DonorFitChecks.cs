@@ -142,15 +142,12 @@ internal static class DonorFitChecks
 
             // First visit: fit and close without confirming.
             editor.CreateBridge = _ => fixture.CreateBridge();
-            editor.ShowDonorFit = window =>
-                Visit(window, () => CheckFirstFitAsync(window, project.Folder));
-            await editor.FitDonorAsync();
+            await VisitThroughPageAsync(editor, window => CheckFirstFitAsync(window, project.Folder));
             Require(editor.Project is { IsPending: true } && !editor.ConvertButton.IsEnabled,
                 "Closing without Confirm must leave the project pending.");
 
             // Second visit: the same fit is shown again, and is confirmed.
-            editor.ShowDonorFit = window => Visit(window, () => CheckReopenAndConfirmAsync(window));
-            await editor.FitDonorAsync();
+            await VisitThroughPageAsync(editor, CheckReopenAndConfirmAsync);
             Require(editor.Project is { IsPending: false },
                 "Confirm did not activate the project.");
             await ConvertAndReopenAsync(editor, layout, partsPerLod: null);
@@ -220,6 +217,7 @@ internal static class DonorFitChecks
         await WaitUntilIdleAsync(window, TimeSpan.FromMinutes(2));
         RequireFitted(window);
         CheckShownMech(window);
+        CheckAuthoredMech(window);
         CheckControls(window);
         Require(Directory.Exists(Path.Combine(folder, "mw3", "read-001"))
             && !Directory.Exists(Path.Combine(folder, "mw3", "read-002")),
@@ -280,6 +278,27 @@ internal static class DonorFitChecks
             "A part follows a bone that the model doesn't have.");
     }
 
+    /// <summary>The authored model has one box for each of twelve bones, and long toes.</summary>
+    private static void CheckAuthoredMech(DonorFitWindow window)
+    {
+        var parts = window.Run!.Lods[0].Parts;
+        Require(parts.Select(part => part.Bone).Distinct().Count() == 12 && parts.Count == 12,
+            "The authored model must show one part for each of its twelve bones.");
+        Require(parts.All(part => part.Name.EndsWith(part.Bone, StringComparison.Ordinal)),
+            "A part is listed under another part's bone.");
+        foreach (var part in parts)
+        {
+            var points = part.Geometry.Positions!;
+            float side = points.Average(point => point.Z);
+            Require(!part.Bone.EndsWith("Left") || side < -0.5f, $"{part.Bone} is not on the left.");
+            Require(!part.Bone.EndsWith("Right") || side > 0.5f, $"{part.Bone} is not on the right.");
+            if (!part.Bone.StartsWith("Foot0")) continue;
+            Require(Math.Abs(points.Min(point => point.Y)) < 0.01f, "A foot is not on the ground.");
+            Require(points.Max(point => point.X) > -points.Min(point => point.X) + 0.2f,
+                "The toes point backwards.");
+        }
+    }
+
     private static void CheckControls(DonorFitWindow window)
     {
         var rows = window.PartList.Items.Cast<DonorFitPartRow>().ToList();
@@ -309,7 +328,7 @@ internal static class DonorFitChecks
         window.LodTabs.SelectedIndex = 1;
         int farTriangles = window.SceneView.ShownMeshes.Where(mesh => mesh.Item is DonorFitPartRow)
             .Sum(mesh => mesh.Geometry.Indices!.Count / 3);
-        Require(farTriangles == window.Run.Lods[1].Parts.Sum(part => part.Triangles),
+        Require(window.Run.Lods[0].Parts.Sum(part => part.Triangles) == 146 && farTriangles == 144,
             "The far tab doesn't show the far-away model.");
         window.LodTabs.SelectedIndex = 0;
     }
@@ -385,7 +404,7 @@ internal static class DonorFitChecks
             editor.CreateBridge = _ => bridge;
             await editor.UseProjectAsync(MechProject.Open(folder, layout.InstallRoot));
             int parts = 0;
-            editor.ShowDonorFit = window => Visit(window, async () =>
+            await VisitThroughPageAsync(editor, async window =>
             {
                 window.MechPicker.SelectedItem = window.MechPicker.Items.Cast<Mw3MotionDonor>()
                     .Single(mech => mech.Name == Text("motion_donor"));
@@ -403,7 +422,6 @@ internal static class DonorFitChecks
                 await WaitUntilIdleAsync(window, TimeSpan.FromMinutes(5));
                 RequireConfirmed(window);
             });
-            await editor.FitDonorAsync();
             Require(editor.Project is { IsPending: false }, "Confirm did not activate: "
                 + editor.Status.Text);
             await ConvertAndReopenAsync(editor, layout, parts);
@@ -468,6 +486,26 @@ internal static class DonorFitChecks
         ViewerChecks.Resize((FrameworkElement)window.Content, new Size(1280, 800));
         await window.LoadAsync();
         return window;
+    }
+
+    /// <summary>
+    /// Opens the window from the mech page. The page turns every exception into a message, so a
+    /// failed check inside the window is kept here and thrown again afterwards.
+    /// </summary>
+    private static async Task VisitThroughPageAsync(
+        MechSection editor, Func<DonorFitWindow, Task> use)
+    {
+        bool opened = false;
+        Exception? failure = null;
+        editor.ShowDonorFit = window =>
+        {
+            opened = true;
+            try { Visit(window, () => use(window)); }
+            catch (Exception error) { failure = error; }
+        };
+        await editor.FitDonorAsync();
+        if (failure is not null) throw new Exception("In the fitting window: " + failure.Message, failure);
+        Require(opened, "The mech page did not open the fitting window: " + editor.Status.Text);
     }
 
     /// <summary>Stands in for ShowDialog: uses the window's controls, then closes it.</summary>
