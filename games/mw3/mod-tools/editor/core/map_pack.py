@@ -466,7 +466,6 @@ class MapPackBuilder:
         """Compile project assets and data into an isolated map pack folder."""
         # Ours (#1019): the prototype's summary also accepts inherited lighting.
         lighting = project.lighting or EnvironmentConfig(preset_name="base")
-        validate_environment(lighting)
         if project.base_operation == "flat":
             project.base_operation = "t1"
         pack_folder = pack_directory(self.packs_root, project.pack_id)
@@ -482,6 +481,7 @@ class MapPackBuilder:
         ):
             if type(value) not in (int, float) or not math.isfinite(value):
                 raise ValueError("Launcher lighting values must be finite numbers.")
+        validate_environment(lighting)
         pack_folder.mkdir(parents=True, exist_ok=True)
         zbd_folder = pack_folder / f"zbd/{project.base_operation}"
         zbd_folder.mkdir(parents=True, exist_ok=True)
