@@ -30,7 +30,9 @@ manifest's display-only `provides`. The report reads only `pack.json`, `mod.txt`
 campaign text files and entry tick files. For payloads it checks directory metadata: every
 declared file exists, is a regular file rather than a link, and has its stated
 size; every file on disk is declared. A size difference is `file-hash-mismatch`.
-It never opens payload contents, including model/definition archive tables.
+It never opens payload contents, including model/definition archive tables, with
+one exception: to find a campaign world's build script it may read the list of
+names in `interp.zbd` (at most 1 MiB), never the scripts themselves.
 The launcher verifies SHA-256 at install before moving a pack into place;
 rehashing multi-gigabyte HD packs whenever this screen opens would be too slow.
 Same-size payload corruption therefore remains an install/load-time concern.
@@ -44,11 +46,31 @@ the runtime's entry builder for both fields. Entries appear even without ticks;
 an entry with a campaign-file load error remains listed with `used: false` and
 its problem, using the id and displayed name supplied by that builder.
 
-In `adds.missions`, `name` remains `<world>/<number>` from a campaign's mission
-row. It identifies the mission itself, independently of the campaign entry id;
-the campaign entry prefix is not part of this name. Several entries can use the
-same mission, so matching mission items are deduplicated within a source. The
-report does not add a separate campaign-to-mission association field.
+In `adds.missions`, `name` is `<world>/<number>`. It identifies the mission
+itself, independently of the campaign entry id; the campaign entry prefix is not
+part of this name. Several entries can use the same mission, so matching mission
+items are deduplicated within a source. The report does not add a separate
+campaign-to-mission association field.
+
+A campaign counts only when a start would keep it: every mission needs a world
+the game has or a valid `world=` row adds, that world's build script and the
+mission's own file. If one mission lacks something, the whole campaign has
+`used: false`, and `mod-campaign-invalid` names the first such mission. When a
+source has no complete campaign, the report also lists the missions in its own
+`world=` worlds: `zbd/<world>/readerm<number>.zbd`, 1 to 99 with no leading zero,
+for a world whose `<world>.gs` is a loose file in the mod. A script only in
+`interp.zbd` is enough for a campaign, but not for this list.
+
+A start reads one `interp.zbd` only, so the report looks in the first one that
+campaign's start would mount: its own mod's, then those of the campaigns it was
+copied from (`base=`), the mods these need (`needs=`), the mods ticked for that
+campaign in their order, the 1.2 patch and the game. A mod ticked only for Instant
+Action or another campaign does not affect it.
+
+A mission name the launcher could not show safely, or longer than 80 characters,
+is left out and never shortened. One `mod-mission-name-omitted` warning gives the
+number left out; what the game loads does not change. The full rules are under
+"Missions" in contract 3.
 
 Each pack's directory walk inspects at most 65,536 entries, counting directories
 as well as files (including `pack.json`). A larger tree is reported as unreadable
@@ -520,6 +542,68 @@ outside `interp.zbd`. A world made by zStudio and exported by us carries zStudio
 as zStudio's own export is; a mod world without its own `anim.zbd` (which the game plays, taking the
 scenery's) is refused too ("needs each campaign's original world and animation package"). Whether
 Initialize accepts the unpacked folder in fact needs a run of zStudio on the reference PC.
+
+### Map packs
+
+The mod tools can export a map project as a standalone schema 3 `.mw3pack` that adds its own world
+without replacing any original operation:
+
+```text
+pack.json                    schema 3 manifest (gameplay.root "mod", provides maps + missions)
+mod/mod.txt                  name, version, author, for=mw3 1.2, kind=assets, world=<id>,
+                             ia_world=<id> <title> (only on bases with Instant Action)
+mod/<id>.gs                  generated world script pointing at <id>\gamez.zbd and <base>\anim.zbd
+mod/zbd/<id>/gamez.zbd       edited scenery (objects and terrain heights)
+mod/zbd/<id>/reader.zbd      base world records
+mod/zbd/<id>/readerm<n>.zbd  base first mission (c1-c4: 1; c4b: 4)
+mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c4b)
+```
+
+**Current limits:**
+
+- Five base worlds are supported: `c1`, `c2`, `c3`, `c4` and `c4b` (`t1` and `"flat"` are refused).
+- Object placement is supported on `c1` only (from verified world-root object slots); other bases
+  export terrain height edits only. C1 has 25 slots: 9 city buildings, 8 SRM turrets, 4 repair
+  stations, 3 bunkers and 1 factory. Its communications centre and tripod turrets are refused,
+  because the building or the legs under them are separate scenery that would stay behind.
+- An object is placed at the height it is given. It isn't moved to the ground.
+- A terrain edit splits the ground polygons it bends into triangles, and adds corners where a moved
+  point lies on a neighbour's edge. The engine draws or hides a whole polygon by its last three
+  corners, so a bent one would leave a hole in the ground. An edit that can't be split is refused.
+  Steep edits can still leave a gap up to about 0.3 m wide beside an existing corner or on a sliver.
+- Spawn and nav-point edits are refused in this version (missions keep the base start).
+- Custom drop loadouts are refused (`drop_config` must be absent, `null`, or `{}`).
+- Maps render untextured for now: packs never copy stock texture archives, and reading textures and
+  HD data from the base world is separate runtime work.
+- Because the generated script loads `anim.zbd` from the base world in the install instead of
+  copying it into the pack, INFO and startup logs will note that `<id>\anim.zbd` is missing even
+  though animations play from the base world.
+
+**Building from Python:** prepare the base caches once (or after install changes), then build the
+archive into a folder outside the game install:
+
+```python
+from pathlib import Path
+from editor.core import map_cache, map_pack
+
+map_cache.prepare_map_caches("c1", game_root=install, mech3ax_dir=tools, cache_dir=cache)
+map_pack.build_mw3pack(
+    project,
+    Path("my-map.mw3pack"),
+    game_root=install,
+    mech3ax_dir=tools,
+    cache_dir=cache,
+)
+```
+
+**Starting a map pack:** install the `.mw3pack` into your pack library, tick it for `ia`, and run:
+
+```text
+mw3 --pack-library <library> --entry ia --entry-mission <id> <n>
+```
+
+where `<id>` is the pack ID and `<n>` is `1` for `c1`–`c4` or `4` for `c4b`. On bases with Instant
+Action, the map also appears on the Instant Action map list under its title.
 
 ## New mechs and weapons (after PM, items 1 and 2, 2026-11-08)
 
