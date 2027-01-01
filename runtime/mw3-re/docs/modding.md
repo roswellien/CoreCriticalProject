@@ -543,6 +543,61 @@ as zStudio's own export is; a mod world without its own `anim.zbd` (which the ga
 scenery's) is refused too ("needs each campaign's original world and animation package"). Whether
 Initialize accepts the unpacked folder in fact needs a run of zStudio on the reference PC.
 
+### Map packs
+
+The mod tools can export a map project as a standalone schema 3 `.mw3pack` that adds its own world
+without replacing any original operation:
+
+```text
+pack.json                    schema 3 manifest (gameplay.root "mod", provides maps + missions)
+mod/mod.txt                  name, version, author, for=mw3 1.2, kind=assets, world=<id>,
+                             ia_world=<id> <title> (only on bases with Instant Action)
+mod/<id>.gs                  generated world script pointing at <id>\gamez.zbd and <base>\anim.zbd
+mod/zbd/<id>/gamez.zbd       edited scenery (objects and terrain heights)
+mod/zbd/<id>/reader.zbd      base world records
+mod/zbd/<id>/readerm<n>.zbd  base first mission (c1-c4: 1; c4b: 4)
+mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c4b)
+```
+
+**Current limits:**
+
+- Five base worlds are supported: `c1`, `c2`, `c3`, `c4` and `c4b` (`t1` and `"flat"` are refused).
+- Object placement is supported on `c1` only (from verified world-root object slots); other bases
+  export terrain height edits only.
+- Spawn and nav-point edits are refused in this version (missions keep the base start).
+- Custom drop loadouts are refused (`drop_config` must be absent, `null`, or `{}`).
+- Maps render untextured for now: packs never copy stock texture archives, and reading textures and
+  HD data from the base world is separate runtime work.
+- Because the generated script loads `anim.zbd` from the base world in the install instead of
+  copying it into the pack, INFO and startup logs will note that `<id>\anim.zbd` is missing even
+  though animations play from the base world.
+
+**Building from Python:** prepare the base caches once (or after install changes), then build the
+archive into a folder outside the game install:
+
+```python
+from pathlib import Path
+from editor.core import map_cache, map_pack
+
+map_cache.prepare_map_caches("c1", game_root=install, mech3ax_dir=tools, cache_dir=cache)
+map_pack.build_mw3pack(
+    project,
+    Path("my-map.mw3pack"),
+    game_root=install,
+    mech3ax_dir=tools,
+    cache_dir=cache,
+)
+```
+
+**Starting a map pack:** install the `.mw3pack` into your pack library, tick it for `ia`, and run:
+
+```text
+mw3 --pack-library <library> --entry ia --entry-mission <id> <n>
+```
+
+where `<id>` is the pack ID and `<n>` is `1` for `c1`–`c4` or `4` for `c4b`. On bases with Instant
+Action, the map also appears on the Instant Action map list under its title.
+
 ## New mechs and weapons (after PM, items 1 and 2, 2026-11-08)
 
 Complete-mech validation is not part of the generic schema 3 pack check. Gaits
