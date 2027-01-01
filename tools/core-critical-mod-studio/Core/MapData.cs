@@ -41,7 +41,8 @@ public sealed record MapRecon(
 /// <summary>What the map view shows of a base operation, read from the prepared cache.</summary>
 public sealed record MapData(
     string Base, MapTerrain Terrain, IReadOnlyDictionary<string, MapMesh> ObjectShapes,
-    MapRecon Recon, string TextureFolder, IReadOnlyList<string> MissingTextures)
+    MapRecon Recon, string TextureFolder, IReadOnlyList<string> MissingTextures,
+    MapOriginalParts Original)
 {
     // The largest stock ground has about 11,000 triangles. These limits only stop a damaged file
     // from using up the computer's memory.
@@ -57,8 +58,9 @@ public sealed record MapData(
         var shapes = ReadDocument(files.ObjectsFile, root => root.EnumerateObject()
             .ToDictionary(shape => shape.Name, shape => ReadMesh(shape.Value),
                 StringComparer.Ordinal));
+        var original = ReadDocument(files.SceneryFile, ReadOriginalParts);
         return new MapData(files.Base, terrain, shapes, ReadRecon(files.ReconFolder),
-            files.TextureFolder, files.MissingTextures);
+            files.TextureFolder, files.MissingTextures, original);
     }
 
     /// <summary>The picture for a texture, or null when the game's archives don't hold it.</summary>
@@ -94,6 +96,69 @@ public sealed record MapData(
                 ? (PlaceNumber(item[0]), PlaceNumber(item[1]))
                 : throw new InvalidDataException("a vertex place is not a pair")).ToArray();
         return new MapTerrain(mesh, textures, coordinates, locked, limits, places);
+    }
+
+    // The scenery document lists the original map's parts as triangle ranges of one mesh,
+    // each with its bounds as two corners of three numbers.
+    private static MapOriginalParts ReadOriginalParts(JsonElement root)
+    {
+        var mesh = ReadMesh(root);
+        int faces = mesh.Triangles.Length / 3;
+        var parts = new List<MapOriginalPart>();
+        // A part's range must lie inside the faces, and the parts must be in order and must
+        // not overlap, so that each triangle has at most one owner.
+        int next = 0;
+        foreach (var item in root.GetProperty("parts").EnumerateArray())
+        {
+            string name = PartText(item, "name");
+            int first = PartWhole(item, "first_face");
+            int count = PartWhole(item, "face_count");
+            if (first < next || count < 0 || first + count > faces)
+                throw new InvalidDataException(
+                    "a part's triangle range is out of order, overlaps another part or lies "
+                    + "outside the mesh");
+            next = first + count;
+            bool uncertain = PartFlag(item, "uncertain");
+            bool floor = PartFlag(item, "floor");
+            var bounds = item.GetProperty("bounds");
+            if (bounds.GetArrayLength() != 2)
+                throw new InvalidDataException("a part's bounds are not two corners");
+            parts.Add(new MapOriginalPart(name, first, count, uncertain, floor,
+                PartCorner(bounds[0]), PartCorner(bounds[1])));
+        }
+        return new MapOriginalParts(mesh, parts);
+    }
+
+    private static string PartText(JsonElement item, string name)
+    {
+        var value = item.GetProperty(name);
+        return value.ValueKind == JsonValueKind.String
+            ? value.GetString()!
+            : throw new InvalidDataException($"a part's {name} is not a string");
+    }
+
+    private static int PartWhole(JsonElement item, string name)
+    {
+        var value = item.GetProperty(name);
+        return value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int number)
+            ? number
+            : throw new InvalidDataException($"a part's {name} is not a whole number");
+    }
+
+    private static bool PartFlag(JsonElement item, string name)
+    {
+        var value = item.GetProperty(name);
+        return value.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? value.GetBoolean()
+            : throw new InvalidDataException($"a part's {name} is not true or false");
+    }
+
+    // A bounds corner is three coordinates, read like the mesh's own vertices.
+    private static Vector3 PartCorner(JsonElement item)
+    {
+        if (item.GetArrayLength() != 3)
+            throw new InvalidDataException("a bounds corner doesn't have three coordinates");
+        return new Vector3(Coordinate(item[0]), Coordinate(item[1]), Coordinate(item[2]));
     }
 
     private static MapMesh ReadMesh(JsonElement root)
@@ -156,7 +221,7 @@ public sealed record MapData(
         }
         catch (Exception error) when (error is JsonException or InvalidDataException
             or KeyNotFoundException or InvalidOperationException or FormatException
-            or ArgumentException)
+            or ArgumentException or IOException)
         {
             throw new InvalidDataException(
                 $"The prepared map file {Path.GetFileName(path)} is damaged: {error.Message}",

@@ -60,6 +60,13 @@ try
         MapViewChecks.RunSavedView();
         MapViewChecks.RunPicking();
     });
+    Check("the original map's parts: reading, ground and part lookup",
+        () => MapOriginalPartsChecks.Run(Folder("map-original-parts")));
+    await CheckAsync("the original map's parts in the view, the switch and the inspector",
+        () => wpf.RunAsync("Original parts in the view",
+            application => MapOriginalPartsChecks.RunViewAsync(
+                application, Folder("map-original-parts-ui")),
+            TimeSpan.FromSeconds(30)));
     await CheckAsync("the isometric view turns with a fixed tilt",
         () => wpf.RunAsync("Isometric view",
             _ => MapViewChecks.RunIsometricTurnAsync(), TimeSpan.FromSeconds(30)));

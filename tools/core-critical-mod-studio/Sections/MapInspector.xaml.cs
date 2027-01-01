@@ -18,6 +18,8 @@ public partial class MapInspector : UserControl
     private readonly List<(TextBlock Note, List<MapObjectField> Group)> notes = [];
     private MapEditor? editor;
     private MapSupport? support;
+    // What the map view answers for "which original part is above this object".
+    private Func<MapObject, MapOriginalPart?>? partAbove;
     private bool isRefreshing;
 
     public MapInspector()
@@ -26,7 +28,9 @@ public partial class MapInspector : UserControl
         Show(null, null);
     }
 
-    public void Show(MapEditor? shown, MapSupport? shownSupport)
+    public void Show(
+        MapEditor? shown, MapSupport? shownSupport,
+        Func<MapObject, MapOriginalPart?>? shownPartAbove = null)
     {
         if (editor is not null)
         {
@@ -35,6 +39,7 @@ public partial class MapInspector : UserControl
         }
         editor = shown;
         support = shownSupport;
+        partAbove = shownPartAbove;
         if (editor is not null)
         {
             editor.SelectionChanged += Rebuild;
@@ -51,6 +56,8 @@ public partial class MapInspector : UserControl
         GroundButton.ToolTip = hasGround
             ? "Moves the objects up or down to the ground, plus their height above it."
             : "The ground isn't loaded, so its height isn't known.";
+        // The ground can arrive after the selection, and the note depends on it.
+        RefreshInsideNote();
     }
 
     /// <summary>Stores the number or text that is still being typed.</summary>
@@ -97,8 +104,32 @@ public partial class MapInspector : UserControl
             Fields.Children.Add(note);
             notes.Add((note, group.ToList()));
             foreach (var field in group) AddRow(field);
+            // The note about the original map sits under the position fields.
+            if (group.Key == MapObjectFields.Position) Fields.Children.Add(InsideNote);
         }
         RefreshValues();
+    }
+
+    // The note under the position fields: one selected object can be inside or under an original
+    // part. It is a note, not an error, so it never stops an export.
+    private void RefreshInsideNote()
+    {
+        var selected = editor?.Selection ?? [];
+        if (selected.Count != 1 || partAbove is null)
+        {
+            InsideNote.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var part = partAbove(selected[0]);
+        if (part is null)
+        {
+            InsideNote.Visibility = Visibility.Collapsed;
+            return;
+        }
+        InsideNote.Text = part.IsUncertain
+            ? "This object may be inside or under a part of the original map."
+            : "This object is inside or under a part of the original map.";
+        InsideNote.Visibility = Visibility.Visible;
     }
 
     // One note for the group, because its fields start to work in the game together.
@@ -238,7 +269,11 @@ public partial class MapInspector : UserControl
 
     private void RefreshValues()
     {
-        if (editor is null || editor.Selection.Count == 0) return;
+        if (editor is null || editor.Selection.Count == 0)
+        {
+            RefreshInsideNote();
+            return;
+        }
         isRefreshing = true;
         foreach (var (note, group) in notes)
         {
@@ -265,6 +300,7 @@ public partial class MapInspector : UserControl
             }
         }
         isRefreshing = false;
+        RefreshInsideNote();
     }
 
     private static void ShowChoice(ComboBox picker, string? value)

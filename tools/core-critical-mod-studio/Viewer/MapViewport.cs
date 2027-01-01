@@ -24,8 +24,12 @@ namespace CoreCriticalModStudio.Viewer;
 public sealed record MapViewItem(object Key, string Type, Vector3 Position, double YawDegrees,
     System.Windows.Media.Color Colour, bool Selected, double? Radius = null);
 
-/// <summary>Where the pointer is: the ground under it and the item it is on.</summary>
-public sealed record MapPointer(Vector3? Ground, object? Item, ModifierKeys Modifiers);
+/// <summary>
+/// Where the pointer is: the ground under it, the item it is on, and the part of the original
+/// map whose surface it meets first, when that part is shown.
+/// </summary>
+public sealed record MapPointer(
+    Vector3? Ground, object? Item, ModifierKeys Modifiers, MapOriginalPart? Original);
 
 /// <summary>
 /// The 3D view of a map: ground, mission map picture, objects, and top, free and isometric
@@ -48,7 +52,17 @@ public sealed class MapViewport : ContentControl, IDisposable
         DiffuseColor = new Color4(0.42f, 0.46f, 0.38f, 1), SpecularColor = new Color4(0, 0, 0, 1)
     };
 
+    // Neutral blue-grey and brown-grey, so that both differ from the placed objects' light
+    // grey, green, blue, red, gold, purple and orange.
+    private static readonly Color4 CertainPartColour = new(0.45f, 0.50f, 0.56f, 1);
+    private static readonly Color4 UncertainPartColour = new(0.56f, 0.48f, 0.40f, 1);
+
+    // Floors are drawn a little higher, so that they don't flicker with ground at the same
+    // height. The heights in the ground stay exact; only the drawing lifts them.
+    private const float FloorDrawLift = 0.05f;
+
     private readonly GroupModel3D ground = new() { IsHitTestVisible = false };
+    private readonly GroupModel3D originalParts = new() { IsHitTestVisible = false };
     private readonly GroupModel3D picture = new() { IsHitTestVisible = false };
     private readonly GroupModel3D objects = new() { IsHitTestVisible = false };
     private readonly GroupModel3D overlay = new() { IsHitTestVisible = false };
@@ -66,11 +80,14 @@ public sealed class MapViewport : ContentControl, IDisposable
     private DefaultEffectsManager? effects;
     private MapData? data;
     private MapGround? terrain;
+    // One ground of all the original parts, for the pointer's part and for PartAbove.
+    private MapGround? parts;
     private IReadOnlyList<MapViewItem> items = [];
     private MapViewMode mode = MapViewMode.Top;
     private MapLight? light;
     private bool showPictureInTop;
     private bool showPictureInOthers;
+    private bool showOriginalParts = true;
     private bool renderingFailed;
     private bool disposed;
 
@@ -121,6 +138,34 @@ public sealed class MapViewport : ContentControl, IDisposable
         }
     }
 
+    /// <summary>
+    /// Whether the game's own buildings and floors are drawn. It only hides and shows their
+    /// group: hidden floors still count as ground, for the pointer and for the objects'
+    /// heights.
+    /// </summary>
+    public bool ShowOriginalParts
+    {
+        get => showOriginalParts;
+        set
+        {
+            showOriginalParts = value;
+            originalParts.IsRendering = value;
+        }
+    }
+
+    /// <summary>
+    /// The first original part that a line straight up from 0.5 m above the place meets, or
+    /// null when no part is above it.
+    /// </summary>
+    public MapOriginalPart? PartAbove(Vector3 position)
+    {
+        if (parts is null || data is null) return null;
+        var origin = position with { Y = position.Y + 0.5f };
+        return parts.FirstTriangleHit(origin, Vector3.UnitY) is { } hit
+            ? data.Original.PartOf(hit.Triangle)
+            : null;
+    }
+
     /// <summary>Makes the renderer. A check replaces it to draw without a graphics card.</summary>
     internal static Func<DefaultEffectsManager> CreateEffects { get; set; } = () => new();
 
@@ -143,8 +188,11 @@ public sealed class MapViewport : ContentControl, IDisposable
             viewport.BackgroundColor = Colors.DarkSlateGray;
             viewport.ShowViewCube = false;
             viewport.UseDefaultGestures = false;
-            foreach (var item in new Element3D[] { ambient, sun, ground, picture, raised })
-                viewport.Items.Add(item);
+            var topLevel = new Element3D[]
+            {
+                ambient, sun, ground, picture, originalParts, raised
+            };
+            foreach (var item in topLevel) viewport.Items.Add(item);
             viewport.PreviewMouseRightButtonDown += (_, e) =>
             {
                 if (mode != MapViewMode.Isometric) return;
@@ -185,11 +233,18 @@ public sealed class MapViewport : ContentControl, IDisposable
     {
         if (disposed) return;
         data = shown;
-        terrain = shown is null ? null : new MapGround(shown.Terrain.Mesh);
+        // The floors go into the ground too, so objects and the pointer can stand on them.
+        terrain = shown is null
+            ? null
+            : new MapGround(shown.Terrain.Mesh, shown.Original.FloorMesh());
+        // One ground of all the original parts. The parts never move, so sculpting the ground
+        // doesn't build this again.
+        parts = shown is null ? null : new MapGround(shown.Original.Mesh);
         shapes.Clear();
         groundMaterials.Clear();
         lastPoses.Clear();
         BuildGround();
+        BuildOriginalParts();
         PlacePicture();
         ShowItems([]);
         ShowPose(CurrentOrFittedPose());
@@ -203,7 +258,8 @@ public sealed class MapViewport : ContentControl, IDisposable
     {
         if (data is null) return;
         data = data with { Terrain = shown };
-        terrain = new MapGround(shown.Mesh);
+        // The floors stay in the ground; only the terrain's heights changed.
+        terrain = new MapGround(shown.Mesh, data.Original.FloorMesh());
         BuildGround();
         // The picture lies above the highest hill, which can be a new one.
         PlacePicture();
@@ -409,24 +465,40 @@ public sealed class MapViewport : ContentControl, IDisposable
         PointerReleased = null;
         RenderingFailed = null;
         ReleaseGraphics();
-        foreach (var group in new[] { ground, picture, objects, overlay }) group.Children.Clear();
+        foreach (var group in new[] { ground, picture, originalParts, objects, overlay })
+            group.Children.Clear();
         groundParts.Clear();
         shapes.Clear();
         data = null;
         terrain = null;
+        parts = null;
         items = [];
     }
 
-    private MapPointer PointerAt(Point position)
+    internal MapPointer PointerAt(Point position)
     {
         if (ActualWidth <= 0 || ActualHeight <= 0)
-            return new MapPointer(null, null, Keyboard.Modifiers);
+            return new MapPointer(null, null, Keyboard.Modifiers, null);
         var (origin, direction) = MapCamera.RayThrough(
             CurrentPose, mode, position, new Size(ActualWidth, ActualHeight));
         var hit = terrain is null
             ? HitPlainGrid(origin, direction) : terrain.FirstHit(origin, direction);
         var item = ItemAt(items, position, ToScreen, ShownRadius);
-        return new MapPointer(hit, item, Keyboard.Modifiers);
+        return new MapPointer(hit, item, Keyboard.Modifiers, OriginalAt(origin, direction, hit));
+    }
+
+    // The part whose surface the pointer meets first, when the parts are shown and that part is
+    // not behind the ground the pointer otherwise meets.
+    private MapOriginalPart? OriginalAt(Vector3 origin, Vector3 direction, Vector3? hit)
+    {
+        if (!showOriginalParts || parts is null || data is null) return null;
+        if (parts.FirstTriangleHit(origin, direction) is not { } partHit) return null;
+        // The part counts when the pointer meets it at or before the ground, so a floor that
+        // is the ground itself is named too.
+        if (hit is { } ground
+            && Vector3.Distance(origin, partHit.Point) > Vector3.Distance(origin, ground))
+            return null;
+        return data.Original.PartOf(partHit.Triangle);
     }
 
     private static Vector3? HitPlainGrid(Vector3 origin, Vector3 direction)
@@ -567,6 +639,48 @@ public sealed class MapViewport : ContentControl, IDisposable
             };
             groundParts.Add(new GroundPart(model, corners));
             ground.Children.Add(model);
+        }
+    }
+
+    // Built in ShowMap only, so that a sculpt stroke doesn't build the parts again.
+    private void BuildOriginalParts()
+    {
+        originalParts.Children.Clear();
+        originalParts.IsRendering = showOriginalParts;
+        if (disposed || renderingFailed || data is null) return;
+        var original = data.Original;
+        if (original.Parts.Count == 0) return;
+        // Each scenery vertex belongs to one part only, so lifting the floors' vertices can't
+        // touch a building's corners.
+        var vertices = (Vector3[])original.Mesh.Vertices.Clone();
+        foreach (var part in original.Parts)
+        {
+            if (!part.IsFloor) continue;
+            int first = part.FirstTriangle * 3;
+            int last = (part.FirstTriangle + part.TriangleCount) * 3;
+            for (int corner = first; corner < last; corner++)
+            {
+                int vertex = original.Mesh.Triangles[corner];
+                var point = vertices[vertex];
+                vertices[vertex] = new Vector3(point.X, point.Y + FloorDrawLift, point.Z);
+            }
+        }
+        // Two models at most: the certain parts and the uncertain ones, each in its own colour.
+        foreach (var group in original.Parts.GroupBy(part => part.IsUncertain))
+        {
+            var triangles = group.SelectMany(part => Enumerable.Range(
+                    part.FirstTriangle * 3, part.TriangleCount * 3)
+                .Select(corner => original.Mesh.Triangles[corner])).ToArray();
+            originalParts.Children.Add(new MeshGeometryModel3D
+            {
+                Geometry = ToGeometry(new MapMesh(vertices, triangles)),
+                Material = new PhongMaterial
+                {
+                    DiffuseColor = group.Key ? UncertainPartColour : CertainPartColour,
+                    SpecularColor = new Color4(0, 0, 0, 1)
+                },
+                CullMode = SharpDX.Direct3D11.CullMode.None
+            });
         }
     }
 

@@ -21,6 +21,11 @@
                       Foreground="{StaticResource BrushInk}"
                       ToolTip="Lays the map that the player sees in the game over the ground. It covers only the original mission's area. (M)"
                       AutomationProperties.Name="Show the game's mission map" />
+            <CheckBox x:Name="OriginalSwitch" Content="Show the game's own buildings"
+                      Click="OriginalSwitched" VerticalAlignment="Center" Margin="0,0,12,4"
+                      Foreground="{StaticResource BrushInk}"
+                      ToolTip="Shows the buildings and floors that the original map already has. They can't be moved. Objects also stand on hidden floors."
+                      AutomationProperties.Name="Show the game's own buildings" />
             <TextBlock x:Name="PointerText" VerticalAlignment="Center" Margin="0,0,0,4"
                        Foreground="{StaticResource BrushMuted}"
                        AutomationProperties.Name="Pointer position" />

@@ -47,6 +47,7 @@ public partial class NewMapWindow : Window
         PopulateBases();
         RebuildLayouts();
         Validate();
+        ShowBaseLight();
     }
 
     internal NewMapChoice? Choice { get; private set; }
@@ -122,6 +123,22 @@ public partial class NewMapWindow : Window
         // What the base can place decides which layouts are offered.
         RebuildLayouts();
         Validate();
+        ShowBaseLight();
+    }
+
+    // What light the chosen base has while the map sets none of its own.
+    private void ShowBaseLight()
+    {
+        var entry = (BasePicker.SelectedItem as MapBaseOption)?.Entry;
+        if (entry is { Light: { } light })
+        {
+            BaseLight.Text = $"Light: {light}. You can change it later on the Light tab.";
+            BaseLight.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            BaseLight.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void LayoutChanged(object sender, SelectionChangedEventArgs e) => Validate();

@@ -53,6 +53,7 @@ internal static class MapExportChecks
                         ["ok"] = true,
                         ["base"] = "c1", ["terrain"] = MakeFile(cache, "terrain.json"),
                         ["objects"] = MakeFile(cache, "objects.json"),
+                        ["scenery"] = MakeFile(cache, "scenery.json"),
                         ["textures"] = MakeFolder(cache, "textures"),
                         ["missing_textures"] = new JsonArray()
                     });

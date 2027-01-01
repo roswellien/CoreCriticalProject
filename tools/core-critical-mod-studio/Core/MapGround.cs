@@ -24,11 +24,33 @@ public sealed class MapGround
     private readonly int columns;
     private readonly int rows;
 
-    public MapGround(MapMesh mesh)
+    /// <param name="floors">
+    /// Extra triangles that count as ground too, such as the original map's floors. Their
+    /// vertices and triangles go after the terrain's in the same arrays, so a vertex number of
+    /// the terrain still names the same point, and <see cref="SetHeight"/> never moves a floor.
+    /// </param>
+    public MapGround(MapMesh mesh, MapMesh? floors = null)
     {
         ArgumentNullException.ThrowIfNull(mesh);
-        vertices = (Vector3[])mesh.Vertices.Clone();
-        triangles = mesh.Triangles;
+        int terrainVertices = mesh.Vertices.Length;
+        if (floors is null)
+        {
+            vertices = (Vector3[])mesh.Vertices.Clone();
+            triangles = mesh.Triangles;
+        }
+        else
+        {
+            vertices = new Vector3[terrainVertices + floors.Vertices.Length];
+            Array.Copy(mesh.Vertices, vertices, terrainVertices);
+            Array.Copy(floors.Vertices, 0, vertices, terrainVertices, floors.Vertices.Length);
+            triangles = new int[mesh.Triangles.Length + floors.Triangles.Length];
+            Array.Copy(mesh.Triangles, triangles, mesh.Triangles.Length);
+            // The floors' triangles name their own vertices, so they move after the terrain's.
+            int firstFloor = mesh.Triangles.Length;
+            for (int index = 0; index < floors.Triangles.Length; index++)
+                triangles[firstFloor + index] = floors.Triangles[index] + terrainVertices;
+        }
+        Vertices = new ArraySegment<Vector3>(vertices, 0, terrainVertices);
         double maxX = 0, maxZ = 0;
         if (vertices.Length > 0)
         {
@@ -45,7 +67,11 @@ public sealed class MapGround
         for (int first = 0; first < triangles.Length; first += 3) AddToCells(first);
     }
 
-    public IReadOnlyList<Vector3> Vertices => vertices;
+    /// <summary>
+    /// The terrain's vertices. The floors' follow them in the same array, so this is the part
+    /// that means "the terrain" for heights and for sculpting.
+    /// </summary>
+    public IReadOnlyList<Vector3> Vertices { get; }
 
     public void SetHeight(int vertex, float height) => vertices[vertex].Y = height;
 
@@ -69,10 +95,18 @@ public sealed class MapGround
     }
 
     /// <summary>The first ground a line of sight meets, or null when it meets none.</summary>
-    public Vector3? FirstHit(Vector3 origin, Vector3 direction)
+    public Vector3? FirstHit(Vector3 origin, Vector3 direction) =>
+        FirstTriangleHit(origin, direction)?.Point;
+
+    /// <summary>
+    /// The first triangle a line of sight meets, as its point and its number (not its first
+    /// corner), or null when it meets none.
+    /// </summary>
+    public (Vector3 Point, int Triangle)? FirstTriangleHit(Vector3 origin, Vector3 direction)
     {
         if (direction.LengthSquared() == 0) return null;
         double nearest = double.PositiveInfinity;
+        int nearestTriangle = -1;
         foreach (int index in CellsAlong(origin, direction))
         {
             if (cells[index] is not { } cell) continue;
@@ -80,12 +114,16 @@ public sealed class MapGround
             {
                 if (DistanceToTriangle(first, origin, direction) is { } distance
                     && distance < nearest)
+                {
                     nearest = distance;
+                    nearestTriangle = first / 3;
+                }
             }
         }
         if (double.IsInfinity(nearest)) return null;
-        return new Vector3((float)(origin.X + direction.X * nearest),
-            (float)(origin.Y + direction.Y * nearest), (float)(origin.Z + direction.Z * nearest));
+        return (new Vector3((float)(origin.X + direction.X * nearest),
+            (float)(origin.Y + direction.Y * nearest), (float)(origin.Z + direction.Z * nearest)),
+            nearestTriangle);
     }
 
     private int CellCount(double length) =>

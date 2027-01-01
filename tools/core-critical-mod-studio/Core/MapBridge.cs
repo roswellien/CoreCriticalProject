@@ -7,8 +7,8 @@ namespace CoreCriticalModStudio.Core;
 public sealed record MapToolFolders(string GameRoot, string Mech3Ax, string Cache);
 
 public sealed record MapPreviewFiles(
-    string Base, string TerrainFile, string ObjectsFile, string TextureFolder,
-    IReadOnlyList<string> MissingTextures, string ReconFolder);
+    string Base, string TerrainFile, string ObjectsFile, string SceneryFile,
+    string TextureFolder, IReadOnlyList<string> MissingTextures, string ReconFolder);
 
 /// <summary>Something that stops an export. A skippable one can be left out instead.</summary>
 public sealed record MapProblem(
@@ -77,15 +77,30 @@ public sealed class MapBridge
         RequireBase(prepared, baseOperation);
         var recon = prepared.Object("caches").PathInside(baseOperation + "_recon", folders.Cache);
 
-        progress?.Report("Reading the ground, objects and textures…");
+        progress?.Report(LacksOriginalParts(folders.Cache, baseOperation)
+            ? "Reading the map again, because Studio now shows the game's own buildings too. "
+                + "This happens once for each base and can take a few minutes…"
+            : "Reading the ground, buildings, objects and textures…");
         var extracted = await SendAsync("map-extract-assets", ["--base", baseOperation], folders,
             PrepareTimeout, cancellation);
         RequireBase(extracted, baseOperation);
         return new MapPreviewFiles(baseOperation,
             extracted.PathInside("terrain", folders.Cache),
             extracted.PathInside("objects", folders.Cache),
+            extracted.PathInside("scenery", folders.Cache),
             extracted.PathInside("textures", folders.Cache),
             extracted.Texts("missing_textures"), recon);
+    }
+
+    // An earlier version prepared this base without the original map's buildings. Each version of
+    // the prepared files has a folder of its own, and the map tools decide which one is used.
+    private static bool LacksOriginalParts(string cacheFolder, string baseOperation)
+    {
+        var prepared = new DirectoryInfo(Path.Combine(cacheFolder, baseOperation + "_assets"));
+        if (!prepared.Exists) return false;
+        var versions = prepared.GetDirectories();
+        return versions.Length > 0
+            && !versions.Any(version => File.Exists(Path.Combine(version.FullName, "scenery.json")));
     }
 
     public async Task<MapCheckResult> CheckProjectAsync(

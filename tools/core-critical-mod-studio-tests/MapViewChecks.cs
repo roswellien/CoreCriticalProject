@@ -49,6 +49,9 @@ internal static class MapViewChecks
     internal static MapData SlopeData(string folder) =>
         MapData.Read(WritePreview(folder, SlopeDocument()));
 
+    // The scenery document of the prepared cache, empty unless the check gives one.
+    internal const string EmptyScenery = """{"vertices": [], "faces": [], "parts": []}""";
+
     /// <summary>The viewer loads a texture again for each new scene or graphics device.</summary>
     public static void RunTextures()
     {
@@ -74,20 +77,22 @@ internal static class MapViewChecks
         encoder.Save(stream);
     }
 
-    private static MapPreviewFiles WritePreview(string folder, JsonObject terrain)
+    internal static MapPreviewFiles WritePreview(
+        string folder, JsonObject terrain, string? scenery = null)
     {
         Directory.CreateDirectory(Path.Combine(folder, "textures"));
         Directory.CreateDirectory(Path.Combine(folder, "recon"));
         File.WriteAllText(Path.Combine(folder, "terrain.json"), terrain.ToJsonString());
         File.WriteAllText(Path.Combine(folder, "objects.json"),
             """{"bunker": {"vertices": [[0,0,0],[4,0,0],[0,3,0]], "faces": [[0,1,2]]}}""");
+        File.WriteAllText(Path.Combine(folder, "scenery.json"), scenery ?? EmptyScenery);
         WritePng(Path.Combine(folder, "textures", "grass.png"));
         WritePng(Path.Combine(folder, "recon", "recon.png"));
         File.WriteAllText(Path.Combine(folder, "recon", "calibration.json"),
             """{"name": "c1", "bitmap": "map.bmp", "mpp": -4, "offset": [10, 0, 20]}""");
         return new MapPreviewFiles("c1", Path.Combine(folder, "terrain.json"),
-            Path.Combine(folder, "objects.json"), Path.Combine(folder, "textures"), [],
-            Path.Combine(folder, "recon"));
+            Path.Combine(folder, "objects.json"), Path.Combine(folder, "scenery.json"),
+            Path.Combine(folder, "textures"), [], Path.Combine(folder, "recon"));
     }
 
     public static void RunData(string root)
@@ -424,6 +429,12 @@ internal static class MapViewChecks
             "An object behind the camera can be picked.");
     }
 
+    private sealed class ReportList : IProgress<string>
+    {
+        public List<string> Texts { get; } = [];
+        public void Report(string value) => Texts.Add(value);
+    }
+
     public static async Task RunBridgeAsync(string root)
     {
         var folders = new MapToolFolders(
@@ -445,19 +456,33 @@ internal static class MapViewChecks
                 {
                     ["ok"] = true,
                     ["base"] = "c1", ["terrain"] = files.TerrainFile,
-                    ["objects"] = files.ObjectsFile, ["textures"] = files.TextureFolder,
+                    ["objects"] = files.ObjectsFile, ["scenery"] = files.SceneryFile,
+                    ["textures"] = files.TextureFolder,
                     ["missing_textures"] = new JsonArray("sand")
                 },
                 _ => (JsonObject)reply!.DeepClone()
             });
         });
         var prepared = await bridge.PreparePreviewAsync("c1", folders);
-        Require(prepared.TerrainFile == files.TerrainFile && prepared.ReconFolder == files.ReconFolder
+        Require(prepared.TerrainFile == files.TerrainFile
+            && prepared.SceneryFile == files.SceneryFile
+            && prepared.ReconFolder == files.ReconFolder
             && prepared.MissingTextures.SequenceEqual(["sand"]), "A prepared path was lost.");
         Require(sent.Count == 2 && sent.All(arguments =>
             arguments.Take(3).SequenceEqual(["-I", "-B", "bridge.py"])
             && arguments[arguments.IndexOf("--game-root") + 1] == folders.GameRoot),
             "A map command was sent without the game folder or the isolated Python flags.");
+
+        // Files of an earlier version have no buildings, so they are read again, which takes time.
+        var old = Directory.CreateDirectory(Path.Combine(folders.Cache, "c1_assets", "old"));
+        var told = new ReportList();
+        await bridge.PreparePreviewAsync("c1", folders, told);
+        Require(told.Texts.Any(text => text.Contains("own buildings") && text.Contains("minutes")),
+            "Nothing says why the map is read again.");
+        File.WriteAllText(Path.Combine(old.FullName, "scenery.json"), EmptyScenery);
+        told.Texts.Clear();
+        await bridge.PreparePreviewAsync("c1", folders, told);
+        Require(!told.Texts.Any(text => text.Contains("again")), "A ready map is called an old one.");
 
         reply = JsonNode.Parse("""
             {"ok": true, "pack_id": "ridge", "title": "Ridge", "version": "1.0.0", "world": "ridge",

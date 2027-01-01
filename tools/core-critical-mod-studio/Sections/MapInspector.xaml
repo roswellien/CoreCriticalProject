@@ -6,7 +6,14 @@
         <StackPanel Margin="0,0,6,0">
             <TextBlock x:Name="Heading" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,8"
                        AutomationProperties.Name="Selected object" />
-            <StackPanel x:Name="Fields" />
+            <StackPanel x:Name="Fields">
+                <!-- Rebuild clears this panel and puts the note back under the position
+                     fields, so it is declared here and moved in code. -->
+                <TextBlock x:Name="InsideNote" TextWrapping="Wrap" FontSize="11"
+                           Foreground="{StaticResource BrushMuted}" Margin="0,0,0,4"
+                           Visibility="Collapsed"
+                           AutomationProperties.Name="Note about the original map" />
+            </StackPanel>
             <Button x:Name="GroundButton" Content="Set on ground" Click="SetOnGround" Padding="10,4"
                     Margin="0,4,0,8" HorizontalAlignment="Left" Visibility="Collapsed"
                     ToolTipService.ShowOnDisabled="True"

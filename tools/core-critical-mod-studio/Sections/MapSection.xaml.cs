@@ -337,7 +337,7 @@ public partial class MapSection : UserControl, IStudioSection
         }
         Palette.Show(editor, support, supportProblem);
         Outliner.Show(editor, support);
-        Inspector.Show(editor, support);
+        Inspector.Show(editor, support, PartAboveOriginal);
         MissionPanel.Show(editor is null ? null : new MapMission(editor.Project), support);
         MissionPanel.Loadout.Show(editor is null ? null : new MapLoadout(editor.Project), support,
             loadoutChoices);
@@ -390,6 +390,12 @@ public partial class MapSection : UserControl, IStudioSection
 
     private ModStudioLayout RequireLayout() =>
         Layout ?? throw new InvalidOperationException("Mod Tools were not found.");
+
+    // The view knows the original map's parts, so the inspector asks it what is above an
+    // object. It reads the view again on every ask, so a move, an undo, another base or a late
+    // ground is answered with what is shown now.
+    private MapOriginalPart? PartAboveOriginal(MapObject item) =>
+        MapView.View.PartAbove(MapViewPanel.PositionOf(item));
 
     private void SelectionChanged()
     {

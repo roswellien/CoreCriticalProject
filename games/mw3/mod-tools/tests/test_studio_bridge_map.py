@@ -281,7 +281,7 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
                 "name": "World",
                 "flags": {"active": True},
                 "model_index": -1,
-                "child_indices": [],
+                "child_indices": [1, 2],
                 "data": {
                     "World": {"area": {"left": -100, "right": 200, "top": 300, "bottom": -400}}
                 },
@@ -424,11 +424,20 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
             self.assertEqual(code, 0, payload)
             self.assertEqual(
                 set(payload),
-                {"ok", "base", "folder", "terrain", "objects", "textures", "missing_textures"},
+                {
+                    "ok",
+                    "base",
+                    "folder",
+                    "terrain",
+                    "objects",
+                    "scenery",
+                    "textures",
+                    "missing_textures",
+                },
             )
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["base"], "c1")
-            for key in ("folder", "terrain", "objects", "textures"):
+            for key in ("folder", "terrain", "objects", "scenery", "textures"):
                 self.assertTrue(Path(payload[key]).is_absolute())
             self.assertEqual(payload["missing_textures"], ["txabsent02"])
 
@@ -453,6 +462,15 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
                 {"min_x": -100, "max_x": 200, "min_z": -400, "max_z": 300},
             )
             self.assertEqual(terrain_doc["locked_vertices"], [])
+            scenery_doc = json.loads(Path(payload["scenery"]).read_text(encoding="utf-8"))
+            self.assertEqual(set(scenery_doc), {"vertices", "faces", "parts"})
+            # The bunker under the world root is drawn; the terrain node is not.
+            self.assertEqual([part["name"] for part in scenery_doc["parts"]], ["rbunk01"])
+            self.assertEqual(scenery_doc["parts"][0]["face_count"], 3)
+            self.assertEqual(scenery_doc["parts"][0]["uncertain"], False)
+            self.assertEqual(scenery_doc["parts"][0]["floor"], False)
+            self.assertEqual(len(scenery_doc["faces"]), 3)
+            self.assertEqual(len(scenery_doc["vertices"]), 5)
             objects_doc = json.loads(Path(payload["objects"]).read_text(encoding="utf-8"))
             self.assertEqual(list(objects_doc), ["bunker"])
             # 5-gon in bunker model must be split into 3 triangles.
@@ -502,6 +520,7 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
 
             # A generation that lost a file keeps its other files if the repair fails.
             Path(payload["terrain"]).unlink()
+            Path(payload["scenery"]).unlink()
             failures = (
                 mock.patch.object(
                     formats, "extract_textures_subset", side_effect=RuntimeError("authored")
@@ -538,6 +557,30 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
             self.assertEqual(repaired, payload)
             self.assertEqual(
                 json.loads(Path(repaired["terrain"]).read_text(encoding="utf-8")), terrain_doc
+            )
+
+            # A generation that lost only scenery.json is not complete either: the
+            # next run extracts it again instead of handing the folder out as it is.
+            Path(repaired["scenery"]).unlink()
+            calls_before_scenery = texture_calls
+            code_scenery, payload_scenery = self._run_main(
+                [
+                    "map-extract-assets",
+                    "--base",
+                    "c1",
+                    "--game-root",
+                    str(self.install),
+                    "--mech3ax-dir",
+                    str(self.tools),
+                    "--cache-dir",
+                    str(self.cache),
+                ]
+            )
+            self.assertEqual(code_scenery, 0, payload_scenery)
+            self.assertEqual(payload_scenery, repaired)
+            self.assertGreater(texture_calls, calls_before_scenery)
+            self.assertEqual(
+                json.loads(Path(repaired["scenery"]).read_text(encoding="utf-8")), scenery_doc
             )
 
             # Changing a texture archive invalidates the generation.

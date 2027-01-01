@@ -1,4 +1,4 @@
-"""Extract preview terrain, object meshes, and terrain textures into immutable cache generations.
+"""Extract preview terrain, object meshes, original parts, and terrain textures into generations.
 
 Uses map_cache's locking, pointer, and generation publication scheme under `<base>_assets`.
 Original game installations stay read-only and no settings are read by this module.
@@ -17,10 +17,10 @@ from typing import Any, Callable
 
 import pack_builder
 
-from . import extract_assets_3d, formats, map_cache, map_scenery
+from . import extract_assets_3d, formats, map_cache, map_original_parts, map_scenery
 from .exporter import compute_sha256
 
-ASSETS_EXTRACTOR_VERSION = "map-assets-4"
+ASSETS_EXTRACTOR_VERSION = "map-assets-5"
 
 
 def _find_texture_archives(game_root: Path, base: str) -> tuple[Path, list[tuple[str, Path]]]:
@@ -359,7 +359,7 @@ def extract_map_assets(
     mech3ax_dir: Path,
     cache_dir: Path,
 ) -> dict[str, Any]:
-    """Lock the cache folder and extract preview terrain, objects, and terrain textures."""
+    """Lock the cache folder and extract preview terrain, objects, parts, and terrain textures."""
     cache_root = map_cache._validate_cache_root(cache_dir, game_root)
     if base not in map_cache.BASE_WORLDS:
         raise map_cache.CacheError(f"base: Unsupported base {base}.")
@@ -376,7 +376,11 @@ def extract_map_assets_locked(
     mech3ax_dir: Path,
     cache_dir: Path,
 ) -> dict[str, Any]:
-    """Extract assets while the caller holds folder_lock on cache_dir."""
+    """Extract assets while the caller holds folder_lock on cache_dir.
+
+    Besides terrain.json and objects.json this writes scenery.json: the parts the
+    mission start shows that are not terrain, worked out by map_original_parts.
+    """
     if base not in map_cache.BASE_WORLDS:
         raise map_cache.CacheError(f"base: Unsupported base {base}.")
     cache_root = map_cache._validate_cache_root(cache_dir, game_root)
@@ -456,11 +460,13 @@ def extract_map_assets_locked(
         metadata_path = existing / "metadata.json"
         terrain_path = existing / "terrain.json"
         objects_path = existing / "objects.json"
+        scenery_path = existing / "scenery.json"
         textures_dir = existing / "textures"
         if (
             metadata_path.is_file()
             and terrain_path.is_file()
             and objects_path.is_file()
+            and scenery_path.is_file()
             and textures_dir.is_dir()
         ):
             try:
@@ -472,6 +478,7 @@ def extract_map_assets_locked(
                         "folder": existing,
                         "terrain": terrain_path,
                         "objects": objects_path,
+                        "scenery": scenery_path,
                         "textures": textures_dir,
                         "missing_textures": missing,
                     }
@@ -502,6 +509,11 @@ def extract_map_assets_locked(
             nodes, models, materials, textures
         )
         object_meshes = _extract_object_meshes(base, nodes, models, definitions)
+        # The mission number comes from the base world's entry, so the parts the
+        # game hides at mission start are the ones this base's mission hides.
+        mission_number = map_cache.BASE_WORLDS[base].mission_number
+        states = map_original_parts.starting_states(nodes, definitions, mission_number)
+        scenery_document = map_original_parts.original_parts(nodes, models, materials, states)
 
         textures_staging = temporary / "textures"
         textures_staging.mkdir()
@@ -526,6 +538,9 @@ def extract_map_assets_locked(
         )
         (temporary / "objects.json").write_text(
             json.dumps(object_meshes, allow_nan=False), encoding="utf-8"
+        )
+        (temporary / "scenery.json").write_text(
+            json.dumps(scenery_document, allow_nan=False), encoding="utf-8"
         )
         (temporary / "metadata.json").write_text(
             json.dumps({"missing_textures": missing_textures}, allow_nan=False),
@@ -561,6 +576,7 @@ def extract_map_assets_locked(
         "folder": generation,
         "terrain": generation / "terrain.json",
         "objects": generation / "objects.json",
+        "scenery": generation / "scenery.json",
         "textures": generation / "textures",
         "missing_textures": missing_textures,
     }

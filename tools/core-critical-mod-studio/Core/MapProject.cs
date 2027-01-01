@@ -12,17 +12,27 @@ namespace CoreCriticalModStudio.Core;
 /// </summary>
 public static class MapBases
 {
-    public sealed record Base(string Id, string Title, bool Available, string? Reason);
+    /// <param name="Light">
+    /// A short text about the light a map on this base has while it sets none of its own, or
+    /// null when the base has none worth naming.
+    /// </param>
+    public sealed record Base(
+        string Id, string Title, bool Available, string? Reason, string? Light = null);
 
     public static readonly IReadOnlyList<Base> All =
     [
-        new Base("c1", "Op 1: Coastal Basin / Big Lake", Available: true, Reason: null),
-        new Base("c2", "Op 2: Desert Canyons", Available: true, Reason: null),
-        new Base("c3", "Op 3: Volcanic Badlands", Available: true, Reason: null),
-        new Base("c4", "Op 4: Highland Mountains", Available: true, Reason: null),
+        new Base("c1", "Op 1: Coastal Basin / Big Lake", Available: true, Reason: null,
+            Light: "Low evening sun"),
+        new Base("c2", "Op 2: Desert Canyons", Available: true, Reason: null,
+            Light: "Daylight, early morning"),
+        new Base("c3", "Op 3: Volcanic Badlands", Available: true, Reason: null,
+            Light: "Daylight, noon"),
+        new Base("c4", "Op 4: Highland Mountains", Available: true, Reason: null,
+            Light: "Night map: very dark, volcanic glow"),
         // studio.js and index.html have no c4b entry; the title follows the base-world table,
         // whose c4b missions are c4m4 to c4m6.
-        new Base("c4b", "Op 4b: Highland Missions (c4m4-c4m6)", Available: true, Reason: null),
+        new Base("c4b", "Op 4b: Highland Missions (c4m4-c4m6)", Available: true, Reason: null,
+            Light: "Dawn, low sun"),
         new Base("t1", "Training Grounds", Available: false,
             Reason: "The training grounds have no exportable base world; build on an operation."),
         new Base("flat", "Flat Plain / Blank Canvas", Available: false,

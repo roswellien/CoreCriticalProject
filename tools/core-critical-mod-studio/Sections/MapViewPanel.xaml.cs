@@ -208,6 +208,10 @@ public partial class MapViewPanel : UserControl
         View.ShowMap(data);
         PictureSwitch.IsEnabled = data is not null;
         PictureSwitch.IsChecked = View.ShowPicture;
+        // Enabled only while there is data; the choice itself stays with the view, so another
+        // base keeps it.
+        OriginalSwitch.IsEnabled = data is not null;
+        OriginalSwitch.IsChecked = View.ShowOriginalParts;
         GroundChanged?.Invoke();
     }
 
@@ -224,11 +228,22 @@ public partial class MapViewPanel : UserControl
 
     private void HideMessage() => MessagePanel.Visibility = Visibility.Collapsed;
 
-    private void ShowPointer(MapPointer pointer) =>
+    private void ShowPointer(MapPointer pointer)
+    {
         PointerText.Text = pointer.Ground is { } ground
             ? string.Create(CultureInfo.InvariantCulture,
                 $"X {ground.X:F0}   Z {ground.Z:F0}   height {ground.Y:F1} m")
+                + OriginalPartNote(pointer.Original)
             : "";
+    }
+
+    // What the pointer's part of the original map adds to the position line.
+    private static string OriginalPartNote(MapOriginalPart? original)
+    {
+        if (original is null) return "";
+        return "   Part of the original map. It can't be moved."
+            + (original.IsUncertain ? " It may be missing when a mission starts." : "");
+    }
 
     private void ModeSelected(object sender, SelectionChangedEventArgs e)
     {
@@ -243,6 +258,9 @@ public partial class MapViewPanel : UserControl
         View.ShowPicture = PictureSwitch.IsChecked == true;
         ShowPictureProblem();
     }
+
+    private void OriginalSwitched(object sender, RoutedEventArgs e) =>
+        View.ShowOriginalParts = OriginalSwitch.IsChecked == true;
 
     private void CancelClicked(object sender, RoutedEventArgs e) => loading?.Cancel();
 

@@ -54,7 +54,7 @@ def map_extract_assets(
     mech3ax_dir: Path,
     cache_dir: Path,
 ) -> dict[str, Any]:
-    """Extract welded terrain, object meshes, and terrain textures into a cache generation."""
+    """Extract welded terrain, object meshes, original parts, and terrain textures."""
     diagnostics = io.StringIO()
     with contextlib.redirect_stdout(diagnostics), contextlib.redirect_stderr(diagnostics):
         result = map_assets.extract_map_assets(
@@ -69,6 +69,7 @@ def map_extract_assets(
         "folder": str(Path(result["folder"]).absolute()),
         "terrain": str(Path(result["terrain"]).absolute()),
         "objects": str(Path(result["objects"]).absolute()),
+        "scenery": str(Path(result["scenery"]).absolute()),
         "textures": str(Path(result["textures"]).absolute()),
         "missing_textures": list(result["missing_textures"]),
     }
