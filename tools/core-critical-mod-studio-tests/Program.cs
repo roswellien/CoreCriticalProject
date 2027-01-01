@@ -18,6 +18,10 @@ if (args.Length == 2 && args[0] == "--donor-window-probe")
     return await DonorFeatureChecks.WindowProbeAsync(args[1]);
 if (args.Length == 2 && args[0] == DonorFileImportChecks.ProbeArgument)
     return await DonorFileImportChecks.ProbeAsync(args[1]);
+if (args.Length == 2 && args[0] == Mw5DonorChecks.ProbeArgument)
+    return await Mw5DonorChecks.ProbeAsync(args[1]);
+if (args.Length == 2 && args[0] == Mw5DonorChecks.RealArgument)
+    return await Mw5DonorChecks.RunRealAsync(args[1]);
 if (args.Contains("--donor-review-check"))
 {
     int failed = 0;
@@ -92,6 +96,10 @@ try
         () => wpf.RunAsync("Pending donor UI", _ => DonorFeatureChecks.WindowAsync(root), TimeSpan.FromSeconds(30)));
     await CheckAsync("ordinary-file donor import stages immutable runs, previews and reports behind the guard",
         () => DonorFileImportChecks.RunAsync(Folder("donor-file-import")));
+    Check("MW5 donor install discovery validates layout, links and boundaries",
+        () => Mw5DiscoveryChecks.Run(Folder("mw5-discovery")));
+    await CheckAsync("Mw5DonorChecks validates MW5 pak preflight, neutral GLB, bridge import and UI controls",
+        () => Mw5DonorChecks.RunAsync(Folder("mw5-donor")));
     Check("new project template and non-empty folder refusal", NewProject);
     Check("projects refuse launcher install folders before reading or copying", ProjectInstallLocation);
     await CheckAsync("WPF checked exports, read-only input guards and installation lifecycle", WindowExportLifecycle);

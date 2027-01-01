@@ -13,7 +13,8 @@ namespace CoreCriticalModStudio.Core;
 public sealed record DonorImportOptions(
     string SourcePath,
     double[]? PlainColor = null,
-    string? UvGeneration = null);
+    string? UvGeneration = null,
+    Mw5DonorSelection? Mw5Selection = null);
 
 public sealed record DonorPreviewPart(
     string Name,
@@ -43,7 +44,8 @@ public sealed record DonorImportSummary(
     double[]? PlainColor,
     string? SettingsSha256,
     string RoutingHint,
-    IReadOnlyList<string> Omissions)
+    IReadOnlyList<string> Omissions,
+    string? CockpitPath = null)
 {
     public string FormatReport()
     {
@@ -56,6 +58,14 @@ public sealed record DonorImportSummary(
             $"Rig / Joints: {(HasRig ? $"{JointCount} joint(s)" : "none (skeletonless)")} · Sockets: {SocketCount}",
             $"UVs: {(HasUvs ? (UvGeneration is null ? "present" : $"present; missing UV fallback: {UvGeneration}") : "missing")}",
         };
+        if (CockpitPath is not null)
+        {
+            lines.Add("Cockpit: present");
+        }
+        else if (SourceFormat.StartsWith("mw5", StringComparison.OrdinalIgnoreCase))
+        {
+            lines.Add("Cockpit: omitted");
+        }
         if (PlainColor is { Length: 3 })
         {
             lines.Add(string.Format(
@@ -82,7 +92,7 @@ public sealed record DonorImportLoaded(
     IReadOnlyList<DonorPreviewPart> PreviewParts);
 
 /// <summary>
-/// Orchestrates ordinary-file donor imports into immutable `donor/import-###` runs,
+/// Orchestrates ordinary-file and MW5 donor imports into immutable `donor/import-###` runs,
 /// saves the run reference into pending `fit.json` (invalidating downstream fit), and
 /// loads immutable imported previews and reports on reopen without activating conversion.
 /// </summary>
@@ -148,24 +158,92 @@ public static class DonorImportFlow
         DonorImportFeature.RequireEnabled();
         if (!project.IsPending || project.Fit is null)
             throw new InvalidOperationException("Donor file import requires a pending mech project.");
-        if (string.IsNullOrWhiteSpace(options.SourcePath))
-            throw new ArgumentException("Choose a local model file to import.", nameof(options));
 
-        bool needsBlender = RequiresBlender(options.SourcePath, options.UvGeneration);
-        if (needsBlender && (string.IsNullOrWhiteSpace(settings.Blender) || !File.Exists(settings.Blender)))
-            throw new InvalidOperationException(SetBlenderMessage);
+        var mw5Selection = options.Mw5Selection;
+        bool needsBlender = false;
+        if (mw5Selection is null)
+        {
+            if (string.IsNullOrWhiteSpace(options.SourcePath))
+                throw new ArgumentException("Choose a local model file to import.", nameof(options));
 
-        var runDirectory = AllocateNextRunDirectory(project.Folder);
-        var requestScratch = Path.Combine(Path.GetTempPath(), "DonorImportReq-" + Guid.NewGuid().ToString("N"));
+            needsBlender = RequiresBlender(options.SourcePath, options.UvGeneration);
+            if (needsBlender && (string.IsNullOrWhiteSpace(settings.Blender) || !File.Exists(settings.Blender)))
+                throw new InvalidOperationException(SetBlenderMessage);
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(mw5Selection.InstallRoot)
+                || !Path.IsPathFullyQualified(mw5Selection.InstallRoot))
+                throw new ArgumentException("Choose a valid MechWarrior 5 install folder.", nameof(options));
+            if (string.IsNullOrWhiteSpace(mw5Selection.VariantId)
+                || string.IsNullOrWhiteSpace(mw5Selection.BuildId))
+                throw new ArgumentException("Choose a valid MechWarrior 5 variant to import.", nameof(options));
+        }
+
+        string requestScratch;
+        if (mw5Selection is not null)
+        {
+            var fullProject = Path.GetFullPath(project.Folder);
+            ExportSource.RequireUnlinkedPath(fullProject);
+            var install = DonorInstallDiscovery.Validate(mw5Selection.InstallRoot);
+            var installRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(install.Root));
+            var projectRoot = Path.TrimEndingDirectorySeparator(fullProject);
+            if (projectRoot.Equals(installRoot, StringComparison.OrdinalIgnoreCase)
+                || projectRoot.StartsWith(installRoot + Path.DirectorySeparatorChar,
+                    StringComparison.OrdinalIgnoreCase)
+                || installRoot.StartsWith(projectRoot + Path.DirectorySeparatorChar,
+                    StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("The project must be outside the read-only MW5 install.");
+            requestScratch = Path.GetFullPath(
+                Path.Combine(fullProject, ".donor-import-" + Guid.NewGuid().ToString("N")));
+            EnsureInsideDirectory(requestScratch, fullProject, "mw5 scratch");
+            ExportSource.RequireUnlinkedPath(requestScratch, allowMissing: true);
+        }
+        else
+        {
+            requestScratch = Path.Combine(Path.GetTempPath(), "DonorImportReq-" + Guid.NewGuid().ToString("N"));
+        }
+
         Directory.CreateDirectory(requestScratch);
         try
         {
+            string sourceKind;
+            string bridgeInput;
+            if (mw5Selection is not null)
+            {
+                var extractDir = Path.GetFullPath(Path.Combine(requestScratch, "extract"));
+                EnsureInsideDirectory(extractDir, requestScratch, "mw5 extract");
+                ExportSource.RequireUnlinkedPath(extractDir, allowMissing: true);
+
+                var neutralInventory = await Task.Run(
+                    () => Mw5DonorExtractor.Extract(mw5Selection, extractDir, cancellation),
+                    cancellation);
+                cancellation.ThrowIfCancellationRequested();
+
+                if (string.IsNullOrWhiteSpace(neutralInventory) || !Path.IsPathFullyQualified(neutralInventory))
+                    throw new InvalidDataException("MW5 donor extractor returned an invalid neutral inventory path.");
+                var fullNeutral = Path.GetFullPath(neutralInventory);
+                EnsureInsideDirectory(fullNeutral, extractDir, "neutral inventory");
+                ExportSource.RequireUnlinkedPath(fullNeutral);
+                if (!File.Exists(fullNeutral))
+                    throw new FileNotFoundException("Extracted MW5 neutral inventory was not found.", fullNeutral);
+
+                sourceKind = "mw5";
+                bridgeInput = fullNeutral;
+            }
+            else
+            {
+                sourceKind = "file";
+                bridgeInput = Path.GetFullPath(options.SourcePath);
+            }
+
+            var runDirectory = AllocateNextRunDirectory(project.Folder);
             var requestPath = Path.Combine(requestScratch, "donor-import-request.json");
             var requestPayload = new JsonObject
             {
                 ["version"] = 1,
-                ["source_kind"] = "file",
-                ["input"] = Path.GetFullPath(options.SourcePath),
+                ["source_kind"] = sourceKind,
+                ["input"] = bridgeInput,
                 ["output"] = Path.GetFullPath(runDirectory)
             };
             File.WriteAllText(requestPath, requestPayload.ToJsonString(), new UTF8Encoding(false));
@@ -182,7 +260,7 @@ public static class DonorImportFlow
             var returnedImport = RequireResponseFileInsideRun(response, "import", runDirectory);
             _ = RequireResponseFileInsideRun(response, "exterior", runDirectory);
 
-            // Validate candidate metadata, exterior/skeleton digests+lengths, and preview
+            // Validate candidate metadata, exterior/cockpit/skeleton digests+lengths, and preview
             // off the UI thread BEFORE mutating in-memory Fit or saving fit.json on the caller thread.
             var (importSha256, relativeImportPath, loaded) = await Task.Run(() =>
             {
@@ -330,6 +408,18 @@ public static class DonorImportFlow
             exteriorNode, runDir, MaxGlbBytes, "exterior");
         VerifyStoredFile(exteriorPath, exteriorSha, exteriorLen, "exterior.glb");
 
+        string? cockpitPath = null;
+        var rawCockpit = importDoc["cockpit"];
+        if (rawCockpit is not null)
+        {
+            var cockpitNode = rawCockpit as JsonObject
+                ?? throw new InvalidDataException("donor-import.json cockpit entry must be an object or null.");
+            var (ckptPath, ckptSha, ckptLen) = ReadFileDescriptor(
+                cockpitNode, runDir, MaxGlbBytes, "cockpit");
+            VerifyStoredFile(ckptPath, ckptSha, ckptLen, "cockpit.glb");
+            cockpitPath = ckptPath;
+        }
+
         string? skeletonPath = null;
         int jointCount = 0;
         var rawSkeleton = importDoc["skeleton"];
@@ -424,7 +514,11 @@ public static class DonorImportFlow
         {
             if (identityNode is not JsonObject identityObj)
                 throw new InvalidDataException("donor-import.json identity must be an object.");
-            sourceFormat = ReadRequiredString(identityObj, "build", "donor-import.json identity");
+            var build = ReadRequiredString(identityObj, "build", "donor-import.json identity");
+            sourceFormat = IsMw5Identity(importDoc, identityObj)
+                && !build.StartsWith("mw5", StringComparison.OrdinalIgnoreCase)
+                ? $"mw5 ({build})"
+                : build;
         }
         int socketCount = 0;
         if (importDoc["sockets"] is JsonNode socketsNode)
@@ -466,9 +560,24 @@ public static class DonorImportFlow
             PlainColor: plainColor,
             SettingsSha256: settingsSha,
             RoutingHint: routingHint,
-            Omissions: omissions);
+            Omissions: omissions,
+            CockpitPath: cockpitPath);
 
         return new DonorImportLoaded(summary, glbPreview.Parts);
+    }
+
+    private static bool IsMw5Identity(JsonObject importDoc, JsonObject identityObj)
+    {
+        if (importDoc["source_kind"] is JsonValue sk && sk.TryGetValue<string>(out var skText)
+            && skText.Equals("mw5", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (identityObj["game"] is JsonValue game && game.TryGetValue<string>(out var gameText)
+            && gameText.Equals("mw5", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (identityObj["source"] is JsonValue src && src.TryGetValue<string>(out var srcText)
+            && srcText.Equals("mw5", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return false;
     }
 
     private static (string FullPath, string Sha256, long ByteLength) ReadFileDescriptor(
