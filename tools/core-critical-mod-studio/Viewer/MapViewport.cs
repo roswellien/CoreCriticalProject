@@ -193,6 +193,7 @@ public sealed class MapViewport : ContentControl, IDisposable
     public void ShowMap(MapData? shown)
     {
         if (disposed) return;
+        EndTurn();
         data = shown;
         terrain = shown is null ? null : new MapGround(shown.Terrain.Mesh);
         shapes.Clear();
@@ -370,10 +371,19 @@ public sealed class MapViewport : ContentControl, IDisposable
         ApplyLight();
     }
 
-    public void FitMap() => ShowPose(FittedPose());
+    // A turn starts from the camera it began with, so moving the camera has to end the turn.
+    public void FitMap()
+    {
+        EndTurn();
+        ShowPose(FittedPose());
+    }
 
-    public void LookAt(Vector3 target, double size) => ShowPose(MapCamera.Aim(
-        CurrentOrFittedPose(), new Point3D(target.X, target.Y, target.Z), size, mode));
+    public void LookAt(Vector3 target, double size)
+    {
+        EndTurn();
+        ShowPose(MapCamera.Aim(
+            CurrentOrFittedPose(), new Point3D(target.X, target.Y, target.Z), size, mode));
+    }
 
     /// <summary>The camera to save with the project.</summary>
     public MapCameraPose CurrentPose => CurrentOrFittedPose();
