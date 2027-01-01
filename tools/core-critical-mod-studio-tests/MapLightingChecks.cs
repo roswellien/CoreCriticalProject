@@ -241,6 +241,21 @@ internal static class MapLightingChecks
                 $"The lighting of the map \"{name}\" was changed on opening.");
         }
         section.Shutdown();
+
+        // The first map of a session is open before its presets are read. The note comes then.
+        var presets = new TaskCompletionSource<MapLightingChoices>();
+        var slow = new MapSection { LoadLightingChoices = _ => presets.Task };
+        var first = Saved("first", Values(23.5, 0.01));
+        await slow.UseProjectAsync(first);
+        Require(slow.Status.Text == "Map opened.", "The map didn't open before its presets.");
+        presets.SetResult(Choices());
+        for (int tries = 0; tries < 500 && !slow.Status.Text.Contains("Night"); tries++)
+            await Task.Delay(10);
+        Require(slow.Status.Text.Contains("Night")
+            && slow.AtmospherePanel.CorrectedNote.Text.Contains("Night")
+            && new MapLighting(first, Choices()).Numbers("sun_strength") is [0.5],
+            "The first map of a session wasn't corrected, or nothing says so.");
+        slow.Shutdown();
     }
 
     /// <summary>Every field that the map tools describe has a name on the screen.</summary>
