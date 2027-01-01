@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import struct
 import tempfile
 import time
 import unittest
@@ -213,6 +214,20 @@ class ExamplePacks(unittest.TestCase):
                             "used": True,
                         })
                 self.assertEqual(source["adds"]["skins"], expected_items)
+
+    def test_example_capabilities_report_matches_its_schema(self) -> None:
+        schema = read_json(SCHEMAS / "content-report-v1.schema.json")
+        report = read_json(EXAMPLES / "example-content-report-capabilities.json")
+        self.assertEqual(report["report_version"], "1.9")
+        self.assertEqual(report["capabilities"], {"campaign-card-keys": [1]})
+        self.assertEqual(json_schema_subset.find_violations(report, schema), [])
+
+    def test_capabilities_report_rejects_an_unknown_name(self) -> None:
+        schema = read_json(SCHEMAS / "content-report-v1.schema.json")
+        report = read_json(EXAMPLES / "example-content-report-capabilities.json")
+        report["capabilities"]["no-such-capability"] = [1]
+        violations = json_schema_subset.find_violations(report, schema)
+        self.assertEqual([v.keyword for v in violations], ["additionalProperties"])
 
     def test_skin_lod_report_rejects_invalid_lods(self) -> None:
         schema = read_json(SCHEMAS / "content-report-v1.schema.json")
@@ -810,6 +825,183 @@ class UniqueItems(unittest.TestCase):
         # that told them apart would lose this.
         self.assertEqual(self.violations_for([0.0, -0.0]), ["item 1 repeats an earlier item"])
         self.assertEqual(self.violations_for([[0.0], [-0.0]]), ["item 1 repeats an earlier item"])
+
+
+class CampaignPictureRules(unittest.TestCase):
+    """Contract 1 campaign-picture-invalid checks in tools/packs/check_pack.py."""
+
+    def mw3h(
+        self,
+        width: int = 2,
+        height: int = 2,
+        uvs: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+        magic: bytes = b"MW3H",
+        body_delta: int = 0,
+    ) -> bytes:
+        header = struct.pack("<4sII4f", magic, width, height, *uvs)
+        pixel_count = max(0, width * height * 4 + body_delta)
+        return header + bytes(pixel_count)
+
+    def build_pack(
+        self,
+        payloads: dict[str, bytes],
+        formats: dict[str, str] | None = None,
+        extra_files: dict[str, dict[str, Any]] | None = None,
+    ) -> Path:
+        folder = Path(tempfile.mkdtemp(prefix="campaign-pic-test-"))
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        for relative, content in payloads.items():
+            target = folder / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        previous = {path: {"format": fmt} for path, fmt in (formats or {}).items()}
+        file_table = fill_file_table.build_file_table(folder, previous)
+        if extra_files:
+            file_table.update(extra_files)
+        manifest = {
+            "schema_version": 3,
+            "game_id": "mw3",
+            "id": "test-campaign-pack",
+            "name": "Test campaign pack",
+            "version": "1.0.0",
+            "gameplay": {"root": "mod"},
+            "files": file_table,
+        }
+        (folder / "pack.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        return folder
+
+    def codes_for(
+        self,
+        payloads: dict[str, bytes],
+        formats: dict[str, str] | None = None,
+        extra_files: dict[str, dict[str, Any]] | None = None,
+    ) -> list[str]:
+        problems = check_pack.check_pack(self.build_pack(payloads, formats, extra_files))
+        return [problem.code for problem in problems]
+
+    def test_valid_campaign_picture_and_bom(self) -> None:
+        payloads = {
+            "mod/mod.txt": b"\xef\xbb\xbfname=Camp\ncampaign=camp.txt\n",
+            "mod/camp.txt": b"\xef\xbb\xbfname=Long Night\npicture=art/card.rgba\nmission=c1 1\n",
+            "mod/art/card.rgba": self.mw3h(4, 4),
+        }
+        self.assertEqual(self.codes_for(payloads, {"mod/art/card.rgba": "MW3H-v1"}), [])
+
+    def test_other_spellings_of_a_campaign_file_do_not_hide_its_picture(self) -> None:
+        for spelling in (b"./camps/camp.txt", b"camps\\camp.txt", b"Camps//CAMP.txt"):
+            payloads = {
+                "mod/mod.txt": b"name=Camp\ncampaign=" + spelling + b"\n",
+                "mod/camps/camp.txt": b"name=Camp\npicture=art/missing.rgba\nmission=c1 1\n",
+            }
+            with self.subTest(spelling=spelling):
+                self.assertEqual(self.codes_for(payloads), ["campaign-picture-invalid"])
+
+    def test_campaign_without_picture_is_valid(self) -> None:
+        payloads = {
+            "mod/mod.txt": b"name=Camp\ncampaign=camp.txt\n",
+            "mod/camp.txt": b"name=Plain\nmission=c1 1\n",
+        }
+        self.assertEqual(self.codes_for(payloads), [])
+
+    def test_missing_or_wrong_format_is_refused(self) -> None:
+        payloads = {
+            "mod/mod.txt": b"name=Camp\ncampaign=camp.txt\n",
+            "mod/camp.txt": b"name=Long Night\npicture=art/card.rgba\nmission=c1 1\n",
+            "mod/art/card.rgba": self.mw3h(2, 2),
+        }
+        self.assertEqual(self.codes_for(payloads), ["campaign-picture-invalid"])
+        self.assertEqual(
+            self.codes_for(payloads, {"mod/art/card.rgba": "PNG"}), ["campaign-picture-invalid"]
+        )
+
+    def test_undeclared_picture_is_refused(self) -> None:
+        payloads = {
+            "mod/mod.txt": b"name=Camp\ncampaign=camp.txt\n",
+            "mod/camp.txt": b"name=Long Night\npicture=art/missing.rgba\nmission=c1 1\n",
+        }
+        self.assertEqual(self.codes_for(payloads), ["campaign-picture-invalid"])
+
+    def test_declared_missing_picture_stays_file_missing_only(self) -> None:
+        payloads = {
+            "mod/mod.txt": b"name=Camp\ncampaign=camp.txt\n",
+            "mod/camp.txt": b"name=Long Night\npicture=art/missing.rgba\nmission=c1 1\n",
+        }
+        extra = {
+            "mod/art/missing.rgba": {
+                "sha256": "0" * 64,
+                "bytes": 44,
+                "format": "MW3H-v1",
+            }
+        }
+        self.assertEqual(self.codes_for(payloads, extra_files=extra), ["file-missing"])
+
+    def test_bad_mw3h_and_1024_limit(self) -> None:
+        bad_images = {
+            "bad magic": self.mw3h(2, 2, magic=b"NOPE"),
+            "truncated": self.mw3h(2, 2, body_delta=-4),
+            "bad uvs": self.mw3h(2, 2, uvs=(0.8, 0.0, 0.2, 1.0)),
+            "width over 1024": self.mw3h(1025, 1),
+            "height over 1024": self.mw3h(1, 1025),
+        }
+        for label, image in bad_images.items():
+            with self.subTest(case=label):
+                payloads = {
+                    "mod/mod.txt": b"name=Camp\ncampaign=camp.txt\n",
+                    "mod/camp.txt": b"name=Long Night\npicture=art/card.rgba\nmission=c1 1\n",
+                    "mod/art/card.rgba": image,
+                }
+                codes = self.codes_for(payloads, {"mod/art/card.rgba": "MW3H-v1"})
+                self.assertEqual(codes, ["campaign-picture-invalid"])
+
+    def test_bad_picture_lines_and_duplicates(self) -> None:
+        bad_campaigns = {
+            "empty": b"name=X\npicture=\nmission=c1 1\n",
+            "duplicate": b"name=X\npicture=art/card.rgba\npicture=art/card.rgba\nmission=c1 1\n",
+            "escape": b"name=X\npicture=../card.rgba\nmission=c1 1\n",
+            "uppercase ext": b"name=X\npicture=art/card.RGBA\nmission=c1 1\n",
+            "non-rgba": b"name=X\npicture=art/card.png\nmission=c1 1\n",
+            "no stem": b"name=X\npicture=art/.rgba\nmission=c1 1\n",
+        }
+        for label, text in bad_campaigns.items():
+            with self.subTest(case=label):
+                payloads = {
+                    "mod/mod.txt": b"name=Camp\ncampaign=camp.txt\n",
+                    "mod/camp.txt": text,
+                    "mod/art/card.rgba": self.mw3h(2, 2),
+                }
+                codes = self.codes_for(payloads, {"mod/art/card.rgba": "MW3H-v1"})
+                self.assertEqual(codes, ["campaign-picture-invalid"])
+
+    def test_links_and_text_size_cap_are_refused(self) -> None:
+        payloads = {
+            "mod/mod.txt": b"name=Camp\ncampaign=camp.txt\n",
+            "mod/camp.txt": b"name=Long Night\npicture=art/card.rgba\nmission=c1 1\n",
+            "mod/art/card.rgba": self.mw3h(2, 2),
+        }
+        folder = self.build_pack(payloads, {"mod/art/card.rgba": "MW3H-v1"})
+        for linked in (
+            folder / "mod/mod.txt",
+            folder / "mod/camp.txt",
+            folder / "mod/art",
+            folder / "mod/art/card.rgba",
+        ):
+            with self.subTest(linked=linked.name):
+                with patch.object(Path, "is_symlink", lambda path, target=linked: path == target):
+                    codes = [problem.code for problem in check_pack.check_pack(folder)]
+                self.assertEqual(codes, ["campaign-picture-invalid"])
+
+        oversize = b"name=Long Night\npicture=art/card.rgba\nmission=c1 1\n" + (
+            b"#" * (check_pack.MAX_CAMPAIGN_TEXT_BYTES + 1)
+        )
+        codes = self.codes_for(
+            {
+                "mod/mod.txt": b"name=Camp\ncampaign=camp.txt\n",
+                "mod/camp.txt": oversize,
+                "mod/art/card.rgba": self.mw3h(2, 2),
+            },
+            {"mod/art/card.rgba": "MW3H-v1"},
+        )
+        self.assertEqual(codes, ["campaign-picture-invalid"])
 
 
 if __name__ == "__main__":

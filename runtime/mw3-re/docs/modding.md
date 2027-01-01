@@ -23,14 +23,20 @@ document with problems; they do not stop other sources being listed.
 
 The output follows contract 3, version 1.0 in `docs/packs/contracts.md` and
 `docs/packs/schemas/content-report-v1.schema.json` at the repository root.
-`sources` includes pack and player-mod identities, gameplay additions, visual
-bindings, the entries whose `mods.txt` names each source, and problems. It reads
+Report 1.9 adds the optional `capabilities` object: each name the runtime reads,
+mapped to the versions it supports — `campaign-card-keys` version 1 means
+campaign files may carry `description=`, `picture=` and `author=`; a missing
+object or name means not supported. `sources` includes pack and player-mod
+identities, gameplay additions, visual bindings, the entries whose `mods.txt`
+names each source, and problems. It reads
 gameplay through the runtime's mod, row and campaign readers, never through the
 manifest's display-only `provides`. The report reads only `pack.json`, `mod.txt`,
 campaign text files and entry tick files. For payloads it checks directory metadata: every
 declared file exists, is a regular file rather than a link, and has its stated
 size; every file on disk is declared. A size difference is `file-hash-mismatch`.
-It never opens payload contents, including model/definition archive tables.
+It never opens payload contents, including model/definition archive tables, with
+one exception: to find a campaign world's build script it may read the list of
+names in `interp.zbd` (at most 1 MiB), never the scripts themselves.
 The launcher verifies SHA-256 at install before moving a pack into place;
 rehashing multi-gigabyte HD packs whenever this screen opens would be too slow.
 Same-size payload corruption therefore remains an install/load-time concern.
@@ -44,11 +50,31 @@ the runtime's entry builder for both fields. Entries appear even without ticks;
 an entry with a campaign-file load error remains listed with `used: false` and
 its problem, using the id and displayed name supplied by that builder.
 
-In `adds.missions`, `name` remains `<world>/<number>` from a campaign's mission
-row. It identifies the mission itself, independently of the campaign entry id;
-the campaign entry prefix is not part of this name. Several entries can use the
-same mission, so matching mission items are deduplicated within a source. The
-report does not add a separate campaign-to-mission association field.
+In `adds.missions`, `name` is `<world>/<number>`. It identifies the mission
+itself, independently of the campaign entry id; the campaign entry prefix is not
+part of this name. Several entries can use the same mission, so matching mission
+items are deduplicated within a source. The report does not add a separate
+campaign-to-mission association field.
+
+A campaign counts only when a start would keep it: every mission needs a world
+the game has or a valid `world=` row adds, that world's build script and the
+mission's own file. If one mission lacks something, the whole campaign has
+`used: false`, and `mod-campaign-invalid` names the first such mission. When a
+source has no complete campaign, the report also lists the missions in its own
+`world=` worlds: `zbd/<world>/readerm<number>.zbd`, 1 to 99 with no leading zero,
+for a world whose `<world>.gs` is a loose file in the mod. A script only in
+`interp.zbd` is enough for a campaign, but not for this list.
+
+A start reads one `interp.zbd` only, so the report looks in the first one that
+campaign's start would mount: its own mod's, then those of the campaigns it was
+copied from (`base=`), the mods these need (`needs=`), the mods ticked for that
+campaign in their order, the 1.2 patch and the game. A mod ticked only for Instant
+Action or another campaign does not affect it.
+
+A mission name the launcher could not show safely, or longer than 80 characters,
+is left out and never shortened. One `mod-mission-name-omitted` warning gives the
+number left out; what the game loads does not change. The full rules are under
+"Missions" in contract 3.
 
 Each pack's directory walk inspects at most 65,536 entries, counting directories
 as well as files (including `pack.json`). A larger tree is reported as unreadable
@@ -887,12 +913,83 @@ and EDITOR, and Instant Action's MODS, all go through it).
   process becomes the new run with `execv` of its own file
   (`_NSGetExecutablePath`; `/proc/self/exe`, not `$APPIMAGE`). The PID stays,
   so a launcher waiting on the game and an AppImage's mount see one run. The
-  entry's run is `mw3.old.log` after it. Windows: not written yet (refused,
-  said).
+  entry's run is `mw3.old.log` after it. Windows uses the child-process
+  restart path documented below (`win_cmdline.cpp`, `log_start.cpp`).
 
 Tests: `sdl_restart_args_are_the_starts_own`,
+`sdl_restart_chooser_flag_combinations`,
 `sdl_program_restarts_into_and_out_of_an_entry` (one process: into Instant
 Action's entry, CANCEL, MODS), `campaign_entry_keeps_its_own_saved_loadouts`.
+
+### Campaign chooser (#1017, steps 2a–2d)
+
+When at least one non-original campaign row exists, `CAMPAIGN` on the main
+menu (or the `C` hotkey) opens the in-game campaign chooser
+(`src/mech3/campaign_chooser.{h,cpp}`, `CHOOSERDIALOG` in `patch12_edits.cpp`,
+layout and GPU presentation in `docs/menus.md` section 15); with no
+non-original row, `CAMPAIGN` opens the stock pilot screen directly as before.
+
+- **Card data and pictures** (`upgrades/mods/campaign_cards.h`):
+  `campaign_cards(write_dir)` shares MODS's campaign row builder
+  (`mods_entry_rows_from`) from one catalog read, keeping row order in step.
+  The original campaign row never carries a problem (the chooser launches it
+  plain) and uses the main menu background (HD when loaded, cover-cropped via
+  `Screen2D::hd_menu_background_crop`, else the native main menu background).
+  Copies resolve `description`, `picture` and `mission_count` along `base=`
+  chains (up to 32 steps, loops and broken bases marked as problems); for
+  packs, `pack.json` `author` and `version` take precedence over `mod.txt`
+  (with a campaign file's `author=` still winning over both), while MODS rows
+  keep reading `mod.txt`. `campaign_card_picture(card)` refuses links along
+  the mod root and relative path, requires a regular file, decodes MW3H-v1
+  through `platform::load_hud_image` up to 1024 x 1024 (4 MiB), logs each
+  failing path once per process, falls back to null (drawn title panel), and
+  caches up to 16 MiB LRU (`campaign_card_picture_cache_clear()` releases it
+  when the chooser closes).
+- **Screen, PLAY, BACK and returning** (`mech3/campaign_chooser.cpp`,
+  `mech3/mainmenu.cpp`, `mech3/app_states.cpp`): `MainMenuButton::on_left_up`
+  checks for a non-original row and opens the chooser before
+  `launcher_run().select` runs. `PLAY` refuses a broken non-original row and
+  shows its reason in the note. `PLAY` on the original calls
+  `launcher_run().select(kCampaign, true)` first (switching mods or restarting
+  with `--launcher-stock --open-campaign --from-chooser` when mounts differ);
+  otherwise it marks `chooser_run().session = true`, pops the chooser and
+  pushes the Campaign state without a main-menu update between. `PLAY` on a
+  custom row restarts with `--entry ID --entry-play --from-chooser`. `BACK`
+  and Escape end the chooser session (`session = false`). In stock runs,
+  `MainState::update` opens or returns to the chooser before
+  `ShellState::update` (never from `enter` or `resume`, so accepting a pilot
+  still reaches the briefing untouched) whenever `chooser_run().open` or
+  `.session` is set, falling back to the main menu if no custom rows remain.
+  Full-resolution pictures on live GPU menus are registered under the opaque
+  RGB565 card picture's `platform::hud_identity` in `GpuHud`'s transient
+  menu-only artwork map; without live GPU replay, the RGB565 cover-crop shows
+  directly.
+- **Start options and sessions** (`mw3_main.cpp`, `sdl_restart`, `entry_run.h`):
+  `--open-chooser ID [--chooser-failed CODE]` opens the chooser on a plain
+  start (falling back to the original row if `ID` is gone, or leaving the
+  chooser closed when no non-original campaign row exists); `--from-chooser`
+  marks a campaign start launched from the chooser (with `--entry-play` or
+  `--open-campaign`). Failed `--entry-play --from-chooser` starts and late
+  failures in `MainState::update` record a fixed code (`storage`,
+  `mods-missing`, `mount-refused`, `campaign-unavailable`) and return to
+  `--open-chooser` (with `--launcher-stock` preserved for `--launcher-ticks`
+  runs), showing the reason in the note until another row is chosen or the
+  chooser closes. Normal BACK from a chooser-launched entry clears the code
+  and restarts onto `--open-chooser`.
+
+Tests: `campaign_cards_plain_whole_mod_and_pack_precedence`,
+`campaign_cards_copies_chains_loops_and_broken_bases`,
+`campaign_cards_gone_unreadable_and_original_missing_tick`,
+`campaign_card_picture_validation_cache_and_mod_check`,
+`chooser_failure_codes_validation_and_open_selection`,
+`chooser_main_state_late_failures_and_normal_leave`,
+`campaign_chooser_formatting_wrapping_and_raster_helpers`,
+`campaign_chooser_main_menu_button_and_main_state_update`,
+`campaign_chooser_screen_play_back_escape_and_picture_identity`
+(`test_campaign_cards.cpp`), `transient_menu_artwork_checks`
+(`mw3menu_sprite_checks`, `test_menu_sprites.cpp`),
+`sdl_restart_chooser_flag_combinations` and
+`sdl_program_campaign_chooser_flows` (`test_sdl_frontend.cpp`).
 
 ### Direct starts and launcher starts
 
@@ -1471,11 +1568,23 @@ op=Operation 2 bases=3
 mission=c4 4 - c4m4
 mission=c4b 4 bases=3
 movie_end=c4win
+description=Rain on every world.
+picture=art/card.rgba
+author=Someone
 ```
 
 - `name=` (required) the campaign's name; `stock=default` the original's
   new-campaign stock (the only one for now); `movie_start=`, `movie_end=`
   fmv.zrd's names, each optional.
+- `description=`, `picture=`, `author=` the campaign's card in the chooser:
+  a line of text (300 bytes at most), a `.rgba` file in the mod (a safe
+  relative path, lowercase extension) and a name (80 bytes at most). Each
+  optional, each at most once, and no control character in any of them.
+  Pack checks (`tools/packs/check_pack.py` and `PackCheck.Campaign.cs`)
+  validate each campaign's `picture=` in a gameplay pack as a manifest-listed
+  `MW3H-v1` file up to 1024 x 1024 (`campaign-picture-invalid`);
+  `--check-mod` emits a warning (not an error) for a bad picture in a loose
+  mod because the chooser falls back to a drawn panel.
 - `op=<heading> [bases=N]` a heading over the missions after it; with
   `bases=` the field bases (0 to 3) are set to N at its first mission.
 - `mission=<world> <n> [briefing] [movie] [bases=N]` one mission in play

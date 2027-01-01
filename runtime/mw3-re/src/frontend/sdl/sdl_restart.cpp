@@ -34,9 +34,11 @@ bool g_asked = false;
 
 // 0 not ours, 1 a flag of ours alone, 2 one with its value.
 int ours(const std::string& s) {
-  if (s == "--launcher-stock" || s == "--open-campaign" || s == "--open-training") return 1;
+  if (s == "--launcher-stock" || s == "--open-campaign" || s == "--open-training" || s == "--from-chooser") return 1;
   if (s == "--entry-test" || s == "--entry-edit" || s == "--entry-mission") return 3;
-  if (s == "--entry" || s == "--mod" || s == "--entry-pilot" || s == "--mods-entry") return 2;
+  if (s == "--entry" || s == "--mod" || s == "--entry-pilot" || s == "--mods-entry" ||
+      s == "--open-chooser" || s == "--chooser-failed")
+    return 2;
   if (s == "--click-at" || s == "--tap" || s == "--mouse-at") return 2;  // a check's script is for the run it was given to
   if (s == "--entry-play" || s == "--entry-ia" || s == "--open-mods" || s == "--open-ia" || s == "--entry-mp" || s == "--open-mp" || s == "--restarted" || s == "--no-mods" || s == "--edit" || s == "--choose-files") return 1;
   return 0;
@@ -73,6 +75,9 @@ std::vector<std::string> restart_args(const std::vector<std::string>& args, cons
   } else if (to.open_mods) {
     out.push_back("--open-mods");
     if (!to.mods_entry.empty()) out.push_back("--mods-entry"), out.push_back(to.mods_entry);
+  } else if (to.open_chooser) {
+    out.push_back("--open-chooser"), out.push_back(to.chooser_entry.empty() ? "mw3" : to.chooser_entry);
+    if (!to.chooser_failed.empty()) out.push_back("--chooser-failed"), out.push_back(to.chooser_failed);
   } else if (to.open_ia) {
     out.push_back("--open-ia");
   } else if (to.open_mp) {
@@ -83,6 +88,9 @@ std::vector<std::string> restart_args(const std::vector<std::string>& args, cons
     out.push_back("--open-training");
   }
   if (to.launcher_stock) out.push_back("--launcher-stock");
+  if (to.from_chooser &&
+      ((!to.entry.empty() && to.screen == RestartTo::kPlay) || (to.entry.empty() && to.open_campaign)))
+    out.push_back("--from-chooser");
   if (!to.pilot.empty() && (to.open_ia || to.open_mp || to.screen == RestartTo::kInstantAction || to.screen == RestartTo::kMultiplayer)) out.push_back("--entry-pilot"), out.push_back(to.pilot);
   if (to.choose_files) out.push_back("--choose-files");
   out.push_back("--restarted");

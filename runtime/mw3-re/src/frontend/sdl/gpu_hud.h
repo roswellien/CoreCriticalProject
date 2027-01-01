@@ -167,6 +167,13 @@ class GpuHud final : public zrndr::DrawObserver {
   // are rebuilt rather than kept after artwork availability changed.
   void register_menu_artwork(uint64_t identity,
                              std::shared_ptr<const platform::HudImage> image);
+  // Ours (#1017): transient menu-only artwork (campaign chooser card pictures),
+  // separate from pack artwork_ and looked up only for menu sprites even when
+  // no artwork pack is loaded. Clearing releases GPU textures only once no
+  // recorded menu command still uses them.
+  void set_transient_menu_artwork(uint64_t identity,
+                                  std::shared_ptr<const platform::HudImage> image);
+  void clear_transient_menu_artwork();
 
   // hud-redundant evidence for task 6: a named record that won a draw over a
   // matching legacy record in the same pack, with the actual key, source and
@@ -194,6 +201,7 @@ class GpuHud final : public zrndr::DrawObserver {
                         int64_t destination_y, int64_t left, int64_t top, int64_t right,
                         int64_t bottom);
   void log_menu_artwork_miss(uint64_t identity, int width, int height);
+  void retire_transient_menu_artwork(const platform::HudImage* image);
   MenuPresentation menu_presentation_;
   std::set<uint64_t> logged_menu_artwork_misses_;
   bool menu_artwork_miss_limit_logged_{};
@@ -381,6 +389,7 @@ class GpuHud final : public zrndr::DrawObserver {
   FrameRenderer& renderer_;
   HudOptions options_;
   platform::HudArtwork artwork_;
+  platform::HudArtwork transient_menu_artwork_;
   std::map<uint64_t, std::string> artwork_roots_;
   std::map<const platform::HudImage*, Resource> resources_;
   std::map<uint64_t, std::vector<std::shared_ptr<const platform::HudImage>>> resolved_cache_;

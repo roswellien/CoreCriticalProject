@@ -26,6 +26,7 @@
 
 #include "frontend/sdl/gpu_hud.h"
 #include "frontend/sdl/menu_sprites.h"
+#include "frontend/sdl/sdl_platform.h"
 #include "frontend/sdl/sdl_render3d.h"
 #include "frontend/sdl/sdl_twod_host.h"
 #include "gamez/zimage/zimg_library.h"
@@ -113,6 +114,7 @@ class Recorder : public sdlfe::FrameRenderer {
   };
   std::vector<Draw> draws;
   std::vector<Upload> uploads;
+  std::vector<int32_t> released_textures;
   bool allocation_fails = false;
   int x = 0, y = 0, w = 1, h = 1;
   bool ok() const override { return true; }
@@ -139,7 +141,7 @@ class Recorder : public sdlfe::FrameRenderer {
     uploads.push_back(std::move(upload));
     return int(uploads.size() - 1);
   }
-  void release_texture(int32_t) override {}
+  void release_texture(int32_t handle) override { released_textures.push_back(handle); }
   void update_texture(int32_t, int, int, const uint8_t*) override {
     throw std::runtime_error("Menu sprites must not update textures in place");
   }
@@ -828,6 +830,126 @@ void gradient_text_checks(const char* fonts) {
   host.texture_free(image);
   zutl::mounts() = saved;
 }
+
+// #1017: transient menu artwork (campaign chooser card pictures) hits menu
+// sprites even with no artwork pack loaded, does not affect mission HUD draws,
+// bumps artwork_generation_, defers releasing GPU textures still used by a
+// sealed menu command list until the next frame, and cover-crops HD backgrounds.
+void transient_menu_artwork_checks() {
+  constexpr int width = 32, height = 24, pitch = width * 2;
+  std::vector<uint16_t> shadow(size_t(width) * height, 0);
+  zrndr::target2d() = {reinterpret_cast<uint8_t*>(shadow.data()), width, height, pitch, 6};
+  std::vector<uint16_t> pixels = {0xf800, 0x07e0, 0x001f, 0xffe0, 0x07ff, 0x7bef};
+  zimg::Texture sprite{};
+  sprite.width = 3;
+  sprite.height = 2;
+  sprite.width_again = 3;
+  sprite.flags = zimg::kTwoBytes;  // opaque: no alpha plane, no kAlpha key
+  sprite.pixels = pixels.data();
+  const uint64_t identity = platform::hud_identity(3, 2, pixels);
+
+  auto high = std::make_shared<platform::HudImage>();
+  high->width = 12;
+  high->height = 8;
+  high->pixels.assign(96, 0xff2266aau);
+
+  MenuTestHost host;
+  ScopedHost scoped_host(&host);
+  {
+    Recorder recorder;
+    auto options = menu_options();
+    options.text = false;
+    sdlfe::GpuHud hud(recorder, options);
+
+    // Works even when no artwork pack is loaded.
+    hud.set_transient_menu_artwork(identity, high);
+    require(hud.begin_menu(shadow.data(), width, height, pitch, height * 2),
+            "Menu recording did not start");
+    hud.set_menu_presentation(2);
+    zrndr::blit16(&sprite, 4, 5, 0, nullptr);
+    require(hud.seal_menu() && hud.frame_stats().artwork_hits == 1 &&
+                recorder.uploads.size() == 1 && recorder.uploads[0].width == 12,
+            "Transient menu artwork did not hit without a loaded pack");
+
+    // Clearing while a sealed command list still references the texture must
+    // defer releasing it until after submit_menu on the next begin_frame.
+    hud.clear_transient_menu_artwork();
+    require(recorder.released_textures.empty(),
+            "Clearing transient menu artwork freed a texture still referenced by sealed commands");
+    require(hud.submit_menu(), "Sealed menu did not submit after clearing transient artwork");
+
+    // Next frame releases the retired texture and falls back to native pixels.
+    require(hud.begin_menu(shadow.data(), width, height, pitch, height * 2),
+            "Next menu frame did not start");
+    require(recorder.released_textures.size() == 1 && recorder.released_textures[0] == 0,
+            "Retired transient texture was not released on the next frame");
+    hud.set_menu_presentation(2);
+    zrndr::blit16(&sprite, 4, 5, 0, nullptr);
+    require(hud.seal_menu() && hud.frame_stats().artwork_hits == 0 &&
+                recorder.uploads.size() == 2 && recorder.uploads[1].width == 3,
+            "Cleared transient menu artwork did not fall back to native pixels");
+    require(hud.submit_menu(), "Native fallback menu did not submit");
+
+    // Clearing a texture last used on an older frame (not in commands_) frees it immediately.
+    hud.set_transient_menu_artwork(identity, high);
+    require(hud.begin_menu(shadow.data(), width, height, pitch, height * 2),
+            "Menu frame did not start");
+    hud.set_menu_presentation(2);
+    zrndr::blit16(&sprite, 4, 5, 0, nullptr);
+    require(hud.seal_menu() && hud.submit_menu(), "Transient menu frame did not submit");
+    const int32_t handle = static_cast<int32_t>(recorder.uploads.size() - 1);
+    require(hud.begin_menu(shadow.data(), width, height, pitch, height * 2),
+            "Idle menu frame did not start");
+    hud.cancel();
+    recorder.released_textures.clear();
+    hud.clear_transient_menu_artwork();
+    require(recorder.released_textures.size() == 1 && recorder.released_textures[0] == handle,
+            "Unused transient menu texture was not released immediately on clear");
+
+    // Mission HUD draws never use transient_menu_artwork_.
+    hud.set_transient_menu_artwork(identity, high);
+    const size_t uploads_before_mission = recorder.uploads.size();
+    hud.begin(shadow.data(), width, height, pitch, height * 2);
+    zrndr::blit16(&sprite, 4, 5, 0, nullptr);
+    require(hud.finish() && hud.frame_stats().artwork_hits == 0 &&
+                hud.frame_stats().images == 1 &&
+                recorder.uploads.size() == uploads_before_mission + 1 &&
+                recorder.uploads.back().width == 3,
+            "Mission HUD draw unexpectedly used transient menu artwork");
+  }
+
+  // cover_crop_menu_background crops wide/tall RGB888 images and caps sides at 1024.
+  {
+    platform::MenuBackgroundImage bg;
+    bg.width = 16;
+    bg.height = 16;
+    bg.source_width = 16;
+    bg.source_height = 16;
+    bg.rgb.assign(16 * 16 * 3, 0);
+    for (unsigned y = 4; y < 12; ++y)
+      for (unsigned x = 0; x < 16; ++x) {
+        bg.rgb[(size_t(y) * 16 + x) * 3 + 0] = 0x10;
+        bg.rgb[(size_t(y) * 16 + x) * 3 + 1] = 0x80;
+        bg.rgb[(size_t(y) * 16 + x) * 3 + 2] = 0x20;
+      }
+    const auto cropped = sdlfe::cover_crop_menu_background(bg, 312, 156);
+    require(cropped && cropped->width == 16 && cropped->height == 8 &&
+                cropped->pixels.front() == 0xff208010u && cropped->pixels.back() == 0xff208010u,
+            "HD menu background cover crop produced unexpected size or pixels");
+
+    platform::MenuBackgroundImage large;
+    large.width = 2048;
+    large.height = 1024;
+    large.source_width = 1280;
+    large.source_height = 640;
+    large.rgb.assign(size_t(large.width) * large.height * 3, 0x40);
+    const auto capped = sdlfe::cover_crop_menu_background(large, 312, 156);
+    require(capped && capped->width == 1024 && capped->height == 512,
+            "HD menu background cover crop did not cap output at 1024 px");
+    require(!sdlfe::cover_crop_menu_background(bg, 0, 156),
+            "Invalid cover-crop dimensions were not rejected");
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -839,6 +961,7 @@ int main(int argc, char** argv) {
     placement_checks();
     alpha_and_palette_checks();
     source_selection_checks(directory);
+    transient_menu_artwork_checks();
     if (argc == 3 && std::string(argv[1]) == "--fonts")
       gradient_text_checks(argv[2]);
     else

@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 
 // What the rebuilt code needs from the machine it runs on. These replace the Win32,
@@ -7,6 +8,8 @@
 // tests) supplies an implementation. Keep this small: add a call only when ported
 // code needs it, and name the original API it stands in for.
 namespace platform {
+
+struct HudImage;
 
 // Stands in for GetTickCount(): milliseconds, but counted from when the game
 // started, not from when the machine booted (see gamez/zutil/ztimer.cpp).
@@ -128,6 +131,17 @@ class Screen2D {
   // Ours (#552): only a ready HD presenter may ask FastMenu to retain separate live layers.
   // Native hosts keep the original bake; frame source/coverage validation still happens at present.
   virtual bool hd_menu_background_ready() const { return false; }
+  // Ours (#1017): transient menu-only artwork (campaign chooser card pictures)
+  // and cover-cropped HD menu background for the original campaign card.
+  virtual void set_transient_menu_artwork(uint64_t identity,
+                                          std::shared_ptr<const HudImage> image) {
+    (void)identity, (void)image;
+  }
+  virtual void clear_transient_menu_artwork() {}
+  virtual std::shared_ptr<const HudImage> hd_menu_background_crop(int width, int height) const {
+    (void)width, (void)height;
+    return {};
+  }
   virtual void present_16(const uint16_t* pixels, int width, int height, int pitch, bool rgb565) = 0;
   // FIX (A): the back buffer locked over a Direct3D frame (0x00576d00 /
   // 0x00576d60): what the 2D code drew into the 16-bit layer goes over the

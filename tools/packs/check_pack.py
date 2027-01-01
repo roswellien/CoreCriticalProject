@@ -34,6 +34,8 @@ HUD_SCHEMA_PATH = REPO_ROOT / "docs/packs/schemas/hud-artwork-v1.schema.json"
 HUD_PROFILE = "modular-hud-v1"
 MAX_HUD_REGISTRY_BYTES = 1_048_576
 MAX_HUD_DECODED_BYTES = 536_870_912
+MAX_CAMPAIGN_TEXT_BYTES = 1_048_576
+MAX_CAMPAIGN_PICTURE_DIMENSION = 1024
 COCKPIT_MARKS_SCHEMA_PATH = REPO_ROOT / "docs/packs/schemas/cockpit-marks-v1.schema.json"
 # A marks file names at most 64 glass materials, 16 screens and 64 damage materials,
 # so a few KiB is plenty; the bound only stops the check from reading a huge file into
@@ -417,17 +419,19 @@ def _refuse_links(pack_folder: Path, relative_path: str, what: str) -> None:
         raise ValueError(f"keep the {what} inside the pack")
 
 
-def _hud_image_bytes(pack_folder: Path, image: str) -> int | None:
+def _hud_image_bytes(
+    pack_folder: Path, image: str, *, max_side: int = 8192, what: str = "image"
+) -> int | None:
     """Validate only the header and file size; pixels are already hashed in chunks."""
     path = pack_folder / image
-    _refuse_links(pack_folder, image, "image")
+    _refuse_links(pack_folder, image, what)
     try:
         metadata = path.stat()
     except FileNotFoundError:
         # Contract 1 already reports file-missing for a declared missing image.
         return None
     if not stat.S_ISREG(metadata.st_mode):
-        raise ValueError("replace the image with a regular file")
+        raise ValueError(f"replace the {what} with a regular file")
     with path.open("rb") as stream:
         header = stream.read(28)
     if len(header) != 28:
@@ -435,8 +439,8 @@ def _hud_image_bytes(pack_folder: Path, image: str) -> int | None:
     magic, width, height, u0, v0, u1, v1 = struct.unpack("<4sII4f", header)
     if magic != b"MW3H":
         raise ValueError("supply an MW3H-v1 image beginning with MW3H")
-    if not (1 <= width <= 8192 and 1 <= height <= 8192):
-        raise ValueError("use image width and height from 1 to 8192")
+    if not (1 <= width <= max_side and 1 <= height <= max_side):
+        raise ValueError(f"use image width and height from 1 to {max_side}")
     if not (
         all(math.isfinite(value) for value in (u0, v0, u1, v1))
         and 0 <= u0 < u1 <= 1
@@ -746,6 +750,167 @@ def _stock_share_problems(pack_folder: Path, manifest: dict[str, Any], file_tabl
     return []
 
 
+def _read_bounded_utf8_text(
+    pack_folder: Path, relative: str, limit: int, what: str
+) -> str | None:
+    """Read a regular non-link UTF-8 text file up to `limit` bytes, stripping one UTF-8 BOM."""
+    _refuse_links(pack_folder, relative, what)
+    path = pack_folder / relative
+    try:
+        metadata = path.stat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError(f"replace the {what} with a regular file")
+    if metadata.st_size > limit:
+        raise ValueError(f"reduce the {what} to at most {limit} bytes")
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"reduce the {what} to at most {limit} bytes")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    return raw.decode("utf-8")
+
+
+def _campaign_picture_path_valid(value: str) -> bool:
+    if not value or any(ord(character) < 32 or ord(character) == 127 for character in value):
+        return False
+    if not path_is_safe(value):
+        return False
+    extension = ".rgba"
+    if len(value) <= len(extension) or not value.endswith(extension):
+        return False
+    return value[-len(extension) - 1] != "/"
+
+
+def _campaign_manifest_key(
+    root_prefix: str, campaign_rel: str, file_table: dict[str, Any]
+) -> str | None:
+    """The manifest's name for a campaign= file, or None when the manifest doesn't list it.
+
+    The game also opens "./camp.txt", "sub\\camp.txt" and, on Windows, "CAMP.TXT", so those
+    spellings must not hide a campaign from the picture check.
+    """
+    parts = [part for part in campaign_rel.replace("\\", "/").split("/") if part not in ("", ".")]
+    wanted = (root_prefix + "/".join(parts)).lower()
+    for key in file_table:
+        if key.lower() == wanted and path_is_safe(key):
+            return key
+    return None
+
+
+def _campaign_picture_problems(
+    pack_folder: Path, manifest: dict[str, Any], file_table: dict[str, Any]
+) -> list[Problem]:
+    """Validate each campaign's picture= entry in a gameplay pack."""
+    gameplay = manifest.get("gameplay")
+    if not gameplay or not path_is_safe(gameplay["root"]):
+        return []
+    root = gameplay["root"]
+    mod_txt_key = f"{root}/mod.txt"
+    if mod_txt_key not in file_table:
+        return []
+    try:
+        mod_text = _read_bounded_utf8_text(
+            pack_folder, mod_txt_key, MAX_CAMPAIGN_TEXT_BYTES, "mod.txt"
+        )
+    except (OSError, ValueError) as error:
+        return [Problem("campaign-picture-invalid", f"{mod_txt_key}: {error}")]
+    if mod_text is None:
+        return []
+
+    campaigns: list[str] = []
+    seen_campaigns: set[str] = set()
+    for raw_line in mod_text.split("\n"):
+        line = raw_line.strip(" \t\r\n\v\f")
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key.strip(" \t\r\n\v\f").lower() == "campaign":
+            campaign_rel = value.strip(" \t\r\n\v\f")
+            if campaign_rel and campaign_rel not in seen_campaigns:
+                seen_campaigns.add(campaign_rel)
+                campaigns.append(campaign_rel)
+
+    problems: list[Problem] = []
+    checked_campaigns: set[str] = set()
+    for campaign_rel in campaigns:
+        campaign_key = _campaign_manifest_key(f"{root}/", campaign_rel, file_table)
+        if campaign_key is None or campaign_key in checked_campaigns:
+            continue
+        checked_campaigns.add(campaign_key)
+        try:
+            campaign_text = _read_bounded_utf8_text(
+                pack_folder, campaign_key, MAX_CAMPAIGN_TEXT_BYTES, "campaign file"
+            )
+        except (OSError, ValueError) as error:
+            problems.append(Problem("campaign-picture-invalid", f"{campaign_key}: {error}"))
+            continue
+        if campaign_text is None:
+            continue
+
+        seen_picture = False
+        for line_number, raw_line in enumerate(campaign_text.split("\n"), start=1):
+            line = raw_line.strip(" \t\r\n\v\f")
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key_text, value_text = line.split("=", 1)
+            if key_text.strip(" \t\r\n\v\f").lower() != "picture":
+                continue
+            where = f"{campaign_key}, line {line_number}"
+            if seen_picture:
+                problems.append(Problem("campaign-picture-invalid", f"{where}: a second picture= line"))
+                continue
+            seen_picture = True
+            picture_rel = value_text.strip(" \t\r\n\v\f")
+            if not picture_rel:
+                problems.append(Problem("campaign-picture-invalid", f"{where}: picture= has no value"))
+                continue
+            if not _campaign_picture_path_valid(picture_rel):
+                problems.append(
+                    Problem(
+                        "campaign-picture-invalid",
+                        f"{where}: use a safe relative path ending in lowercase .rgba",
+                    )
+                )
+                continue
+            picture_key = f"{root}/{picture_rel}"
+            if not path_is_safe(picture_key):
+                problems.append(
+                    Problem(
+                        "campaign-picture-invalid",
+                        f"{where}: {picture_key} exceeds pack path rules",
+                    )
+                )
+                continue
+            if picture_key not in file_table:
+                problems.append(
+                    Problem(
+                        "campaign-picture-invalid",
+                        f"{where}: list {picture_key} in the manifest files table",
+                    )
+                )
+                continue
+            try:
+                decoded_bytes = _hud_image_bytes(
+                    pack_folder,
+                    picture_key,
+                    max_side=MAX_CAMPAIGN_PICTURE_DIMENSION,
+                    what="campaign picture",
+                )
+                if decoded_bytes is None:
+                    # A declared but absent file stays file-missing only.
+                    continue
+                if file_table[picture_key].get("format") != "MW3H-v1":
+                    raise ValueError("declare format MW3H-v1 in the picture's files entry")
+            except (OSError, ValueError) as error:
+                problems.append(
+                    Problem("campaign-picture-invalid", f"{where}, {picture_key}: {error}")
+                )
+    return problems
+
+
 def check_pack(pack_folder: Path, *, native_runtime: Path | None = None,
                stock_root: Path | None = None) -> list[Problem]:
     """Every contract 1 and contract 4 problem in a pack; an empty list means valid."""
@@ -778,6 +943,7 @@ def check_pack(pack_folder: Path, *, native_runtime: Path | None = None,
     problems += _gameplay_problems(manifest, file_table)
     problems += _visual_problems(pack_folder, manifest, file_table)
     problems += _named_overlay_problems(pack_folder, manifest, file_table)
+    problems += _campaign_picture_problems(pack_folder, manifest, file_table)
     problems += _stock_share_problems(pack_folder, manifest, file_table, native_runtime, stock_root)
     return problems
 

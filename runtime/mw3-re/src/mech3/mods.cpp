@@ -47,6 +47,7 @@
 #include "mech3/mech_reader.h"
 #include "mech3/mission.h"
 #include "mech3/mod_campaign.h"
+#include "upgrades/mods/campaign_cards.h"
 #include "upgrades/reference/reference.h"
 
 namespace mech3 {
@@ -318,6 +319,12 @@ void find_pack_mods(std::vector<ModInfo>& mods, std::vector<std::string>* log) {
     mod.folder = id->text;
     mod.path = payload.generic_string();
     mod.from_pack = true;
+    if (const auto* pack_author = document.get("author");
+        pack_author && pack_author->kind == zutl_json::Value::String)
+      mod.pack_author = pack_author->text;
+    if (const auto* pack_version = document.get("version");
+        pack_version && pack_version->kind == zutl_json::Value::String)
+      mod.pack_version = pack_version->text;
     std::string mod_text;
     if (mod_status_error) mod.error = "cannot inspect mod.txt: " + mod_status_error.message();
     else if (mod_read_pack_text((payload / "mod.txt").string(), &mod_text, &mod.error)) mod_parse(mod_text, &mod);
@@ -650,6 +657,9 @@ bool mod_file_is_gameplay(const std::string& rel) {
   auto starts = [&](const char* b) { return name.rfind(b, 0) == 0; };
   if (name == "mod.txt" || name == "strings.txt" || !zutl::mod_may_serve(rel)) return false;
   if (p.rfind("music/", 0) == 0 || p.rfind("video/", 0) == 0) return false;
+  // A campaign card's picture (.rgba) is looks only: it must not change which
+  // saves or multiplayer games match.
+  if (ends(".rgba")) return false;
   if (ends(".png") || ends(".wav") || ends(".ogg") || ends(".txt") || ends(".avi") || ends(".zimg")) return false;
   if (ends(".zbd") && (starts("rimage") || starts("rmechtex") || starts("rtexture") || starts("texture") || starts("mechtex") ||
                        starts("sounds")))
@@ -769,6 +779,8 @@ std::vector<std::string> mod_files(const std::string& path) {
     if (f->is_regular_file(ec)) {
       const std::string rel = lower(fs::relative(f->path(), path, ec).generic_string());
       if (mod_own_file(rel)) continue;
+      // A card picture (.rgba) is not gameplay, so it never makes two mods conflict.
+      if (rel.size() >= 5 && rel.compare(rel.size() - 5, 5, ".rgba") == 0) continue;
       // Stock shares belong to the declaring mech row. Duplicate rows are
       // already reported by rows_taken; independent registries compose.
       if (rel == kStockShareFile) continue;
@@ -1255,6 +1267,14 @@ std::vector<std::string> mod_check(const std::string& dir, const std::string& in
     ids.push_back(lower(c.id));
     out.push_back("campaign " + file + " \"" + c.name + "\": " + std::to_string(c.missions.size()) + " missions");
     fx.campaigns.push_back(c.name), ++usable_rows;
+    if (!c.picture.empty()) {
+      std::string picture_why;
+      if (!campaign_card_picture_check(dir, c.picture, &picture_why))
+        warn("campaign " + file + ": picture " + c.picture,
+             {picture_why.empty() ? "cannot be read as an MW3H-v1 picture up to 1024 x 1024" : picture_why,
+              "the campaign chooser shows a drawn panel instead; the campaign still plays", kNoModTxt, ""},
+             false);
+    }
     // Each world the mod's own or the game's; another mod's is known only when mounted.
     for (const CampaignMission& cm : c.missions) {
       const bool own = std::find(m.worlds.begin(), m.worlds.end(), cm.world) != m.worlds.end() &&

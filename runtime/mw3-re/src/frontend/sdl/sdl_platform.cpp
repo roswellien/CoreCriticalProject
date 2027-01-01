@@ -1051,6 +1051,97 @@ bool SdlScreen2D::hd_menu_background_ready() const {
   return menu_gpu_available_ && menu_hd_texture_ >= 0;
 }
 
+std::shared_ptr<const platform::HudImage> cover_crop_menu_background(
+    const platform::MenuBackgroundImage& background, int width, int height) {
+  if (width <= 0 || height <= 0 || background.width == 0 || background.height == 0) return {};
+  const size_t expected_rgb = size_t(background.width) * background.height * 3;
+  if (background.rgb.size() != expected_rgb) return {};
+  FloatScope float_scope;
+  const int src_w = static_cast<int>(background.width);
+  const int src_h = static_cast<int>(background.height);
+  int crop_w = src_w, crop_h = src_h;
+  if (int64_t(src_w) * height > int64_t(src_h) * width) {
+    crop_w = std::max(1, static_cast<int>(int64_t(src_h) * width / height));
+  } else if (int64_t(src_w) * height < int64_t(src_h) * width) {
+    crop_h = std::max(1, static_cast<int>(int64_t(src_w) * height / width));
+  }
+  const int crop_x = (src_w - crop_w) / 2;
+  const int crop_y = (src_h - crop_h) / 2;
+  constexpr int kMaxSide = 1024;
+  int out_w = crop_w, out_h = crop_h;
+  if (out_w > kMaxSide || out_h > kMaxSide) {
+    if (out_w >= out_h) {
+      out_w = kMaxSide;
+      out_h = std::clamp(static_cast<int>(std::lround(double(crop_h) * kMaxSide / double(crop_w))),
+                         1, kMaxSide);
+    } else {
+      out_h = kMaxSide;
+      out_w = std::clamp(static_cast<int>(std::lround(double(crop_w) * kMaxSide / double(crop_h))),
+                         1, kMaxSide);
+    }
+  }
+  auto out = std::make_shared<platform::HudImage>();
+  out->width = static_cast<uint32_t>(out_w);
+  out->height = static_cast<uint32_t>(out_h);
+  out->pixels.resize(size_t(out_w) * out_h);
+  const double scale_x = double(crop_w) / double(out_w);
+  const double scale_y = double(crop_h) / double(out_h);
+  for (int oy = 0; oy < out_h; ++oy) {
+    const double fy0 = double(crop_y) + double(oy) * scale_y;
+    const double fy1 = double(crop_y) + double(oy + 1) * scale_y;
+    const int sy0 = std::clamp(static_cast<int>(std::floor(fy0)), 0, src_h - 1);
+    const int sy1 = std::clamp(static_cast<int>(std::ceil(fy1)) - 1, sy0, src_h - 1);
+    for (int ox = 0; ox < out_w; ++ox) {
+      const double fx0 = double(crop_x) + double(ox) * scale_x;
+      const double fx1 = double(crop_x) + double(ox + 1) * scale_x;
+      const int sx0 = std::clamp(static_cast<int>(std::floor(fx0)), 0, src_w - 1);
+      const int sx1 = std::clamp(static_cast<int>(std::ceil(fx1)) - 1, sx0, src_w - 1);
+      double r = 0.0, g = 0.0, b = 0.0, weight = 0.0;
+      for (int sy = sy0; sy <= sy1; ++sy) {
+        const double wy = std::min(fy1, double(sy + 1)) - std::max(fy0, double(sy));
+        if (wy <= 0.0) continue;
+        const size_t row_off = size_t(sy) * src_w;
+        for (int sx = sx0; sx <= sx1; ++sx) {
+          const double wx = std::min(fx1, double(sx + 1)) - std::max(fx0, double(sx));
+          if (wx <= 0.0) continue;
+          const double w = wx * wy;
+          const size_t at = (row_off + sx) * 3;
+          r += w * background.rgb[at];
+          g += w * background.rgb[at + 1];
+          b += w * background.rgb[at + 2];
+          weight += w;
+        }
+      }
+      const uint32_t cr = weight > 0.0 ? static_cast<uint32_t>(std::clamp(std::lround(r / weight), 0L, 255L)) : 0u;
+      const uint32_t cg = weight > 0.0 ? static_cast<uint32_t>(std::clamp(std::lround(g / weight), 0L, 255L)) : 0u;
+      const uint32_t cb = weight > 0.0 ? static_cast<uint32_t>(std::clamp(std::lround(b / weight), 0L, 255L)) : 0u;
+      out->pixels[size_t(oy) * out_w + ox] = 0xff000000u | cr | (cg << 8) | (cb << 16);
+    }
+  }
+  return out;
+}
+
+void SdlScreen2D::set_transient_menu_artwork(uint64_t identity,
+                                             std::shared_ptr<const platform::HudImage> image) {
+  if (!hud_) return;
+  try {
+    hud_->set_transient_menu_artwork(identity, std::move(image));
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "mw3: transient menu artwork rejected: %s\n", error.what());
+  } catch (...) {
+    std::fprintf(stderr, "mw3: transient menu artwork rejected\n");
+  }
+}
+
+void SdlScreen2D::clear_transient_menu_artwork() {
+  if (hud_) hud_->clear_transient_menu_artwork();
+}
+
+std::shared_ptr<const platform::HudImage> SdlScreen2D::hd_menu_background_crop(int width, int height) const {
+  if (!menu_background_) return {};
+  return cover_crop_menu_background(*menu_background_, width, height);
+}
+
 void SdlScreen2D::set_menu_layout_active(bool active) noexcept {
   menu_layout_active_ = active;
   if (hud_shape_) hud_shape_->menu_layout_active = active;

@@ -463,6 +463,7 @@ add_library(mw3core STATIC
   src/mech3/credits.cpp
   src/mech3/options_menu.cpp
   src/mech3/mods_menu.cpp
+  src/mech3/campaign_chooser.cpp
   src/mech3/mod_install.cpp
   src/upgrades/mods/mod_export.cpp
   src/upgrades/mods/anim_defs.cpp
@@ -486,6 +487,7 @@ add_library(mw3core STATIC
   src/upgrades/mods/mod_test.cpp
   src/upgrades/mods/mod_needs.cpp
   src/upgrades/mods/campaign_entries.cpp
+  src/upgrades/mods/campaign_cards.cpp
   src/upgrades/mods/content_report.cpp
   src/upgrades/mods/mod_declaration.cpp
   src/upgrades/hud/hud_records.cpp
@@ -1072,6 +1074,7 @@ add_executable(mw3tests
   tests/test_reference.cpp
   tests/test_mod_campaign_pilots.cpp
   tests/test_campaign_entries.cpp
+  tests/test_campaign_cards.cpp
   tests/test_mods_delete.cpp
   tests/test_entry_pilot_copy.cpp
   tests/test_mod_copy_report.cpp

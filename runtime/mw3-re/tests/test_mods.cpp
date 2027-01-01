@@ -807,9 +807,17 @@ TEST(mods_gameplay_hash_ignores_looks_and_words) {
   EXPECT(a != 0 && b != 0 && a != b);
   EXPECT(mech3::mods_gameplay_hash(wd, {"tex", "world"}) == a);
   EXPECT(mech3::mods_gameplay_hash(wd, {"world", "world2"}) != mech3::mods_gameplay_hash(wd, {"world2", "world"}));
+  // A campaign card's picture (.rgba) is not gameplay: it changes no hash.
+  put(wd + "/mods/plain/mod.txt", "name=Plain\n");
+  put(wd + "/mods/plain/zbd/c1/gamez.zbd", "world");
+  put(wd + "/mods/withcard/mod.txt", "name=With Card\n");
+  put(wd + "/mods/withcard/zbd/c1/gamez.zbd", "world");
+  put(wd + "/mods/withcard/art/card.rgba", "pixels");
+  const uint64_t plain = mech3::mods_gameplay_hash(wd, {"plain"});
+  EXPECT(plain != 0 && mech3::mods_gameplay_hash(wd, {"withcard"}) == plain);
   EXPECT(mech3::mod_file_is_gameplay("zbd/c1/reader.zbd") && mech3::mod_file_is_gameplay("zbd/fmv.zrd") &&
          !mech3::mod_file_is_gameplay("zbd/rtexture.zbd") && !mech3::mod_file_is_gameplay("pilots/x.pil") &&
-         !mech3::mod_file_is_gameplay("video/intro.m1v"));
+         !mech3::mod_file_is_gameplay("video/intro.m1v") && !mech3::mod_file_is_gameplay("art/card.rgba"));
 }
 
 // Mods' mechs (item 1 of the modding cut): mech= rows parsed, added from 20
@@ -1242,8 +1250,10 @@ TEST(mods_list_for_the_launcher) {
   put(wd + "/mods/x/mod.txt", "name=X\nmech=Scout tech=clan mass=25 class=light\nweapon=Rail ammo=yes tech=any\n");
   put(wd + "/mods/x/zbd/A.zbd", "x's");
   put(wd + "/mods/x/zbd/b.zbd", "x's own");
+  put(wd + "/mods/x/art/card.rgba", "x's card");
   put(wd + "/mods/z/mod.txt", "name=Z\n");
   put(wd + "/mods/z/zbd/b.zbd", "z's");
+  put(wd + "/mods/z/art/card.rgba", "z's card");  // a card picture never conflicts
   put(wd + "/mods/broken/zbd/c.zbd", "no mod.txt");
   put(wd + "/mods/pm/mod.txt", "name=P\nfor=pm 1.0\n");
   put(wd + "/mw3.cfg", "install=/somewhere\nmod=y\nmod=x\nwidemenus=1\nmod=gone\n");
@@ -1260,7 +1270,7 @@ TEST(mods_list_for_the_launcher) {
     EXPECT(l[2].info.error == "no mod.txt" && l[3].info.error.find("not MechWarrior 3") != std::string::npos);
     EXPECT(!l[4].on && l[4].shadowed.empty() && l[0].check_errors == -1);  // z is off: nothing shared counted
   }
-  // z on after x: its b.zbd is x's.
+  // z on after x: its b.zbd is x's; both mods' art/card.rgba is not gameplay, so it shadows nothing.
   const std::vector<mech3::ModsListEntry> l2 = mech3::mods_list(wd, {"x", "z"}, true, "");
   EXPECT(l2.size() == 5 && (l2[1].shadowed == std::vector<std::string>{"zbd/b.zbd"}) &&
          (l2[1].conflicts_with == std::vector<std::string>{"x"}) && l2[0].check_errors >= 0 && l2[1].check_errors >= 0);
@@ -2833,6 +2843,7 @@ TEST(mods_campaign_file) {
                                "mission=t1 1\nop=Operation 1 bases=3\nmission=c1 1 brief_c11 c1m1\nmission=mymod_w1 2\n"
                                "op=Operation 2\nmission=c4 4 - c4m4\nmission=c4b 4 bases=2\nmovie_end=c4win\n", &c));
   EXPECT(c.name == "Hard Rain" && c.stock == "default" && c.movie_start == "campaign" && c.movie_end == "c4win" && c.missions.size() == 5);
+  EXPECT(c.description.empty() && c.picture.empty() && c.author.empty());  // no card keys: as before
   if (c.missions.size() == 5) {
     const auto& m = c.missions;
     EXPECT(m[0].world == "t1" && m[0].number == 1 && m[0].op.empty() && m[0].bases == -1 && m[0].line == 5);
@@ -2847,7 +2858,7 @@ TEST(mods_campaign_file) {
     if (ok || r.error != why) std::printf("  campaign error: %s\n", r.error.c_str());
     return !ok && r.error == why;
   };
-  EXPECT(refused("name=X\nmisson=c1 1\n", "line 2: misson=c1 1: no such key (name, stock, movie_start, movie_end, op, mission)"));
+  EXPECT(refused("name=X\nmisson=c1 1\n", "line 2: misson=c1 1: no such key (name, stock, movie_start, movie_end, op, mission, description, picture, author)"));
   EXPECT(refused("name=X\nmission c1 1\n", "line 2: mission c1 1: no key=value here"));
   EXPECT(refused("name=X\nmission=c1\n", "line 2: mission=c1: mission=<world> <number> [briefing] [movie] [bases=N]"));
   EXPECT(refused("name=X\nmission=c1 0\n", "line 2: mission=c1 0: 0: the mission's number is 1 to 99 (its m<n> block)"));
@@ -2864,6 +2875,38 @@ TEST(mods_campaign_file) {
   EXPECT(refused("name=X\nmovie_end=c4 win\nmission=c1 1\n", "line 2: movie_end=c4 win: a movie is fmv.zrd's name, one word"));
   EXPECT(refused("mission=c1 1\n", "no name= line"));
   EXPECT(refused("name=X\n# none\n", "no mission= line"));
+  // The card keys (description=, picture=, author=): each accepted and stored, once.
+  mech3::ModCampaign card;
+  EXPECT(mech3::campaign_parse("name=X\ndescription=A short line.\npicture=art/card.rgba\nauthor=Someone\nmission=c1 1\n", &card));
+  EXPECT(card.description == "A short line." && card.picture == "art/card.rgba" && card.author == "Someone");
+  // Exactly at the byte limits: 300 for description, 80 for author.
+  mech3::ModCampaign at_limit;
+  EXPECT(mech3::campaign_parse("name=X\ndescription=" + std::string(300, 'd') + "\nauthor=" + std::string(80, 'a') +
+                                   "\npicture=card.rgba\nmission=c1 1\n", &at_limit));
+  EXPECT(at_limit.description.size() == 300 && at_limit.author.size() == 80 && at_limit.picture == "card.rgba");
+  // Refused with the line number: empty, repeated, over the limit, a control character.
+  auto refused_at = [](const std::string& text, int line, const std::string& why) {
+    mech3::ModCampaign r;
+    const bool ok = mech3::campaign_parse(text, &r);
+    const std::string want = "line " + std::to_string(line) + ": ";
+    if (ok || r.error.rfind(want, 0) != 0 || r.error.find(why) == std::string::npos)
+      std::printf("  campaign error: %s\n", r.error.c_str());
+    return !ok && r.error.rfind(want, 0) == 0 && r.error.find(why) != std::string::npos;
+  };
+  EXPECT(refused_at("name=X\ndescription=\nmission=c1 1\n", 2, "no value"));
+  EXPECT(refused_at("name=X\npicture=\nmission=c1 1\n", 2, "no value"));
+  EXPECT(refused_at("name=X\nauthor=\nmission=c1 1\n", 2, "no value"));
+  EXPECT(refused_at("name=X\ndescription=A\ndescription=B\nmission=c1 1\n", 3, "a second description= line"));
+  EXPECT(refused_at("name=X\npicture=a.rgba\npicture=b.rgba\nmission=c1 1\n", 3, "a second picture= line"));
+  EXPECT(refused_at("name=X\nauthor=A\nauthor=B\nmission=c1 1\n", 3, "a second author= line"));
+  EXPECT(refused_at("name=X\ndescription=" + std::string(301, 'd') + "\nmission=c1 1\n", 2, "over 300 bytes"));
+  EXPECT(refused_at("name=X\nauthor=" + std::string(81, 'a') + "\nmission=c1 1\n", 2, "over 80 bytes"));
+  EXPECT(refused_at("name=X\ndescription=a\tb\nmission=c1 1\n", 2, "control character"));
+  EXPECT(refused_at("name=X\nauthor=a\x7f" "b\nmission=c1 1\n", 2, "control character"));
+  EXPECT(refused_at("name=X\npicture=art/ca\x7f" "rd.rgba\nmission=c1 1\n", 2, "control character"));
+  // A picture that is no safe pack-relative lowercase .rgba file in the mod.
+  for (const char* bad : {"/x.rgba", "C:/x.rgba", "a\\b.rgba", "../x.rgba", "a//b.rgba", "con.rgba", "x.png", "x.RGBA", ".rgba", "art/.rgba"})
+    EXPECT(refused_at(std::string("name=X\npicture=") + bad + "\nmission=c1 1\n", 2, "picture"));
 }
 
 // Several campaigns per mod, each its own pilots' folder; one that does not

@@ -30,10 +30,10 @@ namespace mech3 {
 
 // ---- the tables ----
 
-std::vector<ModsCampaignRow> mods_entry_rows(const std::string& write_dir) {
+std::vector<ModsCampaignRow> mods_entry_rows_from(const std::string& write_dir,
+                                                  const std::vector<CampaignEntry>& all,
+                                                  const std::vector<ModInfo>& mods) {
   std::vector<ModsCampaignRow> out;
-  const std::vector<CampaignEntry> all = campaign_entries(write_dir);
-  const std::vector<ModInfo> mods = mods_found(write_dir);
   for (const CampaignEntry& e : all) {
     if (e.kind == CampaignEntry::kInstantAction || e.kind == CampaignEntry::kMultiplayer) continue;  // their mods are on their own screens
     ModsCampaignRow r;
@@ -59,11 +59,17 @@ std::vector<ModsCampaignRow> mods_entry_rows(const std::string& write_dir) {
       if (!r.file.empty()) r.name = r.file;  // a campaign file that does not read has no name of its own: its file's
     }
     else
-      for (const std::string& m : entry_missing_mods(write_dir, e))
+      for (const std::string& m : entry_missing_mods_from(write_dir, e, all, mods))
         r.error += (r.error.empty() ? "these mods are not there any more (turn them off or import them again): " : ", ") + m;
     out.push_back(std::move(r));
   }
   return out;
+}
+
+std::vector<ModsCampaignRow> mods_entry_rows(const std::string& write_dir) {
+  const std::vector<ModInfo> mods = mods_found(write_dir);
+  const std::vector<CampaignEntry> all = campaign_entries_from(write_dir, mods);
+  return mods_entry_rows_from(write_dir, all, mods);
 }
 
 std::string mods_row_text(const ModsListEntry& m) {

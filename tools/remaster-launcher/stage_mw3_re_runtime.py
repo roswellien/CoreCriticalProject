@@ -722,6 +722,17 @@ def _source_capabilities(source, *, executable=None, generated_files=()):
                                      b"config.canopy_drops = config.world_rain && assets.canopy_drops;")
             and _executable_supports_canopy_drops(executable)):
         caps.append(("canopy-drops", (1,)))
+    # Report 1.9's campaign-card-keys v1: the campaign parser itself reads the card
+    # keys and the content report names the capability. A tool writes the keys only
+    # when the runtime says it reads them, because an older one refuses the whole
+    # campaign at the first such line.
+    campaign_source = source / "runtime/mw3-re/src/mech3/mod_campaign.cpp"
+    report_source = source / "runtime/mw3-re/src/upgrades/mods/content_report.cpp"
+    if (_file_contains_bytes(campaign_source, b'key_is(key, "description")')
+            and _file_contains_bytes(campaign_source, b'key_is(key, "picture")')
+            and _file_contains_bytes(campaign_source, b'key_is(key, "author")')
+            and _file_contains_bytes(report_source, b'"campaign-card-keys"')):
+        caps.append(("campaign-card-keys", (1,)))
     return tuple(caps)
 
 

@@ -36,6 +36,12 @@ void draw_menu_background_gpu(FrameRenderer& renderer, int32_t background_textur
                               const platform::MenuBackgroundLayerRect& rectangle,
                               const platform::MenuBackgroundLayerRect* background_rectangle = nullptr);
 
+// Ours (#1017): cover-crops a loaded HD menu background (RGB888) to the
+// requested aspect ratio, capped at 1024 px on each side, as opaque
+// premultiplied RGBA8 (HudImage). Returns null when inputs are invalid.
+std::shared_ptr<const platform::HudImage> cover_crop_menu_background(
+    const platform::MenuBackgroundImage& background, int width, int height);
+
 // The main window ("Mech3Class", CWnd::CreateEx in 0x00482d10) with the GPU
 // device behind Render3D. Made hidden at start so Render3D exists before the
 // game creates its window; create() sizes, titles and keeps it hidden until
@@ -110,6 +116,10 @@ class SdlScreen2D : public platform::Screen2D {
   void cancel_menu_observation() noexcept override;
   void finish_menu_observation() noexcept override;
   bool hd_menu_background_ready() const override;  // ours (#552): live or Stage C HD admission
+  void set_transient_menu_artwork(uint64_t identity,
+                                  std::shared_ptr<const platform::HudImage> image) override;
+  void clear_transient_menu_artwork() override;
+  std::shared_ptr<const platform::HudImage> hd_menu_background_crop(int width, int height) const override;
   void present_16(const uint16_t* pixels, int width, int height, int pitch, bool rgb565) override;
   // A 16-bit pixel (565, else 555) as the layer's RGBA8, opaque.
   static uint32_t rgba(uint16_t pixel, bool rgb565);

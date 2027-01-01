@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -12,7 +13,7 @@ namespace zcls { struct Node; }
 namespace zimg { struct Texture; }
 namespace ztwod { class Object2D; class Dialog; }
 namespace zrdr { struct Node; }
-namespace platform { class Render3D; }
+namespace platform { class Render3D; struct HudImage; }
 
 // What the game's app and states call in code not ported yet (docs/game-loop.md).
 // One method per original function, its address in the key; by default each
@@ -96,6 +97,16 @@ class Engine : public zgame::AppHooks {
   virtual void set_fast_menu(int32_t on);              // 0x0040ce90
   virtual int32_t fast_menu();                         // 0x0040cec0
   virtual bool hd_menu_background_ready() const { return false; }  // ours (#552): native hosts still bake
+  // Ours (#1017): transient menu-only artwork and cover-cropped HD menu background.
+  virtual void set_transient_menu_artwork(uint64_t identity,
+                                          std::shared_ptr<const platform::HudImage> image) {
+    (void)identity, (void)image;
+  }
+  virtual void clear_transient_menu_artwork() {}
+  virtual std::shared_ptr<const platform::HudImage> hd_menu_background_crop(int width, int height) const {
+    (void)width, (void)height;
+    return {};
+  }
   virtual void widen_before_bake(MenuScreen*) {}       // ours: the wide layout ahead of a FastMenu bake (app_menus.cpp)
   virtual void menu_screen_backdrop(Handle, bool) {}  // ours: an option page's backdrop as the menu background (app_menus.cpp)
   virtual int32_t display_width();                     // 0x0040d760

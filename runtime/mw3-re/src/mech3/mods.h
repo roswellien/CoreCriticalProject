@@ -19,6 +19,7 @@ struct ModInfo {
   std::string path;         // the folder
   bool from_pack = false;   // launcher-owned payload: never delete or edit it in the runtime
   std::string name, version, author, game, description;  // mod.txt's
+  std::string pack_author, pack_version;  // pack.json's (when from_pack), used by campaign cards only
   std::string error;        // why it cannot be used, "" when it can
   std::vector<std::string> worlds;  // world=<folder>: a new world (M2), its files in zbd\<folder>\, its <folder>.gs
   std::vector<std::pair<std::string, std::string>> ia_worlds;  // ia_world=<folder> <name>: on Instant Action's list

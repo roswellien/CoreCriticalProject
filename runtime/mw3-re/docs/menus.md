@@ -1049,7 +1049,58 @@ buttons without a sound take the menu's, and a moved item plays `icon_select`
 and a salvage row under the mouse `box_rollover`.
 Pirate's Moon's exe holds MENU for its pause itself (0x0049600b).
 
-## 15. Left
+## 15. The campaign chooser (issue #1017, ours)
+
+When at least one non-original campaign row exists, `NEWCAMPAIGN` on the main
+menu (and the `C` hotkey, which invokes the same button) opens the campaign
+chooser (`src/mech3/campaign_chooser.h`, `CHOOSERDIALOG` in
+`patch12::apply_ours`, constructor IDs `kCampaignChooserScreenCtor` and
+`kCampaignChooserStateCtor`). With no non-original row, `CAMPAIGN` behaves as
+in the original game.
+
+- **Layout (`640x480` and wide menus):** built on `pilot_bg_lines` with the
+  left list box reused from MODS (`24,113` to `265,323`, `CAMPAIGNLIST`) and
+  the old right box cleared. On the right stands a wider translucent card box
+  (`292,33` to `619,263`) drawn into an owned texture (`ztwod::host().image_new`),
+  leaving room above `PLAY` (`384,279`) and `BACK` (`452,366`). Inside the card:
+  an opaque `312x156` picture (`299,40`), one metadata line (author, version
+  and mission count; original shows mission count only; gone/unreadable rows
+  omit it), and up to three wrapped lines of description (or the row's problem
+  reason) in `ia_dark_grey`, truncated with `"..."` when it does not fit. The
+  selected campaign title and copy subtitle sit in the top-left box (`71,21`,
+  `81,38`, `81,54`); transient failure notes and PLAY refusals appear below the
+  left list (`28,338`). On wide menus (`app_menus.cpp`, `screen_groups`), the
+  left column anchors left, the card and `PLAY`/`BACK` anchor right, and
+  `LINES2` stretches at column `278` in the gap between the left and card boxes.
+- **Pictures and HD presentation:** `CampaignChooserScreen` always renders the
+  chosen card's picture into its own separate opaque RGB565 `zimg::Texture`
+  (`picture_tex`, no alpha plane, no `kAlpha` flag), so text drawn beside or
+  over it never changes its `platform::hud_identity` and both CPU and native
+  renderers show it directly. On live GPU menus (`GpuHud::draw_menu_sprite`),
+  the screen registers the full-resolution cover-cropped image (MW3H-v1 card
+  picture or `Engine::hd_menu_background_crop`, capped at 1024 px) in `GpuHud`'s
+  transient menu-only artwork map via `Engine::set_transient_menu_artwork`
+  (forwarded to `platform::Screen2D`), which is consulted even when no artwork
+  pack is loaded and bumps `artwork_generation_`. Clearing it defers releasing
+  GPU textures that a sealed/recorded menu command list still references until
+  the next frame begins. When a card has no picture or its picture fails to
+  load, a styled RGB565 title panel with a centered title overlay is shown.
+- **State lifecycle and navigation:** `MainState::enter` creates
+  `campaign_chooser_state()` alongside `mods_menu_state()` and
+  `MainState::leave` deletes it. `MainState::update` (only in stock runs,
+  before `ShellState::update`, never from `enter()` or `resume()`, so
+  `pilot_menu.cpp`'s queued pop-then-replace into the briefing is untouched)
+  pushes the chooser when `chooser_run().open` or `chooser_run().session` is
+  set, clearing `open` (or clearing `session` when no custom rows remain).
+  `PLAY` on a broken non-original row refuses and shows the reason in the note.
+  `PLAY` on the original calls `launcher_run().select(kCampaign, true)` first;
+  if that does not restart/switch mods, it sets `chooser_run().session = true`,
+  pops the chooser and pushes the Campaign state without a main-menu update
+  between. `PLAY` on a custom row restarts with `--entry <id> --entry-play
+  --from-chooser`. `BACK` and `CampaignChooserState::escape()` clear
+  `chooser_run().session`, `open` and `failed`.
+
+## 16. Left
 
 - The mech lab's bar (0x0044bae4, vtable 0x005c14f0) and its lists
   (0x0044b215..0x0044bc5c), on the same widgets; the file list's layout with
