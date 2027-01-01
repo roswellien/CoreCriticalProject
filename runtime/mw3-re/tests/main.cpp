@@ -37,6 +37,11 @@ std::vector<Test>& registry() {
 int failures = 0;
 }  // namespace check
 
+// Ours. mech3/mission_launch.h does not compile after windows.h, whose macros take its names.
+namespace mech3 {
+void forget_launched_mech();
+}
+
 const char* mw3_test_tmp() {
   // Never freed: the exit's cleanup runs after the statics are gone.
   static const std::string* dir = new std::string([] {
@@ -188,6 +193,7 @@ int main() {
     if (std::getenv("MW3_TEST_TRACE")) std::fprintf(stderr, "start %s\n", t.name);
     const int before = check::failures;
     t.fn();
+    mech3::forget_launched_mech();  // ours: a server's world does not load while a pilot has one
     if (const std::vector<std::string> what = rekit_test::changed(real); !what.empty()) {
       for (const std::string& w : what) std::printf("  FAILED %s touched a real folder: %s\n", t.name, w.c_str());
       ++check::failures;

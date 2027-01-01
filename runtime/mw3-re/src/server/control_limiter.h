@@ -6,9 +6,9 @@
 
 namespace mw3server {
 
-// Decides which of a pilot's steps go on to the world. The two pilots share the
-// way there, so one that sends the same steps again and again, or far more than
-// a game makes, must not crowd out the other.
+// Decides which of a pilot's steps go on to the world. All pilots share the way
+// there, so one that sends the same steps again and again, or far more than a game
+// makes, must not crowd out the others.
 class ControlLimiter {
  public:
   // More than a game's 30, to let one catch up after its messages were held up.

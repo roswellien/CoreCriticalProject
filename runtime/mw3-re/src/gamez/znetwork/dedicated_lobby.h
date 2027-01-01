@@ -29,10 +29,12 @@ struct DedicatedLobbyPlayer {
 };
 
 struct DedicatedLobbyState {
-  // The timer runs with at least this many. 0: the server has no timer, a round
-  // is running, or nothing is known yet.
+  // The timer runs with at least this many. 0: the server has no timer, or nothing is
+  // known yet.
   uint8_t min_players = 0;
   bool is_timer_running = false;
+  // The pilot who gets this waits in the lobby until the round that runs is over.
+  bool is_round_running = false;
   uint32_t ms_left = 0;  // when it was sent, or asked for on the client
   uint32_t next_map_key = 0;  // a StockMpMap's world_key; 0: not known yet
   std::vector<DedicatedLobbyPlayer> players;
@@ -66,6 +68,7 @@ constexpr size_t kDedicatedMaxListedPilots = 64;
 inline void write_lobby_state(WireWriter* out, const DedicatedLobbyState& state) {
   out->u8(state.min_players);
   out->u8(state.is_timer_running ? 1 : 0);
+  out->u8(state.is_round_running ? 1 : 0);
   out->u32(state.ms_left);
   out->u32(state.next_map_key);
   out->u8(static_cast<uint8_t>(state.players.size()));
@@ -81,10 +84,13 @@ inline bool read_lobby_state(WireReader* in, DedicatedLobbyState* out) {
   out->min_players = in->u8();
   const uint8_t timer_running = in->u8();
   out->is_timer_running = timer_running != 0;
+  const uint8_t round_running = in->u8();
+  out->is_round_running = round_running != 0;
   out->ms_left = in->u32();
   out->next_map_key = in->u32();
   const size_t count = in->u8();
-  const bool is_valid = !in->bad && timer_running <= 1 && count <= kDedicatedMaxListedPilots &&
+  const bool is_valid = !in->bad && timer_running <= 1 && round_running <= 1 &&
+                        count <= kDedicatedMaxListedPilots &&
                         in->remaining() == count * kPlayerBytes;
   if (!is_valid) return false;
   out->players.resize(count);

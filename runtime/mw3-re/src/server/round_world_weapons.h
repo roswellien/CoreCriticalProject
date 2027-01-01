@@ -16,8 +16,10 @@ struct Mech;
 namespace mw3server::detail {
 
 // The mechs of a world that has just loaded can fire and be hurt from now on, by
-// the rules of a multiplayer game.
+// the rules of a multiplayer game. Null for a place without a mech.
 void begin_weapons(const std::array<mech3::Mech*, znet::kDedicatedPlaces>& mechs);
+// A place that had no mech has this one now.
+void add_mech(size_t place, mech3::Mech* mech);
 // Before the mechs are deleted. Harmless if there was no begin.
 void end_weapons();
 
@@ -30,6 +32,9 @@ void finish_weapon_step();
 // The place has another pilot, or the same one on a new connection. The mech
 // stays as it is, but does nothing more on its own.
 void forget_pilot_presses(size_t place);
+
+// Those of all other places that still stand.
+std::vector<mech3::Mech*> standing_opponents_of(size_t place);
 
 // The place's mech leaves the round, and nobody gets a kill for it.
 void take_out(size_t place);

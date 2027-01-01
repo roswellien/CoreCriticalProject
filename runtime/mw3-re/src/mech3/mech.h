@@ -12,6 +12,10 @@
 // The mech object and the parts of it ported so far. Layout: docs/structs.md.
 // Original file: mech3\mech.cpp (these functions sit between it and
 // mech_anim.cpp); heat in mech.cpp, damage in mech_damage.cpp.
+namespace zwep {
+struct Projectile;
+}
+
 namespace mech3 {
 
 struct Config;
@@ -419,6 +423,10 @@ struct World {
   // where the stock rules run unchanged.
   uint32_t arena_side_a_team = 0;
   uint32_t arena_side_a_enemies = 0;
+  // Ours (#1151), for a free-for-all of more than two, where one mark for each shot is
+  // not enough: whether this shot was fired by an enemy of the AMS's mech. Null: the
+  // rules above.
+  bool (*is_enemy_shot)(const Mech& ams_mech, const zwep::Projectile& shot) = nullptr;
   // Ours (#287): an arena match is running with a spectator, not a player, so
   // w.player is only the bot the view follows. Set by arena_start.
   bool arena_spectating = false;

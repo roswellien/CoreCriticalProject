@@ -125,7 +125,7 @@ TEST(dedicated_round_every_load_is_answered_once) {
   server.begin(1);
   server.end(DedicatedRoundEnd::kPilotLeft);
   refused(DedicatedLoadOutcome::kLoadFailed);
-  EXPECT(mech3::dedicated_round_lobby_line() == "Round ended. The other pilot left.");
+  EXPECT(mech3::dedicated_round_lobby_line() == "Round ended. Nobody was left in it.");
 
   // This client's own reason outlives the server's general one, for its round only.
   mech3::mods_identity().mp_hash = 5;

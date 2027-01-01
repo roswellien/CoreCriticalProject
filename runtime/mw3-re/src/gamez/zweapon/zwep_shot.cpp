@@ -218,6 +218,22 @@ int32_t forget_lock(Handle entity) {
   return n;
 }
 
+// Ours. The beams belong to their weapons and go with them.
+void kill_shots_of(Handle owner) {
+  for (WeaponDef& def : state().defs) {
+    if (def.flags & kBeam) continue;
+    Projectile** link = &def.active;
+    while (Projectile* shot = *link) {
+      if (shot->owner == owner) {
+        *link = shot->next;
+        kill(&def, shot);
+      } else {
+        link = &shot->next;
+      }
+    }
+  }
+}
+
 // Mech3.exe 1.2 @ 0x00584fe0. FIX (A): the original runs this on the BEAM
 // defs too, taking a firing beam (0x150 bytes) for a projectile (0x5d8):
 // it writes past the beam and stops its sound handles as animations. Beams

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Cross-platform loopback integration tests for mw3server --world-check."""
+"""Cross-platform loopback integration tests for mw3server's rounds."""
 
 from __future__ import annotations
 
-import ctypes, math, os, queue, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import contextlib, ctypes, math, os, queue, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 from typing import NamedTuple
 
@@ -18,6 +18,7 @@ FIGHT_S = 60.0
 RESPAWN_S, LONGEST_FALL_S = 7.1, 10.0
 WORLD_NAME = "mw3world.exe" if os.name == "nt" else "mw3world"
 MAP_KEY = 0x100  # c1mp1
+MOST_PLACES = 16  # kDedicatedPlaces
 MAD_CATS = Path(__file__).with_name("mad_cats.toml")
 MAD_CAT = 9  # the chassis
 # DedicatedRoundEnd in znet_session.h
@@ -196,6 +197,10 @@ class ManagedProcess:
                     self.close_stdin()
                 except OSError:
                     pass
+                # A server stops by itself then, and its world with it. Of a killed one, the
+                # world can still hold its folder when the test wants to delete that.
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.proc.wait(timeout=3.0)
                 if self.proc.poll() is None:
                     self.proc.terminate()
                     try:
@@ -244,7 +249,7 @@ def world_args(port: int, root: Path) -> list[str]:
 
 
 def plain_world_args(port: int, root: Path) -> list[str]:
-    return ["--bind", "127.0.0.1", "--port", str(port), "--max-players", "2", "--world-check", str(root), "--manual-start"]
+    return ["--bind", "127.0.0.1", "--port", str(port), "--max-players", "2", "--game-dir", str(root), "--manual-start"]
 
 
 def start_round(srv: ManagedProcess, peers: dict[int, ManagedProcess], map_key: int = MAP_KEY) -> tuple[int, tuple[int, int]]:
@@ -344,6 +349,7 @@ def test_cli(normal_srv: Path, dev_srv: Path, game_root: Path, work_dir: Path) -
     bad = write_settings(work_dir / "bad.toml", "[server]\nprot = 5\n")
     rules_only = write_settings(work_dir / "rules.toml", "[rules]\nkill_limit = 10\n")
     three = write_settings(work_dir / "three.toml", "[server]\nmax_players = 3\n[start]\nmin_players = 3\n")
+    no_folder = write_settings(work_dir / "no_folder.toml", '[server]\ngame_dir = ""\n')
     checked = run_short(dev_srv, ["--check-config", str(good)], work_dir)
     assert checked.returncode == 0 and checked.stdout.split("\n")[0] == "Settings OK" and not checked.stderr
     example = Path(__file__).resolve().parents[1] / "docs" / "dedicated-server.example.toml"
@@ -351,7 +357,8 @@ def test_cli(normal_srv: Path, dev_srv: Path, game_root: Path, work_dir: Path) -
     # Whatever this server could not start with is refused here, too.
     assert run_short(normal_srv, ["--check-config", str(good)], work_dir).returncode == 0
     assert "cannot run rounds" in run_short(normal_srv, ["--check-config", str(example)], work_dir).stderr
-    assert "max_players 2" in run_short(dev_srv, ["--check-config", str(three)], work_dir).stderr
+    assert run_short(dev_srv, ["--check-config", str(three)], work_dir).returncode == 0
+    assert "game_dir" in run_short(dev_srv, ["--check-config", str(no_folder)], work_dir).stderr
     no_such_mech = write_settings(work_dir / "no_mech.toml", '[mechs]\nstock_variants = ["Atlas: Primary"]\n')
     refused = run_short(dev_srv, ["--check-config", str(no_such_mech)], work_dir)
     assert refused.returncode != 0 and "line 2" in refused.stderr and "Atlas: Primary" in refused.stderr
@@ -359,14 +366,11 @@ def test_cli(normal_srv: Path, dev_srv: Path, game_root: Path, work_dir: Path) -
     refused = run_short(dev_srv, ["--check-config", str(bad)], work_dir)
     assert refused.returncode != 0 and "line 2" in refused.stderr and "prot" in refused.stderr
     for args, pipe in (
-        (["--port", p, "--max-players", "2", "--world-check", r], True),
-        (["--bind", "127.0.0.2", "--port", p, "--max-players", "2", "--world-check", r], True),
-        (["--bind", "127.0.0.1", "--port", p, "--world-check", r], True),
-        (["--bind", "127.0.0.1", "--port", p, "--max-players", "4", "--world-check", r], True),
-        (["--bind", "127.0.0.1", "--max-players", "2", "--world-check", r, "--help"], True),
-        (["--check-content", r, "--world-check", r], True),
-        (["--bind", "127.0.0.1", "--max-players", "2", "--world-check", r, "--world-check", r], True),
-        (["--bind", "127.0.0.1", "--max-players", "2", "--world-check", ""], True),
+        (["--bind", "127.0.0.1", "--port", p, "--max-players", "9", "--game-dir", r], True),
+        (["--bind", "127.0.0.1", "--max-players", "2", "--game-dir", r, "--help"], True),
+        (["--check-content", r, "--game-dir", r], True),
+        (["--bind", "127.0.0.1", "--max-players", "2", "--game-dir", r, "--game-dir", r], True),
+        (["--bind", "127.0.0.1", "--max-players", "2", "--game-dir", ""], True),
         (plain_world_args(port, empty), True),
         ([*plain_world_args(port, game_root), "--kill-limit", "2"], True),
         ([*plain_world_args(port, game_root), "--kill-limit", "0"], True),
@@ -382,17 +386,61 @@ def test_cli(normal_srv: Path, dev_srv: Path, game_root: Path, work_dir: Path) -
         (["--config"], True),
         (["--config", str(work_dir / "missing.toml"), *plain_world_args(port, game_root)], True),
         (["--config", str(bad), *plain_world_args(port, game_root)], True),
-        (["--config", str(rules_only)], True),  # these need --world-check
-        (["--config", str(rules_only), "--world-check", r], True),  # no address, no limit
+        (["--config", str(rules_only)], True),  # these need --game-dir
         (["--config", str(MAD_CATS)], True),
         (["--config", str(three), "--max-players", "2"], True),
         (["--check-config"], True),
         (["--check-config", str(good), "--port", p], True),
         (["--port", p, "--check-config", str(good)], True),
-        (plain_world_args(port, game_root), False),
     ):
         out = run_short(dev_srv, args, work_dir, pipe_stdin=pipe)
         assert out.returncode != 0 and out.stderr.strip() and "Listening" not in out.stdout
+
+
+def test_runs_as_a_service(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    """Everything in the settings file, no pipe for commands, and a signal that ends it."""
+    if os.name == "nt":
+        return
+    port = free_port()
+    settings = write_settings(
+        work_dir / "service.toml",
+        f'[server]\naddress = "127.0.0.2"\nport = {port}\ngame_dir = "{game_root.as_posix()}"\n'
+        "[start]\nmin_players = 2\ntimer_seconds = 5\n",
+    )
+    log = work_dir / "service.log"
+    with log.open("w") as out:
+        server = subprocess.Popen([str(dev_srv), "--config", str(settings)], cwd=work_dir,
+                                  stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+    try:
+        def wait_for(line: str, timeout_s: float) -> None:
+            deadline = time.monotonic() + timeout_s
+            while line not in log.read_text():
+                assert server.poll() is None, log.read_text()
+                assert time.monotonic() < deadline, f"no {line!r} in: {log.read_text()}"
+                time.sleep(0.05)
+
+        wait_for(f"Listening 127.0.0.2:{port} 0/8", SHORT_S)
+        address = f"127.0.0.2:{port}"
+        with (ManagedProcess(peer_bin, [address, "Alpha"], work_dir) as p1,
+              ManagedProcess(peer_bin, [address, "Bravo"], work_dir) as p2):
+            wait_for("World Loading 1", 20)
+            for peer in (p1, p2):
+                parse_joined(peer.read_line())
+                assert peer.read_line().startswith("Round Load 1 ")
+                peer.send("loaded")
+            wait_for("Round Active 1", READY_S)
+            # A world that hangs ends its round, and the next one starts.
+            os.kill(find_world_child(server.pid), signal.SIGSTOP)
+            wait_for("World Failed 1 child_failed", 30)
+            wait_for("World Loading 2", 20)
+            world = find_world_child(server.pid)
+            server.send_signal(signal.SIGTERM)
+            assert server.wait(SHORT_S) == 0, log.read_text()
+            assert wait_pid_exit(world), "mw3world is still running"
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait()
 
 
 def test_real_cycles(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
@@ -553,13 +601,13 @@ def test_round_outlives_connections(dev_srv: Path, peer_bin: Path, game_root: Pa
             p1.send("leave")
             assert p1.wait_exit() == 0
         assert srv.wait_prefix("Pilot ") == f"Pilot Away {gen} {id1}"
-        assert srv.read_line() == f"Place Open {gen} {id1}"
+        assert srv.read_line() == f"Pilot Left {gen} {id1}"
         with join("Charlie") as p3:
             id3 = parse_joined(p3.read_line())
             assert id3 not in (id1, id2)
             now = tuple(id3 if pilot == id1 else pilot for pilot in pilots)
             assert p3.read_line() == f"Round Load {gen} {MAP_KEY} {now[0]} {now[1]}"
-            assert srv.wait_prefix("Place ") == f"Place Taken {gen} {id1} {id3}"
+            assert srv.wait_prefix("Pilot ") == f"Pilot Joined {gen} {id3}"
             # Known while it still loads, so that it can tell a later failure from one of the load.
             wait_answer(p3, "begun", lambda begun: begun == [1])
             p3.send("loaded")
@@ -593,8 +641,8 @@ def read_state(peer: ManagedProcess) -> tuple[int, dict[int, MechState]]:
     """The world's step, and the mechs by their pilots, as this peer last heard."""
     peer.send("state")
     words = peer.read_line().split()
-    assert words[0] == "State" and len(words) == 2 + 2 * MechState.FIELDS
-    mechs = [MechState(words[at:at + MechState.FIELDS]) for at in (2, 2 + MechState.FIELDS)]
+    assert words[0] == "State" and len(words) % MechState.FIELDS == 2
+    mechs = [MechState(words[at:at + MechState.FIELDS]) for at in range(2, len(words), MechState.FIELDS)]
     return int(words[1]), {mech.pilot: mech for mech in mechs}
 
 
@@ -694,9 +742,11 @@ def test_movement(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path
                 assert read_state(p1)[1][id2].distance_to(resting) > 5
                 p2.send("leave")
                 assert p2.wait_exit() == 0
-            wait_until_still(p1, id2)
+            # Its mech goes with it, and that is no kill.
+            score = wait_for_score(p1, lambda score: set(score) == {id1}, LONGEST_FALL_S)
+            assert score[id1].kills == 0
 
-            # A newcomer does not get the old mech, but a new one some seconds later.
+            # A newcomer gets a new one some seconds later.
             with join("Charlie") as p3:
                 id3 = parse_joined(p3.read_line())
                 assert p3.read_line().startswith(f"Round Load {gen} ")
@@ -726,11 +776,12 @@ def read_combat(peer: ManagedProcess) -> dict[int, MechCombat]:
     """The mechs' weapons by their pilots, as this peer last heard."""
     peer.send("combat")
     words = peer.read_line().split()
-    assert words[0] == "Combat" and len(words) == 9
+    assert words[0] == "Combat" and len(words) % 4 == 1
     numbers = [int(word) for word in words[1:]]
+    mechs = [numbers[at : at + 4] for at in range(0, len(numbers), 4)]
     return {
         pilot: MechCombat(shots, shut_down == 1, ammunition)
-        for pilot, shots, shut_down, ammunition in (numbers[:4], numbers[4:])
+        for pilot, shots, shut_down, ammunition in mechs
     }
 
 
@@ -801,27 +852,28 @@ def read_score(peer: ManagedProcess) -> dict[int, PlaceScore]:
     """The scores by the pilots, as this peer last heard."""
     peer.send("score")
     words = peer.read_line().split()
-    assert words[0] == "Score" and len(words) == 13
+    assert words[0] == "Score" and len(words) % 5 == 3
     numbers = [int(word) for word in words[3:]]
     return {
         pilot: PlaceScore(kills, suicides, respawns, destroyed == 1)
-        for pilot, kills, suicides, respawns, destroyed in (numbers[:5], numbers[5:])
+        for pilot, kills, suicides, respawns, destroyed in (numbers[at : at + 5] for at in range(0, len(numbers), 5))
     }
 
 
 def read_final_scores(peer: ManagedProcess) -> dict[int, tuple[int, int]]:
     peer.send("final")
     words = peer.read_line().split()
-    assert words[0] == "Final" and len(words) == 7
+    assert words[0] == "Final" and len(words) % 3 == 1
     numbers = [int(word) for word in words[1:]]
-    return {pilot: (kills, suicides) for pilot, kills, suicides in (numbers[:3], numbers[3:])}
+    lines = (numbers[at : at + 3] for at in range(0, len(numbers), 3))
+    return {pilot: (kills, suicides) for pilot, kills, suicides in lines}
 
 
 def wait_for_score(peer: ManagedProcess, is_wanted, timeout_s: float) -> dict[int, PlaceScore]:
     deadline = time.monotonic() + timeout_s
     while True:
         score = read_score(peer)
-        has_heard = 0 not in score  # a peer that has just joined knows no pilots yet
+        has_heard = len(score) > 0  # a peer that has just joined knows no pilots yet
         if has_heard and is_wanted(score):
             return score
         assert time.monotonic() < deadline, f"Still {score}"
@@ -985,7 +1037,7 @@ def wait_for_mechs(peer: ManagedProcess, pilots: tuple[int, int]) -> dict[int, t
     while True:
         peer.send("mechs")
         words = peer.read_line().split()
-        assert words[0] == "Mechs" and len(words) == 7
+        assert words[0] == "Mechs" and len(words) == 1 + 3 * MOST_PLACES
         if (int(words[1]), int(words[4])) == pilots:
             return {int(words[at]): (words[at + 1] == "1", words[at + 2]) for at in (1, 4)}
         assert time.monotonic() < deadline, f"Still {words}"
@@ -1120,19 +1172,100 @@ def test_new_pilots_without_respawns(dev_srv: Path, peer_bin: Path, game_root: P
                 assert p3.wait_exit() == 0
             with join("Dora", own_mech) as p4:
                 id4 = parse_joined(p4.read_line())
-                assert p4.read_line().startswith(f"Round Load {gen} ")
-                p4.send("loaded")
-                assert p4.read_line() == f"Round Active {gen}"
-                p4.send("drive 0 0")
-                wait_for_score(p4, lambda score: id4 in score and score[id4].is_destroyed, SHORT_S)
-                time.sleep(RESPAWN_S + 5.0)
-                score = read_score(p4)
-                assert score[id4].is_destroyed and score[id4].respawns == 0
+                wait_answer(p4, "lobby", lambda lobby: lobby[3:] == [id2, 0, id4, 0])
+                p4.send("ready")
+                wait_answer(p4, "lobby", lambda lobby: lobby[3:] == [id2, 0, id4, 1])
+                p4.assert_quiet(PERSIST_S)
+                score = wait_for_score(p2, lambda score: set(score) == {id2}, LONGEST_FALL_S)
                 assert score[id2].kills == 0 and not score[id2].is_destroyed
                 assert not any(line.startswith("World Ended ") for line in srv.stdout_lines)
                 srv.send("unload")
                 assert srv.wait_prefix("World Ended ") == f"World Ended {gen} operator"
                 srv.wait_prefix("World Idle")
+                expect_ended([p2], gen, OPERATOR)
+                activate(srv, p2, p4, {id2: p2, id4: p4})
+
+
+def test_many_pilots(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    """Eight pilots: they start together, come and go, and the next map fits their number."""
+    port, env = free_port(), isolated_env(work_dir / "many_tmp")
+    settings = write_settings(work_dir / "many.toml", '''
+[mechs]
+stock_variants = ["Mad Cat: Primary"]
+[maps]
+rotation = ["c1mp1"]
+fit_players = true
+''')
+    args = ["--config", str(settings), "--bind", "127.0.0.1", "--port", str(port), "--max-players", "8",
+            "--game-dir", str(game_root), "--manual-start"]
+    peers: dict[int, ManagedProcess] = {}
+
+    def add_pilot(name: str) -> int:
+        peer = stack.enter_context(ManagedProcess(peer_bin, [str(port), name], work_dir))
+        pilot = parse_joined(peer.read_line())
+        peers[pilot] = peer
+        return pilot
+
+    def expect_everywhere(line: str) -> None:
+        for peer in peers.values():
+            assert peer.read_line(timeout_s=READY_S) == line
+
+    with ManagedProcess(dev_srv, args, work_dir, env) as srv, contextlib.ExitStack() as stack:
+        assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/8"
+        first = [add_pilot(f"Pilot {number}") for number in range(1, 7)]
+        srv.wait_prefix("Players 6/8")
+        srv.send("load")
+        words = srv.wait_prefix("World ").split()
+        assert words[1] == "Loading" and [int(word) for word in words[3:]] == first
+        gen = int(words[2])
+        expect_everywhere(f"Round Load {gen} {MAP_KEY} {' '.join(map(str, first))}")
+        for peer in peers.values():
+            peer.send("loaded")
+        ready = srv.wait_prefix("World Ready ", timeout_s=READY_S).split()
+        assert [int(word) for word in ready[3::4]] == first
+        expect_everywhere(f"Round Active {gen}")
+        assert srv.read_line() == f"Round Active {gen}"
+
+        # One leaves, and its place stays empty. Two more come, into places of their own.
+        left = first[2]
+        peers.pop(left).send("leave")
+        assert srv.wait_prefix("Pilot ") == f"Pilot Away {gen} {left}"
+        assert srv.read_line() == f"Pilot Left {gen} {left}"
+        for peer in peers.values():
+            peer.send("drive 0 0")
+        wait_for_score(peers[first[0]], lambda score: left not in score, RESPAWN_S + LONGEST_FALL_S)
+        by_place = [pilot if pilot != left else 0 for pilot in first] + [0, 0]
+        for place in (6, 7):
+            pilot = by_place[place] = add_pilot(f"Pilot {place + 1}")
+            in_round = " ".join(str(other) for other in by_place if other != 0)
+            assert peers[pilot].read_line() == f"Round Load {gen} {MAP_KEY} {in_round}"
+            assert srv.wait_prefix("Pilot ") == f"Pilot Joined {gen} {pilot}"
+            peers[pilot].send("loaded")
+            assert peers[pilot].read_line() == f"Round Active {gen}"
+        # Each in a mech at once, and now the empty place is the only one left.
+        score = wait_for_score(peers[first[0]], lambda score: set(peers) == set(score), SHORT_S)
+        assert not any(mech.is_destroyed or mech.respawns for mech in score.values())
+        pilot = by_place[2] = add_pilot("Pilot 9")
+        assert peers[pilot].read_line() == f"Round Load {gen} {MAP_KEY} {' '.join(map(str, by_place))}"
+        assert srv.wait_prefix("Pilot ") == f"Pilot Joined {gen} {pilot}"
+        peers[pilot].send("loaded")
+        assert peers[pilot].read_line() == f"Round Active {gen}"
+        peers[pilot].send("drive 0 0")  # no mech comes for somebody who is not there
+        wait_for_score(peers[pilot], lambda score: pilot in score and not score[pilot].is_destroyed, RESPAWN_S + LONGEST_FALL_S)
+        assert_full(peer_bin, port, "Pilot 10", work_dir)
+
+        # A kill is that pilot's who made it, and all hear the same.
+        for peer in peers.values():
+            peer.send("hunt")
+        wait_for_score(peers[first[0]], lambda score: sum(mech.kills for mech in score.values()) >= 1, 2 * FIGHT_S)
+        srv.send("unload")
+        assert srv.wait_prefix("World Ended ") == f"World Ended {gen} operator"
+        expect_everywhere(f"Round Ended {gen} {OPERATOR}")
+        finals = [read_final_scores(peer) for peer in peers.values()]
+        assert all(final == finals[0] for final in finals) and set(finals[0]) == set(peers)
+        srv.close_stdin()
+        assert srv.wait_exit() == 0
+        assert len(srv.stderr_lines) == 0, srv.stderr_lines
 
 
 def wait_answer(peer: ManagedProcess, question: str, is_expected) -> list[int]:
@@ -1164,7 +1297,7 @@ stock_variants = ["Mad Cat: Primary"]
 [maps]
 rotation = ["c1mp1"]
 """)  # fmt: skip
-    with ManagedProcess(dev_srv, ["--config", str(settings), "--port", str(port), "--world-check", str(game_root)], work_dir, env) as srv:
+    with ManagedProcess(dev_srv, ["--config", str(settings), "--port", str(port), "--game-dir", str(game_root)], work_dir, env) as srv:
         assert srv.read_line() == f"Listening 127.0.0.1:{port} 0/2"
         with ManagedProcess(peer_bin, [str(port), "Alpha"], work_dir) as p1:
             id1 = parse_joined(p1.read_line())
@@ -1172,6 +1305,13 @@ rotation = ["c1mp1"]
             p1.send("ready")  # alone, that starts nothing
             wait_answer(p1, "lobby", lambda lobby: lobby == [2, 0, 0, id1, 1])
             srv.assert_quiet(3)
+            # A game that knows no rounds would keep the others from playing for ever.
+            with ManagedProcess(peer_bin, [str(port), "Old", "v1"], work_dir) as old:
+                old_id = parse_joined(old.read_line())
+                assert srv.read_line() == "Players 2/2"
+                srv.assert_quiet(5)  # it starts no timer either
+                dropped = {srv.read_line(timeout_s=20), srv.read_line()}
+                assert dropped == {f"Pilot Dropped {old_id} other_version", "Players 1/2"}
             with ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2:
                 id2 = parse_joined(p2.read_line())
                 assert srv.read_line() == "Players 2/2" and srv.read_line() == "Lobby Timer 8"
@@ -1273,6 +1413,52 @@ def play_one_round(srv: ManagedProcess, peers: dict[int, ManagedProcess], name: 
     return tuple(ready.split()[4:7])
 
 
+def test_late_join_next_round(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
+    """With this setting a new pilot waits for the next round, and a lost one still comes back."""
+    port, env = free_port(), isolated_env(work_dir / "next_round_tmp")
+    settings = write_settings(work_dir / "next_round.toml", '''
+[start]
+late_join = "next-round"
+[mechs]
+stock_variants = ["Mad Cat: Primary"]
+[maps]
+rotation = ["c1mp1"]
+''')
+    args = ["--config", str(settings), "--bind", "127.0.0.1", "--port", str(port), "--max-players", "3",
+            "--game-dir", str(game_root), "--manual-start"]
+
+    def join(name: str, *key: str) -> ManagedProcess:
+        return ManagedProcess(peer_bin, [str(port), name, *key], work_dir)
+
+    with ManagedProcess(dev_srv, args, work_dir, env) as srv, join("Alpha") as p1:
+        id1 = parse_joined(p1.read_line())
+        with join("Bravo") as p2:
+            id2 = parse_joined(p2.read_line())
+            srv.wait_prefix("Players 2/3")
+            gen = activate(srv, p1, p2, {id1: p1, id2: p2})
+            key2 = read_return_key(p2)
+            p2.send("crash")
+            assert p2.wait_exit() == 3
+        with join("Charlie") as p3, join("Bravo", key2) as p2:
+            id3 = parse_joined(p3.read_line())
+            assert parse_joined(p2.read_line()) == id2
+            assert p2.read_line().startswith(f"Round Load {gen} ")
+            p2.send("loaded")
+            assert p2.read_line() == f"Round Active {gen}"
+            p3.assert_quiet(PERSIST_S)
+            wait_answer(p3, "lobby", lambda lobby: lobby[3:] == [id1, 0, id2, 0, id3, 0])
+            assert set(read_score(p1)) == {id1, id2}
+            # When everybody has gone, the one who waits must not wait for an empty round.
+            for peer in (p1, p2):
+                peer.send("leave")
+                assert peer.wait_exit() == 0
+            assert srv.wait_prefix("World Ended ") == f"World Ended {gen} everybody_left"
+            srv.wait_prefix("World Idle")
+            with join("Dora") as p4:
+                id4 = parse_joined(p4.read_line())
+                activate(srv, p3, p4, {id3: p3, id4: p4})
+
+
 def test_map_rotation(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: Path) -> None:
     """Every map in turn, then what the operator chooses, and a map whose files are not there."""
     names = ["c1mp1", "c1mp2", "c2mp1", "c2mp2", "c3mp1", "c3mp2", "c3mp3", "c3mp4", "c4mp1", "c4mp2"]
@@ -1314,6 +1500,10 @@ def test_map_rotation(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: 
         (partial / "zbd" / "c1").mkdir(parents=True, exist_ok=True)
         (partial / "zbd" / "c1" / file).write_bytes(b"x")
     args = ["--config", str(write_settings(work_dir / "two.toml", '[maps]\nrotation = ["c1mp1", "c4mp2"]\n')), *plain_world_args(port, partial)]
+    refused = run_short(dev_srv, args, work_dir, pipe_stdin=True)
+    assert refused.returncode != 0 and "Mech3Msg.dll" in refused.stderr
+    for file in (partial / "Mech3Msg.dll", partial / "zbd" / "reader.zbd"):
+        file.write_bytes(b"x")
     refused = run_short(dev_srv, args, work_dir, pipe_stdin=True)
     assert refused.returncode != 0 and "c4mp2" in refused.stderr
 
@@ -1645,13 +1835,13 @@ def test_staged_stall(dev_srv: Path, peer_bin: Path, game_root: Path, work_dir: 
                 p2.send("leave")
                 assert p2.wait_exit() == 0
                 assert srv.wait_prefix("Pilot ", no_ready=True) == f"Pilot Away {gen1} {id2}"
-                assert srv.read_line() == f"Place Open {gen1} {id2}"
+                assert srv.read_line() == f"Pilot Left {gen1} {id2}"
             # The place goes to a newcomer. Only the world's own delay ends this round.
             with ManagedProcess(peer_bin, [str(port), "Bravo"], work_dir) as p2_new:
                 id2_new = parse_joined(p2_new.read_line())
                 assert id2_new not in (id1, id2)
                 assert p2_new.read_line().startswith(f"Round Load {gen1} {MAP_KEY} ")
-                assert srv.wait_prefix("Place ", no_ready=True) == f"Place Taken {gen1} {id2} {id2_new}"
+                assert srv.wait_prefix("Pilot ", no_ready=True) == f"Pilot Joined {gen1} {id2_new}"
                 p2_new.send("loaded")
                 ab = srv.wait_prefix("World Aborted ", timeout_s=DEADLINE_S, no_ready=True)
                 assert ab == f"World Aborted {gen1} deadline_expired" and time.monotonic() - t0 >= MIN_DEADLINE_S
@@ -1688,6 +1878,7 @@ def main(argv: list[str]) -> int:
         work_dir = Path(tmp_dir) / "work_café_日本"
         work_dir.mkdir(parents=True, exist_ok=True)
         test_cli(normal_srv, dev_srv, game_root, work_dir)
+        test_runs_as_a_service(dev_srv, peer_bin, game_root, work_dir)
         test_real_cycles(dev_srv, peer_bin, game_root, work_dir)
         test_round_ends(dev_srv, peer_bin, game_root, work_dir)
         test_round_outlives_connections(dev_srv, peer_bin, game_root, work_dir)
@@ -1697,6 +1888,8 @@ def main(argv: list[str]) -> int:
         test_mechs_come_back(dev_srv, peer_bin, game_root, work_dir)
         test_mech_choice(dev_srv, peer_bin, game_root, work_dir)
         test_new_pilots_without_respawns(dev_srv, peer_bin, game_root, work_dir)
+        test_many_pilots(dev_srv, peer_bin, game_root, work_dir)
+        test_late_join_next_round(dev_srv, peer_bin, game_root, work_dir)
         test_map_rotation(dev_srv, peer_bin, game_root, work_dir)
         test_broken_map(dev_srv, peer_bin, game_root, work_dir)
         test_lobby_start(dev_srv, peer_bin, game_root, work_dir)
