@@ -19,6 +19,7 @@ F = np.float32
 GAITS = ("stand", "step", "walk", "trot", "run", "limp")
 MOVING = GAITS[2:]
 REQUIRED = {"hip", "torso", "lfoot", "rfoot"}
+IK_CHANNELS = {side+part for side in "lr" for part in ("thigh", "calf")}
 ROTATION_ONLY = {"torso", "larm", "rarm", "lhand", "rhand"} | {
     f"{side}toe{toe:02}" for side in "lr" for toe in range(1, 5)
 }
@@ -98,10 +99,12 @@ def decode_motion(document, gait):
     require(type(n) is int and 2 <= n <= 100000 and isinstance(duration, (int, float))
             and math.isfinite(duration) and duration > 0, "Corrupt timing or frame count.", gait)
     tracks = {}
+    seen = set()
     for part in document.get("parts", []):
         name = part["name"].lower()
-        require(name not in tracks and name in REQUIRED | ROTATION_ONLY,
+        require(name not in seen and name in REQUIRED | ROTATION_ONLY | IK_CHANNELS,
                 f"Unsupported or duplicate animated channel {name}.", gait)
+        seen.add(name)
         require(len(part.get("frames", [])) == n, f"Inconsistent {name} key count.", gait)
         translations, rotations = [], []
         for frame in part["frames"]:
@@ -112,7 +115,10 @@ def decode_motion(document, gait):
         require(np.isfinite(p).all() and np.isfinite(q).all()
                 and np.max(np.abs(np.sum(q*q, axis=1)-1)) <= 1e-5,
                 f"Nonfinite translation or nonunit {name} rotation.", gait)
-        tracks[name] = (p, q)
+        # pose_gait replaces these rotations with Leg::reach. They are source
+        # data to validate, never an alternate IK track in generated motions.
+        if name not in IK_CHANNELS:
+            tracks[name] = (p, q)
     require(REQUIRED <= tracks.keys(), "Missing hip, torso or ankle channel.", gait)
     return tracks, F(F(n)/F(30))
 
@@ -237,7 +243,7 @@ def references(donors, targets, standing, height):
         while parent:
             names.add(parent)
             parent = t[0]["parents"][parent]
-    for name in names:
+    for name in sorted(names):
         require(name in t[1]["world"], f"LOD 1 lacks {name}.")
         for space in ("local", "world"):
             first, second = t[0][space][name], t[1][space][name]
@@ -295,6 +301,18 @@ def validate_transitions(definition):
         require(lo < hi and (i == 4 or hi > bounds[GAITS[i+1]][0]),
                 "Movement transitions do not overlap.", gait)
     return bounds
+
+
+def definition_speed(definition):
+    """MechData::config_speed for the first saved definition configuration."""
+    from donor_fit import _definition_value
+    mass = _definition_value(definition, "max_mass")
+    rating = _definition_value(definition, "rating")
+    require(isinstance(mass, (int, float)) and isinstance(rating, (int, float))
+            and math.isfinite(mass) and math.isfinite(rating) and mass > 0 and rating > 0,
+            "Definition lacks a finite engine rating and maximum mass for the ground-speed check.")
+    speed = F(F(F(F(F(rating)/F(mass))*F(1.5))*F(10.8))*F(.2778))
+    return float(speed)
 
 
 def rotation_error(first, second):
@@ -358,6 +376,7 @@ def transfer(document, refs, scale, gait):
             output[name][0][i] = (np.linalg.inv(pt) @ wt)[:3]
     result = copy.deepcopy(document)
     result["loop_time"] = float(duration)
+    result['parts'] = [part for part in result['parts'] if part['name'].lower() not in IK_CHANNELS]
     for part in result["parts"]:
         p, q = output[part["name"].lower()]
         part["frames"] = [dict(translation=dict(zip("xyz", map(float, pp))),
@@ -504,12 +523,24 @@ def prepare_gaits(project, donors, targets, motions, chicken, scenes, output, *,
     A staged subset supports incremental fitting diagnostics. Export callers must
     request the default six and require accepted=True, then confirm any reduction.
     """
-    from donor_gait_check import check_visual, stock_sole_vertices, write_strip_poses
+    from donor_gait_check import (check_visual, reach_inputs, stock_sole_vertices,
+                                 visual_reaches, write_strip_poses)
     output = Path(output)
     require(not output.exists(), "Choose a new gait output directory.")
-    refs = references(donors, targets, motions["stand"], project["target_height"])
-    for frames in refs["target"]:
-        validate_knee_stance(frames, chicken, refs["epsilon"])
+    try:
+        require(tuple(gaits) != GAITS or definition is not None,
+                "Six-movement export needs the decoded definition for transitions and ground speed.")
+        refs = references(donors, targets, motions["stand"], project["target_height"])
+        refs["ground_speed"] = definition_speed(definition) if definition is not None else 10.
+        for frames in refs["target"]:
+            validate_knee_stance(frames, chicken, refs["epsilon"])
+    except GaitError as error:
+        output.mkdir(parents=True)
+        report = dict(version=1, accepted=False, movements={}, attempts=[error.record],
+                      affected_movements=list(gaits),
+                      message="Correct the fitted controllers or choose another motion donor; no motion files were written.")
+        (output/"gait-report.json").write_text(json.dumps(report, allow_nan=False), encoding="utf-8")
+        return report
     for frames in refs["target"]+refs["donor"]:
         frames["chicken"] = chicken
     transitions, transition_refusal = None, None
@@ -538,23 +569,26 @@ def prepare_gaits(project, donors, targets, motions, chicken, scenes, output, *,
             def visual(drop):
                 return {g: check_visual(project, generated[g], motions[g], refs, scenes,
                                         scale, drop, g) for g in gaits}
-            visual_reports = visual(0.)
             drop = 0.
-            if any(not row["accepted"] for row in visual_reports.values()):
-                upper_reports = visual(maximum)
-                if all(row["accepted"] for row in upper_reports.values()):
+            inputs = [current for g in gaits for current in reach_inputs(generated[g], refs, g)]
+            if not visual_reaches(project['rig'], inputs, 0.):
+                if visual_reaches(project['rig'], inputs, maximum):
                     low, high = 0., maximum
                     for _ in range(18):
                         middle = (low+high)/2
-                        trial = visual(middle)
-                        if all(row["accepted"] for row in trial.values()):
+                        if visual_reaches(project['rig'], inputs, middle):
                             high = middle
                         else:
                             low = middle
-                    drop, visual_reports = high, visual(high)
+                    drop = high
                 else:
+                    upper_reports = visual(maximum)
                     failed = next((g, row) for g, row in upper_reports.items() if not row["accepted"])
                     raise GaitError(failed[0], "Visual gait check failed.", failures=failed[1]["failures"])
+            visual_reports = visual(drop)
+            if any(not row['accepted'] for row in visual_reports.values()):
+                failed = next((g, row) for g, row in visual_reports.items() if not row['accepted'])
+                raise GaitError(failed[0], "Visual gait check failed.", failures=failed[1]['failures'])
             for gait in gaits:
                 reports[gait]["visual"] = visual_reports[gait]
                 reports[gait]["hip_drop"] = drop

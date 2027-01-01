@@ -3,6 +3,7 @@ import copy
 import json
 import math
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -104,6 +105,8 @@ class DonorGaitTests(unittest.TestCase):
         np.testing.assert_allclose(g.slerp([1, 0, 0, 0], [-1, 0, 0, 0], .3), [1, 0, 0, 0], atol=1e-7)
         q = [math.cos(.4), math.sin(.4), 0, 0]
         np.testing.assert_allclose(g.matrix_quat(g.quat_matrix(q)), q, atol=1e-7)
+        turn = self.data['rotation']
+        np.testing.assert_allclose(g.slerp(turn['first'],turn['second'],turn['fraction']), turn['expected'], atol=1e-6)
 
     def test_visual_solver_hand_calculation_and_clamp_counterexample(self):
         visual = self.data['visual']
@@ -183,6 +186,85 @@ class DonorGaitTests(unittest.TestCase):
         self.assertEqual(bounds['step'], [0,.05])
         with self.assertRaisesRegex(g.GaitError, 'bounds'):
             g.validate_transitions([['motion',['run',['trans',[.8,1.45]]]]])
+
+    def test_source_ik_tracks_are_validated_but_not_exported(self):
+        source = copy.deepcopy(self.data['motion'])
+        ignored = copy.deepcopy(source['parts'][1])
+        ignored['name'] = 'lthigh'
+        source['parts'].append(ignored)
+        output = g.transfer(source, authored_references(1.), 1., 'walk')
+        self.assertNotIn('lthigh', [part['name'] for part in output['parts']])
+        ignored['frames'].pop()
+        with self.assertRaisesRegex(g.GaitError, 'key count'):
+            g.decode_motion(source, 'walk')
+
+    def test_definition_ground_speed_follows_native_engine_formula(self):
+        definition = [['max_mass',[50.], 'configurations',['primary',['engine',['rating',[250]]]]]]
+        self.assertAlmostEqual(g.definition_speed(definition), 22.5018, delta=1e-5)
+
+    def test_segment_measurement_uses_yz_and_inverse_rest_frames(self):
+        frames = authored_frames()
+        frames['local']['lcalf'][0,3] = 12.
+        geometry = g.leg_geometry(frames, 'l')
+        self.assertAlmostEqual(geometry['a'], math.sqrt(13), delta=1e-6)
+        self.assertAlmostEqual(geometry['b'], math.sqrt(8), delta=1e-6)
+        # The large X component is intentionally absent from these lengths.
+        frames['local']['lcalf'] = g.quat_matrix([math.sqrt(.5), math.sqrt(.5), 0, 0])
+        frames['local']['lcalf'][:3,3] = [12,-3,2]
+        self.assertAlmostEqual(g.leg_geometry(frames,'l')['b'], math.sqrt(8), delta=1e-6)
+
+    def test_product_check_writes_measured_strips_and_reports_actual_slip(self):
+        controller = authored_controller()
+        nodes = controller['nodes']
+        controller['models'] = []
+        for node in nodes:
+            if node['name'] in ('lfoot','rfoot'):
+                node['model_index'] = len(controller['models'])
+                controller['models'].append(dict(vertices=[dict(x=0,y=0,z=0),dict(x=.2,y=0,z=0),dict(x=0,y=0,z=.2)]))
+        for control, parent, point in (('larm','torso',[-2,0,0]),('rarm','torso',[2,0,0]),
+                                       ('lhand','larm',[-1,0,0]),('rhand','rarm',[1,0,0])):
+            names = [n['name'] for n in nodes]
+            parent_index = names.index(parent)
+            matrix = np.eye(4)
+            matrix[:3,3] = point
+            nodes[parent_index]['child_indices'].append(len(nodes))
+            nodes.append(dict(name=control,parent_indices=[parent_index],child_indices=[],
+                              data={'Object3d':{'transform':{'Matrix':{f'r{col}{row}':float(matrix[row,col])
+                                  for row in range(3) for col in range(4)}}}}))
+        frames = g.controller_frames(controller)
+        rows = self.data['visual']['bones']
+        bones, references = [], []
+        for row in rows:
+            matrix = g.AXIS@frames['world'][row['control']]@g.AXIS.T
+            bones.append(dict(name=row['name'],control=row['control'],parent=row['parent'],rest=matrix.reshape(-1).tolist()))
+            references.append(dict(name=row['control'],rest=matrix.reshape(-1).tolist()))
+        rig = dict(bones=bones,references=references,walk_x=[0,0],walk_z=[0,0],hip_drop=0,ground_reference=True)
+        project = dict(model='authored',rig=rig,target_height=6.)
+        objects = []
+        for name, points in (('Foot0_Left',[[0,1,0],[.2,1,0],[0,1.2,0]]),
+                             ('Foot0_Right',[[0,-1,0],[.2,-1,0],[0,-1.2,0]]),
+                             ('Pelvis',[[0,0,4],[0,1,4],[0,0,6]])):
+            objects.append(dict(vertices=[dict(position=p,weights=[[name,1.]]) for p in points]))
+        scene = dict(objects=objects)
+        stand = copy.deepcopy(self.data['motion'])
+        for part in stand['parts']:
+            for frame in part['frames']:
+                frame['translation']['z'] = 0
+        motions = dict(stand=stand,step=self.data['motion'],walk=self.data['motion'])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)/'gaits'
+            result = g.prepare_gaits(project,[controller]*2,[controller]*2,motions,True,[scene]*2,
+                                     output,gaits=('stand','step','walk'))
+            self.assertTrue(result['accepted'], result)
+            self.assertEqual(result['hip_drop'],0)
+            self.assertEqual(result['movements']['walk']['visual']['cadence_factor'],1)
+            for gait in motions:
+                with np.load(output/f'authored_{gait}-strip.npz',allow_pickle=False) as data:
+                    self.assertEqual(data['v'].shape[0],8)
+                    self.assertGreaterEqual(float(data['v'][:,:,2].min()),-1e-5)
+            slips = result['movements']['walk']['visual']['lods'][0]['stance_slip']
+            self.assertTrue(slips)
+            self.assertTrue(all(row['slip'] <= row['allowed'] for row in slips))
 
 
 if __name__ == '__main__':

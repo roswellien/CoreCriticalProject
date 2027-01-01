@@ -201,6 +201,8 @@ def stock_sole_vertices(controller, standing):
             points = controller["models"][model]["vertices"]
             if points:
                 vertices[name] = (ancestor[0], np.array([[p[a] for a in "xyz"]+[1] for p in points]))
+    require({side for side, _ in vertices.values()} == {'l','r'},
+            "Stock foot geometry is missing; its ground penetration cannot be measured.")
     return vertices
 
 
@@ -221,9 +223,25 @@ def integrate_velocity(velocities, start, end, duration):
     return total
 
 
+def reach_inputs(document, refs, gait):
+    """Cache native playback poses for the bounded walking-drop search."""
+    native = initialize(document, gait)
+    result = []
+    for frames in refs['target']:
+        for i in range(121):
+            time = float(F(F(i)*native['duration']/F(120)))
+            result.append(control_pose(frames, native['tracks'], time, native['duration']))
+    return result
+
+
+def visual_reaches(rig, inputs, drop):
+    return all(retarget(rig, current, drop)[2] == 0 for current in inputs)
+
+
 def check_visual(project, document, donor_document, refs, scenes, scale, drop, gait):
-    target = initialize(document, gait)
-    stock = initialize(donor_document, gait)
+    speed = (13. if gait == 'limp' else refs.get('ground_speed', 10.)) if gait in MOVING else 0.
+    target = initialize(document, gait, speed=speed)
+    stock = initialize(donor_document, gait, speed=speed)
     duration = target["duration"]
     # Include each key of the actual native 60-frame playback and midpoints.
     times = [float(F(F(i)*duration/F(120))) for i in range(121)]
@@ -289,15 +307,17 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
             failures.append(dict(lod=lod, check="knee_direction", frames=bends))
         # Stock sole penetration is a measured baseline, not an invented plane.
         # Its geometry is provided separately so fitted drawables cannot hide it.
-        stock_soles = refs.get("stock_soles", [None, None])[lod]
+        require('stock_soles' in refs, "Stock sole measurements are missing.")
+        stock_soles = refs['stock_soles'][lod]
         stock_low = []
         for time in times:
             current = control_pose(refs["donor"][lod], stock["tracks"], time, duration)
             minima = []
             for side in "lr":
                 points = [float((vertices_ @ (AXIS.T@current[name]@AXIS).T)[:, 1].min())
-                          for name, (owner, vertices_) in (stock_soles or {}).items() if owner == side]
-                minima.append(min(points) if points else 0.)
+                          for name, (owner, vertices_) in stock_soles.items() if owner == side]
+                require(bool(points), "Stock sole measurements are missing.")
+                minima.append(min(points))
             stock_low.append(minima)
         stock_low = np.asarray(stock_low)
         for i in range(len(times)):
@@ -325,7 +345,9 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                             fitted_slip = abs(travel_t+ankle[i, side]-ankle[i-1, side])
                             stock_slip = abs(travel_d+wd[side]-previous_wd[side])
                             allowed = scale*stock_slip+refs["epsilon"]
-                            row = dict(frame=i/2, side=prefix, slip=float(fitted_slip), stock=float(stock_slip), allowed=float(allowed))
+                            row = dict(frame=i/2, side=prefix, slip=float(fitted_slip), stock=float(stock_slip), allowed=float(allowed),
+                                       hip_travel=float(travel_t), ankle_change=float(ankle[i,side]-ankle[i-1,side]),
+                                       elapsed_seconds=(time-times[i-1])/target['mult'])
                             slip.append(row)
                             if fitted_slip > allowed:
                                 slip_failures.append(row)
@@ -337,7 +359,7 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                                 minimum_sole=low.min(axis=0).tolist(), maximum_support=float(np.min(low, axis=1).max()),
                                 standing_height=float(full_height), knee_errors=bends, stance_slip=slip))
     return dict(accepted=not failures, hip_drop=drop, scale=scale, cadence_factor=target['mult']/stock['mult'],
-                mult=target["mult"], lods=lod_reports, failures=failures)
+                ground_speed=speed, stock_mult=stock['mult'], mult=target["mult"], lods=lod_reports, failures=failures)
 
 
 def write_strip_poses(output, project, document, refs, scenes, drop, gait):

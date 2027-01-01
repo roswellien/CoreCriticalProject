@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "frontend/core_critical/renderer/donor_retarget.hpp"
+#include "gamez/zmath/zmth_vector.h"
 #include "gamez/zsiscript/si_script_json.h"
 #include "mech3/mech_anim.h"
 #include "mech3/mech_parts.h"
@@ -56,6 +57,7 @@ TEST(donor_gaits_native_reach_and_clamping_counterexamples) {
         if (admitted) {
             EXPECT(near(leg.knee_angle, row["knee"], 1e-4f));
             EXPECT(near(leg.thigh_angle, row["thigh"], 1e-4f));
+            EXPECT(near(2 * std::atan2(leg.thigh_q[3], leg.thigh_q[0]), row["roll"], 1e-4f));
             const float recovered_y = leg.thigh_len * std::cos(leg.thigh_angle) +
                                       leg.calf_len * std::cos(leg.thigh_angle + leg.knee_angle);
             const float recovered_z = leg.thigh_len * std::sin(leg.thigh_angle) +
@@ -101,11 +103,23 @@ TEST(donor_gaits_native_reader_wrap_footfalls_and_ground_velocity) {
     EXPECT(near(position[2], data["wrapped"]["hip_z"]));
     animation.feet[0]->translation(time, position);
     EXPECT(near(position[2], data["wrapped"]["left_z"]));
+    const auto turn = data["rotation"];
+    for (int axis = 0; axis < 4; ++axis) {
+        animation.torso_part->rotations[axis] = turn["first"][axis];
+        animation.torso_part->rotations[4 + axis] = turn["second"][axis];
+    }
+    float quaternion[4];
+    animation.torso_part->rotation(animation.loop_time / 8, quaternion);
+    for (int axis = 0; axis < 4; ++axis)
+        EXPECT(near(quaternion[axis], turn["expected"][axis], 1e-6f));
     animation.init(10, 60);
     const auto expected = data["native"];
     EXPECT(near(animation.loop_time, expected["duration"]));
     EXPECT(near(animation.stride, expected["stride"]));
     EXPECT(near(animation.mult, expected["mult"]));
+    for (int axis = 0; axis < 3; ++axis)
+        EXPECT(animation.hip_part->velocities[axis] ==
+               animation.hip_part->velocities[3 * animation.frame_count + axis]);
     EXPECT(near(animation.footfalls(), expected["best"]));
     for (int event = 0; event < 3; ++event)
         EXPECT(near(animation.events[event], expected["events"][event], .01001f));
