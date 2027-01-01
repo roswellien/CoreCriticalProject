@@ -28,7 +28,7 @@ internal static class MapLightingChecks
         {
             ["name"] = name, ["count"] = count, ["least"] = 0, ["most"] = most, ["group"] = group
         };
-        return MapLightingChoices.Read(new JsonObject
+        var reply = new JsonObject
         {
             ["fields"] = new JsonArray(Field("azimuth", 1, 360, "sun"),
                 Field("elevation", 1, 90, "sun"), Field("sun_color", 3, 4, "sun"),
@@ -42,7 +42,9 @@ internal static class MapLightingChecks
                 ["id"] = "noon", ["title"] = "Noon", ["values"] = Values(12, 1.15)
             }),
             ["day"] = new JsonArray(Values(0, 0.1), Values(6, 0.4), Values(12, 1.15), Values(18, 0.9))
-        });
+        };
+        // Through text, as it comes from the bridge.
+        return MapLightingChoices.Read(JsonNode.Parse(reply.ToJsonString())!.AsObject());
     }
 
     private static MapProject NewProject(string folder) =>

@@ -43,12 +43,14 @@ internal static class MapExportChecks
                 case "map-prepare":
                     return Task.FromResult(new JsonObject
                     {
+                        ["ok"] = true,
                         ["base"] = "c1",
                         ["caches"] = new JsonObject { ["c1_recon"] = MakeFolder(cache, "recon") }
                     });
                 case "map-extract-assets":
                     return Task.FromResult(new JsonObject
                     {
+                        ["ok"] = true,
                         ["base"] = "c1", ["terrain"] = MakeFile(cache, "terrain.json"),
                         ["objects"] = MakeFile(cache, "objects.json"),
                         ["textures"] = MakeFolder(cache, "textures"),
@@ -61,6 +63,7 @@ internal static class MapExportChecks
                     afterBuild(archive);
                     return Task.FromResult(new JsonObject
                     {
+                        ["ok"] = true,
                         ["archive"] = archive, ["sha256"] = hash, ["pack_id"] = "ridge",
                         ["title"] = "Ridge", ["version"] = "1.0.0", ["instant_action"] = true,
                         ["missions"] = new JsonArray(
@@ -246,9 +249,9 @@ internal static class MapExportChecks
         bool wasBuilt = false;
         var bridge = new MapBridge("bridge.py", (arguments, _, _) =>
         {
-            string After(string option) => arguments[arguments.ToList().IndexOf(option) + 1];
             var reply = new JsonObject
             {
+                ["ok"] = true,
                 ["pack_id"] = "ridge", ["title"] = "Ridge", ["version"] = "1.0.0",
                 ["instant_action"] = true,
                 ["missions"] = new JsonArray(new JsonObject { ["world"] = "ridge", ["number"] = 1 }),
