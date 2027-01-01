@@ -16,6 +16,7 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdlib>
+#include <optional>
 #include "frontend/sdl/sdl_fit.h"
 #include <map>
 #include <cstdio>
@@ -13444,7 +13445,8 @@ void forget_first_polygons_of_world(zcls::Node* world) {
 }
 
 // The pilots' walking map built with the world's boxes and placed models kept (zcls::SteadyWorld,
-// as nav::service builds it) is cell for cell the one built without, round the player's start.
+// in the same batches as nav::service builds it) is cell for cell the one built without, round the
+// player's start.
 // MW3_NAV_MISSION=<directory index>:<mission number> plays another mission than c1m1.
 TEST(mission_nav_tiles_are_the_same_in_a_steady_world_headless) {
   if (!have_game()) return;
@@ -13476,7 +13478,9 @@ TEST(mission_nav_tiles_are_the_same_in_a_steady_world_headless) {
     engine.set_launch(l);
     app.post_intro_ = &mech3::states().load;
     int frames = 0, cells = 0, walls = 0, different = 0;
-    double plain_ms = 0, steady_ms = 0;
+    struct Took {
+      double all_ms = 0, longest_batch_ms = 0;
+    } plain_took, steady_took;
     engine.on_present = [&](int) {
       if (app.current() != &mech3::states().core) return;
       if (++frames != 3) return;
@@ -13485,23 +13489,30 @@ TEST(mission_nav_tiles_are_the_same_in_a_steady_world_headless) {
       float at[9] = {};
       mech3::hud_object_place(engine.object_of(engine.field32(engine.pilot(), 0x14)), at);
       const int tile_x = nav::tile_of(nav::cell_of(at[0])), tile_z = nav::tile_of(nav::cell_of(at[2]));
-      auto build = [&](nav::Grid& grid) {
+      auto build = [&](nav::Grid& grid, bool keep_world) {
+        constexpr int kPlacesInABatch = 768;  // the queue's share of a frame
+        Took took;
         forget_first_polygons_of_world(world);
         grid.reset(&nav::zcls_world());
-        const auto start = std::chrono::steady_clock::now();
         for (int z = -1; z <= 1; ++z)
-          for (int x = -1; x <= 1; ++x) {
-            int steps = 1 << 30;
-            grid.build(tile_x + x, tile_z + z, &steps);
-          }
-        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+          for (int x = -1; x <= 1; ++x)
+            for (bool done = false; !done;) {
+              const auto start = std::chrono::steady_clock::now();
+              {
+                std::optional<zcls::SteadyWorld> kept;
+                if (keep_world) kept.emplace();
+                int steps = kPlacesInABatch;
+                done = grid.build(tile_x + x, tile_z + z, &steps);
+              }
+              const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+              took.all_ms += ms;
+              took.longest_batch_ms = std::max(took.longest_batch_ms, ms);
+            }
+        return took;
       };
       nav::Grid plain, steady;
-      plain_ms = build(plain);
-      {
-        const zcls::SteadyWorld kept;
-        steady_ms = build(steady);
-      }
+      plain_took = build(plain, false);
+      steady_took = build(steady, true);
       for (const auto& [key, tile] : plain.all()) {
         const nav::Tile& other = *steady.all().at(key);
         for (size_t i = 0; i < tile->cells.size(); ++i) {
@@ -13517,8 +13528,10 @@ TEST(mission_nav_tiles_are_the_same_in_a_steady_world_headless) {
     pump.limit = 1200;
     pump.stop = [&] { return frames > 3; };
     app.run(pump);
-    std::fprintf(stderr, "  walking map: %d cells, %d walled, %d different; %.0f ms plain, %.0f ms steady\n", cells, walls, different, plain_ms, steady_ms);
-    EXPECT(cells > 0 && walls > 0);
+    std::fprintf(stderr, "  walking map: %d cells, %d walled, %d different; plain %.0f ms, longest batch %.2f; steady %.0f ms, longest %.2f\n", cells, walls,
+                 different, plain_took.all_ms, plain_took.longest_batch_ms, steady_took.all_ms, steady_took.longest_batch_ms);
+    EXPECT(cells > 0);
+    if (!std::getenv("MW3_NAV_MISSION")) EXPECT(walls > 0);  // c1m1's start has some, c4m2's none
     EXPECT(different == 0);
     app.stop_game();
     app.exit_instance();

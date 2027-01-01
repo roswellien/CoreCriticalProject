@@ -74,16 +74,97 @@ const float* place_vertices(Model& m) {
 
 void copy_vertex(float* dst, const float* world, uint32_t index) { std::memcpy(dst, world + 3 * index, 12); }
 
+// A strip is tested as its triangles, any other polygon whole.
+constexpr uint32_t kStrip = 0x400;
+uint32_t pieces_of(const Polygon& p) {
+  const uint32_t corners = p.flags & 0xff;
+  if (!(p.flags & kStrip)) return 1;
+  return corners > 2 ? corners - 2 : 0;
+}
+
+// A node's model as placed in the world under `matrix`: what the ground and segment tests
+// would work out again for every query. Each normal is worked out when it is first asked for.
+struct PlacedModel {
+  const Model* model = nullptr;
+  zmth::Mat34 matrix;
+  bool matrix_is_identity = false;
+  // False for a model this can't keep: a polygon without three corners takes its normal from what
+  // the last one left in g_s.poly, and a corner number past the vertices reads g_s.world's rest.
+  bool usable = false;
+  std::vector<float> vertices;
+  std::vector<uint32_t> first_piece;  // each polygon's first place in `normals`
+  std::vector<float> normals;
+  std::vector<uint8_t> normal_known;
+  const float* normal(uint32_t polygon, uint32_t piece, const float* corners) {
+    const uint32_t at = first_piece[polygon] + piece;
+    float* n = normals.data() + 3 * at;
+    if (!normal_known[at]) {
+      zmth::poly_normal(corners, corners + 3, corners + 6, n);
+      normal_known[at] = 1;
+    }
+    return n;
+  }
+};
+bool g_keep_placed = false;
+std::unordered_map<const zcls::Node*, PlacedModel> g_placed;
+
+bool can_be_kept(const Model& model) {
+  const uint32_t vertices = hdr(model, 0x14);
+  for (uint32_t i = 0; i < hdr(model, 0x10); ++i) {
+    const Polygon& p = model.polygons[i];
+    const uint32_t corners = p.flags & 0xff;
+    if (corners < 3) return false;
+    for (uint32_t c = 0; c < corners; ++c)
+      if (static_cast<uint32_t>(p.vertex_indices[c]) >= vertices) return false;
+  }
+  return true;
+}
+
+// The node's model as last placed, placed again if it has moved; null for one that can't be kept.
+PlacedModel* placed_model(const zcls::Node* node, Model& model) {
+  zmth::MatrixStack& stack = zmth::matrix_stack();
+  const bool is_identity = stack.is_identity() != 0;
+  PlacedModel& placed = g_placed[node];
+  const bool same_place =
+      placed.model == &model && placed.matrix_is_identity == is_identity &&
+      (is_identity || std::memcmp(&placed.matrix, &stack.matrix(), sizeof placed.matrix) == 0);
+  if (same_place) return placed.usable ? &placed : nullptr;
+  placed.model = &model;
+  placed.matrix = stack.matrix();
+  placed.matrix_is_identity = is_identity;
+  placed.usable = can_be_kept(model);
+  if (!placed.usable) return nullptr;
+  const float* vertices = place_vertices(model);
+  placed.vertices.assign(vertices, vertices + 3 * hdr(model, 0x14));
+  const uint32_t polygons = hdr(model, 0x10);
+  placed.first_piece.resize(polygons);
+  uint32_t pieces = 0;
+  for (uint32_t i = 0; i < polygons; ++i) {
+    placed.first_piece[i] = pieces;
+    pieces += pieces_of(model.polygons[i]);
+  }
+  placed.normals.resize(3 * pieces);
+  placed.normal_known.assign(pieces, 0);
+  return &placed;
+}
+int32_t ground_core(zcls::Node* node, zcls::GroundHits* out, const float* probes, const int32_t* mask,
+                    int32_t count, float top, const float* v, const Polygon& poly, const float* kept_normal);
+
 // One polygon of the model: a strip is tested as its triangles (the count
 // byte set to 3 while they are), a plain polygon whole. `degenerate` is
 // what a strip of two vertices or fewer leaves as the result.
 int32_t test_polygon(zcls::Node* node, Polygon& p, const float* world, const float* probes, const int32_t* mask,
-                     int32_t count, float top, zcls::GroundHits* out, int32_t degenerate) {
+                     int32_t count, float top, zcls::GroundHits* out, int32_t degenerate,
+                     PlacedModel* placed, uint32_t index) {
+  auto test_piece = [&](uint32_t piece) {
+    const float* normal = placed ? placed->normal(index, piece, g_s.poly) : nullptr;
+    return ground_core(node, out, probes, mask, count, top, g_s.poly, p, normal);
+  };
   const uint32_t flags = p.flags;
   const uint32_t n = flags & 0xff;
   if (!(flags & 0x400)) {
     for (uint32_t i = 0; i < n; ++i) copy_vertex(g_s.poly + 3 * i, world, p.vertex_indices[i]);
-    return polygon_ground(node, out, probes, mask, count, top, g_s.poly, p);
+    return test_piece(0);
   }
   p.flags = (flags & ~0xffu) | 3;
   int32_t r = degenerate;
@@ -92,7 +173,7 @@ int32_t test_polygon(zcls::Node* node, Polygon& p, const float* world, const flo
       copy_vertex(g_s.poly, world, p.vertex_indices[s - 2]);
       copy_vertex(g_s.poly + 3, world, p.vertex_indices[(s - 1) | 1]);
       copy_vertex(g_s.poly + 6, world, p.vertex_indices[s & ~1u]);
-      r = polygon_ground(node, out, probes, mask, count, top, g_s.poly, p);
+      r = test_piece(s - 2);
       if (r) break;
     }
   }
@@ -288,87 +369,6 @@ int32_t box_segments(zcls::Node* node, zcls::SegmentHits* out, const float* segs
   return any;
 }
 
-namespace {
-// A strip is tested as its triangles, any other polygon whole.
-constexpr uint32_t kStrip = 0x400;
-uint32_t pieces_of(const Polygon& p) {
-  const uint32_t corners = p.flags & 0xff;
-  if (!(p.flags & kStrip)) return 1;
-  return corners > 2 ? corners - 2 : 0;
-}
-
-// A node's model as placed in the world under `matrix`: what model_segments would work out again
-// for every query. Each normal is worked out when it is first asked for.
-struct PlacedModel {
-  const Model* model = nullptr;
-  zmth::Mat34 matrix;
-  bool matrix_is_identity = false;
-  // False for a model this can't keep: a polygon without three corners takes its normal from what
-  // the last one left in g_s.poly, and a corner number past the vertices reads g_s.world's rest.
-  bool usable = false;
-  std::vector<float> vertices;
-  std::vector<uint32_t> first_piece;  // each polygon's first place in `normals`
-  std::vector<float> normals;
-  std::vector<uint8_t> normal_known;
-  const float* normal(uint32_t polygon, uint32_t piece, const float* corners) {
-    const uint32_t at = first_piece[polygon] + piece;
-    float* n = normals.data() + 3 * at;
-    if (!normal_known[at]) {
-      zmth::poly_normal(corners, corners + 3, corners + 6, n);
-      normal_known[at] = 1;
-    }
-    return n;
-  }
-};
-bool g_keep_placed = false;
-std::unordered_map<const zcls::Node*, PlacedModel> g_placed;
-
-bool can_be_kept(const Model& model) {
-  const uint32_t vertices = hdr(model, 0x14);
-  for (uint32_t i = 0; i < hdr(model, 0x10); ++i) {
-    const Polygon& p = model.polygons[i];
-    const uint32_t corners = p.flags & 0xff;
-    if (corners < 3) return false;
-    for (uint32_t c = 0; c < corners; ++c)
-      if (static_cast<uint32_t>(p.vertex_indices[c]) >= vertices) return false;
-  }
-  return true;
-}
-
-// The node's model as last placed, placed again if it has moved; null for one that can't be kept.
-PlacedModel* placed_model(const zcls::Node* node, Model& model) {
-  zmth::MatrixStack& stack = zmth::matrix_stack();
-  const bool is_identity = stack.is_identity() != 0;
-  PlacedModel& placed = g_placed[node];
-  const bool same_place =
-      placed.model == &model && placed.matrix_is_identity == is_identity &&
-      (is_identity || std::memcmp(&placed.matrix, &stack.matrix(), sizeof placed.matrix) == 0);
-  if (same_place) return placed.usable ? &placed : nullptr;
-  placed.model = &model;
-  placed.matrix = stack.matrix();
-  placed.matrix_is_identity = is_identity;
-  placed.usable = can_be_kept(model);
-  if (!placed.usable) return nullptr;
-  const float* vertices = place_vertices(model);
-  placed.vertices.assign(vertices, vertices + 3 * hdr(model, 0x14));
-  const uint32_t polygons = hdr(model, 0x10);
-  placed.first_piece.resize(polygons);
-  uint32_t pieces = 0;
-  for (uint32_t i = 0; i < polygons; ++i) {
-    placed.first_piece[i] = pieces;
-    pieces += pieces_of(model.polygons[i]);
-  }
-  placed.normals.resize(3 * pieces);
-  placed.normal_known.assign(pieces, 0);
-  return &placed;
-}
-}  // namespace
-
-void keep_placed_models(bool on) {
-  g_keep_placed = on;
-  g_placed.clear();
-}
-
 // Mech3.exe 1.2 @ 0x0054f450. A strip's triangles carry their own corners'
 // texture coordinates. A strip of two vertices or fewer at the cached index
 // reads an unset stack slot as its result in the exe; 0 here.
@@ -423,12 +423,14 @@ void model_segments(zcls::Node* node, Model* model, const float* segs, const int
 // walked backwards, within 0.0001; the height is the polygon's plane at the
 // probe. A record's next slot gets the normal and height even when the
 // probe is above top (and so not counted).
-int32_t polygon_ground(zcls::Node* node, zcls::GroundHits* out, const float* probes, const int32_t* mask,
-                       int32_t count, float top, const float* v, const Polygon& poly) {
+namespace {
+int32_t ground_core(zcls::Node* node, zcls::GroundHits* out, const float* probes, const int32_t* mask,
+                    int32_t count, float top, const float* v, const Polygon& poly, const float* kept_normal) {
   using zgeo::X;
   int32_t all_in = 1, any = 1;
   float n[3];
-  zmth::poly_normal(v, v + 3, v + 6, n);
+  if (kept_normal) std::memcpy(n, kept_normal, sizeof n);
+  else zmth::poly_normal(v, v + 3, v + 6, n);
   if (!(n[1] > 0.0f)) return 0;
   int32_t in[24];
   for (int32_t k = count - 1; k >= 0; --k) in[k] = mask[k];
@@ -483,20 +485,34 @@ int32_t polygon_ground(zcls::Node* node, zcls::GroundHits* out, const float* pro
   }
   return all_in;
 }
+}  // namespace
+
+int32_t polygon_ground(zcls::Node* node, zcls::GroundHits* out, const float* probes, const int32_t* mask,
+                       int32_t count, float top, const float* v, const Polygon& poly) {
+  return ground_core(node, out, probes, mask, count, top, v, poly, nullptr);
+}
+
+void keep_placed_models(bool on) {
+  g_keep_placed = on;
+  g_placed.clear();
+}
 
 // Mech3.exe 1.2 @ 0x0054c5f0
 void model_ground(zcls::Node* node, Model* model, const float* probes, const int32_t* mask, int32_t count,
                   float top, zcls::GroundHits* out) {
   if (!model || hdr(*model, 0x10) == 0) return;
-  const float* world = place_vertices(*model);
+  PlacedModel* placed = g_keep_placed ? placed_model(node, *model) : nullptr;
+  const float* world = placed ? placed->vertices.data() : place_vertices(*model);
   int32_t top_bits;
   std::memcpy(&top_bits, &top, 4);
   const uint32_t cached = hdr(*model, 0x58);
-  if (test_polygon(node, model->polygons[cached], world, probes, mask, count, top, out, top_bits)) return;
+  if (test_polygon(node, model->polygons[cached], world, probes, mask, count, top, out, top_bits, placed,
+                   cached))
+    return;
   int32_t r = 0;
   for (uint32_t i = 0; i < hdr(*model, 0x10) && !r; ++i) {
     if (i == hdr(*model, 0x58)) continue;
-    r = test_polygon(node, model->polygons[i], world, probes, mask, count, top, out, 0);
+    r = test_polygon(node, model->polygons[i], world, probes, mask, count, top, out, 0, placed, i);
     if (r) std::memcpy(model->header + 0x58, &i, 4);
   }
 }

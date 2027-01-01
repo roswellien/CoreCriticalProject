@@ -89,8 +89,8 @@ struct SegmentOptions {
 };
 SegmentOptions& segment_options();
 
-// Ours: while one of these exists, segment_query keeps the world boxes and placed models it has
-// worked out and uses them again. The answers are the same. Make one only round many queries
+// Ours: while one of these exists, ground_query and segment_query keep the world boxes and placed models
+// they have worked out and use them again. The answers are the same. Make one only round many queries
 // with nothing between them that moves a node, edits a model or loads a world.
 class SteadyWorld {
  public:

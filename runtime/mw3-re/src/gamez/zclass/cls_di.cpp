@@ -70,20 +70,66 @@ void ground_children(Node* node, const int32_t* mask, bool all) {
     if (all || tested(node->children[i])) ground_node(node->children[i], node->child_count(), mask);
 }
 
-// Mech3.exe 1.2 @ 0x004f1350. Masks out the probes outside the node's box in
-// x and z; 1 when none is left inside (the node is skipped), also for a node
-// without a box.
-int box_test(Node* node, int32_t* mask) {
-  if (!(node->flags() & kHasBox)) return 1;
+// What a SteadyWorld keeps for a node, with the parent's matrix it was worked out for. A node can
+// be reached under another matrix, and then it is worked out again.
+template <typename Value> struct Kept {
+  zmth::Mat34 parent;
+  bool parent_is_identity = false;
+  bool known = false;
+  Value value;
+};
+int g_steady_worlds = 0;
+
+// The node's value: the kept one in a SteadyWorld, else worked out now.
+template <typename Value>
+const Value& kept_or_fresh(std::unordered_map<const Node*, Kept<Value>>& all, Node* node,
+                           void (*work_out)(Node*, Value&)) {
+  static Value fresh;
+  if (g_steady_worlds == 0) {
+    work_out(node, fresh);
+    return fresh;
+  }
+  zmth::MatrixStack& stack = zmth::matrix_stack();
+  const bool parent_is_identity = stack.is_identity() != 0;
+  Kept<Value>& kept = all[node];
+  const bool same_parent =
+      kept.known && kept.parent_is_identity == parent_is_identity &&
+      (parent_is_identity || std::memcmp(&kept.parent, &stack.matrix(), sizeof kept.parent) == 0);
+  if (!same_parent) {
+    work_out(node, kept.value);
+    kept.parent = stack.matrix();
+    kept.parent_is_identity = parent_is_identity;
+    kept.known = true;
+  }
+  return kept.value;
+}
+
+// The lowest and highest x and z of a node's box in the world.
+struct GroundBounds {
+  float minx, maxx, minz, maxz;
+};
+void work_out_ground_bounds(Node* node, GroundBounds& bounds) {
+  auto& [minx, maxx, minz, maxz] = bounds;
   float c[8][2];
   node_box_xz(node, c);
-  float minx = c[0][0], maxx = c[0][0], minz = c[0][1], maxz = c[0][1];
+  minx = maxx = c[0][0];
+  minz = maxz = c[0][1];
   for (int i = 1; i < 8; ++i) {
     if (c[i][0] < minx) minx = c[i][0];
     else if (c[i][0] > maxx) maxx = c[i][0];
     if (c[i][1] < minz) minz = c[i][1];
     else if (maxz < c[i][1]) maxz = c[i][1];
   }
+}
+std::unordered_map<const Node*, Kept<GroundBounds>> g_kept_bounds;
+
+// Mech3.exe 1.2 @ 0x004f1350. Masks out the probes outside the node's box in
+// x and z; 1 when none is left inside (the node is skipped), also for a node
+// without a box.
+int box_test(Node* node, int32_t* mask) {
+  if (!(node->flags() & kHasBox)) return 1;
+  const auto& [minx, maxx, minz, maxz] =
+      kept_or_fresh(g_kept_bounds, node, work_out_ground_bounds);
   int none = 1;
   for (int32_t k = 0; k < g_q.count; ++k) {
     if (!mask[k]) continue;
@@ -237,37 +283,9 @@ void work_out_world_box(Node* node, WorldBox& box) {
   }
 }
 
-// What a SteadyWorld keeps: each node's box, with the parent's matrix it was worked out for. A
-// node can be reached under another matrix, and then its box is worked out again.
-struct KeptBox {
-  zmth::Mat34 parent;
-  bool parent_is_identity = false;
-  bool known = false;
-  WorldBox box;
-};
-int g_steady_worlds = 0;
-std::unordered_map<const Node*, KeptBox> g_kept_boxes;
+std::unordered_map<const Node*, Kept<WorldBox>> g_kept_boxes;
 
-const WorldBox& world_box(Node* node) {
-  static WorldBox fresh;
-  if (g_steady_worlds == 0) {
-    work_out_world_box(node, fresh);
-    return fresh;
-  }
-  zmth::MatrixStack& stack = zmth::matrix_stack();
-  const bool parent_is_identity = stack.is_identity() != 0;
-  KeptBox& kept = g_kept_boxes[node];
-  const bool same_parent =
-      kept.known && kept.parent_is_identity == parent_is_identity &&
-      (parent_is_identity || std::memcmp(&kept.parent, &stack.matrix(), sizeof kept.parent) == 0);
-  if (!same_parent) {
-    work_out_world_box(node, kept.box);
-    kept.parent = stack.matrix();
-    kept.parent_is_identity = parent_is_identity;
-    kept.known = true;
-  }
-  return kept.box;
-}
+const WorldBox& world_box(Node* node) { return kept_or_fresh(g_kept_boxes, node, work_out_world_box); }
 
 // Mech3.exe 1.2 @ 0x004f1640. Masks out the segments whose box misses the
 // node's (both boxes in world space); 1 when none is left. With
@@ -528,6 +546,7 @@ SteadyWorld::SteadyWorld() {
 SteadyWorld::~SteadyWorld() {
   if (--g_steady_worlds > 0) return;
   g_kept_boxes.clear();
+  g_kept_bounds.clear();
   zmod::keep_placed_models(false);
 }
 
