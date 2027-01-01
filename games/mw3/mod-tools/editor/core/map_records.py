@@ -42,6 +42,11 @@ NEW_VALUE = 0
 WHEN_INSIDE = 8
 REGION_NAME = 9
 
+# A record the pack adds to an archive's manifest: the same flags as the archive's
+# own records, our comment, and a fixed datetime so a build repeats byte for byte.
+MADE_BY_MOD_STUDIO = "Made by Mod Studio"
+MADE_DATETIME = "2000-01-01T00:00:00.00Z"
+
 Position = list[float]
 
 
@@ -164,6 +169,34 @@ def _drop_nav_names_inside(value: Any, gone: set[str]) -> None:
                 continue
         _drop_nav_names_inside(value[place], gone)
         place += 1
+
+
+def add_manifest_entry(manifest: Any, name: str) -> bool:
+    """List a new record in an archive's manifest, once, last. False when it was listed.
+
+    A record the manifest does not list is not packed, so a record the pack adds
+    (player_loadout.zrd) needs an entry: the same flags as the archive's own
+    records, the comment "Made by Mod Studio", and a fixed datetime, so that a
+    build repeats byte for byte.
+    """
+    if not isinstance(manifest, list):
+        raise RecordError("the manifest is not a list")
+    for entry in manifest:
+        if isinstance(entry, dict) and entry.get("name") == name:
+            return False
+    flags = 0
+    for entry in manifest:
+        if isinstance(entry, dict) and isinstance(entry.get("flags"), int):
+            flags = entry["flags"]
+            break
+    manifest.append(
+        {
+            "name": name,
+            "flags": flags,
+            "info": {"Valid": {"comment": MADE_BY_MOD_STUDIO, "datetime": MADE_DATETIME}},
+        }
+    )
+    return True
 
 
 def _corners(region: Any) -> list[Position]:
@@ -345,8 +378,13 @@ def plan_edits(
         place = _value_place(record, "player")
         if place is None:
             raise RecordError(f"{archive}.zbd, aiv.zrd: 'player' is missing")
-        base_start = record[place][1]
-        regions, entered = _player_watches(aiv)
+        try:
+            base_start = record[place][1]
+            regions, entered = _player_watches(aiv)
+        except (IndexError, TypeError, ValueError) as error:
+            raise RecordError(
+                f"{archive}.zbd, aiv.zrd: the player's record isn't as expected"
+            ) from error
         for region in regions:
             if region != START_REGION and not region.startswith(tuple(BOUNDARY_MARGINS)):
                 continue

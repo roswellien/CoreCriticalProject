@@ -57,6 +57,12 @@ int32_t mission_dir_index(const char* dir) {
   return -1;
 }
 
+// Ours (#1346): the launch's world, for mech3/mission_launch.cpp, which cannot
+// include mech3/mission.h beside mech3/mech.h (the two Handle types clash).
+int32_t launch_world_index() { return missions().current; }
+const char* launch_world_dir(int32_t index) { return mission_dir(index); }
+bool launch_world_is_added(int32_t index) { return index >= 9 && index < mission_dir_count(); }
+
 // Ours (#1345): a single stock base cannot inherit from another added world.
 std::map<std::string, int32_t>& mod_world_bases() {
   static std::map<std::string, int32_t> bases;
@@ -74,6 +80,14 @@ int32_t mission_base_index(int32_t index) {
 }
 
 const char* mission_base_dir(int32_t index) { return mission_dir(mission_base_index(index)); }
+
+// Ours (#1347): the maps of c4b's missions go by c4, as their briefings have them.
+std::string mission_base_map_name(int32_t index, int32_t number, bool is_instant_action) {
+  if (mission_base_index(index) == index) return "";
+  std::string world = mission_base_dir(index);
+  if (world == "c4b") world = "c4";
+  return world + (is_instant_action ? std::string("ia") : "m" + std::to_string(number));
+}
 
 std::vector<std::string> mission_texture_folders(const std::vector<std::string>& roots,
                                                 const std::string& world,

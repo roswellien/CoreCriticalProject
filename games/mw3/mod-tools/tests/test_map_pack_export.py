@@ -114,6 +114,7 @@ class MapExportTests(unittest.TestCase):
     def test_parts_the_game_cannot_use_stop_the_export_until_left_out(self) -> None:
         self.set_state("spawn", "saved")
         self.set_state("nav", "saved")
+        self.set_state("drop_config.player", "saved")
         factories = [an_object("factory", number) for number in (1, 2)]
         others = [an_object("spawn"), an_object("nav"), an_object("dock"), an_object("trig_evac")]
         self.write(assets=factories + others, drop_config={"player_mech": "mech_madcat"})

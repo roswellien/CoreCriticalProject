@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 #include "gamez/zreader/zreader.h"
@@ -844,6 +845,7 @@ uint32_t GameEngine::message_box1(int32_t a, int32_t caption, int32_t text, cons
 // ---- the briefing (mech3/briefing, campaign.md section 7, item 5) ----
 
 bool launch_player();  // 0x00491150 (mech3/mission_launch.h, whose mech headers clash with pilot.h)
+void set_launch_keep_pilot(bool keep_pilot);  // ours (#1346), same header
 
 namespace {
 BriefingScreen* briefing_of(const GameEngine& e, Handle s) { return dynamic_cast<BriefingScreen*>(e.screen_of(s)); }
@@ -999,7 +1001,12 @@ void GameEngine::briefing_map_image(ztwod::Dialog* d, zrdr::Node* section) {
   ztwod::Host& h = ztwod::host();
   h.image_path("..\\data\\common\\images\\maps");
   const char* name = zrdr::get_string(section, "MAP");
-  briefing_pick_map(name);
+  // Ours (#1347): a made world has no briefing of its own, which would name the map. Only the
+  // radar and the compass get the base's: the briefing's picture would show the base mission.
+  const bool is_instant_action = launch_.type == 2;
+  const std::string base_map =
+      name ? "" : mission_base_map_name(launch_.index, launch_.number, is_instant_action);
+  briefing_pick_map(base_map.empty() ? name : base_map.c_str());
   zimg::Texture* t = name ? h.image_get(name) : nullptr;
   if (!d || !t) return;
   ztwod::Image& im = d->images[0];
@@ -1118,6 +1125,7 @@ bool GameEngine::missions_loaded() { return missions().finished(); }
 bool GameEngine::mission_launch() {
   if (mission_renderer_refused_) return false;
   zrndr::set_menu_background_source(nullptr);
+  set_launch_keep_pilot(launch_.keep_pilot);  // ours (#1346): a single mission runs on the stand-in pilot
   const bool ok = launch_player();
   if (ok) mission_salvage().clear();
   // Ours (salvage_chance.h): a campaign mission's odds, when a mounted mod sets them.

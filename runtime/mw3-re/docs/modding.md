@@ -653,8 +653,45 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
 - The start and nav points go to the ground of the edited map below or above them, the surface
   nearest to their own height. A place outside the ground is refused.
 - A reader archive with a changed record is packed again from the builder's cache. The others are
-  copies of the install's own files.
-- Custom drop loadouts are refused (`drop_config` must be absent, `null`, or `{}`).
+  copies of the install's own files. A record the pack adds (below) gets a manifest entry: the same
+  flags as the archive's own records, the comment "Made by Mod Studio", and a fixed datetime, so a
+  build repeats byte for byte.
+- A map's own drop loadout is written as a new record `player_loadout.zrd` in the mission's own
+  archives, `readerm<n>.zbd` and `readeria1.zbd` (never `reader.zbd`, never a `dfn_*.zrd`): being in
+  the map's own mission archive, it can't reach any other mission, and the original never asks for
+  that name. The record is `["version",[1],"mech",["madcat"],"configuration",[<a loadout body exactly
+  as in dfn_*.zrd>]]`, starting from the mech's primary loadout of the cached `dfn_<mech>.zrd`. The
+  `drop_config` keys that reach the game are `player_mech` (`mech_<name>`, one of the game's own
+  mechs), `weapons` (part to a weapon name or a list of names), `armor_tons`, `heatsinks` and
+  `jump_jets`; a key that is
+  absent keeps the stock value, and `weapons` replaces the primary loadout's weapons as a whole.
+  `lancemates`, `drop_type` and `tonnage` are accepted and ignored (they are listed as project values
+  the map doesn't use): lancemates are made in a campaign only, and the chassis decides the tonnage.
+  An unknown weapon or part is refused, naming it. A weapon the mech's tech can't carry is refused
+  ("it is a Clan weapon." / "an Inner Sphere weapon."), a part with no mount is refused, and there
+  are at most 16 weapons: a part's weapons go to its firepoints in the file's order, starting again
+  at the first when there are more weapons than mounts. Each weapon that needs ammunition gets one
+  ton of it (its rounds per ton), in its own part or the first of left torso, right torso, centre
+  torso, left arm, right arm, left leg, right leg, head with a free slot; with none free it is
+  refused. CASE in a part that has no ammunition left goes. `heatsinks` counts the 10 in the engine
+  too (under 10 is refused); only the difference from the stock body changes: the last ones are
+  removed, or new ones of the body's own kind are added to the first of left torso, right torso, left
+  arm, right arm, left leg, right leg, centre torso, head with enough free slots. `jump_jets` the same
+  way in right leg, left leg, centre torso, left torso, right torso, never negative and never over the
+  mech's limit. `armor_tons` is above 0 in steps of 0.5 and at most what the mech can carry; the record
+  holds one number for both arms, both legs and both side torsos, so the points stay symmetrical and
+  add up to exactly the tons' points. A part or the whole mech with no room left, or a loadout heavier
+  than the mech, is refused. Every refusal is one `drop_config.<key>: ...` sentence naming the part,
+  weapon or number a map maker can change.
+  At run time the record is read only on an added world (index 9 up, never a stock one with the same
+  record mounted), and only for Instant Action or a single mission — never a network game, never a
+  campaign, where the pilot's own mech and store decide (the log says the loadout was left out). The
+  body is read by the same code as a stock loadout, then checked as a pilot's loadout: a fault leaves
+  the pilot's own mech in place and the log names the cause. When it applies, the log says
+  `mw3: map loadout: <mech>, <n> weapons (<world>)`; the slot is never written, so the pilot's choice
+  is back after the mission, and the mech's first skin is used when its chassis isn't the slot's. The
+  Studio lists what a map may set through the bridge's `map-loadout-options` command, so it offers
+  nothing the builder refuses.
 - Ours (#1020): authored objectives replace the map mission's `primary`, `secondary`, `final`
   and `fail` groups in `objectives.zrd`, in its own `m<n>` block. Other missions stay unchanged.
   Empty primary and secondary lists keep the base goals unless a placed object has
@@ -702,6 +739,8 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   textures, sounds and lighting, and the HD packs for that world
   ([a map world's stock base](#a-map-worlds-stock-base-1345)). A runtime from before that row shows
   a red and green checker pattern instead.
+- The radar and the compass use the mission map of the base's same mission, which also decides where
+  north is: +Z in maps of c1 and c2, -Z in maps of c3, c4 and c4b.
 
 **Building from Python:** prepare the base caches once (or after install changes), then build the
 archive into a folder outside the game install:

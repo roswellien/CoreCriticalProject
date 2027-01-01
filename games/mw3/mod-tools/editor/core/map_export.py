@@ -255,6 +255,8 @@ def _not_in_game(
         "objectives": bool(objectives.get("primary") or objectives.get("secondary")),
         "briefing": bool(objectives.get("briefing_text")),
         "drop_config.lance": bool(drop_config.get("lancemates")),
+        "drop_config.drop_type": bool(drop_config.get("drop_type")),
+        "drop_config.tonnage": drop_config.get("tonnage") is not None,
         **{
             f"lighting.{group}": any(lighting.get(name) for name in names)
             for group, names in LIGHTING_GROUPS.items()

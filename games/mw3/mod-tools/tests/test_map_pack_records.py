@@ -241,6 +241,11 @@ class RegionTests(unittest.TestCase):
         self.base["aiv.zrd"][0][1][5] = None
         self.assertEqual(set(self.edits([2000.0, 5.0, 0.0])), {"aiv.zrd"})
 
+    def test_a_damaged_player_record_is_refused_with_the_name_of_its_file(self) -> None:
+        self.base["aiv.zrd"][0][1][5] = [[1, 0]]  # Too short for an entry that watches a region.
+        with self.assertRaisesRegex(RecordError, "readerm4.zbd, aiv.zrd: the player's record"):
+            self.edits([110.0, 5.0, 80.0])
+
     def test_a_start_in_a_region_to_stay_out_of_is_refused(self) -> None:
         # As on c4b: going into the first region warns the player, and into the second one loses.
         self.base["aiv.zrd"][0][1][5] = [
@@ -695,6 +700,33 @@ class ObjectiveTriggerTests(unittest.TestCase):
         self.base["readerm1", "aiv.zrd"][0] = self.base["readerm1", "aiv.zrd"][0][:4]
         with self.assertRaisesRegex(RecordError, "clear-area.*no team 2"):
             self.compile()
+
+
+class ManifestEntryTests(unittest.TestCase):
+    """A record the pack adds to an archive is listed in its manifest, once, last."""
+
+    def test_a_new_record_is_appended_once_last_with_the_made_comment(self) -> None:
+        manifest = [
+            {"name": "aiv.zrd", "flags": 45991, "info": {"Valid": {"comment": "c", "datetime": "d"}}},
+            {"name": "waynet_1.zrd", "flags": 45991, "info": {"Valid": {"comment": "c", "datetime": "d"}}},
+        ]
+        self.assertTrue(map_records.add_manifest_entry(manifest, "player_loadout.zrd"))
+        self.assertEqual(len(manifest), 3)
+        self.assertEqual(manifest[-1]["name"], "player_loadout.zrd")
+        self.assertEqual(manifest[-1]["flags"], 45991)
+        self.assertEqual(
+            manifest[-1]["info"]["Valid"],
+            {"comment": "Made by Mod Studio", "datetime": map_records.MADE_DATETIME},
+        )
+        # Listed already: not added again, and the order stays.
+        self.assertFalse(map_records.add_manifest_entry(manifest, "player_loadout.zrd"))
+        self.assertEqual(len(manifest), 3)
+        self.assertFalse(map_records.add_manifest_entry(manifest, "aiv.zrd"))
+        self.assertEqual([entry["name"] for entry in manifest][-1], "player_loadout.zrd")
+
+    def test_a_manifest_that_is_not_a_list_is_refused(self) -> None:
+        with self.assertRaises(RecordError):
+            map_records.add_manifest_entry({"name": "x"}, "player_loadout.zrd")
 
 
 if __name__ == "__main__":
