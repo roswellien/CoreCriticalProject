@@ -49,7 +49,7 @@ TEST(map_rotation_in_order_begins_again_at_the_end) {
     EXPECT(play(&rotation) == "c1mp1" && play(&rotation) == "c3mp3");
     EXPECT(play(&rotation) == "c1mp1" && play(&rotation) == "c4mp2");
   }
-  MapRotation only_one({}, 1);
+  MapRotation only_one(settings_of({"c1mp1"}), 1);
   EXPECT(play(&only_one) == "c1mp1" && play(&only_one) == "c1mp1");
 }
 
@@ -114,7 +114,7 @@ TEST(map_rotation_gives_up_only_when_every_map_has_failed) {
   EXPECT(!rotation.has_given_up());
 
   // A single map gets more than one chance.
-  MapRotation only_one({}, 1);
+  MapRotation only_one(settings_of({"c1mp1"}), 1);
   only_one.note_failure(only_one.next()), only_one.note_failure(only_one.next());
   EXPECT(!only_one.has_given_up());
   only_one.note_failure(only_one.next());

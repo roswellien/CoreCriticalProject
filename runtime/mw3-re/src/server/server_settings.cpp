@@ -114,16 +114,13 @@ class TableReader {
   std::optional<std::vector<const mech3::DedicatedMap*>> maps(const char* key) {
     toml::node* node = take(key);
     if (node == nullptr) return std::nullopt;
-    std::vector<const mech3::DedicatedMap*> maps;
-    if (node->value_exact<std::string>() == "all") {
-      for (const mech3::DedicatedMap& map : mech3::kDedicatedMaps) maps.push_back(&map);
-      return maps;
-    }
+    if (node->value_exact<std::string>() == "all") return all_dedicated_maps();
     const toml::array* ids = node->as_array();
     if (ids == nullptr || ids->empty()) {
       refuse(*node, key, "\"all\" or a list like [\"c1mp1\", \"c2mp2\"]");
       return std::nullopt;
     }
+    std::vector<const mech3::DedicatedMap*> maps;
     for (const toml::node& item : *ids) {
       const std::string id = item.value_exact<std::string>().value_or("");
       const mech3::DedicatedMap* const map = mech3::find_dedicated_map(id);

@@ -48,8 +48,8 @@ TEST(server_settings_an_empty_file_changes_nothing) {
   EXPECT(settings.rules.has_respawn);
   EXPECT(settings.mech_rules == znet::DedicatedMechRules{});
   EXPECT(settings.mech_rules.max_tons == 100 && settings.mech_rules.allows_custom);
-  EXPECT(settings.rotation.maps.size() == 1 && !settings.rotation.is_random);
-  EXPECT(std::string(settings.rotation.maps[0]->map.id) == "c1mp1");
+  EXPECT(settings.rotation.maps == mw3server::all_dedicated_maps());
+  EXPECT(settings.rotation.maps.size() == 10 && !settings.rotation.is_random);
   EXPECT(!settings.has_address && !settings.has_max_players && !settings.has_round_settings);
 }
 

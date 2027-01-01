@@ -1,6 +1,6 @@
 # Online update delivery
 
-Core Critical 1.0.38 adds **Settings & Steam → Updates**. Existing installations
+Core Critical 1.0.38 adds **Updates** (Settings → System in current versions). Existing installations
 need one launcher setup or `.ccupdate` upgrade to acquire this feature. Launcher
 and MW3 versions remain independent: the initial catalog promotes launcher
 1.0.38-preview and precompiled runtime 1.0.37.

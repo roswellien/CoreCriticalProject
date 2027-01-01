@@ -236,6 +236,8 @@ struct DedicatedRoundStatus {
   DedicatedRoundPhase phase = DedicatedRoundPhase::kNone;
   DedicatedRoundLoad load;
   DedicatedLoadOutcome result = DedicatedLoadOutcome::kNone;  // what this client answered
+  // The server's world was running, whether or not this client was in it.
+  bool has_begun = false;
   DedicatedRoundEnd end_reason = DedicatedRoundEnd::kNone;
   DedicatedFinalScores final_scores = {};  // once it has ended
   std::vector<DedicatedPilotLoad> pilot_loads;  // while it loads, as last heard

@@ -1,5 +1,9 @@
 // owned_rigid_capture_checks.inc
 
+// A one-material strict sidecar without relief; defined further down in adapter_checks.cpp.
+std::string surface_metadata(const char *asset, const char *material, uint64_t mesh_hash,
+                             float roughness, float reflectivity, float metallic, bool bound);
+
 void check_owned_rigid_capture(SDL_Window *window, sdlfe::RendererBackend backend) {
   using Hook = cc_mw3_re::testing::RigidCaptureTestHook;
   unsigned exercised_cases = 0;
@@ -753,6 +757,177 @@ void check_owned_rigid_capture(SDL_Window *window, sdlfe::RendererBackend backen
     retained.reset();
     require(budget->used() == 0,
             "Retiring last captured height binding alias did not release decoded budget");
+    ++exercised_cases;
+  }
+
+  // 8. A texture remembers what the catalogs answered for it (#1326). Change each fact an
+  // answer depends on by itself: the next draw must get a fresh answer every time.
+  {
+    const std::string material = "remembered_n";
+    const auto folder = std::filesystem::temp_directory_path() /
+                        ("mw3-surface-answers-" + std::to_string(SDL_GetPerformanceCounter()));
+    std::filesystem::create_directories(folder);
+    struct RemoveFolder {
+      std::filesystem::path path;
+      ~RemoveFolder() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+      }
+    } remove_folder{folder};
+
+    // Two regions give the same material a different relief depth.
+    const float training_depth = .35f, operation2_depth = .2f;
+    auto environment = std::make_shared<::platform::prepared::EnvironmentSelection>();
+    const auto add_region = [&](const std::string &region, float amplitude) {
+      region_catalog_fixture::Options options;
+      options.region = region;
+      options.material = material;
+      options.amplitude = amplitude;
+      const auto bytes = region_catalog_fixture::encode(options);
+      const auto path = folder / (region + ".bwsfm1");
+      std::ofstream(path, std::ios::binary).write(bytes.data(), std::streamsize(bytes.size()));
+      platform::integrity::Sha256 sha;
+      sha.update(bytes.data(), bytes.size());
+      const auto role = ::platform::prepared::EnvironmentRole::surface_materials;
+      environment->resources[region][role] = path.string();
+      environment->surface_material_digests[region] = sha.hex();
+    };
+    add_region("training", training_depth);
+    add_region("operation2", operation2_depth);
+
+    auto fresh_renderer = make_check_renderer(window, backend, {}, assets);
+    Hook::set_mission_and_environment(*fresh_renderer, "t1m1", environment);
+    const mw34::materials::SurfaceKey key{8, 8, 1, 0x1234123412341234ULL};
+    const mw34::materials::SurfaceKey plain_key{8, 8, 1, 0x4321432143214321ULL};
+    mw34::materials::set_active_surface_key(key);
+    const int handle = fresh_renderer->create_named_texture(
+        "ggter1", 8, 8, reinterpret_cast<const std::uint8_t *>(albedo_a.data()), 1);
+    mw34::materials::clear_active_surface_key();
+    auto normal = norm_a;
+    normal.name = material;
+    Hook::seed_authored_normal(*fresh_renderer, key, normal);
+
+    RigFixture rig(handle, handle, 3);
+    auto registered = zmod::register_rigid_source(rig.model);
+    rig.model.render_geometry = registered.resource;
+    rig.model.render_materials = registered.original_materials;
+    const auto materials = zmod::copy_rigid_materials(rig.model, *registered.resource);
+    const auto answer = [&] {
+      return Hook::native_geometry_admissions(*fresh_renderer, registered.resource, rig.context,
+                                              materials)
+          .front();
+    };
+    const auto has_relief = [](const auto &found, float depth) {
+      return found.normal_index >= 0 && found.height_binding &&
+             found.height_binding->material.height_amplitude == depth;
+    };
+
+    const auto first = answer();
+    require(has_relief(first, training_depth), "Region relief was not admitted");
+    require(answer().height_binding == first.height_binding, "A repeated answer changed");
+
+    const auto version = first.height_binding->texture_version;
+    Hook::set_slot_version(*fresh_renderer, handle, version + 1);
+    require(answer().height_binding->texture_version == version + 1,
+            "A remembered relief outlived its texture's version");
+
+    // The same texture slot now holds content no catalog knows, then the first one again.
+    Hook::set_slot_surface_key(*fresh_renderer, handle, plain_key);
+    const auto plain = answer();
+    require(plain.normal_index < 0 && !plain.height_binding,
+            "A remembered material outlived its texture's content");
+    Hook::set_slot_surface_key(*fresh_renderer, handle, key);
+    require(has_relief(answer(), training_depth), "The original content lost its material");
+
+    const auto old_world = answer();
+    (void)zcls::invalidate_world_source_proofs();
+    const auto new_world = answer();
+    require(new_world.height_binding->world_source->load_epoch == zcls::world_source_epoch() &&
+                new_world.height_binding != old_world.height_binding,
+            "A remembered relief outlived its world");
+
+    Hook::set_mission_and_environment(*fresh_renderer, "c2m1", environment);
+    require(has_relief(answer(), operation2_depth),
+            "A remembered relief outlived its mission's region");
+    Hook::set_mission_and_environment(*fresh_renderer, "t1m1", environment);
+    require(has_relief(answer(), training_depth), "Returning to a region kept the other relief");
+
+    // A level load without new texture content: the slot belongs to the previous level.
+    Hook::advance_group_epoch(*fresh_renderer);
+    require(!answer().height_binding, "A remembered relief outlived its level");
+    Hook::set_slot_group_epoch(*fresh_renderer, handle, Hook::group_epoch(*fresh_renderer));
+    require(answer().height_binding->producer_epoch == Hook::group_epoch(*fresh_renderer),
+            "A reloaded texture kept the previous level's relief");
+
+    // The catalogs themselves change under an unchanged texture.
+    Hook::seed_authored_no_normal(*fresh_renderer, key);
+    require(answer().normal_index < 0, "A remembered normal map outlived its catalog");
+    rig.model.invalidate_render_geometry();
+
+    // A strict sidecar admits one authored model. Another model with the same texture must
+    // still be refused, although the first one has just been given its material.
+    RigFixture authored(0, 0, 1), other(0, 0, 1);
+    other.uvs[0] = .25f;
+    const auto sidecar_path = folder / "strict-sidecar.bwsfm1";
+    {
+      const auto authored_hash = *cc_mw3_re::native_mesh_uv_hash(authored.model);
+      const auto sidecar =
+          surface_metadata("native:fixture", "ggter1", authored_hash, .7f, .04f, 0.f, true);
+      std::ofstream(sidecar_path, std::ios::binary)
+          .write(sidecar.data(), std::streamsize(sidecar.size()));
+    }
+    // Set only while the renderer is made, which is when it reads them.
+    struct StrictEnvironment {
+      explicit StrictEnvironment(const std::string &path) {
+        set("MW34_NATIVE_MATERIALS", path.c_str());
+        set("MW34_NATIVE_MATERIAL_ID", "native:fixture");
+      }
+      ~StrictEnvironment() {
+        set("MW34_NATIVE_MATERIALS", "");
+        set("MW34_NATIVE_MATERIAL_ID", "");
+      }
+      static void set(const char *name, const char *value) {
+#if defined(_WIN32)
+        _putenv_s(name, value);
+#else
+        if (*value)
+          setenv(name, value, 1);
+        else
+          unsetenv(name);
+#endif
+      }
+    };
+    std::unique_ptr<cc_mw3_re::VulkanFrameRenderer> strict_renderer;
+    {
+      StrictEnvironment strict_environment(sidecar_path.string());
+      auto strict_assets = assets;
+      strict_assets.geometry = "legacy"; // The only route a strict sidecar supports.
+      strict_renderer = make_check_renderer(window, backend, {}, strict_assets);
+    }
+    Hook::set_mission_and_environment(*strict_renderer, "t1m1", environment);
+    mw34::materials::set_active_surface_key(key);
+    const int strict_handle = strict_renderer->create_named_texture(
+        "ggter1", 8, 8, reinterpret_cast<const std::uint8_t *>(albedo_a.data()), 1);
+    mw34::materials::clear_active_surface_key();
+    Hook::seed_authored_normal(*strict_renderer, key, normal);
+    authored.d3d_a.handle = other.d3d_a.handle = strict_handle;
+
+    const auto strict_answer = [&](RigFixture &model_rig) {
+      auto source = zmod::register_rigid_source(model_rig.model);
+      model_rig.model.render_geometry = source.resource;
+      model_rig.model.render_materials = source.original_materials;
+      const auto rig_materials = zmod::copy_rigid_materials(model_rig.model, *source.resource);
+      auto found = Hook::native_geometry_admissions(*strict_renderer, source.resource,
+                                                    model_rig.context, rig_materials)
+                       .front();
+      model_rig.model.invalidate_render_geometry();
+      return found;
+    };
+    require(has_relief(strict_answer(authored), training_depth),
+            "A strict sidecar refused its own model");
+    const auto refused = strict_answer(other);
+    require(refused.normal_index < 0 && !refused.height_binding,
+            "A strict sidecar's model lent its material to another model");
     ++exercised_cases;
   }
 

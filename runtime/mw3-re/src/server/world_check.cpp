@@ -290,7 +290,8 @@ std::unique_ptr<WorldCheckSupervisor> WorldCheckSupervisor::create(
   for (const mech3::DedicatedMap* map : settings.rotation.maps) {
     if (has_map_files(root_dir, map->map)) continue;
     if (error != nullptr) {
-      *error = std::string("The files of the map ") + map->map.id + " are not in " + root_dir;
+      *error = std::string("The files of the map ") + map->map.id + " are not in " + root_dir +
+               ". Add them, or name the maps to play as rotation in [maps] of the settings file.";
     }
     return nullptr;
   }
@@ -401,6 +402,14 @@ void WorldCheckSupervisor::take_place_changes(sdlfe::EnetTransport& transport,
         break;
     }
     if (result == HostResult::kOk) emit_line(out, line);
+
+    // Tells a pilot who still loads that the server's world is running: if it fails now,
+    // that is not because the map could not be loaded.
+    const bool has_joined = change.event == znet::DedicatedPlaceEvent::kPilotReturned ||
+                            change.event == znet::DedicatedPlaceEvent::kPlaceTaken;
+    if (has_joined && result == HostResult::kOk && change.generation == announced_generation_) {
+      transport.send_round_active(change.generation);
+    }
   }
 }
 

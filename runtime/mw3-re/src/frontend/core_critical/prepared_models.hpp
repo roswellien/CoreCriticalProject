@@ -189,6 +189,16 @@ class PreparedModels {
     const CpuStatistics &cpu_statistics() const { return cpu_statistics_; }
     explicit PreparedModels(const sdlfe::CoreCriticalAssets &options,
                             const std::vector<PreparedMaterialBinding> &materials = {});
+    // Make exactly the models and cockpits of `options` active, for a game session with other
+    // mods. Files that are already loaded are not read again. A model that is no longer selected
+    // is kept aside, because the renderer finds its GPU copies by the address of its pictures.
+    // Call it between sessions, with no scene being recorded. The named textures and the
+    // surface-material budget stay as the constructor set them. If it throws, the selection is
+    // incomplete and the caller must not go on drawing with it.
+    void select(const sdlfe::CoreCriticalAssets &options,
+                const std::vector<PreparedMaterialBinding> &materials);
+    // Whether every model and cockpit of `options` was loaded; one that cannot be is left out.
+    bool holds_all(const sdlfe::CoreCriticalAssets &options) const;
     void reset_poses() const;
     bool empty() const { return models_.empty() && cockpits_.empty(); }
     struct LoadedAssets {
@@ -239,6 +249,7 @@ class PreparedModels {
     };
     struct Model {
         std::string source_asset, pack, mesh_sha256;
+        PreparedFiles files;
         bool distance_lod{};
         mutable bool disabled{};
         mutable PoseReuse<> pose;
@@ -280,6 +291,8 @@ class PreparedModels {
     const Model *model_for_asset(const std::string &source_asset) const;
     ::platform::prepared::Textures named_;
     std::vector<Model> models_;
+    // A list never moves its elements when it grows, so the pictures keep their addresses.
+    std::list<Model> unselected_;
     PreparedCockpits cockpits_;
     // Held by pointer so the drawing calls, which are const, can fill it.
     const std::shared_ptr<live_hierarchy::Cache> hierarchies_ =

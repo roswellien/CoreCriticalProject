@@ -200,6 +200,7 @@ namespace {
 #include "performance_monitor_checks.inc"
 #include "world_rain_checks.inc"
 #include "native_fixture_checks.inc"
+#include "region_catalog_fixture.inc"
 #include "owned_rigid_capture_checks.inc"
 #include "thor_socket_checks.inc"
 

@@ -65,6 +65,20 @@
         </Setter>
     </Style>
 
+    <!-- Tabs inside a page: the main navigation's look, but smaller -->
+    <Style x:Key="SettingsTabStyle" TargetType="RadioButton" BasedOn="{StaticResource NavTabStyle}">
+        <Setter Property="FontSize" Value="11" />
+        <Setter Property="Padding" Value="11,9" />
+    </Style>
+
+    <!-- Heading above a group of related settings -->
+    <Style x:Key="SettingsGroupHeading" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="{StaticResource FontDisplay}" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="Foreground" Value="{StaticResource BrushAmber}" />
+        <Setter Property="Margin" Value="0,8,0,12" />
+    </Style>
+
     <!-- Engine Toggle Segmented RadioButton Style -->
     <Style x:Key="EngineToggleStyle" TargetType="RadioButton">
         <Setter Property="Background" Value="Transparent" />
