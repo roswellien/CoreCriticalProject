@@ -382,6 +382,13 @@ struct Tl {
   std::array<float, 12> camera_world{};
   std::array<float, 6> projection{};
 };
+// The light that comes from everywhere: the sky's colour when the hemisphere is on.
+inline std::array<float, 3> ambient_light(const Settings &s) {
+  if (s.hemisphere)
+    return {s.hemisphere_sky[0], s.hemisphere_sky[1], s.hemisphere_sky[2]};
+  return {s.ambient * s.ambient_color[0], s.ambient * s.ambient_color[1],
+          s.ambient * s.ambient_color[2]};
+}
 inline Uniform uniform(const std::array<float, 12> &normal, const Settings &s) {
   constexpr double radians = 3.14159265358979323846 / 180;
   const double az = s.azimuth * radians, el = s.elevation * radians;
@@ -393,10 +400,9 @@ inline Uniform uniform(const std::array<float, 12> &normal, const Settings &s) {
   // disc_width in degrees) so the shader can test sunColor.w > 0.0.
   u.color = {s.color[0], s.color[1], s.color[2],
              float(s.disc_width * radians * 0.5)};
-  u.ambient = {s.ambient * s.ambient_color[0], s.ambient * s.ambient_color[1],
-               s.ambient * s.ambient_color[2], 0.f};
+  const std::array<float, 3> ambient = ambient_light(s);
+  u.ambient = {ambient[0], ambient[1], ambient[2], 0.f};
   if (s.hemisphere) {
-    u.ambient = {s.hemisphere_sky[0], s.hemisphere_sky[1], s.hemisphere_sky[2], 0.f};
     u.hemisphere = {s.hemisphere_ground[0], s.hemisphere_ground[1],
                     s.hemisphere_ground[2], 1.f};
   }

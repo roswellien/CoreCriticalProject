@@ -376,18 +376,12 @@ void SdlScreen2D::upload(const uint16_t* pixels, int width, int height, int pitc
 }
 
 bool SdlScreen2D::layer_empty(const uint16_t* pixels, int width, int height, int pitch, uint16_t key) {
-  uint64_t k4 = key;
-  k4 |= k4 << 16, k4 |= k4 << 32;
   for (int y = 0; y < height; ++y) {
     const uint16_t* row = pixels + static_cast<size_t>(y) * (pitch / 2);
-    int x = 0;
-    for (; x + 4 <= width; x += 4) {  // four pixels a step
-      uint64_t v;
-      std::memcpy(&v, row + x, 8);
-      if (v != k4) return false;
-    }
-    for (; x < width; ++x)
-      if (row[x] != key) return false;
+    // No way out in mid row: the compiler then compares many pixels at once.
+    uint16_t differing_bits = 0;
+    for (int x = 0; x < width; ++x) differing_bits |= row[x] ^ key;
+    if (differing_bits != 0) return false;
   }
   return true;
 }
