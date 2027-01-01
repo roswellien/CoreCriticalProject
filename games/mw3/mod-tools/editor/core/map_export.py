@@ -15,7 +15,7 @@ import stat
 from pathlib import Path
 from typing import Any
 
-from . import map_cache, map_objectives, map_scenery, map_world
+from . import map_cache, map_loadout, map_objectives, map_scenery, map_world
 from .environment import EnvironmentConfig
 from .exporter import compute_sha256
 from .map_pack import MapAsset, MapPackProject
@@ -189,7 +189,7 @@ def read_project_document(project_folder: Path) -> dict[str, Any]:
             raise ValueError(f"project: {name} must be {described}.")
     drop_config = document.get("drop_config")
     if drop_config is not None and not isinstance(drop_config, dict):
-        raise ValueError("project: drop_config must be an object.")
+        raise ValueError("project: drop_config must be an object or null.")
     if not isinstance(document.get("base_operation", ""), str):
         raise ValueError("project: base_operation must be text.")
     terrain = document.get("terrain", {})
@@ -361,11 +361,52 @@ def _not_in_game(
     ]
 
 
-def _check(document: dict[str, Any], project: MapPackProject) -> tuple[dict[str, Any], list]:
+def _left_out_goal_problems(
+    project: MapPackProject, kept: list[MapAsset]
+) -> list[dict[str, Any]]:
+    """One problem per goal that depends on an object the export leaves out."""
+    kept_assets = {id(asset) for asset in kept}
+    left_out = [asset for asset in project.assets if id(asset) not in kept_assets]
+    if not left_out:
+        return []
+    left_out_ids = {asset.asset_id for asset in left_out}
+    goals: list[dict[str, Any]] = []
+    objectives = getattr(project, "objectives", {})
+    if isinstance(objectives, dict):
+        for group in ("primary", "secondary"):
+            entries = objectives.get(group, [])
+            if isinstance(entries, list):
+                goals.extend(entry for entry in entries if isinstance(entry, dict))
+    problems = []
+    for goal in goals:
+        target = goal.get("target")
+        if isinstance(target, str) and target in left_out_ids:
+            label = goal.get("id") or goal.get("desc") or "goal"
+            problems.append(_problem(
+                "objectives",
+                f"Objective {label!r}: its target is one of the objects left out of the map.",
+                field="objectives",
+            ))
+    for asset in left_out:
+        if getattr(asset, "is_objective", False):
+            problems.append(_problem(
+                "objectives",
+                f"{map_scenery._asset_label(asset)}: its goal is left out with the object.",
+                field="objectives",
+            ))
+    return problems
+
+
+def _check(
+    document: dict[str, Any], project: MapPackProject, *, for_export: bool = False
+) -> tuple[dict[str, Any], list]:
     """The public summary, and the objects that can be exported."""
     table = load_support()
     kept, object_problems = _split_objects(project, table)
     problems = _details_problems(project) + object_problems
+    if for_export:
+        # With parts left out, a goal on a dropped object could never be met in game.
+        problems.extend(_left_out_goal_problems(project, kept))
     # Ours (#1020): studio_bridge's map-check-project and the builder share these messages.
     # A trigger that can only be left out is already listed. A goal that aims at it is a fault.
     with_usable_triggers = copy.copy(project)
@@ -377,15 +418,18 @@ def _check(document: dict[str, Any], project: MapPackProject) -> tuple[dict[str,
         _problem("objectives", message, field="objectives")
         for message in map_objectives.check_objectives(with_usable_triggers)
     )
-    if project.drop_config and not _reaches_game(table, "drop_config.player"):
-        problems.append(
-            _problem(
-                "drop_config",
-                "The drop loadout isn't used in game yet.",
-                field="drop_config",
-                skippable=True,
+    if project.drop_config:
+        if not _reaches_game(table, "drop_config.player"):
+            problems.append(
+                _problem(
+                    "drop_config",
+                    "The drop loadout isn't used in game yet.",
+                    field="drop_config",
+                    skippable=True,
+                )
             )
-        )
+        for message in map_loadout.shape_problems(project.drop_config):
+            problems.append(_problem("drop_config", message, field="drop_config"))
     definition = map_cache.BASE_WORLDS.get(project.base_operation)
     missions = (
         [{"world": project.pack_id, "number": definition.mission_number}] if definition else []
@@ -422,7 +466,7 @@ def build_project(
     """Export a project folder as <pack id>-<version>.mw3pack inside an existing folder."""
     document = read_project_document(project_folder)
     project = _load_project(document)
-    summary, kept = _check(document, project)
+    summary, kept = _check(document, project, for_export=True)
     problems = summary.pop("problems")
     left_out = [item for item in problems if item["skippable"]]
     stopping = [item for item in problems if not item["skippable"] or not skip_unsupported]

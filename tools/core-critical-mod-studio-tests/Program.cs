@@ -101,8 +101,13 @@ try
         () => MapExportChecks.RunLogAsync(Folder("map-log")));
     await CheckAsync("a refused map stays installed and doesn't start",
         () => MapExportChecks.RunPlayAsync(Folder("map-play")));
-    await CheckAsync("the real game uses a map that Studio installed",
-        () => MapExportChecks.RunRealGameAsync(Folder("map-real-game"), AppContext.BaseDirectory));
+    string? notRun = null;
+    if (MapExportChecks.FindRealGame() is { } realGame)
+        await CheckAsync("the real game uses a map that Studio installed",
+            () => MapExportChecks.RunRealGameAsync(
+                Folder("map-real-game"), AppContext.BaseDirectory, realGame));
+    else
+        notRun = "the real game uses a map that Studio installed";
     Check("settings shared between sections",
         () => MapViewChecks.RunSettings(Folder("map-settings")));
     await CheckAsync("map bridge replies",
@@ -260,7 +265,8 @@ try
             TimeSpan.FromSeconds(30)));
     Check("map support metadata matches the real map_support.json and the templates",
         () => MapSectionChecks.CheckSupportAgainstRealFile());
-    Console.WriteLine($"Mod Studio checks: {passed} passed.");
+    Console.WriteLine($"Mod Studio checks: {passed} passed."
+        + (notRun is null ? "" : $" 1 NOT RUN: {notRun} (needs {MapExportChecks.RealGameNeeds})."));
     return 0;
 }
 catch (Exception error)

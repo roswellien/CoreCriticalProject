@@ -262,23 +262,31 @@ internal static class MapExportChecks
         Require(!second.Launched && started is null, "A second game started beside a running one.");
     }
 
-    /// <summary>
-    /// Exports the demo map, installs it into an empty library and lets a real mw3.exe say what it
-    /// would start. The game itself isn't started: the content report opens no window. Needs the
-    /// user's own files, so it only runs when the three variables below name them.
-    /// </summary>
-    public static async Task RunRealGameAsync(string root, string checkout)
+    public const string RealGameNeeds = "MOD_STUDIO_TEST_MW3_EXE, MOD_STUDIO_TEST_GAME_FOLDER "
+        + "and MOD_STUDIO_TEST_MECH3AX_FOLDER";
+
+    public sealed record RealGame(string Executable, string Stock, string Mech3Ax);
+
+    /// <summary>The user's own files for the check below, or null when they aren't named.</summary>
+    public static RealGame? FindRealGame()
     {
         string? game = Environment.GetEnvironmentVariable("MOD_STUDIO_TEST_MW3_EXE");
         string? stock = Environment.GetEnvironmentVariable("MOD_STUDIO_TEST_GAME_FOLDER");
         string? mech3Ax = Environment.GetEnvironmentVariable("MOD_STUDIO_TEST_MECH3AX_FOLDER");
-        if (!File.Exists(game) || !Directory.Exists(stock) || !Directory.Exists(mech3Ax))
-        {
-            Console.WriteLine("SKIP the real game's answer: MOD_STUDIO_TEST_MW3_EXE, "
-                + "MOD_STUDIO_TEST_GAME_FOLDER and MOD_STUDIO_TEST_MECH3AX_FOLDER aren't all set.");
-            return;
-        }
+        if (game is null && stock is null && mech3Ax is null) return null;
+        // A wrong path must not look like a check that nobody asked for.
+        Require(File.Exists(game) && Directory.Exists(stock) && Directory.Exists(mech3Ax),
+            $"One of {RealGameNeeds} is missing or names nothing.");
+        return new RealGame(game!, stock!, mech3Ax!);
+    }
 
+    /// <summary>
+    /// Exports the demo map, installs it into an empty library and lets a real mw3.exe say what it
+    /// would start. The game itself isn't started: the content report opens no window.
+    /// </summary>
+    public static async Task RunRealGameAsync(string root, string checkout, RealGame real)
+    {
+        var (game, stock, mech3Ax) = real;
         var layout = ModStudioLayout.Discover(checkout);
         var data = Directory.CreateDirectory(Path.Combine(root, "data")).FullName;
         var library = Directory.CreateDirectory(Path.Combine(root, "library")).FullName;

@@ -15,7 +15,7 @@ import math
 from pathlib import Path
 from typing import Any, Mapping
 
-from .map_pack import PART_TO_GAME_PART, WPN_NAME_TO_GAME_ID
+from .map_pack import PART_TO_GAME_PART
 
 # Ours (#1346): the record's name in a mission's reader archive; the original never
 # asks for it.
@@ -46,26 +46,89 @@ WEAPON_NAMES = (
     " LRM20 MGUN NARC PulseLaser_Small PulseLaser_Medium PulseLaser_Large SRM2 SRM4 SRM6"
     " StreakSRM2 StreakSRM4 StreakSRM6 TAG UltraAC2 UltraAC5 UltraAC10 UltraAC20 PPC"
 ).split()
-# What an editor calls them.
-WEAPON_TITLES = {
-    "AC2": "AC/2", "AC5": "AC/5", "AC10": "AC/10", "AC20": "AC/20",
-    "ERLaser_Small": "ER small laser", "ERLaser_Medium": "ER medium laser",
-    "ERLaser_Large": "ER large laser", "ERPPC": "ER PPC", "Flamer": "Flamer",
-    "GaussRifle": "Gauss rifle", "Laser_Small": "Small laser", "Laser_Medium": "Medium laser",
-    "Laser_Large": "Large laser", "LB2XAC": "LB 2-X AC", "LB5XAC": "LB 5-X AC",
-    "LB10XAC": "LB 10-X AC", "LB20XAC": "LB 20-X AC", "LRM5": "LRM 5", "LRM10": "LRM 10",
-    "LRM15": "LRM 15", "LRM20": "LRM 20", "MGUN": "Machine gun", "NARC": "Narc",
-    "PulseLaser_Small": "Small pulse laser", "PulseLaser_Medium": "Medium pulse laser",
-    "PulseLaser_Large": "Large pulse laser", "SRM2": "SRM 2", "SRM4": "SRM 4", "SRM6": "SRM 6",
-    "StreakSRM2": "Streak SRM 2", "StreakSRM4": "Streak SRM 4", "StreakSRM6": "Streak SRM 6",
-    "UltraAC2": "Ultra AC/2", "UltraAC5": "Ultra AC/5", "UltraAC10": "Ultra AC/10",
-    "UltraAC20": "Ultra AC/20", "PPC": "PPC",
-}
 WEAPON_ID_OF_UPPER = {name.upper(): name for name in WEAPON_NAMES}
 NON_MOUNTABLE_WEAPONS = frozenset({"TAG"})
+# The plain PPC (index 37) is a live weapon only when the game's small-fixes option
+# is on (live_weapon in mech_names.cpp), so a map is not offered it and cannot mount
+# it; a stock loadout that already has one is still read.
+OPTION_ONLY_WEAPONS = frozenset({"PPC"})
 MAX_WEAPONS = 16  # the MechLab's limit, and the room of WeaponManager
 WEAPON_GROUPS = 5
 SINK_IN_ENGINE = 10  # the engine always has 10 heat sinks
+
+# The techs each weapon comes in, as weapon_has_tech reads them (mech_names.cpp
+# 0x00484940): 1 Clan, 2 Inner Sphere, 3 both, 0 none. A weapon whose row does not
+# have the mech's tech is refused when the loadout is checked.
+WEAPON_TECH = {
+    name: tech
+    for name, tech in zip(WEAPON_NAMES, (
+        2, 2, 2, 2, 1, 1, 3, 3, 3, 3, 2, 2, 2, 1, 1, 3, 1, 3, 3,
+        3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 0, 1, 3, 1, 1, 2,
+    ))
+}
+
+# The name the Studio shows for each weapon, one per weapon, so that no name stands
+# for two different weapons.
+WEAPON_DISPLAY_NAMES = {
+    "AC2": "AC/2", "AC5": "AC/5", "AC10": "AC/10", "AC20": "AC/20",
+    "ERLaser_Small": "ER Small Laser", "ERLaser_Medium": "ER Medium Laser",
+    "ERLaser_Large": "ER Large Laser", "ERPPC": "ER PPC",
+    "Flamer": "Flamer", "GaussRifle": "Gauss Rifle",
+    "Laser_Small": "Small Laser", "Laser_Medium": "Medium Laser",
+    "Laser_Large": "Large Laser",
+    "LB2XAC": "LB 2-X AC", "LB5XAC": "LB 5-X AC", "LB10XAC": "LB 10-X AC",
+    "LB20XAC": "LB 20-X AC",
+    "LRM5": "LRM-5", "LRM10": "LRM-10", "LRM15": "LRM-15", "LRM20": "LRM-20",
+    "MGUN": "Machine Gun", "NARC": "NARC",
+    "PulseLaser_Small": "Small Pulse Laser", "PulseLaser_Medium": "Medium Pulse Laser",
+    "PulseLaser_Large": "Large Pulse Laser",
+    "SRM2": "SRM-2", "SRM4": "SRM-4", "SRM6": "SRM-6",
+    "StreakSRM2": "Streak SRM-2", "StreakSRM4": "Streak SRM-4",
+    "StreakSRM6": "Streak SRM-6",
+    "TAG": "TAG",
+    "UltraAC2": "Ultra AC/2", "UltraAC5": "Ultra AC/5", "UltraAC10": "Ultra AC/10",
+    "UltraAC20": "Ultra AC/20", "PPC": "PPC",
+}
+
+# Lowercase names a saved map may already use for a weapon. Where an old name meant
+# the other tech's weapon, the old one comes first and the mech's tech picks the
+# first it can carry: "large laser" is the ER laser on a Clan mech and the plain one
+# on an Inner Sphere mech.
+_LEGACY_WEAPON_ALIASES: dict[str, tuple[str, ...]] = {
+    "ppc": ("ERPPC", "PPC"),
+    "er ppc": ("ERPPC",), "clan er ppc": ("ERPPC",), "erppc": ("ERPPC",),
+    "large laser": ("ERLaser_Large", "Laser_Large"),
+    "medium laser": ("ERLaser_Medium", "Laser_Medium"),
+    "small laser": ("ERLaser_Small", "Laser_Small"),
+    "er large laser": ("ERLaser_Large",), "er medium laser": ("ERLaser_Medium",),
+    "er small laser": ("ERLaser_Small",),
+    "srm-6": ("StreakSRM6", "SRM6"), "srm6": ("StreakSRM6", "SRM6"),
+    "streak srm-6": ("StreakSRM6",),
+    "srm-4": ("SRM4",), "srm4": ("SRM4",), "streak srm-4": ("StreakSRM4",),
+    "srm-2": ("SRM2",), "srm2": ("SRM2",), "streak srm-2": ("StreakSRM2",),
+    "clan lrm-20": ("LRM20",), "lrm-20": ("LRM20",), "lrm 20": ("LRM20",), "lrm20": ("LRM20",),
+    "clan lrm-15": ("LRM15",), "lrm-15": ("LRM15",), "lrm 15": ("LRM15",), "lrm15": ("LRM15",),
+    "clan lrm-10": ("LRM10",), "lrm-10": ("LRM10",), "lrm 10": ("LRM10",), "lrm10": ("LRM10",),
+    "clan lrm-5": ("LRM5",), "lrm-5": ("LRM5",), "lrm 5": ("LRM5",), "lrm5": ("LRM5",),
+    "medium pulse laser": ("PulseLaser_Medium",),
+    "large pulse laser": ("PulseLaser_Large",),
+    "small pulse laser": ("PulseLaser_Small",),
+    "gauss rifle": ("GaussRifle",),
+    "ultra ac/5": ("UltraAC5",), "ultraac5": ("UltraAC5",),
+    "autocannon/10": ("AC10",), "ac/10": ("AC10",), "ac10": ("AC10",),
+    "machine gun": ("MGUN",),
+}
+
+
+def _alias_table() -> dict[str, tuple[str, ...]]:
+    """Every display name names its own weapon too, unless a saved name claims it."""
+    table = dict(_LEGACY_WEAPON_ALIASES)
+    for game_id, display in WEAPON_DISPLAY_NAMES.items():
+        table.setdefault(display.lower(), (game_id,))
+    return table
+
+
+WEAPON_ALIASES = _alias_table()
 
 # The drop_config part keys a weapon may go on, including the head, which some mechs
 # have mounts on. Part ids are mech_names.cpp's part_id; lleg and rleg are the thighs.
@@ -227,30 +290,47 @@ def _weapon_pair(mass: Mapping[str, Any] | None, tech: int) -> tuple[float, int]
     return mass.get("clan" if tech == CLAN else "sphere")
 
 
-def _weapon_id_of(name: Any) -> str | None:
-    """The game's weapon id a name means: the id in any case, else a display name."""
+def _weapon_fits_tech(game_id: str, tech: int) -> bool:
+    """weapon_has_tech: the weapon's row of the game's tech table has the mech's tech."""
+    return bool(WEAPON_TECH.get(game_id, 0) & tech)
+
+
+def _weapon_id_of(name: Any, tech: int, rec: list[Any]) -> str | None:
+    """The game's weapon id a name means: the id in any case, else a saved name. A
+    name that could mean either tech's weapon gives the one this tech can carry."""
     if not isinstance(name, str):
         return None
     text = name.strip()
     if text.upper() in WEAPON_ID_OF_UPPER:
         return WEAPON_ID_OF_UPPER[text.upper()]
-    return WPN_NAME_TO_GAME_ID.get(text.lower())
+    candidates = WEAPON_ALIASES.get(text.lower())
+    if not candidates:
+        return None
+    for game_id in candidates:
+        if _weapon_fits_tech(game_id, tech) and _weapon_pair(_weapon_mass(rec, game_id), tech):
+            return game_id
+    return candidates[0]  # none fits: name the saved one so the refusal says why
 
 
-def _mountable_weapons(weapons_record: list[Any]) -> list[dict[str, Any]]:
-    """The weapons a mech may mount, each with the name the Studio shows for it and every
-    name _weapon_id_of matches to it, so the Studio needs no copy of that rule."""
+def _weapon_aliases(weapons: list[dict[str, str]]) -> dict[str, list[str]]:
+    """Each other name that a saved map may have, with the weapons it can mean. A mech gets the
+    first of them that it can carry, as _weapon_id_of does, so the Studio copies no list."""
+    offered = {weapon["id"] for weapon in weapons}
+    aliases = {
+        name: [game_id for game_id in game_ids if game_id in offered]
+        for name, game_ids in WEAPON_ALIASES.items()
+    }
+    return {name: game_ids for name, game_ids in aliases.items() if game_ids}
+
+
+def _mountable_weapons(weapons_record: list[Any]) -> list[dict[str, str]]:
+    """The weapons a mech may mount, each with the name the Studio shows for it."""
     defined = set(_named(_list_value(weapons_record, "BALLISTICS") or {}))
-    result: list[dict[str, Any]] = []
-    for game_id in WEAPON_NAMES:
-        if game_id in NON_MOUNTABLE_WEAPONS or game_id not in defined:
-            continue
-        names = {game_id.lower()}
-        names.update(
-            display for display, target in WPN_NAME_TO_GAME_ID.items() if target == game_id
-        )
-        result.append({"id": game_id, "name": WEAPON_TITLES[game_id], "names": sorted(names)})
-    return result
+    not_offered = NON_MOUNTABLE_WEAPONS | OPTION_ONLY_WEAPONS
+    return [
+        {"id": id, "name": WEAPON_DISPLAY_NAMES.get(id, id)}
+        for id in WEAPON_NAMES if id not in not_offered and id in defined
+    ]
 
 
 def _equipment_items(equipment: Any, mech_tech: int):
@@ -338,7 +418,12 @@ def body_mass(mech: str, body: list[Any], weapons_document: Any) -> float:
         if ammo and isinstance(ammo[0], int) and ammo[0] > 0:
             per_ton = int(mass.get("ammo", 0)) if mass else 0
             if per_ton > 0:
-                ammo_weight += ammo[0] / per_ton
+                # read_weapons makes an ammunition item of the round count and of
+                # each of the first three "extra" entries, and Config::weight weighs
+                # every one of them
+                counts = [ammo[0]] + list(_list_value(ammo, "extra") or [])[:3]
+                rounds = sum(r for r in counts if isinstance(r, int) and r > 0)
+                ammo_weight += rounds / per_ton
 
     # the engine's own 10 heat sinks are not equipment items, so the listed sink
     # items are the extra ones Config::weight weighs
@@ -565,7 +650,8 @@ def _mech_entry(
         "tech": "clan" if tech == CLAN else "sphere",
         "weapons": [
             w["id"] for w in weapons
-            if _weapon_pair(_weapon_mass(rec, w["id"]), tech) is not None
+            if _weapon_fits_tech(w["id"], tech)
+            and _weapon_pair(_weapon_mass(rec, w["id"]), tech) is not None
         ],
         "parts": {
             key: [{"firepoint": name, "part": part} for name in firepoints.get(part, [])]
@@ -597,7 +683,13 @@ def loadout_options(global_reader_folder: Path) -> dict[str, Any]:
             message = f"dfn_{mech}.zrd: the cached definition could not be read: {error}"
             raise LoadoutError(message) from error
         mechs[mech] = _mech_entry(mech, document, rec, all_weapons)
-    return {"weapons": all_weapons, "mechs": mechs}
+    return {
+        "weapons": all_weapons,
+        "weapon_aliases": _weapon_aliases(all_weapons),
+        "mechs": mechs,
+        # kept beside the options, so a caller can compile with the options alone
+        "_weapons_document": weapons_document,
+    }
 
 
 def _mech_of(drop_config: Mapping[str, Any]) -> str | None:
@@ -612,17 +704,15 @@ def _resolve(source: Any) -> dict[str, Any]:
     """The options with the weapons document beside them, from a cache folder or the
     options themselves."""
     if isinstance(source, (str, Path)):
-        options = loadout_options(Path(source))
-        try:
-            options["_weapons_document"] = json.loads(
-                (Path(source) / "weapons.zrd.json").read_text(encoding="utf-8")
-            )
-        except (OSError, ValueError) as error:
-            message = f"weapons.zrd: the cached weapons document could not be read: {error}"
-            raise LoadoutError(message) from error
-        return options
+        return loadout_options(Path(source))
     if isinstance(source, Mapping) and "mechs" in source:
-        return dict(source)
+        options = dict(source)
+        if "_weapons_document" not in options:
+            # without the weapons' weights every weapon would count as weightless
+            raise LoadoutError(
+                "loadout: the weapons' data is missing, so their weight cannot be counted."
+            )
+        return options
     raise LoadoutError("loadout: expected the options or a cache folder")
 
 
@@ -631,7 +721,10 @@ def _no_weapon(value: Any) -> bool:
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    # a float must also be finite: an infinite value would break the armour sums
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return not isinstance(value, float) or math.isfinite(value)
 
 
 def _is_whole(value: Any) -> bool:
@@ -639,7 +732,10 @@ def _is_whole(value: Any) -> bool:
 
 
 def shape_problems(drop_config: Any) -> list[str]:
-    """Why the drop_config's shape is refused, naming the key."""
+    """Why the drop_config's shape is refused, naming the key. In "weapons", an
+    explicit null, "", "none" or [] for a part means that part has no weapon, while
+    "weapons": {} and a missing "weapons" both keep the stock weapons (the Studio
+    writes an empty object by default)."""
     if not isinstance(drop_config, dict):
         return ["drop_config: the drop loadout must be an object."]
     problems: list[str] = []
@@ -657,14 +753,22 @@ def shape_problems(drop_config: Any) -> list[str]:
                 "drop_config.weapons: the weapons must be an object of part names to weapon names."
             )
         else:
+            all_cleared = True
             for key, value in weapons.items():
                 if key not in DROP_PARTS:
                     problems.append(f"drop_config.weapons: {key!r} is not a part a weapon goes on.")
                 names = value if isinstance(value, list) else [value]
-                if any(not isinstance(name, str) for name in names):
+                if any(name is not None and not isinstance(name, str) for name in names):
                     problems.append(
                         f"drop_config.weapons: the value of {key} must be a name, a list, or null."
                     )
+                if any(not _no_weapon(name) for name in names):
+                    all_cleared = False
+            if weapons and all_cleared:
+                problems.append(
+                    "drop_config.weapons: every part has no weapon, and the mech needs at "
+                    "least one."
+                )
     for key in ("armor_tons", "tonnage"):
         if key in drop_config and not _is_number(drop_config[key]):
             problems.append(f"drop_config.{key}: it must be a number.")
@@ -680,17 +784,11 @@ def shape_problems(drop_config: Any) -> list[str]:
     return problems
 
 
-def _drop_case_without_ammo(body: list[Any]) -> None:
-    """CASE in a part that has no ammunition left goes, as the game's own rules say."""
+def _drop_case_without_ammo(body: list[Any], ammo_parts: set[str]) -> None:
+    """CASE in a part that keeps no ammunition goes, as the game's own rules say."""
     equipment = _list_value(body, "equipment")
     if equipment is None:
         return
-    ammo_parts = set()
-    for entry in _list_value(body, "weapons") or []:
-        ammo = _list_value(entry, "ammo") if isinstance(entry, list) else None
-        part = _list_value(ammo, "part") if ammo else None
-        if part and isinstance(part[0], str):
-            ammo_parts.add(part[0])
     kept = [
         item for item in equipment
         if not (
@@ -704,15 +802,16 @@ def _drop_case_without_ammo(body: list[Any]) -> None:
 def _place_weapons(
     mech: str, body: list[Any], wanted: list[tuple[str, str]], rec: list[Any],
     mounts_of_part: Mapping[str, list[str]],
-) -> list[str]:
+) -> tuple[list[tuple[list[Any], str, dict[str, Any]]], list[str]]:
     """Replace the body's weapons as a whole: each part's weapons go to its firepoints
     in the file's order, starting again at the first when there are more weapons than
-    mounts; one ton of ammunition per weapon that needs it, in its own part or the
-    first part with a free slot."""
+    mounts. The ammunition is placed later, once the removed equipment has freed its
+    slots (see _place_ammunition)."""
     tech = MECH_TECH[mech]
     problems: list[str] = []
-    if len(wanted) > MAX_WEAPONS:
-        count = len(wanted)
+    # the game counts TAG as one of the 16 weapons (find_fault_in_numbers)
+    count = len(wanted) + _count_equipment(body, frozenset({"tag"}))
+    if count > MAX_WEAPONS:
         problems.append(
             f"drop_config.weapons: the game allows at most {MAX_WEAPONS} weapons; this has {count}."
         )
@@ -720,12 +819,18 @@ def _place_weapons(
     per_part: dict[str, int] = {}
     for part_key, name in wanted:
         part = DROP_PARTS[part_key]
-        game_id = _weapon_id_of(name)
+        game_id = _weapon_id_of(name, tech, rec)
         if game_id is None or game_id in NON_MOUNTABLE_WEAPONS:
             problems.append(f"drop_config.weapons: {name!r} is not a weapon of the game.")
             continue
+        if game_id in OPTION_ONLY_WEAPONS:
+            problems.append(
+                f"drop_config.weapons: {name!r} isn't in every version of the game. "
+                "Choose another weapon."
+            )
+            continue
         mass = _weapon_mass(rec, game_id)
-        if _weapon_pair(mass, tech) is None:
+        if not _weapon_fits_tech(game_id, tech) or _weapon_pair(mass, tech) is None:
             other = "Clan" if tech == SPHERE else "Inner Sphere"
             article = "a" if other == "Clan" else "an"
             problems.append(
@@ -742,9 +847,18 @@ def _place_weapons(
         entry = [game_id, firepoint, "group", [len(placed) % WEAPON_GROUPS + 1]]
         placed.append((entry, part, mass))
     if problems:
-        return problems
-    firepoint_parts = {name: part for part, names in mounts_of_part.items() for name in names}
+        return placed, problems
     _set_value(body, "weapons", [entry for entry, _part, _mass in placed])
+    return placed, []
+
+
+def _place_ammunition(
+    mech: str, body: list[Any], rec: list[Any], firepoint_parts: Mapping[str, str],
+    placed: list[tuple[list[Any], str, dict[str, Any]]],
+) -> list[str]:
+    """One ton of ammunition per weapon that needs it, in its own part or the first
+    part with a free slot, counted after the equipment removals."""
+    problems: list[str] = []
     free, _slots_left = _free_slots(mech, body, rec, firepoint_parts)
     for entry, part, mass in placed:
         rounds = int(mass.get("ammo", 0))
@@ -763,20 +877,28 @@ def _place_weapons(
     return problems
 
 
-def _change_equipment(
-    mech: str, body: list[Any], stock_body: list[Any], wanted: int, key: str, new_kind: str,
-    kinds: frozenset[str], order: tuple[str, ...], rec: list[Any],
-    firepoint_parts: Mapping[str, str], slots_needed: int,
-) -> list[str]:
-    """Change only the difference from the stock body: the last items of the kind go,
-    or new ones are added to the first part in `order` with enough free slots."""
+def _equipment_difference(
+    stock_body: list[Any], wanted: int, key: str, kinds: frozenset[str],
+) -> int:
+    """How many more items of the kind the wanted count has than the stock body has;
+    negative when items have to go."""
     base = SINK_IN_ENGINE if key == "heatsinks" else 0
-    difference = wanted - base - _count_equipment(stock_body, kinds)
+    return wanted - base - _count_equipment(stock_body, kinds)
+
+
+def _remove_equipment(body: list[Any], difference: int, kinds: frozenset[str]) -> None:
+    """When the wanted count is below the stock one, the last items of the kind go."""
     if difference < 0:
         _remove_last_equipment(body, kinds, -difference)
-        return []
-    if difference == 0:
-        return []
+
+
+def _add_equipment(
+    mech: str, body: list[Any], difference: int, key: str, new_kind: str,
+    order: tuple[str, ...], rec: list[Any], firepoint_parts: Mapping[str, str],
+    slots_needed: int,
+) -> list[str]:
+    """Add `difference` items of the kind to the first parts in `order` with enough
+    free slots."""
     equipment = _list_value(body, "equipment")
     if equipment is None:
         if "equipment" not in _named(body):
@@ -819,7 +941,9 @@ def _build_body(
     mech: str, drop_config: Mapping[str, Any], options: Mapping[str, Any], rec: list[Any],
 ) -> tuple[list[Any], list[str], dict[str, str]]:
     """The loadout body, with its refusals, in the game's own order: weapons with their
-    ammunition, CASE, heat sinks, jump jets, armour."""
+    ammunition, CASE, heat sinks, jump jets, armour. Equipment removals come before
+    the slots are given to ammunition, added heat sinks and added jump jets, so the
+    freed slots are counted."""
     entry = options["mechs"][mech]
     tech, roster = MECH_TECH[mech], MECH_ROSTER_INDEX[mech]
     stock_body = entry["stock"]["body"]
@@ -833,61 +957,83 @@ def _build_body(
         for name in mounts:
             firepoint_parts[name] = part
 
+    placed: list[tuple[list[Any], str, dict[str, Any]]] = []
     weapons_value = drop_config.get("weapons")
-    wanted: list[tuple[str, str]] = []
-    if isinstance(weapons_value, dict):
+    if isinstance(weapons_value, dict) and weapons_value:
+        # an empty "weapons" object keeps the stock weapons, like a missing one
+        wanted: list[tuple[str, str]] = []
         for part_key, value in weapons_value.items():
             names = value if isinstance(value, list) else [value]
             wanted += [(part_key, n) for n in names if not _no_weapon(n)]
-    wanted_by_part: dict[str, list[str | None]] = {}
-    for part_key, name in wanted:
-        wanted_by_part.setdefault(part_key, []).append(_weapon_id_of(name))
-    # The stock weapons, typed in unchanged, keep their own ammunition: on some mechs two
-    # machine guns share one ton, and a ton for each would make the mech too heavy.
-    if wanted and wanted_by_part != entry["stock"]["weapons"]:
-        problems += _place_weapons(mech, body, wanted, rec, mounts_of_part)
-        if not problems:
-            _drop_case_without_ammo(body)
+        wanted_by_part: dict[str, list[str | None]] = {}
+        for part_key, name in wanted:
+            wanted_by_part.setdefault(part_key, []).append(_weapon_id_of(name, tech, rec))
+        # The stock weapons, typed in unchanged, keep their own ammunition: on some
+        # mechs two machine guns share one ton, and a ton for each would make the mech
+        # too heavy.
+        if wanted_by_part != entry["stock"]["weapons"]:
+            placed, problems = _place_weapons(mech, body, wanted, rec, mounts_of_part)
 
+    sink_wanted: int | None = None
     if "heatsinks" in drop_config and not problems:
-        wanted_sinks = int(drop_config["heatsinks"])
-        if wanted_sinks < SINK_IN_ENGINE:
+        sink_wanted = int(drop_config["heatsinks"])
+        if sink_wanted < SINK_IN_ENGINE:
             problems.append(
-                f"drop_config.heatsinks: {wanted_sinks} is fewer than the {SINK_IN_ENGINE} "
+                f"drop_config.heatsinks: {sink_wanted} is fewer than the {SINK_IN_ENGINE} "
                 "heat sinks the engine always has."
             )
-        else:
-            stock_kinds = [
-                item[0] for item in _list_value(stock_body, "equipment") or []
-                if isinstance(item, list) and item
-            ]
-            kind = "dsink" if "dsink" in stock_kinds else (
-                "sink" if "sink" in stock_kinds else ("dsink" if tech == CLAN else "sink")
-            )
-            equipment = _list_value(body, "equipment") or []
-            tech_of_new = tech
-            for _kind, _part, item_tech in _equipment_items(equipment, tech):
-                tech_of_new = item_tech
-            problems += _change_equipment(
-                mech, body, stock_body, wanted_sinks, "heatsinks", kind, SINK_KINDS,
-                HEATSINK_PART_ORDER, rec, firepoint_parts, _equip_slots(kind, tech_of_new),
-            )
-
+    jet_wanted: int | None = None
     if "jump_jets" in drop_config and not problems:
-        wanted_jets = int(drop_config["jump_jets"])
+        jet_wanted = int(drop_config["jump_jets"])
         max_mass = MAX_MASS[roster]
         limit = 2 if max_mass <= 40 else (4 if max_mass > 65 else 3)
-        if wanted_jets < 0:
-            problems.append(f"drop_config.jump_jets: {wanted_jets} jump jets is a negative count.")
-        elif wanted_jets > limit:
+        if jet_wanted < 0:
+            problems.append(f"drop_config.jump_jets: {jet_wanted} jump jets is a negative count.")
+        elif jet_wanted > limit:
             problems.append(
                 f"drop_config.jump_jets: the {mech} can have at most {limit} jump jets."
             )
-        else:
-            problems += _change_equipment(
-                mech, body, stock_body, wanted_jets, "jump_jets", "jjets", frozenset({"jjets"}),
-                JUMPJET_PART_ORDER, rec, firepoint_parts, 1,
+
+    if not problems:
+        # removals first: the slots they free are what the ammunition and the added
+        # equipment below need
+        if sink_wanted is not None:
+            difference = _equipment_difference(stock_body, sink_wanted, "heatsinks", SINK_KINDS)
+            _remove_equipment(body, difference, SINK_KINDS)
+        if jet_wanted is not None:
+            jets = frozenset({"jjets"})
+            difference = _equipment_difference(stock_body, jet_wanted, "jump_jets", jets)
+            _remove_equipment(body, difference, jets)
+        if placed:
+            _drop_case_without_ammo(
+                body, {part for _entry, part, mass in placed if mass.get("ammo")}
             )
+            problems += _place_ammunition(mech, body, rec, firepoint_parts, placed)
+
+    if not problems and sink_wanted is not None:
+        stock_kinds = [
+            item[0] for item in _list_value(stock_body, "equipment") or []
+            if isinstance(item, list) and item
+        ]
+        kind = "dsink" if "dsink" in stock_kinds else (
+            "sink" if "sink" in stock_kinds else ("dsink" if tech == CLAN else "sink")
+        )
+        equipment = _list_value(body, "equipment") or []
+        tech_of_new = tech
+        for _kind, _part, item_tech in _equipment_items(equipment, tech):
+            tech_of_new = item_tech
+        problems += _add_equipment(
+            mech, body, _equipment_difference(stock_body, sink_wanted, "heatsinks", SINK_KINDS),
+            "heatsinks", kind, HEATSINK_PART_ORDER, rec, firepoint_parts,
+            _equip_slots(kind, tech_of_new),
+        )
+
+    if not problems and jet_wanted is not None:
+        jets = frozenset({"jjets"})
+        problems += _add_equipment(
+            mech, body, _equipment_difference(stock_body, jet_wanted, "jump_jets", jets),
+            "jump_jets", "jjets", JUMPJET_PART_ORDER, rec, firepoint_parts, 1,
+        )
 
     if "armor_tons" in drop_config and not problems:
         problems += _place_armor(mech, body, float(drop_config["armor_tons"]), tech, roster)
@@ -895,14 +1041,56 @@ def _build_body(
     return body, problems, firepoint_parts
 
 
+def _things_in(
+    body: list[Any], part: str, rec: list[Any], firepoint_parts: Mapping[str, str], tech: int,
+) -> list[tuple[str, str, int]]:
+    """The things in one part as sorted (kind, name, count) rows, the way the game's
+    things_in sorts a part's items, so a part can be compared with the stock body's."""
+    rows: list[tuple[str, str, int]] = []
+    for entry in _list_value(body, "weapons") or []:
+        if not isinstance(entry, list) or len(entry) < 2 or not isinstance(entry[0], str):
+            continue
+        firepoint = entry[1] if isinstance(entry[1], str) else None
+        if firepoint_parts.get(firepoint) != part:
+            continue
+        rows.append(("weapon", entry[0], 1))
+        ammo = _list_value(entry, "ammo")
+        ammo_part = _list_value(ammo, "part") if ammo else None
+        if ammo and ammo_part and ammo_part[0] == part:
+            rounds = ammo[0] if isinstance(ammo[0], int) else 0
+            rows.append(("ammo", entry[0], rounds))
+    for kind, item_part, _item_tech in _equipment_items(_list_value(body, "equipment"), tech):
+        if item_part == part:
+            rows.append(("equipment", kind, 1))
+    return sorted(rows)
+
+
+def _part_as_full_in_stock(
+    mech: str, body: list[Any], stock_body: list[Any], part: str, rec: list[Any],
+    firepoint_parts: Mapping[str, str],
+) -> bool:
+    """The part is as full as in the stock body, the way is_as_full_in_stock checks it:
+    the same free slots and the same things in it."""
+    free, _slots_left = _free_slots(mech, body, rec, firepoint_parts)
+    stock_free, _stock_slots = _free_slots(mech, stock_body, rec, firepoint_parts)
+    if free.get(part) != stock_free.get(part):
+        return False
+    tech = MECH_TECH[mech]
+    return _things_in(body, part, rec, firepoint_parts, tech) == _things_in(
+        stock_body, part, rec, firepoint_parts, tech
+    )
+
+
 def _whole_problems(
     mech: str, body: list[Any], drop_config: Mapping[str, Any], options: Mapping[str, Any],
     rec: list[Any], firepoint_parts: Mapping[str, str],
 ) -> list[str]:
     """The checks of slots and tons over the whole body. A body equal to the stock one
-    is never refused: one stock mech is overfull in a part by itself."""
+    is never refused: one stock mech is overfull in a part by itself. A part that is
+    only as full as in the stock body is left alone too, as the game leaves it."""
     problems: list[str] = []
-    if body != options["mechs"][mech]["stock"]["body"]:
+    stock_body = options["mechs"][mech]["stock"]["body"]
+    if body != stock_body:
         free, slots_left = _free_slots(mech, body, rec, firepoint_parts)
         if slots_left < 0:
             problems.append(
@@ -910,6 +1098,8 @@ def _whole_problems(
             )
         for part, part_free in free.items():
             if part_free >= 0:
+                continue
+            if _part_as_full_in_stock(mech, body, stock_body, part, rec, firepoint_parts):
                 continue
             key = "weapons"
             if "weapons" not in drop_config:
@@ -919,7 +1109,7 @@ def _whole_problems(
                 f"drop_config.{key}: the {part_key} has no room left for what is on it "
                 f"({-part_free} over)."
             )
-    mass = body_mass(mech, body, options.get("_weapons_document"))
+    mass = body_mass(mech, body, options["_weapons_document"])
     max_tons = MAX_MASS[MECH_ROSTER_INDEX[mech]]
     if mass - 0.24 > max_tons:  # Config::validate's own test
         problems.append(
@@ -946,8 +1136,7 @@ def _checked(
             value = drop_config.get("player_mech")
             problems = [f"drop_config.player_mech: {value!r} is not one of the game's mechs."]
         else:
-            weapons_document = options.get("_weapons_document")
-            rec = _record(weapons_document) if weapons_document is not None else []
+            rec = _record(options["_weapons_document"])
             built, build_problems, firepoint_parts = _build_body(mech, drop_config, options, rec)
             problems += build_problems
             if not build_problems:
@@ -958,8 +1147,14 @@ def _checked(
     if body is None:
         return None, [], None  # no key reaches the game: no record is written
     mech = _mech_of(drop_config)
-    record = ["version", [RECORD_VERSION], "mech", [mech], "configuration", [body]]
-    return record, [], body
+    record = ["version", [RECORD_VERSION], "mech", [mech]]
+    # A body tells the heat sinks' type only by the ones outside the engine. When the last of
+    # them goes, the record says it, or the engine's ten double sinks would become single ones.
+    stock_body = options["mechs"][mech]["stock"]["body"]
+    has_outside_sinks = _count_equipment(body, SINK_KINDS) > 0
+    if _count_equipment(stock_body, frozenset({"dsink"})) > 0 and not has_outside_sinks:
+        record += ["double_sinks", ["true"]]
+    return record + ["configuration", [body]], [], body
 
 
 def _compile(drop_config: Any, options: Mapping[str, Any]) -> tuple[list[Any] | None, list[str]]:

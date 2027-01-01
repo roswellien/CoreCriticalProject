@@ -242,7 +242,7 @@ public partial class MapLoadoutPanel : UserControl
     // An old name selects the weapon it means. Any other saved value is shown as what it is.
     private void ShowWeapon(ComboBox picker, string saved)
     {
-        var weapon = choices?.WeaponFor(saved);
+        var weapon = choices?.WeaponFor(saved, CurrentMech());
         ShowChoice(picker, weapon?.Id ?? saved,
             weapon is null ? null : $"{weapon.Name} (not for this mech)");
     }

@@ -29,11 +29,11 @@ internal static class MapLoadoutChecks
         // Through text, as it comes from the bridge.
         return JsonNode.Parse("""
             {"weapons": [
-                {"id": "MGUN", "name": "Machine Gun", "names": ["mgun", "machine gun"]},
-                {"id": "ERPPC", "name": "Er Ppc",
-                 "names": ["erppc", "er ppc", "clan er ppc", "ppc"]},
-                {"id": "LRM20", "name": "Lrm 20",
-                 "names": ["lrm20", "lrm-20", "clan lrm-20", "lrm 20"]}],
+                {"id": "MGUN", "name": "Machine Gun"},
+                {"id": "ERPPC", "name": "ER PPC"},
+                {"id": "LRM20", "name": "LRM-20"}],
+             "weapon_aliases": {"machine gun": ["MGUN"], "clan er ppc": ["ERPPC"],
+                "big gun": ["ERPPC", "LRM20"]},
              "mechs": {
                 "madcat": {"player_mech": "mech_madcat", "max_tons": 100.0, "tech": "clan",
                     "weapons": ["MGUN", "ERPPC", "LRM20"],
@@ -121,9 +121,15 @@ internal static class MapLoadoutChecks
             "A weapon wasn't removed.");
 
         // A name the choices don't know stays; an old name matches by the reply's names.
-        Require(choices.WeaponFor("Clan ER PPC")?.Id == "ERPPC",
+        var madcat = choices.Mechs["mech_madcat"];
+        Require(choices.WeaponFor("Clan ER PPC", madcat)?.Id == "ERPPC",
             "An old browser name isn't matched.");
-        Require(choices.WeaponFor("BFG-9000") is null, "An unknown name was matched.");
+        Require(choices.WeaponFor("BFG-9000", madcat) is null, "An unknown name was matched.");
+        // The Orion can't carry the first weapon that this name means.
+        Require(choices.WeaponFor("Big gun", madcat)?.Id == "ERPPC"
+            && choices.WeaponFor("Big gun", choices.Mechs["mech_orion"])?.Id == "LRM20"
+            && choices.WeaponFor("Big gun", null)?.Id == "ERPPC",
+            "A name with two meanings isn't read for the mech.");
         loadout.SetWeapon("right_arm", 0, "BFG-9000");
         Require(loadout.Weapons()["right_arm"].SequenceEqual(["BFG-9000"]),
             "An unknown weapon wasn't kept.");
@@ -176,7 +182,7 @@ internal static class MapLoadoutChecks
             && choices.Mechs["mech_madcat"].Mounts["right_arm"].Count == 2
             && choices.Mechs["mech_orion"].Stock.Weapons["left_arm"].SequenceEqual(["MGUN"])
             && choices.Mechs["mech_orion"].Stock.HeatSinks == 13
-            && choices.WeaponFor("Clan ER PPC")?.Id == "ERPPC",
+            && choices.WeaponFor("Clan ER PPC", null)?.Id == "ERPPC",
             "The loadout choices were read wrongly.");
         Require(sent[^1][3] == "map-loadout-options" && sent[^1].Contains("--game-root")
             && sent[^1].Contains("--cache-dir"), "The choices were sent the wrong arguments.");
