@@ -28,9 +28,10 @@ figures measured with it. Check the live values first; drivers update themselves
 ## Settings to state with every figure
 
 - **Resolution:** the size the mission is drawn at, from the `Mission target swap` line in
-  `mw3.log`, not the screen's size. The two can differ by a few lines.
-- **Anti-aliasing:** off, FXAA or 2x SSAA. FXAA is one setting without levels. 2x SSAA
-  draws twice as many pixels, by doubling the width.
+  `mw3.log`, not the screen's size. Its `extent` is the size before anti-aliasing and can
+  be slightly smaller than the screen: 2560×1072 on the 2560×1080 one.
+- **Anti-aliasing:** off, FXAA, 2x SSAA or 4x SSAA. FXAA is one setting without levels. 2x
+  SSAA draws twice as many pixels, by doubling the width; 4x also doubles the height.
 - **Texture filtering:** normally 16x, the highest.
 - **Frame limit:** VSync off, or the figure measures the screen instead of the game.
 - **Workload:** the mission, and how many runs each build had.
