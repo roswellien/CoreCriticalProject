@@ -134,7 +134,7 @@ bool FieldBases::add(FieldBase& b) {
     return true;
   }
   b.active = false;
-  b.engine.entry = nullptr;  // 0x004adb40
+  b.engine.drop();
   veh_basic_hooks().node_set_active(b.node, 0);  // 0x004eb170
   // FIX (bug): a fourth base is written past the three (over the valves);
   // none of the shipped missions has one. Here it is only counted.
@@ -254,7 +254,7 @@ void field_base_frame(FieldBase& b, float dt) {
   const bool ran = c.update(dt) == 1;  // IControls vt+0x0c
   if (c.destroyed()) {                 // vt+0x1c
     b.active = false;
-    b.engine.entry = nullptr;  // 0x004adb40
+    b.engine.drop();
     if (b.motion.anim) {       // 0x004ade70
       vh.anim_stop(b.motion.anim);
       b.motion.anim = nullptr;
