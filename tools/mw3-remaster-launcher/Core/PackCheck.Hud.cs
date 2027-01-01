@@ -113,14 +113,14 @@ public static partial class PackCheck
             throw new InvalidDataException($"Replace the {what} with a regular file.");
 
         using var stream = File.OpenRead(path);
-        return ValidateHudImageHeader(stream, maxSide);
+        return ValidateHudImageHeaderWithin(stream, maxSide);
     }
 
     // Kept separate from path access so a bounded stream can verify the read contract.
     internal static long ValidateHudImageHeader(Stream stream) =>
-        ValidateHudImageHeader(stream, 8192);
+        ValidateHudImageHeaderWithin(stream, 8192);
 
-    internal static long ValidateHudImageHeader(Stream stream, uint maxSide)
+    internal static long ValidateHudImageHeaderWithin(Stream stream, uint maxSide)
     {
         long size = stream.Length;
         Span<byte> header = stackalloc byte[28];
