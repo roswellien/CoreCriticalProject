@@ -9,3 +9,15 @@ Pillow==12.3.0 \
     --hash=sha256:962864dc93511324d51ddbb5b9f8731bf71675b93ca612a07441896f4688fb8c \
     --hash=sha256:fdafc9cce40277e0f7a0feabce0ee50dd2fa1800f3b38015e51296b5e814048d \
     --hash=sha256:23d27a3e0307ec2244cc51e7287b919aa68d097504ebe19df4e76a98a3eea5bd
+
+# NumPy 2.3.5, BSD-3-Clause; requires Python >= 3.11. Its wheel also bundles
+# OpenBLAS, LAPACK and GCC runtime libraries; their own licence texts ship
+# inside the wheel's dist-info LICENSE files, which the installer requires.
+# CPython 3.11-3.14 Windows x64 and CI's CPython 3.11 Linux x64 wheels;
+# hashes from https://pypi.org/pypi/numpy/2.3.5/json.
+numpy==2.3.5 \
+    --hash=sha256:a414504bef8945eae5f2d7cb7be2d4af77c5d1cb5e20b296c2c25b61dff2900c \
+    --hash=sha256:86945f2ee6d10cdfd67bcb4069c1662dd711f7e2a4343db5cecec06b87cf31aa \
+    --hash=sha256:00dc4e846108a382c5869e77c6ed514394bdeb3403461d25a829711041217d5b \
+    --hash=sha256:e6a0bc88393d65807d751a614207b7129a310ca4fe76a74e5c7da5fa5671417e \
+    --hash=sha256:8cba086a43d54ca804ce711b2a940b16e452807acebe7852ff327f1ecd49b0d4

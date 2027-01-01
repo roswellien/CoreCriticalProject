@@ -12,29 +12,37 @@ param(
     [Parameter(Mandatory=$true)][string]$SigningMetadata,
     [switch]$IncludeModStudio = $true,
     [string]$PlannerPythonArchive = '',
-    [string]$PillowWheel = ''
+    [string]$PillowWheel = '',
+    [string]$NumPyWheel = ''
 )
 # One release produces a full installer plus the separate launcher-only update.
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'native_preview_helpers.ps1')
-if ($PillowWheel -and -not $IncludeModStudio) { throw 'Supply -IncludeModStudio when providing -PillowWheel' }
+if (($PillowWheel -or $NumPyWheel) -and -not $IncludeModStudio) { throw 'Supply -IncludeModStudio when providing -PillowWheel or -NumPyWheel' }
 foreach ($inputDirectory in @($PublishDirectory, $NativePreviewDirectory)) {
     if (-not (Test-Path -LiteralPath $inputDirectory -PathType Container)) { throw "Missing release input directory: $inputDirectory" }
     Assert-UnlinkedPath -Path $inputDirectory -IncludeParents
 }
-foreach ($inputFile in @($Compiler, $SigningKey, $WindowsSignTool, $SigningDlib, $SigningMetadata, $PlannerPythonArchive, $PillowWheel)) {
+foreach ($inputFile in @($Compiler, $SigningKey, $WindowsSignTool, $SigningDlib, $SigningMetadata, $PlannerPythonArchive, $PillowWheel, $NumPyWheel)) {
     if (-not $inputFile) { continue }
     if (-not (Test-Path -LiteralPath $inputFile -PathType Leaf)) { throw "Missing release input file: $inputFile" }
     Assert-UnlinkedPath -Path $inputFile -IncludeParents
 }
-if ($PillowWheel) {
-    # Validate the supplied requirements pin before any native signing side effects.
+$suppliedWheels = @()
+if ($PillowWheel) { $suppliedWheels += [pscustomobject]@{ Name = 'Pillow'; Path = $PillowWheel } }
+if ($NumPyWheel) { $suppliedWheels += [pscustomobject]@{ Name = 'NumPy'; Path = $NumPyWheel } }
+if ($suppliedWheels.Count -gt 0) {
+    # Validate the supplied requirements pins before any native signing side effects.
     & {
-        param($installerScript, $wheelInput, $requirementsInput)
+        param($installerScript, $wheels, $requirementsInput)
         . $installerScript
-        $pin = Get-PillowPin -RequirementsPath $requirementsInput
-        $null = Resolve-PillowWheel -PillowPin $pin -DownloadDirectory $pwd -WheelPath $wheelInput
-    } (Join-Path $PSScriptRoot 'build_installer.ps1') $PillowWheel (Join-Path $PSScriptRoot '../release/mod-tools-requirements.txt')
+        $pins = Get-PinnedWheels -RequirementsPath $requirementsInput
+        foreach ($wheel in $wheels) {
+            $pin = @($pins | Where-Object { $_.Name -ieq $wheel.Name })[0]
+            if ($null -eq $pin) { throw "No pinned requirement for $($wheel.Name) in $requirementsInput" }
+            $null = Resolve-PinnedWheel -Pin $pin -DownloadDirectory $pwd -WheelPath $wheel.Path
+        }
+    } (Join-Path $PSScriptRoot 'build_installer.ps1') $suppliedWheels (Join-Path $PSScriptRoot '../release/mod-tools-requirements.txt')
 }
 if ($PlannerPythonArchive) {
     $pythonHash = (Get-FileHash -LiteralPath $PlannerPythonArchive -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -99,7 +107,7 @@ if ($LASTEXITCODE) { throw 'MW3-RE native runtime signing failed' }
 $common = @{
     Compiler=$Compiler; PublishDirectory=$PublishDirectory; InstallerVersion=$Version
     WindowsSignTool=$WindowsSignTool; SigningDlib=$SigningDlib; SigningMetadata=$SigningMetadata
-    IncludeModStudio=$IncludeModStudio; PlannerPythonArchive=$PlannerPythonArchive; PillowWheel=$PillowWheel
+    IncludeModStudio=$IncludeModStudio; PlannerPythonArchive=$PlannerPythonArchive; PillowWheel=$PillowWheel; NumPyWheel=$NumPyWheel
 }
 $launcherSetup = Join-Path $OutputDirectory 'LauncherSetup'
 $setupFilename = "corecriticalinstaller-$Version.exe"

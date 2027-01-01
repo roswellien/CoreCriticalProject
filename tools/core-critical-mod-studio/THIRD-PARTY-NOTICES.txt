@@ -488,3 +488,55 @@ warranties of merchantability, fitness for a particular purpose and non-infringe
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+Python packages bundled with the installed Mod Tools (Tools\ModTools\site-packages)
+
+Mod Studio runs its Python bridge with the launcher-bundled Planner Python and
+these hash-pinned wheels from tools/release/mod-tools-requirements.txt.
+
+Pillow 12.3.0
+Copyright (c) 2010 Jeffrey A. Clark and contributors
+License: MIT-CMU. This is not the MIT License above: the full terms and every copyright
+holder are in the bundled file pillow-12.3.0.dist-info/licenses/LICENSE.
+Source: https://github.com/python-pillow/Pillow/tree/12.3.0
+PyPI: https://pypi.org/project/pillow/12.3.0/
+Purpose: image operations in the bundled Mod Tools Python environment.
+Its own LICENSE file ships inside the wheel under pillow-12.3.0.dist-info/licenses/.
+
+NumPy 2.3.5
+Copyright (c) 2005-2025, NumPy Developers. All rights reserved.
+License: BSD-3-Clause (full text below)
+Source: https://github.com/numpy/numpy/tree/v2.3.5
+PyPI: https://pypi.org/project/numpy/2.3.5/
+Purpose: array math in the bundled Mod Tools Python environment.
+The NumPy wheel also bundles OpenBLAS, LAPACK and GCC runtime libraries (for
+example under numpy.libs/); their own licence texts ship inside the bundle,
+in the wheel's own file numpy-2.3.5.dist-info/LICENSE.txt, which
+the installer requires to be present.
+
+BSD 3-Clause License (BSD-3-Clause) -- NumPy
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

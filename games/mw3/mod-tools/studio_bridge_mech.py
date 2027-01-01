@@ -389,15 +389,22 @@ def convert_project(
     }
 
 
-def build_pack(source: Path, output: Path, runtime: Path, install: Path) -> dict[str, Any]:
-    """Build a complete mech while keeping tool diagnostics off bridge stdout."""
+def build_pack(source: Path, output: Path, runtime: Path, install: Path, *,
+               local_mod_studio: bool = False) -> dict[str, Any]:
+    """Build a complete mech while keeping tool diagnostics off bridge stdout.
+
+    local_mod_studio is forwarded as the explicit local Mod Studio development
+    context: the only thing that accepts the reserved development min_engine_version
+    0.0.0, relaxing no other check.
+    """
     diagnostics = io.StringIO()
     try:
         with contextlib.redirect_stdout(diagnostics), contextlib.redirect_stderr(diagnostics):
             import complete_mech_builder
 
             archive = complete_mech_builder.build_complete_mech(
-                source, output, native_runtime=runtime, stock_root=install
+                source, output, native_runtime=runtime, stock_root=install,
+                local_mod_studio=local_mod_studio
             )
     except Exception as error:
         if diagnostics.getvalue():
@@ -406,17 +413,25 @@ def build_pack(source: Path, output: Path, runtime: Path, install: Path) -> dict
     return {"ok": True, "archive": str(Path(archive).absolute())}
 
 
-def check_pack(pack: Path, runtime: Path, install: Path) -> dict[str, Any]:
-    """Check one pack; argparse exits and diagnostics still obey the JSON transport."""
+def check_pack(pack: Path, runtime: Path, install: Path, *,
+               local_mod_studio: bool = False) -> dict[str, Any]:
+    """Check one pack; argparse exits and diagnostics still obey the JSON transport.
+
+    local_mod_studio becomes the checker's --local-mod-studio switch, the explicit
+    local Mod Studio development context that alone accepts the reserved development
+    min_engine_version 0.0.0.
+    """
     diagnostics = io.StringIO()
+    arguments = ["--runtime", str(runtime), "--install", str(install)]
+    if local_mod_studio:
+        arguments.append("--local-mod-studio")
+    arguments += ["--", str(pack)]
     try:
         with contextlib.redirect_stdout(diagnostics), contextlib.redirect_stderr(diagnostics):
             import pack_checker
 
             try:
-                exit_code = pack_checker.main(
-                    ["--runtime", str(runtime), "--install", str(install), "--", str(pack)]
-                )
+                exit_code = pack_checker.main(arguments)
             except SystemExit as error:
                 exit_code = 0 if error.code is None else error.code
     except Exception as error:

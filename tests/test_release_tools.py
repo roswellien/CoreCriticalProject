@@ -143,13 +143,66 @@ class InstallerBundleTests(unittest.TestCase):
         for source in (installer, wrapper, self.read("build_ccupdate.ps1")):
             self.assertIn("mod_studio_included", source)
             self.assertIn("mod_tools_included", source)
-        for option in ("IncludeModStudio", "PlannerPythonArchive", "PillowWheel"):
+        for option in ("IncludeModStudio", "PlannerPythonArchive", "PillowWheel", "NumPyWheel"):
             self.assertRegex(wrapper, rf"{option}\s*=\s*\${option}")
         self.assertNotIn("-Encoding utf8NoBOM", wrapper)
         self.assertIn("[Text.UTF8Encoding]::new($false)", wrapper)
         self.assertLess(wrapper.index("Assert-InstallerStudioReceipt"),
                         wrapper.index("'build_ccupdate.ps1'"))
         self.assertGreaterEqual(wrapper.count("Assert-InstallerStudioReceipt"), 2)
+
+    def test_installer_and_release_scripts_loop_over_pinned_wheels(self):
+        installer = self.read("build_installer.ps1")
+        wrapper = self.read("build_launcher_release.ps1")
+        helpers = self.read("native_preview_helpers.ps1")
+        # The old single-wheel helpers are gone; one loop stages every pin.
+        self.assertNotIn("Get-PillowPin", installer + wrapper)
+        self.assertNotIn("Resolve-PillowWheel", installer + wrapper)
+        self.assertIn("function Get-PinnedWheels", installer)
+        self.assertIn("function Resolve-PinnedWheel", installer)
+        self.assertIn("function Stage-ModToolsWheels", installer)
+        self.assertIn("[string]$NumPyWheel = ''", installer)
+        self.assertIn("[string]$NumPyWheel = ''", wrapper)
+        self.assertIn("NumPyWheel=$NumPyWheel", wrapper)
+        # tools-version.json records every staged wheel, not only Pillow.
+        self.assertIn('${key}_wheel_sha256', installer)
+        self.assertIn('${key}_version', installer)
+        # Signing, the Inno include and the final inventory checks accept arrays.
+        self.assertIn("-WheelInventory $wheelInventories.ToArray()", installer)
+        self.assertIn("Assert-WheelLicenseFiles", installer)
+        self.assertIn("function Assert-WheelLicenseFiles", helpers)
+        # PE rules refuse anything but normal wheel binaries, by name.
+        self.assertIn("executable by name", helpers)
+        self.assertIn("Unexpected PE file location", helpers)
+        # The installed bundle is smoke-tested without the checkout.
+        self.assertIn("numpy.arange", installer)
+        self.assertIn("Image.new", installer)
+        self.assertIn("-I -B $bridgeScript version", installer)
+
+    def test_mod_tools_wheels_test_is_registered_and_packaged_checks_cover_notices(self):
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("add_test(NAME mod_tools_wheels", cmake)
+        self.assertIn("test_mod_tools_wheels.py", cmake)
+        self.assertIn("add_test(NAME release_and_mod_tools", cmake)
+        self.assertTrue((ROOT / "tests/test_mod_tools_wheels.py").is_file())
+        bridge = (ROOT / "games/mw3/mod-tools/studio_bridge.py").read_text(encoding="utf-8")
+        self.assertIn('"numpy": _numpy_version()', bridge)
+        for notices in (
+            ROOT / "tools/mw3-remaster-launcher/THIRD-PARTY-NOTICES.txt",
+            ROOT / "tools/core-critical-mod-studio/THIRD-PARTY-NOTICES.txt",
+        ):
+            text = notices.read_text(encoding="utf-8")
+            self.assertIn("Pillow 12.3.0", text)
+            self.assertIn("NumPy 2.3.5", text)
+            self.assertIn("BSD-3-Clause", text)
+            # The bundled OpenBLAS/LAPACK/GCC licence texts ship inside the wheel.
+            self.assertIn("OpenBLAS", text)
+            self.assertIn("LAPACK", text)
+            self.assertIn("LICENSE", text)
+        requirements = (ROOT / "tools/release/mod-tools-requirements.txt").read_text(
+            encoding="utf-8")
+        self.assertIn("numpy==2.3.5", requirements)
+        self.assertIn("BSD-3-Clause", requirements)
 
     def test_studio_receipts_require_actual_matching_booleans(self):
         shell = shutil.which("pwsh") or shutil.which("powershell.exe")
@@ -198,6 +251,8 @@ foreach ($expected in @($true, $false)) {
             ("runtime-explicit", "NativePreviewDirectory='unused';NativePreviewUpgradeOnly=$true;IncludeModStudio=$true;",
              "Cannot combine"),
             ("wheel-without-studio", "IncludeModStudio=$false;PillowWheel='unused';",
+             "Supply -IncludeModStudio"),
+            ("numpy-wheel-without-studio", "IncludeModStudio=$false;NumPyWheel='unused';",
              "Supply -IncludeModStudio"),
         ]
         with tempfile.TemporaryDirectory() as temporary:
@@ -357,6 +412,7 @@ class ReleaseToolsTests(unittest.TestCase):
         "donor-provenance", "donor-loadout", "stock-summary", "stock-inventory-input",
         "stock-inventory", "prepare-export-report", "donor-import-request",
         "mw3-read-controller-request", "donor-fit-request", "prepare-export-request",
+        "donor-import-engine-gates",
     )
 
     def test_donor_schema_inventory_and_closed_contracts(self):
@@ -584,6 +640,54 @@ class ReleaseToolsTests(unittest.TestCase):
         provenance["members"]["mesh"]["index"] = "invalid:index"
         with self.assertRaises(AssertionError):
             require_instance(provenance, self.donor_schema("donor-provenance"))
+
+    def test_engine_gates_metadata_is_packaged_valid_and_null_until_assigned(self):
+        import donor_engine_gates
+
+        bundled = json.loads(builder.MANIFEST.read_text(encoding="utf-8"))["files"]
+        for path in (
+            "tools/release/donor-import-engine-gates.json",
+            "docs/packs/schemas/donor-import-engine-gates-v1.schema.json",
+            "games/mw3/mod-tools/donor_engine_gates.py",
+        ):
+            self.assertEqual(bundled.count(path), 1, path)
+        schema = self.donor_schema("donor-import-engine-gates")
+        gates = donor_engine_gates.load_gates()
+        require_instance(gates, schema)
+        # Both first releases ship null: the release maintainer assigns them.
+        self.assertIsNone(gates["first_release"]["stock_shares_v1"])
+        self.assertIsNone(gates["first_release"]["cockpit_visual_v1"])
+        # The reserved development value is forbidden as an assigned release.
+        forged = copy.deepcopy(gates)
+        forged["first_release"]["stock_shares_v1"] = "0.0.0"
+        with self.assertRaises(AssertionError):
+            require_instance(forged, schema)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "gates.json"
+            path.write_text(json.dumps(forged), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "never an assigned release"):
+                donor_engine_gates.load_gates(path)
+        # Release mode refuses while a needed gate is null; development mode is 0.0.0.
+        for feature in ("stock_shares_v1", "cockpit_visual_v1"):
+            with self.subTest(gate=feature), self.assertRaisesRegex(ValueError, "null"):
+                donor_engine_gates.release_minimum({feature})
+        self.assertEqual(donor_engine_gates.development_minimum(), "0.0.0")
+        assigned = copy.deepcopy(gates)
+        assigned["first_release"] = {"stock_shares_v1": "1.2.0", "cockpit_visual_v1": "1.10.0"}
+        # Integer-component comparison: 1.10.0 is later than 1.2.0.
+        self.assertEqual(
+            donor_engine_gates.release_minimum({"stock_shares_v1", "cockpit_visual_v1"}, assigned),
+            "1.10.0",
+        )
+        self.assertEqual(donor_engine_gates.compare_versions("1.10.0", "1.9.0"), 1)
+        self.assertEqual(donor_engine_gates.compare_versions("1.9.0", "1.10.0"), -1)
+        self.assertEqual(donor_engine_gates.parse_version("1.10.0"), (1, 10, 0))
+        for bad in ("1.0", "1.0.0.0", "0.0.0-dev", "v1.0.0", "", "1.2.x"):
+            with self.subTest(version=bad), self.assertRaises(ValueError):
+                donor_engine_gates.parse_version(bad)
+        with self.assertRaisesRegex(ValueError, "unknown engine gates"):
+            donor_engine_gates.release_minimum({"not_a_gate"}, assigned)
+
 
     def test_package_exact_inventory_and_reproducibility(self):
         with tempfile.TemporaryDirectory() as temporary:

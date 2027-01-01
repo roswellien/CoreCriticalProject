@@ -14,7 +14,8 @@ param(
     [string]$SigningMetadata = '',
     [string]$InstallerId = '6B5D7A9E-3D8B-4C2E-99F1-23F7E5A4B101',
     [switch]$IncludeModStudio = $true,
-    [string]$PillowWheel = ''
+    [string]$PillowWheel = '',
+    [string]$NumPyWheel = ''
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'native_preview_helpers.ps1')
@@ -86,7 +87,7 @@ function Get-ModStudioVersion {
     return $version
 }
 
-function Get-PillowPin {
+function Get-PinnedWheels {
     param(
         [Parameter(Mandatory = $true)][string]$RequirementsPath
     )
@@ -116,34 +117,46 @@ function Get-PillowPin {
         $logicalLines.Add($buffer)
     }
 
-    $pillowLines = @($logicalLines | Where-Object { $_ -match '^Pillow==' })
-    if ($pillowLines.Count -ne 1) {
-        throw "Expected exactly one Pillow== requirement in $RequirementsPath"
+    # Every bundled wheel comes from exactly one pinned requirement line. The
+    # installer bundles only the cp314 win_amd64 wheel of each package, the same
+    # platform tag the bundled Python interpreter carries.
+    $pins = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($line in $logicalLines) {
+        if (-not ($line -match '^([A-Za-z0-9][A-Za-z0-9._-]*)==([0-9]+(?:\.[0-9]+)+)\b')) {
+            continue
+        }
+        $name = $Matches[1]
+        $version = $Matches[2]
+        $hashes = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($match in [regex]::Matches($line, '--hash=sha256:([0-9a-fA-F]{64})\b')) {
+            $null = $hashes.Add($match.Groups[1].Value.ToLowerInvariant())
+        }
+        if ($hashes.Count -eq 0) {
+            throw "No SHA-256 hashes found for $name $version in $RequirementsPath"
+        }
+        # Pillow imports as PIL; every other pinned package imports under its
+        # own lowercased name.
+        $moduleName = $name.ToLowerInvariant()
+        if ($name -ieq 'Pillow') { $moduleName = 'PIL' }
+        $pins.Add([pscustomobject]@{
+            Name       = $name
+            Version    = $version
+            ModuleName = $moduleName
+            WheelName  = "$($name.ToLowerInvariant())-$version-cp314-cp314-win_amd64.whl"
+            Hashes     = $hashes
+        })
     }
-    $requirement = $pillowLines[0]
-    if (-not ($requirement -match '^Pillow==([0-9]+(?:\.[0-9]+)+)\b')) {
-        throw "Could not parse pinned Pillow version in $RequirementsPath"
+    $pillowPins = @($pins | Where-Object { $_.Name -ieq 'Pillow' })
+    $numpyPins = @($pins | Where-Object { $_.Name -ieq 'NumPy' })
+    if ($pins.Count -ne 2 -or $pillowPins.Count -ne 1 -or $numpyPins.Count -ne 1) {
+        throw "Expected exactly one Pillow== and one NumPy== requirement in $RequirementsPath"
     }
-    $version = $Matches[1]
-
-    $hashes = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-    foreach ($match in [regex]::Matches($requirement, '--hash=sha256:([0-9a-fA-F]{64})\b')) {
-        $null = $hashes.Add($match.Groups[1].Value.ToLowerInvariant())
-    }
-    if ($hashes.Count -eq 0) {
-        throw "No SHA-256 hashes found for Pillow $version in $RequirementsPath"
-    }
-
-    return [pscustomobject]@{
-        Version   = $version
-        WheelName = "pillow-$version-cp314-cp314-win_amd64.whl"
-        Hashes    = $hashes
-    }
+    return $pins.ToArray()
 }
 
-function Resolve-PillowWheel {
+function Resolve-PinnedWheel {
     param(
-        [Parameter(Mandatory = $true)]$PillowPin,
+        [Parameter(Mandatory = $true)]$Pin,
         [Parameter(Mandatory = $true)][string]$DownloadDirectory,
         [string]$WheelPath = ''
     )
@@ -151,18 +164,18 @@ function Resolve-PillowWheel {
     if ($WheelPath) {
         $resolvedWheel = [IO.Path]::GetFullPath($WheelPath)
         if (-not (Test-Path -LiteralPath $resolvedWheel -PathType Leaf)) {
-            throw "Supplied Pillow wheel does not exist: $resolvedWheel"
+            throw "Supplied $($Pin.Name) wheel does not exist: $resolvedWheel"
         }
         Assert-UnlinkedPath -Path $resolvedWheel -IncludeParents
         $actualFileName = [IO.Path]::GetFileName($resolvedWheel)
-        if ($actualFileName -ine $PillowPin.WheelName) {
-            throw "Expected Pillow wheel $($PillowPin.WheelName), got: $actualFileName"
+        if ($actualFileName -ine $Pin.WheelName) {
+            throw "Expected $($Pin.Name) wheel $($Pin.WheelName), got: $actualFileName"
         }
         $actualHash = (
             Get-FileHash -LiteralPath $resolvedWheel -Algorithm SHA256
         ).Hash.ToLowerInvariant()
-        if (-not $PillowPin.Hashes.Contains($actualHash)) {
-            throw "Supplied Pillow wheel differs from its pinned SHA-256: $resolvedWheel"
+        if (-not $Pin.Hashes.Contains($actualHash)) {
+            throw "Supplied $($Pin.Name) wheel differs from its pinned SHA-256: $resolvedWheel"
         }
         return [pscustomobject]@{
             Path   = $resolvedWheel
@@ -177,33 +190,31 @@ function Resolve-PillowWheel {
         )
     }
 
-    $metadataUrl = "https://pypi.org/pypi/pillow/$($PillowPin.Version)/json"
+    $metadataUrl = "https://pypi.org/pypi/$($Pin.Name.ToLowerInvariant())/$($Pin.Version)/json"
     $metadata = Invoke-RestMethod -Uri $metadataUrl
     $wheelEntries = @($metadata.urls | Where-Object {
-            $_.packagetype -eq 'bdist_wheel' -and $_.filename -ceq $PillowPin.WheelName
+            $_.packagetype -eq 'bdist_wheel' -and $_.filename -ceq $Pin.WheelName
         })
     if ($wheelEntries.Count -ne 1) {
-        $wheelName = $PillowPin.WheelName
-        throw "PyPI metadata for Pillow $($PillowPin.Version) did not list a unique $wheelName"
+        throw "PyPI metadata for $($Pin.Name) $($Pin.Version) did not list a unique $($Pin.WheelName)"
     }
     $wheelUrl = [string]$wheelEntries[0].url
     $expectedHost = 'https://files.pythonhosted.org/'
     if (-not $wheelUrl.StartsWith($expectedHost, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "Unexpected Pillow wheel download URL: $wheelUrl"
+        throw "Unexpected $($Pin.Name) wheel download URL: $wheelUrl"
     }
     $expectedHash = ([string]$wheelEntries[0].digests.sha256).ToLowerInvariant()
-    if (-not $PillowPin.Hashes.Contains($expectedHash)) {
-        $wheelName = $PillowPin.WheelName
-        throw "PyPI SHA-256 for $wheelName is not pinned in tools/release/mod-tools-requirements.txt"
+    if (-not $Pin.Hashes.Contains($expectedHash)) {
+        throw "PyPI SHA-256 for $($Pin.WheelName) is not pinned in tools/release/mod-tools-requirements.txt"
     }
 
-    $downloadedWheel = Join-Path $DownloadDirectory $PillowPin.WheelName
+    $downloadedWheel = Join-Path $DownloadDirectory $Pin.WheelName
     Invoke-WebRequest -Uri $wheelUrl -OutFile $downloadedWheel
     $actualHash = (
         Get-FileHash -LiteralPath $downloadedWheel -Algorithm SHA256
     ).Hash.ToLowerInvariant()
     if ($actualHash -cne $expectedHash) {
-        throw "Downloaded $($PillowPin.WheelName) differs from its pinned SHA-256"
+        throw "Downloaded $($Pin.WheelName) differs from its pinned SHA-256"
     }
     return [pscustomobject]@{
         Path   = $downloadedWheel
@@ -215,7 +226,11 @@ function Expand-WheelArchive {
     param(
         [Parameter(Mandatory = $true)][string]$WheelPath,
         [Parameter(Mandatory = $true)][string]$Destination,
-        $Inventory
+        $Inventory,
+        # Several pinned wheels extract into one shared site-packages root: the
+        # first creates it, later ones reuse it without overwriting any member.
+        [switch]$AllowExistingRoot,
+        [object[]]$RootInventories = @()
     )
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -225,8 +240,14 @@ function Expand-WheelArchive {
     }
     $destFull = [IO.Path]::GetFullPath($Destination)
     Assert-UnlinkedPath -Path $destFull -IncludeParents
-    if (Test-Path -LiteralPath $destFull) { throw "Wheel extraction target already exists: $destFull" }
-    [IO.Directory]::CreateDirectory($destFull) | Out-Null
+    if (Test-Path -LiteralPath $destFull) {
+        if (-not $AllowExistingRoot) { throw "Wheel extraction target already exists: $destFull" }
+        if (-not (Test-Path -LiteralPath $destFull -PathType Container)) {
+            throw "Wheel extraction target is not a directory: $destFull"
+        }
+    } else {
+        [IO.Directory]::CreateDirectory($destFull) | Out-Null
+    }
     $memory = [IO.MemoryStream]::new($Inventory.ArchiveBytes, $false)
     $archive = [IO.Compression.ZipArchive]::new($memory, [IO.Compression.ZipArchiveMode]::Read)
     try {
@@ -239,7 +260,10 @@ function Expand-WheelArchive {
             [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $false)
         }
     } finally { $archive.Dispose(); $memory.Dispose() }
-    Assert-WheelInventory -Root $destFull -Inventory $Inventory
+    # The whole root must equal the union of every wheel extracted so far.
+    if ($RootInventories.Count -eq 0) { $RootInventories = @($Inventory) }
+    else { $RootInventories = @($RootInventories) + @($Inventory) }
+    Assert-WheelInventory -Root $destFull -Inventory $RootInventories
 }
 
 function Copy-ModToolsFiles {
@@ -312,6 +336,9 @@ function Copy-ModToolsFiles {
         }
         [IO.File]::Copy($sourcePath, $targetPath, $false)
     }
+    # Return every shipped Mod Tools relative path so wheel staging can refuse
+    # any wheel member that would collide with the shipped source inventory.
+    return @($seenFiles)
 }
 
 function Write-ModToolsVersionManifest {
@@ -319,8 +346,8 @@ function Write-ModToolsVersionManifest {
         [Parameter(Mandatory = $true)][string]$ModToolsRoot,
         [Parameter(Mandatory = $true)][string]$ToolsVersion,
         [Parameter(Mandatory = $true)][string]$MinModStudioVersion,
-        [Parameter(Mandatory = $true)][string]$PillowVersion,
-        [Parameter(Mandatory = $true)][string]$PillowWheelSha256
+        # One entry per staged pinned wheel: @{ Pin = ...; Wheel = @{ Sha256 = ... } }.
+        [Parameter(Mandatory = $true)][object[]]$Wheels
     )
 
     $files = [ordered]@{}
@@ -337,13 +364,62 @@ function Write-ModToolsVersionManifest {
         schema_version         = 1
         tools_version          = $ToolsVersion
         min_mod_studio_version = $MinModStudioVersion
-        pillow_version         = $PillowVersion
-        pillow_wheel_sha256    = $PillowWheelSha256
-        files                  = $files
     }
+    foreach ($staged in $Wheels) {
+        $key = $staged.Pin.Name.ToLowerInvariant()
+        $versionManifest["${key}_version"] = $staged.Pin.Version
+        $versionManifest["${key}_wheel_sha256"] = $staged.Wheel.Sha256
+    }
+    $versionManifest['files'] = $files
     $manifestJson = ($versionManifest | ConvertTo-Json -Depth 5) + "`n"
     $manifestPath = Join-Path $ModToolsRoot 'tools-version.json'
     [IO.File]::WriteAllText($manifestPath, $manifestJson, [Text.UTF8Encoding]::new($false))
+}
+
+function Stage-ModToolsWheels {
+    param(
+        [Parameter(Mandatory = $true)][object[]]$Pins,
+        # Lowercased package name -> caller-supplied wheel path ('' to download).
+        [Parameter(Mandatory = $true)][hashtable]$SuppliedWheelPaths,
+        [Parameter(Mandatory = $true)][string]$DownloadDirectory,
+        [Parameter(Mandatory = $true)][string]$SitePackagesRoot,
+        # Relative paths already claimed by the shipped Mod Tools source inventory.
+        [Parameter(Mandatory = $true)][System.Collections.Generic.HashSet[string]]$ClaimedPaths,
+        # Filled with 'Tools/ModTools/site-packages/<member>' -> SHA-256 per wheel PE.
+        [Parameter(Mandatory = $true)][System.Collections.Generic.Dictionary[string,string]]$VerifiedPeHashes
+    )
+
+    $staged = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($pin in $Pins) {
+        $key = $pin.Name.ToLowerInvariant()
+        $wheelPath = ''
+        if ($SuppliedWheelPaths.ContainsKey($key)) {
+            $wheelPath = [string]$SuppliedWheelPaths[$key]
+        }
+        $wheelInfo = Resolve-PinnedWheel -Pin $pin -DownloadDirectory $DownloadDirectory -WheelPath $wheelPath
+        $inventory = Get-WheelInventory -WheelPath $wheelInfo.Path -ExpectedSha256 $wheelInfo.Sha256
+        # The wheel's own LICENSE files must ship inside the bundle.
+        Assert-WheelLicenseFiles -Inventory $inventory -PackageName $pin.Name -Version $pin.Version | Out-Null
+        # Refuse duplicate paths across wheels and against the shipped source inventory.
+        foreach ($member in @($inventory.Files.Keys)) {
+            # Claimed paths start at the Mod Tools root, one level above the wheel's own paths.
+            if (-not $ClaimedPaths.Add('site-packages/' + $member)) {
+                throw "Wheel member collides with another pinned wheel or the shipped Mod Tools files: $member"
+            }
+        }
+        if ($staged.Count -eq 0) {
+            Expand-WheelArchive -WheelPath $wheelInfo.Path -Destination $SitePackagesRoot -Inventory $inventory
+        } else {
+            Expand-WheelArchive -WheelPath $wheelInfo.Path -Destination $SitePackagesRoot -Inventory $inventory `
+                -AllowExistingRoot -RootInventories @($staged | ForEach-Object { $_.Inventory })
+        }
+        $staged.Add([pscustomobject]@{ Pin = $pin; Wheel = $wheelInfo; Inventory = $inventory })
+        Assert-WheelInventory -Root $SitePackagesRoot -Inventory @($staged | ForEach-Object { $_.Inventory })
+        foreach ($relative in @($inventory.PeFiles.Keys)) {
+            $null = $VerifiedPeHashes.Add('Tools/ModTools/site-packages/' + $relative, $inventory.PeFiles[$relative])
+        }
+    }
+    return $staged.ToArray()
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
@@ -355,7 +431,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     if ($NativePreviewUpgradeOnly -and !$NativePreviewDirectory) { throw 'An in-place MW3-RE update requires a staged runtime' }
     if ($NativePreviewUpgradeOnly -and -not $PSBoundParameters.ContainsKey('IncludeModStudio')) { $IncludeModStudio = $false }
     if ($IncludeModStudio -and $NativePreviewUpgradeOnly) { throw 'Cannot combine -IncludeModStudio with -NativePreviewUpgradeOnly' }
-    if ($PillowWheel -and !$IncludeModStudio) { throw 'Supply -IncludeModStudio when providing -PillowWheel' }
+    if (($PillowWheel -or $NumPyWheel) -and !$IncludeModStudio) { throw 'Supply -IncludeModStudio when providing -PillowWheel or -NumPyWheel' }
     if (!(Test-Path -LiteralPath $Compiler -PathType Leaf)) { throw 'Select an installed Inno Setup ISCC.exe compiler. No compiler is downloaded or installed by this build.' }
     if ($InstallerVersion -notmatch '^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$') { throw 'Invalid installer version' }
     $id = [Guid]::Parse($InstallerId).ToString().ToUpperInvariant()
@@ -458,7 +534,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
     }
     $modToolsStaged = $false
-    $wheelInventory = $null
+    $wheelInventories = [Collections.Generic.List[object]]::new()
     $sitePackagesRoot = ''
     $wheelInclude = ''
     $verifiedPeHashes = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
@@ -499,32 +575,42 @@ if ($MyInvocation.InvocationName -ne '.') {
         $modToolsRoot = [IO.Path]::GetFullPath((Join-Path $PublishDirectory 'Tools/ModTools'))
         $manifestPath = Join-Path $repoRoot 'tools/release/mod-tools-files.json'
         $requirementsPath = Join-Path $repoRoot 'tools/release/mod-tools-requirements.txt'
-        Copy-ModToolsFiles `
+        $modToolsFiles = @(Copy-ModToolsFiles `
             -RepoRoot $repoRoot `
             -ManifestPath $manifestPath `
-            -Destination $modToolsRoot
+            -Destination $modToolsRoot)
 
-        $pillowPin = Get-PillowPin -RequirementsPath $requirementsPath
-        $pillowWheelInfo = Resolve-PillowWheel `
-            -PillowPin $pillowPin `
-            -DownloadDirectory $OutputDirectory `
-            -WheelPath $PillowWheel
-        $sitePackagesRoot = [IO.Path]::GetFullPath((Join-Path $modToolsRoot 'site-packages'))
-        $wheelInventory = Get-WheelInventory -WheelPath $pillowWheelInfo.Path -ExpectedSha256 $pillowWheelInfo.Sha256
-        Expand-WheelArchive -WheelPath $pillowWheelInfo.Path -Destination $sitePackagesRoot -Inventory $wheelInventory
-        Assert-WheelInventory -Root $sitePackagesRoot -Inventory $wheelInventory
-        foreach ($relative in $wheelInventory.PeFiles.Keys) {
-            $verifiedPeHashes.Add('Tools/ModTools/site-packages/' + $relative, $wheelInventory.PeFiles[$relative])
+        # One loop over every pinned wheel (Pillow, NumPy): resolve each against
+        # its pinned SHA-256, check its inventory and bundled LICENSE files, reject
+        # collisions with the shipped source inventory and across wheels, extract
+        # all of them into one shared site-packages root, and pin every PE member.
+        $pins = Get-PinnedWheels -RequirementsPath $requirementsPath
+        $suppliedWheelPaths = @{}
+        foreach ($pin in $pins) {
+            $supplied = ''
+            if ($pin.Name -ieq 'Pillow') { $supplied = $PillowWheel }
+            if ($pin.Name -ieq 'NumPy') { $supplied = $NumPyWheel }
+            $suppliedWheelPaths[$pin.Name.ToLowerInvariant()] = $supplied
         }
+        $sitePackagesRoot = [IO.Path]::GetFullPath((Join-Path $modToolsRoot 'site-packages'))
+        $claimedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($modToolsFile in $modToolsFiles) { $null = $claimedPaths.Add($modToolsFile) }
+        $stagedWheels = @(Stage-ModToolsWheels `
+            -Pins $pins `
+            -SuppliedWheelPaths $suppliedWheelPaths `
+            -DownloadDirectory $OutputDirectory `
+            -SitePackagesRoot $sitePackagesRoot `
+            -ClaimedPaths $claimedPaths `
+            -VerifiedPeHashes $verifiedPeHashes)
+        foreach ($staged in $stagedWheels) { $wheelInventories.Add($staged.Inventory) }
         $wheelInclude = Join-Path $OutputDirectory 'mod-tools-wheel.iss'
-        Write-WheelInnoInclude -PublishDirectory $PublishDirectory -Inventory $wheelInventory -IncludePath $wheelInclude
+        Write-WheelInnoInclude -PublishDirectory $PublishDirectory -Inventory $wheelInventories.ToArray() -IncludePath $wheelInclude
 
         Write-ModToolsVersionManifest `
             -ModToolsRoot $modToolsRoot `
             -ToolsVersion $InstallerVersion `
             -MinModStudioVersion $modStudioVersion `
-            -PillowVersion $pillowPin.Version `
-            -PillowWheelSha256 $pillowWheelInfo.Sha256
+            -Wheels $stagedWheels
 
         # Pass -B so the smoke test does not leave __pycache__ files inside Tools/ModTools.
         $bridgeScript = Join-Path $modToolsRoot 'games/mw3/mod-tools/studio_bridge.py'
@@ -534,22 +620,36 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
         $bridgeText = ($bridgeLines -join "`n").Trim()
         $bridgeInfo = $bridgeText | ConvertFrom-Json
-        if (-not $bridgeInfo.ok -or ([string]$bridgeInfo.pillow -cne $pillowPin.Version)) {
-            $expectedVersion = $pillowPin.Version
-            throw "Bundled studio_bridge.py did not report pinned Pillow ${expectedVersion}: $bridgeText"
+        if (-not $bridgeInfo.ok) {
+            throw "Bundled studio_bridge.py did not report ok: $bridgeText"
         }
+        foreach ($staged in $stagedWheels) {
+            $field = $staged.Pin.Name.ToLowerInvariant()
+            if ([string]$bridgeInfo.$field -cne $staged.Pin.Version) {
+                throw "Bundled studio_bridge.py did not report pinned $($staged.Pin.Name) $($staged.Pin.Version): $bridgeText"
+            }
+        }
+        Test-BundledPythonPackages -Python $bundledPython -SitePackagesRoot $sitePackagesRoot -Wheels $stagedWheels
+        # Use both packages together: a wheel can import and still have broken binaries.
+        Invoke-BundledPython -Python $bundledPython -SitePackagesRoot $sitePackagesRoot -Code (@(
+                'import numpy'
+                'from PIL import Image'
+                'array = numpy.arange(6, dtype=numpy.float32).reshape(2, 3)'
+                'assert array.sum() == 15.0 and array[1, 2] == 5.0'
+                "assert Image.new('RGB', (2, 2)).getpixel((0, 0)) == (0, 0, 0)"
+            ) -join '; ')
         $modToolsStaged = $true
     }
-    if ($wheelInventory) { Assert-WheelInventory -Root $sitePackagesRoot -Inventory $wheelInventory }
+    if ($wheelInventories.Count -gt 0) { Assert-WheelInventory -Root $sitePackagesRoot -Inventory $wheelInventories.ToArray() }
     Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $verifiedPeHashes
     if ($WindowsSignTool -or $SigningDlib -or $SigningMetadata) {
         Invoke-ApplicationSigning -PublishDirectory $PublishDirectory -VerifiedPeHashes $verifiedPeHashes `
-            -WheelInventory $wheelInventory -SitePackagesRoot $sitePackagesRoot `
+            -WheelInventory $wheelInventories.ToArray() -SitePackagesRoot $sitePackagesRoot `
             -SignScript (Join-Path $PSScriptRoot 'sign_windows.ps1') `
             -WindowsSignTool $WindowsSignTool -SigningDlib $SigningDlib -SigningMetadata $SigningMetadata `
             -ReceiptPath (Join-Path $OutputDirectory 'application-signatures.json')
     }
-    if ($wheelInventory) { Assert-WheelInventory -Root $sitePackagesRoot -Inventory $wheelInventory }
+    if ($wheelInventories.Count -gt 0) { Assert-WheelInventory -Root $sitePackagesRoot -Inventory $wheelInventories.ToArray() }
     Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $verifiedPeHashes
     & dotnet run --project (Join-Path $PSScriptRoot '../mw3-remaster-launcher-tests/LauncherChecks.csproj') -c Release "--property:BaseOutputPath=$checksOutput" -- --verify-media-tools (Join-Path $PublishDirectory 'Tools/Unshield')
     if ($LASTEXITCODE) { throw 'Published media extractor failed the actual launcher admission check after signing' }
@@ -574,7 +674,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     }
     & $Compiler @arguments
     if ($LASTEXITCODE) { throw 'Inno Setup compilation failed' }
-    if ($wheelInventory) { Assert-WheelInventory -Root $sitePackagesRoot -Inventory $wheelInventory }
+    if ($wheelInventories.Count -gt 0) { Assert-WheelInventory -Root $sitePackagesRoot -Inventory $wheelInventories.ToArray() }
     Assert-ModToolsPeFiles -PublishDirectory $PublishDirectory -VerifiedPeHashes $verifiedPeHashes
     $setupFilename = "corecriticalinstaller-$InstallerVersion.exe"
     $setup = Join-Path $OutputDirectory $setupFilename
