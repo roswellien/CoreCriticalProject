@@ -78,6 +78,9 @@ class DonorGaitTests(unittest.TestCase):
         for name in ('duration', 'stride', 'mult', 'best'):
             self.assertAlmostEqual(actual[name], expected[name], delta=1e-6)
         np.testing.assert_allclose(actual['events'], expected['events'], atol=1e-6)
+        for side, foot in enumerate(('lfoot','rfoot')):
+            sampled = g.sample(actual['tracks'][foot],actual['events'][0],actual['duration'],actual['mult'])[0]
+            np.testing.assert_allclose(sampled,expected['event_feet'][side],atol=1e-6)
         np.testing.assert_allclose(actual['velocities'][:, 2], expected['velocity'], atol=1e-4)
         # N keys give N velocity intervals, although serialized stride is N-1.
         self.assertAlmostEqual(integrate_velocity(actual['velocities'], 0, float(actual['duration']), actual['duration']), -4, delta=1e-5)
@@ -265,6 +268,23 @@ class DonorGaitTests(unittest.TestCase):
             slips = result['movements']['walk']['visual']['lods'][0]['stance_slip']
             self.assertTrue(slips)
             self.assertTrue(all(row['slip'] <= row['allowed'] for row in slips))
+
+    def test_asymmetric_stand_has_no_required_foot_crossing(self):
+        motion = copy.deepcopy(self.data['motion'])
+        for part in motion['parts']:
+            if part['name'] in ('lfoot','rfoot'):
+                for frame in part['frames']:
+                    frame['translation']['z'] = .5 if part['name'] == 'lfoot' else 1.5
+        refs = authored_references(1.)
+        for frames in refs['donor']+refs['target']:
+            for side, z in (('l',.5),('r',1.5)):
+                frames['local'][side+'foot'][2,3] = z
+                frames['world'][side+'foot'][2,3] = z
+        for key, source in (('donor_legs','donor'),('target_legs','target')):
+            refs[key] = [{s:g.leg_geometry(f,s) for s in 'lr'} for f in refs[source]]
+        self.assertAlmostEqual(g.validate(motion,motion,refs,1.,'stand',True)['footfall_best'],1.)
+        with self.assertRaisesRegex(g.GaitError,'crossing'):
+            g.validate(motion,motion,refs,1.,'step',True)
 
 
 if __name__ == '__main__':

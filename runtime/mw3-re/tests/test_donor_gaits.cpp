@@ -123,6 +123,11 @@ TEST(donor_gaits_native_reader_wrap_footfalls_and_ground_velocity) {
     EXPECT(near(animation.footfalls(), expected["best"]));
     for (int event = 0; event < 3; ++event)
         EXPECT(near(animation.events[event], expected["events"][event], .01001f));
+    for (int side = 0; side < 2; ++side) {
+        animation.feet[side]->translation(animation.events[0], position);
+        for (int axis = 0; axis < 3; ++axis)
+            EXPECT(near(position[axis], expected["event_feet"][side][axis]));
+    }
     animation.hip_part->velocity(.017f, position);
     EXPECT(near(position[2], expected["velocity"].get<float>() * animation.rate, 1e-4f));
     animation.set_stride_speed(20);
