@@ -342,7 +342,7 @@ internal static class CampaignSectionChecks
             Require(section.BranchesUnsupportedNote.Visibility == Visibility.Visible
                 && section.BranchesUnsupportedNote.Text == CampaignSection.BranchesUnsupportedMessage,
                 "The unsupported note did not show for a branching project on a runtime without "
-                "the campaign-branches capability.");
+                + "the campaign-branches capability.");
 
             // Renaming a later mission refreshes the lists.
             section.MissionList.SelectedIndex = 1;
