@@ -151,6 +151,7 @@ ArenaRunResult arena_headless_run(const std::string& json, int max_core_frames,
     pump.limit = max_core_frames + 2600;
     pump.stop = [&] { return result.core_frames >= max_core_frames || left_core || (stop && stop()); };
     app.run(pump);
+    mech3::net_end();  // as the quit box does (#1227)
     mech3::missions().cleanup(false);
     app.stop_game();
     app.exit_instance();
