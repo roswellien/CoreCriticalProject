@@ -128,6 +128,8 @@ class GpuHud final : public zrndr::DrawObserver {
   uint64_t menu_background_skipped() const { return menu_background_skipped_; }
   void set_resource_cache_limits(size_t max_resources, uint64_t max_bytes);
   size_t cached_resource_count() const { return resources_.size(); }
+  // How often an image was hashed and converted, rather than found unchanged.
+  uint64_t source_reads() const { return source_reads_; }
   bool finish();
   void cancel();
   const FrameStats& frame_stats() const { return frame_stats_; }
@@ -211,6 +213,30 @@ class GpuHud final : public zrndr::DrawObserver {
     uint64_t hash;
     std::shared_ptr<const platform::HudImage> image;
   };
+  // What one drawn image was made from, kept so the next draw can see that nothing changed.
+  // Most HUD images stay the same for many frames, and comparing the bytes costs far less than
+  // hashing and converting every pixel again. Everything that can change the result is here.
+  struct SourceSnapshot {
+    int width{}, height{};
+    uint16_t key{};
+    uint8_t flags{};
+    bool menu_mode{};
+    bool has_identity{};
+    std::vector<uint8_t> pixels, alpha;  // the rows without the padding between them
+    std::vector<uint16_t> palette;
+    uint64_t identity{};
+    // The converted image, if a draw needed it; replaced artwork and HD text never do.
+    std::shared_ptr<const platform::HudImage> image;
+    size_t bytes() const {
+      return pixels.size() + alpha.size() + palette.size() * sizeof(uint16_t) +
+             (image ? image->pixels.size() * sizeof(uint32_t) : 0);
+    }
+  };
+  // The result of reading every pixel of a source image.
+  struct SourceReading {
+    uint64_t hash{}, identity{};
+    std::shared_ptr<platform::HudImage> image;  // null when the image in sources_ still matches
+  };
   // The processed selection input: named candidates with their decoded image
   // (null: invalid or undecodable, falls through) and budget-filtered legacy
   // bindings, sorted by public name and binding index respectively.
@@ -279,6 +305,13 @@ class GpuHud final : public zrndr::DrawObserver {
   // it cannot be accepted later — the budget only shrinks).
   bool charge_image_path(const std::string& source, const std::string& path,
                          const std::shared_ptr<const platform::HudImage>& image);
+  // The snapshot for a source that would give the same result as last time, or null.
+  SourceSnapshot* unchanged_source(const zimg::Texture* source, uint16_t key, bool want_identity);
+  SourceSnapshot& remember_source(const zimg::Texture* source, uint16_t key, bool has_identity,
+                                  uint64_t identity);
+  // Hashes and converts a source. False when the frame must fall back; the reason is recorded.
+  bool read_source(const zimg::Texture* source, uint16_t key, bool want_identity,
+                   SourceReading& reading);
   void record_redundant(const std::string& key, const std::string& source, size_t binding,
                         size_t legacy_binding);
   void evict_old_resources();
@@ -374,6 +407,8 @@ class GpuHud final : public zrndr::DrawObserver {
   // evicted image's address is harmless here.
   std::map<const zimg::Texture *, const platform::HudImage *> last_text_images_;
   std::map<const zimg::Texture*, Source> sources_;
+  std::map<const zimg::Texture*, SourceSnapshot> source_snapshots_;
+  uint64_t source_reads_{};
   std::vector<platform::TLVertex> vertices_;
   std::vector<cc::geometry::Screen2DRecord> screen_2d_records_;
   std::vector<Command> commands_;

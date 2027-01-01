@@ -89,6 +89,17 @@ struct SegmentOptions {
 };
 SegmentOptions& segment_options();
 
+// Ours: while one of these exists, ground_query and segment_query keep the world boxes and placed
+// models they have worked out and use them again. The answers are the same. Make one only round
+// many queries with nothing between them that moves a node, edits a model or loads a world.
+class SteadyWorld {
+ public:
+  SteadyWorld();
+  ~SteadyWorld();
+  SteadyWorld(const SteadyWorld&) = delete;
+  SteadyWorld& operator=(const SteadyWorld&) = delete;
+};
+
 // ECX world node, EDX segments (from, to: six floats each), stack the count
 // of points (two per segment, at most 24) and the records, one per segment.
 // Nodes need ACTIVE and INTERSECT (0x10); with INTERSECT_BBOX (0x20) their

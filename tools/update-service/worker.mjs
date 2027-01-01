@@ -1,5 +1,43 @@
 // Read-only public update delivery. Public paths map to publisher-selected objects;
 // a bucket key, prefix, or caller-supplied URL is never accepted as a parameter.
+
+// Cloudflare limits one text binding to 5 KB (5,120 bytes), so the route list is spread
+// over several bindings. They are listed here in order of authority: the first binding
+// that lists a path decides it. The numbered bindings must have no gaps, because the list
+// ends at the first name that is missing or empty.
+function routeBindingNames(env) {
+    const names = ["PUBLIC_OBJECTS"];
+    if (!env.PUBLIC_OBJECTS_EXTRA) return names;
+    names.push("PUBLIC_OBJECTS_EXTRA");
+    for (let number = 2; env[`PUBLIC_OBJECTS_EXTRA_${number}`]; number += 1)
+        names.push(`PUBLIC_OBJECTS_EXTRA_${number}`);
+    return names;
+}
+
+// Returns the routes in one binding, or null when its text is not a JSON object.
+function parseRouteBinding(text) {
+    if (typeof text !== "string") return null;
+    let routes;
+    try {
+        routes = JSON.parse(text);
+    } catch {
+        return null;
+    }
+    const isJsonObject = typeof routes === "object" && routes !== null && !Array.isArray(routes);
+    return isJsonObject ? routes : null;
+}
+
+// Finds the entry for a path. Bindings are read only until one lists the path, so a
+// mistake in a newer binding can't change or break a route that an older one serves.
+function findRoute(env, path) {
+    for (const name of routeBindingNames(env)) {
+        const routes = parseRouteBinding(env[name]);
+        if (!routes) return { configurationIsValid: false, entry: null };
+        if (Object.hasOwn(routes, path)) return { configurationIsValid: true, entry: routes[path] };
+    }
+    return { configurationIsValid: true, entry: null };
+}
+
 export default {
     async fetch(request, env) {
         const headers = { "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store" };
@@ -9,11 +47,10 @@ export default {
                 headers: { ...headers, Allow: "GET, HEAD" },
             });
         const path = new URL(request.url).pathname;
-        let allowed = JSON.parse(env.PUBLIC_OBJECTS);
-        // Keep the original routes authoritative and allow new ones in a second binding.
-        if (!Object.hasOwn(allowed, path) && env.PUBLIC_OBJECTS_EXTRA)
-            allowed = JSON.parse(env.PUBLIC_OBJECTS_EXTRA);
-        const entry = Object.hasOwn(allowed, path) ? allowed[path] : null;
+        const { configurationIsValid, entry } = findRoute(env, path);
+        // A binding that can't be read must not look like "no such update".
+        if (!configurationIsValid)
+            return new Response("Invalid delivery configuration", { status: 503, headers });
         if (!entry) return new Response("Update not found", { status: 404, headers });
         // Configuration must fail closed even if a publication script supplies an unintended object.
         const catalog =
@@ -24,6 +61,7 @@ export default {
                 !/^\/(launcher|mw3)\/\d+\.\d+\.\d+\/\d+\.\d+\.\d+\.(ccupdate|mw3update|zip)$/.test(
                     path,
                 )) ||
+            typeof entry.key !== "string" ||
             !entry.key.startsWith("online-updates/") ||
             (!catalog && !entry.key.endsWith(path.split("/").at(-1)))
         )

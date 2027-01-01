@@ -297,7 +297,16 @@ private:
         scene_.textures.swap(recycled.textures);
         scene_.order.swap(recycled.order);
         scene_.clears.swap(recycled.clears);
-        recycled_scenes_.pop_back();
+        ++scene_storage_adoptions_;
+        // The pool entry now holds the storage this scene had, usually megabytes adopted
+        // at the last flush. Keep it for the next scene: dropping it here returned that
+        // memory to Windows at every scene start, about 3% of the main thread's time.
+        const bool entry_holds_storage =
+            recycled.vertices.capacity() != 0 || recycled.screen_2d_records.capacity() != 0 ||
+            recycled.draws.capacity() != 0 || recycled.textures.capacity() != 0 ||
+            recycled.order.capacity() != 0 || recycled.clears.capacity() != 0;
+        if (!entry_holds_storage)
+          recycled_scenes_.pop_back();
         invalidate_scene_bindings();
       }
     }
