@@ -2,9 +2,11 @@ using System.IO;
 using System.Numerics;
 using System.Text.Json.Nodes;
 using System.Windows;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Media.Media3D;
 using CoreCriticalModStudio.Core;
+using CoreCriticalModStudio.Sections;
 using CoreCriticalModStudio.Viewer;
 
 /// <summary>Checks the prepared map data, the map commands and the map view's calculations.</summary>
@@ -356,6 +358,86 @@ internal static class MapViewChecks
             return;
         }
         throw new InvalidOperationException($"Expected a failure that names '{expectedText}'.");
+    }
+
+    /// <summary>Loads, fails, cancels and replaces the ground, without a graphics device.</summary>
+    public static async Task RunPanelAsync(string root)
+    {
+        var settingsFile = Path.Combine(root, "settings.json");
+        var panel = new MapViewPanel(new ModStudioSettings(settingsFile));
+        ViewerChecks.Resize(panel, new Size(700, 400));
+        var data = MapData.Read(WritePreview(Path.Combine(root, "c1"), SlopeDocument()));
+        int changes = 0;
+        panel.GroundChanged += () => changes++;
+        var c1 = MapBases.Find("c1")!;
+        var c2 = MapBases.Find("c2")!;
+
+        panel.LoadGround = (_, _, _) => Task.FromResult(data);
+        await panel.ShowBaseAsync(c1);
+        Require(panel.Data == data && panel.View.Ground is not null && changes == 2
+            && panel.MessagePanel.Visibility == Visibility.Collapsed,
+            "A loaded ground isn't shown, or an old message stays.");
+        Require(panel.PictureSwitch is { IsEnabled: true, IsChecked: true },
+            "The mission map is off in the top view.");
+        panel.SetMode(MapViewMode.Free);
+        Require(panel.ModeSelector.SelectedIndex == 1 && panel.PictureSwitch.IsChecked == false,
+            "The 3D view opened with the mission map over the ground.");
+        panel.TogglePicture();
+        panel.SetMode(MapViewMode.Top);
+        panel.SetMode(MapViewMode.Free);
+        Require(panel.PictureSwitch.IsChecked == true, "A view forgot its mission map choice.");
+
+        panel.LoadGround = (_, _, _) => throw new InvalidDataException("No game folder.");
+        await panel.ShowBaseAsync(c2);
+        Require(panel.Data is null && panel.View.Ground is null
+            && panel.Message.Text.Contains("No game folder.")
+            && panel.RetryButton.Visibility == Visibility.Visible
+            && panel.SetMech3AxButton.Visibility == Visibility.Visible,
+            "A failed load doesn't say why, or doesn't offer what helps.");
+
+        await panel.ShowBaseAsync(MapBases.Find("t1"));
+        Require(panel.Message.Text.Contains("plain grid")
+            && panel.RetryButton.Visibility == Visibility.Collapsed
+            && panel.SetMech3AxButton.Visibility == Visibility.Collapsed,
+            "A base that can't be shown offers a button that can't help.");
+
+        // The first load ends after the second one started, and must change nothing.
+        var slow = new TaskCompletionSource<MapData>();
+        panel.LoadGround = (name, _, _) => name == "c1" ? slow.Task : Task.FromResult(data);
+        var first = panel.ShowBaseAsync(c1);
+        Require(panel.IsLoading && panel.CancelButton.Visibility == Visibility.Visible,
+            "Loading can't be cancelled.");
+        await panel.ShowBaseAsync(c2);
+        slow.SetResult(data with { Base = "late" });
+        await first;
+        Require(panel.Data!.Base == "c1" && !panel.IsLoading,
+            "A late answer replaced the ground of another base.");
+
+        panel.LoadGround = async (_, _, cancellation) =>
+        {
+            await Task.Delay(Timeout.Infinite, cancellation);
+            return data;
+        };
+        var cancelled = panel.ShowBaseAsync(c1);
+        panel.CancelButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await cancelled;
+        Require(panel.Message.Text.Contains("cancelled") && !panel.IsLoading
+            && panel.RetryButton.Visibility == Visibility.Visible,
+            "Cancelling doesn't end the load or can't be tried again.");
+
+        var tools = Path.Combine(root, "mech3ax");
+        Directory.CreateDirectory(tools);
+        File.WriteAllText(Path.Combine(tools, "unzbd.exe"), "");
+        panel.PickMech3AxFolder = () => tools;
+        await panel.SetMech3AxAsync();
+        Require(panel.Message.Text.Contains("rezbd.exe") && !File.Exists(settingsFile),
+            "A Mech3AX folder that can't export was saved.");
+        File.WriteAllText(Path.Combine(tools, "rezbd.exe"), "");
+        panel.LoadGround = (_, _, _) => Task.FromResult(data);
+        await panel.SetMech3AxAsync();
+        Require(new ModStudioSettings(settingsFile).Mech3Ax == tools && panel.Data == data,
+            "Choosing Mech3AX didn't save it and load the ground.");
+        panel.View.Dispose();
     }
 
     public static void RunSettings(string root)
