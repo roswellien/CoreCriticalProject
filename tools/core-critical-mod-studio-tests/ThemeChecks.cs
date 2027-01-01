@@ -88,8 +88,10 @@ internal static class ThemeChecks
         Require(application is CoreCriticalModStudio.App && application.Windows.Count == 0,
             "The Studio test application is the wrong type or opened a window at startup.");
         RequireSharedTheme(application);
-        Require(application.Resources.Keys.Cast<object>().All(key => key is string),
-            "A Studio style has no key and would apply to every control of its type.");
+        Require(application.Resources.Keys.OfType<Type>().ToHashSet().SetEquals(
+                new[] { typeof(ScrollBar), typeof(Slider), typeof(CheckBox) }),
+            "Studio gained or lost a style that applies to every control of its type.");
+        RequireDarkParts();
 
         // The window is never shown, so no graphics device or tool discovery is involved.
         // Laying out its content still applies every control template.
@@ -106,6 +108,47 @@ internal static class ThemeChecks
         }
         finally { window.Close(); }
         return Task.CompletedTask;
+    }
+
+    // These parts are white when their own style isn't used.
+    private static void RequireDarkParts()
+    {
+        foreach (var orientation in new[] { Orientation.Vertical, Orientation.Horizontal })
+        {
+            var bar = new ScrollBar { Orientation = orientation, Maximum = 10, ViewportSize = 5 };
+            bar.Measure(new Size(100, 100));
+            bar.Arrange(new Rect(0, 0, 100, 100));
+            Require(bar.Track?.Thumb is { Style: not null },
+                $"The {orientation} scroll bar isn't themed, or can't be dragged.");
+        }
+        var slider = new Slider();
+        slider.ApplyTemplate();
+        Require(slider.Template.FindName("PART_Track", slider) is Track { Thumb: not null },
+            "The themed slider can't be dragged.");
+        var box = new CheckBox { IsChecked = true };
+        box.ApplyTemplate();
+        Require(box.Template.FindName("Mark", box) is UIElement { Visibility: Visibility.Visible },
+            "A themed check box doesn't show that it's on.");
+
+        // Every tab keeps its place, whichever is chosen.
+        var tabs = new TabControl
+        {
+            Width = 150, Style = (Style)Application.Current.FindResource("StudioTabControl")
+        };
+        for (int number = 1; number <= 5; number++)
+            tabs.Items.Add(new TabItem { Header = $"Tab {number}", Width = 60, Height = 20 });
+        var places = new List<Point[]>();
+        foreach (int chosen in new[] { 0, 4 })
+        {
+            tabs.SelectedIndex = chosen;
+            tabs.Measure(new Size(150, 300));
+            tabs.Arrange(new Rect(0, 0, 150, 300));
+            tabs.UpdateLayout();
+            places.Add(tabs.Items.Cast<TabItem>()
+                .Select(tab => tab.TranslatePoint(new Point(), tabs)).ToArray());
+        }
+        Require(places[0].SequenceEqual(places[1]) && places[0][4].Y > places[0][0].Y,
+            "Tabs in two rows change places when one is chosen.");
     }
 
     // The font licence requires its text and each copyright line to accompany the fonts.
