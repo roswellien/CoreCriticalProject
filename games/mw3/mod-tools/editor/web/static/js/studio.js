@@ -801,10 +801,10 @@ function closeAtmosphereModal() {
 function syncAtmosphereUIFromState() {
     const lcfg = state.project.lighting;
     const todSlider = document.getElementById("atmo-tod-slider");
-    if (todSlider) todSlider.value = lcfg.time_of_day || 18.0;
+    if (todSlider) todSlider.value = lcfg.time_of_day ?? 18.0;
 
-    const hr = Math.floor(lcfg.time_of_day || 18.0);
-    const mn = Math.floor(((lcfg.time_of_day || 18.0) - hr) * 60);
+    const hr = Math.floor(lcfg.time_of_day ?? 18.0);
+    const mn = Math.floor(((lcfg.time_of_day ?? 18.0) - hr) * 60);
     const todDisp = document.getElementById("atmo-tod-display");
     if (todDisp) {
         todDisp.textContent = `${String(hr).padStart(2, "0")}:${String(mn).padStart(2, "0")} (${(lcfg.preset_name || "Custom").toUpperCase()})`;
@@ -938,96 +938,77 @@ function onAtmosphereDirectInput() {
     updateLighting();
 }
 
-function onTimeOfDaySliderChange(hour) {
-    const h = parseFloat(hour);
-    state.project.lighting.time_of_day = h;
+// The parts of a lighting preset that a time of day sets. Fog and weather stay as the author chose.
+const TIME_OF_DAY_GROUPS = ["time_of_day", "sun", "sky", "haze"];
 
-    const sunProgress = (h - 6.0) / 12.0;
-    let el, az;
-    if (sunProgress >= 0.0 && sunProgress <= 1.0) {
-        el = Math.sin(sunProgress * Math.PI) * 75.0;
-        az = 90.0 + sunProgress * 180.0;
-    } else {
-        const nightProgress = ((h - 18.0 + 24.0) % 24.0) / 12.0;
-        el = Math.sin(nightProgress * Math.PI) * 35.0;
-        az = (270.0 + nightProgress * 180.0) % 360.0;
+// One request for each base world, because compass north isn't the same in each.
+const lightingRequests = {};
+
+/** Return the lighting presets and day of the map's base world, from the local builder. */
+function loadLightingChoices() {
+    const operation = state.project.base_operation;
+    // The flat map is built on the training grounds.
+    const baseWorld = operation === "flat" ? "t1" : operation;
+    if (!lightingRequests[baseWorld]) {
+        lightingRequests[baseWorld] = fetch(`/api/lighting?base=${encodeURIComponent(baseWorld)}`)
+            .then((res) => {
+                if (!res.ok) throw new Error(`The server answered ${res.status}`);
+                return res.json();
+            })
+            .catch((error) => {
+                // Forget a failed request, so that the next click tries again.
+                delete lightingRequests[baseWorld];
+                throw error;
+            });
     }
-    state.project.lighting.elevation = Math.max(1.0, Math.round(el * 10) / 10);
-    state.project.lighting.azimuth = Math.round(az * 10) / 10;
+    return lightingRequests[baseWorld];
+}
 
-    let label = "Sunset";
-    if (h >= 5.0 && h < 7.0) {
-        label = "Dawn";
-        state.project.lighting.preset_name = "dawn";
-        state.project.lighting.sun_color = [1.0, 0.65, 0.4];
-        state.project.lighting.sky_tint = [0.4, 0.3, 0.55];
-        state.project.lighting.sun_strength = 0.6;
-        state.project.lighting.ambient = 0.18;
-    } else if (h >= 7.0 && h < 11.0) {
-        label = "Morning";
-        state.project.lighting.preset_name = "morning";
-        state.project.lighting.sun_color = [1.0, 0.92, 0.8];
-        state.project.lighting.sky_tint = [0.42, 0.62, 0.9];
-        state.project.lighting.sun_strength = 0.95;
-        state.project.lighting.ambient = 0.28;
-    } else if (h >= 11.0 && h < 15.0) {
-        label = "High Noon";
-        state.project.lighting.preset_name = "noon";
-        state.project.lighting.sun_color = [1.0, 1.0, 0.95];
-        state.project.lighting.sky_tint = [0.45, 0.65, 0.95];
-        state.project.lighting.sun_strength = 1.15;
-        state.project.lighting.ambient = 0.35;
-    } else if (h >= 15.0 && h < 17.5) {
-        label = "Afternoon";
-        state.project.lighting.preset_name = "afternoon";
-        state.project.lighting.sun_color = [1.0, 0.9, 0.75];
-        state.project.lighting.sky_tint = [0.4, 0.58, 0.88];
-        state.project.lighting.sun_strength = 1.0;
-        state.project.lighting.ambient = 0.3;
-    } else if (h >= 17.5 && h < 19.5) {
-        label = "Sunset";
-        state.project.lighting.preset_name = "sunset";
-        state.project.lighting.sun_color = [1.0, 0.75, 0.5];
-        state.project.lighting.sky_tint = [0.38, 0.28, 0.48];
-        state.project.lighting.sun_strength = 0.85;
-        state.project.lighting.ambient = 0.22;
-    } else if (h >= 19.5 && h < 21.5) {
-        label = "Dusk";
-        state.project.lighting.preset_name = "dusk";
-        state.project.lighting.sun_color = [0.65, 0.35, 0.45];
-        state.project.lighting.sky_tint = [0.18, 0.16, 0.3];
-        state.project.lighting.sun_strength = 0.25;
-        state.project.lighting.ambient = 0.12;
-    } else {
-        label = "Night";
-        state.project.lighting.preset_name = "night";
-        state.project.lighting.sun_color = [0.55, 0.65, 0.85];
-        state.project.lighting.sky_tint = [0.08, 0.1, 0.18];
-        state.project.lighting.sun_strength = 0.18;
-        state.project.lighting.ambient = 0.08;
+/**
+ * Light the map with the values that `choose` picks from the builder's choices.
+ * The values come from the same Python source as the export, so a button can't set a light
+ * that leaves the map black in the game.
+ */
+async function applyTimeOfDay(choose) {
+    let choices;
+    try {
+        choices = await loadLightingChoices();
+    } catch (error) {
+        console.warn("Could not load the lighting presets", error);
+        showToast("The lighting presets could not be loaded. The lighting was not changed.");
+        return;
     }
 
-    const hr = Math.floor(h);
-    const mn = Math.floor((h - hr) * 60);
-    const todDisp = document.getElementById("atmo-tod-display");
-    if (todDisp) {
-        todDisp.textContent = `${String(hr).padStart(2, "0")}:${String(mn).padStart(2, "0")} (${label})`;
-    }
+    const values = choose(choices);
+    const lighting = state.project.lighting;
+    choices.fields
+        .filter((field) => TIME_OF_DAY_GROUPS.includes(field.group))
+        .forEach((field) => {
+            lighting[field.name] = values[field.name];
+        });
+    lighting.preset_name = values.preset_name;
+    lighting.time_of_day = values.time_of_day;
+    // Older maps and parts of this page still read these two names.
+    lighting.strength = lighting.sun_strength;
+    lighting.ambient = lighting.ambient_strength;
 
     syncAtmosphereUIFromState();
     updateLighting();
 }
 
+function onTimeOfDaySliderChange(hour) {
+    return applyTimeOfDay((choices) => {
+        // The day is a list of evenly spaced times. 24:00 is the first one again.
+        const stepsPerHour = choices.day.length / 24;
+        const step = Math.round(parseFloat(hour) * stepsPerHour) % choices.day.length;
+        return choices.day[step];
+    });
+}
+
 function applyTimeOfDayPreset(presetName) {
-    const p = presetName.toLowerCase();
-    if (p === "dawn") onTimeOfDaySliderChange(6.0);
-    else if (p === "morning") onTimeOfDaySliderChange(9.0);
-    else if (p === "noon") onTimeOfDaySliderChange(12.5);
-    else if (p === "afternoon") onTimeOfDaySliderChange(15.5);
-    else if (p === "sunset") onTimeOfDaySliderChange(18.2);
-    else if (p === "dusk") onTimeOfDaySliderChange(20.0);
-    else if (p === "night") onTimeOfDaySliderChange(23.5);
-    else if (p === "stealth") onTimeOfDaySliderChange(1.0);
+    return applyTimeOfDay(
+        (choices) => choices.presets.find((preset) => preset.id === presetName).values,
+    );
 }
 
 function applyWeatherPreset(type) {
@@ -2092,51 +2073,6 @@ function toggleReconOverlay() {
     playBeep(520, "sine", 0.05);
 }
 
-// Environment Presets
-function setEnvPreset(preset) {
-    state.project.lighting.preset_name = preset;
-    document.querySelectorAll(".preset-chip").forEach((c) => c.classList.remove("active"));
-    document.getElementById(`preset-${preset}`).classList.add("active");
-
-    if (preset === "noon") {
-        state.project.lighting.azimuth = 180;
-        state.project.lighting.elevation = 75;
-        state.project.lighting.strength = 1.0;
-        state.project.lighting.ambient = 0.35;
-        state.project.lighting.sun_color = [1.0, 1.0, 0.95];
-        state.project.lighting.sky_tint = [0.45, 0.65, 0.95];
-    } else if (preset === "sunset") {
-        state.project.lighting.azimuth = 235;
-        state.project.lighting.elevation = 28;
-        state.project.lighting.strength = 0.9;
-        state.project.lighting.ambient = 0.22;
-        state.project.lighting.sun_color = [1.0, 0.75, 0.5];
-        state.project.lighting.sky_tint = [0.38, 0.28, 0.48];
-    } else if (preset === "night") {
-        state.project.lighting.azimuth = 45;
-        state.project.lighting.elevation = 15;
-        state.project.lighting.strength = 0.15;
-        state.project.lighting.ambient = 0.08;
-        state.project.lighting.sun_color = [0.4, 0.55, 0.85];
-        state.project.lighting.sky_tint = [0.04, 0.06, 0.12];
-    } else if (preset === "storm") {
-        state.project.lighting.azimuth = 200;
-        state.project.lighting.elevation = 40;
-        state.project.lighting.strength = 0.45;
-        state.project.lighting.ambient = 0.15;
-        state.project.lighting.sun_color = [0.8, 0.65, 0.45];
-        state.project.lighting.sky_tint = [0.25, 0.22, 0.2];
-    }
-
-    // Update slider UI
-    document.getElementById("env-azimuth").value = state.project.lighting.azimuth;
-    document.getElementById("env-elevation").value = state.project.lighting.elevation;
-    document.getElementById("env-strength").value = state.project.lighting.strength;
-    document.getElementById("env-ambient").value = state.project.lighting.ambient;
-
-    updateLighting();
-}
-
 // Load Demo Map Layout (Iron Ridge Outpost)
 function loadDemoMap() {
     state.project.pack_id = "iron_ridge_outpost";
@@ -2382,7 +2318,7 @@ function loadDemoMap() {
     document.getElementById("biome-select").value = state.project.base_operation;
 
     buildTerrain().then(() => {
-        setEnvPreset("sunset");
+        applyTimeOfDayPreset("sunset");
         syncSceneAssets();
         updateInspector();
         playBeep(880, "sine", 0.12);

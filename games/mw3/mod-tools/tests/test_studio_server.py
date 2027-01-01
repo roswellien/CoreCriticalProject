@@ -1,8 +1,10 @@
 """Verification test for MW3 Visual Map Studio web server & API endpoints."""
 
 import json
+import re
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 import sys
@@ -11,6 +13,8 @@ TOOLS_ROOT = Path(__file__).resolve().parents[1]
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(TOOLS_ROOT))
 
+from editor.core.environment import STRONGEST_SUN
+from editor.core.map_lighting import describe_lighting
 from run_studio import StudioRequestHandler
 import http.server
 
@@ -44,6 +48,17 @@ def test_studio_api():
             assert "game_installed" in status_data
             assert "tools_available" in status_data
             print(f"[OK] GET /api/status returned ok (game_installed={status_data['game_installed']})")
+
+        # 1c. The page takes its lighting from the same source as the export.
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/lighting?base=c3") as resp:
+            lighting = json.loads(resp.read().decode("utf-8"))
+        assert lighting.pop("status") == "ok"
+        assert lighting == json.loads(json.dumps(describe_lighting("c3")))
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/lighting?base=nowhere")
+            raise AssertionError("An unknown base world was accepted")
+        except urllib.error.HTTPError as error:
+            assert error.code == 400
 
         # 2. Test GET /api/list-packs
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/list-packs") as resp:
@@ -175,6 +190,20 @@ def test_studio_api():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_page_lighting_buttons_exist_in_python():
+    """Every time-of-day button asks for a preset that Python offers and the page has no colours."""
+    web = TOOLS_ROOT / "editor/web"
+    page = (web / "index.html").read_text(encoding="utf-8")
+    script = (web / "static/js/studio.js").read_text(encoding="utf-8")
+    used = re.findall(r"applyTimeOfDayPreset\(['\"](\w+)['\"]\)", page + script)
+    offered = {preset["id"] for preset in describe_lighting()["presets"]}
+    assert used and set(used) <= offered
+    assert "lighting.sun_color = [" not in script
+    # The page reads all its sliders back at once, so a lower limit would dim a preset's sun.
+    sun_slider = re.search(r'id="atmo-sun-strength".*?max="([\d.]+)"', page, re.DOTALL)
+    assert float(sun_slider.group(1)) >= STRONGEST_SUN
 
 
 if __name__ == "__main__":
