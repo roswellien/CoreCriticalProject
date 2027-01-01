@@ -150,16 +150,29 @@ public partial class MainWindow : Window
     private async void ImportMapProject(object sender, RoutedEventArgs e)
     {
         if (IsAnyBusy || !ConfirmDiscard()) return;
-        var file = PickFile("Choose a map project JSON file to import");
-        if (file is null) return;
+        if (PickFile("Choose a map project JSON file to import") is { } file)
+            await ImportMapAsync(_ => file, "Choose an empty folder for the imported map", false);
+    }
+
+    private async void NewMapDemo(object sender, RoutedEventArgs e)
+    {
+        if (IsAnyBusy || !ConfirmDiscard()) return;
+        await ImportMapAsync(layout => layout.MapDemoPath,
+            "Choose an empty folder for your copy of the demo map", true);
+    }
+
+    private async Task ImportMapAsync(
+        Func<ModStudioLayout, string> findFile, string pickerTitle, bool putOnGround)
+    {
         try
         {
             var layout = EnsureLayout();
-            var imported = MapImport.Read(file);
-            var folder = PickFolder("Choose an empty folder for the imported map");
+            var imported = MapImport.Read(findFile(layout));
+            var folder = PickFolder(pickerTitle);
             if (folder is null) return;
             var replacement = MapProject.Create(folder, imported.Document, layout.InstallRoot);
-            await MapEditor.UseProjectAsync(replacement, imported.Notes);
+            await MapEditor.UseProjectAsync(
+                replacement, imported.Notes, isNew: putOnGround);
         }
         catch (Exception error) { VisibleSection.Section.ShowError(error); }
     }

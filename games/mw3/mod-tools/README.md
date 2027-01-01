@@ -476,6 +476,37 @@ local Blender 4.2–5.x executable with **Set Blender…**: the path is stored p
 `%LOCALAPPDATA%\MW3Remaster\ModStudio\settings.json`, never in the project's `studio.json`
 (a shared project could otherwise name any executable for import to run).
 
+### Make a map
+
+The **Map** section edits map projects, the same `project.json` that the browser map editor and
+[`pack_builder.py`](pack_builder.py) use. Saving keeps every field that the Studio doesn't show.
+
+1. **File > Set Mech3AX…** chooses the folder with the Mech3AX converters, once per computer. The
+   launcher must already know where your original game is.
+2. **File > New project > Map…** starts a map on one of the game's base operations. **Map demo…**
+   opens a copy of a small example. **Import map JSON…** reads a file that the browser editor saved.
+3. The first time you use a base, its ground is read from your game. That takes a few minutes. The
+   result is kept on your computer, under the launcher's data folder, and is never part of a project.
+4. Choose an object under **Place** and click the ground. Drag objects to move them, or type exact
+   values under **Object**. The list marks each object that the game doesn't use yet, and why.
+5. **Export > Check** lists what stops an export. **Export without these** leaves those objects out
+   of the pack only; the project keeps them.
+6. **Install and play** installs the pack and starts the game on your map. Studio then follows the
+   game's log, and says that the map is running only when the log shows that it has loaded.
+
+| Key | What it does |
+|---|---|
+| T, O, I | Top, 3D and isometric view |
+| Tab | Switches between top and 3D while the map has the focus |
+| F | Shows the selected objects |
+| M | Shows or hides the mission map picture |
+| Ctrl+D, Delete | Copies or deletes the selected objects |
+| Esc | Stops placing, or clears the selection |
+| Ctrl+Z, Ctrl+Y | Undo and redo |
+
+What the game uses is listed in one file,
+[`editor/core/map_support.json`](editor/core/map_support.json). Studio's labels come from it.
+
 ## Ground rules for every mod tool
 
 ### Source maintenance map

@@ -861,6 +861,11 @@ internal static class MapSectionChecks
                     $"Layout {template.Id} must not be offered on {baseId}.");
             }
         }
+        var demo = MapImport.Read(new ModStudioLayout(
+            repoRoot, repoRoot, "python.exe", IsInstalled: false).MapDemoPath);
+        Require(demo.Document["assets"]!.AsArray().Count == 19 && demo.Notes.Count == 0,
+            "The demo map doesn't open as it is shipped.");
+
         var fixturePath = Path.Combine(
             repoRoot, "tests", "fixtures", "map-pack", "c1-two-map-a", "project.json");
         var fixture = JsonNode.Parse(File.ReadAllText(fixturePath))!.AsObject();

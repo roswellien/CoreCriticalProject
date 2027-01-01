@@ -135,6 +135,8 @@
                                   Style="{StaticResource StudioMenuItem}" />
                         <MenuItem x:Name="NewMapMenuItem" Header="_Map…" Click="NewMapProject"
                                   Style="{StaticResource StudioMenuItem}" />
+                        <MenuItem x:Name="NewMapDemoMenuItem" Header="Map _demo…"
+                                  Click="NewMapDemo" Style="{StaticResource StudioMenuItem}" />
                         <MenuItem x:Name="NewCampaignMenuItem" Header="_Campaign…"
                                   Click="NewCampaignProject"
                                   Style="{StaticResource StudioMenuItem}" />
