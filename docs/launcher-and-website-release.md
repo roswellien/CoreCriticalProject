@@ -250,9 +250,11 @@ For an MW3-RE runtime-only update with no new launcher or installer:
    `key` and `bytes` as the value. If the result is over 5,120 bytes, leave
    that binding unchanged and put the new entries in a new binding with the
    next number instead (see
-   [Route list bindings](../tools/update-service/README.md#route-list-bindings));
-   the deployed Worker must already read numbered bindings. Then save and
-   deploy. Keep the `UPDATES` R2 binding connected to `core-critical-playtests`;
+   [Route list bindings](../tools/update-service/README.md#route-list-bindings)).
+   Before creating the first numbered binding, deploy the tracked Worker source
+   and confirm that an existing update route still downloads; an older Worker
+   ignores numbered bindings and would answer 404 for their routes. Then save
+   and deploy. Keep the `UPDATES` R2 binding connected to `core-critical-playtests`;
    never replace the allowlist with only the new release or edit an earlier
    binding. The Worker source is tracked at
    `tools/update-service/worker.mjs`. The Worker returns 404 for unlisted

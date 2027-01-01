@@ -253,6 +253,13 @@ test("malformed binding text fails closed without breaking earlier routes", asyn
         UPDATES: bucket,
     };
     assert.equal(await statusOf(older, notText), 503);
+    const numberedNotText = {
+        PUBLIC_OBJECTS: routesText(path),
+        PUBLIC_OBJECTS_EXTRA: routesText(older),
+        PUBLIC_OBJECTS_EXTRA_2: { [newer]: route(newer) },
+        UPDATES: bucket,
+    };
+    assert.equal(await statusOf(newer, numberedNotText), 503);
     // An entry must be an object with a text key.
     for (const entry of ["online-updates" + newer, { bytes: data.length }, { key: 7 }, [1]]) {
         const brokenEntry = {

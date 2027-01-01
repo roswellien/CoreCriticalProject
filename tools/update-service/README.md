@@ -121,7 +121,11 @@ When adding a release's routes:
   characters). If it is over 5,120, leave that binding unchanged and start the
   next one: create a text binding with the next number, holding a JSON object
   with only the new routes. After `PUBLIC_OBJECTS_EXTRA` comes
-  `PUBLIC_OBJECTS_EXTRA_2`.
+  `PUBLIC_OBJECTS_EXTRA_2`; there is no `PUBLIC_OBJECTS_EXTRA_1`.
+- Before creating the first numbered binding, deploy the current `worker.mjs`
+  and check that a route from an existing binding still downloads. A Worker
+  deployed from source older than this section ignores numbered bindings, so
+  their routes would answer 404.
 - Number the bindings without gaps. The Worker stops reading at the first name
   that is missing or empty, so routes in `PUBLIC_OBJECTS_EXTRA_3` are not served
   until `PUBLIC_OBJECTS_EXTRA_2` exists.
@@ -135,7 +139,8 @@ If a binding's text is not a JSON object, the Worker answers 503 "Invalid
 delivery configuration" for every path that no earlier binding lists, and keeps
 serving the paths that earlier bindings list. `PUBLIC_OBJECTS` must always
 exist. A mistake in a new binding therefore shows up as a 404 or 503 on the new
-routes in step 4, before the catalog is promoted.
+routes in step 4, before the catalog is promoted. Until it is fixed, a request
+for any unlisted path, such as `/`, also gets 503 instead of 404.
 
 ### MW3-RE feed rollout order
 
