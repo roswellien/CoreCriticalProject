@@ -1,0 +1,1274 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Windows;
+using System.Windows.Controls;
+using CoreCriticalModStudio.Core;
+using MW3RemasterLauncher.Core;
+
+namespace CoreCriticalModStudio.Sections;
+
+/// <summary>
+/// Edits, validates, exports and installs one campaign project. The window asks before replacing
+/// or closing a changed project; the section tracks pending edits and inline field errors until
+/// saving succeeds.
+/// </summary>
+public partial class CampaignSection : UserControl, IStudioSection
+{
+    internal const string FromMapProjectMessage =
+        "Adding a mission from a map project is not available yet. "
+        + "Export the map, install it, then choose it here.";
+
+    private static readonly JsonSerializerOptions PrettyJson = new() { WriteIndented = true };
+
+    private readonly ObservableCollection<MissionRow> missionRows = new();
+    private readonly List<CampaignMap> loadedMaps = new();
+    private readonly CancellationTokenSource lifetime = new();
+    private CancellationTokenSource? operationCancellation;
+    private CancellationTokenSource? backgroundMapCancellation;
+    private int mapLoadSequence;
+    private bool installationInProgress;
+    private bool launchStarting;
+    private bool loadingProjectEditors;
+    private bool loadingMissionEditors;
+
+    public CampaignSection()
+    {
+        InitializeComponent();
+        MissionList.ItemsSource = missionRows;
+    }
+
+    public event Action? BusyChanged;
+
+    /// <summary>Raised once a project has replaced the previous one.</summary>
+    public event Action<StudioProject>? ProjectOpened;
+
+    internal CampaignProject? Project { get; private set; }
+    public StudioProject? OpenProject => Project;
+    public bool HasUnsavedChanges { get; internal set; }
+    public bool IsBusy { get; private set; }
+    internal bool IsClosed { get; private set; }
+    internal CampaignExport? CheckedExport { get; private set; }
+
+    // The tools behind the buttons. Checks replace them with fakes.
+    public ModStudioLayout? Layout { get; set; }
+    internal Func<ModStudioLayout, CampaignBridge> CreateBridge { get; set; } =
+        tools => new CampaignBridge(tools);
+    internal Func<LauncherInputs>? ResolveLauncherInputs { get; set; }
+    internal Func<CampaignExport, IProgress<PackInstallProgress>, Action<string>,
+        CancellationToken, Task<InstallAndTestResult>>? InstallPack { get; set; }
+
+    // This section has nothing that only runs while it is visible.
+    public void SetActive(bool active) { }
+
+    internal IReadOnlyList<MissionRow> Rows => missionRows;
+    internal IReadOnlyList<CampaignMap> LoadedMaps => loadedMaps;
+
+    /// <summary>
+    /// Releases cancellation resources. Called once the window is certain to close.
+    /// </summary>
+    public void Shutdown()
+    {
+        if (IsClosed) return;
+        IsClosed = true;
+        CancelBackgroundMapLoad();
+        lifetime.Cancel();
+        lifetime.Dispose();
+    }
+
+    internal async Task UseProjectAsync(CampaignProject opened)
+    {
+        ArgumentNullException.ThrowIfNull(opened);
+        CancelBackgroundMapLoad();
+        DetachRunningOperation();
+        ClearCheckedExport();
+        ClearFeedback();
+        loadedMaps.Clear();
+        PopulateMapPickers();
+
+        Project = opened;
+        HasUnsavedChanges = false;
+        LoadProjectEditors(opened);
+        ReloadMissionRows(opened);
+        ProjectOpened?.Invoke(opened);
+        SetBusy(false);
+
+        if (Layout is null)
+        {
+            Status.Text = "Campaign opened.";
+            return;
+        }
+
+        Status.Text = "Campaign opened. Loading installed maps…";
+        await LoadMapsAsync(opened, blockUi: false);
+    }
+
+    /// <summary>Closes the open campaign project and resets the section to its empty state.</summary>
+    public void CloseProject()
+    {
+        if (Project is null) return;
+        CancelBackgroundMapLoad();
+        DetachRunningOperation();
+        ClearCheckedExport();
+        Project = null;
+        HasUnsavedChanges = false;
+        loadedMaps.Clear();
+        PopulateMapPickers();
+        missionRows.Clear();
+        ClearEditors();
+        ClearFeedback();
+        SetBusy(false);
+        Status.Text = "Create or open a campaign project to begin.";
+    }
+
+    /// <summary>Makes a pack that passed its checks available to Install and play.</summary>
+    internal void AcceptCheckedExport(CampaignExport export)
+    {
+        CheckedExport = export;
+        SetBusy(IsBusy);
+    }
+
+    public bool SaveProject()
+    {
+        if (Project is null) return true;
+        if (IsBusy) return false;
+        if (FindFirstMissionFieldError() is { } invalid)
+        {
+            MissionList.SelectedItem = invalid.Row;
+            MissionList.ScrollIntoView(invalid.Row);
+            Status.Text = invalid.Message;
+            Details.Text = invalid.Message;
+            return false;
+        }
+
+        try
+        {
+            Project.Save();
+            HasUnsavedChanges = false;
+            Status.Text = "Campaign saved.";
+            return true;
+        }
+        catch (Exception error)
+        {
+            ShowError(error);
+            return false;
+        }
+    }
+
+    public void ShowStatus(string message) => Status.Text = message;
+
+    public void ShowError(Exception error)
+    {
+        Status.Text = error.Message;
+        Details.Text = error.ToString();
+    }
+
+    // Internal because a check's fake installer reports the same phases as the real one.
+    internal void ShowPhase(string phase) => OnUi(() =>
+    {
+        if (phase is "Installing" or "Starting")
+            operationCancellation?.Token.ThrowIfCancellationRequested();
+        Status.Text = phase + "…";
+        OperationProgress.IsIndeterminate = true;
+        if (phase == "Installing")
+        {
+            installationInProgress = true;
+            CancellationNote.Text =
+                "Installation finishes its transaction before cancellation takes effect.";
+        }
+        if (phase == "Starting")
+        {
+            launchStarting = true;
+            CancelButton.IsEnabled = false;
+            CancellationNote.Text = "Starting the game; cancellation is no longer available.";
+        }
+    });
+
+    internal async Task RefreshMapsAsync()
+    {
+        if (IsBusy || Project is null) return;
+        await LoadMapsAsync(Project, blockUi: true);
+    }
+
+    internal async Task CheckCurrentAsync()
+    {
+        if (IsBusy || Project is null) return;
+        var current = Project;
+        bool StillCurrent() => !IsClosed && ReferenceEquals(Project, current);
+
+        try { RequireSavedProject(current, "checking"); }
+        catch (Exception error) { ShowError(error); return; }
+
+        using var cancellation = BeginOperation();
+        ShowPhase("Checking");
+        try
+        {
+            var layout = Layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
+            var bridge = CreateBridge(layout);
+            var resolveInputs = ResolveLauncherInputs
+                ?? (() => LauncherSettingsSnapshot.Resolve(layout, LauncherPaths.DataRoot));
+            var problems = await Task.Run(async () =>
+            {
+                var (inputs, modsRoot) = CampaignExports.ResolveInputsAndLibrary(
+                    resolveInputs, LauncherPaths.DataRoot);
+                return await bridge.ValidateAsync(
+                    current.CampaignFilePath, inputs.RuntimeExecutable,
+                    inputs.StockRoot, modsRoot, cancellation.Token);
+            }, cancellation.Token);
+
+            if (!StillCurrent()) return;
+            ApplyProblems(problems);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            if (!StillCurrent()) return;
+            Status.Text = "Campaign check cancelled.";
+        }
+        catch (Exception error)
+        {
+            if (!StillCurrent()) return;
+            ShowError(error);
+        }
+        finally
+        {
+            if (ReferenceEquals(operationCancellation, cancellation)) EndOperation();
+        }
+    }
+
+    internal async Task ExportCurrentAsync()
+    {
+        if (IsBusy || Project is null) return;
+        var current = Project;
+        bool StillCurrent() => !IsClosed && ReferenceEquals(Project, current);
+
+        ClearCheckedExport();
+        try { RequireSavedProject(current, "exporting"); }
+        catch (Exception error) { ShowError(error); return; }
+
+        using var cancellation = BeginOperation();
+        ShowPhase("Preparing");
+        try
+        {
+            var layout = Layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
+            var exports = new CampaignExports(
+                current, CreateBridge(layout), layout, LauncherPaths.DataRoot,
+                ResolveLauncherInputs);
+            var export = await Task.Run(() => exports.ExportAsync(
+                cancellation.Token,
+                phase => { if (StillCurrent()) ShowPhase(phase); }));
+
+            if (!StillCurrent()) return;
+            AcceptCheckedExport(export);
+            Status.Text = "Export checked: " + export.Run.Archive;
+            var detailLines = new List<string>
+            {
+                "Checked archive: " + export.Run.Archive,
+                "SHA-256: " + export.Run.Sha256,
+                "Entry ID: " + export.EntryId
+            };
+            foreach (var note in export.Notes)
+                detailLines.Add("Note: " + note);
+            detailLines.Add(
+                "Export folders, including failed or cancelled runs, are retained. "
+                + "Remove unneeded build folders manually when no operation is running.");
+            Details.Text = string.Join("\n", detailLines);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            if (!StillCurrent()) return;
+            ShowError(new IOException("Export cancelled. No pack is ready to install."));
+        }
+        catch (Exception error)
+        {
+            if (!StillCurrent()) return;
+            ShowError(error);
+        }
+        finally
+        {
+            if (ReferenceEquals(operationCancellation, cancellation)) EndOperation();
+        }
+    }
+
+    internal async Task InstallCurrentAsync()
+    {
+        if (IsBusy || Project is null || CheckedExport is null) return;
+        var current = Project;
+        var export = CheckedExport;
+        bool StillCurrent() => !IsClosed && ReferenceEquals(Project, current);
+
+        using var cancellation = BeginOperation();
+        ShowPhase("Checking");
+        var progress = new InstallProgress(value =>
+        {
+            if (StillCurrent()) ShowInstallProgress(value);
+        });
+        void Log(string message) => OnUi(() =>
+        {
+            if (ReferenceEquals(Project, current)) Details.AppendText(message + "\n");
+        });
+
+        try
+        {
+            var installPack = InstallPack;
+            InstallAndTestResult result;
+            if (installPack is not null)
+            {
+                result = await Task.Run(
+                    () => installPack(export, progress, Log, cancellation.Token));
+            }
+            else
+            {
+                var layout = Layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
+                var campaignBridge = CreateBridge(layout);
+                var service = new InstallAndTest(
+                    layout, LauncherPaths.DataRoot, new BridgeClient(layout),
+                    loadInputs: ResolveLauncherInputs,
+                    createInstaller: (data, library) => new WindowPackInstaller(
+                        new PackManager(data, packLibraryRoot: library),
+                        () => { if (StillCurrent()) ShowPhase("Installing"); }),
+                    launch: (settings, directories, log, arguments) =>
+                    {
+                        // Synchronous before Launch so Cancel cannot remain enabled once
+                        // game startup has begun.
+                        if (StillCurrent()) ShowPhase("Starting");
+                        var runner = new NativeGameRunner(
+                            layout.InstallRoot, LauncherPaths.DataRoot);
+                        var process = runner.Launch(
+                            settings, directories, log, extraArguments: arguments);
+                        return new StudioLaunch(process, runner.LastSessionCompletion);
+                    },
+                    checkPack: (run, inputs, modsRoot, token) => campaignBridge.CheckAsync(
+                        run.Archive, inputs.RuntimeExecutable, inputs.StockRoot, modsRoot, token),
+                    launchArguments: new[] { "--entry", export.EntryId, "--entry-play" });
+                result = await Task.Run(
+                    () => service.InstallAsync(export.Run, progress, Log, cancellation.Token));
+            }
+
+            if (!StillCurrent()) return;
+            ClearCheckedExport();
+            Status.Text = result.Message;
+            Details.AppendText(result.Message + "\n");
+            foreach (var warning in result.Warnings)
+                Details.AppendText(warning.EntryId + ": " + warning.Reason + "\n");
+            if (result.Launched)
+            {
+                Status.Text +=
+                    " Game process started; reaching the pilot screen is not confirmed.";
+                Details.AppendText(
+                    $"Game process started with --entry {export.EntryId} --entry-play; "
+                    + "reaching the pilot screen is not confirmed.\n");
+            }
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            if (!StillCurrent()) return;
+            ShowError(new IOException(
+                "Install cancelled before installation. No game was started."));
+        }
+        catch (Exception error)
+        {
+            if (!StillCurrent()) return;
+            ShowError(error);
+        }
+        finally
+        {
+            if (ReferenceEquals(operationCancellation, cancellation)) EndOperation();
+        }
+    }
+
+    private async Task LoadMapsAsync(CampaignProject current, bool blockUi)
+    {
+        CancelBackgroundMapLoad();
+        CancellationTokenSource cancellation;
+        if (blockUi)
+        {
+            cancellation = BeginOperation();
+            Status.Text = "Loading installed maps…";
+        }
+        else
+        {
+            cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            backgroundMapCancellation = cancellation;
+        }
+
+        // Taken last: BeginOperation also cancels background loads, which moves the sequence on.
+        int loadId = ++mapLoadSequence;
+        bool StillValid() =>
+            !IsClosed && ReferenceEquals(Project, current) && loadId == mapLoadSequence;
+
+        try
+        {
+            var layout = Layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
+            var bridge = CreateBridge(layout);
+            var resolveInputs = ResolveLauncherInputs
+                ?? (() => LauncherSettingsSnapshot.Resolve(layout, LauncherPaths.DataRoot));
+            var library = await Task.Run(async () =>
+            {
+                var (inputs, modsRoot) = CampaignExports.ResolveInputsAndLibrary(
+                    resolveInputs, LauncherPaths.DataRoot);
+                return await bridge.ListMapsAsync(
+                    inputs.RuntimeExecutable, inputs.StockRoot, modsRoot, cancellation.Token);
+            }, cancellation.Token);
+
+            if (!StillValid()) return;
+            loadedMaps.Clear();
+            loadedMaps.AddRange(library.Packs);
+            PopulateMapPickers();
+            UpdateMissionButtons();
+            Status.Text = loadedMaps.Count == 0
+                ? "No installed map packs found."
+                : $"Loaded {loadedMaps.Count} installed map pack(s).";
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            if (!StillValid()) return;
+            if (blockUi) Status.Text = "Map refresh cancelled.";
+        }
+        catch (Exception error)
+        {
+            if (!StillValid()) return;
+            Status.Text = "Could not load installed maps: " + error.Message;
+            Details.Text = error.ToString();
+        }
+        finally
+        {
+            if (blockUi)
+            {
+                if (ReferenceEquals(operationCancellation, cancellation)) EndOperation();
+            }
+            else if (ReferenceEquals(backgroundMapCancellation, cancellation))
+            {
+                backgroundMapCancellation = null;
+            }
+            cancellation.Dispose();
+        }
+    }
+
+    private void CancelBackgroundMapLoad()
+    {
+        mapLoadSequence++;
+        var previous = backgroundMapCancellation;
+        backgroundMapCancellation = null;
+        if (previous is null) return;
+        try { previous.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    private void DetachRunningOperation()
+    {
+        var previous = operationCancellation;
+        bool wasStarting = launchStarting;
+        operationCancellation = null;
+        installationInProgress = false;
+        launchStarting = false;
+        OperationProgress.Visibility = Visibility.Collapsed;
+        CancellationNote.Text = "";
+        if (previous is not null && !wasStarting)
+        {
+            try { previous.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
+    private void LoadProjectEditors(CampaignProject project)
+    {
+        loadingProjectEditors = true;
+        try
+        {
+            TitleEditor.Text = project.Title;
+            IdEditor.Text = project.Id;
+            VersionEditor.Text = project.Version;
+            AuthorEditor.Text = project.Author;
+            DescriptionEditor.Text = project.Description;
+        }
+        finally { loadingProjectEditors = false; }
+    }
+
+    private void ClearEditors()
+    {
+        loadingProjectEditors = true;
+        try
+        {
+            TitleEditor.Text = "";
+            IdEditor.Text = "";
+            VersionEditor.Text = "";
+            AuthorEditor.Text = "";
+            DescriptionEditor.Text = "";
+        }
+        finally { loadingProjectEditors = false; }
+        LoadMissionEditors(null);
+    }
+
+    private void ReloadMissionRows(CampaignProject project)
+    {
+        missionRows.Clear();
+        for (int index = 0; index < project.Missions.Count; index++)
+            missionRows.Add(new MissionRow(project.Missions[index], index));
+        MissionList.SelectedItem = missionRows.FirstOrDefault();
+        LoadMissionEditors(MissionList.SelectedItem as MissionRow);
+    }
+
+    private void LoadMissionEditors(MissionRow? row)
+    {
+        loadingMissionEditors = true;
+        try
+        {
+            if (row is null)
+            {
+                MissionTitleEditor.Text = "";
+                BriefingEditor.Text = "";
+                NextMissionEditor.Text = "";
+                BranchConditionsEditor.Text = "";
+                SalvageEditor.Text = "";
+                PilotRosterEditor.Text = "";
+                BranchConditionsError.Text = "";
+                SalvageError.Text = "";
+                PilotRosterError.Text = "";
+            }
+            else
+            {
+                MissionTitleEditor.Text = row.Entry.Title;
+                BriefingEditor.Text = row.Entry.BriefingText;
+                NextMissionEditor.Text = row.Entry.NextMissionId ?? "";
+                BranchConditionsEditor.Text = row.InvalidBranchConditionsText
+                    ?? FormatBranchConditions(row.Entry.BranchConditions);
+                SalvageEditor.Text = row.InvalidSalvageText
+                    ?? FormatOptionalJson(row.Entry.SalvageConfig);
+                PilotRosterEditor.Text = row.InvalidPilotRosterText
+                    ?? FormatOptionalJson(row.Entry.PilotRoster);
+                BranchConditionsError.Text = row.BranchConditionsError ?? "";
+                SalvageError.Text = row.SalvageError ?? "";
+                PilotRosterError.Text = row.PilotRosterError ?? "";
+            }
+        }
+        finally { loadingMissionEditors = false; }
+        UpdateMissionButtons();
+    }
+
+    private void PopulateMapPickers()
+    {
+        var previousPackId = (MapPackPicker.SelectedItem as MapPackOption)?.Map.Id;
+        var options = loadedMaps.Select(map => new MapPackOption(map)).ToList();
+        MapPackPicker.ItemsSource = options;
+        var chosen = options.FirstOrDefault(option => option.Map.Id == previousPackId)
+            ?? options.FirstOrDefault(option => option.Map.Usable)
+            ?? options.FirstOrDefault();
+        MapPackPicker.SelectedItem = chosen;
+        PopulateMissionPickerForSelectedPack();
+    }
+
+    private void PopulateMissionPickerForSelectedPack()
+    {
+        var pack = (MapPackPicker.SelectedItem as MapPackOption)?.Map;
+        if (pack is null || !pack.Usable)
+        {
+            MapMissionPicker.ItemsSource = null;
+            MapMissionPicker.SelectedItem = null;
+            UpdateAddMissionButton();
+            return;
+        }
+        var missions = pack.Missions.Select(mission => new MapMissionOption(mission)).ToList();
+        MapMissionPicker.ItemsSource = missions;
+        MapMissionPicker.SelectedItem = missions.FirstOrDefault();
+        UpdateAddMissionButton();
+    }
+
+    private void SetBusy(bool value)
+    {
+        IsBusy = value;
+        bool hasProject = Project is not null;
+        RefreshMapsButton.IsEnabled = !value && hasProject;
+        CheckButton.IsEnabled = !value && hasProject;
+        ExportButton.IsEnabled = !value && hasProject;
+        InstallButton.IsEnabled = !value && CheckedExport is not null;
+        CancelButton.IsEnabled = value && operationCancellation is not null && !launchStarting
+            && !operationCancellation.IsCancellationRequested;
+        ProjectFields.IsEnabled = !value && hasProject;
+        AddMissionRow.IsEnabled = !value && hasProject;
+        FromMapProjectButton.IsEnabled = !value && hasProject;
+        MissionList.IsEnabled = !value && hasProject;
+        UpdateAddMissionButton();
+        UpdateMissionButtons();
+        BusyChanged?.Invoke();
+    }
+
+    private void UpdateAddMissionButton()
+    {
+        var pack = (MapPackPicker.SelectedItem as MapPackOption)?.Map;
+        bool canPickMission = !IsBusy && Project is not null && pack is { Usable: true };
+        MapMissionPicker.IsEnabled = canPickMission;
+        AddMissionButton.IsEnabled = canPickMission
+            && MapMissionPicker.SelectedItem is MapMissionOption;
+        UseChosenMapButton.IsEnabled = AddMissionButton.IsEnabled
+            && MissionList.SelectedItem is MissionRow;
+    }
+
+    private void UpdateMissionButtons()
+    {
+        bool active = !IsBusy && Project is not null;
+        int index = MissionList.SelectedIndex;
+        bool hasSelection = active && index >= 0 && index < missionRows.Count;
+        RemoveButton.IsEnabled = hasSelection;
+        MoveUpButton.IsEnabled = hasSelection && index > 0;
+        MoveDownButton.IsEnabled = hasSelection && index < missionRows.Count - 1;
+        AcceptMapUpdateButton.IsEnabled = hasSelection
+            && FindUpdatedMapForRow(missionRows[index]) is not null;
+        MissionEditorPanel.IsEnabled = hasSelection;
+        UpdateAddMissionButton();
+    }
+
+    private CampaignMap? FindUpdatedMapForRow(MissionRow row)
+    {
+        if (string.IsNullOrWhiteSpace(row.Entry.PackId)) return null;
+        var map = loadedMaps.FirstOrDefault(
+            candidate => candidate.Usable
+                && string.Equals(candidate.Id, row.Entry.PackId, StringComparison.Ordinal));
+        if (map is null) return null;
+        bool versionDiffers = !string.Equals(
+            row.Entry.PackVersion, map.Version, StringComparison.Ordinal);
+        bool fingerprintDiffers = !string.Equals(
+            row.Entry.PackFingerprint, map.Fingerprint, StringComparison.Ordinal);
+        return versionDiffers || fingerprintDiffers ? map : null;
+    }
+
+    private void ClearCheckedExport()
+    {
+        CheckedExport = null;
+        if (InstallButton is not null) InstallButton.IsEnabled = false;
+    }
+
+    private void ClearFeedback()
+    {
+        foreach (var row in missionRows) row.Problem = "";
+        if (Details is not null) Details.Text = "";
+    }
+
+    private void MarkProjectEdited()
+    {
+        HasUnsavedChanges = true;
+        ClearCheckedExport();
+    }
+
+    private void CampaignFieldEdited(object sender, TextChangedEventArgs e)
+    {
+        if (loadingProjectEditors || Project is null || IsBusy) return;
+        if (ReferenceEquals(sender, TitleEditor)) Project.Title = TitleEditor.Text;
+        else if (ReferenceEquals(sender, IdEditor)) Project.Id = IdEditor.Text;
+        else if (ReferenceEquals(sender, VersionEditor)) Project.Version = VersionEditor.Text;
+        else if (ReferenceEquals(sender, AuthorEditor)) Project.Author = AuthorEditor.Text;
+        else if (ReferenceEquals(sender, DescriptionEditor))
+            Project.Description = DescriptionEditor.Text;
+        MarkProjectEdited();
+    }
+
+    private void MissionSelectionChanged(object sender, SelectionChangedEventArgs e) =>
+        LoadMissionEditors(MissionList.SelectedItem as MissionRow);
+
+    private void MissionFieldEdited(object sender, TextChangedEventArgs e)
+    {
+        if (loadingMissionEditors || Project is null || IsBusy
+            || MissionList.SelectedItem is not MissionRow row) return;
+
+        if (ReferenceEquals(sender, MissionTitleEditor))
+        {
+            row.Entry.Title = MissionTitleEditor.Text;
+            row.NotifyDisplayChanged();
+        }
+        else if (ReferenceEquals(sender, BriefingEditor))
+        {
+            row.Entry.BriefingText = BriefingEditor.Text;
+        }
+        else if (ReferenceEquals(sender, NextMissionEditor))
+        {
+            var next = NextMissionEditor.Text.Trim();
+            row.Entry.NextMissionId = next.Length == 0 ? null : next;
+        }
+        MarkProjectEdited();
+    }
+
+    private void BranchConditionsEdited(object sender, TextChangedEventArgs e)
+    {
+        if (loadingMissionEditors || Project is null || IsBusy
+            || MissionList.SelectedItem is not MissionRow row) return;
+
+        MarkProjectEdited();
+        if (TryParseBranchConditions(BranchConditionsEditor.Text, out var parsed, out var error))
+        {
+            row.InvalidBranchConditionsText = null;
+            row.BranchConditionsError = null;
+            BranchConditionsError.Text = "";
+            if (parsed!.Count == 0 && row.Entry.BranchConditions is null) return;
+            row.Entry.BranchConditions = parsed;
+        }
+        else
+        {
+            row.InvalidBranchConditionsText = BranchConditionsEditor.Text;
+            row.BranchConditionsError = error;
+            BranchConditionsError.Text = error!;
+        }
+    }
+
+    private void SalvageEdited(object sender, TextChangedEventArgs e)
+    {
+        if (loadingMissionEditors || Project is null || IsBusy
+            || MissionList.SelectedItem is not MissionRow row) return;
+
+        MarkProjectEdited();
+        if (TryParseOptionalJson(SalvageEditor.Text, "Salvage", out var parsed, out var error))
+        {
+            row.InvalidSalvageText = null;
+            row.SalvageError = null;
+            SalvageError.Text = "";
+            row.Entry.SalvageConfig = parsed;
+        }
+        else
+        {
+            row.InvalidSalvageText = SalvageEditor.Text;
+            row.SalvageError = error;
+            SalvageError.Text = error!;
+        }
+    }
+
+    private void PilotRosterEdited(object sender, TextChangedEventArgs e)
+    {
+        if (loadingMissionEditors || Project is null || IsBusy
+            || MissionList.SelectedItem is not MissionRow row) return;
+
+        MarkProjectEdited();
+        if (TryParseOptionalJson(
+            PilotRosterEditor.Text, "Pilot roster", out var parsed, out var error))
+        {
+            row.InvalidPilotRosterText = null;
+            row.PilotRosterError = null;
+            PilotRosterError.Text = "";
+            row.Entry.PilotRoster = parsed;
+        }
+        else
+        {
+            row.InvalidPilotRosterText = PilotRosterEditor.Text;
+            row.PilotRosterError = error;
+            PilotRosterError.Text = error!;
+        }
+    }
+
+    private void MapPackSelectionChanged(object sender, SelectionChangedEventArgs e) =>
+        PopulateMissionPickerForSelectedPack();
+
+    private void MapMissionSelectionChanged(object sender, SelectionChangedEventArgs e) =>
+        UpdateAddMissionButton();
+
+    private void AddSelectedMission(object sender, RoutedEventArgs e)
+    {
+        if (IsBusy || Project is null) return;
+        if (MapPackPicker.SelectedItem is not MapPackOption packOption || !packOption.Map.Usable)
+            return;
+        if (MapMissionPicker.SelectedItem is not MapMissionOption missionOption) return;
+
+        var entry = Project.AddMission(missionOption.Mission);
+        var row = new MissionRow(entry, missionRows.Count);
+        missionRows.Add(row);
+        ClearMissionProblems();
+        MissionList.SelectedItem = row;
+        MissionList.ScrollIntoView(row);
+        MarkProjectEdited();
+        UpdateMissionButtons();
+        Status.Text = $"Added mission {entry.MissionId}: {entry.World} {entry.MissionNumber}.";
+    }
+
+    private void AddFromMapProject(object sender, RoutedEventArgs e)
+    {
+        if (IsBusy) return;
+        Status.Text = FromMapProjectMessage;
+        Details.Text = FromMapProjectMessage;
+    }
+
+    private void RemoveSelectedMission(object sender, RoutedEventArgs e)
+    {
+        if (IsBusy || Project is null) return;
+        int index = MissionList.SelectedIndex;
+        if (index < 0 || index >= missionRows.Count) return;
+
+        Project.RemoveMission(index);
+        missionRows.RemoveAt(index);
+        ReindexMissionRows();
+        ClearMissionProblems();
+        MarkProjectEdited();
+        if (missionRows.Count > 0)
+            MissionList.SelectedIndex = Math.Min(index, missionRows.Count - 1);
+        else
+            LoadMissionEditors(null);
+        Status.Text = "Mission removed.";
+    }
+
+    private void MoveSelectedMissionUp(object sender, RoutedEventArgs e) => MoveSelectedMission(-1);
+
+    private void MoveSelectedMissionDown(object sender, RoutedEventArgs e) =>
+        MoveSelectedMission(1);
+
+    private void MoveSelectedMission(int offset)
+    {
+        if (IsBusy || Project is null) return;
+        int from = MissionList.SelectedIndex;
+        int to = from + offset;
+        if (from < 0 || to < 0 || to >= missionRows.Count) return;
+
+        Project.MoveMission(from, to);
+        var moved = missionRows[from];
+        missionRows.RemoveAt(from);
+        missionRows.Insert(to, moved);
+        ReindexMissionRows();
+        ClearMissionProblems();
+        MissionList.SelectedItem = moved;
+        MissionList.ScrollIntoView(moved);
+        MarkProjectEdited();
+        UpdateMissionButtons();
+        Status.Text = offset < 0 ? "Mission moved up." : "Mission moved down.";
+    }
+
+    private void AcceptSelectedMapUpdate(object sender, RoutedEventArgs e)
+    {
+        if (IsBusy || Project is null) return;
+        if (MissionList.SelectedItem is not MissionRow row) return;
+        var map = FindUpdatedMapForRow(row);
+        if (map is null) return;
+
+        int updated = Project.AcceptMapUpdate(map);
+        if (updated == 0) return;
+        ClearMissionProblems();
+        MarkProjectEdited();
+        UpdateMissionButtons();
+        Status.Text = $"Accepted update for map pack '{map.Id}' ({updated} mission(s) updated).";
+    }
+
+    // Repairs a mission whose map was removed, or one from the browser tool that never recorded
+    // its map mission, without losing the mission's own text.
+    private void UseChosenMap(object sender, RoutedEventArgs e)
+    {
+        if (IsBusy || Project is null) return;
+        if (MissionList.SelectedItem is not MissionRow row) return;
+        if (MapMissionPicker.SelectedItem is not MapMissionOption chosen) return;
+
+        Project.SetMissionMap(row.Index, chosen.Mission);
+        row.NotifyDisplayChanged();
+        ClearMissionProblems();
+        MarkProjectEdited();
+        UpdateMissionButtons();
+        Status.Text = $"Mission {row.Position} now uses {row.SourceSummary}.";
+    }
+
+    private async void RefreshMaps(object sender, RoutedEventArgs e) => await RefreshMapsAsync();
+
+    private async void CheckProject(object sender, RoutedEventArgs e) => await CheckCurrentAsync();
+
+    private async void ExportProject(object sender, RoutedEventArgs e) =>
+        await ExportCurrentAsync();
+
+    private async void InstallProject(object sender, RoutedEventArgs e) =>
+        await InstallCurrentAsync();
+
+    private void CancelOperation(object sender, RoutedEventArgs e)
+    {
+        if (!IsBusy || launchStarting || operationCancellation is null) return;
+        operationCancellation.Cancel();
+        CancelButton.IsEnabled = false;
+        CancellationNote.Text = installationInProgress
+            ? "Cancellation requested. Waiting for installation to finish; "
+                + "the game will not start."
+            : "Cancellation requested. Waiting for the current operation to stop.";
+    }
+
+    private CancellationTokenSource BeginOperation()
+    {
+        CancelBackgroundMapLoad();
+        operationCancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        installationInProgress = false;
+        launchStarting = false;
+        CancellationNote.Text = "";
+        OperationProgress.Visibility = Visibility.Visible;
+        OperationProgress.IsIndeterminate = true;
+        ClearFeedback();
+        SetBusy(true);
+        return operationCancellation;
+    }
+
+    private void EndOperation()
+    {
+        operationCancellation = null;
+        installationInProgress = false;
+        launchStarting = false;
+        OperationProgress.Visibility = Visibility.Collapsed;
+        CancellationNote.Text = "";
+        SetBusy(false);
+    }
+
+    private void OnUi(Action action)
+    {
+        if (IsClosed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        try
+        {
+            Dispatcher.Invoke(() => { if (!IsClosed) action(); });
+        }
+        catch (TaskCanceledException) { }
+        catch (InvalidOperationException) when (IsClosed || Dispatcher.HasShutdownStarted) { }
+    }
+
+    private void ShowInstallProgress(PackInstallProgress progress) => OnUi(() =>
+    {
+        if (launchStarting) return;
+        Status.Text = "Installing: " + progress.Stage;
+        OperationProgress.IsIndeterminate = progress.TotalBytes <= 0;
+        OperationProgress.Value = progress.Percent;
+    });
+
+    private void RequireSavedProject(CampaignProject current, string action)
+    {
+        if (FindFirstMissionFieldError() is { } invalid)
+            throw new InvalidOperationException(invalid.Message);
+        if (HasUnsavedChanges || current.IsDirty)
+            throw new InvalidOperationException($"Save the campaign project before {action}.");
+        current.RequireUnchangedOnDisk();
+    }
+
+    private (MissionRow Row, string Message)? FindFirstMissionFieldError()
+    {
+        foreach (var row in missionRows)
+        {
+            if (!string.IsNullOrEmpty(row.BranchConditionsError))
+                return (row, row.BranchConditionsError);
+            if (!string.IsNullOrEmpty(row.SalvageError))
+                return (row, row.SalvageError);
+            if (!string.IsNullOrEmpty(row.PilotRosterError))
+                return (row, row.PilotRosterError);
+        }
+        return null;
+    }
+
+    private void ApplyProblems(IReadOnlyList<CampaignProblem> problems)
+    {
+        ClearMissionProblems();
+        var byMission = new Dictionary<int, List<string>>();
+        var general = new List<string>();
+        foreach (var problem in problems)
+        {
+            if (problem.Mission is int index && index >= 0 && index < missionRows.Count)
+            {
+                if (!byMission.TryGetValue(index, out var list))
+                {
+                    list = new List<string>();
+                    byMission[index] = list;
+                }
+                list.Add(problem.Message);
+            }
+            else
+            {
+                general.Add(problem.Message);
+            }
+        }
+
+        foreach (var (index, messages) in byMission)
+            missionRows[index].Problem = string.Join("\n", messages);
+
+        if (problems.Count == 0)
+        {
+            Status.Text = "Campaign check passed. No problems found.";
+            Details.Text = "No problems found.";
+            return;
+        }
+
+        Status.Text = $"Campaign check found {problems.Count} problem(s).";
+        Details.Text = general.Count > 0
+            ? string.Join("\n", general)
+            : "See the mission list for mission problems.";
+    }
+
+    private void ClearMissionProblems()
+    {
+        foreach (var row in missionRows) row.Problem = "";
+    }
+
+    private void ReindexMissionRows()
+    {
+        for (int index = 0; index < missionRows.Count; index++)
+            missionRows[index].Index = index;
+    }
+
+    private static string FormatOptionalJson(JsonNode? node) =>
+        node is null ? "" : node.ToJsonString(PrettyJson);
+
+    private static string FormatBranchConditions(JsonNode? node)
+    {
+        if (node is null) return "";
+        if (node is JsonObject obj && CanFormatAsBranchLines(obj))
+        {
+            return string.Join(Environment.NewLine,
+                obj.Select(pair => $"{pair.Key} = {pair.Value!.GetValue<string>()}"));
+        }
+        return node.ToJsonString(PrettyJson);
+    }
+
+    // Use the shorthand "name = mission id" form only when every key and value survives a
+    // round-trip through TryParseBranchConditions without losing characters or whitespace.
+    private static bool CanFormatAsBranchLines(JsonObject obj)
+    {
+        foreach (var (key, value) in obj)
+        {
+            if (!IsBranchLineToken(key, isKey: true)) return false;
+            if (value is not JsonValue scalar || scalar.GetValueKind() != JsonValueKind.String)
+                return false;
+            if (!IsBranchLineToken(scalar.GetValue<string>(), isKey: false)) return false;
+        }
+        return true;
+    }
+
+    private static bool IsBranchLineToken(string text, bool isKey)
+    {
+        if (text.Length == 0 || text.Trim().Length != text.Length) return false;
+        if (text.Contains('\n') || text.Contains('\r')) return false;
+        if (isKey && (text.Contains('=') || text.StartsWith('{'))) return false;
+        return true;
+    }
+
+    private static bool TryParseBranchConditions(
+        string text, out JsonObject? parsed, out string? error)
+    {
+        if (text.TrimStart().StartsWith('{'))
+        {
+            try
+            {
+                var node = JsonNode.Parse(text);
+                if (node is not JsonObject obj)
+                {
+                    parsed = null;
+                    error = "Branch conditions JSON must be an object.";
+                    return false;
+                }
+                MaterializeJsonNode(obj);
+                parsed = obj;
+                error = null;
+                return true;
+            }
+            catch (Exception parseError) when (parseError is JsonException or ArgumentException)
+            {
+                parsed = null;
+                error = $"Branch conditions must be valid JSON: {parseError.Message}";
+                return false;
+            }
+        }
+
+        var result = new JsonObject();
+        var lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        for (int index = 0; index < lines.Length; index++)
+        {
+            var line = lines[index].Trim();
+            if (line.Length == 0) continue;
+            int separator = line.IndexOf('=');
+            if (separator < 0)
+            {
+                parsed = null;
+                error = $"Branch conditions line {index + 1} must use 'name = mission id'.";
+                return false;
+            }
+            var name = line[..separator].Trim();
+            var target = line[(separator + 1)..].Trim();
+            if (name.Length == 0)
+            {
+                parsed = null;
+                error = $"Branch conditions line {index + 1} is missing a condition name.";
+                return false;
+            }
+            if (target.Length == 0)
+            {
+                parsed = null;
+                error = $"Branch conditions line {index + 1} is missing a mission ID.";
+                return false;
+            }
+            if (result.ContainsKey(name))
+            {
+                parsed = null;
+                error = $"Branch conditions line {index + 1} repeats condition '{name}'.";
+                return false;
+            }
+            result[name] = target;
+        }
+        parsed = result;
+        error = null;
+        return true;
+    }
+
+    private static bool TryParseOptionalJson(
+        string text, string fieldName, out JsonNode? parsed, out string? error)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            parsed = null;
+            error = null;
+            return true;
+        }
+        try
+        {
+            var node = JsonNode.Parse(text);
+            MaterializeJsonNode(node);
+            parsed = node;
+            error = null;
+            return true;
+        }
+        catch (Exception parseError) when (parseError is JsonException or ArgumentException)
+        {
+            parsed = null;
+            error = $"{fieldName} must be valid JSON: {parseError.Message}";
+            return false;
+        }
+    }
+
+    private static void MaterializeJsonNode(JsonNode? node)
+    {
+        if (node is JsonObject obj)
+        {
+            foreach (var (_, child) in obj)
+                MaterializeJsonNode(child);
+        }
+        else if (node is JsonArray array)
+        {
+            foreach (var child in array)
+                MaterializeJsonNode(child);
+        }
+    }
+
+    private sealed class InstallProgress(Action<PackInstallProgress> report)
+        : IProgress<PackInstallProgress>
+    {
+        public void Report(PackInstallProgress value) => report(value);
+    }
+
+    private sealed class WindowPackInstaller(PackManager manager, Action starting)
+        : IStudioPackInstaller
+    {
+        public void Refresh(List<string> activePacks) => manager.RefreshPacks(activePacks);
+        public IReadOnlyList<string> ActiveDirectories => manager.GetActivePackDirectories();
+        public Task<PackManifest> InstallAsync(
+            string archive, IProgress<PackInstallProgress>? progress)
+        {
+            starting();
+            return manager.InstallPackAsync(archive, progress);
+        }
+    }
+
+    internal sealed class MapPackOption(CampaignMap map)
+    {
+        public CampaignMap Map { get; } = map;
+
+        public string DisplayText
+        {
+            get
+            {
+                if (!Map.Usable)
+                {
+                    var problem = string.IsNullOrWhiteSpace(Map.Problem)
+                        ? "cannot be used"
+                        : Map.Problem;
+                    return $"{Map.Id} — unusable: {problem}";
+                }
+                var label = string.IsNullOrWhiteSpace(Map.Name)
+                    ? Map.Id
+                    : $"{Map.Id} ({Map.Name})";
+                return string.IsNullOrWhiteSpace(Map.Version)
+                    ? label
+                    : $"{label} v{Map.Version}";
+            }
+        }
+
+        public override string ToString() => DisplayText;
+    }
+
+    internal sealed class MapMissionOption(CampaignMapMission mission)
+    {
+        public CampaignMapMission Mission { get; } = mission;
+        public string DisplayText => $"{Mission.World} {Mission.Number}";
+        public override string ToString() => DisplayText;
+    }
+
+    internal sealed class MissionRow(CampaignMissionEntry entry, int index)
+        : INotifyPropertyChanged
+    {
+        private int index = index;
+        private string problem = "";
+
+        public CampaignMissionEntry Entry { get; } = entry;
+
+        public int Index
+        {
+            get => index;
+            set
+            {
+                if (index == value) return;
+                index = value;
+                Notify(nameof(Index));
+                Notify(nameof(Position));
+                Notify(nameof(Heading));
+            }
+        }
+
+        public int Position => index + 1;
+        public string Title => Entry.Title;
+
+        public string Heading
+        {
+            get
+            {
+                var label = string.IsNullOrWhiteSpace(Entry.Title)
+                    ? (string.IsNullOrWhiteSpace(Entry.MissionId)
+                        ? "(Untitled mission)"
+                        : Entry.MissionId)
+                    : Entry.Title;
+                return $"{Position}. {label}";
+            }
+        }
+
+        public string SourceSummary
+        {
+            get
+            {
+                bool hasTriple = !string.IsNullOrWhiteSpace(Entry.PackId)
+                    && !string.IsNullOrWhiteSpace(Entry.World)
+                    && Entry.MissionNumber is not null;
+                if (hasTriple)
+                    return $"{Entry.PackId} / {Entry.World} {Entry.MissionNumber}";
+                if (!string.IsNullOrWhiteSpace(Entry.PackId))
+                    return $"{Entry.PackId} / (choose map mission)";
+                return "(choose map mission)";
+            }
+        }
+
+        public string Problem
+        {
+            get => problem;
+            set
+            {
+                if (problem == value) return;
+                problem = value;
+                Notify(nameof(Problem));
+            }
+        }
+
+        internal string? InvalidBranchConditionsText { get; set; }
+        internal string? BranchConditionsError { get; set; }
+        internal string? InvalidSalvageText { get; set; }
+        internal string? SalvageError { get; set; }
+        internal string? InvalidPilotRosterText { get; set; }
+        internal string? PilotRosterError { get; set; }
+
+        public void NotifyDisplayChanged()
+        {
+            Notify(nameof(Title));
+            Notify(nameof(Heading));
+            Notify(nameof(SourceSummary));
+        }
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        private void Notify(string name) =>
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    }
+}

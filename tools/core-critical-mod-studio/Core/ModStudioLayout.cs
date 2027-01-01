@@ -11,6 +11,8 @@ public sealed record ModStudioLayout(string InstallRoot, string ToolsRoot, strin
         "studio_bridge.py");
     public string TemplatePath => Path.Combine(ToolsRoot, "games", "mw3", "mod-tools", "templates",
         "hatamoto-26t");
+    public string MapDemoPath => Path.Combine(ToolsRoot, "games", "mw3", "mod-tools", "templates",
+        "map-demo", "project.json");
 
     public static ModStudioLayout Discover(string executableDirectory,
         Func<string?>? findPython = null)

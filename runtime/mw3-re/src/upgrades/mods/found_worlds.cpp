@@ -7,8 +7,11 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 #include "gamez/zutil/zutl_path.h"
+#include "mech3/mission.h"
+#include "upgrades/mods/content_io.h"
 
 namespace fs = std::filesystem;
 
@@ -70,6 +73,28 @@ std::string script_db(const std::vector<std::vector<std::string>>& lines) {
   return {};
 }
 
+// Ours (#1345): an explicit animation archive can differ from the script's mesh DB.
+bool script_uses_other_animations(const std::vector<std::vector<std::string>>& lines,
+                                  const std::string& world, const std::string& database) {
+  for (const auto& words : lines) {
+    if (words.size() < 2 || lower(words[0]) != "animsetzbdfile") continue;
+    std::string path = lower(words[1]);
+    std::replace(path.begin(), path.end(), '\\', '/');
+    for (const auto& variable : {std::make_pair(std::string("%rtime%"), std::string("zbd")),
+                                 std::make_pair(std::string("%db%"), lower(database))}) {
+      const size_t position = path.find(variable.first);
+      if (position != std::string::npos)
+        path.replace(position, variable.first.size(), variable.second);
+    }
+    const std::string prefix = "zbd/", suffix = "/anim.zbd";
+    if (path.rfind(prefix, 0) != 0 || path.size() <= prefix.size() + suffix.size()) continue;
+    if (path.compare(path.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+    const std::string folder = path.substr(4, path.size() - 4 - suffix.size());
+    return world_name_ok(folder) && folder != lower(world);
+  }
+  return false;
+}
+
 std::vector<std::vector<std::string>> text_script(const std::string& file) {
   std::vector<std::vector<std::string>> out;
   std::ifstream f(file);
@@ -109,19 +134,43 @@ std::optional<int> mission_file_number(const std::string& file) {
   return std::stoi(digits);
 }
 
-std::vector<std::string> interp_archive_names(const std::string& file) {
-  std::vector<std::string> out;
-  std::ifstream f(file, std::ios::binary);
-  if (!f) return out;
+namespace {
+constexpr size_t kInterpHeaderBytes = 12;  // a signature, a version, the count of names
+constexpr size_t kInterpNameBytes = 128;   // one script's name, then where the archive holds it
+
+// The count of names an interp.zbd's header gives; 0 when it is not one or the file cannot hold that many. Leaves
+// `f` at the first name.
+uint32_t interp_name_count(std::istream& f, const fs::path& file) {
   uint32_t head[3] = {};
-  if (!f.read(reinterpret_cast<char*>(head), sizeof head) || head[0] != 0x08971119u) return out;  // interp.zbd's signature
+  static_assert(sizeof head == kInterpHeaderBytes);
+  if (!f.read(reinterpret_cast<char*>(head), sizeof head) || head[0] != 0x08971119u) return 0;  // interp.zbd's signature
   std::error_code ec;
   const uintmax_t size = fs::file_size(file, ec);
-  if (ec || head[2] > (size - 12) / 128) return out;  // a count the file cannot hold
-  char entry[128];
-  for (uint32_t i = 0; i < head[2] && f.read(entry, sizeof entry); ++i)
-    out.emplace_back(entry, strnlen(entry, 120));
+  if (ec || size < kInterpHeaderBytes || head[2] > (size - kInterpHeaderBytes) / kInterpNameBytes) return 0;
+  return head[2];
+}
+
+std::vector<std::string> interp_names(std::istream& f, uint32_t count) {
+  std::vector<std::string> out;
+  char entry[kInterpNameBytes];
+  for (uint32_t i = 0; i < count && f.read(entry, sizeof entry); ++i) out.emplace_back(entry, strnlen(entry, 120));
   return out;
+}
+}  // namespace
+
+std::vector<std::string> interp_archive_names(const std::string& file) {
+  std::ifstream f(file, std::ios::binary);
+  return interp_names(f, interp_name_count(f, file));
+}
+
+std::vector<std::string> interp_archive_names_bounded(const fs::path& file, content_io::Budget& budget) {
+  budget.text(kInterpHeaderBytes);
+  std::ifstream f(file, std::ios::binary);
+  const uint32_t count = interp_name_count(f, file);
+  if (count > (content_io::kTextLimit - kInterpHeaderBytes) / kInterpNameBytes)
+    throw content_io::Limit("The script name table in interp.zbd exceeds the 1 MiB read limit.");
+  budget.text(count * kInterpNameBytes);
+  return interp_names(f, count);
 }
 
 std::vector<std::vector<std::string>> interp_archive_script(const std::string& file, const std::string& name) {
@@ -158,7 +207,8 @@ std::vector<std::vector<std::string>> interp_archive_script(const std::string& f
   return out;
 }
 
-std::vector<FoundWorld> found_worlds(const std::string& root) {
+std::vector<FoundWorld> found_worlds(const std::string& root,
+                                    const std::map<std::string, int32_t>& bases) {
   std::vector<FoundWorld> out;
   std::error_code ec;
   const std::string zbd = zutl::any_case(root, "zbd");
@@ -177,6 +227,9 @@ std::vector<FoundWorld> found_worlds(const std::string& root) {
     if (!world) continue;
     FoundWorld w;
     w.folder = name;
+    const auto base = bases.find(lower(name));
+    if (base != bases.end() && base->second >= 0 && base->second < 6)
+      w.base = mission_dir(base->second);
     for (fs::directory_iterator f(dir, ec), fend; !ec && f != fend; f.increment(ec)) {
       if (!f->is_regular_file(ec)) continue;
       const std::string file = f->path().filename().string();
@@ -189,14 +242,18 @@ std::vector<FoundWorld> found_worlds(const std::string& root) {
     const std::string text = zutl::any_case(root, name + ".gs");
     w.script_root = !text.empty() && fs::is_regular_file(text, ec);
     w.script_archive = std::find(scripts.begin(), scripts.end(), lower(name) + ".gs") != scripts.end();
-    const std::string db = script_db(w.script_archive ? interp_archive_script(interp, name + ".gs") : w.script_root ? text_script(text) : decltype(text_script(text)){});
+    std::vector<std::vector<std::string>> script;
+    if (w.script_archive) script = interp_archive_script(interp, name + ".gs");
+    else if (w.script_root) script = text_script(text);
+    const std::string db = script_db(script);
     if (!db.empty() && lower(db) != lower(name)) w.reads_from = db;
     auto lacks = [&](const WorldFile& need) {
       const std::string p = zutl::any_case(dir, need.name);
       if (p.empty() || !fs::is_regular_file(p, ec)) w.lacks.push_back(need.name);
     };
-    for (const WorldFile& need : kOwnFiles) lacks(need);
-    if (w.reads_from.empty())
+    for (const WorldFile& need : kOwnFiles)
+      if (w.base.empty() || std::string(need.name) != "rtexture.zbd") lacks(need);
+    if (w.reads_from.empty() && !script_uses_other_animations(script, name, db))
       for (const WorldFile& need : kSceneryFiles) lacks(need);
     out.push_back(std::move(w));
   }
@@ -250,7 +307,12 @@ std::vector<std::string> found_world_sentences(const FoundWorld& w) {
   if (!w.script_root && !w.script_archive)
     out.push_back("Its build script " + w.folder + ".gs is in neither the mod's zbd\\interp.zbd nor its folder: nothing on it can load.");
   if (!w.reads_from.empty())
-    out.push_back("Its script takes " + w.reads_from + "'s scenery (its gamez.zbd and animations); its missions, world records and textures are its own.");
+    out.push_back("Its script takes " + w.reads_from +
+                  "'s scenery (its gamez.zbd and animations); its missions, world records" +
+                  (w.base.empty() ? " and textures are its own." : " are its own."));
+  if (!w.base.empty())
+    out.push_back("The world " + w.folder + " uses " + w.base +
+                  "'s textures, sounds and lighting.");  // Ours (#1345)
   if (!w.lacks.empty()) {
     std::vector<std::string> what;
     for (const std::string& l : w.lacks) what.push_back(l + " (" + what_of(l) + ")");
