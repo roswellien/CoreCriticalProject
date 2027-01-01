@@ -14,8 +14,16 @@ using PerspectiveCamera = HelixToolkit.Wpf.SharpDX.PerspectiveCamera;
 
 namespace CoreCriticalModStudio.Viewer;
 
-/// <summary>Geometry already in the viewer's frame, and the editor item it belongs to.</summary>
-public sealed record ViewerMesh(MeshGeometry3D Geometry, object Item);
+/// <summary>
+/// Geometry already in the viewer's frame, and the editor item it belongs to. Without a colour
+/// of its own it gets the viewer's usual one.
+/// </summary>
+public sealed record ViewerMesh(
+    MeshGeometry3D Geometry, object Item, System.Windows.Media.Color? Color = null);
+
+/// <summary>Turning points, and lines between them, drawn over the meshes that hide them.</summary>
+public sealed record ViewerSkeleton(
+    IReadOnlyList<Vector3> Joints, IReadOnlyList<(Vector3 From, Vector3 To)> Bones);
 
 /// <summary>
 /// The 3D view shared by Studio editors. It owns the graphics resources and the live camera;
@@ -34,6 +42,8 @@ public partial class StudioViewport : UserControl, IDisposable
     private const float LargestCoordinate = 1e15f;
 
     private readonly GroupModel3D meshes = new();
+    private readonly TopMostGroup3D skeleton = new() { IsHitTestVisible = false };
+    private readonly List<(MeshGeometryModel3D Model, ViewerMesh Mesh)> shown = [];
     private readonly PhongMaterial normalMaterial = new()
     {
         DiffuseColor = new Color4(0.55f, 0.65f, 0.73f, 1)
@@ -47,6 +57,7 @@ public partial class StudioViewport : UserControl, IDisposable
     private DefaultEffectsManager? effects;
     private PerspectiveCamera camera;
     private StudioCamera placeholder;
+    private object? selectedItem;
     private Rect3D sceneBounds = Rect3D.Empty;
     private bool fitRequested;
     // True once the camera shows a restored, fitted or user-chosen view worth saving.
@@ -71,6 +82,11 @@ public partial class StudioViewport : UserControl, IDisposable
     public event Action<Exception>? RenderingFailed;
 
     public PerspectiveCamera Camera => camera;
+
+    // What is on screen. Checks compare these with the editor without a graphics device.
+    internal IReadOnlyList<ViewerMesh> ShownMeshes => shown.Select(item => item.Mesh).ToList();
+    internal ViewerSkeleton? ShownSkeleton { get; private set; }
+    internal object? SelectedItem => selectedItem;
 
     /// <summary>
     /// The view to save, or null while the camera is only a placeholder. Saving a placeholder
@@ -101,6 +117,7 @@ public partial class StudioViewport : UserControl, IDisposable
             });
             viewport.Items.Add(CreateGrid());
             viewport.Items.Add(meshes);
+            viewport.Items.Add(skeleton);
             ViewportFrame.Child = viewport;
         }
         catch (Exception error) { FailRendering(error); }
@@ -136,7 +153,7 @@ public partial class StudioViewport : UserControl, IDisposable
             var mesh = new MeshGeometryModel3D
             {
                 Geometry = item.Geometry,
-                Material = normalMaterial,
+                Material = MaterialOf(item),
                 Tag = item.Item
             };
             mesh.MouseDown3D += (_, args) =>
@@ -146,6 +163,7 @@ public partial class StudioViewport : UserControl, IDisposable
                     { ChangedButton: MouseButton.Left }) ItemPicked?.Invoke(item.Item);
             };
             meshes.Children.Add(mesh);
+            shown.Add((mesh, item));
         }
         sceneBounds = MeasureBounds(visible);
         FitWhenReady();
@@ -153,8 +171,48 @@ public partial class StudioViewport : UserControl, IDisposable
 
     public void SelectItem(object? selected)
     {
-        foreach (var mesh in meshes.Children.OfType<MeshGeometryModel3D>())
-            mesh.Material = ReferenceEquals(mesh.Tag, selected) ? selectedMaterial : normalMaterial;
+        selectedItem = selected;
+        foreach (var (model, mesh) in shown)
+            model.Material = ReferenceEquals(mesh.Item, selected) ? selectedMaterial : MaterialOf(mesh);
+    }
+
+    /// <summary>Shows these joints over the current scene, or none.</summary>
+    public void ShowSkeleton(ViewerSkeleton? value)
+    {
+        skeleton.Children.Clear();
+        ShownSkeleton = null;
+        if (disposed || renderingFailed || value is null || value.Joints.Count == 0) return;
+        ShownSkeleton = value;
+        var lines = new LineBuilder();
+        foreach (var (from, to) in value.Bones) lines.AddLine(from, to);
+        if (value.Bones.Count > 0)
+            skeleton.Children.Add(new LineGeometryModel3D
+            {
+                Geometry = lines.ToLineGeometry3D(), Color = Colors.White, Thickness = 1.5
+            });
+        skeleton.Children.Add(new PointGeometryModel3D
+        {
+            Geometry = new PointGeometry3D
+            {
+                Positions = new(value.Joints),
+                Indices = new(Enumerable.Range(0, value.Joints.Count))
+            },
+            Color = Colors.White,
+            Size = new Size(8, 8)
+        });
+    }
+
+    /// <summary>Frames the whole scene again, looking along a direction in the viewer's frame.</summary>
+    public void FrameAlong(Vector3D look)
+    {
+        if (disposed) return;
+        viewport?.StopSpin();
+        SetView(camera.Position, look, basis.Up);
+        // The fit keeps the direction of this placeholder and moves the camera.
+        placeholder = Snapshot(camera);
+        settled = false;
+        fitRequested = true;
+        FitWhenReady();
     }
 
     public void Dispose()
@@ -282,9 +340,22 @@ public partial class StudioViewport : UserControl, IDisposable
         return new Vector3((float)point.X, (float)point.Y, (float)point.Z);
     }
 
+    private PhongMaterial MaterialOf(ViewerMesh mesh)
+    {
+        if (mesh.Color is not { } color) return normalMaterial;
+        return new PhongMaterial
+        {
+            DiffuseColor = new Color4(color.R / 255f, color.G / 255f, color.B / 255f, 1)
+        };
+    }
+
     private void ClearScene()
     {
         meshes.Children.Clear();
+        shown.Clear();
+        selectedItem = null;
+        skeleton.Children.Clear();
+        ShownSkeleton = null;
         sceneBounds = Rect3D.Empty;
     }
 
