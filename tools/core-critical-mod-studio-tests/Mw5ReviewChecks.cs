@@ -60,7 +60,10 @@ internal static class Mw5ReviewChecks
             "A window's normal map was not found.");
         Require(Mw5DonorExtractor.ChooseSurfaceNormal(["DamageNormal"]) is null,
             "A damage map alone must not stand in for the surface.");
-        using (var map = new SkiaSharp.SKBitmap(2, 1, SkiaSharp.SKColorType.Rgba8888, SkiaSharp.SKAlphaType.Unpremul))
+        // MW5's own maps decode to the last of these.
+        foreach (var pixels in new[] { SkiaSharp.SKColorType.Rgba8888, SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKColorType.Rgb888x })
+        using (var map = new SkiaSharp.SKBitmap(2, 1, pixels,
+            pixels == SkiaSharp.SKColorType.Rgb888x ? SkiaSharp.SKAlphaType.Opaque : SkiaSharp.SKAlphaType.Unpremul))
         {
             map.SetPixel(0, 0, new SkiaSharp.SKColor(10, 20, 250));
             map.SetPixel(1, 0, new SkiaSharp.SKColor(128, 255, 130));

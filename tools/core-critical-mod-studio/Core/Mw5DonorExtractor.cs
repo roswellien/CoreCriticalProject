@@ -644,13 +644,13 @@ public static class Mw5DonorExtractor
     /// </summary>
     internal static void PointGreenUp(SKBitmap bitmap)
     {
-        if (bitmap.ColorType is not (SKColorType.Rgba8888 or SKColorType.Bgra8888))
+        if (bitmap.ColorType is not (SKColorType.Rgba8888 or SKColorType.Bgra8888 or SKColorType.Rgb888x))
             throw new NotSupportedException($"Unsupported normal map pixels: {bitmap.ColorType}.");
         // Changed in place: a second copy of a 4096 map isn't in the memory budget.
         var source = bitmap.GetPixelSpan();
         var pixels = MemoryMarshal.CreateSpan(
             ref MemoryMarshal.GetReference(source), source.Length);
-        // Green is the second of the four bytes in both layouts.
+        // Green is the second of the four bytes in all three layouts.
         for (int green = 1; green < pixels.Length; green += 4)
             pixels[green] = (byte)(255 - pixels[green]);
     }
