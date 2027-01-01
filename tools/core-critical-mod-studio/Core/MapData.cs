@@ -88,6 +88,7 @@ public sealed record MapData(
             Number(area, "min_z"), Number(area, "max_z"));
         if (limits.MinX >= limits.MaxX || limits.MinZ >= limits.MaxZ)
             throw new InvalidDataException("the map area is empty");
+        if (mesh.Vertices.Length == 0) throw new InvalidDataException("the ground is empty");
         var places = Items(root, "vertex_places", mesh.Vertices.Length).Select(item =>
             item.GetArrayLength() == 2
                 ? (PlaceNumber(item[0]), PlaceNumber(item[1]))

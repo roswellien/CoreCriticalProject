@@ -318,7 +318,12 @@ public partial class MainWindow : Window
 
     private async void SetMech3Ax(object sender, RoutedEventArgs e)
     {
-        try { await MapEditor.SetMech3AxAsync(); }
+        try
+        {
+            // The answer belongs where the user is, which can be another section.
+            if (await MapEditor.SetMech3AxAsync() is { } message)
+                VisibleSection.Section.ShowStatus(message);
+        }
         catch (Exception error) { VisibleSection.Section.ShowError(error); }
     }
 
