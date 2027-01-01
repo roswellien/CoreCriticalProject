@@ -15,6 +15,7 @@
 
 #include "frontend/sdl/gpu_hud.h"
 #include "frontend/sdl/menu_sprites.h"
+#include "frontend/sdl/sdl_render3d.h"
 #include "gamez/zimage/zimg_library.h"
 #include "gamez/ztwod/twod_host.h"
 #include "platform/rgb565.hpp"
