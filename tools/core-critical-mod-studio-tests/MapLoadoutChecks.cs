@@ -100,7 +100,7 @@ internal static class MapLoadoutChecks
             && !drop.ContainsKey("jump_jets"), "UsePilots left an own key behind.");
         Require(drop["lancemates"] is JsonArray { Count: 1 }
             && drop["drop_type"]!.GetValue<string>() == "orbital_drop_pod"
-            && drop["tonnage"]!.GetValue<double>() == 75
+            && drop["tonnage"]!.GetValue<int>() == 75
             && drop["future_key"]!.GetValue<string>() == "kept",
             "UsePilots removed more than the own keys.");
         project.History.Undo();
