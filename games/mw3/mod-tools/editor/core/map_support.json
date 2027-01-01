@@ -7,7 +7,10 @@
   },
   "fields": {
     "terrain.heights": { "state": "game" },
-    "objects.placement": { "state": "game" },
+    "objects.placement": {
+      "state": "game",
+      "note": "A repair station is scenery in a mission. The game repairs there only in multiplayer."
+    },
     "objects.combat": { "state": "saved", "issue": 1019 },
     "objects.objective": { "state": "game", "note": "Placed objects; mission goals only." },
     "spawn": { "state": "game" },
