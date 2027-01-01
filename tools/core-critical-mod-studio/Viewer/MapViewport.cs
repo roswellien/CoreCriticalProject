@@ -112,13 +112,16 @@ public sealed class MapViewport : ContentControl, IDisposable
         }
     }
 
+    /// <summary>Makes the renderer. A check replaces it to draw without a graphics card.</summary>
+    internal static Func<DefaultEffectsManager> CreateEffects { get; set; } = () => new();
+
     public void Start()
     {
         if (disposed || renderingFailed || viewport is not null) return;
         try
         {
             // Assign each owned object before configuring it, so a failure can release it.
-            effects = new DefaultEffectsManager();
+            effects = CreateEffects();
             viewport = new Viewport3DX();
             viewport.RenderExceptionOccurred += (_, e) =>
             {
