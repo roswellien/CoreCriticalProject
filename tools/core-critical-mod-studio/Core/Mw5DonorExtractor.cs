@@ -182,10 +182,10 @@ public static class Mw5DonorExtractor
     internal static void RequireAllocationBudget(long retainedBytes, long temporaryBytes)
     {
         if (retainedBytes < 0 || temporaryBytes < 0
-            || retainedBytes > 512L * 1024 * 1024
-            || temporaryBytes > 512L * 1024 * 1024 - retainedBytes)
+            || retainedBytes > MaxAllocationBudgetBytes
+            || temporaryBytes > MaxAllocationBudgetBytes - retainedBytes)
             throw new InvalidDataException(
-                $"Extraction requires {retainedBytes} retained and {temporaryBytes} temporary bytes; the budget is 512 MiB.");
+                $"Extraction requires {retainedBytes} retained and {temporaryBytes} temporary bytes; the budget is {MaxAllocationBudgetBytes} bytes.");
     }
 
     internal static int SelectVisualTag(string weaponTag, IReadOnlyList<string> visualTags)
@@ -218,7 +218,9 @@ public static class Mw5DonorExtractor
     private const long MaxSerializedMetadataBytes = 8L * 1024 * 1024;
     private const int MaxTextureDimension = 4096;
     private const int MaxSinglePngBytes = 64 * 1024 * 1024;
-    private const long MaxAllocationBudgetBytes = 512L * 1024 * 1024;
+    // Nova NVA-PRIME with cockpit needs at least 504,105,379 retained plus
+    // 50,331,648 temporary bytes. Allow the shipped mech within a bounded 1 GiB budget.
+    private const long MaxAllocationBudgetBytes = 1024L * 1024 * 1024;
     private const int MaxOmissions = 256;
 
     private static readonly HashSet<EPixelFormat> SupportedTextureFormats =

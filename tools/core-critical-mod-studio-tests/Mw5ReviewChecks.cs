@@ -313,16 +313,17 @@ internal static class Mw5ReviewChecks
             .Invoke(context, [phaseScene, Path.Combine(root, "phase.glb")]);
         Require(cache.Count == 0 && (long)imageBudget.GetValue(context)! == 0
             && (long)geometryBudget.GetValue(context)! == 0,
-            "Serialized scene allocations must be released before the next scene's unchanged 512 MiB budget.");
+            "Serialized scene allocations must be released before the next scene's allocation budget.");
         var preflight = contextType.GetMethod("RequireSectionCornersFit", BindingFlags.NonPublic | BindingFlags.Instance)!;
         preflight.Invoke(context, [100_000]);
         Require((long)geometryBudget.GetValue(context)! == 0,
             "Future section capacity preflight must not charge unallocated vertices during material decode.");
-        Mw5DonorExtractor.RequireAllocationBudget((long)geometryBudget.GetValue(context)!, 192L * 1024 * 1024);
+        // This temporary allocation fits alone, but not with the reserved scene geometry.
+        Mw5DonorExtractor.RequireAllocationBudget((long)geometryBudget.GetValue(context)!, 768L * 1024 * 1024);
         contextType.GetMethod("ReserveSectionCorners", BindingFlags.NonPublic | BindingFlags.Instance)!
             .Invoke(context, [100_000]);
         Refuses<InvalidDataException>(() => Mw5DonorExtractor.RequireAllocationBudget(
-            (long)geometryBudget.GetValue(context)!, 192L * 1024 * 1024));
+            (long)geometryBudget.GetValue(context)!, 768L * 1024 * 1024));
     }
 
     private static void WriteEmptyPak(string path)

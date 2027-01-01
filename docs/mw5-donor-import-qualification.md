@@ -95,7 +95,7 @@ It does not establish an attended rendered viewport or the visible OS folder dia
 | --- | --- | ---: | ---: | ---: | --- |
 | Bushwacker BSW-X1 | Headless UI selection, Flow import and reload passed | 34,438 | 136 | 65 | Included; 36,847 triangles |
 | Champion CHP-1N | Headless UI selection, Flow import and reload passed | 38,425 | 137 | 62 | Included; 42,365 triangles |
-| Nova NVA-PRIME (Clan Black Hawk) | Found and selected with cockpit; bounded extraction refused | Not saved | Not saved | Not saved | Exceeded the unchanged allocation budget |
+| Nova NVA-PRIME (Clan Black Hawk) | Found and selected with cockpit; extraction passed, Python GLB normalization refused | Not saved | Not saved | Not saved | Per-LOD allocation budget exceeded at accessor 30 |
 
 The index-derived catalog contains **577 variants**, including six Nova variants under
 the game's `CLANS/Nova` category. Discovery and primary-asset lookup now preserve
@@ -103,13 +103,29 @@ category directories rather than assuming every chassis directly follows `Mechs`
 The previous 486-variant count missed grouped chassis; the earlier claim that
 Black Hawk was absent was incorrect. No name-alias table is used: select `Nova`.
 
-The final NVA-PRIME cockpit attempt refused at 504,105,379 retained plus 50,331,648
-temporary bytes, above 512 MiB. An earlier NVA-A attempt also refused. Neither
-attached a donor to its project. Exterior and cockpit now have separate owned scene
-lifetimes, and material decoding precedes reservation of the next section's geometry;
-completed scene caches are released. No geometry, texture quality or safety limit was
-reduced to obtain acceptance. Nova's saved geometry, winding, forward axis, rig and
-cockpit placement remain **unverified**.
+The original NVA-PRIME cockpit attempt refused at 504,105,379 retained plus 50,331,648
+temporary bytes, above the extractor's chosen 512 MiB allocation cap. The follow-up
+raises only that retained-plus-temporary cap to **1 GiB (1,073,741,824 bytes)** so a
+normal shipped mech can pass extraction. The provider's aggregate read cap remains
+512 MiB: Nova did not hit it. Saved-GLB, Python per-LOD and decoded-image limits also
+remain unchanged. Exterior and cockpit have separate owned scene lifetimes, and
+material decoding precedes reservation of the next section's geometry; completed
+scene caches are released.
+
+The repeated NVA-PRIME with cockpit passed extraction, then refused in the Python
+normalizer with `glb: accessor 30: allocation budget exceeded`. This is the separate
+512 MiB per-LOD work-reservation limit in `mech_model_converter/data.py`. Qualification
+stopped at this different limit; it was not raised. No donor was attached. The captured
+attempt took **48.30 seconds**, with **1,371,353,088 bytes peak working set** and
+**1,356,120,064 bytes peak committed memory** for the qualification process, measured
+from Windows process high-water counters. These include process/decoder overhead,
+not just the extractor's accounted allocations, and exclude Python bridge children.
+An earlier attempt lost its diagnostic output in the local measurement wrapper;
+its 42.75-second duration and 1,375,309,824-byte peak working set are retained locally
+but do not establish a separate result. Nova's saved triangles, joints, sockets,
+winding, forward axis and cockpit placement remain **unverified**. Bushwacker and
+Champion were not repeated: only admission changed, and their previously successful
+allocations and resulting geometry are unaffected.
 
 The reader holds source archives
 read-only, verifies index digests and selected member hashes, and checks source
@@ -118,7 +134,7 @@ All real inputs and derived outputs remain local and are absent from fixtures/so
 There is no persistent catalog/thumbnail cache: each mount recomputes its identity;
 selection against a changed build is refused. Thumbnail bytes are decoded locally.
 
-Authored checks: 107 Python tests ran: 101 passed with six existing isolated-Pillow skips;
+Earlier full authored qualification: 107 Python tests ran: 101 passed with six existing isolated-Pillow skips;
 74 ModStudioChecks groups passed, including the registered Mw5DonorChecks and
 discovery checks, with five Windows file-symlink fixtures unavailable for missing privilege
 (four `SKIP` lines and one `NOTE`).
@@ -126,6 +142,13 @@ The Studio and checks build completed with zero warnings/errors. The Python grou
 includes the three P03 donor files, both studio_bridge files and release tools;
 packaged MW5 import runs from an isolated authored bundle. No original game assets
 are used in those tests. Full native/CMake checks and live gameplay were not run.
+
+The allocation-budget follow-up rebuilt Studio and ModStudioChecks with zero
+warnings/errors, passed all 74 ModStudioChecks groups (the same four file-symlink
+skips and one unavailable-fixture note), and passed all 61 tests in the four donor
+Python files with zero skips/failures/errors. New boundary cases fail against the
+old 512 MiB extraction cap at Nova's measured request, accept exactly 1 GiB, and
+still refuse above it, negative values and overflow-sized inputs.
 
 The standalone Bushwacker body probe decoded 29,516 triangles, 104 rig joints and
 one material slot. This is decoder evidence only: it bypassed the shipping guarded
@@ -146,7 +169,8 @@ hardpoints and muzzles still fail if unresolved. Source-game loadout metadata se
 visible weapon meshes only; it does not change MW3 gameplay. Both accepted selections
 remain pending donor projects; fitting, native animation and complete exports are later work.
 
-The existing 512 MiB and decoded-image limits remain unchanged. Identical PNG payloads
+The saved-GLB 512 MiB, Python per-LOD 512 MiB and decoded-image limits remain unchanged;
+only the extraction allocation budget is now 1 GiB. Identical PNG payloads
 share storage without merging material/role bindings. P03's normalizer validates and
 reuses already canonical float32 skin buffers when normalization would write identical
 bytes, avoiding a second embedded-texture copy/reader; noncanonical weights still normalize.
