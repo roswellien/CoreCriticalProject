@@ -177,7 +177,7 @@ def make_terrain_node(
     }
     return {
         "name": name,
-        "flags": {"active": True, "terrain": is_terrain},
+        "flags": {"active": True, "terrain": is_terrain, "altitude_surface": is_terrain},
         "model_index": model_index,
         "area_partition": {"x": cell_x, "z": cell_z},
         "parent_indices": [0],
