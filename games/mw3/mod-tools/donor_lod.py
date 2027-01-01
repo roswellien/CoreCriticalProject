@@ -308,15 +308,24 @@ def _share_target(parts, minimums, target):
             for part, allocation in zip(parts, allocations)]
 
 
+def _ground(parts):
+    """Return the lowest point of the source, where a fitted mech stands."""
+    return min(vertex["position"][2] for part in parts for vertex in part["vertices"])
+
+
 def _reduce_to_target(parts, minimums, target, height, blender, temporary_root):
     """Simplify every piece by its share of the target."""
     output = _run_blender(_share_target(parts, minimums, target), blender, temporary_root)
+    ground = _ground(parts)
     accepted, kept = [], 0
     for before, after in zip(parts, output["partitions"]):
         require("refused" not in after, before["id"], str(after.get("refused")))
         try:
             validate_partition(before, after, height)
+            after = lift_to_ground(after, ground)
         except LeftSourceArea:
+            after = None
+        if after is None:
             # Collapse overshoots on a few small, sharp pieces. Their original
             # faces cost little and look right, so use those instead.
             after, kept = before, kept + 1
@@ -349,8 +358,8 @@ def _reduce_as_far_as_possible(parts, minimums, height, blender, temporary_root)
                 proposals.append(dict(part, target=size))
                 sources.append(index)
     accepted, version = list(parts), None
-    levels = [vertex["position"][2] for part in parts for vertex in part["vertices"]]
-    lowest, highest = min(levels), max(levels)
+    lowest = _ground(parts)
+    highest = max(vertex["position"][2] for part in parts for vertex in part["vertices"])
     if proposals:
         output = _run_blender(proposals, blender, temporary_root)
         version = output["blender"]
@@ -361,22 +370,45 @@ def _reduce_as_far_as_possible(parts, minimums, height, blender, temporary_root)
                 validate_partition(parts[index], after, height)
             except ConversionError:
                 continue
-            if _keeps_standing_height(parts[index], after, lowest, highest, height):
-                accepted[index] = after
+            if not _keeps_standing_height(parts[index], after, lowest, highest, height):
+                continue
+            lifted = lift_to_ground(after, lowest)
+            if lifted is not None:
+                accepted[index] = lifted
     kept = sum(accepted[index] is parts[index] for index in set(sources))
     return accepted, kept, version
 
 
-def keep_above_ground(source, reduced):
-    """Lift corners that simplifying pushed below the source's lowest point.
+def _face_direction(vertices, face):
+    """Return the face's normal; its length is twice the face's area."""
+    first, second, third = (vertices[index]["position"] for index in face)
+    one = [b - a for a, b in zip(first, second)]
+    two = [b - a for a, b in zip(first, third)]
+    return [one[1]*two[2] - one[2]*two[1], one[2]*two[0] - one[0]*two[2], one[0]*two[1] - one[1]*two[0]]
 
-    A fitted mech stands on that point, so one such corner puts a foot into the ground.
+
+def lift_to_ground(part, ground):
+    """Return the part with its corners lifted to the ground, or None if that damages a face.
+
+    Simplifying can push a corner below the lowest point of the source. A fitted mech
+    stands on that point, so one such corner would put a foot into the ground.
     """
-    ground = min(vertex["position"][2] for obj in source["objects"] for vertex in obj["vertices"])
-    for obj in reduced["objects"]:
-        for vertex in obj["vertices"]:
-            x, y, z = vertex["position"]
-            vertex["position"] = [x, y, max(z, ground)]
+    low = {index for index, vertex in enumerate(part["vertices"]) if vertex["position"][2] < ground}
+    if not low:
+        return part
+    vertices = [dict(vertex, position=[*vertex["position"][:2], max(vertex["position"][2], ground)])
+                for vertex in part["vertices"]]
+    for face in part["faces"]:
+        if low.isdisjoint(face):
+            continue
+        old, new = _face_direction(part["vertices"], face), _face_direction(vertices, face)
+        old_length, new_length = math.hypot(*old), math.hypot(*new)
+        # Under a thousandth of its area the face is as good as gone.
+        flattened = new_length <= 1e-3 * old_length
+        flipped = sum(a * b for a, b in zip(old, new)) < 0
+        if flattened or flipped:
+            return None
+    return dict(part, vertices=vertices)
 
 
 def reduce_scene(scene, target, height, *, blender=None, temporary_root=None, automatic=False):
@@ -415,7 +447,6 @@ def reduce_scene(scene, target, height, *, blender=None, temporary_root=None, au
         require(lowest <= target, "lod target",
                 f"This model of {count} triangles cannot go down to {target}: its {len(parts)} protected pieces need "
                 f"{lowest}. Set the target to {lowest} or more, or select an authored LOD 1.")
-    keep_above_ground(scene, reduced)
     actual = _face_count(reduced)
     script = Path(__file__).with_name("donor_lod_blender.py")
     return reduced, {"source_triangles": count, "target_triangles": target, "triangles": actual,
