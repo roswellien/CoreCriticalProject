@@ -1616,6 +1616,24 @@ public:
     }
     log_blast_state_if_changed();
   }
+  // Texture key to the version, width and height last sent to the card.
+  using TextureReceipts = std::map<std::uint64_t, std::array<std::uint64_t, 3>>;
+  // Ours (#1421): missions in the same world keep the renderer, so the card still
+  // holds most textures when the next one starts. Without their receipts the pixels
+  // of each one were prepared again at its next draw, and a world normal map, which
+  // keeps no copy in RAM (#1277), was read from disk again for that. The card is
+  // asked about each texture, because work dropped at the change may not have sent
+  // its own. Call only after drain(): the render worker changes what the card holds.
+  void keep_receipts_of_textures_on_card() {
+    const TextureReceipts cleared_receipts = std::exchange(cleared_receipts_, {});
+    if (!renderer_ || reset_pending_)
+      return;
+    for (const auto &[key, stamp] : cleared_receipts) {
+      const auto &[version, width, height] = stamp;
+      if (renderer_->texture_completed(key, version, unsigned(width), unsigned(height)))
+        submitted_textures_.emplace(key, stamp);
+    }
+  }
   void sync_freed_texture_receipts() {
     // Every texture bind asks, so the usual "nothing was freed" must cost one read.
     if (!renderer_ || !renderer_->freed_textures_waiting())
@@ -2087,6 +2105,12 @@ public:
         world_loaded && had_admitted_live_mission && mission_targets_admitted_ &&
         !reset_pending_ && generation_valid;
     if (in_place_resize) {
+      // A mission played again in its own world also comes here, after its work was
+      // cleared; a resize during play has no cleared receipts.
+      if (!cleared_receipts_.empty()) {
+        drain();
+        keep_receipts_of_textures_on_card();
+      }
       if (gameplay_width > 0 && gameplay_height > 0) {
         const auto [target_w, target_h] =
             resolve_mission_target_extent(gameplay_width, gameplay_height,
@@ -2262,6 +2286,7 @@ public:
       zvid::producer_mission_changed(identity);
     // Drain packets queued for the previous mission before switching state.
     drain();
+    keep_receipts_of_textures_on_card();
     // The workers are idle now: release the capacity that recycled Scenes (and the one drain may
     // have adopted into scene_) kept from the previous mission, so this mission's packets are not
     // charged for it.
@@ -3840,7 +3865,13 @@ private:
     pending_local_bytes_ = 0;
     terrain_albedo_.discard_sample();
     hemisphere_scene_submitted_ = false;
-    submitted_textures_.clear();
+    // A mission change clears the work more than once before the next mission
+    // asks which textures are still there, so the receipts add up until then,
+    // keeping the newest of each texture. merge() and swap() allocate nothing: this
+    // function must not throw.
+    submitted_textures_.merge(cleared_receipts_);
+    cleared_receipts_.clear();
+    cleared_receipts_.swap(submitted_textures_);
     receipts_to_restore_.clear();
     invalidate_scene_bindings();
     deferred_material_binding_.reset();
@@ -5059,6 +5090,7 @@ private:
       initialize_renderer();
       if (benchmark_run_) renderer_->memory_pressure = pressure;
       submitted_textures_.clear();
+      cleared_receipts_.clear();
       receipts_to_restore_.clear();
       invalidate_blast_sheets_readiness("renderer-reset");
       window_bound_ = false;
@@ -5757,8 +5789,8 @@ private:
           break;
         preload_texture_handle(handle, PreloadTextureStage::native, pending_receipts);
       }
-      // A renderer reset forgets every upload, so the sheets go up again with
-      // each mission's preload rather than at that mission's first blast.
+      // A renderer reset forgets every upload, so the sheets go up again with the
+      // next mission's preload rather than at that mission's first blast.
       if (blast_sheets_loading_eligible() &&
           (blast_sheets_state_ == BlastSheetsState::prepared ||
            blast_sheets_state_ == BlastSheetsState::ready))
@@ -6018,7 +6050,10 @@ private:
   std::vector<vk::Scene> recycled_scenes_;
   // Draws in the largest scene so far in this mission.
   std::size_t most_scene_draws_ = 0;
-  std::map<std::uint64_t, std::array<std::uint64_t, 3>> submitted_textures_;
+  TextureReceipts submitted_textures_;
+  // Receipts cleared with dropped work, until the next mission start checks which
+  // of their textures the card still holds (keep_receipts_of_textures_on_card).
+  TextureReceipts cleared_receipts_;
   // Receipts dropped because the renderer freed the texture (#496), restored
   // once its pixels have been sent again.
   std::set<std::uint64_t> receipts_to_restore_;
