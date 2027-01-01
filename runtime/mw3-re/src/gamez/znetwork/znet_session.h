@@ -125,7 +125,7 @@ enum class MatchAvailabilityReason : uint8_t {
 
 // The match protocol with round messages. Both ends must have the same one: it
 // goes up whenever a round message changes.
-constexpr uint8_t kDedicatedRoundProtocol = 13;
+constexpr uint8_t kDedicatedRoundProtocol = 14;
 
 struct MatchAvailability {
   bool answered = false;

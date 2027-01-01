@@ -46,6 +46,7 @@ struct PlaceWeapons {
   // Of the pilot's presses, those that the mech has carried out.
   std::array<uint8_t, znet::kPilotCommandCount> presses_done = {};
   const Mech* last_opponent = nullptr;  // the last one that was targeted
+  uint8_t lock_place = znet::kNoPlace;  // whose mech the lock is on
   int steps_out_of_lock_range = kMaxStepsOutOfRange;  // nothing was in range yet
   std::array<uint8_t, znet::kDedicatedMaxWeapons> shots = {};
   std::array<bool, znet::kDedicatedMaxWeapons> is_beam_counted = {};
@@ -73,12 +74,6 @@ void forget_attackers(zcls::Node*) {
     const bool is_wreck = place.mech->anim_state == kDestroyed;  // it keeps its destroyer
     if (!is_wreck) place.mech->attacker = nullptr;
   }
-}
-
-// Every mech is every other one's enemy here, so an anti-missile system may shoot down
-// all missiles but its own mech's.
-bool is_shot_of_another(const Mech& ams_mech, const zwep::Projectile& shot) {
-  return shot.owner != ams_mech.node;
 }
 
 // The mechs are updated by the game's list 2 and the shots by its list 3. Here a new
@@ -223,6 +218,7 @@ void find_lock(PlaceWeapons* place, const znet::DedicatedControls& wanted) {
   place->steps_out_of_lock_range = is_in_range ? 0 : steps_out_of_range;
   weapons.has_target =
       wanted.has_lock && target && place->steps_out_of_lock_range < kMaxStepsOutOfRange;
+  place->lock_place = weapons.has_target ? wanted.target_place : znet::kNoPlace;
 }
 
 // One press of each key in a step at most, however many have come together.
@@ -248,7 +244,7 @@ void begin_weapons(const std::array<Mech*, znet::kDedicatedPlaces>& mechs) {
   // The app sets these when a player hosts or joins a game. Damage is lower, and
   // legs are hurt only half as much.
   mech3::hit_globals_init(true);
-  mech3::world().is_enemy_shot = is_shot_of_another;
+  mech3::world().is_enemy_shot = mech3::is_shot_of_another;
 
   g_state.game_net_event = mech3::weapon_calls().net_event;
   mech3::weapon_calls().net_event = count_shot;
@@ -351,7 +347,7 @@ void read_weapons_and_damage(size_t place_index, znet::DedicatedMechState* state
   state->aim = weapons.aim_valid
                    ? std::array<float, 3>{weapons.aim.x, weapons.aim.y, weapons.aim.z}
                    : std::array<float, 3>{};
-  state->has_lock = weapons.has_target;
+  state->lock_place = weapons.has_target ? place.lock_place : znet::kNoPlace;
   state->shots = place.shots;
   *cockpit = mech3::read_dedicated_cockpit(mech);
 }

@@ -51,12 +51,9 @@ void print_usage(std::ostream& out, const char* program_name) {
       << "  --help               Show this help text\n";
 #ifdef MW3_DEDICATED_WORLD_DEV
   out << "Rounds, for development on this computer only:\n"
-      << "  --world-check DIR    Rounds with the game files in DIR; needs --bind 127.0.0.1\n"
-      << "                       and --max-players 2. Commands on stdin: load, unload,\n"
-      << "                       maps (shows the rotation), map ID (the next one)\n"
-      << "  --test-pilots        Allows --max-players up to " << kMaxMaxPlayers
-      << ", for test programs: the\n"
-      << "                       game itself can only play rounds with 2 yet\n"
+      << "  --world-check DIR    Rounds with the game files in DIR; needs --bind 127.0.0.1.\n"
+      << "                       Commands on stdin: load, unload, maps (shows the rotation),\n"
+      << "                       map ID (the next one)\n"
       << "  --kill-limit KILLS   1, 5, 10, 20, 40 or unlimited (default: 5)\n"
       << "  --time-limit MINUTES 5, 10, 20, 30 or unlimited (default: 10)\n"
       << "  --no-respawn         A destroyed mech stays a wreck\n"
@@ -109,18 +106,15 @@ bool parse_stock_limit(std::string_view text, const std::array<int32_t, kCount>&
 #endif
 
 // What cannot be said of the file or the command line alone.
-bool check_final_settings(const ServerSettings& settings, bool has_test_pilots,
-                          std::string* error) {
+bool check_final_settings(const ServerSettings& settings, std::string* error) {
   if (settings.has_round_settings) {
 #ifdef MW3_DEDICATED_WORLD_DEV
-    const bool has_too_many_players = settings.max_players != 2 && !has_test_pilots;
-    if (settings.address != "127.0.0.1" || has_too_many_players) {
+    if (settings.address != "127.0.0.1") {
       *error = "Rounds, and so [start], [rules], [mechs] and [maps], only work with address "
-               "127.0.0.1 and max_players 2 yet";
+               "127.0.0.1 yet";
       return false;
     }
 #else
-    static_cast<void>(has_test_pilots);
     *error = "This server cannot run rounds, so [start], [rules], [mechs] and [maps] have no "
              "effect";
     return false;
@@ -172,7 +166,7 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
     }
     if (!mw3server::read_settings_file(argv[2], &config->settings, error)) return false;
     config->check_config = only_checks_config;
-    if (only_checks_config) return check_final_settings(config->settings, false, error);
+    if (only_checks_config) return check_final_settings(config->settings, error);
     first_other_option = 3;
   }
 
@@ -186,7 +180,6 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
   bool no_respawn_set = false;
   bool manual_start_set = false;
 #endif
-  bool test_pilots_set = false;
 
   for (int i = first_other_option; i < argc; i += 2) {
     const std::string_view option(argv[i]);
@@ -194,7 +187,6 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
     bool* valueless_option = nullptr;
     if (option == "--no-respawn") valueless_option = &no_respawn_set;
     if (option == "--manual-start") valueless_option = &manual_start_set;
-    if (option == "--test-pilots") valueless_option = &test_pilots_set;
     if (valueless_option != nullptr) {
       if (*valueless_option) {
         *error = "Duplicate option: " + std::string(option);
@@ -314,10 +306,9 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
   if (no_respawn_set) config->settings.rules.has_respawn = false;
   if (manual_start_set) config->settings.starts_automatically = false;
   const bool has_round_options =
-      kill_limit_set || time_limit_set || no_respawn_set || manual_start_set || test_pilots_set;
+      kill_limit_set || time_limit_set || no_respawn_set || manual_start_set;
   if (has_round_options && !config->world_check) {
-    *error = "--kill-limit, --time-limit, --no-respawn, --manual-start and --test-pilots require "
-             "--world-check";
+    *error = "--kill-limit, --time-limit, --no-respawn and --manual-start require --world-check";
     return false;
   }
   if (settings.has_round_settings && !config->world_check) {
@@ -330,14 +321,9 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
       *error = "--world-check requires explicit --bind 127.0.0.1";
       return false;
     }
-    const bool names_max_players = max_players_set || settings.has_max_players;
-    if (!names_max_players || (settings.max_players != 2 && !test_pilots_set)) {
-      *error = "--world-check requires explicit --max-players 2";
-      return false;
-    }
   }
 #endif
-  return check_final_settings(settings, test_pilots_set, error);
+  return check_final_settings(settings, error);
 }
 
 }  // namespace

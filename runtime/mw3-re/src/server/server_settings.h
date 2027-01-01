@@ -23,7 +23,7 @@ struct ServerSettings {
   std::string address = "127.0.0.1";
   uint16_t port = sdlfe::kDefaultPort;
   std::string name = "MW3 Server";
-  uint32_t max_players = 2;
+  uint32_t max_players = 8;
 
   // Off: only the operator's "load" starts a round.
   bool starts_automatically = true;
@@ -39,7 +39,6 @@ struct ServerSettings {
 
   // What was named and not left at its default.
   bool has_address = false;
-  bool has_max_players = false;
   bool has_round_settings = false;  // anything in [start], [rules], [mechs] or [maps]
 };
 

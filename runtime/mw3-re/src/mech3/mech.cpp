@@ -168,7 +168,7 @@ bool update_ams(Mech& m) {
   // (World::arena_side_a_team). Projectiles carry one bit, hostile to side A
   // or not, which with two sides tells each AMS which shots are its enemy's.
   const bool arena_viewpoint = !p && g_world.arena_side_a_team != 0;
-  const bool asks_shooters = !p && g_world.is_enemy_shot != nullptr;
+  const bool asks_shooters = g_world.is_enemy_shot != nullptr;
   if (!p && !arena_viewpoint && !asks_shooters) return false;
   if (!(m.equipment[0] > 0) || !m.ams || !m.ams->on) return false;
   const uint32_t viewpoint_enemies = p ? p->enemies : g_world.arena_side_a_enemies;

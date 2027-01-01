@@ -188,7 +188,8 @@ struct DedicatedMechState {
 
   bool has_aim = false;
   std::array<float, 3> aim = {};
-  bool has_lock = false;  // onto its target
+  // The place whose mech this one's missiles are locked onto, or kNoPlace.
+  uint8_t lock_place = kNoPlace;
   // Of each weapon, in the order of the mech's own list: whether it is lost, how
   // many shots it has fired in this round, modulo 256 (a missile salvo counts each
   // missile, a beam counts once), and whether its beam is on.
@@ -196,7 +197,7 @@ struct DedicatedMechState {
   uint16_t firing_beams = 0;
   std::array<uint8_t, kDedicatedMaxWeapons> shots = {};
 };
-constexpr size_t kDedicatedMechStateBytes = 2 * 4 + 16 * 4 + 3 + 19 + 3 + 3 * 4 + 2 * 2 +
+constexpr size_t kDedicatedMechStateBytes = 2 * 4 + 16 * 4 + 3 + 19 + 4 + 3 * 4 + 2 * 2 +
                                             kDedicatedMaxWeapons;
 
 // What only the mech's own pilot may know.
@@ -321,13 +322,13 @@ inline void write_mech_state(WireWriter* out, const DedicatedMechState& mech) {
   out->u8(mech.action);
   out->u8(static_cast<uint8_t>(
       (mech.is_crouched ? 1 : 0) | (mech.is_powered_down ? 2 : 0) | (mech.has_masc_on ? 4 : 0) |
-      (mech.has_ams_on ? 8 : 0) | (mech.has_narc ? 16 : 0) | (mech.has_aim ? 32 : 0) |
-      (mech.has_lock ? 64 : 0)));
+      (mech.has_ams_on ? 8 : 0) | (mech.has_narc ? 16 : 0) | (mech.has_aim ? 32 : 0)));
   for (uint8_t value : mech.damage.armour) out->u8(value);
   for (uint8_t value : mech.damage.structure) out->u8(value);
   out->u8(static_cast<uint8_t>(mech.limping_leg));
   out->u8(mech.destroyed_by);
   out->u8(mech.respawns);
+  out->u8(mech.lock_place);
   for (float value : mech.aim) out->f32(value);
   out->u16(mech.lost_weapons);
   out->u16(mech.firing_beams);
@@ -359,12 +360,12 @@ inline bool read_mech_state(WireReader* in, DedicatedMechState* out) {
   out->has_ams_on = (flags & 8) != 0;
   out->has_narc = (flags & 16) != 0;
   out->has_aim = (flags & 32) != 0;
-  out->has_lock = (flags & 64) != 0;
   for (uint8_t& value : out->damage.armour) value = in->u8();
   for (uint8_t& value : out->damage.structure) value = in->u8();
   out->limping_leg = static_cast<int8_t>(in->u8());
   out->destroyed_by = in->u8();
   out->respawns = in->u8();
+  out->lock_place = in->u8();
   for (float& value : out->aim) read_number(&value);
   out->lost_weapons = in->u16();
   out->firing_beams = in->u16();
@@ -372,9 +373,11 @@ inline bool read_mech_state(WireReader* in, DedicatedMechState* out) {
   const bool is_known_leg = out->limping_leg >= -1 && out->limping_leg <= 1;
   const bool is_known_place = out->destroyed_by < kDedicatedPlaces ||
                               out->destroyed_by == kNoPlace || out->destroyed_by == kByServer;
+  const bool is_known_lock = out->lock_place < kDedicatedPlaces || out->lock_place == kNoPlace;
   return is_valid && !in->bad && out->pilot_id != 0 && out->top_speed >= 0 &&
          out->stride >= 0 && out->stride <= 1 &&
-         out->action <= kMechActions && flags < 128 && is_known_leg && is_known_place;
+         out->action <= kMechActions && flags < 64 && is_known_leg && is_known_place &&
+         is_known_lock;
 }
 
 inline void write_cockpit_state(WireWriter* out, const DedicatedCockpitState& cockpit) {

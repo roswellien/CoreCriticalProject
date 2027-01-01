@@ -11,7 +11,7 @@
 address = "127.0.0.1"       # an IPv4 address of this computer; rounds only on this one yet
 port = 27930                # UDP
 name = "MW3 Server"
-max_players = 2             # 2 to 8; the game itself can only play rounds with 2 yet
+max_players = 8             # 2 to 8
 
 [start]
 automatic = true            # false: only the operator's command "load" starts a round

@@ -1879,7 +1879,10 @@ TEST(net_enet_dedicated_rounds_carry_choices_rules_and_mechs) {
   EXPECT(pump({&server, &a}, [&] { return server.t->mech_choice(id_a) == a_loadout(17); }));
 
   // The round's mechs come once to each pilot, and only for the place's present pilot.
-  EXPECT(server.t->send_round_load({7, kRoundMapKey, {id_a, id_raw}}));
+  constexpr uint8_t kLastPlace = znet::kDedicatedPlaces - 1;
+  znet::DedicatedPilotIds pilots = {id_a};
+  pilots[kLastPlace] = id_raw;
+  EXPECT(server.t->send_round_load({7, kRoundMapKey, pilots}));
   EXPECT(!a.t->place_mech(0));
   raw.received.clear();
   const auto mechs_heard_by_raw = [&] {
@@ -1888,18 +1891,18 @@ TEST(net_enet_dedicated_rounds_carry_choices_rules_and_mechs) {
   };
   for (int i = 0; i < 3; ++i) {
     server.t->send_place_mech(7, 0, {id_a, true, a_loadout(17)});
-    server.t->send_place_mech(7, 1, {id_raw + 5, true, a_loadout(4)});
+    server.t->send_place_mech(7, kLastPlace, {id_raw + 5, true, a_loadout(4)});
     server.t->send_place_mech(7, 2, {id_raw, true, a_loadout(4)});
-    server.t->send_place_mech(8, 1, {id_raw, true, a_loadout(4)});
+    server.t->send_place_mech(8, kLastPlace, {id_raw, true, a_loadout(4)});
   }
   EXPECT(pump({&server, &a}, [&] { return a.t->place_mech(0).has_value(); }));
   pump_raw(&server, &raw, [&] { return false; });
-  EXPECT(mechs_heard_by_raw() == 1 && !a.t->place_mech(1) && !a.t->place_mech(2));
+  EXPECT(mechs_heard_by_raw() == 1 && !a.t->place_mech(kLastPlace) && !a.t->place_mech(2));
   EXPECT(a.t->place_mech(0)->pilot_id == id_a && a.t->place_mech(0)->is_own_choice);
   EXPECT(a.t->place_mech(0)->loadout == a_loadout(17));
-  server.t->send_place_mech(7, 1, {id_raw, false, a_loadout(4)});
-  EXPECT(pump({&server, &a}, [&] { return a.t->place_mech(1).has_value(); }));
-  EXPECT(!a.t->place_mech(1)->is_own_choice);
+  server.t->send_place_mech(7, kLastPlace, {id_raw, false, a_loadout(4)});
+  EXPECT(pump({&server, &a}, [&] { return a.t->place_mech(kLastPlace).has_value(); }));
+  EXPECT(!a.t->place_mech(kLastPlace)->is_own_choice);
 
   // The next round has its own.
   EXPECT(a.t->send_load_result(7, LoadOutcome::kLoaded));
@@ -1909,7 +1912,7 @@ TEST(net_enet_dedicated_rounds_carry_choices_rules_and_mechs) {
   EXPECT(pump({&server, &a}, [&] { return !server.t->load_result_owed(); }));
   EXPECT(server.t->send_round_load({8, kRoundMapKey, {id_a, id_raw}}));
   EXPECT(pump({&server, &a}, [&] { return a.t->round_status().load.generation == 8; }));
-  EXPECT(!a.t->place_mech(0) && !a.t->place_mech(1));
+  EXPECT(!a.t->place_mech(0) && !a.t->place_mech(kLastPlace));
   EXPECT(server.t->mech_choice(id_a) == a_loadout(17));  // it holds for every round
 }
 

@@ -273,7 +273,8 @@ struct EnetTransport::Impl {
     znet::DedicatedLobbyState lobby;
     uint32_t lobby_heard_at_ms = 0;
     std::optional<znet::DedicatedMechRules> mech_rules;
-    std::array<std::optional<znet::DedicatedPlaceMech>, 2> place_mechs;  // since this load
+    std::array<std::optional<znet::DedicatedPlaceMech>, znet::kDedicatedPlaces>
+        place_mechs;  // since this load
   };
   // A client's way back into its round, one attempt after the other.
   struct WayBack {

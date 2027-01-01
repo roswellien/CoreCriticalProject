@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Real dedicated rounds: one mw3server and two mw3 clients on this computer.
+"""Real dedicated rounds: one mw3server and two or more mw3 clients on this computer.
 
 Run by hand, not by CTest: it needs the player's own game files, a GPU and a
 build with MW3_DEDICATED_WORLD_DEV=ON. The clients are hidden and are driven
 through their real menus by mw3's scripting options.
 
-    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJKLMNOP]
+    python tests/run_dedicated_clients.py BUILD_DIR GAME_DIR WORK_DIR [--runs ABCDEGHIJKLMNOPQR]
         [--default-client MW3_EXE]   (run F: a build without the option)
 
 A two rounds              B a client dies while loading   C a client dies while active
@@ -17,11 +17,14 @@ L two matches to a kill limit, against a scripted pilot  M a match of five minut
 N three rounds that the start timer begins, without an operator
 O a round that both pilots start early with READY
 P both choose a mech in the MechLab; the timer then takes one of them out of it
+Q four players; one of them leaves the running round, and another one joins it
+R eight players, as many as a server takes
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import math
 import os
 import re
@@ -218,6 +221,37 @@ def places_in(log: str) -> list[Place]:
     ]
 
 
+def pilots_in(line: str) -> dict[int, tuple[float, float]]:
+    """Where the client shows each pilot's mech, its own one among them."""
+    number = r"(-?[\d.]+)"
+    mechs = re.findall(rf"(?:me|; sees) (\d+) {number} {number} {number} ", line)
+    return {int(pilot): (float(x), float(z)) for pilot, x, _, z in mechs}
+
+
+def last_pilots(client: Client) -> dict[int, tuple[float, float]]:
+    lines = re.findall(r"soak menus clock .*", client.whole_log())
+    assert lines, f"{client.name} is not in the arena"
+    return pilots_in(lines[-1])
+
+
+def expect_same_mechs(clients: list[Client], timeout_s: float = 10.0) -> None:
+    """Every client shows the mechs of exactly these clients, at the same places."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        shown = [last_pilots(client) for client in clients]
+        have_all = all(len(mechs) == len(clients) for mechs in shown)
+        if have_all or time.monotonic() > deadline:
+            break
+        time.sleep(0.2)
+    for client, mechs in zip(clients, shown):
+        assert mechs.keys() == shown[0].keys(), f"{client.name} shows the mechs of {list(mechs)}"
+        assert len(mechs) == len(clients), f"{client.name} shows {len(mechs)} mechs"
+        for pilot, place in mechs.items():
+            off = math.dist(place, shown[0][pilot])
+            # The lines are up to half a second apart, and a mech walks 23 m a second.
+            assert off < 20.0, f"{client.name} shows the mech of {pilot} {off:.0f} m off"
+
+
 def last_place(client: Client) -> Place:
     places = places_in(client.whole_log())
     assert places, f"{client.name} is not in the arena"
@@ -260,9 +294,11 @@ class Setup:
         self.client_binary = client or build / f"mw3{EXE}"
         work.mkdir(parents=True, exist_ok=True)
 
-    def server(self, *rules: str) -> Program:
+    def server(self, *rules: str, players: int = 2) -> Program:
         binary = self.build / f"mw3server{EXE}"
-        return Program("server", binary, [*world_args(self.port, self.game), *rules], self.work)
+        args = world_args(self.port, self.game)
+        args[args.index("--max-players") + 1] = str(players)
+        return Program("server", binary, [*args, *rules], self.work)
 
     def server_with_timer(self, timer_s: int = 8) -> Program:
         settings = self.work / "server.toml"
@@ -424,11 +460,12 @@ def turn_and_fire(turn: str, last_frame: int = 1400) -> list[str]:
     return keys
 
 
-def damage_shown(client: Client) -> tuple[int, int]:
-    """What the client showed of its own mech and of the other one as the round ended."""
-    line = re.findall(r"left of this mech (\d+), of the other one (\d+)", client.whole_log())
-    assert line, f"{client.name} said nothing of the damage"
-    return int(line[-1][0]), int(line[-1][1])
+def damage_shown(client: Client) -> list[tuple[str, int]]:
+    """What the client showed of each pilot's mech as the round ended, by their places."""
+    lines = re.findall(r"left of the mechs((?: \d+:\d+)+)", client.whole_log())
+    assert lines, f"{client.name} said nothing of the damage"
+    pairs = [mech.split(":") for mech in lines[-1].split()]
+    return [(pilot, int(left)) for pilot, left in pairs]
 
 
 def run_fight(setup: Setup) -> str:
@@ -441,12 +478,12 @@ def run_fight(setup: Setup) -> str:
             finish_load(server, [one, two], generation)
             time.sleep(1400 / 30 + 5)  # until the last shot has landed
             unload(server, [one, two], generation)
-            ones, twos_in_one = damage_shown(one)
-            twos, ones_in_two = damage_shown(two)
-    assert ones == ones_in_two, f"the first mech has {ones} left, or {ones_in_two}"
-    assert twos == twos_in_one, f"the second mech has {twos} left, or {twos_in_one}"
-    assert min(ones, twos) < WHOLE_MECH, "nobody was hit"
-    return f"left of the mechs {ones} and {twos}, of {WHOLE_MECH}"
+            in_one, in_two = damage_shown(one), damage_shown(two)
+    assert in_one == in_two, f"the first client shows {in_one} left, the second {in_two}"
+    left = [mech[1] for mech in in_one]
+    assert len(left) == 2, f"{len(left)} mechs at the end"
+    assert min(left) < WHOLE_MECH, "nobody was hit"
+    return f"left of the mechs {left[0]} and {left[1]}, of {WHOLE_MECH}"
 
 
 def expect_result(server: Program, clients: list[Client], generation: int, reason: str,
@@ -508,11 +545,10 @@ def run_match_on_time(setup: Setup) -> str:
             generation = begin_load(server)
             finish_load(server, [one, two], generation)
             result = expect_result(server, [one, two], generation, "time_limit", 5 * 60 + 30)
-            ones, twos_in_one = damage_shown(one)
-            twos, ones_in_two = damage_shown(two)
+            in_one, in_two = damage_shown(one), damage_shown(two)
     lives = lives_shown(one)
     assert lives > 0, "no mech has come back"
-    assert (ones, twos) == (ones_in_two, twos_in_one), "the clients show different damage"
+    assert in_one == in_two, "the clients show different damage"
     return f"{result}; the first mech came back {lives} times"
 
 
@@ -709,6 +745,52 @@ def run_server_crashes(setup: Setup) -> str:
     return f"both went to the new server's lobby by themselves; then {again}"
 
 
+def run_pilots_come_and_go(setup: Setup) -> str:
+    # The game leaves the server properly when it has drawn its last frame.
+    leaves = ["--frames", "2400"]
+    with (setup.server(players=4) as server, setup.joining_client("test") as one,
+          setup.joining_client("best") as two, setup.joining_client("set") as three):  # fmt: skip
+        staying = [one, two, three]
+        with setup.joining_client("bet", *leaves) as leaving:
+            server.expect(r"^Players 4/4$", JOIN_S)
+            generation = begin_load(server)
+            finish_load(server, [*staying, leaving], generation)
+            for client in (*staying, leaving):
+                wait_for_arena(client)
+            expect_same_mechs([*staying, leaving])
+            leaving.wait_exit(120)
+        server.expect(r"^Players 3/4$", 10)
+        expect_same_mechs(staying, timeout_s=30.0)
+        with setup.joining_client("tee") as newcomer:
+            newcomer.expect(rf"round {generation}: answered loaded$", JOIN_S + ROUND_S)
+            wait_for_arena(newcomer)
+            everybody = [*staying, newcomer]
+            expect_same_mechs(everybody)
+            expect_walking([newcomer])
+            unload(server, everybody, generation)
+            shown = [damage_shown(client) for client in everybody]
+            assert all(mechs == shown[0] for mechs in shown), f"different damage: {shown}"
+    return "one left and one came, and everybody showed the same mechs"
+
+
+def run_full_server(setup: Setup) -> str:
+    names = ("test", "best", "set", "bet", "tee", "bee", "see", "beset")
+    with setup.server(players=len(names)) as server, contextlib.ExitStack() as stack:
+        clients = [stack.enter_context(setup.joining_client(name)) for name in names]
+        server.expect(r"^Players 8/8$", JOIN_S)
+        generation = begin_load(server)
+        finish_load(server, clients, generation)
+        for client in clients:
+            wait_for_arena(client)
+        expect_same_mechs(clients)
+        expect_walking(clients)
+        expect_same_mechs(clients)
+        unload(server, clients, generation)
+        shown = [damage_shown(client) for client in clients]
+        assert all(mechs == shown[0] for mechs in shown), f"different damage: {shown}"
+    return f"all {len(names)} showed the same mechs"
+
+
 def run_player_hosted(setup: Setup) -> str:
     search_port = free_port()
     host_clicks = ["--click-at", "421,406@180"]
@@ -748,7 +830,7 @@ def main() -> int:
     parser.add_argument("build", type=Path)
     parser.add_argument("game", type=Path)
     parser.add_argument("work", type=Path)
-    parser.add_argument("--runs", default="ABCDEGHIJKLMNOP")
+    parser.add_argument("--runs", default="ABCDEGHIJKLMNOPQR")
     parser.add_argument("--default-client", type=Path)
     options = parser.parse_args()
     if "F" in options.runs and not options.default_client:
@@ -771,6 +853,8 @@ def main() -> int:
         "N": run_rounds_by_timer,
         "O": run_round_by_ready,
         "P": run_mechs_from_the_lab,
+        "Q": run_pilots_come_and_go,
+        "R": run_full_server,
     }
     failed = False
     # Three at a time: each run has its own port and folders, and the load
