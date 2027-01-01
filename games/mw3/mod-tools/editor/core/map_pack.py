@@ -21,6 +21,7 @@ from typing import Dict, Any, List, Optional, Tuple
 from .formats import pack_gamez_zbd, pack_reader_zbd
 from .exporter import compute_sha256, build_bank_file
 from .environment import EnvironmentConfig, encode_mw34env1, get_environment_preset
+from .map_scenery import SceneryError, apply_terrain_edits
 from ..config import cache_directory, game_directory
 
 ROOT = Path(__file__).resolve().parents[5]
@@ -104,25 +105,7 @@ class MapPackProject:
         "briefing_text": "Satellite recon has confirmed hostile Clan Smoke Jaguar activity in this sector. Neutralize all perimeter defenses and eliminate the patrol lance before proceeding to extraction.",
         "audio_track": "action_theme_1",
     })
-    drop_config: Dict[str, Any] = field(default_factory=lambda: {
-        "player_mech": "mech_madcat",
-        "drop_type": "orbital_drop_pod",
-        "tonnage": 75.0,
-        "armor_tons": 14.0,
-        "heatsinks": 16,
-        "jump_jets": 0,
-        "weapons": {
-            "left_arm": "ER PPC",
-            "right_arm": "ER PPC",
-            "left_torso": "Clan LRM-20",
-            "right_torso": "Clan LRM-20",
-            "center_torso": "Medium Pulse Laser"
-        },
-        "lancemates": [
-            {"name": "Lt. Alan Mattila", "mech": "mech_bushwacker", "orders": "escort"},
-            {"name": "Sgt. Epona Rhi", "mech": "mech_shadowcat", "orders": "free_fire"}
-        ]
-    })
+    drop_config: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -203,6 +186,8 @@ class MapPackProject:
             )
             for a in data.get("assets", [])
         ]
+        raw_drop_config = data.get("drop_config")
+        drop_config = {} if raw_drop_config is None else raw_drop_config
         return cls(
             pack_id=data.get("pack_id", "custom_pack"),
             pack_title=data.get("pack_title", "Custom Map"),
@@ -231,25 +216,7 @@ class MapPackProject:
                 "briefing_text": "Satellite recon has confirmed hostile Clan Smoke Jaguar activity in this sector. Neutralize all perimeter defenses and eliminate the patrol lance before proceeding to extraction.",
                 "audio_track": "action_theme_1",
             }),
-            drop_config=data.get("drop_config", {
-                "player_mech": "mech_madcat",
-                "drop_type": "orbital_drop_pod",
-                "tonnage": 75.0,
-                "armor_tons": 14.0,
-                "heatsinks": 16,
-                "jump_jets": 0,
-                "weapons": {
-                    "left_arm": "ER PPC",
-                    "right_arm": "ER PPC",
-                    "left_torso": "Clan LRM-20",
-                    "right_torso": "Clan LRM-20",
-                    "center_torso": "Medium Pulse Laser"
-                },
-                "lancemates": [
-                    {"name": "Lt. Alan Mattila", "mech": "mech_bushwacker", "orders": "escort"},
-                    {"name": "Sgt. Epona Rhi", "mech": "mech_shadowcat", "orders": "free_fire"}
-                ]
-            }),
+            drop_config=drop_config,
             assets=assets,
         )
 
@@ -270,86 +237,19 @@ def bake_terrain_heights(temp_gamez: Path, height_modifications: Dict[str, float
     models = json.loads(models_path.read_text(encoding="utf-8"))
     nodes = json.loads(nodes_path.read_text(encoding="utf-8"))
 
-    mod_lookup: Dict[Tuple[float, float], float] = {}
-    for k, v in height_modifications.items():
-        try:
-            parts = k.split(",")
-            kx = round(float(parts[0]), 1)
-            kz = round(float(parts[1]), 1)
-            mod_lookup[(kx, kz)] = float(v)
-        except Exception:
-            continue
-
-    if not mod_lookup:
-        return 0
-
-    modified_count = 0
-    models_modified = set()
-
-    for node in nodes:
-        flags = node.get("flags", {})
-        if not flags.get("terrain"):
-            continue
-        mi = node.get("model_index")
-        if mi is None or mi < 0 or mi >= len(models):
-            continue
-
-        m = models[mi]
-        verts = m.get("vertices", [])
-        if not verts:
-            continue
-
-        tr = node.get("data", {}).get("Object3d", {}).get("transform")
-        tx, ty, tz = 0.0, 0.0, 0.0
-        if isinstance(tr, dict) and "RotateTranslateScale" in tr:
-            trans = tr["RotateTranslateScale"].get("translate", {})
-            tx = float(trans.get("x", 0.0))
-            ty = float(trans.get("y", 0.0))
-            tz = float(trans.get("z", 0.0))
-
-        node_modified = False
-        min_y = float("inf")
-        max_y = float("-inf")
-
-        for v in verts:
-            gx = round(v["x"] + tx, 1)
-            gz = round(v["z"] + tz, 1)
-
-            new_gy = mod_lookup.get((gx, gz))
-            if new_gy is None:
-                # Tolerance check for small precision differences
-                for dx in (-0.1, 0.1):
-                    for dz in (-0.1, 0.1):
-                        alt_k = (round(gx + dx, 1), round(gz + dz, 1))
-                        if alt_k in mod_lookup:
-                            new_gy = mod_lookup[alt_k]
-                            break
-                    if new_gy is not None:
-                        break
-
-            if new_gy is not None:
-                new_vy = new_gy - ty
-                if abs(v["y"] - new_vy) > 1e-4:
-                    v["y"] = new_vy
-                    modified_count += 1
-                    node_modified = True
-                    models_modified.add(mi)
-
-            if v["y"] < min_y:
-                min_y = v["y"]
-            if v["y"] > max_y:
-                max_y = v["y"]
-
-        if node_modified:
-            for bbox_key in ("node_bbox", "model_bbox", "active_bbox"):
-                bbox = node.get(bbox_key)
-                if isinstance(bbox, dict):
-                    if "min" in bbox and isinstance(bbox["min"], dict):
-                        if min_y + ty < bbox["min"].get("y", 0.0):
-                            bbox["min"]["y"] = min_y + ty
-                    if "max" in bbox and isinstance(bbox["max"], dict):
-                        if max_y + ty > bbox["max"].get("y", 0.0):
-                            bbox["max"]["y"] = max_y + ty
+    try:
+        result = apply_terrain_edits(nodes, models, height_modifications)
+        modified_count = result.changed_vertices
+    except SceneryError:
+        # Keep the web editor working if one request hits a rotated/scaled node
+        # or a shared model: skip refusing requests and apply the rest in order.
+        modified_count = 0
+        for key, value in height_modifications.items():
+            try:
+                single = apply_terrain_edits(nodes, models, {key: value})
+                modified_count += single.changed_vertices
+            except SceneryError:
+                continue
 
     if modified_count > 0:
         models_path.write_text(json.dumps(models), encoding="utf-8")
@@ -757,8 +657,7 @@ class MapPackBuilder:
                         a
                         for a in project.assets
                         if a.asset_type == "nav"
-                        and "able" in a.name.lower()
-                        or "alpha" in a.name.lower()
+                        and ("able" in a.name.lower() or "alpha" in a.name.lower())
                     ),
                     None,
                 )
@@ -767,8 +666,7 @@ class MapPackBuilder:
                         a
                         for a in project.assets
                         if a.asset_type == "nav"
-                        and "baker" in a.name.lower()
-                        or "beta" in a.name.lower()
+                        and ("baker" in a.name.lower() or "beta" in a.name.lower())
                     ),
                     None,
                 )
