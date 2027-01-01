@@ -39,6 +39,16 @@ TERRAIN_TOO_NARROW = (
     "Undo one of them, or move the points beside it by the same amount."
 )
 
+# The zones whose objects can be copied to the surface: 1 is the open ground, and -1 is drawn
+# and hit in every zone, as c1's repair stations are. Any other zone is a room or a tunnel, and
+# its objects are left out while the camera is on the surface.
+# Evidence: zone_visible in the runtime's gmod_cull.cpp, where -1 is the byte 0xff.
+SURFACE_ZONES = (1, -1)
+
+# The kinds of parts a copy may have. A Lod is the distance its parts are drawn at, as in c1's
+# crates, and holds no node numbers.
+COPIED_PARTS = {"Object3d", "Lod"}
+
 # Ours (#1363): resolve a surface template from each named family in the owner's cache.
 # Whole objects only: comcntr and tripod guns leave their separate bodies behind.
 OBJECT_TEMPLATES: dict[str, dict[str, str]] = {
@@ -440,7 +450,7 @@ def _template_index(nodes: list[dict], family: str, kind: str,
         name = node.get("name", "")
         if not isinstance(name, str) or not pattern.fullmatch(name):
             continue
-        if node.get("parent_indices") != [0] or node.get("zone_id") != 1:
+        if node.get("parent_indices") != [0] or node.get("zone_id") not in SURFACE_ZONES:
             continue
         transform = _extract_node_transform(node)
         data = node.get("data")
@@ -479,7 +489,7 @@ def _subtree_indices(nodes: list[dict], root: int, label: str) -> list[int]:
         data = node.get("data")
         if data == "Empty":
             raise SceneryError(f"object: {label}: template links to a free node.")
-        if not isinstance(data, dict) or "Object3d" not in data:
+        if not isinstance(data, dict) or not COPIED_PARTS.intersection(data):
             # A light, sound or camera holds node numbers of its own, which a copy would share.
             raise SceneryError(f"object: {label}: template has a part that can't be copied.")
         children = node.get("child_indices")
@@ -516,12 +526,34 @@ def animation_key(definition: Mapping[str, Any]) -> str:
     return f"{name}-{animation}" + (f"-{root}" if name != root else "")
 
 
+def _count_model_uses(
+    nodes: list[dict[str, Any]], models: list[dict[str, Any]] | None
+) -> dict[int, int]:
+    """How often the nodes use each model.
+
+    The game frees a model when its `parent_count` reaches 0, so copies that aren't counted
+    would take the model away from the objects that still show it.
+    """
+    uses: dict[int, int] = {}
+    for node in nodes:
+        model_index = node.get("model_index")
+        if not _is_int(model_index) or model_index < 0:
+            continue  # The node has no model.
+        if models is None or model_index >= len(models):
+            raise SceneryError(f"object: {node.get('name')}: its model isn't in GameZ.")
+        if not _is_int(models[model_index].get("parent_count")):
+            raise SceneryError(f"object: {node.get('name')}: its model has no use count.")
+        uses[model_index] = uses.get(model_index, 0) + 1
+    return uses
+
+
 def place_objects(
     nodes: list[dict[str, Any]],
     assets: Iterable[Any],
     base: str,
     *,
     metadata: dict[str, Any] | None = None,
+    models: list[dict[str, Any]] | None = None,
     definitions: Iterable[dict[str, Any]] = (),
     reserved_names: Iterable[str] = (),
 ) -> list[dict[str, Any]]:
@@ -566,7 +598,8 @@ def place_objects(
         root = indices[0]
         if len(additions) + len(indices) > ADDED_NODE_LIMIT:
             raise SceneryError(f"object: {label}: a map has room for {ADDED_NODE_LIMIT} added nodes.")
-        if len(nodes) + len(additions) + len(indices) > metadata["node_array_size"]:
+        # One place must stay free: the chain of free nodes has to end at a real one.
+        if len(nodes) + len(additions) + len(indices) >= metadata["node_array_size"]:
             raise SceneryError(f"object: {label}: added nodes exceed GameZ node capacity.")
         remapped = {index: len(nodes) + len(additions) + offset
                     for offset, index in enumerate(indices)}
@@ -584,12 +617,22 @@ def place_objects(
             copied["name"] = root_name
             if copied.get("anim_root_name") == template_name:
                 copied["anim_root_name"] = root_name  # Else it would start at the base's object.
-            copied["anim_name"] = _new_name(definition["anim_name"], names, 31)
+            animation_name = definition.get("anim_name")
+            if not isinstance(animation_name, str):
+                raise SceneryError(
+                    f"object: {label}: a destruction animation of {template_name} has no name."
+                )
+            copied["anim_name"] = _new_name(animation_name, names, 31)
             copied_definitions.append(copied)
+        # A destruction animation switches the wreck off when the mission starts. The repair
+        # station has none of its own, and its copy would show the wreck inside the station.
+        has_loose_wreck = not copied_definitions and not kind.startswith("turret_")
         for index in indices:
             node = copy.deepcopy(nodes[index])
             if index == root:
                 node["name"] = root_name
+            elif has_loose_wreck and node.get("name") == "destroyed":
+                node.setdefault("flags", {})["active"] = False
             node["child_indices"] = [remapped[child] for child in node["child_indices"]]
             node["parent_indices"] = (
                 [0] if index == root else [remapped[parent] for parent in node["parent_indices"]]
@@ -599,6 +642,8 @@ def place_objects(
         transform = copied_root["data"]["Object3d"]["transform"]["RotateTranslateScale"]
         transform["translate"] = {"x": x, "y": y, "z": z}
         transform["rotate"] = {"x": 0.0, "y": math.radians(yaw), "z": 0.0}
+        # The template's own matrix, where the file has one, would win over the new place.
+        transform["original"] = None
         copied_root.setdefault("flags", {})["active"] = True
         in_cell = any(root in cell["node_indices"] for cells in grid.partitions for cell in cells)
         in_children = root in nodes[0]["child_indices"]
@@ -622,6 +667,7 @@ def place_objects(
         })
     if not additions:
         return []
+    added_model_uses = _count_model_uses(additions, models)
     # The allocator follows Empty.parent_indices, never the live-node links.
     new_length = len(nodes) + len(additions)
     if tail is None:
@@ -629,6 +675,8 @@ def place_objects(
     else:
         nodes[tail]["parent_indices"] = [new_length]
     nodes.extend(additions)
+    for model_index, uses in added_model_uses.items():
+        models[model_index]["parent_count"] += uses
     for record, (row, column, in_cell, in_children, minimum_y, maximum_y) in zip(records, links):
         if in_children:
             nodes[0]["child_indices"].append(record["node_index"])
