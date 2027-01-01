@@ -28,6 +28,12 @@ Handle& campaign_chooser_state();
 using CampaignChooserPlay = std::function<bool(const std::string& entry, std::string* why)>;
 CampaignChooserPlay& campaign_chooser_play();
 
+// PLAY on the original in a run started inside an entry (--entry ia): starts the program again
+// plain, so the original never plays with that entry's mods, pilots and saved games. Returns false
+// when this run is plain already.
+using CampaignChooserPlayOriginal = std::function<bool()>;
+CampaignChooserPlayOriginal& campaign_chooser_play_original();
+
 // True when campaign_cards(write_dir) has at least one row besides the original.
 bool campaign_chooser_has_custom(const std::string& write_dir);
 
@@ -76,7 +82,7 @@ class CampaignChooserScreen : public MenuScreen {
   ztwod::Image lines{0}, lines2{0};
   ztwod::Image card_box{0};
   ztwod::Image card_picture{0};
-  zimg::Texture* own_lines = nullptr;
+  zimg::Texture* own_lines = nullptr;  // a wide menu shows its own widened copy of it in lines2
   zimg::Texture* card_box_tex = nullptr;
   zimg::Texture* picture_tex = nullptr;
   ztwod::Text header_label, title_text, subtitle_text;

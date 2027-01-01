@@ -887,6 +887,15 @@ class CampaignPictureRules(unittest.TestCase):
         }
         self.assertEqual(self.codes_for(payloads, {"mod/art/card.rgba": "MW3H-v1"}), [])
 
+    def test_other_spellings_of_a_campaign_file_do_not_hide_its_picture(self) -> None:
+        for spelling in (b"./camps/camp.txt", b"camps\\camp.txt", b"Camps//CAMP.txt"):
+            payloads = {
+                "mod/mod.txt": b"name=Camp\ncampaign=" + spelling + b"\n",
+                "mod/camps/camp.txt": b"name=Camp\npicture=art/missing.rgba\nmission=c1 1\n",
+            }
+            with self.subTest(spelling=spelling):
+                self.assertEqual(self.codes_for(payloads), ["campaign-picture-invalid"])
+
     def test_campaign_without_picture_is_valid(self) -> None:
         payloads = {
             "mod/mod.txt": b"name=Camp\ncampaign=camp.txt\n",

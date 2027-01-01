@@ -100,12 +100,11 @@ public static partial class PackCheck
         }
 
         var problems = new List<PackProblem>();
+        var checkedCampaigns = new HashSet<string>(StringComparer.Ordinal);
         foreach (var campaignRel in campaigns)
         {
-            if (!PathIsSafe(campaignRel))
-                continue;
-            var campaignKey = $"{gpRoot}/{campaignRel}";
-            if (!PathIsSafe(campaignKey) || !fileTable.ContainsKey(campaignKey))
+            var campaignKey = CampaignManifestKey(gpRoot, campaignRel, fileTable.Keys);
+            if (campaignKey == null || !checkedCampaigns.Add(campaignKey))
                 continue;
 
             string? campaignText;
@@ -190,5 +189,17 @@ public static partial class PackCheck
             }
         }
         return problems;
+    }
+
+    // The manifest's name for a campaign= file, or null when the manifest doesn't list it. The game
+    // also opens "./camp.txt", "sub\camp.txt" and, on Windows, "CAMP.TXT", so those spellings must
+    // not hide a campaign from the picture check.
+    private static string? CampaignManifestKey(
+        string gameplayRoot, string campaignPath, IEnumerable<string> manifestKeys)
+    {
+        var parts = campaignPath.Replace('\\', '/').Split('/').Where(part => part is not ("" or "."));
+        var wanted = gameplayRoot + "/" + string.Join('/', parts);
+        return manifestKeys.FirstOrDefault(key =>
+            key.Equals(wanted, StringComparison.OrdinalIgnoreCase) && PathIsSafe(key));
     }
 }

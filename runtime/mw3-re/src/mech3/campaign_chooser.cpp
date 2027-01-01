@@ -27,6 +27,11 @@ CampaignChooserPlay& campaign_chooser_play() {
   return play;
 }
 
+CampaignChooserPlayOriginal& campaign_chooser_play_original() {
+  static CampaignChooserPlayOriginal play;
+  return play;
+}
+
 bool campaign_chooser_has_custom(const std::string& write_dir) {
   for (const CampaignCard& card : campaign_cards(write_dir))
     if (!card.original) return true;
@@ -459,6 +464,10 @@ CampaignChooserScreen::~CampaignChooserScreen() {
     card_box_tex = nullptr;
   }
   if (own_lines) {
+    // A wide menu stretched it into a new texture (stretch_image, app_menus.cpp) that nothing else owns.
+    zimg::Texture* const shown_lines = lines2.image;
+    const bool was_widened = shown_lines && shown_lines != own_lines;
+    if (was_widened) ztwod::host().image_release(shown_lines);
     lines2.set_image(static_cast<zimg::Texture*>(nullptr));
     ztwod::host().image_release(own_lines);
     own_lines = nullptr;
@@ -589,6 +598,7 @@ void CampaignChooserScreen::play_selected() {
         run.enabled && run.select && run.select(LauncherRun::kCampaign, true)) {
       return;
     }
+    if (campaign_chooser_play_original() && campaign_chooser_play_original()()) return;
     // Exact order without a main-menu update between: keep session, pop
     // chooser, push Campaign state.
     ChooserRun& cr = chooser_run();

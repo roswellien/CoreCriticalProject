@@ -551,6 +551,17 @@ namespace MW3RemasterLauncherTests
                 "Declared missing campaign picture did not stay file-missing only.");
             Assert(CheckPackWith(missingPayloads).SequenceEqual(new[] { "campaign-picture-invalid" }),
                 "Undeclared campaign picture was not rejected.");
+            foreach (var spelling in new[] { "./camps/camp.txt", "camps\\camp.txt", "Camps//CAMP.txt" })
+            {
+                var otherSpelling = new Dictionary<string, byte[]>
+                {
+                    ["mod/mod.txt"] = System.Text.Encoding.UTF8.GetBytes($"name=Camp\ncampaign={spelling}\n"),
+                    ["mod/camps/camp.txt"] = System.Text.Encoding.UTF8.GetBytes(
+                        "name=Camp\npicture=art/missing.rgba\nmission=c1 1\n")
+                };
+                Assert(CheckPackWith(otherSpelling).SequenceEqual(new[] { "campaign-picture-invalid" }),
+                    $"campaign={spelling} hid a missing picture from the pack check.");
+            }
 
             // Bad MW3H headers and >1024 dimensions.
             foreach (var badImage in new[]

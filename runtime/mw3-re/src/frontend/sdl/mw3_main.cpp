@@ -2109,6 +2109,7 @@ void forget_closed_session() {
   mech3::chooser_run() = {};
   mech3::launcher_run().select = nullptr;
   mech3::campaign_chooser_play() = nullptr;
+  mech3::campaign_chooser_play_original() = nullptr;
   mech3::mods_menu_play() = nullptr;
   mech3::mods_menu_test_restart() = nullptr;
   mech3::ia_mods_restart() = nullptr;
@@ -4176,6 +4177,17 @@ int play_session(const Args& a, sdlfe::SdlWindow& window, platform::VideoForWind
         sdlfe::RestartTo to;
         to.entry = entry;
         to.screen = sdlfe::RestartTo::kPlay;
+        to.from_chooser = true;
+        sdlfe::restart_ask(to);
+        app.replace(app.state(4), 0);
+        return true;
+      };
+      // Its PLAY on the original, in a run started inside an entry: start again plain, then open CAMPAIGN.
+      mech3::campaign_chooser_play_original() = [&app, inside_entry = !a.entry.empty()] {
+        if (!inside_entry) return false;
+        std::printf("mw3: campaign chooser: starting again plain for the original campaign\n");
+        sdlfe::RestartTo to;
+        to.open_campaign = true;
         to.from_chooser = true;
         sdlfe::restart_ask(to);
         app.replace(app.state(4), 0);

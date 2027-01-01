@@ -11,12 +11,14 @@
 // Cards share MODS's campaign row builder from a single catalog read, resolve
 // inherited campaign fields along base= chains, and decode MW3H-v1 card
 // pictures through platform::load_hud_image under a 1024x1024 / 4 MiB limit
-// and a 16 MiB LRU cache.
+// and an 8 MiB LRU cache.
 namespace mech3 {
 
 constexpr uint32_t kCampaignCardPictureMaxSide = 1024;
 constexpr uint64_t kCampaignCardPictureMaxBytes = 4ULL * 1024 * 1024;
-constexpr uint64_t kCampaignCardPictureCacheLimitBytes = 16ULL * 1024 * 1024;
+// The chooser holds at most 16 MiB of decoded pictures. The cache takes half of it: a picture being
+// loaded (4 MiB) and the cropped copies shown before and after it (2 MiB each) are held beside it.
+constexpr uint64_t kCampaignCardPictureCacheLimitBytes = 8ULL * 1024 * 1024;
 
 struct CampaignCard {
     std::string entry;
@@ -41,7 +43,7 @@ struct CampaignCard {
 // chooser launches it plain with no gameplay mods.
 std::vector<CampaignCard> campaign_cards(const std::string& write_dir);
 
-// Loads or fetches from the 16 MiB LRU cache the decoded MW3H-v1 picture for
+// Loads or fetches from the LRU cache the decoded MW3H-v1 picture for
 // `card`. Returns null (drawn panel fallback) when no picture is set or when
 // validation/decoding fails; failures are logged once per path per process.
 std::shared_ptr<const platform::HudImage> campaign_card_picture(const CampaignCard& card);

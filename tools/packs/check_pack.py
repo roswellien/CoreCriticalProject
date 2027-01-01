@@ -784,6 +784,22 @@ def _campaign_picture_path_valid(value: str) -> bool:
     return value[-len(extension) - 1] != "/"
 
 
+def _campaign_manifest_key(
+    root_prefix: str, campaign_rel: str, file_table: dict[str, Any]
+) -> str | None:
+    """The manifest's name for a campaign= file, or None when the manifest doesn't list it.
+
+    The game also opens "./camp.txt", "sub\\camp.txt" and, on Windows, "CAMP.TXT", so those
+    spellings must not hide a campaign from the picture check.
+    """
+    parts = [part for part in campaign_rel.replace("\\", "/").split("/") if part not in ("", ".")]
+    wanted = (root_prefix + "/".join(parts)).lower()
+    for key in file_table:
+        if key.lower() == wanted and path_is_safe(key):
+            return key
+    return None
+
+
 def _campaign_picture_problems(
     pack_folder: Path, manifest: dict[str, Any], file_table: dict[str, Any]
 ) -> list[Problem]:
@@ -818,12 +834,12 @@ def _campaign_picture_problems(
                 campaigns.append(campaign_rel)
 
     problems: list[Problem] = []
+    checked_campaigns: set[str] = set()
     for campaign_rel in campaigns:
-        if not path_is_safe(campaign_rel):
+        campaign_key = _campaign_manifest_key(f"{root}/", campaign_rel, file_table)
+        if campaign_key is None or campaign_key in checked_campaigns:
             continue
-        campaign_key = f"{root}/{campaign_rel}"
-        if not path_is_safe(campaign_key) or campaign_key not in file_table:
-            continue
+        checked_campaigns.add(campaign_key)
         try:
             campaign_text = _read_bounded_utf8_text(
                 pack_folder, campaign_key, MAX_CAMPAIGN_TEXT_BYTES, "campaign file"

@@ -396,7 +396,8 @@ TEST(campaign_card_picture_validation_cache_and_mod_check) {
         EXPECT(mech3::campaign_card_picture(linked_dir_card) == nullptr);
     }
 
-    // 16 MiB LRU cache cap: five 1024x1024 (4 MiB) images evict the oldest to stay <= 16 MiB.
+    // LRU cache cap: of five 1024x1024 (4 MiB) images the oldest are let go to stay within it.
+    EXPECT(mech3::kCampaignCardPictureCacheLimitBytes == 8ULL * 1024 * 1024);
     mech3::campaign_card_picture_cache_clear();
     EXPECT(mech3::campaign_card_picture_cache_bytes() == 0);
     for (int i = 0; i < 5; ++i) {
@@ -933,6 +934,18 @@ TEST(campaign_chooser_screen_play_back_escape_and_picture_identity) {
         screen.on_button(mech3::CampaignChooserScreen::kPlay, 0, 0);
         EXPECT(mech3::chooser_run().session && mech3::chooser_run().entry == "mw3" &&
                engine.ops == std::vector<std::string>({"pop", "push:" + std::to_string(engine.campaign_handle)}));
+
+        // In a run started inside an entry the original starts the program again plain instead.
+        int plain_starts = 0;
+        mech3::campaign_chooser_play_original() = [&] { return ++plain_starts > 0; };
+        engine.ops.clear();
+        screen.on_button(mech3::CampaignChooserScreen::kPlay, 0, 0);
+        EXPECT(plain_starts == 1 && engine.ops.empty());
+        mech3::campaign_chooser_play_original() = nullptr;
+
+        // A wide menu replaces LINES2's texture with a widened one, which the screen must release too.
+        if (!screen.own_lines) screen.own_lines = host.image_new(8, 8);
+        screen.lines2.set_image(host.image_new(16, 8));
 
         // BACK ends the chooser session and invokes state escape.
         engine.ops.clear();
