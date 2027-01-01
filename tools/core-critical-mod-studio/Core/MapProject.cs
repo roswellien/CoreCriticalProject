@@ -956,23 +956,14 @@ public sealed class MapProject : StudioProject
     }
 
     private static bool IsFiniteNumber(JsonNode? node) =>
-        node is JsonValue value
-        && value.GetValueKind() == JsonValueKind.Number
-        && value.TryGetValue<double>(out var number)
-        && double.IsFinite(number);
+        JsonNumber.TryRead(node, out var number) && double.IsFinite(number);
 
     private static bool IsWholeNumber(JsonNode? node) =>
-        IsFiniteNumber(node)
-        && node!.AsValue().TryGetValue<double>(out var number)
+        JsonNumber.TryRead(node, out var number) && double.IsFinite(number)
         && number == Math.Truncate(number);
 
     private static double ReadNumber(JsonObject obj, string key) =>
-        obj.TryGetPropertyValue(key, out var node)
-        && node is JsonValue value
-        && value.GetValueKind() == JsonValueKind.Number
-        && value.TryGetValue<double>(out var number)
-            ? number
-            : 0.0;
+        JsonNumber.TryRead(obj[key], out var number) ? number : 0.0;
 
     internal static string? ReadString(JsonObject obj, string key) =>
         obj.TryGetPropertyValue(key, out var node)
