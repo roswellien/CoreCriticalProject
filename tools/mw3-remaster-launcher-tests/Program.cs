@@ -122,6 +122,7 @@ if (args.Length == 1 && args[0] == "--content-report-only") { await ContentRepor
 if (args.Length == 2 && args[0] == "--check-pack-rows") { ContentReportChecks.RunPackRows(args[1]); return; }
 if (args.Length == 1 && args[0] == "--pack-schema-embedded-only") { PackContractChecks.CheckEmbeddedSchema(); return; }
 if(args.Length==1 && args[0]=="--pack-contracts-only") { PackContractChecks.Run(); return; }
+if (args.Length == 1 && args[0] == "--local-studio-development-only") { LocalStudioDevelopmentChecks.Run(); return; }
 
 if(args.Length==3&&args[0]=="--check-loading-indicator")
 {
@@ -547,6 +548,7 @@ if (!profilesOnly)
 PackStorageChecks.Run();
 PackLibraryChecks.Run();
 PackContractChecks.Run();
+LocalStudioDevelopmentChecks.Run();
 PackEntryTickChecks.Run();
 await ContentReportChecks.Run(openWindow: false);
 UniversalLauncherChecks.Run();

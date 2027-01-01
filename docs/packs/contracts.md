@@ -228,14 +228,31 @@ number is not assigned here. Runtime profile checks are required even with that 
   local Mod Studio development pack: it is a valid numeric triple, but never a real first
   supporting release. The Python pack tools refuse it in ordinary validation everywhere —
   on a pack folder, on an unpacked archive and on a bare manifest alike — with
-  `min-engine-version-reserved`. The launcher's refusal of the reserved value arrives with
-  its own launcher change; the native runtime checks only the number format of
-  `min_engine_version`. Only an explicit out-of-band local context accepts it: the
+  `min-engine-version-reserved`. The launcher's C# check refuses it the same way:
+  `PackCheck` reports `min-engine-version-reserved` on a pack folder, an unpacked
+  archive and a bare manifest (`PackCheck.CheckManifest`), comparing version numbers, not
+  text, so `00.0.0` is reserved too, while a malformed value stays `manifest-invalid`.
+  Ordinary installs — `PackManager.InstallPack`/`InstallPackAsync` and every import,
+  download and update — refuse `0.0.0` with a plain message telling the holder of the
+  local test build to ask for a released pack or build and test it in their own Mod
+  Studio. Only an explicit out-of-band local context accepts it: the
   `local_mod_studio=True` keyword in Python (`--local-mod-studio` on `tools/packs/check_pack.py`,
   `pack_builder.py`, `pack_checker.py`, `complete_mech_builder.py`, and the `build-pack`/`check-pack` bridge
-  commands). No field or file inside a pack, project or archive can grant that context, and
-  it relaxes no other check: file tables, stock-share and cockpit admission and every other
-  rule still apply. Shared, imported, release and published packs always refuse `0.0.0`. The
+  commands) or the `LocalModStudioDevelopment` context in the launcher C#. No field or file
+  inside a pack, project or archive can grant that context, and it relaxes no other check:
+  file tables, stock-share and cockpit admission and every other rule still apply.
+  Shared, imported, release and published packs always refuse `0.0.0`. A local Studio
+  install is bound to its evidence by a launcher-owned receipt at
+  `<pack library>/.studio-development/<pack id>.json`, outside the pack tree (pack
+  discovery skips dot-folders): a closed field set, a size cap, no duplicate keys, and a
+  validated pack id before the id reaches a path. The receipt records the checked archive's
+  digest, the installed manifest and file-inventory digests, the Studio preparation
+  directory and the tested runtime's digest and version. The launcher couples the receipt
+  to the existing pack transaction — install, replace, rollback, uninstall and a release
+  replacing a local build — so a crash between any two steps leaves either bytes and a
+  matching receipt, or a pack the launcher refuses at discovery, re-enable and launch;
+  launch additionally requires the runtime executable that tested the pack, so an older
+  runtime refuses it. Copying or publishing the archive carries no receipt. The
   per-feature first supporting releases for the coming donor export are assigned by the
   release maintainer in
   [tools/release/donor-import-engine-gates.json](../../tools/release/donor-import-engine-gates.json)

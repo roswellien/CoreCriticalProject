@@ -210,7 +210,15 @@ value, accepted only by an explicit local Mod Studio context — `--local-mod-st
 on `complete_mech_builder.py` and on the bridge's `build-pack`/`check-pack`, forwarded
 to `tools/packs/check_pack.py` as `local_mod_studio=True` — and refused by the Python
 pack tools by default for shared, imported and published archives, including a bare
-manifest. No field or file inside the source can grant that context, and the context
+manifest. The launcher's C# side enforces the same policy: `PackCheck`/`PackStorage`/
+`PackManager` refuse `min-engine-version-reserved` on folders, archives and bare
+manifests in ordinary validation (comparing version numbers, so `00.0.0` is reserved
+too), ordinary installs, imports, downloads and updates refuse `0.0.0` with plain
+guidance, and only `PackManager.InstallLocalModStudioDevelopmentAsync` installs a
+reserved pack, bound to a strict launcher-owned receipt under
+`<pack library>/.studio-development/` that the existing pack transaction keeps matching
+the installed bytes (see the contracts.md rule). No field or file inside the source can
+grant that context, and the context
 relaxes no other check: native admission, stock-share resolution and every contract 1
 rule still apply. `complete_mech_builder.py` does not read the engine-gates file:
 release builds assign `min_engine_version` themselves. The per-feature first supporting

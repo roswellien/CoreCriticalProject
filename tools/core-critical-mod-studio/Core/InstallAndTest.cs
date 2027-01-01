@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Security.Cryptography;
 using MW3RemasterLauncher.Core;
 
 namespace CoreCriticalModStudio.Core;
@@ -10,6 +11,18 @@ public interface IStudioPackInstaller
     void Refresh(List<string> activePacks);
     IReadOnlyList<string> ActiveDirectories { get; }
     Task<PackManifest> InstallAsync(string archive, IProgress<PackInstallProgress>? progress);
+
+    /// <summary>
+    /// Installs a checked export. A non-null development request installs a local Mod Studio
+    /// development pack through the launcher's receipt transaction; null installs ordinarily.
+    /// The default keeps simple installers working: they never take the development path.
+    /// </summary>
+    Task<PackManifest> InstallAsync(ExportRun export, LocalStudioDevelopmentRequest? development,
+        IProgress<PackInstallProgress>? progress) =>
+        development is null
+            ? InstallAsync(export.Archive, progress)
+            : throw new InvalidDataException(
+                "This installer cannot install a local Mod Studio development pack.");
 }
 
 public sealed record StudioLaunch(Process Process, Task<int>? SessionCompletion);
@@ -77,11 +90,17 @@ public sealed class InstallAndTest
             throw new InvalidOperationException(NativeGameRunner.ModularExtraArgumentsRefusal);
         RequireGameClosed();
         RequireCheckedBytes(export);
-        await bridge.CheckPackAsync(export.Archive, inputs.RuntimeExecutable, inputs.StockRoot, cancellation);
+        await bridge.CheckPackAsync(export.Archive, inputs.RuntimeExecutable, inputs.StockRoot, cancellation,
+            export.LocalModStudioDevelopment);
         // Keep the bytes stable from the final hash check through the installer read.
         using var archiveGuard = new FileStream(export.Archive, FileMode.Open, FileAccess.Read, FileShare.Read);
         RequireCheckedBytes(export);
         cancellation.ThrowIfCancellationRequested();
+        // A local Mod Studio development export carries its evidence into the launcher's
+        // receipt transaction; the archive digest is re-verified against the checked bytes.
+        var development = export.LocalModStudioDevelopment
+            ? BuildDevelopmentRequest(export, inputs)
+            : null;
 
         // Both construction and Refresh create coordination/storage files. They belong strictly
         // after the read-only guards and final cancellation check.
@@ -91,7 +110,7 @@ public sealed class InstallAndTest
         installer.Refresh(new List<string>(activePacks));
         var activeDirectories = installer.ActiveDirectories.ToArray();
         cancellation.ThrowIfCancellationRequested();
-        var installed = await installer.InstallAsync(export.Archive, progress);
+        var installed = await installer.InstallAsync(export, development, progress);
         foreach (var warning in installed.DefaultTickWarnings)
             Log(log, warning.EntryId + ": " + warning.Reason);
         var installedMessage = "Pack installed at " + installed.DirectoryPath
@@ -142,6 +161,35 @@ public sealed class InstallAndTest
             throw new InvalidDataException("The checked pack changed. Export again before installing.");
     }
 
+    /// <summary>
+    /// The verified evidence for a local Mod Studio development install: the checked archive's
+    /// digest, this export run's preparation directory, and the digest and version of the
+    /// runtime that the export was checked against.
+    /// </summary>
+    private static LocalStudioDevelopmentRequest BuildDevelopmentRequest(ExportRun export, LauncherInputs inputs)
+    {
+        // HashArchive refuses a non-archive or linked path and re-reads the bytes, so the
+        // digest below is of exactly the checked file.
+        var archiveSha256 = PackExports.HashArchive(export.Archive);
+        if (!archiveSha256.Equals(export.Sha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("The checked pack changed. Export again before installing.");
+        var runtime = Path.GetFullPath(inputs.RuntimeExecutable);
+        PackLibrary.RequireOrdinaryPath(runtime);
+        if (!Path.IsPathFullyQualified(runtime))
+            throw new InvalidDataException("The tested runtime must be an absolute local path.");
+        ExportSource.RequireUnlinkedPath(runtime);
+        string runtimeSha256;
+        using (var stream = File.OpenRead(runtime))
+            runtimeSha256 = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+        var versionInfo = FileVersionInfo.GetVersionInfo(runtime);
+        var runtimeVersion = (versionInfo.ProductVersion ?? versionInfo.FileVersion ?? "")
+            .Split('+')[0].Trim();
+        if (runtimeVersion.Length == 0 || runtimeVersion.Length > 80)
+            throw new InvalidDataException("The tested runtime does not report a usable version.");
+        return new LocalStudioDevelopmentRequest(archiveSha256,
+            Path.GetFullPath(export.Directory), runtimeSha256, runtimeVersion);
+    }
+
     private static void RequireWritableRootOutsideStock(string writable, string stock)
     {
         PackLibrary.RequireOrdinaryPath(writable);
@@ -173,11 +221,16 @@ public sealed class InstallAndTest
         catch (Exception error) { Debug.WriteLine("Studio log callback failed: " + error.Message); }
     }
 
-    private sealed class LauncherPackInstaller(PackManager manager) : IStudioPackInstaller
+    public sealed class LauncherPackInstaller(PackManager manager) : IStudioPackInstaller
     {
         public void Refresh(List<string> activePacks) => manager.RefreshPacks(activePacks);
         public IReadOnlyList<string> ActiveDirectories => manager.GetActivePackDirectories();
         public Task<PackManifest> InstallAsync(string archive, IProgress<PackInstallProgress>? progress) =>
             manager.InstallPackAsync(archive, progress);
+        public Task<PackManifest> InstallAsync(ExportRun export, LocalStudioDevelopmentRequest? development,
+            IProgress<PackInstallProgress>? progress) =>
+            development is null
+                ? manager.InstallPackAsync(export.Archive, progress)
+                : manager.InstallLocalModStudioDevelopmentAsync(export.Archive, development, progress);
     }
 }

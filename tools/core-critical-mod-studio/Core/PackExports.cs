@@ -3,7 +3,8 @@ using System.Security.Cryptography;
 
 namespace CoreCriticalModStudio.Core;
 
-public sealed record ExportRun(string Directory, string Archive, string Sha256);
+public sealed record ExportRun(string Directory, string Archive, string Sha256,
+    bool LocalModStudioDevelopment = false);
 
 /// <summary>
 /// Builds and checks a fresh complete source snapshot. Pack runs, including failed or cancelled
@@ -27,10 +28,16 @@ public sealed class PackExports
     }
 
     public async Task<ExportRun> ExportAsync(CancellationToken cancellation = default,
-        Action<string>? status = null)
+        Action<string>? status = null, bool localModStudioDevelopment = false)
     {
         CheckedExport = null;
         cancellation.ThrowIfCancellationRequested();
+        if (localModStudioDevelopment)
+        {
+            // A local development export is a donor-import workflow: it exists only when this
+            // Studio process was started with the donor import feature enabled.
+            DonorImportFeature.RequireEnabled();
+        }
         // Resolve both inputs before Stage can create a pack run.
         var inputs = resolveInputs();
         cancellation.ThrowIfCancellationRequested();
@@ -39,15 +46,16 @@ public sealed class PackExports
         cancellation.ThrowIfCancellationRequested();
         status?.Invoke("Building");
         var archive = await bridge.BuildPackAsync(staged.Source, staged.Output,
-            inputs.RuntimeExecutable, inputs.StockRoot, cancellation);
+            inputs.RuntimeExecutable, inputs.StockRoot, cancellation, localModStudioDevelopment);
         cancellation.ThrowIfCancellationRequested();
         var before = HashArchive(archive);
         status?.Invoke("Checking");
-        await bridge.CheckPackAsync(archive, inputs.RuntimeExecutable, inputs.StockRoot, cancellation);
+        await bridge.CheckPackAsync(archive, inputs.RuntimeExecutable, inputs.StockRoot, cancellation,
+            localModStudioDevelopment);
         cancellation.ThrowIfCancellationRequested();
         if (HashArchive(archive) != before)
             throw new InvalidDataException("The exported archive changed during checking.");
-        CheckedExport = new ExportRun(staged.Directory, archive, before);
+        CheckedExport = new ExportRun(staged.Directory, archive, before, localModStudioDevelopment);
         return CheckedExport;
     }
 

@@ -216,15 +216,18 @@ public sealed class BridgeClient
     public static readonly TimeSpan CheckTimeout = TimeSpan.FromMinutes(6);
 
     public async Task<string> BuildPackAsync(string source, string output, string runtime,
-        string stock, CancellationToken cancellation = default)
+        string stock, CancellationToken cancellation = default, bool localModStudio = false)
     {
         var expectedOutput = Path.TrimEndingDirectorySeparator(Path.GetFullPath(output));
-        var arguments = new[]
+        var arguments = new List<string>
         {
             "-I", "-B", bridgePath, "build-pack", "--source", Path.GetFullPath(source),
             "--output", expectedOutput, "--runtime", Path.GetFullPath(runtime),
             "--install", Path.GetFullPath(stock)
         };
+        // The explicit local Mod Studio development context: only this flag lets the bridge
+        // build a pack carrying the reserved development min_engine_version 0.0.0.
+        if (localModStudio) arguments.Add("--local-mod-studio");
         var result = await SendPackAsync(arguments, BuildTimeout, cancellation);
         var archive = ResponsePath(result, "archive");
         var prefix = Path.EndsInDirectorySeparator(expectedOutput)
@@ -236,14 +239,15 @@ public sealed class BridgeClient
     }
 
     public async Task<string> CheckPackAsync(string pack, string runtime, string stock,
-        CancellationToken cancellation = default)
+        CancellationToken cancellation = default, bool localModStudio = false)
     {
         var expectedPack = Path.GetFullPath(pack);
-        var arguments = new[]
+        var arguments = new List<string>
         {
             "-I", "-B", bridgePath, "check-pack", "--pack", expectedPack,
             "--runtime", Path.GetFullPath(runtime), "--install", Path.GetFullPath(stock)
         };
+        if (localModStudio) arguments.Add("--local-mod-studio");
         var result = await SendPackAsync(arguments, CheckTimeout, cancellation);
         if (!ResponsePath(result, "pack").Equals(expectedPack, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("The bridge checked an unexpected pack path.");

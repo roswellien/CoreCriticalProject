@@ -122,6 +122,17 @@ public static class PackStorage
         }
     };
 
+    // Test-only seam: when set, FaultStep throws at the named transaction step, so checks
+    // can crash the pack transaction between any two steps and inspect bytes and receipts
+    // afterwards. Production never sets it.
+    internal static Func<string, bool>? FaultInjection;
+
+    internal static void FaultStep(string step)
+    {
+        if (FaultInjection is not null && FaultInjection(step))
+            throw new InvalidDataException("Injected failure at transaction step " + step);
+    }
+
     // Keep known legacy parsing behavior. If the header itself is incomplete, the
     // normal parser must still supply a contract problem code for the damaged manifest.
     private static double? ReadSchemaVersion(string json)
@@ -144,7 +155,7 @@ public static class PackStorage
 
     private static readonly JsonSerializerOptions Schema3ManifestOptions = new() { MaxDepth = 1024 };
 
-    public static PackManifest ReadManifest(string file)
+    public static PackManifest ReadManifest(string file, LocalModStudioDevelopment context = default)
     {
         EnsureNoLinks(file);
         if (new FileInfo(file).Length > MaxJsonBytes) throw new InvalidDataException("Pack manifest is too large.");
@@ -178,7 +189,7 @@ public static class PackStorage
                 {
                     throw new InvalidDataException("manifest-invalid: " + error.Message, error);
                 }
-                var problems = PackCheck.CheckManifest(root);
+                var problems = PackCheck.CheckManifest(root, context);
                 if (problems.Count > 0) throw new InvalidDataException(problems[0].Line);
                 // Typed fields may deliberately fail the legacy schema. Report their
                 // profile/closed-schema code before strongly typed deserialization.
@@ -309,7 +320,23 @@ public static class PackStorage
             var id = ValidateId(Path.GetFileName(previous)[10..]);
             var target = Resolve(root, id);
             EnsureNoLinks(previous);
-            if (!Directory.Exists(target)) Directory.Move(previous, target);
+            if (!Directory.Exists(target))
+            {
+                Directory.Move(previous, target);
+                // Recovery chooses bytes and receipt that match; when neither receipt fits,
+                // discovery refuses the pack.
+                var manifestFile = Path.Combine(target, PackCheck.ManifestName);
+                if (File.Exists(manifestFile))
+                {
+                    try
+                    {
+                        var restored = ReadManifest(manifestFile, LocalModStudioDevelopment.Development);
+                        if (PackCheck.IsReservedEngineVersion(restored.MinEngineVersion))
+                            LocalStudioDevelopment.MatchReceiptToRecoveredPack(root, id);
+                    }
+                    catch (InvalidDataException) { }
+                }
+            }
         }
     }
 
@@ -390,7 +417,7 @@ public static class PackStorage
 
     public static PackManifest Install(string root, string archivePath, string gameId = GameCatalog.Mw3,
         IProgress<PackInstallProgress>? progress = null, PackUpdateExpectation? expectation = null,
-        Action<PackManifest, bool>? activated = null)
+        Action<PackManifest, bool>? activated = null, LocalStudioDevelopmentRequest? development = null)
     {
         var installClock = System.Diagnostics.Stopwatch.StartNew();
         root = Path.GetFullPath(root);
@@ -398,16 +425,21 @@ public static class PackStorage
         Directory.CreateDirectory(root);
         using var storageLock = Lock(root);
         Recover(root);
+        // Leftover receipt temp files only exist mid-transaction; no other transaction can run under this lock.
+        LocalStudioDevelopment.CleanPending(root);
         var stage = Path.Combine(root, ".staging-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stage);
         try
         {
             progress?.Report(new("Checking archive", 0, 0));
             using var source = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            // Hash the archive once, up front: a development receipt binds to exactly these bytes.
+            var archiveSha256 = Convert.ToHexString(SHA256.HashData(source)).ToLowerInvariant();
+            source.Position = 0;
             if (expectation?.Archive is { } artifact)
             {
                 if (source.Length != artifact.Bytes ||
-                    !Convert.ToHexString(SHA256.HashData(source)).Equals(artifact.Sha256, StringComparison.OrdinalIgnoreCase))
+                    !archiveSha256.Equals(artifact.Sha256, StringComparison.OrdinalIgnoreCase))
                 {
                     throw new InvalidDataException("Asset pack archive does not match the signed update download.");
                 }
@@ -425,7 +457,21 @@ public static class PackStorage
             {
                 throw new InvalidDataException("manifest-invalid: " + error.Message, error);
             }
-            var manifest = ReadManifest(Path.Combine(stage, "pack.json"));
+            var context = development is null ? LocalModStudioDevelopment.Ordinary : LocalModStudioDevelopment.Development;
+            FaultStep("read-manifest");
+            var manifest = ReadManifest(Path.Combine(stage, "pack.json"), context);
+            if (development is not null)
+            {
+                development.Validate();
+                if (!development.ArchiveSha256.Equals(archiveSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("The local Mod Studio development request does not match the archive's digest.");
+                // The local development path installs only the reserved development version;
+                // a released archive never takes this path.
+                if (!PackCheck.IsReservedEngineVersion(manifest.MinEngineVersion))
+                    throw new InvalidDataException("min-engine-version-reserved: the local Mod Studio development " +
+                        "path installs only a pack carrying the reserved development version 0.0.0.");
+                manifest.IsLocalStudioDevelopment = true;
+            }
             GameCatalog.RequirePackTarget(manifest.GameId, gameId, archivePath);
             if (expectation != null)
             {
@@ -595,7 +641,8 @@ public static class PackStorage
             }
             if (manifest.SchemaVersion == 3)
             {
-                var problems = PackCheck.CheckPack(stage);
+                FaultStep("check-pack");
+                var problems = PackCheck.CheckPack(stage, context);
                 if (problems.Count > 0)
                 {
                     throw new InvalidDataException($"{problems[0].Code}: {problems[0].Message}");
@@ -607,17 +654,57 @@ public static class PackStorage
             var replacing = Directory.Exists(target);
             // Retain a recoverable previous version until the next successful replacement.
             if (Directory.Exists(previous)) DeleteOwnedTree(previous);
-            if (Directory.Exists(target)) Directory.Move(target, previous);
+            if (replacing)
+            {
+                // Retain the prior receipt while rollback remains possible, so rolling back
+                // to a local development build can restore the receipt that matches its bytes.
+                FaultStep("receipt-rollback-copy");
+                LocalStudioDevelopment.CopyReceiptForRollback(root, manifest.Id);
+            }
+            string? pendingReceipt = null;
+            if (development != null)
+            {
+                FaultStep("receipt-pending");
+                pendingReceipt = LocalStudioDevelopment.WritePending(root,
+                    LocalStudioDevelopment.BuildReceipt(manifest, stage, archiveSha256, development));
+            }
             try
             {
+                if (Directory.Exists(target))
+                {
+                    FaultStep("move-previous");
+                    Directory.Move(target, previous);
+                }
+                FaultStep("activate");
                 Directory.Move(stage, target);
                 manifest.DirectoryPath = target;
+                if (development != null)
+                {
+                    // Commit the receipt with the activation, so bytes are never usable
+                    // without the receipt that matches them (a crash before this point
+                    // leaves the pack refused at discovery, never silently admitted).
+                    FaultStep("receipt-commit");
+                    LocalStudioDevelopment.CommitPending(root, manifest.Id, pendingReceipt!);
+                    pendingReceipt = null;
+                }
+                else
+                {
+                    // A normal release replacement clears the active development receipt in the
+                    // same transaction; the rollback copy stays so rollback can restore it.
+                    FaultStep("receipt-clear");
+                    LocalStudioDevelopment.DeleteActive(root, manifest.Id);
+                }
+                FaultStep("activated");
                 activated?.Invoke(manifest, replacing);
             }
             catch
             {
                 if (!Directory.Exists(stage) && Directory.Exists(target)) DeleteOwnedTree(target);
                 if (!Directory.Exists(target) && Directory.Exists(previous)) Directory.Move(previous, target);
+                if (pendingReceipt != null) LocalStudioDevelopment.DiscardPending(root, pendingReceipt);
+                // The receipt may already have been replaced or removed; the old bytes need the old one.
+                if (replacing) LocalStudioDevelopment.RestoreReceiptAfterFailedReplace(root, manifest.Id);
+                else LocalStudioDevelopment.DeleteActive(root, manifest.Id);
                 throw;
             }
             manifest.DirectoryPath = target;

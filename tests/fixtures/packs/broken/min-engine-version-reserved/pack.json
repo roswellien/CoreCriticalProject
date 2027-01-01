@@ -1,0 +1,49 @@
+{
+  "schema_version": 3,
+  "game_id": "mw3",
+  "id": "example-broken",
+  "name": "Example: reserved development engine version",
+  "version": "1.0.0",
+  "author": "Core Critical examples",
+  "description": "An otherwise valid pack whose min_engine_version is the reserved development value 0.0.0.",
+  "min_engine_version": "0.0.0",
+  "provides": {
+    "mechs": [
+      "example_thor_b"
+    ],
+    "skins": [
+      "Example Stripe"
+    ]
+  },
+  "gameplay": {
+    "root": "mod"
+  },
+  "visuals": [
+    {
+      "target": "mech-model:thor",
+      "kind": "skin",
+      "name": "Example Stripe",
+      "files": {
+        "textures": "stripe.bwtex"
+      }
+    }
+  ],
+  "files": {
+    "marks.json": {
+      "sha256": "3bcea463c14a75caff8bb9dae8b91e6b5318db2433ba17fff6e0b95cbfa62eb4",
+      "bytes": 217
+    },
+    "mod/about_this_mod.txt": {
+      "sha256": "c6a770f38f4fadcbaac6eb46b0ec5bf30490441c9b6487864e8b4f00806dd880",
+      "bytes": 210
+    },
+    "mod/mod.txt": {
+      "sha256": "f162ad427ad97bb42095141db119ffd7685114651540e9619a4da6bf50c7aec1",
+      "bytes": 226
+    },
+    "stripe.bwtex": {
+      "sha256": "ed5d0336abd63346784a60cf1fcce22b7f0bc266bd1b208bb0430e1a548b2c28",
+      "bytes": 87
+    }
+  }
+}

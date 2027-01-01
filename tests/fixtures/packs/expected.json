@@ -76,6 +76,10 @@
       "code": "manifest-unknown-field",
       "found_by": "pack-check"
     },
+    "min-engine-version-reserved": {
+      "code": "min-engine-version-reserved",
+      "found_by": "pack-check"
+    },
     "path-unsafe": {
       "code": "path-unsafe",
       "found_by": "pack-check"

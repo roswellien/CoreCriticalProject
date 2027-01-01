@@ -367,6 +367,13 @@ public sealed class NativeGameRunner
                     return true;
                 }
             }
+            catch (InvalidDataException error) when (error.Message.StartsWith(
+                PackCheck.ReservedEngineVersionCode + ":", StringComparison.Ordinal))
+            {
+                // A local Mod Studio development pack counts only with its matching receipt.
+                if (LocalStudioDevelopment.TryAdmit(modsFolder, dir, out _, out _))
+                    return true;
+            }
             catch
             {
                 // Broken or unreadable manifests do not qualify
@@ -623,6 +630,10 @@ public sealed class NativeGameRunner
 
         var drawDistance = PreviewDrawDistance(settings.DrawDistance, out _);
         var activePacks = activeModDirs.ToList();
+        // A local Mod Studio development pack (reserved min_engine_version 0.0.0) launches only
+        // with its matching receipt and the runtime that tested it; an older runtime refuses it.
+        foreach (var directory in activePacks)
+            LocalStudioDevelopment.RequireLaunchAdmission(directory, contract.Executable);
         var scenery = new List<string>();
         var (models, environments) = SelectPreviewPacks(activePacks, scenery);
         var uiPacks = SelectUiPacks(activePacks, log);
