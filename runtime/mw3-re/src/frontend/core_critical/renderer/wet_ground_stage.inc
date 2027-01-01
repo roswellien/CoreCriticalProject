@@ -67,8 +67,9 @@ void record_wet_prepare(float near_plane, const WetLightTiles *effect_tiles) {
                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 0, nullptr);
     f.vkCmdUpdateBuffer(cmd, wet_frame_.buffer, kWetSkyBytes, sizeof(WetLightTiles::Words),
                         effect_tiles->words().data());
-    barrier_info.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   }
+  // Both the image copies and the tile upload are transfer writes.
+  barrier_info.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   barrier_info.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
   f.vkCmdPipelineBarrier(cmd,
                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
