@@ -343,8 +343,9 @@ public partial class MapSection : UserControl, IStudioSection
 
     private void LeftTabChanged(object sender, SelectionChangedEventArgs e)
     {
-        // The lists inside the tabs raise this event too.
-        if (e.OriginalSource != LeftTabs || TerrainTab.IsSelected) return;
+        // The lists inside the tabs raise this event too, and the first tab is chosen while the
+        // XAML is still loading.
+        if (!IsInitialized || e.OriginalSource != LeftTabs || TerrainTab.IsSelected) return;
         TerrainPanel.CancelStroke();
         MapView.View.ShowBrush(null, 0);
     }
