@@ -882,6 +882,9 @@ async Task WindowExportLifecycle()
                         "Install did not clear busy at launch return or retained stale success.");
                     Require(status.Text.Contains(mode == "cancel" ? "launch cancelled" : mode == "launch-failure"
                         ? "Pack installed; launch failed." : "arrival is not yet confirmed"), "Partial completion status was lost: " + mode);
+                    Require(details.Text.Contains("Installed at: " + installed.DirectoryPath)
+                        && details.Text.Contains("Refresh or restart the launcher"),
+                        "The details omitted the install location or the launcher refresh advice: " + mode);
                 }
                 sessionLog!("Session log while Studio is open.");
                 Require(details.Text.Contains("Session log while Studio is open."),
@@ -3382,8 +3385,7 @@ async Task RealStudioInstallation()
             && File.ReadAllBytes(Path.Combine(result.InstalledPack.DirectoryPath, "visuals", "thor_close.bwmesh")).SequenceEqual(authoredMesh),
             "Production PackManager did not install the authored pack in the resolved library.");
         Require(progress.Values.Any(value => value.IsComplete), "Real installation did not report completed progress.");
-        Require(result.Message.Contains(result.InstalledPack.DirectoryPath)
-            && result.Message.Contains("Refresh or restart"), "Install result omitted location or launcher refresh advice.");
+        Require(result.Message == "Installed.", "Install result did not say plainly that it installed.");
         Require(process.DisposeCount == 0, "A live observed process was disposed immediately after launch.");
         completion.SetResult(0);
         await result.SessionObservation!;

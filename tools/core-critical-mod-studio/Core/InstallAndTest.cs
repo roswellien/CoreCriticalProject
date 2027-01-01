@@ -154,8 +154,7 @@ public sealed class InstallAndTest
         var installed = await installer.InstallAsync(export.Archive, progress);
         foreach (var warning in installed.DefaultTickWarnings)
             Log(log, warning.EntryId + ": " + warning.Reason);
-        // The modder gets the plain fact; the installed path is reported separately (the
-        // Studio shows it under its Technical details).
+        // The modder gets the plain fact; each section shows the installed path in its details.
         var installedMessage = "Installed.";
         if (installOnly)
         {
