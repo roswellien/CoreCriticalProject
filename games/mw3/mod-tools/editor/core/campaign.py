@@ -879,7 +879,7 @@ def _project_uses_branches(missions_list: list[Any]) -> bool:
 def _validate_mission_branches(
     mission: dict[str, Any],
     index: int,
-    ordered_mission_ids: list[str],
+    ordered_mission_ids: list[str | None],
     problems: list[dict[str, Any]],
 ) -> None:
     """Validate next_mission_id and branch_conditions pointers for one mission.
@@ -887,15 +887,20 @@ def _validate_mission_branches(
     A target is ``"end"`` or the ID of a mission later in the list; targeting an earlier
     mission or the mission itself is a problem that names both missions, because the
     runtime's save filing cannot hold loops. The game compares IDs and ``end`` without
-    regard to case, so these checks do too.
+    regard to case, so these checks do too. ``ordered_mission_ids`` holds one entry per
+    mission in file order (``None`` where a mission has no usable ID), so slicing it by
+    the mission's own index keeps every later mission in ``later_ids``.
     """
     position = index + 1
     mission_id = mission.get("mission_id")
     mission_label = f"'{mission_id}'" if isinstance(mission_id, str) and mission_id else ""
     origin = f"Mission {position} {mission_label}".rstrip()
-    folded_ids = [ordered_id.lower() for ordered_id in ordered_mission_ids]
-    all_ids = set(folded_ids)
-    later_ids = set(folded_ids[index + 1 :])
+    folded_ids = [
+        ordered_id.lower() if ordered_id is not None else None
+        for ordered_id in ordered_mission_ids
+    ]
+    all_ids = {folded for folded in folded_ids if folded is not None}
+    later_ids = {folded for folded in folded_ids[index + 1 :] if folded is not None}
 
     def check_target(label: str, target: Any) -> None:
         normalized = _normalized_target(target)
@@ -910,27 +915,31 @@ def _validate_mission_branches(
                     )
                 )
             return
-        folded = normalized.lower()
-        if folded == END_TARGET or folded in later_ids:
-            return
-        if folded in all_ids:
-            problems.append(
-                _problem(
-                    "branch-target",
-                    f"{origin} targets '{normalized}' with {label}, but a target must be "
-                    "a later mission in the list.",
-                    index,
+        # The game lowercases byte-wise (std::tolower), so a target with non-ASCII
+        # characters never matches an ID or "end": Python's .lower() would fold
+        # U+212A KELVIN SIGN to "k" and let "\u212a1" pass as mission "k1".
+        if normalized.isascii():
+            folded = normalized.lower()
+            if folded == END_TARGET or folded in later_ids:
+                return
+            if folded in all_ids:
+                problems.append(
+                    _problem(
+                        "branch-target",
+                        f"{origin} targets '{normalized}' with {label}, but a target must be "
+                        "a later mission in the list.",
+                        index,
+                    )
                 )
+                return
+        problems.append(
+            _problem(
+                "branch-target",
+                f"{origin} {label} points to unknown mission '{normalized}'; update "
+                "or clear the target.",
+                index,
             )
-        else:
-            problems.append(
-                _problem(
-                    "branch-target",
-                    f"{origin} {label} points to unknown mission '{normalized}'; update "
-                    "or clear the target.",
-                    index,
-                )
-            )
+        )
 
     check_target("next mission", mission.get("next_mission_id"))
 
@@ -1099,7 +1108,7 @@ def campaign_problems(
     packs: list[InstalledMapPack],
     world_owners: dict[str, list[str]],
     card_keys_supported: bool = False,
-    branches_supported: bool = False,
+    branches_supported: bool | None = False,
     project_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Collect every validation problem in a campaign project without raising.
@@ -1111,7 +1120,8 @@ def campaign_problems(
     campaign-file card key limits are checked too. When ``branches_supported`` is
     False, a project that uses branches or a chosen next mission gets a
     ``branches-unsupported`` problem, because exporting without them would silently
-    change the story. ``project_dir`` is the campaign project folder used to
+    change the story; ``None`` means the runtime was never asked, so no claim is made
+    about the installed game. ``project_dir`` is the campaign project folder used to
     validate an optional ``card_picture`` file.
     """
     problems: list[dict[str, Any]] = []
@@ -1157,14 +1167,16 @@ def campaign_problems(
     packs_by_id = {pack.id: pack for pack in packs}
     normalized_owners = _normalize_world_owners(world_owners)
 
-    # First pass collects all syntactically valid mission IDs in file order, so branch
-    # validation can require every target to be a later mission, not just a known one.
-    ordered_mission_ids: list[str] = []
+    # First pass collects the mission IDs in file order, one entry per mission (None
+    # where the entry is malformed or its ID is invalid), so branch validation can
+    # require every target to be a later mission by position, not just a known one.
+    ordered_mission_ids: list[str | None] = []
     for entry in missions_list:
-        if isinstance(entry, dict):
-            mission_id = entry.get("mission_id")
-            if isinstance(mission_id, str) and MISSION_ID_PATTERN.fullmatch(mission_id):
-                ordered_mission_ids.append(mission_id)
+        mission_id = entry.get("mission_id") if isinstance(entry, dict) else None
+        if isinstance(mission_id, str) and MISSION_ID_PATTERN.fullmatch(mission_id):
+            ordered_mission_ids.append(mission_id)
+        else:
+            ordered_mission_ids.append(None)
 
     seen_mission_ids: set[str] = set()
     for index, entry in enumerate(missions_list):
@@ -1223,23 +1235,25 @@ def campaign_problems(
         _validate_mission_branches(entry, index, ordered_mission_ids, problems)
         _validate_mission_map(entry, index, packs_by_id, normalized_owners, problems)
 
-    if _project_uses_branches(missions_list) and not branches_supported:
+    if _project_uses_branches(missions_list) and branches_supported is False:
         # Never leave a branch out silently: the exported file would tell a
-        # different story from the project.
+        # different story from the project. None means the runtime was not asked,
+        # so the installed game is not blamed without an answer.
         problems.append(_problem("branches-unsupported", BRANCHES_UNSUPPORTED_MESSAGE))
 
     return problems
 
 
 def campaign_file_text(
-    project: dict[str, Any], card_keys_supported: bool, branches_supported: bool = False
+    project: dict[str, Any], card_keys_supported: bool, branches_supported: bool | None = False
 ) -> str:
     """Format the runtime campaign file ``mod/<id>.txt`` with LF line endings.
 
     Branch lines (``id=`` on every mission line, then ``next=`` and ``branch=`` under
     the mission they belong to) are written only for a project that uses branches; any
     other project's file stays exactly the plain mission list. A project that uses
-    branches on a runtime without the capability is refused instead of dropping them.
+    branches without a confirmed capability (False or None, i.e. the runtime was not
+    asked) is refused instead of dropping them.
     """
     if card_keys_supported:
         card_problems = _card_key_problems(project, set())
@@ -1322,10 +1336,14 @@ def build_mw3pack(
     output_dir: Path,
     *,
     card_keys_supported: bool,
-    branches_supported: bool = False,
+    branches_supported: bool | None = False,
     project_dir: Path | None = None,
 ) -> Path:
-    """Validate and compile a campaign project into a schema 3 ``.mw3pack`` archive."""
+    """Validate and compile a campaign project into a schema 3 ``.mw3pack`` archive.
+
+    Export refuses a branching project unless ``branches_supported`` is confirmed True;
+    False or None (the runtime was not asked) both mean the capability is unconfirmed.
+    """
     problems = campaign_problems(
         project,
         packs,

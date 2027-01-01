@@ -21,6 +21,7 @@ public sealed record CampaignProblem(string Code, string Message, int? Mission);
 public sealed record CampaignMapLibrary(
     bool CardKeysSupported,
     bool BranchesSupported,
+    bool RuntimeQueried,
     IReadOnlyList<CampaignMap> Packs);
 
 public sealed record CampaignBuildResult(
@@ -75,6 +76,9 @@ public sealed class CampaignBridge
         var cardKeysSupported = RequireBool(result, "card_keys_supported", "campaign-maps");
         var branchesSupported = RequireBool(result, "branches_supported", "campaign-maps");
         var packsArray = RequireArray(result, "packs", "campaign-maps");
+        // Optional field: older bridges omit it, and then listing packs means the game
+        // was asked (an empty pack library never starts the runtime).
+        bool? runtimeQueried = OptionalBool(result, "runtime_queried");
         var packs = new List<CampaignMap>(packsArray.Count);
         foreach (var item in packsArray)
         {
@@ -108,7 +112,9 @@ public sealed class CampaignBridge
             }
             packs.Add(map);
         }
-        return new CampaignMapLibrary(cardKeysSupported, branchesSupported, packs.AsReadOnly());
+        return new CampaignMapLibrary(
+            cardKeysSupported, branchesSupported, runtimeQueried ?? packs.Count > 0,
+            packs.AsReadOnly());
     }
 
     public async Task<IReadOnlyList<CampaignProblem>> ValidateAsync(
@@ -220,6 +226,20 @@ public sealed class CampaignBridge
             return flag;
         }
         throw new InvalidDataException($"The bridge returned a malformed {context} '{field}'.");
+    }
+
+    // Returns null when the field is absent or malformed, for optional reply fields that
+    // older bridges never sent.
+    private static bool? OptionalBool(JsonObject obj, string field)
+    {
+        if (obj.TryGetPropertyValue(field, out var node)
+            && node is JsonValue value
+            && value.GetValueKind() is JsonValueKind.True or JsonValueKind.False
+            && value.TryGetValue<bool>(out var flag))
+        {
+            return flag;
+        }
+        return null;
     }
 
     private static string RequireString(

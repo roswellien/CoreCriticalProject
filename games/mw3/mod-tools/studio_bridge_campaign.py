@@ -391,18 +391,20 @@ def _discover_installed_packs(
     runtime: Path,
     install: Path,
     pack_library: Path,
-) -> tuple[list[campaign.InstalledMapPack], dict[str, list[str]], bool, bool]:
+) -> tuple[list[campaign.InstalledMapPack], dict[str, list[str]], bool, bool, bool]:
     """Discover installed map packs, world ownership and runtime capability support.
 
     Returns the map packs, the world owners map, whether the runtime reports the
-    campaign-card-keys capability and whether it reports campaign-branches.
+    campaign-card-keys capability, whether it reports campaign-branches, and whether
+    the runtime was actually asked (False when the pack library holds no gameplay
+    packs, so the game is not started for nothing and its silence means nothing).
     """
     library = Path(pack_library)
     candidates = _scan_gameplay_packs(library)
     if not candidates:
         # An empty or missing library has no installed gameplay packs, so avoid
-        # spawning the runtime unnecessarily.
-        return [], {}, False, False
+        # spawning the runtime unnecessarily; nothing was asked of the game.
+        return [], {}, False, False, False
 
     install_dir = Path(install)
     if not install_dir.is_dir():
@@ -511,7 +513,7 @@ def _discover_installed_packs(
             )
         )
 
-    return map_packs, world_owners, card_keys_supported, branches_supported
+    return map_packs, world_owners, card_keys_supported, branches_supported, True
 
 
 def _check_replacement_safety(pack_id: str, pack_library: Path) -> None:
@@ -951,7 +953,7 @@ def list_maps(runtime: Path, install: Path, pack_library: Path) -> dict[str, Any
     """List installed map packs, playable missions and runtime capability support."""
 
     def _run() -> dict[str, Any]:
-        packs, _world_owners, card_keys_supported, branches_supported = (
+        packs, _world_owners, card_keys_supported, branches_supported, runtime_queried = (
             _discover_installed_packs(runtime, install, pack_library)
         )
         serialized_packs = [
@@ -976,6 +978,9 @@ def list_maps(runtime: Path, install: Path, pack_library: Path) -> dict[str, Any
             "ok": True,
             "card_keys_supported": card_keys_supported,
             "branches_supported": branches_supported,
+            # Whether the runtime was actually asked; readers treat a missing field as
+            # "asked whenever packs were listed", so older replies still work.
+            "runtime_queried": runtime_queried,
             "packs": serialized_packs,
         }
 
@@ -992,7 +997,7 @@ def validate(
 
     def _run() -> dict[str, Any]:
         project = _load_project(project_path)
-        packs, world_owners, card_keys_supported, branches_supported = (
+        packs, world_owners, card_keys_supported, branches_supported, runtime_queried = (
             _discover_installed_packs(runtime, install, pack_library)
         )
         problems = campaign.campaign_problems(
@@ -1000,7 +1005,9 @@ def validate(
             packs,
             world_owners,
             card_keys_supported=card_keys_supported,
-            branches_supported=branches_supported,
+            # Only blame the installed game for lacking campaign-branches when it was
+            # really asked; None keeps the branches-unsupported problem out.
+            branches_supported=branches_supported if runtime_queried else None,
             project_dir=Path(project_path).parent,
         )
         return {"ok": True, "problems": problems}
@@ -1019,10 +1026,12 @@ def build(
 
     def _run() -> dict[str, Any]:
         project = _load_project(project_path)
-        packs, world_owners, card_keys_supported, branches_supported = (
+        packs, world_owners, card_keys_supported, branches_supported, _runtime_queried = (
             _discover_installed_packs(runtime, install, pack_library)
         )
         try:
+            # Export keeps refusing a branching project when the capability is not
+            # confirmed (False, including when the runtime was never asked).
             archive = campaign.build_mw3pack(
                 project,
                 packs,

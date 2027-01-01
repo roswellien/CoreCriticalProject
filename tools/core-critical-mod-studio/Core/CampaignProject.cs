@@ -781,6 +781,55 @@ public sealed class CampaignMissionEntry
         }
     }
 
+    /// <summary>
+    /// The stored value to show in a branch picker for one condition: its text target, or
+    /// the raw JSON of a non-text value (shown as an invalid entry), or null when the key
+    /// is absent or its text is empty. Unlike <see cref="GetBranchConditionTarget"/> this
+    /// keeps a non-text value visible so choosing "No branch" can clear it.
+    /// </summary>
+    public string? GetBranchConditionDisplayTarget(string condition)
+    {
+        if (BranchConditions is JsonObject obj
+            && obj.TryGetPropertyValue(condition, out var value))
+        {
+            if (value is JsonValue scalar
+                && scalar.GetValueKind() == JsonValueKind.String
+                && scalar.TryGetValue<string>(out var text))
+            {
+                return text;
+            }
+            // JSON null means "no target", as in the bridge. Anything else that isn't text is
+            // shown as its raw JSON, an invalid entry.
+            return value?.ToJsonString();
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Lists the known condition names whose stored value is not a text target. They are
+    /// reported as problems beside the branch lists and cleared by choosing "No branch".
+    /// </summary>
+    public IReadOnlyList<string> NonTextBranchConditions()
+    {
+        var names = new List<string>();
+        if (BranchConditions is JsonObject obj)
+        {
+            foreach (var (key, value) in obj)
+            {
+                if (value is null || Array.IndexOf(KnownBranchConditions, key) < 0)
+                    continue;
+                if (value is JsonValue scalar
+                    && scalar.GetValueKind() == JsonValueKind.String
+                    && scalar.TryGetValue<string>(out _))
+                {
+                    continue;
+                }
+                names.Add(key);
+            }
+        }
+        return names;
+    }
+
     /// <summary>Every mission ID that the next mission and the branches name.</summary>
     public IEnumerable<string> TargetIds()
     {
