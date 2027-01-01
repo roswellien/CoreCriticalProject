@@ -1,7 +1,8 @@
 """Rank the installed MW3 mechs by how well an imported model could move like them.
 
-The knees must bend the same way, or the fit is refused. After that the mechs are ordered by
-how close their legs and bodies are in proportion. Every length is divided by the height of the
+The knees must bend the same way, or the fit is refused. A mech whose movements can't be
+exported yet is never suggested. The others are ordered by how close their legs and bodies are
+in proportion. Every length is divided by the height of the
 body without antennas, so the sizes of the two models don't matter.
 """
 
@@ -32,6 +33,7 @@ from donor_fit import (
     select_joints,
     source_basis,
 )
+from donor_movement_ranges import MovementRangesError, movement_ranges
 from mech_model_converter.data import Budget, read_json
 from mech_model_converter.glb import Glb
 from mw3_donor import _schema, decode, local_path, read_controller
@@ -40,7 +42,7 @@ from mw3_donor import _schema, decode, local_path, read_controller
 MAX_PREVIEW_BYTES = 64 * 1024 * 1024
 
 # Raise this whenever a measurement below changes, so that saved ones are taken again.
-MEASUREMENT_VERSION = 1
+MEASUREMENT_VERSION = 2
 
 LEG_MEASURES = ("thigh", "calf", "ankle_height", "hip_height", "hip_width")
 BODY_MEASURES = ("shoulder_height", "shoulder_width", "width")
@@ -157,12 +159,29 @@ def measure_mw3_mech(folder):
     return summary["containers"], {
         "reverse_knees": reverse_knees,
         "proportions": measure(joints, triangles),
+        # Kept as the game has it, so that the rule for refusing a mech can change later.
+        "motion": _motion_block(definition),
     }
+
+
+def _motion_block(definition):
+    """Return the part of a definition that describes the movements."""
+    if isinstance(definition, list):
+        for index, item in enumerate(definition[:-1]):
+            if item == "motion":
+                return definition[index + 1]
+        for item in definition:
+            found = _motion_block(item)
+            if found is not None:
+                return found
+    return None
 
 
 def _is_measurement(value):
     """Say whether a saved measurement can be used; the file could be damaged or edited."""
     if not isinstance(value, dict) or type(value.get("reverse_knees")) is not bool:
+        return False
+    if "motion" not in value:
         return False
     proportions = value.get("proportions")
     if not isinstance(proportions, dict) or not set(LEG_MEASURES) < set(proportions):
@@ -224,6 +243,35 @@ def measure_installed(names, saved_path, work_folder, runtime, install):
     return {name: saved["mechs"][name] for name in names}
 
 
+def refuse_movements(mechs):
+    """Return why an import can't move like some of these mechs, by name."""
+    reasons = {}
+    for name, mech in mechs.items():
+        try:
+            movement_ranges(["motion", mech["motion"]])
+        except MovementRangesError as error:
+            reasons[name] = str(error)
+    return reasons
+
+
+def suggest(import_path, chosen_basis, mechs, refusals):
+    """Return the import's knee direction and the usable mechs, best one first."""
+    reverse_knees, proportions = measure_import(import_path, chosen_basis)
+    ranking = rank(reverse_knees, proportions, mechs)
+    if not ranking:
+        bend = "backwards" if reverse_knees else "forwards"
+        raise FitError("knees", f"No installed MW3 mech has knees that bend {bend}.")
+    usable = [row for row in ranking if row["name"] not in refusals]
+    if not usable:
+        names = ", ".join(row["name"].capitalize() for row in ranking)
+        raise FitError(
+            "refused",
+            "This model's knees bend like those of "
+            f"{names}, but none of these can be used yet. The list says why.",
+        )
+    return reverse_knees, usable
+
+
 def rank(reverse_knees, proportions, mechs):
     """Return the mechs with matching knees, closest proportions first."""
     rows = [
@@ -241,14 +289,23 @@ def run_donor_suggest(request_path, runtime, install):
     import_path = local_path(Path(request["import"]))
     saved_path = local_path(Path(request["measurements"]))
     install = local_path(Path(install))
-    # Look at the import first: there is no point in reading 18 mechs for an unusable one.
-    reverse_knees, proportions = measure_import(import_path, request["source_basis"])
     with tempfile.TemporaryDirectory(prefix=".measure-", dir=request_path.parent) as work:
         mechs = measure_installed(
             request["motion_donors"], saved_path, Path(work), Path(runtime), install
         )
-    ranking = rank(reverse_knees, proportions, mechs)
-    if not ranking:
-        bend = "backwards" if reverse_knees else "forwards"
-        raise FitError("knees", f"No installed MW3 mech has knees that bend {bend}.")
-    return {"ok": True, "reverse_knees": reverse_knees, "ranking": ranking}
+    refusals = refuse_movements(mechs)
+    result = {
+        "ok": True,
+        "reverse_knees": None,
+        "ranking": [],
+        "refusals": [{"name": name, "reason": reason} for name, reason in refusals.items()],
+        "problem": None,
+    }
+    try:
+        result["reverse_knees"], result["ranking"] = suggest(
+            import_path, request["source_basis"], mechs, refusals
+        )
+    except FitError as error:
+        # The list must show the unusable mechs, even when nothing can be suggested.
+        result["problem"] = {"context": error.context, "message": error.detail}
+    return result

@@ -16,7 +16,6 @@ from authored_donor_fit import authored_surface  # noqa: E402
 from test_donor_fit import authored_project, save_json  # noqa: E402
 
 import donor_suggest  # noqa: E402
-from donor_fit import FitError  # noqa: E402
 
 BOX = np.array([[[0, -2, 0], [0, 2, 0], [0, 0, 4]], [[-2, 0, 0], [2, 0, 0], [0, 0, 4]]], float)
 
@@ -79,6 +78,7 @@ class SuggestTests(unittest.TestCase):
         self.install = self.root / "game"
         self.install.mkdir()
         self.reads = []
+        self.run_ranges = {}
 
     def request(self, names, basis=None):
         path = self.root / "suggest.json"
@@ -105,7 +105,9 @@ class SuggestTests(unittest.TestCase):
         container = self.install / "reader.zbd"
         summary["containers"] = {"reader": save_json(container, json.loads(container.read_text()))}
         knees = "false" if name.startswith("straight") else "true"
-        summary["definition"] = save_json(output / "definition.json", [["chicken", [knees]]])
+        motion = ["run", ["trans", self.run_ranges.get(name, [0.8, 1.45])]]
+        definition = ["chicken", [knees], "animations", ["canned", [], "motion", motion]]
+        summary["definition"] = save_json(output / "definition.json", definition)
         save_json(output / "stock-summary.json", summary)
 
     def suggest(self, names, basis=None):
@@ -145,27 +147,45 @@ class SuggestTests(unittest.TestCase):
                 self.assertEqual(self.suggest(["bastion"]), expected)
                 self.assertEqual(self.reads, ["bastion"])
 
-    def test_refusals_say_why(self):
+    def test_mechs_with_unusable_movements_are_listed_and_never_suggested(self):
         save_json(self.install / "reader.zbd", "game")
-        with self.assertRaisesRegex(FitError, "No installed MW3 mech has knees that bend back"):
-            self.suggest(["straightone"])
+        # The first name wins a tie, so "able" would be suggested if it weren't refused.
+        self.run_ranges = {"able": [1, 1.65], "straightone": [3, 3]}
+        result = self.suggest(["able", "bastion", "straightone"])
+        self.assertEqual([row["name"] for row in result["ranking"]], ["bastion"])
+        reasons = {row["name"]: row["reason"] for row in result["refusals"]}
+        self.assertEqual(set(reasons), {"able", "straightone"})
+        self.assertIn("run only starts at 1 times normal top speed", reasons["able"])
+
+        result = self.suggest(["able", "straightone"])
+        self.assertEqual(result["ranking"], [])
+        self.assertEqual(result["problem"]["context"], "refused")
+        self.assertIn("like those of Able, but none", result["problem"]["message"])
+
+    def assert_problem(self, text, *names):
+        """Without a suggestion, the list must still learn which mechs are refused."""
+        self.run_ranges = {"able": [1, 1.65]}
+        result = self.suggest([*names, "able"])
+        self.assertEqual(result["ranking"], [])
+        self.assertIn(text, result["problem"]["message"])
+        self.assertEqual([row["name"] for row in result["refusals"]], ["able"])
+
+    def test_problems_say_why(self):
+        save_json(self.install / "reader.zbd", "game")
+        result = self.suggest(["straightone"])
+        self.assertIn("No installed MW3 mech has knees that bend back", result["problem"]["message"])
 
         import_path = self.root / "donor/donor-import.json"
         imported = json.loads(import_path.read_text())
         # Only files with Y up may leave this open. The authored sides can't settle it then.
         unknown = dict(imported["basis"], forward="unverified", up="+Y")
         save_json(import_path, dict(imported, basis=unknown))
-        self.reads.clear()
-        with self.assertRaisesRegex(FitError, "Choose the direction it faces"):
-            self.suggest(["bastion"])
+        self.assert_problem("Choose the direction it faces", "bastion")
         known = self.suggest(["bastion"], basis=imported["basis"])
         self.assertEqual(known["ranking"][0]["name"], "bastion")
 
-        self.reads.clear()
         save_json(import_path, dict(imported, skeleton=None))
-        with self.assertRaisesRegex(FitError, "no skeleton"):
-            self.suggest(["bastion"])
-        self.assertEqual(self.reads, [], "An unusable import must not wait for the game.")
+        self.assert_problem("no skeleton", "bastion")
 
 
 if __name__ == "__main__":
