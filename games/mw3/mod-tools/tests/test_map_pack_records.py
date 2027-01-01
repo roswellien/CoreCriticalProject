@@ -363,5 +363,32 @@ class GroundLookupTests(unittest.TestCase):
         self.assertEqual(sorted(heights)[0], 0.0)
 
 
+class ManifestEntryTests(unittest.TestCase):
+    """A record the pack adds to an archive is listed in its manifest, once, last."""
+
+    def test_a_new_record_is_appended_once_last_with_the_made_comment(self) -> None:
+        manifest = [
+            {"name": "aiv.zrd", "flags": 45991, "info": {"Valid": {"comment": "c", "datetime": "d"}}},
+            {"name": "waynet_1.zrd", "flags": 45991, "info": {"Valid": {"comment": "c", "datetime": "d"}}},
+        ]
+        self.assertTrue(map_records.add_manifest_entry(manifest, "player_loadout.zrd"))
+        self.assertEqual(len(manifest), 3)
+        self.assertEqual(manifest[-1]["name"], "player_loadout.zrd")
+        self.assertEqual(manifest[-1]["flags"], 45991)
+        self.assertEqual(
+            manifest[-1]["info"]["Valid"],
+            {"comment": "Made by Mod Studio", "datetime": map_records.MADE_DATETIME},
+        )
+        # Listed already: not added again, and the order stays.
+        self.assertFalse(map_records.add_manifest_entry(manifest, "player_loadout.zrd"))
+        self.assertEqual(len(manifest), 3)
+        self.assertFalse(map_records.add_manifest_entry(manifest, "aiv.zrd"))
+        self.assertEqual([entry["name"] for entry in manifest][-1], "player_loadout.zrd")
+
+    def test_a_manifest_that_is_not_a_list_is_refused(self) -> None:
+        with self.assertRaises(RecordError):
+            map_records.add_manifest_entry({"name": "x"}, "player_loadout.zrd")
+
+
 if __name__ == "__main__":
     unittest.main()

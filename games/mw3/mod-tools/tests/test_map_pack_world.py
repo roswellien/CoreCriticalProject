@@ -686,6 +686,50 @@ class MapWorldBuilderTests(unittest.TestCase):
             make_waynet_document("waynet_4", ("Able", "Baker", "Charlie")),
         )
 
+    def test_a_drop_loadout_is_a_listed_record_of_the_missions_own_archives(self) -> None:
+        project = self._sample_project()
+        project.assets = []
+        project.drop_config = {"player_mech": "mech_madcat", "armor_tons": 9.5}
+        record = ["version", [1], "mech", ["madcat"], "configuration", [["engine", ["rating", [300]]]]]
+        listed = {"name": "aiv.zrd", "flags": 7, "info": {"Valid": {"comment": "c", "datetime": "d"}}}
+        manifests = {}
+
+        def unpack(source, folder, *, mech3ax_dir):
+            self._stub_unpack_reader_zbd(source, folder, mech3ax_dir=mech3ax_dir)
+            (folder / "manifest.json").write_text(json.dumps([listed]), encoding="utf-8")
+            return folder
+
+        def pack(source_dir, output_zbd, *, mech3ax_dir):
+            manifest = json.loads((Path(source_dir) / "manifest.json").read_text(encoding="utf-8"))
+            manifests[Path(output_zbd).name] = [entry["name"] for entry in manifest]
+            return self._stub_pack_reader_zbd(source_dir, output_zbd, mech3ax_dir=mech3ax_dir)
+
+        # The loadout's own rules have their tests; here only its way into the pack counts.
+        with (
+            mock.patch.object(formats, "unpack_reader_zbd", side_effect=unpack),
+            mock.patch.object(formats, "pack_reader_zbd", side_effect=pack),
+            mock.patch.object(map_world.map_loadout, "compile_loadout", return_value=record),
+        ):
+            self._prepare("c1")
+            map_pack.build_mw3pack(
+                project,
+                self.output_dir / "loadout.mw3pack",
+                game_root=self.install,
+                mech3ax_dir=self.tools,
+                cache_dir=self.cache,
+            )
+        # The world's own reader has no loadout, so no other mission can pick it up.
+        self.assertEqual(
+            manifests,
+            {
+                "readerm1.zbd": ["aiv.zrd", "player_loadout.zrd"],
+                "readeria1.zbd": ["aiv.zrd", "player_loadout.zrd"],
+            },
+        )
+        for archive in manifests:
+            packed = self.packed_reader_payloads[archive]["player_loadout.zrd.json"]
+            self.assertEqual(packed, [record])
+
     def test_spawn_and_nav_work_on_c4b_mission_4_without_instant_action(self) -> None:
         self._prepare("c4b")
         project = self._sample_project(pack_id="volcano-outpost", base="c4b")
@@ -821,10 +865,16 @@ class MapWorldBuilderTests(unittest.TestCase):
             ("base t1", make_bad(lambda p: setattr(p, "base_operation", "t1")), export_err, "base:"),
             ("base flat", make_bad(lambda p: setattr(p, "base_operation", "flat")), export_err, "base:"),
             (
-                "non-empty drop_config",
-                make_bad(lambda p: setattr(p, "drop_config", {"player_mech": "mech_thor"})),
+                "weapon on a part that takes none",
+                make_bad(
+                    lambda p: setattr(
+                        p,
+                        "drop_config",
+                        {"player_mech": "mech_thor", "weapons": {"left_leg": "MGUN"}},
+                    )
+                ),
                 export_err,
-                "Drop loadouts can't be exported yet",
+                "drop_config.weapons: 'left_leg'",
             ),
             (
                 "non-object drop_config",

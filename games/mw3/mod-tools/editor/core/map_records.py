@@ -29,6 +29,11 @@ NAV_AUXNAMES = (
 MAX_NAV_POINTS = len(NAV_AUXNAMES)
 NAV_NODE_KIND = 12  # The first value of every nav point in the original files.
 
+# A record the pack adds to an archive's manifest: the same flags as the archive's
+# own records, our comment, and a fixed datetime so a build repeats byte for byte.
+MADE_BY_MOD_STUDIO = "Made by Mod Studio"
+MADE_DATETIME = "2000-01-01T00:00:00.00Z"
+
 Position = list[float]
 
 
@@ -151,6 +156,34 @@ def _drop_nav_names_inside(value: Any, gone: set[str]) -> None:
                 continue
         _drop_nav_names_inside(value[place], gone)
         place += 1
+
+
+def add_manifest_entry(manifest: Any, name: str) -> bool:
+    """List a new record in an archive's manifest, once, last. False when it was listed.
+
+    A record the manifest does not list is not packed, so a record the pack adds
+    (player_loadout.zrd) needs an entry: the same flags as the archive's own
+    records, the comment "Made by Mod Studio", and a fixed datetime, so that a
+    build repeats byte for byte.
+    """
+    if not isinstance(manifest, list):
+        raise RecordError("the manifest is not a list")
+    for entry in manifest:
+        if isinstance(entry, dict) and entry.get("name") == name:
+            return False
+    flags = 0
+    for entry in manifest:
+        if isinstance(entry, dict) and isinstance(entry.get("flags"), int):
+            flags = entry["flags"]
+            break
+    manifest.append(
+        {
+            "name": name,
+            "flags": flags,
+            "info": {"Valid": {"comment": MADE_BY_MOD_STUDIO, "datetime": MADE_DATETIME}},
+        }
+    )
+    return True
 
 
 def plan_edits(
