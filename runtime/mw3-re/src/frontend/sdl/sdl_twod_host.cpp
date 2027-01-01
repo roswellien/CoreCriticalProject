@@ -709,6 +709,7 @@ int32_t SdlTwodHost::DrawTextA(Handle d, const char* text, int32_t length, ztwod
     if (source.pixels_hash != hash) {
       source.lines.clear();
       source.base.assign(px, px + count);
+      source.base_hash = hash;
     }
     hud_text = &source;
   }
@@ -842,8 +843,13 @@ std::shared_ptr<const platform::HudImage> SdlTwodHost::hud_text_image(const zimg
   const size_t count = size_t(source->width) * source->height;
   if (record.base.size() != count) return {};
   const auto* current = static_cast<const uint16_t*>(source->pixels);
+  // Most labels are still exactly as the text call left them, which a comparison shows much
+  // sooner than hashing the pixels again.
+  const bool as_drawn =
+      record.drawn.size() == count && std::equal(record.drawn.begin(), record.drawn.end(), current);
   const uint64_t current_hash =
-      platform::hud_identity(source->width, source->height, current, count);
+      as_drawn ? record.pixels_hash
+               : platform::hud_identity(source->width, source->height, current, count);
   const HudTextRecolour* recolour = nullptr;
   if (current_hash != record.pixels_hash) {
     // Pixels changed since the text was drawn. A two-colour font's row tint is
@@ -862,7 +868,7 @@ std::shared_ptr<const platform::HudImage> SdlTwodHost::hud_text_image(const zimg
     recolour = &record.recolour;
   }
   const int scale = std::clamp(int(std::lround(density * 256)), 256, 2048);
-  uint64_t signature = platform::hud_identity(source->width, source->height, record.base);
+  uint64_t signature = record.base_hash;
   auto bytes = [&](const void* data, size_t size) {
     const auto* p = static_cast<const uint8_t*>(data);
     for (size_t i = 0; i < size; ++i) {

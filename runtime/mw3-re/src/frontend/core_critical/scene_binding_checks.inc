@@ -318,7 +318,7 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
     const auto adopted = observe();
     require(adopted.textures == 0 && adopted.commands == 0 &&
                 adopted.draws == 0 &&
-                adopted.recycled_scenes < orphan.recycled_scenes,
+                adopted.storage_adoptions > orphan.storage_adoptions,
             "Scene binding fixture did not adopt reusable storage");
     renderer->begin_scene();
     submit(); // Pre-fix: cached slots refer to the discarded orphan Scene.
@@ -345,8 +345,11 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
     renderer->begin_scene();
     const auto direct_adopted = observe();
     require(direct_adopted.textures == 0 &&
-                direct_adopted.recycled_scenes < direct_orphan.recycled_scenes,
+                direct_adopted.storage_adoptions > direct_orphan.storage_adoptions,
             "Direct orphan adoption precondition was not reached");
+    // The clipped Scene held storage of its own, so the exchange must leave that in the pool.
+    require(direct_adopted.recycled_scenes == direct_orphan.recycled_scenes,
+            "Storage adoption threw away the producer Scene's own storage");
     submit();
     renderer->end_scene();
     require(read() == expected,

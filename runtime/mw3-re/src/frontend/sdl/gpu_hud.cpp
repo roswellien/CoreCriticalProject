@@ -393,6 +393,10 @@ void GpuHud::begin_frame(const uint16_t* target, int width, int height, int pitc
     for (const auto& source : sources_)
       source_bytes += source.second.image->pixels.size() * sizeof(uint32_t);
     if (sources_.size() > 512 || source_bytes > 128 * 1024 * 1024) sources_.clear();
+    uint64_t snapshot_bytes = 0;
+    for (const auto& item : source_snapshots_) snapshot_bytes += item.second.bytes();
+    if (source_snapshots_.size() > 512 || snapshot_bytes > 128 * 1024 * 1024)
+      source_snapshots_.clear();
   }
   zrndr::set_draw_observer(this);
 }
@@ -2105,6 +2109,145 @@ void GpuHud::span(const uint16_t* destination, uint32_t count, uint16_t colour) 
   ++spans_;
   ++frame_stats_.spans;
 }
+namespace {
+// How many bytes one pixel takes: a palette index, or a 16-bit colour.
+size_t source_pixel_bytes(const zimg::Texture& source) { return source.palette ? 1 : 2; }
+// How many palette colours a pixel can use. An index is one byte, and palettes are allocated with
+// 256 entries, so a file that claims more must not make us read past them.
+size_t used_palette_entries(const zimg::Texture& source) {
+  return std::min<size_t>(source.palette_count, 256);
+}
+bool rows_match(const std::vector<uint8_t>& saved, const void* plane, size_t row_bytes,
+                size_t stride_bytes, size_t rows) {
+  if (saved.size() != row_bytes * rows) return false;
+  const auto* now = static_cast<const uint8_t*>(plane);
+  for (size_t row = 0; row < rows; ++row)
+    if (std::memcmp(saved.data() + row * row_bytes, now + row * stride_bytes, row_bytes) != 0)
+      return false;
+  return true;
+}
+void copy_rows(std::vector<uint8_t>& saved, const void* plane, size_t row_bytes,
+               size_t stride_bytes, size_t rows) {
+  saved.resize(row_bytes * rows);
+  const auto* now = static_cast<const uint8_t*>(plane);
+  for (size_t row = 0; row < rows; ++row)
+    std::memcpy(saved.data() + row * row_bytes, now + row * stride_bytes, row_bytes);
+}
+}  // namespace
+GpuHud::SourceSnapshot* GpuHud::unchanged_source(const zimg::Texture* source, uint16_t key,
+                                                 bool want_identity) {
+  const auto found = source_snapshots_.find(source);
+  if (found == source_snapshots_.end()) return nullptr;
+  SourceSnapshot& saved = found->second;
+  const bool same_settings = saved.width == source->width && saved.height == source->height &&
+                             saved.key == key && saved.flags == source->flags &&
+                             saved.menu_mode == menu_mode_ &&
+                             saved.alpha.empty() == !source->alpha &&
+                             saved.palette.empty() == !source->palette;
+  if (!same_settings || (want_identity && !saved.has_identity)) return nullptr;
+  if (source->palette && !std::equal(saved.palette.begin(), saved.palette.end(), source->palette,
+                                     source->palette + used_palette_entries(*source)))
+    return nullptr;
+  const size_t width = source->width, stride = source->width_again, rows = source->height;
+  if (source->alpha && !rows_match(saved.alpha, source->alpha, width, stride, rows))
+    return nullptr;
+  const size_t pixel_bytes = source_pixel_bytes(*source);
+  const bool same_pixels = rows_match(saved.pixels, source->pixels, width * pixel_bytes,
+                                      stride * pixel_bytes, rows);
+  return same_pixels ? &saved : nullptr;
+}
+GpuHud::SourceSnapshot& GpuHud::remember_source(const zimg::Texture* source, uint16_t key,
+                                                bool has_identity, uint64_t identity) {
+  // Filled completely before it replaces the old one, so running out of memory half way can't
+  // leave old pixels next to a new identity.
+  SourceSnapshot saved;
+  saved.width = source->width;
+  saved.height = source->height;
+  saved.key = key;
+  saved.flags = source->flags;
+  saved.menu_mode = menu_mode_;
+  saved.has_identity = has_identity;
+  saved.identity = identity;
+  const size_t width = source->width, stride = source->width_again, rows = source->height;
+  const size_t pixel_bytes = source_pixel_bytes(*source);
+  copy_rows(saved.pixels, source->pixels, width * pixel_bytes, stride * pixel_bytes, rows);
+  if (source->alpha) copy_rows(saved.alpha, source->alpha, width, stride, rows);
+  if (source->palette)
+    saved.palette.assign(source->palette, source->palette + used_palette_entries(*source));
+  return source_snapshots_[source] = std::move(saved);
+}
+bool GpuHud::read_source(const zimg::Texture* source, uint16_t key, bool want_identity,
+                         SourceReading& reading) {
+  ++source_reads_;
+  std::vector<uint16_t> normalized;
+  if (want_identity) normalized.resize(size_t(source->width) * source->height);
+  uint64_t& hash = reading.hash;
+  hash = 0xcbf29ce484222325ULL;
+  fold(hash, source->width);
+  fold(hash, source->height);
+  auto cached = sources_.find(source);
+  const platform::HudImage* cached_img =
+      (cached != sources_.end() &&
+       cached->second.image->width == static_cast<uint32_t>(source->width) &&
+       cached->second.image->height == static_cast<uint32_t>(source->height))
+          ? cached->second.image.get()
+          : nullptr;
+  bool cached_pixels_match = (cached_img != nullptr);
+  std::shared_ptr<platform::HudImage>& image = reading.image;
+  if (!cached_pixels_match) {
+    image = std::make_shared<platform::HudImage>();
+    image->width = source->width;
+    image->height = source->height;
+    image->pixels.resize(size_t(source->width) * source->height);
+  }
+  for (int row = 0; row < source->height; ++row)
+    for (int column = 0; column < source->width; ++column) {
+      const size_t at = size_t(row) * source->width_again + column,
+                   into = size_t(row) * source->width + column;
+      unsigned index = 0;
+      if (source->palette) index = static_cast<const uint8_t*>(source->pixels)[at];
+      if (source->palette && index >= unsigned(source->palette_count)) {
+        if (menu_mode_) {
+          framebuffer_write(target_, "invalid image palette");
+          return false;
+        }
+        throw std::runtime_error("GPU HUD palette index is invalid");
+      }
+      const uint16_t pixel = source->palette ? source->palette[index]
+                                             : static_cast<const uint16_t*>(source->pixels)[at];
+      unsigned alpha = source->alpha ? source->alpha[at] : 255;
+      if (!source->alpha && (source->flags & zimg::kAlpha) &&
+          (source->palette ? index : pixel) == key)
+        alpha = 0;
+      if (want_identity) normalized[into] = alpha ? pixel : 0;
+      fold(hash, uint32_t(pixel) | alpha << 16);
+      if (alpha <= 3)
+        alpha = 0;
+      else if (alpha >= 252)
+        alpha = 255;
+      if (!menu_mode_ && pixel == 0xf81f && alpha == 255) {
+        framebuffer_write(target_, "unkeyed layer erase");
+        return false;
+      }
+      const uint32_t converted = rgb565::to_premultiplied_rgba8(pixel, alpha);
+      if (cached_pixels_match) {
+        if (cached_img->pixels[into] != converted) {
+          cached_pixels_match = false;
+          image = std::make_shared<platform::HudImage>();
+          image->width = source->width;
+          image->height = source->height;
+          image->pixels.resize(size_t(source->width) * source->height);
+          std::copy_n(cached_img->pixels.data(), into, image->pixels.data());
+          image->pixels[into] = converted;
+        }
+      } else {
+        image->pixels[into] = converted;
+      }
+    }
+  if (want_identity)
+    reading.identity = platform::hud_identity(source->width, source->height, normalized);
+  return true;
+}
 void GpuHud::image(const zimg::Texture* source, int32_t x, int32_t y, uint16_t key,
                    const zrndr::BlitRect* crop) {
   if ((shadow_layer_ && !observation_only_) || !target_ ||
@@ -2199,73 +2342,14 @@ void GpuHud::image(const zimg::Texture* source, int32_t x, int32_t y, uint16_t k
   const bool check_artwork = mission && !artwork_.empty();
   const bool pack_lookup = mission && !packs_ready_.empty();
   const bool want_identity = check_artwork || (mission && has_pack_legacy_);
-  std::vector<uint16_t> normalized;
-  if (want_identity) normalized.resize(size_t(source->width) * source->height);
-  uint64_t hash = 0xcbf29ce484222325ULL;
-  fold(hash, source->width);
-  fold(hash, source->height);
-  auto cached = sources_.find(source);
-  const platform::HudImage* cached_img =
-      (cached != sources_.end() &&
-       cached->second.image->width == static_cast<uint32_t>(source->width) &&
-       cached->second.image->height == static_cast<uint32_t>(source->height))
-          ? cached->second.image.get()
-          : nullptr;
-  bool cached_pixels_match = (cached_img != nullptr);
-  std::shared_ptr<platform::HudImage> image;
-  if (!cached_pixels_match) {
-    image = std::make_shared<platform::HudImage>();
-    image->width = source->width;
-    image->height = source->height;
-    image->pixels.resize(size_t(source->width) * source->height);
+  SourceSnapshot* snapshot = unchanged_source(source, key, want_identity);
+  SourceReading reading;
+  const bool was_read = snapshot == nullptr;
+  if (was_read) {
+    if (!read_source(source, key, want_identity, reading)) return;
+    snapshot = &remember_source(source, key, want_identity, reading.identity);
   }
-  for (int row = 0; row < source->height; ++row)
-    for (int column = 0; column < source->width; ++column) {
-      const size_t at = size_t(row) * source->width_again + column,
-                   into = size_t(row) * source->width + column;
-      unsigned index = 0;
-      if (source->palette) index = static_cast<const uint8_t*>(source->pixels)[at];
-      if (source->palette && index >= unsigned(source->palette_count)) {
-        if (menu_mode_) {
-          framebuffer_write(target_, "invalid image palette");
-          return;
-        }
-        throw std::runtime_error("GPU HUD palette index is invalid");
-      }
-      const uint16_t pixel = source->palette ? source->palette[index]
-                                             : static_cast<const uint16_t*>(source->pixels)[at];
-      unsigned alpha = source->alpha ? source->alpha[at] : 255;
-      if (!source->alpha && (source->flags & zimg::kAlpha) &&
-          (source->palette ? index : pixel) == key)
-        alpha = 0;
-      if (want_identity) normalized[into] = alpha ? pixel : 0;
-      fold(hash, uint32_t(pixel) | alpha << 16);
-      if (alpha <= 3)
-        alpha = 0;
-      else if (alpha >= 252)
-        alpha = 255;
-      if (!menu_mode_ && pixel == 0xf81f && alpha == 255) {
-        framebuffer_write(target_, "unkeyed layer erase");
-        return;
-      }
-      const uint32_t converted = rgb565::to_premultiplied_rgba8(pixel, alpha);
-      if (cached_pixels_match) {
-        if (cached_img->pixels[into] != converted) {
-          cached_pixels_match = false;
-          image = std::make_shared<platform::HudImage>();
-          image->width = source->width;
-          image->height = source->height;
-          image->pixels.resize(size_t(source->width) * source->height);
-          std::copy_n(cached_img->pixels.data(), into, image->pixels.data());
-          image->pixels[into] = converted;
-        }
-      } else {
-        image->pixels[into] = converted;
-      }
-    }
-  const uint64_t identity = want_identity
-                                ? platform::hud_identity(source->width, source->height, normalized)
-                                : 0;
+  const uint64_t identity = want_identity ? snapshot->identity : 0;
   std::shared_ptr<const platform::HudImage> selected;
   const auto enhanced = (!menu_mode_ && options_.text)
                             ? ztwod::host().hud_text_image(source, density_, key)
@@ -2290,17 +2374,18 @@ void GpuHud::image(const zimg::Texture* source, int32_t x, int32_t y, uint16_t k
     if (auto pack_image = lookup_pack_artwork(source, identity))
       selected = std::move(pack_image);
   }
-  if (!selected) {
-    if (cached_pixels_match && cached->second.hash == hash) {
-      selected = cached->second.image;
-    } else {
-      if (!image) {
-        image = std::make_shared<platform::HudImage>(*cached_img);
-      }
-      selected = std::move(image);
-      sources_[source] = {hash, selected};
-    }
+  if (!selected && !snapshot->image) {
+    // Unchanged, but until now other artwork stood in for it, so its conversion was not kept.
+    if (!was_read && !read_source(source, key, false, reading)) return;
+    // No new image means read_source found the converted pixels already in sources_. A different
+    // hash still gets its own copy, as before: the original colours differ even though the
+    // converted ones match.
+    if (!reading.image && sources_.at(source).hash != reading.hash)
+      reading.image = std::make_shared<platform::HudImage>(*sources_.at(source).image);
+    if (reading.image) sources_[source] = {reading.hash, std::move(reading.image)};
+    snapshot->image = sources_.at(source).image;
   }
+  if (!selected) selected = snapshot->image;
   int handle = -1;
   if (menu_mode_) {
     try {

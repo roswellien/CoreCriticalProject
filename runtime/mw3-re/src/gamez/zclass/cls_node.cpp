@@ -6,6 +6,7 @@
 #include "gamez/zclass/interp.h"
 #include <cstring>
 #include <new>
+#include <unordered_map>
 
 #include "gamez/zclass/camera.h"
 #include "gamez/zclass/class.h"
@@ -39,7 +40,11 @@ uint32_t draw_frame() { return zfix::fixed_clock_on() ? g_frames.drawn : g_frame
 
 namespace {
 std::uint64_t g_fixture_next_life = 1, g_fixture_pool = 1, g_fixture_load = 1;
-std::map<std::uint64_t, FixtureNodeProof> g_fixture_nodes;
+// Looked up for every node the world walk visits, in every drawn frame. A hash table finds
+// an entry in one step; the sorted map this was needed about a dozen, which cost nearly 3%
+// of the main thread's time. Nothing reads these entries in order, and an entry keeps its
+// address while others are added or removed, as in the map.
+std::unordered_map<std::uint64_t, FixtureNodeProof> g_fixture_nodes;
 // Lazily allocated only when camera history is enabled and a valid registered
 // life is queried; tracks structural motion-source continuity separately from
 // appearance-only mutations (opacity/blend tint).

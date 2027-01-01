@@ -8589,6 +8589,7 @@ int main(int argc, char **argv) {
       check_hemisphere_mid_scene_flush(window, backend);
       check_flattened_models(window, backend);
       check_scene_bindings(window, backend);
+      check_geometry_cleanup_slices(window, backend);
     } else if (pom_check) {
       check_owned_rigid_capture(window, backend);
       check_parallax(window, backend);
