@@ -18,6 +18,10 @@ import numpy as np
 F = np.float32
 GAITS = ("stand", "step", "walk", "trot", "run", "limp")
 MOVING = GAITS[2:]
+# The game only reads the footfalls of these two: it turns the step until they match, and
+# starts walking when a foot comes down (mech_data.cpp, mech_move.cpp).
+FOOTFALL_GAITS = ("step", "walk")
+MAX_FOOTFALL_SHIFT = 0.05
 REQUIRED = {"hip", "torso", "lfoot", "rfoot"}
 IK_CHANNELS = {side+part for side in "lr" for part in ("thigh", "calf")}
 ROTATION_ONLY = {"torso", "larm", "rarm", "lhand", "rhand"} | {
@@ -121,6 +125,18 @@ def decode_motion(document, gait):
             tracks[name] = (p, q)
     require(REQUIRED <= tracks.keys(), "Missing hip, torso or ankle channel.", gait)
     return tracks, F(F(n)/F(30))
+
+
+def hold_still_pose(stand):
+    """Show a one-frame standing pose twice; the mech stands exactly as before.
+
+    Every MW3 mech stands in a single frame, but the game's check of added mechs
+    (mech_source.cpp, "empty/one-key motion") wants at least two.
+    """
+    if stand.get("frame_count") != 1:
+        return stand
+    parts = [dict(part, frames=part["frames"] * 2) for part in stand["parts"]]
+    return dict(stand, frame_count=2, loop_time=2 / 30, parts=parts)
 
 
 def phase(time, duration, n, rate=1.):
@@ -321,7 +337,56 @@ def validate_knee_stance(frames, chicken, epsilon):
                 side=side, signed_bend=float(bend))
 
 
-def transfer(document, refs, scale, gait):
+def shown_movement(document, refs):
+    """Leave out parts that the game can't move on both detail models of this mech.
+
+    The game refuses a clip that moves a part one of the models lacks. MW3's far-away models
+    have no toes, and an import's toes are rigid with its feet, so toe movement is left out.
+    Some clips also move parts, such as ankles, that not even the MW3 mech itself has.
+    Returns the clip and why each part was left out. Any other missing part stays in and is
+    refused later.
+    """
+    left_out, kept = {}, []
+    for part in document["parts"]:
+        name = part["name"].lower()
+        on_mw3_mech = any(name in frames["world"] for frames in refs["donor"])
+        on_both_models = all(name in frames["world"] for frames in refs["target"])
+        if not on_mw3_mech:
+            left_out[name] = "MW3 doesn't show it on this mech either"
+        elif "toe" in name and not on_both_models:
+            left_out[name] = "the imported feet are one piece"
+        else:
+            kept.append(part)
+    return dict(document, parts=kept), left_out
+
+
+# The furthest the left foot may be moved to keep the loop's start: under half a centimetre.
+MAX_START_SHIFT = .005
+
+
+def keep_loop_start(donor_foot, foot, gait):
+    """Make the game start this loop at the same key as the MW3 mech's loop.
+
+    The game starts a loop where the left foot is furthest back (initialize). Two keys can be
+    almost equal there, and the import's other leg shape may then pick the other one, which
+    would put the movement out of step with the others while the game blends them.
+    """
+    key = int(np.argmin(donor_foot[:, 2]))
+    shift = float(foot[key, 2]-foot[:, 2].min())
+    if shift > 0:
+        require(shift <= MAX_START_SHIFT, "The movement would start at another moment than on the MW3 mech.",
+                gait, shift=shift)
+        foot[key, 2] = foot[:, 2].min()-F(1e-4)
+
+
+def transfer(document, refs, scale, gait, *, stride_share=1., hip_drop=0.):
+    """Give the target the donor's movement, `scale` times as large.
+
+    `hip_drop` carries the whole body that much lower while the feet stay where they are, and
+    `stride_share` shortens the movement along the ground. Neither changes how high a foot
+    is lifted: a lower lift with the same foot rotation would push the toes into the ground.
+    """
+    stride_scale = scale*stride_share
     source, duration = decode_motion(document, gait)
     donor, target = refs["donor"][0], refs["target"][0]
     hd0, ht0 = donor["local"]["hip"], target["local"]["hip"]
@@ -349,7 +414,8 @@ def transfer(document, refs, scale, gait):
         output[name] = (np.repeat(target["local"][name][None, :3, 3], len(positions), axis=0).astype(F),
                         np.asarray(rotations, F))
     output["hip"][0][:] = ht0[:3, 3]+scale*(source["hip"][0]-hd0[:3, 3])
-    output["hip"][0][:, 2] = scale*(source["hip"][0][:, 2]-hd0[2, 3])
+    output["hip"][0][:, 1] -= hip_drop
+    output["hip"][0][:, 2] = stride_scale*(source["hip"][0][:, 2]-hd0[2, 3])
     pd0, pt0 = hd0.copy(), ht0.copy()
     pd0[2, 3] = pt0[2, 3] = 0
     for side in "lr":
@@ -361,8 +427,10 @@ def transfer(document, refs, scale, gait):
             pt = pose(output["hip"][0][i], output["hip"][1][i], zero_travel=True)
             wd = pd @ np.append(source[name][0][i], 1)
             wt = gt0.copy()
-            wt[:3] += scale*(wd[:3]-gd0[:3])
+            wt[:3] += np.array([scale, scale, stride_scale])*(wd[:3]-gd0[:3])
             output[name][0][i] = (np.linalg.inv(pt) @ wt)[:3]
+    if gait in MOVING:
+        keep_loop_start(source["lfoot"][0], output["lfoot"][0], gait)
     result = copy.deepcopy(document)
     result["loop_time"] = float(duration)
     result['parts'] = [part for part in result['parts'] if part['name'].lower() in output]
@@ -460,17 +528,33 @@ def native_validation_times(native, legs):
     return sorted(times)
 
 
-def validate(document, donor_document, refs, scale, gait, chicken):
+def footfall_difference(first, second):
+    """How far apart two clips' left footfalls are, as a share of the loop (0 to 0.5).
+
+    The game looks for the footfall at playing speed, so its time has to be turned into the
+    place in the loop before two clips with different strides can be compared.
+    """
+    places = [clip["events"][0]*clip["mult"]/float(clip["duration"]) % 1 for clip in (first, second)]
+    difference = abs(places[0]-places[1])
+    return min(difference, 1-difference)
+
+
+def validate(document, donor_document, refs, scale, gait, chicken, *, stride_share=1.):
+    stride_scale = scale*stride_share
     tracks, duration = decode_motion(document, gait)
     donor_tracks, _ = decode_motion(donor_document, gait)
     stride = abs(float(F(tracks["hip"][0][-1, 2]-tracks["hip"][0][0, 2])))
     donor_stride = abs(float(F(donor_tracks["hip"][0][-1, 2]-donor_tracks["hip"][0][0, 2])))
     require(gait not in MOVING or stride >= 1., "Serialized stride is below 1.", gait, stride=stride)
-    require(abs(stride-scale*donor_stride) <= 1e-5*max(1., scale*donor_stride),
+    require(abs(stride-stride_scale*donor_stride) <= 1e-5*max(1., stride_scale*donor_stride),
             "Stride does not match the common trajectory scale.", gait, stride=stride)
     native = initialize(document, gait)
-    require(math.isfinite(native["best"]) and (gait == "stand" or native["best"] < .2),
-            "Native footfall crossing is missing.", gait, best=native["best"])
+    require(math.isfinite(native["best"]), "The game finds no footfall.", gait)
+    footfall_shift = footfall_difference(initialize(donor_document, gait), native)
+    if gait in FOOTFALL_GAITS:
+        require(footfall_shift <= MAX_FOOTFALL_SHIFT,
+                "The foot comes down at another moment than on the MW3 mech.", gait,
+                share_of_loop=footfall_shift)
     errors, contacts = [], {s: [] for s in "lr"}
     samples = validation_times(tracks, duration, refs["target_legs"])
     for time in samples:
@@ -485,14 +569,16 @@ def validate(document, donor_document, refs, scale, gait, chicken):
             gt = refs["target"][0]["world"][name][1, 3]
             clearance_d, clearance_t = wd[1]-gd, wt[1]-gt
             error = abs(clearance_t-scale*clearance_d)
-            require(error <= refs["epsilon"], "Transformed ankle height differs.", gait,
+            # Between two keys the hip turns while the foot moves straight, so the two mechs
+            # can't agree to the last digit there.
+            require(error <= 10*refs["epsilon"], "Transformed ankle height differs.", gait,
                     side=side, frame=time*30, error=float(error))
             require(clearance_d >= -.2 and clearance_t >= -scale*.2-refs["epsilon"],
                     "Foot has negative swing clearance.", gait, side=side, frame=time*30,
                     clearance=float(clearance_t))
             boundary = min(abs(abs(clearance_d)-.2)*scale, abs(abs(clearance_t)-scale*.2))
             donor_contact, target_contact = abs(clearance_d) <= .2, abs(clearance_t) <= scale*.2
-            require(boundary <= refs["epsilon"] or donor_contact == target_contact,
+            require(boundary <= 10*refs["epsilon"] or donor_contact == target_contact,
                     "Contact order changed.", gait, side=side, frame=time*30)
             contacts[side].append([float(time), bool(target_contact)])
             for lod in (0, 1):
@@ -514,9 +600,44 @@ def validate(document, donor_document, refs, scale, gait, chicken):
         require(np.linalg.norm(pn-p0) <= refs["epsilon"] and
                 2*math.acos(min(1., cosine)) <= 1e-4,
                 f"Closing pose differs for {name}.", gait)
-    return dict(stride=stride, scale=scale, footfall_best=native["best"], events=native["events"],
+    return dict(stride=stride, scale=scale, footfall_best=native["best"], footfall_shift=footfall_shift, events=native["events"],
                 mult=native["mult"], native_reach_clamps=0, samples=len(samples),
                 max_reconstruction_error=max(errors), contacts=contacts)
+
+
+def fit_movement(motion, refs, gait, chicken, hip_height, failures, check_visual):
+    """Find the smallest change that lets the legs follow this movement, or return None.
+
+    The legs are never stretched. If they are too short, the body is carried a little lower,
+    by at most a tenth of the hip height. If that isn't enough, the stride gets shorter.
+    """
+    scale = refs["s0"]
+    for reduction in range(11):
+        stride_share = 1-.05*reduction
+        for percent in range(11):
+            # A standing mech must keep its height, or it would sink when it stops.
+            if gait == "stand" and percent:
+                break
+            hip_drop = percent/100*hip_height
+            attempt = dict(scale=scale, hip_drop=hip_drop, reduction=1-stride_share)
+            try:
+                document = transfer(motion, refs, scale, gait,
+                                    stride_share=stride_share, hip_drop=hip_drop)
+                report = validate(document, motion, refs, scale, gait, chicken,
+                                  stride_share=stride_share)
+                visual = check_visual(document, scale*stride_share)
+                if visual["accepted"]:
+                    return document, dict(report, **attempt, visual=visual)
+                error = GaitError(gait, "Visual gait check failed.", failures=visual["failures"])
+            except GaitError as refusal:
+                error = refusal
+            failures.append({**attempt, **error.record})
+            only_out_of_reach = "distance" in error.record or (
+                error.record.get("failures")
+                and all(row["check"] == "reach_clamps" for row in error.record["failures"]))
+            if not only_out_of_reach:
+                break
+    return None
 
 
 def prepare_gaits(project, donors, targets, motions, chicken, scenes, output, *, gaits=GAITS, definition=None):
@@ -525,10 +646,10 @@ def prepare_gaits(project, donors, targets, motions, chicken, scenes, output, *,
     A staged subset supports incremental fitting diagnostics. Export callers must
     request the default six and require accepted=True, then confirm any reduction.
     """
-    from donor_gait_check import (check_visual, reach_inputs, stock_sole_vertices,
-                                 visual_reaches, write_strip_poses)
+    from donor_gait_check import check_visual, stock_sole_vertices, write_strip_poses
     output = Path(output)
     require(not output.exists(), "Choose a new gait output directory.")
+    motions = dict(motions, stand=hold_still_pose(motions["stand"]))
     transitions = None
     try:
         require(tuple(gaits) != GAITS or definition is not None,
@@ -543,7 +664,9 @@ def prepare_gaits(project, donors, targets, motions, chicken, scenes, output, *,
         refs["ground_speed"] = definition_speed(definition) if definition is not None else 10.
         for frames in refs["target"]:
             validate_knee_stance(frames, chicken, refs["epsilon"])
+        left_out = {}
         for gait in gaits:
+            motions[gait], left_out[gait] = shown_movement(motions[gait], refs)
             decode_motion(motions[gait],gait)
     except GaitError as error:
         output.mkdir(parents=True)
@@ -555,65 +678,28 @@ def prepare_gaits(project, donors, targets, motions, chicken, scenes, output, *,
     for frames in refs["target"]+refs["donor"]:
         frames["chicken"] = chicken
     refs["stock_soles"] = [stock_sole_vertices(c, motions["stand"]) for c in donors]
-    failures, accepted = [], None
-    for reduction in range(11):
-        scale = refs["s0"]*(1-.05*reduction)
-        generated, reports = {}, {}
-        try:
-            for gait in gaits:
-                document = transfer(motions[gait], refs, scale, gait)
-                reports[gait] = validate(document, motions[gait], refs, scale, gait, chicken)
-                generated[gait] = document
-            # Drop is a visual walking pelvis correction, never a stretched leg.
-            # Find the smallest constant value to numerical tolerance before
-            # considering the next bounded trajectory reduction.
-            hip_height = abs(project["rig"]["bones"][0]["rest"][11])
-            maximum = .1*hip_height
-            def visual(drop):
-                return {g: check_visual(project, generated[g], motions[g], refs, scenes,
-                                        scale, drop, g) for g in gaits}
-            drop = 0.
-            inputs = [current for g in gaits for current in reach_inputs(generated[g], refs, g)]
-            if not visual_reaches(project['rig'], inputs, 0.):
-                if visual_reaches(project['rig'], inputs, maximum):
-                    low, high = 0., maximum
-                    for _ in range(18):
-                        middle = (low+high)/2
-                        if visual_reaches(project['rig'], inputs, middle):
-                            high = middle
-                        else:
-                            low = middle
-                    drop = high
-                else:
-                    upper_reports = visual(maximum)
-                    failed = next((g, row) for g, row in upper_reports.items() if not row["accepted"])
-                    raise GaitError(failed[0], "Visual gait check failed.", failures=failed[1]["failures"])
-            visual_reports = visual(drop)
-            if any(not row['accepted'] for row in visual_reports.values()):
-                failed = next((g, row) for g, row in visual_reports.items() if not row['accepted'])
-                raise GaitError(failed[0], "Visual gait check failed.", failures=failed[1]['failures'])
-            for gait in gaits:
-                reports[gait]["visual"] = visual_reports[gait]
-                reports[gait]["hip_drop"] = drop
-                reports[gait]["reduction"] = .05*reduction
-            accepted = dict(version=1, accepted=True, s0=refs["s0"], scale=scale, hip_drop=drop,
-                            reduction=.05*reduction, confirmation_required=bool(reduction or drop),
-                            movements=reports, attempts=failures, complete=tuple(gaits) == GAITS)
-            accepted["transitions"] = transitions
-            accepted['toe_lods'] = refs['toe_lods']
-            accepted['toe_omissions'] = {name:[lod for lod in (0,1) if lod not in refs['toe_lods'][name]]
-                                       for document in motions.values() for name in (part['name'].lower() for part in document['parts'])
-                                       if 'toe' in name and refs['toe_lods'][name] != [0,1]}
+    failures, generated, reports = [], {}, {}
+    hip_height = abs(project["rig"]["bones"][0]["rest"][11])
+    for gait in gaits:
+        fitted = fit_movement(motions[gait], refs, gait, chicken, hip_height, failures,
+                              lambda document, scale: check_visual(
+                                  project, document, motions[gait], refs, scenes, scale, 0., gait))
+        if fitted is None:
             break
-        except GaitError as error:
-            failures.append(dict(scale=scale, reduction=.05*reduction, **error.record))
+        generated[gait], reports[gait] = fitted
+    accepted = None
+    if len(generated) == len(gaits):
+        changed = any(row["hip_drop"] or row["reduction"] for row in reports.values())
+        accepted = dict(version=1, accepted=True, s0=refs["s0"], confirmation_required=changed,
+                        movements=reports, attempts=failures, complete=tuple(gaits) == GAITS,
+                        transitions=transitions, left_out=left_out)
     output.mkdir(parents=True)
     if accepted is None:
         accepted = dict(version=1, accepted=False, s0=refs["s0"], movements={}, attempts=failures,
                         message="Refit standing pivots/grounding, choose another motion donor, or supply qualified own gaits.")
-    if accepted.get("clips_accepted", accepted["accepted"]):
+    if accepted["accepted"]:
         for gait, document in generated.items():
             (output/f"{project['model']}_{gait}.json").write_text(json.dumps(document, allow_nan=False), encoding="utf-8")
-            write_strip_poses(output, project, generated[gait], refs, scenes, accepted["hip_drop"], gait)
+            write_strip_poses(output, project, generated[gait], refs, scenes, 0., gait)
     (output/"gait-report.json").write_text(json.dumps(accepted, allow_nan=False), encoding="utf-8")
     return accepted

@@ -1037,8 +1037,12 @@ def run_donor_fit(request_path, *, blender=None):
         report["gaits"] = _file(gait_folder/"gait-report.json",stage)
         for movement, upper in (gait_report.get("transitions") or {}).get("capped",{}).items():
             warnings.append(f"Movement note: {movement} upper speed range capped from {upper:g} to 1; lower bound kept.")
-        for name, lods in gait_report.get("toe_omissions",{}).items():
-            warnings.append(f"Movement note: {name} is not shown in LOD {','.join(map(str,lods))}, matching the stock movement donor.")
+        parts_by_reason = {}
+        for parts in gait_report.get("left_out",{}).values():
+            for name, reason in parts.items():
+                parts_by_reason.setdefault(reason,set()).add(name)
+        for reason, names in sorted(parts_by_reason.items()):
+            warnings.append(f"Movement note: {', '.join(sorted(names))} will not move: {reason}.")
         if not gait_report["accepted"]:
             failures = ([gait_report["transition_refusal"]] if gait_report.get("transition_refusal")
                         else gait_report["attempts"][-1:])
@@ -1046,9 +1050,6 @@ def run_donor_fit(request_path, *, blender=None):
                 warnings.append(f"Movement {failure['gait']}, {failure['side']}, frame {failure['frame']:g}: "
                                 f"{failure['message']} Gait export refused; refit the pivots or choose another motion donor.")
         else:
-            project["rig"]["hip_drop"] = gait_report["hip_drop"]
-            _write(stage/"project.candidate.json",project)
-            report["candidate"] = _file(stage/"project.candidate.json",stage)
             for movement, result in gait_report["movements"].items():
                 warnings.append(f"Movement {movement}: scale {result['scale']:.6g}, stride {result['stride']:.6g}, "
                                 f"hip drop {result['hip_drop']:.6g}; {result['reduction']:.0%} stride reduction. "

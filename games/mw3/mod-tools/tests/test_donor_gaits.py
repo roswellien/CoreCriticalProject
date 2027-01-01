@@ -5,6 +5,7 @@ import math
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +15,7 @@ ROOT = TOOLS.parents[2]
 sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(ROOT/'tools/packs'))
 import donor_gaits as g
-from donor_gait_check import integrate_velocity, retarget
+from donor_gait_check import nearby_lift, integrate_velocity, retarget
 
 FIXTURE = ROOT/'tests/fixtures/donor-gaits/parity-v1.json'
 
@@ -142,6 +143,52 @@ class DonorGaitTests(unittest.TestCase):
             self.assertAlmostEqual(document['loop_time'], 4/30, delta=1e-7)
             self.assertAlmostEqual(g.validate(document, self.data['motion'], refs, factor, 'walk', False)['stride'], 3*factor, delta=1e-6)
 
+    def test_a_lower_body_and_shorter_stride_leave_the_lift_of_the_foot_alone(self):
+        refs = authored_references(1.)
+        document = g.transfer(self.data['motion'], refs, 1., 'walk', stride_share=.9, hip_drop=.2)
+        donor, _ = g.decode_motion(self.data['motion'], 'walk')
+        tracks, _ = g.decode_motion(document, 'walk')
+        np.testing.assert_allclose(tracks['hip'][0][:, 1], donor['hip'][0][:, 1]-.2, atol=1e-6)
+        np.testing.assert_allclose(tracks['hip'][0][:, 2], donor['hip'][0][:, 2]*.9, atol=1e-6)
+        np.testing.assert_allclose(tracks['lfoot'][0][:, 1], donor['lfoot'][0][:, 1]+.2, atol=1e-6)
+        np.testing.assert_allclose(tracks['lfoot'][0][:, 2], donor['lfoot'][0][:, 2]*.9, atol=1e-6)
+        g.validate(document, self.data['motion'], refs, 1., 'walk', False, stride_share=.9)
+
+    def test_the_loop_keeps_the_mw3_start_by_moving_the_foot_a_hair_or_refuses(self):
+        donor_foot = np.zeros((4, 3), np.float32)
+        donor_foot[:, 2] = [0, -1, -.99, 0]
+        for shift, accepted in ((.004, True), (.006, False)):
+            foot = donor_foot.copy()
+            foot[2, 2] = -1-shift
+            if accepted:
+                g.keep_loop_start(donor_foot, foot, 'limp')
+                self.assertEqual(int(np.argmin(foot[:, 2])), 1)
+                self.assertAlmostEqual(float(foot[1, 2]), -1-shift, delta=2e-4)
+            else:
+                with self.assertRaisesRegex(g.GaitError, 'another moment'):
+                    g.keep_loop_start(donor_foot, foot, 'limp')
+
+    def test_the_body_is_lowered_before_the_stride_is_shortened(self):
+        tried = []
+        def transfer(motion, refs, scale, gait, *, stride_share, hip_drop):
+            tried.append((round(1-stride_share, 2), round(hip_drop, 2)))
+            if stride_share > .97 or hip_drop < .03:
+                raise g.GaitError(gait, 'Ankle is unreachable.', distance=2.)
+            return 'clip'
+        accept = lambda document, scale: dict(accepted=True, failures=[])
+        with unittest.mock.patch.multiple(g, transfer=transfer, validate=lambda *a, **k: {}):
+            failures = []
+            document, report = g.fit_movement(None, dict(s0=1.), 'run', True, 1., failures, accept)
+            self.assertIsNone(g.fit_movement(None, dict(s0=1.), 'stand', True, 1., [], accept))
+        self.assertEqual((document, round(report['reduction'], 2), report['hip_drop']), ('clip', .05, .03))
+        self.assertEqual(tried[:15], [(0., n/100) for n in range(11)]+[(.05, n/100) for n in range(4)])
+        self.assertEqual(len(failures), 14)
+
+    def test_lift_off_is_compared_with_mw3_just_before_and_after(self):
+        places = np.array([0., .02, .5, .98])
+        soles = np.array([-.1, .3, -.2, .1])
+        self.assertEqual([nearby_lift(places, soles, i) for i in range(4)], [.3, .3, 0., .1])
+
     def test_stride_exactly_one_and_below_one(self):
         refs = authored_references(1.)
         for stride in (1., .99999):
@@ -235,24 +282,30 @@ class DonorGaitTests(unittest.TestCase):
             bones.append(dict(name=row['name'],control=row['control'],parent=row['parent'],rest=matrix.reshape(-1).tolist()))
             references.append(dict(name=row['control'],rest=matrix.reshape(-1).tolist()))
         rig = dict(bones=bones,references=references,walk_x=[0,0],walk_z=[0,0],hip_drop=0,ground_reference=True)
-        project = dict(model='authored',rig=rig,target_height=6.)
+        project = dict(model='authored',rig=rig,target_height=6.,lods=[dict(height_tolerance=.02)]*2)
         objects = []
         for name, points in (('Foot0_Left',[[0,1,0],[.2,1,0],[0,1.2,0]]),
                              ('Foot0_Right',[[0,-1,0],[.2,-1,0],[0,-1.2,0]]),
                              ('Pelvis',[[0,0,4],[0,1,4],[0,0,6]])):
             objects.append(dict(vertices=[dict(position=p,weights=[[name,1.]]) for p in points]))
         scene = dict(objects=objects)
+        # Every MW3 mech stands in one single frame.
         stand = copy.deepcopy(self.data['motion'])
+        stand.update(frame_count=1,loop_time=1/30)
         for part in stand['parts']:
-            for frame in part['frames']:
-                frame['translation']['z'] = 0
+            part['frames'] = part['frames'][:1]
+            part['frames'][0]['translation']['z'] = 0
         motions = dict(stand=stand,step=self.data['motion'],walk=self.data['motion'])
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)/'gaits'
             result = g.prepare_gaits(project,[controller]*2,[controller]*2,motions,True,[scene]*2,
                                      output,gaits=('stand','step','walk'))
             self.assertTrue(result['accepted'], result)
-            self.assertEqual(result['hip_drop'],0)
+            self.assertEqual(result['movements']['walk']['hip_drop'],0)
+            written = json.loads((output/'authored_stand.json').read_text())
+            self.assertEqual(written['frame_count'],2)
+            for part in written['parts']:
+                self.assertEqual(part['frames'][0],part['frames'][1])
             self.assertEqual(result['movements']['walk']['visual']['cadence_factor'],1)
             for gait in motions:
                 with np.load(output/f'authored_{gait}-strip.npz',allow_pickle=False) as data:
@@ -261,6 +314,13 @@ class DonorGaitTests(unittest.TestCase):
             slips = result['movements']['walk']['visual']['lods'][0]['stance_slip']
             self.assertTrue(slips)
             self.assertTrue(all(row['slip'] <= row['allowed'] for row in slips))
+            for lift, accepted in ((.008,True),(.02,False)):
+                lifted = copy.deepcopy(scene)
+                for point in lifted['objects'][0]['vertices']:
+                    point['position'][2] += lift
+                result = g.prepare_gaits(project,[controller]*2,[controller]*2,motions,True,[lifted,scene],
+                                         Path(directory)/f'lift-{accepted}',gaits=('stand',))
+                self.assertEqual(result['accepted'],accepted,lift)
 
     def test_asymmetric_stand_has_no_required_foot_crossing(self):
         motion = copy.deepcopy(self.data['motion'])
@@ -276,8 +336,31 @@ class DonorGaitTests(unittest.TestCase):
         for key, source in (('donor_legs','donor'),('target_legs','target')):
             refs[key] = [{s:g.leg_geometry(f,s) for s in 'lr'} for f in refs[source]]
         self.assertAlmostEqual(g.validate(motion,motion,refs,1.,'stand',True)['footfall_best'],1.)
-        with self.assertRaisesRegex(g.GaitError,'crossing'):
-            g.validate(motion,motion,refs,1.,'step',True)
+        # MW3's own clips do the same, so only a difference from them counts.
+        self.assertEqual(g.validate(motion,motion,refs,1.,'step',True)['footfall_shift'],0)
+
+    def test_a_step_or_walk_with_the_footfall_elsewhere_is_refused(self):
+        refs = authored_references(1.)
+        document = g.transfer(self.data['motion'],refs,1.,'walk')
+        real = g.initialize
+        def moved(source, gait, speed=None):
+            clip = real(source,gait,speed)
+            if source is document:
+                clip['events'][0] += .1*float(clip['duration'])/clip['mult']
+            return clip
+        with unittest.mock.patch.object(g,'initialize',moved):
+            for gait in ('step','walk'):
+                with self.assertRaisesRegex(g.GaitError,'another moment'):
+                    g.validate(document,self.data['motion'],refs,1.,gait,False)
+            report = g.validate(document,self.data['motion'],refs,1.,'trot',False)
+        self.assertAlmostEqual(report['footfall_shift'],.1,places=6)
+
+    def test_the_footfall_place_ignores_how_fast_the_loop_plays(self):
+        slow = dict(events=[.2],mult=1.,duration=2.)
+        fast = dict(events=[.05],mult=4.,duration=2.)
+        late = dict(events=[1.9],mult=1.,duration=2.)
+        self.assertAlmostEqual(g.footfall_difference(slow,fast),0)
+        self.assertAlmostEqual(g.footfall_difference(slow,late),.15)
 
     def test_parent_rest_conjugation_maps_donor_x_to_target_minus_y(self):
         refs = authored_references(1.)
@@ -307,11 +390,16 @@ class DonorGaitTests(unittest.TestCase):
         refs = g.references([close,distant],[close,distant],{'parts':[]},10.)
         self.assertEqual(refs['toe_lods']['ltoe01'],[0])
         source = copy.deepcopy(self.data['motion'])
-        toe = copy.deepcopy(source['parts'][1])
-        toe['name'] = 'ltoe01'
-        source['parts'].append(toe)
-        result = g.transfer(source,refs,1.,'walk')
-        self.assertIn('ltoe01',[part['name'] for part in result['parts']])
+        for name in ('ltoe01','rankle'):
+            source['parts'].append(dict(copy.deepcopy(source['parts'][1]),name=name))
+        shown, left_out = g.shown_movement(source,refs)
+        self.assertEqual(left_out,{'ltoe01':'the imported feet are one piece',
+                                   'rankle':"MW3 doesn't show it on this mech either"})
+        self.assertEqual(shown['parts'],self.data['motion']['parts'])
+        # Only toes may go: an arm that one model lacks is a broken fit, not a detail.
+        refs['donor'][0]['world']['larm'] = np.eye(4)
+        source['parts'].append(dict(copy.deepcopy(source['parts'][1]),name='larm'))
+        self.assertIn('larm',[part['name'] for part in g.shown_movement(source,refs)[0]['parts']])
         with self.assertRaisesRegex(g.GaitError,'toe mapping'):
             g.references([close,distant],[close,close],{'parts':[]},10.)
 

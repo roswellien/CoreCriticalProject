@@ -225,18 +225,24 @@ def integrate_velocity(velocities, start, end, duration):
     return total
 
 
-def reach_inputs(document, refs, gait):
-    """Cache native playback poses for the bounded walking-drop search."""
-    native = initialize(document, gait)
-    result = []
-    for frames in refs['target']:
-        for time in native_validation_times(native,refs['target_legs']):
-            result.append(control_pose(frames, native['tracks'], time, native['duration'],gait))
-    return result
+# How far a sole may be from the ground, as a share of the mech's height: about one
+# centimetre up close, where MW3's own Bushwacker stands half a centimetre too deep.
+# The far-away model is simplified, which moves its soles by up to seven centimetres.
+CONTACT_TOLERANCE = (0.0015, 0.01)
+# A planted foot may slide no more than the MW3 mech's own, at the import's size. The one
+# percent covers the few millimetres by which transfer() may move a foot (keep_loop_start).
+SLIP_ALLOWANCE = 1.01
+# In a trot or run MW3's mechs leave the ground for a moment. A foot of another shape leaves
+# it slightly sooner or later: by up to this share of the loop, and two centimetres in height.
+LIFT_OFF_WINDOW = 0.025
+LIFT_OFF_TOLERANCE = (0.0025, 0.01)
 
 
-def visual_reaches(rig, inputs, drop):
-    return all(retarget(rig, current, drop)[2] == 0 for current in inputs)
+def nearby_lift(places, lowest_soles, index):
+    """How far the MW3 mech's feet are off the ground around this place in the loop, or 0."""
+    distance = np.abs(places-places[index])
+    nearby = np.minimum(distance, 1-distance) <= LIFT_OFF_WINDOW
+    return max(0., float(lowest_soles[nearby].max()))
 
 
 def check_visual(project, document, donor_document, refs, scenes, scale, drop, gait):
@@ -263,9 +269,13 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
         soles = {s: [name for name in vertices if name in ("Foot0_"+s, "Toe_"+s)] for s in ("Left", "Right")}
         require(all(soles.values()), "Both fitted feet need sole geometry.")
         standing_low = [min(float(vertices[name][:, 2].min()) for name in soles[s]) for s in ("Left", "Right")]
-        require(max(map(abs, standing_low)) <= refs["epsilon"], "Standing sole is not on the ground.")
+        contact = CONTACT_TOLERANCE[lod]*project["target_height"]
+        require(max(map(abs, standing_low)) <= contact, "Standing sole is not on the ground.",
+                gait, lod=lod, soles=standing_low)
         full_height = max(points[:, 2].max() for points in vertices.values())-min(points[:, 2].min() for points in vertices.values())
-        require(abs(full_height-project["target_height"]) <= refs["epsilon"], "Standing height changed.")
+        # The converter judges the height by this same limit.
+        height_tolerance = project["lods"][lod]["height_tolerance"]*project["target_height"]
+        require(abs(full_height-project["target_height"]) <= height_tolerance, "Standing height changed.", gait, lod=lod)
         poses, deltas, clamp_frames, gaps, length_change, bends, low, ankle = [], [], [], {}, 0., [], [], []
         for i, time in enumerate(times):
             frame_number = 60*time/float(duration)
@@ -328,13 +338,19 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                 minima.append(min(points))
             stock_low.append(minima)
         stock_low = np.asarray(stock_low)
+        stock_support = stock_low.min(axis=1)
+        places = np.asarray(times, float)/float(duration)
         for i in range(len(times)):
             frame_number = 60*times[i]/float(duration)
             for side in range(2):
-                if low[i, side] < min(0., stock_low[i, side])-refs["epsilon"]:
+                # A sole that already stands a little deep isn't the movement's fault.
+                deepest_allowed = min(0., stock_low[i, side])+min(0., standing_low[side])-contact
+                if low[i, side] < deepest_allowed:
                     failures.append(dict(lod=lod, check="sole_penetration", frame=frame_number,
                                          side=side, measured=float(low[i, side]), stock=float(stock_low[i, side])))
-            if gait in MOVING and min(low[i]) > refs["epsilon"]:
+            stock_lift = nearby_lift(places, stock_support, i)
+            lift_tolerance = LIFT_OFF_TOLERANCE[lod]*project["target_height"]
+            if gait in MOVING and min(low[i]) > stock_lift+lift_tolerance:
                 failures.append(dict(lod=lod, check="ground_support", frame=frame_number, error=float(min(low[i]))))
         slip, slip_failures = [], []
         if gait in MOVING:
@@ -353,7 +369,7 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                         if contact(times[i-1]) and contact(time):
                             fitted_slip = abs(travel_t+ankle[i, side]-ankle[i-1, side])
                             stock_slip = abs(travel_d+wd[side]-previous_wd[side])
-                            allowed = scale*stock_slip+refs["epsilon"]
+                            allowed = SLIP_ALLOWANCE*scale*stock_slip+refs["epsilon"]
                             row = dict(frame=60*time/float(duration), side=prefix, slip=float(fitted_slip), stock=float(stock_slip), allowed=float(allowed),
                                        hip_travel=float(travel_t), ankle_change=float(ankle[i,side]-ankle[i-1,side]),
                                        elapsed_seconds=(time-times[i-1])/target['mult'])
