@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import sys
 import tempfile
 import unittest
@@ -403,21 +404,25 @@ class SpawnNavValidationTests(unittest.TestCase):
 
 
 def make_ground_scene() -> tuple[list[dict], list[dict]]:
-    """A floor quad at y=0 and a hill quad lifted to y=6 by its node's ty."""
+    """A floor quad at y=0 and a hill quad lifted to y=6 by its node's ty.
+
+    Every face winds so the game's directed edge test takes it as ground (its normal
+    points up): corner 0, then the corners counterclockwise seen from above.
+    """
     world = make_world_node(
         left=-100.0, top=-100.0, right=100.0, bottom=100.0, rows=1, columns=1
     )
     floor_model = make_terrain_model(
         [
             (-100.0, 0.0, -100.0),
-            (100.0, 0.0, -100.0),
-            (100.0, 0.0, 100.0),
             (-100.0, 0.0, 100.0),
+            (100.0, 0.0, 100.0),
+            (100.0, 0.0, -100.0),
         ]
     )
     floor_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
     hill_model = make_terrain_model(
-        [(-10.0, 0.0, -10.0), (10.0, 0.0, -10.0), (10.0, 0.0, 10.0), (-10.0, 0.0, 10.0)]
+        [(-10.0, 0.0, -10.0), (-10.0, 0.0, 10.0), (10.0, 0.0, 10.0), (10.0, 0.0, -10.0)]
     )
     hill_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
     hill_transform = {
@@ -433,6 +438,60 @@ def make_ground_scene() -> tuple[list[dict], list[dict]]:
         make_terrain_node("hill", 1, hill_model, cell_x=0, cell_z=0, transform=hill_transform),
     ]
     return nodes, [floor_model, hill_model]
+
+
+def _make_two_surface_scene(top_y: float) -> tuple[list[dict], list[dict]]:
+    """A floor quad at y=0 over the whole area and one quad at top_y over (0, 0)."""
+    world = make_world_node(
+        left=-100.0, top=-100.0, right=100.0, bottom=100.0, rows=1, columns=1
+    )
+    floor_model = make_terrain_model(
+        [
+            (-100.0, 0.0, -100.0),
+            (-100.0, 0.0, 100.0),
+            (100.0, 0.0, 100.0),
+            (100.0, 0.0, -100.0),
+        ]
+    )
+    floor_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
+    top_model = make_terrain_model(
+        [(-5.0, top_y, -5.0), (-5.0, top_y, 5.0), (5.0, top_y, 5.0), (5.0, top_y, -5.0)]
+    )
+    top_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
+    nodes = [
+        world,
+        make_terrain_node("floor", 0, floor_model, cell_x=0, cell_z=0),
+        make_terrain_node("top", 1, top_model, cell_x=0, cell_z=0),
+    ]
+    return nodes, [floor_model, top_model]
+
+
+def _add_surface(
+    nodes: list[dict],
+    models: list[dict],
+    name: str,
+    corners: list[tuple[float, float, float]],
+    *,
+    strip: bool = False,
+    active: bool = True,
+    altitude_surface: bool = True,
+    terrain: bool = True,
+    parent: int = 0,
+    transform: object = "Initial",
+) -> dict:
+    """Append one node with one polygon over `corners` (wound up), and return the node."""
+    model = make_terrain_model(corners)
+    model["polygons"] = [
+        {"vertex_indices": list(range(len(corners))), "flags": {"tri_strip": strip}}
+    ]
+    node = make_terrain_node(name, len(models), model, cell_x=0, cell_z=0, transform=transform)
+    node["flags"]["active"] = active
+    node["flags"]["terrain"] = terrain
+    node["flags"]["altitude_surface"] = altitude_surface
+    node["parent_indices"] = [parent]
+    nodes.append(node)
+    models.append(model)
+    return node
 
 
 class GroundLookupTests(unittest.TestCase):
@@ -472,9 +531,9 @@ class GroundLookupTests(unittest.TestCase):
         prop_model = make_terrain_model(
             [
                 (-100.0, 99.0, -100.0),
-                (100.0, 99.0, -100.0),
-                (100.0, 99.0, 100.0),
                 (-100.0, 99.0, 100.0),
+                (100.0, 99.0, 100.0),
+                (100.0, 99.0, -100.0),
             ]
         )
         prop_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
@@ -487,7 +546,7 @@ class GroundLookupTests(unittest.TestCase):
     def test_ground_reflects_terrain_edits(self) -> None:
         nodes, models = make_ground_scene()
         triangle_model = make_terrain_model(
-            [(0.0, 0.0, 0.0), (50.0, 0.0, 0.0), (0.0, 0.0, 50.0)]
+            [(0.0, 0.0, 0.0), (0.0, 0.0, 50.0), (50.0, 0.0, 0.0)]
         )
         triangle_model["polygons"] = [{"vertex_indices": [0, 1, 2], "flags": {}}]
         nodes.append(make_terrain_node("tilt", 2, triangle_model, cell_x=0, cell_z=0))
@@ -499,6 +558,132 @@ class GroundLookupTests(unittest.TestCase):
         self.assertEqual(len(heights), 2)
         self.assertAlmostEqual(sorted(heights)[1], 12.0, delta=1e-6)
         self.assertEqual(sorted(heights)[0], 0.0)
+
+    def test_a_face_seen_from_below_is_not_ground(self) -> None:
+        nodes, models = make_ground_scene()
+        # The same quad wound the other way faces down, and the game's directed edge
+        # test refuses it.
+        _add_surface(
+            nodes,
+            models,
+            "ceiling",
+            [(-20.0, 50.0, -20.0), (20.0, 50.0, -20.0), (20.0, 50.0, 20.0), (-20.0, 50.0, 20.0)],
+        )
+        self.assertEqual(sorted(map_scenery.ground_heights(nodes, models, 0.0, 0.0)), [0.0, 6.0])
+
+    def test_a_point_exactly_on_an_outer_edge_is_ground(self) -> None:
+        nodes, models = make_ground_scene()
+        # (-100, 0) lies exactly on the floor quad's edge; the game's 0.0001 tolerance
+        # keeps the point on the ground.
+        self.assertEqual(map_scenery.ground_heights(nodes, models, -100.0, 0.0), [0.0])
+
+    def test_a_strip_counts_with_the_games_corner_order(self) -> None:
+        nodes, models = make_ground_scene()
+        # point_polygon (gmod_hit.cpp 0x0054be40) cuts a strip into (v0, v1, v2) and
+        # (v1, v3, v2) — not consecutive triples, whose second triangle would wind
+        # down and count for nothing.
+        _add_surface(
+            nodes,
+            models,
+            "strip",
+            [(30.0, 7.0, 0.0), (30.0, 7.0, 10.0), (40.0, 7.0, 0.0), (40.0, 7.0, 10.0)],
+            strip=True,
+        )
+        # (32, 2) lies in the first triangle; (38, 8) only in the second.
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 32.0, 2.0), [0.0, 7.0])
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 38.0, 8.0), [0.0, 7.0])
+
+    def test_a_bridge_without_the_terrain_flag_counts(self) -> None:
+        nodes, models = make_ground_scene()
+        _add_surface(
+            nodes,
+            models,
+            "bridge",
+            [(-5.0, 9.0, -5.0), (-5.0, 9.0, 5.0), (5.0, 9.0, 5.0), (5.0, 9.0, -5.0)],
+            terrain=False,
+        )
+        self.assertEqual(
+            sorted(map_scenery.ground_heights(nodes, models, 0.0, 0.0)), [0.0, 6.0, 9.0]
+        )
+
+    def test_an_inactive_node_is_left_out(self) -> None:
+        nodes, models = make_ground_scene()
+        nodes[2]["flags"]["active"] = False  # the hill
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 0.0, 0.0), [0.0])
+
+    def test_a_child_inherits_its_parents_rotation(self) -> None:
+        nodes, models = make_ground_scene()
+        yaw_90 = {
+            "RotateTranslateScale": {
+                "rotate": {"x": 0.0, "y": math.pi / 2, "z": 0.0},
+                "translate": {"x": 0.0, "y": 0.0, "z": 0.0},
+                "scale": {"x": 1.0, "y": 1.0, "z": 1.0},
+            }
+        }
+        parent = make_terrain_node(
+            "rot_parent", 0, models[0], cell_x=0, cell_z=0, transform=yaw_90
+        )
+        parent["model_index"] = -1  # a grouping node: no model of its own
+        nodes.append(parent)
+        parent_index = len(nodes) - 1
+        # The runtime's matrix for a yaw of +90 degrees turns the child's +x axis
+        # toward -z (rotate_y, zmth_matrix.cpp 0x005207b0: Ry = [[c,0,s],[0,1,0],
+        # [-s,0,c]]), so this quad — local x in [10, 20], z in [0, 10] — lands at
+        # z = -x, over (0..10, -20..-10).
+        child = _add_surface(
+            nodes,
+            models,
+            "child_quad",
+            [(10.0, 5.0, 0.0), (10.0, 5.0, 10.0), (20.0, 5.0, 10.0), (20.0, 5.0, 0.0)],
+            parent=parent_index,
+        )
+        parent["child_indices"] = [nodes.index(child)]
+        self.assertEqual(
+            sorted(map_scenery.ground_heights(nodes, models, 5.0, -15.0)), [0.0, 5.0]
+        )
+        # Where the quad would sit without the rotation, only the floor is.
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 15.0, 5.0), [0.0])
+
+    def test_a_part_named_destroyed_does_not_count(self) -> None:
+        nodes, models = make_ground_scene()
+        _add_surface(
+            nodes,
+            models,
+            "destroyed",
+            [(-20.0, 99.0, -20.0), (-20.0, 99.0, 20.0), (20.0, 99.0, 20.0), (20.0, 99.0, -20.0)],
+        )
+        self.assertEqual(sorted(map_scenery.ground_heights(nodes, models, 0.0, 0.0)), [0.0, 6.0])
+
+    def test_a_node_with_a_damaged_transform_is_left_out(self) -> None:
+        nodes, models = make_ground_scene()
+        # A transform that is neither "Initial" nor a RotateTranslateScale is damaged.
+        _add_surface(
+            nodes,
+            models,
+            "broken",
+            [(-20.0, 40.0, -20.0), (-20.0, 40.0, 20.0), (20.0, 40.0, 20.0), (20.0, 40.0, -20.0)],
+            transform={"NotARotateTranslateScale": {}},
+        )
+        self.assertEqual(sorted(map_scenery.ground_heights(nodes, models, 0.0, 0.0)), [0.0, 6.0])
+
+    def test_a_start_under_a_surface_6m_up_is_placed_on_it(self) -> None:
+        nodes, models = _make_two_surface_scene(6.0)
+        ground = map_scenery.Ground(nodes, models)
+        self.assertEqual(
+            ground.place(0.0, 0.0, 0.0, "Start", map_scenery.MECH_GROUND_STEP), 6.0
+        )
+
+    def test_a_start_under_a_surface_15m_up_stays_below_it(self) -> None:
+        nodes, models = _make_two_surface_scene(15.0)
+        ground = map_scenery.Ground(nodes, models)
+        self.assertEqual(
+            ground.place(0.0, 0.0, 0.0, "Start", map_scenery.MECH_GROUND_STEP), 0.0
+        )
+
+    def test_a_nav_point_stays_below_a_surface_that_would_lift_a_start(self) -> None:
+        nodes, models = _make_two_surface_scene(6.0)
+        ground = map_scenery.Ground(nodes, models)
+        self.assertEqual(ground.place(0.0, 0.0, 0.0, "Nav", map_scenery.KEEP_SURFACE), 0.0)
 
 
 class ManifestEntryTests(unittest.TestCase):

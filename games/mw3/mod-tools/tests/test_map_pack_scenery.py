@@ -1277,7 +1277,7 @@ class StockMapScenery(unittest.TestCase):
                     assets = []
                     for kind, family in templates.items():
                         index = map_scenery._template_index(nodes, family, kind, definitions)
-                        self.assertEqual(nodes[index]["zone_id"], 1)
+                        self.assertIn(nodes[index]["zone_id"], map_scenery.SURFACE_ZONES)
                         assets.append(MapAsset(kind, kind, kind,
                                                (grid.min_x + grid.max_x) / 2, 7.0,
                                                (grid.min_z + grid.max_z) / 2, yaw_deg=45.0))
