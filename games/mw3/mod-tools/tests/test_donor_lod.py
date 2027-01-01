@@ -135,7 +135,7 @@ class DonorLodTests(unittest.TestCase):
         before=partitions({'version':1,'objects':[dict(name='part',material='white',vertices=self.pyramid())]})[0]
         validate_partition(before,copy.deepcopy(before),1)
         free=next(i for i,row in enumerate(before['vertices']) if row['position'][2]>0)
-        for damage,message in (('removed','hole'),('reversed','inside out'),('moved','left the area')):
+        for damage,message in (('removed','hole'),('reversed','inside out'),('moved','outside its source part')):
             after=copy.deepcopy(before)
             if damage=='removed': after['faces'].pop()
             elif damage=='reversed': after['faces'][0].reverse()
@@ -161,6 +161,28 @@ class DonorLodTests(unittest.TestCase):
         for row in moved: row['position'][0]+=.01
         with self.assertRaises(ConversionError):
             validate_authored_scene(scene(self.pyramid()),scene(moved),1)
+
+    def test_piece_that_overshoots_keeps_its_source_faces(self):
+        import json
+        faces=self.pyramid()
+        scene={'version':1,'objects':[dict(name=name,material='white',vertices=copy.deepcopy(faces)) for name in ('good','spike')]}
+        def propose(command,**kwargs):
+            source,target=map(Path,command[-2:]);document=json.loads(source.read_text())
+            for part in document['partitions']:
+                middle=next(i for i,row in enumerate(part['vertices']) if row['position'][2]>0)
+                if part['name']=='spike':
+                    part['vertices'][middle]['position'][2]=5
+                else:
+                    # Drop the middle: the two faces left span the same four border edges.
+                    border=[i for face in part['faces'] for i in face if i!=middle]
+                    a,b,c,d=border[0],border[1],border[3],border[5]
+                    part['faces']=[[a,b,c],[a,c,d]]
+            document['blender']='authored';target.write_text(json.dumps(document))
+            return SimpleNamespace(returncode=0,stderr=b'')
+        with mock.patch('donor_lod.subprocess.run',side_effect=propose):
+            output,report=reduce_scene(scene,7,1,blender=Path(sys.executable))
+        self.assertEqual((report['pieces_kept_whole'],report['triangles']),(1,6))
+        self.assertLess(max(row['position'][2] for obj in output['objects'] for row in obj['vertices']),1)
 
     def test_closed_pieces_are_only_compared_with_pieces_in_the_same_place(self):
         points=[[0,0,0],[1,0,0],[0,1,0],[0,0,1]];faces=[[0,2,1],[0,1,3],[1,2,3],[0,3,2]];count=40

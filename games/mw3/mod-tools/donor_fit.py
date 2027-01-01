@@ -210,6 +210,10 @@ def _srgb_colour(linear):
     return encoded + list(linear[3:])
 
 
+def _has_direction(frame):
+    return bool(np.all(np.linalg.norm(frame[:3,:3], axis=0) > 1e-10))
+
+
 def _without_scale(frame, context):
     """Keep a fitted frame's place and direction, and drop the fit's scale."""
     result = frame.copy()
@@ -223,6 +227,8 @@ def _without_scale(frame, context):
 def _seam_motion(canonical_data, positions, degrees):
     """World motion of every bone when the preset's joints turn, parents first."""
     motion = {}
+    planted = canonical_data.get("planted_bones", [])
+    above_foot = {child: parent for parent, child in canonical_data["segments"] if child in planted}
     for bone in canonical_data["bones"]:
         name, pivot = bone["name"], positions[bone["name"]][:3,3]
         angle = math.radians(degrees.get(name, 0))
@@ -230,6 +236,11 @@ def _seam_motion(canonical_data, positions, degrees):
         turn = _quaternion([*(axis*math.sin(angle/2)), math.cos(angle/2)], name)
         own = _translation(pivot) @ turn @ _translation(-pivot)
         motion[name] = motion.get(bone["parent"], np.eye(4)) @ own
+        if name in above_foot:
+            # MW3 hangs feet from the hip, but the game keeps each ankle on its
+            # calf and the sole level. So the foot follows the ankle, unturned.
+            ankle = np.append(pivot, 1)
+            motion[name] = _translation((motion[above_foot[name]] @ ankle - ankle)[:3])
     return motion
 
 
@@ -329,25 +340,32 @@ def seed_rigid_attachments(scene, reader, skeleton):
     return assignments
 
 
-def select_joints(direct, canonical_data, corrections):
-    """Pick the source joint behind each canonical bone; a person's own match always wins."""
+def select_joints(skeleton, aliases, direct, canonical_data, settings):
+    """Pick the source joint each canonical bone turns around.
+
+    A joint match says which bone owns a joint's faces. Several joints may share a
+    bone, but only one of them can be its turning point: the joint that carries
+    the bone's own name. To turn around another joint, match that named joint to a
+    different bone or set a pivot.
+    """
     selected = {}
     for bone in canonical_data["bones"]:
         name = bone["name"]
-        corrected = [key for key, owner in corrections.items() if owner == name]
-        _check(len(corrected) <= 1, name, "Two joints are matched to this bone; keep one match.", corrected)
-        matches = corrected or [key for key, owner in direct.items() if owner == name]
+        matches = [key for key, owner in direct.items() if owner == name]
+        named = [key for key in matches if aliases.get(skeleton["joints"][key]["name"]) == name]
+        # Guessing between unnamed joints could quietly move a hip to the ground.
+        _check(bool(named) or len(matches) <= 1 or name in settings.get("pivots", {}), name,
+               f"Joints {', '.join(matches)} all belong to this bone. Keep one, or give the bone a pivot.", matches)
         if matches:
-            selected[name] = matches[0]
+            selected[name] = (named or matches)[0]
     return selected
 
 
-def pose_source(skeleton, mapping, canonical_data, references, basis, settings):
+def pose_source(skeleton, selected, canonical_data, references, basis, settings):
     """Rotate complete source subtrees, retaining original local segment lengths."""
     joints = skeleton["joints"]
     original = {key: _array(joint["rest"]) for key, joint in joints.items()}
     worlds = {key: value.copy() for key, value in original.items()}
-    selected = select_joints(mapping, canonical_data, settings.get("joint_mappings", {}))
     def descendants(root):
         result = [root]
         for key, joint in joints.items():
@@ -423,7 +441,7 @@ def pose_source(skeleton, mapping, canonical_data, references, basis, settings):
             before = np.linalg.norm(original[key][:3,3]-original[parent][:3,3])
             after = np.linalg.norm(worlds[key][:3,3]-worlds[parent][:3,3])
             _check(abs(before-after) <= max(1e-7, before*1e-6), key, "Pose stretched a source segment.")
-    return original, worlds, selected
+    return original, worlds
 
 
 def rigid_triangles(scene, skeleton, original, posed, mapping, names, settings):
@@ -433,7 +451,7 @@ def rigid_triangles(scene, skeleton, original, posed, mapping, names, settings):
         bind = _array(joint["inverse_bind"])
         _check(np.max(np.abs(original[key] @ bind - np.eye(4))) < 1e-3, key, "Source rest and inverse bind disagree.")
         transforms[key] = posed[key] @ bind
-    objects, faces, boundary_points = {}, {}, defaultdict(list)
+    objects, faces, rest_points = {}, {}, defaultdict(list)
     overrides = {}
     for part_id, assignment in settings.get("part_assignments", {}).items():
         for face_id in assignment["faces"]:
@@ -476,10 +494,12 @@ def rigid_triangles(scene, skeleton, original, posed, mapping, names, settings):
                        "Resolve tied bone ownership.", [face_id]+[row[0] for row in ranked[:2]])
                 owner = ranked[0][0]
                 part_id = f"part_{object_index}_{owner}"
-            for corner in evaluated:
+            for source_corner, corner in zip(obj["vertices"][offset:offset+3], evaluated):
                 corner["weights"] = [[owner, 1.0]]
-                point_id = tuple(round(value, 7) for value in corner["position"])
-                boundary_points[point_id].append((part_id, corner["position"], corner["normal"]))
+                # Parts that touch in the imported model may part when posed, so
+                # shared points are found where the model was authored.
+                point_id = tuple(round(value, 7) for value in source_corner["position"])
+                rest_points[point_id].append((part_id, corner["position"], corner["normal"]))
             obj_key = part_id, obj["material"]
             output = objects.setdefault(obj_key, {"name": part_id, "material": obj["material"], "vertices": []})
             output["vertices"].extend(evaluated)
@@ -493,13 +513,12 @@ def rigid_triangles(scene, skeleton, original, posed, mapping, names, settings):
                [face["part"], face_id])
     _check(set(overrides) <= seen_faces, "part_assignments", "A corrected face ID no longer exists.", sorted(set(overrides)-seen_faces))
     seams = []
-    for position, entries in boundary_points.items():
-        parts = sorted({entry[0] for entry in entries})
-        if len(parts) > 1:
-            points = np.array([entry[1] for entry in entries])
-            drift = float(max(np.linalg.norm(points-point, axis=1).max() for point in points))
-            for first, second in combinations(parts, 2):
-                seams.append(((first, second), list(position), entries[0][2], drift))
+    for entries in rest_points.values():
+        posed_points = {}
+        for part_id, position, direction in entries:
+            posed_points.setdefault(part_id, (position, direction))
+        for first, second in combinations(sorted(posed_points), 2):
+            seams.append(((first, second), posed_points[first][0], posed_points[second][0], posed_points[first][1]))
     return {"version":1, "objects":list(objects.values())}, faces, seams
 
 
@@ -717,7 +736,11 @@ def run_donor_fit(request_path, *, blender=None):
     direct, mapping, names = map_joints(skeleton, table["aliases"], settings.get("joint_mappings",{}))
     warnings = []
     if skeleton["joints"]:
-        originals, posed, selected = pose_source(skeleton,direct,canonical,references,basis,settings)
+        selected = select_joints(skeleton,table["aliases"],direct,canonical,settings)
+        for key, owner in settings.get("joint_mappings",{}).items():
+            if owner in selected and selected[owner] != key:
+                warnings.append(f"{key}: moves with {owner}, which still turns around {selected[owner]}.")
+        originals, posed = pose_source(skeleton,selected,canonical,references,basis,settings)
         chicken = _knee_kind(selected, originals, basis)
         wanted = str(_definition_value(definition,"chicken")).lower() in ("true","1")
         if chicken != wanted:
@@ -904,7 +927,11 @@ def run_donor_fit(request_path, *, blender=None):
                 warnings.append(f"{key}: its source joint has no matching bone, so it is attached to the torso.")
             if joint in posed:
                 transform = posed[joint] @ np.linalg.inv(originals[joint]) @ transform
-            transform = _without_scale(source_to_fit @ transform, key)
+            transform = source_to_fit @ transform
+            if not _has_direction(transform):
+                warnings.append(f"{key}: left out, because its source frame has no size and so no direction.")
+                continue
+            transform = _without_scale(transform, key)
             sockets[key] = dict(owner=mapping.get(joint,"Torso_Twist"),kind=socket["kind"],position=_position(transform),transform=transform.reshape(-1).tolist())
         if cockpit_record:
             # A separate interior's view-local eye is not an exterior socket.
@@ -918,18 +945,24 @@ def run_donor_fit(request_path, *, blender=None):
         seams = {}
         face_owners = {face["part"]:face["owner"] for face in face_ids.values()}
         motion = _seam_motion(canonical,canonical_positions,preset["articulation_degrees"])
-        for index,(parts,source_position,source_normal,source_drift) in enumerate(source_seams):
-            position = point(source_to_fit.reshape(-1).tolist(),source_position)
-            first, second = [(motion[face_owners[part]] @ np.append(position,1))[:3] for part in parts]
+        opened_seams, widest_seam = 0, 0.0
+        flat_to_fit = source_to_fit.reshape(-1).tolist()
+        for index,(parts,first_source,second_source,source_normal) in enumerate(source_seams):
+            standing = [point(flat_to_fit,position) for position in (first_source,second_source)]
+            first, second = [(motion[face_owners[part]] @ np.append(position,1))[:3] for part,position in zip(parts,standing)]
             separation = second-first
-            direction = np.asarray(normal(source_to_fit.reshape(-1).tolist(),source_normal,"seam"))
-            drift = source_drift*scale
-            _check(drift <= preset["standing_drift_tolerance"]*target_height, f"seam_{index}",
-                   "Two parts no longer meet in the standing pose; correct their owner or joint.", list(parts))
+            direction = np.asarray(normal(flat_to_fit,source_normal,"seam"))
+            drift = float(np.linalg.norm(np.subtract(*standing)))
+            if drift > preset["standing_drift_tolerance"]*target_height:
+                opened_seams += 1
+                widest_seam = max(widest_seam,drift)
             seams[f"seam_{index}"] = dict(parts=list(parts),standing_drift=drift,
                                            opening=float(np.linalg.norm(separation)),
-                                           overlap=max(0.0,-float(separation@direction)),position=position,
+                                           overlap=max(0.0,-float(separation@direction)),position=standing[0],
                                            authored_gap=False,sample="articulated-owner-hierarchy-normal-projection")
+        if opened_seams:
+            # Separate armour pieces may part without harm, so a person decides.
+            warnings.append(f"{opened_seams} points where two parts touched in the imported model are apart in the standing pose, by up to {widest_seam:.3f} units. Check the joints in the preview.")
         # Keep report paths project relative; the UI can resolve immutable inputs
         # without leaking machine-specific executable or install paths.
         inputs = {key:{"path":os.path.relpath(paths[key],project_root).replace("\\","/"),"sha256":snapshot[key],"bytes":paths[key].stat().st_size} for key in snapshot}

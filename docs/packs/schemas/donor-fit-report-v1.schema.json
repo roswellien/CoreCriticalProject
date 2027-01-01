@@ -454,6 +454,12 @@
                 "minimum": 0,
                 "maximum": 1000000000
               },
+              "pieces_kept_whole": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000000000,
+                "description": "Pieces that kept their original faces because simplifying moved them too far."
+              },
               "protected_junction_faces": {
                 "type": "integer",
                 "minimum": 0,

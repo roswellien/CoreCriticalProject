@@ -99,6 +99,10 @@ def _directed_edges(faces):
     return edges
 
 
+class LeftSourceArea(ConversionError):
+    """A simplified piece is intact, but a vertex moved too far from the old surface."""
+
+
 def _signed_volume(part):
     """Six times the enclosed volume; its sign says whether faces point outward."""
     total = 0.0
@@ -126,13 +130,20 @@ def _check_surface(before, after, matches, height):
     if all(count == 1 for count in source.values()):
         require(all(count == 1 for count in directed.values()), context, "A face was turned inside out.")
     if not before["boundary"]:
-        require(_signed_volume(before) * _signed_volume(after) >= 0, context, "The closed surface was turned inside out.")
+        # A nearly flat piece has no clear inside, and rounding can flip its sign.
+        size = max(_distance(vertex["position"], before["vertices"][0]["position"]) for vertex in before["vertices"])
+        clear_volume = 1e-3 * size ** 3
+        old_volume, new_volume = _signed_volume(before), _signed_volume(after)
+        turned = old_volume * new_volume < 0 and min(abs(old_volume), abs(new_volume)) > clear_volume
+        require(not turned, context, "The closed surface was turned inside out.")
     # Collapse may place a new vertex slightly outside the old surface, never far from it.
     margin = SURFACE_MARGIN * height
     for axis in range(3):
         values = [vertex["position"][axis] for vertex in before["vertices"]]
-        require(all(min(values) - margin <= vertex["position"][axis] <= max(values) + margin
-                    for vertex in after["vertices"]), context, "A vertex left the area of its source part.")
+        if not all(min(values) - margin <= vertex["position"][axis] <= max(values) + margin
+                   for vertex in after["vertices"]):
+            raise LeftSourceArea(f"{context}: A vertex of {before['name']} is more than {SURFACE_MARGIN:.0%} of the "
+                                 "mech's height outside its source part. Keep the simplified surface closer to the original.")
 
 
 def validate_authored_scene(source, authored, height):
@@ -300,12 +311,19 @@ def reduce_scene(scene, target, height, *, blender=None, temporary_root=None):
         from mech_model_converter.data import read_json
         output = read_json(output_path, 512 * 1024 * 1024)
     require(output.get("version") == 1 and len(output.get("partitions", [])) == len(parts), "LOD", "Incomplete partition output.")
+    accepted, kept = [], 0
     for before, after in zip(parts, output["partitions"]):
-        validate_partition(before, after, height)
-    reduced = _scene(output["partitions"])
+        try:
+            validate_partition(before, after, height)
+        except LeftSourceArea:
+            # Collapse overshoots on a few small, sharp pieces. Their original
+            # faces cost little and look right, so use those instead.
+            after, kept = before, kept + 1
+        accepted.append(after)
+    reduced = _scene(accepted)
     actual = sum(len(obj["vertices"]) // 3 for obj in reduced["objects"])
     require(actual <= target, "lod target", f"Protected boundaries retain {actual} of {count} triangles, above target {target}; choose a higher target or authored LOD 1.")
     return reduced, {"source_triangles": count, "target_triangles": target, "triangles": actual,
-                     "partitions": len(parts), "blender": output["blender"],
+                     "partitions": len(parts), "pieces_kept_whole": kept, "blender": output["blender"],
                      "protected_junction_faces": sum(part["protected_junction_faces"] for part in parts),
                      "script_sha256": hashlib.sha256(script.read_bytes()).hexdigest()}

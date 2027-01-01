@@ -17,7 +17,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 ROOT = TOOLS.parents[2]
 sys.path.insert(0,str(TOOLS))
 sys.path.insert(0,str(ROOT/'tools/packs'))
-from donor_fit import (FitError,NATIVE_TO_DONOR,_array,_fit_controller,_knee_kind,_preflight,_quaternion,
+from donor_fit import (FitError,NATIVE_TO_DONOR,_array,_fit_controller,_knee_kind,_preflight,_quaternion,_seam_motion,
                        _controller_geometry,controller_standing,map_joints,pose_source,
                        rigid_triangles,run_donor_fit,seed_rigid_attachments,select_joints,source_basis)
 from donor_file_import import _build_glb_bytes,import_donor_file
@@ -225,15 +225,44 @@ class DonorFitTests(unittest.TestCase):
         self.assertEqual(len(first),3)
         self.assertEqual(len({name for pair in first for name in pair}),3)
 
-    def test_explicit_joint_match_wins_over_an_alias(self):
+    def test_joint_match_never_moves_a_turning_point_silently(self):
+        canonical=json.loads((TOOLS/'donor_data/joints/canonical-v1.json').read_text());aliases=self.table['aliases']
+        def choose(**settings):
+            direct,_,_=map_joints(self.skeleton,aliases,settings['joint_mappings'])
+            return select_joints(self.skeleton,aliases,direct,canonical,settings)['Upperarm_Left']
+        # 'left' carries the arm's own name; 'aux' is a weapon joint below it.
+        self.assertEqual(choose(joint_mappings={}),'left')
+        # Listed in either order, the named joint stays the turning point.
+        self.assertEqual(choose(joint_mappings={'aux':'Upperarm_Left','left':'Upperarm_Left'}),'left')
+        joints=self.skeleton['joints'];self.skeleton['joints']=dict(reversed(joints.items()))
+        self.assertEqual(choose(joint_mappings={'aux':'Upperarm_Left'}),'left')
+        self.skeleton['joints']=joints
+        # Giving the named joint to another bone is how a person picks a different one.
+        self.assertEqual(choose(joint_mappings={'aux':'Upperarm_Left','left':'Torso_Twist'}),'aux')
+        unnamed={'aux':'Upperarm_Left','right':'Upperarm_Left','left':'Torso_Twist'}
+        with self.assertRaisesRegex(FitError,'give the bone a pivot') as refusal:
+            choose(joint_mappings=unnamed)
+        self.assertEqual(sorted(refusal.exception.ids),['aux','right'])
+        choose(joint_mappings=unnamed,pivots={'Upperarm_Left':[0,2,5]})
+
+    def test_parts_that_touched_at_rest_report_the_gap_they_open(self):
+        scene={'version':1,'objects':[self.surface([[name,1]])['objects'][0] for name in ('Torso_Twist','Upperarm_Left')]}
+        posed={key:value.copy() for key,value in self.original.items()}
+        posed['left'][0,3]+=.2
+        _,_,seams=rigid_triangles(scene,self.skeleton,self.original,posed,self.mapping,self.names,{})
+        self.assertEqual(len(seams),3)
+        for _,first,second,_ in seams:
+            self.assertAlmostEqual(float(np.linalg.norm(np.subtract(first,second))),.2)
+
+    def test_ankle_stays_closed_when_the_calf_turns(self):
         canonical=json.loads((TOOLS/'donor_data/joints/canonical-v1.json').read_text())
-        # 'aux' sits below 'left', which already carries the Upperarm_Left alias.
-        corrections={'aux':'Upperarm_Left'}
-        direct,_,_=map_joints(self.skeleton,self.table['aliases'],corrections)
-        self.assertEqual(select_joints(direct,canonical,corrections)['Upperarm_Left'],'aux')
-        self.assertEqual(select_joints(direct,canonical,{})['Upperarm_Left'],'left')
-        with self.assertRaisesRegex(FitError,'Two joints'):
-            select_joints(direct,canonical,{'aux':'Upperarm_Left','left':'Upperarm_Left'})
+        places={bone['name']:np.eye(4) for bone in canonical['bones']}
+        for name,height in (('Thigh_Left',4),('Calf_Left',2),('Foot0_Left',0)): places[name][2,3]=height
+        motion=_seam_motion(canonical,places,{'Calf_Left':25})
+        ankle=[0,0,0,1]
+        np.testing.assert_allclose(motion['Foot0_Left']@ankle,motion['Calf_Left']@ankle,atol=1e-9)
+        np.testing.assert_allclose(motion['Foot0_Left'][:3,:3],np.eye(3),atol=1e-9)
+        self.assertGreater(np.linalg.norm((motion['Calf_Left']@ankle)[:3]),.5)
 
     def test_losing_an_arm_cannot_hide_the_torso(self):
         # Real MW3 mechs draw the torso and pelvis from a child node listed after the limbs.
@@ -326,7 +355,7 @@ class DonorFitTests(unittest.TestCase):
             canonical=json.loads((TOOLS/'donor_data/joints/canonical-v1.json').read_text())
             table=json.loads((TOOLS/'donor_data/joints/file-v1.json').read_text())
             direct,_,_=map_joints(skeleton,table['aliases'],{})
-            original,posed,_=pose_source(skeleton,direct,canonical,references,np.eye(4),{
+            original,posed=pose_source(skeleton,select_joints(skeleton,table['aliases'],direct,canonical,{}),canonical,references,np.eye(4),{
                 'pose_rotations':{'Torso_Twist':[0,0,math.sin(.15),math.cos(.15)]}})
             moved=False
             for key,joint in skeleton['joints'].items():
@@ -406,7 +435,8 @@ class DonorFitTests(unittest.TestCase):
             controller=json.loads((root/'stock/controller-0.json').read_text())
             references,_=controller_standing(controller,dict(parts=[]))
             direct,_,_=map_joints(skeleton,table['aliases'],{})
-            original,posed,selected=pose_source(skeleton,direct,canonical,references,np.eye(4),{})
+            selected=select_joints(skeleton,table['aliases'],direct,canonical,{})
+            original,posed=pose_source(skeleton,selected,canonical,references,np.eye(4),{})
             changed=False
             for side in ('Left','Right'):
                 foot=selected[f'Foot0_{side}'];calf=selected[f'Calf_{side}']
@@ -429,7 +459,8 @@ class DonorFitTests(unittest.TestCase):
                 if missing_hands:
                     skeleton['joints']={key:row for key,row in skeleton['joints'].items() if not row['name'].startswith('Hand_')}
                 direct,_,_=map_joints(skeleton,table['aliases'],{})
-                _,posed,selected=pose_source(skeleton,direct,canonical,references,np.eye(4),{})
+                selected=select_joints(skeleton,table['aliases'],direct,canonical,{})
+                _,posed=pose_source(skeleton,selected,canonical,references,np.eye(4),{})
                 for side,control,upper_control in [('Left','lhand','larm'),('Right','rhand','rarm')]:
                     elbow=posed[selected[f'Forearm_{side}']];shoulder=posed[selected[f'Upperarm_{side}']]
                     upper=elbow[:3,3]-shoulder[:3,3]
