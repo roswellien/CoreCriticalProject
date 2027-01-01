@@ -290,7 +290,13 @@ public partial class MapSection : UserControl, IStudioSection
             await File.WriteAllTextAsync(file, dropConfig.ToJsonString(), cancellation);
             return await bridge.CheckLoadoutAsync(file, MapTools.CacheFolder, cancellation);
         }
-        finally { Directory.Delete(folder, recursive: true); }
+        finally
+        {
+            // A cancelled check can still hold its file for a moment. The check's own result
+            // matters more than a small file left in the temporary folder.
+            try { Directory.Delete(folder, recursive: true); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
     }
 
     private void UseEditor(MapEditor? next)

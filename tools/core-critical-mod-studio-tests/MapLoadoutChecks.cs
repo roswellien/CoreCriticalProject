@@ -271,6 +271,16 @@ internal static class MapLoadoutChecks
         Require(loadout.IsOwn && loadout.MechId == "mech_madcat",
             "Redo didn't restore the own mech.");
 
+        // A saved mech that Studio doesn't know is in the list. Choosing it changes nothing.
+        project.SetDocumentField([MapLoadout.Section], "player_mech", "mech_ghost", "Ghost");
+        var ghost = panel.MechPicker.SelectedItem;
+        Require(ghost is ComboBoxItem { Tag: "mech_ghost" }, "An unknown mech isn't shown.");
+        panel.MechPicker.SelectedItem = null;
+        panel.MechPicker.SelectedItem = ghost;
+        Require(loadout.MechId == "mech_ghost", "Choosing the unknown mech changed the loadout.");
+        project.History.Undo();
+        Require(loadout.MechId == "mech_madcat", "Undo didn't restore the known mech.");
+
         // The check: wait, cancel the check before, ignore an older answer, say a failure.
         var answers = new Queue<TaskCompletionSource<MapLoadoutCheck>>();
         panel.Check = (_, _) =>

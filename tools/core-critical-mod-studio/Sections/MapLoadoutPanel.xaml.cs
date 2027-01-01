@@ -429,15 +429,16 @@ public partial class MapLoadoutPanel : UserControl
         Refresh();
     }
 
+    // A saved mech that Studio doesn't know is in the list too, and has no stock values to use.
     private string? SelectedMechId() =>
-        MechPicker.SelectedItem is ComboBoxItem { Tag: string id } ? id : null;
+        MechPicker.SelectedItem is ComboBoxItem { Tag: string id }
+            && choices?.Mechs.ContainsKey(id) == true ? id : null;
 
     private void MechSelected(object sender, SelectionChangedEventArgs e)
     {
         // Changing the mech takes over its stock values, in one undo step.
         if (isRefreshing || loadout is null || choices is null) return;
-        if (MechPicker.SelectedItem is ComboBoxItem { Tag: string id })
-            loadout.UseOwn(id, choices);
+        if (SelectedMechId() is { } id) loadout.UseOwn(id, choices);
     }
 
     private void AddLance(object sender, RoutedEventArgs e)
