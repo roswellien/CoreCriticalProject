@@ -1,0 +1,95 @@
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using CoreCriticalModStudio.Viewer;
+using HelixToolkit.SharpDX;
+using HelixToolkit.Wpf.SharpDX;
+
+/// <summary>
+/// Draws the map view into memory with the software renderer, so a surface that the viewer silently
+/// leaves out is noticed on a computer without a graphics card too.
+/// </summary>
+internal static class MapDrawingChecks
+{
+    private const int PictureSize = 200;
+
+    public static Task RunLeavingAsync(Application application, string folder) =>
+        WithViewAsync(application, async view =>
+        {
+            view.ShowMap(MapViewChecks.SlopeData(folder));
+            int before = await GroundPixelsAsync(view);
+            // The Map section does this when another section is chosen and when it is chosen again.
+            view.Stop();
+            view.Start();
+            RequireSameGround(before, await GroundPixelsAsync(view), "leaving the section");
+        });
+
+    private static async Task WithViewAsync(Application application, Func<MapViewport, Task> check)
+    {
+        var usualEffects = MapViewport.CreateEffects;
+        MapViewport.CreateEffects = () => new DefaultEffectsManager(
+            new EffectsManagerConfiguration { EnableSoftwareRendering = true });
+        // The usual way into WPF is a Direct3D 9 surface, which the software renderer doesn't have.
+        var swapChain = new Style(typeof(Viewport3DX));
+        swapChain.Setters.Add(new Setter(Viewport3DX.EnableSwapChainRenderingProperty, true));
+        application.Resources[typeof(Viewport3DX)] = swapChain;
+        using var view = new MapViewport();
+        var window = new Window
+        {
+            Content = view, Width = 400, Height = 400, Left = -20000, Top = -20000,
+            WindowStartupLocation = WindowStartupLocation.Manual, ShowActivated = false,
+            ShowInTaskbar = false
+        };
+        try
+        {
+            window.Show();
+            view.Start();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            await check(view);
+        }
+        finally
+        {
+            window.Close();
+            application.Resources.Remove(typeof(Viewport3DX));
+            MapViewport.CreateEffects = usualEffects;
+        }
+    }
+
+    /// <summary>How many pixels of a picture from above show something other than the background.</summary>
+    private static async Task<int> GroundPixelsAsync(MapViewport view)
+    {
+        view.UpdateLayout();
+        if (view.HasFailed || view.Content is not Viewport3DX viewport)
+            throw new InvalidOperationException("The map view doesn't draw.");
+        // The renderer starts with the first frames of the window, and gives no picture before.
+        for (int turn = 0; viewport.RenderHost is not { IsRendering: true }; turn++)
+        {
+            if (turn == 200) throw new TimeoutException("The renderer didn't start.");
+            await Task.Delay(50);
+        }
+        await Task.Delay(300);
+        var picture = new FormatConvertedBitmap(
+            viewport.RenderBitmap(PictureSize, PictureSize), PixelFormats.Bgra32, null, 0);
+        var pixels = new byte[PictureSize * PictureSize * 4];
+        picture.CopyPixels(pixels, PictureSize * 4, 0);
+        var background = viewport.BackgroundColor;
+        int count = 0;
+        for (int start = 0; start < pixels.Length; start += 4)
+        {
+            bool isBackground = pixels[start] == background.B && pixels[start + 1] == background.G
+                && pixels[start + 2] == background.R;
+            if (!isBackground) count++;
+        }
+        return count;
+    }
+
+    private static void RequireSameGround(int before, int after, string what)
+    {
+        if (before < PictureSize * PictureSize / 10)
+            throw new InvalidOperationException($"The ground wasn't drawn at all ({before} pixels).");
+        if (after < before * 0.98)
+            throw new InvalidOperationException(
+                $"The ground is gone after {what}: {after} of {before} pixels are left.");
+    }
+}
