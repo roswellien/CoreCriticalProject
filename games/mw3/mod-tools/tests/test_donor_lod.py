@@ -222,7 +222,8 @@ class DonorLodTests(unittest.TestCase):
             document['blender']='authored';target.write_text(json.dumps(document))
             return SimpleNamespace(returncode=0,stderr=b'')
         with mock.patch('donor_lod.subprocess.run',side_effect=propose):
-            output,report=reduce_scene(scene,7,1,blender=STAND_IN_BLENDER)
+            # On a mech this tall the good piece's own middle is too low to count as its top.
+            output,report=reduce_scene(scene,7,10,blender=STAND_IN_BLENDER)
         self.assertEqual((report['pieces_kept_whole'],report['triangles']),(1,6))
         self.assertLess(max(row['position'][2] for obj in output['objects'] for row in obj['vertices']),1)
 
@@ -281,6 +282,16 @@ class DonorLodTests(unittest.TestCase):
             output,report=reduce_scene(scene,1,1,blender=STAND_IN_BLENDER,automatic=True)
         self.assertEqual(report['triangles'],6)
         self.assertEqual(max(row['position'][2] for obj in output['objects'] for row in obj['vertices']),1)
+
+    def test_reachable_target_keeps_the_standing_height(self):
+        scene=self.raised_middles(('a','b'))
+        for row in scene['objects'][1]['vertices']:
+            if row['position'][2]>0: row['position'][2]=1
+        for automatic in (True,False):
+            with self.subTest(automatic=automatic),self.propose_flat():
+                output,report=reduce_scene(scene,7,1,blender=STAND_IN_BLENDER,automatic=automatic)
+                self.assertEqual((report['target_triangles'],report['triangles'],report['pieces_kept_whole']),(7,6,1))
+                self.assertEqual(max(row['position'][2] for obj in output['objects'] for row in obj['vertices']),1)
 
     def test_closed_pieces_are_only_compared_with_pieces_in_the_same_place(self):
         points=[[0,0,0],[1,0,0],[0,1,0],[0,0,1]];faces=[[0,2,1],[0,1,3],[1,2,3],[0,3,2]];count=40

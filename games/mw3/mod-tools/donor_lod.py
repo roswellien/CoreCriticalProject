@@ -313,16 +313,24 @@ def _ground(parts):
     return min(vertex["position"][2] for part in parts for vertex in part["vertices"])
 
 
+def _top(parts):
+    """Return the highest point of the source."""
+    return max(vertex["position"][2] for part in parts for vertex in part["vertices"])
+
+
 def _reduce_to_target(parts, minimums, target, height, blender, temporary_root):
     """Simplify every piece by its share of the target."""
     output = _run_blender(_share_target(parts, minimums, target), blender, temporary_root)
     ground = _ground(parts)
+    highest = _top(parts)
     accepted, kept = [], 0
     for before, after in zip(parts, output["partitions"]):
         require("refused" not in after, before["id"], str(after.get("refused")))
         try:
             validate_partition(before, after, height)
-            after = lift_to_ground(after, ground)
+            # A flattened top would make the whole mech shorter and refuse the fit later.
+            keeps_height = _keeps_standing_height(before, after, ground, highest, height)
+            after = lift_to_ground(after, ground) if keeps_height else None
         except LeftSourceArea:
             after = None
         if after is None:
@@ -359,7 +367,7 @@ def _reduce_as_far_as_possible(parts, minimums, height, blender, temporary_root)
                 sources.append(index)
     accepted, version = list(parts), None
     lowest = _ground(parts)
-    highest = max(vertex["position"][2] for part in parts for vertex in part["vertices"])
+    highest = _top(parts)
     if proposals:
         output = _run_blender(proposals, blender, temporary_root)
         version = output["blender"]
