@@ -113,20 +113,27 @@ internal static class ThemeChecks
     // These parts are white when their own style isn't used.
     private static void RequireDarkParts()
     {
-        foreach (var orientation in new[] { Orientation.Vertical, Orientation.Horizontal })
+        var vertical = new ScrollBar { Maximum = 10, ViewportSize = 5 };
+        var horizontal = new ScrollBar
         {
-            var bar = new ScrollBar { Orientation = orientation, Maximum = 10, ViewportSize = 5 };
-            bar.Measure(new Size(100, 100));
-            bar.Arrange(new Rect(0, 0, 100, 100));
-            Require(bar.Track?.Thumb is { Style: not null },
-                $"The {orientation} scroll bar isn't themed, or can't be dragged.");
-        }
+            Orientation = Orientation.Horizontal, Maximum = 10, ViewportSize = 5
+        };
         var slider = new Slider();
-        slider.ApplyTemplate();
+        var box = new CheckBox { IsChecked = true };
+        // A control looks for its style once it has a parent.
+        var panel = new StackPanel();
+        foreach (var control in new Control[] { vertical, horizontal, slider, box })
+            panel.Children.Add(control);
+        panel.Measure(new Size(200, 400));
+        panel.Arrange(new Rect(0, 0, 200, 400));
+        var thumb = (Style)Application.Current.FindResource("StudioScrollThumb");
+        foreach (var bar in new[] { vertical, horizontal })
+        {
+            Require(bar.Track?.Thumb?.Style == thumb,
+                $"The {bar.Orientation} scroll bar isn't themed, or can't be dragged.");
+        }
         Require(slider.Template.FindName("PART_Track", slider) is Track { Thumb: not null },
             "The themed slider can't be dragged.");
-        var box = new CheckBox { IsChecked = true };
-        box.ApplyTemplate();
         Require(box.Template.FindName("Mark", box) is UIElement { Visibility: Visibility.Visible },
             "A themed check box doesn't show that it's on.");
 
@@ -136,19 +143,26 @@ internal static class ThemeChecks
             Width = 150, Style = (Style)Application.Current.FindResource("StudioTabControl")
         };
         for (int number = 1; number <= 5; number++)
-            tabs.Items.Add(new TabItem { Header = $"Tab {number}", Width = 60, Height = 20 });
+            tabs.Items.Add(new TabItem
+            {
+                Header = $"Tab {number}", Width = 60, Height = 20,
+                Style = (Style)Application.Current.FindResource("StudioTabItem")
+            });
+        // Inside a parent, as in the window, the tabs get their own styles and templates.
+        var frame = new Grid { Children = { tabs } };
         var places = new List<Point[]>();
         foreach (int chosen in new[] { 0, 4 })
         {
             tabs.SelectedIndex = chosen;
-            tabs.Measure(new Size(150, 300));
-            tabs.Arrange(new Rect(0, 0, 150, 300));
-            tabs.UpdateLayout();
+            frame.Measure(new Size(150, 300));
+            frame.Arrange(new Rect(0, 0, 150, 300));
+            frame.UpdateLayout();
             places.Add(tabs.Items.Cast<TabItem>()
                 .Select(tab => tab.TranslatePoint(new Point(), tabs)).ToArray());
         }
         Require(places[0].SequenceEqual(places[1]) && places[0][4].Y > places[0][0].Y,
-            "Tabs in two rows change places when one is chosen.");
+            "Tabs in two rows change places when one is chosen: "
+                + string.Join(" | ", places.Select(row => string.Join(" ", row))));
     }
 
     // The font licence requires its text and each copyright line to accompany the fonts.
