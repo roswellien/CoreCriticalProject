@@ -1,0 +1,149 @@
+// Authored checks of the live FSR path (#869). No game files are needed.
+//
+// World-fixed stripes, some thinner than a render pixel, are drawn for many jittered frames.
+// Their exact coverage of every output pixel is known on paper, so the error of the finished
+// picture can be measured. Only correct jitter, motion and reset inputs let FSR beat one
+// enlarged frame; a wrong sign in any of them leaves ghosts or a shifted picture.
+#if defined(MW3_FIDELITYFX_SDK)
+namespace {
+
+constexpr int kFsrCheckWidth = 480, kFsrCheckHeight = 320;
+constexpr float kFsrPlaneDistance = 20.f;
+constexpr int kFsrCheckFrames = 48;
+constexpr int kFsrBorder = 24; // the pattern scrolls in from the edges, where no history exists
+
+struct FsrStripes {
+  float period, width;
+};
+constexpr FsrStripes kVerticalStripes{11.3f, 3.7f};
+constexpr FsrStripes kHorizontalStripes{9.1f, 1.3f};
+
+// Fraction of [low, low + 1] covered by stripes [k * period, k * period + width).
+double stripe_coverage(const FsrStripes &stripes, double low) {
+  const auto covered_before = [&](double x) {
+    const double whole = std::floor(x / stripes.period);
+    return whole * stripes.width + std::min(x - whole * stripes.period, double(stripes.width));
+  };
+  return covered_before(low + 1.0) - covered_before(low);
+}
+
+struct FsrPicture {
+  double error{}; // root mean square against the exact picture, in 8-bit steps
+  std::uint64_t dispatches{}, resets{}, skipped{};
+};
+
+// `pan` is how far the picture moves each frame, in output pixels. `cut_at` jumps the camera far
+// enough to count as a cut on that frame.
+FsrPicture render_fsr_stripes(bool fsr, unsigned scale_percent, std::array<float, 2> pan,
+                              int cut_at = -1) {
+  auto config = cc_mw3_re::RendererBridgeConfig::from_diagnostic_env(false, false);
+  config.fsr = config.temporal_inputs = config.temporal_jitter = fsr;
+  config.world_scale_percent = scale_percent;
+  mw34::vkscene::Renderer renderer(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                   {1, 1, 1, false}, false, {}, false, config);
+  const platform::ProducerRect full{0, 0, kFsrCheckWidth, kFsrCheckHeight};
+  const auto projection =
+      temporal_camera_fixture(0, {}, 0.f, kFsrCheckWidth, kFsrCheckHeight, full).view.projection;
+  mw34::temporal::DrawnFrame frame;
+  std::array<float, 2> shift{};
+  for (int index = 0; index < kFsrCheckFrames; ++index) {
+    shift = {pan[0] * float(index), pan[1] * float(index)};
+    std::array<float, 3> eye{-shift[0] * kFsrPlaneDistance / projection.fx,
+                             -shift[1] * kFsrPlaneDistance / projection.fy, 0.f};
+    if (cut_at >= 0 && index >= cut_at) {
+      eye[0] -= 100.f; // over the 50 metre cut limit
+      shift[0] += 100.f * projection.fx / kFsrPlaneDistance;
+    }
+    const auto camera =
+        temporal_camera_fixture(0, eye, 0.f, kFsrCheckWidth, kFsrCheckHeight, full);
+    auto scene = effect_scene(kFsrCheckWidth, kFsrCheckHeight);
+    const float depth = 1.f / kFsrPlaneDistance;
+    const auto add = [&](std::array<float, 4> rect, std::uint32_t color) {
+      add_effect_quad(scene, camera, {rect, depth, color, 0, 0, true, true});
+    };
+    add({0, 0, kFsrCheckWidth, kFsrCheckHeight}, 0xff000000u);
+    const auto add_stripes = [&](const FsrStripes &stripes, float offset, float length,
+                                 std::uint32_t color, bool vertical) {
+      for (float at = std::floor(-offset / stripes.period) * stripes.period + offset; at < length;
+           at += stripes.period) {
+        const float end = at + stripes.width;
+        if (vertical)
+          add({at, 0, end, kFsrCheckHeight / 2}, color);
+        else
+          add({0, std::max(at, kFsrCheckHeight / 2.f), kFsrCheckWidth,
+               std::max(end, kFsrCheckHeight / 2.f)},
+              color);
+      }
+    };
+    add_stripes(kVerticalStripes, shift[0], kFsrCheckWidth, 0xffffffffu, true);
+    add_stripes(kHorizontalStripes, shift[1], kFsrCheckHeight, 0xffffffffu, false);
+
+    frame.begin(42, 1);
+    frame.observe(camera);
+    const std::optional packet = frame.prepare();
+    renderer.begin_gameplay_world(true);
+    renderer.render(scene, false, false);
+    renderer.end_gameplay_world(fsr ? packet : std::nullopt);
+    renderer.complete_drawn_camera_frame(*packet);
+    frame.commit();
+  }
+
+  const auto pixels = renderer.output_color_for_test();
+  double sum = 0;
+  std::size_t count = 0;
+  for (int y = kFsrBorder; y < kFsrCheckHeight - kFsrBorder; ++y) {
+    // The two patterns meet in the middle; their seam is not part of the measurement.
+    if (std::abs(y - kFsrCheckHeight / 2) < 8)
+      continue;
+    for (int x = kFsrBorder; x < kFsrCheckWidth - kFsrBorder; ++x) {
+      const double coverage = y < kFsrCheckHeight / 2
+                                  ? stripe_coverage(kVerticalStripes, x - double(shift[0]))
+                                  : stripe_coverage(kHorizontalStripes, y - double(shift[1]));
+      const double actual = pixels.at((std::size_t(y) * kFsrCheckWidth + x) * 4);
+      sum += (actual - coverage * 255.0) * (actual - coverage * 255.0);
+      ++count;
+    }
+  }
+  const auto totals = renderer.fsr_totals_for_test();
+  return {std::sqrt(sum / double(count)), totals[0], totals[1], totals[2]};
+}
+
+void check_fsr_upscale() {
+  struct Case {
+    const char *name;
+    unsigned scale_percent;
+    std::array<float, 2> pan;
+    double largest_share_of_plain_error;
+  };
+  const Case cases[]{
+      {"67% still", 67, {0.f, 0.f}, .7},
+      {"67% panning", 67, {.37f, -.23f}, .8},
+      {"100% still", 100, {0.f, 0.f}, .7},
+      {"100% panning", 100, {.37f, -.23f}, .8},
+  };
+  bool passed = true;
+  for (const auto &test : cases) {
+    const auto plain = render_fsr_stripes(false, test.scale_percent, test.pan);
+    const auto upscaled = render_fsr_stripes(true, test.scale_percent, test.pan);
+    const bool good = upscaled.error < plain.error * test.largest_share_of_plain_error &&
+                      upscaled.dispatches == kFsrCheckFrames && upscaled.resets == 1 &&
+                      upscaled.skipped == 0;
+    std::fprintf(stderr,
+                 "fsr-upscale: %s: error %.2f plain, %.2f FSR; %llu frames, %llu resets, "
+                 "%llu skipped%s\n",
+                 test.name, plain.error, upscaled.error,
+                 static_cast<unsigned long long>(upscaled.dispatches),
+                 static_cast<unsigned long long>(upscaled.resets),
+                 static_cast<unsigned long long>(upscaled.skipped), good ? "" : " FAIL");
+    passed = passed && good;
+  }
+  const auto plain_cut = render_fsr_stripes(false, 67, {}, kFsrCheckFrames / 2);
+  const auto cut = render_fsr_stripes(true, 67, {}, kFsrCheckFrames / 2);
+  std::fprintf(stderr, "fsr-upscale: camera cut: error %.2f plain, %.2f FSR; %llu resets\n",
+               plain_cut.error, cut.error, static_cast<unsigned long long>(cut.resets));
+  require(passed, "FSR did not improve on a single enlarged frame");
+  require(cut.resets == 2, "a camera cut did not reset the FSR history");
+}
+
+} // namespace
+#endif

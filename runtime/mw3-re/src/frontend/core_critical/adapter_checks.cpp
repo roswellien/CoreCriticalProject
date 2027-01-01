@@ -8345,6 +8345,7 @@ void check_frame_renderer_menu_handoff(sdlfe::RendererBackend backend) {
 
 #include "camera_history_checks.inc"
 #include "temporal_inputs_checks.inc"
+#include "fsr_upscale_checks.inc"
 
 int main(int argc, char **argv) {
   if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--screen-2d-contract") {
@@ -8374,6 +8375,7 @@ int main(int argc, char **argv) {
   bool camera_history_check = false;
   bool temporal_inputs_check = false;
   bool fsr_probe = false;
+  bool fsr_upscale_check = false;
   std::filesystem::path fsr_sdk_folder, fsr_pin_file;
   bool native_alpha_omission_check = false;
   bool native_alpha_arithmetic_check = false, native_alpha_check = false, geometry_check = false, sorted_alpha_check = false, screen_2d_check = false,
@@ -8391,6 +8393,8 @@ int main(int argc, char **argv) {
       camera_history_check = true;
     else if (option == "--temporal-inputs")
       temporal_inputs_check = true;
+    else if (option == "--fsr-upscale")
+      fsr_upscale_check = true;
     else if (option == "--menu-ripple")
         menu_ripple_check = true;
     else if (option == "--lens-flare")
@@ -8441,7 +8445,7 @@ int main(int argc, char **argv) {
                     "[--menu-ripple|--lens-flare|--scene-overlap|--native-sky|"
                     "--night-visibility|"
                     "--prepared|--materials|--scene-bindings|--producer-view|--pom] "
-                    "[--quality MODE] [--fsr-probe <sdk folder> <pin file>]\n");
+                    "[--quality MODE] [--fsr-upscale] [--fsr-probe <sdk folder> <pin file>]\n");
         return 1;
     }
   }
@@ -8461,6 +8465,22 @@ int main(int argc, char **argv) {
 #else
     std::fprintf(stderr, "mw3ccvulkan_checks was built without the FidelityFX SDK; "
                          "configure with -DMW3_FIDELITYFX_SDK_DIR=<Kits/FidelityFX>\n");
+#endif
+    SDL_Quit();
+    return result;
+  }
+  if (fsr_upscale_check) {
+    int result = 1;
+#if defined(MW3_FIDELITYFX_SDK)
+    try {
+      check_fsr_upscale();
+      std::puts("PASS FSR upscale");
+      result = 0;
+    } catch (const std::exception &error) {
+      std::fprintf(stderr, "FAIL: %s\n", error.what());
+    }
+#else
+    std::fprintf(stderr, "mw3ccvulkan_checks was built without the FidelityFX SDK\n");
 #endif
     SDL_Quit();
     return result;

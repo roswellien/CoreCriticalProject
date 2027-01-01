@@ -53,7 +53,8 @@ the same inputs (P2-P3) and are out of scope here.
 | P2a | Camera history | Done in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107), merged in [#1117](https://github.com/roswellien/CoreCriticalProject/pull/1117)): each world walk inside `CoreState::frame`'s blended scope copies its effective camera, history completes once per drawn frame, main view and zoom window keep separate history, and transitions, pause, photo mode, Mech Lab and cuts reset it. Off by default, in package builds and in benchmarks. |
 | P2b | Jitter, sampled depth, camera motion for static scenery | Done in development builds behind `MW34_TEMPORAL_INPUTS=1` and optional `MW34_TEMPORAL_JITTER=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107), merged in [#1198](https://github.com/roswellien/CoreCriticalProject/pull/1198)): authored analytic CPU/Vulkan checks pass, and live `c2m1` turn dumps showed 37-53% valid static scenery at ~57 px motion. FSR remains off with no player UI. |
 | P3 | Motion for moving geometry and effect masks | P3a moving GPU-model motion (rigid native, rigid/skinned prepared `BWMESH4` batches, and rigid non-morphing/non-cycling POM under the current UV-only contract on the `native_geometry.vert` path in tracked main/zoom views) implemented in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#1199](https://github.com/roswellien/CoreCriticalProject/issues/1199)); skinned/morph-capable/cycling POM, legacy GPU draws, and untracked cockpit/first-person passes stay invalid. Live gameplay validation for P3a is not yet claimed. P3b: the reactive mask and the labelled resolve of upscaler inputs are implemented in the same development builds; motion for CPU/TL-transformed moving geometry and skinned/morph POM, sky motion and sun glare are not started. |
-| P4-P6 | FSR dispatch, settings and deployment, frame generation | Not started; blocked on P1-P3. |
+| P4 | FSR dispatch before the HUD | First development version behind `MW34_FSR=1`: FSR 3.1.6 upscales or anti-aliases the live world picture on the RX 9070. See [P4 first dispatch](#p4-first-dispatch). |
+| P5-P6 | Settings and deployment, frame generation | Not started; P5 needs the owner's approval. |
 
 ## SDK choice
 
@@ -357,6 +358,37 @@ Same development-only switch as P2b and P3a. Nothing consumes these planes yet.
   draws that write depth stay invalid. Sky pixels have no depth and resolve to zero
   motion. Sun glare, sky motion, motion for CPU/TL-transformed models and preparing
   these inputs before the HUD are later work.
+
+### P4 first dispatch
+
+Development builds only. Configure with `-DMW3_FIDELITYFX_SDK_DIR=<Kits/FidelityFX>` and start
+the game with `MW34_FSR=1 --cc-aa off`. It switches on temporal inputs and jitter.
+`--cc-world-scale` chooses the mode: 67 is about Quality, 100 is anti-aliasing only. Package
+builds and benchmark runs never use it, and a build without the SDK refuses to start with it.
+
+- **Order.** `end_gameplay_world()` receives the frame's camera packet, captures depth, resolves
+  motion on a copy of the camera history, copies the world colour, promotes the world as usual,
+  then replaces the output colour with the FSR result. The HUD is drawn afterwards. The real
+  history is still completed after the HUD; if that gives another reset reason, motion is
+  resolved again and FSR restarts on the next frame.
+- **Provider.** FSR 3.1.6 is selected by version because FSR 4 lists no reactive input.
+- **Inputs.** sRGB-coded colour, `near / view depth`, the P3b motion (render pixels, previous
+  minus current, Y down) and the P3b reactive mask. FSR's jitter convention equals ours.
+- **Device.** The FSR 3.1.6 shaders declare more than context creation showed in P0:
+  `shaderInt16` and `VK_KHR_compute_shader_derivatives`. Both, and storage images without
+  declared formats, are enabled only with `MW34_FSR=1`, which fails visibly without them. The
+  validation layer then reports no errors; it still warns that the SDK's own internal images
+  do not match the formats its shaders declare.
+- **Check.** `mw3ccvulkan_checks --fsr-upscale` measures the finished picture against stripes
+  whose exact coverage is known, still and panning, at 67% and 100%. A wrong jitter or motion
+  sign makes it fail.
+- **Texture detail.** World samplers get AMD's mip bias, `log2(render / output) - 1`, only with
+  FSR. GPU-drawn world geometry (`partial`, `gpu`) never asked for mip levels or anisotropic
+  filtering, so distant ground sparkled and FSR averaged the sparkle into blur. It now does, with
+  or without FSR. `MW34_FSR_SHARPNESS` (0 to 1, default 0) turns on FSR's own sharpening.
+- **Not done.** A check that fails when GPU-drawn geometry loses its filtering, cockpit and CPU-drawn
+  object motion, sky motion, sun flares, the zoom window's own jitter, the integrated GPU, and
+  any speed measurement. Nothing here is a player setting.
 
 ## Ordered implementation PRs
 

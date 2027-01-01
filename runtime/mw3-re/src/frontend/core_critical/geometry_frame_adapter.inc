@@ -469,8 +469,9 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
             draw.model = std::move(owned_instance);
         }
     }
+    // Bit 16 asks for mip levels and anisotropic filtering, as every other world draw does.
     draw.sampler = 3U | unsigned(material.address_u) << 4 |
-                   unsigned(material.address_v) << 8;
+                   unsigned(material.address_v) << 8 | 0x10000U;
     draw.key = {
         std::uint8_t(material.transparent),    5, 6, 1, 7, std::uint8_t(!material.transparent),
         std::uint8_t(range.two_sided ? 1 : 3), 0};

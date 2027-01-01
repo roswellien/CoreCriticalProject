@@ -922,6 +922,7 @@ public:
         {"world_scale_percent", std::to_string(config.world_scale_percent)},
         {"geometry_debug_normals", std::to_string(config.geometry_debug_normals)},
         {"temporal_inputs", std::to_string(config.temporal_inputs)},
+        {"fsr", std::to_string(config.fsr)},
         {"environment_packs_explicit", std::to_string(config.environment_packs_explicit)},
         {"sky_debug", config.sky_debug},
         {"parallax", std::to_string(config.parallax_materials)},
@@ -3215,7 +3216,12 @@ public:
       draw_pending_lens_flares();
     flush();
     complete_local_light_packets();
-    submit_renderer_step([this] { renderer_->end_gameplay_world(); });
+    // FSR needs this frame's cameras before the HUD, ahead of end_drawn_frame().
+    std::optional<mw34::temporal::DrawnFrame::Packet> cameras;
+    if (bridge_config_.fsr && drawn_camera_frame_.active())
+      cameras = drawn_camera_frame_.prepare();
+    submit_renderer_step(
+        [this, cameras = std::move(cameras)] { renderer_->end_gameplay_world(cameras); });
   }
 
   void capture_zoom_flare_depth(bool before_zoom, const ::platform::ProducerRect &rect) override {
@@ -6283,12 +6289,14 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
 #ifdef MW3_PACKAGE_BUILD
   config.temporal_inputs = false;
   config.temporal_jitter = false;
+  config.fsr = false;
   config.temporal_dump_frames.clear();
   config.temporal_dump_dir.clear();
 #else
   if (assets.benchmark_run) {
     config.temporal_inputs = false;
     config.temporal_jitter = false;
+    config.fsr = false;
     config.temporal_dump_frames.clear();
     config.temporal_dump_dir.clear();
   }

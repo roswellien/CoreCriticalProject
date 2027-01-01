@@ -3,7 +3,8 @@ find_path(MW3_VULKAN_HEADERS vulkan/vulkan_core.h REQUIRED
 find_program(GLSLANG glslangValidator REQUIRED)
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
-add_library(mw3ccvulkan OBJECT frame_renderer.cpp prepared_models.cpp prepared_cockpits.cpp)
+add_library(mw3ccvulkan OBJECT frame_renderer.cpp prepared_models.cpp prepared_cockpits.cpp
+  renderer/fsr_upscaler.cpp)
 target_compile_features(mw3ccvulkan PRIVATE cxx_std_20)
 target_compile_definitions(mw3ccvulkan PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_include_directories(mw3ccvulkan PRIVATE
@@ -144,20 +145,23 @@ target_link_libraries(mw3platform_nonwin_check PRIVATE SDL3::SDL3)
 target_link_libraries(mw3ccvulkan_checks PRIVATE mw3sdl mw3platform_nonwin_check mw3scene_binding_slot_checks)
 target_include_directories(mw3ccvulkan_checks PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}" "${MW3_VULKAN_HEADERS}" . platform renderer "${CMAKE_CURRENT_BINARY_DIR}" "${PROJECT_SOURCE_DIR}/tests")
 set(MW3_FIDELITYFX_SDK_DIR "" CACHE PATH
-  "Kits/FidelityFX folder of a local FidelityFX SDK; enables mw3ccvulkan_checks --fsr-probe")
-if(MW3_FIDELITYFX_SDK_DIR)
+  "Kits/FidelityFX folder of a local FidelityFX SDK; enables MW34_FSR=1 and mw3ccvulkan_checks --fsr-probe")
+# Player packages never contain or look for the SDK.
+if(MW3_FIDELITYFX_SDK_DIR AND NOT MW3_PACKAGE)
   if(NOT EXISTS "${MW3_FIDELITYFX_SDK_DIR}/api/include/ffx_api.h")
     message(FATAL_ERROR "MW3_FIDELITYFX_SDK_DIR must contain api/include/ffx_api.h")
   endif()
-  target_include_directories(mw3ccvulkan_checks PRIVATE
-    "${MW3_FIDELITYFX_SDK_DIR}/api/include"
-    "${MW3_FIDELITYFX_SDK_DIR}/upscalers/include")
   file(TO_CMAKE_PATH "${MW3_FIDELITYFX_SDK_DIR}" MW3_FIDELITYFX_SDK_DIR_CONFIGURED)
-  target_compile_definitions(mw3ccvulkan_checks PRIVATE MW3_FIDELITYFX_SDK
-    "MW3_FIDELITYFX_SDK_DIR_CONFIGURED=\"${MW3_FIDELITYFX_SDK_DIR_CONFIGURED}\"")
-  if(WIN32)
-    target_link_libraries(mw3ccvulkan_checks PRIVATE wintrust)
-  endif()
+  foreach(fsr_target mw3ccvulkan mw3ccvulkan_checks)
+    target_include_directories(${fsr_target} PRIVATE
+      "${MW3_FIDELITYFX_SDK_DIR}/api/include"
+      "${MW3_FIDELITYFX_SDK_DIR}/upscalers/include")
+    target_compile_definitions(${fsr_target} PRIVATE MW3_FIDELITYFX_SDK
+      "MW3_FIDELITYFX_SDK_DIR_CONFIGURED=\"${MW3_FIDELITYFX_SDK_DIR_CONFIGURED}\"")
+    if(WIN32)
+      target_link_libraries(${fsr_target} PRIVATE wintrust)
+    endif()
+  endforeach()
 endif()
 if(MSVC)
   target_compile_options(mw3ccvulkan_checks PRIVATE /EHsc)

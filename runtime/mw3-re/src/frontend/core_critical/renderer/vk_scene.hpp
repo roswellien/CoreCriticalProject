@@ -49,6 +49,7 @@
 #include "fixture_shadow_frag.h"
 #include "fixture_shadow_vert.h"
 #include "frontend_canvas.hpp"
+#include "fsr_upscaler.hpp"
 #include "fxaa_frag.h"
 #include "fxaa_vert.h"
 #include "geometry/native_alpha.hpp"
@@ -565,6 +566,16 @@ public:
     if (bridge_config.temporal_jitter && !bridge_config.temporal_inputs)
       throw std::runtime_error(
           "MW34_TEMPORAL_JITTER requires MW34_TEMPORAL_INPUTS");
+    if (bridge_config.fsr) {
+      if (!mw34::fsr::available())
+        throw std::runtime_error(
+            "MW34_FSR=1 needs a build configured with MW3_FIDELITYFX_SDK_DIR");
+      if (!bridge_config.temporal_inputs || !bridge_config.temporal_jitter)
+        throw std::runtime_error("FSR requires temporal inputs and jitter");
+      // FSR is the anti-aliasing: a second filter would blur or double its work.
+      if (quality.fxaa || quality.samples_x != 1 || quality.samples_y != 1)
+        throw std::runtime_error("MW34_FSR=1 requires --aa off");
+    }
     if (!bridge_config.temporal_dump_frames.empty() && !bridge_config.temporal_inputs)
       throw std::runtime_error(
           "MW34_TEMPORAL_DUMP requires MW34_TEMPORAL_INPUTS");
@@ -613,6 +624,11 @@ public:
     reset_temporal_frame_diagnostics();
   }
   auto temporal_inputs_readback_for_test() { return readback_temporal_inputs(true); }
+  std::vector<std::uint8_t> output_color_for_test() { return read_output_color(); }
+  // Frames upscaled, history resets, frames shown without FSR.
+  std::array<std::uint64_t, 3> fsr_totals_for_test() const {
+    return {fsr_dispatches_, fsr_resets_, fsr_skipped_frames_};
+  }
   void (*temporal_dispatch_probe_for_test)(){};
 #ifndef MW3_PACKAGE_BUILD
   struct CommandDispatchTableForTest {
@@ -728,23 +744,24 @@ public:
       last_temporal_jitter_log_ = state;
     }
   }
+  // Output colour and depth images. World rendering can still own the swapped reduced
+  // attachments; history describes the output identity regardless of that phase.
+  std::array<std::uintptr_t, 2> drawn_output_identity() const {
+    return {(std::uintptr_t)(reduced_world_active ? worldColor.image : colorImage.image),
+            (std::uintptr_t)(reduced_world_active ? worldDepth.image : depthImage.image)};
+  }
+  void observe_drawn_camera_frame(const mw34::temporal::DrawnFrame::Packet& packet) {
+    const auto [target, attachment] = drawn_output_identity();
+    // Output pixels are the resolved extent, without SSAA samples.
+    const auto output = output_world_extent();
+    const auto internal = internal_world_extent();
+    mw34::temporal::observe_packet(
+        camera_history, packet, target, attachment,
+        {width, height, output.width, output.height, internal.width, internal.height},
+        current_applied_temporal_jitter());
+  }
   void complete_drawn_camera_frame(const mw34::temporal::DrawnFrame::Packet& packet) {
     if (!bridge_config.temporal_inputs) return;
-    // World rendering can still own the swapped reduced attachments at this
-    // boundary. History describes the output identity regardless of that phase.
-    const auto target = (std::uintptr_t)(reduced_world_active ? worldColor.image : colorImage.image);
-    const auto attachment = (std::uintptr_t)(reduced_world_active ? worldDepth.image : depthImage.image);
-    const auto samples = sample_grid();
-    // rw/rh include SSAA samples; output pixels are the resolved extent.
-    const unsigned output_width = (reduced_world_active ? alternate_width : rw) / samples.x;
-    const unsigned output_height = (reduced_world_active ? alternate_height : rh) / samples.y;
-    unsigned internal_width = rw;
-    unsigned internal_height = rh;
-    if (worldColor.image && !reduced_world_active) {
-      internal_width = alternate_width;
-      internal_height = alternate_height;
-    }
-    const auto applied_jitter = current_applied_temporal_jitter();
     // Dispatch and diagnostic IO can fail after pair construction. Keep the
     // drawn-frame clock transactional with the producer, which commits on return.
     auto saved_history = camera_history;
@@ -754,14 +771,20 @@ public:
       if (temporal_frame_poisoned_) {
         invalidate_camera_history(mw34::temporal::Reset::external_write);
       }
-      mw34::temporal::observe_packet(camera_history, packet, target, attachment,
-          {width, height, output_width, output_height, internal_width, internal_height},
-          applied_jitter);
+      observe_drawn_camera_frame(packet);
       // One completion after the whole blended draw, independent of scene,
       // packet and local-light batching. No native memory is read here.
-      camera_history.complete(packet.frame, target);
+      camera_history.complete(packet.frame, drawn_output_identity()[0]);
       if (temporal_dispatch_probe_for_test) temporal_dispatch_probe_for_test();
-      dispatch_temporal_motion();
+      // FSR resolved the same motion before the HUD. Repeat it only when something later in the
+      // frame changed the camera's history, and then do not build on what FSR accumulated.
+      const bool resolved_before_hud = temporal_motion_frame_ == packet.frame &&
+                                       temporal_motion_reset_ == camera_history.last_reset() &&
+                                       !temporal_frame_poisoned_;
+      if (!resolved_before_hud) {
+        fsr_last_frame_ = 0;
+        dispatch_temporal_motion();
+      }
       dump_temporal_frame_if_requested(packet.frame);
       log_camera_history(packet.frame, "drawn-frame");
       log_temporal_jitter_state(packet.frame);
@@ -1908,6 +1931,8 @@ public:
       temporal_frame_poisoned_ = false;
       temporal_depth_captured_this_frame_ = false;
       temporal_mask_initialized_this_frame_ = false;
+      // An abandoned frame's number is used again by the next one.
+      temporal_motion_frame_ = 0;
       for (auto &state : temporal_jitter_) {
         state.latched_this_frame = false;
         state.unjittered_readback_this_frame = false;
@@ -1923,7 +1948,9 @@ public:
     quality_world_dirty = false;
     reset_zoom_flare_depth();
   }
-  void end_gameplay_world() {
+  // `cameras` is this frame's camera packet, given only when FSR is on.
+  void end_gameplay_world(
+      const std::optional<mw34::temporal::DrawnFrame::Packet> &cameras = {}) {
     if (zoom_was_active_ && !zoom_captured_this_frame_) {
       zoom_was_active_ = false;
       ++zoom_close_transitions_;
@@ -1935,6 +1962,7 @@ public:
       capture_temporal_depth();
       temporal_world_open_ = false;
     }
+    const bool use_fsr = bridge_config.fsr && cameras && prepare_fsr_inputs(*cameras);
     if (reduced_world_phase_ == ReducedWorldPhase::world) {
       // An early promotion can leave FXAA pending on the output pair.
       // Flare-on FXAA stays with the gameplay phase transition below.
@@ -1946,6 +1974,8 @@ public:
       gameplay_phase_ = GameplayPhase::hud;
       finish_world();
     }
+    if (use_fsr)
+      upscale_world_with_fsr(cameras->frame);
     apply_night_visibility();
   }
   void reset_gameplay_world() noexcept {
@@ -7658,6 +7688,19 @@ private:
         throw std::runtime_error("Temporal inputs require extended storage image formats");
       enabled.shaderStorageImageExtendedFormats = VK_TRUE;
     }
+    if (bridge_config.fsr) {
+      // What the FSR 3.1.6 shaders declare, as reported by the validation layer. The SDK does
+      // not check these itself. The matching extension is enabled further down.
+      VkPhysicalDeviceFeatures supported{};
+      f.vkGetPhysicalDeviceFeatures(gpu, &supported);
+      if (!supported.shaderStorageImageReadWithoutFormat ||
+          !supported.shaderStorageImageWriteWithoutFormat || !supported.shaderInt16)
+        throw std::runtime_error(
+            "FSR requires 16-bit shader integers and storage images without declared formats");
+      enabled.shaderInt16 = VK_TRUE;
+      enabled.shaderStorageImageReadWithoutFormat = VK_TRUE;
+      enabled.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    }
     dci.pEnabledFeatures = &enabled;
     if (anisotropy() > 1) {
       VkPhysicalDeviceFeatures supported{};
@@ -7758,6 +7801,17 @@ private:
         if (!exclusiveRequested() && surface_capabilities2_enabled &&
             exclusive_fullscreen_.is_extension(p.extensionName))
           exclusive_fullscreen_.allow_driver_opt_out();
+      }
+      if (bridge_config.fsr) {
+        const char *derivatives = VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME;
+        if (std::none_of(props.begin(), props.end(), [&](const auto &entry) {
+              return !std::strcmp(entry.extensionName, derivatives);
+            }))
+          throw std::runtime_error(std::string("FSR requires ") + derivatives);
+        deviceExtensions.push_back(derivatives);
+        fsr_derivative_features_.computeDerivativeGroupLinear = VK_TRUE;
+        fsr_derivative_features_.pNext = const_cast<void *>(dci.pNext);
+        dci.pNext = &fsr_derivative_features_;
       }
       if (bridge_requested) {
         for (const auto *required :
@@ -8862,6 +8916,10 @@ private:
       si.anisotropyEnable = VK_TRUE;
       si.maxAnisotropy = float(anisotropy());
       si.maxLod = VK_LOD_CLAMP_NONE;
+      // FSR gathers several frames, so it can show more texture detail than one frame of this
+      // size may hold. AMD's rule: log2(render size / output size) - 1.
+      if (bridge_config.fsr)
+        si.mipLodBias = std::log2(float(world_scale_percent()) / 100.f) - 1.f;
       ++af_samplers;
     }
     VkSampler s{};
@@ -9523,6 +9581,7 @@ private:
     destroy_lens_flare();
     destroy_canopy();
     destroy_wet_prepare();
+    destroy_fsr();
     destroy_temporal();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
@@ -9708,6 +9767,7 @@ private:
 #include "texture_formats.inc"
 #include "world_resolution_stage.inc"
 #include "temporal_stage.inc"
+#include "fsr_stage.inc"
   // Move-only bundle of per-target Vulkan resources and layout/content flags
   // staged and swapped atomically under device idle.
   struct TargetSet {
