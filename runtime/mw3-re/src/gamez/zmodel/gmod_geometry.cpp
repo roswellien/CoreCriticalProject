@@ -25,13 +25,8 @@
 #include <limits>
 #include <stdexcept>
 
-#if defined(_WIN32) && defined(_M_X64)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#undef DrawState
-#include "platform/sha256.hpp"
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <xmmintrin.h>
 #endif
 
 namespace zmod {
@@ -165,27 +160,9 @@ cc::geometry::CpuReason native_alpha_words(zcls::Node &node, uint32_t mask,
 #if defined(_MSC_VER) && defined(_M_X64)
     if (_mm_getcsr() & ((1u << 15) | (1u << 6)))
         return Reason::transparent_native_state;
-    static const bool bound_hypot = [] {
-        // The finite _hypotf operation sequence was qualified against this
-        // loaded UCRT edition. An OS/runtime update needs new qualification;
-        // a version label or a few matching samples is insufficient evidence.
-        const auto module = GetModuleHandleW(L"ucrtbase.dll");
-        wchar_t path[32768]{};
-        const auto length = module ? GetModuleFileNameW(module, path, 32768) : 0;
-        if (!length || length >= 32768 || !GetProcAddress(module, "_hypotf"))
-            return false;
-        try {
-            return platform::integrity::sha256_file(std::filesystem::path(path)) ==
-                   "451c810612d344d6727d165bf859ac11b5519cd0b771d6adbad38abea30d06a2";
-        } catch (const std::exception &) {
-            return false;
-        }
-    }();
-    if (!bound_hypot)
-        return Reason::transparent_native_state;
 #else
-    // The exact hypot binding and native floating environment are qualified on
-    // Windows x64. Other hosts retain the counted native path.
+    // The native floating environment is qualified on Windows x64. Production
+    // fog stays on that CPU path and does not bind a particular CRT edition.
     return Reason::transparent_native_state;
 #endif
     if (light.tint_on)
@@ -211,8 +188,6 @@ cc::geometry::CpuReason native_alpha_words(zcls::Node &node, uint32_t mask,
             cache = refresh = true;
         }
     }
-    if ((model.count(8) & 2) && render_fog_active() && !(render_fog_edge().inverse_range > 0))
-        return Reason::transparent_native_fog;
     for (unsigned i = 0; i < model.count(0x10); ++i) {
         const auto &p = model.polygons[i];
         if ((p.flags & 1024) || !(p.material->flags & 1) || !p.colors ||
@@ -239,8 +214,17 @@ cc::geometry::CpuReason native_alpha_words(zcls::Node &node, uint32_t mask,
     std::uint64_t input_size = abi::header_words + 64 + 7 * std::uint64_t(model.count(0x14)) +
                                6 * std::uint64_t(model.count(0x18)) +
                                abi::polygon_words * std::uint64_t(model.count(0x10));
-    for (unsigned i = 0; i < model.count(0x10); ++i)
-        input_size += 8 * std::uint64_t(model.polygons[i].flags & 255);
+    for (unsigned i = 0; i < model.count(0x10); ++i) {
+        const auto &polygon = model.polygons[i];
+        input_size += 8 * std::uint64_t(polygon.flags & 255);
+        // Cache refusals above must precede reads of rejected bake inputs.
+        // Admitted refreshes use only constants or stamps; the remaining
+        // index consumer is the native vertex-shading gather.
+        if ((polygon.flags & 512) && state.vertex_shading && model.count(0x18))
+            for (unsigned j = 0; j < (polygon.flags & 255); ++j)
+                if (!polygon.normal_indices || polygon.normal_indices[j] >= model.count(0x18))
+                    return Reason::transparent_native_state;
+    }
     const auto total_size =
         input_size + abi::capacity * 8 +
         std::uint64_t(model.count(0x10)) * (abi::capacity * 8 + (abi::capacity - 2) * 3);
@@ -345,8 +329,12 @@ cc::geometry::CpuReason native_alpha_words(zcls::Node &node, uint32_t mask,
         words[p + abi::flags] = poly.flags;
         words[p + abi::skip_native] = alpha_polygon_hidden(poly);
         words[p + abi::indices] = append(poly.vertex_indices, n);
+        // Unused native indices are not an input contract. In particular, old
+        // assets may leave them out of range when vertex shading is disabled.
+        const bool reads_normals = state.vertex_shading && model.count(0x18) &&
+                                   (poly.flags & 512);
         words[p + abi::normal_indices] =
-            append(poly.normal_indices ? poly.normal_indices : poly.vertex_indices, n);
+            append(reads_normals ? poly.normal_indices : poly.vertex_indices, n);
         words[p + abi::colours] = append(poly.colors, n * 3);
         words[p + abi::uv] = append(poly.uvs, n * 2);
         words[p + abi::baked] =
@@ -604,7 +592,7 @@ bool rigid_source_supported(const Model &model, const RigidGeometryEligibility &
     return true;
 }
 
-std::size_t preflight_rigid_source_bytes(const Model &model) {
+std::size_t preflight_rigid_source_bytes(const Model &model, bool include_normal_indices) {
     PreserveFloat preserve;
     const std::uint32_t position_count = model.count(0x14);
     const std::uint32_t normal_count = model.count(0x18);
@@ -629,7 +617,7 @@ std::size_t preflight_rigid_source_bytes(const Model &model) {
         const bool textured = (material->flags & 1) != 0;
         if (textured && !polygon.uvs)
             throw std::runtime_error("Invalid geometry polygon");
-        const bool has_normals = (polygon.flags & 0x200u) != 0;
+        const bool has_normals = include_normal_indices && (polygon.flags & 0x200u) != 0;
         const bool strip = (polygon.flags & 0x400u) != 0;
         poly_vertices.clear();
         for (std::uint32_t corner = count; corner-- > 0;) {
@@ -721,9 +709,9 @@ std::size_t preflight_rigid_source_bytes(const Model &model) {
     return retained_bytes;
 }
 
-RegisteredRigidSource register_rigid_source(const Model &model) {
+RegisteredRigidSource register_rigid_source(const Model &model, bool include_normal_indices) {
     PreserveFloat preserve;
-    (void)preflight_rigid_source_bytes(model);
+    (void)preflight_rigid_source_bytes(model, include_normal_indices);
     const std::uint32_t polygon_count = model.count(0x10);
     std::vector<cc::geometry::Polygon> polygons;
     std::vector<const Material *> material_sources;
@@ -734,7 +722,7 @@ RegisteredRigidSource register_rigid_source(const Model &model) {
         const auto slot = index;
         material_sources.push_back(polygon.material);
         polygons.push_back({polygon.flags & 255, polygon.vertex_indices,
-                            (polygon.flags & 0x200) ? polygon.normal_indices : nullptr,
+                            include_normal_indices && (polygon.flags & 0x200) ? polygon.normal_indices : nullptr,
                             (polygon.material->flags & 1) ? polygon.uvs : nullptr,
                             bool(polygon.flags & 0x400), bool(polygon.flags & 0x100), slot});
     }
@@ -966,19 +954,38 @@ bool submit_geometry(zcls::Node &node, platform::CpuDrawDiagnostic *cpu_diagnost
                reason != cc::geometry::CpuReason::none) {
         return unsupported(reason);
     }
-    if (!model.render_geometry) {
+    bool omit_unused_normal_indices = false;
+    if (raw_alpha && (!draw_state().vertex_shading || !model.count(0x18))) {
+        for (unsigned i = 0; i < model.count(0x10); ++i) {
+            const auto &polygon = model.polygons[i];
+            if (!(polygon.flags & 512))
+                continue;
+            for (unsigned j = 0; j < (polygon.flags & 255); ++j)
+                if (!polygon.normal_indices || polygon.normal_indices[j] >= model.count(0x18))
+                    omit_unused_normal_indices = true;
+        }
+    }
+    std::shared_ptr<const cc::geometry::Resource> uncached_geometry;
+    if (omit_unused_normal_indices) {
+        // A later opaque or vertex-shaded producer may need the normal-bearing
+        // cache. Keep this exceptional, reduced view local to the raw draw.
+        uncached_geometry = register_rigid_source(model, false).resource;
+    } else if (!model.render_geometry) {
         auto registered = register_rigid_source(model);
         model.render_geometry = std::move(registered.resource);
         model.render_materials = std::move(registered.original_materials);
     }
-    if (!far_plane_safe(*model.render_geometry, context, draw_state().clip.far_z, *renderer)) {
+    // Ordinary models keep their cached handoff without another shared-pointer
+    // acquisition just to support the exceptional reduced view.
+    const auto &resource = omit_unused_normal_indices ? uncached_geometry : model.render_geometry;
+    if (!far_plane_safe(*resource, context, draw_state().clip.far_z, *renderer)) {
         // Static baking also indexes cached normals with vertex shading off.
         if (model.count(0x14) > std::uint32_t(kModelVerts) ||
             model.count(0x18) > std::uint32_t(kModelVerts))
             throw std::runtime_error("Legacy model draw buffer capacity exceeded");
         return unsupported(cc::geometry::CpuReason::far_plane);
     }
-    const auto materials = copy_rigid_materials(model, *model.render_geometry, raw_alpha);
+    const auto materials = copy_rigid_materials(model, *resource, raw_alpha);
     std::vector<cc::geometry::TransparentPiece> pieces;
     if (has_sorted_materials) {
         static const bool cross_check = [] {
@@ -986,7 +993,7 @@ bool submit_geometry(zcls::Node &node, platform::CpuDrawDiagnostic *cpu_diagnost
             return value && std::strcmp(value, "1") == 0;
         }();
         try {
-            pieces = measure_transparent_geometry(model, *model.render_geometry, mask, cross_check,
+            pieces = measure_transparent_geometry(model, *resource, mask, cross_check,
                                                   raw_alpha);
         } catch (const std::length_error &) {
             return unsupported(cc::geometry::CpuReason::transparent_clip_capacity);
@@ -1003,6 +1010,14 @@ bool submit_geometry(zcls::Node &node, platform::CpuDrawDiagnostic *cpu_diagnost
         // original colour-free native prelude and renderer publication.
         namespace abi = cc::geometry::alpha;
         raw_words[abi::native_inputs] = 1;
+        for (const auto &piece : pieces)
+            raw_words[raw_words[abi::polygon_offset] + abi::polygon_words * piece.polygon +
+                      abi::reserved_indices] = (piece.vertices - 2) * 3;
+        context.native_alpha_words = &raw_words;
+        if (const auto reason = zvid::preflight_model_geometry_for_current_view(
+                renderer, resource, context, materials);
+            reason != cc::geometry::CpuReason::none)
+            return unsupported(reason);
         raw_words[abi::needs] = prepare_alpha_model(model);
         std::memcpy(raw_words.data() + raw_words[abi::camera_offset], draw_buffers().cam,
                     model.count(0x14) * 12);
@@ -1018,8 +1033,10 @@ bool submit_geometry(zcls::Node &node, platform::CpuDrawDiagnostic *cpu_diagnost
     const auto alpha_commit = raw_alpha ? raw_words[cc::geometry::alpha::cache_commit] : 0u;
     const auto alpha_stamp = raw_alpha ? raw_words[cc::geometry::alpha::cache_stamp] : 0u;
     if (zvid::submit_model_geometry_for_current_view(
-            renderer, model.render_geometry, context, materials, fog_state) !=
+            renderer, resource, context, materials, fog_state) !=
         cc::geometry::Submission::submitted) {
+        if (raw_alpha)
+            throw std::logic_error("Preflighted native alpha backend refused after its prelude");
         auto reason = renderer->last_model_submission_refusal();
         if (reason == cc::geometry::CpuReason::none)
             reason = cc::geometry::CpuReason::backend_refusal;

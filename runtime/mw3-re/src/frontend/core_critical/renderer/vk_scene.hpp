@@ -80,6 +80,7 @@
 #include "platform/wsi_surface.hpp"
 #include "platform/wsi_win32_dxgi.hpp"
 #include "preload_budget.hpp"
+#include "platform/sha256.hpp"
 #include "prepared_skinning.hpp"
 #include "prepared_skinning_check_comp.h"
 #include "renderer_bridge_config.hpp"
@@ -101,6 +102,9 @@
 #include "texture_staging.hpp"
 #include "tiled_light_stage.inc"
 #include "vk_frame_trace.hpp"
+#include "warm_pipelines.hpp"
+#include "wet_light_tiles.hpp"
+#include "wet_prepare_comp.h"
 #include "world_binding.hpp"
 #include "world_fast_binding.hpp"
 #include "missile_exhaust.hpp"
@@ -146,6 +150,8 @@
 #endif
 
 namespace mw34::vkscene {
+// Fixture-only returned-error injection; no launch or runtime setting writes it.
+inline std::atomic<VkResult> native_alpha_pipeline_failure_for_test{VK_SUCCESS};
 struct NativeAlphaRetirement {
     std::function<void()> free;
     std::shared_ptr<NativeAlphaRetirement> next;
@@ -193,7 +199,6 @@ struct NativeAlphaOutput {
     std::vector<std::uint32_t> input;
     VkDescriptorSet compute_set{};
     VkBuffer upload{};
-    bool recorded{};
     std::function<void()> release;
     void reset() noexcept {
         buffer = {};
@@ -247,6 +252,12 @@ struct PipelineKey {
            std::uint64_t(dst) << 16 | std::uint64_t(zenable) << 24 |
            std::uint64_t(zfunc) << 32 | std::uint64_t(zwrite) << 40 |
            std::uint64_t(cull) << 48 | std::uint64_t(points) << 56;
+  }
+  // The reverse of packed(); the bits above `points` are not part of this key.
+  static PipelineKey unpacked(std::uint64_t bits) {
+    const auto byte = [bits](unsigned shift) { return std::uint8_t(bits >> shift); };
+    return {byte(0),  byte(8),  byte(16), byte(24),
+            byte(32), byte(40), byte(48), std::uint8_t(byte(56) & 1)};
   }
 };
 // Shader ABI: these arrays and the model extension below must match the
@@ -3959,7 +3970,8 @@ private:
                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
               VK_IMAGE_ASPECT_DEPTH_BIT);
     };
-    const auto copy_color_into = [&](Image &target, VkImageLayout &layout) {
+    // wet_near: the near plane when the copy is for the wet pass, else 0.
+    const auto copy_color_into = [&](Image &target, VkImageLayout &layout, float wet_near) {
       f.vkCmdEndRenderPass(cmd);
       barrier(colorImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -3985,12 +3997,14 @@ private:
               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      if (wet_near > 0.0f)
+        record_wet_prepare(wet_near, nullptr);
       sync_depth_across_split();
       f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
       f.vkCmdSetViewport(cmd, 0, 1, &vp);
     };
-    const auto copy_scene_color = [&] {
-      copy_color_into(sceneColorImage, sceneColorLayout);
+    const auto copy_scene_color = [&](float wet_near = 0.0f) {
+      copy_color_into(sceneColorImage, sceneColorLayout, wet_near);
       scene_color_copied = true;
       ++scene_color_copy_count;
     };
@@ -4029,8 +4043,10 @@ private:
           (pass_view.projection.near_z > 0.0f && std::isfinite(pass_view.projection.near_z))
               ? pass_view.projection.near_z
               : 0.0f;
+      WetLightTiles light_tiles{int(rw), int(rh)};
       for (const auto &item : effects_reflection_draws) {
         const auto &src_draw = s.draws[item.draw_index];
+        mark_wet_light(light_tiles, s, src_draw.first, item.vertex_count, item.push.base);
         // Only re-set the viewport under jitter, so the default command stream
         // stays exactly as it is on develop.
         if (bridge_config.temporal_jitter) {
@@ -4086,6 +4102,7 @@ private:
               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
       effectsColorLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      record_wet_prepare(fallback_near, &light_tiles);
 
       // Restore the exact original scene from sceneColorImage back into colorImage.
       barrier(sceneColorImage.image, sceneColorLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -4241,7 +4258,7 @@ private:
       // copy (no soft edges possible) its shader shows only a faint film.
       // The wet pass sampled the scene before the rain. Refresh it for the glass.
       if (d.scene_color && soft_edge && sceneColorImage.image && (!scene_color_copied || !d.wet_pass)) {
-        copy_scene_color();
+        copy_scene_color(d.wet_pass ? view.projection.near_z : 0.0f);
         current_vp_jitter = {0.f, 0.f};
       }
       if (d.effects_color) {
@@ -4421,7 +4438,7 @@ private:
           tl.base.target[3] = 0;
           // Where the sky dome begins (an untextured rain draw has no fog,
           // so its fog colour slot is free).
-          tl.base.fog[0] = float(std::max(bridge_config.draw_distance, 400u)) * 1.1f;
+          tl.base.fog[0] = wet_sky_start();
           tl.base.mode[0] &= ~((1U << 14) | (1U << 15));
           tl.wet_camera1 = {c[3], c[4], c[5], c[10]};
           tl.wet_camera2 = {c[6], c[7], c[8], c[11]};
@@ -4903,7 +4920,7 @@ private:
     X(vkCreateImage) X(vkDestroyImage) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler) X(vkCreateDescriptorSetLayout) \
     X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) \
     X(vkUpdateDescriptorSets) X(vkCreateRenderPass) X(vkDestroyRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer) X(vkCreateShaderModule) \
-    X(vkDestroyShaderModule) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkDestroyPipeline) X(vkCreateCommandPool) \
+    X(vkDestroyShaderModule) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdUpdateBuffer) X(vkDestroyPipeline) X(vkCreateCommandPool) \
     X(vkDestroyCommandPool) X(vkResetCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdPipelineBarrier) \
     X(vkCmdCopyBuffer) X(vkCmdCopyImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
     X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdClearAttachments) X(vkCmdBindVertexBuffers) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCreateFence) \
@@ -5645,22 +5662,27 @@ private:
   VkDescriptorPool softDepthPool{};
   VkDescriptorSet softDepthSet{};
   void create_soft_edge_set() {
-    const VkDescriptorSetLayoutBinding bindings[3] = {
-        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    // The wet ground's compute step (wet_ground_stage.inc) uses the same set.
+    constexpr VkShaderStageFlags stages =
+        VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+    const VkDescriptorSetLayoutBinding bindings[4] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stages, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stages, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stages, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr}};
     VkDescriptorSetLayoutCreateInfo li{};
     li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    li.bindingCount = 3;
+    li.bindingCount = 4;
     li.pBindings = bindings;
     check(f.vkCreateDescriptorSetLayout(device, &li, nullptr, &softDepthSetLayout),
           "soft edge descriptor layout");
-    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3};
+    const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3},
+                                           {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
     VkDescriptorPoolCreateInfo pi{};
     pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pi.maxSets = 1;
-    pi.poolSizeCount = 1;
-    pi.pPoolSizes = &size;
+    pi.poolSizeCount = 2;
+    pi.pPoolSizes = sizes;
     check(f.vkCreateDescriptorPool(device, &pi, nullptr, &softDepthPool),
           "soft edge descriptor pool");
     VkDescriptorSetAllocateInfo ai{};
@@ -5669,6 +5691,18 @@ private:
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &softDepthSetLayout;
     check(f.vkAllocateDescriptorSets(device, &ai, &softDepthSet), "soft edge descriptor set");
+    ensure_device_buffer(wet_frame_, kWetFrameBytes,
+                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const VkDescriptorBufferInfo wet_frame{wet_frame_.buffer, 0, kWetFrameBytes};
+    VkWriteDescriptorSet write{};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = softDepthSet;
+    write.dstBinding = 3;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &wet_frame;
+    f.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+    create_wet_prepare();
     update_soft_edge_set();
   }
   void update_soft_edge_set() noexcept {
@@ -6929,6 +6963,50 @@ public:
     trim_spare_uploads();
     preload_active_ = true;
   }
+  // Builds the scene pipeline at `index` of kWarmScenePipelines, and returns false past
+  // the end of the list. The first use of a pipeline makes the graphics driver compile
+  // its shaders, which can take 100 ms; done here, that wait is part of mission loading
+  // and not of the first shot fired. Call between begin_preload() and end_preload().
+  bool warm_scene_pipeline(std::size_t index) {
+    if (index >= kWarmScenePipelines.size())
+      return false;
+    if (!preload_active_)
+      throw std::runtime_error("Vulkan scene renderer: pipelines warmed outside preload");
+    const std::uint64_t key = kWarmScenePipelines[index];
+    const auto flag = [key](unsigned bit) { return (key >> bit & 1) != 0; };
+    const bool lit = flag(59);
+    if (lit && !lighting_settings.enabled)
+      return true;
+    // Without the compute passes these models take the CPU route and its pipelines.
+    const bool native_transparent = flag(63);
+    if (native_transparent && !native_alpha_ready())
+      return true;
+    warming_scene_pipelines_ = true;
+    struct Finished {
+      bool &warming;
+      ~Finished() { warming = false; }
+    } finished{warming_scene_pipelines_};
+    const auto build = [&] {
+      pipeline(PipelineKey::unpacked(key), flag(57), flag(58), lit, flag(61), flag(62), flag(60),
+               native_transparent);
+    };
+    if (!native_transparent) {
+      build();
+      return true;
+    }
+    try {
+      build();
+    } catch (const std::exception &error) {
+      // No model is admitted yet, so all of them can still take the CPU route.
+      native_alpha_ready_.store(false);
+      MW3_LOG(W, "Native alpha unavailable: %s; retaining CPU model admission\n", error.what());
+    }
+    return true;
+  }
+  unsigned native_alpha_scene_pipelines_for_test() const {
+    return unsigned(std::count_if(pipelines.begin(), pipelines.end(),
+                                  [](const auto &entry) { return (entry.first >> 63) != 0; }));
+  }
   void flush_preload() {
     cc_mw3_re::frame_trace::ScopedEvent aux_scope(
         cc_mw3_re::frame_trace::EventKind::Scope, false,
@@ -7502,7 +7580,8 @@ private:
       for (unsigned i = 0; i < n; ++i)
         if (q[i].queueCount && (q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
             (!(effects_settings.enabled || bridge_config.lens_flare ||
-               bridge_config.canopy_drops || bridge_config.temporal_inputs) ||
+               bridge_config.canopy_drops || bridge_config.temporal_inputs ||
+               bridge_config.world_rain) ||
              (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
           if (forPresent && !bridge_requested) {
             VkBool32 ok = VK_FALSE;
@@ -8048,12 +8127,6 @@ private:
       return m;
     };
     vert = module(d3d_scene_vert_spv, sizeof(d3d_scene_vert_spv));
-    if (native_alpha_available()) {
-        nativeAlphaVert = module(native_alpha_vert_spv, sizeof(native_alpha_vert_spv));
-        if (lighting_settings.enabled)
-            sunNativeAlphaVert =
-                module(sun_native_alpha_vert_spv, sizeof(sun_native_alpha_vert_spv));
-    }
     if (screen_2d_rounding_supported(screen_2d_float_controls_))
       screen2dVert = module(screen_2d_vert_spv, sizeof(screen_2d_vert_spv));
     frag = module(d3d_scene_frag_spv, sizeof(d3d_scene_frag_spv));
@@ -8237,7 +8310,22 @@ private:
     }
     white.valid = true;
     flatNormal.valid = true;
-    native_alpha_ready_.store(native_alpha_available());
+    native_alpha_ready_.store(false);
+    if (native_alpha_available() && (bridge_config.geometry == "partial" || bridge_config.geometry == "gpu")) {
+      try {
+        ensure_native_alpha_draw_modules();
+        ensure_native_alpha_batch_pipeline();
+        native_alpha_ready_.store(true);
+      } catch (const std::exception &error) {
+        if (nativeAlphaVert)
+          f.vkDestroyShaderModule(device, nativeAlphaVert, nullptr);
+        if (sunNativeAlphaVert)
+          f.vkDestroyShaderModule(device, sunNativeAlphaVert, nullptr);
+        nativeAlphaVert = sunNativeAlphaVert = VK_NULL_HANDLE;
+        // Admission must see the counted native route before any model is queued.
+        MW3_LOG(W, "Native alpha unavailable: %s; retaining CPU model admission\n", error.what());
+      }
+    }
   }
   unsigned type(VkMemoryRequirements r, VkMemoryPropertyFlags flags) {
     for (unsigned i = 0; i < memory.memoryTypeCount; ++i)
@@ -8819,6 +8907,8 @@ private:
     }
     return s;
   }
+  // Set while the mission loads: pipelines made then do not interrupt play.
+  bool warming_scene_pipelines_{};
   VkPipeline pipeline(const PipelineKey &k, bool model = false, bool world = false,
                       bool lit = false, bool native_geometry = false, bool clockwise_front = false,
                       bool screen_2d = false, bool native_transparent = false) {
@@ -9025,6 +9115,9 @@ private:
       VkPipeline p{};
       check(f.vkCreateGraphicsPipelines(device, pipelineCache, 1, &pi, nullptr, &p),
             "graphics pipeline");
+      if (gpu_resource_timing_.enabled && !warming_scene_pipelines_)
+          std::fprintf(stderr, "[PIPELINE] not warmed key=0x%016llx\n",
+                       static_cast<unsigned long long>(key));
       return pipelines[key] = p;
   }
   void barrier(VkImage img, VkImageLayout from, VkImageLayout to,
@@ -9462,6 +9555,7 @@ private:
     destroy_menu_ripple_pipeline();
     destroy_lens_flare();
     destroy_canopy();
+    destroy_wet_prepare();
     destroy_temporal();
     if (qualityPipeline)
       f.vkDestroyPipeline(device, qualityPipeline, nullptr);
@@ -9643,6 +9737,7 @@ private:
 #include "range_backdrop.inc"
 #include "lens_flare_stage.inc"
 #include "canopy_drops_stage.inc"
+#include "wet_ground_stage.inc"
 #include "texture_formats.inc"
 #include "world_resolution_stage.inc"
 #include "temporal_stage.inc"

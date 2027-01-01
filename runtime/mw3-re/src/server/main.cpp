@@ -12,8 +12,8 @@
 #include "mech3/mp_version.h"
 #include "server/preflight.h"
 #include "server/server_settings.h"
-#ifdef MW3_DEDICATED_WORLD_DEV
-#include "server/world_check.h"
+#ifdef MW3_DEDICATED_ROUNDS
+#include "server/round_supervisor.h"
 #endif
 
 namespace {
@@ -49,15 +49,15 @@ void print_usage(std::ostream& out, const char* program_name) {
       << " (default: " << defaults.max_players << ")\n"
       << "  --check-content DIR  Offline stock reader presence check (exclusive)\n"
       << "  --help               Show this help text\n";
-#ifdef MW3_DEDICATED_WORLD_DEV
-  out << "Rounds, for development on this computer only:\n"
-      << "  --world-check DIR    Rounds with the game files in DIR; needs --bind 127.0.0.1\n"
-      << "                       and --max-players 2. Commands on stdin: load, unload,\n"
-      << "                       maps (shows the rotation), map ID (the next one)\n"
+#ifdef MW3_DEDICATED_ROUNDS
+  out << "Rounds:\n"
+      << "  --game-dir DIR       The folder of the original game's files, which rounds need\n"
       << "  --kill-limit KILLS   1, 5, 10, 20, 40 or unlimited (default: 5)\n"
       << "  --time-limit MINUTES 5, 10, 20, 30 or unlimited (default: 10)\n"
       << "  --no-respawn         A destroyed mech stays a wreck\n"
-      << "  --manual-start       No start timer: only the command load starts a round\n";
+      << "  --manual-start       No start timer: only the command load starts a round\n"
+      << "If stdin is a pipe, it takes the commands load, unload, maps (shows the rotation) and\n"
+      << "map ID (the next one), and its end stops the server.\n";
 #endif
 }
 
@@ -80,13 +80,9 @@ struct ServerConfig {
   bool check_content = false;
   std::string check_content_dir;
   bool check_config = false;
-#ifdef MW3_DEDICATED_WORLD_DEV
-  bool world_check = false;
-  std::string world_check_root;
-#endif
 };
 
-#ifdef MW3_DEDICATED_WORLD_DEV
+#ifdef MW3_DEDICATED_ROUNDS
 // One of the values in the original's lobby, or "unlimited".
 template <size_t kCount>
 bool parse_stock_limit(std::string_view text, const std::array<int32_t, kCount>& stock_limits,
@@ -107,19 +103,13 @@ bool parse_stock_limit(std::string_view text, const std::array<int32_t, kCount>&
 
 // What cannot be said of the file or the command line alone.
 bool check_final_settings(const ServerSettings& settings, std::string* error) {
-  if (settings.has_round_settings) {
-#ifdef MW3_DEDICATED_WORLD_DEV
-    if (settings.address != "127.0.0.1" || settings.max_players != 2) {
-      *error = "Rounds, and so [start], [rules], [mechs] and [maps], only work with address "
-               "127.0.0.1 and max_players 2 yet";
-      return false;
-    }
-#else
-    *error = "This server cannot run rounds, so [start], [rules], [mechs] and [maps] have no "
-             "effect";
+#ifndef MW3_DEDICATED_ROUNDS
+  if (settings.has_round_settings || !settings.game_dir.empty()) {
+    *error = "This server cannot run rounds, so game_dir, [start], [rules], [mechs] and [maps] "
+             "have no effect";
     return false;
-#endif
   }
+#endif
   if (settings.start.min_players > settings.max_players) {
     *error = "min_players must not be above max_players";
     return false;
@@ -173,8 +163,8 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
   bool bind_set = false;
   bool port_set = false;
   bool max_players_set = false;
-#ifdef MW3_DEDICATED_WORLD_DEV
-  bool world_check_set = false;
+#ifdef MW3_DEDICATED_ROUNDS
+  bool game_dir_set = false;
   bool kill_limit_set = false;
   bool time_limit_set = false;
   bool no_respawn_set = false;
@@ -183,16 +173,17 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
 
   for (int i = first_other_option; i < argc; i += 2) {
     const std::string_view option(argv[i]);
-#ifdef MW3_DEDICATED_WORLD_DEV
-    const bool is_no_respawn = option == "--no-respawn";
-    if (is_no_respawn || option == "--manual-start") {
-      bool& is_set = is_no_respawn ? no_respawn_set : manual_start_set;
-      if (is_set) {
+#ifdef MW3_DEDICATED_ROUNDS
+    bool* valueless_option = nullptr;
+    if (option == "--no-respawn") valueless_option = &no_respawn_set;
+    if (option == "--manual-start") valueless_option = &manual_start_set;
+    if (valueless_option != nullptr) {
+      if (*valueless_option) {
         *error = "Duplicate option: " + std::string(option);
         return false;
       }
-      is_set = true;
-      --i;  // these two have no value
+      *valueless_option = true;
+      --i;
       continue;
     }
 #endif
@@ -210,8 +201,8 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
     }
 
     const bool is_known = option == "--bind" || option == "--port" || option == "--max-players"
-#ifdef MW3_DEDICATED_WORLD_DEV
-                          || option == "--world-check" || option == "--kill-limit" ||
+#ifdef MW3_DEDICATED_ROUNDS
+                          || option == "--game-dir" || option == "--kill-limit" ||
                           option == "--time-limit"
 #endif
         ;
@@ -261,19 +252,18 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
       config->settings.max_players = parsed_limit;
       max_players_set = true;
     }
-#ifdef MW3_DEDICATED_WORLD_DEV
-    else if (option == "--world-check") {
-      if (world_check_set) {
-        *error = "Duplicate option: --world-check";
+#ifdef MW3_DEDICATED_ROUNDS
+    else if (option == "--game-dir") {
+      if (game_dir_set) {
+        *error = "Duplicate option: --game-dir";
         return false;
       }
       if (value.empty()) {
-        *error = "Empty directory for option: --world-check";
+        *error = "Empty directory for option: --game-dir";
         return false;
       }
-      config->world_check = true;
-      config->world_check_root = std::string(value);
-      world_check_set = true;
+      config->settings.game_dir = std::string(value);
+      game_dir_set = true;
     } else if (option == "--kill-limit") {
       if (kill_limit_set) {
         *error = "Duplicate option: --kill-limit";
@@ -301,30 +291,19 @@ bool parse_args(int argc, char* argv[], ServerConfig* config, std::string* error
   }
 
   const ServerSettings& settings = config->settings;
-#ifdef MW3_DEDICATED_WORLD_DEV
+#ifdef MW3_DEDICATED_ROUNDS
   if (no_respawn_set) config->settings.rules.has_respawn = false;
   if (manual_start_set) config->settings.starts_automatically = false;
   const bool has_round_options =
       kill_limit_set || time_limit_set || no_respawn_set || manual_start_set;
-  if (has_round_options && !config->world_check) {
-    *error = "--kill-limit, --time-limit, --no-respawn and --manual-start require --world-check";
+  if (has_round_options && settings.game_dir.empty()) {
+    *error = "--kill-limit, --time-limit, --no-respawn and --manual-start require --game-dir";
     return false;
   }
-  if (settings.has_round_settings && !config->world_check) {
-    *error = "[start], [rules], [mechs] and [maps] in the settings file require --world-check";
+  if (settings.has_round_settings && settings.game_dir.empty()) {
+    *error = "[start], [rules], [mechs] and [maps] need the game's files: name their folder as "
+             "game_dir in [server], or with --game-dir";
     return false;
-  }
-  if (config->world_check) {
-    const bool names_address = bind_set || settings.has_address;
-    if (!names_address || settings.address != "127.0.0.1") {
-      *error = "--world-check requires explicit --bind 127.0.0.1";
-      return false;
-    }
-    const bool names_max_players = max_players_set || settings.has_max_players;
-    if (!names_max_players || settings.max_players != 2) {
-      *error = "--world-check requires explicit --max-players 2";
-      return false;
-    }
   }
 #endif
   return check_final_settings(settings, error);
@@ -357,15 +336,17 @@ int main(int argc, char* argv[]) {
     return inspection.complete ? 0 : 1;
   }
 
-#ifdef MW3_DEDICATED_WORLD_DEV
-  std::unique_ptr<mw3server::WorldCheckSupervisor> world_check;
-  if (config.world_check) {
-    world_check =
-        mw3server::WorldCheckSupervisor::create(config.world_check_root, settings, &error);
-    if (!world_check) {
+#ifdef MW3_DEDICATED_ROUNDS
+  std::unique_ptr<mw3server::RoundSupervisor> rounds;
+  if (!settings.game_dir.empty()) {
+    rounds = mw3server::RoundSupervisor::create(settings, &error);
+    if (!rounds) {
       std::cerr << error << "\n";
       return 1;
     }
+    const std::string warning =
+        mw3server::crowded_maps_warning(settings.rotation, settings.max_players);
+    if (!warning.empty()) std::cerr << "Warning: " << warning << "\n";
   }
 #endif
 
@@ -384,9 +365,10 @@ int main(int argc, char* argv[]) {
   options.port = settings.port;
   options.discovery_port = -1;
   options.dedicated_match_reason = map_eligibility_to_wire_reason(host_decision.cause);
-#ifdef MW3_DEDICATED_WORLD_DEV
-  options.dedicated_rounds = config.world_check;
+#ifdef MW3_DEDICATED_ROUNDS
+  options.dedicated_rounds = rounds != nullptr;
   options.dedicated_mech_rules = settings.mech_rules;
+  options.dedicated_late_join = settings.has_late_join;
 #endif
 
   sdlfe::EnetTransport server(options);
@@ -442,16 +424,16 @@ int main(int argc, char* argv[]) {
         std::cout << "Players " << occupancy << "/" << settings.max_players << "\n" << std::flush;
       }
     }
-#ifdef MW3_DEDICATED_WORLD_DEV
-    if (world_check && !world_check->tick(server, std::cout)) {
+#ifdef MW3_DEDICATED_ROUNDS
+    if (rounds && !rounds->tick(server, std::cout)) {
       break;
     }
 #endif
   }
 
-#ifdef MW3_DEDICATED_WORLD_DEV
-  if (world_check) {
-    world_check->shutdown(server);
+#ifdef MW3_DEDICATED_ROUNDS
+  if (rounds) {
+    rounds->shutdown(server);
   }
 #endif
   server.close();

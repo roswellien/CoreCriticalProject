@@ -519,6 +519,14 @@ bool submit_prepared_cockpit_for_current_view(platform::Render3D* receiver,
   const ProducerBindingScope producer_view(receiver);
   return receiver->submit_prepared_cockpit(context, fog, live);
 }
+cc::geometry::CpuReason preflight_model_geometry_for_current_view(
+    platform::Render3D* receiver, std::shared_ptr<const cc::geometry::Resource> source,
+    const platform::ModelDrawContext& context,
+    const std::vector<cc::geometry::Material>& materials) {
+  if (!receiver) return cc::geometry::CpuReason::backend_refusal;
+  const ProducerBindingScope producer_view(receiver);
+  return receiver->preflight_model_geometry(std::move(source), context, materials);
+}
 cc::geometry::Submission submit_model_geometry_for_current_view(
     platform::Render3D* receiver,
     std::shared_ptr<const cc::geometry::Resource> source,
@@ -642,7 +650,8 @@ void producer_mission_changed(const platform::MissionIdentity& identity) noexcep
 
 TransparentQueue& transparent_queue() { return g_queue; }
 
-bool can_queue_model_geometry(const std::vector<platform::QueuedModelGeometry> &packets) noexcept {
+template<class Packet>
+bool model_queue_fits(const std::vector<Packet> &packets) noexcept {
     if (packets.size() > TransparentQueue::kMaxPolys - g_queue.count)
         return false;
     std::uint32_t remaining = TransparentQueue::kMaxVerts - g_queue.vertex_count;
@@ -652,6 +661,12 @@ bool can_queue_model_geometry(const std::vector<platform::QueuedModelGeometry> &
         remaining -= packet.vertices;
     }
     return true;
+}
+bool can_queue_model_geometry(const std::vector<platform::QueuedModelGeometry> &packets) noexcept {
+    return model_queue_fits(packets);
+}
+bool can_queue_model_pieces(const std::vector<cc::geometry::TransparentPiece> &pieces) noexcept {
+    return model_queue_fits(pieces);
 }
 
 bool queue_model_geometry(const std::vector<platform::QueuedModelGeometry> &packets) {

@@ -125,7 +125,7 @@ enum class MatchAvailabilityReason : uint8_t {
 
 // The match protocol with round messages. Both ends must have the same one: it
 // goes up whenever a round message changes.
-constexpr uint8_t kDedicatedRoundProtocol = 12;
+constexpr uint8_t kDedicatedRoundProtocol = 14;
 
 struct MatchAvailability {
   bool answered = false;
@@ -142,11 +142,11 @@ using DedicatedReturnKey = std::array<uint8_t, 16>;
 // server asks each pilot to load a map, each answers for itself, and the
 // server says when the round is active and why it ended. Every message carries
 // the server's round generation so one from an earlier round never counts.
-// A round has two places and goes on when their pilots lose the connection.
+// A round goes on when its pilots lose the connection or leave.
 struct DedicatedRoundLoad {
   uint64_t generation = 0;
   uint32_t map_key = 0;  // a StockMpMap's world_key
-  std::array<uint32_t, 2> pilot_ids = {};
+  DedicatedPilotIds pilot_ids = {};    // by place, when it was sent
   DedicatedReturnKey return_key = {};  // the receiving pilot's own; the host makes it
   DedicatedRules rules = {};
 };
@@ -177,21 +177,21 @@ struct DedicatedPilotControls {
   std::array<DedicatedControls, kDedicatedStepsPerMessage> steps = {};  // the newest first
 };
 
-// What happened to one of the running round's two places, for the server.
+// What happened to one of the running round's places, for the server.
 enum class DedicatedPlaceEvent : uint8_t {
   kPilotAway,      // its connection is gone
   kPilotReturned,  // it is back, and has been sent the load again
-  kPlaceOpen,      // the pilot quit, or was away for too long
-  kPlaceTaken,     // a new pilot has it now, and has been sent the load
+  kPilotLeft,      // it quit, or was away for too long: the place is free
+  kPilotJoined,    // a new pilot has a free place now, and has been sent the load
 };
 
 struct DedicatedPlaceChange {
   DedicatedPlaceEvent event = DedicatedPlaceEvent::kPilotAway;
   uint64_t generation = 0;
+  uint8_t place = 0;
   uint32_t pilot_id = 0;
-  // kPlaceTaken only. The choice is kept here because the new pilot's connection may be
-  // gone again before the server asks for it.
-  uint32_t previous_pilot_id = 0;
+  // kPilotJoined only. Kept here because the new pilot's connection may be gone again
+  // before the server asks for it.
   DedicatedLoadoutChoice mech_choice;
 };
 
@@ -199,7 +199,7 @@ struct DedicatedPlaceChange {
 enum class DedicatedRoundEnd : uint8_t {
   kNone = 0,
   kOperator = 1,
-  kPilotLeft = 2,        // from earlier servers only: rounds go on
+  kPilotLeft = 2,        // all of them, and others wait for the next round
   kPilotLoadFailed = 3,  // without that pilot now
   kServerWorldFailed = 4,
   kDeadline = 5,
@@ -236,6 +236,8 @@ struct DedicatedRoundStatus {
   DedicatedRoundPhase phase = DedicatedRoundPhase::kNone;
   DedicatedRoundLoad load;
   DedicatedLoadOutcome result = DedicatedLoadOutcome::kNone;  // what this client answered
+  // The server's world was running, whether or not this client was in it.
+  bool has_begun = false;
   DedicatedRoundEnd end_reason = DedicatedRoundEnd::kNone;
   DedicatedFinalScores final_scores = {};  // once it has ended
   std::vector<DedicatedPilotLoad> pilot_loads;  // while it loads, as last heard

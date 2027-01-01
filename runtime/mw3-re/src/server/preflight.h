@@ -66,6 +66,8 @@ struct ContentInspectionResult {
 ContentInspectionResult inspect_stock_content(const std::string& root_dir);
 
 // Whether the files that a round on this map needs are there. The root must be valid.
+// Whether the game's folder has the files that every map needs.
+bool has_common_game_files(const std::string& root_dir);
 bool has_map_files(const std::string& root_dir, const mech3::StockMpMap& map);
 
 // Formats a stable operator report with map IDs, unverified presence status,

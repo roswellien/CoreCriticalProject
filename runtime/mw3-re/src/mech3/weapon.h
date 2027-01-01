@@ -103,6 +103,7 @@ using Handle = void*;
 struct Vec3f { float x, y, z; };
 struct Weapon;
 struct WeaponManager;
+struct Mech;
 
 // A pool of rounds, shared by every weapon of one type on a manager; a beam's
 // own bin holds its charge. 0x18 bytes.
@@ -346,6 +347,9 @@ struct Ams {
   int32_t rounds = 0;                  // +0x18
   Ams(float range, float period, int32_t rounds);           // 0x004b3ab0
   bool find(int32_t side, const zwep::Vec3f3* at);          // 0x004b3ae0 (a first argument unused)
+  // Ours (#1151): the same, with the shooter asked for instead of one mark for all.
+  using IsEnemyShot = bool (*)(const Mech& ams_mech, const zwep::Projectile& shot);
+  bool find_enemy_shot(const Mech& own_mech, const zwep::Vec3f3& at, IsEnemyShot is_enemy_shot);
   const zwep::Vec3f3* target_at() const;                     // 0x004b3ba0
   void fire(int32_t count);                                  // 0x004b3bb0
 };

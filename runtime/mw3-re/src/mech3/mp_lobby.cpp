@@ -1,4 +1,5 @@
 #include "mech3/mp_lobby.h"
+#include "mech3/dedicated_map_text.h"
 #include "mech3/dedicated_mech_lab.h"
 #include "mech3/dedicated_round.h"
 #include "mech3/dedicated_score.h"
@@ -46,9 +47,16 @@ int32_t g_order_next = 1;        // [0x005e7920]
 
 struct DedicatedStatusState {
   const LobbyScreen* screen = nullptr;
-  std::string shown;  // the status line on the screen, empty when none is
+  std::vector<std::string> shown;  // what is on the screen, empty when nothing is
 };
 DedicatedStatusState g_dedicated_status;
+
+// Kept because looking for a map's files takes too long to do it in every frame.
+struct NextMapText {
+  uint32_t map_key = 0;
+  std::vector<std::string> lines;
+};
+NextMapText g_next_map_text;
 
 // Where a dedicated round's start is shown, in the 640x480 screen: under the chat,
 // in the place of the team chat's box, which such a lobby hides.
@@ -70,13 +78,24 @@ std::string dedicated_status_text() {
     case znet::MatchAvailabilityReason::kMissingInputs:
       return "Lobby only. Server files missing.";
     case znet::MatchAvailabilityReason::kIncompatibleProtocol:
-      return "Lobby only. Protocol mismatch.";
+      return "Server needs another game version.";
     case znet::MatchAvailabilityReason::kSimulationUnavailable:
       return "Lobby only. No match simulation.";
     case znet::MatchAvailabilityReason::kUnknown:
       break;
   }
   return "Lobby only. Status unknown.";
+}
+
+// Each begins a new line in the chat.
+std::vector<std::string> dedicated_status_paragraphs(bool looks_for_files_again) {
+  const uint32_t map_key = znet::dedicated_lobby_state().next_map_key;
+  if (looks_for_files_again || map_key != g_next_map_text.map_key) {
+    g_next_map_text = NextMapText{map_key, next_map_lines(map_key)};
+  }
+  std::vector<std::string> paragraphs = {dedicated_status_text()};
+  paragraphs.insert(paragraphs.end(), g_next_map_text.lines.begin(), g_next_map_text.lines.end());
+  return paragraphs;
 }
 
 // After a round, the table in the lobby shows its result, also for a pilot who has
@@ -116,12 +135,12 @@ void add_wrapped(ChatLog& log, std::string text) {
 
 void refresh_dedicated_status(LobbyScreen& lobby, bool force = false) {
   if (!znet::is_dedicated_session()) return;
-  const std::string current = dedicated_status_text();
+  const std::vector<std::string> current = dedicated_status_paragraphs(force);
   const bool same_screen = g_dedicated_status.screen == &lobby;
   const bool unchanged = same_screen && g_dedicated_status.shown == current;
   if (!force && unchanged) return;
   clear_dedicated_status(lobby);
-  add_wrapped(lobby.chat_log, current);
+  for (const std::string& paragraph : current) add_wrapped(lobby.chat_log, paragraph);
   g_dedicated_status.screen = &lobby;
   g_dedicated_status.shown = current;
 }

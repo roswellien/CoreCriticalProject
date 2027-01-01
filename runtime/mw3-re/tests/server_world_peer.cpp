@@ -208,9 +208,11 @@ class RoundReporter {
     if (load.generation != generation_) {
       generation_ = load.generation;
       phase_ = znet::DedicatedRoundPhase::kLoading;
-      std::cout << "Round Load " << generation_ << " " << load.map_key << " " << load.pilot_ids[0]
-                << " " << load.pilot_ids[1] << "\n"
-                << std::flush;
+      std::cout << "Round Load " << generation_ << " " << load.map_key;
+      for (uint32_t pilot_id : load.pilot_ids) {
+        if (pilot_id != 0) std::cout << " " << pilot_id;
+      }
+      std::cout << "\n" << std::flush;
     }
     if (status.phase == phase_) return;
     phase_ = status.phase;
@@ -258,7 +260,7 @@ class ScriptedPilot {
     ++controls_.presses[static_cast<size_t>(znet::PilotCommand::kTogglePower)];
     is_driving_ = true;
   }
-  // Walks to the other mech, however far away it is, and shoots at it until told
+  // Walks to the nearest other mech, however far away it is, and shoots at it until told
   // otherwise. With the walls of the map in between it may never arrive.
   void hunt() { is_hunting_ = is_driving_ = true; }
   // Fires everything on and on, and overrides each shutdown until the heat destroys
@@ -278,7 +280,7 @@ class ScriptedPilot {
       controls_.selected_weapons = 0xffff;
       ++controls_.presses[static_cast<size_t>(znet::PilotCommand::kOverrideShutdown)];
     }
-    if (is_hunting_) steer_to_other_mech(newest_state, client->local_player_id());
+    if (is_hunting_) steer_to_nearest_mech(newest_state, client->local_player_id());
     for (int i = 0; i < steps_at_once_; ++i) client->send_controls(controls_);
     constexpr Clock::duration kStepTime =
         std::chrono::duration_cast<Clock::duration>(std::chrono::seconds(1)) /
@@ -288,15 +290,37 @@ class ScriptedPilot {
   }
 
  private:
-  void steer_to_other_mech(const znet::DedicatedWorldState& state, uint32_t own_id) {
-    const bool is_first = state.mechs[0].pilot_id == own_id;
-    const znet::DedicatedMechState& own = state.mechs[is_first ? 0 : 1];
-    const znet::DedicatedMechState& other = state.mechs[is_first ? 1 : 0];
-    if (own.pilot_id != own_id || state.step == 0) return;  // nothing heard yet
+  static float distance_between(const znet::DedicatedMechState& one,
+                                const znet::DedicatedMechState& other) {
+    return std::hypot(other.position[0] - one.position[0], other.position[2] - one.position[2]);
+  }
+
+  void steer_to_nearest_mech(const znet::DedicatedWorldState& state, uint32_t own_id) {
+    const auto is_own = [own_id](const znet::DedicatedMechState& mech) {
+      return mech.pilot_id == own_id;
+    };
+    const auto own_mech = std::find_if(state.mechs.begin(), state.mechs.end(), is_own);
+    if (own_mech == state.mechs.end() || state.step == 0) return;  // nothing heard yet
+    const znet::DedicatedMechState& own = *own_mech;
+    const size_t own_place = static_cast<size_t>(own_mech - state.mechs.begin());
+    const znet::DedicatedMechState* nearest = nullptr;
+    for (const znet::DedicatedMechState& mech : state.mechs) {
+      if (mech.pilot_id == 0 || is_own(mech) || mech.destroyed_by != znet::kNoPlace) continue;
+      const bool is_nearer =
+          nearest == nullptr || distance_between(own, mech) < distance_between(own, *nearest);
+      if (is_nearer) nearest = &mech;
+    }
+    if (nearest == nullptr) {
+      controls_.throttle = controls_.turn = 0;
+      controls_.is_trigger_down = false;
+      return;
+    }
+    const znet::DedicatedMechState& other = *nearest;
+    controls_.target_place = static_cast<uint8_t>(nearest - state.mechs.data());
 
     const float to_x = other.position[0] - own.position[0];
     const float to_z = other.position[2] - own.position[2];
-    const float distance = std::hypot(to_x, to_z);
+    const float distance = distance_between(own, other);
     // At yaw 0 a mech looks along -z, and it turns left as the yaw grows.
     const float yaw = 2.0f * std::atan2(own.facing_y, own.facing_w);
     const float wanted_yaw = std::atan2(-to_x, -to_z);
@@ -305,7 +329,6 @@ class ScriptedPilot {
     constexpr float kFightingDistance = 60.0f;   // metres
     constexpr float kShootingDistance = 250.0f;  // the reach of a medium laser
     constexpr float kTorsoHeight = 7.0f;
-    const bool is_other_alive = other.destroyed_by == znet::kNoPlace;
     controls_.throttle = znet::DedicatedControls::axis_from(
         distance > kFightingDistance && std::fabs(to_turn) < 1.0f ? 1.0f : 0.0f);
     controls_.turn =
@@ -315,8 +338,8 @@ class ScriptedPilot {
     controls_.fire_mode = znet::FireMode::kGroup;
     controls_.selected_weapons = 0xffff;
     // All weapons at once, so it has to cool down in between or it blows itself up.
-    const bool is_cool = state.cockpits[is_first ? 0 : 1].heat < 0.4f;
-    controls_.is_trigger_down = is_other_alive && is_cool && distance < kShootingDistance;
+    const bool is_cool = state.cockpits[own_place].heat < 0.4f;
+    controls_.is_trigger_down = is_cool && distance < kShootingDistance;
   }
 
   znet::DedicatedControls controls_;
@@ -332,6 +355,7 @@ class ScriptedPilot {
 void print_state(const znet::DedicatedWorldState& state) {
   std::printf("State %u", static_cast<unsigned>(state.step));
   for (const znet::DedicatedMechState& mech : state.mechs) {
+    if (mech.pilot_id == 0) continue;
     std::printf(" %u %u", static_cast<unsigned>(mech.pilot_id),
                 static_cast<unsigned>(mech.controls_step));
     for (float value : {mech.position[0], mech.position[1], mech.position[2], mech.facing_w,
@@ -350,6 +374,7 @@ void print_combat(const znet::DedicatedWorldState& state) {
   std::printf("Combat");
   for (size_t i = 0; i < state.mechs.size(); ++i) {
     const znet::DedicatedMechState& mech = state.mechs[i];
+    if (mech.pilot_id == 0) continue;
     int shots = 0;
     for (const uint8_t count : mech.shots) shots += count;
     int ammunition = 0;
@@ -369,6 +394,7 @@ void print_score(const znet::DedicatedWorldState& state) {
               static_cast<unsigned>(board.steps_left));
   for (size_t i = 0; i < state.mechs.size(); ++i) {
     const znet::DedicatedMechState& mech = state.mechs[i];
+    if (mech.pilot_id == 0) continue;
     std::printf(" %u %u %u %u %d", static_cast<unsigned>(mech.pilot_id),
                 static_cast<unsigned>(board.scores[i].kills),
                 static_cast<unsigned>(board.scores[i].suicides),
@@ -378,10 +404,11 @@ void print_score(const znet::DedicatedWorldState& state) {
   std::fflush(stdout);
 }
 
-// "Final", then pilot, kills and suicides of each place
+// "Final", then pilot, kills and suicides of each pilot
 void print_final_scores(const znet::DedicatedFinalScores& scores) {
   std::printf("Final");
   for (const znet::DedicatedFinalScore& line : scores) {
+    if (line.pilot_id == 0) continue;
     std::printf(" %u %u %u", static_cast<unsigned>(line.pilot_id),
                 static_cast<unsigned>(line.score.kills),
                 static_cast<unsigned>(line.score.suicides));
@@ -489,6 +516,8 @@ bool run_command(const std::string& command, sdlfe::EnetTransport* client,
     client->set_ready(command == "ready");
   } else if (command == "map") {
     std::cout << "Map " << client->lobby_state().next_map_key << "\n" << std::flush;
+  } else if (command == "begun") {
+    std::cout << "Begun " << client->round_status().has_begun << "\n" << std::flush;
   } else if (command == "lobby") {
     print_lobby(client->lobby_state());
   } else if (command == "loads") {
@@ -530,7 +559,8 @@ bool run_command(const std::string& command, sdlfe::EnetTransport* client,
 }  // namespace
 
 int main(int argc, char* argv[]) {
-  if (argc == 2 && argv[1] != nullptr && std::string_view(argv[1]) == "--pipe-v6") {
+  // mw3server starts its world with such an option, whatever the pipe's version is.
+  if (argc == 2 && std::string_view(argv[1]).rfind("--pipe-", 0) == 0) {
     return run_stall_fixture();
   }
 
@@ -544,12 +574,16 @@ int main(int argc, char* argv[]) {
   const bool has_own_mech = argc == 4 && !is_returning && parse_loadout(argv[3], &own_mech);
   const bool has_good_arguments = argc == 3 || is_old_client || is_returning || has_own_mech;
   if (!has_good_arguments || argv[1] == nullptr || argv[2] == nullptr) {
-    std::cerr << "Usage: server_world_peer PORT NAME [v1 | RETURN_KEY | MECH]\n";
+    std::cerr << "Usage: server_world_peer [ADDRESS:]PORT NAME [v1 | RETURN_KEY | MECH]\n";
     return 1;
   }
 
+  const std::string_view server(argv[1]);
+  const size_t colon = server.find(':');
+  const bool has_address = colon != std::string_view::npos;
+  const std::string server_address(has_address ? server.substr(0, colon) : "127.0.0.1");
   uint16_t port = 0;
-  if (!parse_strict_port(argv[1], &port)) {
+  if (!parse_strict_port(has_address ? server.substr(colon + 1) : server, &port)) {
     std::cerr << "Invalid port: " << argv[1] << "\n";
     return 1;
   }
@@ -577,7 +611,7 @@ int main(int argc, char* argv[]) {
 
   if (has_own_mech) client.set_mech_choice(own_mech);
 
-  const std::string address = "127.0.0.1:" + std::to_string(port);
+  const std::string address = server_address + ":" + std::to_string(port);
   const bool has_joined = is_returning ? client.rejoin(address, return_key) : client.join(address);
   if (!has_joined) {
     if (client.last_refusal() == znet::RefusalReason::kFull) {

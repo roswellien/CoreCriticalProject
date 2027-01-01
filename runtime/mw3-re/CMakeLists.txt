@@ -365,6 +365,7 @@ add_library(mw3core STATIC
   src/mech3/mp_lobby.cpp
   src/mech3/dedicated_return_file.cpp
   src/mech3/dedicated_lobby_view.cpp
+  src/mech3/dedicated_map_text.cpp
   src/mech3/dedicated_round.cpp
   src/mech3/dedicated_mech.cpp
   src/mech3/dedicated_loadout.cpp
@@ -562,8 +563,14 @@ if(NOT EMSCRIPTEN)
   target_include_directories(mw3server_core SYSTEM PRIVATE third_party/tomlplusplus)
   target_link_libraries(mw3server_core PUBLIC mw3net)
 
-  option(MW3_DEDICATED_WORLD_DEV "Build the experimental dedicated server round world core and tests" OFF)
-  if(MW3_DEDICATED_WORLD_DEV)
+  # The server starts its rounds' programs with the means of Windows or of Linux.
+  set(_mw3_can_run_rounds OFF)
+  if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_mw3_can_run_rounds ON)
+  endif()
+  option(MW3_DEDICATED_ROUNDS "Build mw3server with rounds, and their tests"
+         ${_mw3_can_run_rounds})
+  if(MW3_DEDICATED_ROUNDS)
     add_library(mw3world_core STATIC
       src/server/control_queue.cpp
       src/server/round_rules.cpp
@@ -585,6 +592,16 @@ if(NOT EMSCRIPTEN)
       target_sources(mw3world PRIVATE tools/windows/utf8.manifest)
     endif()
     target_link_libraries(mw3world PRIVATE mw3world_core)
+
+    # Measures how long a step of the world takes with many mechs on this computer.
+    add_executable(mw3world_trial EXCLUDE_FROM_ALL tests/world_trial.cpp)
+    target_link_libraries(mw3world_trial PRIVATE mw3world_core)
+    if(WIN32)
+      target_link_libraries(mw3world_trial PRIVATE psapi)
+    endif()
+    if(MSVC)
+      target_compile_options(mw3world_trial PRIVATE /EHsc)
+    endif()
     if(MSVC)
       target_compile_options(mw3world PRIVATE /EHsc)
     endif()
@@ -610,10 +627,10 @@ if(NOT EMSCRIPTEN)
     target_sources(mw3server PRIVATE tools/windows/utf8.manifest)
   endif()
   target_link_libraries(mw3server PRIVATE mw3net mw3server_core)
-  if(MW3_DEDICATED_WORLD_DEV)
-    target_sources(mw3server PRIVATE src/server/world_check.cpp)
+  if(MW3_DEDICATED_ROUNDS)
+    target_sources(mw3server PRIVATE src/server/round_supervisor.cpp)
     target_link_libraries(mw3server PRIVATE mw3world_supervisor)
-    target_compile_definitions(mw3server PRIVATE MW3_DEDICATED_WORLD_DEV=1)
+    target_compile_definitions(mw3server PRIVATE MW3_DEDICATED_ROUNDS=1)
     add_dependencies(mw3server mw3world)
     if(MSVC)
       target_compile_options(mw3server PRIVATE /EHsc)
@@ -1103,19 +1120,21 @@ if(NOT EMSCRIPTEN)
     tests/scripted_pilot.cpp
     tests/mech_misfortunes.cpp
     tests/test_dedicated_lobby_view.cpp
+    tests/test_dedicated_map_text.cpp
     tests/test_dedicated_round.cpp
     tests/test_dedicated_drive.cpp
     tests/test_condition_correction.cpp
     tests/test_pose_correction.cpp
     tests/test_dedicated_round_game.cpp)
   target_link_libraries(mw3tests PRIVATE mw3net mw3server_core)
-  if(MW3_DEDICATED_WORLD_DEV)
+  if(MW3_DEDICATED_ROUNDS)
     target_sources(mw3tests PRIVATE
       tests/test_control_queue.cpp
       tests/test_dedicated_compare.cpp
       tests/test_dedicated_fight.cpp
       tests/test_dedicated_loadout.cpp
       tests/test_dedicated_mechs.cpp
+      tests/test_many_mechs.cpp
       tests/test_new_pilots.cpp
       tests/test_dedicated_scoring.cpp
       tests/stepped_world.cpp
@@ -1428,9 +1447,6 @@ if(NOT EMSCRIPTEN AND SDL3_FOUND)
       src/frontend/sdl/watch_launch.cpp
     )
     target_link_libraries(mw3 PRIVATE mw3rmlui mw3text mw3sdl mw3core SDL3::SDL3)
-    if(MW3_DEDICATED_WORLD_DEV)  # only then does the client offer to load a server's rounds
-      target_compile_definitions(mw3 PRIVATE MW3_DEDICATED_WORLD_DEV=1)
-    endif()
     add_test(NAME mw3_lens_flare_cli
              COMMAND "${CMAKE_COMMAND}" "-DMW3=$<TARGET_FILE:mw3>"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_lens_flare_cli.cmake")

@@ -53,8 +53,8 @@ opaque/alpha models remain counted `transparent-native-state` refusals. The raw
 arithmetic fixture separately qualifies native clipping, including float colours
 rounded after interpolation. Production does not read continuation state,
 descriptors, vertices or indices back from the GPU, and emits no CPU TL stream.
-The older uniform-constant route remains available to backends without this
-producer. Raw alpha strips remain counted CPU work.
+The older uniform-constant route serves only backends without this producer;
+this renderer keeps such models on the CPU when the producer is unavailable. Raw alpha strips remain counted CPU work.
 `MW34_DEBUG_ALPHA_KEYS=1` enables a development cross-check
 against the full native textured producer; it is off by default.
 
@@ -78,14 +78,15 @@ request, authored vertex normals and finite varying RGB use the exact native
 arithmetic producer. The CPU runs the original transform, normal rotation,
 model-needs and fog-factor/send code before queuing owned inputs. It performs
 no admitted-model colour calculation or TL emission. Device capability publication
-is atomic; a cold or unsupported backend retains native rendering until its
-ordinary scene initialization has established the required controls.
+is atomic: renderer initialization must build both production polygon pipelines
+before source admission. Mission loading also builds the scene pipelines that
+draw the result, so the first blended model does not make the driver compile. A failed build retains counted native rendering.
 
 Point/spot/multiple lights, tint, projected-light combinations and strips keep
-`transparent-native-lighting` or `transparent-native-state` refusals. Unscoped
-fog on a fog-capable model keeps `transparent-native-fog`, even if its sampled
-vertices would have zero fog. Custom static-refresh hooks keep
-`transparent-native-cache`; incompatible floating environments, host runtime,
+`transparent-native-lighting` or `transparent-native-state` refusals. Production
+unscoped fog uses the same authoritative CPU prelude as scoped fog; only the
+standalone GPU fog diagnostic refuses an unscoped domain. Custom static-refresh hooks keep
+`transparent-native-cache`; incompatible floating environments,
 shadow receivers on mixed opaque ranges and custom fog senders keep
 `transparent-native-state`. Out-of-contract numeric ranges keep
 `transparent-native-arithmetic`. Nonfinite source colours keep
@@ -313,14 +314,25 @@ the binary32 controls that glslang otherwise drops when both widths are declared
 It does not change arithmetic instructions. The fixture checks 50,049 original
 arithmetic rows and 43,859 exact binary64 division rows.
 
-The production contract is Windows x64, fixed fpu53, nearest/even, FTZ/DAZ off,
-and the qualified loaded UCRT SHA-256
-`451c810612d344d6727d165bf859ac11b5519cd0b771d6adbad38abea30d06a2`.
-A different runtime or floating environment remains a counted refusal until
-qualified. Finite native clip/projection ranges and packet validation further
-bound admission. This is not a portable equivalence claim for other CRT editions.
+The production contract is Windows x64, fixed fpu53, nearest/even and FTZ/DAZ off,
+with finite native clip/projection bounds and packet validation. Production runs
+the original native position/fog/normal prelude and uploads its authoritative
+results (`native_inputs = 1`). Its only compute pipelines are the small and large
+polygon passes: neither reaches `sphere`, `fog` or `nativeHypot`. A player's UCRT
+file identity is therefore not a production admission condition.
 
-`--native-alpha` compares 337 cases with actual native `draw_model` TL bytes and
+The loaded UCRT SHA-256
+`451c810612d344d6727d165bf859ac11b5519cd0b771d6adbad38abea30d06a2`
+is required only by diagnostics that actually evaluate GPU `nativeHypot`: the
+5985 arithmetic rows and raw, scoped GPU-fog initialization. Binary64-only 5986
+rows and native-input packets do not require it. A different edition refuses
+those diagnostics visibly; no cross-edition GPU-hypot equivalence is claimed.
+The two production polygon pipelines are built at renderer start, and support
+is published only after both succeed. A returned build error retains counted CPU
+admission in partial mode and the ordinary strict refusal in gpu mode. Diagnostic
+initialization/element pipelines and the serial oracle are built only on demand.
+
+`--native-alpha` compares 340 cases with actual native `draw_model` TL bytes and
 pixels, covering cloud phases, fresh bakes, vertex normals, varying RGB,
 uniform-light index retention, automatic near cuts, canonical canvas scaling,
 late fog colour sends and the 126.5 clip witness. Production partial/strict
@@ -335,11 +347,19 @@ with the binary32 shortcut. Both DXGI and WSI exercise these checks and lifetime
 fixtures under validation. Native-state continuation is checked separately from
 output equality; exact TL bytes alone do not establish continuation correctness.
 
+The check executable's `--alpha-review`, `--alpha-accounting` and
+`--alpha-versions` selections reuse the review witnesses for focused negative
+controls. They cover pre-restore admission state, pipeline failure, retained
+texture versions, unused normal indices and packet capacity accounting. They
+are diagnostic selections, not game options; the full matrix retains all cases.
+
 The unscoped fog function still faults pipeline creation on the tested AMD
 RX 9070: Vulkan 1.4.367, driver 2.0.424 (`0x008001A8`),
 `amdvlk64.dll` 32.0.32031.5009. A predicated edge-band restructuring retained
-valid SPIR-V and the arithmetic contract but still faulted. Effective unscoped
-fog remains refused; no driver workaround is claimed.
+valid SPIR-V and the arithmetic contract but still faulted. The diagnostic GPU
+fog path still refuses unscoped fog; no driver workaround is claimed. Production
+uses the original CPU factors for this case and no longer needs that shader-path
+refusal. Its admission remains conditional on exact native output/state witnesses.
 
 A CPU-only 30-present launch-camera inventory of C1M1, C2M1, C3M3 and T1M1
 found directional static lighting or no lighting, clouds in C1M1/C2M1, scoped

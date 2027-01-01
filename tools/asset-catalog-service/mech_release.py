@@ -6,9 +6,9 @@ there is no automatic regeneration, bypass, version exception, or trust in archi
 metadata. Updating the lock requires a deliberate code review comparing #1144
 pack_store.verify against the independent R4 authoring baseline.
 
-Two independent locks and publication boundaries are enforced here:
-1. Protected website publication (R2 bucket ``core-critical-playtests``): governed by the
-   independent protected-only archive lock (``PROTECTED_MECH_RELEASE``, 1.5.7). Streams the
+Two publication boundaries are enforced here:
+1. Archive upload and protected page listing (R2 bucket ``core-critical-playtests``):
+   governed by the archive lock ``PROTECTED_MECH_RELEASE`` (1.5.7). Streams the
    source archive into a private temporary snapshot and verifies exact bytes and SHA-256
    before any remote write, uploads via immutable multipart with conditional completion
    (``IfNoneMatch="*"``) and abort-on-failure, stream-verifies the remote ``GET`` body and
@@ -17,7 +17,10 @@ Two independent locks and publication boundaries are enforced here:
    metadata and cannot publish to the public signed catalog.
 2. Signed asset catalog deploy gate (invoked by ``wrangler.json`` ``build.command``):
    validates ``assets/channels/playtest/catalog.json`` against ``OFFICIAL_MECH_RELEASE``
-   (1.5.6) before Wrangler can deploy.
+   (1.5.7) before Wrangler can deploy. During the hand-over it also accepts an entry that
+   matches ``PREVIOUS_OFFICIAL_MECH_RELEASE`` (1.5.6) in every field, because the Worker must
+   be able to deliver 1.5.7 before the catalog offers it. ``validate_asset_promotion.py``
+   checks the signature and refuses any changed catalog without a higher sequence.
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ from urllib.parse import unquote, urlsplit
 
 from mech_release_locks import (
     OFFICIAL_MECH_RELEASE as OFFICIAL_MECH_RELEASE,
+    PREVIOUS_OFFICIAL_MECH_RELEASE as PREVIOUS_OFFICIAL_MECH_RELEASE,
     PROTECTED_MECH_RELEASE as PROTECTED_MECH_RELEASE,
     MechReleaseLock as MechReleaseLock,
     ProtectedMechReleaseLock as ProtectedMechReleaseLock,
@@ -697,28 +701,23 @@ def _decode_standard_base64_payload(payload_b64: Any) -> dict[str, Any]:
     return payload
 
 
-def _reject_official_namespace_reuse(entry: Mapping[str, Any], lock: MechReleaseLock) -> None:
+def _reject_official_namespace_reuse(entry: Mapping[str, Any]) -> None:
     archive = entry.get("archive")
     if not isinstance(archive, Mapping):
         return
 
-    reserved_prefixes = (
-        lock.release_prefix.casefold(),
-        PROTECTED_MECH_RELEASE.release_prefix.casefold(),
+    reserved_locks = (
+        OFFICIAL_MECH_RELEASE,
+        PREVIOUS_OFFICIAL_MECH_RELEASE,
+        PROTECTED_MECH_RELEASE,
     )
-    reserved_sha256s = (
-        lock.sha256.casefold(),
-        PROTECTED_MECH_RELEASE.sha256.casefold(),
-    )
+    reserved_prefixes = {lock.release_prefix.casefold() for lock in reserved_locks}
+    reserved_sha256s = {lock.sha256.casefold() for lock in reserved_locks}
 
     filename = archive.get("filename")
     if isinstance(filename, str):
         folded_name = filename.strip().casefold()
-        if (
-            folded_name == lock.filename.casefold()
-            or folded_name == PROTECTED_MECH_RELEASE.filename.casefold()
-            or folded_name.startswith(OFFICIAL_ARCHIVE_NAME_PREFIX)
-        ):
+        if folded_name.startswith(OFFICIAL_ARCHIVE_NAME_PREFIX):
             raise CatalogDriftError(
                 f"Unrelated entry {entry.get('id')!r} reuses official mech filename {filename!r}"
             )
@@ -734,11 +733,7 @@ def _reject_official_namespace_reuse(entry: Mapping[str, Any], lock: MechRelease
                         f"Unrelated entry {entry.get('id')!r} reuses official release path {url!r}"
                     )
             basename = norm_path.rsplit("/", 1)[-1]
-            if (
-                basename == lock.filename.casefold()
-                or basename == PROTECTED_MECH_RELEASE.filename.casefold()
-                or basename.startswith(OFFICIAL_ARCHIVE_NAME_PREFIX)
-            ):
+            if basename.startswith(OFFICIAL_ARCHIVE_NAME_PREFIX):
                 raise CatalogDriftError(
                     f"Unrelated entry {entry.get('id')!r} reuses official mech archive URL {url!r}"
                 )
@@ -765,16 +760,9 @@ def _validate_official_entry(entry: Mapping[str, Any], lock: MechReleaseLock) ->
         )
 
     # Keep every supported predecessor eligible for the same signed upgrade.
-    if entry.get("minimum_runtime_version") != "1.0.72":
+    if entry.get("minimum_runtime_version") != lock.minimum_runtime_version:
         raise CatalogDriftError("Official mech minimum runtime changed")
-    if entry.get("installed_manifest_sha256s") != [
-        "1960eae900483b570f0ec2c91743068be0dc9b152ac96122f5c6fe2070e361a6",
-        "269961f27e218e6887e124ec983d703c90c415d9ab4458d7814d973f8ad0543c",
-        "25a8c05dcb9b0e8c5fb8e4290386aefb6deb4d8d6b06d2ba3b298150bb29ed1b",
-        "0ae652e865ea0c6088e45dcfa81e1b377c6164eb0c97f41b06dd06098c9caadb",
-        "9721c44ae673be2af0f1c2e0c4b82ccec821b4d5595b459141ccb0ac0006d7db",
-        "34751d60bdf9239b08702f937f8a4d804d191b66509f81aebdcb258733b9e1f2",
-    ]:
+    if entry.get("installed_manifest_sha256s") != list(lock.installed_manifest_sha256s):
         raise CatalogDriftError("Official mech upgrade lineage changed")
 
     archive = entry.get("archive")
@@ -824,7 +812,7 @@ def _validate_official_entry(entry: Mapping[str, Any], lock: MechReleaseLock) ->
 
 
 def verify_catalog_envelope_text(envelope_text: str) -> dict[str, Any]:
-    """Validate a signed catalog JSON envelope text against the pinned 1.5.6 mech lock."""
+    """Validate a signed catalog JSON envelope text against the reviewed mech locks."""
     lock = OFFICIAL_MECH_RELEASE
     envelope = _strict_json_loads(envelope_text, context="catalog envelope")
     if not isinstance(envelope, dict):
@@ -855,7 +843,7 @@ def verify_catalog_envelope_text(envelope_text: str) -> dict[str, Any]:
                 )
             official_entries.append(entry)
         else:
-            _reject_official_namespace_reuse(entry, lock)
+            _reject_official_namespace_reuse(entry)
 
     if len(official_entries) == 0:
         raise CatalogDriftError(
@@ -867,7 +855,10 @@ def verify_catalog_envelope_text(envelope_text: str) -> dict[str, Any]:
             "expected exactly 1"
         )
 
-    _validate_official_entry(official_entries[0], lock)
+    official_entry = official_entries[0]
+    if official_entry.get("version") == PREVIOUS_OFFICIAL_MECH_RELEASE.version:
+        lock = PREVIOUS_OFFICIAL_MECH_RELEASE
+    _validate_official_entry(official_entry, lock)
     return payload
 
 
@@ -898,15 +889,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     try:
-        verify_catalog_file(target)
+        payload = verify_catalog_file(target)
     except MechReleaseError as exc:
         print(f"mech_release: BLOCKED: {exc}", file=sys.stderr)
         return 1
 
-    print(
-        f"mech_release: OK ({OFFICIAL_MECH_RELEASE.pack_id} "
-        f"{OFFICIAL_MECH_RELEASE.version} verified in {target})"
-    )
+    pack_id = OFFICIAL_MECH_RELEASE.pack_id
+    verified_version = next(e["version"] for e in payload["packs"] if e["id"] == pack_id)
+    print(f"mech_release: OK ({pack_id} {verified_version} verified in {target})")
     return 0
 
 

@@ -17,12 +17,15 @@
 #include "mech_misfortunes.h"
 #include "server/world_process.h"
 
+// The client knows its own mech and one other.
+inline constexpr size_t kSteppedMechs = 2;
+
 struct SteppedWorldStart {
   std::string game_dir;
   std::string scratch_dir;
   uint32_t map_key = static_cast<uint32_t>(mech3::kDedicatedMaps[0].map.world_key);
-  std::array<uint32_t, znet::kDedicatedPlaces> pilot_ids = {};
-  std::array<znet::DedicatedLoadout, znet::kDedicatedPlaces> mechs;
+  std::array<uint32_t, kSteppedMechs> pilot_ids = {};
+  std::array<znet::DedicatedLoadout, kSteppedMechs> mechs;
   // Of the map's 16: the first mech stands there, and the second one at the one after next.
   // Without it, they stand where a round begins.
   std::optional<uint8_t> start_point;
@@ -32,6 +35,7 @@ struct SteppedWorldStart {
   // With them, mechs come back and the round is scored as in mw3world.
   bool has_rules = false;
   znet::DedicatedRules rules;
+  uint32_t random_seed = 1;  // for what the game leaves to chance
 };
 
 struct SteppedWorldOrder {
@@ -48,7 +52,7 @@ struct SteppedWorldOrder {
 struct SteppedWorldAnswer {
   znet::DedicatedWorldState state;
   std::vector<znet::DedicatedCrater> new_craters;
-  std::array<float, znet::kDedicatedPlaces> jet_fuel = {};  // not in the state so far
+  std::array<float, kSteppedMechs> jet_fuel = {};  // not in the state so far
 };
 
 // The messages between the two processes, each with its length before it.

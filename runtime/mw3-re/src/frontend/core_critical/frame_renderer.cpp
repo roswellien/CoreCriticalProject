@@ -1288,7 +1288,8 @@ public:
   }
   static testing::PacketByteBreakdown packet_byte_breakdown_for_test(const vk::Scene &scene) {
     const auto terms = packet_byte_terms(scene);
-    return {terms.geometry, terms.lit_normals, terms.raw_fog, checked_packet_total(terms)};
+    return {terms.geometry, terms.lit_normals, terms.raw_fog, checked_packet_total(terms),
+            terms.native_alpha};
   }
   testing::StagingTestState staging_state_for_test() {
     return {staging_peak_bytes_,        staging_early_completions_, staging_early_log_lines_,
@@ -1790,7 +1791,14 @@ public:
     }
     const auto cell = std::make_tuple(zcls::world_source_epoch(), std::uint32_t(world), x, z);
     const bool changed = streamed_height_cell_ != cell;
-    if (!changed && (streamed_height_deferred_.empty() || budget->used() >= streamed_height_sample_))
+    // The mission's first cell is read here, before play, so the opening view has its
+    // relief. Later cells are read by the cache's loader thread: until one arrives, its
+    // ground is drawn without relief, as when memory is short.
+    const bool first_cell = !streamed_height_cell_;
+    const std::size_t arrived = streamed_height_cache_->collect();
+    const bool room_for_deferred =
+        !streamed_height_deferred_.empty() && budget->used() < streamed_height_sample_;
+    if (!changed && !arrived && !room_for_deferred)
       return;
     if (changed) {
       std::vector<std::size_t> desired;
@@ -1812,18 +1820,28 @@ public:
     }
     std::size_t admitted = 0;
     std::vector<std::size_t> deferred;
+    using Request = mw34::materials::StreamedHeightCache::Request;
     for (auto id : streamed_height_deferred_) {
-      if (streamed_height_cache_->acquire(id))
+      if (first_cell) {
+        if (streamed_height_cache_->acquire(id))
+          ++admitted;
+        else
+          deferred.push_back(id);
+        continue;
+      }
+      const Request request = streamed_height_cache_->request(id);
+      if (request == Request::ready)
         ++admitted;
-      else
+      else if (request == Request::no_room)
         deferred.push_back(id);
     }
     streamed_height_deferred_.swap(deferred);
     streamed_height_sample_ = budget->used();
     MW3_LOG(I,
-                 "[C1_HEIGHT_STREAM] world=%d cell=%d,%d available=%zu deferred=%zu "
+                 "[C1_HEIGHT_STREAM] world=%d cell=%d,%d available=%zu loading=%zu deferred=%zu "
                  "decoded_bytes=%llu peak_decoded_bytes=%llu\n",
-                 world, x, z, admitted, streamed_height_deferred_.size(),
+                 world, x, z, admitted + arrived, streamed_height_cache_->loading(),
+                 streamed_height_deferred_.size(),
                  static_cast<unsigned long long>(streamed_height_sample_),
                  static_cast<unsigned long long>(budget->peak()));
   }
@@ -2451,6 +2469,21 @@ public:
     ::platform::CpuDrawDiagnostic cpu_diagnostic = context.cpu_diagnostic;
     for (std::size_t index = 0; index < batch_count; ++index)
       emit_prepared(draw, context, cpu_diagnostic);
+  }
+  testing::NativeAlphaTestState native_alpha_state_for_test() {
+    drain();
+    return {renderer_->native_alpha_pipeline_creations_for_test(),
+            renderer_->native_hypot_contract_checks_for_test(), renderer_->native_alpha_ready(),
+            renderer_->native_alpha_scene_pipelines_for_test()};
+  }
+  void warm_scene_pipelines_for_test() { warm_scene_pipelines(); }
+  void set_native_alpha_storage_limit_for_test(std::size_t bytes) {
+    drain();
+    renderer_->set_native_alpha_storage_limit_for_test(bytes);
+  }
+  void set_native_hypot_contract_for_test(std::optional<bool> qualified) {
+    drain();
+    renderer_->set_native_hypot_contract_for_test(qualified);
   }
   void set_screen_2d_capacity_for_test(std::size_t max_records) {
     screen_2d_capacity_ = max_records;
@@ -3125,6 +3158,7 @@ public:
       if (lighting_.normals)
         surface_normals_.preload_pending = true;
       preload_mission_normal_textures();
+      warm_scene_pipelines();
       log_mission_texture_memory();
       first_world_preload_pending_ = false;
     }
@@ -5464,6 +5498,23 @@ private:
   // Outside a loading session the call is a no-op.
   static void preload_checkpoint() noexcept { ::platform::loading::checkpoint(); }
 
+  // Has the driver compile the scene's shaders while the mission loads, not when an
+  // effect is first seen in play. Pipelines already built cost nothing here.
+  void warm_scene_pipelines() {
+    if (!renderer_ || producer_failed_)
+      return;
+    VisualFloatScope float_scope;
+    if (worker_)
+      worker_->drain();
+    renderer_->begin_preload();
+    struct PreloadGuard {
+      vk::Renderer &renderer;
+      ~PreloadGuard() { renderer.end_preload(); }
+    } preload_guard{*renderer_};
+    for (std::size_t index = 0; renderer_->warm_scene_pipeline(index); ++index)
+      preload_checkpoint();
+  }
+
   void preload_texture_handle(int32_t handle, PreloadTextureStage stage,
                               std::vector<PendingTextureReceipt> &pending) {
     preload_checkpoint();
@@ -6414,6 +6465,34 @@ void testing::emit_prepared_for_test(VulkanFrameRenderer &renderer,
     typed->emit_prepared_for_test(draw, context, batch_count);
 }
 
+testing::NativeAlphaTestState testing::native_alpha_state_for_test(VulkanFrameRenderer &renderer) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    return typed->native_alpha_state_for_test();
+}
+
+void testing::warm_scene_pipelines_for_test(VulkanFrameRenderer &renderer) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->warm_scene_pipelines_for_test();
+}
+
+void testing::set_native_alpha_storage_limit_for_test(VulkanFrameRenderer &renderer, std::size_t bytes) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_native_alpha_storage_limit_for_test(bytes);
+}
+
+void testing::set_native_hypot_contract_for_test(VulkanFrameRenderer &renderer, std::optional<bool> qualified) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_native_hypot_contract_for_test(qualified);
+}
+
 void testing::set_screen_2d_capacity_for_test(VulkanFrameRenderer &renderer,
                                               std::size_t max_records) {
     auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
@@ -6695,19 +6774,19 @@ struct RigidCaptureTestAccess {
     static void set_slot_surface_key(VulkanFrameRenderer &renderer, int handle,
                                      const mw34::materials::SurfaceKey &key) {
         auto &slot = impl(renderer).textures_.at(std::size_t(handle));
-        slot.forget_derived_bindings();
+        slot.sorted_model_pixels.reset();
         slot.surface_key = key;
     }
     static void set_slot_version(VulkanFrameRenderer &renderer, int handle,
                                  std::uint64_t version) {
         auto &slot = impl(renderer).textures_.at(std::size_t(handle));
-        slot.forget_derived_bindings();
+        slot.sorted_model_pixels.reset();
         slot.version = version;
     }
     static void set_slot_group_epoch(VulkanFrameRenderer &renderer, int handle,
                                      std::uint64_t epoch) {
         auto &slot = impl(renderer).textures_.at(std::size_t(handle));
-        slot.forget_derived_bindings();
+        slot.sorted_model_pixels.reset();
         slot.group_load_epoch = epoch;
     }
     static std::array<bool, 2> texture_cache_state(VulkanFrameRenderer &renderer, int handle) {
@@ -6718,7 +6797,7 @@ struct RigidCaptureTestAccess {
                                 unsigned width, unsigned height,
                                 std::vector<std::uint32_t> pixels) {
         auto &slot = impl(renderer).textures_.at(std::size_t(handle));
-        slot.forget_derived_bindings();
+        slot.sorted_model_pixels.reset();
         slot.prepared_image = nullptr;
         slot.prepared_normal = nullptr;
         slot.world_normal = -1;

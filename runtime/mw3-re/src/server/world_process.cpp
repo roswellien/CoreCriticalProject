@@ -71,7 +71,7 @@ bool WorldProcess::running() const {
 }
 
 bool WorldProcess::start(const std::filesystem::path& game_root, uint64_t generation,
-                         const std::array<uint32_t, 2>& pilot_ids,
+                         const WorldPilotIds& pilot_ids,
                          const mech3::DedicatedMap& map, const znet::DedicatedRules& rules,
                          const znet::DedicatedMechWishes& mechs) {
   if (running()) {
@@ -164,7 +164,7 @@ WorldProcessState WorldProcess::poll() {
       finish_reaped_child();
       clear_ready_state();
       state_ = WorldProcessState::kFailed;
-    } else if (!send_waiting_orders() || !read_reports()) {
+    } else if (!send_waiting_orders() || !read_reports() || has_hung()) {
       clear_ready_state();
       state_ = WorldProcessState::kFailed;
       begin_child_teardown();
@@ -342,10 +342,17 @@ void WorldProcess::clear_ready_state() {
   has_new_state_ = false;
   craters_.clear();
   place_mechs_ = {};
+  is_stepping_ = false;
+}
+
+bool WorldProcess::has_hung() const {
+  return is_stepping_ && Clock::now() - last_report_at_ >= kMostSilence;
 }
 
 void WorldProcess::start_steps() {
   if (state_ != WorldProcessState::kReady) return;
+  is_stepping_ = true;
+  last_report_at_ = Clock::now();
   append_world_order(WorldOrder{WorldOrderKind::kStart, 0, 0, {}, {}}, &waiting_orders_);
 }
 
@@ -362,10 +369,17 @@ void WorldProcess::set_new_pilot(uint8_t place, uint32_t pilot_id,
                      &waiting_orders_);
 }
 
+void WorldProcess::remove_pilot(uint8_t place, uint32_t pilot_id) {
+  if (state_ != WorldProcessState::kReady) return;
+  append_world_order(WorldOrder{WorldOrderKind::kPilotLeft, place, pilot_id, {}, {}},
+                     &waiting_orders_);
+}
+
 void WorldProcess::send_controls(uint8_t place, uint32_t step,
                                  const znet::DedicatedControls& controls) {
-  // Some three seconds of both pilots' controls. Later ones replace them.
-  constexpr size_t kMaxWaitingBytes = 8192;
+  // Some three seconds of all pilots' controls. Later ones replace them.
+  constexpr size_t kMaxWaitingBytes =
+      3 * znet::kDedicatedStepsPerSecond * znet::kDedicatedPlaces * kWorldOrderFrameBytes;
   const bool is_stuck = waiting_orders_.size() >= kMaxWaitingBytes;
   if (state_ != WorldProcessState::kReady || is_stuck) return;
   append_world_order(WorldOrder{WorldOrderKind::kControls, place, step, controls, {}},
@@ -401,7 +415,7 @@ bool WorldProcess::read_reports() {
   // More than a pipe holds after a long pause of this server, but bounded.
   constexpr int kMaxReads = 128;
   for (int i = 0; i < kMaxReads; ++i) {
-    uint8_t buffer[kWorldReportFrameBytes * 8];
+    uint8_t buffer[8192];
     size_t bytes_read = 0;
     bool is_closed = false;
     if (!detail::read_child_reply_nonblocking(child_.get(), buffer, sizeof(buffer), &bytes_read,
@@ -410,14 +424,20 @@ bool WorldProcess::read_reports() {
     }
     if (is_closed) return false;
     if (bytes_read == 0) return true;
+    last_report_at_ = Clock::now();
 
     unread_report_.insert(unread_report_.end(), buffer, buffer + bytes_read);
     size_t used = 0;
-    for (; unread_report_.size() - used >= kWorldReportFrameBytes; used += kWorldReportFrameBytes) {
+    while (unread_report_.size() - used >= kWorldReportPrefixBytes) {
+      const uint8_t* frame = unread_report_.data() + used;
+      size_t payload_bytes = 0;
+      if (!read_world_report_prefix(frame, &payload_bytes)) return false;
+      const size_t frame_bytes = kWorldReportPrefixBytes + payload_bytes;
+      if (unread_report_.size() - used < frame_bytes) break;
       WorldReport report;
-      if (!decode_world_report(unread_report_.data() + used, kWorldReportFrameBytes, &report)) {
-        return false;
-      }
+      const uint8_t* payload = frame + kWorldReportPrefixBytes;
+      if (!decode_world_report_payload(payload, payload_bytes, &report)) return false;
+      used += frame_bytes;
       if (report.mech_place != znet::kNoPlace) place_mechs_[report.mech_place] = report.mech;
       const bool has_started = report.state.step != 0;
       if (!has_started) continue;

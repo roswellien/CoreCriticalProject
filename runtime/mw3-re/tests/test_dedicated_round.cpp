@@ -9,6 +9,7 @@
 #include "fake_round_server.h"
 #include "gamez/znetwork/znet_session.h"
 #include "gamez/zutil/zutl_path.h"
+#include "mech3/dedicated_map_text.h"
 #include "mech3/dedicated_return_file.h"
 #include "mech3/dedicated_round.h"
 #include "mech3/mods.h"
@@ -124,7 +125,7 @@ TEST(dedicated_round_every_load_is_answered_once) {
   server.begin(1);
   server.end(DedicatedRoundEnd::kPilotLeft);
   refused(DedicatedLoadOutcome::kLoadFailed);
-  EXPECT(mech3::dedicated_round_lobby_line() == "Round ended. The other pilot left.");
+  EXPECT(mech3::dedicated_round_lobby_line() == "Round ended. Nobody was left in it.");
 
   // This client's own reason outlives the server's general one, for its round only.
   mech3::mods_identity().mp_hash = 5;
@@ -158,11 +159,31 @@ TEST(dedicated_round_failed_load_returns_with_its_reason) {
   EXPECT(mech3::dedicated_round_take_return() && !mech3::dedicated_round_take_return());
   server.end(DedicatedRoundEnd::kPilotLoadFailed);
   EXPECT(mech3::dedicated_round_poll_lobby() == nullptr);
-  EXPECT(mech3::dedicated_round_lobby_line() == "This map could not be loaded: no such world.");
+  const std::string map_name = mech3::dedicated_map_name(mech3::kDedicatedMaps[0]);
+  EXPECT(mech3::dedicated_round_lobby_line() ==
+         map_name + " could not be loaded: no such world.");
   // The next load starts clean.
   session.load_and_finish(2);
   EXPECT(server.answers.back() == DedicatedLoadOutcome::kLoaded);
   EXPECT(!mech3::dedicated_round_take_return());
+}
+
+TEST(dedicated_round_tells_a_failed_load_of_the_server_from_a_later_failure) {
+  RoundSession session;
+  FakeRoundServer& server = session.server;
+  session.load_and_finish(1);
+  server.end(DedicatedRoundEnd::kServerWorldFailed);
+  EXPECT(mech3::dedicated_round_lobby_line() ==
+         "The server could not load " + mech3::dedicated_map_name(mech3::kDedicatedMaps[0]) + ".");
+  session.load_and_finish(2);
+  server.status.phase = DedicatedRoundPhase::kActive;
+  server.end(DedicatedRoundEnd::kServerWorldFailed);
+  EXPECT(mech3::dedicated_round_lobby_line() == "Round ended. The server's world failed.");
+  // This client joined a running round and was still loading.
+  session.load_and_finish(3);
+  server.status.has_begun = true;
+  server.end(DedicatedRoundEnd::kServerWorldFailed);
+  EXPECT(mech3::dedicated_round_lobby_line() == "Round ended. The server's world failed.");
 }
 
 TEST(dedicated_round_returns_when_its_round_is_gone) {

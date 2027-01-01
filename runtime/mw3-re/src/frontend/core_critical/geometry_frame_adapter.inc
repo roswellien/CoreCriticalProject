@@ -8,12 +8,14 @@ struct NativeTransparentPacket final : ::platform::DeferredModelGeometry {
     std::array<float, 4> projection_plane{};
 };
 bool supports_sorted_model_geometry() const noexcept override {
-    return geometry_mode_ == cc::geometry::Mode::partial ||
-           geometry_mode_ == cc::geometry::Mode::gpu;
+    return (geometry_mode_ == cc::geometry::Mode::partial ||
+            geometry_mode_ == cc::geometry::Mode::gpu) && renderer_->native_alpha_ready();
 }
 bool supports_native_alpha() const noexcept override {
     return supports_sorted_model_geometry() && renderer_->native_alpha_ready();
 }
+std::unordered_set<const vk::NativeAlphaOutput *> producer_alpha_outputs_;
+std::uint64_t producer_alpha_packet_bytes_{}, producer_alpha_table_bytes_{};
 void draw_deferred_model_geometry(
     std::shared_ptr<const ::platform::DeferredModelGeometry> packet) override {
     const auto owned = std::dynamic_pointer_cast<const NativeTransparentPacket>(packet);
@@ -27,7 +29,50 @@ void draw_deferred_model_geometry(
         ensure_extent();
     }
     scene_.hud = false;
-    scene_.order.push_back({false, unsigned(scene_.draws.size())});
+    const auto conflicts_with_scene = [&](const auto &texture) {
+        return texture && std::any_of(scene_.textures.begin(), scene_.textures.end(),
+            [&](const auto &bound) {
+                return bound.key == texture->key &&
+                       (bound.hash != texture->hash || bound.width != texture->width ||
+                        bound.height != texture->height || bound.format != texture->format ||
+                        bound.pack16 != texture->pack16);
+            });
+    };
+    if (conflicts_with_scene(owned->texture) || conflicts_with_scene(owned->normal)) {
+        // GPU images are keyed by logical handle, not by the retained CPU version.
+        // Submit earlier draws before another version can replace that image.
+        flush();
+        ensure_extent();
+        scene_.hud = false;
+    }
+    if (owned->draw.native_alpha &&
+        !producer_alpha_outputs_.count(owned->draw.native_alpha.get())) {
+        namespace abi = cc::geometry::alpha;
+        const auto &input = owned->draw.native_alpha->input;
+        const auto packet_bytes = std::uint64_t(abi::packet_words(input)) * 4;
+        const auto table_bytes = std::uint64_t(input[abi::polygons]) * 8;
+        if (!renderer_->native_alpha_batch_fits(producer_alpha_packet_bytes_ + packet_bytes,
+                                               producer_alpha_table_bytes_ + table_bytes)) {
+            // A whole model fits by preflight. Split an oversized scene before
+            // appending its next model, preserving the native queue's order.
+            flush();
+            ensure_extent();
+            scene_.hud = false;
+            if (!renderer_->native_alpha_batch_fits(packet_bytes, table_bytes))
+                throw std::logic_error("Native alpha output exceeds its preflighted limit");
+        }
+    }
+    const auto is_current_texture = [&](const auto &texture) {
+        if (!texture)
+            return true;
+        if (!texture->key || (texture->key - 1) / 2 >= textures_.size())
+            return false;
+        const auto &current = textures_[(texture->key - 1) / 2];
+        return current.has_content() && current.version == texture->hash &&
+               current.width == texture->width && current.height == texture->height;
+    };
+    const bool retained_old_version =
+        !is_current_texture(owned->texture) || !is_current_texture(owned->normal);
     auto draw = owned->draw;
     // Scene slots, output extent and scissor may change before a native flush.
     // Reproject from owned canonical values using the same producer canvas as TL.
@@ -60,23 +105,46 @@ void draw_deferred_model_geometry(
     const auto bind_owned = [&](const auto &texture) {
         if (!texture)
             return -1;
+        // A current texture is then bound like any other: changing it flushes this
+        // scene first, so a later draw cannot add its new version here.
+        const auto remember = [&](int slot) {
+            if (is_current_texture(texture)) {
+                auto &entry = textures_[(texture->key - 1) / 2];
+                const bool sharp = (texture->key - 1) % 2 != 0;
+                (sharp ? entry.sharp_index : entry.scene_index) = unsigned(slot);
+            }
+            return slot;
+        };
         const auto found = std::find_if(
             scene_.textures.begin(), scene_.textures.end(), [&](const auto &candidate) {
                 return candidate.key == texture->key && candidate.hash == texture->hash &&
                        candidate.width == texture->width && candidate.height == texture->height;
             });
         if (found != scene_.textures.end())
-            return int(found - scene_.textures.begin());
+            return remember(int(found - scene_.textures.begin()));
         const auto slot = int(scene_.textures.size());
         auto binding = static_cast<const vk::TextureRef &>(*texture);
         binding.pixels32 = texture->kept.expand();
         scene_.textures.push_back(std::move(binding));
-        return slot;
+        return remember(slot);
     };
     draw.texture = bind_owned(owned->texture);
     draw.normal_texture = bind_owned(owned->normal);
+    scene_.order.push_back({false, unsigned(scene_.draws.size())});
     add_draw(std::move(draw));
+    if (owned->draw.native_alpha &&
+        producer_alpha_outputs_.insert(owned->draw.native_alpha.get()).second) {
+        namespace abi = cc::geometry::alpha;
+        producer_alpha_packet_bytes_ += abi::packet_words(owned->draw.native_alpha->input) * 4;
+        producer_alpha_table_bytes_ +=
+            std::uint64_t(owned->draw.native_alpha->input[abi::polygons]) * 8;
+    }
     ++geometry_statistics_.transparent_gpu_pieces;
+    if (retained_old_version) {
+        // A later ordinary bind of the updated/reused handle must start afresh too.
+        flush();
+        ensure_extent();
+    }
 }
 
 unsigned opaque_world_range() const override {
@@ -201,6 +269,61 @@ void measure_native_terrain(const cc::geometry::Resource &source,
   }
 }
 
+cc::geometry::CpuReason model_geometry_refusal(
+    const std::shared_ptr<const cc::geometry::Resource> &source,
+    const ::platform::ModelDrawContext &context,
+    const std::vector<cc::geometry::Material> &materials) {
+  using Reason = cc::geometry::CpuReason;
+  if (prepared_.has_binding(context))
+    return Reason::prepared_binding_deferred;
+  if (!source || source->ranges.size() != materials.size() || !context.ordinary ||
+      context.morphing || context.overlay || context.opacity != 1.f ||
+      !context.model_to_world || !context.model_to_camera || !(context.near_z > 0) ||
+      !(context.far_z > std::max(context.near_z, context.clip_near)))
+    return Reason::backend_invalid_context;
+  if (context.native_alpha_words) {
+    if (viewport_[2] <= 0 || viewport_[3] <= 0 ||
+        (producer_view_.canvas_available &&
+         (producer_view_.canvas.width <= 0 || producer_view_.canvas.height <= 0)))
+      return Reason::backend_invalid_context;
+    for (const auto *matrix : {context.model_to_world, context.model_to_camera})
+      for (unsigned i = 0; i < 12; ++i)
+        if (!std::isfinite(matrix[i]))
+          throw std::runtime_error("Nonfinite model transform");
+    namespace abi = cc::geometry::alpha;
+    const auto &words = *context.native_alpha_words;
+    if (!renderer_->native_alpha_batch_fits(abi::packet_words(words) * 4,
+                                           std::uint64_t(source->source_polygons) * 8))
+      return Reason::transparent_clip_capacity;
+  }
+  const bool sorted = context.has_sorted_materials
+      ? *context.has_sorted_materials
+      : std::any_of(materials.begin(), materials.end(),
+                    [](const auto &material) { return material.transparent; });
+  if (sorted) {
+    if (!supports_sorted_model_geometry() || !context.transparent_pieces)
+      return Reason::backend_invalid_context;
+    for (const auto &piece : *context.transparent_pieces)
+      if (piece.native_colour_clip && !context.native_alpha_words)
+        return Reason::transparent_native_colour_clip;
+    if (!zvid::can_queue_model_pieces(*context.transparent_pieces))
+      return Reason::transparent_queue_capacity;
+  }
+  if (context.native_alpha_words)
+    for (const auto &material : materials)
+      if (material.texture >= 0)
+        (void)textures_.at(std::size_t(material.texture));
+  return Reason::none;
+}
+cc::geometry::CpuReason preflight_model_geometry(
+    std::shared_ptr<const cc::geometry::Resource> source,
+    const ::platform::ModelDrawContext &context,
+    const std::vector<cc::geometry::Material> &materials) override {
+  VisualFloatScope preserve;
+  validate_damage_tint(context);
+  return model_geometry_refusal(source, context, materials);
+}
+
 cc::geometry::Submission
 submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
                       const ::platform::ModelDrawContext &context,
@@ -215,31 +338,13 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
       context.draw_only_detail && renderer_ && renderer_->gpu_models();
   if (geometry_mode_ == cc::geometry::Mode::legacy && !detail_on_gpu_models)
     return cc::geometry::Submission::unsupported;
-  // Prepared replacements must retain their selected visual until their
-  // deformation path joins this same early boundary in the next slice.
-  if (prepared_.has_binding(context)) {
-    last_model_submission_refusal_ = cc::geometry::CpuReason::prepared_binding_deferred;
+  last_model_submission_refusal_ = model_geometry_refusal(source, context, materials);
+  if (last_model_submission_refusal_ != cc::geometry::CpuReason::none)
     return cc::geometry::Submission::unsupported;
-  }
-  if (!source || source->ranges.size() != materials.size() ||
-      !context.ordinary || context.morphing || context.overlay ||
-      context.opacity != 1.f || !context.model_to_world ||
-      !context.model_to_camera || !(context.near_z > 0) ||
-      !(context.far_z > std::max(context.near_z, context.clip_near))) {
-    last_model_submission_refusal_ = cc::geometry::CpuReason::backend_invalid_context;
-    return cc::geometry::Submission::unsupported;
-  }
   const bool sorted = context.has_sorted_materials
-                          ? *context.has_sorted_materials
-                          : std::any_of(materials.begin(), materials.end(),
-                                        [](const auto &material) { return material.transparent; });
-  if (context.native_alpha_words &&
-      (viewport_[2] <= 0 || viewport_[3] <= 0 ||
-       (producer_view_.canvas_available &&
-        (producer_view_.canvas.width <= 0 || producer_view_.canvas.height <= 0)))) {
-      last_model_submission_refusal_ = cc::geometry::CpuReason::backend_invalid_context;
-      return cc::geometry::Submission::unsupported;
-  }
+      ? *context.has_sorted_materials
+      : std::any_of(materials.begin(), materials.end(),
+                    [](const auto &material) { return material.transparent; });
   struct SortedModelStaging {
       std::vector<::platform::QueuedModelGeometry> queued;
       std::vector<vk::Draw> immediate;
@@ -250,17 +355,8 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
   if (sorted) {
       staging.emplace();
       auto &queued = staging->queued;
-      if (!supports_sorted_model_geometry() || !context.transparent_pieces) {
-          last_model_submission_refusal_ = cc::geometry::CpuReason::backend_invalid_context;
-          return cc::geometry::Submission::unsupported;
-      }
       queued.reserve(context.transparent_pieces->size());
       for (const auto &piece : *context.transparent_pieces) {
-          if (piece.native_colour_clip && !context.native_alpha_words) {
-              last_model_submission_refusal_ =
-                  cc::geometry::CpuReason::transparent_native_colour_clip;
-              return cc::geometry::Submission::unsupported;
-          }
           const auto found =
               std::find_if(source->ranges.begin(), source->ranges.end(),
                            [&](const auto &range) { return range.polygon == piece.polygon; });
@@ -271,10 +367,6 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
               piece.count % 3)
               throw std::runtime_error("Invalid transparent GPU range");
           queued.push_back({piece.key, piece.vertices, {}});
-      }
-      if (!zvid::can_queue_model_geometry(queued)) {
-          last_model_submission_refusal_ = cc::geometry::CpuReason::transparent_queue_capacity;
-          return cc::geometry::Submission::unsupported;
       }
   }
   auto admissions = native_geometry_admissions(source, context, materials);
@@ -560,6 +652,8 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
                                            float(canvas.height)};
                 raw.first = 0;
                 raw.count = (piece.vertices - 2) * 3;
+                if (words[p + abi::reserved_indices] != raw.count)
+                    throw std::logic_error("Native alpha draw does not match its reserved indices");
                 raw.key.cull = 1;
                 raw.sampler |= 0x10000U;
                 raw.push.target[2] = 0;
