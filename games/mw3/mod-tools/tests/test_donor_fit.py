@@ -244,6 +244,12 @@ class DonorFitTests(unittest.TestCase):
         joints=self.skeleton['joints'];self.skeleton['joints']=dict(reversed(joints.items()))
         self.assertEqual(choose(joint_mappings={'aux':'Upperarm_Left'}),'left')
         self.skeleton['joints']=joints
+        # Two toes of one foot share a bone. The table's first name wins in either file order.
+        toes={'joints':{key:dict(name=key,parent=None) for key in ('ToePinky0_Left','ToeMiddle0_Left')}}
+        toe_aliases={'ToeMiddle0_Left':'Toe_Left','ToePinky0_Left':'Toe_Left'}
+        owners=dict.fromkeys(toes['joints'],'Toe_Left')
+        for order in (owners,dict(reversed(owners.items()))):
+            self.assertEqual(select_joints(toes,toe_aliases,order,canonical,{})['Toe_Left'],'ToeMiddle0_Left')
         # Giving the named joint to another bone is how a person picks a different one.
         self.assertEqual(choose(joint_mappings={'aux':'Upperarm_Left','left':'Torso_Twist'}),'aux')
         unnamed={'aux':'Upperarm_Left','right':'Upperarm_Left','left':'Torso_Twist'}

@@ -62,9 +62,9 @@ internal static class DonorActivationChecks
             BeforeTransactionCommit = () => throw new IOException("injected")
         });
 
-        Refuse("edited settings", "", folder => Append(Path.Combine(folder, "fit.json")));
-        Refuse("edited loadout", "", folder => Append(Path.Combine(folder, "loadout.json")));
-        Refuse("project.json from elsewhere", "",
+        Refuse("edited settings", "changed on disk", folder => Append(Path.Combine(folder, "fit.json")));
+        Refuse("edited loadout", "changed on disk", folder => Append(Path.Combine(folder, "loadout.json")));
+        Refuse("project.json from elsewhere", "appeared on disk",
             folder => File.WriteAllText(Path.Combine(folder, "project.json"), "{}"));
         const string run = "fit/run-001/";
         Refuse("edited report", "report changed", folder =>
@@ -89,7 +89,7 @@ internal static class DonorActivationChecks
         Microsoft.Win32.SafeHandles.SafeFileHandle? otherWriter = null;
         try
         {
-            Refuse("another Studio is saving", "", folder =>
+            Refuse("another Studio is saving", "another process", folder =>
             {
                 using var pinned = ProjectFileAccess.PinDirectory(folder);
                 otherWriter = ProjectFileAccess.AcquireWriterLock(pinned);

@@ -16,6 +16,9 @@ sys.path.insert(0,str(TOOLS.parents[2]/'tools/packs'))
 from donor_lod import minimum_triangles,partitions,reduce_scene,validate_authored_scene,validate_partition
 from mech_model_converter.data import ConversionError
 
+# These tests never start Blender, but it must be a plain file: on Linux, python itself is a link.
+STAND_IN_BLENDER=Path(__file__).resolve()
+
 
 def vertex(position,uv=None):
     return dict(position=position,normal=[0,0,1],uv=uv or [position[0],position[1]],weights=[['Pelvis',1.0]])
@@ -38,7 +41,7 @@ class DonorLodTests(unittest.TestCase):
                 seen.append(source)
                 raise RuntimeError('owned test stop')
             with mock.patch('donor_lod.subprocess.run',side_effect=stop),self.assertRaisesRegex(RuntimeError,'owned test stop'):
-                reduce_scene(scene,7,2,blender=Path(sys.executable),temporary_root=root)
+                reduce_scene(scene,7,2,blender=STAND_IN_BLENDER,temporary_root=root)
             self.assertEqual(len(seen),1)
             self.assertEqual(list(root.iterdir()),[])
 
@@ -61,7 +64,7 @@ class DonorLodTests(unittest.TestCase):
             target.write_text(json.dumps(document))
             return SimpleNamespace(returncode=0,stderr=b'')
         with mock.patch('donor_lod.subprocess.run',side_effect=propose):
-            output,report=reduce_scene(scene,15,2,blender=Path(sys.executable))
+            output,report=reduce_scene(scene,15,2,blender=STAND_IN_BLENDER)
         self.assertLessEqual(sum(len(obj['vertices'])//3 for obj in output['objects']),15)
         self.assertEqual({obj['name'] for obj in output['objects']},{'closed_0','closed_1'})
         self.assertEqual(report['source_triangles'],16)
@@ -180,7 +183,7 @@ class DonorLodTests(unittest.TestCase):
             document['blender']='authored';target.write_text(json.dumps(document))
             return SimpleNamespace(returncode=0,stderr=b'')
         with mock.patch('donor_lod.subprocess.run',side_effect=propose):
-            output,report=reduce_scene(scene,7,1,blender=Path(sys.executable))
+            output,report=reduce_scene(scene,7,1,blender=STAND_IN_BLENDER)
         self.assertEqual((report['pieces_kept_whole'],report['triangles']),(1,6))
         self.assertLess(max(row['position'][2] for obj in output['objects'] for row in obj['vertices']),1)
 
@@ -209,25 +212,25 @@ class DonorLodTests(unittest.TestCase):
         def spoil(part): part['faces']=[list(reversed(face)) for face in part['faces']]
         with self.propose_flat(spoil):
             scene['objects'][2]['name']='spoiled'
-            output,report=reduce_scene(scene,5,10,blender=Path(sys.executable),automatic=True)
+            output,report=reduce_scene(scene,5,10,blender=STAND_IN_BLENDER,automatic=True)
             self.assertEqual((report['target_triangles'],report['triangles'],report['pieces_kept_whole']),(8,8,1))
             spoiled=next(obj for obj in output['objects'] if obj['name']=='spoiled')
             self.assertEqual(len(spoiled['vertices'])//3,4)
             for target in (5,7):
                 with self.subTest(target=target),self.assertRaisesRegex(ConversionError,'Set the target to 8 or more'):
-                    reduce_scene(scene,target,10,blender=Path(sys.executable))
+                    reduce_scene(scene,target,10,blender=STAND_IN_BLENDER)
             # The number in the refusal has to work when a person types it.
-            _,typed=reduce_scene(scene,8,10,blender=Path(sys.executable))
+            _,typed=reduce_scene(scene,8,10,blender=STAND_IN_BLENDER)
             self.assertEqual((typed['target_triangles'],typed['triangles']),(8,8))
 
     def test_automatic_target_never_exceeds_the_full_model_or_replaces_a_reachable_one(self):
         scene=self.raised_middles(('spoiled',))
         with self.propose_flat(lambda part: part.update(refused='authored failure')):
-            _,report=reduce_scene(scene,1,10,blender=Path(sys.executable),automatic=True)
+            _,report=reduce_scene(scene,1,10,blender=STAND_IN_BLENDER,automatic=True)
         self.assertEqual((report['target_triangles'],report['triangles']),(4,4))
         scene=self.raised_middles(('a','b'))
         with self.propose_flat():
-            _,report=reduce_scene(scene,7,10,blender=Path(sys.executable),automatic=True)
+            _,report=reduce_scene(scene,7,10,blender=STAND_IN_BLENDER,automatic=True)
         self.assertEqual(report['target_triangles'],7)
         self.assertLessEqual(report['triangles'],7)
 
@@ -236,7 +239,7 @@ class DonorLodTests(unittest.TestCase):
         for row in scene['objects'][1]['vertices']:
             if row['position'][2]>0: row['position'][2]=1
         with self.propose_flat():
-            output,report=reduce_scene(scene,1,1,blender=Path(sys.executable),automatic=True)
+            output,report=reduce_scene(scene,1,1,blender=STAND_IN_BLENDER,automatic=True)
         self.assertEqual(report['triangles'],6)
         self.assertEqual(max(row['position'][2] for obj in output['objects'] for row in obj['vertices']),1)
 

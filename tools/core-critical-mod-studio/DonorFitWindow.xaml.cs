@@ -175,6 +175,8 @@ public partial class DonorFitWindow : Window
             });
             var fitted = await DonorFitFlow.FitAsync(
                 project, bridge, settings, choices, installedMechs, progress, token);
+            // Cancel can arrive after the last tool has finished.
+            token.ThrowIfCancellationRequested();
             if (isClosed) return;
             ShowRun(fitted);
             StatusText.Text =
