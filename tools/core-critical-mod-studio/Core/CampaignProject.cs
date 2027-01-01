@@ -3,6 +3,7 @@ using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using MW3RemasterLauncher.Core;
 
 namespace CoreCriticalModStudio.Core;
 
@@ -13,9 +14,11 @@ namespace CoreCriticalModStudio.Core;
 public sealed class CampaignProject : StudioProject
 {
     public const string CampaignFormat = "MW3_CAMPAIGN_V1";
+    public const long MaxCardPictureBytes = 64L * 1024 * 1024;
+    public const int MaxCardPictureSide = 8192;
 
     private static readonly string[] TopLevelTextFields =
-        ["campaign_id", "campaign_title", "author", "version", "description"];
+        ["campaign_id", "campaign_title", "author", "version", "description", "card_picture"];
 
     private static readonly string[] MissionTextFields =
         ["mission_id", "title", "pack_id", "world", "pack_version", "pack_fingerprint",
@@ -23,6 +26,10 @@ public sealed class CampaignProject : StudioProject
 
     private static readonly Regex GeneratedMissionIdPattern =
         new("^m([0-9]+)$", RegexOptions.Compiled);
+
+    private static readonly Regex WindowsDeviceNamePattern =
+        new(@"\A(CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\z",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private readonly JsonDocumentStore campaignStore;
     private readonly JsonDocumentStore? studioStore;
@@ -72,6 +79,21 @@ public sealed class CampaignProject : StudioProject
     {
         get => ReadString(campaignStore.Root, "description");
         set => WriteString(campaignStore.Root, "description", value);
+    }
+
+    public string CardPicture
+    {
+        get => ReadString(campaignStore.Root, "card_picture");
+        set
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            if (value.Length == 0)
+            {
+                campaignStore.Root.Remove("card_picture");
+                return;
+            }
+            WriteString(campaignStore.Root, "card_picture", value);
+        }
     }
 
     public IReadOnlyList<CampaignMissionEntry> Missions => missions;
@@ -280,6 +302,164 @@ public sealed class CampaignProject : StudioProject
             }
         }
         return updated;
+    }
+
+    /// <summary>
+    /// Copies the chosen PNG, JPEG or BMP into the project folder as card.png, card.jpg or
+    /// card.bmp through the safe file helpers, replacing an earlier file with that name, and
+    /// then sets CardPicture.
+    /// </summary>
+    public void SetCardPicture(string sourcePath) => SetCardPictureInternal(sourcePath, hooks: null);
+
+    internal void SetCardPictureInternal(
+        string sourcePath, ProjectFileAccess.FileAccessHooks? hooks)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
+        var destinationName = CardPictureDestinationName(sourcePath);
+        var bytes = ReadBoundedUnlinkedFile(
+            sourcePath, Path.GetFileName(sourcePath), MaxCardPictureBytes, hooks);
+
+        using var pinnedFolder = ProjectFileAccess.PinDirectory(Folder, hooks);
+        bool targetExists;
+        bool alreadyIdentical = false;
+        using (var existingHandle = ProjectFileAccess.TryOpenRegularFileForRead(
+            pinnedFolder, destinationName, destinationName, hooks))
+        {
+            targetExists = existingHandle is not null;
+            if (existingHandle is not null)
+            {
+                var existingPath = Path.Combine(pinnedFolder.FullPath, destinationName);
+                if (new FileInfo(existingPath).Length == bytes.LongLength)
+                {
+                    alreadyIdentical = ProjectFileAccess.ReadAllBytes(existingHandle)
+                        .SequenceEqual(bytes);
+                }
+            }
+        }
+
+        if (!alreadyIdentical)
+        {
+            ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
+                pinnedFolder,
+                destinationName,
+                bytes,
+                expectedContentMatcher: null,
+                expectExisting: targetExists,
+                hooks);
+        }
+
+        CardPicture = destinationName;
+    }
+
+    /// <summary>Clears CardPicture (removing the key) without deleting the image file.</summary>
+    public void ClearCardPicture()
+    {
+        CardPicture = string.Empty;
+    }
+
+    internal byte[] ReadCardPictureBytes(ProjectFileAccess.FileAccessHooks? hooks = null)
+    {
+        var fileName = CardPicture;
+        if (string.IsNullOrEmpty(fileName))
+            throw new FileNotFoundException("No card picture is set for this campaign.");
+        if (!IsPlainCardPictureName(fileName))
+        {
+            throw new InvalidDataException(
+                $"Card picture '{fileName}' must be a plain file name directly in the project "
+                + "folder.");
+        }
+
+        using var pinnedFolder = ProjectFileAccess.PinDirectory(Folder, hooks);
+        using var handle = ProjectFileAccess.TryOpenRegularFileForRead(
+            pinnedFolder, fileName, fileName, hooks);
+        if (handle is null)
+        {
+            throw new FileNotFoundException(
+                $"Card picture '{fileName}' is missing from the project folder.",
+                Path.Combine(Folder, fileName));
+        }
+
+        var fullPath = Path.Combine(pinnedFolder.FullPath, fileName);
+        if (new FileInfo(fullPath).Length > MaxCardPictureBytes)
+        {
+            throw new InvalidDataException(
+                $"Card picture '{fileName}' exceeds the 64 MiB limit.");
+        }
+
+        var bytes = ProjectFileAccess.ReadAllBytes(handle);
+        if (bytes.LongLength > MaxCardPictureBytes)
+        {
+            throw new InvalidDataException(
+                $"Card picture '{fileName}' exceeds the 64 MiB limit.");
+        }
+        return bytes;
+    }
+
+    internal static bool IsPlainCardPictureName(string fileName)
+    {
+        if (string.IsNullOrEmpty(fileName) || fileName.Length > 240
+            || fileName is "." or ".."
+            || fileName.EndsWith('.') || fileName.EndsWith(' '))
+        {
+            return false;
+        }
+        foreach (var ch in fileName)
+        {
+            if (ch <= 0x1F || (ch >= 0x7F && ch <= 0x9F))
+                return false;
+            if (ch is '/' or '\\' or '<' or '>' or ':' or '"' or '|' or '?' or '*')
+                return false;
+        }
+        var dotIndex = fileName.IndexOf('.');
+        var stem = dotIndex >= 0 ? fileName[..dotIndex] : fileName;
+        return !WindowsDeviceNamePattern.IsMatch(stem);
+    }
+
+    private static string CardPictureDestinationName(string sourcePath)
+    {
+        var extension = Path.GetExtension(sourcePath);
+        if (extension.Equals(".png", StringComparison.OrdinalIgnoreCase))
+            return "card.png";
+        if (extension.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".jpeg", StringComparison.OrdinalIgnoreCase))
+            return "card.jpg";
+        if (extension.Equals(".bmp", StringComparison.OrdinalIgnoreCase))
+            return "card.bmp";
+        throw new InvalidDataException(
+            "Choose a PNG, JPEG or BMP image for the campaign card picture.");
+    }
+
+    private static byte[] ReadBoundedUnlinkedFile(
+        string path, string displayName, long maxBytes, ProjectFileAccess.FileAccessHooks? hooks)
+    {
+        PackLibrary.RequireOrdinaryPath(path);
+        var fullPath = Path.GetFullPath(path);
+        PackLibrary.RequireOrdinaryPath(fullPath);
+        var parentPath = Path.GetDirectoryName(fullPath)
+            ?? throw new IOException($"Cannot determine parent directory for '{fullPath}'.");
+        var leafName = Path.GetFileName(fullPath);
+
+        using var pinnedParent = ProjectFileAccess.PinDirectory(parentPath, hooks);
+        using var handle = ProjectFileAccess.TryOpenRegularFileForRead(
+            pinnedParent, leafName, displayName, hooks);
+        if (handle is null)
+            throw new FileNotFoundException($"Could not find file '{fullPath}'.", path);
+
+        // Check length while pinned and open so links are never followed and oversized
+        // files are refused before reading into memory.
+        if (new FileInfo(fullPath).Length > maxBytes)
+        {
+            throw new InvalidDataException(
+                $"Card picture '{displayName}' exceeds the {maxBytes / (1024 * 1024)} MiB limit.");
+        }
+
+        var bytes = ProjectFileAccess.ReadAllBytes(handle);
+        if (bytes.LongLength > maxBytes)
+        {
+            throw new InvalidDataException(
+                $"Card picture '{displayName}' exceeds the {maxBytes / (1024 * 1024)} MiB limit.");
+        }
+        return bytes;
     }
 
     public override void Save()

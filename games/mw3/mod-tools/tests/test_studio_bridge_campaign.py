@@ -13,11 +13,13 @@ import io
 import json
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -62,11 +64,12 @@ def _parse_campaign_file(text: str, *, allow_card_keys: bool = False) -> dict[st
     """
     accepted_single = {"name", "movie_start", "movie_end", "stock"}
     if allow_card_keys:
-        accepted_single = accepted_single | {"author", "description"}
+        accepted_single = accepted_single | {"author", "description", "picture"}
 
     name = ""
     author = ""
     description = ""
+    picture = ""
     missions: list[tuple[str, int]] = []
     seen_single: set[str] = set()
 
@@ -97,6 +100,8 @@ def _parse_campaign_file(text: str, *, allow_card_keys: bool = False) -> dict[st
                 if len(value.encode("utf-8")) > 300:
                     raise ValueError(f"line {line_no}: description exceeds 300 UTF-8 bytes")
                 description = value
+            elif key == "picture":
+                picture = value
         elif key == "mission":
             words = value.split()
             if len(words) < 2 or len(words) > 4:
@@ -126,6 +131,7 @@ def _parse_campaign_file(text: str, *, allow_card_keys: bool = False) -> dict[st
         "name": name,
         "author": author,
         "description": description,
+        "picture": picture,
         "missions": missions,
     }
 
@@ -404,6 +410,9 @@ class FakeContentReportRuntime:
                                 }
                             )
                             continue
+                        missing_picture = bool(parsed["picture"]) and not (
+                            gameplay_dir / parsed["picture"]
+                        ).is_file()
                         missing_world = any(
                             world.casefold() not in available_worlds
                             for world, _number in parsed["missions"]
@@ -411,8 +420,18 @@ class FakeContentReportRuntime:
                         campaign_used = (
                             used
                             and not missing_world
+                            and not missing_picture
                             and pack_id not in self.unused_campaigns
                         )
+                        if missing_picture:
+                            problems.append(
+                                {
+                                    "code": "mod-campaign-invalid",
+                                    "severity": "error",
+                                    "message": "Campaign card picture file is missing.",
+                                    "file": "mod.txt",
+                                }
+                            )
                         if missing_world:
                             problems.append(
                                 {
@@ -560,6 +579,17 @@ def _make_pack(
         worlds=worlds,
         missions=missions,
     )
+
+
+def _minimal_png_header(width: int, height: int) -> bytes:
+    """Build a tiny PNG with only IHDR and IEND for bomb-guard header tests."""
+
+    def chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IEND", b"")
 
 
 def _sample_project(
@@ -1437,6 +1467,344 @@ class CampaignCompilerTests(unittest.TestCase):
             },
         )
 
+    def test_card_picture_validation_rules_and_bomb_guard(self) -> None:
+        from PIL import Image, ImageOps
+
+        pack_a = _make_pack("map_a", worlds=("alpha",))
+        owners = {"alpha": ["map_a"]}
+        project_dir = self.root / "pic-project"
+        project_dir.mkdir()
+
+        # Absent and empty card_picture are valid without a project folder.
+        self.assertEqual(campaign.campaign_problems(_sample_project(), [pack_a], owners), [])
+        empty_project = _sample_project()
+        empty_project["card_picture"] = ""
+        self.assertEqual(campaign.campaign_problems(empty_project, [pack_a], owners), [])
+
+        # Valid PNG, JPEG and BMP files pass.
+        for filename, fmt in (("card.png", "PNG"), ("card.jpg", "JPEG"), ("card.bmp", "BMP")):
+            Image.new("RGB", (16, 12), (40, 80, 120)).save(project_dir / filename, format=fmt)
+            project = _sample_project()
+            project["card_picture"] = filename
+            self.assertEqual(
+                campaign.campaign_problems(
+                    project, [pack_a], owners, project_dir=project_dir
+                ),
+                [],
+                filename,
+            )
+
+        # Non-string values fail with campaign-picture.
+        for bad_value in (None, 42, True, ["card.png"], {"file": "card.png"}):
+            with self.subTest(bad_type=bad_value):
+                project = _sample_project()
+                project["card_picture"] = bad_value
+                problems = campaign.campaign_problems(
+                    project, [pack_a], owners, project_dir=project_dir
+                )
+                self.assertEqual([p["code"] for p in problems], ["campaign-picture"])
+                self.assertIsNone(problems[0]["mission"])
+
+        # Non-plain file names fail and name the bad value.
+        for bad_name in (
+            "sub/card.png",
+            "sub\\card.png",
+            "../card.png",
+            ".",
+            "..",
+            "CON.png",
+            "card.png ",
+            "card.png.",
+            "   ",
+            "card:1.png",
+            "card\n.png",
+        ):
+            with self.subTest(bad_name=bad_name):
+                project = _sample_project()
+                project["card_picture"] = bad_name
+                problems = campaign.campaign_problems(
+                    project, [pack_a], owners, project_dir=project_dir
+                )
+                self.assertEqual([p["code"] for p in problems], ["campaign-picture"])
+                self.assertIn(bad_name, problems[0]["message"])
+
+        # Setting card_picture without project_dir fails cleanly.
+        no_dir_project = _sample_project()
+        no_dir_project["card_picture"] = "card.png"
+        no_dir_problems = campaign.campaign_problems(no_dir_project, [pack_a], owners)
+        self.assertEqual([p["code"] for p in no_dir_problems], ["campaign-picture"])
+        self.assertIn("card.png", no_dir_problems[0]["message"])
+
+        # Missing file fails and names the file.
+        missing_project = _sample_project()
+        missing_project["card_picture"] = "missing.png"
+        missing_problems = campaign.campaign_problems(
+            missing_project, [pack_a], owners, project_dir=project_dir
+        )
+        self.assertEqual([p["code"] for p in missing_problems], ["campaign-picture"])
+        self.assertIn("missing.png", missing_problems[0]["message"])
+
+        # Link refusal (patched so it runs on Windows without symlink privileges).
+        link_target = project_dir / "card.png"
+        link_project = _sample_project()
+        link_project["card_picture"] = "card.png"
+        with patch.object(Path, "is_symlink", lambda path: path == link_target):
+            link_problems = campaign.campaign_problems(
+                link_project, [pack_a], owners, project_dir=project_dir
+            )
+        self.assertEqual([p["code"] for p in link_problems], ["campaign-picture"])
+        self.assertIn("card.png", link_problems[0]["message"])
+
+        # Non-regular file (directory) is refused.
+        (project_dir / "subdir.png").mkdir()
+        dir_project = _sample_project()
+        dir_project["card_picture"] = "subdir.png"
+        dir_problems = campaign.campaign_problems(
+            dir_project, [pack_a], owners, project_dir=project_dir
+        )
+        self.assertEqual([p["code"] for p in dir_problems], ["campaign-picture"])
+        self.assertIn("subdir.png", dir_problems[0]["message"])
+
+        # 64 MiB limit (exact boundary passes, 1 byte over fails).
+        self.assertEqual(campaign.MAX_CARD_PICTURE_BYTES, 64 * 1024 * 1024)
+        sample_size = (project_dir / "card.png").stat().st_size
+        size_project = _sample_project()
+        size_project["card_picture"] = "card.png"
+        with patch.object(campaign, "MAX_CARD_PICTURE_BYTES", sample_size):
+            self.assertEqual(
+                campaign.campaign_problems(
+                    size_project, [pack_a], owners, project_dir=project_dir
+                ),
+                [],
+            )
+        with patch.object(campaign, "MAX_CARD_PICTURE_BYTES", sample_size - 1):
+            oversize_problems = campaign.campaign_problems(
+                size_project, [pack_a], owners, project_dir=project_dir
+            )
+        self.assertEqual([p["code"] for p in oversize_problems], ["campaign-picture"])
+        self.assertIn("card.png", oversize_problems[0]["message"])
+
+        # Unreadable bytes, unsupported Pillow format (GIF) and truncated PNG fail.
+        (project_dir / "garbage.png").write_bytes(b"not an image")
+        Image.new("RGB", (8, 8), (10, 20, 30)).save(project_dir / "anim.gif", format="GIF")
+        valid_png_bytes = (project_dir / "card.png").read_bytes()
+        (project_dir / "truncated.png").write_bytes(valid_png_bytes[: len(valid_png_bytes) // 2])
+        for bad_file in ("garbage.png", "anim.gif", "truncated.png"):
+            with self.subTest(bad_file=bad_file):
+                project = _sample_project()
+                project["card_picture"] = bad_file
+                problems = campaign.campaign_problems(
+                    project, [pack_a], owners, project_dir=project_dir
+                )
+                self.assertEqual([p["code"] for p in problems], ["campaign-picture"])
+                self.assertIn(bad_file, problems[0]["message"])
+
+        # Decompression bomb guard: >8192 pixels on a side is refused before decoding.
+        bomb_cases = (
+            ("wide_8193.png", 8193, 1),
+            ("tall_8193.png", 1, 8193),
+            ("huge_20000.png", 20000, 20000),
+        )
+        for bomb_name, width, height in bomb_cases:
+            (project_dir / bomb_name).write_bytes(_minimal_png_header(width, height))
+            project = _sample_project()
+            project["card_picture"] = bomb_name
+            with (
+                self.subTest(bomb=bomb_name),
+                patch.object(
+                    Image.Image,
+                    "load",
+                    side_effect=AssertionError("oversized image must not be decoded"),
+                ),
+                patch.object(
+                    ImageOps,
+                    "exif_transpose",
+                    side_effect=AssertionError("oversized image must not be transposed"),
+                ),
+            ):
+                problems = campaign.campaign_problems(
+                    project, [pack_a], owners, project_dir=project_dir
+                )
+            self.assertEqual([p["code"] for p in problems], ["campaign-picture"])
+            self.assertIn(bomb_name, problems[0]["message"])
+
+    def test_card_picture_export_mw3h_alpha_resize_exif_and_determinism(self) -> None:
+        from PIL import Image
+
+        pack_a = _make_pack("map_a", worlds=("alpha",))
+        owners = {"alpha": ["map_a"]}
+        project_dir = self.root / "export-pic"
+        project_dir.mkdir()
+
+        # 1. Small RGBA PNG with transparent, semi-transparent and opaque pixels:
+        # never enlarged, composited over black to opaque RGBA, deterministic bytes.
+        small = Image.new("RGBA", (3, 2), (0, 0, 0, 0))
+        small.putpixel((0, 0), (255, 0, 0, 255))
+        small.putpixel((1, 0), (0, 255, 0, 128))
+        small.putpixel((2, 0), (255, 0, 255, 0))
+        small.putpixel((0, 1), (0, 0, 255, 255))
+        small.putpixel((1, 1), (200, 100, 50, 255))
+        small.putpixel((2, 1), (10, 20, 30, 0))
+        small.save(project_dir / "card.png", format="PNG")
+
+        project = _sample_project(campaign_id="pic_camp", title="Pic Camp")
+        project["card_picture"] = "card.png"
+
+        archive1 = campaign.build_mw3pack(
+            project,
+            [pack_a],
+            owners,
+            self.root / "pic-out-1",
+            card_keys_supported=True,
+            project_dir=project_dir,
+        )
+        archive2 = campaign.build_mw3pack(
+            project,
+            [pack_a],
+            owners,
+            self.root / "pic-out-2",
+            card_keys_supported=True,
+            project_dir=project_dir,
+        )
+        self.assertEqual(archive1.read_bytes(), archive2.read_bytes())
+
+        unpacked = self.root / "pic-unpacked"
+        with zipfile.ZipFile(archive1) as zf:
+            zf.extractall(unpacked)
+        self.assertEqual(check_pack.check_pack(unpacked), [])
+
+        camp_text = (unpacked / "mod" / "pic_camp.txt").read_text(encoding="utf-8")
+        self.assertIn("picture=pic_camp-card.rgba\n", camp_text)
+        parsed = _parse_campaign_file(camp_text, allow_card_keys=True)
+        self.assertEqual(parsed["picture"], "pic_camp-card.rgba")
+
+        manifest = json.loads((unpacked / "pack.json").read_text(encoding="utf-8"))
+        pic_entry = manifest["files"]["mod/pic_camp-card.rgba"]
+        self.assertEqual(pic_entry["format"], "MW3H-v1")
+
+        raw = (unpacked / "mod" / "pic_camp-card.rgba").read_bytes()
+        self.assertEqual(pic_entry["bytes"], len(raw))
+        self.assertEqual(pic_entry["sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(
+            check_pack._hud_image_bytes(unpacked, "mod/pic_camp-card.rgba"), 3 * 2 * 4
+        )
+
+        magic, width, height, u0, v0, u1, v1 = struct.unpack("<4sII4f", raw[:28])
+        self.assertEqual(magic, b"MW3H")
+        self.assertEqual((width, height), (3, 2))
+        self.assertEqual((u0, v0, u1, v1), (0.0, 0.0, 1.0, 1.0))
+        pixels = raw[28:]
+        self.assertEqual(len(pixels), 3 * 2 * 4)
+        # Every pixel is opaque, transparent magenta becomes black, alpha=128 blends over black.
+        decoded_pixels = [
+            tuple(pixels[offset : offset + 4]) for offset in range(0, len(pixels), 4)
+        ]
+        self.assertTrue(all(px[3] == 255 for px in decoded_pixels))
+        self.assertEqual(decoded_pixels[0], (255, 0, 0, 255))
+        self.assertEqual(decoded_pixels[1], (0, 128, 0, 255))
+        self.assertEqual(decoded_pixels[2], (0, 0, 0, 255))
+        self.assertEqual(decoded_pixels[3], (0, 0, 255, 255))
+        self.assertEqual(decoded_pixels[4], (200, 100, 50, 255))
+        self.assertEqual(decoded_pixels[5], (0, 0, 0, 255))
+
+        # 2. Oversized landscape (>1024) shrinks keeping aspect ratio.
+        Image.new("RGB", (2048, 1024), (10, 20, 30)).save(project_dir / "wide.png", format="PNG")
+        wide_project = _sample_project(campaign_id="wide_camp", title="Wide Camp")
+        wide_project["card_picture"] = "wide.png"
+        wide_archive = campaign.build_mw3pack(
+            wide_project,
+            [pack_a],
+            owners,
+            self.root / "wide-out",
+            card_keys_supported=True,
+            project_dir=project_dir,
+        )
+        with zipfile.ZipFile(wide_archive) as zf:
+            wide_raw = zf.read("mod/wide_camp-card.rgba")
+        _, wide_w, wide_h, _, _, _, _ = struct.unpack("<4sII4f", wide_raw[:28])
+        self.assertEqual((wide_w, wide_h), (1024, 512))
+        self.assertEqual(len(wide_raw), 28 + 1024 * 512 * 4)
+
+        # 3. Oversized portrait BMP shrinks keeping aspect ratio.
+        Image.new("RGB", (1024, 2048), (40, 50, 60)).save(project_dir / "tall.bmp", format="BMP")
+        tall_project = _sample_project(campaign_id="tall_camp", title="Tall Camp")
+        tall_project["card_picture"] = "tall.bmp"
+        tall_archive = campaign.build_mw3pack(
+            tall_project,
+            [pack_a],
+            owners,
+            self.root / "tall-out",
+            card_keys_supported=True,
+            project_dir=project_dir,
+        )
+        with zipfile.ZipFile(tall_archive) as zf:
+            tall_raw = zf.read("mod/tall_camp-card.rgba")
+        _, tall_w, tall_h, _, _, _, _ = struct.unpack("<4sII4f", tall_raw[:28])
+        self.assertEqual((tall_w, tall_h), (512, 1024))
+
+        # 4. EXIF orientation 6 (90 deg CW) swaps 16x8 landscape to 8x16 portrait
+        # and moves left-half red to top-half red.
+        exif_img = Image.new("RGB", (16, 8), (0, 0, 255))
+        for y in range(8):
+            for x in range(8):
+                exif_img.putpixel((x, y), (255, 0, 0))
+        exif = Image.Exif()
+        exif[274] = 6
+        exif_img.save(
+            project_dir / "rotated.jpg",
+            format="JPEG",
+            quality=100,
+            subsampling=0,
+            exif=exif.tobytes(),
+        )
+        exif_project = _sample_project(campaign_id="exif_camp", title="Exif Camp")
+        exif_project["card_picture"] = "rotated.jpg"
+        exif_archive = campaign.build_mw3pack(
+            exif_project,
+            [pack_a],
+            owners,
+            self.root / "exif-out",
+            card_keys_supported=True,
+            project_dir=project_dir,
+        )
+        with zipfile.ZipFile(exif_archive) as zf:
+            exif_raw = zf.read("mod/exif_camp-card.rgba")
+        _, exif_w, exif_h, _, _, _, _ = struct.unpack("<4sII4f", exif_raw[:28])
+        self.assertEqual((exif_w, exif_h), (8, 16))
+        exif_pixels = exif_raw[28:]
+        top_offset = (2 * 8 + 4) * 4
+        bottom_offset = (13 * 8 + 4) * 4
+        top_rgba = tuple(exif_pixels[top_offset : top_offset + 4])
+        bottom_rgba = tuple(exif_pixels[bottom_offset : bottom_offset + 4])
+        self.assertGreater(top_rgba[0], 200)
+        self.assertLess(top_rgba[2], 50)
+        self.assertEqual(top_rgba[3], 255)
+        self.assertGreater(bottom_rgba[2], 200)
+        self.assertLess(bottom_rgba[0], 50)
+        self.assertEqual(bottom_rgba[3], 255)
+
+        # 5. Without card_keys_supported, picture is omitted and archive matches a build
+        # without a picture.
+        plain_no_pic = campaign.build_mw3pack(
+            _sample_project(campaign_id="pic_camp", title="Pic Camp"),
+            [pack_a],
+            owners,
+            self.root / "plain-no-pic",
+            card_keys_supported=False,
+        )
+        plain_with_pic = campaign.build_mw3pack(
+            project,
+            [pack_a],
+            owners,
+            self.root / "plain-with-pic",
+            card_keys_supported=False,
+            project_dir=project_dir,
+        )
+        self.assertEqual(plain_with_pic.read_bytes(), plain_no_pic.read_bytes())
+        with zipfile.ZipFile(plain_with_pic) as zf:
+            self.assertNotIn("mod/pic_camp-card.rgba", zf.namelist())
+            self.assertNotIn("picture=", zf.read("mod/pic_camp.txt").decode("utf-8"))
+
 
 class CampaignBridgeTests(unittest.TestCase):
     """Step 2 tests for studio_bridge_campaign.py and studio_bridge.py dispatch."""
@@ -1806,6 +2174,91 @@ class CampaignBridgeTests(unittest.TestCase):
                         self.runtime, self.install, self.library
                     )
                     self.assertFalse(maps["card_keys_supported"])
+
+    def test_card_picture_through_bridge_with_and_without_capability(self) -> None:
+        from PIL import Image
+
+        _, fp_a = _install_map_pack(self.library, "map_a", version="1.0.0", worlds={"alpha": [1]})
+        project_dir = self.root / "bridge-pic-project"
+        project_dir.mkdir()
+        Image.new("RGBA", (32, 16), (20, 120, 220, 255)).save(
+            project_dir / "card.png", format="PNG"
+        )
+
+        project = _sample_project(
+            campaign_id="bridge_pic",
+            title="Bridge Picture",
+            author="",
+            description="",
+            missions=[
+                {
+                    "mission_id": "m1",
+                    "pack_id": "map_a",
+                    "world": "alpha",
+                    "mission_number": 1,
+                    "pack_version": "1.0.0",
+                    "pack_fingerprint": fp_a,
+                }
+            ],
+        )
+        project["card_picture"] = "card.png"
+        project_path = project_dir / "campaign.json"
+        project_path.write_text(json.dumps(project, indent=2), encoding="utf-8")
+
+        # Without capability: picture passes validate, is omitted from build, and note names it
+        # even when author and description are empty.
+        runtime_no_cards = FakeContentReportRuntime(allow_card_keys=False)
+        with patch.object(pack_checker, "run_content_report", runtime_no_cards):
+            validated = studio_bridge_campaign.validate(
+                project_path, self.runtime, self.install, self.library
+            )
+            self.assertEqual(validated, {"ok": True, "problems": []})
+            built_no = studio_bridge_campaign.build(
+                project_path,
+                self.root / "bridge-pic-no-cards",
+                self.runtime,
+                self.install,
+                self.library,
+            )
+            self.assertEqual(len(built_no["notes"]), 1)
+            self.assertIn("picture", built_no["notes"][0].lower())
+            self.assertIn("campaign-card-keys", built_no["notes"][0])
+            with zipfile.ZipFile(built_no["archive"]) as zf:
+                self.assertNotIn("mod/bridge_pic-card.rgba", zf.namelist())
+                self.assertNotIn("picture=", zf.read("mod/bridge_pic.txt").decode("utf-8"))
+
+        # With capability [1]: picture is written, declared MW3H-v1 and passes check, no note.
+        runtime_cards = FakeContentReportRuntime(allow_card_keys=True)
+        with _patch_report_with_capabilities(runtime_cards, {campaign.CARD_KEYS_CAPABILITY: [1]}):
+            built_yes = studio_bridge_campaign.build(
+                project_path,
+                self.root / "bridge-pic-cards",
+                self.runtime,
+                self.install,
+                self.library,
+            )
+            self.assertEqual(built_yes["notes"], [])
+            with zipfile.ZipFile(built_yes["archive"]) as zf:
+                self.assertIn("mod/bridge_pic-card.rgba", zf.namelist())
+                self.assertIn(
+                    "picture=bridge_pic-card.rgba\n",
+                    zf.read("mod/bridge_pic.txt").decode("utf-8"),
+                )
+                manifest = json.loads(zf.read("pack.json").decode("utf-8"))
+                self.assertEqual(
+                    manifest["files"]["mod/bridge_pic-card.rgba"]["format"], "MW3H-v1"
+                )
+
+        # Missing card picture beside campaign.json is reported by bridge validate.
+        (project_dir / "card.png").unlink()
+        with patch.object(pack_checker, "run_content_report", runtime_no_cards):
+            missing_result = studio_bridge_campaign.validate(
+                project_path, self.runtime, self.install, self.library
+            )
+            self.assertEqual(
+                [p["code"] for p in missing_result["problems"]], ["campaign-picture"]
+            )
+            self.assertIn("card.png", missing_result["problems"][0]["message"])
 
     def test_errored_map_pack_without_adds_is_kept_as_unusable(self) -> None:
         _, fp_mod = _install_map_pack(self.library, "map_mod_world", worlds={"alpha": [1]})

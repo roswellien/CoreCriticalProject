@@ -7,9 +7,14 @@ continuity rules, pilot roster management, and a unified multi-stage launcher.
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import re
+import stat
+import struct
 import tempfile
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -313,6 +318,7 @@ exit /b 0
 # ---------------------------------------------------------------------------
 
 CARD_KEYS_CAPABILITY = "campaign-card-keys"
+CARD_PICTURE_FORMAT = "MW3H-v1"
 MAX_CAMPAIGN_MISSIONS = 99
 MAX_CAMPAIGN_MAP_PACKS = 32
 MAX_CAMPAIGN_TITLE_CHARS = 80
@@ -320,6 +326,10 @@ MAX_MANIFEST_AUTHOR_CHARS = 80
 MAX_MANIFEST_DESCRIPTION_CHARS = 2000
 MAX_CARD_AUTHOR_BYTES = 80
 MAX_CARD_DESCRIPTION_BYTES = 300
+MAX_CARD_PICTURE_BYTES = 64 * 1024 * 1024
+MAX_CARD_PICTURE_INPUT_SIDE = 8192
+MAX_CARD_PICTURE_OUTPUT_SIDE = 1024
+ALLOWED_CARD_PICTURE_FORMATS = frozenset({"PNG", "JPEG", "BMP"})
 
 # One ID serves as both the schema 3 pack ID and the campaign file stem
 # (campaign_load caps the stem at 32 ASCII letters, digits, _ and -).
@@ -534,6 +544,240 @@ def _validate_campaign_header(
                     "control characters.",
                 )
             )
+
+
+class _CardPictureError(ValueError):
+    """Raised when a campaign's card picture fails validation or decoding."""
+
+
+def _is_link(path: Path) -> bool:
+    """Return True for symlinks and Windows reparse points such as junctions."""
+    if path.is_symlink():
+        return True
+    if os.name == "nt":
+        try:
+            attributes = os.lstat(path).st_file_attributes
+        except OSError:
+            return False
+        return bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    return False
+
+
+def _is_plain_filename(name: str) -> bool:
+    """Return True when name is one safe file name directly in the project folder."""
+    if not name or len(name) > 240:
+        return False
+    if "/" in name or "\\" in name or name in (".", ".."):
+        return False
+    if name.endswith((".", " ")):
+        return False
+    if _has_control_character(name) or any(ch in '<>:"|?*' for ch in name):
+        return False
+    stem_before_dot = name.split(".", 1)[0]
+    if WINDOWS_DEVICE_NAME_PATTERN.fullmatch(stem_before_dot):
+        return False
+    return True
+
+
+def _decode_card_picture(project_dir: Path, filename: str) -> Any:
+    """Validate and decode a project card picture without following links or bombs."""
+    picture_path = Path(project_dir) / filename
+    if _is_link(picture_path):
+        raise _CardPictureError(
+            f"Card picture '{filename}' is a symbolic link or junction; replace it with "
+            "a regular PNG, JPEG or BMP file in the project folder or remove the picture."
+        )
+    try:
+        metadata = os.lstat(picture_path)
+    except FileNotFoundError as error:
+        raise _CardPictureError(
+            f"Card picture '{filename}' is missing from the project folder; choose "
+            "another PNG, JPEG or BMP file or remove the picture."
+        ) from error
+    except OSError as error:
+        raise _CardPictureError(
+            f"Card picture '{filename}' could not be read ({error}); choose a readable "
+            "PNG, JPEG or BMP file or remove the picture."
+        ) from error
+
+    if not stat.S_ISREG(metadata.st_mode):
+        raise _CardPictureError(
+            f"Card picture '{filename}' is not a regular file; replace it with a PNG, "
+            "JPEG or BMP file or remove the picture."
+        )
+    if metadata.st_size > MAX_CARD_PICTURE_BYTES:
+        raise _CardPictureError(
+            f"Card picture '{filename}' is over 64 MiB; choose a smaller PNG, JPEG or "
+            "BMP file or remove the picture."
+        )
+
+    try:
+        with picture_path.open("rb") as stream:
+            raw = stream.read(MAX_CARD_PICTURE_BYTES + 1)
+    except OSError as error:
+        raise _CardPictureError(
+            f"Card picture '{filename}' could not be read ({error}); choose a readable "
+            "PNG, JPEG or BMP file or remove the picture."
+        ) from error
+    if len(raw) > MAX_CARD_PICTURE_BYTES:
+        raise _CardPictureError(
+            f"Card picture '{filename}' is over 64 MiB; choose a smaller PNG, JPEG or "
+            "BMP file or remove the picture."
+        )
+
+    try:
+        from PIL import Image, ImageOps, UnidentifiedImageError
+    except ImportError as error:
+        raise _CardPictureError(
+            f"Card picture '{filename}' could not be checked because Pillow is not "
+            "installed; install Pillow or remove the picture."
+        ) from error
+
+    # Guard against decompression bombs before decoding pixel data: Pillow parses
+    # only the header during open(), and raises DecompressionBombError on extreme sizes.
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            opened = Image.open(
+                io.BytesIO(raw), formats=tuple(sorted(ALLOWED_CARD_PICTURE_FORMATS))
+            )
+    except Image.DecompressionBombError as error:
+        raise _CardPictureError(
+            f"Card picture '{filename}' is over {MAX_CARD_PICTURE_INPUT_SIDE} pixels on "
+            "a side; resize it to at most 8192x8192 or choose another picture."
+        ) from error
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, EOFError) as error:
+        raise _CardPictureError(
+            f"Card picture '{filename}' cannot be read as a PNG, JPEG or BMP image; "
+            "choose a valid PNG, JPEG or BMP file or remove the picture."
+        ) from error
+
+    try:
+        image_format = opened.format
+        width, height = opened.size
+        if image_format not in ALLOWED_CARD_PICTURE_FORMATS:
+            raise _CardPictureError(
+                f"Card picture '{filename}' is not a PNG, JPEG or BMP image; choose a "
+                "PNG, JPEG or BMP file or remove the picture."
+            )
+        if (
+            width < 1
+            or height < 1
+            or width > MAX_CARD_PICTURE_INPUT_SIDE
+            or height > MAX_CARD_PICTURE_INPUT_SIDE
+        ):
+            raise _CardPictureError(
+                f"Card picture '{filename}' is {width}x{height}, over "
+                f"{MAX_CARD_PICTURE_INPUT_SIDE} pixels on a side; resize it to at most "
+                "8192x8192 or choose another picture."
+            )
+        opened.load()
+        oriented = ImageOps.exif_transpose(opened)
+    except _CardPictureError:
+        opened.close()
+        raise
+    except (OSError, ValueError, SyntaxError, EOFError) as error:
+        opened.close()
+        raise _CardPictureError(
+            f"Card picture '{filename}' cannot be decoded as a PNG, JPEG or BMP image; "
+            "choose a valid PNG, JPEG or BMP file or remove the picture."
+        ) from error
+
+    if oriented is not opened:
+        opened.close()
+    return oriented
+
+
+def _encode_card_picture_mw3h(image: Any) -> bytes:
+    """Convert an oriented Pillow image to opaque <=1024x1024 MW3H-v1 bytes."""
+    from PIL import Image
+
+    resample = getattr(Image, "Resampling", Image).LANCZOS
+    rgba = image.convert("RGBA")
+    try:
+        black_background = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
+        try:
+            opaque = Image.alpha_composite(black_background, rgba)
+        finally:
+            black_background.close()
+    finally:
+        if rgba is not image:
+            rgba.close()
+
+    try:
+        width, height = opaque.size
+        if width > MAX_CARD_PICTURE_OUTPUT_SIDE or height > MAX_CARD_PICTURE_OUTPUT_SIDE:
+            if width >= height:
+                target_width = MAX_CARD_PICTURE_OUTPUT_SIDE
+                target_height = max(
+                    1, round(height * MAX_CARD_PICTURE_OUTPUT_SIDE / width)
+                )
+            else:
+                target_height = MAX_CARD_PICTURE_OUTPUT_SIDE
+                target_width = max(
+                    1, round(width * MAX_CARD_PICTURE_OUTPUT_SIDE / height)
+                )
+            final_image = opaque.resize((target_width, target_height), resample)
+        else:
+            final_image = opaque
+        try:
+            out_width, out_height = final_image.size
+            header = struct.pack(
+                "<4sII4f", b"MW3H", out_width, out_height, 0.0, 0.0, 1.0, 1.0
+            )
+            return header + final_image.tobytes("raw", "RGBA")
+        finally:
+            if final_image is not opaque:
+                final_image.close()
+    finally:
+        opaque.close()
+
+
+def _validate_card_picture(
+    project: dict[str, Any],
+    project_dir: Path | None,
+    problems: list[dict[str, Any]],
+) -> None:
+    """Validate optional campaign.json card_picture and append any campaign-picture problem."""
+    if "card_picture" not in project:
+        return
+    picture = project["card_picture"]
+    if not isinstance(picture, str):
+        problems.append(
+            _problem(
+                "campaign-picture",
+                "Card picture must be a plain file name in the project folder; choose "
+                "a PNG, JPEG or BMP file or remove card_picture.",
+            )
+        )
+        return
+    if not picture:
+        return
+    if not _is_plain_filename(picture):
+        problems.append(
+            _problem(
+                "campaign-picture",
+                f"Card picture '{picture}' must be a plain file name directly in the "
+                "project folder with no folder path; choose a PNG, JPEG or BMP file in "
+                "the project folder or remove the picture.",
+            )
+        )
+        return
+    if project_dir is None:
+        problems.append(
+            _problem(
+                "campaign-picture",
+                f"Card picture '{picture}' cannot be found because no project folder "
+                "was given; check the campaign from its project folder or remove the "
+                "picture.",
+            )
+        )
+        return
+    try:
+        decoded = _decode_card_picture(Path(project_dir), picture)
+        decoded.close()
+    except _CardPictureError as error:
+        problems.append(_problem("campaign-picture", str(error)))
 
 
 def _card_key_problems(
@@ -790,6 +1034,7 @@ def campaign_problems(
     packs: list[InstalledMapPack],
     world_owners: dict[str, list[str]],
     card_keys_supported: bool = False,
+    project_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Collect every validation problem in a campaign project without raising.
 
@@ -797,7 +1042,8 @@ def campaign_problems(
     where ``mission`` is a zero-based index or ``None`` for campaign-wide issues.
     ``world_owners`` maps each casefolded world name to the IDs of all installed
     sources declaring that world. When ``card_keys_supported`` is True, tighter
-    campaign-file card key limits are checked too.
+    campaign-file card key limits are checked too. ``project_dir`` is the campaign
+    project folder used to validate an optional ``card_picture`` file.
     """
     problems: list[dict[str, Any]] = []
     project_data = project if isinstance(project, dict) else {}
@@ -806,6 +1052,7 @@ def campaign_problems(
     used_pack_ids = _unique_mission_pack_ids(missions_list)
 
     _validate_campaign_header(project_data, used_pack_ids, problems)
+    _validate_card_picture(project_data, project_dir, problems)
     if card_keys_supported:
         existing_codes = {problem["code"] for problem in problems}
         problems.extend(_card_key_problems(project_data, existing_codes))
@@ -914,6 +1161,9 @@ def campaign_file_text(project: dict[str, Any], card_keys_supported: bool) -> st
         description = project.get("description", "")
         if isinstance(description, str) and description.strip():
             lines.append(f"description={description.strip()}")
+        card_picture = project.get("card_picture", "")
+        if isinstance(card_picture, str) and card_picture:
+            lines.append(f"picture={project['campaign_id'].strip()}-card.rgba")
 
     for mission in project["missions"]:
         lines.append(f"mission={mission['world']} {mission['mission_number']}")
@@ -955,6 +1205,7 @@ def build_mw3pack(
     output_dir: Path,
     *,
     card_keys_supported: bool,
+    project_dir: Path | None = None,
 ) -> Path:
     """Validate and compile a campaign project into a schema 3 ``.mw3pack`` archive."""
     problems = campaign_problems(
@@ -962,6 +1213,7 @@ def build_mw3pack(
         packs,
         world_owners,
         card_keys_supported=card_keys_supported,
+        project_dir=project_dir,
     )
     if problems:
         raise CampaignProblemsError(problems)
@@ -977,6 +1229,30 @@ def build_mw3pack(
     version = project["version"].strip()
     author = project.get("author", "")
     description = project.get("description", "")
+    card_picture = project.get("card_picture", "")
+
+    card_picture_bytes: bytes | None = None
+    card_picture_pack_path = f"mod/{campaign_id}-card.rgba"
+    if card_keys_supported and isinstance(card_picture, str) and card_picture:
+        if project_dir is None:
+            raise CampaignProblemsError(
+                [
+                    _problem(
+                        "campaign-picture",
+                        f"Card picture '{card_picture}' cannot be found because no "
+                        "project folder was given; build the campaign from its project "
+                        "folder or remove the picture.",
+                    )
+                ]
+            )
+        try:
+            oriented = _decode_card_picture(Path(project_dir), card_picture)
+            try:
+                card_picture_bytes = _encode_card_picture_mw3h(oriented)
+            finally:
+                oriented.close()
+        except _CardPictureError as error:
+            raise CampaignProblemsError([_problem("campaign-picture", str(error))]) from error
 
     manifest: dict[str, Any] = {
         "schema_version": 3,
@@ -994,6 +1270,10 @@ def build_mw3pack(
         {"id": pack_id, "min_version": packs_by_id[pack_id].version}
         for pack_id in unique_pack_ids
     ]
+    if card_picture_bytes is not None:
+        # pack_builder preserves per-file format declarations from pack.json's files
+        # table while recomputing SHA-256 hashes and byte sizes for every file.
+        manifest["files"] = {card_picture_pack_path: {"format": CARD_PICTURE_FORMAT}}
 
     mod_text = mod_txt_text(project, packs_by_id)
     campaign_text = campaign_file_text(project, card_keys_supported)
@@ -1009,4 +1289,6 @@ def build_mw3pack(
         )
         (mod_dir / "mod.txt").write_bytes(mod_text.encode("utf-8"))
         (mod_dir / f"{campaign_id}.txt").write_bytes(campaign_text.encode("utf-8"))
+        if card_picture_bytes is not None:
+            (mod_dir / f"{campaign_id}-card.rgba").write_bytes(card_picture_bytes)
         return pack_builder.build_pack(staging, Path(output_dir))

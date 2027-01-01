@@ -15,6 +15,7 @@ internal static class CampaignChecks
         CheckMissionOperationsAndUniqueIds(root);
         CheckAcceptMapUpdate(root);
         CheckSetMissionMap(root);
+        CheckCardPicture(root);
         CheckMalformedDocuments(root);
         CheckBrowserCampaignOpens(root);
     }
@@ -39,7 +40,9 @@ internal static class CampaignChecks
         Require(created.Kind == ProjectKind.Campaign && !created.IsDirty
             && created.Id == "iron_march" && created.Title == "Iron March"
             && created.Author == "" && created.Version == "1.0.0"
-            && created.Description == "" && created.Missions.Count == 0
+            && created.Description == "" && created.CardPicture == ""
+            && !created.Document.ContainsKey("card_picture")
+            && created.Missions.Count == 0
             && created.Studio is not null,
             "CampaignProject.Create did not initialize expected fields.");
 
@@ -321,6 +324,114 @@ internal static class CampaignChecks
             "SetMissionMap accepted an out-of-range index.");
     }
 
+    private static void CheckCardPicture(string root)
+    {
+        var folder = Path.Combine(root, "card-picture");
+        var project = CampaignProject.Create(folder, "pic_test", "Picture Test");
+        project.Document["future_extra"] = "kept";
+        project.Save();
+
+        // Clearing when already unset is a no-op and does not dirty the project.
+        project.ClearCardPicture();
+        Require(project.CardPicture == "" && !project.IsDirty
+            && !project.Document.ContainsKey("card_picture"),
+            "Clearing an absent card picture dirtied the project or added a key.");
+
+        var sources = Folder(root, "card-picture-sources");
+        var pngOne = Path.Combine(sources, "first.png");
+        var pngTwo = Path.Combine(sources, "second.PNG");
+        var jpegSrc = Path.Combine(sources, "banner.JPEG");
+        var bmpSrc = Path.Combine(sources, "art.bmp");
+        var gifSrc = Path.Combine(sources, "unsupported.gif");
+        var pngOneBytes = new byte[] { 0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4 };
+        var pngTwoBytes = new byte[] { 0x89, 0x50, 0x4E, 0x47, 5, 6, 7, 8, 9 };
+        var jpegBytes = new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 10, 11 };
+        var bmpBytes = new byte[] { 0x42, 0x4D, 12, 13, 14 };
+        File.WriteAllBytes(pngOne, pngOneBytes);
+        File.WriteAllBytes(pngTwo, pngTwoBytes);
+        File.WriteAllBytes(jpegSrc, jpegBytes);
+        File.WriteAllBytes(bmpSrc, bmpBytes);
+        File.WriteAllBytes(gifSrc, new byte[] { 0x47, 0x49, 0x46, 0x38 });
+
+        // SetCardPicture copies via ProjectFileAccess, sets CardPicture and marks dirty.
+        var pinnedDirs = new List<string>();
+        var hooks = new ProjectFileAccess.FileAccessHooks
+        {
+            OnDirectoryPinned = dir => pinnedDirs.Add(dir)
+        };
+        project.SetCardPictureInternal(pngOne, hooks);
+        var cardPngPath = Path.Combine(folder, "card.png");
+        var sourcesFull = Path.GetFullPath(sources);
+        var folderFull = Path.GetFullPath(folder);
+        Require(project.CardPicture == "card.png" && project.IsDirty
+            && File.ReadAllBytes(cardPngPath).SequenceEqual(pngOneBytes)
+            && pinnedDirs.Any(d => d.Equals(sourcesFull, StringComparison.OrdinalIgnoreCase))
+            && pinnedDirs.Any(d => d.Equals(folderFull, StringComparison.OrdinalIgnoreCase)),
+            "SetCardPicture did not copy card.png through safe file helpers or set CardPicture.");
+
+        // Replacing an earlier card.png overwrites it cleanly.
+        project.SetCardPicture(pngTwo);
+        Require(project.CardPicture == "card.png"
+            && File.ReadAllBytes(cardPngPath).SequenceEqual(pngTwoBytes),
+            "SetCardPicture did not replace an earlier card.png.");
+
+        // Picking the project's own card.png in place keeps its bytes.
+        project.SetCardPicture(cardPngPath);
+        Require(project.CardPicture == "card.png"
+            && File.ReadAllBytes(cardPngPath).SequenceEqual(pngTwoBytes),
+            "SetCardPicture failed when given the project's existing card.png.");
+
+        // .jpeg -> card.jpg and .bmp -> card.bmp.
+        project.SetCardPicture(jpegSrc);
+        Require(project.CardPicture == "card.jpg"
+            && File.ReadAllBytes(Path.Combine(folder, "card.jpg")).SequenceEqual(jpegBytes),
+            "SetCardPicture did not copy .jpeg as card.jpg.");
+
+        project.SetCardPicture(bmpSrc);
+        Require(project.CardPicture == "card.bmp"
+            && File.ReadAllBytes(Path.Combine(folder, "card.bmp")).SequenceEqual(bmpBytes),
+            "SetCardPicture did not copy .bmp as card.bmp.");
+
+        // Save and reopen preserves card_picture and unknown fields.
+        project.Save();
+        var reopened = CampaignProject.Open(folder);
+        Require(reopened.CardPicture == "card.bmp"
+            && reopened.Document["future_extra"]?.GetValue<string>() == "kept"
+            && !reopened.IsDirty,
+            "Saved card_picture or unknown field did not round-trip.");
+
+        // Unsupported extension and missing source fail without changing CardPicture.
+        Expect<InvalidDataException>(() => reopened.SetCardPicture(gifSrc),
+            "SetCardPicture accepted an unsupported extension.");
+        Expect<FileNotFoundException>(
+            () => reopened.SetCardPicture(Path.Combine(sources, "missing.png")),
+            "SetCardPicture accepted a missing source file.");
+        Require(reopened.CardPicture == "card.bmp" && !reopened.IsDirty,
+            "Failed SetCardPicture altered CardPicture or dirtied the project.");
+
+        // ClearCardPicture removes the key and leaves the file on disk.
+        reopened.ClearCardPicture();
+        Require(reopened.CardPicture == "" && reopened.IsDirty
+            && !reopened.Document.ContainsKey("card_picture")
+            && File.Exists(Path.Combine(folder, "card.bmp")),
+            "ClearCardPicture did not remove card_picture or deleted the image file.");
+        reopened.Save();
+        var cleared = CampaignProject.Open(folder);
+        Require(cleared.CardPicture == ""
+            && !cleared.Document.ContainsKey("card_picture")
+            && File.Exists(Path.Combine(folder, "card.bmp"))
+            && cleared.Document["future_extra"]?.GetValue<string>() == "kept",
+            "Cleared card_picture did not stay removed or lost unknown fields.");
+
+        // ReadCardPictureBytes refuses non-plain names and missing files.
+        cleared.CardPicture = "sub/card.png";
+        Expect<InvalidDataException>(() => cleared.ReadCardPictureBytes(),
+            "ReadCardPictureBytes accepted a path with a folder.");
+        cleared.CardPicture = "absent.png";
+        Expect<FileNotFoundException>(() => cleared.ReadCardPictureBytes(),
+            "ReadCardPictureBytes accepted a missing picture.");
+    }
+
     private static void CheckMalformedDocuments(string root)
     {
         var cases = new (string Name, string ExpectedField, string Json)[]
@@ -341,6 +452,8 @@ internal static class CampaignChecks
                 """{"format":"MW3_CAMPAIGN_V1","version":1,"missions":[]}"""),
             ("bad-description", "description",
                 """{"format":"MW3_CAMPAIGN_V1","description":[],"missions":[]}"""),
+            ("bad-card-picture", "card_picture",
+                """{"format":"MW3_CAMPAIGN_V1","card_picture":123,"missions":[]}"""),
             ("bad-mission-id", "mission_id",
                 """{"format":"MW3_CAMPAIGN_V1","missions":[{"mission_id":1}]}"""),
             ("bad-mission-title", "title",

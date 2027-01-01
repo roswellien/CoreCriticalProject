@@ -5,7 +5,9 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media.Imaging;
 using CoreCriticalModStudio.Core;
+using Microsoft.Win32;
 using MW3RemasterLauncher.Core;
 
 namespace CoreCriticalModStudio.Sections;
@@ -20,6 +22,8 @@ public partial class CampaignSection : UserControl
     internal const string FromMapProjectMessage =
         "Adding a mission from a map project is not available yet. "
         + "Export the map, install it, then choose it here.";
+
+    private const int MaxPreviewPixelWidth = 312;
 
     private static readonly JsonSerializerOptions PrettyJson = new() { WriteIndented = true };
 
@@ -38,6 +42,7 @@ public partial class CampaignSection : UserControl
     {
         InitializeComponent();
         MissionList.ItemsSource = missionRows;
+        PickPictureFile = ShowPicturePicker;
     }
 
     internal event Action? BusyChanged;
@@ -58,6 +63,7 @@ public partial class CampaignSection : UserControl
     internal Func<LauncherInputs>? ResolveLauncherInputs { get; set; }
     internal Func<CampaignExport, IProgress<PackInstallProgress>, Action<string>,
         CancellationToken, Task<InstallAndTestResult>>? InstallPack { get; set; }
+    internal Func<string?> PickPictureFile { get; set; }
 
     internal IReadOnlyList<MissionRow> Rows => missionRows;
     internal IReadOnlyList<CampaignMap> LoadedMaps => loadedMaps;
@@ -476,6 +482,7 @@ public partial class CampaignSection : UserControl
             VersionEditor.Text = project.Version;
             AuthorEditor.Text = project.Author;
             DescriptionEditor.Text = project.Description;
+            RefreshCardPicturePreview(project);
         }
         finally { loadingProjectEditors = false; }
     }
@@ -490,6 +497,9 @@ public partial class CampaignSection : UserControl
             VersionEditor.Text = "";
             AuthorEditor.Text = "";
             DescriptionEditor.Text = "";
+            CardPicturePreview.Source = null;
+            CardPictureName.Text = "No picture";
+            CardPictureError.Text = "";
         }
         finally { loadingProjectEditors = false; }
         LoadMissionEditors(null);
@@ -583,9 +593,93 @@ public partial class CampaignSection : UserControl
         AddMissionRow.IsEnabled = !value && hasProject;
         FromMapProjectButton.IsEnabled = !value && hasProject;
         MissionList.IsEnabled = !value && hasProject;
+        UpdateCardPictureButtons();
         UpdateAddMissionButton();
         UpdateMissionButtons();
         BusyChanged?.Invoke();
+    }
+
+    private void UpdateCardPictureButtons()
+    {
+        bool active = !IsBusy && Project is not null;
+        ChoosePictureButton.IsEnabled = active;
+        RemovePictureButton.IsEnabled = active && !string.IsNullOrEmpty(Project!.CardPicture);
+    }
+
+    private void RefreshCardPicturePreview(CampaignProject project)
+    {
+        var fileName = project.CardPicture;
+        if (string.IsNullOrEmpty(fileName))
+        {
+            CardPicturePreview.Source = null;
+            CardPictureName.Text = "No picture";
+            CardPictureError.Text = "";
+            return;
+        }
+
+        CardPictureName.Text = fileName;
+        try
+        {
+            var bytes = project.ReadCardPictureBytes();
+            CardPicturePreview.Source = DecodeCardPicture(bytes, fileName);
+            CardPictureError.Text = "";
+        }
+        catch (Exception error)
+        {
+            CardPicturePreview.Source = null;
+            CardPictureError.Text = error.Message.Contains(fileName, StringComparison.Ordinal)
+                ? error.Message
+                : $"Could not load '{fileName}': {error.Message}";
+        }
+    }
+
+    private static BitmapImage DecodeCardPicture(byte[] bytes, string fileName)
+    {
+        int sourceWidth;
+        using (var probeStream = new MemoryStream(bytes, writable: false))
+        {
+            var decoder = BitmapDecoder.Create(
+                probeStream,
+                BitmapCreateOptions.DelayCreation,
+                BitmapCacheOption.None);
+            if (decoder.Frames.Count == 0)
+                throw new InvalidDataException($"'{fileName}' does not contain an image.");
+            var frame = decoder.Frames[0];
+            sourceWidth = frame.PixelWidth;
+            if (frame.PixelWidth < 1 || frame.PixelHeight < 1
+                || frame.PixelWidth > CampaignProject.MaxCardPictureSide
+                || frame.PixelHeight > CampaignProject.MaxCardPictureSide)
+            {
+                throw new InvalidDataException(
+                    $"'{fileName}' is {frame.PixelWidth}x{frame.PixelHeight}; images over "
+                    + $"{CampaignProject.MaxCardPictureSide} pixels on a side are not supported.");
+            }
+        }
+
+        using var decodeStream = new MemoryStream(bytes, writable: false);
+        var bitmap = new BitmapImage();
+        bitmap.BeginInit();
+        // BitmapCacheOption.OnLoad finishes decoding before the stream closes so the file on
+        // disk is never held open by the preview.
+        bitmap.CacheOption = BitmapCacheOption.OnLoad;
+        // Twice the frame's width keeps the preview sharp without holding a full 8192 pixel
+        // image in memory. Smaller pictures are not enlarged.
+        if (sourceWidth > MaxPreviewPixelWidth)
+            bitmap.DecodePixelWidth = MaxPreviewPixelWidth;
+        bitmap.StreamSource = decodeStream;
+        bitmap.EndInit();
+        bitmap.Freeze();
+        return bitmap;
+    }
+
+    private string? ShowPicturePicker()
+    {
+        var picker = new OpenFileDialog
+        {
+            Title = "Choose campaign card picture",
+            Filter = "Images (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp"
+        };
+        return picker.ShowDialog(Window.GetWindow(this)) == true ? picker.FileName : null;
     }
 
     private void UpdateAddMissionButton()
@@ -655,6 +749,37 @@ public partial class CampaignSection : UserControl
         else if (ReferenceEquals(sender, DescriptionEditor))
             Project.Description = DescriptionEditor.Text;
         MarkProjectEdited();
+    }
+
+    private void ChooseCardPicture(object sender, RoutedEventArgs e)
+    {
+        if (IsBusy || Project is null) return;
+        var chosen = PickPictureFile();
+        if (string.IsNullOrWhiteSpace(chosen)) return;
+        try
+        {
+            Project.SetCardPicture(chosen);
+            MarkProjectEdited();
+            RefreshCardPicturePreview(Project);
+            UpdateCardPictureButtons();
+            Status.Text = string.IsNullOrEmpty(CardPictureError.Text)
+                ? $"Card picture set to {Project.CardPicture}."
+                : CardPictureError.Text;
+        }
+        catch (Exception error)
+        {
+            ShowError(error);
+        }
+    }
+
+    private void RemoveCardPicture(object sender, RoutedEventArgs e)
+    {
+        if (IsBusy || Project is null || string.IsNullOrEmpty(Project.CardPicture)) return;
+        Project.ClearCardPicture();
+        MarkProjectEdited();
+        RefreshCardPicturePreview(Project);
+        UpdateCardPictureButtons();
+        Status.Text = "Card picture removed.";
     }
 
     private void MissionSelectionChanged(object sender, SelectionChangedEventArgs e) =>

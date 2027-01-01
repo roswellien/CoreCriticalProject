@@ -994,6 +994,7 @@ def validate(
             packs,
             world_owners,
             card_keys_supported=card_keys_supported,
+            project_dir=Path(project_path).parent,
         )
         return {"ok": True, "problems": problems}
 
@@ -1021,6 +1022,7 @@ def build(
                 world_owners,
                 Path(output),
                 card_keys_supported=card_keys_supported,
+                project_dir=Path(project_path).parent,
             )
         except campaign.CampaignProblemsError as error:
             messages = "\n".join(problem["message"] for problem in error.problems)
@@ -1044,14 +1046,16 @@ def build(
         notes: list[str] = []
         author = project.get("author", "")
         description = project.get("description", "")
+        card_picture = project.get("card_picture", "")
         has_card_text = (isinstance(author, str) and bool(author.strip())) or (
             isinstance(description, str) and bool(description.strip())
         )
-        if not card_keys_supported and has_card_text:
+        has_card_picture = isinstance(card_picture, str) and bool(card_picture)
+        if not card_keys_supported and (has_card_text or has_card_picture):
             notes.append(
-                "Card description and author were left out of the campaign file because "
-                "this runtime does not report the campaign-card-keys capability; "
-                "pack.json still keeps them."
+                "Card picture, description and author were left out of the campaign file "
+                "because this runtime does not report the campaign-card-keys capability; "
+                "pack.json still keeps author and description."
             )
 
         return {

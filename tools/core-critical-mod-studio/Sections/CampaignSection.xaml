@@ -59,6 +59,7 @@
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
 
                     <StackPanel Grid.Row="0" Grid.Column="0" Margin="0,0,0,8">
@@ -97,7 +98,7 @@
                                  Style="{StaticResource StudioTextBox}" />
                     </StackPanel>
 
-                    <StackPanel Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="3">
+                    <StackPanel Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,0,0,8">
                         <Label Content="Description"
                                Target="{Binding ElementName=DescriptionEditor}"
                                Style="{StaticResource StudioLabel}" />
@@ -106,6 +107,54 @@
                                  TextChanged="CampaignFieldEdited"
                                  AutomationProperties.Name="Campaign description"
                                  Style="{StaticResource StudioTextBox}" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Row="3" Grid.Column="0" Grid.ColumnSpan="3">
+                        <Label Content="Card picture"
+                               Target="{Binding ElementName=ChoosePictureButton}"
+                               Style="{StaticResource StudioLabel}" />
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="12" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Border x:Name="CardPictureFrame" Grid.Column="0"
+                                    Width="156" Height="78" ClipToBounds="True"
+                                    Background="{StaticResource BrushGroundCard}"
+                                    BorderBrush="{StaticResource BrushRule}"
+                                    BorderThickness="1" VerticalAlignment="Top">
+                                <Image x:Name="CardPicturePreview" Stretch="UniformToFill"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                                       AutomationProperties.Name="Campaign card picture preview" />
+                            </Border>
+                            <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                <TextBlock x:Name="CardPictureName" Text="No picture"
+                                           Foreground="{StaticResource BrushInk}"
+                                           TextWrapping="Wrap" Margin="0,0,0,6"
+                                           AutomationProperties.Name="Campaign card picture file name" />
+                                <WrapPanel>
+                                    <Button x:Name="ChoosePictureButton" Content="Choose picture…"
+                                            Click="ChooseCardPicture" Padding="12,5" Margin="0,0,8,4"
+                                            IsEnabled="False"
+                                            AutomationProperties.Name="Choose card picture"
+                                            Style="{StaticResource StudioButton}" />
+                                    <Button x:Name="RemovePictureButton" Content="Remove picture"
+                                            Click="RemoveCardPicture" Padding="12,5" Margin="0,0,0,4"
+                                            IsEnabled="False"
+                                            AutomationProperties.Name="Remove card picture"
+                                            Style="{StaticResource StudioButton}" />
+                                </WrapPanel>
+                                <TextBlock x:Name="CardPictureError" Margin="0,2,0,0"
+                                           AutomationProperties.Name="Campaign card picture error"
+                                           Style="{StaticResource StudioErrorText}" />
+                            </StackPanel>
+                        </Grid>
+                        <TextBlock x:Name="CardMenuNote"
+                                   Text="The game shows the picture, author and description in its campaign menu."
+                                   Foreground="{StaticResource BrushMuted}" FontSize="11"
+                                   TextWrapping="Wrap" Margin="0,6,0,0"
+                                   AutomationProperties.Name="Campaign card menu note" />
                     </StackPanel>
                 </Grid>
 

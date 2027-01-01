@@ -6,6 +6,8 @@ using System.Windows.Automation.Peers;
 using System.Windows.Automation.Provider;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using CoreCriticalModStudio;
 using CoreCriticalModStudio.Core;
 using CoreCriticalModStudio.Sections;
@@ -42,13 +44,22 @@ internal static class CampaignSectionChecks
                 "The saved-only heading is missing or changed.");
             Require(section.IdNote.Text == "Changing the ID starts new saves.",
                 "The campaign ID save-folder note is missing or changed.");
+            Require(section.CardMenuNote.Text
+                == "The game shows the picture, author and description in its campaign menu.",
+                "The campaign card menu note is missing or changed.");
+            Require(section.CardPictureFrame.Width == 156
+                && section.CardPictureFrame.Height == 78
+                && section.CardPictureFrame.ClipToBounds
+                && section.CardPicturePreview.Stretch == Stretch.UniformToFill,
+                "The card picture preview frame is not fixed 156x78 cover-cropped.");
 
             ViewerChecks.Resize((FrameworkElement)window.Content,
                 new Size(window.MinWidth, window.MinHeight));
             foreach (var button in new ButtonBase[]
             {
                 section.RefreshMapsButton, section.CheckButton, section.ExportButton,
-                section.InstallButton, section.CancelButton, section.AddMissionButton,
+                section.InstallButton, section.CancelButton, section.ChoosePictureButton,
+                section.RemovePictureButton, section.AddMissionButton,
                 section.FromMapProjectButton, section.RemoveButton, section.MoveUpButton,
                 section.MoveDownButton, section.AcceptMapUpdateButton,
                 section.UseChosenMapButton
@@ -68,14 +79,16 @@ internal static class CampaignSectionChecks
                 section.OperationProgress, section.CancellationNote, section.StatusStrip,
                 section.Status, section.Details, section.TitleEditor, section.IdEditor,
                 section.IdNote, section.VersionEditor, section.AuthorEditor,
-                section.DescriptionEditor, section.MapPackPicker, section.MapMissionPicker,
-                section.AddMissionButton, section.FromMapProjectButton, section.RemoveButton,
-                section.MoveUpButton, section.MoveDownButton, section.AcceptMapUpdateButton,
-                section.UseChosenMapButton, section.MissionList, section.SavedOnlyHeading,
-                section.MissionTitleEditor, section.BriefingEditor, section.NextMissionEditor,
-                section.BranchConditionsEditor, section.BranchConditionsError,
-                section.SalvageEditor, section.SalvageError, section.PilotRosterEditor,
-                section.PilotRosterError
+                section.DescriptionEditor, section.CardPicturePreview, section.CardPictureName,
+                section.ChoosePictureButton, section.RemovePictureButton,
+                section.CardPictureError, section.CardMenuNote, section.MapPackPicker,
+                section.MapMissionPicker, section.AddMissionButton, section.FromMapProjectButton,
+                section.RemoveButton, section.MoveUpButton, section.MoveDownButton,
+                section.AcceptMapUpdateButton, section.UseChosenMapButton, section.MissionList,
+                section.SavedOnlyHeading, section.MissionTitleEditor, section.BriefingEditor,
+                section.NextMissionEditor, section.BranchConditionsEditor,
+                section.BranchConditionsError, section.SalvageEditor, section.SalvageError,
+                section.PilotRosterEditor, section.PilotRosterError
             })
             {
                 var name = AutomationProperties.GetName(control);
@@ -456,6 +469,118 @@ internal static class CampaignSectionChecks
                 && repaired.PackFingerprint == "fp-a2" && repaired.BriefingText == "Hold"
                 && section.HasUnsavedChanges,
                 "Use chosen map did not set the map mission or lost the mission's text.");
+
+            // Card picture UI: choose, preview (OnLoad without locking), replace, save, remove,
+            // and unreadable/missing picture error handling.
+            var picProjectFolder = Path.Combine(root, "card-pic-ui");
+            CampaignProject.Create(picProjectFolder, "card_ui", "Card UI");
+            var picSources = Folder(root, "card-pic-ui-sources");
+            var widePng = WriteTestImage(
+                Path.Combine(picSources, "wide.png"), 240, 80, r: 220, g: 60, b: 30);
+            var tallPng = WriteTestImage(
+                Path.Combine(picSources, "tall.png"), 60, 120, r: 30, g: 160, b: 220);
+            var jpgSource = WriteTestImage(
+                Path.Combine(picSources, "cover.jpg"), 160, 90, r: 60, g: 200, b: 80);
+
+            await section.UseProjectAsync(CampaignProject.Open(picProjectFolder));
+            Require(section.CardPictureName.Text == "No picture"
+                && section.CardPicturePreview.Source is null
+                && section.CardPictureError.Text == ""
+                && section.ChoosePictureButton.IsEnabled
+                && !section.RemovePictureButton.IsEnabled,
+                "Empty campaign did not initialize card picture controls cleanly.");
+
+            // Cancelled picker makes no edit.
+            section.PickPictureFile = () => null;
+            SectionChecks.Click(section.ChoosePictureButton);
+            Require(!section.HasUnsavedChanges && section.CardPictureName.Text == "No picture",
+                "Cancelled picture picker marked the campaign edited.");
+
+            // Choosing a PNG copies it, marks edited, clears CheckedExport and decodes OnLoad.
+            var dummyExport = new CampaignExport(
+                new ExportRun(picProjectFolder, Path.Combine(picProjectFolder, "a.mw3pack"), "00"),
+                "card_ui~card_ui", Array.Empty<string>());
+            section.AcceptCheckedExport(dummyExport);
+            section.PickPictureFile = () => widePng;
+            SectionChecks.Click(section.ChoosePictureButton);
+            Require(section.Project!.CardPicture == "card.png"
+                && section.CardPictureName.Text == "card.png"
+                && section.CardPictureError.Text == ""
+                && section.HasUnsavedChanges
+                && section.CheckedExport is null
+                && section.RemovePictureButton.IsEnabled
+                && section.CardPicturePreview.Source is BitmapImage firstBitmap
+                && firstBitmap.CacheOption == BitmapCacheOption.OnLoad
+                && firstBitmap.PixelWidth == 240 && firstBitmap.PixelHeight == 80,
+                "Choose picture did not decode OnLoad preview or mark the project edited.");
+
+            // The preview must not hold card.png open on disk.
+            var copiedPng = Path.Combine(picProjectFolder, "card.png");
+            using (var exclusive = new FileStream(
+                copiedPng, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Require(exclusive.Length > 0, "Copied card.png was empty.");
+            }
+
+            // Choosing a second PNG replaces card.png and updates the preview.
+            section.PickPictureFile = () => tallPng;
+            SectionChecks.Click(section.ChoosePictureButton);
+            Require(section.CardPicturePreview.Source is BitmapImage secondBitmap
+                && secondBitmap.PixelWidth == 60 && secondBitmap.PixelHeight == 120,
+                "Replacing card.png did not refresh the preview.");
+
+            // Choosing a JPEG sets card.jpg, saves and restores on reopen.
+            section.PickPictureFile = () => jpgSource;
+            SectionChecks.Click(section.ChoosePictureButton);
+            Require(section.Project.CardPicture == "card.jpg"
+                && section.CardPictureName.Text == "card.jpg"
+                && section.CardPicturePreview.Source is BitmapImage,
+                "Choosing a JPEG did not update CardPicture and preview.");
+            Require(section.SaveProject(), "Saving campaign with card picture failed.");
+            await section.UseProjectAsync(CampaignProject.Open(picProjectFolder));
+            Require(section.CardPictureName.Text == "card.jpg"
+                && section.CardPicturePreview.Source is BitmapImage
+                && section.RemovePictureButton.IsEnabled,
+                "Reopening campaign did not restore card picture preview.");
+
+            // Removing clears the field, leaves the file, marks edited and clears CheckedExport.
+            section.AcceptCheckedExport(dummyExport);
+            SectionChecks.Click(section.RemovePictureButton);
+            Require(section.Project!.CardPicture == ""
+                && section.CardPictureName.Text == "No picture"
+                && section.CardPicturePreview.Source is null
+                && section.CardPictureError.Text == ""
+                && !section.RemovePictureButton.IsEnabled
+                && section.HasUnsavedChanges
+                && section.CheckedExport is null
+                && File.Exists(Path.Combine(picProjectFolder, "card.jpg")),
+                "Remove picture did not clear the field, keep the file or mark edited.");
+            Require(section.SaveProject(), "Saving campaign after removing card picture failed.");
+            var reopenedRemoved = CampaignProject.Open(picProjectFolder);
+            Require(!reopenedRemoved.Document.ContainsKey("card_picture"),
+                "Saving after Remove picture left card_picture in campaign.json.");
+
+            // Corrupt and missing card picture files show a message instead of crashing.
+            var corruptPicFolder = Path.Combine(root, "corrupt-card-pic");
+            var corruptProject = CampaignProject.Create(corruptPicFolder, "bad_pic", "Bad Pic");
+            File.WriteAllText(Path.Combine(corruptPicFolder, "card.png"), "not a valid png");
+            corruptProject.CardPicture = "card.png";
+            corruptProject.Save();
+            await section.UseProjectAsync(CampaignProject.Open(corruptPicFolder));
+            Require(section.CardPictureName.Text == "card.png"
+                && section.CardPicturePreview.Source is null
+                && section.CardPictureError.Text.Contains("card.png"),
+                "Unreadable card picture did not show its error message cleanly.");
+
+            var missingPicFolder = Path.Combine(root, "missing-card-pic");
+            var missingProject = CampaignProject.Create(missingPicFolder, "no_file", "No File");
+            missingProject.CardPicture = "missing.png";
+            missingProject.Save();
+            await section.UseProjectAsync(CampaignProject.Open(missingPicFolder));
+            Require(section.CardPictureName.Text == "missing.png"
+                && section.CardPicturePreview.Source is null
+                && section.CardPictureError.Text.Contains("missing.png"),
+                "Missing card picture did not show its error message cleanly.");
         }
         finally { window.Close(); }
     }
@@ -986,5 +1111,31 @@ internal static class CampaignSectionChecks
     private static void Require(bool condition, string message)
     {
         if (!condition) throw new Exception(message);
+    }
+
+    private static string WriteTestImage(
+        string path, int width, int height, byte r, byte g, byte b)
+    {
+        int stride = width * 4;
+        var pixels = new byte[stride * height];
+        for (int offset = 0; offset < pixels.Length; offset += 4)
+        {
+            pixels[offset] = b;
+            pixels[offset + 1] = g;
+            pixels[offset + 2] = r;
+            pixels[offset + 3] = 255;
+        }
+        var source = BitmapSource.Create(
+            width, height, 96, 96, PixelFormats.Bgra32, null, pixels, stride);
+        BitmapEncoder encoder = Path.GetExtension(path).ToLowerInvariant() switch
+        {
+            ".jpg" or ".jpeg" => new JpegBitmapEncoder(),
+            ".bmp" => new BmpBitmapEncoder(),
+            _ => new PngBitmapEncoder()
+        };
+        encoder.Frames.Add(BitmapFrame.Create(source));
+        using var stream = File.Create(path);
+        encoder.Save(stream);
+        return path;
     }
 }
