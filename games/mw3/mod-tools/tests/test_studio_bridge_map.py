@@ -663,6 +663,31 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
             [[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 1, 2], [1, 3, 2]],
         )
 
+    def test_placed_object_shape_ignores_the_slots_own_heading_and_keeps_its_height(self) -> None:
+        transform = {
+            "translate": {"x": 50.0, "y": 7.0, "z": 60.0},
+            "rotate": {"x": 0.0, "y": math.pi / 2, "z": 0.0},
+            "scale": {"x": 2.0, "y": 1.0, "z": 1.0},
+        }
+        node = {
+            "name": "factory",
+            "model_index": 0,
+            "child_indices": [],
+            "data": {"Object3d": {"transform": {"RotateTranslateScale": transform}}},
+        }
+        model = {
+            "vertices": [
+                {"x": 1.0, "y": -3.0, "z": 0.0},
+                {"x": 0.0, "y": 5.0, "z": 0.0},
+                {"x": 0.0, "y": 5.0, "z": 1.0},
+            ],
+            "polygons": [{"vertex_indices": [0, 1, 2]}],
+        }
+        placed = extract_assets_3d.extract_gamez_node([node], [model], 0, as_placed=True)
+        self.assertEqual(placed["vertices"], [[2.0, -3.0, 0.0], [0.0, 5.0, 0.0], [0.0, 5.0, 1.0]])
+        legacy = extract_assets_3d.extract_gamez_node([node], [model], 0)
+        self.assertEqual(min(vertex[1] for vertex in legacy["vertices"]), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,174 @@
+using System.IO;
+using System.Numerics;
+using System.Text.Json;
+
+namespace CoreCriticalModStudio.Core;
+
+/// <summary>The ground rectangle in which the game can hold scenery, in world metres.</summary>
+public sealed record MapArea(double MinX, double MaxX, double MinZ, double MaxZ)
+{
+    public bool Contains(double x, double z) =>
+        x >= MinX && x <= MaxX && z >= MinZ && z <= MaxZ;
+}
+
+/// <summary>Triangles, three vertex numbers each. Y is up and north is -Z, as in the game.</summary>
+public sealed record MapMesh(Vector3[] Vertices, int[] Triangles);
+
+/// <summary>
+/// The stock ground of one base operation. Textures and texture coordinates belong to triangles,
+/// because neighbouring triangles that share a vertex can use different ones.
+/// </summary>
+public sealed record MapTerrain(
+    MapMesh Mesh, string?[] TriangleTextures, Vector2[]?[] TriangleTextureCoordinates,
+    IReadOnlySet<int> LockedVertices, MapArea Area);
+
+/// <summary>
+/// The mission map picture. Its size in the world is pixels times the absolute metres per pixel,
+/// centred on the offset. A negative scale means that the picture is turned by 180 degrees.
+/// </summary>
+public sealed record MapRecon(
+    string ImageFile, double MetresPerPixel, double CentreX, double CentreZ);
+
+/// <summary>What the map view shows of a base operation, read from the prepared cache.</summary>
+public sealed record MapData(
+    string Base, MapTerrain Terrain, IReadOnlyDictionary<string, MapMesh> ObjectShapes,
+    MapRecon Recon, string TextureFolder, IReadOnlyList<string> MissingTextures)
+{
+    // The largest stock ground has about 11,000 triangles. These limits only stop a damaged file
+    // from using up the computer's memory.
+    private const long MaxFileBytes = 256L * 1024 * 1024;
+    private const int MaxVertices = 1_000_000;
+    private const int MaxTriangles = 2_000_000;
+    private const float MaxCoordinate = 1_000_000f;
+
+    public static MapData Read(MapPreviewFiles files)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        var terrain = ReadDocument(files.TerrainFile, ReadTerrain);
+        var shapes = ReadDocument(files.ObjectsFile, root => root.EnumerateObject()
+            .ToDictionary(shape => shape.Name, shape => ReadMesh(shape.Value),
+                StringComparer.Ordinal));
+        return new MapData(files.Base, terrain, shapes, ReadRecon(files.ReconFolder),
+            files.TextureFolder, files.MissingTextures);
+    }
+
+    /// <summary>The picture for a texture, or null when the game's archives don't hold it.</summary>
+    public string? TextureFile(string name)
+    {
+        // Names come from the cache, so a damaged one must not lead out of the texture folder.
+        if (name.Length == 0 || name != Path.GetFileName(name)) return null;
+        var path = Path.Combine(TextureFolder, name + ".png");
+        return File.Exists(path) ? path : null;
+    }
+
+    private static MapTerrain ReadTerrain(JsonElement root)
+    {
+        var mesh = ReadMesh(root);
+        int count = mesh.Triangles.Length / 3;
+        var textures = Items(root, "face_textures", count).Select(item =>
+            item.ValueKind == JsonValueKind.Null ? null : item.GetString()).ToArray();
+        var coordinates = Items(root, "face_uvs", count).Select(ReadTextureCoordinates).ToArray();
+        var locked = new HashSet<int>();
+        foreach (var item in root.GetProperty("locked_vertices").EnumerateArray())
+            locked.Add(RequireIndex(item, mesh.Vertices.Length));
+        var area = root.GetProperty("area");
+        var limits = new MapArea(Number(area, "min_x"), Number(area, "max_x"),
+            Number(area, "min_z"), Number(area, "max_z"));
+        if (limits.MinX >= limits.MaxX || limits.MinZ >= limits.MaxZ)
+            throw new InvalidDataException("the map area is empty");
+        return new MapTerrain(mesh, textures, coordinates, locked, limits);
+    }
+
+    private static MapMesh ReadMesh(JsonElement root)
+    {
+        var vertices = root.GetProperty("vertices");
+        var faces = root.GetProperty("faces");
+        if (vertices.GetArrayLength() > MaxVertices || faces.GetArrayLength() > MaxTriangles)
+            throw new InvalidDataException("the mesh is too large");
+        var positions = vertices.EnumerateArray().Select(vertex =>
+        {
+            if (vertex.GetArrayLength() != 3)
+                throw new InvalidDataException("a vertex doesn't have three coordinates");
+            return new Vector3(Coordinate(vertex[0]), Coordinate(vertex[1]), Coordinate(vertex[2]));
+        }).ToArray();
+        var triangles = new int[faces.GetArrayLength() * 3];
+        int next = 0;
+        foreach (var face in faces.EnumerateArray())
+        {
+            if (face.GetArrayLength() != 3)
+                throw new InvalidDataException("a face is not a triangle");
+            foreach (var corner in face.EnumerateArray())
+                triangles[next++] = RequireIndex(corner, positions.Length);
+        }
+        return new MapMesh(positions, triangles);
+    }
+
+    private static Vector2[]? ReadTextureCoordinates(JsonElement item)
+    {
+        if (item.ValueKind == JsonValueKind.Null) return null;
+        if (item.GetArrayLength() != 3)
+            throw new InvalidDataException("a triangle doesn't have three texture coordinates");
+        return item.EnumerateArray().Select(pair =>
+            pair.GetArrayLength() == 2
+                ? new Vector2(Coordinate(pair[0]), Coordinate(pair[1]))
+                : throw new InvalidDataException("a texture coordinate is not a pair")).ToArray();
+    }
+
+    private static MapRecon ReadRecon(string folder) =>
+        ReadDocument(Path.Combine(folder, "calibration.json"), root =>
+        {
+            var offset = root.GetProperty("offset");
+            double scale = Number(root, "mpp");
+            if (scale == 0 || offset.GetArrayLength() != 3)
+                throw new InvalidDataException("the scale or offset is not usable");
+            var image = Path.Combine(folder, "recon.png");
+            if (!File.Exists(image)) throw new InvalidDataException("recon.png is missing");
+            return new MapRecon(image, scale, Coordinate(offset[0]), Coordinate(offset[2]));
+        });
+
+    // Every failure names the file, because the fix is always the same: prepare the cache again.
+    private static T ReadDocument<T>(string path, Func<JsonElement, T> read)
+    {
+        try
+        {
+            ExportSource.RequireUnlinkedPath(path);
+            using var stream = File.OpenRead(path);
+            if (stream.Length > MaxFileBytes) throw new InvalidDataException("it is too large");
+            using var document = JsonDocument.Parse(stream);
+            return read(document.RootElement);
+        }
+        catch (Exception error) when (error is JsonException or InvalidDataException
+            or KeyNotFoundException or InvalidOperationException or FormatException)
+        {
+            throw new InvalidDataException(
+                $"The prepared map file {Path.GetFileName(path)} is damaged: {error.Message}",
+                error);
+        }
+    }
+
+    private static IEnumerable<JsonElement> Items(JsonElement root, string name, int count)
+    {
+        var items = root.GetProperty(name);
+        if (items.GetArrayLength() != count)
+            throw new InvalidDataException($"{name} doesn't have one entry for each triangle");
+        return items.EnumerateArray();
+    }
+
+    private static int RequireIndex(JsonElement item, int count)
+    {
+        int index = item.GetInt32();
+        return index >= 0 && index < count
+            ? index : throw new InvalidDataException("a vertex number is out of range");
+    }
+
+    private static double Number(JsonElement root, string name) =>
+        Coordinate(root.GetProperty(name));
+
+    private static float Coordinate(JsonElement item)
+    {
+        double value = item.GetDouble();
+        // The comparison is also false for a value that is not a number.
+        return Math.Abs(value) <= MaxCoordinate
+            ? (float)value : throw new InvalidDataException("a number is out of range");
+    }
+}

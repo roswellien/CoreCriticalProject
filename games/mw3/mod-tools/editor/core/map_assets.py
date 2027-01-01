@@ -247,7 +247,7 @@ def _extract_object_meshes(
                 f"{actual_name!r}, expected {expected_name!r}."
             )
         meshes[asset_type] = extract_assets_3d.extract_gamez_node(
-            nodes, models, root_index, split_ngons=True
+            nodes, models, root_index, split_ngons=True, as_placed=True
         )
     return meshes
 

@@ -89,7 +89,9 @@ def transform_pt(m, pt):
     return [round(x, 3), round(y, 3), round(z, 3)]
 
 
-def extract_gamez_node(nodes, models, root_idx, ignore=None, *, split_ngons=False):
+def extract_gamez_node(
+    nodes, models, root_idx, ignore=None, *, split_ngons=False, as_placed=False
+):
     """Flatten a chosen node subtree into a centred preview triangle mesh.
 
     Node/model indices belong to the selected extraction. Ignored visual names
@@ -98,6 +100,9 @@ def extract_gamez_node(nodes, models, root_idx, ignore=None, *, split_ngons=Fals
     When `split_ngons` is true, polygons with more than four corners and triangle
     strips are triangulated via `polygon_triangles`; the default keeps legacy
     web-editor output unchanged.
+    When `as_placed` is true, the mesh is relative to the point and heading the map builder
+    gives a placed object: the node's own rotation is dropped and its height is kept. A
+    factory's foundation then reaches below its point, as it does in the game.
     """
     if ignore is None:
         ignore = ["destr", "debris", "smoke", "shadow"]
@@ -125,7 +130,10 @@ def extract_gamez_node(nodes, models, root_idx, ignore=None, *, split_ngons=Fals
         tr = n.get("data", {}).get("Object3d", {}).get("transform", {})
         if isinstance(tr, dict) and "RotateTranslateScale" in tr:
             rts = tr["RotateTranslateScale"]
-            loc_mat = make_transform_matrix(rts["translate"], rts["rotate"], rts["scale"])
+            rotate = rts["rotate"]
+            if as_placed and idx == root_idx:
+                rotate = {"x": 0.0, "y": 0.0, "z": 0.0}
+            loc_mat = make_transform_matrix(rts["translate"], rotate, rts["scale"])
             cur_mat = mat_mul(parent_mat, loc_mat)
         else:
             cur_mat = parent_mat
@@ -160,7 +168,7 @@ def extract_gamez_node(nodes, models, root_idx, ignore=None, *, split_ngons=Fals
 
     # Normalize Y to ground level
 
-    if all_verts:
+    if all_verts and not as_placed:
         min_y = min(p[1] for p in all_verts)
         all_verts = [[p[0], round(p[1] - min_y, 3), p[2]] for p in all_verts]
     return {"vertices": all_verts, "faces": all_faces}
