@@ -26,6 +26,9 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        // Without a target the commands would go to the text box that has the focus, and undo its
+        // text instead of the map's last edit.
+        UndoMenuItem.CommandTarget = RedoMenuItem.CommandTarget = this;
         PickFolder = ShowFolderPicker;
         PickFile = ShowFilePicker;
         AskToSaveChanges = ShowSaveQuestion;

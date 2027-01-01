@@ -205,7 +205,7 @@ public sealed class MapProject : StudioProject
         // Give duplicate or empty asset ids a fresh unique id before writing, so the new project
         // opens clean instead of starting dirty with opening renames.
         var normalized = (JsonObject)document.DeepClone();
-        GiveUniqueAssetIds(normalized);
+        var renameNotes = GiveUniqueAssetIds(normalized);
         var projectCandidate = JsonFieldWriter.CreateNew(normalized, "project.json");
         var studioCandidate = JsonFieldWriter.CreateNew(
             new JsonObject { ["type"] = "map" }, "studio.json");
@@ -247,6 +247,7 @@ public sealed class MapProject : StudioProject
                         + $"{kind.ToString().ToLowerInvariant()} project.");
                 }
                 opened = OpenDetected(pinnedTarget, hooks);
+                opened.openingNotes.AddRange(renameNotes);
             }
             catch (Exception error)
             {
@@ -651,6 +652,13 @@ public sealed class MapProject : StudioProject
         // the other written on disk.
         RequireUnchangedOnDisk();
 
+        // Both files are also turned into text first, because a value that can't be stored must
+        // stop the save before either file changes.
+        var studioModel = studioStore?.Root ?? pendingStudio ?? new JsonObject { ["type"] = "map" };
+        var nextStudio = JsonFieldWriter.CreateNew(studioModel, "studio.json");
+        // What is typed after a save is a new undo step, so that undo can return to what was saved.
+        History.BreakMerge();
+
         if (projectStore.IsDirty)
         {
             var nextProject = JsonFieldWriter.CreateNew(projectStore.Root, "project.json");
@@ -661,7 +669,6 @@ public sealed class MapProject : StudioProject
         {
             if (studioStore.IsDirty)
             {
-                var nextStudio = JsonFieldWriter.CreateNew(studioStore.Root, "studio.json");
                 studioStore.Save();
                 studioSnapshot = nextStudio;
             }
@@ -669,11 +676,9 @@ public sealed class MapProject : StudioProject
         else
         {
             // The first Save creates studio.json (a browser project has none yet).
-            var studioModel = pendingStudio ?? new JsonObject { ["type"] = "map" };
-            var candidate = JsonFieldWriter.CreateNew(studioModel, "studio.json");
             JsonDocumentStore.WriteAtomically(
-                Path.Combine(Folder, "studio.json"), candidate, expectedSnapshot: null);
-            studioSnapshot = candidate;
+                Path.Combine(Folder, "studio.json"), nextStudio, expectedSnapshot: null);
+            studioSnapshot = nextStudio;
             studioStore = JsonDocumentStore.OpenInternal(
                 Path.Combine(Folder, "studio.json"), hooks: null);
             pendingStudio = null;
@@ -859,7 +864,7 @@ public sealed class MapProject : StudioProject
         }
     }
 
-    private static void ValidateDocument(JsonObject root)
+    internal static void ValidateDocument(JsonObject root)
     {
         if (root["format"] is not JsonValue formatValue
             || formatValue.GetValueKind() != JsonValueKind.String
@@ -984,7 +989,7 @@ public sealed class MapProject : StudioProject
     private static JsonNode? Unattached(JsonNode? node) =>
         node?.Parent is null ? node : node.DeepClone();
 
-    private static void RequireWithinSizeLimit(SafeFileHandle handle, string name)
+    internal static void RequireWithinSizeLimit(SafeFileHandle handle, string name)
     {
         long length = RandomAccess.GetLength(handle);
         if (length > MaxFileBytes)

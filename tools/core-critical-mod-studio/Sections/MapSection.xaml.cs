@@ -54,6 +54,7 @@ public partial class MapSection : UserControl, IStudioSection
         if (IsClosed) return;
         IsClosed = true;
         DetachProject();
+        Project = null;
     }
 
     internal Task UseProjectAsync(MapProject opened, IReadOnlyList<string>? importNotes = null)
@@ -61,6 +62,7 @@ public partial class MapSection : UserControl, IStudioSection
         ArgumentNullException.ThrowIfNull(opened);
         DetachProject();
         Project = opened;
+        FilterBox.Text = "";
         opened.Changed += ProjectChanged;
         LoadProjectEditors();
         ReloadObjectList();
@@ -77,6 +79,7 @@ public partial class MapSection : UserControl, IStudioSection
         if (Project is null) return;
         DetachProject();
         Project = null;
+        FilterBox.Text = "";
         LoadProjectEditors();
         ReloadObjectList();
         UpdateUndoRedo();
@@ -173,12 +176,18 @@ public partial class MapSection : UserControl, IStudioSection
 
     private void UpdateFieldErrors()
     {
+        if (Project is null)
+        {
+            TitleError.Text = PackIdError.Text = AuthorError.Text = VersionError.Text =
+                DescriptionError.Text = BaseError.Text = "";
+            return;
+        }
         TitleError.Text = MapRules.CheckTitle(TitleEditor.Text) ?? "";
         PackIdError.Text = MapRules.CheckId(PackIdEditor.Text) ?? "";
         AuthorError.Text = MapRules.CheckAuthor(AuthorEditor.Text) ?? "";
         VersionError.Text = MapRules.CheckVersion(VersionEditor.Text) ?? "";
         DescriptionError.Text = MapRules.CheckDescription(DescriptionEditor.Text) ?? "";
-        var currentBase = Project is null ? null : MapBases.Find(Project.BaseOperation);
+        var currentBase = MapBases.Find(Project.BaseOperation);
         BaseError.Text = currentBase is { Available: false } ? currentBase.Reason ?? "" : "";
     }
 
@@ -294,7 +303,8 @@ public partial class MapSection : UserControl, IStudioSection
     // own text undo would otherwise win the key. Other sections keep their boxes' own undo.
     private void SectionPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (HandleShortcut(e.Key, Keyboard.Modifiers))
+        // The filter isn't part of the map, so it keeps the undo of its own text.
+        if (!FilterBox.IsKeyboardFocusWithin && HandleShortcut(e.Key, Keyboard.Modifiers))
             e.Handled = true;
     }
 
@@ -303,17 +313,18 @@ public partial class MapSection : UserControl, IStudioSection
     internal bool HandleShortcut(Key key, ModifierKeys modifiers)
     {
         if (Project is null) return false;
-        if (!modifiers.HasFlag(ModifierKeys.Control)) return false;
+        // Windows reports AltGr as Ctrl+Alt, and AltGr+Z is a letter in some languages.
+        if (!modifiers.HasFlag(ModifierKeys.Control) || modifiers.HasFlag(ModifierKeys.Alt))
+            return false;
         bool shift = modifiers.HasFlag(ModifierKeys.Shift);
         if (key == Key.Z && !shift)
         {
-            if (!CanUndo) return false;
+            // Handled even without a step, or the text box would undo its own text.
             UndoStep();
             return true;
         }
         if (key == Key.Y || key == Key.Z && shift)
         {
-            if (!CanRedo) return false;
             RedoStep();
             return true;
         }

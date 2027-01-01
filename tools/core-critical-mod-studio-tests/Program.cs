@@ -148,6 +148,9 @@ try
         () => wpf.RunAsync("Map new",
             application => MapSectionChecks.CheckNewMap(application, Folder("map-ui-new")),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("the New Map dialog",
+        () => wpf.RunAsync("New Map dialog", _ => MapSectionChecks.CheckNewMapWindow(),
+            TimeSpan.FromSeconds(30)));
     await CheckAsync("map import with its cancels and failures",
         () => wpf.RunAsync("Map import",
             application => MapSectionChecks.CheckImport(application, Folder("map-ui-import")),

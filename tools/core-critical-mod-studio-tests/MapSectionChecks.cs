@@ -303,6 +303,16 @@ internal static class MapSectionChecks
                 "Ctrl+Y was not handled as a project redo.");
             Require(project.Title == "Key Title", "Ctrl+Y did not redo the project step.");
 
+            Require(!section.HandleShortcut(Key.Z, ModifierKeys.Control | ModifierKeys.Alt)
+                && project.Title == "Key Title", "AltGr+Z undid a step instead of typing.");
+            project.History.Clear();
+            Require(section.HandleShortcut(Key.Z, ModifierKeys.Control),
+                "Without a step, Ctrl+Z went to the text box.");
+            Require(window.UndoMenuItem.CommandTarget == window
+                && window.RedoMenuItem.CommandTarget == window,
+                "The Edit menu acts on the focused text box.");
+            section.TitleEditor.Text = "Last Title";
+
             // Undo and Redo are disabled in every other section.
             SelectRail(window.MechRailItem);
             Require(!ApplicationCommands.Undo.CanExecute(null, window)
@@ -568,6 +578,31 @@ internal static class MapSectionChecks
             window.AskToSaveChanges = () => MessageBoxResult.No;
             window.Close();
         }
+        Require(section.Project is null, "The closed section kept its project.");
+        return Task.CompletedTask;
+    }
+
+    public static Task CheckNewMapWindow()
+    {
+        var dialog = new NewMapWindow(MapSupport.Parse(SupportJson));
+        dialog.TitleEditor.Text = "Dust Bowl";
+        Require(dialog.PackIdEditor.Text == MapRules.SuggestId("Dust Bowl")
+            && dialog.OkButton.IsEnabled, "The dialog doesn't suggest an ID, or refuses it.");
+        dialog.PackIdEditor.Text = "my_own";
+        dialog.TitleEditor.Text = "Other";
+        Require(dialog.PackIdEditor.Text == "my_own", "The title replaced an ID that was typed.");
+        dialog.PackIdEditor.Text = "";
+        Require(!dialog.OkButton.IsEnabled && dialog.PackIdError.Text.Length > 0,
+            "An empty ID was accepted.");
+        dialog.PackIdEditor.Text = "my_own";
+        foreach (MapBaseOption option in dialog.BasePicker.Items)
+        {
+            dialog.BasePicker.SelectedItem = option;
+            Require(dialog.OkButton.IsEnabled == option.Entry.Available,
+                $"The base {option.Entry.Id} is offered wrongly.");
+        }
+        dialog.Close();
+        return Task.CompletedTask;
     }
 
     public static Task CheckSwitching(Application application, string root)
