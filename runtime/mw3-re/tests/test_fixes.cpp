@@ -1720,6 +1720,61 @@ TEST(fix_deep_water_curve) {
 
 // A foot just behind its ski's middle: with the fix the middle probe is its
 // contact (and its water); the exe's unset width picks the back probe.
+// Ours (#1020): exercise the real parser/build path, including its reused definition.
+TEST(map_trigger_message_is_owned_literal_once_and_resets_next_mission) {
+  using namespace mech3::ai;
+  struct MessageHooks : ValveHooks {
+    std::vector<std::string> lines;
+    void message(const char* text) override { lines.emplace_back(text); }
+  } hooks;
+  ValveHooks* previous_hooks = &valve_hooks();
+  set_valve_hooks(&hooks);
+  valves_end();
+  for (int mission = 0; mission < 2; ++mission) {
+    std::string why;
+    zrdr::Node* record = zrdr::parse_json(
+        "[\"value\", [0], \"message\", [\"Hold 50% here\", 1]]", &why);
+    EXPECT(record != nullptr);
+    if (!record) break;
+    ValveDef definition;
+    definition.parse(record, "map_trigger_1");
+    Valve* trigger = build_valve("map_trigger_1", definition);
+    EXPECT(trigger != nullptr);
+    zrdr::free_node(record);
+    // A subsequent stock record must not inherit either the text or the action.
+    record = zrdr::parse_json("[\"value\", [0]]", &why);
+    definition.parse(record, "stock");
+    Valve* stock = build_valve("stock", definition);
+    EXPECT(stock != nullptr && stock->chain == nullptr);
+    zrdr::free_node(record);
+    if (trigger) {
+      trigger->fire();
+      EXPECT(hooks.lines.size() == static_cast<size_t>(mission));
+      trigger->set(1);
+      trigger->fire();
+      trigger->set(0);
+      trigger->set(1);
+      EXPECT(hooks.lines.size() == static_cast<size_t>(mission + 1));
+      EXPECT(!hooks.lines.empty() && hooks.lines.back() == "Hold 50% here");
+    }
+    valves_end();
+  }
+  for (const char* json : {"[\"message\", []]", "[\"message\", [8, 1]]",
+                           "[\"message\", [\"text\", 1.0]]", "[\"message\", [\"text\"]]"}) {
+    std::string why;
+    zrdr::Node* record = zrdr::parse_json(json, &why);
+    EXPECT(record != nullptr);
+    ValveDef definition;
+    definition.parse(record, "malformed");
+    Valve* valve = build_valve("malformed", definition);
+    EXPECT(valve != nullptr && valve->chain == nullptr);
+    zrdr::free_node(record);
+    valves_end();
+  }
+  EXPECT(hooks.lines.size() == 2);
+  set_valve_hooks(previous_hooks);
+}
+
 // Delayed updates (fixes.md, ai.md section 13): a lone timer whose update
 // starts another keeps it with the fix; the exe loses it.
 TEST(fix_lone_delayed_update_keeps_the_next) {
