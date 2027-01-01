@@ -144,18 +144,33 @@ def basis_from_sides(basis, skeleton, direct):
     """Work out which way a model faces from where its named left and right joints are.
 
     Some MW5 exports leave the forward axis open. With the up axis known, the side
-    that the left joints are on settles it. Returns None when it does not.
+    that the left joints are on settles it. Returns None when it does not, or when one
+    pair of joints contradicts the others: then a person has to say it.
     """
     places = {owner: np.asarray(_array(skeleton["joints"][key]["rest"]))[:3,3] for key, owner in direct.items()}
-    across = sum((places[f"{part}_Left"]-places[f"{part}_Right"] for part in ("Thigh", "Calf", "Foot0", "Upperarm")
-                  if f"{part}_Left" in places and f"{part}_Right" in places), np.zeros(3))
-    length = np.linalg.norm(across)
-    if length <= 1e-8 or basis["up"] != "+Y":
+    directions = []
+    for part in ("Thigh", "Calf", "Foot0", "Upperarm"):
+        left, right = places.get(f"{part}_Left"), places.get(f"{part}_Right")
+        if left is None or right is None:
+            continue
+        across = left-right
+        length = np.linalg.norm(across)
+        if length > 1e-8:
+            # Every pair counts the same. Wide arms would otherwise outvote the legs.
+            directions.append(across/length)
+    if not directions or basis["up"] != "+Y":
+        return None
+    average = np.mean(directions, axis=0)
+    average_length = np.linalg.norm(average)
+    if average_length <= 1e-8:
         return None
     for forward in ("+X", "-Z"):
         known = dict(basis, forward=forward)
-        # In donor space the left side is +Y. 0.95 allows a stance that is not quite even.
-        if (source_basis(known)[:3,:3] @ across)[1]/length >= .95:
+        # In donor space the left side is +Y.
+        to_left = source_basis(known)[1,:3]
+        # 0.95 allows a stance that is not quite even. 0.8 is about 37 degrees: one leg may
+        # stand ahead of the other, but no pair may point along another axis.
+        if average @ to_left/average_length >= .95 and min(one @ to_left for one in directions) >= .8:
             return known
     return None
 

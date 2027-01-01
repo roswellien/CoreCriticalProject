@@ -559,6 +559,25 @@ class DonorFitTests(unittest.TestCase):
         self.assertIsNone(basis_from_sides(unknown,skeleton([0,0,-1]),dict(l='Thigh_Left')))
         with self.assertRaisesRegex(FitError,'Choose the direction'): source_basis(unknown)
 
+    def test_joints_that_contradict_each_other_do_not_decide_the_direction(self):
+        unknown=dict(forward='unverified',up='+Y',units=1)
+        legs=('Thigh','Calf','Foot0')
+        def decide(pairs):
+            joints,direct={},{}
+            for part,left_minus_right in pairs.items():
+                for side,sign in (('Left',.5),('Right',-.5)):
+                    rest=np.eye(4);rest[:3,3]=np.asarray(left_minus_right,float)*sign
+                    joints[part+side]=dict(rest=rest.reshape(-1).tolist());direct[part+side]=f'{part}_{side}'
+            known=basis_from_sides(unknown,dict(joints=joints),direct)
+            return known and known['forward']
+        narrow_legs={part:[-.2,0,0] for part in legs}
+        self.assertEqual(decide({**narrow_legs,'Upperarm':[-2,0,0]}),'-Z')
+        # One leg a little ahead of the other is a stance, not a contradiction.
+        self.assertEqual(decide({**narrow_legs,'Foot0':[-.2,0,.1]}),'-Z')
+        # The arms are ten times as far apart as the legs, and point along another axis.
+        self.assertIsNone(decide({**narrow_legs,'Upperarm':[0,0,-2]}))
+        self.assertIsNone(decide({**narrow_legs,'Upperarm':[2,0,0]}))
+
     def test_report_names_an_automatic_distance_target_and_stays_silent_for_a_typed_one(self):
         for typed,chosen,expected in ((None,25000,'25,000 triangles in the far-away model. That is the fewest'),(None,19937,'19,937 triangles in the far-away model. That is the usual'),(1,1,None)):
             with self.subTest(typed=typed,chosen=chosen),tempfile.TemporaryDirectory() as temporary:
