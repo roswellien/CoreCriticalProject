@@ -626,7 +626,7 @@ TEST(round_duel_has_no_lock_before_the_target_was_in_range) {
   duel.controls[0].target_place = 1;
   duel.run(5);
   EXPECT(duel.shooter->target != nullptr);
-  EXPECT(!duel.world.state().mechs[0].has_lock);
+  EXPECT(duel.world.state().mechs[0].lock_place == znet::kNoPlace);
 }
 
 TEST(round_duel_locks_only_onto_a_target_that_is_there) {
@@ -634,10 +634,11 @@ TEST(round_duel_locks_only_onto_a_target_that_is_there) {
   Duel duel("duel_lock");
   if (!duel.is_ready()) return;
   duel.stays_cool = true;
-  const auto has_lock = [&] { return duel.world.state().mechs[0].has_lock; };
+  const auto has_lock = [&] { return duel.world.state().mechs[0].lock_place == 1; };
   duel.controls[0].has_lock = true;
   duel.run(5);
-  EXPECT(!has_lock());  // claims a lock on nothing
+  // Claims a lock on nothing.
+  EXPECT(duel.world.state().mechs[0].lock_place == znet::kNoPlace);
   duel.controls[0].target_place = 1;
   duel.run(5);
   EXPECT(has_lock());
@@ -646,7 +647,7 @@ TEST(round_duel_locks_only_onto_a_target_that_is_there) {
   EXPECT(has_lock());  // held for a while
   duel.run(4 * kStepsPerSecond);
   EXPECT(duel.shooter->target != nullptr);
-  EXPECT(!has_lock());
+  EXPECT(duel.world.state().mechs[0].lock_place == znet::kNoPlace);
 }
 
 TEST(round_duel_reports_each_crater) {

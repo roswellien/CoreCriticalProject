@@ -345,6 +345,7 @@ def test_cli(normal_srv: Path, dev_srv: Path, game_root: Path, work_dir: Path) -
     bad = write_settings(work_dir / "bad.toml", "[server]\nprot = 5\n")
     rules_only = write_settings(work_dir / "rules.toml", "[rules]\nkill_limit = 10\n")
     three = write_settings(work_dir / "three.toml", "[server]\nmax_players = 3\n[start]\nmin_players = 3\n")
+    public = write_settings(work_dir / "public.toml", '[server]\naddress = "0.0.0.0"\n[start]\nmin_players = 3\n')
     checked = run_short(dev_srv, ["--check-config", str(good)], work_dir)
     assert checked.returncode == 0 and checked.stdout.split("\n")[0] == "Settings OK" and not checked.stderr
     example = Path(__file__).resolve().parents[1] / "docs" / "dedicated-server.example.toml"
@@ -352,7 +353,8 @@ def test_cli(normal_srv: Path, dev_srv: Path, game_root: Path, work_dir: Path) -
     # Whatever this server could not start with is refused here, too.
     assert run_short(normal_srv, ["--check-config", str(good)], work_dir).returncode == 0
     assert "cannot run rounds" in run_short(normal_srv, ["--check-config", str(example)], work_dir).stderr
-    assert "max_players 2" in run_short(dev_srv, ["--check-config", str(three)], work_dir).stderr
+    assert run_short(dev_srv, ["--check-config", str(three)], work_dir).returncode == 0
+    assert "127.0.0.1" in run_short(dev_srv, ["--check-config", str(public)], work_dir).stderr
     no_such_mech = write_settings(work_dir / "no_mech.toml", '[mechs]\nstock_variants = ["Atlas: Primary"]\n')
     refused = run_short(dev_srv, ["--check-config", str(no_such_mech)], work_dir)
     assert refused.returncode != 0 and "line 2" in refused.stderr and "Atlas: Primary" in refused.stderr
@@ -362,8 +364,7 @@ def test_cli(normal_srv: Path, dev_srv: Path, game_root: Path, work_dir: Path) -
     for args, pipe in (
         (["--port", p, "--max-players", "2", "--world-check", r], True),
         (["--bind", "127.0.0.2", "--port", p, "--max-players", "2", "--world-check", r], True),
-        (["--bind", "127.0.0.1", "--port", p, "--world-check", r], True),
-        (["--bind", "127.0.0.1", "--port", p, "--max-players", "4", "--world-check", r], True),
+        (["--bind", "127.0.0.1", "--port", p, "--max-players", "9", "--world-check", r], True),
         (["--bind", "127.0.0.1", "--max-players", "2", "--world-check", r, "--help"], True),
         (["--check-content", r, "--world-check", r], True),
         (["--bind", "127.0.0.1", "--max-players", "2", "--world-check", r, "--world-check", r], True),
@@ -379,15 +380,13 @@ def test_cli(normal_srv: Path, dev_srv: Path, game_root: Path, work_dir: Path) -
         (["--bind", "127.0.0.1", "--max-players", "2", "--no-respawn"], True),
         (["--bind", "127.0.0.1", "--max-players", "2", "--manual-start"], True),
         ([*plain_world_args(port, game_root), "--manual-start"], True),
-        ([*plain_world_args(port, game_root), "--test-pilots", "--test-pilots"], True),
-        (["--bind", "127.0.0.1", "--max-players", "2", "--test-pilots"], True),
-        (["--config", str(three), "--world-check", r], True),
+        (["--config", str(public), "--world-check", r], True),
         ([*plain_world_args(port, game_root), "--config", str(good)], True),
         (["--config"], True),
         (["--config", str(work_dir / "missing.toml"), *plain_world_args(port, game_root)], True),
         (["--config", str(bad), *plain_world_args(port, game_root)], True),
         (["--config", str(rules_only)], True),  # these need --world-check
-        (["--config", str(rules_only), "--world-check", r], True),  # no address, no limit
+        (["--config", str(rules_only), "--world-check", r], True),  # no address
         (["--config", str(MAD_CATS)], True),
         (["--config", str(three), "--max-players", "2"], True),
         (["--check-config"], True),
@@ -1153,7 +1152,7 @@ rotation = ["c1mp1"]
 fit_players = true
 ''')
     args = ["--config", str(settings), "--bind", "127.0.0.1", "--port", str(port), "--max-players", "8",
-            "--world-check", str(game_root), "--manual-start", "--test-pilots"]
+            "--world-check", str(game_root), "--manual-start"]
     peers: dict[int, ManagedProcess] = {}
 
     def add_pilot(name: str) -> int:
@@ -1374,7 +1373,7 @@ stock_variants = ["Mad Cat: Primary"]
 rotation = ["c1mp1"]
 ''')
     args = ["--config", str(settings), "--bind", "127.0.0.1", "--port", str(port), "--max-players", "3",
-            "--world-check", str(game_root), "--manual-start", "--test-pilots"]
+            "--world-check", str(game_root), "--manual-start"]
 
     def join(name: str, *key: str) -> ManagedProcess:
         return ManagedProcess(peer_bin, [str(port), name, *key], work_dir)

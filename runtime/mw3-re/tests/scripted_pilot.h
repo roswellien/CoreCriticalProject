@@ -37,6 +37,8 @@ struct ScriptedPilot {
   float read_jet_fuel() const;
   // The other pilot's mech, by its owner. False when there is none.
   bool read_other_mech(uint32_t pilot_id, znet::DedicatedMechState* out) const;
+  // How many of the one pilot's shots in the air are locked onto the other one's mech.
+  int count_shots_locked_on(uint32_t shooter_id, uint32_t target_id) const;
   // Which chassis they have, -1 without a mech.
   int32_t read_roster() const;
   int32_t read_other_roster(uint32_t pilot_id) const;

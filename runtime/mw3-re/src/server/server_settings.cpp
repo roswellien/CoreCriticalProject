@@ -198,9 +198,8 @@ void read_server_table(toml::table& file, ServerSettings* settings, std::string*
     return sdlfe::validate_dedicated_name(text, nullptr);
   };
   set_if_given(table.text("name", "a name of at most 63 bytes", is_name), &settings->name);
-  const auto max_players = table.whole_number("max_players", kMinMaxPlayers, kMaxMaxPlayers);
-  set_if_given(max_players, &settings->max_players);
-  if (max_players) settings->has_max_players = true;
+  set_if_given(table.whole_number("max_players", kMinMaxPlayers, kMaxMaxPlayers),
+               &settings->max_players);
   table.finish(error);
 }
 

@@ -530,6 +530,102 @@ TEST(dedicated_drive_scores_a_new_pilot) {
   game.program.run();
 }
 
+// Pilots come and go while the round runs. Each one's mech is shown, and only as long as
+// the server has it.
+TEST(dedicated_drive_shows_everyone_who_is_there) {
+  if (!have_game()) return;
+  DriveGame game("dedicated_drive_everyone");
+  FakeRoundServer& server = game.server;
+  constexpr uint32_t kFirstId = 10;
+  constexpr size_t kOwnPlaceNumber = 4, kPilots = 8;
+  constexpr size_t kLeaving = 2, kNewPlace = 12;
+  DedicatedWorldState state;
+  state.step = 1;
+  const auto position_of = [](size_t place) {
+    std::array<float, 3> position = kOwnPlace;
+    position[0] += 25.0f * (static_cast<float>(place) - static_cast<float>(kOwnPlaceNumber));
+    return position;
+  };
+  const auto pilot_of = [](size_t place) {
+    return place == kOwnPlaceNumber ? kOwnId : kFirstId + static_cast<uint32_t>(place);
+  };
+  const auto put_pilot = [&](size_t place) {
+    state.mechs[place] = standing_at(pilot_of(place), position_of(place));
+  };
+  const auto send = [&] {
+    ++state.step;
+    state.mechs[kOwnPlaceNumber].controls_step =
+        static_cast<uint32_t>(server.controls_sent.size());
+    server.next_world_state = state;
+  };
+  const auto expect_shown = [&] {
+    for (size_t place = 0; place < state.mechs.size(); ++place) {
+      if (place == kOwnPlaceNumber) continue;
+      DedicatedMechState other;
+      const bool is_there = state.mechs[place].pilot_id != 0;
+      EXPECT(game.pilot.read_other_mech(pilot_of(place), &other) == is_there);
+      if (is_there) EXPECT(distance(other.position, position_of(place)) < 0.05f);
+    }
+  };
+  for (size_t place = 0; place < kPilots; ++place) put_pilot(place);
+  game.then_enter_the_arena(state);
+  game.program.then("eight", game.has_sent(20), [&] {
+    expect_shown();
+    EXPECT(mech3::current_pilot()->multiplayer()->score_lines.size() == kPilots);
+    // One pilot's missiles are locked onto the one who leaves in the next state.
+    state.mechs[0].lock_place = kLeaving;
+    for (uint8_t& shots : state.mechs[0].shots) ++shots;
+    send();
+  });
+  game.program.then("one fires", game.has_sent(25), [&] {
+    EXPECT(game.pilot.count_shots_locked_on(pilot_of(0), pilot_of(kLeaving)) > 0);
+    state.mechs[0].lock_place = znet::kNoPlace;
+    state.mechs[kLeaving] = {};
+    send();
+  });
+  game.program.then("one has left", game.has_sent(40), [&] {
+    expect_shown();
+    put_pilot(kNewPlace);
+    send();
+  });
+  game.program.then("one has come", game.has_sent(60), [&] {
+    expect_shown();
+    // One of the others destroys another one: one line, and nobody else's mech changes.
+    destroy(&state.mechs[1], kNewPlace);
+    send();
+  });
+  game.program.then("one is destroyed", game.has_sent(80), [&] {
+    EXPECT(game.pilot.count_kill_lines() == 0);  // it counts from here on
+    DedicatedMechState destroyed, destroyer;
+    EXPECT(game.pilot.read_other_mech(pilot_of(1), &destroyed) && destroyed.motion == kDead);
+    EXPECT(game.pilot.read_other_mech(pilot_of(kNewPlace), &destroyer));
+    EXPECT(destroyer.motion != kDead && game.own_mech().motion != kDead);
+    destroy(&state.mechs[3], kOwnPlaceNumber);
+    send();
+  });
+  game.program.then("another one too", game.has_sent(100), [&] {
+    EXPECT(game.pilot.count_kill_lines() == 1);
+    // A server with a new pilot's place whose mech has not come yet.
+    put_pilot(kLeaving);
+    destroy(&state.mechs[kLeaving], znet::kByServer);
+    send();
+  });
+  game.program.then("no mech yet", game.has_sent(120), [&] {
+    DedicatedMechState other;
+    EXPECT(!game.pilot.read_other_mech(pilot_of(kLeaving), &other));
+    put_pilot(kLeaving);
+    state.mechs[kLeaving].respawns = 1;
+    send();
+  });
+  game.program.then("now it has", game.has_sent(140), [&] {
+    DedicatedMechState other;
+    EXPECT(game.pilot.read_other_mech(pilot_of(kLeaving), &other) && other.motion != kDead);
+    server.end(DedicatedRoundEnd::kOperator);
+  });
+  game.program.then("lobby", game.program.lobby_says("Round ended by the server."), [] {});
+  game.program.run();
+}
+
 // Each place has the mech that the server says, and a new pilot brings another one. It
 // comes when the server's does; until then the old pilot's wreck lies there.
 TEST(dedicated_drive_shows_the_mech_that_each_pilot_has) {

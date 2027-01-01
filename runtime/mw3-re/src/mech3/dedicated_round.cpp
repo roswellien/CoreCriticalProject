@@ -182,7 +182,7 @@ DedicatedLoadOutcome judge_round_load(const RoundLoadCheck& check, uint32_t requ
 const char* round_end_text(znet::DedicatedRoundEnd reason) {
   switch (reason) {
     case znet::DedicatedRoundEnd::kOperator: return "Round ended by the server.";
-    case znet::DedicatedRoundEnd::kPilotLeft: return "Round ended. The other pilot left.";
+    case znet::DedicatedRoundEnd::kPilotLeft: return "Round ended. Nobody was left in it.";
     case znet::DedicatedRoundEnd::kPilotLoadFailed:
       return "Round ended. A pilot could not load the map.";
     case znet::DedicatedRoundEnd::kServerWorldFailed:

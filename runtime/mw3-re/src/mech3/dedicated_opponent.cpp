@@ -24,7 +24,7 @@ namespace mech3 {
 namespace {
 using znet::DedicatedMechState;
 
-// The free-for-all's sides: each pilot is the other's enemy.
+// The free-for-all's sides: this pilot, and all the others.
 constexpr uint32_t kOtherTeam = 2;
 
 constexpr float kStepsPerSecond = static_cast<float>(znet::kDedicatedStepsPerSecond);
@@ -158,9 +158,31 @@ void apply_state(NetMech& mech, const DedicatedMechState& state, const Predictio
 }
 }  // namespace
 
+void DedicatedOpponent::set_pilot(uint32_t pilot_id) {
+  if (pilot_id != pilot_id_) {
+    constexpr int32_t kPilotHasLeft = 0x26a;  // the original's message, with the name
+    const bool has_left = pilot_id_ != 0;
+    if (has_left && net_calls().hud_message) {
+      net_calls().hud_message(4.0f, kPilotHasLeft, pilot_name_.c_str());
+    }
+    pilot_id_ = pilot_id;
+    pilot_name_.clear();
+  }
+  if (pilot_id_ == 0) return;
+  const char* name = znet::player_name(pilot_id_);
+  const bool is_known = name != nullptr && *name != '\0';
+  if (is_known) {
+    pilot_name_ = name;
+  } else if (pilot_name_.empty()) {
+    pilot_name_ = "Pilot";
+  }
+}
+
 bool DedicatedOpponent::show(const DedicatedMechState& state, uint32_t world_step,
-                             float seconds_ahead, Mech* own_mech, Mech* destroyer) {
+                             float seconds_ahead, uint32_t lock_pilot, Mech* destroyer) {
   const bool is_new_here = mech_ == nullptr;
+  // A new pilot's own mech has not come yet. There is no old one here to lie there instead.
+  if (is_new_here && state.destroyed_by == znet::kByServer) return false;
   const bool has_come_back = !is_new_here && state.respawns != last_respawns_;
   if ((is_new_here || has_come_back) && !begin_life(state.pilot_id)) return false;
   // A new pilot can take over the place. The wreck of the old one's mech stays until the
@@ -188,12 +210,12 @@ bool DedicatedOpponent::show(const DedicatedMechState& state, uint32_t world_ste
   const float seconds =
       is_walking ? std::clamp(seconds_ahead, 0.0f, kMaxSecondsAhead) + 1.0f / kStepsPerSecond : 0;
   apply_state(*mech_, state, predict(state, yaw_per_second, seconds), is_first);
-  show_shots(state, may_have_missed_some);
+  show_shots(state, lock_pilot, may_have_missed_some);
   const bool is_alive_there = state.destroyed_by == znet::kNoPlace;
   if (is_alive_there) show_falls(state);
   last_action_ = state.action;
-  Mech* killer = destroyer == own_mech ? own_mech : mech_;
-  return take_dedicated_damage(*mech_, state, killer) && !is_first;
+  return take_dedicated_damage(*mech_, state, destroyer != nullptr ? destroyer : mech_) &&
+         !is_first;
 }
 
 bool DedicatedOpponent::begin_life(uint32_t pilot_id) {
@@ -225,10 +247,11 @@ bool DedicatedOpponent::begin_life(uint32_t pilot_id) {
   return true;
 }
 
-void DedicatedOpponent::show_shots(const DedicatedMechState& state, bool may_have_missed_some) {
+void DedicatedOpponent::show_shots(const DedicatedMechState& state, uint32_t lock_pilot,
+                                   bool may_have_missed_some) {
   WeaponManager& weapons = weapons_of(*mech_);
-  const Handle target =
-      state.has_lock ? reinterpret_cast<Handle>(static_cast<uintptr_t>(znet::local_id())) : nullptr;
+  // The game's own network shots name their target by its pilot.
+  const Handle target = reinterpret_cast<Handle>(static_cast<uintptr_t>(lock_pilot));
   for (uint32_t slot = 0; slot < weapons.count; ++slot) {
     const auto new_shots = static_cast<uint8_t>(state.shots[slot] - last_shots_[slot]);
     last_shots_[slot] = state.shots[slot];
@@ -269,6 +292,7 @@ void DedicatedOpponent::show_falls(const DedicatedMechState& state) {
 
 void DedicatedOpponent::remove() {
   if (mech_ == nullptr) return;
+  end_effects_of_old_mech(*mech_);
   if (net_calls().forget) net_calls().forget(*mech_);
   if (net_calls().free) {
     net_calls().free(mech_);

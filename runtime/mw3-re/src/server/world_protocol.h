@@ -24,7 +24,7 @@ inline constexpr std::array<uint8_t, 4> kWorldReadyMagic = {'M', 'W', 'O', 6};
 inline constexpr std::array<uint8_t, 4> kWorldStateMagic = {'M', 'W', 'S', 6};
 
 // The only argument mw3world takes.
-inline constexpr const char* kWorldPipeFlag = "--pipe-v7";
+inline constexpr const char* kWorldPipeFlag = "--pipe-v8";
 
 // What each of the two pipes holds. A request and a ready reply must fit, because
 // neither side waits for the other one to read them.

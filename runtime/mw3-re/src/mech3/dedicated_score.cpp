@@ -86,7 +86,7 @@ void show_table(const znet::DedicatedWorldState& state) {
     game->set_deaths(pilots[i], scores[i].suicides);
   }
   program_hud_scores_refill();
-  // Both pilots' clients must say the same.
+  // All pilots' clients must say the same.
   std::printf("mw3: dedicated round: score");
   for (size_t i = 0; i < pilots.size(); ++i) {
     if (pilots[i] == 0) continue;
@@ -138,7 +138,10 @@ void take_final_scores(MultiplayerGame& game, const znet::DedicatedFinalScores& 
 std::string dedicated_result_text(const znet::DedicatedFinalScores& scores) {
   const uint32_t winner = znet::winner_of(scores);
   if (winner == 0) return "It is a draw.";
-  return winner == znet::local_id() ? "You have won." : "The other pilot has won.";
+  if (winner == znet::local_id()) return "You have won.";
+  const char* name = znet::player_name(winner);
+  const bool is_named = name != nullptr && *name != '\0';  // else gone since then
+  return (is_named ? std::string(name) : "Another pilot") + " has won.";
 }
 
 }  // namespace mech3
