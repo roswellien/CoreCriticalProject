@@ -240,6 +240,11 @@ class RegionTests(unittest.TestCase):
         self.base["aiv.zrd"][0][1][5] = None
         self.assertEqual(set(self.edits([2000.0, 5.0, 0.0])), {"aiv.zrd"})
 
+    def test_a_damaged_player_record_is_refused_with_the_name_of_its_file(self) -> None:
+        self.base["aiv.zrd"][0][1][5] = [[1, 0]]  # Too short for an entry that watches a region.
+        with self.assertRaisesRegex(RecordError, "readerm4.zbd, aiv.zrd: the player's record"):
+            self.edits([110.0, 5.0, 80.0])
+
     def test_a_start_in_a_region_to_stay_out_of_is_refused(self) -> None:
         # As on c4b: going into the first region warns the player, and into the second one loses.
         self.base["aiv.zrd"][0][1][5] = [

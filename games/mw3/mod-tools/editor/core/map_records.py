@@ -345,8 +345,13 @@ def plan_edits(
         place = _value_place(record, "player")
         if place is None:
             raise RecordError(f"{archive}.zbd, aiv.zrd: 'player' is missing")
-        base_start = record[place][1]
-        regions, entered = _player_watches(aiv)
+        try:
+            base_start = record[place][1]
+            regions, entered = _player_watches(aiv)
+        except (IndexError, TypeError, ValueError) as error:
+            raise RecordError(
+                f"{archive}.zbd, aiv.zrd: the player's record isn't as expected"
+            ) from error
         for region in regions:
             if region != START_REGION and not region.startswith(tuple(BOUNDARY_MARGINS)):
                 continue
