@@ -10,6 +10,7 @@
 #include <unistd.h>
 #endif
 
+#include "crt/msvc_rand.h"
 #include "gamez/zclass/cls_di.h"
 #include "gamez/zmodel/gmod_cull.h"
 #include "mech3/mech.h"
@@ -166,11 +167,13 @@ int main() {
   config.pilot_ids = {start.pilot_ids[0], start.pilot_ids[1]};
   config.wishes = znet::DedicatedMechWishes{};
   for (size_t i = 0; i < start.mechs.size(); ++i) config.wishes->choices[i] = start.mechs[i];
+  // The game takes the time for it, and then no test would repeat.
+  crt::rand_fixed_seed() = start.random_seed;
   mw3server::RoundWorld world;
   if (world.load(config) != mw3server::WorldResult::kOk) return 1;
   // Not the replacement for a mech that has a fault.
-  for (const mw3server::SpawnedPilot& pilot : world.pilots()) {
-    if (!pilot.is_own_choice) return 1;
+  for (size_t i = 0; i < kSteppedMechs; ++i) {
+    if (!world.pilots()[i].is_own_choice) return 1;
   }
   if (start.start_point) {
     if (!begin_at_start_point(&world, *start.start_point, start.duel_distance)) return 1;

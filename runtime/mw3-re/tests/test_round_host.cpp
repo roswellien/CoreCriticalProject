@@ -133,21 +133,22 @@ TEST(round_host_requires_dedicated_two_slot_explicit_request_with_pending_and_fu
   legacy_client.transport->close();
   server.transport->close();
 
-  // Dedicated session with more than two slots is rejected even when two pilots are admitted.
+  // More places than a round has.
+  EXPECT(server.transport->host_dedicated(dedicated_desc(znet::kDedicatedPlaces + 1, "Crowd")));
+  EXPECT(host.request_load(*server.transport, t0) == HostResult::kInvalidSlotCount);
+  server.transport->close();
+
+  // One pilot is not enough, however many places there are.
   EXPECT(server.transport->host_dedicated(dedicated_desc(4, "Four Slot")));
   LoopbackNode alpha(dedicated_client_options(&server));
   LoopbackNode beta(dedicated_client_options(&server));
   EXPECT(alpha.transport->join(loopback_address(*server.transport)));
   EXPECT(alpha.transport->create_player("Alpha", "Alpha") != 0);
-  EXPECT(beta.transport->join(loopback_address(*server.transport)));
-  EXPECT(beta.transport->create_player("Beta", "Beta") != 0);
-  EXPECT(pump_until({&server, &alpha, &beta},
-                    [&] { return roster_count(*server.transport) == 2; }));
-  EXPECT(host.request_load(*server.transport, t0) == HostResult::kInvalidSlotCount);
+  EXPECT(pump_until({&server, &alpha}, [&] { return roster_count(*server.transport) == 1; }));
+  EXPECT(host.request_load(*server.transport, t0) == HostResult::kInvalidRoster);
   EXPECT(host.match().phase() == Phase::kLobby);
   EXPECT(host.match().high_water_generation() == 0);
   alpha.transport->close();
-  beta.transport->close();
   server.transport->close();
 
   // Two-slot dedicated session: empty, one admitted + one pending peer, then two admitted + full
@@ -336,7 +337,7 @@ TEST(round_host_loading_deadline_expires_with_supplied_time_and_no_retry) {
 TEST(round_host_goes_on_whoever_is_connected) {
   LoopbackNode server;
   EXPECT(server.transport->ok());
-  EXPECT(server.transport->host_dedicated(dedicated_desc(2, "Departures")));
+  EXPECT(server.transport->host_dedicated(dedicated_desc(4, "Departures")));
   LoopbackNode alpha(dedicated_client_options(&server));
   LoopbackNode beta(dedicated_client_options(&server));
   EXPECT(alpha.transport->join(loopback_address(*server.transport)));
@@ -380,7 +381,8 @@ TEST(round_host_goes_on_whoever_is_connected) {
   EXPECT(acknowledge(alpha_id) == HostResult::kPilotAway);
   EXPECT(host.pilot_returned(round, alpha_id, later) == HostResult::kOk);
   EXPECT(acknowledge(alpha_id) == HostResult::kOk);
-  EXPECT(host.pilot_replaced(round, beta_id, new_id, later) == HostResult::kOk);
+  EXPECT(host.pilot_left(round, beta_id) == HostResult::kOk);
+  EXPECT(host.pilot_joined(round, new_id, later) == HostResult::kOk);
   EXPECT(acknowledge(beta_id) == HostResult::kInvalidRoster);
   EXPECT(acknowledge(new_id) == HostResult::kOk);
   EXPECT(host.match().loaded_pilot_count() == 2);

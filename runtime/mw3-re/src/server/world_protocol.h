@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -18,35 +19,45 @@ namespace mw3server {
 
 // Versioned 4-byte wire magics for the supervised mw3world pipe protocol. A change
 // of what follows them changes kWorldPipeFlag.
-inline constexpr std::array<uint8_t, 4> kWorldRequestMagic = {'M', 'W', 'R', 5};
-inline constexpr std::array<uint8_t, 4> kWorldReadyMagic = {'M', 'W', 'O', 5};
-inline constexpr std::array<uint8_t, 4> kWorldStateMagic = {'M', 'W', 'S', 5};
+inline constexpr std::array<uint8_t, 4> kWorldRequestMagic = {'M', 'W', 'R', 6};
+inline constexpr std::array<uint8_t, 4> kWorldReadyMagic = {'M', 'W', 'O', 6};
+inline constexpr std::array<uint8_t, 4> kWorldStateMagic = {'M', 'W', 'S', 6};
 
 // The only argument mw3world takes.
-inline constexpr const char* kWorldPipeFlag = "--pipe-v6";
+inline constexpr const char* kWorldPipeFlag = "--pipe-v7";
 
-// Request framing bounds: 4-byte little-endian payload length prefix plus payload,
-// capped at 4096 bytes total on the wire.
+// What each of the two pipes holds. A request and a ready reply must fit, because
+// neither side waits for the other one to read them.
+inline constexpr size_t kWorldPipeBytes = 16384;
+
+// By place, 0 for one without a pilot.
+using WorldPilotIds = std::array<uint32_t, znet::kDedicatedPlaces>;
+
+// Request framing bounds: 4-byte little-endian payload length prefix plus payload.
 inline constexpr size_t kWorldRequestPrefixBytes = 4;
-inline constexpr size_t kMaxWorldRequestFrameBytes = 4096;
+inline constexpr size_t kMaxWorldRequestFrameBytes = 12288;
+static_assert(kMaxWorldRequestFrameBytes <= kWorldPipeBytes);
 inline constexpr size_t kMaxWorldRequestPayloadBytes =
     kMaxWorldRequestFrameBytes - kWorldRequestPrefixBytes;
 
 // Minimum valid request payload:
-// magic(4) + generation(8) + pilot_ids(8) + map_len(4) + map such as "c1mp1"(5) +
-// game_root_len(4) + min_root(1) + scratch_dir_len(4) + min_scratch(1) + rules(3) +
-// mech rules without variants(3) + 2 * no_choice(1) = 47.
+// magic(4) + generation(8) + a pilot id(4) for each place + map_len(4) + map such as
+// "c1mp1"(5) + game_root_len(4) + min_root(1) + scratch_dir_len(4) + min_scratch(1) +
+// rules(3) + mech rules without variants(3) + no_choice(1) for each place.
 inline constexpr size_t kMinWorldRequestPayloadBytes =
-    4 + 8 + 8 + 4 + 5 + 4 + 1 + 4 + 1 + znet::kDedicatedRulesBytes + 3 + 2 * 1;
+    4 + 8 + znet::kDedicatedPlaces * 4 + 4 + 5 + 4 + 1 + 4 + 1 + znet::kDedicatedRulesBytes + 3 +
+    znet::kDedicatedPlaces * 1;
 
-// Fixed-size success reply frame:
-// magic(4) + generation(8) + 2 * (pilot_id(4) + spawn_xyz(12) + the place's mech).
+// Fixed-size success reply frame: magic(4) + generation(8) and for each place
+// pilot_id(4) + spawn_xyz(12) + the place's mech, all zeros without a pilot.
+inline constexpr size_t kWorldReadyPilotBytes = 4 + 3 * 4 + znet::kDedicatedPlaceMechBytes;
 inline constexpr size_t kWorldReadyFrameBytes =
-    4 + 8 + 2 * (4 + 3 * 4 + znet::kDedicatedPlaceMechBytes);
+    4 + 8 + znet::kDedicatedPlaces * kWorldReadyPilotBytes;
+static_assert(kWorldReadyFrameBytes <= kWorldPipeBytes);
 
 struct WorldLoadRequest {
   uint64_t generation = 0;
-  std::array<uint32_t, 2> pilot_ids = {0, 0};
+  WorldPilotIds pilot_ids = {};
   std::string map_name;  // a DedicatedMap's id
   std::string game_root;
   std::string scratch_dir;
@@ -62,7 +73,7 @@ struct WorldReadyPilot {
 
 struct WorldReadyReply {
   uint64_t generation = 0;
-  std::array<WorldReadyPilot, 2> pilots = {};
+  std::array<WorldReadyPilot, znet::kDedicatedPlaces> pilots = {};  // by place
 };
 
 namespace detail {
@@ -176,8 +187,18 @@ inline bool is_valid_wire_path(std::string_view path) {
          is_valid_utf8_no_null(path) && is_absolute_wire_path(path);
 }
 
-inline bool has_distinct_valid_pilots(const std::array<uint32_t, 2>& pilot_ids) {
-  return pilot_ids[0] != 0 && pilot_ids[1] != 0 && pilot_ids[0] != pilot_ids[1];
+// At least one pilot, and none of them twice.
+inline bool has_distinct_valid_pilots(const WorldPilotIds& pilot_ids) {
+  bool has_any = false;
+  for (size_t i = 0; i < pilot_ids.size(); ++i) {
+    if (pilot_ids[i] == 0) continue;
+    has_any = true;
+    if (std::find(pilot_ids.begin(), pilot_ids.begin() + static_cast<std::ptrdiff_t>(i),
+                  pilot_ids[i]) != pilot_ids.begin() + static_cast<std::ptrdiff_t>(i)) {
+      return false;
+    }
+  }
+  return has_any;
 }
 
 inline bool is_finite_position(const std::array<float, 3>& position) {
@@ -246,7 +267,7 @@ inline std::vector<uint8_t> encode_request_settings(const WorldLoadRequest& requ
 }
 
 inline size_t request_payload_bytes(const WorldLoadRequest& request) {
-  return 4 + 8 + 8 + 4 + request.map_name.size() + 4 + request.game_root.size() + 4 +
+  return 4 + 8 + request.pilot_ids.size() * 4 + 4 + request.map_name.size() + 4 + request.game_root.size() + 4 +
          request.scratch_dir.size() + encode_request_settings(request).size();
 }
 
@@ -288,8 +309,7 @@ inline bool encode_world_request(const WorldLoadRequest& request, std::vector<ui
   detail::append_u32_le(encoded, static_cast<uint32_t>(payload_bytes));
   encoded.insert(encoded.end(), kWorldRequestMagic.begin(), kWorldRequestMagic.end());
   detail::append_u64_le(encoded, request.generation);
-  detail::append_u32_le(encoded, request.pilot_ids[0]);
-  detail::append_u32_le(encoded, request.pilot_ids[1]);
+  for (uint32_t pilot_id : request.pilot_ids) detail::append_u32_le(encoded, pilot_id);
   detail::append_length_prefixed_string(encoded, request.map_name);
   detail::append_length_prefixed_string(encoded, request.game_root);
   detail::append_length_prefixed_string(encoded, request.scratch_dir);
@@ -316,10 +336,10 @@ inline bool decode_world_request_payload(const uint8_t* data, size_t size,
   WorldLoadRequest parsed;
   parsed.generation = detail::read_u64_le(data + offset);
   offset += 8;
-  parsed.pilot_ids[0] = detail::read_u32_le(data + offset);
-  offset += 4;
-  parsed.pilot_ids[1] = detail::read_u32_le(data + offset);
-  offset += 4;
+  for (uint32_t& pilot_id : parsed.pilot_ids) {
+    pilot_id = detail::read_u32_le(data + offset);
+    offset += 4;
+  }
 
   if (!detail::read_length_prefixed_string(data, size, &offset, &parsed.map_name)) return false;
   if (!detail::read_length_prefixed_string(data, size, &offset, &parsed.game_root)) return false;
@@ -351,25 +371,32 @@ inline bool decode_world_request_frame(const uint8_t* data, size_t size, WorldLo
 
 inline bool validate_world_ready(const WorldReadyReply& reply) {
   if (reply.generation == 0) return false;
-  const std::array<uint32_t, 2> pilot_ids = {reply.pilots[0].pilot_id, reply.pilots[1].pilot_id};
+  WorldPilotIds pilot_ids = {};
+  for (size_t i = 0; i < pilot_ids.size(); ++i) pilot_ids[i] = reply.pilots[i].pilot_id;
   if (!detail::has_distinct_valid_pilots(pilot_ids)) return false;
-  if (!detail::is_finite_position(reply.pilots[0].spawn_position) ||
-      !detail::is_finite_position(reply.pilots[1].spawn_position)) {
-    return false;
-  }
-  for (const WorldReadyPilot& pilot : reply.pilots) {
+  for (size_t i = 0; i < reply.pilots.size(); ++i) {
+    const WorldReadyPilot& pilot = reply.pilots[i];
     if (pilot.mech.pilot_id != pilot.pilot_id) return false;
+    if (pilot.pilot_id == 0) continue;
+    if (!detail::is_finite_position(pilot.spawn_position)) return false;
+    for (size_t j = 0; j < i; ++j) {
+      const WorldReadyPilot& other = reply.pilots[j];
+      const bool is_apart =
+          other.pilot_id == 0 ||
+          detail::positions_are_distinct(pilot.spawn_position, other.spawn_position);
+      if (!is_apart) return false;
+    }
   }
-  return detail::positions_are_distinct(reply.pilots[0].spawn_position,
-                                        reply.pilots[1].spawn_position);
+  return true;
 }
 
 inline bool world_ready_matches_request(const WorldLoadRequest& request,
                                         const WorldReadyReply& reply) {
   if (!validate_world_request(request) || !validate_world_ready(reply)) return false;
-  return reply.generation == request.generation &&
-         reply.pilots[0].pilot_id == request.pilot_ids[0] &&
-         reply.pilots[1].pilot_id == request.pilot_ids[1];
+  for (size_t i = 0; i < reply.pilots.size(); ++i) {
+    if (reply.pilots[i].pilot_id != request.pilot_ids[i]) return false;
+  }
+  return reply.generation == request.generation;
 }
 
 inline bool encode_world_ready(const WorldReadyReply& reply,
@@ -384,7 +411,11 @@ inline bool encode_world_ready(const WorldReadyReply& reply,
   detail::write_u64_le(encoded.data() + offset, reply.generation);
   offset += 8;
 
-  for (size_t i = 0; i < 2; ++i) {
+  for (size_t i = 0; i < reply.pilots.size(); ++i) {
+    if (reply.pilots[i].pilot_id == 0) {
+      offset += kWorldReadyPilotBytes;
+      continue;
+    }
     detail::write_u32_le(encoded.data() + offset, reply.pilots[i].pilot_id);
     offset += 4;
     for (size_t axis = 0; axis < 3; ++axis) {
@@ -410,8 +441,12 @@ inline bool decode_world_ready(const uint8_t* data, size_t size, WorldReadyReply
   parsed.generation = detail::read_u64_le(data + offset);
   offset += 8;
 
-  for (size_t i = 0; i < 2; ++i) {
+  for (size_t i = 0; i < parsed.pilots.size(); ++i) {
     parsed.pilots[i].pilot_id = detail::read_u32_le(data + offset);
+    if (parsed.pilots[i].pilot_id == 0) {
+      offset += kWorldReadyPilotBytes;
+      continue;
+    }
     offset += 4;
     for (size_t axis = 0; axis < 3; ++axis) {
       parsed.pilots[i].spawn_position[axis] = detail::read_f32_le(data + offset);
@@ -441,6 +476,8 @@ enum class WorldOrderKind : uint8_t {
   // The place belongs to `number` from now on, a new pilot, who gets a mech of their
   // own: the one chosen, if this server allows it. Only these have a `choice`.
   kNewPilot = 4,
+  // The place's pilot, `number`, has left for good, and the mech leaves the round.
+  kPilotLeft = 5,
 };
 
 struct WorldOrder {
@@ -463,15 +500,17 @@ struct WorldReport {
   znet::DedicatedPlaceMech mech;
 };
 
-// An order's length depends only on its kind, its first byte. All frames are small
-// enough for a pipe to take or refuse whole.
+// An order's length depends only on its kind, its first byte.
 inline constexpr size_t kWorldOrderFrameBytes = 1 + 1 + 4 + znet::kDedicatedControlsBytes;
 // With zeros after the choice.
 inline constexpr size_t kNewPilotOrderFrameBytes =
     kWorldOrderFrameBytes + 1 + znet::kMostDedicatedLoadoutBytes;
-inline constexpr size_t kWorldReportFrameBytes = 4 + znet::kDedicatedWorldStateBytes + 4 +
-                                                 znet::kDedicatedCraterBytes + 1 +
-                                                 znet::kDedicatedPlaceMechBytes;
+// A report's magic and the number of bytes that follow them, which depends on how many
+// pilots there are.
+inline constexpr size_t kWorldReportPrefixBytes = 4 + 4;
+inline constexpr size_t kMostWorldReportPayloadBytes =
+    znet::kMostDedicatedWorldStateBytes + 4 + znet::kDedicatedCraterBytes + 1 +
+    znet::kDedicatedPlaceMechBytes;
 
 inline size_t world_order_frame_bytes(uint8_t kind) {
   const bool is_new_pilot = kind == static_cast<uint8_t>(WorldOrderKind::kNewPilot);
@@ -494,7 +533,7 @@ inline bool decode_world_order(const uint8_t* data, size_t size, WorldOrder* out
   znet::WireReader reader(data, size);
   const uint8_t kind = reader.u8();
   const bool is_known = kind >= static_cast<uint8_t>(WorldOrderKind::kStart) &&
-                        kind <= static_cast<uint8_t>(WorldOrderKind::kNewPilot);
+                        kind <= static_cast<uint8_t>(WorldOrderKind::kPilotLeft);
   if (!is_known) return false;
   out->kind = static_cast<WorldOrderKind>(kind);
   out->place = reader.u8();
@@ -510,27 +549,37 @@ inline bool decode_world_order(const uint8_t* data, size_t size, WorldOrder* out
 
 inline std::vector<uint8_t> encode_world_report(const WorldReport& report) {
   znet::WireWriter writer;
-  for (uint8_t byte : kWorldStateMagic) writer.u8(byte);
   znet::write_world_state(&writer, report.state);
   writer.u32(report.crater_number);
   znet::write_crater(&writer, report.crater);
   writer.u8(report.mech_place);
   if (report.mech_place != znet::kNoPlace) znet::write_place_mech(&writer, report.mech);
-  writer.b.resize(kWorldReportFrameBytes);
-  return writer.b;
+  std::vector<uint8_t> frame(kWorldStateMagic.begin(), kWorldStateMagic.end());
+  detail::append_u32_le(frame, static_cast<uint32_t>(writer.b.size()));
+  frame.insert(frame.end(), writer.b.begin(), writer.b.end());
+  return frame;
 }
 
-inline bool decode_world_report(const uint8_t* data, size_t size, WorldReport* out) {
-  if (size != kWorldReportFrameBytes) return false;
-  if (std::memcmp(data, kWorldStateMagic.data(), kWorldStateMagic.size()) != 0) return false;
-  znet::WireReader reader(data + kWorldStateMagic.size(), size - kWorldStateMagic.size());
+// Of the report that begins with these bytes. False if no report begins like that.
+inline bool read_world_report_prefix(const uint8_t prefix[kWorldReportPrefixBytes],
+                                     size_t* payload_bytes) {
+  if (std::memcmp(prefix, kWorldStateMagic.data(), kWorldStateMagic.size()) != 0) return false;
+  *payload_bytes = detail::read_u32_le(prefix + kWorldStateMagic.size());
+  return *payload_bytes <= kMostWorldReportPayloadBytes;
+}
+
+inline bool decode_world_report_payload(const uint8_t* data, size_t size, WorldReport* out) {
+  znet::WireReader reader(data, size);
   if (!znet::read_world_state(&reader, &out->state)) return false;
   out->crater_number = reader.u32();
   const bool is_valid_crater = znet::read_crater(&reader, &out->crater);
   if (!is_valid_crater && out->crater_number != 0) return false;
   out->mech_place = reader.u8();
-  if (out->mech_place == znet::kNoPlace) return out->state.step != 0;  // else no news at all
-  return out->mech_place < znet::kDedicatedPlaces && znet::read_place_mech(&reader, &out->mech);
+  const bool has_mech = out->mech_place != znet::kNoPlace;
+  if (!has_mech && out->state.step == 0) return false;  // no news at all
+  if (has_mech && out->mech_place >= znet::kDedicatedPlaces) return false;
+  if (has_mech && !znet::read_place_mech(&reader, &out->mech)) return false;
+  return !reader.bad && reader.remaining() == 0;
 }
 
 }  // namespace mw3server

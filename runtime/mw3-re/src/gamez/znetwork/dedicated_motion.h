@@ -15,7 +15,6 @@
 // where its mech is, whom it has hit or what it has left.
 namespace znet {
 
-constexpr size_t kDedicatedPlaces = 2;
 // The game's own fixed step (mech3/fixed_step.h).
 constexpr uint32_t kDedicatedStepsPerSecond = 30;
 // Half a second. After so many steps without news the server stops a pilot's
@@ -30,6 +29,11 @@ constexpr size_t kDedicatedMaxWeapons = 16;
 constexpr uint8_t kNoWeapon = 255;
 // Farther out than any map. The same limit as for the original's craters.
 constexpr float kDedicatedMaxCoordinate = 1.0e5f;
+
+constexpr uint8_t kNoPlace = 255;
+// Instead of a place: the server has taken the mech out, because its pilot has left or
+// its place has a new pilot, who gets a mech of their own. Nobody's kill.
+constexpr uint8_t kByServer = 254;
 
 // How one pull of the trigger fires the selected group (WeaponManager::mode).
 enum class FireMode : uint8_t { kChain = 0, kSingle = 1, kGroup = 2 };
@@ -73,8 +77,9 @@ struct DedicatedControls {
   // The point in the world under the pilot's reticle, if the weapons have one.
   bool has_aim = false;
   std::array<float, 3> aim = {};
-  // The other mech is this pilot's target, and the missiles are locked onto it.
-  bool has_target = false;
+  // The place whose mech is this pilot's target, or kNoPlace, and whether the missiles
+  // are locked onto it.
+  uint8_t target_place = kNoPlace;
   bool has_lock = false;
   FireMode fire_mode = FireMode::kChain;
   ArmLimit arm_limit = ArmLimit::kNone;
@@ -103,7 +108,7 @@ struct DedicatedControls {
            twist == other.twist && pitch == other.pitch && is_crouched == other.is_crouched &&
            torso_is_absolute == other.torso_is_absolute && centring == other.centring &&
            is_trigger_down == other.is_trigger_down && has_aim == other.has_aim &&
-           aim == other.aim && has_target == other.has_target && has_lock == other.has_lock &&
+           aim == other.aim && target_place == other.target_place && has_lock == other.has_lock &&
            fire_mode == other.fire_mode && arm_limit == other.arm_limit &&
            selected_weapons == other.selected_weapons && current_weapon == other.current_weapon &&
            presses == other.presses;
@@ -116,7 +121,7 @@ struct DedicatedControls {
     return static_cast<int16_t>(std::lround(limited));
   }
 };
-constexpr size_t kDedicatedControlsBytes = 7 * 2 + 2 + 3 * 4 + 2 + 1 + kPilotCommandCount;
+constexpr size_t kDedicatedControlsBytes = 7 * 2 + 2 + 1 + 3 * 4 + 2 + 1 + kPilotCommandCount;
 
 // The parts of a mech that have their own armour, and those with their own
 // structure below it. The torso comes first, in the order of its sections.
@@ -136,10 +141,6 @@ struct DedicatedDamage {
   }
 };
 
-constexpr uint8_t kNoPlace = 255;
-// Instead of a place: the server has taken the mech out, because its place has a new
-// pilot, who gets a mech of their own. Nobody's kill.
-constexpr uint8_t kByServer = 254;
 constexpr uint8_t kMechActions = 9;  // Mech::action_objects, without the empty first one
 
 // One mech as the server has it after a step.
@@ -187,7 +188,7 @@ struct DedicatedMechState {
 
   bool has_aim = false;
   std::array<float, 3> aim = {};
-  bool has_lock = false;  // onto the other mech
+  bool has_lock = false;  // onto its target
   // Of each weapon, in the order of the mech's own list: whether it is lost, how
   // many shots it has fired in this round, modulo 256 (a missile salvo counts each
   // missile, a beam counts once), and whether its beam is on.
@@ -234,30 +235,34 @@ constexpr size_t kDedicatedMaxCraters = 256;
 
 struct DedicatedWorldState {
   uint32_t step = 0;  // of the server's world, from 1
+  // A place without a pilot has the pilot id 0 and nothing else that means anything.
   std::array<DedicatedMechState, kDedicatedPlaces> mechs = {};
   // In a pilot's own game only that pilot's is filled in.
   std::array<DedicatedCockpitState, kDedicatedPlaces> cockpits = {};
   DedicatedScoreboard board;
 };
-constexpr size_t kDedicatedWorldStateBytes =
-    4 + kDedicatedPlaces * (kDedicatedMechStateBytes + kDedicatedCockpitStateBytes) +
-    kDedicatedScoreboardBytes;
-constexpr size_t kDedicatedPilotViewBytes = 4 + kDedicatedPlaces * kDedicatedMechStateBytes +
-                                            kDedicatedCockpitStateBytes +
-                                            kDedicatedScoreboardBytes;
+constexpr size_t kMostDedicatedWorldStateBytes =
+    4 + sizeof(DedicatedPlaceMask) +
+    kDedicatedPlaces * (kDedicatedMechStateBytes + kDedicatedCockpitStateBytes) +
+    kMostDedicatedScoreboardBytes;
+// What a pilot is told of a round with so many pilots.
+constexpr size_t dedicated_pilot_view_bytes(size_t pilots) {
+  return 4 + sizeof(DedicatedPlaceMask) + pilots * kDedicatedMechStateBytes +
+         kDedicatedCockpitStateBytes + pilots * kDedicatedScoreBytes + 1 + 4;
+}
 
 inline void write_controls(WireWriter* out, const DedicatedControls& controls) {
   for (int16_t value : {controls.throttle, controls.turn, controls.jump, controls.jets_sideways,
                         controls.jets_forward, controls.twist, controls.pitch}) {
     out->u16(static_cast<uint16_t>(value));
   }
-  // Bits 0 to 5 as below, then two each for the centring, fire mode and arm limit.
+  // Bits 0 to 4 as below, then two each for the centring, fire mode and arm limit.
   out->u16(static_cast<uint16_t>(
       (controls.is_crouched ? 1 : 0) | (controls.torso_is_absolute ? 2 : 0) |
       (controls.is_trigger_down ? 4 : 0) | (controls.has_aim ? 8 : 0) |
-      (controls.has_target ? 16 : 0) | (controls.has_lock ? 32 : 0) |
-      static_cast<int>(controls.centring) << 6 | static_cast<int>(controls.fire_mode) << 8 |
-      static_cast<int>(controls.arm_limit) << 10));
+      (controls.has_lock ? 16 : 0) | static_cast<int>(controls.centring) << 5 |
+      static_cast<int>(controls.fire_mode) << 7 | static_cast<int>(controls.arm_limit) << 9));
+  out->u8(controls.target_place);
   for (float value : controls.aim) out->f32(value);
   out->u16(controls.selected_weapons);
   out->u8(controls.current_weapon);
@@ -273,20 +278,22 @@ inline bool read_controls(WireReader* in, DedicatedControls* out) {
     is_valid = is_valid && *value >= -DedicatedControls::kFull;
   }
   const uint16_t flags = in->u16();
-  const uint8_t centring = flags >> 6 & 3;
-  const uint8_t fire_mode = flags >> 8 & 3;
-  const uint8_t arm_limit = flags >> 10 & 3;
-  const bool has_unknown_flags = flags >> 12 != 0;
+  const uint8_t centring = flags >> 5 & 3;
+  const uint8_t fire_mode = flags >> 7 & 3;
+  const uint8_t arm_limit = flags >> 9 & 3;
+  const bool has_unknown_flags = flags >> 11 != 0;
   out->is_crouched = (flags & 1) != 0;
   out->torso_is_absolute = (flags & 2) != 0;
   out->is_trigger_down = (flags & 4) != 0;
   out->has_aim = (flags & 8) != 0;
-  out->has_target = (flags & 16) != 0;
-  out->has_lock = (flags & 32) != 0;
+  out->has_lock = (flags & 16) != 0;
+  out->target_place = in->u8();
   out->centring = static_cast<TorsoCentring>(centring);
   out->fire_mode = static_cast<FireMode>(fire_mode);
   out->arm_limit = static_cast<ArmLimit>(arm_limit);
-  is_valid = is_valid && !has_unknown_flags &&
+  const bool is_known_target =
+      out->target_place < kDedicatedPlaces || out->target_place == kNoPlace;
+  is_valid = is_valid && !has_unknown_flags && is_known_target &&
              centring <= static_cast<uint8_t>(TorsoCentring::kLegs) &&
              fire_mode <= static_cast<uint8_t>(FireMode::kGroup) &&
              arm_limit <= static_cast<uint8_t>(ArmLimit::kRightOnly);
@@ -387,26 +394,57 @@ inline bool read_cockpit_state(WireReader* in, DedicatedCockpitState* out) {
   return is_valid && !in->bad;
 }
 
+inline DedicatedPlaceMask places_with_pilots(const DedicatedWorldState& state) {
+  DedicatedPlaceMask mask = 0;
+  for (size_t place = 0; place < state.mechs.size(); ++place) {
+    if (state.mechs[place].pilot_id != 0) mask |= static_cast<DedicatedPlaceMask>(1u << place);
+  }
+  return mask;
+}
+
+// The step, and the mechs of all places that have a pilot.
+inline DedicatedPlaceMask write_mechs(WireWriter* out, const DedicatedWorldState& state) {
+  const DedicatedPlaceMask places = places_with_pilots(state);
+  out->u32(state.step);
+  out->u16(places);
+  for (const DedicatedMechState& mech : state.mechs) {
+    if (mech.pilot_id != 0) write_mech_state(out, mech);
+  }
+  return places;
+}
+
+inline bool read_mechs(WireReader* in, DedicatedWorldState* out, DedicatedPlaceMask* places) {
+  *out = {};
+  out->step = in->u32();  // 0: the round has not begun
+  *places = in->u16();
+  bool is_valid = !in->bad;
+  for (size_t place = 0; place < out->mechs.size() && is_valid; ++place) {
+    if (has_place(*places, place)) is_valid = read_mech_state(in, &out->mechs[place]);
+  }
+  return is_valid;
+}
+
 // Everything, for the server itself.
 inline void write_world_state(WireWriter* out, const DedicatedWorldState& state) {
-  out->u32(state.step);
-  for (const DedicatedMechState& mech : state.mechs) write_mech_state(out, mech);
-  for (const DedicatedCockpitState& cockpit : state.cockpits) write_cockpit_state(out, cockpit);
-  write_scoreboard(out, state.board);
+  const DedicatedPlaceMask places = write_mechs(out, state);
+  for (size_t place = 0; place < state.cockpits.size(); ++place) {
+    if (has_place(places, place)) write_cockpit_state(out, state.cockpits[place]);
+  }
+  write_scoreboard(out, state.board, places);
 }
 
 inline bool read_world_state(WireReader* in, DedicatedWorldState* out) {
-  out->step = in->u32();  // 0: the round has not begun
-  bool is_valid = true;
-  for (DedicatedMechState& mech : out->mechs) is_valid = read_mech_state(in, &mech) && is_valid;
-  for (DedicatedCockpitState& cockpit : out->cockpits) {
-    is_valid = read_cockpit_state(in, &cockpit) && is_valid;
+  DedicatedPlaceMask places = 0;
+  bool is_valid = read_mechs(in, out, &places);
+  for (size_t place = 0; place < out->cockpits.size() && is_valid; ++place) {
+    if (has_place(places, place)) is_valid = read_cockpit_state(in, &out->cockpits[place]);
   }
-  return read_scoreboard(in, &out->board) && is_valid;
+  return is_valid && read_scoreboard(in, &out->board, places);
 }
 
 // The place of this pilot's mech, or kNoPlace.
 inline uint8_t place_of_pilot(const DedicatedWorldState& state, uint32_t pilot_id) {
+  if (pilot_id == 0) return kNoPlace;  // as the places without a pilot have it
   for (uint8_t place = 0; place < kDedicatedPlaces; ++place) {
     if (state.mechs[place].pilot_id == pilot_id) return place;
   }
@@ -414,25 +452,24 @@ inline uint8_t place_of_pilot(const DedicatedWorldState& state, uint32_t pilot_i
 }
 
 // The part of the state that this pilot may see. False, and nothing written, if
-// neither mech is the pilot's.
+// no mech is the pilot's.
 inline bool write_pilot_view(WireWriter* out, const DedicatedWorldState& state,
                              uint32_t pilot_id) {
   const uint8_t own_place = place_of_pilot(state, pilot_id);
   if (own_place == kNoPlace) return false;
-  out->u32(state.step);
-  for (const DedicatedMechState& mech : state.mechs) write_mech_state(out, mech);
+  const DedicatedPlaceMask places = write_mechs(out, state);
   write_cockpit_state(out, state.cockpits[own_place]);
-  write_scoreboard(out, state.board);
+  write_scoreboard(out, state.board, places);
   return true;
 }
 
 inline bool read_pilot_view(WireReader* in, uint32_t pilot_id, DedicatedWorldState* out) {
-  out->step = in->u32();
-  bool is_valid = out->step != 0;
-  for (DedicatedMechState& mech : out->mechs) is_valid = read_mech_state(in, &mech) && is_valid;
+  DedicatedPlaceMask places = 0;
+  const bool is_valid = read_mechs(in, out, &places) && out->step != 0;
   const uint8_t own_place = place_of_pilot(*out, pilot_id);
   return is_valid && own_place != kNoPlace &&
-         read_cockpit_state(in, &out->cockpits[own_place]) && read_scoreboard(in, &out->board);
+         read_cockpit_state(in, &out->cockpits[own_place]) &&
+         read_scoreboard(in, &out->board, places);
 }
 
 inline void write_crater(WireWriter* out, const DedicatedCrater& crater) {

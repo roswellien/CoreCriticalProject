@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "gamez/znetwork/dedicated_loadout.h"
 #include "gamez/znetwork/dedicated_motion.h"
@@ -43,7 +44,8 @@ bool read_stock_spawn_point(const char* name, float pos[3], float* yaw);
 SpawnOutcome spawn_local_mech(const PreparedMech& prepared, const char* name,
                               const float spawn_pos[3], float spawn_yaw);
 // Where the original lets a destroyed player start again.
-bool find_respawn_place(mech3::Mech* opponent, int32_t slot, float position[3], float* yaw);
+bool find_respawn_place(const std::vector<mech3::Mech*>& opponents, int32_t slot,
+                        float position[3], float* yaw);
 bool remake_local_mech(mech3::Mech* mech, const PreparedMech& prepared, const char* name,
                        const float position[3], float yaw);
 bool is_wreck_at_rest(const mech3::Mech& mech);

@@ -124,6 +124,9 @@ class WorldCheckSupervisor {
   void pass_controls_to_world(sdlfe::EnetTransport& transport);
   void send_world_state(sdlfe::EnetTransport& transport);
   void finish_round_at_limit(sdlfe::EnetTransport& transport, std::ostream& out);
+  // A round that everybody has left goes on, because anybody may come. But those who wait
+  // for the next round, and could not come into this one, would wait for nothing.
+  void end_deserted_round(sdlfe::EnetTransport& transport, std::ostream& out);
   void run_lobby(sdlfe::EnetTransport& transport, std::ostream& out);
   bool handle_commands(sdlfe::EnetTransport& transport, std::ostream& out);
 
@@ -131,11 +134,12 @@ class WorldCheckSupervisor {
   bool is_world_stepping() const;
   // A place's pilot has gone or come back: its mech stops, and its controls are
   // counted anew.
-  void restart_place(uint32_t pilot_id);
-  void give_place_to(uint32_t previous_pilot_id, uint32_t pilot_id,
-                     const znet::DedicatedLoadoutChoice& choice);
-  // Tells a ready world of the places' new pilots that it does not know yet.
-  void pass_new_pilots_to_world();
+  void restart_place(uint8_t place, uint32_t pilot_id);
+  // The place belongs to this new pilot now, or to nobody with pilot id 0.
+  void set_place_pilot(uint8_t place, uint32_t pilot_id,
+                       const znet::DedicatedLoadoutChoice& choice);
+  // Tells a ready world of the places' changes that it does not know yet.
+  void pass_pilots_to_world();
   // Every end of a started round goes through here: cancels the round and the
   // child, tells the pilots and prints "World <event> <generation> <detail>".
   void end_round(sdlfe::EnetTransport& transport, std::ostream& out, uint64_t generation,
@@ -185,11 +189,11 @@ class WorldCheckSupervisor {
   RoundHost::TimePoint pilot_loads_sent_at_{};
   WorldProcess world_process_;
   PipeCommandReader command_reader_;
-  std::array<uint32_t, 2> place_pilots_ = {};  // whose places, and mechs, they are now
+  znet::DedicatedPilotIds place_pilots_ = {};  // whose places, and mechs, they are now
   znet::DedicatedLoadoutChoices place_choices_;   // what they wanted when they got the places
-  std::array<uint32_t, 2> known_pilots_ = {};  // the places' pilots as the world was told
-  std::array<uint32_t, 2> reported_mechs_ = {};  // the pilots whose mechs the operator knows
-  std::array<ControlLimiter, 2> control_limiters_;  // of the places
+  znet::DedicatedPilotIds known_pilots_ = {};  // the places' pilots as the world was told
+  znet::DedicatedPilotIds reported_mechs_ = {};  // the pilots whose mechs the operator knows
+  std::array<ControlLimiter, znet::kDedicatedPlaces> control_limiters_;  // of the places
   uint64_t announced_generation_ = 0;  // the last round reported active
   znet::DedicatedScoreboard board_;    // of the running round's world
   bool awaiting_idle_ = false;

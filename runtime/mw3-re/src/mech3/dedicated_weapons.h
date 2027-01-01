@@ -10,9 +10,9 @@ namespace mech3 {
 int32_t command_number(znet::PilotCommand command);
 
 // What the pilot's cockpit has selected, aimed at and locked onto. The presses
-// are not in it. `opponent` can be null.
+// are not in it. `opponent` is the mech of that place. It can be null.
 void read_dedicated_weapon_controls(const Mech& mech, const Mech* opponent,
-                                    znet::DedicatedControls* controls);
+                                    uint8_t opponent_place, znet::DedicatedControls* controls);
 
 // The mech's own contact for `opponent`, null when its sensors do not see it.
 ai::Contact* contact_of(const Mech& mech, const Mech* opponent);

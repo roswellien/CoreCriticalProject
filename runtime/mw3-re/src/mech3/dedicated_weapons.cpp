@@ -78,14 +78,15 @@ ai::Contact* contact_of(const Mech& mech, const Mech* opponent) {
 }
 
 void read_dedicated_weapon_controls(const Mech& mech, const Mech* opponent,
-                                    znet::DedicatedControls* controls) {
+                                    uint8_t opponent_place, znet::DedicatedControls* controls) {
   const WeaponManager& weapons = weapons_of(mech);
   controls->is_trigger_down = mech.controls->fire != 0;
   controls->has_aim = weapons.aim_valid;
   controls->aim = {};
   if (weapons.aim_valid) controls->aim = {weapons.aim.x, weapons.aim.y, weapons.aim.z};
-  controls->has_target = mech.target != nullptr && mech.target == contact_of(mech, opponent);
-  controls->has_lock = controls->has_target && weapons.has_target;
+  const bool is_target = mech.target != nullptr && mech.target == contact_of(mech, opponent);
+  controls->target_place = is_target ? opponent_place : znet::kNoPlace;
+  controls->has_lock = is_target && weapons.has_target;
   controls->fire_mode = static_cast<znet::FireMode>(weapons.mode);
   const int32_t side = weapons.arm_side();
   controls->arm_limit = side == kLeftArmSide    ? znet::ArmLimit::kLeftOnly
