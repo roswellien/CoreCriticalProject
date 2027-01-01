@@ -19,6 +19,11 @@ namespace CoreCriticalModStudio.Sections;
 /// </summary>
 public partial class CampaignSection : UserControl
 {
+    internal const string CardShownMessage =
+        "The game shows the picture, author and description in its campaign menu.";
+    internal const string CardNotShownMessage =
+        "The installed game can't show the picture, author and description yet, so an export "
+        + "leaves them out. Update the game to use them.";
     internal const string FromMapProjectMessage =
         "Adding a mission from a map project is not available yet. "
         + "Export the map, install it, then choose it here.";
@@ -101,6 +106,7 @@ public partial class CampaignSection : UserControl
         loadedMaps.Clear();
         branchesSupported = false;
         PopulateMapPickers();
+        CardMenuNote.Text = CardShownMessage;
 
         Project = opened;
         HasUnsavedChanges = false;
@@ -429,6 +435,9 @@ public partial class CampaignSection : UserControl
             loadedMaps.Clear();
             loadedMaps.AddRange(library.Packs);
             branchesSupported = library.BranchesSupported;
+            // Without an installed map the game isn't asked, so its answer means nothing then.
+            var cardIsLeftOut = loadedMaps.Count > 0 && !library.CardKeysSupported;
+            CardMenuNote.Text = cardIsLeftOut ? CardNotShownMessage : CardShownMessage;
             PopulateMapPickers();
             UpdateMissionButtons();
             RefreshBranchPickers();
@@ -610,7 +619,9 @@ public partial class CampaignSection : UserControl
                 row is null ? "" : UnknownBranchConditionsMessage(row.Entry);
             BranchesUnsupportedNote.Text = BranchesUnsupportedMessage;
             BranchesUnsupportedNote.Visibility =
-                !branchesSupported && Project is not null && ProjectUsesBranches(Project)
+                // Without an installed map the game isn't asked, so its answer means nothing then.
+                !branchesSupported && loadedMaps.Count > 0
+                    && Project is not null && ProjectUsesBranches(Project)
                     ? Visibility.Visible
                     : Visibility.Collapsed;
         }

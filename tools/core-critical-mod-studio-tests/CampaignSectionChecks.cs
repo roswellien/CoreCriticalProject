@@ -242,6 +242,8 @@ internal static class CampaignSectionChecks
             // Refresh maps loads both usable and unusable packs.
             failMapInputs = false;
             await section.RefreshMapsAsync();
+            Require(section.CardMenuNote.Text == CampaignSection.CardNotShownMessage,
+                "The card note still promised a card that the installed game can't show.");
             var packOptions = section.MapPackPicker.Items.OfType<CampaignSection.MapPackOption>()
                 .ToList();
             Require(packOptions.Count == 2, "Map pack picker did not list both packs.");
