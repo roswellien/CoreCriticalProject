@@ -385,7 +385,8 @@ builds and benchmark runs never use it, and a build without the SDK refuses to s
 - **Texture detail.** World samplers get AMD's mip bias, `log2(render / output) - 1`, only with
   FSR. GPU-drawn world geometry (`partial`, `gpu`) never asked for mip levels or anisotropic
   filtering, so distant ground sparkled and FSR averaged the sparkle into blur. It now does, with
-  or without FSR. `MW34_FSR_SHARPNESS` (0 to 1, default 0) turns on FSR's own sharpening.
+  or without FSR. FSR's own sharpening is 0.5 when the world is enlarged and off at 100%;
+  `MW34_FSR_SHARPNESS` (0 to 1) overrides both.
 - **Not done.** A check that fails when GPU-drawn geometry loses its filtering, cockpit and CPU-drawn
   object motion, sky motion, sun flares, the zoom window's own jitter, the integrated GPU, and
   any speed measurement. Nothing here is a player setting.

@@ -28,16 +28,25 @@ double stripe_coverage(const FsrStripes &stripes, double low) {
 }
 
 struct FsrPicture {
-  double error{}; // root mean square against the exact picture, in 8-bit steps
+  double error{};    // root mean square against the exact picture, in 8-bit steps
+  double contrast{}; // standard deviation of the picture, in 8-bit steps
   std::uint64_t dispatches{}, resets{}, skipped{};
 };
 
 // `pan` is how far the picture moves each frame, in output pixels. `cut_at` jumps the camera far
-// enough to count as a cut on that frame.
+// enough to count as a cut on that frame. Sharpening exaggerates edges, so the error is measured
+// with it off unless a check asks for the default (no value).
+struct FsrStripeColors {
+  std::uint32_t stripe{0xffffffffu};
+  std::uint32_t background{0xff000000u};
+};
+
 FsrPicture render_fsr_stripes(bool fsr, unsigned scale_percent, std::array<float, 2> pan,
-                              int cut_at = -1) {
+                              int cut_at = -1, std::optional<float> sharpness = 0.f,
+                              FsrStripeColors colors = {}) {
   auto config = cc_mw3_re::RendererBridgeConfig::from_diagnostic_env(false, false);
   config.fsr = config.temporal_inputs = config.temporal_jitter = fsr;
+  config.fsr_sharpness = sharpness;
   config.world_scale_percent = scale_percent;
   mw34::vkscene::Renderer renderer(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
                                    {1, 1, 1, false}, false, {}, false, config);
@@ -61,7 +70,7 @@ FsrPicture render_fsr_stripes(bool fsr, unsigned scale_percent, std::array<float
     const auto add = [&](std::array<float, 4> rect, std::uint32_t color) {
       add_effect_quad(scene, camera, {rect, depth, color, 0, 0, true, true});
     };
-    add({0, 0, kFsrCheckWidth, kFsrCheckHeight}, 0xff000000u);
+    add({0, 0, kFsrCheckWidth, kFsrCheckHeight}, colors.background);
     const auto add_stripes = [&](const FsrStripes &stripes, float offset, float length,
                                  std::uint32_t color, bool vertical) {
       for (float at = std::floor(-offset / stripes.period) * stripes.period + offset; at < length;
@@ -75,8 +84,8 @@ FsrPicture render_fsr_stripes(bool fsr, unsigned scale_percent, std::array<float
               color);
       }
     };
-    add_stripes(kVerticalStripes, shift[0], kFsrCheckWidth, 0xffffffffu, true);
-    add_stripes(kHorizontalStripes, shift[1], kFsrCheckHeight, 0xffffffffu, false);
+    add_stripes(kVerticalStripes, shift[0], kFsrCheckWidth, colors.stripe, true);
+    add_stripes(kHorizontalStripes, shift[1], kFsrCheckHeight, colors.stripe, false);
 
     frame.begin(42, 1);
     frame.observe(camera);
@@ -89,7 +98,7 @@ FsrPicture render_fsr_stripes(bool fsr, unsigned scale_percent, std::array<float
   }
 
   const auto pixels = renderer.output_color_for_test();
-  double sum = 0;
+  double sum = 0, brightness = 0, squared_brightness = 0;
   std::size_t count = 0;
   for (int y = kFsrBorder; y < kFsrCheckHeight - kFsrBorder; ++y) {
     // The two patterns meet in the middle; their seam is not part of the measurement.
@@ -101,11 +110,15 @@ FsrPicture render_fsr_stripes(bool fsr, unsigned scale_percent, std::array<float
                                   : stripe_coverage(kHorizontalStripes, y - double(shift[1]));
       const double actual = pixels.at((std::size_t(y) * kFsrCheckWidth + x) * 4);
       sum += (actual - coverage * 255.0) * (actual - coverage * 255.0);
+      brightness += actual;
+      squared_brightness += actual * actual;
       ++count;
     }
   }
   const auto totals = renderer.fsr_totals_for_test();
-  return {std::sqrt(sum / double(count)), totals[0], totals[1], totals[2]};
+  const double mean = brightness / double(count);
+  const double variance = squared_brightness / double(count) - mean * mean;
+  return {std::sqrt(sum / double(count)), std::sqrt(variance), totals[0], totals[1], totals[2]};
 }
 
 void check_fsr_upscale() {
@@ -141,7 +154,24 @@ void check_fsr_upscale() {
   const auto cut = render_fsr_stripes(true, 67, {}, kFsrCheckFrames / 2);
   std::fprintf(stderr, "fsr-upscale: camera cut: error %.2f plain, %.2f FSR; %llu resets\n",
                plain_cut.error, cut.error, static_cast<unsigned long long>(cut.resets));
+
+  // The default must reach the picture when the world is enlarged, and stay off at full size.
+  // FSR leaves values already at black or white alone, so these stripes are two greys.
+  const FsrStripeColors greys{0xffa0a0a0u, 0xff606060u};
+  const auto unsharpened = render_fsr_stripes(true, 67, {}, -1, 0.f, greys);
+  const auto sharpened = render_fsr_stripes(true, 67, {}, -1, std::nullopt, greys);
+  const auto full_size = render_fsr_stripes(true, 100, {}, -1, 0.f, greys);
+  const auto full_size_default = render_fsr_stripes(true, 100, {}, -1, std::nullopt, greys);
+  std::fprintf(stderr,
+               "fsr-upscale: default sharpening: contrast 67%% %.2f to %.2f, 100%% %.2f to %.2f\n",
+               unsharpened.contrast, sharpened.contrast, full_size.contrast,
+               full_size_default.contrast);
+
   require(passed, "FSR did not improve on a single enlarged frame");
+  require(sharpened.contrast > unsharpened.contrast * 1.01,
+          "FSR did not sharpen an enlarged world by default");
+  require(std::abs(full_size_default.contrast - full_size.contrast) < full_size.contrast * .002,
+          "FSR sharpened a full-size world by default");
   require(cut.resets == 2, "a camera cut did not reset the FSR history");
 }
 

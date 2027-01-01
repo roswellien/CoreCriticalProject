@@ -172,7 +172,8 @@ void upscale_world_with_fsr(std::uint64_t drawn_frame) {
             VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     frame.commands = cmd;
-    frame.sharpness = bridge_config.fsr_sharpness;
+    frame.sharpness = bridge_config.fsr_sharpness.value_or(
+        mw34::fsr::default_sharpness(frame.render_size, frame.output_size));
     frame.color = fsr_color_.image;
     frame.depth = temporal_depth_.image;
     frame.motion = temporal_fsr_motion_.image;

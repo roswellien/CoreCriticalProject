@@ -111,7 +111,8 @@ struct RendererBridgeConfig {
   // FSR temporal upscaling of the world (#869), development only. Implies both
   // settings above; --cc-world-scale chooses the size the world is drawn at.
   bool fsr{false};
-  float fsr_sharpness{}; // 0 off to 1 strongest
+  // 0 off to 1 strongest; unset leaves the choice to mw34::fsr::default_sharpness.
+  std::optional<float> fsr_sharpness;
   std::vector<std::uint64_t> temporal_dump_frames;
   std::string temporal_dump_dir;
 
@@ -246,11 +247,11 @@ struct RendererBridgeConfig {
       cfg.temporal_inputs = cfg.temporal_jitter = true;
     if (const char *sharpness = std::getenv("MW34_FSR_SHARPNESS")) {
       char *end = nullptr;
-      cfg.fsr_sharpness = std::strtof(sharpness, &end);
+      const float value = std::strtof(sharpness, &end);
       const bool is_a_number = end != sharpness && *end == '\0';
-      if (!cfg.fsr || !is_a_number || !(cfg.fsr_sharpness >= 0.f) ||
-          cfg.fsr_sharpness > 1.f)
+      if (!cfg.fsr || !is_a_number || !(value >= 0.f) || value > 1.f)
         throw std::runtime_error("MW34_FSR_SHARPNESS requires MW34_FSR and a value from 0 to 1");
+      cfg.fsr_sharpness = value;
     }
     if (cfg.temporal_jitter && !cfg.temporal_inputs)
       throw std::runtime_error(

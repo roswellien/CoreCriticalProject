@@ -37,6 +37,14 @@ struct Frame {
     bool reset{};                   // drop the history: camera cut or missing frame
 };
 
+// Sharpening when MW34_FSR_SHARPNESS does not choose one. Enlarging softens fine texture, and 0.5
+// brings it back to about the detail of a full-size picture. At full size nothing was softened.
+constexpr float default_sharpness(VkExtent2D render_size, VkExtent2D output_size) noexcept {
+    const bool enlarges =
+        render_size.width < output_size.width || render_size.height < output_size.height;
+    return enlarges ? 0.5f : 0.f;
+}
+
 // Whether this build was given the SDK (CMake MW3_FIDELITYFX_SDK_DIR).
 bool available() noexcept;
 
