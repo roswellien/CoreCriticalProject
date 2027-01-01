@@ -669,6 +669,9 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
 
   The communications centre, tripod turrets, wall-mounted PPC turret and c2's underground
   templates are excluded: copying them alone would leave parts behind or hide them below ground.
+- A `repair_station` is scenery in a mission and in Instant Action. The game repairs at a station only
+  in multiplayer, and hides the base world's own ones when a mission starts. A copy stays visible, with
+  its wreck switched off, because a station has no destruction animation that would do that.
 - Names keep the template's stem and continue above numbers used by nodes, definitions and records
   in the base (two digits, then three; node names at most 19 characters). Only the object itself is
   renamed: the game finds its parts, such as `healthy` and `gun`, by their usual names inside it.
