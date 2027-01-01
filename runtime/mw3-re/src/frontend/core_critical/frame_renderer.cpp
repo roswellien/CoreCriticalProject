@@ -1134,6 +1134,8 @@ public:
     if (!bridge_config_.temporal_inputs) return;
     VisualFloatScope preserve;
     temporal_frame_since_present_ = false;
+    if (drawn)
+      rethrow_drawn_frame_failure();
     // Finish packets before the completion job, including locally staged light
     // packets. Re-evaluate after flushing because flush/extent checks may
     // poison mission targets or producer state.
@@ -1160,43 +1162,65 @@ public:
       }
       return;
     }
-    // Prepare without advancing the producer clock so an exception before
-    // History::complete leaves the active scope abortable and both clocks
-    // aligned. Run synchronously on the worker when enabled so a diagnostic
-    // completion error is reported to this caller without killing the worker.
+    // Without the render thread, prepare without advancing the producer clock so an exception
+    // before History::complete leaves the active scope abortable and both clocks aligned.
     const auto packet = drawn_camera_frame_.prepare();
-    bool completed = false;
-    const auto complete = [this, &packet, &completed]() -> std::exception_ptr {
-      try {
-        VisualFloatScope preserve_worker_fp;
-        if (producer_observer_) {
-          testing::ProducerViewObservation observation{};
-          observation.stage = testing::ProducerViewStage::camera_history_complete;
-          observation.packet = packet.frame;
-          producer_observer_->producer(observation);
-        }
-        if (!renderer_->has_usable_targets()) {
-          renderer_->discard_drawn_camera_frame();
-          completed = false;
-          return {};
-        }
-        renderer_->complete_drawn_camera_frame(packet);
-        completed = true;
-        return {};
-      } catch (...) {
-        return std::current_exception();
-      }
-    };
-    const auto failure = worker_ ? worker_->call(complete) : complete();
-    if (failure)
-      std::rethrow_exception(failure);
-    if (!completed) {
+    if (worker_) {
+      // Waiting here would make the game wait for the whole frame's drawing, every frame. Both
+      // clocks count this frame as drawn even when its completion fails.
+      worker_->post([this, packet] { complete_drawn_frame_on_worker(packet); });
+      drawn_camera_frame_.commit();
+      temporal_frame_since_present_ = true;
+      return;
+    }
+    if (!complete_drawn_frame(packet)) {
       (void)drawn_camera_frame_.abort();
       drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
       return;
     }
     drawn_camera_frame_.commit();
     temporal_frame_since_present_ = true;
+  }
+  // Returns false when the targets went away, so the frame was discarded instead.
+  bool complete_drawn_frame(const mw34::temporal::DrawnFrame::Packet &packet) {
+    if (producer_observer_) {
+      testing::ProducerViewObservation observation{};
+      observation.stage = testing::ProducerViewStage::camera_history_complete;
+      observation.packet = packet.frame;
+      producer_observer_->producer(observation);
+    }
+    if (!renderer_->has_usable_targets()) {
+      renderer_->discard_drawn_camera_frame();
+      return false;
+    }
+    renderer_->complete_drawn_camera_frame(packet);
+    return true;
+  }
+  // An exception leaving a job would stop the render thread for good, so a failure is kept for the
+  // next end_drawn_frame() instead. The producer has already counted this frame, so the history
+  // must count it too; otherwise every later frame would look out of order.
+  void complete_drawn_frame_on_worker(const mw34::temporal::DrawnFrame::Packet &packet) {
+    VisualFloatScope preserve_worker_fp;
+    bool completed = false;
+    try {
+      completed = complete_drawn_frame(packet);
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(drawn_frame_failure_mutex_);
+      drawn_frame_failure_ = std::current_exception();
+    }
+    if (!completed) {
+      renderer_->camera_history = mw34::temporal::History{packet.frame};
+      renderer_->discard_drawn_camera_frame();
+    }
+  }
+  void rethrow_drawn_frame_failure() {
+    std::exception_ptr failure;
+    {
+      std::lock_guard<std::mutex> lock(drawn_frame_failure_mutex_);
+      failure = std::exchange(drawn_frame_failure_, nullptr);
+    }
+    if (failure)
+      std::rethrow_exception(failure);
   }
   void reset_drawn_camera_history() override {
     if (!bridge_config_.temporal_inputs) return;
@@ -6176,6 +6200,9 @@ private:
   bool frontend_canvas_scope_{false};
   mw34::temporal::DrawnFrame drawn_camera_frame_;
   bool temporal_frame_since_present_{};
+  // A failed completion on the render thread, until the game thread reports it.
+  std::mutex drawn_frame_failure_mutex_;
+  std::exception_ptr drawn_frame_failure_;
   struct FailedResizeExtent {
     unsigned width{0};
     unsigned height{0};

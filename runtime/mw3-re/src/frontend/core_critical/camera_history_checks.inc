@@ -1159,28 +1159,44 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
       // flush() hits ProducerViewStage::packet before submitting completion.
       if (stage == cc_mw3_re::testing::ProducerViewStage::camera_history_complete)
         fault_renderer->end_scene();
-      bool threw = false;
-      try {
-        fault_renderer->end_drawn_frame(true);
-      } catch (const std::runtime_error&) {
-        threw = true;
+      const auto end_frame_throws = [&] {
+        try {
+          fault_renderer->end_drawn_frame(true);
+        } catch (const std::runtime_error&) {
+          return true;
+        }
+        return false;
+      };
+      bool threw = end_frame_throws();
+      // The render thread completes the frame after end_drawn_frame() has returned. The failed
+      // frame still counts, but keeps no pair, and the next end_drawn_frame() reports it.
+      const bool reported_next_frame =
+          threaded_checks &&
+          stage == cc_mw3_re::testing::ProducerViewStage::camera_history_complete;
+      if (reported_next_frame) {
+        const auto failed = fault_renderer->camera_history_state();
+        require(!threw && failed.completed_frame() == before_fault + 1 && failed.pairs().empty(),
+                "camera-fault on the render thread kept a pair or lost the frame count");
+        fault_renderer->begin_drawn_frame(42, 1);
+        threw = end_frame_throws();
       }
       require(threw && observer.hits == 1,
               "camera-fault did not throw at the injected completion boundary");
-      require(fault_renderer->camera_history_state().completed_frame() == before_fault &&
-                  !fault_renderer->camera_history_state().pairs().empty(),
+      const auto clock_after_fault = before_fault + (reported_next_frame ? 1 : 0);
+      require(fault_renderer->camera_history_state().completed_frame() == clock_after_fault &&
+                  (reported_next_frame || !fault_renderer->camera_history_state().pairs().empty()),
               "camera-fault advanced History clock or dropped prior pairs before present");
       // Call present() BEFORE abort(false): end_drawn_frame must have cleared
       // temporal_frame_since_present_ at entry so present() resets stale pairs
       // without advancing the clock.
       fault_renderer->present();
-      require(fault_renderer->camera_history_state().completed_frame() == before_fault &&
+      require(fault_renderer->camera_history_state().completed_frame() == clock_after_fault &&
                   fault_renderer->camera_history_state().pairs().empty(),
               "camera-fault present before abort did not clear prior pairs or changed clock");
       // Destructor-equivalent abort(false) must succeed without double-finish
       // and keep producer and consumer clocks aligned.
       fault_renderer->end_drawn_frame(false);
-      require(fault_renderer->camera_history_state().completed_frame() == before_fault &&
+      require(fault_renderer->camera_history_state().completed_frame() == clock_after_fault &&
                   fault_renderer->camera_history_state().pairs().empty(),
               "camera-fault abort(false) advanced History or retained pairs");
       uninstall.target = nullptr;
@@ -1190,19 +1206,50 @@ void check_drawn_camera_bridge(SDL_Window* window, sdlfe::RendererBackend backen
       for (unsigned recovery = 1; recovery <= 2; ++recovery) {
         draw_valid_frame(0.75f + recovery * 0.25f);
         const auto state = fault_renderer->camera_history_state();
-        require(state.completed_frame() == before_fault + recovery && state.pairs().size() == 1,
+        require(state.completed_frame() == clock_after_fault + recovery &&
+                    state.pairs().size() == 1,
                 "camera-fault recovery lost clock alignment");
         const auto& pair = state.pairs().begin()->second;
         require(pair.current &&
                     (recovery == 1
                          ? (!pair.valid() && pair.reset == Reset::transition &&
                             state.last_reset() == Reset::transition)
-                         : (pair.valid() && pair.previous->frame == before_fault + 1)),
+                         : (pair.valid() && pair.previous->frame == clock_after_fault + 1)),
                 "camera-fault did not recover pairing on the second valid frame");
       }
       std::fprintf(stderr, "camera-bridge-fault: %s (%s) passed\n", label,
                    threaded_checks ? "render-thread" : "inline");
     }
+  }
+  // D: ending a frame must not wait for the render thread. The observer holds the completion on the
+  // render thread until end_drawn_frame() has returned on this one.
+  if (threaded_checks) {
+    struct HoldCompletion : cc_mw3_re::testing::ProducerViewObserver {
+      std::promise<void> frame_ended;
+      std::atomic<bool> ended_first{};
+      void producer(const cc_mw3_re::testing::ProducerViewObservation& observation) override {
+        if (observation.stage == cc_mw3_re::testing::ProducerViewStage::camera_history_complete)
+          ended_first = frame_ended.get_future().wait_for(std::chrono::seconds(10)) ==
+                        std::future_status::ready;
+      }
+      void backend(const cc_mw3_re::testing::ProducerViewObservation&) noexcept override {}
+    } hold;
+    auto unblocked = make_check_renderer(window, backend);
+    unblocked->set_viewport(0, 0, 32, 32);
+    require(cc_mw3_re::testing::observe_producer_views(*unblocked, &hold),
+            "camera-nowait could not install the observer");
+    unblocked->begin_drawn_frame(42, 1);
+    unblocked->capture_drawn_camera(camera_history_fixture(0, 0.25f));
+    unblocked->begin_gameplay_world();
+    unblocked->clear(true, 0, 0, 0);
+    quad(*unblocked, 4, 28, .5f, 0xffe08040);
+    unblocked->end_scene();
+    unblocked->end_drawn_frame(true);
+    hold.frame_ended.set_value();
+    require(unblocked->camera_history_state().completed_frame() == 1 && hold.ended_first,
+            "ending a drawn frame waited for the render thread");
+    require(cc_mw3_re::testing::observe_producer_views(*unblocked, nullptr),
+            "camera-nowait could not remove the observer");
   }
   renderer.reset();
 #endif
