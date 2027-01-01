@@ -199,6 +199,11 @@ class EnvironmentConfig:
     def from_dict(cls, data: Dict[str, Any]) -> "EnvironmentConfig":
         # Ours (#1019): validate before coercion can hide an invalid flag or number.
         candidate = cls()
+        # A file with only one end of the horizon gets the widest other end, which always fits.
+        if "horizon_low" in data:
+            candidate.horizon_high = 1.0
+        if "horizon_high" in data:
+            candidate.horizon_low = 0.0
         for name, _, _, _ in ENV_FIELDS:
             if name in data:
                 setattr(candidate, name, data[name])
@@ -223,8 +228,8 @@ class EnvironmentConfig:
             sky_glow_strength=float(data.get("sky_glow_strength", 0.4)),
             sky_glow_focus=float(data.get("sky_glow_focus", 2.0)),
             sky_grade=list(data.get("sky_grade", [0.85, 0.85, 0.95])),
-            horizon_low=float(data.get("horizon_low", 0.03)),
-            horizon_high=float(data.get("horizon_high", 0.28)),
+            horizon_low=float(candidate.horizon_low),
+            horizon_high=float(candidate.horizon_high),
             haze_color=list(data.get("haze_color", [0.52, 0.58, 0.68])),
             haze_scale=list(data.get("haze_scale", [1.0, 1.0, 1.0])),
             fog_distance=float(data.get("fog_distance", 1200.0)),
@@ -277,7 +282,11 @@ def horizon_color(env: EnvironmentConfig, toward_sun: bool) -> List[float]:
     if env.is_interior:
         return [0.0, 0.0, 0.0]
     elevation = math.radians(env.elevation)
-    if toward_sun:
+    if math.cos(elevation) < 1e-5:
+        # Straight overhead, the sun has no side: the shader counts every direction as half.
+        glow = math.exp(-math.pi / 2 * env.sky_glow_focus) + 0.35 * 0.5**3
+        haze = (env.sky_grade[2] + 1.0) / 2
+    elif toward_sun:
         glow = math.exp(-elevation * env.sky_glow_focus) + 0.35
         haze = 1.0
     else:
@@ -379,8 +388,9 @@ def solve_time_of_day(
         cfg.preset_name = "morning"
         cfg.sun_color = [1.0, 0.92, 0.80]
         cfg.ambient_color = [0.60, 0.66, 0.78]
-        # Full daylight by nine o'clock.
-        _set_light(cfg, 0.34 + 0.46 * min(1.0, (h - 7.0) / 2.0), 0.36)
+        # From the sunrise's last value at 07:00 to full daylight at nine o'clock.
+        day = min(1.0, (h - 7.0) / 2.0)
+        _set_light(cfg, 0.34 + 0.46 * day, 0.26 + 0.10 * day)
         # c4m6, a clear morning.
         _set_sky(
             cfg, tint=[0.75, 0.84, 0.98], brightness=1.0, haze=[0.54, 0.58, 0.66],

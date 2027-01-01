@@ -21,6 +21,7 @@ from editor.core.environment import (
     horizon_color,
     light_on_open_ground,
     solve_time_of_day,
+    validate_environment,
 )
 from editor.core.old_lighting import (
     PRESET_TITLES,
@@ -138,6 +139,19 @@ class TestEnvironmentBuilder(unittest.TestCase):
             self.assertAlmostEqual(value, expected, places=3)
         for value, expected in zip(horizon_color(daylight, False), (0.469, 0.443, 0.384)):
             self.assertAlmostEqual(value, expected, places=3)
+
+    def test_a_sun_straight_overhead_has_no_side(self):
+        overhead = EnvironmentConfig(elevation=90.0)
+        self.assertEqual(horizon_color(overhead, True), horizon_color(overhead, False))
+        for value, expected in zip(horizon_color(overhead, True), (0.528, 0.585, 0.681)):
+            self.assertAlmostEqual(value, expected, places=3)
+
+    def test_a_file_with_one_end_of_the_horizon_is_still_read(self):
+        for lighting in ({"horizon_high": 0.02}, {"horizon_low": 0.5},
+                         {"is_interior": True, "horizon_high": 0.0}):
+            with self.subTest(lighting=lighting):
+                read = EnvironmentConfig.from_dict(lighting)
+                validate_environment(read)
 
     def test_a_low_sun_does_not_glare(self):
         # A wall facing a low sun gets all of its light, the ground next to it almost none.
