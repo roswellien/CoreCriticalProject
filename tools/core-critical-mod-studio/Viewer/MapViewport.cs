@@ -356,6 +356,7 @@ public sealed class MapViewport : ContentControl, IDisposable
         PointerPressed = null;
         PointerReleased = null;
         RenderingFailed = null;
+        CameraMoved = null;
         ReleaseGraphics();
         foreach (var group in new[] { ground, picture, objects, overlay, ghost }) group.Children.Clear();
         groundParts.Clear();
