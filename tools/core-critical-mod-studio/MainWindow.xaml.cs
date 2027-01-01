@@ -136,7 +136,7 @@ public partial class MainWindow : Window
         {
             var layout = EnsureLayout();
             // Without the template no folder would work, so don't ask for one.
-            if (!Directory.Exists(layout.TemplatePath))
+            if (!File.Exists(Path.Combine(layout.TemplatePath, "project.example.json")))
                 throw new DirectoryNotFoundException("The Hatamoto project template is missing.");
             await CreateInChosenFolderAsync(
                 "Choose where to keep your new mech", "New Mech", layout,
@@ -265,9 +265,8 @@ public partial class MainWindow : Window
             catch (ExistingProjectException existing)
             {
                 if (!AskToOpenExisting(existing.Folder)) continue;
-                if (ReadExistingProject(existing.Folder, layout) is not { } opened) continue;
-                await OpenInSectionAsync(opened);
-                return;
+                if (await OpenExistingProjectAsync(existing.Folder, layout)) return;
+                continue;
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
@@ -279,17 +278,26 @@ public partial class MainWindow : Window
         }
     }
 
-    // Reads the project as File > Open does. A damaged one is reported like any other folder
-    // that can't be used, and the picker opens again.
-    private StudioProject? ReadExistingProject(string folder, ModStudioLayout layout)
+    // Opens the project as File > Open does. Reading it and showing it can both find damage. That
+    // is reported like any other folder that can't be used, and the picker opens again.
+    private async Task<bool> OpenExistingProjectAsync(string folder, ModStudioLayout layout)
     {
-        try { return StudioProject.Open(folder, layout.InstallRoot); }
-        catch (Exception error)
+        StudioProject? opened = null;
+        try
+        {
+            opened = StudioProject.Open(folder, layout.InstallRoot);
+            await OpenInSectionAsync(opened);
+            return true;
+        }
+        catch (Exception error) when (opened is null || !IsOpen(opened))
         {
             ShowFolderProblem($"The project in {folder} can't be opened. {error.Message}");
-            return null;
+            return false;
         }
     }
+
+    private bool IsOpen(StudioProject project) =>
+        sections.Any(place => ReferenceEquals(place.Section.OpenProject, project));
 
     private async void OpenProject(object sender, RoutedEventArgs e) =>
         await ReplaceProjectAsync("Open a project folder",
