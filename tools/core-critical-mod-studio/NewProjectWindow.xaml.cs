@@ -33,7 +33,7 @@ public partial class NewProjectWindow : Window
 {
     private readonly string kindFolder;
 
-    public NewProjectWindow(NewProjectDialogRequest request)
+    internal NewProjectWindow(NewProjectDialogRequest request)
     {
         kindFolder = request.KindFolder;
         InitializeComponent();
