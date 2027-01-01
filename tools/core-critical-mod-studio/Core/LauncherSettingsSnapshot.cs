@@ -53,6 +53,24 @@ public static class LauncherSettingsSnapshot
             PackLibrary.RequireOrdinaryPath(packFolder);
             PackLibrary.RequireOrdinaryPath(Path.GetFullPath(packFolder));
         }
+        var stock = ResolveStock(settings);
+
+        var runner = new NativeGameRunner(layout.InstallRoot, dataRoot);
+        var runtimeRoot = runner.FindRuntimeRoot()
+            ?? throw new FileNotFoundException("The bundled MW3-RE runtime is missing.");
+        ExportSource.RequireUnlinkedPath(runtimeRoot);
+        ExportSource.RequireUnlinkedPath(Path.Combine(runtimeRoot, "runtime.json"));
+        var runtime = Mw3ReRuntimeContract.ReadStructure(runtimeRoot).Executable;
+        ExportSource.RequireUnlinkedPath(runtime);
+        return new LauncherInputs(settings, stock, runtime);
+    }
+
+    /// <summary>
+    /// The player's original game folder. Showing a map needs only this, not the runtime.
+    /// </summary>
+    public static string ResolveStock(LauncherSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
         if (!string.IsNullOrWhiteSpace(settings.GamePath))
             PackLibrary.RequireOrdinaryPath(settings.GamePath);
         if (string.IsNullOrWhiteSpace(settings.GamePath)
@@ -71,14 +89,6 @@ public static class LauncherSettingsSnapshot
         var stock = Path.TrimEndingDirectorySeparator(Path.GetFullPath(validation.GameDirectory));
         ExportSource.RequireUnlinkedPath(stock);
         ExportSource.RequireUnlinkedPath(validation.ExecutablePath);
-
-        var runner = new NativeGameRunner(layout.InstallRoot, dataRoot);
-        var runtimeRoot = runner.FindRuntimeRoot()
-            ?? throw new FileNotFoundException("The bundled MW3-RE runtime is missing.");
-        ExportSource.RequireUnlinkedPath(runtimeRoot);
-        ExportSource.RequireUnlinkedPath(Path.Combine(runtimeRoot, "runtime.json"));
-        var runtime = Mw3ReRuntimeContract.ReadStructure(runtimeRoot).Executable;
-        ExportSource.RequireUnlinkedPath(runtime);
-        return new LauncherInputs(settings, stock, runtime);
+        return stock;
     }
 }

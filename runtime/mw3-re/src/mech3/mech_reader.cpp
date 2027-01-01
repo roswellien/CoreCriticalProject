@@ -270,6 +270,33 @@ void read_weapons(MechDfn& dfn, Config& c, zrdr::Node* body, const HeadValues& h
 }
 }  // namespace
 
+// Ours (#1346): the loop's body is a helper of its own, so a map's own record is
+// read by exactly the same code as a stock one. The Config goes into the list where
+// the loop put it, before the body is read, as the exe did.
+namespace {
+void read_one_configuration(MechDfn& dfn, const HeadValues& head, Config* c, const char* name,
+                            zrdr::Node* body) {
+  c->accel_rate = head.accel_rate, c->decel_rate = head.decel_rate;
+  c->turn_rate = head.half_turn_rate, c->turn_accel = head.turn_accel_factor;
+  if (std::strncmp(name, "train", 5) == 0) c->training = 1;
+  read_equipment(*c, body, head);
+  zrdr::Node* internal = zrdr::find(body, "internal");
+  if (internal && internal->list[1].type == zrdr::String && crt::msvc_stricmp(internal->list[1].s, "endosteel") == 0)
+    c->endo_steel = 1;
+  int32_t rating = 200;
+  bool xl = false;
+  if (zrdr::Node* e = zrdr::find(body, "engine")) {
+    zrdr::get_int(e, "rating", &rating);
+    zrdr::get_bool(e, "xl", &xl);
+    zrdr::get_float(e, "max_turn_rate", &c->turn_rate);  // not halved, unlike the mech's
+  }
+  c->set_engine(rating);
+  c->xl = xl;
+  read_armor(*c, body, head);
+  read_weapons(dfn, *c, body, head);
+}
+}  // namespace
+
 // Each loadout: its equipment, internal structure, engine, armor and weapons.
 bool read_configurations(MechDfn& dfn, const HeadValues& head) {
   zrdr::Node* found = zrdr::find(dfn.reader, "configurations");
@@ -282,26 +309,123 @@ bool read_configurations(MechDfn& dfn, const HeadValues& head) {
     zrdr::Node* body = &list[2 + 2 * i];
     auto* c = new Config(dfn.index, name);
     dfn.configs->configs.push_back(c);
-    c->accel_rate = head.accel_rate, c->decel_rate = head.decel_rate;
-    c->turn_rate = head.half_turn_rate, c->turn_accel = head.turn_accel_factor;
-    if (std::strncmp(name, "train", 5) == 0) c->training = 1;
-    read_equipment(*c, body, head);
-    zrdr::Node* internal = zrdr::find(body, "internal");
-    if (internal && internal->list[1].type == zrdr::String && crt::msvc_stricmp(internal->list[1].s, "endosteel") == 0)
-      c->endo_steel = 1;
-    int32_t rating = 200;
-    bool xl = false;
-    if (zrdr::Node* e = zrdr::find(body, "engine")) {
-      zrdr::get_int(e, "rating", &rating);
-      zrdr::get_bool(e, "xl", &xl);
-      zrdr::get_float(e, "max_turn_rate", &c->turn_rate);  // not halved, unlike the mech's
-    }
-    c->set_engine(rating);
-    c->xl = xl;
-    read_armor(*c, body, head);
-    read_weapons(dfn, *c, body, head);
+    read_one_configuration(dfn, head, c, name, body);
   }
   return true;
+}
+
+namespace {
+// Ours (#1346): what the stock reader takes for granted in a loadout body. A stock definition
+// always has it; a map's record is someone's own file, and reading a wrong one would crash.
+// Empty when the body can be read, else what is wrong with it.
+std::string map_loadout_body_fault(zrdr::Node* body) {
+  const auto is_text = [](const zrdr::Node& node) { return node.type == zrdr::String && node.s; };
+  const auto has_items = [](const zrdr::Node& node, int32_t items) {
+    return node.type == zrdr::List && zrdr::list_count(&node) > items;
+  };
+  if (const zrdr::Node* internal = zrdr::find(body, "internal"); internal && !has_items(*internal, 1)) {
+    return "its internal structure can't be read";
+  }
+  if (const zrdr::Node* equipment = zrdr::find(body, "equipment")) {
+    if (equipment->type != zrdr::List) return "its equipment is not a list";
+    for (int32_t k = 1; k < zrdr::list_count(equipment); ++k) {
+      const zrdr::Node& item = equipment->list[k];
+      const bool is_kind_and_part = has_items(item, 2) && is_text(item.list[1]) && is_text(item.list[2]);
+      const bool has_readable_tech = !has_items(item, 3) || is_text(item.list[3]);
+      if (!is_text(item) && !(is_kind_and_part && has_readable_tech)) {
+        return "a piece of its equipment can't be read";
+      }
+    }
+  }
+  const zrdr::Node* weapons = zrdr::find(body, "weapons");
+  if (!weapons) return "";
+  if (weapons->type != zrdr::List) return "its weapons are not a list";
+  for (int32_t k = 1; k < zrdr::list_count(weapons); ++k) {
+    zrdr::Node& weapon = weapons->list[k];
+    if (!has_items(weapon, 2) || !is_text(weapon.list[1]) || !is_text(weapon.list[2])) {
+      return "a weapon of it can't be read";
+    }
+    // The stock reader leaves an unknown weapon out; the map's mech would be short of it unseen.
+    if (weapon_index(weapon.list[1].s) == -1) {
+      return std::string("this game has no weapon '") + weapon.list[1].s + "'";
+    }
+    zrdr::Node* ammo = zrdr::find(&weapon, "ammo");
+    if (!ammo) continue;
+    const bool has_rounds = has_items(*ammo, 1) && ammo->list[1].type == zrdr::Int;
+    const zrdr::Node* extra = zrdr::find(&weapon, "extra");
+    if (!has_rounds || (extra && extra->type != zrdr::List)) return "a weapon's ammunition can't be read";
+  }
+  return "";
+}
+}  // namespace
+
+// Ours (#1346): whether an open archive holds the map's own drop loadout record.
+bool map_loadout_record_exists() {
+  zrdr::Node* tree = zrdr::load(kMapLoadoutRecord);
+  if (tree == nullptr) return false;
+  zrdr::free_node(tree);
+  return true;
+}
+
+// Ours (#1346): the map's own drop loadout, read as one of a mech's loadout bodies.
+// Only the game's own mechs (not the Elemental) can be named. The body is read with
+// the stock reader's code; a firepoint the chassis does not have would be appended
+// to its list by that code, so the list is rolled back to what it was and the
+// loadout check then refuses the weapon's place.
+Config* read_map_loadout(std::string* fault) {
+  zrdr::Node* tree = zrdr::load(kMapLoadoutRecord);
+  if (!tree) return nullptr;
+  if (fault) fault->clear();
+  if (tree->type != zrdr::List || zrdr::list_count(tree) < 2 || tree->list[1].type != zrdr::List) {
+    if (fault) *fault = "its record is not a list of names and values";
+    zrdr::free_node(tree);
+    return nullptr;
+  }
+  zrdr::Node* record = &tree->list[1];
+  int32_t version = 0;
+  const bool has_version = zrdr::get_int(record, "version", &version);
+  const char* mech = zrdr::get_string(record, "mech");
+  zrdr::Node* body = zrdr::find(record, "configuration");
+  if (!has_version || version != 1) {
+    if (fault) *fault = "its version is not 1";
+  } else if (!mech || !body || body->type != zrdr::List) {
+    if (fault) *fault = "it has no mech and loadout body";
+  } else if (const std::string body_fault = map_loadout_body_fault(body); !body_fault.empty()) {
+    if (fault) *fault = body_fault;
+  } else {
+    constexpr int32_t kElemental = 7;  // as in dedicated_loadout.cpp
+    const int32_t roster = mech_index(mech);
+    MechDfn* dfn = roster >= 0 && roster < kBuiltinMechs && roster != kElemental ? mech_dfn(roster) : nullptr;
+    if (dfn == nullptr || !dfn->loaded || !dfn->configs || dfn->configs->configs.empty() ||
+        !dfn->firepoints) {
+      if (fault) *fault = std::string("its mech '") + mech + "' is not one of the game's own";
+    } else {
+      // The head the mech's own loadouts were read with: its tech, and the movement
+      // of its first loadout (a made Config takes the movement of its base anyway).
+      HeadValues head;
+      head.tech = mech_tech(roster);
+      const Config* first = dfn->configs->configs.front();
+      head.half_turn_rate = first->turn_rate;
+      head.accel_rate = first->accel_rate;
+      head.decel_rate = first->decel_rate;
+      head.turn_accel_factor = first->turn_accel;
+      const size_t firepoints_before = dfn->firepoints->size();
+      auto* c = new Config(roster, "map");
+      read_one_configuration(*dfn, head, c, "map", body);
+      // A body tells the sinks' type only by the ones outside the engine. With the engine's ten
+      // alone the record says it, or double sinks would turn into single ones.
+      bool has_double_sinks = false;
+      if (zrdr::get_bool(record, "double_sinks", &has_double_sinks) && has_double_sinks) c->double_sinks = 1;
+      if (dfn->firepoints->size() > firepoints_before) {
+        for (size_t i = firepoints_before; i < dfn->firepoints->size(); ++i) delete (*dfn->firepoints)[i];
+        dfn->firepoints->resize(firepoints_before);
+      }
+      zrdr::free_node(tree);
+      return c;
+    }
+  }
+  zrdr::free_node(tree);
+  return nullptr;
 }
 
 namespace {
