@@ -1,4 +1,16 @@
 #version 450
+#ifdef MW34_NATIVE_ALPHA
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4467], 4462, 32);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 32);
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+bool bad=false;
+#include "native_alpha_math.glsl"
+#endif
 // Direct3D 6 transformed-and-lit vertex (D3DFVF_TLVERTEX, 32 bytes): screen x,y, z, rhw, diffuse, specular, u,v.
 layout(location=11) out vec4 radialEye;
 layout(location=12) out vec3 radialScreen;
@@ -6,8 +18,10 @@ layout(location=0) in vec4 position;
 layout(location=1) in uint diffuse;
 layout(location=2) in uint specular;
 layout(location=3) in vec2 uv;
+#ifndef MW34_NATIVE_ALPHA
 layout(location=4) in vec3 smoothNormal;
 layout(location=5) in vec4 rawFog;
+#endif
 layout(location=0) out vec2 uvPerspective;
 layout(location=1) noperspective out vec2 uvAffine;
 layout(location=2) out vec4 colorSmooth;
@@ -37,17 +51,32 @@ layout(set=1,binding=0,std140) uniform SunLighting {
  vec4 hemisphere;
 } sun;
 
-layout(push_constant) uniform Push { vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; vec4 radialProjection; } draw;
+layout(push_constant) uniform Push {
+    vec4 target; vec4 fogColor; vec4 factor; uvec4 mode; vec4 radialProjection;
+#ifdef MW34_NATIVE_ALPHA
+    vec4 softEdge; vec4 canvas;
+#endif
+} draw;
 vec4 unpack(uint c) { return vec4((c >> 16) & 255u, (c >> 8) & 255u, c & 255u, c >> 24) / 255.0; }
 void main() {
+#ifdef MW34_NATIVE_ALPHA
+    fogFactors = vec4(0.0);
+    // Keep the same producer-canvas conversion as the unlit device-TL path.
+    precise vec2 shifted=position.xy-draw.canvas.xy;
+    precise vec2 scaled=shifted*draw.target.xy;
+    precise vec2 screen=vec2(isinf(scaled.x) ? scaled.x:exactDivide(scaled.x,draw.canvas.z),
+                            isinf(scaled.y) ? scaled.y:exactDivide(scaled.y,draw.canvas.w));
+#else
     fogFactors = rawFog;
+    vec2 screen=position.xy;
+#endif
     // Direct3D pixel centres lie on integer coordinates; Vulkan's lie on half-integers (target.z = 0.5).
     float w = 1.0 / position.w;
-    vec2 ndc = (position.xy + draw.target.z) / draw.target.xy * 2.0 - 1.0;
+    vec2 ndc = (screen + draw.target.z) / draw.target.xy * 2.0 - 1.0;
     gl_Position = vec4(ndc * w, position.z * w, w);
     // TL may carry a texture RHW independent of reversed depth. Clip W
     // cancels perspective interpolation before the fragment divides by depth.
-    vec2 offset = (position.xy - draw.radialProjection.zw) * draw.radialProjection.xy;
+    vec2 offset = (screen - draw.radialProjection.zw) * draw.radialProjection.xy;
     radialScreen = gl_Position.xyw;
     radialEye = vec4(offset, draw.target.w, position.z) * w;
     gl_PointSize = 1.0;  // D3DPT_POINTLIST: one pixel (ignored for triangles)
@@ -55,14 +84,19 @@ void main() {
     uvAffine = uv;
     // Sky dome/horizon (extra.w >= 2) keep their original vertex colour; lit receivers use neutral albedo.
     colorSmooth=colorFlat=(sun.extra.w>1.5||(draw.mode.x&4u)==0u)?unpack(diffuse):vec4(1.0,1.0,1.0,unpack(diffuse).a);
-    vec3 camera=vec3((position.x-sun.projection.z)/(sun.projection.x*position.z),
-                     (position.y-sun.projection.w)/(sun.projection.y*position.z),sun.extra.x/position.z);
+    vec3 camera=vec3((screen.x-sun.projection.z)/(sun.projection.x*position.z),
+                     (screen.y-sun.projection.w)/(sun.projection.y*position.z),sun.extra.x/position.z);
     vec4 p=vec4(camera,1.0);
     worldPosition=vec3(dot(sun.normal0,p),dot(sun.normal1,p),dot(sun.normal2,p));
     shadowPosition=worldPosition;
-    screenPos=position.xy;
+    screenPos=screen;
     // Native cameras are rigid. The adapter has already applied the model's
     // inverse-transpose before clipping these camera-space normals.
+#ifdef MW34_NATIVE_ALPHA
+    // These blended packets use haze-only shading, never opaque surface normals.
+    worldNormal=vec3(0.0);
+#else
     worldNormal=vec3(dot(sun.normal0.xyz,smoothNormal),dot(sun.normal1.xyz,smoothNormal),dot(sun.normal2.xyz,smoothNormal));
+#endif
     specularSmooth=specularFlat=vec4(0.0,0.0,0.0,unpack(specular).a);
 }

@@ -61,6 +61,8 @@ Clip2D& clip2d();
 
 // Each clips clip2d().tl[0 .. *count) in place, rewrites *count and returns
 // 0 when fewer than 3 vertices are left (the polygon is dropped), else 1.
+int32_t clip2d_depth(const ScreenClip &r, int32_t *count, Clip2D &buffers,
+                     bool alpha_perspective = false);
 int32_t clip2d_flat(const ScreenClip& r, int32_t* count);         // 0x00529ce0
 int32_t clip2d_lit(const ScreenClip& r, int32_t* count);          // 0x0052aaf0
 int32_t clip2d_textured(const ScreenClip& r, int32_t* count);     // 0x0052bd10
