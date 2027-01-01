@@ -20,7 +20,7 @@ ROOT = TOOLS.parents[2]
 sys.path[:0] = [str(TOOLS), str(TOOLS/'tests'), str(ROOT/'tools/packs')]
 import donor_prepare_export as prepare
 from donor_closure import SOILS, digest, inventory, record, write_json
-from donor_definition import get
+from donor_definition import get, put
 from test_donor_fit import authored_project, run_donor_fit, save_json
 from mech_model_converter.core import convert
 
@@ -29,6 +29,9 @@ def fixture(root):
     request, settings = authored_project(root)
     definition = json.loads((ROOT/'tests/fixtures/donor-export/definition.json').read_text())
     definition[0][1] = ['true']
+    # Every real mech has an armed loadout and names its cockpit.
+    put(get(get(definition[0], 'configurations'), 'primary'), 'weapons', [['MGUN', 'firepoint02']])
+    put(definition[0], 'hud', ['cage', ['mech_donor_hud', 0.0, 0.0, 0.0]])
     definition_record = save_json(root/'stock/definition.json', definition)
     summary = json.loads((root/'stock/stock-summary.json').read_text())
     summary['definition'] = definition_record
@@ -69,12 +72,79 @@ def fixture(root):
     return root/'prepare.json', runtime, stock
 
 
+def joints(*rows):
+    """Build a small model tree from (name, parent name) rows."""
+    nodes, index = [], {}
+    for name, parent in rows:
+        index[name] = len(nodes)
+        parents = [] if parent is None else [index[parent]]
+        for owner in parents:
+            nodes[owner]['child_indices'].append(len(nodes))
+        nodes.append(dict(name=name, parent_indices=parents, child_indices=[], model_index=7))
+    return dict(nodes=nodes)
+
+
+def parent_name(model, name):
+    node = next(node for node in model['nodes'] if node['name'] == name)
+    return model['nodes'][node['parent_indices'][0]]['name']
+
+
+class RealMw3DataTests(unittest.TestCase):
+    """Shapes found in MW3's own Bushwacker, which the made-up fixtures didn't have."""
+
+    def test_head_muzzles_move_from_the_torso_to_the_head(self):
+        model = joints(('hip', None), ('torso', 'hip'), ('head', 'torso'), ('rarm', 'torso'),
+                       ('rhand', 'rarm'), ('firepoint01', 'rhand'), ('firepoint05', 'torso'),
+                       ('firepoint10', 'torso'))
+        prepare.hang_firepoints(model, dict(firepoint01='rarm', firepoint05='rtorso', firepoint10='head'))
+        self.assertEqual(parent_name(model, 'firepoint10'), 'head')
+        self.assertEqual(parent_name(model, 'firepoint05'), 'torso')
+        self.assertEqual(parent_name(model, 'firepoint01'), 'rhand')
+        for number, node in enumerate(model['nodes']):
+            for child in node['child_indices']:
+                self.assertEqual(model['nodes'][child]['parent_indices'], [number], node['name'])
+            for parent in node['parent_indices']:
+                self.assertEqual(model['nodes'][parent]['child_indices'].count(number), 1, node['name'])
+        with self.assertRaisesRegex(ValueError, 'firepoint09'):
+            prepare.hang_firepoints(model, dict(firepoint09='torso'))
+
+    def test_far_model_gets_the_missing_toes_without_any_shape(self):
+        close = joints(('hip', None), ('lfoot', 'hip'), ('rfoot', 'hip'), ('ltoe01', 'lfoot'), ('rtoe02', 'rfoot'))
+        distant = joints(('hip', None), ('rfoot', 'hip'), ('lfoot', 'hip'), ('rtoe02', 'rfoot'))
+        prepare.add_empty_toes(close, distant)
+        self.assertEqual(len(distant['nodes']), 5)
+        self.assertEqual(parent_name(distant, 'ltoe01'), 'lfoot')
+        self.assertEqual(distant['nodes'][-1]['model_index'], -1)
+        self.assertEqual(distant['nodes'][3]['model_index'], 7, 'an existing toe was changed')
+        self.assertEqual(close['nodes'][3]['model_index'], 7, 'the close model was changed')
+
+    def test_only_loadouts_without_weapons_are_left_out(self):
+        armed, unarmed = ['weapons', [['MGUN', 'firepoint01']]], ['engine', ['rating', [275]]]
+        definition = [['configurations', ['PRIMARY', armed, 'training1', unarmed, 'training2', armed]]]
+        self.assertEqual(prepare.leave_out_unarmed_loadouts(definition), ['training1'])
+        self.assertEqual(definition, [['configurations', ['PRIMARY', armed, 'training2', armed]]])
+        with self.assertRaisesRegex(ValueError, 'None of the loadouts'):
+            prepare.leave_out_unarmed_loadouts([['configurations', ['training1', unarmed]]])
+
+    def test_borrowed_cage_gets_the_library_name_once(self):
+        registry = dict(shares=[dict(kind='cockpit', stock='mech_old_hud')])
+        definition = [['hud', ['cage', ['mech_old_hud', 0.0, 0.0, 0.0]]]]
+        for _ in range(2):
+            prepare.name_borrowed_cage(definition, registry)
+            self.assertEqual(definition, [['hud', ['cage', ['mech_old_hud.flt', 0.0, 0.0, 0.0]]]])
+
+
 class PreparationTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)/'project'
-        self.root.mkdir()
+        root = Path(self.temporary.name)/'project'
+        root.mkdir()
+        self.use_project(root)
+
+    def use_project(self, root):
+        """Write an authored project here. The Studio's own export checks start from one too."""
+        self.root = root
         self.request, self.runtime, self.stock = fixture(self.root)
         self.order = []
         self.ranges = dict(saved=dict(run=[.8, 1.]), capped=dict(run=1.45))
@@ -224,7 +294,6 @@ class PreparationTests(unittest.TestCase):
                 result = self.native(runtime, mode, source, stock, cancellation)
                 if mode == '--inventory-mech-source':
                     definition = next((source/'payload/mod/zbd/reader').glob('dfn_*.json'))
-                    from donor_definition import put
                     document = json.loads(definition.read_text())
                     configuration = get(get(document[0], 'configurations'), 'primary')
                     put(configuration, 'weapons' if resource == 'weapons' else 'equipment',

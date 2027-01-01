@@ -154,7 +154,14 @@ def native(runtime, mode, source, stock, cancellation=None):
             process.wait()
 
 
-def recipe_from_inventory(report, roster, model, omissions):
+def recipe_from_inventory(report, roster, model, omissions, registry=None):
+    """Turn the game's list of what the mech takes from MW3 into the recipe that it checks.
+
+    registry holds the stock shares. The collector lists those effects and the voice too, but
+    the source check reads them from the shares and refuses a recipe that names them again.
+    """
+    shared = {('sound' if share['kind'] == 'voice' else share['kind'], share['stock'].lower())
+              for share in (registry or {}).get('shares', [])}
     _schema(report, "stock-inventory")
     require(report["roster"] == roster and report["model"] == model
             and report["omissions"] == omissions and not report["failures"],
@@ -168,6 +175,10 @@ def recipe_from_inventory(report, roster, model, omissions):
         require(key not in seen and row["name"] == row["name"].lower(),
                 "Duplicate or noncanonical native stock service.")
         seen.add(key)
+        # The collector also lists what the mech brings itself. The recipe only names what it
+        # takes from MW3; the game finds the mech's own files on its own.
+        if row["source"] == "own" or key in shared:
+            continue
         if row["kind"] in {"effect", "node"} and row["source"] == "stock":
             require(set(row["worlds"]) == set(report["worlds"]),
                     f"Incomplete world coverage for {row['name']}.")

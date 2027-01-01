@@ -44,6 +44,17 @@ class ClosureTests(unittest.TestCase):
         recipe = recipe_from_inventory(report, 'new', 'new', [])
         self.assertEqual(len(recipe['soils']), 22)
         self.assertEqual(recipe['stock_services'], [dict(kind='effect', name='effect', source='stock')])
+        # The mech's own effects and its stock shares are listed too, but don't belong in the recipe.
+        own = dict(own=dict(kind='effect', name='new_eject', source='own', worlds=[], evidence=[]))
+        shared = dict(shared=dict(kind='effect', name='old_destroy', source='stock',
+                                  worlds=['world1', 'world2'], evidence=[]),
+                      voice=dict(kind='sound', name='mech_old', source='stock', worlds=[], evidence=[]))
+        registry = dict(shares=[dict(kind='effect', stock='Old_destroy'), dict(kind='voice', stock='mech_old')])
+        for name, extra, shares in (('own', own, None), ('shared', shared, registry)):
+            extended = copy.deepcopy(report)
+            extended['stock_services'].update(extra)
+            with self.subTest(extra=name):
+                self.assertEqual(recipe_from_inventory(extended, 'new', 'new', [], shares), recipe)
         for fault in ('soil', 'world', 'failure', 'identity'):
             changed = copy.deepcopy(report)
             if fault == 'soil':

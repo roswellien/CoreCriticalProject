@@ -20,7 +20,7 @@ from pathlib import Path
 
 from donor_closure import (digest, file_table, inventory, native, record, recipe_from_inventory,
                            relative, shares, stock_candidates, write_json)
-from donor_definition import (GAITS, get, identities, pairs, prepare_definition, put,
+from donor_definition import (GAITS, get, identities, pairs, prepare_definition, put, remove,
                               required_firepoints, require, roster_text, scalar)
 from donor_engine_gates import GATES_PATH, development_minimum, release_minimum
 from donor_provenance import output_records, role, write_provenance
@@ -384,6 +384,78 @@ def merge_cockpit(stage, source, project, model, run, bases, conversion, definit
     return visual
 
 
+def hang_firepoints(base, required):
+    """Hang every muzzle under the part that its definition names.
+
+    MW3's own mechs hang the head's muzzles on the torso. The source check wants them under
+    the head, and only accepts the torso for the side torsos, which have no part of their own.
+    The marked position is written afterwards, so moving a node here doesn't move the muzzle.
+    """
+    nodes = base['nodes']
+    index = {node['name'].lower(): number for number, node in enumerate(nodes)}
+    for name, part in required.items():
+        part = 'torso' if part in ('ltorso', 'rtorso') else part
+        require(name in index and part in index, f'{name} or its part {part} is missing from the base model.')
+        muzzle, owner = index[name], index[part]
+        ancestor = muzzle
+        while ancestor != owner and nodes[ancestor]['parent_indices']:
+            ancestor = nodes[ancestor]['parent_indices'][0]
+        if ancestor == owner:
+            continue
+        for parent in nodes[muzzle]['parent_indices']:
+            nodes[parent]['child_indices'].remove(muzzle)
+        nodes[muzzle]['parent_indices'] = [owner]
+        nodes[owner]['child_indices'].append(muzzle)
+
+
+def leave_out_unarmed_loadouts(definition):
+    """Remove loadouts without a weapon and return their names.
+
+    MW3's Bushwacker has one for the Training missions. An imported mech isn't used there,
+    and the source check refuses a loadout that can't fight.
+    """
+    configurations = get(definition[0], 'configurations')
+    unarmed = [name for name, loadout in pairs(configurations).items() if not get(loadout, 'weapons')]
+    require(len(unarmed) < len(pairs(configurations)), 'None of the loadouts has a weapon.')
+    for name in unarmed:
+        remove(configurations, name)
+    return unarmed
+
+
+def add_empty_toes(close, distant):
+    """Give the far model the close model's toe joints, with nothing attached.
+
+    The falling and getting-up movements are borrowed from MW3 and name the toes. MW3's far
+    models have none, but the source check wants a joint for every part that a movement names.
+    An empty joint draws nothing, so the far model looks the same.
+    """
+    names = {node['name'].lower() for node in distant['nodes']}
+    for toe in close['nodes']:
+        if not re.fullmatch(r'[lr]toe[0-9]{2}', toe['name'].lower()) or toe['name'].lower() in names:
+            continue
+        foot = close['nodes'][toe['parent_indices'][0]]['name'].lower()
+        owner = next((number for number, node in enumerate(distant['nodes'])
+                      if node['name'].lower() == foot), None)
+        require(owner is not None, f"The far model has no {foot} for {toe['name']}.")
+        joint = dict(copy.deepcopy(toe), model_index=-1, parent_indices=[owner], child_indices=[])
+        distant['nodes'][owner]['child_indices'].append(len(distant['nodes']))
+        distant['nodes'].append(joint)
+
+
+def name_borrowed_cage(definition, registry):
+    """Name the cage of a borrowed cockpit as MW3's model library does, with ".flt".
+
+    MW3's own definitions leave the ending out. The game only needs the "hud" block and
+    never looks the name up, but the source check compares it with the cockpit's real parts.
+    """
+    borrowed = [entry['stock'] for entry in registry['shares'] if entry['kind'] == 'cockpit']
+    require(len(borrowed) == 1, 'A borrowed cockpit needs exactly one stock cockpit share.')
+    cage = get(get(definition[0], 'hud'), 'cage')
+    require(isinstance(cage, list) and cage and isinstance(cage[0], str), 'The definition has no HUD cage.')
+    if cage[0].lower() == borrowed[0].lower():
+        cage[0] = borrowed[0] + '.flt'
+
+
 def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellation=None):
     require(cancellation is None or not cancellation.is_set(), 'Preparation cancelled.')
     request, inputs, project, settings, run, summary, imported, loadout, conversion = read_inputs(request_path, runtime, stock)
@@ -447,13 +519,16 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
         require_confirmed_movements(inputs.read(run/'fit-report.json'), run, gait_report)
         definition = prepare_definition(Path(request['definition']).read_bytes(), loadout, model)
         cap_movement_ranges(definition, gait_report['transitions'])
+        unarmed = leave_out_unarmed_loadouts(definition)
         omissions = list(loadout['omissions'])
         required = required_firepoints(definition)
         markers = inputs.read(Path(request['markers'])) if request['markers'] else None
         positions = verify_marks(markers, required, settings['accepted']['report_sha256'],
             digest(root/'loadout.json')['sha256'], [row['bwmesh']['sha256'] for row in conversion['lods']])
+        base_models = [decode(Path(path).read_bytes()) for path in bases['bases']]
+        add_empty_toes(*base_models)
         for lod in (0, 1):
-            base = decode(Path(bases['bases'][lod]).read_bytes())
+            base = base_models[lod]
             if required:
                 firepoint = dependency('build_firepoint_pack') if (TOOLS/'build_firepoint_pack.py').is_file() else None
                 if firepoint is None:
@@ -464,6 +539,7 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
                     spec.loader.exec_module(firepoint)
                 refs = firepoint.reference_frames(relative(Path(request['conversion']).parent,
                                                           conversion['lods'][lod]['bwmesh']['path']).read_bytes())
+                hang_firepoints(base, required)
                 base, mounts = firepoint.update_positions(base, positions[lod], refs)
                 if lod == 0:
                     close_mounts = mounts
@@ -489,6 +565,8 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
         effect_overlay_data = decode(effect_overlays.read_bytes()) if effect_overlays.is_file() else None
         cockpit_visual = merge_cockpit(stage, source, project, model, run, bases,
             Path(request['conversion']).parent, definition, registry)
+        if cockpit_visual is None:
+            name_borrowed_cage(definition, registry)
         write_json(source/'payload/mod/zbd/mech-stock-shares.json', registry)
         definition_relative = f'payload/mod/zbd/reader/dfn_{roster}.zrd.json'
         write_json(source/definition_relative, definition)
@@ -534,7 +612,7 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
         before_inventory = inventory(inventory_source)
         native_result = native(runtime, '--inventory-mech-source', inventory_source, stock, cancellation)
         stock_report = decode(native_result, 16*1024*1024)
-        recipe = recipe_from_inventory(stock_report, roster, model, omissions)
+        recipe = recipe_from_inventory(stock_report, roster, model, omissions, registry)
         require(inventory(inventory_source) == before_inventory, 'Inventory input changed during native collection.')
         require(stock_report['definition'] == record(inventory_source/definition_relative, definition_relative)
                 and stock_report['mod'] == record(inventory_source/'payload/mod/mod.txt', 'payload/mod/mod.txt'),
@@ -613,7 +691,7 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
             provenance=record(source/'donor-provenance.json', 'source/donor-provenance.json'),
             inputs={f'input_{index:04}': value for index, value in enumerate(provenance_inputs.values())},
             runtime=record(runtime, runtime.name), stock_inputs=stock_report['stock_inputs'], outputs=outputs,
-            tools=tools, warnings=[])
+            tools=tools, warnings=[f'Left out the loadout {name}: it has no weapons.' for name in unarmed])
         _schema(report, 'prepare-export-report')
         write_json(stage/'prepare-export-report.json', report)
         if request['engine_mode'] == 'development':

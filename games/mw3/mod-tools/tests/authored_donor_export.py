@@ -9,16 +9,14 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_donor_prepare_export import PreparationTests, fixture
+from test_donor_prepare_export import PreparationTests
 
 
 def main():
     root = Path(sys.argv[1]).resolve()
     root.mkdir(parents=True)
     case = PreparationTests()
-    case.root = root
-    case.request, case.runtime, case.stock = fixture(root)
-    case.order = []
+    case.use_project(root)
     result = case.run_prepare()
     print(json.dumps(result))
 
