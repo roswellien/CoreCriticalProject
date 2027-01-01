@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdio>
 #include <memory>
+#include <string>
 
 #include "gamez/znetwork/znet_dplay.h"
 #include "gamez/zutil/zutl_msgdll.h"
@@ -20,6 +21,7 @@ using znet::DedicatedScore;
 struct ShownScore {
   std::array<uint32_t, znet::kDedicatedPlaces> pilots = {};
   std::array<DedicatedScore, znet::kDedicatedPlaces> scores = {};
+  std::array<std::string, znet::kDedicatedPlaces> names;
   bool has_warned = false;  // that the last minute has begun
   bool has_told_end = false;
 };
@@ -34,11 +36,17 @@ void say(float seconds, int32_t message_id) {
   message_panel_add_for(seconds, "%s", zutl::format_message(message_id, nullptr).c_str());
 }
 
+// Empty while the name is not known: a new pilot's state can arrive before it.
+std::string known_name(uint32_t pilot_id) {
+  const char* name = pilot_id != 0 ? znet::player_name(pilot_id) : nullptr;
+  return name != nullptr ? name : "";
+}
+
 void add_line(MultiplayerGame& game, uint32_t pilot_id) {
-  const char* name = znet::player_name(pilot_id);
+  const std::string name = known_name(pilot_id);
   auto player = std::make_unique<LobbyPlayer>();
   player->id = pilot_id;
-  player->name = name != nullptr && *name != '\0' ? name : "Pilot";
+  player->name = !name.empty() ? name : "Pilot";
   auto line = std::make_unique<ScoreLine>();
   line->kind = 1;  // a player's
   player->score = line.get();
@@ -63,7 +71,14 @@ void set_pilots(MultiplayerGame& game,
     player = players.erase(player);
   }
   for (uint32_t pilot_id : pilots) {
-    if (game.lobby_player(pilot_id) == nullptr) add_line(game, pilot_id);
+    if (pilot_id == 0) continue;
+    LobbyPlayer* const player = game.lobby_player(pilot_id);
+    const std::string name = known_name(pilot_id);
+    if (player == nullptr) {
+      add_line(game, pilot_id);
+    } else if (!name.empty()) {
+      player->name = name;
+    }
   }
 }
 
@@ -71,23 +86,30 @@ void show_table(const znet::DedicatedWorldState& state) {
   MultiplayerGame* game = mission_multiplayer_game();
   if (game == nullptr) return;
   std::array<uint32_t, znet::kDedicatedPlaces> pilots;
-  for (size_t i = 0; i < pilots.size(); ++i) pilots[i] = state.mechs[i].pilot_id;
+  std::array<std::string, znet::kDedicatedPlaces> names;
+  for (size_t i = 0; i < pilots.size(); ++i) {
+    pilots[i] = state.mechs[i].pilot_id;
+    names[i] = known_name(pilots[i]);
+  }
   const std::array<DedicatedScore, znet::kDedicatedPlaces>& scores = state.board.scores;
   const bool is_shown = pilots == g_shown.pilots && std::equal(scores.begin(), scores.end(),
                                                                g_shown.scores.begin(), is_same);
-  if (is_shown) return;
+  if (is_shown && names == g_shown.names) return;
   g_shown.pilots = pilots;
+  g_shown.names = names;
   g_shown.scores = scores;
 
   set_pilots(*game, pilots);
   for (size_t i = 0; i < pilots.size(); ++i) {
+    if (pilots[i] == 0) continue;
     game->set_kills(pilots[i], scores[i].kills);
     game->set_deaths(pilots[i], scores[i].suicides);
   }
   program_hud_scores_refill();
-  // Both pilots' clients must say the same.
+  // All pilots' clients must say the same.
   std::printf("mw3: dedicated round: score");
   for (size_t i = 0; i < pilots.size(); ++i) {
+    if (pilots[i] == 0) continue;
     std::printf(" %u %u %u", pilots[i], unsigned{scores[i].kills}, unsigned{scores[i].suicides});
   }
   std::printf("\n");
@@ -127,6 +149,7 @@ void take_final_scores(MultiplayerGame& game, const znet::DedicatedFinalScores& 
   for (size_t i = 0; i < pilots.size(); ++i) pilots[i] = scores[i].pilot_id;
   set_pilots(game, pilots);
   for (const znet::DedicatedFinalScore& line : scores) {
+    if (line.pilot_id == 0) continue;
     game.set_kills(line.pilot_id, line.score.kills);
     game.set_deaths(line.pilot_id, line.score.suicides);
   }
@@ -135,7 +158,9 @@ void take_final_scores(MultiplayerGame& game, const znet::DedicatedFinalScores& 
 std::string dedicated_result_text(const znet::DedicatedFinalScores& scores) {
   const uint32_t winner = znet::winner_of(scores);
   if (winner == 0) return "It is a draw.";
-  return winner == znet::local_id() ? "You have won." : "The other pilot has won.";
+  if (winner == znet::local_id()) return "You have won.";
+  const std::string name = known_name(winner);  // empty if gone since then
+  return (!name.empty() ? name : "Another pilot") + " has won.";
 }
 
 }  // namespace mech3

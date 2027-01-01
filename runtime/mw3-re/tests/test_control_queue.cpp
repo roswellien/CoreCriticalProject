@@ -210,6 +210,19 @@ TEST(dedicated_controls_turn_bad_numbers_into_valid_ones) {
   EXPECT(DedicatedControls::torso_to_float(DedicatedControls::torso_from(1.5f)) == 1.5f);
 }
 
+namespace {
+
+bool read_world_report(const std::vector<uint8_t>& frame, mw3server::WorldReport* out) {
+  constexpr size_t kPrefix = mw3server::kWorldReportPrefixBytes;
+  size_t payload_bytes = 0;
+  return frame.size() >= kPrefix &&
+         mw3server::read_world_report_prefix(frame.data(), &payload_bytes) &&
+         frame.size() == kPrefix + payload_bytes &&
+         mw3server::decode_world_report_payload(frame.data() + kPrefix, payload_bytes, out);
+}
+
+}  // namespace
+
 TEST(world_orders_and_states_survive_the_pipe) {
   using mw3server::WorldOrder;
   using mw3server::WorldOrderKind;
@@ -225,7 +238,7 @@ TEST(world_orders_and_states_survive_the_pipe) {
   order.controls.is_trigger_down = true;
   order.controls.has_aim = true;
   order.controls.aim = {1.0f, -2.5f, 99999.0f};
-  order.controls.has_target = true;
+  order.controls.target_place = 15;
   order.controls.has_lock = true;
   order.controls.fire_mode = znet::FireMode::kGroup;
   order.controls.arm_limit = znet::ArmLimit::kRightOnly;
@@ -245,14 +258,15 @@ TEST(world_orders_and_states_survive_the_pipe) {
     bad.at(at) = value;
     return !mw3server::decode_world_order(bad.data(), bad.size(), &decoded);
   };
-  EXPECT(is_refused(0, 0) && is_refused(0, 4));  // an unknown kind
-  EXPECT(is_refused(1, 2));                      // a third place
+  EXPECT(is_refused(0, 0) && is_refused(0, 6));  // an unknown kind
+  EXPECT(is_refused(1, znet::kDedicatedPlaces));
   EXPECT(is_refused(2, 0));                      // step 0
   constexpr size_t kFlags = 6 + 7 * 2;
-  EXPECT(is_refused(kFlags, 3 << 6));      // an unknown centring
-  EXPECT(is_refused(kFlags + 1, 3));       // an unknown fire mode
-  EXPECT(is_refused(kFlags + 1, 3 << 2));  // an unknown arm
-  EXPECT(is_refused(kFlags + 1, 1 << 4));  // an unknown flag
+  EXPECT(is_refused(kFlags, 3 << 5));      // an unknown centring
+  EXPECT(is_refused(kFlags, 1 << 7));      // an unknown fire mode, with the next byte
+  EXPECT(is_refused(kFlags + 1, 3 << 1));  // an unknown arm
+  EXPECT(is_refused(kFlags + 1, 1 << 3));  // an unknown flag
+  EXPECT(is_refused(kFlags + 2, znet::kDedicatedPlaces));  // a target in no place
   // An aim that is not a number, infinite or farther away than any map
   const float bad_places[] = {std::numeric_limits<float>::quiet_NaN(),
                               -std::numeric_limits<float>::infinity(), 1.1e5f};
@@ -285,11 +299,8 @@ TEST(world_orders_and_states_survive_the_pipe) {
   state.cockpits[0].heat = 0.5f;
   state.cockpits[1].ammo[2] = -1;
   std::vector<uint8_t> bytes = mw3server::encode_world_report(report);
-  EXPECT(bytes.size() == mw3server::kWorldReportFrameBytes);
   mw3server::WorldReport copy;
-  const auto is_accepted = [&] {
-    return mw3server::decode_world_report(bytes.data(), bytes.size(), &copy);
-  };
+  const auto is_accepted = [&] { return read_world_report(bytes, &copy); };
   EXPECT(is_accepted() && copy.crater_number == 0);
   EXPECT(copy.state.step == 9 && copy.state.mechs[1].position == state.mechs[1].position);
   EXPECT(mw3server::encode_world_report(copy) == bytes);  // every field
@@ -333,7 +344,7 @@ TEST(world_state_shows_each_pilot_only_its_own_cockpit) {
   for (uint32_t pilot_id : {11u, 22u}) {
     znet::WireWriter writer;
     EXPECT(znet::write_pilot_view(&writer, state, pilot_id));
-    EXPECT(writer.b.size() == znet::kDedicatedPilotViewBytes);
+    EXPECT(writer.b.size() == znet::dedicated_pilot_view_bytes(2));
     znet::WireReader reader(writer.b.data(), writer.b.size());
     znet::DedicatedWorldState seen;
     EXPECT(znet::read_pilot_view(&reader, pilot_id, &seen) && reader.remaining() == 0);
@@ -342,6 +353,34 @@ TEST(world_state_shows_each_pilot_only_its_own_cockpit) {
   }
   znet::WireWriter writer;
   EXPECT(!znet::write_pilot_view(&writer, state, 33) && writer.b.empty());
+}
+
+TEST(world_state_keeps_places_apart_with_empty_ones_between) {
+  znet::DedicatedWorldState state;
+  state.step = 9;
+  for (size_t place : {size_t{1}, size_t{6}, znet::kDedicatedPlaces - 1}) {
+    state.mechs[place].pilot_id = 100 + static_cast<uint32_t>(place);
+    state.mechs[place].position[0] = static_cast<float>(place);
+    state.cockpits[place].heat = 0.5f;
+    state.board.scores[place].kills = static_cast<uint16_t>(place);
+  }
+  znet::WireWriter writer;
+  EXPECT(znet::write_pilot_view(&writer, state, 106));
+  EXPECT(writer.b.size() == znet::dedicated_pilot_view_bytes(3));
+  znet::WireReader reader(writer.b.data(), writer.b.size());
+  znet::DedicatedWorldState seen;
+  EXPECT(znet::read_pilot_view(&reader, 106, &seen) && reader.remaining() == 0);
+  for (size_t place = 0; place < znet::kDedicatedPlaces; ++place) {
+    EXPECT(seen.mechs[place].pilot_id == state.mechs[place].pilot_id);
+    EXPECT(seen.mechs[place].position == state.mechs[place].position);
+    EXPECT(seen.board.scores[place].kills == state.board.scores[place].kills);
+    EXPECT(seen.cockpits[place].heat == (place == 6 ? 0.5f : 0.0f));
+  }
+  // Not for somebody who has no place, and not with a mech missing at the end.
+  znet::WireReader for_another(writer.b.data(), writer.b.size());
+  EXPECT(!znet::read_pilot_view(&for_another, 107, &seen));
+  znet::WireReader too_short(writer.b.data(), writer.b.size() - 1);
+  EXPECT(!znet::read_pilot_view(&too_short, 106, &seen));
 }
 
 TEST(damage_reaches_zero_only_when_nothing_is_left) {
@@ -361,7 +400,7 @@ TEST(control_queue_releases_the_trigger_of_a_silent_pilot) {
   DedicatedControls firing;
   firing.is_trigger_down = true;
   firing.has_aim = true;
-  firing.has_target = true;
+  firing.target_place = 1;
   firing.has_lock = true;
   firing.selected_weapons = 6;
   firing.current_weapon = 1;
@@ -370,7 +409,8 @@ TEST(control_queue_releases_the_trigger_of_a_silent_pilot) {
   EXPECT(queue.take_step() == firing);
   for (int i = 0; i <= ControlQueue::kMaxStepsWithoutNews; ++i) queue.take_step();
   const DedicatedControls at_rest = queue.take_step();
-  EXPECT(!at_rest.is_trigger_down && !at_rest.has_aim && !at_rest.has_target && !at_rest.has_lock);
+  EXPECT(!at_rest.is_trigger_down && !at_rest.has_aim && !at_rest.has_lock);
+  EXPECT(at_rest.target_place == znet::kNoPlace);
   EXPECT(at_rest.presses == firing.presses && at_rest.selected_weapons == 6);
 
   queue.reset();  // another connection, which counts anew

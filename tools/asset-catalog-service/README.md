@@ -16,9 +16,8 @@ front of static assets (`run_worker_first: true`) on two hosts:
   bindings. Unrelated protected paths (installers, tools, queries, Access
   endpoints) and one-level `/packs/` directory indexes and release listings
   (`index.html`, `packs.json`, `SHA256SUMS.txt`) pass through unchanged. The
-  two existing private setup objects and any reviewed protected-only pack
-  archives (such as `mw3-remastered-models-1.5.7.mw3pack`) are pinned
-  separately in the protected handler and are never exposed on the public host.
+  two existing private setup objects are pinned separately in the protected
+  handler and are never exposed on the public host.
   Binary downloads must match their reviewed pin and have their origin `ETag`
   and byte count (`200` `Content-Length` or `206` `Content-Range` total)
   verified before streaming.
@@ -30,10 +29,7 @@ signed catalog before installing anything.
 ## Delivery allowlist and what is reachable
 
 Only exact R2 keys pinned in `approved-packs.json` (`[byte_count, unquoted_etag]`)
-are deliverable as public `.mw3pack` archives; protected-only archives pinned
-in `worker.mjs` (`PROTECTED_PACK_PINS`) are deliverable only on
-`playtest.corecritical.dev` and are explicitly denied `404` on the public host
-even if accidentally added to `approved-packs.json`. Unlisted archives,
+are deliverable as `.mw3pack` archives, on both hosts. Unlisted archives,
 arbitrary names under `/packs/`, case or percent-encoded aliases, traversal
 aliases, and `.mw3pack` paths (or disguised suffixes) outside `/packs/` on the
 protected host are denied `404` with `Cache-Control: no-store` before any
@@ -69,38 +65,76 @@ python -m unittest tools/asset-catalog-service/test_mech_release.py
 ## MW3 Remastered Models release path (fail-closed)
 
 The official full-roster MW3 Remastered Models pack (`com.mw3remaster.mw5-mechs`)
-uses two independent reviewed exact archive locks in `mech_release_locks.py`
-(re-exported by `mech_release.py`):
+uses reviewed exact locks in `mech_release_locks.py` (re-exported by
+`mech_release.py`). `wrangler.json`'s build command
+(`python mech_release.py && python validate_asset_promotion.py`) checks
+`assets/channels/playtest/catalog.json` on every Wrangler dry run and deploy.
 
-- **Public signed catalog lock (`OFFICIAL_MECH_RELEASE`, 1.5.6):** remains the
-  official public catalog lock validated by `wrangler.json`'s build command
-  (`python mech_release.py && python validate_asset_promotion.py`). Every
-  Wrangler dry run and deploy fails closed if
-  `assets/channels/playtest/catalog.json` drifts from the pinned 1.5.6 entry,
-  has duplicate/case-aliased JSON keys, or lets another entry reuse the
-  official or protected archive namespace.
-- **Protected-only archive lock (`PROTECTED_MECH_RELEASE`, 1.5.7):** governs
-  manual-download-only publication on `playtest.corecritical.dev`
-  (`/packs/2026-12-31-mechs-r1/mw3-remastered-models-1.5.7.mw3pack`) via
-  `mech_release.publish_protected_release` (or `publish_mech_archive` then
-  `promote_protected_listings`) against bucket `core-critical-playtests`. It
-  carries no public catalog metadata, copies the source into a private
-  temporary snapshot and verifies exact bytes and SHA-256 before any remote
-  write, uploads via immutable multipart with `IfNoneMatch="*"` conditional
-  completion and abort-on-failure, stream-verifies the remote `GET` body and
-  strong multipart `ETag` against the pin, and only then prepends the fixed
-  approved row onto `packs/2026-10-21-r1` and `packs/2026-10-21-r2`
-  (`index.html`, `packs.json`, `SHA256SUMS.txt`) using `IfMatch` ETags while
-  preserving unrelated data.
-- **Separate protected-only 1.5.7 publication steps:**
-  1. Deploy the updated Worker with the unchanged public 1.5.6 catalog and
-     unchanged `approved-packs.json` (never auto-generate pins).
-  2. Run `mech_release.publish_protected_release` with an authenticated
-     boto3-compatible client to upload, stream-verify, and update R1/R2
-     protected listings.
-  3. Verify `GET`, `HEAD`, and `Range` through `playtest.corecritical.dev` with
-     Access auth, confirm `404` on the public host (including query requests),
-     and confirm the live public 1.5.6 catalog bytes are unchanged.
+- **Signed catalog lock (`OFFICIAL_MECH_RELEASE`, 1.5.7):** the entry launchers
+  update to. It requires `thor-visual-muzzle: 1`, which launchers up to 1.0.77
+  lack, so they are never offered 1.5.7. The gate fails if the entry drifts, if
+  the JSON has duplicate or case-aliased keys, or if another entry reuses an
+  official archive path, name or SHA-256.
+- **Previous signed catalog lock (`PREVIOUS_OFFICIAL_MECH_RELEASE`, 1.5.6):**
+  the entry that is live until 1.5.7 is promoted. The gate accepts an entry that
+  matches one of the two locks in every field, never a mixture. This is what
+  lets the Worker go live with the unchanged 1.5.6 catalog, and lets a rollback
+  catalog be signed. `validate_asset_promotion.py` still refuses any catalog
+  that is neither byte-identical to the live one nor signed with a higher
+  sequence. Remove this lock in a reviewed change once 1.5.7 is live and no
+  rollback is wanted. Keep the 1.5.6 pin in `approved-packs.json`.
+- **Upload lock (`PROTECTED_MECH_RELEASE`, 1.5.7):** the same archive, for
+  upload and for the protected page. `mech_release.publish_mech_archive` copies
+  the source into a private temporary snapshot and verifies exact bytes and
+  SHA-256 before any remote write, uploads via immutable multipart with
+  `IfNoneMatch="*"` and abort-on-failure, and stream-verifies the remote `GET`
+  body and strong multipart `ETag`. `mech_release.promote_protected_listings`
+  verifies the remote archive again and then prepends the fixed approved row
+  onto `packs/2026-10-21-r1` and `packs/2026-10-21-r2` (`index.html`,
+  `packs.json`, `SHA256SUMS.txt`) using `IfMatch` ETags while preserving
+  unrelated data. `mech_release.publish_protected_release` does both in one go.
+
+### Going live with 1.5.7
+
+Keep this order: launchers must never be offered an archive they cannot
+download. Each step needs the owner's go-ahead and the
+[Publish](#publish) rules below. Stop at the first failed check.
+
+1. **Upload and read back.** Run `mech_release.publish_mech_archive` with an
+   authenticated boto3-compatible client. It refuses an existing key; if the
+   archive is already there, run `mech_release.verify_remote_archive` instead.
+2. **Deploy the Worker with the unchanged live 1.5.6 catalog** (Publish steps 1
+   and 2). The build output must say `1.5.6 verified`. Record the previous
+   Worker version ID first.
+3. **Check public delivery** (Publish step 3) of both 1.5.7 and 1.5.6: `HEAD`,
+   full `GET` with SHA-256, and a resumed `Range`. The live catalog bytes must be
+   unchanged.
+4. **Wait until 1.0.79-preview or newer is the live launcher release.**
+5. **List it on the protected page.** Not earlier: the row tells players to use
+   1.0.79. Run `mech_release.promote_protected_listings`, then check `GET`,
+   `HEAD` and `Range` through `playtest.corecritical.dev` with Access sign-in.
+6. **Sign the new catalog.** Start from the live payload and replace only the
+   `com.mw3remaster.mw5-mechs` entry with the values of `OFFICIAL_MECH_RELEASE`:
+   version, `minimum_runtime_version`, archive, `installed_manifest_sha256s`
+   (every earlier hash plus 1.5.6's own) and `bundled_runtime_capabilities`. Use
+   a higher sequence and a lifetime of at most seven days.
+7. **Test the signed catalog before anyone else sees it** (the acceptance probe
+   in Publish step 4). The released 1.0.79 launcher with 1.5.6 installed must be
+   offered 1.5.7, download it and install it. The 1.0.77 launcher must not be
+   offered it and must still accept the other packs.
+8. **Promote it** (Publish step 5). The build output must say `1.5.7 verified`.
+   `1.5.6 verified` here means the wrong catalog is staged: stop.
+9. **Read back.** The live catalog's SHA-256 must equal the signed file's.
+
+**Rollback.** Before step 8, roll the Worker back to the recorded version;
+launchers never saw a change. If step 5 already ran, the protected page link
+returns 404 on a Worker version without the 1.5.7 pin. After step 8, do not
+return to the old catalog file: launchers that saw the new sequence refuse an
+older one. Keep the Worker, check that the 1.5.6 archive still downloads
+(Publish step 3), sign the 1.5.6 entry again with a higher sequence, and promote
+that. Launchers that already installed 1.5.7 keep it. Never delete or overwrite
+either archive.
+
 - **Prohibited practices:** Do **not** perform ad hoc raw uploads to R2
   (`wrangler r2 object put`, manual R2 dashboard uploads, raw `aws s3 cp` or
   unverified `put_object` calls), do **not** auto-generate or import
@@ -186,13 +220,15 @@ outside Git.
    folder.
 ## Playtest retention
 
-**Protected-only 1.5.7 retention:** Private 1.5.7
-(`packs/2026-12-31-mechs-r1/mw3-remastered-models-1.5.7.mw3pack`) is served
-only via Access-protected `playtest.corecritical.dev` listings
-(`packs/2026-10-21-r1` and `packs/2026-10-21-r2`). Never record it as a public
-pack promotion in the signed catalog, `approved-packs.json`, or public pack
-promotion receipts, never prune it during retention reconciliation, and retain
-all existing old public pins in `approved-packs.json`.
+**1.5.6 and 1.5.7 retention:** keep the 1.5.6 archive for as long as any signed
+catalog that names it is still valid or a rollback to it is possible. Do not
+prune 1.5.7 between its upload and its catalog promotion, when no signed catalog
+names it yet. Retain all existing pins in `approved-packs.json`. Pins do not
+protect an archive from retention, and once the last signed catalog naming 1.5.6
+has expired nothing else does. Before step 8, add
+`packs/2026-12-23-mechs-r1/mw3-remastered-models-1.5.6.mw3pack` to
+`rollback_keys` in the private retention config, and keep it there until the
+previous lock is removed.
 
 After a successful signed catalog promotion, run the common maintainer
 reconciliation described in [the release process](../../docs/launcher-and-website-release.md#post-promotion-playtest-storage-retention).

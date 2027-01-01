@@ -278,18 +278,24 @@ def _make_live_listings(
     return objects
 
 
-def _make_official_catalog_entry() -> dict[str, Any]:
-    lock = mech_release.OFFICIAL_MECH_RELEASE
+# Literal copies of the reviewed values, so a changed lock cannot change the expectation too.
+CATALOG_HOST = "https://core-critical-asset-catalog.jcblackwell84.workers.dev"
+
+
+def _make_previous_catalog_entry() -> dict[str, Any]:
+    """The 1.5.6 entry exactly as the live signed catalog (sequence 20261223181545) has it."""
     return {
-        "id": lock.pack_id,
-        "game_id": lock.game_id,
-        "version": lock.version,
+        "id": "com.mw3remaster.mw5-mechs",
+        "game_id": "mw3",
+        "version": "1.5.6",
         "minimum_runtime_version": "1.0.72",
         "archive": {
-            "url": lock.signed_catalog_url,
-            "filename": lock.filename,
-            "bytes": lock.bytes,
-            "sha256": lock.sha256,
+            "url": (
+                f"{CATALOG_HOST}/packs/2026-12-23-mechs-r1/mw3-remastered-models-1.5.6.mw3pack"
+            ),
+            "filename": "mw3-remastered-models-1.5.6.mw3pack",
+            "bytes": 1824115632,
+            "sha256": "1c50cc1fbc5323df55c7625499dbe98bab8177cc3113da10318e58e27b103a12",
         },
         "installed_manifest_sha256s": [
             "1960eae900483b570f0ec2c91743068be0dc9b152ac96122f5c6fe2070e361a6",
@@ -308,6 +314,24 @@ def _make_official_catalog_entry() -> dict[str, Any]:
             "mech-headlights": 2,
         },
     }
+
+
+def _make_official_catalog_entry() -> dict[str, Any]:
+    """The 1.5.7 entry to sign: also upgrades 1.5.6 and needs the Thor muzzle capability."""
+    entry = _make_previous_catalog_entry()
+    entry["version"] = "1.5.7"
+    entry["minimum_runtime_version"] = "1.0.79"
+    entry["archive"] = {
+        "url": f"{CATALOG_HOST}/packs/2026-12-31-mechs-r1/mw3-remastered-models-1.5.7.mw3pack",
+        "filename": "mw3-remastered-models-1.5.7.mw3pack",
+        "bytes": 1824114650,
+        "sha256": "5f408eda1b3cb20ba4343c4b035ccce827e8c58eeb502c97a766df2c7c1a113a",
+    }
+    entry["installed_manifest_sha256s"].append(
+        "278e4d125e5d333906cee046ad3e91b0a41f6a963f941c1520ef93bf73202ec8"
+    )
+    entry["bundled_runtime_capabilities"]["thor-visual-muzzle"] = 1
+    return entry
 
 
 def _make_unrelated_catalog_entries() -> list[dict[str, Any]]:
@@ -375,7 +399,7 @@ def _make_fixture_lock(
 
 class TestOfficialLockPin(unittest.TestCase):
     def test_exact_reviewed_1_5_6_constants_and_live_rows(self) -> None:
-        lock = mech_release.OFFICIAL_MECH_RELEASE
+        lock = mech_release.PREVIOUS_OFFICIAL_MECH_RELEASE
         self.assertEqual(lock.pack_id, "com.mw3remaster.mw5-mechs")
         self.assertEqual(lock.game_id, "mw3")
         self.assertEqual(lock.version, "1.5.6")
@@ -444,7 +468,7 @@ class TestOfficialLockPin(unittest.TestCase):
             "packs/2026-12-23-mechs-r1/mw3-remastered-models-1.5.6.mw3pack",
         )
 
-    def test_exact_reviewed_protected_only_1_5_7_lock_and_rows(self) -> None:
+    def test_exact_reviewed_1_5_7_upload_lock_and_rows(self) -> None:
         lock = mech_release.PROTECTED_MECH_RELEASE
         self.assertEqual(lock.pack_id, "com.mw3remaster.mw5-mechs")
         self.assertEqual(lock.game_id, "mw3")
@@ -463,20 +487,16 @@ class TestOfficialLockPin(unittest.TestCase):
             "5f408eda1b3cb20ba4343c4b035ccce827e8c58eeb502c97a766df2c7c1a113a",
         )
         self.assertEqual(lock.etag, "89bd10a60b897bcd1431236e2942848f-28")
-        # Protected-only lock must not expose public catalog metadata fields.
+        # The upload lock must not expose public catalog metadata fields.
         self.assertFalse(hasattr(lock, "catalog_origin"))
         self.assertFalse(hasattr(lock, "signed_catalog_url"))
         self.assertFalse(hasattr(lock, "bundled_runtime_capabilities"))
-        self.assertNotIn("Tested with", lock.install_note)
-        self.assertNotIn("Mods & Packs", lock.install_note)
 
         expected_note = (
             "Includes 87 headlights across 18 mechs, the full R4 Orion torso, collar and "
-            "lowered hip guards, and corrected Thor arm and barrel alignment. Manual download "
-            "only from the protected playtest site; not published in the public signed catalog. "
-            "Enable headlights in the launcher and press L in game with the default controls. "
-            "Requires a compatible 1.0.78-preview launcher and runtime with pack store support, "
-            "mech headlights v2, and thor-visual-muzzle v1."
+            "lowered hip guards, and corrected Thor arm and barrel alignment. Use Mods & Packs "
+            "to update. Enable headlights in the launcher and press L in game with the default "
+            "controls. Requires Core Critical 1.0.79-preview or newer."
         )
         self.assertEqual(
             lock.protected_listing_json_row(),
@@ -505,8 +525,8 @@ class TestOfficialLockPin(unittest.TestCase):
             '<tr data-category="models"><td>'
             '<a href="https://playtest.corecritical.dev/'
             'packs/2026-12-31-mechs-r1/mw3-remastered-models-1.5.7.mw3pack">'
-            f"MW3 Remastered Models</a><br><small>Version 1.5.7 &middot; {expected_note}"
-            "</small></td><td>1.82 GB</td></tr>",
+            "MW3 Remastered Models</a><br><small>Version 1.5.7 &middot; "
+            f"{expected_note.replace('&', '&amp;')}</small></td><td>1.82 GB</td></tr>",
         )
         self.assertEqual(
             lock.protected_listing_checksum_line(),
@@ -842,27 +862,30 @@ class TestCatalogDeployGate(unittest.TestCase):
             lambda e: e["installed_manifest_sha256s"].__setitem__(0, "0" * 64),
             lambda e: e.__setitem__("version", "1.5.5"),
             lambda e: e.__setitem__("game_id", "mw3-pm"),
-            lambda e: e["archive"].__setitem__("bytes", 1824115631),
+            lambda e: e["archive"].__setitem__("bytes", e["archive"]["bytes"] - 1),
             lambda e: e["archive"].__setitem__("bytes", True),
             lambda e: e["archive"].__setitem__("sha256", "0" * 64),
             lambda e: e["archive"].__setitem__("filename", "mw3-remastered-models-1.5.5.mw3pack"),
             lambda e: e["archive"].__setitem__(
                 "url",
-                "https://playtest.corecritical.dev/"
-                "packs/2026-12-23-mechs-r1/mw3-remastered-models-1.5.6.mw3pack",
+                e["archive"]["url"].replace(CATALOG_HOST, "https://playtest.corecritical.dev"),
             ),
             lambda e: e["bundled_runtime_capabilities"].__setitem__("mech-headlights", 1),
             lambda e: e["bundled_runtime_capabilities"].__setitem__("mesh-payload", 6),
             lambda e: e["bundled_runtime_capabilities"].__setitem__("pack-store-container", True),
             lambda e: e["bundled_runtime_capabilities"].pop("normal-map"),
         ]
-        for mutate in mutations:
-            entry = _make_official_catalog_entry()
-            mutate(entry)
-            with self.assertRaises(mech_release.CatalogDriftError):
-                mech_release.verify_catalog_envelope_text(
-                    _wrap_catalog_envelope({"packs": [entry]})
-                )
+        for make_entry in (_make_official_catalog_entry, _make_previous_catalog_entry):
+            for index, mutate in enumerate(mutations):
+                entry = make_entry()
+                mutate(entry)
+                with (
+                    self.subTest(version=make_entry()["version"], mutation=index),
+                    self.assertRaises(mech_release.CatalogDriftError),
+                ):
+                    mech_release.verify_catalog_envelope_text(
+                        _wrap_catalog_envelope({"packs": [entry]})
+                    )
 
     def test_duplicate_and_case_aliased_json_keys_rejected(self) -> None:
         raw_payload = b'{"packs": [{"id": "com.mw3remaster.mw5-mechs", "ID": "other"}]}'
@@ -906,42 +929,63 @@ class TestCatalogDeployGate(unittest.TestCase):
                 )
             )
 
-    def test_public_catalog_gate_stays_on_1_5_6_and_rejects_protected_1_5_7(self) -> None:
-        protected = mech_release.PROTECTED_MECH_RELEASE
+    def test_hand_over_accepts_whole_1_5_6_or_whole_1_5_7_entry_only(self) -> None:
+        for make_entry in (_make_previous_catalog_entry, _make_official_catalog_entry):
+            entry = make_entry()
+            with self.subTest(accepted=entry["version"]):
+                decoded = mech_release.verify_catalog_envelope_text(
+                    _wrap_catalog_envelope({"packs": [entry]})
+                )
+                self.assertEqual(decoded["packs"], [entry])
 
-        # Substituting 1.5.7 into the official catalog entry must fail.
-        substituted = _make_official_catalog_entry()
-        substituted["version"] = protected.version
-        substituted["archive"] = {
-            "url": (
-                f"{mech_release.OFFICIAL_MECH_RELEASE.catalog_origin}/{protected.key}"
-            ),
-            "filename": protected.filename,
-            "bytes": protected.bytes,
-            "sha256": protected.sha256,
-        }
-        with self.assertRaises(mech_release.CatalogDriftError):
-            mech_release.verify_catalog_envelope_text(
-                _wrap_catalog_envelope({"packs": [substituted]})
-            )
+        # No field may come from the other release.
+        for make_entry, make_other in (
+            (_make_previous_catalog_entry, _make_official_catalog_entry),
+            (_make_official_catalog_entry, _make_previous_catalog_entry),
+        ):
+            for field in (
+                "version",
+                "minimum_runtime_version",
+                "archive",
+                "installed_manifest_sha256s",
+                "bundled_runtime_capabilities",
+            ):
+                mixed = make_entry()
+                mixed[field] = make_other()[field]
+                with (
+                    self.subTest(mixed=make_entry()["version"], field=field),
+                    self.assertRaises(mech_release.CatalogDriftError),
+                ):
+                    mech_release.verify_catalog_envelope_text(
+                        _wrap_catalog_envelope({"packs": [mixed]})
+                    )
 
-        # Unrelated entries cannot reuse the protected 1.5.7 release prefix or SHA-256.
-        hijack_prefix = _make_unrelated_catalog_entries()[0]
-        hijack_prefix["archive"]["url"] = (
-            f"{mech_release.OFFICIAL_MECH_RELEASE.catalog_origin}/"
-            f"{protected.release_prefix}/sneaky.mw3pack"
-        )
-        with self.assertRaises(mech_release.CatalogDriftError):
-            mech_release.verify_catalog_envelope_text(
-                _wrap_catalog_envelope({"packs": [_make_official_catalog_entry(), hijack_prefix]})
-            )
+    def test_1_5_7_without_thor_visual_muzzle_rejected(self) -> None:
+        # Launchers up to 1.0.77 lack this capability; without it they would be offered 1.5.7.
+        entry = _make_official_catalog_entry()
+        del entry["bundled_runtime_capabilities"]["thor-visual-muzzle"]
+        with self.assertRaisesRegex(mech_release.CatalogDriftError, "thor-visual-muzzle"):
+            mech_release.verify_catalog_envelope_text(_wrap_catalog_envelope({"packs": [entry]}))
 
-        hijack_sha = _make_unrelated_catalog_entries()[0]
-        hijack_sha["archive"]["sha256"] = protected.sha256
-        with self.assertRaises(mech_release.CatalogDriftError):
-            mech_release.verify_catalog_envelope_text(
-                _wrap_catalog_envelope({"packs": [_make_official_catalog_entry(), hijack_sha]})
-            )
+    def test_unrelated_entry_reusing_either_release_archive_rejected(self) -> None:
+        for make_entry in (_make_previous_catalog_entry, _make_official_catalog_entry):
+            archive = make_entry()["archive"]
+            release_folder = archive["url"].rsplit("/", 1)[0]
+            for field, value in (
+                ("url", f"{release_folder}/sneaky.mw3pack"),
+                ("sha256", archive["sha256"]),
+            ):
+                hijack = _make_unrelated_catalog_entries()[0]
+                hijack["archive"][field] = value
+                with (
+                    self.subTest(version=make_entry()["version"], field=field),
+                    self.assertRaises(mech_release.CatalogDriftError),
+                ):
+                    mech_release.verify_catalog_envelope_text(
+                        _wrap_catalog_envelope(
+                            {"packs": [_make_official_catalog_entry(), hijack]}
+                        )
+                    )
 
     def test_cli_returns_nonzero_when_catalog_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

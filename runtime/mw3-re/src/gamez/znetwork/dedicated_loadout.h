@@ -5,6 +5,7 @@
 #include <optional>
 #include <vector>
 
+#include "gamez/znetwork/dedicated_rules.h"
 #include "gamez/znetwork/wire_bytes.h"
 
 // A mech with everything on it, as the MechLab makes it, between a dedicated server
@@ -190,7 +191,7 @@ inline bool read_mech_rules(WireReader* in, DedicatedMechRules* out) {
 
 // What a pilot wants to have; nothing if it has not said so.
 using DedicatedLoadoutChoice = std::optional<DedicatedLoadout>;
-using DedicatedLoadoutChoices = std::array<DedicatedLoadoutChoice, 2>;
+using DedicatedLoadoutChoices = std::array<DedicatedLoadoutChoice, kDedicatedPlaces>;
 
 struct DedicatedMechWishes {
   DedicatedMechRules rules;
