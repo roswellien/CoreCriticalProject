@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import subprocess
 import sys
@@ -18,7 +19,7 @@ for _import_dir in (str(MOD_TOOLS_DIR), str(REPO_ROOT / "tools" / "packs")):
     if _import_dir not in sys.path:
         sys.path.insert(0, _import_dir)
 
-from editor.core import map_cache, map_export, map_scenery, map_world  # noqa: E402
+from editor.core import environment, map_cache, map_export, map_scenery, map_world  # noqa: E402
 
 PROJECT = {
     "format": "MW3_MAP_PACK_V1",
@@ -163,7 +164,7 @@ class MapExportTests(unittest.TestCase):
         self.write(
             assets=[an_object("bunker", health=250, is_objective=True), an_object("trig_evac")],
             objectives={"primary": [{"desc": "Win"}], "briefing_text": "Go"},
-            lighting={"fog_distance": 800, "rain_intensity": 0.5},
+            lighting={"time_of_day": 6.0, "fog_distance": 800, "rain_intensity": 0.5},
         )
         fields = {note["field"] for note in map_export.check_project(self.folder)["not_in_game"]}
         self.assertEqual(
@@ -176,10 +177,19 @@ class MapExportTests(unittest.TestCase):
                 "briefing",
                 "lighting.time_of_day",
                 "lighting.fog",
-                "lighting.weather",
+                "lighting.rain",
                 "textures",
             },
         )
+
+    def test_lighting_groups_match_the_table_and_the_lighting_fields(self) -> None:
+        rows = {name for name in map_export.load_support()["fields"] if name.startswith("lighting.")}
+        self.assertEqual(rows, {f"lighting.{group}" for group in map_export.LIGHTING_GROUPS})
+        known = {item.name for item in dataclasses.fields(environment.EnvironmentConfig)}
+        grouped = {name for names in map_export.LIGHTING_GROUPS.values() for name in names}
+        # These two have no editor: they describe lamps and indoor maps of the original game.
+        self.assertEqual(known - grouped, {"env_lights", "is_interior"})
+        self.assertEqual(grouped - known, set())
 
     def test_unreadable_projects_are_refused_by_name(self) -> None:
         cases = {
