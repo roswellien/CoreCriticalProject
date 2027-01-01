@@ -1,14 +1,19 @@
 {
   "version": 1,
+  "planted_bones": ["Foot0_Left", "Foot0_Right"],
+  "orientation_aims": [
+    {"bone":"Forearm_Left","child":"Hand_Left","source_axis":[1,0,0],"control":"lhand","target_axis":[0,0,-1]},
+    {"bone":"Forearm_Right","child":"Hand_Right","source_axis":[1,0,0],"control":"rhand","target_axis":[0,0,-1]}
+  ],
   "bones": [
     {"name":"Pelvis","parent":null,"control":"hip","fallback":null},
     {"name":"Torso_Twist","parent":"Pelvis","control":"torso","fallback":null},
     {"name":"Torso_Pitch","parent":"Torso_Twist","control":"torso","fallback":"Torso_Twist"},
     {"name":"Upperarm_Left","parent":"Torso_Pitch","control":"larm","fallback":null},
-    {"name":"Forearm_Left","parent":"Upperarm_Left","control":"larm","fallback":"Upperarm_Left"},
+    {"name":"Forearm_Left","parent":"Upperarm_Left","control":"lhand","fallback":"Upperarm_Left"},
     {"name":"Hand_Left","parent":"Forearm_Left","control":"lhand","fallback":"Forearm_Left"},
     {"name":"Upperarm_Right","parent":"Torso_Pitch","control":"rarm","fallback":null},
-    {"name":"Forearm_Right","parent":"Upperarm_Right","control":"rarm","fallback":"Upperarm_Right"},
+    {"name":"Forearm_Right","parent":"Upperarm_Right","control":"rhand","fallback":"Upperarm_Right"},
     {"name":"Hand_Right","parent":"Forearm_Right","control":"rhand","fallback":"Forearm_Right"},
     {"name":"Thigh_Left","parent":"Pelvis","control":"lthigh","fallback":null},
     {"name":"Calf_Left","parent":"Thigh_Left","control":"lcalf","fallback":null},
@@ -19,6 +24,6 @@
     {"name":"Foot0_Right","parent":"Pelvis","control":"rfoot","fallback":null},
     {"name":"Toe_Right","parent":"Foot0_Right","control":"rfoot","fallback":"Foot0_Right"}
   ],
-  "references": {"hip":"Pelvis","torso":"Torso_Twist","larm":"Upperarm_Left","rarm":"Upperarm_Right","lhand":"Hand_Left","rhand":"Hand_Right","lthigh":"Thigh_Left","rthigh":"Thigh_Right","lcalf":"Calf_Left","rcalf":"Calf_Right","lfoot":"Foot0_Left","rfoot":"Foot0_Right","head":"Torso_Pitch"},
+  "references": {"hip":"Pelvis","torso":"Torso_Twist","larm":"Upperarm_Left","rarm":"Upperarm_Right","lhand":"Forearm_Left","rhand":"Forearm_Right","lthigh":"Thigh_Left","rthigh":"Thigh_Right","lcalf":"Calf_Left","rcalf":"Calf_Right","lfoot":"Foot0_Left","rfoot":"Foot0_Right","head":"Torso_Pitch"},
   "segments": [["Thigh_Left","Calf_Left"],["Calf_Left","Foot0_Left"],["Thigh_Right","Calf_Right"],["Calf_Right","Foot0_Right"],["Upperarm_Left","Forearm_Left"],["Forearm_Left","Hand_Left"],["Upperarm_Right","Forearm_Right"],["Forearm_Right","Hand_Right"]]
 }

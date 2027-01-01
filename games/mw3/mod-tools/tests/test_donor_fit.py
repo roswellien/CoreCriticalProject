@@ -296,6 +296,54 @@ class DonorFitTests(unittest.TestCase):
             with self.assertRaisesRegex(FitError,'new fit run'):
                 run_donor_fit(request_path)
 
+    def test_retargeted_calves_do_not_tilt_planted_source_feet(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);authored_project(root)
+            skeleton=json.loads((root/'donor/skeleton.json').read_text())
+            # Source feet follow their calves; only the fitted MW3 hierarchy
+            # places them directly under the hip.
+            by_name={row['name']:key for key,row in skeleton['joints'].items()}
+            for side in ('Left','Right'):
+                skeleton['joints'][by_name[f'Foot0_{side}']]['parent']=by_name[f'Calf_{side}']
+            canonical=json.loads((TOOLS/'donor_data/joints/canonical-v1.json').read_text())
+            table=json.loads((TOOLS/'donor_data/joints/file-v1.json').read_text())
+            controller=json.loads((root/'stock/controller-0.json').read_text())
+            references,_=controller_standing(controller,dict(parts=[]))
+            direct,_,_=map_joints(skeleton,table['aliases'],{})
+            original,posed,selected=pose_source(skeleton,direct,canonical,references,np.eye(4),{})
+            changed=False
+            for side in ('Left','Right'):
+                foot=selected[f'Foot0_{side}'];calf=selected[f'Calf_{side}']
+                np.testing.assert_allclose(posed[foot][:3,:3],original[foot][:3,:3],atol=1e-8)
+                changed=changed or np.linalg.norm(posed[calf][:3,:3]-original[calf][:3,:3])>.01
+                parent=skeleton['joints'][foot]['parent']
+                self.assertAlmostEqual(np.linalg.norm(posed[foot][:3,3]-posed[parent][:3,3]),
+                                       np.linalg.norm(original[foot][:3,3]-original[parent][:3,3]),places=7)
+            self.assertTrue(changed,'The fixture must actually retarget calves before testing planted feet.')
+
+    def test_arm_stance_uses_elbows_and_native_hand_forward_with_or_without_hands(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);authored_project(root)
+            source=json.loads((root/'donor/skeleton.json').read_text())
+            canonical=json.loads((TOOLS/'donor_data/joints/canonical-v1.json').read_text())
+            table=json.loads((TOOLS/'donor_data/joints/file-v1.json').read_text())
+            references,_=controller_standing(json.loads((root/'stock/controller-0.json').read_text()),dict(parts=[]))
+            for missing_hands in (False,True):
+                skeleton=copy.deepcopy(source)
+                if missing_hands:
+                    skeleton['joints']={key:row for key,row in skeleton['joints'].items() if not row['name'].startswith('Hand_')}
+                direct,_,_=map_joints(skeleton,table['aliases'],{})
+                _,posed,selected=pose_source(skeleton,direct,canonical,references,np.eye(4),{})
+                for side,control,upper_control in [('Left','lhand','larm'),('Right','rhand','rarm')]:
+                    elbow=posed[selected[f'Forearm_{side}']];shoulder=posed[selected[f'Upperarm_{side}']]
+                    upper=elbow[:3,3]-shoulder[:3,3]
+                    expected=references[control][:3,3]-references[upper_control][:3,3]
+                    np.testing.assert_allclose(upper/np.linalg.norm(upper),expected/np.linalg.norm(expected),atol=1e-7)
+                    direction=elbow[:3,0] if missing_hands else posed[selected[f'Hand_{side}']][:3,3]-elbow[:3,3]
+                    expected=-references[control][:3,2]
+                    np.testing.assert_allclose(direction/np.linalg.norm(direction),expected/np.linalg.norm(expected),atol=1e-7)
+                    self.assertEqual(canonical['references'][control],f'Forearm_{side}')
+
     def test_missing_lower_arms_and_hands_get_usable_nearest_joint_rests(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);request_path,_=authored_project(root,missing_arms=True)

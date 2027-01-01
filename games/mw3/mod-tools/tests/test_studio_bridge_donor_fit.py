@@ -13,13 +13,23 @@ from unittest import mock
 TOOLS=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(TOOLS))
 sys.path.insert(0,str(TOOLS.parents[2]/'tools/packs'))
-from donor_fit import _fit_controller
+from donor_fit import FitError, _fit_controller
 from donor_fit import controller_standing
 import numpy as np
 import studio_bridge_donor
 
 
 class DonorFitBridgeTests(unittest.TestCase):
+    def test_invalid_context_ids_use_a_schema_valid_operation_id(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            request=Path(temporary)/'request.json';request.write_text('{}')
+            fitter=SimpleNamespace(run_donor_fit=mock.Mock(side_effect=FitError('LOD 0','Set an explicit triangle target.')))
+            with mock.patch.object(studio_bridge_donor,'ENABLED',True),\
+                    mock.patch.object(studio_bridge_donor,'_load_fixed_sibling',return_value=fitter):
+                payload=studio_bridge_donor.dispatch(SimpleNamespace(command='donor-fit',request=request,blender=None))
+            self.assertEqual(payload['ids'],['donor-fit'])
+            self.assertEqual(payload['context'],'LOD 0')
+
     def test_refusals_keep_specific_ids_or_a_stable_fallback(self):
         with tempfile.TemporaryDirectory() as temporary:
             request=Path(temporary)/'request.json';request.write_text('{}')

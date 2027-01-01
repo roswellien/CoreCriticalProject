@@ -331,6 +331,35 @@ def pose_source(skeleton, mapping, canonical_data, references, basis, settings):
         delta = pivot @ rotation @ np.linalg.inv(pivot)
         for key in descendants(first):
             worlds[key] = delta @ worlds[key]
+    # Native hands are the elbow controls. Aim the lower arm along that control's
+    # standing forward axis, rather than aiming it along shoulder-to-elbow.
+    # A missing hand can still use the format's authored local forward axis.
+    for aim in canonical_data.get("orientation_aims", []):
+        if aim["bone"] not in selected or aim["control"] not in references:
+            continue
+        key = selected[aim["bone"]]
+        child = selected.get(aim["child"])
+        direction = worlds[child][:3,3]-worlds[key][:3,3] if child else np.zeros(3)
+        if np.linalg.norm(direction) <= 1e-8:
+            direction = worlds[key][:3,:3] @ np.asarray(aim["source_axis"],float)
+        target = (np.linalg.inv(basis) @ references[aim["control"]] @ np.array(aim["target_axis"]+[0]))[:3]
+        pivot = _translation(worlds[key][:3,3])
+        delta = pivot @ _align(direction,target) @ np.linalg.inv(pivot)
+        for descendant in descendants(key):
+            worlds[descendant] = delta @ worlds[descendant]
+    # MW3 feet are controlled independently under the hip. Retargeting a calf
+    # must not roll a source's planted soles onto their heels. Restore the source
+    # foot orientation around its new ankle, before applying user corrections.
+    for name in canonical_data.get("planted_bones", []):
+        if name not in selected:
+            continue
+        key = selected[name]
+        rotation = np.eye(4)
+        rotation[:3,:3] = original[key][:3,:3] @ np.linalg.inv(worlds[key][:3,:3])
+        pivot = _translation(worlds[key][:3,3])
+        delta = pivot @ rotation @ np.linalg.inv(pivot)
+        for child in descendants(key):
+            worlds[child] = delta @ worlds[child]
     for key, quaternion in settings.get("pose_rotations", {}).items():
         _check(key in joints, key, "Corrected pose joint no longer exists.")
         pivot = worlds[key]

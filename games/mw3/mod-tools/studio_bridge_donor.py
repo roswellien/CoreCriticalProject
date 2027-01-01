@@ -121,7 +121,9 @@ def dispatch(arguments: Any) -> dict[str, Any]:
             # context when possible, otherwise identify the whole fit operation.
             context = result["context"]
             fallback = context if isinstance(context,str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}",context) else operation
-            result["ids"] = getattr(error,"ids",None) or [fallback]
+            ids = getattr(error,"ids",None)
+            valid = ids and all(isinstance(value,str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}",value) for value in ids)
+            result["ids"] = ids if valid else [fallback]
             return result
     elif operation == "mw3-read-controller":
         # The dispatcher installs only fixed sibling import paths, including
