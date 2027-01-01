@@ -160,6 +160,12 @@ public abstract class StudioProject
                 "Choose a project folder outside the launcher install without linked folders.",
                 error);
         }
+        // The same kind of error as the other refusals, so the folder picker opens again.
+        catch (InvalidDataException error)
+        {
+            throw new IOException(
+                "A file is in the way of this folder. Choose another folder.", error);
+        }
     }
 
     internal static bool IsMechProjectDocument(JsonObject project)

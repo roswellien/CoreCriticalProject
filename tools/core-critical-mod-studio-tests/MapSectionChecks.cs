@@ -177,6 +177,12 @@ internal static class MapSectionChecks
                 && section.TechnicalDetailsText.Text.Length == 0
                 && section.Details.Text.Length == 0,
                 "Opening a project did not hide the technical details.");
+
+            // So does a save that works after one that failed.
+            section.ShowError(new IOException("The file is locked."));
+            Require(section.SaveProject() && section.Details.Text.Length == 0
+                && section.TechnicalDetails.Visibility == Visibility.Collapsed,
+                "A saved map still shows the old error.");
         }
         finally { window.Close(); }
     }
