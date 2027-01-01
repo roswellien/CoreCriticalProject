@@ -72,6 +72,8 @@ public partial class MapInspector : UserControl
         return typed.Count > 0;
     }
 
+    public bool HasTyping => rows.Any(row => row.IsEdited);
+
     internal Control EditorFor(string key) => rows.Single(row => row.Field.Key == key).Control;
 
     internal string ErrorFor(string key) => rows.Single(row => row.Field.Key == key).Error.Text;

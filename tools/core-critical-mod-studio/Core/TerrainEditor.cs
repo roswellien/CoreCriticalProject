@@ -182,13 +182,25 @@ public sealed class TerrainEditor
 
     /// <summary>
     /// Takes over the ground the builder checked: it is the one the game would have, so the
-    /// objects the last step moved follow it. Joins that step's undo, when it can.
+    /// objects the last step moved follow it.
     /// </summary>
-    public void UseChecked(MapTerrain terrain)
+    /// <param name="mayMoveObjects">
+    /// False while the project can't change. <see cref="FollowChecked"/> moves them later.
+    /// </param>
+    public void UseChecked(MapTerrain terrain, bool mayMoveObjects = true)
     {
         ArgumentNullException.ThrowIfNull(terrain);
         checkedSurface = new MapGround(terrain.Mesh);
         checkedFooting = new MapFooting(checkedSurface, shapes);
+        if (mayMoveObjects) FollowChecked();
+    }
+
+    /// <summary>
+    /// Moves the objects of the last step onto the checked ground, in that step's undo when it can.
+    /// </summary>
+    public void FollowChecked()
+    {
+        if (checkedSurface is null) return;
         var moved = followers;
         followers = [];
         if (moved.Count == 0 || strokeMergeKey is null) return;

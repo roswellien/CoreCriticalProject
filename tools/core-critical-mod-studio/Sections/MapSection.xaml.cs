@@ -55,6 +55,7 @@ public partial class MapSection : UserControl, IStudioSection
         TerrainPanel.TerrainReplaced += ShowSculptedGround;
         TerrainPanel.TerrainChecked += ShowTerrain;
         TerrainPanel.RefusalsChanged += ShowObjects;
+        TerrainPanel.CanMoveObjects = () => !IsBusy;
         AtmospherePanel.LightChanged += light => MapView.View.SetLight(light);
         LoadLightingChoices = (baseOperation, cancellation) =>
             new MapBridge(RequireLayout()).DescribeLightingAsync(baseOperation, cancellation);
@@ -107,7 +108,10 @@ public partial class MapSection : UserControl, IStudioSection
     }
     internal Func<JsonObject, CancellationToken, Task<MapLoadoutCheck>> LoadoutCheck { get; set; }
     public StudioProject? OpenProject => Project;
-    public bool HasUnsavedChanges => Project?.IsDirty ?? false;
+
+    // Text that is still being typed isn't in the project yet, but closing would lose it too.
+    public bool HasUnsavedChanges => Project is not null && (Project.IsDirty
+        || Inspector.HasTyping || AtmospherePanel.HasTyping || MissionPanel.Loadout.HasTyping);
     public bool IsBusy => ExportPanel.IsBusy;
     internal bool IsClosed { get; private set; }
 
@@ -450,9 +454,11 @@ public partial class MapSection : UserControl, IStudioSection
     // An export reads the saved files, so the map can't change until it's done.
     private void ShowBusy()
     {
+        if (IsBusy) TerrainPanel.CancelStroke();
         LeftTabs.IsEnabled = Inspector.IsEnabled = AtmosphereTab.IsEnabled
             = MissionTab.IsEnabled = !IsBusy;
         PutNewObjectsOnGround();
+        if (!IsBusy) TerrainPanel.MoveWaitingObjects();
         UpdateUndoRedo();
         CorrectOldLighting();
         BusyChanged?.Invoke();
@@ -475,9 +481,10 @@ public partial class MapSection : UserControl, IStudioSection
         if (editor is null) return;
         if (TerrainTab.IsSelected)
         {
+            // First, or a stroke that ended elsewhere would be drawn on to this place.
+            if (!TerrainPanel.IsButtonHeld()) TerrainPanel.Release();
             TerrainPanel.MoveTo(pointer.Ground);
             MapView.View.ShowBrush(pointer.Ground, TerrainPanel.Settings.Radius);
-            if (Mouse.LeftButton == MouseButtonState.Released) TerrainPanel.Release();
             return;
         }
         if (editor.PlacingType is { } type)
@@ -825,7 +832,7 @@ public partial class MapSection : UserControl, IStudioSection
         {
             // Typing that isn't stored yet is the newest change, so it is what goes first.
             // Handled even without a step, or the text box would undo its own text.
-            if (!Inspector.DiscardTyping()) UndoStep();
+            if (!DiscardTyping()) UndoStep();
             return true;
         }
         if (key == Key.Y || key == Key.Z && shift)
@@ -834,6 +841,15 @@ public partial class MapSection : UserControl, IStudioSection
             return true;
         }
         return false;
+    }
+
+    private bool DiscardTyping()
+    {
+        // Each panel is asked, so that no half-typed text is stored after the undo.
+        bool wasTyping = Inspector.DiscardTyping();
+        wasTyping |= AtmospherePanel.DiscardTyping();
+        wasTyping |= MissionPanel.Loadout.DiscardTyping();
+        return wasTyping;
     }
 
     /// <summary>Does what a key means for the selected objects.</summary>

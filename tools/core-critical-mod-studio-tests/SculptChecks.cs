@@ -281,7 +281,11 @@ internal static class SculptChecks
         var vertices = flat.Mesh.Vertices.ToArray();
         vertices[Middle] = vertices[Middle] with { Y = 15 };
         var checkedTerrain = flat with { Mesh = new MapMesh(vertices, flat.Mesh.Triangles) };
-        checkedEditor.UseChecked(checkedTerrain);
+        // An export reads the saved project, so the objects wait until it's done.
+        double beforeCheck = follower.Y;
+        checkedEditor.UseChecked(checkedTerrain, mayMoveObjects: false);
+        Require(follower.Y == beforeCheck, "An object moved while the project couldn't change.");
+        checkedEditor.FollowChecked();
         Require(Math.Abs(follower.Y - 15.5) < 0.02, "An object didn't follow the checked ground.");
         checkedProject.History.Undo();
         Require(follower.Y == 10.5 && checkedEditor.Reload()
@@ -380,6 +384,13 @@ internal static class SculptChecks
         Require(panel.Settings.Radius > radius && editor.Settings == panel.Settings,
             "The brush keys don't change the brush.");
         Require(!panel.CancelStroke(), "Esc took back a stroke that had ended.");
+
+        // The button was let go where no event tells of it, so the stroke ends by itself.
+        panel.IsButtonHeld = () => false;
+        panel.Press(Start);
+        panel.Paint(0.1);
+        await MapLoadoutChecks.WaitAsync(() => !panel.IsPainting);
+        Require(!panel.IsPainting && answers.Count == 3, "A stroke goes on after the button is up.");
         panel.Stop();
     }
 }

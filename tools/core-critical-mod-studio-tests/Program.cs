@@ -81,11 +81,16 @@ try
             application => MapMissionChecks.RunEnemiesAsync(application, Folder("map-ui-enemies")),
             TimeSpan.FromSeconds(30)));
     Check("the player's mech loadout", () => MapLoadoutChecks.RunDocument(Folder("map-loadout")));
+    Check("the stock values of a loadout", () => MapLoadoutChecks.RunStock(Folder("map-stock")));
     await CheckAsync("map loadout bridge replies",
         () => MapLoadoutChecks.RunBridgeAsync(Folder("map-loadout-bridge")));
     await CheckAsync("the player's mech panel",
         () => wpf.RunAsync("Loadout panel",
             application => MapLoadoutChecks.RunPanelAsync(application, Folder("map-ui-loadout")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("a lancemate's name stays in its map",
+        () => wpf.RunAsync("Loadout of another map",
+            application => MapLoadoutChecks.RunOtherMapAsync(application, Folder("map-ui-lance")),
             TimeSpan.FromSeconds(30)));
     Check("a map's own lighting", () => MapLightingChecks.RunDocument(Folder("map-lighting")));
     Check("the sun stands where the game has it", MapLightingChecks.RunDirection);

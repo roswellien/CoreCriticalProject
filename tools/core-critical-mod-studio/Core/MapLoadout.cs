@@ -31,7 +31,9 @@ public sealed record MapLoadoutChoices(
     IReadOnlyList<MapLoadoutWeapon> Weapons, IReadOnlyDictionary<string, MapLoadoutMech> Mechs,
     IReadOnlyDictionary<string, IReadOnlyList<string>> Aliases)
 {
-    public MapLoadoutMech? Mech(string id) => Mechs.TryGetValue(id, out var mech) ? mech : null;
+    // The builder reads "mech_MadCat " like "mech_madcat", so a map can hold either.
+    public MapLoadoutMech? Mech(string id) =>
+        Mechs.TryGetValue(id.TrimEnd(), out var mech) ? mech : null;
 
     /// <summary>The weapon that a saved ID or an older name means on a mech, or null.</summary>
     public MapLoadoutWeapon? WeaponFor(string value, MapLoadoutMech? mech)
@@ -72,7 +74,6 @@ public sealed record MapLoadoutChoices(
             aliases[name] = ids;
         }
         var byKey = options.Object("mechs");
-        // A saved mech id matches whatever case it was written in.
         var mechs = new Dictionary<string, MapLoadoutMech>(StringComparer.OrdinalIgnoreCase);
         foreach (var (key, _) in options.Members("mechs"))
         {
@@ -141,6 +142,14 @@ public sealed class MapLoadout(MapProject project)
 
     public MapProject Project => project;
 
+    /// <summary>
+    /// The stock values of the mechs. The builder uses them for whatever a map leaves out, so they
+    /// are shown, and the first change of a weapon starts from them.
+    /// </summary>
+    public MapLoadoutChoices? Choices { get; set; }
+
+    private MapLoadoutStock? Stock => MechId is { } id ? Choices?.Mech(id)?.Stock : null;
+
     private JsonObject? Drop => project.Document[Section] as JsonObject;
 
     /// <summary>
@@ -151,9 +160,9 @@ public sealed class MapLoadout(MapProject project)
 
     public string? MechId => TextOf(Drop?["player_mech"]);
 
-    public double? ArmorTons => Number("armor_tons");
-    public int? HeatSinks => Whole("heatsinks");
-    public int? JumpJets => Whole("jump_jets");
+    public double? ArmorTons => IsSaved("armor_tons") ? Number("armor_tons") : Stock?.ArmorTons;
+    public int? HeatSinks => IsSaved("heatsinks") ? Whole("heatsinks") : Stock?.HeatSinks;
+    public int? JumpJets => IsSaved("jump_jets") ? Whole("jump_jets") : Stock?.JumpJets;
 
     /// <summary>The drop_config as it is saved, for a check through the bridge.</summary>
     public JsonObject CheckDocument() => (JsonObject)(Drop?.DeepClone() ?? new JsonObject());
@@ -177,7 +186,7 @@ public sealed class MapLoadout(MapProject project)
         var edits = new List<(JsonObject Owner, string Key, JsonNode? Value)>();
         var drop = DropForEdit(edits);
         edits.Add((drop, "player_mech", JsonValue.Create(mech.Id)));
-        edits.Add((drop, "weapons", StockWeapons(mech)));
+        edits.Add((drop, "weapons", StockWeapons(mech.Stock)));
         edits.Add((drop, "armor_tons", JsonValue.Create(mech.Stock.ArmorTons)));
         edits.Add((drop, "heatsinks", JsonValue.Create(mech.Stock.HeatSinks)));
         edits.Add((drop, "jump_jets", JsonValue.Create(mech.Stock.JumpJets)));
@@ -199,11 +208,13 @@ public sealed class MapLoadout(MapProject project)
     }
 
     /// <summary>
-    /// The weapons of each part, as a list whether one name or a list was saved. A part whose
-    /// saved value is an explicit null is included with no names, so that it can be removed.
+    /// The weapons of each part, as a list whether one name or a list was saved. These are the
+    /// stock ones when the map names none. A part with an explicit null is included without
+    /// names, so that it can be removed.
     /// </summary>
     public IReadOnlyDictionary<string, IReadOnlyList<string>> Weapons()
     {
+        if (UsesStockWeapons && Stock is { } stock) return stock.Weapons;
         var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
         if (Drop?["weapons"] is JsonObject weapons)
             foreach (var (part, node) in weapons)
@@ -307,33 +318,40 @@ public sealed class MapLoadout(MapProject project)
     private IReadOnlyList<string> WeaponNames(string part) =>
         Weapons().TryGetValue(part, out var names) ? names : [];
 
-    // A part's weapons are always written as a list, as the builder reads them. A part that
-    // can't hold weapons loses its key when its last weapon goes, because the builder refuses
-    // the key itself; when no key would be left, "weapons": {} would mean the stock weapons,
-    // so an empty list on a part that can hold them says the part has none instead.
+    private bool IsSaved(string key) => Drop?.ContainsKey(key) == true;
+
+    // The builder takes an empty object like a missing one: the mech keeps its stock weapons.
+    private bool UsesStockWeapons =>
+        !IsSaved("weapons") || Drop!["weapons"] is JsonObject { Count: 0 };
+
+    // A part's weapons are always written as a list, as the builder reads them.
     private void StoreWeapons(string part, IReadOnlyList<string> names, string label)
     {
-        var edits = new List<(JsonObject Owner, string Key, JsonNode? Value)>();
-        var drop = DropForEdit(edits);
-        JsonObject weapons;
-        if (drop["weapons"] is JsonObject existing) weapons = existing;
-        else
+        var saved = new JsonArray(names.Select(name => (JsonNode)JsonValue.Create(name)).ToArray());
+        if (UsesStockWeapons && Stock is { } stock)
         {
-            weapons = [];
-            edits.Add((drop, "weapons", weapons));
+            // One named part replaces all stock weapons, so the other parts are written too.
+            var weapons = StockWeapons(stock);
+            weapons[part] = saved;
+            project.SetDocumentField([Section], "weapons", weapons, label);
+            return;
         }
-        if (names.Count == 0 && !WeaponParts.Contains(part))
+        if (names.Count == 0 && !WeaponParts.Contains(part)
+            && Drop?["weapons"] is JsonObject existing)
         {
-            edits.Add((weapons, part, null));
-            if (weapons.Count <= 1)
-                edits.Add((weapons, "center_torso", new JsonArray()));
+            // The builder refuses the key of a part that can't hold weapons, even with an empty
+            // list, so the key goes. Without any key the mech would get its stock weapons again,
+            // so an empty list on a part that can hold them then says that it has none.
+            var edits = new List<(JsonObject Owner, string Key, JsonNode? Value)>
+            {
+                (existing, part, null)
+            };
+            if (existing.All(pair => pair.Key == part))
+                edits.Add((existing, "center_torso", new JsonArray()));
+            project.EditFields(label, mergeKey: null, edits);
+            return;
         }
-        else
-        {
-            edits.Add((weapons, part, new JsonArray(
-                names.Select(name => (JsonNode)JsonValue.Create(name)).ToArray())));
-        }
-        project.EditFields(label, mergeKey: null, edits);
+        project.SetDocumentField([Section, "weapons"], part, saved, label);
     }
 
     private void StoreLancemates(string label, Action<List<JsonObject>> change)
@@ -348,10 +366,10 @@ public sealed class MapLoadout(MapProject project)
             new JsonArray([.. entries, .. others]), label);
     }
 
-    private static JsonObject StockWeapons(MapLoadoutMech mech)
+    private static JsonObject StockWeapons(MapLoadoutStock stock)
     {
         var weapons = new JsonObject();
-        foreach (var (part, names) in mech.Stock.Weapons)
+        foreach (var (part, names) in stock.Weapons)
             weapons[part] = new JsonArray(
                 names.Select(name => (JsonNode)JsonValue.Create(name)).ToArray());
         return weapons;

@@ -4,6 +4,7 @@ using System.Numerics;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Threading;
 using CoreCriticalModStudio.Core;
 
@@ -57,7 +58,11 @@ public partial class MapTerrainPanel : UserControl
         {
             Interval = TimeSpan.FromMilliseconds(16)
         };
-        paintTimer.Tick += (_, _) => Paint();
+        paintTimer.Tick += (_, _) =>
+        {
+            if (IsButtonHeld()) Paint();
+            else Release();
+        };
         AskToReset = ShowResetQuestion;
         ShowSettings(new BrushSettings(BrushMode.Raise, 60, 15));
         Show(null);
@@ -83,6 +88,11 @@ public partial class MapTerrainPanel : UserControl
 
     // Checks replace these, which otherwise need a person, and Python with the game's files.
     internal Func<bool> AskToReset { get; set; }
+    internal Func<bool> IsButtonHeld { get; set; } =
+        () => Mouse.LeftButton == MouseButtonState.Pressed;
+
+    /// <summary>False while an export reads the saved project, which can't change then.</summary>
+    internal Func<bool> CanMoveObjects { get; set; } = () => true;
 
     /// <summary>Runs the builder on a project document. Null when it can't be run.</summary>
     internal Func<JsonObject, CancellationToken, Task<(MapTerrainCheck Check, MapTerrain Ground)>>?
@@ -177,6 +187,9 @@ public partial class MapTerrainPanel : UserControl
         else CheckText.Text = "This is the original ground.";
     }
 
+    /// <summary>Moves the objects that had to wait for an export onto the checked ground.</summary>
+    public void MoveWaitingObjects() => editor?.FollowChecked();
+
     public void ChangeRadius(bool larger) =>
         RadiusSlider.Value *= larger ? RadiusStep : 1 / RadiusStep;
 
@@ -239,7 +252,7 @@ public partial class MapTerrainPanel : UserControl
             // A newer stroke makes this answer out of date.
             if (checking != cancellation) return;
             // The checked ground is the one the game would have, so the objects follow it.
-            editor.UseChecked(ground);
+            editor.UseChecked(ground, CanMoveObjects());
             TerrainChecked?.Invoke(ground);
             // The copy the builder got had no keys that aren't places, so they're still listed.
             var unknown = check.UnknownKeys.Concat(editor.Ground.UnknownKeys).Distinct().ToList();

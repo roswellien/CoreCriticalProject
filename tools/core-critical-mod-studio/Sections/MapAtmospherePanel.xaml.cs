@@ -53,6 +53,10 @@ public partial class MapAtmospherePanel : UserControl
     {
         isRefreshing = true;
         bool isOwn = lighting?.IsOwn == true;
+        // Hiding a box takes the cursor out of it, which must not store its text and with that
+        // turn the map's own lighting on again.
+        if (!isOwn)
+            foreach (var row in rows) row.IsEdited = false;
         BaseSwitch.IsChecked = lighting is not null && !isOwn;
         OwnFields.Visibility = isOwn ? Visibility.Visible : Visibility.Collapsed;
         CorrectedNote.Text = lighting?.CorrectedNote ?? "";
@@ -74,6 +78,17 @@ public partial class MapAtmospherePanel : UserControl
     {
         foreach (var row in rows.Where(row => row.IsEdited).ToList()) Commit(row);
     }
+
+    /// <summary>Forgets typed values that aren't stored. Returns whether there were any.</summary>
+    public bool DiscardTyping()
+    {
+        var typed = rows.Where(row => row.IsEdited).ToList();
+        foreach (var row in typed) row.IsEdited = false;
+        if (typed.Count > 0) Refresh();
+        return typed.Count > 0;
+    }
+
+    public bool HasTyping => rows.Any(row => row.IsEdited);
 
     internal IReadOnlyList<TextBox> BoxesFor(string field) =>
         rows.Single(row => row.Field.Name == field).Boxes;

@@ -313,6 +313,15 @@ internal static class MapSectionChecks
                 "The Edit menu acts on the focused text box.");
             section.TitleEditor.Text = "Last Title";
 
+            // Text that is still being typed counts as a change, and Ctrl+Z takes it back first.
+            project.Save();
+            section.MissionPanel.Loadout.SinksBox.Text = "3";
+            Require(section.HasUnsavedChanges, "Closing would lose typed text without asking.");
+            section.HandleShortcut(Key.Z, ModifierKeys.Control);
+            Require(!section.HasUnsavedChanges && project.Title == "Last Title"
+                && section.MissionPanel.Loadout.SinksBox.Text.Length == 0,
+                "Ctrl+Z undid a step under the text that is being typed.");
+
             // Undo and Redo are disabled in every other section.
             SelectRail(window.MechRailItem);
             Require(!ApplicationCommands.Undo.CanExecute(null, window)

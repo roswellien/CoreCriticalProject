@@ -65,14 +65,16 @@ public partial class MapLoadoutPanel : UserControl
     {
         // A new state cancels the check that is still running for the old one.
         CancelCheck();
+        // Text typed for another map must not reach this one. Taking a box away ends the typing in
+        // it, so its row has to be gone before the new map is set.
+        foreach (var row in numberRows) row.IsEdited = false;
+        lanceRows.Clear();
+        LanceList.Children.Clear();
         loadout = shown;
         support = shownSupport;
         choices = shownChoices;
         choicesProblem = null;
-        // Text typed for another map must not reach this one.
-        foreach (var row in numberRows) row.IsEdited = false;
-        lanceRows.Clear();
-        LanceList.Children.Clear();
+        if (loadout is not null) loadout.Choices = choices;
         NumberError.Text = "";
         IsEnabled = loadout is not null;
         Refresh();
@@ -85,6 +87,7 @@ public partial class MapLoadoutPanel : UserControl
         choicesProblem = problem;
         if (loadout is not null)
         {
+            loadout.Choices = choices;
             CancelCheck();
             Refresh();
         }
@@ -100,6 +103,9 @@ public partial class MapLoadoutPanel : UserControl
             NumberError.Text = "";
             // On for a new map: without a player_mech the pilot's own mech decides.
             bool isOwn = loadout?.IsOwn == true;
+            // A hidden box must not store its text, as in the lighting.
+            if (!isOwn)
+                foreach (var row in numberRows) row.IsEdited = false;
             OwnSwitch.IsChecked = !isOwn;
             OwnFields.Visibility = isOwn ? Visibility.Visible : Visibility.Collapsed;
             OwnNote.Text = UnusedNote("drop_config.player");
@@ -131,6 +137,19 @@ public partial class MapLoadoutPanel : UserControl
         foreach (var row in lanceRows.ToList()) CommitName(row);
     }
 
+    public bool HasTyping =>
+        numberRows.Any(row => row.IsEdited) || lanceRows.Any(row => row.IsNameEdited);
+
+    /// <summary>Forgets typed values that aren't stored. Returns whether there were any.</summary>
+    public bool DiscardTyping()
+    {
+        if (!HasTyping) return false;
+        foreach (var row in numberRows) row.IsEdited = false;
+        foreach (var row in lanceRows) row.IsNameEdited = false;
+        Refresh();
+        return true;
+    }
+
     /// <summary>Cancels a running check; Close and Shutdown call this.</summary>
     public void Close() => CancelCheck();
 
@@ -159,9 +178,7 @@ public partial class MapLoadoutPanel : UserControl
                 {
                     Content = MapLoadoutChoices.NameOfMech(mech.Id), Tag = mech.Id
                 });
-        // The mech names ignore case, so the picker selects the mech whatever case it was saved in.
-        var mechId = loadout?.MechId ?? "";
-        ShowChoice(MechPicker, choices?.Mech(mechId)?.Id ?? mechId);
+        ShowChoice(MechPicker, CurrentMech()?.Id ?? loadout?.MechId ?? "");
     }
 
     // The rows are only built again when their number changes. Otherwise a click on a button would
@@ -329,6 +346,17 @@ public partial class MapLoadoutPanel : UserControl
             if (!isRefreshing) row.IsNameEdited = true;
         };
         nameBox.LostKeyboardFocus += (_, _) => CommitName(row);
+        nameBox.KeyDown += (_, pressed) =>
+        {
+            if (pressed.Key == Key.Enter) CommitName(row);
+            else if (pressed.Key == Key.Escape && row.IsNameEdited)
+            {
+                row.IsNameEdited = false;
+                Refresh();
+            }
+            else return;
+            pressed.Handled = true;
+        };
         mechPicker.SelectionChanged += (_, _) => StoreLancemate(row);
         ordersPicker.SelectionChanged += (_, _) => StoreLancemate(row);
 
@@ -350,7 +378,8 @@ public partial class MapLoadoutPanel : UserControl
 
     private void StoreLancemate(LancemateRow row)
     {
-        if (isRefreshing || loadout is null) return;
+        // A row that is gone belongs to a map that was closed.
+        if (isRefreshing || loadout is null || !lanceRows.Contains(row)) return;
         row.IsNameEdited = false;
         loadout.SetLancemate(row.Index, row.NameBox.Text, MechOf(row.MechPicker),
             OrdersOf(row.OrdersPicker));
