@@ -82,8 +82,8 @@ internal static class MapOriginalPartsChecks
         var tower = data.Original.Parts[1];
         Require(data.Original.Parts.Count == 2
             && floor is { Name: "floor", FirstTriangle: 0, TriangleCount: 2,
-                IsUncertain: false, IsFloor: true, Least: new Vector3(0, 10, 0),
-                Most: new Vector3(100, 10, 100) }
+                IsUncertain: false, IsFloor: true }
+            && floor.Least == new Vector3(0, 10, 0) && floor.Most == new Vector3(100, 10, 100)
             && tower is { Name: "tower", FirstTriangle: 2, TriangleCount: 1,
                 IsUncertain: true, IsFloor: false },
             "The scenery parts were read wrongly.");
