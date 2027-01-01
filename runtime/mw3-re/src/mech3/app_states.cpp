@@ -1763,6 +1763,23 @@ void LoadState::resume(uint32_t arg) {
 // ---------------------------------------------------------------------------
 // Win (the debriefing)
 
+namespace {
+// Ours (#1020): the outcome of the mission's secondary objectives, read the
+// way the debriefing's results reads them (which 1, the shown ones only)
+// while they are still loaded (the debriefing reads them on this same
+// screen, after this enter): none shown, all shown done, or not all done.
+SecondaryOutcome secondary_outcome(const std::vector<Engine::Objective>& objectives) {
+  int32_t shown = 0, done = 0;
+  for (const Engine::Objective& o : objectives)
+    if (o.shown) {
+      ++shown;
+      if (o.done) ++done;
+    }
+  if (!shown) return SecondaryOutcome::kNone;
+  return done == shown ? SecondaryOutcome::kAllDone : SecondaryOutcome::kNotAllDone;
+}
+}  // namespace
+
 // Mech3.exe 1.2 @ 0x0047ac20. A campaign mission counts only when nothing marked
 // it failed ([0x00609926]) and no cheat was used (protection.md): then the
 // results are kept and the pilot's campaign record is updated; operation 4
@@ -1780,8 +1797,15 @@ bool WinState::enter() {
   en.twod_set_cursor(0);
   const int32_t type = static_cast<int32_t>(en.vcall(en.field32(en.pilot(), 0x6c), 0x2c, {}));
   if (type == 1) {
-    if (!lost && clean) campaign_won_ = en.campaign_ends_at(campaign, mission) ? 1 : 0;  // Op 4 Mission 6 (ours: a hook)
-    else en.mission_results(1, 1);
+    if (!lost && clean) {
+      // Ours (#1020): the win's secondary-objective outcome, read once here
+      // while the mission's objectives are still loaded (the debriefing's
+      // results reads them on this same screen, after this) and handed to the
+      // campaign before campaign_ends_at is asked, so last() and advance()
+      // give the same answer for the one win.
+      en.campaign_win_outcome(secondary_outcome(en.debrief_objectives(1)));
+      campaign_won_ = en.campaign_ends_at(campaign, mission) ? 1 : 0;  // Op 4 Mission 6 (ours: a hook)
+    } else en.mission_results(1, 1);
   }
   screen_ = en.construct(0x47b430, {addr(), campaign, mission, addr() + 0x10});  // new(0x13bf4)
   if (!lost && clean && type == 1) {

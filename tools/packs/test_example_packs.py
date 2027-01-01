@@ -217,8 +217,8 @@ class ExamplePacks(unittest.TestCase):
     def test_example_capabilities_report_matches_its_schema(self) -> None:
         schema = read_json(SCHEMAS / "content-report-v1.schema.json")
         report = read_json(EXAMPLES / "example-content-report-capabilities.json")
-        self.assertEqual(report["report_version"], "1.9")
-        self.assertEqual(report["capabilities"], {"campaign-card-keys": [1]})
+        self.assertEqual(report["report_version"], "1.10")
+        self.assertEqual(report["capabilities"], {"campaign-card-keys": [1], "campaign-branches": [1]})
         self.assertEqual(json_schema_subset.find_violations(report, schema), [])
 
     def test_capabilities_report_rejects_an_unknown_name(self) -> None:

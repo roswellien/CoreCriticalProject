@@ -25,7 +25,9 @@ The output follows contract 3, version 1.0 in `docs/packs/contracts.md` and
 `docs/packs/schemas/content-report-v1.schema.json` at the repository root.
 Report 1.9 adds the optional `capabilities` object: each name the runtime reads,
 mapped to the versions it supports — `campaign-card-keys` version 1 means
-campaign files may carry `description=`, `picture=` and `author=`; a missing
+campaign files may carry `description=`, `picture=` and `author=`; report 1.10
+adds `campaign-branches` version 1, meaning campaign files may also carry
+`id=`, `next=` and `branch=` (below); a missing
 object or name means not supported. `sources` includes pack and player-mod
 identities, gameplay additions, visual bindings, the entries whose `mods.txt`
 names each source, and problems. It reads
@@ -1511,11 +1513,38 @@ author=Someone
   optional, each at most once, and no control character in any of them.
 - `op=<heading> [bases=N]` a heading over the missions after it; with
   `bases=` the field bases (0 to 3) are set to N at its first mission.
-- `mission=<world> <n> [briefing] [movie] [bases=N]` one mission in play
-  order: its world (a folder, the game's or a mod's `world=`), its `m<n>`
-  block and start animation, briefing.zrd's block (else
+- `mission=<world> <n> [briefing] [movie] [bases=N] [id=]` one mission in
+  play order: its world (a folder, the game's or a mod's `world=`), its
+  `m<n>` block and start animation, briefing.zrd's block (else
   `brief_<world><n>`, `-` for that), fmv.zrd's movie before the briefing
-  (`-` or none for none), and its own reset of the field bases.
+  (`-` or none for none), its own reset of the field bases, and its `id=`
+  word naming the line for the targets below (letters, digits, `_` and
+  `-`, up to 64, once in the file, never `end`).
+- `next=<id|end>` and `branch=<condition> <id|end>` belong to the `mission=`
+  line above them: `next=` once, each condition once. Before any `mission=`
+  (or after an `op=`, which takes the missions after it) there is none above
+  and the line refuses the campaign. A target must be a later mission's
+  `id=` or `end` — a loop cannot be held, the saves are filed by place —
+  and any other form refuses the campaign with its line. Conditions:
+  `secondary_complete` (the mission shows at least one secondary objective
+  and all of them are done) and `secondary_failed` (at least one, not all
+  done). A mission with no secondary objectives matches neither.
+
+A diamond, from #1020 — `recon` won with all its secondary objectives goes
+to `assault`, without them to `flank`; both then go to `final`, and `final`
+ends the campaign:
+
+```
+mission=alpha 1 id=recon
+branch=secondary_complete assault
+branch=secondary_failed flank
+mission=beta 1 id=flank
+next=final
+mission=gamma 1 id=assault
+mission=delta 1 id=final
+next=end
+```
+
 - `#` starts a comment line. Every line must read: a misspelt key or a
   missing number refuses the whole campaign, naming the line (a dropped
   mission would change the campaign silently).
@@ -1530,8 +1559,8 @@ author=Someone
   is the player's choice, behind a confirm, and only for a folder with our
   marker (custom-campaigns.md).
 
-Tests: `mods_campaign_file`, `mods_campaigns_mounted`,
-`mods_check_mod_reads_campaigns`.
+Tests: `mods_campaign_file`, `mods_campaign_branches`,
+`mods_campaigns_mounted`, `mods_check_mod_reads_campaigns`.
 
 Step 2 (2026-11-09), the game and its pilots (`mod_campaign.cpp`,
 `ModCampaignGame` in `pilot.h`):
@@ -1553,8 +1582,11 @@ Step 2 (2026-11-09), the game and its pilots (`mod_campaign.cpp`,
   any other world 4, the six-mission count the AI's in/out names take), the
   line's `m<n>`, its folder. Its name is the `op=` heading and the mission's
   place under it ("Op A, Mission 2"). A saved game's world is restored except
-  at a world's start: the first mission and any whose world differs from the
-  one before (the original's Op N Mission 1 and Op 4 Mission 4).
+  at a world's start: the first mission, and any that can be led to from
+  more than one world (by `branch=`, by `next=` or by following on) — a
+  mission several worlds lead to starts its world afresh. Without the
+  branch keys that is any whose world differs from the one before's (the
+  original's Op N Mission 1 and Op 4 Mission 4).
 - Removing a campaign's pilots (`campaign_pilots_remove`) happens only on
   the player's yes, never for the campaign entered, and only for a folder
   holding our marker. The pilot screen's DELETE of one pilot asks as the
@@ -1564,14 +1596,18 @@ Test: `mod_campaign_pilots_and_games`.
 
 Step 3 (2026-11-09), the advance and the movies by line:
 
-- A mission won goes on to the list's next line, whatever its world (the
-  original's walk by operations, `next_mission`'s `campaign_advance`, is a
-  virtual `advance` the mod game replaces). The last line won ends the
-  campaign as Op 4 Mission 6 does: the Win Movie state, then the credits.
+- A mission won goes on to the place the file chooses: a `branch=` whose
+  condition matches the mission's secondary objectives (read once, at the
+  win, while they are still loaded, the same read the debriefing makes on
+  the same screen), else its `next=`, else the list's next line, whatever
+  its world (the original's walk by operations, `next_mission`'s
+  `campaign_advance`, is a virtual `advance` the mod game replaces). The
+  choice is made once per win and logged (`mw3: campaign branch: recon ->
+  assault (secondary_complete)`). `end`, or no later line, ends the
+  campaign as the last line won does: the Win Movie state, then the credits.
   A failed or cheated mission is played again with its world loaded afresh
-  at a world's start on the list (the first line, or a world other than the
-  line before's: the original's Op N Mission 1 and Op 4 Mission 4), the same
-  rule as a saved game's restore. The Win State and the debriefing ask the
+  at a world's start on the list (the first line, or one several worlds can
+  lead to), the same rule as a saved game's restore. The Win State and the debriefing ask the
   engine (`campaign_ends_at`, `campaign_world_start`), which answers the
   original's way for the original's campaign. What a mission itself decides
   by its operation and number (Op 4 Mission 4's salvage of allies' mechs,

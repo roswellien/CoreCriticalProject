@@ -11,7 +11,7 @@ changes: [Changing a contract](workstreams.md#changing-a-contract).
 | --- | --- | --- | --- |
 | [1. Pack manifest](#1-pack-manifest) | 1.3 | The fields of `pack.json` | Everyone |
 | [2. Installed layout](#2-installed-layout) | 1.1 | Where payloads sit on disk and how ticks are stored | Runtime, launcher |
-| [3. Runtime content report](#3-runtime-content-report) | 1.9 | What the runtime says it found | Launcher, Mod Studio |
+| [3. Runtime content report](#3-runtime-content-report) | 1.10 | What the runtime says it found | Launcher, Mod Studio |
 | [4. Visual binding rules](#4-visual-binding-rules) | 1.6 | How visuals find the thing they dress | Runtime, mod tools, pack authors |
 | [5. Feed format](#5-feed-format) | 0 (draft) | The catalogue a launcher downloads | Launcher, pack publishers |
 
@@ -27,7 +27,7 @@ A native c1m1 run drew two packs' `compass/frame` and `heat/meter` this way (iss
 Piece layout is defined by contract 4 version 1.6 (registry version 2) and report 1.6,
 but nothing reads, checks, reports or draws it yet. Data-only elements are not defined.
 The example tests also validate the binding and registry schemas directly. The runtime's
-content report emits version 1.9. Both report readers check only the first version number
+content report emits version 1.10. Both report readers check only the first version number
 and validate against the shared report schema. Built with this schema, they accept report
 1.3 and 1.4 but ignore `hud`, `binding`, `ui_profile` and `ui_kind` in their displayed details.
 An older shipped reader with the old schema rejects those unknown fields, but accepts
@@ -588,14 +588,14 @@ example packs, with
 carries the `hud` object, and
 [a version 1.4 example](../../tests/fixtures/packs/example-content-report-skin-lod.json)
 showing both a no-`lod` skin and a per-LOD pair, and
-[a version 1.9 example](../../tests/fixtures/packs/example-content-report-capabilities.json)
+[a version 1.10 example](../../tests/fixtures/packs/example-content-report-capabilities.json)
 carrying the `capabilities` object.
 
 Report 1.4 splits skin inventory items by authored LOD as described below.
 Report 1.3 adds the optional `hud` object and binding details below. Report 1.0 remains
 valid without them. The written contract's version 1.1 clarified campaign names and
 version 1.2 added the `visuals.txt` rules. Neither changed the document's fields, so
-there is no report 1.1 or 1.2 document form. Today's runtime emits report 1.9 with per-LOD skin inventory items, UI binding fields,
+there is no report 1.1 or 1.2 document form. Today's runtime emits report 1.10 with per-LOD skin inventory items, UI binding fields,
 the `capabilities` object, and the contextual pre-draw `hud` object. Reader behavior and the remaining reader
 work are stated in the status above.
 
@@ -634,11 +634,16 @@ versions supported. `campaign-card-keys` version 1 means campaign files may carr
 name as not supported; a new name needs a new report minor. Report 1.9 does not mean
 `hud.pieces` is present.
 
+Contract 3 version 1.10 adds the `campaign-branches` capability to the same object:
+version 1 means campaign files may carry `id=`, `next=` and `branch=` lines (#1020),
+which an older runtime refuses the whole campaign at the first such line, so a tool
+writes them only when the runtime says it reads them here.
+
 ### What it holds
 
 - `report_version`, `game_id`, `runtime_version`.
-- `capabilities` (from report 1.9): the optional object mapping each name the runtime
-  reads to the versions it supports.
+- `capabilities` (from report 1.9; 1.10 adds `campaign-branches`): the optional object
+  mapping each name the runtime reads to the versions it supports.
 - `sources`: every schema 3 pack in the library (including broken or unrecognized
   manifests as above) and every mod in the player's `mods\`. Each has:
   - `id`, `name`, `version`, `origin` (`pack` or `player-mod`), `location`;

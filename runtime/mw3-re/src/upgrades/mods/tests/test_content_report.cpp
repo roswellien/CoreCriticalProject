@@ -190,8 +190,9 @@ TEST(content_report_inventory_ticks_order_shape_and_read_only) {
     const auto previous_library = mech3::mods_pack_library();
     const std::string bytes = test.report();
     const auto report = Json::parse(bytes);
-    EXPECT(report["report_version"] == "1.9");
-    EXPECT(report["capabilities"] == Json::object({{"campaign-card-keys", Json::array({1})}}));
+    EXPECT(report["report_version"] == "1.10");
+    EXPECT(report["capabilities"] == Json::object({{"campaign-card-keys", Json::array({1})},
+                                                    {"campaign-branches", Json::array({1})}}));
     EXPECT(report["sources"].size() == 4);
     EXPECT(source(report, "gameplay")["adds"]["mechs"][0]["name"] == "testmech");
     EXPECT(source(report, "gameplay")["adds"]["weapons"][0]["name"] == "testgun");
@@ -337,7 +338,7 @@ TEST(content_report_all_contract_examples_remain_reportable) {
                 } else if (code == "hud-artwork-duplicate" || code == "hud-name-unknown" ||
                            code == "hud-registry-invalid" || code == "hud-registry-unsupported" ||
                            code == "hud-resource-invalid") {
-                    EXPECT(report["report_version"] == "1.9");
+                    EXPECT(report["report_version"] == "1.10");
                     EXPECT(report.contains("hud"));
                     EXPECT(has_code(report["sources"][0], code));
                     EXPECT(report["sources"][0]["used"] == true);
@@ -946,7 +947,7 @@ TEST(content_report_world_missions_without_a_campaign) {
     EXPECT(maps["used"] == true);
     EXPECT(maps["problems"].empty());
     EXPECT(items_text(maps, "missions") == "coast/1+|coast/12+|coast/4+|ridge/4+|");
-    EXPECT(report["report_version"] == "1.9");
+    EXPECT(report["report_version"] == "1.10");
     EXPECT(snapshot(test.root) == before);
     EXPECT(zutl::mounts().mods == mounts.mods && zutl::mounts().write == mounts.write);
     const fs::path schema_path = fs::path(MW3_SOURCE_DIR).parent_path().parent_path() /
@@ -1544,7 +1545,7 @@ TEST(content_report_command_validates_arguments_and_exit_codes) {
     auto result = report_command(test.root, valid);
     EXPECT(result.status == 0);
     EXPECT(result.error.empty());
-    EXPECT(Json::parse(result.output)["report_version"] == "1.4");
+    EXPECT(Json::parse(result.output)["report_version"] == "1.10");
     result = report_command(test.root, {"mw3", "--version"});
     EXPECT(result.status == -1);
     EXPECT(result.output.empty() && result.error.empty());
@@ -1575,7 +1576,7 @@ Json selection_report(const Library &test) {
                                  "docs/packs/schemas/content-report-v1.schema.json";
     const auto schema = Json::parse(read(schema_path));
     shape(report, schema, schema);
-    EXPECT(report["report_version"] == "1.4");
+    EXPECT(report["report_version"] == "1.10");
     return report;
 }
 

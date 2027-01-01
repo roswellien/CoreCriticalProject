@@ -160,10 +160,12 @@ public static class ContentReportChecks
             PackContractChecks.FindRepositoryRoot(),
             "tests/fixtures/packs/example-content-report-capabilities.json"));
         var capabilitiesReport = ContentReport.Parse(capabilitiesExample);
-        Assert(capabilitiesReport.Document.GetProperty("report_version").GetString() == "1.9" &&
+        Assert(capabilitiesReport.Document.GetProperty("report_version").GetString() == "1.10" &&
             capabilitiesReport.Document.GetProperty("capabilities")
-                .GetProperty("campaign-card-keys").EnumerateArray().Single().GetInt32() == 1,
-            "The report 1.9 capabilities example must parse.");
+                .GetProperty("campaign-card-keys").EnumerateArray().Single().GetInt32() == 1 &&
+            capabilitiesReport.Document.GetProperty("capabilities")
+                .GetProperty("campaign-branches").EnumerateArray().Single().GetInt32() == 1,
+            "The report 1.10 capabilities example must parse.");
         var unknownCapability = JsonNode.Parse(capabilitiesExample)!.AsObject();
         unknownCapability["capabilities"]!["no-such-capability"] = new JsonArray(1);
         Refuse(unknownCapability, "additionalProperties");

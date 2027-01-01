@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "content-report-v1.schema.json",
-  "title": "Runtime content report, version 1 (including 1.3 HUD fields, 1.4 skin LOD items and 1.9 capabilities)",
+  "title": "Runtime content report, version 1 (including 1.3 HUD fields, 1.4 skin LOD items and 1.9/1.10 capabilities)",
   "description": "Contract 3 in docs/packs/contracts.md: what `mw3 --content-report` prints.",
   "type": "object",
   "additionalProperties": false,
@@ -11,12 +11,19 @@
     "game_id": { "enum": ["mw3"] },
     "runtime_version": { "type": "string", "minLength": 1, "maxLength": 40 },
     "capabilities": {
-      "description": "Report 1.9: what the runtime reads, by name, mapped to the versions supported. A missing object or name means not supported.",
+      "description": "Reports 1.9 and 1.10: what the runtime reads, by name, mapped to the versions supported. A missing object or name means not supported.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "campaign-card-keys": {
           "description": "Version 1: campaign files may carry description=, picture= and author=.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "campaign-branches": {
+          "description": "Version 1: campaign files may carry id=, next= and branch= (#1020).",
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,

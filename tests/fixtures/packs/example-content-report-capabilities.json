@@ -1,9 +1,12 @@
 {
-  "report_version": "1.9",
+  "report_version": "1.10",
   "game_id": "mw3",
   "runtime_version": "0.0.0-example",
   "capabilities": {
     "campaign-card-keys": [
+      1
+    ],
+    "campaign-branches": [
       1
     ]
   },

@@ -733,6 +733,15 @@ def _source_capabilities(source, *, executable=None, generated_files=()):
             and _file_contains_bytes(campaign_source, b'key_is(key, "author")')
             and _file_contains_bytes(report_source, b'"campaign-card-keys"')):
         caps.append(("campaign-card-keys", (1,)))
+    # Report 1.10's campaign-branches v1 (#1020): the campaign parser itself reads
+    # next= and branch= and a mission line's id= word, and the content report names
+    # the capability. A tool writes the keys only when the runtime says it reads
+    # them, because an older one refuses the whole campaign at the first such line.
+    if (_file_contains_bytes(campaign_source, b'key_is(key, "next")')
+            and _file_contains_bytes(campaign_source, b'key_is(key, "branch")')
+            and _file_contains_bytes(campaign_source, b"take_id(words")
+            and _file_contains_bytes(report_source, b'"campaign-branches"')):
+        caps.append(("campaign-branches", (1,)))
     return tuple(caps)
 
 
