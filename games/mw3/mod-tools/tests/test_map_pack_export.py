@@ -293,7 +293,7 @@ class MapExportTests(unittest.TestCase):
     # Ours (#1020): the CLI's check path shares the builder's exact, unskippable refusals.
     def test_goal_and_trigger_errors_match_builder_validation(self) -> None:
         self.write(
-            assets=[an_object("trig_sensor", trigger_action="spawn_ambush")],
+            assets=[an_object("trig_sensor", trigger_radius=1.0)],
             objectives={"primary": [{"id": "bad-goal", "desc": "Find it", "target": "lost"}]},
         )
         document = map_export.read_project_document(self.folder)
@@ -302,7 +302,6 @@ class MapExportTests(unittest.TestCase):
         summary = map_export.check_project(self.folder)
         self.assertEqual([item["message"] for item in summary["problems"]], expected)
         self.assertTrue(all(not item["skippable"] for item in summary["problems"]))
-        self.assertIn("triggers.spawn_ambush", [item["field"] for item in summary["not_in_game"]])
         with self.assertRaisesRegex(map_world.MapExportError, "bad-goal"):
             self.build(skip_unsupported=True)
         with self.assertRaises(map_world.MapExportError) as caught:
@@ -311,6 +310,33 @@ class MapExportTests(unittest.TestCase):
                 cache_dir=self.folder / "cache", replace=False,
             )
         self.assertEqual(str(caught.exception), "objectives: " + " ".join(expected))
+
+    def test_a_trigger_the_game_cannot_run_yet_can_be_left_out(self) -> None:
+        # An empty action on an ambush trigger means the same as spawn_ambush.
+        ambushes = [an_object("trig_ambush", trigger_action=action) for action in ("", "spawn_ambush")]
+        for ambush in ambushes:
+            self.write(assets=[ambush, an_object("trig_sensor", trigger_radius=50.0)])
+            summary = map_export.check_project(self.folder)
+            self.assertEqual(
+                [(item["code"], item["asset_id"], item["skippable"]) for item in summary["problems"]],
+                [("trigger_action", "trig_ambush_1", True)],
+            )
+            self.assertIn(
+                "triggers.spawn_ambush", [item["field"] for item in summary["not_in_game"]]
+            )
+            result, built = self.build(skip_unsupported=True)
+            self.assertEqual([item["asset_id"] for item in result["left_out"]], ["trig_ambush_1"])
+            exported = built.call_args.args[0]
+            self.assertEqual([item.asset_id for item in exported.assets], ["trig_sensor_1"])
+            (self.folder / "test_map-1.0.0.mw3pack").unlink(missing_ok=True)
+
+    def test_a_goal_must_not_aim_at_a_trigger_that_is_left_out(self) -> None:
+        self.write(
+            assets=[an_object("trig_ambush", trigger_action="spawn_ambush")],
+            objectives={"primary": [{"desc": "Spring it", "target": "trig_ambush_1"}]},
+        )
+        with self.assertRaisesRegex(map_world.MapExportError, "Spring it"):
+            self.build(skip_unsupported=True)
 
     def test_supported_actions_and_empty_new_projects_are_reported_honestly(self) -> None:
         project = map_export.MapPackProject("new-map", "New Map")

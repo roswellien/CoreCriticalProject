@@ -266,7 +266,13 @@ def _split_objects(
         label = map_scenery._asset_label(asset)
         code = message = None
         if kind.startswith("trig_"):
-            pass  # Ours (#1020): triggers are reader records, not scenery templates.
+            # Ours (#1020): triggers are reader records, not scenery templates. A known action
+            # that the game can't do yet may be left out, like an object that it can't place.
+            action = map_objectives.trigger_action(asset)
+            row = table["fields"].get(f"triggers.{action}")
+            if row is not None and row.get("state") != "game":
+                code = "trigger_action"
+                message = f"{label}: the trigger action {action!r} isn't used in game yet."
         elif kind in ("spawn", "nav"):
             if not _reaches_game(table, kind):
                 described = "start position" if kind == "spawn" else "nav point"
@@ -351,9 +357,15 @@ def _check(document: dict[str, Any], project: MapPackProject) -> tuple[dict[str,
     kept, object_problems = _split_objects(project, table)
     problems = _details_problems(project) + object_problems
     # Ours (#1020): studio_bridge's map-check-project and the builder share these messages.
+    # A trigger that can only be left out is already listed. A goal that aims at it is a fault.
+    with_usable_triggers = copy.copy(project)
+    with_usable_triggers.assets = [
+        asset for asset in project.assets
+        if not asset.asset_type.startswith("trig_") or any(asset is item for item in kept)
+    ]
     problems.extend(
         _problem("objectives", message, field="objectives")
-        for message in map_objectives.check_objectives(project)
+        for message in map_objectives.check_objectives(with_usable_triggers)
     )
     if project.drop_config and not _reaches_game(table, "drop_config.player"):
         problems.append(
