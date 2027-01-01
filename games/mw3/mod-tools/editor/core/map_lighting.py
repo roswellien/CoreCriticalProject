@@ -26,7 +26,6 @@ PRESETS = (
     ("dust", "Dust storm"),
     ("smog", "Smog"),
     ("volcanic", "Volcanic"),
-    ("interior", "Indoors"),
 )
 
 # An editor's time slider moves in quarters of an hour.
