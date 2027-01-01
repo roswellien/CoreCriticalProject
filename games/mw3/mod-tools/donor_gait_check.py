@@ -398,6 +398,8 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                                 standing_height=float(full_height), knee_errors=bends, stance_slip=slip))
     return dict(accepted=not failures, hip_drop=drop, scale=scale, cadence_factor=target['mult']/stock['mult'],
                 ground_speed=speed, maximum_ground_velocity=velocity_peak,
+                loop_seconds=float(duration)/target['mult'],
+                stock_loop_seconds=float(stock['duration'])/stock['mult'],
                 stock_mult=stock['mult'], mult=target["mult"], lods=lod_reports, failures=failures)
 
 
