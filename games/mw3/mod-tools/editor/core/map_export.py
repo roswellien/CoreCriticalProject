@@ -13,7 +13,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from . import map_cache, map_scenery, map_world
+from . import map_cache, map_loadout, map_scenery, map_world
 from .exporter import compute_sha256
 from .map_pack import MapAsset, MapPackProject
 
@@ -138,6 +138,10 @@ def read_project_document(project_folder: Path) -> dict[str, Any]:
     ):
         if name in document and not isinstance(document[name], expected):
             raise ValueError(f"project: {name} must be {described}.")
+    if "drop_config" in document and document["drop_config"] is not None and not isinstance(
+        document["drop_config"], dict
+    ):
+        raise ValueError("project: drop_config must be an object or null.")
     for number, asset in enumerate(document.get("assets", []), start=1):
         if not isinstance(asset, dict):
             raise ValueError(f"object: Object {number} must be an object.")
@@ -275,15 +279,18 @@ def _check(document: dict[str, Any], project: MapPackProject) -> tuple[dict[str,
     table = load_support()
     kept, object_problems = _split_objects(project, table)
     problems = _details_problems(project) + object_problems
-    if project.drop_config and not _reaches_game(table, "drop_config.player"):
-        problems.append(
-            _problem(
-                "drop_config",
-                "The drop loadout isn't used in game yet.",
-                field="drop_config",
-                skippable=True,
+    if project.drop_config:
+        if not _reaches_game(table, "drop_config.player"):
+            problems.append(
+                _problem(
+                    "drop_config",
+                    "The drop loadout isn't used in game yet.",
+                    field="drop_config",
+                    skippable=True,
+                )
             )
-        )
+        for message in map_loadout.shape_problems(project.drop_config):
+            problems.append(_problem("drop_config", message, field="drop_config"))
     definition = map_cache.BASE_WORLDS.get(project.base_operation)
     missions = (
         [{"world": project.pack_id, "number": definition.mission_number}] if definition else []

@@ -170,6 +170,22 @@ class MapExportTests(unittest.TestCase):
         self.set_state("spawn", "game")
         self.assertEqual(map_export.check_project(self.folder)["problems"], [])
 
+    def test_drop_config_shape_is_checked(self) -> None:
+        self.write(drop_config={"player_mech": "mech_madcat"})
+        self.assertEqual(map_export.check_project(self.folder)["problems"], [])
+        self.write(drop_config={"player_mech": "mech_madcat", "weapons": {"right_arm": 5}})
+        problems = map_export.check_project(self.folder)["problems"]
+        self.assertEqual([problem["field"] for problem in problems], ["drop_config"])
+        self.assertIn("must be a name, a list, or null", problems[0]["message"])
+        self.assertFalse(problems[0]["skippable"])
+        self.write(drop_config={"player_mech": "mech_madcat", "armor_tons": "lots"})
+        problems = map_export.check_project(self.folder)["problems"]
+        self.assertEqual(problems[0]["message"], "drop_config.armor_tons: it must be a number.")
+        self.assertFalse(problems[0]["skippable"])
+        self.write(drop_config=["mech_madcat"])
+        with self.assertRaisesRegex(ValueError, "drop_config must be an object or null"):
+            map_export.check_project(self.folder)
+
     def test_used_fields_the_game_ignores_are_noted(self) -> None:
         self.write(
             assets=[an_object("bunker", health=250, is_objective=True), an_object("trig_evac")],
