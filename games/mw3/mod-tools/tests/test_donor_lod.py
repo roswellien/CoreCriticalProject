@@ -1,6 +1,7 @@
 """Protected partition checks are independent of Blender's modifier claims."""
 
 import copy
+import json
 import math
 import os
 import sys
@@ -13,7 +14,7 @@ from pathlib import Path
 TOOLS=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(TOOLS))
 sys.path.insert(0,str(TOOLS.parents[2]/'tools/packs'))
-from donor_lod import keep_above_ground,minimum_triangles,partitions,reduce_scene,validate_authored_scene,validate_partition
+from donor_lod import lift_to_ground,minimum_triangles,partitions,reduce_scene,validate_authored_scene,validate_partition
 from mech_model_converter.data import ConversionError
 
 # These tests never start Blender, but it must be a plain file: on Linux, python itself is a link.
@@ -45,12 +46,43 @@ class DonorLodTests(unittest.TestCase):
             self.assertEqual(len(seen),1)
             self.assertEqual(list(root.iterdir()),[])
 
+    def reduce_octahedron(self,move,target=7,automatic=False):
+        """Reduce a closed octahedron whose proposal has one of its corners moved."""
+        positions=[[1,0,0],[0,1,0],[-1,0,0],[0,-1,0],[0,0,1],[0,0,-1]]
+        faces=[[4,0,1],[4,1,2],[4,2,3],[4,3,0],[5,1,0],[5,2,1],[5,3,2],[5,0,3]]
+        scene={'version':1,'objects':[dict(name='foot',material='white',vertices=[
+            vertex(positions[index]) for face in faces for index in face])]}
+        def propose(command,**kwargs):
+            source,target=map(Path,command[-2:]);document=json.loads(source.read_text())
+            for part in document['partitions']:
+                part['faces']=[[0,2,3],[0,3,4],[0,4,2],[5,3,2],[5,4,3],[5,2,4]]
+                move(part['vertices'])
+            document['blender']='authored-proposal'
+            target.write_text(json.dumps(document))
+            return SimpleNamespace(returncode=0,stderr=b'')
+        with mock.patch('donor_lod.subprocess.run',side_effect=propose):
+            return reduce_scene(scene,target,2,blender=STAND_IN_BLENDER,automatic=automatic)
+
     def test_simplified_feet_never_go_below_the_source_ground(self):
-        source={'objects':[dict(vertices=[vertex([0,0,.1]),vertex([1,0,0]),vertex([0,1,2])])]}
-        reduced={'objects':[dict(vertices=[vertex([.5,.25,-.055]),vertex([1,0,0]),vertex([0,1,2])])]}
-        keep_above_ground(source,reduced)
-        self.assertEqual([v['position'] for v in reduced['objects'][0]['vertices']],
-                         [[.5,.25,0],[1,0,0],[0,1,2]])
+        def push_down(vertices):
+            lowest=min(vertices,key=lambda item:item['position'][2])
+            lowest['position'][2]-=.015
+        # The second target is out of reach, so the lowest reachable count is searched instead.
+        for target,automatic in ((7,False),(4,True)):
+            with self.subTest(target=target):
+                output,report=self.reduce_octahedron(push_down,target,automatic)
+                heights=[corner['position'][2] for corner in output['objects'][0]['vertices']]
+                self.assertEqual(min(heights),-1)
+                self.assertEqual((report['triangles'],report['pieces_kept_whole']),(6,0))
+
+    def test_lifting_never_flips_or_flattens_a_face(self):
+        corners=[vertex([0,0,-.020]),vertex([1,0,-.005]),vertex([2,0,.005])]
+        self.assertIsNone(lift_to_ground(dict(vertices=corners,faces=[[0,1,2]]),0))
+        below=[vertex([0,0,-.02]),vertex([1,0,-.02]),vertex([0,0,-.01])]
+        self.assertIsNone(lift_to_ground(dict(vertices=below,faces=[[0,1,2]]),0))
+        fine=dict(vertices=[vertex([0,0,-.02]),vertex([1,0,0]),vertex([0,1,1])],faces=[[0,1,2]])
+        self.assertEqual(lift_to_ground(fine,0)['vertices'][0]['position'],[0,0,0])
+        self.assertEqual(fine['vertices'][0]['position'],[0,0,-.02])
 
     def test_discrete_partition_proposals_fit_the_global_cap(self):
         # A closed octahedron can collapse to a six-face bipyramid. A legal
