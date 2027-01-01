@@ -215,7 +215,9 @@ def _validate_project_inputs(
         try:
             validate_environment(lighting)
         except ValueError as error:
-            raise MapExportError(f"lighting: {error}.") from error
+            # The message names its field as lighting.<name>; this prefix already says lighting.
+            message = str(error).removeprefix("lighting.")
+            raise MapExportError(f"lighting: {message}.") from error
 
     drop_config = getattr(project, "drop_config", None)
     if drop_config is not None:

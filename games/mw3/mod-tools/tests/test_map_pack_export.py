@@ -205,7 +205,7 @@ class MapExportTests(unittest.TestCase):
             '{"format": "MW3_MAP_PACK_V1", "a": 1e999}': "1e999",
             '{"format": "MW3_MAP_PACK_V1", "assets": {}}': "assets must be a list",
             '{"format": "MW3_MAP_PACK_V1", "assets": [1]}': "Object 1",
-            '{"format": "MW3_MAP_PACK_V1", "assets": [{"x": "far"}]}': "wrong type",
+            '{"format": "MW3_MAP_PACK_V1", "assets": [{"x": "far"}]}': "can't be used",
             '{"format": "other"}': "not a map project",
             "{": "not valid JSON",
         }

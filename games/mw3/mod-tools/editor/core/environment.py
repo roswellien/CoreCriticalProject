@@ -124,8 +124,8 @@ class EnvironmentConfig:
         return {
             "preset_name": self.preset_name,
             "time_of_day": round(self.time_of_day, 2),
-            "azimuth": round(self.azimuth, 2),
-            "elevation": round(self.elevation, 2),
+            "azimuth": self.azimuth,
+            "elevation": self.elevation,
             "sun_color": [round(c, 3) for c in self.sun_color],
             "sun_strength": round(self.sun_strength, 3),
             "ambient_color": [round(c, 3) for c in self.ambient_color],

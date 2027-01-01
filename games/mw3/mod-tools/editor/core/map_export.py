@@ -155,7 +155,7 @@ def _load_project(document: dict[str, Any]) -> MapPackProject:
     try:
         return MapPackProject.from_dict(document)
     except (TypeError, ValueError, AttributeError) as error:
-        raise ValueError(f"project: project.json has a value of the wrong type: {error}") from error
+        raise ValueError(f"project: project.json has a value that can't be used: {error}") from error
 
 
 def _problem(

@@ -116,7 +116,7 @@ class TestEnvironmentBuilder(unittest.TestCase):
             opposite = get_environment_preset(name, "c4b")
             with self.subTest(name=name):
                 self.assertEqual(opposite.azimuth, (first.azimuth + 180.0) % 360.0)
-        for azimuth in (-360.0, -27.5, 0.0, 115.0, 360.0):
+        for azimuth in (-360.0, -27.5, 0.0, 115.123, 360.0):
             saved = EnvironmentConfig.from_dict({"azimuth": azimuth})
             self.assertEqual(saved.azimuth, azimuth)
             self.assertEqual(saved.to_dict()["azimuth"], azimuth)
