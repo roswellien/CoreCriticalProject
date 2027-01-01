@@ -7,7 +7,7 @@ argparse exit (`-h`/`--help` included) prints the same shape with context `"argu
 
 Commands:
 - `version`: verify the mech sibling and its converter dependencies, then report
-  bridge, Python and Pillow versions.
+  bridge, Python, Pillow and NumPy versions.
 - `inspect-source`: extract one LOD's normalized scene JSON to `--geometry-out` and
   return object summaries (name, material, triangle count) on standard output.
 - `convert`: run the converter's convert() on a project into a fresh `--output`
@@ -116,6 +116,7 @@ def _pillow_version() -> str | None:
 
 
 def _numpy_version() -> str | None:
+    """Return the installed NumPy version when it can be imported, else None."""
     try:
         import numpy
     except ImportError:
@@ -125,7 +126,7 @@ def _numpy_version() -> str | None:
 
 
 def command_version() -> dict[str, Any]:
-    """Return bridge, Python and Pillow versions."""
+    """Return bridge, Python, Pillow and NumPy versions (null when not importable)."""
     return {
         "ok": True,
         "bridge_version": BRIDGE_VERSION,
@@ -190,7 +191,7 @@ def build_parser() -> _BridgeParser:
     parser = _BridgeParser(prog="studio_bridge.py", description=__doc__.splitlines()[0])
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    subparsers.add_parser("version", help="report bridge, Python and Pillow versions")
+    subparsers.add_parser("version", help="report bridge, Python, Pillow and NumPy versions")
 
     inspect_parser = subparsers.add_parser(
         "inspect-source",

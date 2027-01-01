@@ -143,13 +143,66 @@ class InstallerBundleTests(unittest.TestCase):
         for source in (installer, wrapper, self.read("build_ccupdate.ps1")):
             self.assertIn("mod_studio_included", source)
             self.assertIn("mod_tools_included", source)
-        for option in ("IncludeModStudio", "PlannerPythonArchive", "PillowWheel"):
+        for option in ("IncludeModStudio", "PlannerPythonArchive", "PillowWheel", "NumPyWheel"):
             self.assertRegex(wrapper, rf"{option}\s*=\s*\${option}")
         self.assertNotIn("-Encoding utf8NoBOM", wrapper)
         self.assertIn("[Text.UTF8Encoding]::new($false)", wrapper)
         self.assertLess(wrapper.index("Assert-InstallerStudioReceipt"),
                         wrapper.index("'build_ccupdate.ps1'"))
         self.assertGreaterEqual(wrapper.count("Assert-InstallerStudioReceipt"), 2)
+
+    def test_installer_and_release_scripts_loop_over_pinned_wheels(self):
+        installer = self.read("build_installer.ps1")
+        wrapper = self.read("build_launcher_release.ps1")
+        helpers = self.read("native_preview_helpers.ps1")
+        # The old single-wheel helpers are gone; one loop stages every pin.
+        self.assertNotIn("Get-PillowPin", installer + wrapper)
+        self.assertNotIn("Resolve-PillowWheel", installer + wrapper)
+        self.assertIn("function Get-PinnedWheels", installer)
+        self.assertIn("function Resolve-PinnedWheel", installer)
+        self.assertIn("function Stage-ModToolsWheels", installer)
+        self.assertIn("[string]$NumPyWheel = ''", installer)
+        self.assertIn("[string]$NumPyWheel = ''", wrapper)
+        self.assertIn("NumPyWheel=$NumPyWheel", wrapper)
+        # tools-version.json records every staged wheel, not only Pillow.
+        self.assertIn('${key}_wheel_sha256', installer)
+        self.assertIn('${key}_version', installer)
+        # Signing, the Inno include and the final inventory checks accept arrays.
+        self.assertIn("-WheelInventory $wheelInventories.ToArray()", installer)
+        self.assertIn("Assert-WheelLicenseFiles", installer)
+        self.assertIn("function Assert-WheelLicenseFiles", helpers)
+        # PE rules refuse anything but normal wheel binaries, by name.
+        self.assertIn("executable by name", helpers)
+        self.assertIn("Unexpected PE file location", helpers)
+        # The installed bundle is smoke-tested without the checkout.
+        self.assertIn("numpy.arange", installer)
+        self.assertIn("Image.new", installer)
+        self.assertIn("-I -B $bridgeScript version", installer)
+
+    def test_mod_tools_wheels_test_is_registered_and_packaged_checks_cover_notices(self):
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("add_test(NAME mod_tools_wheels", cmake)
+        self.assertIn("test_mod_tools_wheels.py", cmake)
+        self.assertIn("add_test(NAME release_and_mod_tools", cmake)
+        self.assertTrue((ROOT / "tests/test_mod_tools_wheels.py").is_file())
+        bridge = (ROOT / "games/mw3/mod-tools/studio_bridge.py").read_text(encoding="utf-8")
+        self.assertIn('"numpy": _numpy_version()', bridge)
+        for notices in (
+            ROOT / "tools/mw3-remaster-launcher/THIRD-PARTY-NOTICES.txt",
+            ROOT / "tools/core-critical-mod-studio/THIRD-PARTY-NOTICES.txt",
+        ):
+            text = notices.read_text(encoding="utf-8")
+            self.assertIn("Pillow 12.3.0", text)
+            self.assertIn("NumPy 2.3.5", text)
+            self.assertIn("BSD-3-Clause", text)
+            # The bundled OpenBLAS/LAPACK/GCC licence texts ship inside the wheel.
+            self.assertIn("OpenBLAS", text)
+            self.assertIn("LAPACK", text)
+            self.assertIn("LICENSE", text)
+        requirements = (ROOT / "tools/release/mod-tools-requirements.txt").read_text(
+            encoding="utf-8")
+        self.assertIn("numpy==2.3.5", requirements)
+        self.assertIn("BSD-3-Clause", requirements)
 
     def test_studio_receipts_require_actual_matching_booleans(self):
         shell = shutil.which("pwsh") or shutil.which("powershell.exe")
@@ -198,6 +251,8 @@ foreach ($expected in @($true, $false)) {
             ("runtime-explicit", "NativePreviewDirectory='unused';NativePreviewUpgradeOnly=$true;IncludeModStudio=$true;",
              "Cannot combine"),
             ("wheel-without-studio", "IncludeModStudio=$false;PillowWheel='unused';",
+             "Supply -IncludeModStudio"),
+            ("numpy-wheel-without-studio", "IncludeModStudio=$false;NumPyWheel='unused';",
              "Supply -IncludeModStudio"),
         ]
         with tempfile.TemporaryDirectory() as temporary:
