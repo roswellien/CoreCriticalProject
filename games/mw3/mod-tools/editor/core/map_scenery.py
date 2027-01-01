@@ -27,10 +27,15 @@ TRANSFORM_EPSILON = 1e-6
 # The engine's own model builder uses this tolerance in play (model_add_polygon, gmod_const.cpp).
 FLAT_POLYGON_TOLERANCE = 0.002
 # A terrain point this close to a neighbour's edge lies on it: the stock maps' own seams are up to
-# 0.3 m off. Nearer than SEAM_END_CLEARANCE to an end, it is that end, not a point between.
+# 0.3 m off. Nearer than SEAM_END_CLEARANCE to an end, it is that end, not a point between: an edit
+# at the end moves it too, because requests match points within the same distance.
 SEAM_DISTANCE = 0.3
-SEAM_END_CLEARANCE = 0.2
+SEAM_END_CLEARANCE = TERRAIN_MATCH_TOLERANCE
 SEAM_GRID_CELL_SIZE = 16.0
+TERRAIN_TOO_NARROW = (
+    "terrain: the ground is too narrow here to split around these edits. "
+    "Undo one of them, or move the points beside it by the same amount."
+)
 
 # Verified world-root object slots per base operation:
 # base -> asset_type -> tuple of (node_index, expected_node_name).
@@ -796,12 +801,12 @@ def _terrain_ears(
                 best_quality = quality
                 best_ear = (offset, (first, middle, last))
         if best_ear is None:
-            raise SceneryError("terrain: no nondegenerate triangulation exists.", request_keys)
+            raise SceneryError(TERRAIN_TOO_NARROW, request_keys)
         offset, triangle = best_ear
         triangles.append(triangle)
         remaining.pop(offset)
     if winding * cross(*remaining) <= 1e-10:
-        raise SceneryError("terrain: triangulation leaves a degenerate triangle.", request_keys)
+        raise SceneryError(TERRAIN_TOO_NARROW, request_keys)
     triangles.append(tuple(remaining))
     return triangles
 
@@ -864,21 +869,18 @@ def _seam_points_by_edge(
         # An edge that stays straight needs no new corners. Once an end or any point on it moves,
         # it needs all of them: the points that stay put would otherwise be left below or above
         # the new slope.
-        edge_changes = (
-            corner_moved[edge]
-            or corner_moved[following]
-            or _points_inside_edge(first, last, moved_grid)
-        )
-        if edge_changes:
+        moved_points = {point for _, _, point in _points_inside_edge(first, last, moved_grid)}
+        if corner_moved[edge] or corner_moved[following] or moved_points:
             for fraction, distance, point in _points_inside_edge(first, last, all_grid):
-                found.append((distance, edge, fraction, point))
+                found.append((point not in moved_points, distance, edge, fraction, point))
     # A point used twice would fold the polygon onto itself. That can happen in a narrow polygon,
     # where a point is near two edges or a corner is near the opposite edge, and with copies of one
     # point in several models, which can differ by rounding. So the polygon's own corners count as
-    # used, and every other point becomes a corner once, on its nearest edge.
+    # used, and every other point becomes a corner once, on its nearest edge. Of two points that
+    # close, the one that moved is kept, so an edit is never lost to an unmoved neighbour.
     by_edge: list[list[tuple[float, tuple[float, float, float]]]] = [[] for _ in corners]
     used = list(corners)
-    for _, edge, fraction, point in sorted(found):
+    for _, _, edge, fraction, point in sorted(found):
         if all(math.dist(point, other) > TERRAIN_MATCH_TOLERANCE for other in used):
             used.append(point)
             by_edge[edge].append((fraction, point))

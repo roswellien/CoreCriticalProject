@@ -908,6 +908,18 @@ class TerrainPolygonTests(unittest.TestCase):
         self.assertEqual(len(models[0]["vertices"]), 5)
         self.assertEqual(len(models[0]["polygons"]), 3)
 
+    def test_point_on_an_edge_close_to_its_end_becomes_a_corner(self) -> None:
+        nodes, models = self.seam_scene([(10.15, 20, 30)])
+        apply_terrain_edits(nodes, models, {"10.15,30": 36})
+        self.assertEqual(len(models[0]["vertices"]), 5)
+        self.assertEqual(models[0]["vertices"][4]["y"], 16)
+
+    def test_moved_point_wins_over_an_unmoved_point_beside_it(self) -> None:
+        nodes, models = self.seam_scene([(14, 20, 30), (14.09, 20, 30)])
+        result = apply_terrain_edits(nodes, models, {"14.18,30": 36})
+        self.assertEqual(result.changed_vertices, 1)
+        self.assertEqual([vertex["y"] for vertex in models[0]["vertices"][4:]], [16])
+
     def test_narrow_polygon_does_not_take_its_own_corner_as_a_seam_point(self) -> None:
         # The last corner lies 0.25 m beside the long edge, but is already a corner.
         positions = [(0, 0, 0), (8, 0, 0), (8, 0, -8), (4, 0, -0.25)]
@@ -959,7 +971,7 @@ class TerrainPolygonTests(unittest.TestCase):
         models.append(make_terrain_model([(50, 0, 50)]))
         nodes.append(make_terrain_node("valid_ground", 1, models[1]))
         before_nodes, before_models = copy.deepcopy(nodes), copy.deepcopy(models)
-        with self.assertRaisesRegex(SceneryError, r"triangulation") as raised:
+        with self.assertRaisesRegex(SceneryError, "too narrow here to split") as raised:
             apply_terrain_edits(nodes, models, {"50,50": 10, "0,0": 5})
         self.assertIn("0,0", raised.exception.request_keys)
         self.assertEqual(nodes, before_nodes)
@@ -994,8 +1006,8 @@ class TerrainPolygonTests(unittest.TestCase):
         self.assertGreaterEqual(nodes[1]["model_bbox"]["b"]["z"], vertex["z"])
 
     def test_point_beside_an_end_corner_is_not_a_seam_point(self) -> None:
-        # 0.15 m along the edge and 0.25 m above its end: a corner here would stand on the other.
-        nodes, models = self.seam_scene([(10.15, 20.25, 30)])
+        # 0.05 m along the edge and 0.25 m above its end: a corner here would stand on the other.
+        nodes, models = self.seam_scene([(10.05, 20.25, 30)])
         apply_terrain_edits(nodes, models, {"10.15,30": 36})
         self.assertEqual(len(models[0]["vertices"]), 4)
         self.assertEqual(len(models[0]["polygons"]), 1)

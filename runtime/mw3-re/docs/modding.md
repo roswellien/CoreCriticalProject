@@ -569,7 +569,8 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
 - An object is placed at the height it is given. It isn't moved to the ground.
 - A terrain edit splits the ground polygons it bends into triangles, and adds corners where a moved
   point lies on a neighbour's edge. The engine draws or hides a whole polygon by its last three
-  corners, so a bent one would leave a hole in the ground.
+  corners, so a bent one would leave a hole in the ground. An edit that can't be split is refused.
+  Steep edits can still leave a gap up to about 0.3 m wide beside an existing corner or on a sliver.
 - Spawn and nav-point edits are refused in this version (missions keep the base start).
 - Custom drop loadouts are refused (`drop_config` must be absent, `null`, or `{}`).
 - Maps render untextured for now: packs never copy stock texture archives, and reading textures and
