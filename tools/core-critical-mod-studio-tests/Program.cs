@@ -26,6 +26,10 @@ if (args.Length == 2 && args[0] == Mw5DonorChecks.ProbeArgument)
     return await Mw5DonorChecks.ProbeAsync(args[1]);
 if (args.Length == 2 && args[0] == Mw5DonorChecks.RealArgument)
     return await Mw5DonorChecks.RunRealAsync(args[1]);
+if (args.Length == 2 && args[0] == DonorFitChecks.ProbeArgument)
+    return await DonorFitChecks.ProbeAsync(args[1]);
+if (args.Length == 2 && args[0] == DonorFitChecks.RealArgument)
+    return await DonorFitChecks.RunRealAsync(args[1]);
 if (args.Contains("--mw5-review-probe"))
 {
     var folder = Path.Combine(Path.GetTempPath(), "Mw5Review-" + Guid.NewGuid().ToString("N"));
@@ -118,6 +122,8 @@ try
         () => Mw5DiscoveryChecks.Run(Folder("mw5-discovery")));
     await CheckAsync("Mw5DonorChecks validates MW5 pak preflight, neutral GLB, bridge import and UI controls",
         () => Mw5DonorChecks.RunAsync(Folder("mw5-donor")));
+    await CheckAsync("a donor fits, shows, confirms, converts and reopens, and a refused Confirm changes nothing",
+        DonorFitChecks.RunAsync);
     Check("new project template and non-empty folder refusal", NewProject);
     Check("projects refuse launcher install folders before reading or copying", ProjectInstallLocation);
     await CheckAsync("WPF checked exports, read-only input guards and installation lifecycle", WindowExportLifecycle);
