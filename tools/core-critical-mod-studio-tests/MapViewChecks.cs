@@ -359,6 +359,8 @@ internal static class MapViewChecks
         reply["missions"]![0]!["world"] = "";
         Require((await bridge.CheckProjectAsync(root)).Problems.Count == 1,
             "A project without an ID can't be checked.");
+        reply["pack_id"] = "ridge";
+        reply["missions"]![0]!["world"] = "ridge";
 
         reply["problems"]![0]!.AsObject().Remove("skippable");
         await ExpectAsync(() => bridge.CheckProjectAsync(root), "skippable");
