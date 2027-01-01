@@ -32,6 +32,49 @@ COMBAT_DEFAULTS = {
     "ai_retreat_health": 15,
 }
 
+# The lighting fields behind each "lighting." row of the support table. Mod Studio groups its
+# Atmosphere editor the same way.
+LIGHTING_GROUPS = {
+    "time_of_day": ("time_of_day", "preset_name"),
+    "sun": (
+        "azimuth",
+        "elevation",
+        "sun_color",
+        "sun_strength",
+        "ambient_color",
+        "ambient_strength",
+        "night_world_gain",
+        "shadows",
+        "shadow_range",
+        "shadow_bias",
+        "shadow_darkness",
+    ),
+    "sky": (
+        "sky_tint",
+        "sky_brightness",
+        "sky_glow_color",
+        "sky_glow_strength",
+        "sky_glow_focus",
+        "sky_grade",
+        "horizon_low",
+        "horizon_high",
+    ),
+    "haze": ("haze_color", "haze_scale"),
+    "fog": ("fog_distance",),
+    "rain": ("rain_intensity",),
+    "weather": (
+        "wet_reflection",
+        "has_lightning",
+        "valley_fog_altitude",
+        "valley_fog_density",
+        "dust_intensity",
+        "smog_intensity",
+        "heat_shimmer",
+        "volcanic_ash",
+        "lava_glow",
+    ),
+}
+
 
 def load_support() -> dict[str, Any]:
     """Read the support table and check its states, because it is edited by hand."""
@@ -212,12 +255,10 @@ def _not_in_game(
         "objectives": bool(objectives.get("primary") or objectives.get("secondary")),
         "briefing": bool(objectives.get("briefing_text")),
         "drop_config.lance": bool(drop_config.get("lancemates")),
-        "lighting.time_of_day": bool(lighting),
-        "lighting.fog": "fog_distance" in lighting,
-        "lighting.weather": any(
-            lighting.get(name)
-            for name in ("rain_intensity", "dust_intensity", "smog_intensity", "has_lightning")
-        ),
+        **{
+            f"lighting.{group}": any(lighting.get(name) for name in names)
+            for group, names in LIGHTING_GROUPS.items()
+        },
         "textures": True,  # Every map has ground, so this always applies.
     }
     return [
