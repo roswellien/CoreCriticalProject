@@ -1,0 +1,34 @@
+<UserControl x:Class="CoreCriticalModStudio.Sections.MapAtmospherePanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel>
+            <CheckBox x:Name="BaseSwitch" Content="Use the base map's lighting" Click="BaseSwitched"
+                      Foreground="{StaticResource BrushInk}" Margin="0,0,0,8" />
+            <TextBlock x:Name="LoadProblem" AutomationProperties.Name="Lighting problem"
+                       Style="{StaticResource StudioErrorText}" />
+            <StackPanel x:Name="OwnFields">
+                <Label Content="Preset" Target="{Binding ElementName=PresetPicker}"
+                       Style="{StaticResource StudioLabel}" />
+                <ComboBox x:Name="PresetPicker" SelectionChanged="PresetSelected"
+                          AutomationProperties.Name="Lighting preset"
+                          Style="{StaticResource StudioComboBox}" />
+                <TextBlock x:Name="TimeText" Margin="0,8,0,0"
+                           AutomationProperties.Name="Time of day" />
+                <Slider x:Name="TimeSlider" ValueChanged="TimeChanged" IsSnapToTickEnabled="True"
+                        AutomationProperties.Name="Time of day slider" />
+                <TextBlock TextWrapping="Wrap" FontSize="11" Margin="0,2,0,8"
+                           Foreground="{StaticResource BrushMuted}"
+                           Text="A preset or a time sets every value below. The map view shows the sun, the ambient light and the sky colour in 3D and Isometric. It doesn't show shadows, fog, haze or weather, and the game's own look differs." />
+                <ItemsControl x:Name="ProblemList" AutomationProperties.Name="Lighting problems">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <TextBlock Text="{Binding}" Style="{StaticResource StudioErrorText}" />
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <StackPanel x:Name="Groups" />
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

@@ -25,6 +25,7 @@ public partial class MapSection : UserControl, IStudioSection
 
     private MapEditor? editor;
     private TerrainEditor? terrainEditor;
+    private MapLightingChoices? lightingChoices;
     private bool putsObjectsOnGround;
     private bool isActive;
     private string? baseInView;
@@ -45,6 +46,8 @@ public partial class MapSection : UserControl, IStudioSection
         TerrainPanel.TerrainReplaced += ShowSculptedGround;
         TerrainPanel.TerrainChecked += ShowTerrain;
         TerrainPanel.RefusalsChanged += ShowObjects;
+        AtmospherePanel.LightChanged += light => MapView.View.SetLight(light);
+        LoadLightingChoices = () => new MapBridge(RequireLayout()).DescribeLightingAsync();
         ExportPanel.Save = SaveProject;
         ExportPanel.Failed += ShowError;
         ExportPanel.ObjectRequested += SelectObject;
@@ -66,6 +69,9 @@ public partial class MapSection : UserControl, IStudioSection
 
     // Checks replace this dialog, which would otherwise wait for a person.
     internal Func<string, bool> AskToChangeBase { get; set; }
+
+    // Checks replace this, because it needs Python.
+    internal Func<Task<MapLightingChoices>> LoadLightingChoices { get; set; }
     public StudioProject? OpenProject => Project;
     public bool HasUnsavedChanges => Project?.IsDirty ?? false;
     public bool IsBusy => ExportPanel.IsBusy;
@@ -155,6 +161,7 @@ public partial class MapSection : UserControl, IStudioSection
         try
         {
             Inspector.CommitPending();
+            AtmospherePanel.CommitPending();
             StoreView();
             // MapRules problems stay visible but do not block saving; they stop a later export.
             Project.Save();
@@ -242,6 +249,25 @@ public partial class MapSection : UserControl, IStudioSection
         Palette.Show(editor, support, supportProblem);
         Outliner.Show(editor, support);
         Inspector.Show(editor, support);
+        _ = ShowLightingAsync(editor, support);
+    }
+
+    private async Task ShowLightingAsync(MapEditor? shown, MapSupport? support)
+    {
+        AtmospherePanel.Show(null, null);
+        if (shown is null) return;
+        try
+        {
+            // They belong to the installed map tools, so they are read only once.
+            lightingChoices ??= await LoadLightingChoices();
+            if (editor == shown)
+                AtmospherePanel.Show(new MapLighting(shown.Project, lightingChoices), support);
+        }
+        catch (Exception error)
+        {
+            if (editor == shown)
+                AtmospherePanel.Show(null, null, "The lighting can't be edited. " + error.Message);
+        }
     }
 
     private ModStudioLayout RequireLayout() =>
@@ -271,7 +297,7 @@ public partial class MapSection : UserControl, IStudioSection
     // An export reads the saved files, so the map can't change until it's done.
     private void ShowBusy()
     {
-        LeftTabs.IsEnabled = Inspector.IsEnabled = !IsBusy;
+        LeftTabs.IsEnabled = Inspector.IsEnabled = AtmosphereTab.IsEnabled = !IsBusy;
         UpdateUndoRedo();
         BusyChanged?.Invoke();
     }
@@ -539,6 +565,7 @@ public partial class MapSection : UserControl, IStudioSection
             ShowObjects();
             // Comparing the saved heights takes too long for each step of a drag.
             if (editor?.IsDragging != true) TerrainPanel.ProjectChanged();
+            AtmospherePanel.Refresh();
         }
         UpdateUndoRedo();
     }

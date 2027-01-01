@@ -23,6 +23,7 @@ Commands:
 - `map-extract-assets`: extract preview terrain, objects and textures into a map cache generation.
 - `map-check-project`: list what stops a map project's export, without reading the game.
 - `map-check-terrain`: try a map project's height changes on prepared ground.
+- `map-describe-lighting`: list the lighting fields, limits and presets, without reading the game.
 - `map-build-pack`: export a map project as an archive in an existing folder.
 
 Area handlers live in fixed sibling modules (such as `studio_bridge_mech.py`) loaded
@@ -279,6 +280,10 @@ def build_parser() -> _BridgeParser:
     map_terrain_parser.add_argument("--output", type=Path, required=True)
     map_terrain_parser.add_argument("--cache-dir", type=Path, required=True)
 
+    subparsers.add_parser(
+        "map-describe-lighting", help="list the lighting fields, their limits and presets"
+    )
+
     map_build_parser = subparsers.add_parser(
         "map-build-pack", help="export a map project as an archive in an existing folder"
     )
@@ -362,6 +367,9 @@ def main(arguments: list[str] | None = None) -> int:
             payload = map_area.map_check_terrain(
                 args.project, args.output, cache_dir=args.cache_dir
             )
+        elif args.command == "map-describe-lighting":
+            map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
+            payload = map_area.map_describe_lighting()
         elif args.command == "map-build-pack":
             map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
             payload = map_area.map_build_pack(

@@ -1,0 +1,160 @@
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using System.Windows;
+using CoreCriticalModStudio.Core;
+using CoreCriticalModStudio.Sections;
+
+internal static class MapLightingChecks
+{
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new Exception(message);
+    }
+
+    private static JsonObject Values(double hour, double sun) => new()
+    {
+        ["preset_name"] = "test", ["time_of_day"] = hour, ["azimuth"] = 90.0, ["elevation"] = 30.0,
+        ["sun_color"] = new JsonArray(1.0, 0.5, 0.25), ["sun_strength"] = sun,
+        ["ambient_color"] = new JsonArray(0.5, 0.5, 0.5), ["ambient_strength"] = 0.2,
+        ["sky_tint"] = new JsonArray(0.1, 0.2, 0.3), ["sky_brightness"] = 1.0,
+        ["horizon_low"] = 0.0, ["horizon_high"] = 0.45, ["is_interior"] = false
+    };
+
+    private static MapLightingChoices Choices()
+    {
+        JsonObject Field(string name, int count, double most, string? group) => new()
+        {
+            ["name"] = name, ["count"] = count, ["least"] = 0, ["most"] = most, ["group"] = group
+        };
+        return MapLightingChoices.Read(new JsonObject
+        {
+            ["fields"] = new JsonArray(Field("azimuth", 1, 360, "sun"),
+                Field("elevation", 1, 90, "sun"), Field("sun_color", 3, 4, "sun"),
+                Field("sun_strength", 1, 4, "sun"), Field("ambient_color", 3, 4, "sun"),
+                Field("ambient_strength", 1, 2, "sun"), Field("sky_tint", 3, 4, "sky"),
+                Field("horizon_low", 1, 0.9, "sky"), Field("horizon_high", 1, 1, "sky"),
+                Field("is_interior", 0, 1, null)),
+            ["defaults"] = Values(18, 0.9),
+            ["presets"] = new JsonArray(new JsonObject
+            {
+                ["id"] = "noon", ["title"] = "Noon", ["values"] = Values(12, 1.15)
+            }),
+            ["day"] = new JsonArray(Values(0, 0.1), Values(6, 0.4), Values(12, 1.15), Values(18, 0.9))
+        });
+    }
+
+    private static MapProject NewProject(string folder) =>
+        MapProject.Create(folder, MapProject.NewDocument("dusk", "Dusk", "c1"));
+
+    public static void RunDocument(string root)
+    {
+        var project = NewProject(Path.Combine(root, "map"));
+        var lighting = new MapLighting(project, Choices());
+        Require(!lighting.IsOwn && lighting.Problems().Count == 0 && MapLight.From(lighting) is null,
+            "A new map doesn't keep its base's lighting.");
+
+        // The defaults and no lighting are not the same thing.
+        lighting.UseOwn();
+        Require(project.Document["lighting"]!["sun_strength"]!.GetValue<double>() == 0.9,
+            "Own lighting doesn't start with the map tools' defaults.");
+        lighting.UseBase();
+        Require(!project.Document.ContainsKey("lighting"), "The base's lighting isn't used again.");
+        project.History.Undo();
+        Require(lighting.IsOwn, "Undo didn't bring the own lighting back.");
+
+        // A preset leaves what it doesn't know, and is one step.
+        var own = project.Document["lighting"]!.AsObject();
+        own["env_lights"] = new JsonArray(1);
+        own["future_field"] = "kept";
+        lighting.Apply(Choices().Presets[0].Values, "Preset");
+        Require(lighting.TimeOfDay == 12 && own.ContainsKey("env_lights")
+            && own.ContainsKey("future_field"), "A preset threw something away.");
+        project.History.Undo();
+        Require(lighting.TimeOfDay == 18, "A preset isn't one undo step.");
+
+        // An old file's name for a field is read, and kept when the value changes.
+        own.Remove("sun_strength");
+        own["strength"] = 2.5;
+        Require(lighting.Numbers("sun_strength") is [2.5], "An old field name isn't read.");
+        lighting.Set("sun_strength", [3], "Change");
+        Require(own["strength"]!.GetValue<double>() == 3 && !own.ContainsKey("sun_strength"),
+            "An edit wrote a second name beside the old one.");
+
+        lighting.Set("horizon_low", [0.5], "Change");
+        Require(lighting.Problems().Single().Contains("horizon"), "A turned horizon isn't named.");
+        lighting.Set("horizon_low", [0], "Change");
+        lighting.Set("horizon_high", [0], "Change");
+        lighting.Set("is_interior", true, "Change");
+        Require(lighting.Problems().Count == 0, "Indoors can't go without a horizon.");
+        own["sun_color"] = "red";
+        own["elevation"] = 95;
+        Require(lighting.Problems().Count == 2 && MapLight.From(lighting) is null,
+            "A broken value isn't named, or is shown in the view.");
+    }
+
+    public static void RunDirection()
+    {
+        // The same as u.direction in the game's sun_lighting.hpp: X is east and Z is south.
+        foreach (var (azimuth, x, z) in new[]
+            { (0.0, 1.0, 0.0), (90.0, 0.0, 1.0), (180.0, -1.0, 0.0), (270.0, 0.0, -1.0) })
+        {
+            var flat = MapLight.Direction(azimuth, 0);
+            Require(Math.Abs(flat.X - x) < 1e-9 && Math.Abs(flat.Z - z) < 1e-9 && flat.Y == 0,
+                $"The sun at {azimuth} degrees stands in the wrong place.");
+        }
+        Require(Math.Abs(MapLight.Direction(40, 90).Y - 1) < 1e-9, "The sun isn't overhead at 90.");
+    }
+
+    public static Task RunPanelAsync(Application application, string root)
+    {
+        var project = NewProject(Path.Combine(root, "panel"));
+        var lighting = new MapLighting(project, Choices());
+        var panel = new MapAtmospherePanel();
+        MapLight? shown = null;
+        panel.LightChanged += light => shown = light;
+        panel.Show(lighting, null);
+        project.Changed += panel.Refresh;
+        Require(panel.BaseSwitch.IsChecked == true && shown is null
+            && panel.OwnFields.Visibility == Visibility.Collapsed,
+            "A map with its base's lighting shows values of its own.");
+
+        panel.BaseSwitch.IsChecked = false;
+        SectionChecks.Click(panel.BaseSwitch);
+        Require(shown is not null && panel.OwnFields.Visibility == Visibility.Visible
+            && panel.BoxesFor("sun_color").Count == 3, "The own lighting isn't shown.");
+
+        panel.PresetPicker.SelectedIndex = 0;
+        Require(lighting.TimeOfDay == 12 && panel.TimeText.Text.Contains("12:00")
+            && panel.BoxesFor("sun_strength")[0].Text == "1.15" && panel.PresetPicker.SelectedIndex < 0,
+            "A preset doesn't fill the fields, or can't be chosen twice.");
+        panel.TimeSlider.Value = 6;
+        panel.TimeSlider.Value = 18;
+        project.History.Undo();
+        Require(lighting.TimeOfDay == 12 && panel.TimeSlider.Value == 12,
+            "Moving the time isn't one undo step.");
+
+        panel.BoxesFor("elevation")[0].Text = "95";
+        panel.CommitPending();
+        Require(lighting.Numbers("elevation") is [30] && panel.ErrorFor("elevation").Contains("0 to 90")
+            && panel.BoxesFor("elevation")[0].Text == "30", "A value outside its limits was taken.");
+        panel.BoxesFor("sun_color")[1].Text = "0,75";
+        panel.CommitPending();
+        Require(lighting.Numbers("sun_color") is [1, 0.75, 0.25], "A typed colour wasn't stored.");
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Every field that the map tools describe has a name on the screen.</summary>
+    public static void RunNames([CallerFilePath] string thisFile = "")
+    {
+        var source = File.ReadAllText(Path.GetFullPath(Path.Combine(Path.GetDirectoryName(thisFile)!,
+            "..", "..", "games", "mw3", "mod-tools", "editor", "core", "environment.py")));
+        int start = source.IndexOf("ENV_FIELDS = [", StringComparison.Ordinal);
+        var table = source[start..source.IndexOf("\n]", start, StringComparison.Ordinal)];
+        var fields = Regex.Matches(table, @"\('(\w+)',").Select(match => match.Groups[1].Value).ToList();
+        Require(fields.Count > 30, "The table of lighting fields wasn't found.");
+        var unnamed = fields.Where(field => MapLightingNames.Of(field) == field).ToList();
+        Require(unnamed.Count == 0, "These fields have no name: " + string.Join(", ", unnamed));
+    }
+}

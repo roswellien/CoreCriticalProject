@@ -1,0 +1,66 @@
+"""Describe a map's lighting settings to an editor: their limits, defaults and presets.
+
+An editor gets everything from here, so that it has no second copy of the formulas and limits in
+environment.py.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .environment import ENV_FIELDS, EnvironmentConfig, get_environment_preset, solve_time_of_day
+from .map_export import LIGHTING_GROUPS
+
+# The names the browser editor uses, in the order an editor should show them.
+PRESETS = (
+    ("dawn", "Dawn"),
+    ("morning", "Morning"),
+    ("noon", "Noon"),
+    ("afternoon", "Afternoon"),
+    ("sunset", "Sunset"),
+    ("dusk", "Dusk"),
+    ("night", "Night"),
+    ("pitch_black", "Darkest night"),
+    ("storm", "Thunderstorm"),
+    ("dust", "Dust storm"),
+    ("smog", "Smog"),
+    ("volcanic", "Volcanic"),
+    ("interior", "Indoors"),
+)
+
+# An editor's time slider moves in quarters of an hour.
+STEPS_PER_HOUR = 4
+
+
+def _values(environment: EnvironmentConfig) -> dict[str, Any]:
+    """Return what a preset sets. Placed lights belong to the map, so a preset leaves them."""
+    values = environment.to_dict()
+    del values["env_lights"]
+    return values
+
+
+def describe_lighting() -> dict[str, Any]:
+    """Return the fields with their limits and groups, the defaults, presets and day."""
+    group_of = {name: group for group, names in LIGHTING_GROUPS.items() for name in names}
+    return {
+        "fields": [
+            {
+                "name": name,
+                # Zero in ENV_FIELDS means a switch, which has no number of its own.
+                "count": count,
+                "least": least,
+                "most": most,
+                "group": group_of.get(name),
+            }
+            for name, count, least, most in ENV_FIELDS
+        ],
+        "defaults": _values(EnvironmentConfig()),
+        "presets": [
+            {"id": name, "title": title, "values": _values(get_environment_preset(name))}
+            for name, title in PRESETS
+        ],
+        "day": [
+            _values(solve_time_of_day(step / STEPS_PER_HOUR))
+            for step in range(24 * STEPS_PER_HOUR)
+        ],
+    }

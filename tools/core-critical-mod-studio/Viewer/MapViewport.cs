@@ -53,11 +53,8 @@ public sealed class MapViewport : ContentControl, IDisposable
     private readonly GroupModel3D brush = new() { IsHitTestVisible = false };
     private readonly Dictionary<string, PhongMaterial> groundMaterials = [];
     private readonly TopMostGroup3D raised = new() { EnableTopMost = false };
-    private readonly AmbientLight3D ambient = new() { Color = Colors.DimGray };
-    private readonly DirectionalLight3D sun = new()
-    {
-        Color = Colors.White, Direction = new Vector3D(-1, -2, -1)
-    };
+    private readonly AmbientLight3D ambient = new();
+    private readonly DirectionalLight3D sun = new();
     private readonly Dictionary<string, MeshGeometry3D> shapes = new(StringComparer.Ordinal);
     private readonly Dictionary<MapViewMode, MapCameraPose> lastPoses = [];
     private readonly List<GroundPart> groundParts = [];
@@ -68,6 +65,7 @@ public sealed class MapViewport : ContentControl, IDisposable
     private MapGround? terrain;
     private IReadOnlyList<MapViewItem> items = [];
     private MapViewMode mode = MapViewMode.Top;
+    private MapLight? light;
     private bool showPictureInTop = true;
     private bool showPictureInOthers;
     private bool renderingFailed;
@@ -288,6 +286,16 @@ public sealed class MapViewport : ContentControl, IDisposable
         ApplyMode();
     }
 
+    /// <summary>
+    /// Shows a map's own light in the 3D and isometric views. Null, and the top view, have an even
+    /// light in which everything can be seen.
+    /// </summary>
+    public void SetLight(MapLight? shown)
+    {
+        light = shown;
+        ApplyLight();
+    }
+
     public void FitMap() => ShowPose(FittedPose());
 
     public void LookAt(Vector3 target, double size) => ShowPose(MapCamera.Aim(
@@ -371,6 +379,7 @@ public sealed class MapViewport : ContentControl, IDisposable
     private void ApplyMode()
     {
         raised.EnableTopMost = mode == MapViewMode.Top;
+        ApplyLight();
         if (viewport is null) return;
         bool top = mode == MapViewMode.Top;
         viewport.IsRotationEnabled = !top;
@@ -385,6 +394,23 @@ public sealed class MapViewport : ContentControl, IDisposable
             : new OrthographicCamera();
         ShowPose(lastPoses.TryGetValue(mode, out var pose) ? pose : FittedPose());
     }
+
+    private void ApplyLight()
+    {
+        if (disposed) return;
+        var own = mode == MapViewMode.Top ? null : light;
+        ambient.Color = own is null ? Colors.DimGray : ToColour(own.Ambient);
+        sun.Color = own is null ? Colors.White : ToColour(own.Sun);
+        // The light shines from the sun to the ground.
+        sun.Direction = own is null ? new Vector3D(-1, -2, -1)
+            : new Vector3D(-own.ToSun.X, -own.ToSun.Y, -own.ToSun.Z);
+        if (viewport is not null)
+            viewport.BackgroundColor = own is null ? Colors.DarkSlateGray : ToColour(own.Sky);
+    }
+
+    private static System.Windows.Media.Color ToColour(double[] parts) =>
+        System.Windows.Media.Color.FromRgb((byte)Math.Round(parts[0] * 255),
+            (byte)Math.Round(parts[1] * 255), (byte)Math.Round(parts[2] * 255));
 
     private void RememberPose() => lastPoses[mode] = CurrentOrFittedPose();
 

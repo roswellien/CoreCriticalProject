@@ -19,6 +19,7 @@
     "games/mw3/mod-tools/editor/core/map_cache.py",
     "games/mw3/mod-tools/editor/core/map_catalog.py",
     "games/mw3/mod-tools/editor/core/map_export.py",
+    "games/mw3/mod-tools/editor/core/map_lighting.py",
     "games/mw3/mod-tools/editor/core/map_pack.py",
     "games/mw3/mod-tools/editor/core/map_scenery.py",
     "games/mw3/mod-tools/editor/core/map_support.json",

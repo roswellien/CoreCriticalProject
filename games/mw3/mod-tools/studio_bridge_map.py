@@ -13,7 +13,7 @@ import io
 from pathlib import Path
 from typing import Any
 
-from editor.core import map_assets, map_cache, map_export, map_terrain_check
+from editor.core import map_assets, map_cache, map_export, map_lighting, map_terrain_check
 
 
 def map_prepare(
@@ -77,6 +77,11 @@ def map_check_terrain(project: Path, output: Path, *, cache_dir: Path) -> dict[s
         "ok": True,
         **map_terrain_check.check_terrain(project, output, cache_dir=cache_dir),
     }
+
+
+def map_describe_lighting() -> dict[str, Any]:
+    """List what an editor needs to know about a map's lighting."""
+    return {"ok": True, **map_lighting.describe_lighting()}
 
 
 def map_build_pack(

@@ -113,6 +113,13 @@ public sealed class MapBridge
             reply.Texts("unmatched"));
     }
 
+    /// <summary>The lighting fields, their limits and presets. This doesn't read the game.</summary>
+    public async Task<MapLightingChoices> DescribeLightingAsync(
+        CancellationToken cancellation = default) =>
+        MapLightingChoices.Read(await client.SendPackAsync(
+            ["-I", "-B", bridgePath, "map-describe-lighting"], BridgeClient.CheckTimeout,
+            cancellation));
+
     /// <summary>Exports a saved project as an archive inside an existing folder.</summary>
     public async Task<MapBuildResult> BuildPackAsync(string project, string outputFolder,
         MapToolFolders folders, bool skipUnsupported, CancellationToken cancellation = default)

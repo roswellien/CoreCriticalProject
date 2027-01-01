@@ -1,0 +1,220 @@
+using System.Globalization;
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace CoreCriticalModStudio.Core;
+
+/// <param name="Count">How many numbers it holds: 3 for a colour, 0 for a switch.</param>
+/// <param name="Group">Its group in map_support.json, or null when it has none.</param>
+public sealed record MapLightingField(
+    string Name, int Count, double Least, double Most, string? Group);
+
+public sealed record MapLightingPreset(string Id, string Title, JsonObject Values);
+
+/// <summary>
+/// What a map's lighting can be. The map tools describe it, so Studio has no copy of their limits
+/// and formulas.
+/// </summary>
+/// <param name="Day">The values for each step of a day, from midnight on.</param>
+public sealed record MapLightingChoices(IReadOnlyList<MapLightingField> Fields,
+    JsonObject Defaults, IReadOnlyList<MapLightingPreset> Presets, IReadOnlyList<JsonObject> Day)
+{
+    public double HoursPerStep => 24.0 / Day.Count;
+
+    public static MapLightingChoices Read(JsonObject reply)
+    {
+        try
+        {
+            var fields = reply["fields"]!.AsArray().Select(item => new MapLightingField(
+                item!["name"]!.GetValue<string>(), item["count"]!.GetValue<int>(),
+                item["least"]!.GetValue<double>(), item["most"]!.GetValue<double>(),
+                item["group"]?.GetValue<string>())).ToList();
+            var presets = reply["presets"]!.AsArray().Select(item => new MapLightingPreset(
+                item!["id"]!.GetValue<string>(), item["title"]!.GetValue<string>(),
+                item["values"]!.AsObject())).ToList();
+            var day = reply["day"]!.AsArray().Select(item => item!.AsObject()).ToList();
+            if (fields.Count == 0 || day.Count == 0) throw new InvalidOperationException("It is empty.");
+            return new MapLightingChoices(fields, reply["defaults"]!.AsObject(), presets, day);
+        }
+        catch (Exception error) when (error is InvalidOperationException or NullReferenceException
+            or FormatException)
+        {
+            throw new InvalidDataException("The map tools described the lighting wrongly.", error);
+        }
+    }
+}
+
+/// <summary>
+/// The lighting of one map project. Without any, the map keeps the lighting of its base operation,
+/// which isn't the same as having the default values.
+/// </summary>
+public sealed class MapLighting(MapProject project, MapLightingChoices choices)
+{
+    public const string Field = "lighting";
+
+    // The browser editor's first version used these names for two of the fields.
+    private static readonly Dictionary<string, string> OldNames = new()
+    {
+        ["sun_strength"] = "strength", ["ambient_strength"] = "ambient"
+    };
+
+    public MapLightingChoices Choices => choices;
+
+    public bool IsOwn => project.Document[Field] is not null;
+
+    public void UseBase() =>
+        project.SetDocumentField([], Field, null, "Use the base map's lighting");
+
+    public void UseOwn()
+    {
+        if (!IsOwn)
+            project.SetDocumentField([], Field, choices.Defaults.DeepClone(), "Use own lighting");
+    }
+
+    public double TimeOfDay => Numbers("time_of_day") is [var hour] ? hour : 0;
+
+    /// <summary>The numbers of a field, or null when the project holds something else there.</summary>
+    public double[]? Numbers(string name)
+    {
+        var value = Value(name);
+        if (value is JsonArray array)
+        {
+            var numbers = array.Select(NumberOf).ToList();
+            return numbers.Contains(null) ? null : numbers.Select(number => number!.Value).ToArray();
+        }
+        return NumberOf(value) is { } single ? [single] : null;
+    }
+
+    public bool Flag(string name) =>
+        Value(name) is JsonValue value && value.TryGetValue<bool>(out var flag) && flag;
+
+    public void Set(string name, double[] numbers, string label, string? mergeKey = null)
+    {
+        JsonNode value = numbers.Length == 1 ? JsonValue.Create(numbers[0])
+            : new JsonArray(numbers.Select(number => (JsonNode)JsonValue.Create(number)).ToArray());
+        Store([(name, value)], label, mergeKey);
+    }
+
+    public void Set(string name, bool flag, string label) =>
+        Store([(name, JsonValue.Create(flag))], label, null);
+
+    /// <summary>Takes over all values of a preset or a time of day, as one undo step.</summary>
+    public void Apply(JsonObject values, string label, string? mergeKey = null) =>
+        Store(values.Select(pair => (pair.Key, pair.Value!.DeepClone())).ToList(), label, mergeKey);
+
+    /// <summary>What the game can't take. The map tools would change it without a word.</summary>
+    public IReadOnlyList<string> Problems()
+    {
+        if (!IsOwn) return [];
+        if (project.Document[Field] is not JsonObject) return ["The lighting isn't readable."];
+        var problems = new List<string>();
+        foreach (var field in choices.Fields.Where(field => field.Count > 0))
+        {
+            var numbers = Numbers(field.Name);
+            var name = MapLightingNames.Of(field.Name);
+            if (numbers?.Length != field.Count) problems.Add($"{name} isn't readable.");
+            else if (numbers.Any(number => number < field.Least || number > field.Most))
+                problems.Add(string.Create(CultureInfo.InvariantCulture,
+                    $"{name} must be {field.Least:0.##} to {field.Most:0.##}."));
+        }
+        if (Numbers("horizon_low") is [var low] && Numbers("horizon_high") is [var high] && low >= high
+            && !(Flag("is_interior") && low == 0 && high == 0))
+            problems.Add("The lower edge of the horizon must be below its upper edge.");
+        return problems;
+    }
+
+    private JsonNode? Value(string name)
+    {
+        var own = project.Document[Field] as JsonObject;
+        return own?[NameIn(own, name)] ?? choices.Defaults[name];
+    }
+
+    private static string NameIn(JsonObject own, string name) =>
+        !own.ContainsKey(name) && OldNames.TryGetValue(name, out var old) && own.ContainsKey(old)
+            ? old : name;
+
+    private void Store(
+        IReadOnlyList<(string Name, JsonNode Value)> values, string label, string? mergeKey)
+    {
+        var edits = new List<(JsonObject Owner, string Key, JsonNode? Value)>();
+        if (project.Document[Field] is not JsonObject own)
+            edits.Add((project.Document, Field, own = []));
+        foreach (var (name, value) in values) edits.Add((own, NameIn(own, name), value));
+        project.EditFields(label, mergeKey, edits);
+    }
+
+    private static double? NumberOf(JsonNode? node) =>
+        node is JsonValue value && value.GetValueKind() == JsonValueKind.Number
+            ? value.GetValue<double>() : null;
+}
+
+/// <summary>What the lighting fields and their groups are called on the screen.</summary>
+public static class MapLightingNames
+{
+    private static readonly Dictionary<string, string> Fields = new()
+    {
+        ["azimuth"] = "Sun direction (degrees)", ["elevation"] = "Sun height (degrees)",
+        ["sun_color"] = "Sun colour", ["sun_strength"] = "Sun strength",
+        ["ambient_color"] = "Ambient colour", ["ambient_strength"] = "Ambient strength",
+        ["night_world_gain"] = "Night darkness", ["shadows"] = "Shadows",
+        ["shadow_range"] = "Shadow range (m)", ["shadow_bias"] = "Shadow bias",
+        ["shadow_darkness"] = "Shadow darkness", ["sky_tint"] = "Sky colour",
+        ["sky_brightness"] = "Sky brightness", ["sky_glow_color"] = "Glow colour",
+        ["sky_glow_strength"] = "Glow strength", ["sky_glow_focus"] = "Glow focus",
+        ["sky_grade"] = "Sky grading", ["horizon_low"] = "Horizon, lower edge",
+        ["horizon_high"] = "Horizon, upper edge", ["haze_color"] = "Haze colour",
+        ["haze_scale"] = "Haze scale", ["fog_distance"] = "Fog distance (m)",
+        ["rain_intensity"] = "Rain", ["wet_reflection"] = "Wet ground",
+        ["has_lightning"] = "Lightning", ["valley_fog_altitude"] = "Valley fog height (m)",
+        ["valley_fog_density"] = "Valley fog density", ["dust_intensity"] = "Dust",
+        ["smog_intensity"] = "Smog", ["heat_shimmer"] = "Heat shimmer",
+        ["volcanic_ash"] = "Volcanic ash", ["lava_glow"] = "Lava glow",
+        ["is_interior"] = "Indoors, without a sky"
+    };
+
+    private static readonly Dictionary<string, string> Groups = new()
+    {
+        ["time_of_day"] = "Time of day", ["sun"] = "Sun, ambient light and shadows",
+        ["sky"] = "Sky", ["haze"] = "Haze", ["fog"] = "Fog", ["rain"] = "Rain",
+        ["weather"] = "Other weather"
+    };
+
+    // A field that a newer version of the map tools adds still shows, under its own name.
+    public static string Of(string field) => Fields.GetValueOrDefault(field, field);
+    public static string OfGroup(string? group) =>
+        group is null ? "Place" : Groups.GetValueOrDefault(group, group);
+}
+
+/// <summary>The direction and colours that the map view can show of a map's lighting.</summary>
+/// <param name="ToSun">Points from the ground to the sun, with the length 1.</param>
+public sealed record MapLight(
+    (double X, double Y, double Z) ToSun, double[] Sun, double[] Ambient, double[] Sky)
+{
+    public static MapLight? From(MapLighting lighting)
+    {
+        if (!lighting.IsOwn || Single("azimuth") is not { } azimuth
+            || Single("elevation") is not { } elevation
+            || Colour("sun_color", "sun_strength") is not { } sun
+            || Colour("ambient_color", "ambient_strength") is not { } ambient
+            || Colour("sky_tint", "sky_brightness") is not { } sky) return null;
+        return new MapLight(Direction(azimuth, elevation), sun, ambient, sky);
+
+        double? Single(string name) => lighting.Numbers(name) is [var number] ? number : null;
+
+        double[]? Colour(string colour, string strength) =>
+            lighting.Numbers(colour) is { Length: 3 } parts && Single(strength) is { } factor
+                ? parts.Select(part => Math.Clamp(part * factor, 0, 1)).ToArray() : null;
+    }
+
+    /// <summary>
+    /// As the game does it in sun_lighting.hpp: 0 degrees is +X, which is east, and 90 is +Z,
+    /// which is south.
+    /// </summary>
+    public static (double X, double Y, double Z) Direction(double azimuth, double elevation)
+    {
+        double turn = azimuth * Math.PI / 180, height = elevation * Math.PI / 180;
+        return (Math.Cos(height) * Math.Cos(turn), Math.Sin(height),
+            Math.Cos(height) * Math.Sin(turn));
+    }
+}
