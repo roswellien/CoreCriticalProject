@@ -286,6 +286,25 @@ class DonorGaitTests(unittest.TestCase):
         with self.assertRaisesRegex(g.GaitError,'crossing'):
             g.validate(motion,motion,refs,1.,'step',True)
 
+    def test_parent_rest_conjugation_maps_donor_x_to_target_minus_y(self):
+        refs = authored_references(1.)
+        target = refs['target'][0]
+        quarter = math.sqrt(.5)
+        for name in ('hip','torso'):
+            translation = target['local'][name][:3,3].copy()
+            target['local'][name] = g.quat_matrix([quarter,0,0,quarter])
+            target['local'][name][:3,3] = translation
+        target['world']['hip'] = target['local']['hip']
+        target['world']['torso'] = target['world']['hip']@target['local']['torso']
+        source = copy.deepcopy(self.data['motion'])
+        for frame in source['parts'][1]['frames']:
+            frame['rotation'] = dict(x=quarter,y=quarter,z=0,w=0)
+        result = g.transfer(source,refs,1.,'walk')
+        quaternion = g.decode_motion(result,'walk')[0]['torso'][1][0]
+        # R_y(-90) R_z(90), by hand; parent and local delta orders matter.
+        expected = [[0,0,-1],[1,0,0],[0,-1,0]]
+        np.testing.assert_allclose(g.quat_matrix(quaternion)[:3,:3],expected,atol=1e-6)
+
 
 if __name__ == '__main__':
     unittest.main()

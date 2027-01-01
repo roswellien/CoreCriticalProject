@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from donor_gaits import (AXIS, F, MOVING, controller_frames, initialize, leg_geometry,
-                         pose, quat_matrix, require, sample, solve_leg)
+                         native_validation_times, pose, quat_matrix, require, sample, solve_leg)
 
 
 def rotation(matrix):
@@ -228,8 +228,7 @@ def reach_inputs(document, refs, gait):
     native = initialize(document, gait)
     result = []
     for frames in refs['target']:
-        for i in range(121):
-            time = float(F(F(i)*native['duration']/F(120)))
+        for time in native_validation_times(native,refs['target_legs']):
             result.append(control_pose(frames, native['tracks'], time, native['duration']))
     return result
 
@@ -242,9 +241,15 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
     speed = (13. if gait == 'limp' else refs.get('ground_speed', 10.)) if gait in MOVING else 0.
     target = initialize(document, gait, speed=speed)
     stock = initialize(donor_document, gait, speed=speed)
+    velocity_peak = 0.
+    if gait in MOVING:
+        velocity_peak = float(np.max(np.abs(target['velocities'][:,2])))*target['mult']
+        stock_peak = float(np.max(np.abs(stock['velocities'][:,2])))*stock['mult']
+        require(max(velocity_peak,stock_peak) <= 1000.,
+                "Native ground velocity reaches its 1000-unit cutoff; this slip integral cannot admit it.", gait)
     duration = target["duration"]
     # Include each key of the actual native 60-frame playback and midpoints.
-    times = [float(F(F(i)*duration/F(120))) for i in range(121)]
+    times = native_validation_times(target,refs['target_legs'])
     failures, lod_reports = [], []
     for lod, scene in enumerate(scenes):
         rig = project["rig"]
@@ -261,13 +266,14 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
         require(abs(full_height-project["target_height"]) <= refs["epsilon"], "Standing height changed.")
         poses, deltas, clamp_frames, gaps, length_change, bends, low, ankle = [], [], [], {}, 0., [], [], []
         for i, time in enumerate(times):
+            frame_number = 60*time/float(duration)
             current = control_pose(refs["target"][lod], target["tracks"], time, duration)
             world, blend, clamps = retarget(rig, current, drop)
             delta = world @ inverses
             poses.append(world)
             deltas.append(delta)
             if clamps:
-                clamp_frames.append(dict(frame=i/2, phase=time/float(duration), clamps=clamps))
+                clamp_frames.append(dict(frame=frame_number, phase=time/float(duration), clamps=clamps))
             for joint, first, last in (("hip", "Pelvis", "Thigh"), ("knee", "Thigh", "Calf"),
                                        ("ankle", "Calf", "Foot0"), ("shoulder", "Torso_Twist", "Upperarm"),
                                        ("elbow", "Upperarm", "Forearm")):
@@ -293,7 +299,7 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                 original_sign = old_upper[0]*(-old_chain[2])+old_upper[2]*old_chain[0]
                 new_sign = upper[0]*(-chain[2])+upper[2]*chain[0]
                 if original_sign*new_sign < -refs["epsilon"]**2:
-                    bends.append(dict(frame=i/2, side=side, signed_bend=float(new_sign)))
+                    bends.append(dict(frame=frame_number, side=side, signed_bend=float(new_sign)))
                 frame_low.append(min(float((vertices[name]@delta[index[name]].T)[:, 2].min()) for name in soles[side]))
                 frame_ankle.append(float(-world[a, 0, 3]))  # donor X is native -Z
             low.append(frame_low)
@@ -321,12 +327,13 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
             stock_low.append(minima)
         stock_low = np.asarray(stock_low)
         for i in range(len(times)):
+            frame_number = 60*times[i]/float(duration)
             for side in range(2):
                 if low[i, side] < min(0., stock_low[i, side])-refs["epsilon"]:
-                    failures.append(dict(lod=lod, check="sole_penetration", frame=i/2,
+                    failures.append(dict(lod=lod, check="sole_penetration", frame=frame_number,
                                          side=side, measured=float(low[i, side]), stock=float(stock_low[i, side])))
             if gait in MOVING and min(low[i]) > refs["epsilon"]:
-                failures.append(dict(lod=lod, check="ground_support", frame=i/2, error=float(min(low[i]))))
+                failures.append(dict(lod=lod, check="ground_support", frame=frame_number, error=float(min(low[i]))))
         slip, slip_failures = [], []
         if gait in MOVING:
             previous_wd = None
@@ -345,7 +352,7 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                             fitted_slip = abs(travel_t+ankle[i, side]-ankle[i-1, side])
                             stock_slip = abs(travel_d+wd[side]-previous_wd[side])
                             allowed = scale*stock_slip+refs["epsilon"]
-                            row = dict(frame=i/2, side=prefix, slip=float(fitted_slip), stock=float(stock_slip), allowed=float(allowed),
+                            row = dict(frame=60*time/float(duration), side=prefix, slip=float(fitted_slip), stock=float(stock_slip), allowed=float(allowed),
                                        hip_travel=float(travel_t), ankle_change=float(ankle[i,side]-ankle[i-1,side]),
                                        elapsed_seconds=(time-times[i-1])/target['mult'])
                             slip.append(row)
@@ -359,7 +366,8 @@ def check_visual(project, document, donor_document, refs, scenes, scale, drop, g
                                 minimum_sole=low.min(axis=0).tolist(), maximum_support=float(np.min(low, axis=1).max()),
                                 standing_height=float(full_height), knee_errors=bends, stance_slip=slip))
     return dict(accepted=not failures, hip_drop=drop, scale=scale, cadence_factor=target['mult']/stock['mult'],
-                ground_speed=speed, stock_mult=stock['mult'], mult=target["mult"], lods=lod_reports, failures=failures)
+                ground_speed=speed, maximum_ground_velocity=velocity_peak,
+                stock_mult=stock['mult'], mult=target["mult"], lods=lod_reports, failures=failures)
 
 
 def write_strip_poses(output, project, document, refs, scenes, drop, gait):

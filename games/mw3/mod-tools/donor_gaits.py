@@ -457,6 +457,20 @@ def validation_times(tracks, duration, legs):
     return sorted(times)
 
 
+def native_validation_times(native, legs):
+    times = set(validation_times(native['tracks'],native['duration'],legs))
+    time = F(0)
+    duration = native['duration']
+    while time <= duration:
+        # footfalls samples real time after set_speed(1), so phase advances
+        # at mult, not at one. Include those exact rate-dependent poses too.
+        phase_time = F(F(time)*F(native['mult']))
+        phase_time = F(phase_time-F(math.floor(float(phase_time/duration)))*duration)
+        times.add(float(phase_time))
+        time = F(time+F(.01))
+    return sorted(times)
+
+
 def validate(document, donor_document, refs, scale, gait, chicken):
     tracks, duration = decode_motion(document, gait)
     donor_tracks, _ = decode_motion(donor_document, gait)
@@ -497,8 +511,7 @@ def validate(document, donor_document, refs, scale, gait, chicken):
                                    gait, side, time*30)
                 errors.append(result["error"])
     # Native resampling changes interpolation intervals; inspect these as well.
-    for i in range(120):
-        time = F(F(i)*duration/F(120))
+    for time in native_validation_times(native, refs['target_legs']):
         for side in "lr":
             foot = sample(native["tracks"][side+"foot"], time, duration)[0]
             for lod in (0, 1):
