@@ -542,9 +542,11 @@ internal static class MapSectionChecks
 
             // Cancelling the New Map dialog changes nothing.
             window.ShowNewMapDialog = (_, _) => null;
-            window.PickFolder = _ => throw new Exception("The folder picker opened after Cancel.");
+            // The window shows an exception as a message, so the call itself is counted.
+            int pickerCalls = 0;
+            window.PickFolder = _ => { pickerCalls++; return null; };
             Click(window.NewMapMenuItem);
-            Require(ReferenceEquals(section.Project, kept),
+            Require(ReferenceEquals(section.Project, kept) && pickerCalls == 0,
                 "A cancelled dialog replaced the project.");
 
             // Cancelling the folder picker changes nothing.
@@ -650,17 +652,19 @@ internal static class MapSectionChecks
             Require(section.HasUnsavedChanges, "Editing did not dirty the map project.");
 
             int before = questions;
-            window.ShowNewMapDialog = (_, _) =>
-                throw new Exception("The New Map dialog opened after Cancel.");
-            window.PickFolder = _ => throw new Exception("The picker opened after Cancel.");
+            // The window shows an exception as a message, so the calls themselves are counted.
+            int laterSteps = 0;
+            window.ShowNewMapDialog = (_, _) => { laterSteps++; return null; };
+            window.PickFolder = _ => { laterSteps++; return null; };
             Click(window.NewMapMenuItem);
             Require(questions == before + 1 && section.Project.Title == "Edited Title"
                 && section.TitleEditor.Text == "Edited Title",
                 "Cancelling the save question did not stop the new-map dialog.");
 
-            window.PickFile = _ => throw new Exception("The file picker opened after Cancel.");
+            window.PickFile = _ => { laterSteps++; return null; };
             Click(window.ImportMapMenuItem);
             Require(questions == before + 2, "Import did not ask about unsaved changes.");
+            Require(laterSteps == 0, "A dialog opened although the save question was cancelled.");
 
             window.Close();
             Require(questions == before + 3 && !section.IsClosed,
