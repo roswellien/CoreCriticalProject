@@ -49,6 +49,9 @@ try
         MapViewChecks.RunSavedView();
         MapViewChecks.RunPicking();
     });
+    Check("map palette matches the browser and the builder", () => MapEditorChecks.RunCatalog());
+    Check("placing, moving, copying and deleting map objects",
+        () => MapEditorChecks.RunEditing(Folder("map-editing")));
     Check("settings shared between sections",
         () => MapViewChecks.RunSettings(Folder("map-settings")));
     await CheckAsync("map bridge replies",
