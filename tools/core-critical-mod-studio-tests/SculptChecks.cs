@@ -49,7 +49,7 @@ internal static class SculptChecks
                 [.. flat.Mesh.Triangles, first, first + 1, first + 2, first, first + 2, first + 3]),
             TriangleTextures = [.. flat.TriangleTextures, null, null],
             TriangleTextureCoordinates = [.. flat.TriangleTextureCoordinates, null, null],
-            VertexPlaces = [.. flat.VertexPlaces,
+            Places = [.. flat.Places,
                 .. bridge.Select(corner => ((double)corner.X, (double)corner.Z))]
         };
     }
