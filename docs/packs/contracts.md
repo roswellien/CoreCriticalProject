@@ -72,6 +72,7 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `visual-field-forbidden` | A visual has a field its kind does not allow: `lod` or `name` on a `cockpit` | error | Pack check |
 | `cockpit-marks-invalid` | A cockpit's `marks` file is bad JSON, fails its schema, repeats a screen slot or a damage material, or marks a damage material as glass or a screen too | error | Pack check |
 | `cockpit-min-engine-missing` | A pack with a cockpit binding has no `min_engine_version` | error | Pack check |
+| `min-engine-version-reserved` | `min_engine_version` is the reserved development value `0.0.0` in ordinary validation | error | Pack check |
 | `visual-target-unknown` | Nothing enabled provides the visual's target | error | Runtime |
 | `pack-id-clash` | A pack's `id` is also a folder in the player's `mods\` | error | Runtime |
 | `pack-dependency-missing` | A pack this one depends on is absent, off or too old | error | Runtime |
@@ -143,7 +144,8 @@ This contract defines schema version 3:
     name once installed.
   - `version` is three numbers, `1.4.0`.
 - **Compatibility:** `min_engine_version`, `dependencies` (each `id`, optional
-  `min_version`, optional `optional`), `conflicts`.
+  `min_version`, optional `optional`), `conflicts`. `min_engine_version` is a numeric
+  triple; `0.0.0` is the reserved development value (see [Rules](#rules)).
 - **`files`:** every file in the pack except `pack.json`, each with `sha256` (lowercase)
   and `bytes`, and an optional `format`.
 - **`gameplay`:** `root`, the folder inside the pack that holds an ordinary mod: a
@@ -222,6 +224,21 @@ number is not assigned here. Runtime profile checks are required even with that 
   checker passes `parse_constant` and refuses them.
 - **Multiplayer.** A pack with a `gameplay` section counts toward the multiplayer match
   check. A pack with only `visuals` never does.
+- **Reserved development engine version.** `min_engine_version` `0.0.0` is reserved for a
+  local Mod Studio development pack: it is a valid numeric triple, but never a real first
+  supporting release. Ordinary validation refuses it everywhere — on a pack folder, on an
+  unpacked archive and on a bare manifest alike — with `min-engine-version-reserved`. Only
+  an explicit out-of-band local context accepts it: the `local_mod_studio=True` keyword in
+  Python (`--local-mod-studio` on `tools/packs/check_pack.py`, `pack_builder.py`,
+  `pack_checker.py`, `complete_mech_builder.py`, and the `build-pack`/`check-pack` bridge
+  commands). No field or file inside a pack, project or archive can grant that context, and
+  it relaxes no other check: file tables, stock-share and cockpit admission and every other
+  rule still apply. Shared, imported, release and published packs always refuse `0.0.0`. The
+  per-feature first supporting releases are assigned by the release maintainer in
+  [tools/release/donor-import-engine-gates.json](../../tools/release/donor-import-engine-gates.json)
+  (schema [donor-import-engine-gates-v1.schema.json](schemas/donor-import-engine-gates-v1.schema.json));
+  while a required gate is null, release mode is blocked and only the explicit local
+  development path remains.
 
 ### Explicit mech stock sharing
 

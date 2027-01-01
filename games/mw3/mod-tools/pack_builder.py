@@ -1,7 +1,8 @@
 """Build a schema version 3 content pack archive from a folder of authored content.
 
 Usage, from the repository root:
-    python games/mw3/mod-tools/pack_builder.py <source folder> [output folder] [--native-runtime MW3 --stock-root STOCK]
+    python games/mw3/mod-tools/pack_builder.py <source folder> [output folder]
+        [--native-runtime MW3 --stock-root STOCK] [--local-mod-studio]
 
 The source folder holds a `pack.json` plus the pack's payload files. Authors may
 omit `files` and `provides`, except that required per-file `format` declarations
@@ -387,7 +388,8 @@ def check_output_location(source_folder: Path, output_dir: Path, *, allow_parent
 
 
 def build_pack(source_folder: Path, output_dir: Path, *, native_runtime: Path | None = None,
-               stock_root: Path | None = None, temporary_dir: Path | None = None) -> Path:
+               stock_root: Path | None = None, temporary_dir: Path | None = None,
+               local_mod_studio: bool = False) -> Path:
     """Build the source folder's `<id>-<version>.mw3pack` inside `output_dir`.
 
     Returns the archive's path. Raises PackBuildError when the assembled pack fails
@@ -400,6 +402,10 @@ def build_pack(source_folder: Path, output_dir: Path, *, native_runtime: Path | 
     leaves no partial archive and never replaces an existing file. A temporary name
     already taken — another build running, or an earlier build interrupted — fails
     the build and is never removed, because this build did not create it.
+
+    local_mod_studio is the explicit local Mod Studio development context: it is the
+    only thing that lets the contract 1 check accept the reserved development
+    min_engine_version 0.0.0, and it relaxes no other check.
     """
     source_folder = Path(source_folder)
     output_dir = Path(output_dir)
@@ -449,7 +455,8 @@ def build_pack(source_folder: Path, output_dir: Path, *, native_runtime: Path | 
         assembled["files"] = {path: file_table[path] for path in sorted(file_table)}
         (staging / MANIFEST_NAME).write_bytes(_serialize_manifest(assembled))
 
-        problems = check_pack.check_pack(staging, native_runtime=native_runtime, stock_root=stock_root)
+        problems = check_pack.check_pack(staging, native_runtime=native_runtime,
+                                         stock_root=stock_root, local_mod_studio=local_mod_studio)
         if problems:
             raise PackBuildError(problems)
 
@@ -520,6 +527,12 @@ def main(arguments: list[str]) -> int:
     parser.add_argument("output_dir", type=Path, nargs="?", default=Path("."))
     parser.add_argument("--native-runtime", type=Path)
     parser.add_argument("--stock-root", type=Path)
+    parser.add_argument(
+        "--local-mod-studio",
+        action="store_true",
+        help="accept the reserved development min_engine_version 0.0.0; only for a local "
+        "Mod Studio development pack, never for a shared or published one",
+    )
     options = parser.parse_args(arguments)
     source_folder, output_dir = options.source_folder, options.output_dir
     if not source_folder.is_dir():
@@ -527,7 +540,8 @@ def main(arguments: list[str]) -> int:
         return 2
     try:
         archive_path = build_pack(source_folder, output_dir, native_runtime=options.native_runtime,
-                                  stock_root=options.stock_root)
+                                  stock_root=options.stock_root,
+                                  local_mod_studio=options.local_mod_studio)
     except OutputExistsError as error:
         print(error)
         return 1

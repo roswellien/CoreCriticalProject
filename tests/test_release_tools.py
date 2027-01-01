@@ -357,6 +357,7 @@ class ReleaseToolsTests(unittest.TestCase):
         "donor-provenance", "donor-loadout", "stock-summary", "stock-inventory-input",
         "stock-inventory", "prepare-export-report", "donor-import-request",
         "mw3-read-controller-request", "donor-fit-request", "prepare-export-request",
+        "donor-import-engine-gates",
     )
 
     def test_donor_schema_inventory_and_closed_contracts(self):
@@ -584,6 +585,54 @@ class ReleaseToolsTests(unittest.TestCase):
         provenance["members"]["mesh"]["index"] = "invalid:index"
         with self.assertRaises(AssertionError):
             require_instance(provenance, self.donor_schema("donor-provenance"))
+
+    def test_engine_gates_metadata_is_packaged_valid_and_null_until_assigned(self):
+        import donor_engine_gates
+
+        bundled = json.loads(builder.MANIFEST.read_text(encoding="utf-8"))["files"]
+        for path in (
+            "tools/release/donor-import-engine-gates.json",
+            "docs/packs/schemas/donor-import-engine-gates-v1.schema.json",
+            "games/mw3/mod-tools/donor_engine_gates.py",
+        ):
+            self.assertEqual(bundled.count(path), 1, path)
+        schema = self.donor_schema("donor-import-engine-gates")
+        gates = donor_engine_gates.load_gates()
+        require_instance(gates, schema)
+        # Both first releases ship null: the release maintainer assigns them.
+        self.assertIsNone(gates["first_release"]["stock_shares_v1"])
+        self.assertIsNone(gates["first_release"]["cockpit_visual_v1"])
+        # The reserved development value is forbidden as an assigned release.
+        forged = copy.deepcopy(gates)
+        forged["first_release"]["stock_shares_v1"] = "0.0.0"
+        with self.assertRaises(AssertionError):
+            require_instance(forged, schema)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "gates.json"
+            path.write_text(json.dumps(forged), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "never an assigned release"):
+                donor_engine_gates.load_gates(path)
+        # Release mode refuses while a needed gate is null; development mode is 0.0.0.
+        for feature in ("stock_shares_v1", "cockpit_visual_v1"):
+            with self.subTest(gate=feature), self.assertRaisesRegex(ValueError, "null"):
+                donor_engine_gates.release_minimum({feature})
+        self.assertEqual(donor_engine_gates.development_minimum(), "0.0.0")
+        assigned = copy.deepcopy(gates)
+        assigned["first_release"] = {"stock_shares_v1": "1.2.0", "cockpit_visual_v1": "1.10.0"}
+        # Integer-component comparison: 1.10.0 is later than 1.2.0.
+        self.assertEqual(
+            donor_engine_gates.release_minimum({"stock_shares_v1", "cockpit_visual_v1"}, assigned),
+            "1.10.0",
+        )
+        self.assertEqual(donor_engine_gates.compare_versions("1.10.0", "1.9.0"), 1)
+        self.assertEqual(donor_engine_gates.compare_versions("1.9.0", "1.10.0"), -1)
+        self.assertEqual(donor_engine_gates.parse_version("1.10.0"), (1, 10, 0))
+        for bad in ("1.0", "1.0.0.0", "0.0.0-dev", "v1.0.0", "", "1.2.x"):
+            with self.subTest(version=bad), self.assertRaises(ValueError):
+                donor_engine_gates.parse_version(bad)
+        with self.assertRaisesRegex(ValueError, "unknown engine gates"):
+            donor_engine_gates.release_minimum({"not_a_gate"}, assigned)
+
 
     def test_package_exact_inventory_and_reproducibility(self):
         with tempfile.TemporaryDirectory() as temporary:

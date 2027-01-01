@@ -134,5 +134,13 @@ def contract_instances(root):
                                        definition="D:/A/mw3/1/definition.json", loadout="D:/A/loadout.json", settings="D:/A/fit.json",
                                        conversion="D:/A/build/convert-001/report.json", normal_recipe=None, markers=None,
                                        engine_mode="development", output="D:/A/build/prepare-001"),
+        "donor-import-engine-gates": dict(
+            version=1,
+            first_release=dict(stock_shares_v1=None, cockpit_visual_v1=None),
+            evidence=dict(
+                stock_shares_v1=dict(commit=None, notes="Unassigned until the release maintainer assigns the first stock-sharing release."),
+                cockpit_visual_v1=dict(commit=None, notes="Unassigned until the release maintainer assigns the first cockpit-visual release."),
+            ),
+        ),
     }
     return copy.deepcopy(instances)

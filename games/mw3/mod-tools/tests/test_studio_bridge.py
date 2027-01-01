@@ -38,6 +38,7 @@ from mech_model_converter import ConversionError, convert  # noqa: E402
 from mech_model_converter.data import identity  # noqa: E402
 from test_mech_model_converter import fixture, glb_bytes, glb_fixture  # noqa: E402
 import complete_mech_builder  # noqa: E402
+import fill_file_table  # noqa: E402
 import pack_checker  # noqa: E402
 from test_pack_checker import make_report  # noqa: E402
 
@@ -648,7 +649,8 @@ class StudioBridgePackTests(unittest.TestCase):
 
         def noisy_build(*arguments, **keywords):
             self.assertEqual(arguments, (source, output))
-            self.assertEqual(keywords, {"native_runtime": self.runtime, "stock_root": self.install})
+            self.assertEqual(keywords, {"native_runtime": self.runtime, "stock_root": self.install,
+                                         "local_mod_studio": False})
             print("builder: progress: detail")
             print("builder stderr", file=sys.stderr)
             return archive
@@ -822,6 +824,107 @@ class StudioBridgePackTests(unittest.TestCase):
                     self.assertEqual(exit_code, 1)
                     self.assertEqual(payload["context"], "arguments")
                     self.assertFalse(payload["ok"])
+
+    def test_build_pack_and_check_pack_forward_local_mod_studio(self) -> None:
+        source, output = Path("source spelling"), Path("output spelling")
+        archive = output / "candidate.mw3pack"
+        seen: list[bool] = []
+
+        def fake_build(*_arguments, **keywords):
+            seen.append(bool(keywords.get("local_mod_studio", False)))
+            return archive
+
+        def fake_checker(arguments):
+            seen.append("--local-mod-studio" in arguments)
+            return 0
+
+        for flag in (False, True):
+            extra = ["--local-mod-studio"] if flag else []
+            with patch.object(complete_mech_builder, "build_complete_mech", fake_build):
+                exit_code, payload = self.run_main(self.arguments(
+                    "build-pack", "--source", str(source), "--output", str(output), *extra
+                ))
+            self.assertEqual(exit_code, 0, payload)
+            self.assertEqual(payload, {"ok": True, "archive": str(archive.absolute())})
+            with patch.object(pack_checker, "main", fake_checker):
+                exit_code, payload = self.run_main(self.arguments(
+                    "check-pack", "--pack", "a.mw3pack", *extra
+                ))
+            self.assertEqual(exit_code, 0, payload)
+            self.assertTrue(payload["ok"])
+        self.assertEqual(seen, [False, False, True, True])
+
+    def development_pack(self) -> Path:
+        """A pack folder whose manifest sets the reserved development 0.0.0."""
+        pack = self.root / "dev-pack"
+        (pack / "mod").mkdir(parents=True)
+        (pack / "mod" / "mod.txt").write_text("name=Dev pack\n", encoding="utf-8")
+        manifest = {
+            "schema_version": 3,
+            "game_id": "mw3",
+            "id": "dev-pack",
+            "name": "Dev pack",
+            "version": "0.1.0",
+            "gameplay": {"root": "mod"},
+            "min_engine_version": "0.0.0",
+        }
+        manifest["files"] = fill_file_table.build_file_table(pack, {})
+        (pack / "pack.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        return pack
+
+    def test_check_pack_refuses_reserved_version_by_default_and_accepts_it_locally(self) -> None:
+        pack = self.development_pack()
+        report = make_report("dev-pack")
+        for flag, expected_ok in ((False, False), (True, True)):
+            with self.subTest(local=flag):
+                extra = ["--local-mod-studio"] if flag else []
+                with patch.object(
+                    pack_checker, "run_content_report", return_value=json.dumps(report)
+                ):
+                    exit_code, payload = self.run_main(self.arguments(
+                        "check-pack", "--pack", str(pack), *extra
+                    ))
+                self.assertEqual(exit_code, 0 if expected_ok else 1, payload)
+                self.assertEqual(payload["ok"], expected_ok)
+                if not expected_ok:
+                    self.assertIn("min-engine-version-reserved",
+                                  payload["context"] + ": " + payload["message"])
+
+    def test_build_pack_refuses_reserved_version_by_default(self) -> None:
+        # A complete-mech source whose payload sets 0.0.0: the native admission is
+        # faked as a success, so the refusal that surfaces is the reserved version.
+        source = self.root / "dev-source"
+        payload = source / "payload"
+        (payload / "mod").mkdir(parents=True)
+        (source / "mech-source.json").write_text(json.dumps({
+            "version": 1, "roster": "devmech", "model": "devmech",
+            "stock_services": [], "soils": [],
+        }), encoding="utf-8")
+        manifest = {
+            "schema_version": 3, "game_id": "mw3", "id": "dev-pack", "name": "Dev pack",
+            "version": "0.1.0", "gameplay": {"root": "mod"}, "min_engine_version": "0.0.0",
+        }
+        (payload / "pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (payload / "mod" / "mod.txt").write_text(
+            "name=Dev pack\nmech=devmech tech=clan mass=70 class=heavy model=devmech\n",
+            encoding="utf-8",
+        )
+        native_success = subprocess.CompletedProcess([], 0, stdout="mech-source-v1: valid\n", stderr="")
+        for flag, expected_ok in ((False, False), (True, True)):
+            with self.subTest(local=flag):
+                extra = ["--local-mod-studio"] if flag else []
+                with patch.object(subprocess, "run", return_value=native_success):
+                    exit_code, payload = self.run_main(self.arguments(
+                        "build-pack", "--source", str(source), "--output", str(self.root / f"out-{flag}"), *extra
+                    ))
+                self.assertEqual(exit_code, 0 if expected_ok else 1, payload)
+                self.assertEqual(payload["ok"], expected_ok)
+                if not expected_ok:
+                    self.assertIn("min-engine-version-reserved",
+                                  payload["context"] + ": " + payload["message"])
+                else:
+                    archive = next((self.root / f"out-{flag}").glob("*.mw3pack"))
+                    self.assertTrue(archive.is_file())
 
 
 def _isolated_python_has_pillow() -> bool:

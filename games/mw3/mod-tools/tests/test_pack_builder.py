@@ -765,6 +765,71 @@ class PackBuilderTests(unittest.TestCase):
                 self.assertEqual(list(destination.glob("*.mw3pack")), [])
         self.assertEqual(tree_digest(stock), stock_before)
 
+    def development_source(self, manifest_extra: dict | None = None,
+                           payload: dict[str, str] | None = None) -> Path:
+        """A source whose pack.json carries the given extra manifest fields."""
+        manifest = {
+            "schema_version": 3,
+            "game_id": "mw3",
+            "id": "dev-pack",
+            "name": "Dev pack",
+            "version": "0.1.0",
+            "gameplay": {"root": "mod"},
+        }
+        manifest.update(manifest_extra or {})
+        files = {"mod/mod.txt": "name=Dev pack\n"}
+        files.update(payload or {})
+        return write_source(self.root / f"dev-src-{len(list(self.root.iterdir()))}", manifest, files)
+
+    def test_reserved_development_version_refused_by_default_and_built_locally(self) -> None:
+        source = self.development_source({"min_engine_version": "0.0.0"})
+        with self.assertRaises(pack_builder.PackBuildError) as raised:
+            pack_builder.build_pack(source, self.output)
+        self.assertEqual([p.code for p in raised.exception.problems],
+                         ["min-engine-version-reserved"])
+        self.assertEqual(written_archives(self.output), [])
+
+        archive = pack_builder.build_pack(source, self.root / "out-local", local_mod_studio=True)
+        unpacked = unpack(archive, self.root / "unpacked-dev")
+        # The archive carries 0.0.0, so ordinary checking of the unpacked archive
+        # still refuses it; only the explicit local context accepts it.
+        self.assertEqual([p.code for p in check_pack.check_pack(unpacked)],
+                         ["min-engine-version-reserved"])
+        self.assertEqual(check_pack.check_pack(unpacked, local_mod_studio=True), [])
+
+    def test_forged_flag_inside_the_pack_cannot_grant_the_local_context(self) -> None:
+        source = self.development_source(
+            {"min_engine_version": "0.0.0"},
+            {"mod/local-development.json": json.dumps({"local_mod_studio": True})},
+        )
+        with self.assertRaises(pack_builder.PackBuildError) as raised:
+            pack_builder.build_pack(source, self.output)
+        self.assertIn("min-engine-version-reserved", {p.code for p in raised.exception.problems})
+        self.assertEqual(written_archives(self.output), [])
+        # A manifest field cannot carry it either: the schema is closed, and the
+        # local flag relaxes no other check.
+        source = self.development_source({"min_engine_version": "0.0.0", "local_mod_studio": True})
+        with self.assertRaises(pack_builder.PackBuildError) as raised:
+            pack_builder.build_pack(source, self.root / "out-forged", local_mod_studio=True)
+        self.assertEqual([p.code for p in raised.exception.problems], ["manifest-unknown-field"])
+        self.assertEqual(written_archives(self.root / "out-forged"), [])
+
+    def test_unknown_version_formats_are_refused_even_locally(self) -> None:
+        for bad in ("1.0", "1.0.0.0", "0.0.0-dev", "v1.0.0", ""):
+            with self.subTest(version=bad):
+                source = self.development_source({"min_engine_version": bad})
+                with self.assertRaises(pack_builder.PackBuildError) as raised:
+                    pack_builder.build_pack(source, self.root / f"out-{bad or 'empty'}",
+                                            local_mod_studio=True)
+                self.assertEqual([p.code for p in raised.exception.problems], ["manifest-invalid"])
+
+    def test_ordinary_packs_build_the_same_with_or_without_the_flag(self) -> None:
+        source = copy_source(EXAMPLES / "valid" / "gameplay-only", self.root,
+                             strip_written_fields=True)
+        first = pack_builder.build_pack(source, self.root / "out-plain")
+        second = pack_builder.build_pack(source, self.root / "out-local", local_mod_studio=True)
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,8 @@ Commands:
   field/object context instead of convert()'s wrapper text.
 - `build-pack`: build a complete source with native admission and return its archive.
 - `check-pack`: check an archive against the runtime and stock installation.
+  Both take `--local-mod-studio`, the explicit local Mod Studio development context
+  that alone accepts the reserved development `min_engine_version` 0.0.0.
 
 Area handlers live in fixed sibling modules (such as `studio_bridge_mech.py`) loaded
 by exact local path. Inputs stay read-only; Blender runs offline with scene
@@ -212,11 +214,21 @@ def build_parser() -> _BridgeParser:
     build_pack_parser.add_argument("--output", type=Path, required=True)
     build_pack_parser.add_argument("--runtime", type=Path, required=True)
     build_pack_parser.add_argument("--install", type=Path, required=True)
+    build_pack_parser.add_argument(
+        "--local-mod-studio",
+        action="store_true",
+        help="local Mod Studio development context: accept the reserved min_engine_version 0.0.0",
+    )
 
     check_pack_parser = subparsers.add_parser("check-pack", help="check a complete mech pack")
     check_pack_parser.add_argument("--pack", type=Path, required=True)
     check_pack_parser.add_argument("--runtime", type=Path, required=True)
     check_pack_parser.add_argument("--install", type=Path, required=True)
+    check_pack_parser.add_argument(
+        "--local-mod-studio",
+        action="store_true",
+        help="local Mod Studio development context: accept the reserved min_engine_version 0.0.0",
+    )
     donor = _load_area_module(DONOR_AREA_MODULE, DONOR_AREA_PATH)
     donor.register_commands(subparsers)
     return parser
@@ -246,10 +258,12 @@ def main(arguments: list[str] | None = None) -> int:
             payload = mech.convert_project(args.project, args.output, blender=args.blender)
         elif args.command == "build-pack":
             mech = _load_area_module(MECH_AREA_MODULE, MECH_AREA_PATH)
-            payload = mech.build_pack(args.source, args.output, args.runtime, args.install)
+            payload = mech.build_pack(args.source, args.output, args.runtime, args.install,
+                                      local_mod_studio=args.local_mod_studio)
         elif args.command == "check-pack":
             mech = _load_area_module(MECH_AREA_MODULE, MECH_AREA_PATH)
-            payload = mech.check_pack(args.pack, args.runtime, args.install)
+            payload = mech.check_pack(args.pack, args.runtime, args.install,
+                                      local_mod_studio=args.local_mod_studio)
         else:
             donor = _load_area_module(DONOR_AREA_MODULE, DONOR_AREA_PATH)
             if args.command not in donor.OPERATIONS:
