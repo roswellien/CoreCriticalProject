@@ -28,7 +28,7 @@ public partial class CampaignSection : UserControl
     // check reports as the branches-unsupported problem.
     internal const string BranchesUnsupportedMessage =
         "This campaign uses branches or a chosen next mission, which the installed game "
-        "version cannot play. Update the game, or clear them.";
+        + "version cannot play. Update the game, or clear them.";
 
     private const int MaxPreviewPixelWidth = 312;
 
