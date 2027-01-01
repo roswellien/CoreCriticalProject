@@ -286,6 +286,104 @@ void check_zoom_scene_overlap() {
   require(expected == actual, "Overlapped zoom scenes drew a different picture");
 }
 
+// The same, with rain on the cockpit glass. Every scene steps the one shared set of drops
+// and shows it over its own background, so a step that ran early, twice or on memory being
+// replaced changes the picture. The glass changes shape halfway, which replaces that memory.
+std::vector<std::uint8_t> draw_canopy_sequence(bool overlap, unsigned &overlapped) {
+  namespace vk = mw34::vkscene;
+  constexpr unsigned width = 1024, height = 768, scene_count = 60;
+  // Enough overdraw that the GPU is still busy when the next scene is prepared.
+  constexpr unsigned layers = 60;
+  const VkRect2D whole{{0, 0}, {width, height}};
+  cc_mw3_re::RendererBridgeConfig config;
+  config.world_rain = true;
+  config.canopy_drops = true;
+  vk::Renderer renderer(vk::Renderer::ColorTarget::rgba8, {}, {2, 1, 1, false}, false, {}, false,
+                        config);
+  renderer.set_scene_overlap(overlap);
+  for (unsigned scene_index = 0; scene_index < scene_count; ++scene_index) {
+    vk::Scene scene{};
+    scene.width = width;
+    scene.height = height;
+    scene.has_depth = true;
+    if (scene_index == 0) {
+      scene.clears.push_back({3, {.2f, .4f, .6f, 1}, 0, {whole}});
+      scene.order.push_back({true, 0});
+    }
+    std::vector<::platform::TLVertex> vertices;
+    const auto add_quad = [&](std::uint32_t colour, float first_u) {
+      const auto corner = [&](float u, float v) {
+        vertices.push_back({u * width, v * height, .5f, 1, colour, 0, first_u + u, v});
+      };
+      corner(0, 0);
+      corner(1, 0);
+      corner(0, 1);
+      corner(0, 1);
+      corner(1, 0);
+      corner(1, 1);
+    };
+    const std::uint32_t colour =
+        0x08000000u | (scene_index * 0x35a7c1u + 0x404040u) % 0x01000000u;
+    for (unsigned layer = 0; layer < layers; ++layer)
+      add_quad(colour, 0);
+    const unsigned background_vertices = unsigned(vertices.size());
+    add_quad(0xff8080acu, mw34::world_rain::kCanopyFieldU);
+    const auto *bytes = reinterpret_cast<const unsigned char *>(vertices.data());
+    scene.vertices.assign(bytes, bytes + vertices.size() * sizeof(vertices[0]));
+
+    vk::Draw background{};
+    background.count = background_vertices;
+    background.texture = -1;
+    background.key = {1, 5, 6, 0, 8, 1, 1};
+    background.push.target[0] = width;
+    background.push.target[1] = height;
+    background.push.mode[0] = 2;  // Pre-transformed vertices.
+    background.push.mode[1] = background.push.mode[2] = 2;
+    background.scissor = whole;
+    vk::Draw glass = background;
+    glass.first = background_vertices;
+    glass.count = 6;
+    glass.push.mode[0] |= mw34::world_rain::kRainFlag;
+    glass.scene_color = true;
+    glass.canopy_glass = true;
+    scene.draws.push_back(background);
+    scene.draws.push_back(glass);
+    scene.order.push_back({false, 0});
+    scene.order.push_back({false, 1});
+
+    scene.canopy_update.active = true;
+    scene.canopy_update.dt = 1.f / 30.f;
+    scene.canopy_update.intensity = 1.f;
+    scene.canopy_update.forward = 12.f;
+    scene.canopy_update.turn = .4f;
+    scene.canopy_update.aspect = scene_index < scene_count / 2 ? 16.f / 9.f : 2.4f;
+    scene.canopy_update.reset = scene_index == 0 ? 1u : 0u;
+    scene.canopy_update.seed = 0x9e3779b9u;
+    scene.canopy_update.step_index = scene_index;
+    renderer.render(scene, false, false);
+  }
+  overlapped = unsigned(renderer.overlapped_scenes());
+  std::vector<std::uint8_t> pixels;
+  unsigned pixel_width = 0, pixel_height = 0;
+  renderer.capture_fullres_bgra(pixels, pixel_width, pixel_height);
+  const auto drops = renderer.probe_canopy_for_test();
+  require(drops.compute_dispatches == scene_count && drops.bead_texels > 0,
+          "The canopy overlap check made no drops");
+  return pixels;
+}
+
+void check_canopy_scene_overlap() {
+  unsigned waited = 0, overlapped = 0;
+  const auto expected = draw_canopy_sequence(false, waited);
+  const auto actual = draw_canopy_sequence(true, overlapped);
+  require(waited == 0, "Cockpit rain scenes overlapped with the overlap off");
+  std::printf("Cockpit rain scenes prepared while the GPU was drawing: %u\n", overlapped);
+  require(overlapped >= 10, "Cockpit rain scenes did not overlap with the overlap on");
+  const std::set<std::uint8_t> levels(expected.begin(), expected.end());
+  require(levels.size() > 32, "The canopy overlap check drew almost nothing");
+  require(expected == actual, "Overlapped cockpit rain scenes drew a different picture");
+}
+
 void check_scene_overlap(SDL_Window *window, sdlfe::RendererBackend backend) {
   for (const bool fxaa : {false, true}) {
     unsigned waited = 0, overlapped = 0;
@@ -301,6 +399,7 @@ void check_scene_overlap(SDL_Window *window, sdlfe::RendererBackend backend) {
     require(expected == actual, "Overlapped scenes drew a different picture");
   }
   check_zoom_scene_overlap();
+  check_canopy_scene_overlap();
   if (std::getenv("MW3_CC_SCENE_OVERLAP"))
     return;  // Someone chose, so there is no default to check.
   const bool threads_before = threaded_checks;

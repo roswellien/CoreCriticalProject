@@ -1764,10 +1764,10 @@ void EnetTransport::Impl::on_round_state(const uint8_t* d, size_t n) {
   if ((!is_loading && !is_active) || generation != status.load.generation) return;
 
   if (state == kRoundStateActive) {
+    if (reason_byte != 0) return;
+    status.has_begun = true;
     const bool has_loaded = status.result == znet::DedicatedLoadOutcome::kLoaded;
-    if (is_loading && has_loaded && reason_byte == 0) {
-      status.phase = znet::DedicatedRoundPhase::kActive;
-    }
+    if (is_loading && has_loaded) status.phase = znet::DedicatedRoundPhase::kActive;
     return;
   }
   znet::DedicatedRoundEnd reason = znet::DedicatedRoundEnd::kNone;

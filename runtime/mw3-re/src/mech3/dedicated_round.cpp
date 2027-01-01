@@ -5,6 +5,7 @@
 
 #include "gamez/znetwork/znet_dplay.h"
 #include "mech3/dedicated_lobby_view.h"
+#include "mech3/dedicated_map_text.h"
 #include "mech3/dedicated_maps.h"
 #include "mech3/dedicated_return_file.h"
 #include "mech3/dedicated_score.h"
@@ -28,6 +29,7 @@ struct ClientRound {
   Step step = Step::kIdle;
   uint64_t started_generation = 0;
   uint32_t requested_map_key = 0;
+  std::string map_name;
   bool has_loaded = false;
   std::string load_failure;
   std::chrono::steady_clock::time_point load_began;
@@ -53,8 +55,15 @@ const char* outcome_name(DedicatedLoadOutcome outcome) {
   return "none";
 }
 
-std::string load_failure_line(const std::string& reason) {
-  return "This map could not be loaded: " + reason + ".";
+// Only for use in the lobby, as dedicated_map_name().
+std::string map_name_of(uint32_t map_key) {
+  const DedicatedMap* const map = find_dedicated_map(map_key);
+  return map != nullptr ? dedicated_map_name(*map) : "This map";
+}
+
+// The lobby names the next map meanwhile, so this says which one it was.
+std::string load_failure_line(const std::string& map_name, const std::string& reason) {
+  return map_name + " could not be loaded: " + reason + ".";
 }
 
 void keep_own_reason(uint64_t generation, std::string line) {
@@ -211,7 +220,7 @@ const StockMpMap* dedicated_round_poll_lobby() {
       answer_load(generation, DedicatedLoadOutcome::kLoadFailed);
       return nullptr;
     case LobbyRoundAction::kAnswerAlreadyStarted:
-      keep_own_reason(generation, load_failure_line("the load did not finish"));
+      keep_own_reason(generation, load_failure_line(g_round.map_name, "the load did not finish"));
       answer_load(generation, DedicatedLoadOutcome::kLoadFailed);
       return nullptr;
     case LobbyRoundAction::kAnswerModsActive:
@@ -219,7 +228,8 @@ const StockMpMap* dedicated_round_poll_lobby() {
       answer_load(generation, DedicatedLoadOutcome::kModsActive);
       return nullptr;
     case LobbyRoundAction::kAnswerWrongMap:
-      keep_own_reason(generation, load_failure_line("this game cannot play it on a server yet"));
+      keep_own_reason(generation, load_failure_line("This map",
+                                                    "this game cannot play it on a server yet"));
       answer_load(generation, DedicatedLoadOutcome::kWrongMap);
       return nullptr;
     case LobbyRoundAction::kStartLoading:
@@ -229,6 +239,7 @@ const StockMpMap* dedicated_round_poll_lobby() {
   g_round.step = Step::kLoading;
   g_round.started_generation = generation;
   g_round.requested_map_key = status.load.map_key;
+  g_round.map_name = map_name_of(status.load.map_key);
   g_round.has_loaded = false;
   g_round.load_failure.clear();
   g_round.load_began = std::chrono::steady_clock::now();
@@ -254,6 +265,15 @@ std::string result_of(const znet::DedicatedRoundStatus& status) {
                           status.end_reason == znet::DedicatedRoundEnd::kKillLimit;
   return is_decided ? " " + dedicated_result_text(status.final_scores) : "";
 }
+
+std::string ended_round_line(const znet::DedicatedRoundStatus& status) {
+  const bool has_failed_to_load =
+      status.end_reason == znet::DedicatedRoundEnd::kServerWorldFailed && !status.has_begun;
+  if (has_failed_to_load) {
+    return "The server could not load " + map_name_of(status.load.map_key) + ".";
+  }
+  return round_end_text(status.end_reason) + result_of(status);
+}
 }  // namespace
 
 std::string dedicated_round_lobby_line() {
@@ -276,7 +296,7 @@ std::string dedicated_round_lobby_line() {
       return has_own_reason ? g_round.own_reason : "The server is starting a round.";
     case DedicatedRoundPhase::kEnded:
       if (has_own_reason) return g_round.own_reason;
-      return round_end_text(status.end_reason) + result_of(status);
+      return ended_round_line(status);
   }
   return {};
 }
@@ -296,7 +316,7 @@ void dedicated_round_finish_load(const RoundLoadCheck& check) {
     const bool is_wrong_map = outcome == DedicatedLoadOutcome::kWrongMap;
     std::string reason = is_wrong_map ? "a different map was loaded" : g_round.load_failure;
     if (reason.empty()) reason = "its files are incomplete";
-    keep_own_reason(g_round.started_generation, load_failure_line(reason));
+    keep_own_reason(g_round.started_generation, load_failure_line(g_round.map_name, reason));
   }
   const std::chrono::duration<double> load_time =
       std::chrono::steady_clock::now() - g_round.load_began;

@@ -126,11 +126,12 @@ bool can_overlap_scenes() const {
 }
 bool can_overlap_scene(const Scene &scene, bool upload_in, bool readback_out) const {
   if (!can_overlap_scenes() || upload_in || readback_out || scene.frontend_canvas ||
-      scene.guest_surface_write || scene.pom_diagnostic_mode || scene.canopy_update.active ||
+      scene.guest_surface_write || scene.pom_diagnostic_mode ||
       needs_target_update(scene.width, scene.height, scene.frontend_canvas))
     return false;
-  return std::none_of(scene.draws.begin(), scene.draws.end(),
-                      [](const Draw &draw) { return draw.canopy_glass; });
+  // The cockpit glass's drops do not prevent it: only the GPU writes them, scene after
+  // scene, and prepare_canopy waits before it replaces what holds them.
+  return true;
 }
 
 // One large upload, such as a mission's first frame, must not leave every set holding a

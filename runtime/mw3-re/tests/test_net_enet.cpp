@@ -2345,6 +2345,7 @@ TEST(net_enet_dedicated_rounds_client_ignores_bad_messages) {
   EXPECT(server.results.size() == 1 && server.results[0] == round_frame(21, 1, 3, {3}));
   expect_ignored({{"active after a failure", 0, state_frame(1, 3, 1, 0)}},
                  RoundPhase::kLoading, 3);
+  EXPECT(client.t->round_status().has_begun);  // for the others
 
   fake_server.send_reliable(load_frame(4, 2, 1));
   settle();
@@ -2352,6 +2353,7 @@ TEST(net_enet_dedicated_rounds_client_ignores_bad_messages) {
   expect_ignored({{"active with a reason", 0, state_frame(1, 4, 1, 1)},
                   {"repeated load", 0, load_frame(4, 1, 2)}},
                  RoundPhase::kLoading, 4);
+  EXPECT(!client.t->round_status().has_begun);
   fake_server.send_reliable(state_frame(1, 4, 1, 0));
   settle();
   EXPECT(client.t->round_status().phase == RoundPhase::kActive);
