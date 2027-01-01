@@ -6,7 +6,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from donor_movement_messages import movement_messages  # noqa: E402
+from donor_gaits import step_rate  # noqa: E402
+from donor_movement_messages import movement_messages, step_rate_note  # noqa: E402
 
 
 def refused(**failure):
@@ -49,6 +50,34 @@ class MovementMessageTests(unittest.TestCase):
 
         report.update(movements={"walk": unchanged}, transitions=None, left_out={})
         self.assertEqual(movement_messages(report), ([], []))
+
+    def test_the_step_rate_compares_what_both_mechs_play_at_top_speed(self):
+        # Loop times and ranges of MW3's Bushwacker and a fitted one. The game itself plays
+        # the MW3 mech's mix at top speed in 1/.930 seconds.
+        loops = {"walk": (0.45, 0.34), "trot": (0.9056, 0.65), "run": (1.4584, 1.0415)}
+        movements = {
+            gait: {
+                "reduction": 0.0,
+                "hip_drop": 0.0,
+                "visual": {"stock_loop_seconds": stock, "loop_seconds": own},
+            }
+            for gait, (stock, own) in loops.items()
+        }
+        played = {"trot": (0.35, 1.0), "run": (0.8, 1.0)}
+        rate = step_rate(movements, {"played": played, "capped": {"trot": 1.45, "run": 1.45}})
+        self.assertAlmostEqual(rate["top_speed"] * 1.0415, 1 / 0.930, delta=0.001)
+        report = {"accepted": True, "movements": movements, "step_rate": rate}
+        warnings, notes = movement_messages(report)
+        self.assertEqual(warnings, [])
+        self.assertIn(
+            "1.3 times as fast as the MW3 mech when walking and 1.0 times as fast at top speed",
+            notes[0],
+        )
+        self.assertIn("mixes 69% trot and 31% run", notes[0])
+
+        rate = step_rate(movements, {"played": played, "capped": {}})
+        self.assertAlmostEqual(rate["top_speed"], 1.4003, delta=0.001)
+        self.assertNotIn("mixes", step_rate_note(rate))
 
 
 if __name__ == "__main__":

@@ -6,35 +6,33 @@ namespace CoreCriticalModStudio.Core;
 /// How many steps a fitted mech takes for each step of the MW3 mech, at the same speed. A
 /// smaller mech has shorter legs, so it must step faster to keep up.
 /// </summary>
-public sealed record DonorStepRates(double Walking, double Running)
+public sealed record DonorStepRates(double Walking, double TopSpeed)
 {
-    /// <summary>Reads the fitter's gait report; null unless all its movements work.</summary>
+    /// <summary>
+    /// Reads the fitter's gait report; null unless all its movements work. Runs from before
+    /// the fitter compared top speeds have no step rate either.
+    /// </summary>
     internal static DonorStepRates? Read(JsonObject gaitReport)
     {
-        if (gaitReport["accepted"]?.GetValue<bool>() != true) return null;
-        double? walking = ReadRate(gaitReport, "walk");
-        double? running = ReadRate(gaitReport, "run");
-        return walking is null || running is null
-            ? null
-            : new DonorStepRates(walking.Value, running.Value);
+        bool accepted = gaitReport["accepted"]?.GetValue<bool>() == true;
+        if (!accepted || gaitReport["step_rate"] is not JsonObject rate) return null;
+        return new DonorStepRates(
+            rate["walk"]!.GetValue<double>(), rate["top_speed"]!.GetValue<double>());
     }
-
-    private static double? ReadRate(JsonObject gaitReport, string movement) =>
-        gaitReport["movements"]?[movement]?["visual"]?["cadence_factor"]?.GetValue<double>();
 
     /// <summary>The rates at another height. Twice as tall means half as many steps.</summary>
     public DonorStepRates AtHeight(double fittedHeight, double otherHeight) =>
-        new(Walking * fittedHeight / otherHeight, Running * fittedHeight / otherHeight);
+        new(Walking * fittedHeight / otherHeight, TopSpeed * fittedHeight / otherHeight);
 
     /// <param name="mech">The MW3 mech that the model moves like, such as "Bushwacker".</param>
     /// <param name="isEstimate">True when the movements were not fitted at this height.</param>
     public string Describe(string mech, bool isEstimate)
     {
         string walking = DescribeRate(Walking, isEstimate);
-        string running = DescribeRate(Running, isEstimate);
-        string steps = walking == running
-            ? $"{walking} when walking and running"
-            : $"{walking} when walking, {running} when running";
+        string topSpeed = DescribeRate(TopSpeed, isEstimate);
+        string steps = walking == topSpeed
+            ? $"{walking} when walking and at top speed"
+            : $"{walking} when walking, {topSpeed} at top speed";
         return $"At the same speed as MW3's {mech}, it steps {steps}.";
     }
 

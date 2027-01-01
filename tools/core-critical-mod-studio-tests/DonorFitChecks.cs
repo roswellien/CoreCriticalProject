@@ -144,24 +144,26 @@ internal static class DonorFitChecks
 
     private static void CheckStepRates()
     {
-        string Words(double walking, double running, bool isEstimate) =>
-            new DonorStepRates(walking, running).Describe("Bastion", isEstimate);
-        Require(Words(1.334, 1.4, isEstimate: false) == "At the same speed as MW3's Bastion, it "
-            + $"steps {1.33:0.00} times as fast when walking, {1.4:0.00} times as fast when running.",
-            "The step rates read: " + Words(1.334, 1.4, isEstimate: false));
-        Require(Words(1.02, 0.8, isEstimate: true) == "At the same speed as MW3's Bastion, it "
-            + $"steps at the same pace when walking, slower (about {0.8:0.0} times as fast) when "
-            + "running.", "The step rates read: " + Words(1.02, 0.8, isEstimate: true));
+        string Words(double walking, double topSpeed, bool isEstimate) =>
+            new DonorStepRates(walking, topSpeed).Describe("Bastion", isEstimate);
+        string exact = Words(1.334, 1.03, isEstimate: false);
+        Require(exact == "At the same speed as MW3's Bastion, it steps "
+            + $"{1.33:0.00} times as fast when walking, {1.03:0.00} times as fast at top speed.",
+            "The step rates read: " + exact);
+        string estimate = Words(1.02, 0.8, isEstimate: true);
+        Require(estimate == "At the same speed as MW3's Bastion, it steps at the same pace when "
+            + $"walking, slower (about {0.8:0.0} times as fast) at top speed.",
+            "The step rates read: " + estimate);
         Require(Words(1, 1, isEstimate: false).EndsWith(
-            "steps at the same pace when walking and running."), "Equal rates are said twice.");
+            "steps at the same pace when walking and at top speed."), "Equal rates are said twice.");
 
-        var report = JsonNode.Parse("""
-            {"accepted":true,"movements":{"walk":{"visual":{"cadence_factor":1.5}},
-             "run":{"visual":{"cadence_factor":2}}}}
-            """)!.AsObject();
+        var report = JsonNode.Parse(
+            """{"accepted":true,"step_rate":{"walk":1.5,"top_speed":2}}""")!.AsObject();
         Require(DonorStepRates.Read(report) == new DonorStepRates(1.5, 2), "The rates were misread.");
         report["accepted"] = false;
         Require(DonorStepRates.Read(report) is null, "Refused movements must not give a rate.");
+        Require(DonorStepRates.Read(new JsonObject { ["accepted"] = true }) is null,
+            "An older fit has no step rate, and Studio must not guess one.");
     }
 
     private static async Task CheckWindowAsync(
@@ -185,7 +187,7 @@ internal static class DonorFitChecks
             await CheckCancelAsync(fixture, project, settings);
 
             // First visit: fit and close without confirming.
-            fixture.StepRates = new DonorStepRates(1.33, 1.4);
+            fixture.StepRates = new DonorStepRates(1.33, 1.03);
             editor.CreateBridge = _ => fixture.CreateBridge();
             await VisitThroughPageAsync(editor, window => CheckFirstFitAsync(window, project.Folder));
             Require(editor.Project is { IsPending: true } && !editor.ConvertButton.IsEnabled,
@@ -356,12 +358,12 @@ internal static class DonorFitChecks
             && !Directory.Exists(Path.Combine(folder, "mw3", "read-002")),
             "The same MW3 mech must be read from the game only once.");
 
-        string Rate(double rate, string format) => rate.ToString(format) + " times as fast when";
-        Require(window.StepRateText.Text.Contains(Rate(1.33, "0.00") + " walking")
-            && window.StepRateText.Text.Contains(Rate(1.4, "0.00") + " running"),
+        string Rate(double rate, string format) => rate.ToString(format) + " times as fast";
+        Require(window.StepRateText.Text.Contains(Rate(1.33, "0.00") + " when walking")
+            && window.StepRateText.Text.Contains(Rate(1.03, "0.00") + " at top speed"),
             "The fitted step rates are not shown: " + window.StepRateText.Text);
         window.HeightBox.Text = (window.Run.Heights.Body / 2).ToString("R");
-        Require(window.StepRateText.Text.Contains("about " + Rate(2.66, "0.0") + " walking"),
+        Require(window.StepRateText.Text.Contains("about " + Rate(2.66, "0.0") + " when walking"),
             "A mech of half the height steps twice as fast: " + window.StepRateText.Text);
         window.HeightBox.Text = "tall";
         Require(window.StepRateText.Text == "", "Without a height there is no step rate.");

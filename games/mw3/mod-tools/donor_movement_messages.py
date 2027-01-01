@@ -1,7 +1,6 @@
 """Turn a gait report into messages for a person who has never heard of gaits.
 
 A warning says that the person has to change something. A note only explains what Studio did.
-How much faster the mech steps isn't here: the fitting window shows that below the height.
 """
 
 MOVEMENT_WORDS = {
@@ -67,11 +66,28 @@ def _changed_steps(movements):
             )
 
 
+def step_rate_note(rate):
+    """Say how much faster or slower the mech steps than the MW3 mech at the same speed."""
+    note = (
+        f"At this size the mech steps {rate['walk']:.1f} times as fast as the MW3 mech when walking "
+        f"and {rate['top_speed']:.1f} times as fast at top speed. A taller mech steps slower."
+    )
+    run_share = rate["stock_run_share"]
+    if run_share < 1:
+        note += (
+            " At top speed it plays its full run, while the MW3 mech mixes "
+            f"{1 - run_share:.0%} trot and {run_share:.0%} run."
+        )
+    return note
+
+
 def movement_messages(gait_report):
     """Return the warnings and the notes for a finished gait report."""
     if not gait_report["accepted"]:
         return [_refusal_message(gait_report)], []
     notes = list(_changed_steps(gait_report["movements"]))
+    if "step_rate" in gait_report:
+        notes.append(step_rate_note(gait_report["step_rate"]))
     capped = (gait_report.get("transitions") or {}).get("capped")
     if capped:
         notes.append(

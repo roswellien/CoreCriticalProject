@@ -120,15 +120,13 @@ internal sealed class DonorFitFixture
 
     private static void WriteStepRates(string reportPath, DonorStepRates rates)
     {
-        static JsonObject Movement(double rate) =>
-            new() { ["visual"] = new JsonObject { ["cadence_factor"] = rate } };
         string gaitPath = Path.Combine(Path.GetDirectoryName(reportPath)!, "gaits", "gait-report.json");
         File.WriteAllText(gaitPath, new JsonObject
         {
             ["accepted"] = true,
-            ["movements"] = new JsonObject
+            ["step_rate"] = new JsonObject
             {
-                ["walk"] = Movement(rates.Walking), ["run"] = Movement(rates.Running)
+                ["walk"] = rates.Walking, ["top_speed"] = rates.TopSpeed
             }
         }.ToJsonString());
         var report = JsonNode.Parse(File.ReadAllText(reportPath))!;

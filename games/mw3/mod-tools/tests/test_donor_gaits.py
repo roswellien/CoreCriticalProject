@@ -15,7 +15,7 @@ ROOT = TOOLS.parents[2]
 sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(ROOT/'tools/packs'))
 import donor_gaits as g
-from donor_gait_check import nearby_lift, integrate_velocity, retarget
+from donor_gait_check import check_visual, nearby_lift, stock_sole_vertices, integrate_velocity, retarget
 
 FIXTURE = ROOT/'tests/fixtures/donor-gaits/parity-v1.json'
 
@@ -175,7 +175,7 @@ class DonorGaitTests(unittest.TestCase):
             if stride_share > .97 or hip_drop < .03:
                 raise g.GaitError(gait, 'Ankle is unreachable.', distance=2.)
             return 'clip'
-        accept = lambda document, scale: dict(accepted=True, failures=[])
+        accept = lambda document, scale, stride_share: dict(accepted=True, failures=[])
         with unittest.mock.patch.multiple(g, transfer=transfer, validate=lambda *a, **k: {}):
             failures = []
             document, report = g.fit_movement(None, dict(s0=1.), 'run', True, 1., failures, accept)
@@ -314,6 +314,27 @@ class DonorGaitTests(unittest.TestCase):
             slips = result['movements']['walk']['visual']['lods'][0]['stance_slip']
             self.assertTrue(slips)
             self.assertTrue(all(row['slip'] <= row['allowed'] for row in slips))
+            self.assertTrue(result['movements']['step']['visual']['lods'][0]['stance_slip'])
+            fitted = json.loads((output/'authored_step.json').read_text())
+            references = g.references([controller]*2,[controller]*2,motions['stand'],project['target_height'])
+            references['stock_soles'] = [stock_sole_vertices(controller, motions['stand'])]*2
+            def wider(translation, index):
+                translation['z'] *= 1.02
+            def swaying(translation, index):
+                translation['x'] += .02*(index % 2)
+            for skid, direction in ((None,None),(wider,'along'),(swaying,'sideways')):
+                with self.subTest(direction):
+                    skidding = copy.deepcopy(fitted)
+                    for part in skidding['parts']:
+                        if skid and part['name'] in ('lfoot','rfoot'):
+                            for i, frame in enumerate(part['frames']):
+                                skid(frame['translation'],i)
+                    report = check_visual(project,skidding,motions['step'],references,[scene]*2,1.,0.,'step')
+                    self.assertEqual(report['accepted'],skid is None)
+                    if skid:
+                        rows = [row for failure in report['failures'] if failure['check'] == 'stance_slip'
+                                for row in failure['frames']]
+                        self.assertEqual({row['direction'] for row in rows},{direction})
             for lift, accepted in ((.003,True),(.006,False)):
                 lifted = copy.deepcopy(scene)
                 for point in lifted['objects'][0]['vertices']:
