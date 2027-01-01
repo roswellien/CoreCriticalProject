@@ -35,8 +35,14 @@ def _apply_what_can_be(
             return refused, result
         except map_scenery.SceneryError as error:
             keys = [key for key in error.request_keys if key in remaining]
-            if not keys or len(refused) >= MAX_REFUSALS:
+            if not keys:
                 raise
+            if len(refused) >= MAX_REFUSALS:
+                # What was found is still worth showing, over the ground without any change.
+                message = "More changes are refused. Put these points back to see the rest."
+                refused.append({"message": message, "keys": []})
+                remaining = {}
+                continue
             refused.append({"message": str(error).split(": ", 1)[-1], "keys": sorted(keys)})
             for key in keys:
                 del remaining[key]

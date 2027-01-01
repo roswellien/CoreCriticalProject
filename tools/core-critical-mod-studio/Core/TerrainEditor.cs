@@ -12,6 +12,7 @@ public sealed class TerrainEditor
     private const string TerrainField = "terrain";
     // A smaller change of the ground under an object is rounding, and not worth a step.
     private const double SmallestObjectMove = 0.01;
+    private const double SmallestBridgeGap = 1;
 
     private readonly MapGround surface;
     private BrushStroke? stroke;
@@ -131,7 +132,7 @@ public sealed class TerrainEditor
         if (edits.Count == 0) return false;
         foreach (var (item, height) in before)
         {
-            double change = (surface.HeightAt(item.X, item.Z) ?? height) - height;
+            double change = (GroundUnder(item, height) ?? height) - height;
             if (Math.Abs(change) >= SmallestObjectMove)
                 edits.Add((item.Node, MapFields.Y, JsonValue.Create(
                     Math.Round(item.Y + change, 2))));
@@ -148,9 +149,18 @@ public sealed class TerrainEditor
         var found = new List<(MapObject, double)>();
         foreach (var item in Project.Objects)
         {
-            if (surface.HeightAt(item.X, item.Z) is { } height) found.Add((item, height));
+            if (GroundUnder(item, item.Y) is { } height) found.Add((item, height));
         }
         return found;
+    }
+
+    // An object under a bridge belongs to the ground below it, also after that ground rose. The
+    // middle between the two tells them apart. Elsewhere there is only one ground.
+    private double? GroundUnder(MapObject item, double near)
+    {
+        if (surface.HeightAt(item.X, item.Z) is not { } top) return null;
+        if (surface.HeightAt(item.X, item.Z, top - SmallestBridgeGap) is not { } lower) return top;
+        return near < (top + lower) / 2 ? lower : top;
     }
 
     private void ShowOnSurface(IEnumerable<int> points)
