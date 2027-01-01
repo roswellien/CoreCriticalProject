@@ -1,12 +1,24 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// Depth-tested static-scenery ownership pass (FidelityFX P2b, #107).
+// Depth-tested ownership pass (FidelityFX P2b, #107) and, with kReactiveMode
+// set, the reactive pass that measures blended draws' coverage (P3b, #1199).
 // Shares vertex shaders, layouts, and push constants with the main world pass
 // so depth comparison, jittered viewport, scissor, radial range discard, and
 // alpha-test discard match known static draws. Unknown alpha/displacement
 // paths conservatively invalidate their whole projected triangle footprint.
 #include "radial_visibility.glsl"
 layout(constant_id = 0) const float kOwnerValue = 0.0;
+// How the reactive pass measures a draw; TemporalReactiveMode in temporal_stage.inc.
+layout(constant_id = 1) const uint kReactiveMode = 0u;
+const uint kReactiveAlpha = 1u;
+const uint kReactiveLight = 2u;
+const uint kReactiveMultiply = 3u;
+const uint kReactiveProcedural = 4u;
+// 0.9, rounded to a whole R8 step so that every driver stores the same byte.
+const float kMaxReactive = 230.0 / 255.0;
+// Owners above this are trusted; 32/255 only says that an untrusted surface
+// belongs to the zoom view.
+const float kTrustedOwner = 48.0 / 255.0;
 layout(location=11) in vec4 radialEye;
 #ifdef MW34_TEMPORAL_OBJECT
 layout(location=13) in vec3 prevWorldPos;
@@ -42,11 +54,11 @@ vec4 argument(uint a) {
     return v;
 }
 
-float alphaOperation(uint word) {
+vec4 operation(uint word) {
     uint op = word & 255u;
-    float a = argument((word >> 8) & 255u).a;
-    float b = argument((word >> 16) & 255u).a;
-    if (op == 1u) return diffuse.a;
+    vec4 a = argument((word >> 8) & 255u);
+    vec4 b = argument((word >> 16) & 255u);
+    if (op == 1u) return diffuse;
     if (op == 2u) return a;
     if (op == 3u) return b;
     if (op == 4u) return a * b;
@@ -62,17 +74,42 @@ float alphaOperation(uint word) {
     return mix(b, a, draw.factor.a);
 }
 
+// The draw's colour before blending. Fog, soft edges and range fading are left
+// out: they only weaken an effect, so leaving them out can only mark it too much.
+vec4 shadedColour(uint flags) {
+    diffuse = (flags & 1u) != 0u ? colorFlat : colorSmooth;
+    specular = (flags & 1u) != 0u ? specularFlat : specularSmooth;
+    vec2 uv = (flags & 2u) != 0u ? uvPerspective : uvAffine;
+    texel = (flags & 4u) != 0u ? texture(image, uv) : vec4(1.0);
+    bool tinted = (flags & 128u) != 0u;
+    if (!tinted) return vec4(operation(draw.mode.y).rgb, operation(draw.mode.z).a);
+    // Damage tint: mode.y packs the tint colour and mode.z holds its weight.
+    vec3 tint = vec3(draw.mode.y & 255u, (draw.mode.y >> 8) & 255u,
+                     (draw.mode.y >> 16) & 255u) / 255.0;
+    vec3 rgb = mix(diffuse.rgb * texel.rgb, tint, uintBitsToFloat(draw.mode.z));
+    return vec4(rgb, (flags & 512u) != 0u ? texel.a : diffuse.a);
+}
+
+float reactiveCoverage(vec4 colour) {
+    float coverage = colour.a;
+    if (kReactiveMode == kReactiveLight)
+        coverage = max(colour.r, max(colour.g, colour.b));
+    else if (kReactiveMode == kReactiveMultiply)
+        coverage = 1.0 - min(colour.r, min(colour.g, colour.b));
+    else if (kReactiveMode == kReactiveProcedural)
+        coverage = diffuse.a;
+    return clamp(coverage, 0.0, kMaxReactive);
+}
+
 void main() {
     radialVisibility(radialEye, ivec2(gl_FragCoord.xy), draw.mode.x);
     uint flags = draw.mode.x;
-    if (kOwnerValue > 0.0 && (flags & 32u) != 0u) {
-        diffuse = (flags & 1u) != 0u ? colorFlat : colorSmooth;
-        specular = (flags & 1u) != 0u ? specularFlat : specularSmooth;
-        vec2 uv = (flags & 2u) != 0u ? uvPerspective : uvAffine;
-        texel = (flags & 4u) != 0u ? texture(image, uv) : vec4(1.0);
-        float alpha = (flags & 128u) != 0u
-            ? ((flags & 512u) != 0u ? texel.a : diffuse.a)
-            : alphaOperation(draw.mode.z);
+    bool reactive = kReactiveMode != 0u;
+    bool alphaTested = (flags & 32u) != 0u && (reactive || kOwnerValue > kTrustedOwner);
+    vec4 colour = vec4(0.0);
+    if (reactive || alphaTested) colour = shadedColour(flags);
+    if (alphaTested) {
+        float alpha = colour.a;
         uint f = draw.mode.w & 255u;
         float r = float((draw.mode.w >> 8) & 255u) / 255.0;
         bool pass = f == 8u || (f == 2u && alpha < r) || (f == 3u && alpha == r) ||
@@ -80,7 +117,7 @@ void main() {
                     (f == 6u && alpha != r) || (f == 7u && alpha >= r);
         if (!pass) discard;
     }
-    outOwner = kOwnerValue;
+    outOwner = reactive ? reactiveCoverage(colour) : kOwnerValue;
 #ifdef MW34_TEMPORAL_OBJECT
     outPrevPos = vec4(prevWorldPos, float(temporalObjectId));
 #else

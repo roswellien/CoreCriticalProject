@@ -52,7 +52,7 @@ the same inputs (P2-P3) and are out of scope here.
 | P1 | World at its own internal resolution, HUD at output resolution | Done in development builds behind `--cc-world-scale 50..100` ([#896](https://github.com/roswellien/CoreCriticalProject/issues/896), [#925](https://github.com/roswellien/CoreCriticalProject/issues/925)): in a mission the world, including the zoom window, is drawn at internal resolution and promoted once per frame in `Renderer::end_gameplay_world`, before the HUD; 100% is byte-identical to before. The unused coverage replay path was removed in [#983](https://github.com/roswellien/CoreCriticalProject/issues/983). See [world resolution](fidelityfx-world-resolution.md#one-promotion-per-frame-p1b-december-7-2026). |
 | P2a | Camera history | Done in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107), merged in [#1117](https://github.com/roswellien/CoreCriticalProject/pull/1117)): each world walk inside `CoreState::frame`'s blended scope copies its effective camera, history completes once per drawn frame, main view and zoom window keep separate history, and transitions, pause, photo mode, Mech Lab and cuts reset it. Off by default, in package builds and in benchmarks. |
 | P2b | Jitter, sampled depth, camera motion for static scenery | Done in development builds behind `MW34_TEMPORAL_INPUTS=1` and optional `MW34_TEMPORAL_JITTER=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107), merged in [#1198](https://github.com/roswellien/CoreCriticalProject/pull/1198)): authored analytic CPU/Vulkan checks pass, and live `c2m1` turn dumps showed 37-53% valid static scenery at ~57 px motion. FSR remains off with no player UI. |
-| P3 | Motion for moving geometry and effect masks | P3a moving GPU-model motion (rigid native, rigid/skinned prepared `BWMESH4` batches, and rigid non-morphing/non-cycling POM under the current UV-only contract on the `native_geometry.vert` path in tracked main/zoom views) implemented in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#1199](https://github.com/roswellien/CoreCriticalProject/issues/1199)); skinned/morph-capable/cycling POM, legacy GPU draws, and untracked cockpit/first-person passes stay invalid. Live gameplay validation for P3a is not yet claimed. P3b (CPU/TL-transformed moving geometry, skinned/morph POM, reactive/transparency masks) not started. |
+| P3 | Motion for moving geometry and effect masks | P3a moving GPU-model motion (rigid native, rigid/skinned prepared `BWMESH4` batches, and rigid non-morphing/non-cycling POM under the current UV-only contract on the `native_geometry.vert` path in tracked main/zoom views) implemented in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#1199](https://github.com/roswellien/CoreCriticalProject/issues/1199)); skinned/morph-capable/cycling POM, legacy GPU draws, and untracked cockpit/first-person passes stay invalid. Live gameplay validation for P3a is not yet claimed. P3b: the reactive mask and the labelled resolve of upscaler inputs are implemented in the same development builds; motion for CPU/TL-transformed moving geometry and skinned/morph POM, sky motion and sun glare are not started. |
 | P4-P6 | FSR dispatch, settings and deployment, frame generation | Not started; blocked on P1-P3. |
 
 ## SDK choice
@@ -142,8 +142,8 @@ flowchart LR
   owner-mask transfer, or file output occurs.
 - **Diagnostic dumps and logging.** For each requested completed drawn camera
   history frame (after `dispatch_temporal_motion()`), any view (`main` or
-  `zoom`) whose current snapshot frame equals that completed frame writes 9
-  files: `temporal-<frame>-<view>-{validity,motion,depth}.{png,bin,json}`.
+  `zoom`) whose current snapshot frame equals that completed frame writes 15
+  files: `temporal-<frame>-<view>-{validity,motion,depth,reactive,fsr_motion}.{png,bin,json}`.
   Unrequested frames and stale views whose snapshot frame does not match are
   skipped; history-invalid frames still dump zero validity and zero motion.
   Raw `.bin` planes are little-endian IEEE 754 row-major floats with no padding:
@@ -154,7 +154,9 @@ flowchart LR
   invalid), and `depth.png` (reversed depth clamped to `[0, 1]`). `depth` is
   explicitly the shared composited full-extent internal image
   (`depth_scope: shared_composited_full_extent`), while `validity` and `motion`
-  isolate each view using the static owner mask (`128` main, `255` zoom). Each
+  isolate each view using the owner mask (`128`/`64` main, `255`/`192`/`32`
+  zoom; the two P3b planes also show untrusted surfaces, code `0`, in the main
+  view). Each
   sibling `.json` records `frame`, `view`, `plane`, `width`, `height`, `format`,
   `source_format`, `byte_order`, `depth_convention`, `depth_scope`,
   `view_isolation`, `jitter_x`, `jitter_y`, `jitter_phase`,
@@ -210,11 +212,12 @@ flowchart LR
   and retired on any runtime transform/model/link/action mutation or moved
   ancestor, excluding wrapped cells, animated/sequence/horizon/fade/cutout/POM/
   runtime-linked/moving draws) with a valid two-frame camera pair for that view
-  (main or zoom) are valid. Both depth-writing and non-depth-writing unknown or
-  effect draws test against owner depth so occluded unknown coverage does not
-  wipe visible static foreground while visible foreground unknown/effect draws
-  conservatively invalidate their rasterized footprint without clearing the whole
-  view. A private D32 depth replay and R8 ownership image track winning coverage;
+  (main or zoom) are valid. Validity says that the motion of the surface owning
+  the depth is trusted. Depth-writing unknown draws test against owner depth, so
+  occluded ones do not wipe visible static foreground while visible ones
+  invalidate their footprint. Blended draws that write no depth leave the surface
+  behind them valid and are recorded in the P3b reactive mask instead.
+  A private D32 depth replay and R8 ownership image track winning coverage;
   sampled actual depth must exactly equal replayed depth before an owner is
   admitted, so unsupported fragment-depth displacement cannot inherit a stale
   static label. Color-only clears (`flags & 1`) clear ownership and previous-world
@@ -228,8 +231,9 @@ flowchart LR
   invalidate foreground draws while visible unsupported POM stays invalid. Any
   future true fragment-depth displacement must add matching depth/ownership
   reconstruction before admission (final D32 depth equality remains enforced).
-  Conservative depth mismatches are invalid. Exact per-texel alpha/displacement transmittance masks, moving-geometry
-  motion, and reactive masks remain P3; FSR dispatch remains P4.
+  Conservative depth mismatches are invalid.
+  Exact per-texel alpha/displacement transmittance masks and
+  motion for CPU/TL-transformed geometry remain P3; FSR dispatch remains P4.
   Morph-capable models remain unknown even at factor zero; transient action,
   model-type and deformation rejection retires provenance until the next load.
   Models with cycling materials (`flags & 4` or non-null `material.cycle`) are
@@ -245,8 +249,8 @@ flowchart LR
   the jitter actually rasterized. P2b computes diagnostic motion at completion
   from pre-HUD depth. P4 must prepare those pairs and dispatch before world
   reconstruction/HUD, while retaining commit-on-success history semantics.
-  P3 must supply object/deformation motion and reactive/transparency coverage;
-  invalid pixels here deliberately carry no usable camera-only motion.
+  The diagnostic motion plane deliberately carries no camera-only motion for
+  invalid pixels; the P3b resolve writes that, labelled, to separate planes.
 
 ### P3a moving GPU-model motion contract
 
@@ -315,10 +319,44 @@ flowchart LR
   pending unambiguous state across all scene flushes in the drawn frame, so later
   hidden or multi-flush same-key conflicts reject only the affected object's pixels
   without disturbing unrelated draws.
-  Unknown/effect/blended foreground draws conservatively invalidate occluded moving
-  pixels; occluded background draws do not disturb visible moving pixels. Main and zoom
+  Unknown foreground draws that write depth invalidate the moving pixels they cover,
+  effects that write no depth do not (see P3b);
+  occluded background draws do not disturb visible moving pixels. Main and zoom
   views stay independent; photo mode, Mech Lab, menus, and cuts reset history. Live
   gameplay validation for P3a is not yet claimed.
+
+### P3b reactive mask and upscaler-input resolve
+
+Same development-only switch as P2b and P3a. Nothing consumes these planes yet.
+
+- **Reactive pass.** After each ownership replay, a second render pass replays the
+  blended world draws (including `native_alpha` packets) into one `R8_UNORM` target
+  with MAX blending, tested against the finished owner depth without writing it. It
+  is a separate pass because `independentBlend` is not enabled. The mask clears every
+  frame and follows colour clears.
+- **Coverage.** Alpha blending gives the source alpha; additive, brightening and
+  subtracting draws give their largest colour channel; multiplying draws give one
+  minus their smallest channel; missile exhaust, blasts and rain streaks give vertex
+  alpha, because only the colour shader knows their shape. Values stop at `230/255`
+  (0.9). Fog and soft edges are ignored, and an effect later covered by an opaque
+  draw stays marked, so the mask can be too strong but not too weak in those cases.
+- **Resolve.** `temporal_motion.comp` writes `fsr_motion` (`R32G32_SFLOAT`),
+  `fsr_reactive` (`R8_UNORM`) and a fallback reason. A valid pixel keeps its motion and
+  mask. An invalid pixel gets camera motion from its depth and `230/255`; without a
+  camera pair or usable depth it gets zero motion and `230/255`. Validity and the
+  diagnostic motion plane stay zero for it. Camera motion is wrong for a surface that
+  moves by itself, which is why every such pixel carries a reason: 1 unknown owner,
+  2 depth mismatch, 3 object history, 4 projection, 5 no camera pair, 6 unusable depth.
+- **Zoom view.** Owner code `32/255` marks a zoom surface without trusted motion, so
+  its fallback uses the zoom camera.
+- **Reset.** `reset_required` is set per view when the frame has no usable camera pair.
+- **Dump.** `MW34_TEMPORAL_DUMP` also writes `reactive` (the resolved mask) and
+  `fsr_motion` per view, 15 files instead of 9, and counts fallback pixels by reason.
+- **Known gaps.** The full-screen rain passes (wet screen, effects reflection, canopy
+  glass) are not marked, because their vertex alpha would mark every pixel. Blended
+  draws that write depth stay invalid. Sky pixels have no depth and resolve to zero
+  motion. Sun glare, sky motion, motion for CPU/TL-transformed models and preparing
+  these inputs before the HUD are later work.
 
 ## Ordered implementation PRs
 

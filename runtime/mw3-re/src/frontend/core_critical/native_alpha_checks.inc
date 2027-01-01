@@ -873,9 +873,9 @@ void check_native_alpha_atmosphere(const std::vector<uint32_t> &input) {
     std::puts("Native alpha atmosphere: exact native TL directional haze at SSAA2/AF16");
 }
 
-// A blended GPU packet must invalidate exactly the native TL footprint while
-// preserving the static depth behind it. The ordinary TL buffer deliberately
-// begins with a different, full-screen triangle.
+// A blended GPU packet must mark exactly the native TL footprint as reactive
+// while the static surface behind it keeps its depth and motion. The ordinary TL
+// buffer deliberately begins with a different, full-screen triangle.
 void check_native_alpha_temporal(const std::vector<uint32_t> &input, bool atmosphere = false) {
     namespace abi = cc::geometry::alpha;
     namespace vk = mw34::vkscene;
@@ -991,10 +991,18 @@ void check_native_alpha_temporal(const std::vector<uint32_t> &input, bool atmosp
     require(planes[0].depth == planes[1].depth && planes[0].motion == planes[1].motion &&
                 planes[0].validity == planes[1].validity,
             "Native alpha temporal depth/motion/validity differs from native TL");
-    require(std::count(planes[0].validity.begin(), planes[0].validity.end(), 0) > 0 &&
-                std::count(planes[0].validity.begin(), planes[0].validity.end(), 255) > 0,
-            "Temporal alpha witness lacks both invalid foreground and valid static background");
-    std::puts("Native alpha temporal: exact native TL ownership/depth/motion/validity footprint");
+    require(planes[0].reactive == planes[1].reactive &&
+                planes[0].fsr_reactive == planes[1].fsr_reactive &&
+                planes[0].fsr_motion == planes[1].fsr_motion &&
+                planes[0].fallback_reason == planes[1].fallback_reason,
+            "Native alpha reactive coverage or upscaler inputs differ from native TL");
+    const auto unmarked = std::count(planes[0].reactive.begin(), planes[0].reactive.end(), 0);
+    require(unmarked > 0 && unmarked < std::ptrdiff_t(planes[0].reactive.size()),
+            "Temporal alpha witness lacks both a marked foreground and an unmarked background");
+    require(std::count(planes[0].validity.begin(), planes[0].validity.end(), 255) ==
+                std::ptrdiff_t(planes[0].validity.size()),
+            "Blended packet hid the motion of the static surface behind it");
+    std::puts("Native alpha temporal: exact native TL ownership/depth/motion/reactive footprint");
 }
 
 // Exercise the raw compute stage against draw_model and the actual native

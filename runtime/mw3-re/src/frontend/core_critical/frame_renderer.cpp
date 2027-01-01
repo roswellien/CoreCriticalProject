@@ -6616,7 +6616,12 @@ TemporalInputsTestReadback temporal_inputs_readback(VulkanFrameRenderer &rendere
           static_cast<std::uint32_t>(rb.validity_layout),
           std::move(rb.depth),
           std::move(rb.motion),
-          std::move(rb.validity)};
+          std::move(rb.validity),
+          std::move(rb.reactive),
+          std::move(rb.fsr_motion),
+          std::move(rb.fsr_reactive),
+          std::move(rb.fallback_reason),
+          rb.reset_required};
 }
 
 struct RigidCaptureTestAccess {

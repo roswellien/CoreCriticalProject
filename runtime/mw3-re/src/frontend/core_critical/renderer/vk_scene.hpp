@@ -103,6 +103,7 @@
 #include "vk_frame_trace.hpp"
 #include "world_binding.hpp"
 #include "world_fast_binding.hpp"
+#include "missile_exhaust.hpp"
 #include "world_rain.hpp"
 #include "world_scene_vert.h"
 #include <algorithm>

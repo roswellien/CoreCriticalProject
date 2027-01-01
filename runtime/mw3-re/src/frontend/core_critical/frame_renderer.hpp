@@ -260,6 +260,11 @@ struct TemporalInputsTestReadback {
   std::vector<float> depth;
   std::vector<std::array<float, 2>> motion;
   std::vector<std::uint8_t> validity;
+  std::vector<std::uint8_t> reactive;
+  std::vector<std::array<float, 2>> fsr_motion;
+  std::vector<std::uint8_t> fsr_reactive;
+  std::vector<std::uint8_t> fallback_reason;
+  std::array<bool, 2> reset_required{};
 };
 TemporalInputsTestReadback temporal_inputs_readback(VulkanFrameRenderer &renderer);
 } // namespace testing
