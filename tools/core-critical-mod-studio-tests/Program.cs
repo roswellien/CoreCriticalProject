@@ -41,6 +41,7 @@ try
     Check("project file handles and concurrent creation", () => ProjectFileAccessChecks.Run(Folder("file-access")));
     Check("project storage and directory creation", () => ProjectKindChecks.RunStorage(Folder("project-storage")));
     Check("project kinds and durable JSON edits", () => ProjectKindChecks.Run(Folder("project-kind-checks")));
+    Check("a texture can be loaded again", MapViewChecks.RunTextures);
     Check("prepared map data", () => MapViewChecks.RunData(Folder("map-data")));
     Check("map ground, camera and picking", () =>
     {

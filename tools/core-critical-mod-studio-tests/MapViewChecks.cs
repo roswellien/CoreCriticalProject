@@ -48,6 +48,21 @@ internal static class MapViewChecks
     internal static MapData SlopeData(string folder) =>
         MapData.Read(WritePreview(folder, SlopeDocument()));
 
+    /// <summary>The viewer loads a texture again for each new scene or graphics device.</summary>
+    public static void RunTextures()
+    {
+        byte[] image = [1, 2, 3];
+        var texture = ImageTexture.Create(image);
+        for (int turn = 1; turn <= 2; turn++)
+        {
+            var info = texture.Load();
+            var copy = new MemoryStream();
+            info.Texture.CopyTo(copy);
+            texture.Complete(info, true);
+            Require(copy.ToArray().SequenceEqual(image), $"Load {turn} of a texture has no image.");
+        }
+    }
+
     private static void WritePng(string path)
     {
         var pixels = BitmapSource.Create(
