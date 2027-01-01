@@ -2981,7 +2981,7 @@ TEST(mods_campaign_branches) {
   // Every refusal, with its line.
   EXPECT(refused("name=X\nmission=c1 1 id=\n", "line 2: mission=c1 1 id=: id=: an id is 1 to 64 letters, digits, _ or -"));
   EXPECT(refused("name=X\nmission=c1 1 id=" + std::string(65, 'a') + "\n",
-                 "line 2: mission=c1 1 id=" + std::string(65, 'a') + ": an id is 1 to 64 letters, digits, _ or -"));
+                 "line 2: mission=c1 1 id=" + std::string(65, 'a') + ": id=" + std::string(65, 'a') + ": an id is 1 to 64 letters, digits, _ or -"));
   EXPECT(refused("name=X\nmission=c1 1 id=a.b\n", "line 2: mission=c1 1 id=a.b: id=a.b: an id is letters, digits, _ or -"));
   EXPECT(refused("name=X\nmission=c1 1 id=end\n", "line 2: mission=c1 1 id=end: id=end: an id is never end"));
   EXPECT(refused("name=X\nmission=c1 1 id=END\n", "line 2: mission=c1 1 id=END: id=END: an id is never end"));
@@ -3032,8 +3032,8 @@ TEST(mods_campaign_branches) {
     EXPECT(mg && !mg->advance(op, m, bases) && op == 1 && m == 2);  // no outcome: the next line
     mg->set_win_outcome(mech3::SecondaryOutcome::kAllDone);
     EXPECT(!mg->advance(op, m, bases) && m == 3 && !mg->last());  // the win's choice
-    mg->set_win_outcome(mech3::SecondaryOutcome::kNotAllDone);    // made once
-    EXPECT(!mg->advance(op, m, bases) && m == 3);
+    mg->set_win_outcome(mech3::SecondaryOutcome::kNotAllDone);    // won again: chosen again
+    EXPECT(!mg->advance(op, m, bases) && m == 2);
   }
   {
     auto g = game_at(1);
@@ -3049,6 +3049,12 @@ TEST(mods_campaign_branches) {
     EXPECT(mg && mg->world_start() && !mg->last() && !mg->advance(op, m, bases) && m == 4);
     mg->set_win_outcome(mech3::SecondaryOutcome::kAllDone);
     EXPECT(!mg->advance(op, m, bases) && m == 4);
+  }
+  {
+    auto g = game_at(4);  // next=end: last() and advance() agree without an outcome too
+    auto* mg = dynamic_cast<mech3::ModCampaignGame*>(g.get());
+    int32_t op = 0, m = 0, bases = 0;
+    EXPECT(mg && mg->last() && mg->advance(op, m, bases));
   }
   {
     auto g = game_at(3);  // assault: no keys, the next line; same world as its leader

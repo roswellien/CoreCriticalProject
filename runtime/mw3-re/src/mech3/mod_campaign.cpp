@@ -493,7 +493,7 @@ bool ModCampaignGame::world_start() const {
 bool ModCampaignGame::last() const {
   if (!g_entered) return false;
   if (win_next_ >= 0) return win_next_ == 0;  // the win's choice was the end
-  return static_cast<size_t>(mission) == g_entered->missions.size();
+  return campaign_next_place(*g_entered, mission, SecondaryOutcome::kNone) == 0;  // as advance() without an outcome
 }
 
 // Ours (#1020): the win's outcome, handed over while the mission's objectives
