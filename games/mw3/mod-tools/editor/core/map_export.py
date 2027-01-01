@@ -13,7 +13,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from . import map_cache, map_scenery, map_world
+from . import map_cache, map_objectives, map_scenery, map_world
 from .exporter import compute_sha256
 from .map_pack import MapAsset, MapPackProject
 
@@ -88,7 +88,7 @@ def load_support() -> dict[str, Any]:
 
 
 def _reaches_game(table: dict[str, Any], field: str) -> bool:
-    return table["fields"][field]["state"] == "game"
+    return table["fields"].get(field, {}).get("state") == "game"
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -206,7 +206,7 @@ def _split_objects(
         label = map_scenery._asset_label(asset)
         code = message = None
         if kind.startswith("trig_"):
-            pass  # The builder leaves triggers out by design; not_in_game names them.
+            pass  # Ours (#1020): triggers are reader records, not scenery templates.
         elif kind in ("spawn", "nav"):
             if not _reaches_game(table, kind):
                 described = "start position" if kind == "spawn" else "nav point"
@@ -261,8 +261,14 @@ def _not_in_game(
         },
         "textures": True,  # Every map has ground, so this always applies.
     }
+    # Ours (#1020): an unknown action remains saved even when other triggers work.
+    for asset in project.assets:
+        if asset.asset_type.startswith("trig_"):
+            action = map_objectives.trigger_action(asset)
+            if isinstance(action, str) and action:
+                used[f"triggers.{action}"] = True
     return [
-        {"field": field, "issue": table["fields"][field].get("issue")}
+        {"field": field, "issue": table["fields"].get(field, {}).get("issue")}
         for field, is_used in used.items()
         if is_used and not _reaches_game(table, field)
     ]
@@ -273,6 +279,11 @@ def _check(document: dict[str, Any], project: MapPackProject) -> tuple[dict[str,
     table = load_support()
     kept, object_problems = _split_objects(project, table)
     problems = _details_problems(project) + object_problems
+    # Ours (#1020): studio_bridge's map-check-project and the builder share these messages.
+    problems.extend(
+        _problem("objectives", message, field="objectives")
+        for message in map_objectives.check_objectives(project)
+    )
     if project.drop_config and not _reaches_game(table, "drop_config.player"):
         problems.append(
             _problem(

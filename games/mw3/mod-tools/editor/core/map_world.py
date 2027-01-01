@@ -19,7 +19,7 @@ from typing import Any
 
 import pack_builder
 
-from . import formats, map_cache, map_records, map_scenery
+from . import formats, map_cache, map_objectives, map_records, map_scenery
 from .exporter import compute_sha256
 
 PACK_ID_PATTERN = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,31}\Z")
@@ -246,6 +246,11 @@ def _validate_project_inputs(
     bad_points = point_problems(assets)
     if bad_points:
         raise MapExportError(f"object: {bad_points[0][1]}")
+
+    # Ours (#1020): use the same refusals as the game-free project checker.
+    objective_problems = map_objectives.check_objectives(project)
+    if objective_problems:
+        raise MapExportError("objectives: " + " ".join(objective_problems))
 
     terrain = getattr(project, "terrain", None)
     if terrain is None:
@@ -647,6 +652,11 @@ def build_mw3pack(
                 nav_points.append(map_records.NavPoint(asset.name.strip(), position))
 
         def load_record(archive: str, name: str) -> Any:
+            # Ours (#1020): landmines are optional; a new field still needs a weapon.
+            if name == "landmines.zrd":
+                path = generations[f"{base}_{archive}"] / f"{name}.json"
+                if not path.exists():
+                    return [["weapon", ["LANDMINE"], "radius", [20.0]]]
             return _load_reader_document(generations[f"{base}_{archive}"], f"{name}.json", archive)
 
         try:
@@ -657,6 +667,19 @@ def build_mw3pack(
                 start=start_position,
                 yaw=start_yaw,
                 points=nav_points,
+            )
+            # Ours (#1020): goals and triggers share the copied start/nav documents.
+            reader_edits = map_objectives.plan_edits(
+                project,
+                load_record,
+                mission_number=definition.mission_number,
+                has_instant_action=definition.has_instant_action,
+                objects=records,
+                edits=reader_edits,
+                reserved_names=reserved_names,
+                ground=lambda point, label: map_scenery.ground_height(
+                    nodes, models, point[0], point[2], point[1], label, water
+                ),
             )
         except map_records.RecordError as error:
             raise MapExportError(f"records: {error}.") from error

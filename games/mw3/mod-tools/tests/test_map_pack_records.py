@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import sys
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from editor.core import map_records, map_scenery, map_world
+from editor.core import map_objectives, map_records, map_scenery, map_world
 from editor.core.map_pack import MapAsset, MapPackProject
 from editor.core.map_records import NavPoint, RecordError
 from test_map_pack_scenery import make_terrain_model, make_terrain_node, make_world_node
@@ -494,6 +495,206 @@ class GroundLookupTests(unittest.TestCase):
         self.assertEqual(len(heights), 2)
         self.assertAlmostEqual(sorted(heights)[1], 12.0, delta=1e-6)
         self.assertEqual(sorted(heights)[0], 0.0)
+
+
+# Ours (#1020): these records exercise the archive builder without original game data.
+class ObjectiveTriggerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.project = MapPackProject("test-map", "Test Map")
+        self.base = {
+            ("reader", "objectives.zrd"): make_objectives_document(),
+            ("reader", "landmines.zrd"): [[
+                "weapon", ["LANDMINE"], "radius", [20.0],
+                "m1", [[900.0, 1.0, 900.0]], "m2", [[800.0, 2.0, 800.0]],
+            ]],
+        }
+        for archive in ("readerm1", "readerm4", "readeria1"):
+            self.base[archive, "aiv.zrd"] = make_aiv_document()
+            self.base[archive, "valves.zrd"] = [["boundary", ["value", [0]]]]
+
+    def compile(self, *, edits=None, names=None, ground=None, mission=1, instant=True) -> dict:
+        return map_objectives.plan_edits(
+            self.project, lambda archive, name: self.base[archive, name],
+            mission_number=mission, has_instant_action=instant,
+            objects=[{"asset_id": "b1", "name": "bunker_02"},
+                     {"asset_id": "t1", "name": "turret_03"}],
+            edits=edits or {}, reserved_names=names or set(),
+            ground=ground or (lambda point, label: point[0] / 10.0 + point[2] / 20.0),
+        )
+
+    def goal(self, target: str, group: str = "primary", **fields) -> None:
+        self.project.objectives[group].append({"desc": f"Reach {target}", "target": target,
+                                               **fields})
+
+    def test_each_target_compiles_to_the_readers_form_and_other_blocks_stay(self) -> None:
+        self.project.assets = [
+            MapAsset("b1", "bunker", "Bunker", 0.0, 0.0, 0.0),
+            MapAsset("t1", "turret_srm", "Turret", 0.0, 0.0, 0.0),
+            MapAsset("n1", "nav", "Ridge", 0.0, 0.0, 0.0),
+            MapAsset("e1", "trig_evac", "Evac", 0.0, 0.0, 0.0),
+        ]
+        for target in ("any_enemy", "b1", "t1", "n1", "trig_evac"):
+            self.goal(target, completed=True)
+        self.goal("e1", "secondary")
+        self.base["readerm1", "aiv.zrd"][0].extend([
+            "friend_01", [2, [0.0, 0.0, 0.0], 0.0, 1],
+            "neutral_01", [2, [0.0, 0.0, 0.0], 0.0, 0],
+            "transport_01", [2, [0.0, 0.0, 0.0], 0.0],
+        ])
+        before = copy.deepcopy(self.base)
+        result = self.compile()
+        blocks = pairs(result["reader"]["objectives.zrd"][0])
+        groups = pairs(blocks["m1"])
+        primary = groups["primary"]
+        self.assertEqual(primary[:2], ["destroy_entity", [
+            "desc", ["Reach any_enemy"], "enemy_01", "transport_01",
+        ]])
+        self.assertEqual(primary[2:4], ["node_change", [
+            "desc", ["Reach b1"], "node", ["bunker_02", "healthy"], "state", ["inactive"],
+        ]])
+        self.assertEqual(primary[4:6], ["destroy_entity", ["desc", ["Reach t1"], "turret_03"]])
+        self.assertEqual(primary[6:8], ["reach_area", [
+            "desc", ["Reach n1"], "nav", ["Able"], "radius", [50.0],
+        ]])
+        self.assertEqual(groups["final"], ["valve_change", [
+            "desc", ["Reach trig_evac"], "valve", ["map_trigger_1"], "value", [1],
+        ]])
+        self.assertEqual(groups["secondary"][0], "valve_change")
+        self.assertEqual(blocks["m2"], pairs(before["reader", "objectives.zrd"][0])["m2"])
+        self.assertEqual(blocks["ia1"], pairs(before["reader", "objectives.zrd"][0])["ia1"])
+        self.assertEqual(self.base, before)
+
+    def test_audio_actions_use_only_mission_loaded_sound_names(self) -> None:
+        asset = MapAsset("a1", "trig_sensor", "Callout", 0.0, 0.0, 0.0)
+        self.project.assets = [asset]
+        for audio, expected in (
+            ("betty_alarm", "mech_warning"),
+            ("radio_clan_incoming", "Enemy_Male1_Engage1"),
+            ("hq_roger", "affirmative"),
+            ("dropship_inbound", "com_mech"),
+        ):
+            for action in ("sound_alarm", "radio_callout"):
+                with self.subTest(audio=audio, action=action):
+                    asset.trigger_audio = audio
+                    asset.trigger_action = action
+                    valves = self.compile()["readerm1"]["valves.zrd"]
+                    self.assertEqual(pairs(valves[0])["map_trigger_1"], [
+                        "value", [0], "sound_once", [expected, 1],
+                    ])
+
+    def test_evac_alone_and_implicit_object_goals_keep_their_order(self) -> None:
+        self.project.assets = [MapAsset("e1", "trig_evac", "Evac", 0.0, 0.0, 0.0)]
+        self.goal("e1")
+        groups = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
+        self.assertEqual(groups["primary"][0], "valve_change")
+        self.assertEqual(groups["final"], [])
+        self.project.assets.append(MapAsset("b1", "bunker", "Bunker", 0.0, 0.0, 0.0,
+                                            is_objective=True, objective_desc="Destroy bunker"))
+        groups = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
+        self.assertEqual(groups["primary"], ["node_change", [
+            "desc", ["Destroy bunker"], "node", ["bunker_02", "healthy"], "state", ["inactive"],
+        ]])
+        self.goal("b1", "secondary")
+        groups = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
+        self.assertEqual(groups["primary"][0], "valve_change")
+        self.assertEqual(groups["secondary"][0], "node_change")
+
+    def test_empty_goals_leave_objectives_alone_and_triggers_compose_with_start_edits(self) -> None:
+        self.assertEqual(self.compile(), {})
+        self.project.assets = [MapAsset("s1", "trig_sensor", "Sensor", 3.0, 2.0, 5.0,
+                                        trigger_action="radio_callout", trigger_audio="hq_roger",
+                                        trigger_message="Hold 50% here")]
+        existing = {"readerm1": {"aiv.zrd": make_aiv_document()}}
+        map_records.move_player_start(existing["readerm1"]["aiv.zrd"], [7.0, 8.0, 9.0], 20.0)
+        before = copy.deepcopy(existing)
+        result = self.compile(edits=existing, names={"map_trigger_1", "reg_map_trigger_2"})
+        self.assertNotIn("reader", result)
+        for archive in ("readerm1", "readeria1"):
+            region = result[archive]["reg_map_trigger_3.zrd"]
+            self.assertEqual(len(map_records._corners(region)), 16)
+            self.assertTrue(holds(region, 3.0, 5.0))
+            self.assertFalse(holds(region, 100.0, 100.0))
+            player = pairs(result[archive]["aiv.zrd"][0])["player"]
+            watches = pairs(player[4:])["vlist"]
+            self.assertEqual(watches[0], watch("reg_other", inside=1))
+            self.assertEqual(watches[-1], [1, 0, 0.0, 0, 0, 0.0, 0, 0.0, 1,
+                                           "reg_map_trigger_3", 0, 0.0, 0, 0.0, 1,
+                                           "map_trigger_3", 0])
+            valve = pairs(result[archive]["valves.zrd"][0])["map_trigger_3"]
+            self.assertEqual(valve, ["value", [0], "sound_once", ["affirmative", 1],
+                                     "message", ["Hold 50% here", 1]])
+        self.assertEqual(pairs(result["readerm1"]["aiv.zrd"][0])["player"][1], [7.0, 8.0, 9.0])
+        self.assertEqual(existing, before)
+
+    def test_failure_group_needs_only_surviving_valves(self) -> None:
+        self.goal("any_enemy")
+        block = pairs(self.base["reader", "objectives.zrd"][0])["m1"]
+        # The player's existing vlist creates "valve" without an action record for it.
+        for valve, expected in (("boundary", True), ("valve", True), ("missing", False)):
+            failure = ["valve_change", ["valve", [valve], "value", [1]]]
+            block[:] = ["desc", ["Map"], "fail", failure]
+            groups = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
+            self.assertEqual(groups["fail"], failure if expected else [])
+            self.assertEqual(groups["desc"], ["Map"])
+
+    def test_mines_use_float_ground_points_keep_base_mines_and_only_m_blocks(self) -> None:
+        self.project.assets = [MapAsset("m1", "trig_minefield", "Mines", 0.0, 9.0, 0.0,
+                                        trigger_radius=500.0)]
+        result = self.compile()
+        mines = pairs(result["reader"]["landmines.zrd"][0])
+        self.assertEqual(mines["weapon"], ["LANDMINE"])
+        self.assertEqual(mines["radius"], [20.0])
+        self.assertEqual(mines["m1"][0], [900.0, 1.0, 900.0])
+        self.assertEqual(mines["m2"], [[800.0, 2.0, 800.0]])
+        self.assertNotIn("ia1", mines)
+        self.assertEqual(len(mines["m1"]), 121)
+        for x, height, z in mines["m1"][1:]:
+            self.assertIsInstance(x, float)
+            self.assertIsInstance(height, float)
+            self.assertIsInstance(z, float)
+            self.assertLessEqual(math.hypot(x, z), 500.00001)
+            self.assertAlmostEqual(height, x / 10.0 + z / 20.0)
+        def missing_ground(point, label):
+            raise map_scenery.SceneryError(f"{label}: outside the ground")
+
+        with self.assertRaisesRegex(map_scenery.SceneryError, "Mines: outside the ground"):
+            self.compile(ground=missing_ground)
+        self.project.base_operation = "c4b"
+        result = self.compile(mission=4, instant=False)
+        self.assertNotIn("readeria1", result)
+        self.assertEqual(len(pairs(result["reader"]["landmines.zrd"][0])["m4"]), 120)
+
+    def test_unknown_ambiguous_and_unplaced_targets_are_named_once_per_goal(self) -> None:
+        self.project.assets = [MapAsset("e1", "trig_evac", "First", 0.0, 0.0, 0.0),
+                               MapAsset("e2", "trig_evac", "Second", 0.0, 0.0, 0.0)]
+        for target in ("unknown", "trig_evac", "spawn"):
+            self.goal(target, id=f"bad-{target}")
+        problems = map_objectives.check_objectives(self.project)
+        self.assertEqual(len(problems), 3)
+        for target, problem in zip(("unknown", "trig_evac", "spawn"), problems, strict=True):
+            self.assertIn(f"bad-{target}", problem)
+        with self.assertRaisesRegex(RecordError, "bad-unknown"):
+            self.compile()
+
+    def test_bad_triggers_and_missing_enemy_records_are_refused(self) -> None:
+        asset = MapAsset("s1", "trig_sensor", "Alarm", 0.0, 0.0, 0.0)
+        self.project.assets = [asset]
+        for field, value, expected in (
+            ("trigger_action", "spawn_ambush", "placed enemies"),
+            ("trigger_audio", "custom_file", "custom_file"),
+            ("trigger_radius", float("nan"), "5 and 500"),
+            ("trigger_message", "two\nlines", "one line"),
+        ):
+            with self.subTest(field=field):
+                original = getattr(asset, field)
+                setattr(asset, field, value)
+                self.assertIn(expected, " ".join(map_objectives.check_objectives(self.project)))
+                setattr(asset, field, original)
+        self.project.assets = []
+        self.goal("any_enemy", id="clear-area")
+        self.base["readerm1", "aiv.zrd"][0] = self.base["readerm1", "aiv.zrd"][0][:4]
+        with self.assertRaisesRegex(RecordError, "clear-area.*no team 2"):
+            self.compile()
 
 
 if __name__ == "__main__":

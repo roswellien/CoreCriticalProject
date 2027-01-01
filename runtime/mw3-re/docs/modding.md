@@ -655,6 +655,49 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
 - A reader archive with a changed record is packed again from the builder's cache. The others are
   copies of the install's own files.
 - Custom drop loadouts are refused (`drop_config` must be absent, `null`, or `{}`).
+- Ours (#1020): authored objectives replace the map mission's `primary`, `secondary`, `final`
+  and `fail` groups in `objectives.zrd`, in its own `m<n>` block. Other missions stay unchanged.
+  Empty primary and secondary lists keep the base goals unless a placed object has
+  `is_objective`; that adds a primary destruction goal with its `objective_desc`, after listed
+  goals, unless a listed goal already targets that object. `completed` is ignored. New projects
+  start with empty objective lists and an empty `drop_config`.
+- An objective's `target` must be `any_enemy`, a supported placed object's `asset_id`, a trigger's
+  `asset_id`, a nav point's `asset_id`, or a trigger type such as `trig_evac` that identifies
+  exactly one trigger. `any_enemy` names every team 2 record in that mission's `aiv.zrd` (including
+  records whose omitted team defaults to 2). No matching enemies is refused at build time.
+  Unknown, ambiguous and unsupported targets are refused with the goal's name.
+- Turret goals use `destroy_entity`; other supported objects watch the `healthy` child becoming
+  inactive with `node_change`. The root stays active after destruction. `node_change` checks
+  the current state, rather than requiring a recorded transition. `destroy_entity` arguments
+  put the description before the positional entity names, as the reader requires.
+  Nav goals use `reach_area`, the nav's auxname, and a 50 m radius. Trigger goals watch their
+  entry valve. Primary evacuation goals go into `final` after the other primary goals; an evac
+  alone is primary. The base failure group stays only if all its conditions watch surviving
+  valves, including those made by player region watches. The engine also checks player death
+  and retains its campaign mobile-field-base failure rule.
+- Each trigger adds a 16-sided convex region, a uniquely named `map_trigger_<n>` valve and a
+  player `vlist` entry in both the mission and Instant Action archives. Its radius is 5–500 m;
+  the region's winding keeps its centre inside every edge. Entering sets and holds the valve at
+  1, so it fires once. Existing player watches and start/nav edits stay in place.
+  `evac_complete` supplies the valve watched by a goal. `sound_alarm` and `radio_callout` play
+  `trigger_audio` once: `betty_alarm` → `mech_warning`, `radio_clan_incoming` →
+  `Enemy_Male1_Engage1`, `hq_roger` → `affirmative`, `dropship_inbound` → `com_mech`.
+  `custom_file` is refused because the project has no field holding an audio file.
+- `trigger_message` writes the runtime's additional valve tag `message (text value)`; it shows
+  literal text once on the objective HUD message line for five seconds. Messages and objective
+  descriptions need one line of plain ASCII text. Stock files have no `message` tag, and the
+  original executable ignores it. See [valve records](ai.md#13-valves-at-run-time).
+- `trig_minefield` or `minefield_detonate` adds grounded mines on 15 m rings, capped at 120 per
+  field; large fields are thinned evenly. Existing mines, the weapon and the shared detonation
+  radius stay. An absent mine file gets `weapon (LANDMINE)` and `radius (20.0)`. The mine reader
+  requires a weapon and float coordinates. Mines are armed at load and detonate when a mech
+  approaches; the action does not cause immediate detonation on entering the trigger. The
+  mission setup reads `m<n>` for mines even in Instant Action, where the first map reads `m1`.
+- Instant Action keeps its own wave goals; authored goals apply to the map mission only.
+  Triggers and mines apply to both. Placed enemy mechs and briefing overrides remain unsupported;
+  `spawn_ambush` is refused, and the support table keeps it and briefing marked as saved.
+  `audio_track` does not override the world's CD track. The game-free `check_objectives(project)`
+  supplies the same goal and trigger refusals to export and `map-check-project`.
 - Packs never copy stock texture archives. The `world_base=` row gives the map its base world's
   textures, sounds and lighting, and the HD packs for that world
   ([a map world's stock base](#a-map-worlds-stock-base-1345)). A runtime from before that row shows
