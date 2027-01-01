@@ -15,16 +15,20 @@ public sealed class TerrainEditor
     private const double SmallestBridgeGap = 1;
 
     private readonly MapGround surface;
+    private readonly MapFooting footing;
     private BrushStroke? stroke;
     private IReadOnlyList<(MapObject Item, double Ground)> standing = [];
     private JsonNode? shown;
 
-    public TerrainEditor(MapProject project, MapTerrain terrain)
+    /// <param name="shapes">Says how wide each object is, so its whole base follows.</param>
+    public TerrainEditor(MapProject project, MapTerrain terrain,
+        IReadOnlyDictionary<string, MapMesh>? shapes = null)
     {
         Project = project;
         Terrain = terrain;
         Ground = new SculptGround(terrain);
         surface = new MapGround(terrain.Mesh);
+        footing = new MapFooting(surface, shapes);
         Reload();
     }
 
@@ -159,8 +163,11 @@ public sealed class TerrainEditor
     private double? GroundUnder(MapObject item, double near)
     {
         if (surface.HeightAt(item.X, item.Z) is not { } top) return null;
-        if (surface.HeightAt(item.X, item.Z, top - SmallestBridgeGap) is not { } lower) return top;
-        return near < (top + lower) / 2 ? lower : top;
+        double belowBridge = top - SmallestBridgeGap;
+        bool isBelow = surface.HeightAt(item.X, item.Z, belowBridge) is { } lower
+            && near < (top + lower) / 2;
+        return footing.HeightFor(item.AssetType, item.X, item.Z, item.YawDegrees,
+            isBelow ? belowBridge : null);
     }
 
     private void ShowOnSurface(IEnumerable<int> points)

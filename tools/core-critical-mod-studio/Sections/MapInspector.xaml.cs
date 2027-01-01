@@ -43,9 +43,13 @@ public partial class MapInspector : UserControl
         Rebuild();
     }
 
+    /// <summary>Which way is north on the shown world, or null while that isn't known.</summary>
+    public bool? IsNorthPositiveZ { get; set; }
+
     /// <summary>Checks again whether the ground is known.</summary>
     public void RefreshGround()
     {
+        foreach (var row in rows) ShowDirection(row);
         bool hasGround = editor?.Ground is not null;
         GroundButton.IsEnabled = hasGround;
         GroundButton.ToolTip = hasGround
@@ -101,17 +105,29 @@ public partial class MapInspector : UserControl
         RefreshValues();
     }
 
-    // One note for the group, because its fields start to work in the game together.
-    private string? FindUnusedNote(IEnumerable<MapObjectField> group)
+    // One note for the group. It names the fields when the game uses only some of them.
+    private string? FindUnusedNote(List<MapObjectField> group)
     {
         if (support is null) return null;
-        bool isUsed = editor!.Selection.All(item => item.IsTrigger
+        var unused = group.Where(field => !editor!.Selection.All(item => item.IsTrigger
             // What a trigger does decides whether the game can use it, and with it its place.
             ? MapObjectCatalog.TriggerWorks(support, item.TriggerAction)
-            : group.All(field => support.Fields.TryGetValue(
+            : support.Fields.TryGetValue(
                 MapObjectFields.SupportRow(field, item.AssetType), out var state)
-                && state.WorksInGame));
-        return isUsed ? null : support.States.GetValueOrDefault("saved");
+                && state.WorksInGame)).ToList();
+        if (unused.Count == 0) return null;
+        var saved = support.States.GetValueOrDefault("saved");
+        return unused.Count == group.Count ? saved
+            : $"{string.Join(", ", unused.Select(field => field.Name))}: {saved}";
+    }
+
+    // A number of degrees says little, so this adds where the game's compass would point.
+    private void ShowDirection(Row row)
+    {
+        if (row.Field.Key != MapFields.YawDegrees) return;
+        var turns = editor!.Selection.Select(item => item.YawDegrees).Distinct().ToList();
+        row.Hint.Text = IsNorthPositiveZ is { } north && turns.Count == 1
+            ? $"Turned to {MapCompass.PointFor(turns[0], north)} on the compass." : "";
     }
 
     private void AddRow(MapObjectField field)
@@ -120,7 +136,11 @@ public partial class MapInspector : UserControl
         AutomationProperties.SetName(control, field.Name);
         var error = new TextBlock { Style = (Style)FindResource("StudioErrorText") };
         AutomationProperties.SetName(error, field.Name + " error");
-        var row = new Row(field, control, error);
+        var hint = new TextBlock
+        {
+            FontSize = 11, Foreground = (Brush)FindResource("BrushMuted")
+        };
+        var row = new Row(field, control, error, hint);
         rows.Add(row);
 
         var panel = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
@@ -132,6 +152,7 @@ public partial class MapInspector : UserControl
             });
         }
         panel.Children.Add(control);
+        if (field.Key == MapFields.YawDegrees) panel.Children.Add(hint);
         panel.Children.Add(error);
         Fields.Children.Add(panel);
         ListenTo(row);
@@ -216,6 +237,9 @@ public partial class MapInspector : UserControl
             case MapFields.X or MapFields.Y or MapFields.Z:
                 problem = editor.SetCoordinate(row.Field.Key, value!.GetValue<double>());
                 break;
+            case MapFields.YawDegrees:
+                editor.SetYaw(value!.GetValue<double>());
+                break;
             case MapFields.HeightOffset:
                 editor.SetHeightOffset(value!.GetValue<double>());
                 break;
@@ -247,6 +271,7 @@ public partial class MapInspector : UserControl
         }
         foreach (var row in rows.Where(row => !row.IsEdited))
         {
+            ShowDirection(row);
             var values = editor.Selection
                 .Select(item => MapObjectFields.Read(row.Field, item)).Distinct().ToList();
             string? shared = values.Count == 1 ? values[0] : null;
@@ -284,11 +309,13 @@ public partial class MapInspector : UserControl
 
     private void SetOnGround(object sender, RoutedEventArgs e) => editor?.SetOnGround();
 
-    private sealed class Row(MapObjectField field, Control control, TextBlock error)
+    private sealed class Row(
+        MapObjectField field, Control control, TextBlock error, TextBlock hint)
     {
         public MapObjectField Field { get; } = field;
         public Control Control { get; } = control;
         public TextBlock Error { get; } = error;
+        public TextBlock Hint { get; } = hint;
 
         /// <summary>Whether the box holds typing that isn't stored yet.</summary>
         public bool IsEdited { get; set; }

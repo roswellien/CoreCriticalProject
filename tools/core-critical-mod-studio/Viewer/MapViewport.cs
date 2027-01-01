@@ -90,6 +90,9 @@ public sealed class MapViewport : ContentControl, IDisposable
     public event Action<MapPointer>? PointerPressed;
     public event Action<MapPointer>? PointerReleased;
 
+    /// <summary>Raised when the camera moved or turned.</summary>
+    public event Action? CameraMoved;
+
     /// <summary>Raised once if the 3D view cannot start or stops working.</summary>
     public event Action<Exception>? RenderingFailed;
 
@@ -139,6 +142,7 @@ public sealed class MapViewport : ContentControl, IDisposable
             viewport.UseDefaultGestures = false;
             foreach (var item in new Element3D[] { ambient, sun, ground, picture, raised })
                 viewport.Items.Add(item);
+            viewport.CameraChanged += (_, _) => CameraMoved?.Invoke();
             viewport.MouseMove += (_, e) => PointerMoved?.Invoke(PointerAt(e.GetPosition(viewport)));
             viewport.PreviewMouseLeftButtonDown += (_, e) =>
             {
@@ -461,6 +465,7 @@ public sealed class MapViewport : ContentControl, IDisposable
         camera.NearPlaneDistance = NearPlane;
         camera.FarPlaneDistance = FarPlane;
         if (camera is OrthographicCamera orthographic) orthographic.Width = pose.Width;
+        CameraMoved?.Invoke();
     }
 
     private void BuildGround()
@@ -633,6 +638,7 @@ public sealed class MapViewport : ContentControl, IDisposable
             builder.AddBox(new Vector3(0, 8, 0), 7, 7, 5);
             builder.AddBox(new Vector3(-2, 2, 0), 2, 4, 2);
             builder.AddBox(new Vector3(2, 2, 0), 2, 4, 2);
+            builder.AddArrow(new Vector3(0, 1, 0), new Vector3(0, 1, -14), 1.5f);
         }
         else builder.AddBox(new Vector3(0, 4, 0), 8, 8, 8);
         return builder.ToMeshGeometry3D();

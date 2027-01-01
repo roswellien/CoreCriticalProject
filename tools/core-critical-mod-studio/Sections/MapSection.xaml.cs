@@ -446,7 +446,7 @@ public partial class MapSection : UserControl, IStudioSection
     private void ShowTerrain(MapTerrain terrain)
     {
         MapView.View.ShowTerrain(terrain);
-        if (editor is not null) editor.Ground = MapView.View.Ground;
+        if (editor is not null) editor.SetGround(MapView.View.Ground, MapView.Data?.ObjectShapes);
         Inspector.RefreshGround();
         ShowObjects();
     }
@@ -498,10 +498,11 @@ public partial class MapSection : UserControl, IStudioSection
     {
         if (editor is not null)
         {
-            editor.Ground = MapView.View.Ground;
+            editor.SetGround(MapView.View.Ground, MapView.Data?.ObjectShapes);
             editor.Area = MapView.Data?.Terrain.Area;
             terrainEditor = MapView.Data is { } loaded
-                ? new TerrainEditor(editor.Project, loaded.Terrain) : null;
+                ? new TerrainEditor(
+                    editor.Project, loaded.Terrain, loaded.ObjectShapes) : null;
             TerrainPanel.Show(terrainEditor);
             if (putsObjectsOnGround && editor.Ground is not null)
             {
@@ -517,6 +518,7 @@ public partial class MapSection : UserControl, IStudioSection
                 }
             }
         }
+        Inspector.IsNorthPositiveZ = MapView.Data?.Recon.IsNorthPositiveZ;
         Inspector.RefreshGround();
         Outliner.Refresh();
         ShowObjects();

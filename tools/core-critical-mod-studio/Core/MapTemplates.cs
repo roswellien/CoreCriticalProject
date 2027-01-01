@@ -55,6 +55,7 @@ public static class MapTemplates
             ["c1"] = (-385.0, -1830.0)
         };
 
+    // No name has a compass word, because north isn't the same side on every base.
     public static readonly MapTemplate Blank = new(
         "blank",
         "Blank",
@@ -68,13 +69,13 @@ public static class MapTemplates
         [
             new MapTemplateObject("bunker", "Command Bunker", 0.0, 0.0, 0.0, "enemy"),
             new MapTemplateObject(
-                "repair_station", "West Repair Station", -45.0, 25.0, 90.0, "neutral"),
+                "repair_station", "Repair Station 1", -45.0, 25.0, 90.0, "neutral"),
             new MapTemplateObject(
-                "repair_station", "East Repair Station", 45.0, 25.0, 270.0, "neutral"),
+                "repair_station", "Repair Station 2", 45.0, 25.0, 270.0, "neutral"),
             new MapTemplateObject(
-                "turret_srm", "North-West SRM Turret", -35.0, -35.0, 45.0, "enemy"),
+                "turret_srm", "SRM Turret 1", -35.0, -35.0, 45.0, "enemy"),
             new MapTemplateObject(
-                "turret_srm", "North-East SRM Turret", 35.0, -35.0, 315.0, "enemy")
+                "turret_srm", "SRM Turret 2", 35.0, -35.0, 315.0, "enemy")
         ]);
 
     public static readonly MapTemplate Skirmish = new(
@@ -83,20 +84,20 @@ public static class MapTemplates
         "Six SRM turrets, two city buildings and a factory.",
         [
             new MapTemplateObject("factory", "Industrial Factory", 0.0, -40.0, 180.0, "enemy"),
-            new MapTemplateObject("city_building", "West Block", -60.0, 20.0, 0.0, "neutral"),
-            new MapTemplateObject("city_building", "East Block", 60.0, 20.0, 90.0, "neutral"),
+            new MapTemplateObject("city_building", "City Block 1", -60.0, 20.0, 0.0, "neutral"),
+            new MapTemplateObject("city_building", "City Block 2", 60.0, 20.0, 90.0, "neutral"),
             new MapTemplateObject(
-                "turret_srm", "North-West SRM Turret", -50.0, -60.0, 45.0, "enemy"),
+                "turret_srm", "SRM Turret 1", -50.0, -60.0, 45.0, "enemy"),
             new MapTemplateObject(
-                "turret_srm", "North-East SRM Turret", 50.0, -60.0, 315.0, "enemy"),
+                "turret_srm", "SRM Turret 2", 50.0, -60.0, 315.0, "enemy"),
             new MapTemplateObject(
-                "turret_srm", "Mid-West SRM Turret", -85.0, -10.0, 90.0, "enemy"),
+                "turret_srm", "SRM Turret 3", -85.0, -10.0, 90.0, "enemy"),
             new MapTemplateObject(
-                "turret_srm", "Mid-East SRM Turret", 85.0, -10.0, 270.0, "enemy"),
+                "turret_srm", "SRM Turret 4", 85.0, -10.0, 270.0, "enemy"),
             new MapTemplateObject(
-                "turret_srm", "South-West SRM Turret", -45.0, 65.0, 135.0, "enemy"),
+                "turret_srm", "SRM Turret 5", -45.0, 65.0, 135.0, "enemy"),
             new MapTemplateObject(
-                "turret_srm", "South-East SRM Turret", 45.0, 65.0, 225.0, "enemy")
+                "turret_srm", "SRM Turret 6", 45.0, 65.0, 225.0, "enemy")
         ]);
 
     public static readonly IReadOnlyList<MapTemplate> All = [Blank, Outpost, Skirmish];

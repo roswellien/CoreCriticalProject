@@ -28,8 +28,15 @@ internal static class MapEditorChecks
         var support = MapSupport.LoadFile(
             Path.Combine(modTools, "editor", "core", "map_support.json"));
         var builder = support.ObjectsByBase.Values.SelectMany(counts => counts.Keys);
+        var loadout = File.ReadAllText(Path.Combine(modTools, "editor", "core", "map_loadout.py"));
+        int rosterStart = loadout.IndexOf("MECH_ROSTER = ", StringComparison.Ordinal);
+        int rosterEnd = loadout.IndexOf(".split()", rosterStart, StringComparison.Ordinal);
+        var mechs = Regex.Matches(loadout[rosterStart..rosterEnd], "(\\w+):[12]")
+            .Select(match => "mech_" + match.Groups[1].Value)
+            .Where(type => type != "mech_elemental").ToList();
+        Require(mechs.Count == 18, "The game's mechs were not read.");
         // The builder can also place tripod turrets, which the browser never offered.
-        var expected = browser.Concat(builder).Append("turret_tripod").ToHashSet();
+        var expected = browser.Concat(builder).Concat(mechs).Append("turret_tripod").ToHashSet();
         Require(browser.Count > 30 && known.SetEquals(expected),
             "The palette differs from the browser's and the builder's types: "
             + string.Join(", ", known.Except(expected).Concat(expected.Except(known))));
@@ -43,8 +50,73 @@ internal static class MapEditorChecks
             && MapObjectCatalog.WhyNotInGame("bunker", "c1", support, 3) is not null
             && MapObjectCatalog.WhyNotInGame("bunker", "c1", support, 0, 200) is not null
             && MapObjectCatalog.WhyNotInGame("bunker", "c2", support, 0) is not null
-            && MapObjectCatalog.WhyNotInGame("mech_thor", "c1", support, 0) is not null,
+            && mechs.All(type => MapObjectCatalog.WhyNotInGame(type, "c2", support, 0) is null)
+            && MapObjectCatalog.WhyNotInGame("mech_marauder", "c1", support, 0) is not null,
             "The palette is wrong about what the game can place.");
+
+        int most = MapObjectCatalog.MostEnemies;
+        Require(File.ReadAllText(Path.Combine(modTools, "editor", "core", "map_enemies.py"))
+                .Contains($"MAX_ENEMIES = {most}\n"),
+            "The most enemies of a map changed in the map tools.");
+        string? Another(int enemiesPlaced) => MapObjectCatalog.WhyNotInGame(
+            "mech_thor", "c1", support, 0, allPlaced: 200, enemiesPlaced: enemiesPlaced);
+        Require(Another(most - 1) is null && Another(most) is not null,
+            "The limits of enemies and of other objects are mixed up.");
+    }
+
+    /// <summary>No corner of a base may hang in the air, however the object is turned.</summary>
+    public static void RunFooting(string root)
+    {
+        var project = MapProject.Create(
+            Path.Combine(root, "footing"), MapProject.NewDocument("footing_map", "Footing", "c1"));
+        // A slope of 1 in 10: the height is a tenth of X.
+        var slope = new MapGround(new MapMesh(
+            [new(0, 0, 0), new(100, 10, 0), new(0, 0, 100), new(100, 10, 100)],
+            [0, 1, 2, 1, 3, 2]));
+        // 20 metres square with its origin at one edge, like the game's factory, and with a part
+        // below the base that must not count.
+        MapMesh Building(float height) => new(
+            [new(-10, 0, 0), new(10, 0, 0), new(-10, 0, -20), new(10, 0, -20),
+                new(0, height, -10), new(0, -3, -10)],
+            [0, 1, 2, 1, 3, 2]);
+        var shapes = new Dictionary<string, MapMesh>
+        {
+            ["factory"] = Building(40), ["crate"] = Building(1)
+        };
+        var editor = new MapEditor(project);
+        editor.SetGround(slope, shapes);
+        var factory = editor.Place("factory", new Vector3(50, 5, 50))!;
+        Require(factory.Y == 4, $"The lower corners hang in the air at {factory.Y}.");
+        editor.SetYaw(90);
+        Require(factory is { Y: 3, YawDegrees: 90 }, $"Turned, it stands at {factory.Y}.");
+        project.History.Undo();
+        Require(factory is { Y: 4, YawDegrees: 0 }, "A turn isn't one undo step.");
+        editor.SetCoordinate(MapFields.Y, 30);
+        editor.SetYaw(90);
+        Require(factory.Y == 30, "A turn moved an object that was put at its own height.");
+        var crate = editor.Place("crate", new Vector3(50, 5, 50))!;
+        Require(crate.Y == 4.5, "A low object was sunk by more than half.");
+        var bunker = editor.Place("bunker", new Vector3(50, 5, 50))!;
+        Require(bunker.Y == 5, "An object without a known shape isn't on the ground.");
+        editor.Close();
+    }
+
+    /// <summary>The demo map starts with its outpost in view.</summary>
+    public static void RunDemoMap([CallerFilePath] string thisFile = "")
+    {
+        var file = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(thisFile)!, "..", "..",
+            "games", "mw3", "mod-tools", "templates", "map-demo", "project.json"));
+        var demo = JsonNode.Parse(File.ReadAllText(file))!["assets"]!.AsArray();
+        Vector2 PlaceOf(JsonNode item) => new((float)item["x"]!, (float)item["z"]!);
+        var start = demo.Single(item => (string)item!["asset_type"]! == "spawn")!;
+        var enemies = demo.Where(item => (string?)item!["faction"] == "enemy").ToList();
+        var middle = enemies.Aggregate(Vector2.Zero, (sum, item) => sum + PlaceOf(item!))
+            / enemies.Count;
+        double turn = (double)start["yaw_deg"]! * Math.PI / 180;
+        // Without a turn a mech faces -Z.
+        var forward = new Vector2((float)-Math.Sin(turn), (float)-Math.Cos(turn));
+        var towards = Vector2.Normalize(middle - PlaceOf(start));
+        Require(Vector2.Dot(forward, towards) > 0.9, "The demo map starts facing away.");
     }
 
     public static void RunEditing(string root)
@@ -57,9 +129,9 @@ internal static class MapEditorChecks
             [0, 1, 2, 1, 3, 2]));
         var editor = new MapEditor(project)
         {
-            Ground = ground,
             Area = new MapArea(0, 100, 0, 100)
         };
+        editor.SetGround(ground);
         string? refusal = null;
         editor.Refused += message => refusal = message;
         Vector3 At(float x, float z) => new(x, x / 10, z);
@@ -129,7 +201,7 @@ internal static class MapEditorChecks
         Require(project.Objects.Count == 3 && project.Objects[0] == bunker,
             "Undo didn't put deleted objects back in place.");
 
-        editor.Ground = null;
+        editor.SetGround(null);
         editor.Area = null;
         editor.Select([bunker]);
         refusal = null;

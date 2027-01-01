@@ -33,6 +33,7 @@ public partial class MapViewPanel : UserControl
         LoadGround = LoadGroundAsync;
         PickMech3AxFolder = ShowMech3AxPicker;
         View.PointerMoved += ShowPointer;
+        View.CameraMoved += ShowNorth;
     }
 
     /// <summary>Raised when the ground was replaced, by data or by the plain grid.</summary>
@@ -208,7 +209,16 @@ public partial class MapViewPanel : UserControl
         View.ShowMap(data);
         PictureSwitch.IsEnabled = data is not null;
         PictureSwitch.IsChecked = View.ShowPicture;
+        ShowNorth();
         GroundChanged?.Invoke();
+    }
+
+    // Without a world nobody knows which way is north.
+    private void ShowNorth()
+    {
+        NorthMark.Visibility = Data is null ? Visibility.Collapsed : Visibility.Visible;
+        if (Data is { } shown)
+            NorthTurn.Angle = MapCamera.NorthAngle(View.CurrentPose, shown.Recon.IsNorthPositiveZ);
     }
 
     private void ShowMessage(string text, bool canRetry, bool canCancel = false)

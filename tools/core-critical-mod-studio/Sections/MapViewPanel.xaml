@@ -46,6 +46,23 @@
                            AutomationProperties.LiveSetting="Polite" />
             </DockPanel>
         </Border>
-        <viewer:MapViewport x:Name="View" AutomationProperties.Name="Map" MinHeight="120" />
+        <Grid>
+            <viewer:MapViewport x:Name="View" AutomationProperties.Name="Map" MinHeight="120" />
+            <!-- Only a sign, so a click on it reaches the map. -->
+            <Grid x:Name="NorthMark" Width="44" Height="44" Margin="10" IsHitTestVisible="False"
+                  HorizontalAlignment="Right" VerticalAlignment="Top" Visibility="Collapsed"
+                  AutomationProperties.Name="North">
+                <Ellipse Fill="#A0101616" Stroke="{StaticResource BrushRuleLight}" />
+                <Grid RenderTransformOrigin="0.5,0.5">
+                    <Grid.RenderTransform>
+                        <RotateTransform x:Name="NorthTurn" />
+                    </Grid.RenderTransform>
+                    <Path Data="M 22 3 L 27 14 L 17 14 Z" Fill="{StaticResource BrushAmber}" />
+                    <TextBlock Text="N" FontSize="15" FontWeight="Bold" HorizontalAlignment="Center"
+                               VerticalAlignment="Center" Margin="0,6,0,0"
+                               Foreground="{StaticResource BrushInk}" />
+                </Grid>
+            </Grid>
+        </Grid>
     </DockPanel>
 </UserControl>

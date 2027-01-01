@@ -114,6 +114,20 @@ public static class MapCamera
         return 2 * halfWidth * depth / window.Width;
     }
 
+    /// <summary>
+    /// How far north is turned from the top of the picture, in degrees clockwise. It is measured
+    /// on the ground, so tilting the camera doesn't change it.
+    /// </summary>
+    public static double NorthAngle(MapCameraPose pose, bool isNorthPositiveZ)
+    {
+        var right = Axes(pose).Right;
+        // What lies further up in the picture, along the ground.
+        var away = Vector3D.CrossProduct(new Vector3D(0, 1, 0), right);
+        var north = new Vector3D(0, 0, isNorthPositiveZ ? 1 : -1);
+        return Math.Atan2(Vector3D.DotProduct(north, right), Vector3D.DotProduct(north, away))
+            * 180 / Math.PI;
+    }
+
     private static (Vector3D Forward, Vector3D Right, Vector3D Up) Axes(MapCameraPose pose)
     {
         var forward = pose.Look;

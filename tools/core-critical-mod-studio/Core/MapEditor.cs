@@ -31,7 +31,16 @@ public sealed class MapEditor
     public MapProject Project { get; }
 
     /// <summary>The loaded ground, or null over the plain grid.</summary>
-    public MapGround? Ground { get; set; }
+    public MapGround? Ground { get; private set; }
+
+    private MapFooting? footing;
+
+    /// <summary>Takes the loaded ground, and the shapes that say how wide each object is.</summary>
+    public void SetGround(MapGround? ground, IReadOnlyDictionary<string, MapMesh>? shapes = null)
+    {
+        Ground = ground;
+        footing = ground is null ? null : new MapFooting(ground, shapes);
+    }
 
     /// <summary>Where the game can hold scenery, or null when that isn't known.</summary>
     public MapArea? Area { get; set; }
@@ -146,7 +155,7 @@ public sealed class MapEditor
             [MapFields.Name] = type == "nav" ? NextNavName() : described.Name,
             [MapFields.X] = x,
             [MapFields.Y] = Rounded(
-                Ground?.HeightAt(x, z, ground.Y + RoundingHeight) ?? ground.Y),
+                footing?.HeightFor(type, x, z, 0, ground.Y + RoundingHeight) ?? ground.Y),
             [MapFields.Z] = z,
             [MapFields.YawDegrees] = 0.0,
             [MapFields.Faction] = described.Side,
@@ -200,7 +209,7 @@ public sealed class MapEditor
         var places = new Dictionary<MapObject, (double X, double Y, double Z)>();
         foreach (var item in objects)
         {
-            if (Ground.HeightAt(item.X, item.Z) is { } height)
+            if (footing!.HeightFor(item.AssetType, item.X, item.Z, item.YawDegrees) is { } height)
                 places[item] = (item.X, Rounded(height + item.HeightOffset), item.Z);
         }
         if (places.Count < objects.Count)
@@ -222,6 +231,24 @@ public sealed class MapEditor
         }
         Project.SetField(selection.ToList(), field, rounded, "Move");
         return null;
+    }
+
+    /// <summary>
+    /// Turns the selected objects. One that stood on the ground still does, although its corners
+    /// are now elsewhere. One that was put at another height keeps that height.
+    /// </summary>
+    public void SetYaw(double degrees)
+    {
+        var edits = new List<(JsonObject, string, JsonNode?)>();
+        foreach (var item in selection)
+        {
+            bool stoodOnGround = Math.Abs(HeightFor(item, item.X, item.Z) - item.Y) < 0.01;
+            edits.Add((item.Node, MapFields.YawDegrees, degrees));
+            if (stoodOnGround && footing?.HeightFor(
+                item.AssetType, item.X, item.Z, degrees) is { } height)
+                edits.Add((item.Node, MapFields.Y, Rounded(height + item.HeightOffset)));
+        }
+        Project.EditFields("Turn", mergeKey: null, edits);
     }
 
     /// <summary>Changes how high the selected objects stand above the ground.</summary>
@@ -250,7 +277,8 @@ public sealed class MapEditor
     private bool IsInside(double x, double z) => Area?.Contains(x, z) ?? true;
 
     private double HeightFor(MapObject item, double x, double z) =>
-        Ground?.HeightAt(x, z) is { } height ? Rounded(height + item.HeightOffset) : item.Y;
+        footing?.HeightFor(item.AssetType, x, z, item.YawDegrees) is { } height
+            ? Rounded(height + item.HeightOffset) : item.Y;
 
     private void CancelDrag()
     {

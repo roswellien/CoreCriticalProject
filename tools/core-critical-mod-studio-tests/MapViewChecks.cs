@@ -211,6 +211,50 @@ internal static class MapViewChecks
         }
     }
 
+    /// <summary>
+    /// The compass letter, the north mark and the top view must agree with the mission map picture
+    /// on both kinds of world.
+    /// </summary>
+    public static void RunCompass()
+    {
+        Require(MapCompass.PointFor(90, true) == "E" && MapCompass.PointFor(270, true) == "W"
+            && MapCompass.PointFor(0, true) == "S" && MapCompass.PointFor(180, true) == "N"
+            && MapCompass.PointFor(90, false) == "W" && MapCompass.PointFor(-90, false) == "E"
+            && MapCompass.PointFor(0, false) == "N" && MapCompass.PointFor(350, true) == "S"
+            && MapCompass.PointFor(-45, false) == "NE" && MapCompass.PointFor(725, false) == "N",
+            "A turn has the wrong compass letter.");
+        var area = new MapArea(-1000, 1000, -1000, 1000);
+        var window = new Size(800, 800);
+        foreach (bool north in new[] { true, false })
+        {
+            var top = MapCamera.Fit(MapViewMode.Top, area, 0, 1, north);
+            Point OnScreen(Point3D place) =>
+                MapCamera.ToScreen(top, MapViewMode.Top, place, window)!.Value;
+            var picture = new MapRecon("", north ? 1 : -1, north ? 50 : -50, north ? 50 : -50);
+            var corners = MapCamera.ReconCorners(picture, 100, 100, 0).Select(OnScreen).ToList();
+            Require(corners[0].X < corners[1].X && corners[0].Y < corners[3].Y,
+                "The top view doesn't show the mission map upright.");
+            foreach (var mode in Enum.GetValues<MapViewMode>())
+            {
+                var pose = MapCamera.Fit(mode, area, 0, 1, north);
+                // The isometric view looks along a diagonal of the map.
+                double expected = mode == MapViewMode.Isometric ? 45 : 0;
+                Require(Math.Abs(Math.Abs(MapCamera.NorthAngle(pose, north)) - expected) < 0.01,
+                    $"The north mark is wrong in the {mode} view.");
+            }
+            for (int yaw = 0; yaw < 360; yaw += 30)
+            {
+                double turn = yaw * Math.PI / 180;
+                // Without a turn a mech faces -Z, and the map view turns its arrow the same way.
+                var ahead = OnScreen(new Point3D(-Math.Sin(turn) * 100, 0, -Math.Cos(turn) * 100));
+                var middle = OnScreen(new Point3D());
+                double shown = Math.Atan2(ahead.X - middle.X, middle.Y - ahead.Y) * 180 / Math.PI;
+                double difference = Math.IEEERemainder(shown - MapCompass.Heading(yaw, north), 360);
+                Require(Math.Abs(difference) < 0.01, $"An arrow turned by {yaw} disagrees.");
+            }
+        }
+    }
+
     public static void RunCamera()
     {
         // As large as c1: 4,864 m from west to east and 5,632 m from north to south.
@@ -445,6 +489,8 @@ internal static class MapViewChecks
             "A loaded ground isn't shown, or an old message stays.");
         Require(panel.PictureSwitch is { IsEnabled: true, IsChecked: true },
             "The mission map is off in the top view.");
+        Require(panel.NorthMark.Visibility == Visibility.Visible
+            && Math.Abs(panel.NorthTurn.Angle) < 0.01, "The top view doesn't mark north at the top.");
         panel.SetMode(MapViewMode.Free);
         Require(panel.ModeSelector.SelectedIndex == 1 && panel.PictureSwitch.IsChecked == false,
             "The 3D view opened with the mission map over the ground.");

@@ -210,6 +210,16 @@ internal static class SculptChecks
         Require(Math.Abs(crossing.Project.Objects[0].Y - (crossing.Ground.Height(Middle) + 0.5)) < 0.02,
             "An object under a bridge followed the bridge instead of the ground.");
 
+        // A wide building has corners beside the hill, and these must stay on the ground.
+        var wide = new MapMesh([new(-60, 0, 0), new(60, 0, 0), new(0, 200, 0)], [0, 1, 2]);
+        var beside = ProjectOnGround(Path.Combine(root, "wide"));
+        PaintMiddle(new TerrainEditor(beside, Flat(),
+            new Dictionary<string, MapMesh> { [beside.Objects[0].AssetType] = wide })
+        {
+            Settings = editor.Settings
+        });
+        Require(beside.Objects[0].Y == 10.5, "A hill lifted the corners of a building off the ground.");
+
         // An unfinished stroke leaves nothing behind.
         editor.Begin(Start);
         editor.MoveTo(new Vector2(100, 100), 0.1);
