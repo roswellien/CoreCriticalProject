@@ -76,8 +76,9 @@ a player's game. Whole-launcher transactional rollback is not implemented.
 3. Upload the four immutable metadata/payload objects specified by that receipt.
    Preserve historical artifacts and compatibility URLs. Extend the Worker's
    existing allowlist rather than removing older entries or repointing an
-   immutable versioned URL. Worker configuration and publishing credentials
-   remain on the publishing machine, outside release inputs.
+   immutable versioned URL; [Route list bindings](#route-list-bindings) says
+   which binding takes the new routes. Worker configuration and publishing
+   credentials remain on the publishing machine, outside release inputs.
 4. Download all four objects through the actual public endpoint; verify their
    full sizes/SHA-256 and resumed ranges. Run an actual installed upgrade check.
 5. Archive the signed catalog under its sequence, then promote its live feed
@@ -86,6 +87,55 @@ a player's game. Whole-launcher transactional rollback is not implemented.
    the public readback and client discovery. Catalog responses use
    no-store/revalidation; immutable artifacts use long-lived caching. Retain old
    catalog evidence.
+
+### Route list bindings
+
+The allowlist is JSON text held in the Worker's text bindings (Variables and
+Secrets). Each property is a public path and its value is the object's R2 `key`
+and, for everything except a catalog, its exact `bytes`:
+
+```json
+{ "/launcher/1.0.80/1.0.80.zip": { "key": "online-updates/launcher/1.0.80/1.0.80.zip", "bytes": 123456789 } }
+```
+
+Cloudflare limits one text binding to 5 KB, which is 5,120 bytes, and refuses
+to save a longer value (see
+[Workers limits](https://developers.cloudflare.com/workers/platform/limits/#environment-variables)).
+A release adds two routes of about 100 bytes each, so the list is spread over
+several bindings that the Worker reads in this order:
+
+1. `PUBLIC_OBJECTS`
+2. `PUBLIC_OBJECTS_EXTRA`
+3. `PUBLIC_OBJECTS_EXTRA_2`, `PUBLIC_OBJECTS_EXTRA_3` and so on, in number order
+
+The first binding that lists a path decides it, so a later binding can add
+routes but can never change one that an earlier binding already serves. Every
+check on a route (path shape, `online-updates/` key, matching file name and
+byte count) applies whichever binding it comes from.
+
+When adding a release's routes:
+
+- Add them to the highest-numbered binding that exists. Leave the earlier
+  bindings exactly as they are.
+- Before saving, count the bytes of the binding's new text (UTF-8 bytes, not
+  characters). If it is over 5,120, leave that binding unchanged and start the
+  next one: create a text binding with the next number, holding a JSON object
+  with only the new routes. After `PUBLIC_OBJECTS_EXTRA` comes
+  `PUBLIC_OBJECTS_EXTRA_2`.
+- Number the bindings without gaps. The Worker stops reading at the first name
+  that is missing or empty, so routes in `PUBLIC_OBJECTS_EXTRA_3` are not served
+  until `PUBLIC_OBJECTS_EXTRA_2` exists.
+- Store each binding as plain text, not as a JSON-typed variable.
+- A Worker can hold 64 variables and secrets in total on the Free plan and 128
+  on the Paid plan. Moving the list out of bindings before that is a separate
+  change, described in section 1B of the
+  [portable and macOS release plan](../../docs/portable-and-macos-release-plan.md).
+
+If a binding's text is not a JSON object, the Worker answers 503 "Invalid
+delivery configuration" for every path that no earlier binding lists, and keeps
+serving the paths that earlier bindings list. `PUBLIC_OBJECTS` must always
+exist. A mistake in a new binding therefore shows up as a 404 or 503 on the new
+routes in step 4, before the catalog is promoted.
 
 ### MW3-RE feed rollout order
 
