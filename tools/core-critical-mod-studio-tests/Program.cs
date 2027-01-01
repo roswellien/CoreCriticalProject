@@ -52,6 +52,13 @@ try
     Check("map palette matches the browser and the builder", () => MapEditorChecks.RunCatalog());
     Check("placing, moving, copying and deleting map objects",
         () => MapEditorChecks.RunEditing(Folder("map-editing")));
+    await CheckAsync("map packs are built, checked and forgotten after an edit",
+        () => MapExportChecks.RunExportAsync(Folder("map-export")));
+    Check("only the installed map's own mission starts", MapExportChecks.RunChooseMission);
+    await CheckAsync("a map counts as running only when the log shows it",
+        () => MapExportChecks.RunLogAsync(Folder("map-log")));
+    await CheckAsync("a refused map stays installed and doesn't start",
+        () => MapExportChecks.RunPlayAsync(Folder("map-play")));
     Check("settings shared between sections",
         () => MapViewChecks.RunSettings(Folder("map-settings")));
     await CheckAsync("map bridge replies",

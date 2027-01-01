@@ -1,0 +1,268 @@
+using System.IO;
+using System.Text.Json.Nodes;
+using CoreCriticalModStudio.Core;
+using MW3RemasterLauncher.Core;
+
+internal static class MapExportChecks
+{
+    private static readonly MapPackMission Mission = new("ridge", 1);
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new Exception(message);
+    }
+
+    private static async Task ExpectAsync(Func<Task> action, string expected)
+    {
+        try { await action(); }
+        catch (Exception error) when (error.Message.Contains(
+            expected, StringComparison.OrdinalIgnoreCase)) { return; }
+        throw new Exception($"Expected an error that mentions \"{expected}\".");
+    }
+
+    private static void Expect(Action action, string expected) =>
+        ExpectAsync(() => { action(); return Task.CompletedTask; }, expected).GetAwaiter().GetResult();
+
+    public static async Task RunExportAsync(string root)
+    {
+        var stock = Directory.CreateDirectory(Path.Combine(root, "stock")).FullName;
+        var cache = Directory.CreateDirectory(Path.Combine(root, "cache")).FullName;
+        var project = MapProject.Create(
+            Path.Combine(root, "map"), MapProject.NewDocument("ridge", "Ridge", "c1"));
+        var sent = new List<string>();
+        Action<string> afterBuild = _ => { };
+        bool isSkipping = false;
+        var bridge = new MapBridge("bridge.py", (arguments, _, _) =>
+        {
+            sent.Add(arguments[3]);
+            string After(string option) => arguments[arguments.ToList().IndexOf(option) + 1];
+            switch (arguments[3])
+            {
+                case "map-prepare":
+                    return Task.FromResult(new JsonObject
+                    {
+                        ["base"] = "c1",
+                        ["caches"] = new JsonObject { ["c1_recon"] = MakeFolder(cache, "recon") }
+                    });
+                case "map-extract-assets":
+                    return Task.FromResult(new JsonObject
+                    {
+                        ["base"] = "c1", ["terrain"] = MakeFile(cache, "terrain.json"),
+                        ["objects"] = MakeFile(cache, "objects.json"),
+                        ["textures"] = MakeFolder(cache, "textures"),
+                        ["missing_textures"] = new JsonArray()
+                    });
+                default:
+                    isSkipping = arguments.Contains("--skip-unsupported");
+                    var archive = MakeFile(After("--output"), "ridge-1.0.0.mw3pack");
+                    var hash = PackExports.HashArchive(archive);
+                    afterBuild(archive);
+                    return Task.FromResult(new JsonObject
+                    {
+                        ["archive"] = archive, ["sha256"] = hash, ["pack_id"] = "ridge",
+                        ["title"] = "Ridge", ["version"] = "1.0.0", ["instant_action"] = true,
+                        ["missions"] = new JsonArray(
+                            new JsonObject { ["world"] = "ridge", ["number"] = 1 }),
+                        ["left_out"] = new JsonArray(), ["not_in_game"] = new JsonArray()
+                    });
+            }
+        });
+        Action<string> whileChecked = _ => { };
+        int second = 0;
+        var exports = new MapExports(project, bridge,
+            () => new LauncherInputs(new LauncherSettings(), stock, "mw3.exe"),
+            () => new MapToolFolders(stock, root, cache),
+            (archive, _, _) => { whileChecked(archive); return Task.CompletedTask; },
+            () => DateTimeOffset.UnixEpoch.AddSeconds(second++));
+
+        var export = await exports.ExportAsync(skipUnsupported: true);
+        Require(exports.Newest == export && isSkipping && export.Build.Missions.Single() == Mission
+            && export.Run.Archive.StartsWith(Path.Combine(project.Folder, "build"))
+            && sent.SequenceEqual(["map-prepare", "map-extract-assets", "map-build-pack"]),
+            "An export skipped a step, lost its pack or went outside the project.");
+
+        // Any edit, undo included, makes the pack out of date.
+        project.Title = "Ridge 2";
+        Require(exports.Newest is null, "An edit kept the old pack.");
+        await ExpectAsync(() => exports.ExportAsync(false), "save");
+        project.Save();
+        await exports.ExportAsync(false);
+        Require(exports.Newest is not null && !isSkipping, "A saved project can't be exported.");
+        project.History.Undo();
+        Require(exports.Newest is null, "Undo kept the old pack.");
+        project.Save();
+
+        afterBuild = archive => File.AppendAllText(archive, "changed");
+        await ExpectAsync(() => exports.ExportAsync(false), "after it was built");
+        afterBuild = _ => { };
+        whileChecked = archive => File.AppendAllText(archive, "changed");
+        await ExpectAsync(() => exports.ExportAsync(false), "while it was checked");
+        whileChecked = _ => throw new InvalidDataException("The game refused it.");
+        await ExpectAsync(() => exports.ExportAsync(false), "refused");
+        whileChecked = _ => project.Title = "Edited meanwhile";
+        await ExpectAsync(() => exports.ExportAsync(false), "save");
+        Require(exports.Newest is null, "A failed export left a pack that can be played.");
+        exports.Close();
+    }
+
+    public static void RunChooseMission()
+    {
+        var built = new MapBuildResult("ridge.mw3pack", "", "ridge", "Ridge", "1.0.0", [Mission],
+            true, [], []);
+        Require(MapPlay.FindMission(Report(Source("ridge")), built) == Mission,
+            "An ordinary map can't be played.");
+        Require(MapPlay.Arguments(Mission).SequenceEqual(
+            ["--entry", "ia", "--entry-mission", "ridge", "1"]), "The start arguments are wrong.");
+
+        Expect(() => MapPlay.FindMission(Report(), built), "doesn't use");
+        Expect(() => MapPlay.FindMission(Report(Source("ridge", used: false)), built), "doesn't use");
+        Expect(() => MapPlay.FindMission(
+            Report(Source("ridge", origin: "player-mod")), built), "doesn't use");
+        Expect(() => MapPlay.FindMission(Report(Source("ridge", ticked: "mp")), built), "ticked");
+        Expect(() => MapPlay.FindMission(Report(Source("ridge", mission: "ridge/2")), built), "list");
+
+        foreach (var origin in new[] { "pack", "player-mod" })
+        {
+            var rival = Source("rival", world: "RIDGE", origin: origin);
+            Expect(() => MapPlay.FindMission(Report(Source("ridge"), rival), built), "rival");
+            Expect(() => MapPlay.FindMission(Report(rival, Source("ridge")), built), "rival");
+        }
+        MapPlay.FindMission(Report(Source("ridge"), Source("rival", ticked: "mp")), built);
+        MapPlay.FindMission(Report(Source("ridge"), Source("rival", used: false)), built);
+    }
+
+    public static async Task RunLogAsync(string root)
+    {
+        const string complete = """
+            [0.737] I mw3: mod ridge (Ridge 1.0.0) mounted [pack]
+            [0.737] I mw3:   world ridge added (world 9)
+            [5.109] I mw3: load: Loading [ ridge ] (311 ms)
+            [8.734] I mw3: phase end mission-load 3937 ms
+            """;
+        var file = Path.Combine(root, "mw3.log");
+        var moment = TimeSpan.FromMilliseconds(5);
+        var minute = TimeSpan.FromMinutes(1);
+
+        File.WriteAllText(file, complete);
+        var log = new MapLaunchLog(root, "ridge", "ridge");
+        Require(log.FindMissing() is not null, "The log of an earlier run counted.");
+
+        // The game writes while Studio reads, and the order of the lines counts.
+        using (var game = new StreamWriter(new FileStream(
+            file, FileMode.Create, FileAccess.Write, FileShare.ReadWrite)))
+        {
+            var lines = complete.Split('\n');
+            foreach (var line in lines)
+            {
+                Require(log.FindMissing() is not null, "A map counted before it had loaded.");
+                game.WriteLine(line.TrimEnd());
+                game.Flush();
+            }
+            Require(log.FindMissing() is null, "A map that runs wasn't recognised.");
+        }
+        await log.WaitAsync(Task.CompletedTask, minute, moment, CancellationToken.None);
+
+        File.WriteAllText(file, complete.Replace("[ ridge ]", "[ ridge2 ]"));
+        await ExpectAsync(() => log.WaitAsync(
+            Task.CompletedTask, minute, moment, CancellationToken.None), "started to load");
+        await ExpectAsync(() => log.WaitAsync(
+            null, TimeSpan.Zero, moment, CancellationToken.None), "hasn't started");
+        using var cancellation = new CancellationTokenSource();
+        var waiting = log.WaitAsync(null, minute, moment, cancellation.Token);
+        cancellation.Cancel();
+        try
+        {
+            await waiting;
+            throw new Exception("Cancelling didn't end the wait.");
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    public static async Task RunPlayAsync(string root)
+    {
+        var stock = Directory.CreateDirectory(Path.Combine(root, "stock")).FullName;
+        var library = Directory.CreateDirectory(Path.Combine(root, "library")).FullName;
+        var data = Directory.CreateDirectory(Path.Combine(root, "data")).FullName;
+        var archive = MakeFile(Path.Combine(root, "export"), "ridge.mw3pack");
+        var run = new ExportRun(root, archive, PackExports.HashArchive(archive));
+        IReadOnlyList<int> running = [];
+        bool isInstalled = false;
+        IReadOnlyList<string>? started = null;
+        var service = new InstallAndTest(
+            new ModStudioLayout(root, "tools", "python.exe", IsInstalled: false), data,
+            new BridgeClient("bridge.py", (_, _, _) => throw new Exception("Unexpected command.")),
+            loadInputs: () => new LauncherInputs(
+                new LauncherSettings { GamePath = stock, PackFolder = library }, stock, "mw3.exe"),
+            runningGames: () => running,
+            createInstaller: (_, _) => new StudioInstaller
+            {
+                InstallAction = (_, _) =>
+                {
+                    isInstalled = true;
+                    return Task.FromResult(new PackManifest
+                    {
+                        Id = "ridge", DirectoryPath = Path.Combine(library, "ridge")
+                    });
+                }
+            },
+            launch: (_, _, _, arguments) =>
+            {
+                started = arguments;
+                return new StudioLaunch(new StudioProcess(), Task.FromResult(0));
+            },
+            checkPack: (_, _, _, _) => Task.CompletedTask);
+
+        var played = await service.InstallAsync(run, chooseLaunch: (_, packs, _) =>
+        {
+            Require(isInstalled && packs == library, "The map was chosen before it was installed.");
+            return Task.FromResult(MapPlay.Arguments(Mission));
+        });
+        Require(played.Launched && started!.SequenceEqual(MapPlay.Arguments(Mission)),
+            "The chosen mission didn't start.");
+
+        started = null;
+        var refused = await service.InstallAsync(run, chooseLaunch: (_, _, _) =>
+            throw new InvalidOperationException("It isn't ticked."));
+        Require(!refused.Launched && started is null && refused.LaunchFailure == "It isn't ticked.",
+            "A refusal started the game, or its reason was lost.");
+
+        var second = await service.InstallAsync(run, chooseLaunch: (_, _, _) =>
+        {
+            running = [42];
+            return Task.FromResult(MapPlay.Arguments(Mission));
+        });
+        Require(!second.Launched && started is null, "A second game started beside a running one.");
+    }
+
+    private static ContentReport Report(params JsonObject[] sources) =>
+        ContentReport.Parse(new JsonObject
+        {
+            ["report_version"] = "1.0", ["game_id"] = "mw3", ["runtime_version"] = "1.0",
+            ["sources"] = new JsonArray(sources.Select(source => source.DeepClone()).ToArray()),
+            ["problems"] = new JsonArray()
+        }.ToJsonString());
+
+    private static JsonObject Source(string id, string world = "ridge", string mission = "ridge/1",
+        string ticked = "ia", bool used = true, string origin = "pack") => new()
+    {
+        ["id"] = id, ["name"] = id, ["version"] = "1.0.0", ["origin"] = origin,
+        ["location"] = "mods/" + id, ["used"] = used, ["counts_for_multiplayer"] = true,
+        ["adds"] = new JsonObject
+        {
+            ["maps"] = new JsonArray(new JsonObject { ["name"] = world, ["kind"] = "world" }),
+            ["missions"] = new JsonArray(new JsonObject { ["name"] = mission })
+        },
+        ["ticked_for"] = new JsonArray(ticked), ["problems"] = new JsonArray()
+    };
+
+    private static string MakeFolder(string parent, string name) =>
+        Directory.CreateDirectory(Path.Combine(parent, name)).FullName;
+
+    private static string MakeFile(string folder, string name)
+    {
+        Directory.CreateDirectory(folder);
+        var file = Path.Combine(folder, name);
+        File.WriteAllText(file, name);
+        return file;
+    }
+}
