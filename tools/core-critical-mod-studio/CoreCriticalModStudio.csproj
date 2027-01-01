@@ -9,6 +9,7 @@
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <AssemblyName>Core Critical Mod Studio</AssemblyName>
     <RootNamespace>CoreCriticalModStudio</RootNamespace>
+    <ApplicationIcon>Assets\app-icon.ico</ApplicationIcon>
     <Version>0.1.0-preview</Version>
     <!-- The launcher is referenced for Core types, not started as another application. -->
     <ValidateExecutableReferencesMatchSelfContained>
@@ -16,6 +17,7 @@
     </ValidateExecutableReferencesMatchSelfContained>
   </PropertyGroup>
   <ItemGroup>
+    <Resource Include="Assets\app-icon.ico;Assets\app-mark.png" />
     <InternalsVisibleTo Include="ModStudioChecks" />
     <ProjectReference Include="../mw3-remaster-launcher/MW3RemasterLauncher.csproj" />
     <PackageReference Include="HelixToolkit.Wpf.SharpDX" Version="[3.1.2]" />
