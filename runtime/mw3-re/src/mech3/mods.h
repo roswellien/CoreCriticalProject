@@ -21,6 +21,9 @@ struct ModInfo {
   std::string name, version, author, game, description;  // mod.txt's
   std::string error;        // why it cannot be used, "" when it can
   std::vector<std::string> worlds;  // world=<folder>: a new world (M2), its files in zbd\<folder>\, its <folder>.gs
+  // Ours (#1345): validated world_base rows, with refused rows retained for INFO and checks.
+  std::map<std::string, int32_t> world_bases;
+  std::vector<std::string> world_base_warnings;
   std::vector<std::pair<std::string, std::string>> ia_worlds;  // ia_world=<folder> <name>: on Instant Action's list
   std::vector<std::string> mechs;   // mech=<row>: a new mech (mech_names.h, mech_row_parse), each line's value
   std::vector<std::string> weapons; // weapon=<row>: a new weapon (weapon_row_parse)
@@ -43,7 +46,7 @@ struct ModIaWorld {
 };
 std::vector<ModIaWorld>& mod_ia_worlds();
 
-// mod.txt: key=value lines (name, version, author, for, description, world,
+// mod.txt: key=value lines (name, version, author, for, description, world, world_base,
 // ia_world, mech, weapon, campaign, anim, needs, conflicts, game_version, kind, base, salvage_chance, mission_salvage), # a comment; `name` required, `for` mw3 when given. False
 // with `out->error`.
 bool mod_parse(const std::string& text, ModInfo* out);

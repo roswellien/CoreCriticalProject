@@ -5,6 +5,8 @@
 #include <cstring>
 
 #include "gamez/zsound/zsnd.h"
+#include "mech3/app_mech.h"
+#include "mech3/mech_objective.h"
 #include "mech3/zai_steps.h"
 
 #pragma STDC FP_CONTRACT OFF
@@ -73,6 +75,11 @@ Handle ValveHooks::sound_find(const char* name) {
   return static_cast<Handle>(reinterpret_cast<uintptr_t>(zsnd::find(name)));
 }
 
+// Ours (#1020): the mission hook already owns the HUD's lifetime and literal formatting.
+void ValveHooks::message(const char* text) {
+  mission_objective_hooks().hud_message_line(5.0f, text);
+}
+
 ValveFile& valve_file() { return *file_slot(); }
 void valve_file_reset() {
   ValveFile*& f = file_slot();
@@ -108,6 +115,9 @@ void ValveDef::clear() {
   yaw = 0;
   names.names.clear();
   flags &= 0xe0;
+  // Ours (#1020): the file reuses this definition for the next valve.
+  message.reset();
+  message_value = 0;
 }
 
 // Mech3.exe 1.2 @ 0x004e53b0 -> 0x004e2310
@@ -131,6 +141,14 @@ ValveDef* ValveDef::parse(zrdr::Node* value, const char* /*name*/) {
   if (find("value")) init.on = 1, init.value = static_cast<int32_t>(word(item(f, 1)));
   if (find("sound")) named(sound, 2, 0, false);
   if (find("sound_once")) named(sound, 2, 0, false), sound.flag = 1;
+  // Ours (#1020): malformed extension tags must not create an empty or unintended action.
+  if (find("message") && f->type == zrdr::List && f->list[0].i == 3) {
+    const char* message_text = text(item(f, 1));
+    if (message_text && *message_text && item(f, 2).type == zrdr::Int) {
+      message = message_text;
+      message_value = item(f, 2).i;
+    }
+  }
   if (find("animation")) named(anim, 2, 0, false);
   if (find("animation_once")) named(anim, 2, 0, false), anim.flag = 1;
   const char* const kScans[4] = {"scan_aim", "scan_hit", "scan_time", "canleave"};
@@ -222,6 +240,16 @@ void AnimAction::fire(Valve& v) {
     return;
   }
   g_hooks->anim_run(anim);
+}
+
+// Ours (#1020): a valve can reset or be updated again; its message is once per mission.
+MessageAction::MessageAction(const std::string& text, int32_t value)
+    : ValveAction(Message), text(text), value(value) {}
+
+void MessageAction::fire(Valve& valve) {
+  if (shown || valve.get() != value) return;
+  shown = true;
+  g_hooks->message(text.c_str());
 }
 
 // Mech3.exe 1.2 @ 0x004e31c0
@@ -485,6 +513,8 @@ Valve* build_valve(const char* name, const ValveDef& d) {
   if (d.delay_valve)  // the exe's report names the update's valve
     attach(*v, new DelayUpdateAction(valve_get(d.delay_valve), as_float(d.delay)), 0x4bf,
            "Failed to create delayed update on valve \"%s\" for valve \"%s\"", d.update);
+  // Ours (#1020): absent from stock records, leaving their action chains unchanged.
+  if (d.message) v->add(new MessageAction(*d.message, d.message_value));
   return v;
 }
 

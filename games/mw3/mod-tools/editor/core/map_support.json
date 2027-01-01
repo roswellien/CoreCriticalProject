@@ -1,0 +1,89 @@
+{
+  "schema": "mw3-map-support-v1",
+  "about": "What of a map project reaches the game. Mod Studio labels its editors from this file. Set a field to game in the same change that makes it work. An object count of null means that type has no limit of its own. object_limit is the most objects one map can place, or null.",
+  "states": {
+    "game": "Works in the game.",
+    "saved": "Saved in the project, not used in game yet."
+  },
+  "fields": {
+    "terrain.heights": { "state": "game" },
+    "objects.placement": {
+      "state": "game",
+      "note": "A repair station is scenery in a mission. The game repairs there only in multiplayer."
+    },
+    "objects.combat": { "state": "saved", "issue": 1019 },
+    "objects.objective": { "state": "game", "note": "Placed objects; mission goals only." },
+    "spawn": { "state": "game" },
+    "nav": { "state": "game" },
+    "triggers": { "state": "game", "note": "Entry regions and messages; see each action." },
+    "triggers.evac_complete": { "state": "game" },
+    "triggers.sound_alarm": { "state": "game", "note": "Built-in trigger_audio names only." },
+    "triggers.radio_callout": { "state": "game", "note": "Built-in trigger_audio names only." },
+    "triggers.minefield_detonate": { "state": "game", "note": "Armed at load; proximity mines." },
+    "triggers.spawn_ambush": { "state": "saved", "issue": 1020 },
+    "objectives": { "state": "game", "note": "Mission goals; Instant Action keeps wave goals." },
+    "briefing": { "state": "saved", "issue": 1020 },
+    "music": { "state": "saved", "issue": 1020 },
+    "drop_config.player": { "state": "game" },
+    "drop_config.lance": { "state": "saved", "issue": 1346 },
+    "drop_config.drop_type": { "state": "saved", "issue": 1346 },
+    "drop_config.tonnage": { "state": "saved", "issue": 1346 },
+    "lighting.time_of_day": {
+      "state": "game",
+      "note": "Presets and the solver set sun and sky values; an hour label alone changes no light."
+    },
+    "lighting.sun": {
+      "state": "game",
+      "note": "Enhanced lighting; Original lighting reads sun orientation only. Player and arena lighting choices take precedence."
+    },
+    "lighting.sky": { "state": "game", "note": "Enhanced lighting only; interiors suppress sky." },
+    "lighting.haze": { "state": "game" },
+    "lighting.fog": {
+      "state": "game",
+      "note": "Original lighting distance; capped at the world's far range and scaled by draw distance."
+    },
+    "lighting.rain": { "state": "game", "note": "Enhanced lighting with the player's World Rain on; interiors stay dry." },
+    "lighting.weather": { "state": "saved", "issue": 1019 },
+    "textures": { "state": "game" }
+  },
+  "object_limit": 200,
+  "objects": {
+    "c1": {
+      "bunker": null,
+      "city_building": null,
+      "factory": null,
+      "repair_station": null,
+      "turret_srm": null,
+      "turret_streak": null,
+      "crate": null,
+      "barrels": null
+    },
+    "c2": {
+      "boat": null,
+      "cabin": null,
+      "crate": null,
+      "farm": null,
+      "turret_lbx": null,
+      "turret_small_laser": null,
+      "turret_srm": null
+    },
+    "c3": {
+      "turret_ams": null,
+      "turret_laser": null,
+      "turret_srm": null,
+      "turret_ultra": null
+    },
+    "c4": {
+      "hangar": null,
+      "turret_ams": null,
+      "turret_lrm": null,
+      "turret_ppc": null,
+      "turret_srm": null,
+      "turret_ultra": null
+    },
+    "c4b": {
+      "crate": null,
+      "turret_ultra": null
+    }
+  }
+}

@@ -1,4 +1,5 @@
 #include "mech3/world_rain.h"
+#include "platform/map_lighting.hpp"  // Ours (#1019).
 
 #include <algorithm>
 #include <cfenv>
@@ -214,7 +215,9 @@ class PreserveFloat {
 };
 
 WorldWeather effective_weather(const platform::Render3D& renderer) {
-  return rain_for_mission(g_weather, renderer.campaign_rain_intensity());
+  const bool replace_stock = platform::map_lighting().has_value() &&
+                             renderer.enhanced_campaign_lighting();
+  return rain_for_mission(g_weather, renderer.campaign_rain_intensity(), replace_stock);
 }
 
 }  // namespace
@@ -223,8 +226,8 @@ float canopy_heading(float forward_x, float forward_z) {
   return std::atan2(forward_z, forward_x);
 }
 
-WorldWeather rain_for_mission(WorldWeather weather, float campaign) {
-  if (campaign > 0.0f) {
+WorldWeather rain_for_mission(WorldWeather weather, float campaign, bool replace_stock) {
+  if (campaign > 0.0f || replace_stock) {
     weather.intensity = campaign;
     weather.precipitation = Precipitation::Rain;
   } else if (weather.precipitation != Precipitation::Rain) {
@@ -999,6 +1002,8 @@ void set_camera_ground(float y) {
 bool world_rain_replaces_original() {
   const platform::Render3D* renderer = zvid::render3d();
   if (!renderer || !renderer->wants_world_rain()) return false;
+  // Ours (#1019): a dry profile must hide the inherited screen streaks as well as world drops.
+  if (platform::map_lighting() && renderer->enhanced_campaign_lighting()) return true;
   return effective_weather(*renderer).intensity > 0;
 }
 
