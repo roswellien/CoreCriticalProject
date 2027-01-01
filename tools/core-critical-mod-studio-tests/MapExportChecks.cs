@@ -156,7 +156,8 @@ internal static class MapExportChecks
         using (var game = new StreamWriter(new FileStream(
             file, FileMode.Create, FileAccess.Write, FileShare.ReadWrite)))
         {
-            var lines = complete.Split('\n');
+            // Every start has its own times, so two logs are never the same.
+            var lines = ("[0.351] I mw3 v1\n" + complete).Split('\n');
             foreach (var line in lines)
             {
                 Require(log.FindMissing() is not null, "A map counted before it had loaded.");
@@ -166,6 +167,12 @@ internal static class MapExportChecks
             Require(log.FindMissing() is null, "A map that runs wasn't recognised.");
         }
         await log.WaitAsync(Task.CompletedTask, minute, moment, CancellationToken.None);
+
+        var next = new MapLaunchLog(root, "ridge", "ridge");
+        File.AppendAllText(file, "[0.351] I mw3: this start's lines follow it\n");
+        Require(next.FindMissing() is not null, "Lines above this start's own counted for it.");
+        File.AppendAllText(file, complete);
+        Require(next.FindMissing() is null, "A map isn't recognised below an older log.");
 
         File.WriteAllText(file, complete.Replace("[ ridge ]", "[ ridge2 ]"));
         await ExpectAsync(() => log.WaitAsync(
@@ -247,6 +254,7 @@ internal static class MapExportChecks
             Path.Combine(root, "map"), MapProject.NewDocument("ridge", "Ridge", "c1"));
         var found = new JsonArray();
         bool wasBuilt = false;
+        TaskCompletionSource<JsonObject>? late = null;
         var bridge = new MapBridge("bridge.py", (arguments, _, _) =>
         {
             var reply = new JsonObject
@@ -260,6 +268,7 @@ internal static class MapExportChecks
             };
             if (arguments[3] == "map-check-project")
             {
+                if (late is not null) return late.Task;
                 reply["problems"] = found.DeepClone();
                 return Task.FromResult(reply);
             }
@@ -301,6 +310,18 @@ internal static class MapExportChecks
         await panel.PlayAsync();
         Require(isBusySeen && !panel.IsBusy && panel.Result.Text.Contains("Export the map first"),
             "A map without a pack was played, or the panel stayed busy.");
+
+        late = new TaskCompletionSource<JsonObject>();
+        var running = panel.CheckAsync();
+        panel.Show(MapProject.Create(
+            Path.Combine(root, "other"), MapProject.NewDocument("other", "Other", "c1")));
+        var shown = panel.Result.Text;
+        bool isReported = false;
+        panel.Failed += _ => isReported = true;
+        late.SetException(new InvalidDataException("Too late."));
+        await running;
+        Require(panel.Result.Text == shown && !isReported && !panel.IsBusy,
+            "A closed project's failure shows for the next one.");
         panel.Close();
     }
 

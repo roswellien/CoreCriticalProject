@@ -187,6 +187,7 @@ public partial class MapExportPanel : UserControl
         if (IsBusy || project is null) return;
         waiting?.Cancel();
         using var cancellation = new CancellationTokenSource();
+        var shown = project;
         operation = cancellation;
         mustFinish = false;
         ShowButtons();
@@ -198,9 +199,13 @@ public partial class MapExportPanel : UserControl
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
-            Result.Text = "Cancelled.";
+            if (project == shown) Result.Text = "Cancelled.";
         }
-        catch (Exception error) { ShowFailure(error); }
+        catch (Exception error)
+        {
+            // What happens to a project that was closed is no news for the next one.
+            if (project == shown) ShowFailure(error);
+        }
         finally
         {
             operation = null;
