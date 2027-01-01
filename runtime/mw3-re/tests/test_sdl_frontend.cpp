@@ -8754,6 +8754,96 @@ TEST(sdl_program_mods_enter_plays_an_entry_and_back) {
   fs::remove_all(dir, ec);
 }
 
+// #1017 campaign chooser end-to-end flows in the real program:
+// A: without any non-original campaign row, CAMPAIGN opens the pilot screen directly (no chooser).
+// B: with custom + broken rows, CAMPAIGN opens the chooser; PLAY on the original opens the stock
+//    pilot screen with 0 mounts; CANCEL returns to the chooser on mw3; BACK ends the session.
+// C: PLAY on a custom row restarts into the entry with --from-chooser; pilot CANCEL leaves back
+//    onto the chooser with that row selected and 0 mounts.
+// D: in a --launcher-ticks run with Instant Action mods mounted, CAMPAIGN opens the chooser
+//    without switching mods; PLAY on the original switches to 0 mods in place, and pilot CANCEL
+//    returns to the chooser on mw3.
+TEST(sdl_program_campaign_chooser_flows) {
+  namespace fs = std::filesystem;
+  const std::string game = MW3_GAME_DIR;
+  std::error_code ec;
+  if (!fs::exists(game + "/zbd/reader.zbd", ec)) return;
+  const std::string dir = std::string(MW3_TEST_TMP) + "/campaign chooser";
+  fs::remove_all(dir, ec);
+  auto put = [&](const std::string& rel, const std::string& text) {
+    fs::create_directories(fs::path(dir + "/" + rel).parent_path(), ec);
+    std::ofstream(dir + "/" + rel) << text;
+  };
+  auto run = [&](const std::vector<std::string>& extra, const char* name) {
+    std::vector<std::string> args = {"--install", game, "-nofmv", "--write-dir", dir + "/wd",
+                                     "--hidden", "--nosound", "--frame-ms", "33", "--seed", "1",
+                                     "--frames", "420"};
+    args.insert(args.end(), extra.begin(), extra.end());
+    const std::string log = dir + "/" + name + ".log";
+    int status = 0;
+    EXPECT(waited(spawn_mw3(args, log), &status, 240) && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    std::ifstream f(log);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  auto count = [](const std::string& text, const char* what, size_t from = 0) {
+    int n = 0;
+    for (size_t at = text.find(what, from); at != std::string::npos; at = text.find(what, at + 1)) ++n;
+    return n;
+  };
+  const size_t none = std::string::npos;
+
+  // A: plain write dir (no custom campaign) -> CAMPAIGN opens pilot screen, never the chooser.
+  fs::create_directories(dir + "/wd", ec);
+  const std::string a = run({"--click-at", "70,60@120"}, "a");
+  EXPECT(a.find("mw3: campaign chooser:") == none && a.find("mw3: closed, result 0") != none);
+
+  // Add a playable custom campaign and an unreadable campaign.
+  put("wd/mods/camp/mod.txt", "name=Camp\ncampaign=night.txt\ncampaign=bad.txt\n");
+  put("wd/mods/camp/night.txt",
+      "name=Long Night\ndescription=Dark skies.\nauthor=Ada\nop=Op 1\nmission=c1 1\n");
+  put("wd/mods/camp/bad.txt", "name=Bad\nbogus\n");
+
+  // B: CAMPAIGN -> chooser opens on mw3 (3 rows) -> PLAY original -> pilot CANCEL -> chooser
+  //    reopens on mw3 -> BACK ends session and stays on main menu.
+  const std::string b = run({"--click-at", "70,60@120", "--click-at", "420,320@170",
+                             "--click-at", "495,405@220", "--click-at", "495,405@270"},
+                            "b");
+  EXPECT(count(b, "mw3: campaign chooser: opened on mw3 (3 rows)") == 2);
+  EXPECT(count(b, "mw3: campaign chooser: PLAY mw3") == 1);
+  EXPECT(b.find("mounted") == none && b.find("mw3: closed, result 0") != none);
+
+  // C: CAMPAIGN -> select camp~night (row 1 at 90,141) -> PLAY -> restarts into camp~night ->
+  //    pilot CANCEL -> restarts onto chooser with camp~night selected and 0 mounts.
+  const std::string c = run({"--click-at", "70,60@120", "--click-at", "90,141@160",
+                             "--click-at", "420,320@200", "--then", "--click-at", "495,405@150"},
+                            "c");
+  const size_t play_custom = c.find("mw3: campaign chooser: PLAY camp~night");
+  const size_t entered = play_custom == none ? none : c.find("mw3: entry camp~night (Long Night): 1 mods", play_custom);
+  const size_t left = entered == none ? none : c.find("mw3: entry camp~night left: starting again on the campaign chooser", entered);
+  const size_t reopened = left == none ? none : c.find("mw3: campaign chooser: opened on camp~night (3 rows)", left);
+  EXPECT(play_custom != none && entered != none && left != none && reopened != none);
+  EXPECT(reopened != none && c.find("mw3: entry", reopened) == none &&
+         c.find("mounted", reopened) == none && c.find("mw3: closed, result 0", reopened) != none);
+
+  // D: --launcher-ticks with Instant Action mod mounted: CAMPAIGN opens chooser without switching
+  //    mods; PLAY on original switches to 0 mods in place; pilot CANCEL returns to chooser on mw3.
+  put("wd/mods/weps/mod.txt", "name=Weps\nweapon=GAUSS2 ammo=yes tech=sphere\n");
+  put("wd/campaigns/ia/mw3-campaign.txt", "ours\n");
+  put("wd/campaigns/ia/mods.txt", "mod=weps\n");
+  const std::string d = run({"--launcher-ticks", "--click-at", "70,60@120", "--click-at", "420,320@170",
+                             "--then", "--click-at", "495,405@150"},
+                            "d");
+  const size_t d_open = d.find("mw3: campaign chooser: opened on mw3 (3 rows)");
+  const size_t d_play = d_open == none ? none : d.find("mw3: campaign chooser: PLAY mw3", d_open);
+  const size_t d_switch = d_play == none ? none : d.find("mw3: mods switched without a new start: 0 mounted", d_play);
+  const size_t d_back = d_switch == none ? none : d.find("mw3: campaign chooser: opened on mw3 (3 rows)", d_switch);
+  EXPECT(d_open != none && d_play != none && d_switch != none && d_back != none);
+  EXPECT(d.find("mw3: mods switched", 0) == d_switch);  // never switched before PLAY
+  EXPECT(d_back != none && d.find("mw3: closed, result 0", d_back) != none);
+
+  fs::remove_all(dir, ec);
+}
+
 // Instant Action's own MODS (upgrades/mods/ia_mods_menu.h), each run one
 // process. A: a plain run, Instant Action (a pilot made), the MODS tab, a mod
 // ticked, ACCEPT: the game starts again into the entry ia with that mod

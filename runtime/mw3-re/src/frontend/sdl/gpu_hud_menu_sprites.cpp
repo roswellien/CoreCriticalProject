@@ -163,6 +163,59 @@ void GpuHud::register_menu_artwork(uint64_t identity,
   menu_artwork_miss_limit_logged_ = false;
 }
 
+void GpuHud::retire_transient_menu_artwork(const platform::HudImage* image) {
+  if (!image) return;
+  for (const auto& entry : transient_menu_artwork_)
+    if (entry.second.get() == image) return;
+  for (const auto& entry : artwork_)
+    if (entry.second.get() == image) return;
+  const auto res = resources_.find(image);
+  if (res == resources_.end()) return;
+  const int handle = res->second.texture;
+  const bool in_commands = std::any_of(
+      commands_.begin(), commands_.end(),
+      [handle](const Command& command) { return command.texture == handle; });
+  if (res->second.used < frame_ && !in_commands) {
+    remove_resolved_cache_entry(image);
+    renderer_.release_texture(handle);
+    resource_bytes_ -= res->second.image->pixels.size() * sizeof(uint32_t);
+    resources_.erase(res);
+  } else if (std::find(transient_resources_.begin(), transient_resources_.end(), image) ==
+             transient_resources_.end()) {
+    // Still referenced by the current or sealed menu frame: let the next
+    // begin_frame release it once recorded commands have been submitted.
+    transient_resources_.push_back(image);
+  }
+}
+
+void GpuHud::set_transient_menu_artwork(uint64_t identity,
+                                        std::shared_ptr<const platform::HudImage> image) {
+  if (!image || !menu_artwork_image_valid(*image))
+    throw std::runtime_error("Invalid transient menu artwork image");
+  const platform::HudImage* previous = nullptr;
+  if (const auto existing = transient_menu_artwork_.find(identity);
+      existing != transient_menu_artwork_.end()) {
+    previous = existing->second.get();
+  }
+  transient_menu_artwork_[identity] = std::move(image);
+  if (previous) retire_transient_menu_artwork(previous);
+  ++artwork_generation_;
+  logged_menu_artwork_misses_.clear();
+  menu_artwork_miss_limit_logged_ = false;
+}
+
+void GpuHud::clear_transient_menu_artwork() {
+  if (transient_menu_artwork_.empty()) return;
+  std::vector<const platform::HudImage*> retired;
+  retired.reserve(transient_menu_artwork_.size());
+  for (const auto& entry : transient_menu_artwork_) retired.push_back(entry.second.get());
+  transient_menu_artwork_.clear();
+  for (const platform::HudImage* image : retired) retire_transient_menu_artwork(image);
+  ++artwork_generation_;
+  logged_menu_artwork_misses_.clear();
+  menu_artwork_miss_limit_logged_ = false;
+}
+
 bool GpuHud::wants_source_alpha_images() const {
   return menu_presentation_.active && target_ != nullptr && !observation_only_;
 }
@@ -206,7 +259,7 @@ bool GpuHud::draw_menu_sprite(const zimg::Texture* source, uint16_t key, int64_t
   // only where it is exactly 0. It is deliberately not blit16's draw threshold
   // (alphas 1..3 are not drawn): packs were keyed this way, and matching blit16
   // instead would change the identity of every image with faint alpha edges.
-  const bool look_up_artwork = !artwork_.empty();
+  const bool look_up_artwork = !artwork_.empty() || !transient_menu_artwork_.empty();
   std::vector<uint16_t> identity_pixels(look_up_artwork ? count : 0);
   uint64_t content_hash = 0xcbf29ce484222325ULL;
   fold_word(content_hash, uint32_t(width));
@@ -261,8 +314,11 @@ bool GpuHud::draw_menu_sprite(const zimg::Texture* source, uint16_t key, int64_t
       if (!native_is_text) log_menu_artwork_miss(0, width, height);  // logs "no pack" once
     } else {
       const uint64_t identity = platform::hud_identity(width, height, identity_pixels);
-      const auto found = artwork_.find(identity);
-      if (found != artwork_.end()) {
+      if (const auto transient = transient_menu_artwork_.find(identity);
+          transient != transient_menu_artwork_.end()) {
+        selected = transient->second;
+        kind = MenuSpriteSource::kArtwork;
+      } else if (const auto found = artwork_.find(identity); found != artwork_.end()) {
         selected = found->second;
         kind = MenuSpriteSource::kArtwork;
       } else if (!native_is_text) {

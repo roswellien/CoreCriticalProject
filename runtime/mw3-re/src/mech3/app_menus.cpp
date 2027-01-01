@@ -41,6 +41,7 @@
 #include "mech3/mission.h"
 #include "mech3/mod_campaign.h"
 #include "mech3/mods_menu.h"
+#include "mech3/campaign_chooser.h"
 #include "upgrades/mods/ia_mods_menu.h"
 #include "mech3/mech_salvage.h"
 #include "mech3/options_menu.h"
@@ -222,6 +223,9 @@ const std::vector<ScreenGroups>& screen_groups() {
       // Ours: the MODS screen, the pilot screen's groups; the left one reaches past its three tabs under
       // CAMPAIGNS (MISSIONS, IMPORT, INFO, to x 268).
       {kModsScreenCtor, {{0, 0, 275, 480, kLeft}, {275, 0, 640, 480, kRight}}, {{0, 0, 619, 320}}},
+      // Ours (#1017): campaign chooser; left box left, wider card box (292..619) and PLAY/BACK right;
+      // LINES2 stretched at column 278 in the gap between the left box (265) and the card box (292).
+      {kCampaignChooserScreenCtor, {{0, 0, 275, 480, kLeft}, {275, 0, 640, 480, kRight}}, {{0, 0, 619, 278}}},
       {kIaModsScreenCtor, {{0, 430, 400, 480, kLeft}, {0, 0, 200, 480, kLeft}, {200, 0, 640, 480, kRight}}, {{0, 0, 619, 320}}},
       {kMpModsScreenCtor, {{0, 430, 400, 480, kLeft}, {0, 0, 200, 480, kLeft}, {200, 0, 640, 480, kRight}}, {{0, 0, 619, 320}}},
       // The game options: the settings' panel left, the screens' box,
@@ -511,6 +515,11 @@ Handle GameEngine::construct(uint32_t ctor, std::initializer_list<Arg> args) {
       return screen(sizeof(ModsScreen), [](GameEngine& e, Handle s) -> MenuScreen* { return new ModsScreen(e, s); });
     case kModsStateCtor:
       return state([](Handle h) -> MenuState* { return new ModsState(h); });
+    case kCampaignChooserScreenCtor:  // ours (#1017): the campaign chooser
+      return screen(sizeof(CampaignChooserScreen),
+                    [](GameEngine& e, Handle s) -> MenuScreen* { return new CampaignChooserScreen(e, s); });
+    case kCampaignChooserStateCtor:
+      return state([](Handle h) -> MenuState* { return new CampaignChooserState(h); });
     case kIaModsScreenCtor:  // ours: Instant Action's MODS
       return screen(sizeof(IaModsScreen), [](GameEngine& e, Handle s) -> MenuScreen* { return new IaModsScreen(e, s); });
     case kIaModsStateCtor:

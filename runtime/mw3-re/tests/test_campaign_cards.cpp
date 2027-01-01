@@ -1,19 +1,28 @@
 // Campaign chooser card data, bounded MW3H-v1 picture loading/cache, and
 // chooser session/failure rules (#1017 PR 2, steps 2a, 2b and 2d).
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "check.h"
+#include "gamez/zimage/zimg_library.h"
+#include "gamez/ztwod/twod_host.h"
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/app.h"
 #include "mech3/app_states.h"
+#include "mech3/campaign_chooser.h"
+#include "mech3/mainmenu.h"
 #include "mech3/mod_campaign.h"
 #include "mech3/mods.h"
+#include "mech3/mods_menu.h"
 #include "mech3/mods_tables.h"
+#include "platform/prepared_hud.h"
 #include "upgrades/mods/campaign_cards.h"
 #include "upgrades/mods/campaign_entries.h"
 #include "upgrades/mods/entry_run.h"
@@ -555,4 +564,399 @@ TEST(chooser_main_state_late_failures_and_normal_leave) {
     EXPECT(leaves == 3 && recorded_code.empty() && mech3::entry_run().left);
 
     mech3::set_app(previous_app);
+}
+
+TEST(campaign_chooser_formatting_wrapping_and_raster_helpers) {
+    mech3::CampaignCard orig;
+    orig.entry = "mw3";
+    orig.title = "MechWarrior 3";
+    orig.original = true;
+    orig.mission_count = 20;
+    orig.author = "Ignored";
+    orig.version = "9.9";
+    orig.problem = "ignored";
+    EXPECT(mech3::campaign_chooser_row_text(orig) == "MechWarrior 3");
+    EXPECT(mech3::campaign_chooser_meta_line(orig) == "20 missions");
+
+    mech3::CampaignCard custom;
+    custom.entry = "camp~night";
+    custom.title = "Long Night";
+    custom.author = "Ada";
+    custom.version = "1.2";
+    custom.mission_count = 1;
+    EXPECT(mech3::campaign_chooser_row_text(custom) == "Long Night");
+    EXPECT(mech3::campaign_chooser_meta_line(custom) == "Ada, version 1.2 - 1 mission");
+    custom.problem = "missing mod";
+    EXPECT(mech3::campaign_chooser_row_text(custom) == "Long Night !");
+
+    mech3::CampaignCard gone;
+    gone.entry = "gone~x";
+    gone.title = "Gone";
+    gone.problem = "not installed";
+    gone.mission_count = -1;
+    EXPECT(mech3::campaign_chooser_row_text(gone) == "Gone !");
+    EXPECT(mech3::campaign_chooser_meta_line(gone).empty());
+
+    // Wrapping fits within max_lines without ellipsis, and truncates overflow with "...".
+    auto fit12 = [](const std::string& s) { return s.size() <= 12; };
+    const auto short_lines = mech3::campaign_chooser_wrap_lines("Alpha beta", 3, fit12);
+    EXPECT(short_lines.size() == 1 && short_lines[0] == "Alpha beta");
+    const auto long_lines = mech3::campaign_chooser_wrap_lines(
+        "One two three four five six seven eight nine ten", 3, fit12);
+    EXPECT(long_lines.size() == 3);
+    for (const std::string& line : long_lines) EXPECT(line.size() <= 12);
+    EXPECT(long_lines.back().size() >= 3 &&
+           long_lines.back().compare(long_lines.back().size() - 3, 3, "...") == 0);
+
+    // Cover-crop of HudImage: exact 2:1 returns same shared_ptr; tall image crops vertically.
+    auto exact = std::make_shared<platform::HudImage>();
+    exact->width = 20;
+    exact->height = 10;
+    exact->pixels.assign(200, 0xff112233u);
+    EXPECT(mech3::campaign_chooser_cover_crop_hud_image(exact, 312, 156) == exact);
+
+    auto square = std::make_shared<platform::HudImage>();
+    square->width = 8;
+    square->height = 8;
+    square->pixels.assign(64, 0xff0000ffu);  // red in top/bottom bands (cropped off)
+    for (unsigned y = 2; y < 6; ++y)
+        for (unsigned x = 0; x < 8; ++x)
+            square->pixels[size_t(y) * 8 + x] = 0xff00ff00u;  // pure green in middle 8x4 band
+    const auto cropped = mech3::campaign_chooser_cover_crop_hud_image(square, 312, 156);
+    EXPECT(cropped && cropped->width == 8 && cropped->height == 4 &&
+           cropped->pixels.front() == 0xff00ff00u && cropped->pixels.back() == 0xff00ff00u);
+
+    std::vector<uint16_t> rgb565(8 * 4, 0);
+    EXPECT(mech3::campaign_chooser_cover_crop_rgba_to_rgb565(*square, rgb565.data(), 8, 4));
+    EXPECT(rgb565.front() == 0x07e0u && rgb565.back() == 0x07e0u);
+
+    // Cover-crop of native zimg::Texture: wide texture crops horizontally to center band.
+    zimg::Texture src{};
+    src.width = 16;
+    src.height = 4;
+    src.width_again = 16;
+    std::vector<uint16_t> src_px(64, 0xf800u);  // red on left/right wings (cropped off)
+    for (int y = 0; y < 4; ++y)
+        for (int x = 4; x < 12; ++x) src_px[size_t(y) * 16 + x] = 0x001fu;  // blue center 8x4
+    src.pixels = src_px.data();
+    std::fill(rgb565.begin(), rgb565.end(), uint16_t(0));
+    EXPECT(mech3::campaign_chooser_cover_crop_texture_to_rgb565(src, rgb565.data(), 8, 4));
+    EXPECT(rgb565.front() == 0x001fu && rgb565.back() == 0x001fu);
+
+    // Drawn title panel fills opaque RGB565 with distinct border and interior.
+    std::vector<uint16_t> panel(32 * 16, 0);
+    mech3::campaign_chooser_fill_panel_rgb565(panel.data(), 32, 16);
+    EXPECT(panel[0] != 0 && panel[8 * 32 + 16] != 0 && panel[0] != panel[8 * 32 + 16]);
+}
+
+namespace {
+struct ChooserTestEngine : mech3::Engine {
+    std::vector<mech3::Handle> pushed;
+    std::vector<uint32_t> popped;
+    std::vector<std::string> ops;
+    mech3::Handle campaign_handle = 0x1001;
+    int input_polls = 0;
+    int flips = 0;
+    int transient_sets = 0;
+    int transient_clears = 0;
+    uint64_t last_transient_id = 0;
+    std::shared_ptr<const platform::HudImage> last_transient_img;
+    std::shared_ptr<const platform::HudImage> hd_bg_crop;
+    zimg::Texture* native_bg = nullptr;
+    int state_escapes = 0;
+
+    uint32_t peek32(uint32_t addr) override {
+        if (addr == mech3::menu_global(mech3::MainMenuButton::kNewCampaign)) return campaign_handle;
+        return 0;
+    }
+    void push_state(mech3::Handle state, uint32_t) override {
+        pushed.push_back(state);
+        ops.push_back("push:" + std::to_string(state));
+    }
+    void pop_state(uint32_t arg) override {
+        popped.push_back(arg);
+        ops.push_back("pop");
+    }
+    uint32_t vcall(mech3::Handle, uint32_t slot, std::initializer_list<mech3::Arg>) override {
+        if (slot == 0x28) {
+            ++state_escapes;
+            ops.push_back("escape");
+        }
+        return 0;
+    }
+    void input_poll(uint8_t) override { ++input_polls; }
+    uint32_t key_state(int32_t) override { return 0; }
+    void sound_update(int32_t, int32_t) override {}
+    void video_lock() override {}
+    void video_unlock() override {}
+    void video_flip(int32_t, int32_t, int32_t, int32_t) override { ++flips; }
+    int32_t fast_menu() override { return 1; }
+    mech3::Handle video_back_buffer() override { return 0; }
+    mech3::Handle video_buffer_da0() override { return 0; }
+    mech3::Handle video_buffer_d90() override { return 0; }
+    mech3::Handle video_target() override { return 0; }
+    void render_set_target2(mech3::Handle, mech3::Handle, mech3::Handle, mech3::Handle) override {}
+    bool main_menu_background(zimg::Texture** image, uint8_t* moving) override {
+        if (image) *image = native_bg;
+        if (moving) *moving = 0;
+        return native_bg != nullptr;
+    }
+    void set_transient_menu_artwork(uint64_t identity,
+                                    std::shared_ptr<const platform::HudImage> image) override {
+        ++transient_sets;
+        last_transient_id = identity;
+        last_transient_img = std::move(image);
+    }
+    void clear_transient_menu_artwork() override {
+        ++transient_clears;
+        last_transient_img.reset();
+    }
+    std::shared_ptr<const platform::HudImage> hd_menu_background_crop(int, int) const override {
+        return hd_bg_crop;
+    }
+};
+
+struct ChooserTestHost : ztwod::Host {
+    int live_textures = 0;
+    zimg::Texture* image_new(int32_t w, int32_t h) override {
+        auto* t = static_cast<zimg::Texture*>(std::calloc(1, sizeof(zimg::Texture)));
+        t->flags = zimg::kTwoBytes | zimg::kPixelsOwned;
+        t->width = static_cast<int16_t>(w);
+        t->height = static_cast<int16_t>(h);
+        t->width_again = t->width;
+        t->pixel_count = w * h;
+        t->pixels = std::calloc(static_cast<size_t>(w > 0 ? w : 1) * (h > 0 ? h : 1), 2);
+        ++live_textures;
+        return t;
+    }
+    zimg::Texture* image_release(zimg::Texture* t) override {
+        if (t) {
+            --live_textures;
+            std::free(t->pixels);
+            std::free(t->alpha);
+            std::free(t->palette);
+            std::free(t);
+        }
+        return nullptr;
+    }
+};
+}  // namespace
+
+TEST(campaign_chooser_main_menu_button_and_main_state_update) {
+    RuntimeStateGuard guard;
+    PackLibraryGuard pack_guard("");
+    const fs::path wd = tmp("chooser_button_and_state");
+    const std::string saved_wd = mech3::mods_menu_write_dir();
+    const mech3::Handle saved_chooser = mech3::campaign_chooser_state();
+    const mech3::LauncherRun saved_launcher = mech3::launcher_run();
+    mech3::mods_menu_write_dir() = wd.string();
+    mech3::campaign_chooser_state() = 0x2002;
+
+    ChooserTestEngine engine;
+    mech3::Mech3App* previous_app = mech3::app_if_any();
+    mech3::reset_states();
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    app.set_defaults();
+
+    // 1. No custom campaign: CAMPAIGN runs launcher_run().select then pushes Campaign state.
+    int select_calls = 0;
+    bool select_from_chooser = true;
+    mech3::launcher_run() = {};
+    mech3::launcher_run().enabled = true;
+    mech3::launcher_run().select = [&](mech3::LauncherRun::Mode mode, bool from_chooser) {
+        ++select_calls;
+        select_from_chooser = from_chooser;
+        EXPECT(mode == mech3::LauncherRun::kCampaign);
+        return false;
+    };
+    mech3::MainMenuButton campaign_btn(engine, mech3::MainMenuButton::kNewCampaign);
+    campaign_btn.on_left_up();
+    EXPECT(select_calls == 1 && !select_from_chooser);
+    EXPECT(engine.pushed.size() == 1 && engine.pushed[0] == engine.campaign_handle);
+
+    // 2. Add a custom campaign: CAMPAIGN opens the chooser BEFORE launcher_run().select runs.
+    put(wd / "mods/camp/mod.txt", "name=Camp\ncampaign=night.txt\n");
+    put(wd / "mods/camp/night.txt", "name=Long Night\nmission=c1 1\n");
+    engine.pushed.clear();
+    select_calls = 0;
+    campaign_btn.on_left_up();
+    EXPECT(select_calls == 0);
+    EXPECT(engine.pushed.size() == 1 && engine.pushed[0] == 0x2002);
+
+    // 3. MainState::update opens chooser on open=true (clearing open) before ShellState::update.
+    engine.pushed.clear();
+    engine.input_polls = 0;
+    engine.flips = 0;
+    mech3::entry_run() = {};
+    mech3::chooser_run() = {};
+    mech3::chooser_run().open = true;
+    mech3::chooser_run().entry = "camp~night";
+    mech3::states().main.update();
+    EXPECT(!mech3::chooser_run().open && engine.pushed.size() == 1 && engine.pushed[0] == 0x2002);
+    EXPECT(engine.input_polls == 0 && engine.flips == 0);
+
+    // 4. MainState::update opens chooser on session=true (keeping session=true).
+    engine.pushed.clear();
+    mech3::chooser_run().session = true;
+    mech3::states().main.update();
+    EXPECT(mech3::chooser_run().session && engine.pushed.size() == 1 && engine.pushed[0] == 0x2002);
+    EXPECT(engine.input_polls == 0 && engine.flips == 0);
+
+    // 5. With no custom rows left, MainState::update clears session and shows main menu.
+    std::error_code ec;
+    fs::remove_all(wd / "mods", ec);
+    engine.pushed.clear();
+    mech3::chooser_run().session = true;
+    mech3::chooser_run().failed = mech3::kChooserFailedStorage;
+    mech3::states().main.update();
+    EXPECT(!mech3::chooser_run().session && mech3::chooser_run().failed.empty());
+    EXPECT(engine.pushed.empty() && engine.input_polls == 1 && engine.flips == 1);
+
+    mech3::set_app(previous_app);
+    mech3::launcher_run() = saved_launcher;
+    mech3::campaign_chooser_state() = saved_chooser;
+    mech3::mods_menu_write_dir() = saved_wd;
+}
+
+TEST(campaign_chooser_screen_play_back_escape_and_picture_identity) {
+    RuntimeStateGuard guard;
+    PackLibraryGuard pack_guard("");
+    const fs::path wd = tmp("chooser_screen");
+    const std::string saved_wd = mech3::mods_menu_write_dir();
+    const mech3::LauncherRun saved_launcher = mech3::launcher_run();
+    const mech3::CampaignChooserPlay saved_play = mech3::campaign_chooser_play();
+    mech3::mods_menu_write_dir() = wd.string();
+
+    put(wd / "mods/camp/mod.txt",
+        "name=Camp\nauthor=Ada\nversion=1.0\ncampaign=good.txt\ncampaign=bad.txt\ncampaign=nopick.txt\n");
+    put(wd / "mods/camp/good.txt",
+        "name=Good Campaign\ndescription=A pictured campaign.\npicture=art/card.rgba\nmission=c1 1\n");
+    put(wd / "mods/camp/bad.txt", "name=Broken\nbogus\n");
+    put(wd / "mods/camp/nopick.txt", "name=Plain Panel\nmission=c1 1\n");
+    write_mw3h(wd / "mods/camp/art/card.rgba", 16, 8);
+
+    ChooserTestHost host;
+    ztwod::Host* prev_host = &ztwod::host();
+    ztwod::set_host(&host);
+
+    ChooserTestEngine engine;
+    auto hd_bg = std::make_shared<platform::HudImage>();
+    hd_bg->width = 32;
+    hd_bg->height = 16;
+    hd_bg->pixels.assign(32 * 16, 0xff224466u);
+    engine.hd_bg_crop = hd_bg;
+
+    mech3::Mech3App* previous_app = mech3::app_if_any();
+    mech3::reset_states();
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    app.set_defaults();
+
+    mech3::chooser_run() = {};
+    mech3::chooser_run().entry = "camp~good";
+    mech3::chooser_run().failed = mech3::kChooserFailedMountRefused;
+    mech3::launcher_run() = {};
+
+    {
+        mech3::CampaignChooserScreen screen(engine, 0x3003);
+        EXPECT(screen.cards.size() == 4);
+        EXPECT(screen.chosen_card() && screen.chosen_card()->entry == "camp~good");
+        EXPECT(screen.active_note ==
+               mech3::chooser_failure_message(mech3::kChooserFailedMountRefused));
+
+        // Picture texture is opaque and its exact RGB565 identity was registered.
+        EXPECT(screen.picture_tex && screen.picture_tex->alpha == nullptr &&
+               (screen.picture_tex->flags & zimg::kAlpha) == 0);
+        std::vector<uint16_t> id_pixels(
+            static_cast<size_t>(mech3::CampaignChooserScreen::kPicW) *
+            mech3::CampaignChooserScreen::kPicH);
+        std::memcpy(id_pixels.data(), screen.picture_tex->pixels,
+                    id_pixels.size() * sizeof(uint16_t));
+        const uint64_t expected_id = platform::hud_identity(
+            mech3::CampaignChooserScreen::kPicW, mech3::CampaignChooserScreen::kPicH, id_pixels);
+        EXPECT(engine.transient_sets == 1 && engine.last_transient_id == expected_id &&
+               engine.last_transient_img != nullptr && !screen.showing_panel);
+
+        // PLAY on custom row calls campaign_chooser_play().
+        std::string played_entry;
+        mech3::campaign_chooser_play() = [&](const std::string& entry, std::string*) {
+            played_entry = entry;
+            return true;
+        };
+        screen.on_button(mech3::CampaignChooserScreen::kPlay, 0, 0);
+        EXPECT(played_entry == "camp~good");
+
+        // Selecting a row with no picture clears the failure note and falls back to drawn panel.
+        int32_t nopick_idx = -1, bad_idx = -1, orig_idx = -1;
+        for (size_t i = 0; i < screen.cards.size(); ++i) {
+            if (screen.cards[i].entry == "camp~nopick") nopick_idx = static_cast<int32_t>(i);
+            if (screen.cards[i].entry == "camp~bad") bad_idx = static_cast<int32_t>(i);
+            if (screen.cards[i].original) orig_idx = static_cast<int32_t>(i);
+        }
+        EXPECT(nopick_idx >= 0 && bad_idx >= 0 && orig_idx >= 0);
+
+        screen.select_row(nopick_idx, true);
+        EXPECT(screen.active_note.empty() && mech3::chooser_run().failed.empty() &&
+               screen.showing_panel && engine.last_transient_img == nullptr);
+
+        // PLAY on broken row is refused and explains why in active_note.
+        screen.select_row(bad_idx, true);
+        played_entry.clear();
+        engine.ops.clear();
+        screen.on_button(mech3::CampaignChooserScreen::kPlay, 0, 0);
+        EXPECT(played_entry.empty() && engine.ops.empty() &&
+               screen.active_note.find("Cannot be played:") != std::string::npos);
+
+        // Selecting original registers the HD background crop as transient artwork.
+        screen.select_row(orig_idx, true);
+        EXPECT(!screen.showing_panel && engine.last_transient_img == hd_bg);
+
+        // PLAY on original in launcher run calls select(kCampaign, true) first; when true, stops.
+        int select_calls = 0;
+        bool got_from_chooser = false;
+        mech3::launcher_run().enabled = true;
+        mech3::launcher_run().select = [&](mech3::LauncherRun::Mode mode, bool from_chooser) {
+            ++select_calls;
+            got_from_chooser = from_chooser;
+            EXPECT(mode == mech3::LauncherRun::kCampaign);
+            return true;
+        };
+        engine.ops.clear();
+        screen.on_button(mech3::CampaignChooserScreen::kPlay, 0, 0);
+        EXPECT(select_calls == 1 && got_from_chooser && engine.ops.empty());
+
+        // When select returns false: sets session, pops chooser, pushes Campaign in exact order.
+        mech3::launcher_run().select = [](mech3::LauncherRun::Mode, bool) { return false; };
+        engine.ops.clear();
+        mech3::chooser_run().session = false;
+        screen.on_button(mech3::CampaignChooserScreen::kPlay, 0, 0);
+        EXPECT(mech3::chooser_run().session && mech3::chooser_run().entry == "mw3" &&
+               engine.ops == std::vector<std::string>({"pop", "push:" + std::to_string(engine.campaign_handle)}));
+
+        // BACK ends the chooser session and invokes state escape.
+        engine.ops.clear();
+        screen.on_button(mech3::CampaignChooserScreen::kBack, 0, 0);
+        EXPECT(!mech3::chooser_run().session && !mech3::chooser_run().open &&
+               mech3::chooser_run().failed.empty() && engine.state_escapes == 1);
+    }
+
+    // Destructor cleared transient artwork, picture cache, and released all owned textures.
+    EXPECT(host.live_textures == 0 && mech3::campaign_card_picture_cache_bytes() == 0 &&
+           engine.last_transient_img == nullptr);
+
+    // CampaignChooserState::escape() also clears chooser_run().session.
+    mech3::chooser_run().session = true;
+    mech3::chooser_run().open = true;
+    mech3::chooser_run().failed = mech3::kChooserFailedStorage;
+    mech3::CampaignChooserState state(0x3003);
+    state.escape();
+    EXPECT(!mech3::chooser_run().session && !mech3::chooser_run().open &&
+           mech3::chooser_run().failed.empty());
+
+    mech3::set_app(previous_app);
+    ztwod::set_host(prev_host);
+    mech3::campaign_chooser_play() = saved_play;
+    mech3::launcher_run() = saved_launcher;
+    mech3::mods_menu_write_dir() = saved_wd;
 }

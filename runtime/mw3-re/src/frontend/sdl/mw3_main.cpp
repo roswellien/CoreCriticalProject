@@ -151,6 +151,7 @@
 #include "upgrades/reference/reference.h"
 #include "upgrades/settings/upgrades.h"
 #include "mech3/game_editor.h"
+#include "mech3/campaign_chooser.h"
 #include "mech3/mp_connect.h"
 #include "mech3/options.h"
 #include "mech3/pause_menu.h"
@@ -2107,6 +2108,7 @@ void forget_closed_session() {
   // These hold the closed session's objects until the next session sets its own.
   mech3::chooser_run() = {};
   mech3::launcher_run().select = nullptr;
+  mech3::campaign_chooser_play() = nullptr;
   mech3::mods_menu_play() = nullptr;
   mech3::mods_menu_test_restart() = nullptr;
   mech3::ia_mods_restart() = nullptr;
@@ -4164,6 +4166,17 @@ int play_session(const Args& a, sdlfe::SdlWindow& window, platform::VideoForWind
         std::printf("mw3: MODS: starting again into entry %s\n", entry.c_str());
         sdlfe::RestartTo to;
         to.entry = entry, to.screen = sdlfe::RestartTo::kPlay;
+        sdlfe::restart_ask(to);
+        app.replace(app.state(4), 0);
+        return true;
+      };
+      // Ours (#1017): campaign chooser's PLAY on a custom row: restart into the entry with --from-chooser.
+      mech3::campaign_chooser_play() = [&app](const std::string& entry, std::string*) {
+        std::printf("mw3: campaign chooser: starting again into entry %s\n", entry.c_str());
+        sdlfe::RestartTo to;
+        to.entry = entry;
+        to.screen = sdlfe::RestartTo::kPlay;
+        to.from_chooser = true;
         sdlfe::restart_ask(to);
         app.replace(app.state(4), 0);
         return true;

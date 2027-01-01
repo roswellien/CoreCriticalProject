@@ -745,6 +745,16 @@ class GameEngine : public Engine {
   bool hd_menu_background_ready() const override {  // ours (#552): the presenter owns HD readiness
     return p_.screen && p_.screen->hd_menu_background_ready();
   }
+  void set_transient_menu_artwork(uint64_t identity,
+                                  std::shared_ptr<const platform::HudImage> image) override {
+    if (p_.screen) p_.screen->set_transient_menu_artwork(identity, std::move(image));
+  }
+  void clear_transient_menu_artwork() override {
+    if (p_.screen) p_.screen->clear_transient_menu_artwork();
+  }
+  std::shared_ptr<const platform::HudImage> hd_menu_background_crop(int width, int height) const override {
+    return p_.screen ? p_.screen->hd_menu_background_crop(width, height) : nullptr;
+  }
   uint32_t making_ctor_ = 0;                              // the constructor construct() is in (0 none)
   int buffer_height() const { return height_; }
 

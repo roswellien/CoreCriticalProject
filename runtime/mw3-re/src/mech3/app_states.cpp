@@ -1,4 +1,5 @@
 #include "mech3/mainmenu.h"
+#include "mech3/campaign_chooser.h"
 #include "mech3/mod_campaign.h"
 #include "mech3/mods_menu.h"
 #include "upgrades/editor/mods_edit.h"
@@ -1448,7 +1449,10 @@ bool MainState::enter() {
   en.screen_refresh(screen_);
   for (const auto& m : kMenus) en.poke32(m.global, en.construct(m.ctor, {}));
   if (options_upgrades_page()) options_upgrades_state() = en.construct(kUpgradesStateCtor, {});  // ours
-  if (mods_menu_page()) mods_menu_state() = en.construct(kModsStateCtor, {});  // ours
+  if (mods_menu_page()) {
+    mods_menu_state() = en.construct(kModsStateCtor, {});  // ours
+    campaign_chooser_state() = en.construct(kCampaignChooserStateCtor, {});  // ours (#1017)
+  }
   en.twod_reset(en.peek32(0x609854));
   reset_idle();
   // Ours (upgrades/game_boxes.h, W16): the original's own message boxes in the game's box from here on (the
@@ -1575,6 +1579,19 @@ bool MainState::update() {
   // mission and ENTER's pop of MODS resume it in the same batch as the next
   // command, so it never updates between.
   if (entered_campaign()) campaign_leave();
+  // Ours (#1017): in a stock run only, before ShellState::update (never from
+  // enter or resume, so pilot_menu's queued pop-then-replace into briefing
+  // passes untouched), open or return to the campaign chooser when asked.
+  if (ChooserRun& cr = chooser_run(); cr.open || cr.session) {
+    cr.open = false;
+    if (const Handle s = campaign_chooser_state();
+        s && campaign_chooser_has_custom(mods_menu_write_dir())) {
+      en.push_state(s, 0);
+      return false;
+    }
+    cr.session = false;
+    cr.failed.clear();
+  }
   const bool r = ShellState::update();
   idle_ = idle_ - en.frame_dt();
   const Handle s = screen_;
@@ -1607,6 +1624,7 @@ void MainState::leave() {
   }
   if (const Handle u = options_upgrades_state()) en.vcall(u, 0x00, {1}), options_upgrades_state() = 0;  // ours
   if (const Handle m = mods_menu_state()) en.vcall(m, 0x00, {1}), mods_menu_state() = 0;  // ours
+  if (const Handle m = campaign_chooser_state()) en.vcall(m, 0x00, {1}), campaign_chooser_state() = 0;  // ours (#1017)
   if (const Handle m = ia_mods_state()) en.vcall(m, 0x00, {1}), ia_mods_state() = 0;  // ours
   if (const Handle m = mp_mods_state()) en.vcall(m, 0x00, {1}), mp_mods_state() = 0;  // ours
   if (save_pilots_) en.pilot_delete("mechlab");

@@ -4,6 +4,7 @@
 #include "gamez/zrender/zrndr_blit.h"
 #include "gamez/zreader/zreader.h"
 #include "mech3/app.h"
+#include "mech3/campaign_chooser.h"
 #include "mech3/mods_menu.h"
 #include "upgrades/mods/entry_run.h"
 #include "upgrades/mods/ia_mods_menu.h"
@@ -57,6 +58,17 @@ void MainMenuButton::on_left_up() {
     Control::on_left_up();
     if (const Handle s = mods_menu_state()) e_.push_state(s, 0);
     return;
+  }
+  // Ours (#1017): CAMPAIGN opens the chooser when at least one non-original
+  // campaign row exists, before launcher_run().select runs; PLAY on the
+  // original calls select with the from-chooser flag.
+  if (kind == kNewCampaign) {
+    if (const Handle s = campaign_chooser_state();
+        s && campaign_chooser_has_custom(mods_menu_write_dir())) {
+      Control::on_left_up();
+      e_.push_state(s, 0);
+      return;
+    }
   }
   if (LauncherRun& run = launcher_run(); run.enabled && run.select) {
     if (kind == kInstantAction && run.select(LauncherRun::kInstantAction, false)) return;

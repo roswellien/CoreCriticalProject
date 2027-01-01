@@ -921,25 +921,49 @@ Tests: `sdl_restart_args_are_the_starts_own`,
 `sdl_program_restarts_into_and_out_of_an_entry` (one process: into Instant
 Action's entry, CANCEL, MODS), `campaign_entry_keeps_its_own_saved_loadouts`.
 
-### Campaign chooser data and session options (#1017, steps 2a, 2b, 2d)
+### Campaign chooser (#1017, steps 2a–2d)
 
-The in-game campaign chooser screen itself is wired in step 2c; its card
-data, bounded picture loader, start options and pack checks live here:
+When at least one non-original campaign row exists, `CAMPAIGN` on the main
+menu (or the `C` hotkey) opens the in-game campaign chooser
+(`src/mech3/campaign_chooser.{h,cpp}`, `CHOOSERDIALOG` in `patch12_edits.cpp`,
+layout and GPU presentation in `docs/menus.md` section 15); with no
+non-original row, `CAMPAIGN` opens the stock pilot screen directly as before.
 
 - **Card data and pictures** (`upgrades/mods/campaign_cards.h`):
   `campaign_cards(write_dir)` shares MODS's campaign row builder
   (`mods_entry_rows_from`) from one catalog read, keeping row order in step.
   The original campaign row never carries a problem (the chooser launches it
-  plain) and uses the main menu background. Copies resolve `description`,
-  `picture` and `mission_count` along `base=` chains (up to 32 steps, loops
-  and broken bases marked as problems); for packs, `pack.json` `author` and
-  `version` take precedence over `mod.txt` (with a campaign file's `author=`
-  still winning over both), while MODS rows keep reading `mod.txt`.
-  `campaign_card_picture(card)` refuses links along the mod root and relative
-  path, requires a regular file, decodes MW3H-v1 through
-  `platform::load_hud_image` up to 1024 x 1024 (4 MiB), logs each failing
-  path once per process, falls back to null (drawn panel), and caches up to
-  16 MiB LRU (`campaign_card_picture_cache_clear()` releases it).
+  plain) and uses the main menu background (HD when loaded, cover-cropped via
+  `Screen2D::hd_menu_background_crop`, else the native main menu background).
+  Copies resolve `description`, `picture` and `mission_count` along `base=`
+  chains (up to 32 steps, loops and broken bases marked as problems); for
+  packs, `pack.json` `author` and `version` take precedence over `mod.txt`
+  (with a campaign file's `author=` still winning over both), while MODS rows
+  keep reading `mod.txt`. `campaign_card_picture(card)` refuses links along
+  the mod root and relative path, requires a regular file, decodes MW3H-v1
+  through `platform::load_hud_image` up to 1024 x 1024 (4 MiB), logs each
+  failing path once per process, falls back to null (drawn title panel), and
+  caches up to 16 MiB LRU (`campaign_card_picture_cache_clear()` releases it
+  when the chooser closes).
+- **Screen, PLAY, BACK and returning** (`mech3/campaign_chooser.cpp`,
+  `mech3/mainmenu.cpp`, `mech3/app_states.cpp`): `MainMenuButton::on_left_up`
+  checks for a non-original row and opens the chooser before
+  `launcher_run().select` runs. `PLAY` refuses a broken non-original row and
+  shows its reason in the note. `PLAY` on the original calls
+  `launcher_run().select(kCampaign, true)` first (switching mods or restarting
+  with `--launcher-stock --open-campaign --from-chooser` when mounts differ);
+  otherwise it marks `chooser_run().session = true`, pops the chooser and
+  pushes the Campaign state without a main-menu update between. `PLAY` on a
+  custom row restarts with `--entry ID --entry-play --from-chooser`. `BACK`
+  and Escape end the chooser session (`session = false`). In stock runs,
+  `MainState::update` opens or returns to the chooser before
+  `ShellState::update` (never from `enter` or `resume`, so accepting a pilot
+  still reaches the briefing untouched) whenever `chooser_run().open` or
+  `.session` is set, falling back to the main menu if no custom rows remain.
+  Full-resolution pictures on live GPU menus are registered under the opaque
+  RGB565 card picture's `platform::hud_identity` in `GpuHud`'s transient
+  menu-only artwork map; without live GPU replay, the RGB565 cover-crop shows
+  directly.
 - **Start options and sessions** (`mw3_main.cpp`, `sdl_restart`, `entry_run.h`):
   `--open-chooser ID [--chooser-failed CODE]` opens the chooser on a plain
   start (falling back to the original row if `ID` is gone, or leaving the
@@ -949,17 +973,23 @@ data, bounded picture loader, start options and pack checks live here:
   failures in `MainState::update` record a fixed code (`storage`,
   `mods-missing`, `mount-refused`, `campaign-unavailable`) and return to
   `--open-chooser` (with `--launcher-stock` preserved for `--launcher-ticks`
-  runs). Normal BACK from a chooser-launched entry clears the code and
-  restarts onto `--open-chooser`.
+  runs), showing the reason in the note until another row is chosen or the
+  chooser closes. Normal BACK from a chooser-launched entry clears the code
+  and restarts onto `--open-chooser`.
 
 Tests: `campaign_cards_plain_whole_mod_and_pack_precedence`,
 `campaign_cards_copies_chains_loops_and_broken_bases`,
 `campaign_cards_gone_unreadable_and_original_missing_tick`,
 `campaign_card_picture_validation_cache_and_mod_check`,
 `chooser_failure_codes_validation_and_open_selection`,
-`chooser_main_state_late_failures_and_normal_leave`
-(`test_campaign_cards.cpp`), `sdl_restart_chooser_flag_combinations`
-(`test_sdl_frontend.cpp`).
+`chooser_main_state_late_failures_and_normal_leave`,
+`campaign_chooser_formatting_wrapping_and_raster_helpers`,
+`campaign_chooser_main_menu_button_and_main_state_update`,
+`campaign_chooser_screen_play_back_escape_and_picture_identity`
+(`test_campaign_cards.cpp`), `transient_menu_artwork_checks`
+(`mw3menu_sprite_checks`, `test_menu_sprites.cpp`),
+`sdl_restart_chooser_flag_combinations` and
+`sdl_program_campaign_chooser_flows` (`test_sdl_frontend.cpp`).
 
 ### Direct starts and launcher starts
 
