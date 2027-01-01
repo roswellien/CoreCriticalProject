@@ -1635,6 +1635,8 @@ internal static class CampaignSectionChecks
                         ["ok"] = true, ["base"] = "c1",
                         ["terrain"] = MakeFile(cache, "terrain.json"),
                         ["objects"] = MakeFile(cache, "objects.json"),
+                        // Map tools that also read the game's own buildings must name their file.
+                        ["scenery"] = MakeFile(cache, "scenery.json"),
                         ["textures"] = Directory.CreateDirectory(
                             Path.Combine(cache, "textures")).FullName,
                         ["missing_textures"] = new JsonArray()

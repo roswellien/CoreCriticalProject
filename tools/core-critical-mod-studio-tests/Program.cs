@@ -28,6 +28,7 @@ if (args is [ThemeChecks.Argument, "studio"]) return await ThemeChecks.RunStudio
 var root = Path.Combine(Path.GetTempPath(), "ModStudioChecks-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(root);
 int passed = 0;
+var failedChecks = new List<string>();
 WpfTestApplication? wpf = null;
 try
 {
@@ -272,8 +273,9 @@ try
             TimeSpan.FromSeconds(30)));
     Check("map support metadata matches the real map_support.json and the templates",
         () => MapSectionChecks.CheckSupportAgainstRealFile());
-    Console.WriteLine($"Mod Studio checks: {passed} passed.");
-    return 0;
+    Console.WriteLine($"Mod Studio checks: {passed} passed, {failedChecks.Count} failed.");
+    foreach (var name in failedChecks) Console.WriteLine($"FAILED: {name}");
+    return failedChecks.Count == 0 ? 0 : 1;
 }
 catch (Exception error)
 {
@@ -356,16 +358,34 @@ void ViewFrameChecks()
 
 void Check(string name, Action action)
 {
-    action();
+    try { action(); }
+    catch (Exception error)
+    {
+        ReportFailure(name, error);
+        return;
+    }
     passed++;
     Console.WriteLine($"PASS {name}");
 }
 
 async Task CheckAsync(string name, Func<Task> action)
 {
-    await action();
+    try { await action(); }
+    catch (Exception error)
+    {
+        ReportFailure(name, error);
+        return;
+    }
     passed++;
     Console.WriteLine($"PASS {name}");
+}
+
+// The other checks still run after a failure, so that one run shows everything that is broken.
+void ReportFailure(string name, Exception error)
+{
+    failedChecks.Add(name);
+    Console.WriteLine($"FAIL {name}");
+    Console.WriteLine(error);
 }
 
 string Folder(string name)
