@@ -20,6 +20,7 @@ public sealed record CampaignProblem(string Code, string Message, int? Mission);
 
 public sealed record CampaignMapLibrary(
     bool CardKeysSupported,
+    bool BranchesSupported,
     IReadOnlyList<CampaignMap> Packs);
 
 public sealed record CampaignBuildResult(
@@ -72,6 +73,7 @@ public sealed class CampaignBridge
         };
         var result = await client.SendPackAsync(arguments, MapsTimeout, cancellation);
         var cardKeysSupported = RequireBool(result, "card_keys_supported", "campaign-maps");
+        var branchesSupported = RequireBool(result, "branches_supported", "campaign-maps");
         var packsArray = RequireArray(result, "packs", "campaign-maps");
         var packs = new List<CampaignMap>(packsArray.Count);
         foreach (var item in packsArray)
@@ -106,7 +108,7 @@ public sealed class CampaignBridge
             }
             packs.Add(map);
         }
-        return new CampaignMapLibrary(cardKeysSupported, packs.AsReadOnly());
+        return new CampaignMapLibrary(cardKeysSupported, branchesSupported, packs.AsReadOnly());
     }
 
     public async Task<IReadOnlyList<CampaignProblem>> ValidateAsync(

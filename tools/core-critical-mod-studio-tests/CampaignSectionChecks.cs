@@ -42,6 +42,11 @@ internal static class CampaignSectionChecks
             var section = window.CampaignEditor;
             Require(section.SavedOnlyHeading.Text == "Saved, not used in game yet",
                 "The saved-only heading is missing or changed.");
+            Require(section.BranchHint.Text
+                == "A mission without secondary objectives uses Next mission.",
+                "The branch hint under the three lists is missing or changed.");
+            Require(section.BranchesUnsupportedNote.Visibility == Visibility.Collapsed,
+                "The branches unsupported note must start hidden.");
             Require(section.IdNote.Text == "Changing the ID starts new saves.",
                 "The campaign ID save-folder note is missing or changed.");
             Require(section.CardMenuNote.Text
@@ -72,6 +77,14 @@ internal static class CampaignSectionChecks
                     $"{button.Name} does not fit at the window's minimum width.");
             }
 
+            // The three branch lists sit above the "Saved, not used in game yet" heading.
+            var pickerTop = section.NextMissionPicker.TransformToAncestor(section)
+                .Transform(new Point(0, 0)).Y;
+            var headingTop = section.SavedOnlyHeading.TransformToAncestor(section)
+                .Transform(new Point(0, 0)).Y;
+            Require(pickerTop >= 0 && headingTop >= 0 && pickerTop < headingTop,
+                "The branch lists are not above the 'Saved, not used in game yet' heading.");
+
             foreach (var control in new DependencyObject[]
             {
                 section.ContentScroll, section.RefreshMapsButton, section.CheckButton,
@@ -86,8 +99,10 @@ internal static class CampaignSectionChecks
                 section.RemoveButton, section.MoveUpButton, section.MoveDownButton,
                 section.AcceptMapUpdateButton, section.UseChosenMapButton, section.MissionList,
                 section.SavedOnlyHeading, section.MissionTitleEditor, section.BriefingEditor,
-                section.NextMissionEditor, section.BranchConditionsEditor,
-                section.BranchConditionsError, section.SalvageEditor, section.SalvageError,
+                section.NextMissionPicker, section.SecondaryCompletePicker,
+                section.SecondaryFailedPicker, section.BranchConditionsError,
+                section.BranchHint, section.BranchesUnsupportedNote,
+                section.SalvageEditor, section.SalvageError,
                 section.PilotRosterEditor, section.PilotRosterError
             })
             {
@@ -125,6 +140,7 @@ internal static class CampaignSectionChecks
         bool failMapInputs = true;
         string mapAVersion = "1.0.0";
         string mapAFingerprint = "fp-a1";
+        bool branchesCap = false;
 
         var bridge = new CampaignBridge("bridge.py", (arguments, _, _) =>
         {
@@ -135,6 +151,7 @@ internal static class CampaignSectionChecks
                 {
                     ["ok"] = true,
                     ["card_keys_supported"] = false,
+                    ["branches_supported"] = branchesCap,
                     ["packs"] = new JsonArray
                     {
                         new JsonObject
@@ -275,10 +292,76 @@ internal static class CampaignSectionChecks
             section.MissionList.SelectedIndex = 0;
             section.MissionTitleEditor.Text = "First Drop";
             section.BriefingEditor.Text = "Secure the drop zone.";
-            section.NextMissionEditor.Text = "m01";
-            section.BranchConditionsEditor.Text = "bonus = m01";
             section.SalvageEditor.Text = """{"enabled":true,"repair_points":400}""";
             section.PilotRosterEditor.Text = """[{"callsign":"Viper"}]""";
+
+            // Add a second mission so the branch lists offer a later mission.
+            section.MapMissionPicker.SelectedIndex = 1;
+            SectionChecks.Click(section.AddMissionButton);
+            Require(section.Rows.Count == 2 && section.Rows[1].Entry.MissionId == "m02",
+                "Second mission was not added.");
+            section.MissionList.SelectedIndex = 0;
+
+            // The three lists offer the default, each later mission as "position: title"
+            // and the end marker, and select the default for a mission without targets.
+            List<CampaignSection.BranchTargetOption> NextOptions() =>
+                section.NextMissionPicker.Items.OfType<CampaignSection.BranchTargetOption>().ToList();
+            List<CampaignSection.BranchTargetOption> CompleteOptions() =>
+                section.SecondaryCompletePicker.Items.OfType<CampaignSection.BranchTargetOption>().ToList();
+            List<CampaignSection.BranchTargetOption> FailedOptions() =>
+                section.SecondaryFailedPicker.Items.OfType<CampaignSection.BranchTargetOption>().ToList();
+            Require(NextOptions().Select(o => o.Display).SequenceEqual(
+                    new[] { "Next in the list", "2: alpha 2", "End of campaign" }),
+                "Next mission list did not offer the default, later missions and end.");
+            Require(CompleteOptions().Select(o => o.Display).SequenceEqual(
+                    new[] { "No branch", "2: alpha 2", "End of campaign" }),
+                "Secondary complete list did not offer no branch, later missions and end.");
+            Require(FailedOptions().Select(o => o.Display).SequenceEqual(
+                    new[] { "No branch", "2: alpha 2", "End of campaign" }),
+                "Secondary failed list did not offer no branch, later missions and end.");
+            Require(section.NextMissionPicker.SelectedItem is CampaignSection.BranchTargetOption nextSel
+                && nextSel.Value is null
+                && section.SecondaryCompletePicker.SelectedItem is CampaignSection.BranchTargetOption completeSel
+                && completeSel.Value is null
+                && section.SecondaryFailedPicker.SelectedItem is CampaignSection.BranchTargetOption failedSel
+                && failedSel.Value is null,
+                "A mission without targets did not select the default entries.");
+            Require(section.BranchConditionsError.Text == ""
+                && section.BranchesUnsupportedNote.Visibility == Visibility.Collapsed,
+                "A mission without targets showed a problem or the unsupported note.");
+
+            // Choosing entries writes NextMissionId and the two branch conditions.
+            section.NextMissionPicker.SelectedItem = NextOptions()[1];
+            section.SecondaryCompletePicker.SelectedItem = CompleteOptions()[2];
+            section.SecondaryFailedPicker.SelectedItem = FailedOptions()[1];
+            Require(section.Rows[0].Entry.NextMissionId == "m02"
+                && section.Rows[0].Entry.SecondaryCompleteTarget == "end"
+                && section.Rows[0].Entry.SecondaryFailedTarget == "m02"
+                && section.Rows[0].Entry.HasAnyBranchTarget(),
+                "Branch lists did not write the chosen targets.");
+            Require(section.BranchesUnsupportedNote.Visibility == Visibility.Visible
+                && section.BranchesUnsupportedNote.Text == CampaignSection.BranchesUnsupportedMessage,
+                "The unsupported note did not show for a branching project on a runtime without "
+                "the campaign-branches capability.");
+
+            // Renaming a later mission refreshes the lists.
+            section.MissionList.SelectedIndex = 1;
+            section.MissionTitleEditor.Text = "Second Drop";
+            section.MissionList.SelectedIndex = 0;
+            Require(NextOptions()[1].Display == "2: Second Drop",
+                "Renaming a mission did not refresh the branch lists.");
+
+            // When the runtime reports the capability the note hides again.
+            branchesCap = true;
+            await section.RefreshMapsAsync();
+            Require(section.BranchesSupported
+                && section.BranchesUnsupportedNote.Visibility == Visibility.Collapsed,
+                "The unsupported note did not hide once the runtime reported campaign-branches.");
+            branchesCap = false;
+            await section.RefreshMapsAsync();
+            Require(!section.BranchesSupported
+                && section.BranchesUnsupportedNote.Visibility == Visibility.Visible,
+                "The unsupported note did not come back when the capability disappeared.");
 
             // Invalid JSON in salvage shows an inline error, is not written and blocks Save.
             var campaignPath = Path.Combine(newFolder, "campaign.json");
@@ -292,17 +375,9 @@ internal static class CampaignSectionChecks
                 && section.Status.Text.Contains("Salvage must be valid JSON")
                 && File.ReadAllBytes(campaignPath).SequenceEqual(beforeInvalidSave),
                 "Invalid salvage JSON did not block Save with the field error.");
-
-            // Invalid branch syntax also blocks Save.
             section.SalvageEditor.Text = """{"enabled":true,"repair_points":400}""";
             Require(section.SalvageError.Text == "",
                 "Fixing salvage JSON did not clear the error.");
-            section.BranchConditionsEditor.Text = "missing equals sign";
-            Require(section.BranchConditionsError.Text.Length > 0 && !section.SaveProject(),
-                "Invalid branch conditions syntax did not block Save.");
-            section.BranchConditionsEditor.Text = "bonus = m01";
-            Require(section.BranchConditionsError.Text == "",
-                "Fixing branch conditions did not clear the error.");
 
             // Save and reopen through the File menu, checking persistence.
             Click(window.SaveMenuItem);
@@ -314,14 +389,20 @@ internal static class CampaignSectionChecks
                 && section.VersionEditor.Text == "1.2.0"
                 && section.AuthorEditor.Text == "Commander"
                 && section.DescriptionEditor.Text == "Line 1\nLine 2"
-                && section.Rows.Count == 1
+                && section.Rows.Count == 2
                 && section.Rows[0].Heading == "1. First Drop"
                 && section.BriefingEditor.Text == "Secure the drop zone."
-                && section.NextMissionEditor.Text == "m01"
-                && section.BranchConditionsEditor.Text == "bonus = m01"
+                && section.Rows[0].Entry.NextMissionId == "m02"
+                && section.Rows[0].Entry.SecondaryCompleteTarget == "end"
+                && section.Rows[0].Entry.SecondaryFailedTarget == "m02"
                 && section.SalvageEditor.Text.Contains("\"repair_points\": 400")
                 && section.PilotRosterEditor.Text.Contains("Viper"),
                 "Reopened campaign did not restore all saved fields.");
+            Require(section.NextMissionPicker.SelectedItem is CampaignSection.BranchTargetOption reopenedNext
+                && reopenedNext.Value == "m02"
+                && section.SecondaryCompletePicker.SelectedItem is CampaignSection.BranchTargetOption reopenedComplete
+                && reopenedComplete.Value == "end",
+                "Reopened campaign did not restore the branch list selections.");
 
             // Check places mission problems on mission rows and missionless ones in Details.
             await section.CheckCurrentAsync();
@@ -370,6 +451,11 @@ internal static class CampaignSectionChecks
             File.WriteAllText(Path.Combine(oddFolder, "campaign.json"), oddJson);
             await section.UseProjectAsync(CampaignProject.Open(oddFolder));
             section.MissionList.SelectedIndex = 0;
+            Require(section.BranchConditionsError.Text.Contains("not a JSON object"),
+                "A non-object branch_conditions value was not shown as a problem.");
+            Require(section.NextMissionPicker.SelectedItem is CampaignSection.BranchTargetOption oddNext
+                && oddNext.Value is null,
+                "A non-object branch_conditions did not show the default next entry.");
             section.TitleEditor.Text = "Odd Shapes Updated";
             Require(section.SaveProject(), "Saving a campaign with untouched odd JSON failed.");
 
@@ -383,8 +469,9 @@ internal static class CampaignSectionChecks
                     JsonNode.Parse("""{ "unexpected_object": true }""")),
                 "Untouched odd JSON in branch_conditions, salvage or pilot_roster was altered.");
 
-            // Branch conditions whose keys or values cannot survive "name = mission id"
-            // stay in JSON form and can be edited and saved as a JSON object without loss.
+            // Unknown condition names in an opened project are kept and shown as a
+            // problem; the lists manage only the two known conditions, and a stored target
+            // that is not a later mission shows as "Missing: <id>" and stays until changed.
             var specialBranchFolder = Folder(root, "special-branches");
             const string specialBranchJson = """
                 {
@@ -401,6 +488,7 @@ internal static class CampaignSectionChecks
                       "mission_number": 1,
                       "pack_version": "1.1.0",
                       "pack_fingerprint": "fp-a2",
+                      "next_mission_id": "m99",
                       "branch_conditions": { "score=100": "m02", "alt": "m03" }
                     },
                     {
@@ -408,10 +496,19 @@ internal static class CampaignSectionChecks
                       "title": "Empty Target",
                       "pack_id": "map_a",
                       "world": "alpha",
-                      "mission_number": 1,
+                      "mission_number": 2,
                       "pack_version": "1.1.0",
                       "pack_fingerprint": "fp-a2",
-                      "branch_conditions": { "skip": "", "alt": "m03" }
+                      "branch_conditions": { "skip": "", "on_secondary_failed": "m01" }
+                    },
+                    {
+                      "mission_id": "m03",
+                      "title": "Third",
+                      "pack_id": "map_a",
+                      "world": "alpha",
+                      "mission_number": 1,
+                      "pack_version": "1.1.0",
+                      "pack_fingerprint": "fp-a2"
                     }
                   ]
                 }
@@ -421,36 +518,62 @@ internal static class CampaignSectionChecks
             await section.UseProjectAsync(CampaignProject.Open(specialBranchFolder));
 
             section.MissionList.SelectedIndex = 0;
-            Require(section.BranchConditionsEditor.Text.TrimStart().StartsWith('{'),
-                "Branch key with '=' did not stay in JSON form.");
-            section.BranchConditionsEditor.Text =
-                """{ "score=100": "m02", "alt": "m04", "meta": { "tier": 2 } }""";
-            Require(section.BranchConditionsError.Text == "",
-                "Valid JSON branch_conditions object was rejected.");
+            Require(section.BranchConditionsError.Text.Contains("score=100")
+                && section.BranchConditionsError.Text.Contains("alt")
+                && section.BranchConditionsError.Text.Contains("on_secondary_complete"),
+                "Unknown condition names were not shown as a problem.");
+            var specialNext = section.NextMissionPicker.Items
+                .OfType<CampaignSection.BranchTargetOption>().ToList();
+            Require(specialNext.Select(o => o.Display).SequenceEqual(new[]
+                {
+                    "Next in the list", "2: Empty Target", "3: Third",
+                    "End of campaign", "Missing: m99"
+                })
+                && section.NextMissionPicker.SelectedItem is CampaignSection.BranchTargetOption missingNext
+                && missingNext.IsMissing && missingNext.Value == "m99",
+                "A stored target that is not in the list did not show as Missing.");
+            Require(section.Rows[0].Entry.NextMissionId == "m99",
+                "Showing Missing changed the stored target.");
+            Require(section.SecondaryCompletePicker.SelectedItem is CampaignSection.BranchTargetOption specialComplete
+                && specialComplete.Value is null,
+                "Mission 0 did not show No branch for the secondary complete list.");
 
+            // An earlier branch target shows as Missing too.
             section.MissionList.SelectedIndex = 1;
-            Require(section.BranchConditionsEditor.Text.TrimStart().StartsWith('{'),
-                "Branch with empty target did not stay in JSON form.");
-            section.BranchConditionsEditor.Text = """{ "skip": "", "alt": "m04" }""";
-            Require(section.BranchConditionsError.Text == "",
-                "Editing JSON branch_conditions with an empty target failed.");
+            var specialFailed = section.SecondaryFailedPicker.Items
+                .OfType<CampaignSection.BranchTargetOption>().ToList();
+            Require(specialFailed.Select(o => o.Display).SequenceEqual(new[]
+                {
+                    "No branch", "3: Third", "End of campaign", "Missing: m01"
+                })
+                && section.SecondaryFailedPicker.SelectedItem is CampaignSection.BranchTargetOption missingBranch
+                && missingBranch.IsMissing && missingBranch.Value == "m01",
+                "An earlier branch target did not show as Missing.");
+            Require(section.BranchConditionsError.Text.Contains("skip"),
+                "Unknown condition 'skip' was not shown as a problem.");
 
-            section.BranchConditionsEditor.Text = "{not valid json";
-            Require(section.BranchConditionsError.Text.Contains("valid JSON")
-                && !section.SaveProject(),
-                "Malformed JSON branch_conditions did not block Save.");
-            section.BranchConditionsEditor.Text = """{ "skip": "", "alt": "m04" }""";
-            Require(section.SaveProject(), "Saving valid JSON branch_conditions failed.");
-
+            // Changing a list entry keeps the unknown names in the file.
+            section.SecondaryFailedPicker.SelectedItem = specialFailed[1]; // "3: Third"
+            Require(section.Rows[1].Entry.SecondaryFailedTarget == "m03"
+                && section.Rows[1].Entry.UnknownBranchConditionNames().SequenceEqual(new[] { "skip" }),
+                "Changing a branch list did not keep the unknown condition names.");
+            Require(section.SaveProject(), "Saving with unknown branch conditions failed.");
             var reopenedBranches = CampaignProject.Open(specialBranchFolder);
-            var expectedBranch0 = JsonNode.Parse(
-                """{ "score=100": "m02", "alt": "m04", "meta": { "tier": 2 } }""");
-            var expectedBranch1 = JsonNode.Parse("""{ "skip": "", "alt": "m04" }""");
-            Require(JsonNode.DeepEquals(
-                    reopenedBranches.Missions[0].BranchConditions, expectedBranch0)
-                && JsonNode.DeepEquals(
-                    reopenedBranches.Missions[1].BranchConditions, expectedBranch1),
-                "Edited JSON branch_conditions did not round-trip unchanged.");
+            var savedBranch1 = reopenedBranches.Missions[1].BranchConditions!.AsObject();
+            Require(savedBranch1["on_secondary_failed"]?.GetValue<string>() == "m03"
+                && savedBranch1["skip"]?.GetValue<string>() == ""
+                && reopenedBranches.Missions[0].NextMissionId == "m99"
+                && reopenedBranches.Missions[0].BranchConditions!.AsObject()
+                    .ContainsKey("score=100"),
+                "Edited branch conditions did not round-trip with the unknown names kept.");
+
+            // Choosing "Next in the list" on a Missing entry clears the stored target.
+            section.MissionList.SelectedIndex = 0;
+            var clearedNext = section.NextMissionPicker.Items
+                .OfType<CampaignSection.BranchTargetOption>().ToList();
+            section.NextMissionPicker.SelectedItem = clearedNext[0];
+            Require(section.Rows[0].Entry.NextMissionId is null,
+                "Choosing Next in the list did not clear the stored target.");
 
             // A mission with no recorded map mission can take the chosen one and keep its text.
             var browserFolder = Folder(root, "browser-made");
@@ -768,7 +891,8 @@ internal static class CampaignSectionChecks
             {
                 return new JsonObject
                 {
-                    ["ok"] = true, ["card_keys_supported"] = false, ["packs"] = new JsonArray()
+                    ["ok"] = true, ["card_keys_supported"] = false,
+                    ["branches_supported"] = false, ["packs"] = new JsonArray()
                 };
             }
             if (command == "campaign-build")
@@ -1064,7 +1188,8 @@ internal static class CampaignSectionChecks
     private static CampaignBridge EmptyMapsBridge() =>
         new("bridge.py", (_, _, _) => Task.FromResult(new JsonObject
         {
-            ["ok"] = true, ["card_keys_supported"] = false, ["packs"] = new JsonArray()
+            ["ok"] = true, ["card_keys_supported"] = false, ["branches_supported"] = false,
+            ["packs"] = new JsonArray()
         }));
 
     private static ModStudioLayout MakeLayout(string root, string name) =>

@@ -23,6 +23,13 @@ public partial class CampaignSection : UserControl
         "Adding a mission from a map project is not available yet. "
         + "Export the map, install it, then choose it here.";
 
+    // Shown under the branch lists when the runtime does not report campaign-branches
+    // and the project uses branches or a chosen next mission; the same text the Python
+    // check reports as the branches-unsupported problem.
+    internal const string BranchesUnsupportedMessage =
+        "This campaign uses branches or a chosen next mission, which the installed game "
+        "version cannot play. Update the game, or clear them.";
+
     private const int MaxPreviewPixelWidth = 312;
 
     private static readonly JsonSerializerOptions PrettyJson = new() { WriteIndented = true };
@@ -37,6 +44,7 @@ public partial class CampaignSection : UserControl
     private bool launchStarting;
     private bool loadingProjectEditors;
     private bool loadingMissionEditors;
+    private bool branchesSupported;
 
     public CampaignSection()
     {
@@ -68,6 +76,9 @@ public partial class CampaignSection : UserControl
     internal IReadOnlyList<MissionRow> Rows => missionRows;
     internal IReadOnlyList<CampaignMap> LoadedMaps => loadedMaps;
 
+    /// <summary>Whether the last campaign-maps reply reported the branches capability.</summary>
+    internal bool BranchesSupported => branchesSupported;
+
     /// <summary>
     /// Releases cancellation resources. Called once the window is certain to close.
     /// </summary>
@@ -88,6 +99,7 @@ public partial class CampaignSection : UserControl
         ClearCheckedExport();
         ClearFeedback();
         loadedMaps.Clear();
+        branchesSupported = false;
         PopulateMapPickers();
 
         Project = opened;
@@ -117,6 +129,7 @@ public partial class CampaignSection : UserControl
         Project = null;
         HasUnsavedChanges = false;
         loadedMaps.Clear();
+        branchesSupported = false;
         PopulateMapPickers();
         missionRows.Clear();
         ClearEditors();
@@ -415,8 +428,10 @@ public partial class CampaignSection : UserControl
             if (!StillValid()) return;
             loadedMaps.Clear();
             loadedMaps.AddRange(library.Packs);
+            branchesSupported = library.BranchesSupported;
             PopulateMapPickers();
             UpdateMissionButtons();
+            RefreshBranchPickers();
             Status.Text = loadedMaps.Count == 0
                 ? "No installed map packs found."
                 : $"Loaded {loadedMaps.Count} installed map pack(s).";
@@ -523,11 +538,8 @@ public partial class CampaignSection : UserControl
             {
                 MissionTitleEditor.Text = "";
                 BriefingEditor.Text = "";
-                NextMissionEditor.Text = "";
-                BranchConditionsEditor.Text = "";
                 SalvageEditor.Text = "";
                 PilotRosterEditor.Text = "";
-                BranchConditionsError.Text = "";
                 SalvageError.Text = "";
                 PilotRosterError.Text = "";
             }
@@ -535,20 +547,141 @@ public partial class CampaignSection : UserControl
             {
                 MissionTitleEditor.Text = row.Entry.Title;
                 BriefingEditor.Text = row.Entry.BriefingText;
-                NextMissionEditor.Text = row.Entry.NextMissionId ?? "";
-                BranchConditionsEditor.Text = row.InvalidBranchConditionsText
-                    ?? FormatBranchConditions(row.Entry.BranchConditions);
                 SalvageEditor.Text = row.InvalidSalvageText
                     ?? FormatOptionalJson(row.Entry.SalvageConfig);
                 PilotRosterEditor.Text = row.InvalidPilotRosterText
                     ?? FormatOptionalJson(row.Entry.PilotRoster);
-                BranchConditionsError.Text = row.BranchConditionsError ?? "";
                 SalvageError.Text = row.SalvageError ?? "";
                 PilotRosterError.Text = row.PilotRosterError ?? "";
             }
+            RefreshBranchPickers();
         }
         finally { loadingMissionEditors = false; }
         UpdateMissionButtons();
+    }
+
+    // Rebuilds the three branch lists for the selected mission. Runs whenever missions are
+    // added, removed, moved or renamed, because the lists show later missions by
+    // position and title, and whenever the runtime capability answer arrives.
+    private void RefreshBranchPickers()
+    {
+        bool wasLoading = loadingMissionEditors;
+        loadingMissionEditors = true;
+        try
+        {
+            var row = MissionList.SelectedItem as MissionRow;
+            bool canEdit = row is not null && !IsBusy && Project is not null;
+
+            var laterOptions = new List<BranchTargetOption>();
+            if (row is not null)
+            {
+                for (int index = row.Index + 1; index < missionRows.Count; index++)
+                {
+                    var later = missionRows[index];
+                    laterOptions.Add(new BranchTargetOption(
+                        $"{later.Position}: {MissionLabel(later)}", later.Entry.MissionId));
+                }
+            }
+
+            var nextOptions = new List<BranchTargetOption> { new("Next in the list", null) };
+            nextOptions.AddRange(laterOptions);
+            nextOptions.Add(
+                new BranchTargetOption("End of campaign", CampaignMissionEntry.EndTarget));
+            PopulateTargetPicker(
+                NextMissionPicker, nextOptions, row?.Entry.NextMissionId, canEdit);
+
+            var completeOptions = NewBranchOptions(laterOptions);
+            PopulateTargetPicker(
+                SecondaryCompletePicker,
+                completeOptions,
+                row?.Entry.GetBranchConditionTarget(
+                    CampaignMissionEntry.SecondaryCompleteCondition),
+                canEdit);
+
+            var failedOptions = NewBranchOptions(laterOptions);
+            PopulateTargetPicker(
+                SecondaryFailedPicker,
+                failedOptions,
+                row?.Entry.GetBranchConditionTarget(
+                    CampaignMissionEntry.SecondaryFailedCondition),
+                canEdit);
+
+            BranchConditionsError.Text =
+                row is null ? "" : UnknownBranchConditionsMessage(row.Entry);
+            BranchesUnsupportedNote.Text = BranchesUnsupportedMessage;
+            BranchesUnsupportedNote.Visibility =
+                !branchesSupported && Project is not null && ProjectUsesBranches(Project)
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+        }
+        finally { loadingMissionEditors = wasLoading; }
+    }
+
+    private static List<BranchTargetOption> NewBranchOptions(List<BranchTargetOption> laterOptions)
+    {
+        var options = new List<BranchTargetOption> { new("No branch", null) };
+        options.AddRange(laterOptions);
+        options.Add(new BranchTargetOption("End of campaign", CampaignMissionEntry.EndTarget));
+        return options;
+    }
+
+    // Fills one list and selects the stored target. A stored target that is not in the
+    // list (an earlier or removed mission) is kept and shown as "Missing: <id>".
+    private static void PopulateTargetPicker(
+        ComboBox picker, List<BranchTargetOption> options, string? stored, bool enabled)
+    {
+        picker.IsEnabled = enabled;
+        string? value = string.IsNullOrEmpty(stored) ? null : stored;
+        BranchTargetOption selected;
+        if (value is null)
+        {
+            selected = options[0];
+        }
+        else
+        {
+            selected = options.FirstOrDefault(option => option.Value == value)
+                ?? new BranchTargetOption($"Missing: {value}", value, isMissing: true);
+            if (selected.IsMissing)
+                options.Add(selected);
+        }
+        picker.ItemsSource = options;
+        picker.SelectedItem = selected;
+    }
+
+    private static string MissionLabel(MissionRow row)
+    {
+        var title = row.Entry.Title;
+        return string.IsNullOrWhiteSpace(title) ? row.Entry.MissionId : title;
+    }
+
+    private static string UnknownBranchConditionsMessage(CampaignMissionEntry entry)
+    {
+        if (!entry.BranchConditionsIsEditable)
+        {
+            return "Branch conditions are not a JSON object of condition names and targets; "
+                + "the saved value is kept. The game knows on_secondary_complete and "
+                + "on_secondary_failed.";
+        }
+        var unknown = entry.UnknownBranchConditionNames();
+        if (unknown.Count == 0)
+            return "";
+        return $"The game does not know branch condition '{string.Join("', '", unknown)}'; it is "
+            + "kept in the file. The two conditions are on_secondary_complete and "
+            + "on_secondary_failed.";
+    }
+
+    private static bool ProjectUsesBranches(CampaignProject project)
+    {
+        foreach (var mission in project.Missions)
+        {
+            // "end" counts too: a chosen next mission plays differently from the
+            // default next line, so it needs the capability as well.
+            if (!string.IsNullOrEmpty(mission.NextMissionId))
+                return true;
+            if (mission.HasAnyBranchTarget())
+                return true;
+        }
+        return false;
     }
 
     private void PopulateMapPickers()
@@ -596,6 +729,7 @@ public partial class CampaignSection : UserControl
         UpdateCardPictureButtons();
         UpdateAddMissionButton();
         UpdateMissionButtons();
+        RefreshBranchPickers();
         BusyChanged?.Invoke();
     }
 
@@ -794,39 +928,60 @@ public partial class CampaignSection : UserControl
         {
             row.Entry.Title = MissionTitleEditor.Text;
             row.NotifyDisplayChanged();
+            // The branch lists show later missions as "position: title".
+            RefreshBranchPickers();
         }
         else if (ReferenceEquals(sender, BriefingEditor))
         {
             row.Entry.BriefingText = BriefingEditor.Text;
         }
-        else if (ReferenceEquals(sender, NextMissionEditor))
-        {
-            var next = NextMissionEditor.Text.Trim();
-            row.Entry.NextMissionId = next.Length == 0 ? null : next;
-        }
         MarkProjectEdited();
     }
 
-    private void BranchConditionsEdited(object sender, TextChangedEventArgs e)
+    private void NextMissionTargetChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (loadingMissionEditors || Project is null || IsBusy
-            || MissionList.SelectedItem is not MissionRow row) return;
-
+        if (loadingMissionEditors || Project is null || IsBusy) return;
+        if (MissionList.SelectedItem is not MissionRow row) return;
+        if (NextMissionPicker.SelectedItem is not BranchTargetOption option || option.IsMissing)
+            return;
+        // A "Missing: <id>" entry keeps the stored target until the user changes it.
+        if (option.Value == (row.Entry.NextMissionId ?? null)) return;
+        row.Entry.NextMissionId = option.Value;
         MarkProjectEdited();
-        if (TryParseBranchConditions(BranchConditionsEditor.Text, out var parsed, out var error))
+        RefreshBranchPickers();
+    }
+
+    private void BranchTargetChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (loadingMissionEditors || Project is null || IsBusy) return;
+        if (MissionList.SelectedItem is not MissionRow row) return;
+
+        string condition;
+        string? stored;
+        if (ReferenceEquals(sender, SecondaryCompletePicker))
         {
-            row.InvalidBranchConditionsText = null;
-            row.BranchConditionsError = null;
-            BranchConditionsError.Text = "";
-            if (parsed!.Count == 0 && row.Entry.BranchConditions is null) return;
-            row.Entry.BranchConditions = parsed;
+            condition = CampaignMissionEntry.SecondaryCompleteCondition;
+            stored = row.Entry.SecondaryCompleteTarget;
+        }
+        else if (ReferenceEquals(sender, SecondaryFailedPicker))
+        {
+            condition = CampaignMissionEntry.SecondaryFailedCondition;
+            stored = row.Entry.SecondaryFailedTarget;
         }
         else
         {
-            row.InvalidBranchConditionsText = BranchConditionsEditor.Text;
-            row.BranchConditionsError = error;
-            BranchConditionsError.Text = error!;
+            return;
         }
+        if (sender is not ComboBox picker
+            || picker.SelectedItem is not BranchTargetOption option
+            || option.IsMissing)
+        {
+            return;
+        }
+        if (option.Value == (string.IsNullOrEmpty(stored) ? null : stored)) return;
+        row.Entry.SetBranchConditionTarget(condition, option.Value);
+        MarkProjectEdited();
+        RefreshBranchPickers();
     }
 
     private void SalvageEdited(object sender, TextChangedEventArgs e)
@@ -893,6 +1048,7 @@ public partial class CampaignSection : UserControl
         MissionList.ScrollIntoView(row);
         MarkProjectEdited();
         UpdateMissionButtons();
+        RefreshBranchPickers();
         Status.Text = $"Added mission {entry.MissionId}: {entry.World} {entry.MissionNumber}.";
     }
 
@@ -918,6 +1074,7 @@ public partial class CampaignSection : UserControl
             MissionList.SelectedIndex = Math.Min(index, missionRows.Count - 1);
         else
             LoadMissionEditors(null);
+        RefreshBranchPickers();
         Status.Text = "Mission removed.";
     }
 
@@ -943,6 +1100,7 @@ public partial class CampaignSection : UserControl
         MissionList.ScrollIntoView(moved);
         MarkProjectEdited();
         UpdateMissionButtons();
+        RefreshBranchPickers();
         Status.Text = offset < 0 ? "Mission moved up." : "Mission moved down.";
     }
 
@@ -1054,8 +1212,6 @@ public partial class CampaignSection : UserControl
     {
         foreach (var row in missionRows)
         {
-            if (!string.IsNullOrEmpty(row.BranchConditionsError))
-                return (row, row.BranchConditionsError);
             if (!string.IsNullOrEmpty(row.SalvageError))
                 return (row, row.SalvageError);
             if (!string.IsNullOrEmpty(row.PilotRosterError))
@@ -1115,106 +1271,6 @@ public partial class CampaignSection : UserControl
 
     private static string FormatOptionalJson(JsonNode? node) =>
         node is null ? "" : node.ToJsonString(PrettyJson);
-
-    private static string FormatBranchConditions(JsonNode? node)
-    {
-        if (node is null) return "";
-        if (node is JsonObject obj && CanFormatAsBranchLines(obj))
-        {
-            return string.Join(Environment.NewLine,
-                obj.Select(pair => $"{pair.Key} = {pair.Value!.GetValue<string>()}"));
-        }
-        return node.ToJsonString(PrettyJson);
-    }
-
-    // Use the shorthand "name = mission id" form only when every key and value survives a
-    // round-trip through TryParseBranchConditions without losing characters or whitespace.
-    private static bool CanFormatAsBranchLines(JsonObject obj)
-    {
-        foreach (var (key, value) in obj)
-        {
-            if (!IsBranchLineToken(key, isKey: true)) return false;
-            if (value is not JsonValue scalar || scalar.GetValueKind() != JsonValueKind.String)
-                return false;
-            if (!IsBranchLineToken(scalar.GetValue<string>(), isKey: false)) return false;
-        }
-        return true;
-    }
-
-    private static bool IsBranchLineToken(string text, bool isKey)
-    {
-        if (text.Length == 0 || text.Trim().Length != text.Length) return false;
-        if (text.Contains('\n') || text.Contains('\r')) return false;
-        if (isKey && (text.Contains('=') || text.StartsWith('{'))) return false;
-        return true;
-    }
-
-    private static bool TryParseBranchConditions(
-        string text, out JsonObject? parsed, out string? error)
-    {
-        if (text.TrimStart().StartsWith('{'))
-        {
-            try
-            {
-                var node = JsonNode.Parse(text);
-                if (node is not JsonObject obj)
-                {
-                    parsed = null;
-                    error = "Branch conditions JSON must be an object.";
-                    return false;
-                }
-                MaterializeJsonNode(obj);
-                parsed = obj;
-                error = null;
-                return true;
-            }
-            catch (Exception parseError) when (parseError is JsonException or ArgumentException)
-            {
-                parsed = null;
-                error = $"Branch conditions must be valid JSON: {parseError.Message}";
-                return false;
-            }
-        }
-
-        var result = new JsonObject();
-        var lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
-        for (int index = 0; index < lines.Length; index++)
-        {
-            var line = lines[index].Trim();
-            if (line.Length == 0) continue;
-            int separator = line.IndexOf('=');
-            if (separator < 0)
-            {
-                parsed = null;
-                error = $"Branch conditions line {index + 1} must use 'name = mission id'.";
-                return false;
-            }
-            var name = line[..separator].Trim();
-            var target = line[(separator + 1)..].Trim();
-            if (name.Length == 0)
-            {
-                parsed = null;
-                error = $"Branch conditions line {index + 1} is missing a condition name.";
-                return false;
-            }
-            if (target.Length == 0)
-            {
-                parsed = null;
-                error = $"Branch conditions line {index + 1} is missing a mission ID.";
-                return false;
-            }
-            if (result.ContainsKey(name))
-            {
-                parsed = null;
-                error = $"Branch conditions line {index + 1} repeats condition '{name}'.";
-                return false;
-            }
-            result[name] = target;
-        }
-        parsed = result;
-        error = null;
-        return true;
-    }
 
     private static bool TryParseOptionalJson(
         string text, string fieldName, out JsonNode? parsed, out string? error)
@@ -1308,6 +1364,27 @@ public partial class CampaignSection : UserControl
         public override string ToString() => DisplayText;
     }
 
+    /// <summary>One entry of a branch target list: its display text and stored value.</summary>
+    internal sealed class BranchTargetOption
+    {
+        public BranchTargetOption(string display, string? value, bool isMissing = false)
+        {
+            Display = display;
+            Value = value;
+            IsMissing = isMissing;
+        }
+
+        public string Display { get; }
+
+        // null = the default ("Next in the list" / "No branch"), "end" = end of campaign,
+        // anything else = a mission ID.
+        public string? Value { get; }
+
+        /// <summary>True for the "Missing: <id>" entry that keeps a removed target visible.</summary>
+        public bool IsMissing { get; }
+        public override string ToString() => Display;
+    }
+
     internal sealed class MissionRow(CampaignMissionEntry entry, int index)
         : INotifyPropertyChanged
     {
@@ -1371,8 +1448,6 @@ public partial class CampaignSection : UserControl
             }
         }
 
-        internal string? InvalidBranchConditionsText { get; set; }
-        internal string? BranchConditionsError { get; set; }
         internal string? InvalidSalvageText { get; set; }
         internal string? SalvageError { get; set; }
         internal string? InvalidPilotRosterText { get; set; }

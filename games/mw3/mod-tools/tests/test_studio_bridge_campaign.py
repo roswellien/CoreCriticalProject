@@ -56,22 +56,34 @@ def _tree_digest(folder: Path) -> str:
     return digest.hexdigest()
 
 
-def _parse_campaign_file(text: str, *, allow_card_keys: bool = False) -> dict[str, Any]:
+def _parse_campaign_file(
+    text: str, *, allow_card_keys: bool = False, allow_branches: bool = False
+) -> dict[str, Any]:
     """Small Python copy of runtime/mw3-re/src/mech3/mod_campaign.cpp campaign_parse.
 
     Tests use this to verify generated campaign text only uses keys the runtime
-    accepts; the native runtime remains the authority.
+    accepts; the native runtime remains the authority. With allow_branches, the
+    campaign-branches keys are accepted too: `id=` as an extra word on a mission
+    line, and `next=` / `branch=<condition> <target>` lines after the mission they
+    belong to, where a target is `end` or the id of a strictly later mission.
     """
     accepted_single = {"name", "movie_start", "movie_end", "stock"}
     if allow_card_keys:
         accepted_single = accepted_single | {"author", "description", "picture"}
+
+    branch_conditions = {"secondary_complete", "secondary_failed"}
+    mission_id_pattern = re.compile(r"[A-Za-z0-9_-]{1,64}", re.ASCII)
 
     name = ""
     author = ""
     description = ""
     picture = ""
     missions: list[tuple[str, int]] = []
+    mission_ids: list[str] = []
+    nexts: list[str | None] = []
+    branches: list[dict[str, str]] = []
     seen_single: set[str] = set()
+    current_mission = -1
 
     for line_no, raw in enumerate(text.splitlines(), start=1):
         if line_no == 1:
@@ -104,7 +116,9 @@ def _parse_campaign_file(text: str, *, allow_card_keys: bool = False) -> dict[st
                 picture = value
         elif key == "mission":
             words = value.split()
-            if len(words) < 2 or len(words) > 4:
+            if len(words) < 2 or len(words) > 3:
+                raise ValueError(f"line {line_no}: invalid mission= syntax")
+            if len(words) == 3 and not (allow_branches and words[2].startswith("id=")):
                 raise ValueError(f"line {line_no}: invalid mission= syntax")
             world = words[0]
             if any(ch in "/\\. \t" for ch in world):
@@ -116,12 +130,63 @@ def _parse_campaign_file(text: str, *, allow_card_keys: bool = False) -> dict[st
                 raise ValueError(f"line {line_no}: mission number out of range")
             if len(missions) >= 99:
                 raise ValueError(f"line {line_no}: more than 99 missions")
+            mission_ids.append(words[2][3:] if len(words) == 3 else "")
             missions.append((world, number))
+            nexts.append(None)
+            branches.append({})
+            current_mission = len(missions) - 1
+        elif key == "next":
+            if not allow_branches:
+                raise ValueError(f"line {line_no}: unknown key {key!r}")
+            if current_mission < 0:
+                raise ValueError(f"line {line_no}: next= before any mission= line")
+            if not value:
+                raise ValueError(f"line {line_no}: empty next=")
+            if nexts[current_mission] is not None:
+                raise ValueError(f"line {line_no}: a second next= for this mission")
+            nexts[current_mission] = value
+        elif key == "branch":
+            if not allow_branches:
+                raise ValueError(f"line {line_no}: unknown key {key!r}")
+            if current_mission < 0:
+                raise ValueError(f"line {line_no}: branch= before any mission= line")
+            words = value.split()
+            if len(words) != 2:
+                raise ValueError(f"line {line_no}: branch= needs a condition and a target")
+            condition, target = words
+            if condition not in branch_conditions:
+                raise ValueError(f"line {line_no}: unknown branch condition {condition!r}")
+            if condition in branches[current_mission]:
+                raise ValueError(f"line {line_no}: a second branch={condition} for this mission")
+            branches[current_mission][condition] = target
         elif key == "op":
             if not value:
                 raise ValueError(f"line {line_no}: empty op=")
         else:
             raise ValueError(f"line {line_no}: unknown key {key!r}")
+
+    if allow_branches:
+        seen_ids: set[str] = set()
+        for mission_id in mission_ids:
+            if not mission_id:
+                continue
+            if not mission_id_pattern.fullmatch(mission_id):
+                raise ValueError(f"invalid mission id {mission_id!r}")
+            if mission_id == "end":
+                raise ValueError("a mission id must never be 'end'")
+            if mission_id in seen_ids:
+                raise ValueError(f"duplicate mission id {mission_id!r}")
+            seen_ids.add(mission_id)
+        for index in range(len(missions)):
+            targets = ([] if nexts[index] is None else [nexts[index]])
+            targets.extend(branches[index].values())
+            for target in targets:
+                if target == "end":
+                    continue
+                if target not in seen_ids:
+                    raise ValueError(f"target {target!r} names no mission in the file")
+                if mission_ids.index(target) <= index:
+                    raise ValueError(f"target {target!r} is not a later mission")
 
     if not name:
         raise ValueError("no name= line")
@@ -133,6 +198,9 @@ def _parse_campaign_file(text: str, *, allow_card_keys: bool = False) -> dict[st
         "description": description,
         "picture": picture,
         "missions": missions,
+        "mission_ids": mission_ids,
+        "nexts": nexts,
+        "branches": branches,
     }
 
 
@@ -246,6 +314,7 @@ class FakeContentReportRuntime:
         self,
         *,
         allow_card_keys: bool = False,
+        allow_branches: bool = False,
         emit_map_missions: bool = False,
         errored_packs: dict[str, str] | None = None,
         unused_campaigns: set[str] | None = None,
@@ -253,6 +322,7 @@ class FakeContentReportRuntime:
         noisy_output: bool = False,
     ) -> None:
         self.allow_card_keys = allow_card_keys
+        self.allow_branches = allow_branches
         self.emit_map_missions = emit_map_missions
         self.errored_packs = dict(errored_packs or {})
         self.unused_campaigns = set(unused_campaigns or set())
@@ -396,6 +466,7 @@ class FakeContentReportRuntime:
                             parsed = _parse_campaign_file(
                                 campaign_path.read_text(encoding="utf-8"),
                                 allow_card_keys=self.allow_card_keys,
+                                allow_branches=self.allow_branches,
                             )
                         except ValueError as error:
                             campaign_items.append(
@@ -664,7 +735,8 @@ class CampaignCompilerTests(unittest.TestCase):
             missions=(campaign.MapMission("charlie", 1),),
         )
         # Mission list deliberately uses map_b twice (1st and 4th) so first-use order
-        # deduplication is verified: map_b, map_a, map_c.
+        # deduplication is verified: map_b, map_a, map_c. No mission sets a branch
+        # target, so this project exports the plain campaign file on any runtime.
         project = _sample_project(
             campaign_id="tri_sector",
             title="Tri Sector Offensive",
@@ -679,7 +751,7 @@ class CampaignCompilerTests(unittest.TestCase):
                     "mission_number": 1,
                     "pack_version": "2.0.1",
                     "pack_fingerprint": "2" * 64,
-                    "next_mission_id": "m02",
+                    "next_mission_id": None,
                     "branch_conditions": {},
                 },
                 {
@@ -689,8 +761,8 @@ class CampaignCompilerTests(unittest.TestCase):
                     "mission_number": 2,
                     "pack_version": "1.2.0",
                     "pack_fingerprint": "1" * 64,
-                    "next_mission_id": "m03",
-                    "branch_conditions": {"stealth": "m04"},
+                    "next_mission_id": None,
+                    "branch_conditions": {},
                 },
                 {
                     "mission_id": "m03",
@@ -699,7 +771,7 @@ class CampaignCompilerTests(unittest.TestCase):
                     "mission_number": 1,
                     "pack_version": "1.10.0",
                     "pack_fingerprint": "3" * 64,
-                    "next_mission_id": "m04",
+                    "next_mission_id": None,
                     "branch_conditions": {},
                 },
                 {
@@ -1033,7 +1105,7 @@ class CampaignCompilerTests(unittest.TestCase):
                 0,
             ),
             (
-                "branch-target-cond",
+                "branch-condition-unknown",
                 _sample_project(
                     missions=[
                         {**base_project["missions"][0], "branch_conditions": {"win": "ghost"}}
@@ -1041,7 +1113,55 @@ class CampaignCompilerTests(unittest.TestCase):
                 ),
                 [base_pack],
                 base_owners,
+                "branch-condition",
+                0,
+            ),
+            (
+                "branch-target-self",
+                _sample_project(
+                    missions=[{**base_project["missions"][0], "next_mission_id": "m1"}]
+                ),
+                [base_pack],
+                base_owners,
                 "branch-target",
+                0,
+            ),
+            (
+                "branch-target-earlier",
+                _sample_project(
+                    missions=[
+                        dict(base_project["missions"][0]),
+                        {**base_project["missions"][0], "mission_id": "m2",
+                         "next_mission_id": "m1"},
+                    ]
+                ),
+                [base_pack],
+                base_owners,
+                "branch-target",
+                1,
+            ),
+            (
+                "branch-target-branch-earlier",
+                _sample_project(
+                    missions=[
+                        dict(base_project["missions"][0]),
+                        {**base_project["missions"][0], "mission_id": "m2",
+                         "branch_conditions": {"on_secondary_failed": "m1"}},
+                    ]
+                ),
+                [base_pack],
+                base_owners,
+                "branch-target",
+                1,
+            ),
+            (
+                "mission-id-end",
+                _sample_project(
+                    missions=[{**base_project["missions"][0], "mission_id": "end"}]
+                ),
+                [base_pack],
+                base_owners,
+                "mission-id",
                 0,
             ),
             ("map-missing", base_project, [], {}, "map-missing", 0),
@@ -1102,7 +1222,11 @@ class CampaignCompilerTests(unittest.TestCase):
 
         for label, project, packs, owners, expected_code, expected_mission in cases:
             with self.subTest(case=label):
-                problems = campaign.campaign_problems(project, packs, owners)
+                # branches_supported=True keeps the capability problem out of the way so
+                # each case shows exactly its own rule.
+                problems = campaign.campaign_problems(
+                    project, packs, owners, branches_supported=True
+                )
                 self.assertEqual([p["code"] for p in problems], [expected_code], problems)
                 self.assertEqual(problems[0]["mission"], expected_mission)
                 if expected_mission is not None:
@@ -1148,6 +1272,7 @@ class CampaignCompilerTests(unittest.TestCase):
                 "branch-target",
                 "mission-id",
                 "map-missing",
+                "branches-unsupported",
             },
         )
         output = self.root / "refused-out"
@@ -1463,7 +1588,7 @@ class CampaignCompilerTests(unittest.TestCase):
                 ("mission-unchosen", 1),
                 ("branch-target", 1),
                 ("map-changed", 2),
-                ("branch-target", 2),
+                ("branch-condition", 2),
             },
         )
 
@@ -1805,6 +1930,251 @@ class CampaignCompilerTests(unittest.TestCase):
             self.assertNotIn("mod/pic_camp-card.rgba", zf.namelist())
             self.assertNotIn("picture=", zf.read("mod/pic_camp.txt").decode("utf-8"))
 
+    def _branch_fixture(
+        self,
+    ) -> tuple[
+        dict[str, Any],
+        list[campaign.InstalledMapPack],
+        dict[str, list[str]],
+        list[dict[str, Any]],
+    ]:
+        pack_a = _make_pack(
+            "map_a",
+            worlds=("alpha",),
+            missions=(
+                campaign.MapMission("alpha", 1),
+                campaign.MapMission("alpha", 2),
+                campaign.MapMission("alpha", 3),
+            ),
+        )
+        owners = {"alpha": ["map_a"]}
+
+        def _mission(mission_id: str, number: int, **extra: Any) -> dict[str, Any]:
+            return {
+                "mission_id": mission_id,
+                "pack_id": "map_a",
+                "world": "alpha",
+                "mission_number": number,
+                "pack_version": "1.0.0",
+                "pack_fingerprint": "a" * 64,
+                **extra,
+            }
+
+        missions = [
+            _mission(
+                "m1",
+                1,
+                next_mission_id="m2",
+                branch_conditions={
+                    "on_secondary_complete": "m3",
+                    "on_secondary_failed": "end",
+                },
+            ),
+            _mission("m2", 2, next_mission_id="end"),
+            _mission("m3", 3),
+        ]
+        return _sample_project(missions=missions), [pack_a], owners, missions
+
+    def test_branch_target_rules(self) -> None:
+        project, packs, owners, missions = self._branch_fixture()
+        pack_a = packs[0]
+
+        # A later target and "end" are fine with the capability.
+        self.assertEqual(
+            campaign.campaign_problems(project, packs, owners, branches_supported=True),
+            [],
+        )
+
+        # Without the capability the same project is a single campaign-wide problem
+        # with the exact message, and nothing is silently dropped.
+        problems = campaign.campaign_problems(project, packs, owners)
+        self.assertEqual([p["code"] for p in problems], ["branches-unsupported"])
+        self.assertEqual(problems[0]["message"], campaign.BRANCHES_UNSUPPORTED_MESSAGE)
+        self.assertEqual(
+            campaign.BRANCHES_UNSUPPORTED_MESSAGE,
+            "This campaign uses branches or a chosen next mission, which the installed "
+            "game version cannot play. Update the game, or clear them.",
+        )
+        self.assertIsNone(problems[0]["mission"])
+
+        # A project without any target is fine on any runtime.
+        plain = _sample_project(missions=[dict(missions[2])])
+        self.assertEqual(campaign.campaign_problems(plain, packs, owners), [])
+        # An empty-string target means "no branch", not "uses branches".
+        empty_target = _sample_project(
+            missions=[
+                {
+                    "mission_id": "m1",
+                    "pack_id": "map_a",
+                    "world": "alpha",
+                    "mission_number": 1,
+                    "pack_version": "1.0.0",
+                    "pack_fingerprint": "a" * 64,
+                    "branch_conditions": {"on_secondary_complete": ""},
+                },
+                {
+                    "mission_id": "m2",
+                    "pack_id": "map_a",
+                    "world": "alpha",
+                    "mission_number": 2,
+                    "pack_version": "1.0.0",
+                    "pack_fingerprint": "a" * 64,
+                },
+            ]
+        )
+        self.assertEqual(campaign.campaign_problems(empty_target, packs, owners), [])
+
+        def _problems_for(mission_overrides: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            changed = _sample_project(missions=mission_overrides)
+            return campaign.campaign_problems(changed, packs, owners, branches_supported=True)
+
+        # A target-free mission used as the base of the rule cases below.
+        plain_mission = dict(missions[2])
+
+        # Targeting an earlier mission names both missions.
+        backward = _problems_for(
+            [dict(plain_mission, mission_id="m1"),
+             dict(plain_mission, mission_id="m2", next_mission_id="m1")]
+        )
+        self.assertEqual([p["code"] for p in backward], ["branch-target"])
+        self.assertEqual(backward[0]["mission"], 1)
+        self.assertIn("m2", backward[0]["message"])
+        self.assertIn("m1", backward[0]["message"])
+
+        # Targeting the mission itself is the same problem.
+        self_target = _problems_for(
+            [dict(plain_mission, mission_id="m1", next_mission_id="m1"),
+             dict(plain_mission, mission_id="m2")]
+        )
+        self.assertEqual([p["code"] for p in self_target], ["branch-target"])
+        self.assertIn("m1", self_target[0]["message"])
+
+        # A branch target that is not later is the same problem on the branch.
+        branch_backward = _problems_for(
+            [dict(plain_mission, mission_id="m1"),
+             dict(plain_mission, mission_id="m2",
+                  branch_conditions={"on_secondary_failed": "m1"})]
+        )
+        self.assertEqual([p["code"] for p in branch_backward], ["branch-target"])
+        self.assertIn("on_secondary_failed", branch_backward[0]["message"])
+        self.assertIn("m1", branch_backward[0]["message"])
+
+        # An unknown target mission is a branch-target problem.
+        unknown = _problems_for(
+            [dict(plain_mission, mission_id="m1",
+                  branch_conditions={"on_secondary_complete": "ghost"}),
+             dict(plain_mission, mission_id="m2")]
+        )
+        self.assertEqual([p["code"] for p in unknown], ["branch-target"])
+        self.assertIn("ghost", unknown[0]["message"])
+
+        # Any other condition name is a branch-condition problem naming the two that work.
+        bad_condition = _problems_for(
+            [dict(plain_mission, mission_id="m1", branch_conditions={"stealth": "m2"}),
+             dict(plain_mission, mission_id="m2")]
+        )
+        self.assertEqual([p["code"] for p in bad_condition], ["branch-condition"])
+        self.assertIn("stealth", bad_condition[0]["message"])
+        self.assertIn("on_secondary_complete", bad_condition[0]["message"])
+        self.assertIn("on_secondary_failed", bad_condition[0]["message"])
+
+        # A mission whose ID is "end" is a mission-id problem.
+        end_id = _problems_for(
+            [dict(plain_mission, mission_id="end"), dict(plain_mission, mission_id="m2")]
+        )
+        self.assertEqual([p["code"] for p in end_id], ["mission-id"])
+        self.assertIn("end", end_id[0]["message"])
+
+    def test_campaign_file_text_branch_lines_and_plain_unchanged(self) -> None:
+        project, packs, owners, _missions = self._branch_fixture()
+
+        expected = (
+            "name=Iron March\n"
+            "mission=alpha 1 id=m1\n"
+            "next=m2\n"
+            "branch=secondary_complete m3\n"
+            "branch=secondary_failed end\n"
+            "mission=alpha 2 id=m2\n"
+            "next=end\n"
+            "mission=alpha 3 id=m3\n"
+        )
+        self.assertEqual(campaign.campaign_file_text(project, False, True), expected)
+        parsed = _parse_campaign_file(expected, allow_branches=True)
+        self.assertEqual(parsed["mission_ids"], ["m1", "m2", "m3"])
+        self.assertEqual(parsed["nexts"], ["m2", "end", None])
+        self.assertEqual(
+            parsed["branches"][0],
+            {"secondary_complete": "m3", "secondary_failed": "end"},
+        )
+        self.assertEqual(parsed["branches"][1], {})
+        self.assertEqual(parsed["branches"][2], {})
+
+        # A project without targets keeps the plain file byte for byte, whatever the
+        # capability is.
+        plain = _sample_project()
+        plain_text = campaign.campaign_file_text(plain, False)
+        self.assertEqual(plain_text, "name=Iron March\nmission=alpha 1\n")
+        self.assertEqual(campaign.campaign_file_text(plain, False, True), plain_text)
+        self.assertEqual(campaign.campaign_file_text(plain, True, False), (
+            "name=Iron March\n"
+            "author=Lance Leader\n"
+            "description=Three-world custom campaign.\n"
+            "mission=alpha 1\n"
+        ))
+
+        # Using branches without the capability refuses instead of dropping them.
+        with self.assertRaises(campaign.CampaignProblemsError) as raised:
+            campaign.campaign_file_text(project, False, False)
+        self.assertEqual(
+            [p["code"] for p in raised.exception.problems], ["branches-unsupported"]
+        )
+
+    def test_build_with_branches_writes_lines_and_refuses_without_capability(self) -> None:
+        project, packs, owners, _missions = self._branch_fixture()
+
+        refused_out = self.root / "branch-refused"
+        with self.assertRaises(campaign.CampaignProblemsError) as raised:
+            campaign.build_mw3pack(
+                project, packs, owners, refused_out, card_keys_supported=False
+            )
+        self.assertEqual(
+            [p["code"] for p in raised.exception.problems], ["branches-unsupported"]
+        )
+        self.assertFalse(refused_out.exists())
+
+        archive = campaign.build_mw3pack(
+            project,
+            packs,
+            owners,
+            self.root / "branch-out",
+            card_keys_supported=False,
+            branches_supported=True,
+        )
+        with zipfile.ZipFile(archive) as zf:
+            text = zf.read("mod/iron_march.txt").decode("utf-8")
+        self.assertEqual(
+            text,
+            "name=Iron March\n"
+            "mission=alpha 1 id=m1\n"
+            "next=m2\n"
+            "branch=secondary_complete m3\n"
+            "branch=secondary_failed end\n"
+            "mission=alpha 2 id=m2\n"
+            "next=end\n"
+            "mission=alpha 3 id=m3\n",
+        )
+        parsed = _parse_campaign_file(text, allow_branches=True)
+        self.assertEqual(parsed["mission_ids"], ["m1", "m2", "m3"])
+
+        # The same project without targets builds the plain file on any runtime.
+        plain = _sample_project()
+        plain_archive = campaign.build_mw3pack(
+            plain, packs, owners, self.root / "plain-out", card_keys_supported=False
+        )
+        with zipfile.ZipFile(plain_archive) as zf:
+            plain_text = zf.read("mod/iron_march.txt").decode("utf-8")
+        self.assertEqual(plain_text, "name=Iron March\nmission=alpha 1\n")
+
 
 class CampaignBridgeTests(unittest.TestCase):
     """Step 2 tests for studio_bridge_campaign.py and studio_bridge.py dispatch."""
@@ -1841,7 +2211,8 @@ class CampaignBridgeTests(unittest.TestCase):
                     )
                 self.assertEqual(
                     result,
-                    {"ok": True, "card_keys_supported": False, "packs": []},
+                    {"ok": True, "card_keys_supported": False, "branches_supported": False,
+                     "packs": []},
                 )
 
     def test_list_maps_standalone_discovery_and_adds_missions(self) -> None:
@@ -2174,6 +2545,128 @@ class CampaignBridgeTests(unittest.TestCase):
                         self.runtime, self.install, self.library
                     )
                     self.assertFalse(maps["card_keys_supported"])
+
+    def test_branches_capability_through_bridge(self) -> None:
+        _, fp_a = _install_map_pack(
+            self.library, "map_a", version="1.0.0", worlds={"alpha": [1, 2, 3]}
+        )
+
+        def _mission(mission_id: str, number: int, **extra: Any) -> dict[str, Any]:
+            return {
+                "mission_id": mission_id,
+                "pack_id": "map_a",
+                "world": "alpha",
+                "mission_number": number,
+                "pack_version": "1.0.0",
+                "pack_fingerprint": fp_a,
+                **extra,
+            }
+
+        project = _sample_project(
+            campaign_id="branch_camp",
+            title="Branch Camp",
+            missions=[
+                _mission(
+                    "m1",
+                    1,
+                    next_mission_id="m2",
+                    branch_conditions={"on_secondary_complete": "m3"},
+                ),
+                _mission("m2", 2, next_mission_id="end"),
+                _mission("m3", 3),
+            ],
+        )
+        project_path = self.root / "branch-campaign.json"
+        project_path.write_text(json.dumps(project, indent=2), encoding="utf-8")
+
+        # The fake runtime accepts branch lines in campaign files, like the real one.
+        runtime_plain = FakeContentReportRuntime(allow_branches=True)
+
+        # Without the capability: campaign-maps reports false, validate lists the
+        # branches-unsupported problem with the exact message, and build refuses.
+        with patch.object(pack_checker, "run_content_report", runtime_plain):
+            maps = studio_bridge_campaign.list_maps(self.runtime, self.install, self.library)
+            self.assertFalse(maps["branches_supported"])
+            self.assertFalse(maps["card_keys_supported"])
+            validated = studio_bridge_campaign.validate(
+                project_path, self.runtime, self.install, self.library
+            )
+            self.assertEqual(
+                [p["code"] for p in validated["problems"]], ["branches-unsupported"]
+            )
+            self.assertEqual(
+                validated["problems"][0]["message"],
+                "This campaign uses branches or a chosen next mission, which the "
+                "installed game version cannot play. Update the game, or clear them.",
+            )
+            with self.assertRaises(RuntimeError) as raised:
+                studio_bridge_campaign.build(
+                    project_path,
+                    self.root / "branch-out-no",
+                    self.runtime,
+                    self.install,
+                    self.library,
+                )
+            self.assertIn("cannot play", str(raised.exception))
+            self.assertIn("Update the game, or clear them.", str(raised.exception))
+        self.assertFalse((self.root / "branch-out-no").exists())
+
+        # With campaign-branches [1]: reported, validated clean, built with the
+        # branch lines, and the built pack passes the runtime check.
+        capabilities = {campaign.BRANCHES_CAPABILITY: [1]}
+        with _patch_report_with_capabilities(runtime_plain, capabilities):
+            maps = studio_bridge_campaign.list_maps(self.runtime, self.install, self.library)
+            self.assertTrue(maps["branches_supported"])
+            validated = studio_bridge_campaign.validate(
+                project_path, self.runtime, self.install, self.library
+            )
+            self.assertEqual(validated, {"ok": True, "problems": []})
+            built = studio_bridge_campaign.build(
+                project_path,
+                self.root / "branch-out-yes",
+                self.runtime,
+                self.install,
+                self.library,
+            )
+            self.assertTrue(built["ok"])
+            with zipfile.ZipFile(built["archive"]) as zf:
+                text = zf.read("mod/branch_camp.txt").decode("utf-8")
+            self.assertEqual(
+                text,
+                "name=Branch Camp\n"
+                "mission=alpha 1 id=m1\n"
+                "next=m2\n"
+                "branch=secondary_complete m3\n"
+                "mission=alpha 2 id=m2\n"
+                "next=end\n"
+                "mission=alpha 3 id=m3\n",
+            )
+            parsed = _parse_campaign_file(text, allow_branches=True)
+            self.assertEqual(parsed["mission_ids"], ["m1", "m2", "m3"])
+            self.assertEqual(parsed["nexts"], ["m2", "end", None])
+            self.assertEqual(
+                parsed["branches"][0], {"secondary_complete": "m3"}
+            )
+            checked = studio_bridge_campaign.check(
+                Path(built["archive"]), self.runtime, self.install, self.library
+            )
+            self.assertTrue(checked["ok"])
+
+        # Defensive parsing: malformed campaign-branches capability values mean False.
+        for bad_caps in (
+            None,
+            [],
+            {campaign.BRANCHES_CAPABILITY: 1},
+            {campaign.BRANCHES_CAPABILITY: [True]},
+            {campaign.BRANCHES_CAPABILITY: ["1"]},
+            {campaign.BRANCHES_CAPABILITY: [2]},
+        ):
+            with self.subTest(capabilities=bad_caps):
+                with _patch_report_with_capabilities(runtime_plain, bad_caps):
+                    maps = studio_bridge_campaign.list_maps(
+                        self.runtime, self.install, self.library
+                    )
+                    self.assertFalse(maps["branches_supported"])
 
     def test_card_picture_through_bridge_with_and_without_capability(self) -> None:
         from PIL import Image
@@ -2751,7 +3244,7 @@ class CampaignBridgeTests(unittest.TestCase):
         self.assertEqual(code, 0, payload)
         self.assertEqual(
             payload,
-            {"ok": True, "card_keys_supported": False, "packs": []},
+            {"ok": True, "card_keys_supported": False, "branches_supported": False, "packs": []},
         )
 
 

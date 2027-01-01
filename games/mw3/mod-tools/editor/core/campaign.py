@@ -318,6 +318,22 @@ exit /b 0
 # ---------------------------------------------------------------------------
 
 CARD_KEYS_CAPABILITY = "campaign-card-keys"
+# The runtime reports this capability (version 1) next to campaign-card-keys when it can
+# play campaign branches and a chosen next mission from the campaign file.
+BRANCHES_CAPABILITY = "campaign-branches"
+# Target word that ends the campaign instead of naming a mission; no mission may use it
+# as its ID.
+END_TARGET = "end"
+# Project-side branch condition names (what the browser tool writes) mapped to the
+# condition word the campaign file puts after `branch=`.
+BRANCH_CONDITION_FILE_KEYS = {
+    "on_secondary_complete": "secondary_complete",
+    "on_secondary_failed": "secondary_failed",
+}
+BRANCHES_UNSUPPORTED_MESSAGE = (
+    "This campaign uses branches or a chosen next mission, which the installed game "
+    "version cannot play. Update the game, or clear them."
+)
 CARD_PICTURE_FORMAT = "MW3H-v1"
 MAX_CAMPAIGN_MISSIONS = 99
 MAX_CAMPAIGN_MAP_PACKS = 32
@@ -830,34 +846,90 @@ def _card_key_problems(
     return problems
 
 
+def _normalized_target(value: Any) -> str | None:
+    """Return a branch target string, or None when the value means "no target".
+
+    ``None`` and ``""`` both mean no target; ``"end"`` ends the campaign and any other
+    string names a mission ID.
+    """
+    if isinstance(value, str) and value != "":
+        return value
+    return None
+
+
+def _project_uses_branches(missions_list: list[Any]) -> bool:
+    """Return True when any mission has a next mission or branch target.
+
+    A target is any non-empty string, including ``"end"``: a chosen next mission plays
+    differently from the default next line, so it needs the capability too.
+    """
+    for entry in missions_list:
+        if not isinstance(entry, dict):
+            continue
+        if _normalized_target(entry.get("next_mission_id")) is not None:
+            return True
+        branches = entry.get("branch_conditions")
+        if isinstance(branches, dict):
+            for target in branches.values():
+                if _normalized_target(target) is not None:
+                    return True
+    return False
+
+
 def _validate_mission_branches(
     mission: dict[str, Any],
     index: int,
-    known_mission_ids: set[str],
+    ordered_mission_ids: list[str],
     problems: list[dict[str, Any]],
 ) -> None:
-    """Validate next_mission_id and branch_conditions pointers for one mission."""
+    """Validate next_mission_id and branch_conditions pointers for one mission.
+
+    A target is ``"end"`` or the ID of a mission later in the list; targeting an earlier
+    mission or the mission itself is a problem that names both missions, because the
+    runtime's save filing cannot hold loops.
+    """
     position = index + 1
-    next_id = mission.get("next_mission_id")
-    if next_id is not None:
-        if not isinstance(next_id, str):
+    mission_id = mission.get("mission_id")
+    mission_label = f"'{mission_id}'" if isinstance(mission_id, str) and mission_id else ""
+    origin = f"Mission {position} {mission_label}".rstrip()
+    all_ids = set(ordered_mission_ids)
+    later_ids = set(ordered_mission_ids[index + 1 :])
+
+    def check_target(label: str, target: Any) -> None:
+        normalized = _normalized_target(target)
+        if normalized is None:
+            if target is not None and not isinstance(target, str):
+                problems.append(
+                    _problem(
+                        "branch-target",
+                        f"{origin} has an invalid {label} target; set it to a mission ID "
+                        "or 'end', or clear it.",
+                        index,
+                    )
+                )
+            return
+        if normalized == END_TARGET or normalized in later_ids:
+            return
+        if normalized in all_ids:
             problems.append(
                 _problem(
                     "branch-target",
-                    f"Mission {position} has an invalid next_mission_id; set it to a "
-                    "valid mission ID or clear it.",
+                    f"{origin} targets '{normalized}' with {label}, but a target must be "
+                    "a later mission in the list.",
                     index,
                 )
             )
-        elif next_id and next_id not in known_mission_ids:
+        else:
             problems.append(
                 _problem(
                     "branch-target",
-                    f"Mission {position} points to unknown next mission '{next_id}'; "
-                    "update or clear its next mission target.",
+                    f"{origin} {label} points to unknown mission '{normalized}'; update "
+                    "or clear the target.",
                     index,
                 )
             )
+
+    check_target("next mission", mission.get("next_mission_id"))
 
     branches = mission.get("branch_conditions")
     if branches is None:
@@ -866,33 +938,23 @@ def _validate_mission_branches(
         problems.append(
             _problem(
                 "branch-target",
-                f"Mission {position} has invalid branch_conditions; fix or clear its "
-                "branch targets.",
+                f"{origin} has invalid branch_conditions; fix or clear its branch targets.",
                 index,
             )
         )
         return
     for condition_name, target_id in branches.items():
-        if target_id is None or target_id == "":
+        if condition_name not in BRANCH_CONDITION_FILE_KEYS:
+            problems.append(
+                _problem(
+                    "branch-condition",
+                    f"{origin} has unknown branch condition '{condition_name}'; the two "
+                    "conditions are on_secondary_complete and on_secondary_failed.",
+                    index,
+                )
+            )
             continue
-        if not isinstance(target_id, str):
-            problems.append(
-                _problem(
-                    "branch-target",
-                    f"Mission {position} branch '{condition_name}' has an invalid target; "
-                    "set it to a valid mission ID or remove the branch.",
-                    index,
-                )
-            )
-        elif target_id not in known_mission_ids:
-            problems.append(
-                _problem(
-                    "branch-target",
-                    f"Mission {position} branch '{condition_name}' points to unknown "
-                    f"mission '{target_id}'; update or remove the branch.",
-                    index,
-                )
-            )
+        check_target(f"branch '{condition_name}'", target_id)
 
 
 def _validate_mission_map(
@@ -1034,6 +1096,7 @@ def campaign_problems(
     packs: list[InstalledMapPack],
     world_owners: dict[str, list[str]],
     card_keys_supported: bool = False,
+    branches_supported: bool = False,
     project_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Collect every validation problem in a campaign project without raising.
@@ -1042,8 +1105,11 @@ def campaign_problems(
     where ``mission`` is a zero-based index or ``None`` for campaign-wide issues.
     ``world_owners`` maps each casefolded world name to the IDs of all installed
     sources declaring that world. When ``card_keys_supported`` is True, tighter
-    campaign-file card key limits are checked too. ``project_dir`` is the campaign
-    project folder used to validate an optional ``card_picture`` file.
+    campaign-file card key limits are checked too. When ``branches_supported`` is
+    False, a project that uses branches or a chosen next mission gets a
+    ``branches-unsupported`` problem, because exporting without them would silently
+    change the story. ``project_dir`` is the campaign project folder used to
+    validate an optional ``card_picture`` file.
     """
     problems: list[dict[str, Any]] = []
     project_data = project if isinstance(project, dict) else {}
@@ -1088,14 +1154,14 @@ def campaign_problems(
     packs_by_id = {pack.id: pack for pack in packs}
     normalized_owners = _normalize_world_owners(world_owners)
 
-    # First pass collects all syntactically valid mission IDs so branch validation
-    # can check forward references as well as backward ones.
-    known_mission_ids: set[str] = set()
+    # First pass collects all syntactically valid mission IDs in file order, so branch
+    # validation can require every target to be a later mission, not just a known one.
+    ordered_mission_ids: list[str] = []
     for entry in missions_list:
         if isinstance(entry, dict):
             mission_id = entry.get("mission_id")
             if isinstance(mission_id, str) and MISSION_ID_PATTERN.fullmatch(mission_id):
-                known_mission_ids.add(mission_id)
+                ordered_mission_ids.append(mission_id)
 
     seen_mission_ids: set[str] = set()
     for index, entry in enumerate(missions_list):
@@ -1128,6 +1194,17 @@ def campaign_problems(
                     index,
                 )
             )
+        elif mission_id == END_TARGET:
+            # The campaign file reads `end` as "the campaign ends here", so no mission
+            # may carry it as its ID.
+            problems.append(
+                _problem(
+                    "mission-id",
+                    f"Mission {position} uses the reserved ID 'end'; choose another "
+                    "mission ID.",
+                    index,
+                )
+            )
         elif mission_id in seen_mission_ids:
             problems.append(
                 _problem(
@@ -1140,18 +1217,38 @@ def campaign_problems(
         else:
             seen_mission_ids.add(mission_id)
 
-        _validate_mission_branches(entry, index, known_mission_ids, problems)
+        _validate_mission_branches(entry, index, ordered_mission_ids, problems)
         _validate_mission_map(entry, index, packs_by_id, normalized_owners, problems)
+
+    if _project_uses_branches(missions_list) and not branches_supported:
+        # Never leave a branch out silently: the exported file would tell a
+        # different story from the project.
+        problems.append(_problem("branches-unsupported", BRANCHES_UNSUPPORTED_MESSAGE))
 
     return problems
 
 
-def campaign_file_text(project: dict[str, Any], card_keys_supported: bool) -> str:
-    """Format the runtime campaign file ``mod/<id>.txt`` with LF line endings."""
+def campaign_file_text(
+    project: dict[str, Any], card_keys_supported: bool, branches_supported: bool = False
+) -> str:
+    """Format the runtime campaign file ``mod/<id>.txt`` with LF line endings.
+
+    Branch lines (``id=`` on every mission line, then ``next=`` and ``branch=`` under
+    the mission they belong to) are written only for a project that uses branches; any
+    other project's file stays exactly the plain mission list. A project that uses
+    branches on a runtime without the capability is refused instead of dropping them.
+    """
     if card_keys_supported:
         card_problems = _card_key_problems(project, set())
         if card_problems:
             raise CampaignProblemsError(card_problems)
+
+    missions = project["missions"]
+    uses_branches = _project_uses_branches(missions)
+    if uses_branches and not branches_supported:
+        raise CampaignProblemsError(
+            [_problem("branches-unsupported", BRANCHES_UNSUPPORTED_MESSAGE)]
+        )
 
     lines = [f"name={project['campaign_title'].strip()}"]
     if card_keys_supported:
@@ -1165,8 +1262,25 @@ def campaign_file_text(project: dict[str, Any], card_keys_supported: bool) -> st
         if isinstance(card_picture, str) and card_picture:
             lines.append(f"picture={project['campaign_id'].strip()}-card.rgba")
 
-    for mission in project["missions"]:
-        lines.append(f"mission={mission['world']} {mission['mission_number']}")
+    for mission in missions:
+        line = f"mission={mission['world']} {mission['mission_number']}"
+        mission_id = mission.get("mission_id")
+        if uses_branches and isinstance(mission_id, str) and mission_id:
+            # Every mission carries its ID when branches are used, so targets are
+            # readable even on lines that are not themselves a target.
+            line += f" id={mission_id}"
+        lines.append(line)
+        if not uses_branches:
+            continue
+        next_id = _normalized_target(mission.get("next_mission_id"))
+        if next_id is not None:
+            lines.append(f"next={next_id}")
+        branches = mission.get("branch_conditions")
+        if isinstance(branches, dict):
+            for condition, file_key in BRANCH_CONDITION_FILE_KEYS.items():
+                target = _normalized_target(branches.get(condition))
+                if target is not None:
+                    lines.append(f"branch={file_key} {target}")
 
     return "\n".join(lines) + "\n"
 
@@ -1205,6 +1319,7 @@ def build_mw3pack(
     output_dir: Path,
     *,
     card_keys_supported: bool,
+    branches_supported: bool = False,
     project_dir: Path | None = None,
 ) -> Path:
     """Validate and compile a campaign project into a schema 3 ``.mw3pack`` archive."""
@@ -1213,6 +1328,7 @@ def build_mw3pack(
         packs,
         world_owners,
         card_keys_supported=card_keys_supported,
+        branches_supported=branches_supported,
         project_dir=project_dir,
     )
     if problems:
@@ -1276,7 +1392,7 @@ def build_mw3pack(
         manifest["files"] = {card_picture_pack_path: {"format": CARD_PICTURE_FORMAT}}
 
     mod_text = mod_txt_text(project, packs_by_id)
-    campaign_text = campaign_file_text(project, card_keys_supported)
+    campaign_text = campaign_file_text(project, card_keys_supported, branches_supported)
 
     with tempfile.TemporaryDirectory(prefix="mw3campaign-build-") as temporary:
         staging = Path(temporary) / "source"

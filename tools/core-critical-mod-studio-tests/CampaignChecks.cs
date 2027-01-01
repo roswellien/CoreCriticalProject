@@ -18,6 +18,7 @@ internal static class CampaignChecks
         CheckCardPicture(root);
         CheckMalformedDocuments(root);
         CheckBrowserCampaignOpens(root);
+        CheckBranchConditions(root);
     }
 
     public static async Task RunBridgeAsync(string root)
@@ -551,6 +552,79 @@ internal static class CampaignChecks
             "Saving an unmodified browser campaign altered bytes or created studio.json.");
     }
 
+    private static void CheckBranchConditions(string root)
+    {
+        var folder = Folder(root, "branch-conditions");
+        var project = CampaignProject.Create(folder, "branchy", "Branchy");
+        var mapA = MakeMap("map_a", "Map A", "1.0.0", "fp-a", ("alpha", 1), ("alpha", 2), ("alpha", 3));
+        var m1 = project.AddMission(mapA.Missions[0]);
+        var m2 = project.AddMission(mapA.Missions[1]);
+        var m3 = project.AddMission(mapA.Missions[2]);
+
+        // Defaults: no next mission and no branches.
+        Require(m1.NextMissionId is null && m1.SecondaryCompleteTarget is null
+            && m1.SecondaryFailedTarget is null && !m1.HasAnyBranchTarget()
+            && m1.UnknownBranchConditionNames().Count == 0 && m1.BranchConditionsIsEditable,
+            "A new mission did not start without branch targets.");
+
+        // Typed setters write the two conditions, and "end" is a valid target.
+        m1.NextMissionId = CampaignMissionEntry.EndTarget;
+        m1.SecondaryCompleteTarget = "m3";
+        m1.SecondaryFailedTarget = "m2";
+        Require(m1.NextMissionId == "end"
+            && m1.SecondaryCompleteTarget == "m3"
+            && m1.SecondaryFailedTarget == "m2"
+            && m1.HasAnyBranchTarget()
+            && m1.BranchConditions is JsonObject branches
+            && branches.Count == 2,
+            "Typed branch setters did not write the two conditions.");
+
+        // Clearing a target removes just that key.
+        m1.SecondaryFailedTarget = null;
+        Require(m1.SecondaryFailedTarget is null
+            && m1.SecondaryCompleteTarget == "m3"
+            && m1.BranchConditions is JsonObject cleared
+            && cleared.Count == 1 && cleared.ContainsKey("on_secondary_complete"),
+            "Clearing a branch target did not remove only that key.");
+
+        // Unknown condition names are kept and reported, never deleted.
+        m2.BranchConditions = new JsonObject
+        {
+            ["on_secondary_failed"] = "m3",
+            ["stealth"] = "m3",
+        };
+        Require(m2.UnknownBranchConditionNames().SequenceEqual(new[] { "stealth" })
+            && m2.SecondaryFailedTarget == "m3"
+            && m2.HasAnyBranchTarget(),
+            "Unknown branch condition names were not kept and listed.");
+
+        // A non-object branch_conditions value is not editable and is never overwritten.
+        m3.BranchConditions = new JsonArray("unusual", 123);
+        Require(!m3.BranchConditionsIsEditable
+            && m3.SecondaryCompleteTarget is null
+            && !m3.HasAnyBranchTarget()
+            && m3.UnknownBranchConditionNames().Count == 0,
+            "A non-object branch_conditions was not handled safely.");
+        m3.SetBranchConditionTarget(CampaignMissionEntry.SecondaryCompleteCondition, "m2");
+        Require(m3.BranchConditions is JsonArray,
+            "Setting a condition on a non-object branch_conditions overwrote saved JSON.");
+
+        project.Save();
+        var reopened = CampaignProject.Open(folder);
+        var r1 = reopened.Missions[0];
+        var r2 = reopened.Missions[1];
+        var r3 = reopened.Missions[2];
+        Require(r1.NextMissionId == "end" && r1.SecondaryCompleteTarget == "m3"
+            && r1.SecondaryFailedTarget is null && r1.HasAnyBranchTarget(),
+            "Branch targets did not round-trip through Save/Open.");
+        Require(r2.UnknownBranchConditionNames().SequenceEqual(new[] { "stealth" })
+            && r2.BranchConditions?["stealth"]?.GetValue<string>() == "m3"
+            && r2.SecondaryFailedTarget == "m3",
+            "Unknown branch condition names were lost or deleted on save.");
+        Require(JsonNode.DeepEquals(r3.BranchConditions, JsonNode.Parse("""["unusual", 123]""")),
+            "A non-object branch_conditions value was altered on save.");
+    }
+
     private static async Task CheckBridgeArgumentsAndValidRepliesAsync(string root)
     {
         var project = Path.Combine(root, "camp space", "campaign.json");
@@ -580,6 +654,7 @@ internal static class CampaignChecks
                     {
                         ["ok"] = true,
                         ["card_keys_supported"] = true,
+                        ["branches_supported"] = true,
                         ["packs"] = new JsonArray
                         {
                             new JsonObject
@@ -675,7 +750,7 @@ internal static class CampaignChecks
         });
 
         var maps = await bridge.ListMapsAsync(runtime, stock, library, cancellation.Token);
-        Require(maps.CardKeysSupported && maps.Packs.Count == 2
+        Require(maps.CardKeysSupported && maps.BranchesSupported && maps.Packs.Count == 2
             && maps.Packs[0].Id == "map_a" && maps.Packs[0].Usable
             && maps.Packs[0].Problem is null && maps.Packs[0].Missions.Count == 1
             && ReferenceEquals(maps.Packs[0].Missions[0].Map, maps.Packs[0])
@@ -734,14 +809,28 @@ internal static class CampaignChecks
             {
                 ["ok"] = true, ["card_keys_supported"] = "yes", ["packs"] = new JsonArray()
             },
-            new JsonObject { ["ok"] = true, ["packs"] = new JsonArray() },
+            new JsonObject
+            {
+                ["ok"] = true, ["card_keys_supported"] = true,
+                ["branches_supported"] = "yes", ["packs"] = new JsonArray()
+            },
+            new JsonObject
+            {
+                ["ok"] = true, ["card_keys_supported"] = true, ["packs"] = new JsonArray()
+            },
+            new JsonObject
+            {
+                ["ok"] = true, ["card_keys_supported"] = true,
+                ["branches_supported"] = 1, ["packs"] = new JsonArray()
+            },
             new JsonObject
             {
                 ["ok"] = true, ["card_keys_supported"] = true, ["packs"] = new JsonObject()
             },
             new JsonObject
             {
-                ["ok"] = true, ["card_keys_supported"] = true, ["packs"] = new JsonArray(1)
+                ["ok"] = true, ["card_keys_supported"] = true,
+                ["branches_supported"] = false, ["packs"] = new JsonArray(1)
             },
             MutatePack(ValidPack(), p => p["id"] = ""),
             MutatePack(ValidPack(), p => p["id"] = 42),
@@ -882,6 +971,7 @@ internal static class CampaignChecks
             {
                 ["ok"] = true,
                 ["card_keys_supported"] = false,
+                ["branches_supported"] = false,
                 ["packs"] = new JsonArray(pack)
             };
         }

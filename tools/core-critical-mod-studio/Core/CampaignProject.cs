@@ -674,6 +674,19 @@ public sealed class CampaignProject : StudioProject
 /// <summary>Typed wrapper over one mission JsonObject in campaign.json.</summary>
 public sealed class CampaignMissionEntry
 {
+    /// <summary>Target word that ends the campaign; no mission may use it as its ID.</summary>
+    public const string EndTarget = "end";
+
+    /// <summary>Condition name for "all secondary objectives are done".</summary>
+    public const string SecondaryCompleteCondition = "on_secondary_complete";
+
+    /// <summary>Condition name for "a secondary objective is missed".</summary>
+    public const string SecondaryFailedCondition = "on_secondary_failed";
+
+    /// <summary>The two branch condition names the game knows, in campaign-file order.</summary>
+    public static readonly string[] KnownBranchConditions =
+        [SecondaryCompleteCondition, SecondaryFailedCondition];
+
     private readonly JsonObject node;
 
     internal CampaignMissionEntry(JsonObject node)
@@ -721,6 +734,103 @@ public sealed class CampaignMissionEntry
     {
         get => CampaignProject.ReadNode(node, "branch_conditions");
         set => CampaignProject.WriteNode(node, "branch_conditions", value);
+    }
+
+    /// <summary>Target of "all secondary objectives are done"; null when there is no branch.</summary>
+    public string? SecondaryCompleteTarget
+    {
+        get => GetBranchConditionTarget(SecondaryCompleteCondition);
+        set => SetBranchConditionTarget(SecondaryCompleteCondition, value);
+    }
+
+    /// <summary>Target of "a secondary objective is missed"; null when there is no branch.</summary>
+    public string? SecondaryFailedTarget
+    {
+        get => GetBranchConditionTarget(SecondaryFailedCondition);
+        set => SetBranchConditionTarget(SecondaryFailedCondition, value);
+    }
+
+    /// <summary>
+    /// Reads one branch condition's target from branch_conditions. Returns null when the
+    /// condition is absent, when branch_conditions is not a JSON object, or when the stored
+    /// value is not a string; unknown condition names stay in the JSON untouched.
+    /// </summary>
+    public string? GetBranchConditionTarget(string condition)
+    {
+        if (BranchConditions is JsonObject obj
+            && obj.TryGetPropertyValue(condition, out var value)
+            && value is JsonValue scalar
+            && scalar.GetValueKind() == JsonValueKind.String
+            && scalar.TryGetValue<string>(out var text))
+        {
+            return text;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Sets one branch condition's target, creating branch_conditions when needed and
+    /// removing the key when target is null or empty ("no branch"). A branch_conditions
+    /// value that is not a JSON object is never overwritten, so odd saved JSON survives.
+    /// </summary>
+    public void SetBranchConditionTarget(string condition, string? target)
+    {
+        if (BranchConditions is JsonObject obj)
+        {
+            if (string.IsNullOrEmpty(target))
+                obj.Remove(condition);
+            else
+                obj[condition] = target;
+            return;
+        }
+        if (BranchConditions is null && !string.IsNullOrEmpty(target))
+        {
+            var created = new JsonObject { [condition] = target };
+            BranchConditions = created;
+        }
+    }
+
+    /// <summary>
+    /// Lists the condition names in branch_conditions that the game does not know. They are
+    /// kept in the file and reported as problems; they are never deleted here.
+    /// </summary>
+    public IReadOnlyList<string> UnknownBranchConditionNames()
+    {
+        var names = new List<string>();
+        if (BranchConditions is JsonObject obj)
+        {
+            foreach (var (key, _) in obj)
+            {
+                if (Array.IndexOf(KnownBranchConditions, key) < 0)
+                    names.Add(key);
+            }
+        }
+        return names;
+    }
+
+    /// <summary>True when branch_conditions is absent or a JSON object (editable shape).</summary>
+    public bool BranchConditionsIsEditable => BranchConditions is null or JsonObject;
+
+    /// <summary>
+    /// True when any branch condition has a non-empty target. An empty string means
+    /// "no branch", like a missing key.
+    /// </summary>
+    public bool HasAnyBranchTarget()
+    {
+        if (BranchConditions is JsonObject obj)
+        {
+            foreach (var (_, value) in obj)
+            {
+                if (value is JsonValue scalar
+                    && scalar.GetValueKind() == JsonValueKind.String
+                    && scalar.TryGetValue<string>(out var text)
+                    && text.Length > 0)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     public JsonNode? SalvageConfig

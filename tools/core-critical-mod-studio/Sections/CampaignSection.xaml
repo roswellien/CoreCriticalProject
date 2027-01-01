@@ -261,9 +261,45 @@
                             BorderBrush="{StaticResource BrushRule}" BorderThickness="1"
                             Padding="10" IsEnabled="False">
                         <StackPanel>
+                            <Label Content="Next mission"
+                                   Target="{Binding ElementName=NextMissionPicker}"
+                                   Style="{StaticResource StudioLabel}" />
+                            <ComboBox x:Name="NextMissionPicker"
+                                      SelectionChanged="NextMissionTargetChanged"
+                                      AutomationProperties.Name="Next mission target"
+                                      Style="{StaticResource StudioComboBox}" />
+
+                            <Label Content="If all secondary objectives are done" Margin="0,6,0,0"
+                                   Target="{Binding ElementName=SecondaryCompletePicker}"
+                                   Style="{StaticResource StudioLabel}" />
+                            <ComboBox x:Name="SecondaryCompletePicker"
+                                      SelectionChanged="BranchTargetChanged"
+                                      AutomationProperties.Name="Secondary objectives complete branch"
+                                      Style="{StaticResource StudioComboBox}" />
+
+                            <Label Content="If a secondary objective is missed" Margin="0,6,0,0"
+                                   Target="{Binding ElementName=SecondaryFailedPicker}"
+                                   Style="{StaticResource StudioLabel}" />
+                            <ComboBox x:Name="SecondaryFailedPicker"
+                                      SelectionChanged="BranchTargetChanged"
+                                      AutomationProperties.Name="Secondary objective missed branch"
+                                      Style="{StaticResource StudioComboBox}" />
+                            <TextBlock x:Name="BranchConditionsError" Margin="0,2,0,0"
+                                       AutomationProperties.Name="Unknown branch conditions"
+                                       Style="{StaticResource StudioErrorText}" />
+                            <TextBlock x:Name="BranchHint" Margin="0,4,0,0"
+                                       Text="A mission without secondary objectives uses Next mission."
+                                       Foreground="{StaticResource BrushMuted}" FontSize="11"
+                                       TextWrapping="Wrap"
+                                       AutomationProperties.Name="Branch hint" />
+                            <TextBlock x:Name="BranchesUnsupportedNote" Margin="0,4,0,0"
+                                       Visibility="Collapsed"
+                                       AutomationProperties.Name="Branches unsupported note"
+                                       Style="{StaticResource StudioErrorText}" />
+
                             <TextBlock x:Name="SavedOnlyHeading"
                                        Text="Saved, not used in game yet" FontWeight="SemiBold"
-                                       Foreground="{StaticResource BrushAmber}" Margin="0,0,0,8"
+                                       Foreground="{StaticResource BrushAmber}" Margin="0,10,0,8"
                                        AutomationProperties.Name="Saved, not used in game yet" />
 
                             <Label Content="Mission title"
@@ -281,27 +317,6 @@
                                      TextChanged="MissionFieldEdited"
                                      AutomationProperties.Name="Mission briefing text"
                                      Style="{StaticResource StudioTextBox}" />
-
-                            <Label Content="Next mission" Margin="0,6,0,0"
-                                   Target="{Binding ElementName=NextMissionEditor}"
-                                   Style="{StaticResource StudioLabel}" />
-                            <TextBox x:Name="NextMissionEditor" TextChanged="MissionFieldEdited"
-                                     AutomationProperties.Name="Next mission ID"
-                                     Style="{StaticResource StudioTextBox}" />
-
-                            <Label Content="Branch conditions (one 'name = mission id' per line)"
-                                   Margin="0,6,0,0"
-                                   Target="{Binding ElementName=BranchConditionsEditor}"
-                                   Style="{StaticResource StudioLabel}" />
-                            <TextBox x:Name="BranchConditionsEditor" Height="56"
-                                     AcceptsReturn="True" TextWrapping="Wrap"
-                                     VerticalScrollBarVisibility="Auto"
-                                     TextChanged="BranchConditionsEdited"
-                                     AutomationProperties.Name="Branch conditions"
-                                     Style="{StaticResource StudioTextBox}" />
-                            <TextBlock x:Name="BranchConditionsError"
-                                       AutomationProperties.Name="Branch conditions error"
-                                       Style="{StaticResource StudioErrorText}" />
 
                             <Label Content="Salvage (JSON)" Margin="0,6,0,0"
                                    Target="{Binding ElementName=SalvageEditor}"

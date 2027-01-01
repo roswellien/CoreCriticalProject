@@ -254,12 +254,12 @@ def _source_missions(
     )
 
 
-def _supports_card_keys(report: dict[str, Any]) -> bool:
-    """Return True only when report['capabilities']['campaign-card-keys'] contains int 1."""
+def _supports_capability(report: dict[str, Any], capability: str) -> bool:
+    """Return True only when report['capabilities'][capability] contains int 1."""
     capabilities = report.get("capabilities")
     if not isinstance(capabilities, dict):
         return False
-    versions = capabilities.get(campaign.CARD_KEYS_CAPABILITY)
+    versions = capabilities.get(capability)
     if not isinstance(versions, list):
         return False
     # bool is a subclass of int in Python, so require the exact int type.
@@ -391,14 +391,18 @@ def _discover_installed_packs(
     runtime: Path,
     install: Path,
     pack_library: Path,
-) -> tuple[list[campaign.InstalledMapPack], dict[str, list[str]], bool]:
-    """Discover installed map packs, world ownership and runtime card-key support."""
+) -> tuple[list[campaign.InstalledMapPack], dict[str, list[str]], bool, bool]:
+    """Discover installed map packs, world ownership and runtime capability support.
+
+    Returns the map packs, the world owners map, whether the runtime reports the
+    campaign-card-keys capability and whether it reports campaign-branches.
+    """
     library = Path(pack_library)
     candidates = _scan_gameplay_packs(library)
     if not candidates:
         # An empty or missing library has no installed gameplay packs, so avoid
         # spawning the runtime unnecessarily.
-        return [], {}, False
+        return [], {}, False, False
 
     install_dir = Path(install)
     if not install_dir.is_dir():
@@ -413,7 +417,8 @@ def _discover_installed_packs(
         _write_ia_ticks(write_dir, sorted(candidates))
         report = _run_report(runtime, install_dir, write_dir, library)
 
-    card_keys_supported = _supports_card_keys(report)
+    card_keys_supported = _supports_capability(report, campaign.CARD_KEYS_CAPABILITY)
+    branches_supported = _supports_capability(report, campaign.BRANCHES_CAPABILITY)
 
     # Record every usable source declaring each world (casefolded). write_dir is a
     # fresh temporary folder, so this checks packs in pack_library only; player mods
@@ -506,7 +511,7 @@ def _discover_installed_packs(
             )
         )
 
-    return map_packs, world_owners, card_keys_supported
+    return map_packs, world_owners, card_keys_supported, branches_supported
 
 
 def _check_replacement_safety(pack_id: str, pack_library: Path) -> None:
@@ -943,11 +948,11 @@ def _check_impl(
 
 
 def list_maps(runtime: Path, install: Path, pack_library: Path) -> dict[str, Any]:
-    """List installed map packs, playable missions and runtime card-key support."""
+    """List installed map packs, playable missions and runtime capability support."""
 
     def _run() -> dict[str, Any]:
-        packs, _world_owners, card_keys_supported = _discover_installed_packs(
-            runtime, install, pack_library
+        packs, _world_owners, card_keys_supported, branches_supported = (
+            _discover_installed_packs(runtime, install, pack_library)
         )
         serialized_packs = [
             {
@@ -970,6 +975,7 @@ def list_maps(runtime: Path, install: Path, pack_library: Path) -> dict[str, Any
         return {
             "ok": True,
             "card_keys_supported": card_keys_supported,
+            "branches_supported": branches_supported,
             "packs": serialized_packs,
         }
 
@@ -986,14 +992,15 @@ def validate(
 
     def _run() -> dict[str, Any]:
         project = _load_project(project_path)
-        packs, world_owners, card_keys_supported = _discover_installed_packs(
-            runtime, install, pack_library
+        packs, world_owners, card_keys_supported, branches_supported = (
+            _discover_installed_packs(runtime, install, pack_library)
         )
         problems = campaign.campaign_problems(
             project,
             packs,
             world_owners,
             card_keys_supported=card_keys_supported,
+            branches_supported=branches_supported,
             project_dir=Path(project_path).parent,
         )
         return {"ok": True, "problems": problems}
@@ -1012,8 +1019,8 @@ def build(
 
     def _run() -> dict[str, Any]:
         project = _load_project(project_path)
-        packs, world_owners, card_keys_supported = _discover_installed_packs(
-            runtime, install, pack_library
+        packs, world_owners, card_keys_supported, branches_supported = (
+            _discover_installed_packs(runtime, install, pack_library)
         )
         try:
             archive = campaign.build_mw3pack(
@@ -1022,6 +1029,7 @@ def build(
                 world_owners,
                 Path(output),
                 card_keys_supported=card_keys_supported,
+                branches_supported=branches_supported,
                 project_dir=Path(project_path).parent,
             )
         except campaign.CampaignProblemsError as error:
