@@ -1,0 +1,349 @@
+<UserControl x:Class="CoreCriticalModStudio.Sections.CampaignSection"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <DockPanel>
+        <StackPanel DockPanel.Dock="Bottom" Margin="12,0,12,8">
+            <DockPanel>
+                <Button x:Name="CancelButton" DockPanel.Dock="Right" Content="Cancel"
+                        Click="CancelOperation" Padding="12,4" IsEnabled="False"
+                        AutomationProperties.Name="Cancel operation"
+                        Style="{StaticResource StudioButton}" />
+                <ProgressBar x:Name="OperationProgress" Height="16" Margin="0,0,10,0"
+                             Minimum="0" Maximum="100" Visibility="Collapsed"
+                             AutomationProperties.Name="Operation progress"
+                             Style="{StaticResource StudioProgressBar}" />
+            </DockPanel>
+            <TextBlock x:Name="CancellationNote" TextWrapping="Wrap" Margin="0,4,0,0"
+                       AutomationProperties.Name="Cancellation note" />
+        </StackPanel>
+        <StatusBar x:Name="StatusStrip" DockPanel.Dock="Bottom"
+                   AutomationProperties.Name="Campaign status bar"
+                   Style="{StaticResource StudioStatusBar}">
+            <TextBlock x:Name="Status" Text="Create or open a campaign project to begin."
+                       TextWrapping="Wrap" AutomationProperties.Name="Campaign status" />
+        </StatusBar>
+        <TextBox x:Name="Details" DockPanel.Dock="Bottom" Height="100" Margin="12,0,12,8"
+                 IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                 Padding="8" AutomationProperties.Name="Campaign details and problems"
+                 Style="{StaticResource StudioTextBox}" />
+        <ScrollViewer x:Name="ContentScroll" VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled"
+                      AutomationProperties.Name="Campaign editor">
+            <StackPanel Margin="12">
+                <WrapPanel Margin="0,0,0,10">
+                    <Button x:Name="RefreshMapsButton" Content="Refresh maps"
+                            Click="RefreshMaps" Padding="12,5" Margin="0,0,8,4"
+                            IsEnabled="False" AutomationProperties.Name="Refresh maps"
+                            Style="{StaticResource StudioButton}" />
+                    <Button x:Name="CheckButton" Content="Check"
+                            Click="CheckProject" Padding="12,5" Margin="0,0,8,4"
+                            IsEnabled="False" AutomationProperties.Name="Check campaign"
+                            Style="{StaticResource StudioButton}" />
+                    <Button x:Name="ExportButton" Content="Export"
+                            Click="ExportProject" Padding="12,5" Margin="0,0,8,4"
+                            IsEnabled="False" AutomationProperties.Name="Export campaign"
+                            Style="{StaticResource StudioButton}" />
+                    <Button x:Name="InstallButton" Content="Install and play"
+                            Click="InstallProject" Padding="12,5" Margin="0,0,0,4"
+                            IsEnabled="False" AutomationProperties.Name="Install and play campaign"
+                            Style="{StaticResource StudioPrimaryButton}" />
+                </WrapPanel>
+
+                <Grid x:Name="ProjectFields" Margin="0,0,0,12" IsEnabled="False">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="12" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Grid.Column="0" Margin="0,0,0,8">
+                        <Label Content="Title" Target="{Binding ElementName=TitleEditor}"
+                               Style="{StaticResource StudioLabel}" />
+                        <TextBox x:Name="TitleEditor" TextChanged="CampaignFieldEdited"
+                                 AutomationProperties.Name="Campaign title"
+                                 Style="{StaticResource StudioTextBox}" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Row="0" Grid.Column="2" Margin="0,0,0,8">
+                        <Label Content="ID" Target="{Binding ElementName=IdEditor}"
+                               Style="{StaticResource StudioLabel}" />
+                        <TextBox x:Name="IdEditor" TextChanged="CampaignFieldEdited"
+                                 AutomationProperties.Name="Campaign ID"
+                                 Style="{StaticResource StudioTextBox}" />
+                        <TextBlock x:Name="IdNote" Text="Changing the ID starts new saves."
+                                   Foreground="{StaticResource BrushMuted}" FontSize="11"
+                                   TextWrapping="Wrap" Margin="0,3,0,0"
+                                   AutomationProperties.Name="Campaign ID note" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Row="1" Grid.Column="0" Margin="0,0,0,8">
+                        <Label Content="Version" Target="{Binding ElementName=VersionEditor}"
+                               Style="{StaticResource StudioLabel}" />
+                        <TextBox x:Name="VersionEditor" TextChanged="CampaignFieldEdited"
+                                 AutomationProperties.Name="Campaign version"
+                                 Style="{StaticResource StudioTextBox}" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Row="1" Grid.Column="2" Margin="0,0,0,8">
+                        <Label Content="Author" Target="{Binding ElementName=AuthorEditor}"
+                               Style="{StaticResource StudioLabel}" />
+                        <TextBox x:Name="AuthorEditor" TextChanged="CampaignFieldEdited"
+                                 AutomationProperties.Name="Campaign author"
+                                 Style="{StaticResource StudioTextBox}" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,0,0,8">
+                        <Label Content="Description"
+                               Target="{Binding ElementName=DescriptionEditor}"
+                               Style="{StaticResource StudioLabel}" />
+                        <TextBox x:Name="DescriptionEditor" Height="64" AcceptsReturn="True"
+                                 TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                 TextChanged="CampaignFieldEdited"
+                                 AutomationProperties.Name="Campaign description"
+                                 Style="{StaticResource StudioTextBox}" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Row="3" Grid.Column="0" Grid.ColumnSpan="3">
+                        <Label Content="Card picture"
+                               Target="{Binding ElementName=ChoosePictureButton}"
+                               Style="{StaticResource StudioLabel}" />
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="12" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Border x:Name="CardPictureFrame" Grid.Column="0"
+                                    Width="156" Height="78" ClipToBounds="True"
+                                    Background="{StaticResource BrushGroundCard}"
+                                    BorderBrush="{StaticResource BrushRule}"
+                                    BorderThickness="1" VerticalAlignment="Top">
+                                <Image x:Name="CardPicturePreview" Stretch="UniformToFill"
+                                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                                       AutomationProperties.Name="Campaign card picture preview" />
+                            </Border>
+                            <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                <TextBlock x:Name="CardPictureName" Text="No picture"
+                                           Foreground="{StaticResource BrushInk}"
+                                           TextWrapping="Wrap" Margin="0,0,0,6"
+                                           AutomationProperties.Name="Campaign card picture file name" />
+                                <WrapPanel>
+                                    <Button x:Name="ChoosePictureButton" Content="Choose picture…"
+                                            Click="ChooseCardPicture" Padding="12,5" Margin="0,0,8,4"
+                                            IsEnabled="False"
+                                            AutomationProperties.Name="Choose card picture"
+                                            Style="{StaticResource StudioButton}" />
+                                    <Button x:Name="RemovePictureButton" Content="Remove picture"
+                                            Click="RemoveCardPicture" Padding="12,5" Margin="0,0,0,4"
+                                            IsEnabled="False"
+                                            AutomationProperties.Name="Remove card picture"
+                                            Style="{StaticResource StudioButton}" />
+                                </WrapPanel>
+                                <TextBlock x:Name="CardPictureError" Margin="0,2,0,0"
+                                           AutomationProperties.Name="Campaign card picture error"
+                                           Style="{StaticResource StudioErrorText}" />
+                            </StackPanel>
+                        </Grid>
+                        <TextBlock x:Name="CardMenuNote"
+                                   Foreground="{StaticResource BrushMuted}" FontSize="11"
+                                   TextWrapping="Wrap" Margin="0,6,0,0"
+                                   AutomationProperties.Name="Campaign card menu note" />
+                    </StackPanel>
+                </Grid>
+
+                <Border x:Name="AddMissionRow" Background="{StaticResource BrushGroundCard}"
+                        BorderBrush="{StaticResource BrushRule}" BorderThickness="1"
+                        Padding="10" Margin="0,0,0,12" IsEnabled="False">
+                    <StackPanel>
+                        <TextBlock Text="Add mission from installed map pack" FontWeight="SemiBold"
+                                   Margin="0,0,0,6" />
+                        <Grid Margin="0,0,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="2*" />
+                                <ColumnDefinition Width="10" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <Label Content="Map pack"
+                                       Target="{Binding ElementName=MapPackPicker}"
+                                       Style="{StaticResource StudioLabel}" />
+                                <ComboBox x:Name="MapPackPicker"
+                                          SelectionChanged="MapPackSelectionChanged"
+                                          AutomationProperties.Name="Installed map pack"
+                                          Style="{StaticResource StudioComboBox}" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="2">
+                                <Label Content="Mission"
+                                       Target="{Binding ElementName=MapMissionPicker}"
+                                       Style="{StaticResource StudioLabel}" />
+                                <ComboBox x:Name="MapMissionPicker"
+                                          SelectionChanged="MapMissionSelectionChanged"
+                                          AutomationProperties.Name="Map mission"
+                                          Style="{StaticResource StudioComboBox}" />
+                            </StackPanel>
+                        </Grid>
+                        <WrapPanel>
+                            <Button x:Name="AddMissionButton" Content="Add mission"
+                                    Click="AddSelectedMission" Padding="12,5" Margin="0,0,8,0"
+                                    IsEnabled="False" AutomationProperties.Name="Add mission"
+                                    Style="{StaticResource StudioButton}" />
+                            <Button x:Name="FromMapProjectButton" Content="From map project…"
+                                    Click="AddFromMapProject" Padding="12,5" IsEnabled="False"
+                                    AutomationProperties.Name="From map project"
+                                    Style="{StaticResource StudioButton}" />
+                        </WrapPanel>
+                    </StackPanel>
+                </Border>
+
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" MinWidth="220" />
+                        <ColumnDefinition Width="12" />
+                        <ColumnDefinition Width="1.2*" MinWidth="260" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0">
+                        <TextBlock Text="Missions" FontWeight="SemiBold" Margin="0,0,0,6" />
+                        <WrapPanel Margin="0,0,0,8">
+                            <Button x:Name="RemoveButton" Content="Remove"
+                                    Click="RemoveSelectedMission" Padding="10,4" Margin="0,0,6,4"
+                                    IsEnabled="False" AutomationProperties.Name="Remove mission"
+                                    Style="{StaticResource StudioButton}" />
+                            <Button x:Name="MoveUpButton" Content="Up"
+                                    Click="MoveSelectedMissionUp" Padding="10,4" Margin="0,0,6,4"
+                                    IsEnabled="False" AutomationProperties.Name="Move mission up"
+                                    Style="{StaticResource StudioButton}" />
+                            <Button x:Name="MoveDownButton" Content="Down"
+                                    Click="MoveSelectedMissionDown" Padding="10,4" Margin="0,0,6,4"
+                                    IsEnabled="False" AutomationProperties.Name="Move mission down"
+                                    Style="{StaticResource StudioButton}" />
+                            <Button x:Name="AcceptMapUpdateButton" Content="Accept map update"
+                                    Click="AcceptSelectedMapUpdate" Padding="10,4" Margin="0,0,6,4"
+                                    IsEnabled="False"
+                                    AutomationProperties.Name="Accept map update"
+                                    Style="{StaticResource StudioButton}" />
+                            <Button x:Name="UseChosenMapButton" Content="Use chosen map"
+                                    Click="UseChosenMap" Padding="10,4" Margin="0,0,0,4"
+                                    IsEnabled="False"
+                                    ToolTip="Gives the selected mission the map mission chosen above"
+                                    AutomationProperties.Name="Use chosen map for this mission"
+                                    Style="{StaticResource StudioButton}" />
+                        </WrapPanel>
+                        <ListBox x:Name="MissionList" MinHeight="220" MaxHeight="400"
+                                 SelectionChanged="MissionSelectionChanged"
+                                 AutomationProperties.Name="Campaign missions"
+                                 Style="{StaticResource StudioListBox}">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="6,4">
+                                        <TextBlock Text="{Binding Heading}" FontWeight="SemiBold"
+                                                   TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding SourceSummary}"
+                                                   Foreground="{StaticResource BrushMuted}"
+                                                   TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding Problem}"
+                                                   Style="{StaticResource StudioErrorText}" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </StackPanel>
+
+                    <Border x:Name="MissionEditorPanel" Grid.Column="2"
+                            Background="{StaticResource BrushGroundCard}"
+                            BorderBrush="{StaticResource BrushRule}" BorderThickness="1"
+                            Padding="10" IsEnabled="False">
+                        <StackPanel>
+                            <Label Content="Next mission"
+                                   Target="{Binding ElementName=NextMissionPicker}"
+                                   Style="{StaticResource StudioLabel}" />
+                            <ComboBox x:Name="NextMissionPicker"
+                                      SelectionChanged="NextMissionTargetChanged"
+                                      AutomationProperties.Name="Next mission target"
+                                      Style="{StaticResource StudioComboBox}" />
+
+                            <Label Content="If all secondary objectives are done" Margin="0,6,0,0"
+                                   Target="{Binding ElementName=SecondaryCompletePicker}"
+                                   Style="{StaticResource StudioLabel}" />
+                            <ComboBox x:Name="SecondaryCompletePicker"
+                                      SelectionChanged="BranchTargetChanged"
+                                      AutomationProperties.Name="Secondary objectives complete branch"
+                                      Style="{StaticResource StudioComboBox}" />
+
+                            <Label Content="If a secondary objective is missed" Margin="0,6,0,0"
+                                   Target="{Binding ElementName=SecondaryFailedPicker}"
+                                   Style="{StaticResource StudioLabel}" />
+                            <ComboBox x:Name="SecondaryFailedPicker"
+                                      SelectionChanged="BranchTargetChanged"
+                                      AutomationProperties.Name="Secondary objective missed branch"
+                                      Style="{StaticResource StudioComboBox}" />
+                            <TextBlock x:Name="BranchConditionsError" Margin="0,2,0,0"
+                                       AutomationProperties.Name="Unknown branch conditions"
+                                       Style="{StaticResource StudioErrorText}" />
+                            <TextBlock x:Name="BranchHint" Margin="0,4,0,0"
+                                       Text="A mission without secondary objectives uses Next mission."
+                                       Foreground="{StaticResource BrushMuted}" FontSize="11"
+                                       TextWrapping="Wrap"
+                                       AutomationProperties.Name="Branch hint" />
+                            <TextBlock x:Name="BranchesUnsupportedNote" Margin="0,4,0,0"
+                                       Visibility="Collapsed"
+                                       AutomationProperties.Name="Branches unsupported note"
+                                       Style="{StaticResource StudioErrorText}" />
+
+                            <TextBlock x:Name="SavedOnlyHeading"
+                                       Text="Saved, not used in game yet" FontWeight="SemiBold"
+                                       Foreground="{StaticResource BrushAmber}" Margin="0,10,0,8"
+                                       AutomationProperties.Name="Saved, not used in game yet" />
+
+                            <Label Content="Mission title"
+                                   Target="{Binding ElementName=MissionTitleEditor}"
+                                   Style="{StaticResource StudioLabel}" />
+                            <TextBox x:Name="MissionTitleEditor" TextChanged="MissionFieldEdited"
+                                     AutomationProperties.Name="Mission title"
+                                     Style="{StaticResource StudioTextBox}" />
+
+                            <Label Content="Briefing text" Margin="0,6,0,0"
+                                   Target="{Binding ElementName=BriefingEditor}"
+                                   Style="{StaticResource StudioLabel}" />
+                            <TextBox x:Name="BriefingEditor" Height="64" AcceptsReturn="True"
+                                     TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                     TextChanged="MissionFieldEdited"
+                                     AutomationProperties.Name="Mission briefing text"
+                                     Style="{StaticResource StudioTextBox}" />
+
+                            <Label Content="Salvage (JSON)" Margin="0,6,0,0"
+                                   Target="{Binding ElementName=SalvageEditor}"
+                                   Style="{StaticResource StudioLabel}" />
+                            <TextBox x:Name="SalvageEditor" Height="64" AcceptsReturn="True"
+                                     TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                     TextChanged="SalvageEdited"
+                                     AutomationProperties.Name="Salvage JSON"
+                                     Style="{StaticResource StudioTextBox}" />
+                            <TextBlock x:Name="SalvageError"
+                                       AutomationProperties.Name="Salvage error"
+                                       Style="{StaticResource StudioErrorText}" />
+
+                            <Label Content="Pilot roster (JSON)" Margin="0,6,0,0"
+                                   Target="{Binding ElementName=PilotRosterEditor}"
+                                   Style="{StaticResource StudioLabel}" />
+                            <TextBox x:Name="PilotRosterEditor" Height="64" AcceptsReturn="True"
+                                     TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                     TextChanged="PilotRosterEdited"
+                                     AutomationProperties.Name="Pilot roster JSON"
+                                     Style="{StaticResource StudioTextBox}" />
+                            <TextBlock x:Name="PilotRosterError"
+                                       AutomationProperties.Name="Pilot roster error"
+                                       Style="{StaticResource StudioErrorText}" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
+</UserControl>

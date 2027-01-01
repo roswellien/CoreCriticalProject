@@ -119,7 +119,8 @@
                                   Style="{StaticResource StudioMenuItem}" />
                         <MenuItem x:Name="NewMapMenuItem" Header="Map (coming soon)" IsEnabled="False"
                                   Style="{StaticResource StudioMenuItem}" />
-                        <MenuItem x:Name="NewCampaignMenuItem" Header="Campaign (coming soon)" IsEnabled="False"
+                        <MenuItem x:Name="NewCampaignMenuItem" Header="_Campaign…"
+                                  Click="NewCampaignProject"
                                   Style="{StaticResource StudioMenuItem}" />
                         <MenuItem x:Name="NewContentMenuItem" Header="Content (coming soon)" IsEnabled="False"
                                   Style="{StaticResource StudioMenuItem}" />
@@ -136,7 +137,8 @@
             <Border DockPanel.Dock="Left" Width="84" Background="{StaticResource BrushGroundDark}"
                     BorderBrush="{StaticResource BrushRule}" BorderThickness="0,0,1,0">
                 <StackPanel x:Name="SectionRail" AutomationProperties.Name="Project types">
-                    <RadioButton x:Name="MechRailItem" IsChecked="True" AutomationProperties.Name="Mech"
+                    <RadioButton x:Name="MechRailItem" IsChecked="True" Checked="SectionRailChanged"
+                                 AutomationProperties.Name="Mech"
                                  Style="{StaticResource StudioRailItem}">
                         <TextBlock Text="Mech" Style="{StaticResource StudioRailTitle}" />
                     </RadioButton>
@@ -147,12 +149,10 @@
                             <TextBlock Text="Coming soon" Style="{StaticResource StudioRailNote}" />
                         </StackPanel>
                     </RadioButton>
-                    <RadioButton x:Name="CampaignRailItem" IsEnabled="False" AutomationProperties.Name="Campaign, coming soon"
+                    <RadioButton x:Name="CampaignRailItem" Checked="SectionRailChanged"
+                                 AutomationProperties.Name="Campaign"
                                  Style="{StaticResource StudioRailItem}">
-                        <StackPanel>
-                            <TextBlock Text="Campaign" Style="{StaticResource StudioRailTitle}" />
-                            <TextBlock Text="Coming soon" Style="{StaticResource StudioRailNote}" />
-                        </StackPanel>
+                        <TextBlock Text="Campaign" Style="{StaticResource StudioRailTitle}" />
                     </RadioButton>
                     <RadioButton x:Name="ContentRailItem" IsEnabled="False" AutomationProperties.Name="Content, coming soon"
                                  Style="{StaticResource StudioRailItem}">
@@ -163,7 +163,10 @@
                     </RadioButton>
                 </StackPanel>
             </Border>
-            <sections:MechSection x:Name="MechEditor" />
+            <Grid>
+                <sections:MechSection x:Name="MechEditor" />
+                <sections:CampaignSection x:Name="CampaignEditor" Visibility="Collapsed" />
+            </Grid>
         </DockPanel>
     </Border>
 </Window>

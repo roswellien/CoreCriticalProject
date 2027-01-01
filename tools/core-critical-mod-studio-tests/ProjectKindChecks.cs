@@ -262,9 +262,12 @@ internal static partial class ProjectKindChecks
             "MechProject.Open accepted a map project.");
 
         var campaignFolder = Folder(root, "open-campaign");
-        File.WriteAllText(Path.Combine(campaignFolder, "campaign.json"), "{}");
-        Expect<NotSupportedException>(() => StudioProject.Open(campaignFolder),
-            "StudioProject.Open unexpectedly opened an unsupported campaign project.");
+        File.WriteAllText(Path.Combine(campaignFolder, "campaign.json"),
+            """{"format":"MW3_CAMPAIGN_V1","missions":[]}""");
+        StudioProject openedCampaign = StudioProject.Open(campaignFolder);
+        Require(openedCampaign is CampaignProject && openedCampaign.Kind == ProjectKind.Campaign
+            && !openedCampaign.IsDirty,
+            "StudioProject.Open did not return a clean CampaignProject.");
         Expect<InvalidDataException>(() => MechProject.Open(campaignFolder),
             "MechProject.Open accepted a campaign project.");
 

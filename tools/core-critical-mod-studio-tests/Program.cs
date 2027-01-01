@@ -102,6 +102,30 @@ try
     await CheckAsync("checked authored packs install through the real temporary library", RealStudioInstallation);
     await CheckAsync("install cancellation, launch argv, warnings and pack order stay session-local", InstallTransactionContract);
     await CheckAsync("Studio observes delayed and faulted sessions and disposes exactly once", StudioSessionObservation);
+    Check("campaign project round trip, edits and validation",
+        () => CampaignChecks.RunProject(Folder("campaign-project")));
+    await CheckAsync("campaign bridge arguments, response validation and errors",
+        () => CampaignChecks.RunBridgeAsync(Folder("campaign-bridge")));
+    await CheckAsync("campaign exports and install-and-test hooks",
+        () => CampaignChecks.RunExportsAndInstallAsync(Folder("campaign-exports")));
+    await CheckAsync("campaign rail switching, layout and saved-only controls",
+        () => wpf.RunAsync("Campaign rail", CampaignSectionChecks.CheckRailAndLayout,
+            TimeSpan.FromSeconds(20)));
+    await CheckAsync("campaign editing, map missions, validation and odd JSON round-trip",
+        () => wpf.RunAsync("Campaign editing",
+            _ => CampaignSectionChecks.CheckProjectEditingAndPersistence(
+                Folder("campaign-ui-edit")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("campaign save prompts, failed open and section switching",
+        () => wpf.RunAsync("Campaign switching",
+            _ => CampaignSectionChecks.CheckSwitchingAndSavePrompts(
+                Folder("campaign-ui-switch")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("campaign export, install, cancel, failure and late-result handling",
+        () => wpf.RunAsync("Campaign export/install",
+            application => CampaignSectionChecks.CheckExportAndInstallLifecycle(
+                application, Folder("campaign-ui-export")),
+            TimeSpan.FromSeconds(30)));
     Console.WriteLine($"Mod Studio checks: {passed} passed.");
     return 0;
 }

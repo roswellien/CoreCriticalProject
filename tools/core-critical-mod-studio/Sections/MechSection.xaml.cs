@@ -104,6 +104,25 @@ public partial class MechSection : UserControl
         }
     }
 
+    /// <summary>Closes the open mech project without disposing the 3D viewer.</summary>
+    internal void CloseProject()
+    {
+        if (Project is null) return;
+        ClearCheckedExport();
+        conversions = null;
+        Project = null;
+        HasUnsavedChanges = false;
+        ClearFeedback();
+        LoadEditors((null, ""));
+        objects[0].Clear();
+        objects[1].Clear();
+        ObjectList.ItemsSource = null;
+        SceneView.BeginProject(savedView: null);
+        RefreshLod();
+        SetBusy(false);
+        Status.Text = "Create or open a mech project to begin.";
+    }
+
     private static string? SourceOf(MechProject project, int lod)
     {
         var source = project.Lod(lod)["source"];

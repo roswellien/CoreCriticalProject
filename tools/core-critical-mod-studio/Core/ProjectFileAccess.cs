@@ -182,7 +182,11 @@ internal static partial class ProjectFileAccess
         TryReadAllBytesUnlinked(path, displayName, allowMissingParent: false, hooks)
             ?? throw new FileNotFoundException($"Could not find file '{Path.GetFullPath(path)}'.", path);
 
-    public static byte[] ReadAllBytes(SafeFileHandle handle)
+    /// <summary>
+    /// Reads the open file, stopping soon after <paramref name="maxBytes"/>, so a file that is too
+    /// large, or grows while it is read, never fills memory. A longer result means it was over.
+    /// </summary>
+    public static byte[] ReadAllBytes(SafeFileHandle handle, long maxBytes = long.MaxValue)
     {
         using var output = new MemoryStream();
         var buffer = new byte[16384];
@@ -192,6 +196,7 @@ internal static partial class ProjectFileAccess
                 throw new IOException(new Win32Exception(Marshal.GetLastWin32Error()).Message);
             if (bytesRead == 0) break;
             output.Write(buffer, 0, (int)bytesRead);
+            if (output.Length > maxBytes) break;
         }
         return output.ToArray();
     }
