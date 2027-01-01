@@ -227,4 +227,15 @@ bool lance_keeps(bool campaign, int32_t op, int32_t mission);
 // [0x005f4c80] the briefing screen, while the Load state has one.
 BriefingScreen*& briefing_screen();
 
+// Ours: whether the briefing screen looks for the map's own map_briefing.zrd section (a
+// record in its reader.zbd): only on an added world (index 9 up), never in multiplayer
+// (mpinfo.zrd's section there) and never for a campaign line that names its own briefing
+// block (Engine::campaign_briefing).
+bool briefing_allows_map_section(int32_t world_index, int32_t game_kind, bool campaign_names_briefing);
+
+// Ours: that section, or null when the map has none or may not use one. It is part of
+// *map_tree, which the caller frees once the screen is built.
+zrdr::Node* load_map_briefing(int32_t world_index, int32_t game_kind, bool campaign_names_briefing,
+                              zrdr::Node** map_tree);
+
 }  // namespace mech3

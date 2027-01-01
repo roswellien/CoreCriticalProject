@@ -1,6 +1,7 @@
 #include "gamez/zeffect/zeff_anim_init.h"
 #include "gamez/zeffect/zeff_anim_json.h"
 #include "upgrades/mods/anim_defs.h"
+#include "mech3/mission.h"
 #include "upgrades/mods/mech_stock_shares.h"
 #include "gamez/zutil/zutl_zip.h"
 
@@ -268,8 +269,11 @@ int anim_read_zbd() {
     std::vector<std::string> notes;
     // With the world up: the mods' node files read first, then each def file
     // whose nodes the world does not have left out (the fixup would stop there).
-    if (a.world) mech3::anim_defs::load_mod_node_files(a.path, &notes);
-    std::vector<mech3::anim_defs::DefFile> defs = mech3::anim_defs::mod_def_files(a.path, base, &notes);
+    // Ours (#1363): mech/effect banks must not inherit the current map's definitions.
+    const int32_t world_index = a.world ? mech3::mission_hooks().game_mission_index() : -1;
+    if (a.world) mech3::anim_defs::load_mod_node_files(a.path, &notes, world_index);
+    std::vector<mech3::anim_defs::DefFile> defs =
+        mech3::anim_defs::mod_def_files(a.path, base, &notes, world_index);
     if (a.world)
       for (auto it = defs.begin(); it != defs.end();) {
         std::string missing;

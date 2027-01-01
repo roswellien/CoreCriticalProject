@@ -34,6 +34,7 @@
 #include "gamez/zvideo/zvid_dd.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
 #include "gamez/zvideo/zvid_format.h"
+#include "mech3/mission.h"
 #include "mech3/mission_world.h"
 #include "platform/render3d.h"
 
@@ -144,8 +145,11 @@ std::string world_load(const std::string& mission, const std::string& variant, p
   zimg::state() = zimg::State{};
   zimg::state().display_format = 6;
   const std::vector<std::string> roots = zutl::mounts().read;
-  for (const std::string& r : roots) zutl::mount(r + "/zbd/" + mission);
-  for (const std::string& r : roots) zutl::mount(r + "/zbd");
+  // Ours (#1345): an added world also finds its base world's textures, as in a mission.
+  const int32_t world = mech3::mission_dir_index(mission.c_str());
+  const std::string base = world < 0 ? mission : mech3::mission_base_dir(world);
+  for (const std::string& folder : mech3::mission_texture_folders(roots, mission, base))
+    zutl::mount(folder);
   for (int l = 0; l < 2; ++l) zimg::library_list(l).clear();
   zimg::new_library("texture", 0, true);
   zimg::new_library("mechtex", 0, true);
