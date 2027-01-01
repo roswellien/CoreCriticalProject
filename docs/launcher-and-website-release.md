@@ -256,7 +256,8 @@ For an MW3-RE runtime-only update with no new launcher or installer:
    release and verify that any existing tag resolves to that SHA. Confirm
    the Discord release observer is present in the source commit and, before
    promoting the feed, that the Discord sender is activated. Add release
-   notes with the target marker. Follow the
+   notes with the target marker. For performance figures, use the wording and
+   hardware in [Performance test PCs](performance-test-pcs.md). Follow the
    [launcher publication gate](github-workflow.md#launcher-publication-gate)
    for tag, preview and marker rules.
 
