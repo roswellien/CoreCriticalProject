@@ -20,6 +20,9 @@ public static class MapCamera
     // Higher than any ground, and close enough that depth values stay exact.
     private const double TopHeight = 5000;
 
+    // A narrow window would need more distance than the view draws. The map's edges are cut there.
+    private const double MaxFreeDistance = 25000;
+
     /// <summary>A view that shows the whole area in a window of this width-to-height ratio.</summary>
     public static MapCameraPose Fit(MapViewMode mode, MapArea area, double groundHeight,
         double aspect, bool isNorthPositiveZ)
@@ -43,7 +46,9 @@ public static class MapCamera
         double halfVertical = FieldOfView / 2 * Math.PI / 180;
         double halfSmallest = Math.Min(halfVertical,
             Math.Atan(Math.Tan(halfVertical) * usableAspect));
-        double distance = radius / Math.Sin(halfSmallest);
+        // Distance doesn't change the size in the isometric view. It only has to clear the hills.
+        double distance = mode == MapViewMode.Isometric ? radius + TopHeight
+            : Math.Min(radius / Math.Sin(halfSmallest), MaxFreeDistance);
         return new MapCameraPose(centre - direction * distance, direction * distance,
             new Vector3D(0, 1, 0), 2 * radius * Math.Max(1, usableAspect));
     }
@@ -52,13 +57,14 @@ public static class MapCamera
     /// The same view direction, aimed at a point with about <paramref name="size"/> metres around
     /// it in the picture.
     /// </summary>
-    public static MapCameraPose Aim(MapCameraPose pose, Point3D target, double size)
+    public static MapCameraPose Aim(
+        MapCameraPose pose, Point3D target, double size, MapViewMode mode)
     {
         var direction = pose.Look;
         direction.Normalize();
-        // Far enough to stay above nearby hills when the view is orthographic, where distance
-        // doesn't change the size of anything.
-        double distance = Math.Max(size * 1.5, 100);
+        // Distance changes the size only in the free view. The other two stay above every hill and
+        // above the mission map picture.
+        double distance = mode == MapViewMode.Free ? Math.Max(size * 1.5, 100) : TopHeight;
         return pose with
         {
             Position = target - direction * distance, Look = direction * distance, Width = size
