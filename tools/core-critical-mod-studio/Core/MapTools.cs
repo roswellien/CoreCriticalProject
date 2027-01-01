@@ -15,7 +15,7 @@ public static class MapTools
     public static string? CheckMech3Ax(string? folder)
     {
         if (string.IsNullOrWhiteSpace(folder))
-            return "Choose the Mech3AX folder first, with Tools › Set Mech3AX…";
+            return "Choose the Mech3AX folder first, with File › Set Mech3AX…";
         // Reading a map needs only the first one, but every export needs both.
         var missing = Converters.Where(name => !File.Exists(Path.Combine(folder, name))).ToList();
         return missing.Count == 0
