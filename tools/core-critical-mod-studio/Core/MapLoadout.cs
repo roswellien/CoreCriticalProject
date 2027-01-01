@@ -138,7 +138,8 @@ public sealed class MapLoadout(MapProject project)
     public IReadOnlyList<string> KeptFields()
     {
         if (Drop is not { } drop) return [];
-        return new[] { "drop_type", "tonnage" }.Where(drop.ContainsKey).ToList();
+        return new[] { ("drop_type", "Drop type"), ("tonnage", "Tonnage") }
+            .Where(field => drop.ContainsKey(field.Item1)).Select(field => field.Item2).ToList();
     }
 
     /// <summary>Sets the mech and its stock weapons, armour, sinks and jets in one step.</summary>

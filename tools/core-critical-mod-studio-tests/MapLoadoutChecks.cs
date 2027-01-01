@@ -144,7 +144,7 @@ internal static class MapLoadoutChecks
             "A lancemate wasn't changed, or lost a field.");
         loadout.RemoveLancemate(0);
         Require(loadout.Lancemates().Count == 1, "A lancemate wasn't removed.");
-        Require(loadout.KeptFields().SequenceEqual(["drop_type", "tonnage"]),
+        Require(loadout.KeptFields().SequenceEqual(["Drop type", "Tonnage"]),
             "The kept fields aren't named.");
     }
 

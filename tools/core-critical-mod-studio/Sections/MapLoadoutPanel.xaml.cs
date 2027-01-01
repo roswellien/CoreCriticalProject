@@ -344,7 +344,7 @@ public partial class MapLoadoutPanel : UserControl
     {
         IReadOnlyList<string> kept = loadout is null ? [] : loadout.KeptFields();
         KeptNote.Text = kept.Count == 0 ? ""
-            : $"Kept in the project, not used: {string.Join(", ", kept)}.";
+            : $"{string.Join(" and ", kept)}: saved in the project, not used in game yet.";
     }
 
     private void ListenTo(NumberRow row)
