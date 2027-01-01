@@ -167,6 +167,30 @@ class MapExportTests(unittest.TestCase):
             problems = map_export.check_project(self.folder)["problems"]
         self.assertEqual([item["asset_id"] for item in problems], ["bunker_3"])
 
+    def test_a_goal_on_an_object_left_out_stops_the_export_even_when_skipping(self) -> None:
+        table = map_export.load_support()
+        table["object_limit"] = 1
+        self.write(
+            assets=[an_object("bunker", 1), an_object("bunker", 2)],
+            objectives={"primary": [{"id": "goal", "desc": "Destroy it", "target": "bunker_2"}]},
+        )
+        with mock.patch.object(map_export, "load_support", return_value=table):
+            with self.assertRaisesRegex(map_world.MapExportError, "left out"):
+                self.build(skip_unsupported=True)
+            # The plain check still lists only the dropped object, not a goal error.
+            summary = map_export.check_project(self.folder)
+        self.assertEqual([item["code"] for item in summary["problems"]], ["object_count"])
+
+    def test_an_object_goal_left_out_with_its_object_stops_the_export(self) -> None:
+        table = map_export.load_support()
+        table["object_limit"] = 1
+        self.write(assets=[an_object("bunker", 1),
+                           an_object("bunker", 2, is_objective=True,
+                                     objective_desc="Destroy it")])
+        with mock.patch.object(map_export, "load_support", return_value=table):
+            with self.assertRaisesRegex(map_world.MapExportError, "left out with the object"):
+                self.build(skip_unsupported=True)
+
     def test_field_that_works_in_game_is_neither_stopped_nor_noted(self) -> None:
         self.write(assets=[an_object("spawn")])
         self.set_state("spawn", "game")
