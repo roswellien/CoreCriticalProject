@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -72,7 +73,7 @@ class BriefingTextTests(unittest.TestCase):
         text = "\n".join(f"line {number}" for number in range(20))
         self.assertEqual(map_briefing.briefing_problems({"briefing_text": text}), [])
 
-    def test_a_long_line_is_refused_naming_it(self):
+    def test_a_word_longer_than_a_line_is_refused_naming_its_line(self):
         text = "ok\n" + "x" * 81
         problems = map_briefing.briefing_problems({"briefing_text": text})
         self.assertEqual(len(problems), 1)
@@ -81,6 +82,35 @@ class BriefingTextTests(unittest.TestCase):
         self.assertIn("at most 80", problems[0])
         text = "x" * 80
         self.assertEqual(map_briefing.briefing_problems({"briefing_text": text}), [])
+
+    def test_long_lines_wrap_at_a_space_and_typed_breaks_stay(self):
+        first = " ".join(["word"] * 16)  # 79 characters: "word word ..."
+        text = first + " tail\n\nnext"
+        self.assertEqual(map_briefing.briefing_problems({"briefing_text": text}), [])
+        self.assertEqual(map_briefing.screen_lines(text), [first, "tail", "", "next"])
+
+    def test_the_line_limit_counts_wrapped_lines(self):
+        two_line_text = " ".join(["word"] * 17)
+        text = "\n".join([two_line_text] * 10)
+        self.assertEqual(map_briefing.briefing_problems({"briefing_text": text}), [])
+        problems = map_briefing.briefing_problems({"briefing_text": text + "\none more"})
+        self.assertEqual(len(problems), 1)
+        self.assertIn("21 lines", problems[0])
+
+    def test_a_wrapped_line_may_not_start_with_msg(self):
+        text = "x" * 78 + " MSG_OBJECTIVE"
+        problems = map_briefing.briefing_problems({"briefing_text": text})
+        self.assertEqual(problems, ["Briefing text line 1 must not start with 'MSG_'."])
+
+    def test_the_shipped_sample_map_has_a_usable_briefing(self):
+        sample = Path(__file__).resolve().parents[4] / (
+            "mods/map-packs/iron_ridge_outpost/project.json"
+        )
+        if not sample.is_file():
+            self.skipTest("the sample map is not part of this copy")
+        objectives = json.loads(sample.read_text(encoding="utf-8"))["objectives"]
+        self.assertTrue(objectives["briefing_text"])
+        self.assertEqual(map_briefing.briefing_problems(objectives), [])
 
     def test_non_ascii_a_percent_and_msg_are_refused(self):
         for text, needle in (
@@ -116,6 +146,12 @@ class CompileBriefingTests(unittest.TestCase):
         for text in (None, "", "   ", "\n\n"):
             with self.subTest(text=text):
                 self.assertIsNone(self.compile(text))
+
+    def test_a_wrapped_line_gets_its_own_row(self):
+        section = pairs(self.compile("x" * 50 + " " + "y" * 50)[1])
+        rows = section["BACKGROUND_TEXT"]
+        self.assertEqual([row[0] for row in rows], ["x" * 50, "y" * 50])
+        self.assertEqual(rows[1][2] - rows[0][2], map_briefing.LINE_HEIGHT)
 
     def test_a_refused_text_raises_its_first_problem(self):
         with self.assertRaises(map_briefing.BriefingError) as caught:
