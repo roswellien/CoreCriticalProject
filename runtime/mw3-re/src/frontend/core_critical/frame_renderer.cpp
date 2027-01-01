@@ -1213,7 +1213,7 @@ public:
       worker_->drain();
     std::lock_guard<std::mutex> lock(recycle_mutex_);
     return {true, scene_.textures.size(), scene_.order.size(),
-            scene_.draws.size(), recycled_scenes_.size()};
+            scene_.draws.size(), recycled_scenes_.size(), scene_storage_adoptions_};
   }
   QualityStatistics quality_statistics() const override {
     if (worker_)
@@ -6037,6 +6037,7 @@ private:
   bool strict_wait_timed_out_ = false;
   std::mutex recycle_mutex_;
   std::vector<vk::Scene> recycled_scenes_;
+  std::uint64_t scene_storage_adoptions_{}; // read by scene_binding_statistics()
   // Draws in the largest scene so far in this mission.
   std::size_t most_scene_draws_ = 0;
   std::map<std::uint64_t, std::array<std::uint64_t, 3>> submitted_textures_;

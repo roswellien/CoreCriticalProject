@@ -297,6 +297,7 @@ private:
         scene_.textures.swap(recycled.textures);
         scene_.order.swap(recycled.order);
         scene_.clears.swap(recycled.clears);
+        ++scene_storage_adoptions_;
         // The pool entry now holds the storage this scene had, usually megabytes adopted
         // at the last flush. Keep it for the next scene: dropping it here returned that
         // memory to Windows at every scene start, about 3% of the main thread's time.
