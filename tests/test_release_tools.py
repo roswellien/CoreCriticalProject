@@ -751,6 +751,15 @@ class ReleaseToolsTests(unittest.TestCase):
             self.assertIn("disabled", disabled_payload["message"])
 
             environment["CORE_CRITICAL_STUDIO_DONOR_IMPORT"] = "1"
+            preparation_import = subprocess.run(
+                [sys.executable, "-I", "-B", str(bridge), "prepare-export", "--request",
+                 str(output / "missing-prepare-request.json"), "--runtime", str(output / "runtime.exe"),
+                 "--install", str(output / "stock")], cwd=output, env=environment,
+                capture_output=True, text=True, timeout=15)
+            self.assertEqual(preparation_import.returncode, 1, preparation_import.stdout + preparation_import.stderr)
+            preparation_payload = json.loads(preparation_import.stdout)
+            self.assertEqual(preparation_payload["context"], "prepare-export")
+            self.assertIn("missing-prepare-request.json", preparation_payload["message"])
             fixture_src = ROOT / "tests/fixtures/donor-import/files/islands.stl"
             donor_out = output / "donor-run-001"
             req_path = output / "donor-request.json"

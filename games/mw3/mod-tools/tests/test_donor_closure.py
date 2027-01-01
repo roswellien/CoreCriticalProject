@@ -14,6 +14,23 @@ from donor_definition import identities, prepare_definition, get, roster_text
 
 
 class ClosureTests(unittest.TestCase):
+    def test_authored_eject_preserves_geometry_and_consumer_names(self):
+        from donor_prepare_export import authored_eject
+        fixture = TOOLS.parents[2]/'tests/fixtures/donor-export'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            authored_eject(root, 'new')
+            node = json.loads((root/'payload/mod/zbd/anim/new_eject.flt.json').read_text())
+            expected = json.loads((fixture/'eject.flt.json').read_text())
+            self.assertEqual(node['models'], expected['models'])
+            self.assertEqual(node['nodes'][0]['name'], 'new_eject.flt')
+            effect = json.loads((root/'payload/mod/zbd/anim/new_eject.json').read_text())
+            self.assertEqual(effect['anim_name'], 'new_eject')
+            self.assertEqual(effect['nodes'][0]['name'], node['nodes'][0]['name'])
+            event = effect['sequences'][0]['events'][0]['data']['ObjectActiveState']
+            self.assertEqual(event['node'], node['nodes'][0]['name'])
+            self.assertTrue(event['state'])
+
     def test_inventory_requires_complete_soils_and_worlds(self):
         from donor_closure import SOILS
         file = dict(path='input.json', bytes=1, sha256='a'*64)
@@ -51,11 +68,12 @@ class ClosureTests(unittest.TestCase):
             self.assertNotEqual(model, value)
 
     def test_stock_shares_are_exact_and_gaits_are_owned(self):
+        expected = json.loads((TOOLS.parents[2]/'tests/fixtures/donor-export/expectations-v1.json').read_text())
         rows = shares("new", "new", "thor", [], [])['shares']
-        self.assertEqual(len(EFFECTS), 33)
+        self.assertEqual(len(EFFECTS), expected['effect_shares'])
         self.assertEqual(len(rows), 46)
         self.assertEqual({r['slot'] for r in rows if r['kind'] == 'motion'},
-                         {'fallf', 'fallb', 'landf', 'landb', 'getupf', 'getupb', 'collapser'})
+                         set(expected['shared_actions']))
         self.assertEqual(len([r for r in rows if r['kind'] == 'effect']), 33)
         self.assertFalse(any(r['kind'] == 'voice' for r in shares('new', 'new', 'thor', ['chassis_voice'], [])['shares']))
 

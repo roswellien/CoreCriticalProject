@@ -27,12 +27,8 @@ from mech_model_converter.core import convert
 
 def fixture(root):
     request, settings = authored_project(root)
-    definition = [["chicken", ["true"], "clan", ["false"], "max_mass", [50],
-                   "weight_class", ["medium"], "skins", ["Stock", ["old_image"]],
-                   "camera", ["attach", ["desired_pos", [0, 1, -.5]]],
-                   "hud", ["cage", ["mech_bastion_hud"]],
-                   "animations", ["canned", [], "motion", ["walk", ["trans", [.1, .9]]]],
-                   "configurations", ["primary", ["equipment", None, "weapons", None]]]]
+    definition = json.loads((ROOT/'tests/fixtures/donor-export/definition.json').read_text())
+    definition[0][1] = ['true']
     definition_record = save_json(root/'stock/definition.json', definition)
     summary = json.loads((root/'stock/stock-summary.json').read_text())
     summary['definition'] = definition_record
@@ -177,6 +173,15 @@ class PreparationTests(unittest.TestCase):
         with patch.object(prepare, 'dependency') as component, self.assertRaisesRegex(ValueError, 'Stale input'):
             prepare.run_prepare_export(self.request, self.runtime, self.stock)
         component.assert_not_called()
+
+    def test_release_requires_assigned_engine_gate(self):
+        request = json.loads(self.request.read_text())
+        request['engine_mode'] = 'release'
+        save_json(self.request, request)
+        with patch.object(prepare, 'dependency') as component, self.assertRaisesRegex(ValueError, 'no assigned first release'):
+            prepare.run_prepare_export(self.request, self.runtime, self.stock)
+        component.assert_not_called()
+        self.assertFalse(Path(request['output']).exists())
 
     def test_missing_real_component_refuses_by_name(self):
         missing = self.root/'absent-components'

@@ -19,7 +19,7 @@ import tempfile
 from pathlib import Path
 
 from donor_closure import (digest, file_table, inventory, native, record, recipe_from_inventory,
-                           relative, shares, write_json)
+                           relative, shares, stock_candidates, write_json)
 from donor_definition import (GAITS, get, identities, pairs, prepare_definition, put,
                               required_firepoints, require, roster_text, scalar)
 from donor_engine_gates import GATES_PATH, development_minimum, release_minimum
@@ -44,6 +44,10 @@ class Inputs:
     def __init__(self, root):
         self.root = root
         self.files = {}
+        self.trees = {}
+        self.patterns = {}
+        self.stock = None
+        self.stock_paths = set()
 
     def add(self, path):
         path = local_path(Path(path))
@@ -54,9 +58,24 @@ class Inputs:
         return path
 
     def tree(self, root):
-        for name, item in inventory(root).items():
+        entries = inventory(root)
+        require(root not in self.trees or self.trees[root] == entries, 'Preparation input tree changed.')
+        self.trees[root] = entries
+        for name, item in entries.items():
             if not item["directory"]:
                 self.add(relative(root, name))
+
+    def pattern(self, root, pattern):
+        paths = set(root.rglob(pattern))
+        self.patterns[root, pattern] = paths
+        for path in sorted(paths):
+            self.add(path)
+
+    def watch_stock(self, root):
+        self.stock = root
+        self.stock_paths = stock_candidates(root)
+        for path in sorted(self.stock_paths):
+            self.add(path)
 
     def read(self, path, limit=64*1024*1024):
         path = self.add(path)
@@ -78,6 +97,12 @@ class Inputs:
         return path
 
     def current(self):
+        for root, expected in self.trees.items():
+            require(inventory(root) == expected, 'Preparation input tree changed: '+root.name)
+        for (root, pattern), paths in self.patterns.items():
+            require(set(root.rglob(pattern)) == paths, 'Preparation tool inventory changed.')
+        if self.stock is not None:
+            require(stock_candidates(self.stock) == self.stock_paths, 'Stock input inventory changed.')
         for path, expected in self.files.items():
             require(digest(Path(path)) == expected, f"Preparation input changed: {Path(path).name}.")
 
@@ -109,16 +134,17 @@ def read_inputs(request_path, runtime, stock):
     inputs = Inputs(root)
     inputs.add(runtime)
     inputs.add(GATES_PATH)
+    inputs.add(TOOLS.parents[2]/'LICENSE')
     executables = [path for path in stock.iterdir() if path.name.lower() in {'mech3.exe', 'mech3nocd.exe'}]
     require(len(executables) == 1, 'Select stock with one unambiguous original Mech3 executable.')
     inputs.add(executables[0])
+    inputs.watch_stock(stock)
     # Pin the shipped implementation as well as its data contracts. Changes to a
     # helper after preparation invalidate desktop intake just like model edits.
     for folder, pattern in ((TOOLS, '*.py'), (TOOLS/'donor_data', '*.json'),
                             (TOOLS.parents[2]/'docs/packs/schemas', '*.json'),
                             (TOOLS.parents[2]/'tools/packs', '*.py')):
-        for path in sorted(folder.rglob(pattern)):
-            inputs.add(path)
+        inputs.pattern(folder, pattern)
     normal_helper = TOOLS.parents[2]/'tools/remaster-launcher/normal_materials.py'
     if normal_helper.is_file():
         inputs.add(normal_helper)
@@ -350,6 +376,9 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
         _schema(authored_recipe, 'mech-source')
         roster, model = authored_recipe['roster'], authored_recipe['model']
         identities(model)
+    require(re.fullmatch(r'[a-z0-9_-]{1,19}', roster), 'Roster exceeds its 19-byte identity limit.')
+    gates = ['stock_shares_v1'] + (['cockpit_visual_v1'] if project.get('cockpit') else [])
+    minimum = development_minimum() if request['engine_mode'] == 'development' else release_minimum(gates)
     # Resolve real required components before creating output. Test fixtures can
     # inject these calls, but product code never fabricates controller or gait data.
     bases_module = dependency('donor_bases')
@@ -436,6 +465,8 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
                 path.unlink()
         authored_eject(source, model)
         registry = shares(roster, model, project['motion_donor'], omissions, definition)
+        effect_overlays = source/'payload/mod/zbd/named-overlays.json'
+        effect_overlay_data = decode(effect_overlays.read_bytes()) if effect_overlays.is_file() else None
         cockpit_visual = merge_cockpit(stage, source, project, model, run, bases,
             Path(request['conversion']).parent, definition, registry)
         write_json(source/'payload/mod/zbd/mech-stock-shares.json', registry)
@@ -472,6 +503,14 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
             if not item['directory'] and (name == definition_relative or name == 'payload/mod/mod.txt'
                     or '/anim/' in name or name.endswith('mech-stock-shares.json')):
                 copy_role(source/name, inventory_source/name)
+        # Inventory traverses effect resources, not cockpit resources. Keep the
+        # effect overlay table captured before the cockpit appends its images.
+        if effect_overlay_data is not None:
+            write_json(inventory_source/'payload/mod/zbd/named-overlays.json', effect_overlay_data)
+            for field in ('images', 'sounds'):
+                for entry in effect_overlay_data.get(field, []):
+                    media = 'payload/mod/' + entry['file']
+                    copy_role(relative(source, media), relative(inventory_source, media))
         before_inventory = inventory(inventory_source)
         native_result = native(runtime, '--inventory-mech-source', inventory_source, stock, cancellation)
         stock_report = decode(native_result, 16*1024*1024)
@@ -480,6 +519,9 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
         require(stock_report['definition'] == record(inventory_source/definition_relative, definition_relative)
                 and stock_report['mod'] == record(inventory_source/'payload/mod/mod.txt', 'payload/mod/mod.txt'),
                 'Native inventory is stale for this definition or roster.')
+        require({item['path'] for item in stock_report['stock_inputs'].values()}
+                == {path.relative_to(stock).as_posix() for path in inputs.stock_paths},
+                'Native inventory does not cover the independently selected stock inputs.')
         for item in stock_report['own_resources'].values():
             require(record(relative(inventory_source, item['path']), item['path']) == item,
                     'Native inventory own-resource digest changed.')
@@ -489,22 +531,28 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
         require(stock_report['runtime'] == record(runtime, runtime.name), 'Inventory runtime identity differs.')
         write_json(stage/'stock-inventory.json', stock_report)
         write_json(source/'mech-source.json', recipe)
-        gates = ['stock_shares_v1'] + (['cockpit_visual_v1'] if cockpit_visual else [])
-        version = development_minimum() if request['engine_mode'] == 'development' else release_minimum(gates)
         manifest = dict(schema_version=3, game_id='mw3', id=f'donor-{model}', name=f'Imported {project["model"]}',
-                        version='0.1.0', gameplay=dict(root='mod'), min_engine_version=version, visuals=visuals)
+                        version='0.1.0', gameplay=dict(root='mod'), min_engine_version=minimum, visuals=visuals)
         licence = ('Imported model, textures and derived geometry retain their source rights.\n'
                    f"Source: {imported['identity']['game']}; build: {imported['identity']['build']}\n"
                    'MW3-derived definitions, controllers and motions retain their original rights.\n'
                    'Stock-shared resources are references to the installed game; their bytes are not included.\n'
                    'Project-authored interoperability tooling and eject primitives are MIT licensed.\n'
                    'The tooling licence does not relicense imported or game-derived content.\n')
+        licence += '\nProject-authored interoperability tooling and eject primitives:\n'
+        licence += (TOOLS.parents[2]/'LICENSE').read_text(encoding='utf-8')
+        if request['source'] is not None:
+            authored_notice = Path(request['source'])/'payload/LICENSE.txt'
+            require(authored_notice.stat().st_size <= 512*1024, 'Authored licence notice exceeds its limit.')
+            licence += '\nAuthor-supplied notice from the existing source:\n' + authored_notice.read_text(encoding='utf-8')
         (source/'payload/LICENSE.txt').write_text(licence, encoding='utf-8', newline='\n')
         file_table(source/'payload', manifest)
         write_json(source/'payload/pack.json', manifest)
         tools = [dict(name=path.stem.replace('.', '_'), version='1', sha256=digest(path)['sha256'])
                  for path in (Path(__file__), TOOLS/'donor_definition.py', TOOLS/'donor_closure.py',
                               TOOLS/'donor_provenance.py', Path(bases_module.__file__), Path(gaits_module.__file__))]
+        fit_report = inputs.read(run/'fit-report.json')
+        tools = list(fit_report['tools']) + tools
         provenance_inputs = {f'input_{index:04}': record(Path(path), Path(path).relative_to(root).as_posix())
                              for index, path in enumerate(inputs.files) if Path(path).is_relative_to(root)}
         omitted = {name: 'Explicit saved visual/voice omission.' for name in omissions}
@@ -512,8 +560,21 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
             omitted['normal_maps'] = 'No supplied normal recipe.'
         if cockpit_visual is None:
             omitted['own_cockpit'] = 'Use the explicit stock cockpit.hud share.'
+        settings_hash = digest(Path(request['settings']))['sha256']
+        transformations = [
+            dict(operation='adopt-import-snapshot', inputs=[item['sha256'] for item in imported['inputs'].values()],
+                 outputs=[imported['exterior']['sha256'], imported['skeleton']['sha256']], settings_sha256=settings_hash),
+            dict(operation='adopt-accepted-fit', inputs=[item['sha256'] for item in fit_report['inputs'].values()],
+                 outputs=[fit_report['candidate']['sha256']] + [item['sha256'] for item in fit_report['lods']], settings_sha256=settings_hash),
+            dict(operation='native-base-build', inputs=[settings['accepted']['candidate_sha256']] +
+                    [row['bwmesh']['sha256'] for row in conversion['lods']],
+                 outputs=[digest(path)['sha256'] for path in (source/'payload/mod/zbd/mechlib').glob('*.json')], settings_sha256=settings_hash),
+            dict(operation='gait-transfer', inputs=[item['sha256'] for item in summary['motions'].values()],
+                 outputs=[digest(source/f'payload/mod/zbd/motion/{model}_{gait}.json')['sha256'] for gait in GAITS], settings_sha256=settings_hash),
+            dict(operation='saved-definition-edits', inputs=[summary['definition']['sha256'], digest(root/'loadout.json')['sha256']],
+                 outputs=[digest(source/definition_relative)['sha256']], settings_sha256=settings_hash)]
         write_provenance(source, imported, summary, provenance_inputs, tools,
-                         digest(Path(request['settings']))['sha256'], omitted)
+                         settings_hash, omitted, transformations)
         candidate_before = inventory(source)
         stock_result = native(runtime, '--check-stock-shares', source/'payload/mod', stock, cancellation)
         require('stock-shares-v1: valid' in stock_result.decode('utf-8').splitlines(),

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "own_gaits": ["stand", "step", "walk", "trot", "run", "limp"],
+  "shared_actions": ["fallf", "fallb", "landf", "landb", "getupf", "getupb", "collapser"],
+  "effect_shares": 33,
+  "icon_shares": ["red", "green", "yellow", "grey"],
+  "soil_outcomes": 22,
+  "optional": ["normal_maps", "own_cockpit"],
+  "build_only": ["donor-provenance.json", "stock-inventory.json", "cockpit-report.json", "cockpit-visual.json"]
+}

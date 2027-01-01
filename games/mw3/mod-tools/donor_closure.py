@@ -86,6 +86,40 @@ def write_json(path, value):
         stream.write((json.dumps(value, indent=2, allow_nan=False) + "\n").encode())
 
 
+def stock_candidates(root):
+    """Enumerate the native collector's input paths without decoding any bank."""
+    root = local_path(Path(root))
+    folders = [path for path in root.iterdir() if path.name.lower() == 'zbd' and path.is_dir()]
+    require(len(folders) == 1, 'Stock needs one unambiguous zbd directory.')
+    zbd = local_path(folders[0])
+    banks = {'reader.zbd', 'motion.zbd', 'mechlib.zbd', 'rimage.zbd', 'image.zbd',
+             'sounds.zrd', 'weapons.zrd', 'soundsh.zbd', 'soundsm.zbd', 'soundsl.zbd'}
+    result = set()
+    for path in zbd.iterdir():
+        local_path(path)
+        if path.is_file() and path.name.lower() in banks:
+            result.add(path)
+        elif path.is_dir():
+            files = {child.name.lower(): child for child in path.iterdir()}
+            if 'anim.zbd' in files:
+                require('gamez.zbd' in files, 'Stock animation world has no gamez.zbd.')
+                result.update((files['anim.zbd'], files['gamez.zbd']))
+    pending, count = [(root, 0)], 0
+    while pending:
+        folder, depth = pending.pop()
+        require(depth < 64, 'Stock directory depth exceeded.')
+        for path in folder.iterdir():
+            local_path(path)
+            count += 1
+            require(count <= 65536, 'Stock traversal entry limit exceeded.')
+            if path.is_dir():
+                pending.append((path, depth + 1))
+            elif path.suffix.lower() == '.wav':
+                result.add(path)
+    require(len(result) <= 4096, 'Stock input file count exceeded.')
+    return result
+
+
 def native(runtime, mode, source, stock, cancellation=None):
     """Only the three non-window admission modes are permitted here."""
     require(mode in {"--inventory-mech-source", "--check-stock-shares", "--check-mech-source"},
@@ -148,8 +182,13 @@ def shares(roster, model, donor, omissions, definition):
     result = []
     def add(kind, slot, stock):
         result.append(dict(mech=roster, kind=kind, slot=slot, stock=stock))
+    motion = get(get(definition[0], 'animations', []), 'motion', []) if definition else []
     for action in ACTIONS:
-        add("motion", action, f"{donor}_{action}")
+        entry = get(motion, action, [])
+        override = get(entry, 'anim')
+        require(override is None or isinstance(override, list) and len(override) == 1
+                and isinstance(override[0], str), f'Invalid action animation override: {action}.')
+        add("motion", action, override[0] if override else f"{donor}_{action}")
     for effect in EFFECTS:
         add("effect", effect, f"{donor}_{effect}")
     for colour in ("red", "green", "yellow", "grey"):

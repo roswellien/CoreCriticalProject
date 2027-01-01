@@ -526,6 +526,9 @@ class CompleteMechBuilderTests(unittest.TestCase):
     def test_authored_fixture_and_resource_mutations(self):
         source = self.root / "source"
         shutil.copytree(TOOLS.parents[2] / "tests/fixtures/complete-mech", source)
+        (source / "donor-provenance.json").write_text(
+            '{"version":1,"note":"authored build-only provenance fixture"}', encoding="utf-8"
+        )
         runtime = Path(os.environ["MW3_COMPLETE_RUNTIME"])
         stock = Path(os.environ["MW3_COMPLETE_STOCK"])
         builder = self.builder()
@@ -550,6 +553,7 @@ class CompleteMechBuilderTests(unittest.TestCase):
         self.assertEqual(snapshot(stock), stock_before)
         with zipfile.ZipFile(archive) as packed:
             self.assertNotIn("mech-source.json", packed.namelist())
+            self.assertNotIn("donor-provenance.json", packed.namelist())
             self.assertTrue(all(not n.endswith((".zbd", ".zip")) for n in packed.namelist()))
             for name in packed.namelist():
                 if name != "pack.json":

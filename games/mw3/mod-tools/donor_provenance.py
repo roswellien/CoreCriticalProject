@@ -59,7 +59,8 @@ def role(path):
     raise ValueError(f"Unknown prepared destination role: {path}.")
 
 
-def write_provenance(source, imported, summary, inputs, tools, settings_hash, omissions):
+def write_provenance(source, imported, summary, inputs, tools, settings_hash, omissions,
+                     transformations=None):
     _schema(imported, "donor-import")
     _schema(summary, "stock-summary")
     outputs = output_records(source)
@@ -78,15 +79,23 @@ def write_provenance(source, imported, summary, inputs, tools, settings_hash, om
         member["container"] = "mw3_" + member["container"]
         member["index"] = None
         members["mw3_" + identity] = member
+    omission_records = {}
+    for identity, item in imported.get('omissions', {}).items():
+        key = 'import_' + identity
+        if len(key) > 128:
+            key = 'import_' + hashlib.sha256(identity.encode()).hexdigest()
+        omission_records[key] = copy.deepcopy(item)
+    omission_records.update({key: dict(reason=value, context='prepare-export') for key, value in omissions.items()})
+    transformations = list(transformations or [])
+    transformations.append(dict(operation='prepare-export',
+        inputs=[item['sha256'] for item in inputs.values()],
+        outputs=[item['sha256'] for item in outputs.values()], settings_sha256=settings_hash))
     result = dict(version=1, identity=copy.deepcopy(imported["identity"]), inputs=inputs,
                   containers=containers, indices=indices, members=members, outputs=outputs,
-                  tools=tools, transformations=[dict(operation="prepare-export",
-                    inputs=[item["sha256"] for item in inputs.values()],
-                    outputs=[item["sha256"] for item in outputs.values()],
-                    settings_sha256=settings_hash)],
+                  tools=list(imported['tools']) + tools, transformations=transformations,
                   licences={"resource_rights": dict(name="Source content retains its original rights",
                     text="payload/LICENSE.txt", scope=list(outputs))},
-                  omissions={key: dict(reason=value, context="prepare-export") for key, value in omissions.items()})
+                  omissions=omission_records)
     _schema(result, "donor-provenance")
     path = Path(source) / "donor-provenance.json"
     write_json(path, result)
