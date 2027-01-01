@@ -1,7 +1,11 @@
+using System.IO;
+using System.Numerics;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using CoreCriticalModStudio.Core;
+using CoreCriticalModStudio.Sections;
 using CoreCriticalModStudio.Viewer;
 using HelixToolkit.SharpDX;
 using HelixToolkit.Wpf.SharpDX;
@@ -14,8 +18,10 @@ internal static class MapDrawingChecks
 {
     private const int PictureSize = 200;
 
-    public static Task RunLeavingAsync(Application application, string folder) =>
-        WithViewAsync(application, async view =>
+    public static Task RunLeavingAsync(Application application, string folder)
+    {
+        var view = new MapViewport();
+        return WithViewAsync(application, view, view, async () =>
         {
             view.ShowMap(MapViewChecks.SlopeData(folder));
             int before = await GroundPixelsAsync(view);
@@ -24,8 +30,36 @@ internal static class MapDrawingChecks
             view.Start();
             RequireSameGround(before, await GroundPixelsAsync(view), "leaving the section");
         });
+    }
 
-    private static async Task WithViewAsync(Application application, Func<MapViewport, Task> check)
+    /// <summary>A stroke with the brush shows the sculpted ground, and then the checked one.</summary>
+    public static Task RunStrokeAsync(Application application, string folder)
+    {
+        var data = MapViewChecks.SlopeData(Path.Combine(folder, "data"));
+        var section = new MapSection();
+        section.MapView.LoadGround = (_, _, _) => Task.FromResult(data);
+        section.TerrainPanel.CheckGround = (_, _) =>
+            Task.FromResult((new MapTerrainCheck("", 1, [], []), data.Terrain));
+        var view = section.MapView.View;
+        return WithViewAsync(application, section, view, async () =>
+        {
+            await section.UseProjectAsync(MapProject.Create(Path.Combine(folder, "map"),
+                MapProject.NewDocument("slope", "Slope", "c1")));
+            section.LoadBaseInView();
+            int before = await GroundPixelsAsync(view);
+            section.TerrainPanel.Press(new Vector3(90, 45, 10));
+            section.TerrainPanel.Paint(0.1);
+            int during = await GroundPixelsAsync(view);
+            section.TerrainPanel.Release();
+            await section.TerrainPanel.LastCheck!;
+            RequireSameGround(before, during, "starting a stroke");
+            RequireSameGround(before, await GroundPixelsAsync(view), "a stroke");
+            section.Shutdown();
+        });
+    }
+
+    private static async Task WithViewAsync(
+        Application application, FrameworkElement content, MapViewport view, Func<Task> check)
     {
         var usualEffects = MapViewport.CreateEffects;
         MapViewport.CreateEffects = () => new DefaultEffectsManager(
@@ -34,10 +68,9 @@ internal static class MapDrawingChecks
         var swapChain = new Style(typeof(Viewport3DX));
         swapChain.Setters.Add(new Setter(Viewport3DX.EnableSwapChainRenderingProperty, true));
         application.Resources[typeof(Viewport3DX)] = swapChain;
-        using var view = new MapViewport();
         var window = new Window
         {
-            Content = view, Width = 400, Height = 400, Left = -20000, Top = -20000,
+            Content = content, Width = 1000, Height = 700, Left = -20000, Top = -20000,
             WindowStartupLocation = WindowStartupLocation.Manual, ShowActivated = false,
             ShowInTaskbar = false
         };
@@ -46,11 +79,12 @@ internal static class MapDrawingChecks
             window.Show();
             view.Start();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-            await check(view);
+            await check();
         }
         finally
         {
             window.Close();
+            view.Dispose();
             application.Resources.Remove(typeof(Viewport3DX));
             MapViewport.CreateEffects = usualEffects;
         }

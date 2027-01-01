@@ -46,6 +46,10 @@ try
         () => wpf.RunAsync("Ground after leaving",
             application => MapDrawingChecks.RunLeavingAsync(application, Folder("map-draw-leave")),
             TimeSpan.FromSeconds(60)));
+    await CheckAsync("the map ground is drawn after a brush stroke",
+        () => wpf.RunAsync("Ground after a stroke",
+            application => MapDrawingChecks.RunStrokeAsync(application, Folder("map-draw-stroke")),
+            TimeSpan.FromSeconds(60)));
     Check("prepared map data", () => MapViewChecks.RunData(Folder("map-data")));
     Check("map ground, camera and picking", () =>
     {
