@@ -434,57 +434,86 @@ public static class LocalStudioDevelopment
                 "' is refused: " + error + ". Re-test it in Mod Studio or install a released pack.");
     }
 
-    /// <summary>Revalidates the pack at a directory only when its manifest carries the reserved version.</summary>
-    public static void RequireAdmittedIfReserved(string modsRoot, string packDirectory)
+    /// <summary>
+    /// Reads ordinary manifests cheaply and admits development packs against their current
+    /// receipt and bytes. Callers may also require the runtime used by the receipt.
+    /// </summary>
+    public static PackManifest ReadAdmittedManifest(string modsRoot, string packDirectory,
+        string? runtimeExecutable = null, bool knownDevelopment = false)
     {
-        var manifestFile = Path.Combine(packDirectory, PackCheck.ManifestName);
-        if (!File.Exists(manifestFile)) return;
+        var directory = Path.GetFullPath(packDirectory);
+        var id = Path.GetFileName(Path.TrimEndingDirectorySeparator(directory));
+        var receiptPath = Path.Combine(Folder(modsRoot), id + ".json");
+        knownDevelopment |= File.Exists(receiptPath) || Directory.Exists(receiptPath);
+        var manifestFile = Path.Combine(directory, PackCheck.ManifestName);
+        var reserved = false;
         try
         {
-            PackStorage.ReadManifest(manifestFile);
-            return; // An ordinary pack needs no receipt.
+            var ordinary = PackStorage.ReadManifest(manifestFile);
+            if (!knownDevelopment) return ordinary;
         }
-        catch (InvalidDataException error) when (error.Message.StartsWith(
-            PackCheck.ReservedEngineVersionCode + ":", StringComparison.Ordinal))
+        catch (InvalidDataException error) when (IsDevelopmentRefusal(error))
         {
-            var id = Path.GetFileName(Path.GetFullPath(packDirectory));
-            RequireAdmitted(modsRoot, packDirectory, PackStorage.ValidateId(id));
+            reserved = true;
+        }
+        catch (Exception error) when (knownDevelopment && PackEntryTicks.IsDiscoveryFailure(error))
+        {
+            throw DevelopmentRefusal(id, error.Message, error);
+        }
+        if (!reserved)
+            throw DevelopmentRefusal(id, "the installed manifest no longer matches its development receipt");
+        try
+        {
+            if (!TryAdmit(modsRoot, directory, out var admitted, out var reason))
+                throw DevelopmentRefusal(id, reason);
+            if (runtimeExecutable is not null)
+            {
+                var receipt = Read(modsRoot, admitted!.Id)
+                    ?? throw DevelopmentRefusal(id, "the receipt vanished during launch admission");
+                if (!string.Equals(Sha256File(runtimeExecutable), receipt.RuntimeSha256,
+                        StringComparison.OrdinalIgnoreCase))
+                    throw DevelopmentRefusal(id, "the installed MW3-RE runtime differs from the one that tested this pack");
+            }
+            return admitted!;
+        }
+        catch (InvalidDataException error) when (!IsDevelopmentRefusal(error))
+        {
+            throw DevelopmentRefusal(id, error.Message, error);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            throw DevelopmentRefusal(id, error.Message, error);
         }
     }
 
-    /// <summary>
-    /// Launch admission: a reserved-version pack launches only with a matching receipt and
-    /// the runtime that tested it. An older or changed runtime refuses the pack.
-    /// </summary>
+    internal static bool IsDevelopmentRefusal(InvalidDataException error) =>
+        error.Message.StartsWith(PackCheck.ReservedEngineVersionCode + ":", StringComparison.Ordinal);
+
+    private static InvalidDataException DevelopmentRefusal(string id, string reason, Exception? inner = null) =>
+        new(PackCheck.ReservedEngineVersionCode + ": the local Mod Studio development pack '" + id +
+            "' is refused: " + reason + ". Re-test it in Mod Studio or install a released pack.", inner);
+
+    /// <summary>Revalidates a selected pack before changing its visuals.</summary>
+    public static void RequireAdmittedIfReserved(string modsRoot, string packDirectory) =>
+        ReadAdmittedManifest(modsRoot, packDirectory);
+
+    /// <summary>Requires development receipts and the tested runtime before launch.</summary>
     public static void RequireLaunchAdmission(string packDirectory, string runtimeExecutable)
     {
-        var manifestFile = Path.Combine(packDirectory, PackCheck.ManifestName);
-        if (!File.Exists(manifestFile)) return; // Not a pack folder.
-        PackManifest? manifest;
-        try
+        var modsRoot = Path.GetDirectoryName(Path.GetFullPath(packDirectory))!;
+        try { ReadAdmittedManifest(modsRoot, packDirectory, runtimeExecutable); }
+        catch (InvalidDataException error) when (IsDevelopmentRefusal(error))
         {
-            PackStorage.ReadManifest(manifestFile);
-            return; // An ordinary pack needs no receipt.
-        }
-        catch (InvalidDataException error) when (!error.Message.StartsWith(
-            PackCheck.ReservedEngineVersionCode + ":", StringComparison.Ordinal))
-        {
-            return; // Not a development pack; the ordinary launch rules judge it.
+            throw new InvalidOperationException(error.Message, error);
         }
         catch (InvalidDataException)
         {
-            // A development pack: its receipt decides below.
+            // The ordinary selectors retain responsibility for malformed ordinary packs.
         }
-        var modsRoot = Path.GetDirectoryName(Path.GetFullPath(packDirectory))!;
-        if (!TryAdmit(modsRoot, packDirectory, out manifest, out var reason))
-            throw new InvalidOperationException("The local Mod Studio development pack '" +
-                Path.GetFileName(packDirectory) + "' is refused: " + reason +
-                ". Re-test it in Mod Studio or install a released pack.");
-        var receipt = Read(modsRoot, manifest!.Id)
-            ?? throw new InvalidOperationException("The local Mod Studio development receipt vanished during launch admission.");
-        var runtimeSha256 = Sha256File(runtimeExecutable);
-        if (!string.Equals(runtimeSha256, receipt.RuntimeSha256, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("The installed MW3-RE runtime differs from the one that tested " +
-                "this local development pack (for example an older runtime). Update the runtime, or re-test the pack in Mod Studio.");
+        catch (IOException)
+        {
+            // An unreadable ordinary optional pack is skipped by the legacy selectors.
+        }
+        catch (UnauthorizedAccessException) { }
     }
 }

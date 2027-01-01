@@ -132,7 +132,17 @@ namespace MW3RemasterLauncher.Core
         public void SetEntryTick(PackManifest pack, PackCampaignEntry entry, bool ticked)
         {
             RequireLibrary();
-            EntryTicks.SetTick(pack, entry, ticked);
+            EntryTicks.RequireGameClosed();
+            using (var gate = GameUpdateGate.Acquire(_dataRoot))
+            using (var storageLock = PackStorage.Lock(_modsRoot))
+            {
+                // Unticking remains possible when a previously discovered development
+                // pack has lost its receipt. Enabling must admit the current on-disk bytes.
+                if (ticked)
+                    LocalStudioDevelopment.ReadAdmittedManifest(_modsRoot, pack.DirectoryPath,
+                        knownDevelopment: pack.IsLocalStudioDevelopment);
+                EntryTicks.SetTickUnderGate(pack, entry, ticked);
+            }
             _ = RefreshContentReportAsync();
         }
 
@@ -180,21 +190,7 @@ namespace MW3RemasterLauncher.Core
         /// only through a valid local Mod Studio development receipt; otherwise it is refused.
         /// </summary>
         internal static PackManifest ReadDiscoveredManifest(string modsRoot, string directory)
-        {
-            var manifestFile = Path.Combine(directory, "pack.json");
-            try
-            {
-                return PackStorage.ReadManifest(manifestFile);
-            }
-            catch (InvalidDataException error) when (error.Message.StartsWith(
-                PackCheck.ReservedEngineVersionCode + ":", StringComparison.Ordinal))
-            {
-                if (LocalStudioDevelopment.TryAdmit(modsRoot, directory, out var admitted, out var reason))
-                    return admitted!;
-                throw new InvalidDataException(PackCheck.ReservedEngineVersionCode +
-                    ": no valid local Mod Studio development receipt (" + reason + ")", error);
-            }
-        }
+            => LocalStudioDevelopment.ReadAdmittedManifest(modsRoot, directory);
 
         /// <summary>Rescan directories/archives, then restore the requested enabled order.</summary>
         /// <remarks>Null and an empty list both start stock; existing explicit choices persist.</remarks>

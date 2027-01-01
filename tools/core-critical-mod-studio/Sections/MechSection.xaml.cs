@@ -870,6 +870,14 @@ public partial class MechSection : UserControl
             starting();
             return manager.InstallPackAsync(archive, progress);
         }
+        public Task<PackManifest> InstallAsync(ExportRun export, LocalStudioDevelopmentRequest? development,
+            IProgress<PackInstallProgress>? progress)
+        {
+            starting();
+            return development is null
+                ? manager.InstallPackAsync(export.Archive, progress)
+                : manager.InstallLocalModStudioDevelopmentAsync(export.Archive, development, progress);
+        }
     }
 
     private void ClearFeedback()

@@ -196,7 +196,18 @@ public static class PackStorage
                 problems = PackCheck.CheckHudBindings(root);
                 if (problems.Count > 0) throw new InvalidDataException(problems[0].Line);
             }
-            else ValidateUniqueProperties(root);
+            else
+            {
+                ValidateUniqueProperties(root);
+                // Legacy fields keep their old validation rules, but no schema can claim
+                // the reserved local-development version through an ordinary manifest.
+                if (root.ValueKind == JsonValueKind.Object
+                    && root.TryGetProperty("min_engine_version", out var minimum)
+                    && minimum.ValueKind == JsonValueKind.String
+                    && PackCheck.IsReservedEngineVersion(minimum.GetString()))
+                    throw new InvalidDataException(PackCheck.ReservedEngineVersionCode +
+                        ": 0.0.0 is reserved for local Mod Studio schema 3 development packs.");
+            }
         }
         PackManifest manifest;
         try

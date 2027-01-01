@@ -360,19 +360,12 @@ public sealed class NativeGameRunner
             if (!File.Exists(manifestFile)) continue;
             try
             {
-                var manifest = PackStorage.ReadManifest(manifestFile);
+                var manifest = LocalStudioDevelopment.ReadAdmittedManifest(modsFolder, dir);
                 if (manifest.SchemaVersion == 3 && (manifest.Gameplay != null || manifest.Visuals != null) &&
                     string.Equals(Path.GetFileName(dir), manifest.Id, StringComparison.Ordinal))
                 {
                     return true;
                 }
-            }
-            catch (InvalidDataException error) when (error.Message.StartsWith(
-                PackCheck.ReservedEngineVersionCode + ":", StringComparison.Ordinal))
-            {
-                // A local Mod Studio development pack counts only with its matching receipt.
-                if (LocalStudioDevelopment.TryAdmit(modsFolder, dir, out _, out _))
-                    return true;
             }
             catch
             {
@@ -412,15 +405,90 @@ public sealed class NativeGameRunner
         bool packsOffForSession, IEnumerable<string> activeModDirs, string runtimeExecutable,
         Action<string>? log = null)
     {
-        var activePacks = activeModDirs.ToList();
-        foreach (var directory in activePacks)
-            LocalStudioDevelopment.RequireLaunchAdmission(directory, runtimeExecutable);
+        // One manifest snapshot serves every legacy selector and the library preflight.
+        // Only development packs pay for payload admission and a tested-runtime digest.
+        var manifests = new Dictionary<string, PackManifest?>(StringComparer.OrdinalIgnoreCase);
+        var legacyDirectories = new List<string>();
+        var models = new List<string>();
+        var environments = new List<string>();
+        var uiPacks = new List<string>();
+        var skinPacks = new List<string>();
         var scenery = new List<string>();
-        var (models, environments) = SelectPreviewPacks(activePacks, scenery);
-        var uiPacks = SelectUiPacks(activePacks, log);
-        var skinPacks = SelectSkinPacks(activePacks, log);
-        var libraryArguments = LaunchPackLibraryArguments(settings, dataRoot, packsOffForSession);
-        return new(activePacks, models, environments, uiPacks, skinPacks, scenery, libraryArguments);
+        PackManifest Read(string directory)
+        {
+            try
+            {
+                return LocalStudioDevelopment.ReadAdmittedManifest(
+                    Path.GetDirectoryName(Path.GetFullPath(directory))!, directory, runtimeExecutable);
+            }
+            catch (InvalidDataException error) when (LocalStudioDevelopment.IsDevelopmentRefusal(error))
+            {
+                throw new InvalidOperationException(error.Message, error);
+            }
+        }
+        foreach (var directory in activeModDirs)
+        {
+            var fullDirectory = Path.GetFullPath(directory);
+            PackManifest? manifest;
+            try { manifest = Read(fullDirectory); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException
+                or ArgumentException or NotSupportedException)
+            {
+                // Preserve ordinary optional-pack read failures. Development refusals have
+                // already become explicit launch failures in Read above.
+                manifest = null;
+            }
+            manifests[fullDirectory] = manifest;
+            if (manifest?.SchemaVersion == 3) continue;
+            // Soundtracks and movies use the legacy list too; a schema 3 development pack
+            // must not make their ordinary readers suppress a lower-priority optional pack.
+            legacyDirectories.Add(directory);
+            if (manifest?.SchemaVersion != 2) continue;
+            string root;
+            try { root = Path.GetFullPath(PackStorage.CanonicalPackRoot(directory)); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException
+                or ArgumentException or NotSupportedException)
+            {
+                log?.Invoke("Pack left out; optional pack could not be read: " + directory + " (" + error.Message + ")");
+                continue;
+            }
+            switch (manifest.NativePayload?.Profile)
+            {
+                case "prepared-native-v1": models.Add(root); break;
+                case "prepared-environment-v1": environments.Add(root); break;
+                case "prepared-scenery-v1": scenery.Add(root); break;
+                case UiPack.Profile: uiPacks.Add(root); break;
+                case SkinPack.Profile: skinPacks.Add(root); break;
+            }
+        }
+        IReadOnlyList<string> libraryArguments = Array.Empty<string>();
+        var library = PackLibrary.Resolve(settings, dataRoot);
+        if (!packsOffForSession && library.IsAvailable)
+        {
+            var modsRoot = PackLibrary.ModsRoot(library.Root, GameCatalog.Mw3);
+            var hasRuntimePack = false;
+            if (Directory.Exists(modsRoot))
+                foreach (var directory in Directory.GetDirectories(modsRoot))
+                {
+                    if (Path.GetFileName(directory).StartsWith('.')) continue;
+                    PackManifest? manifest;
+                    try
+                    {
+                        if (!manifests.TryGetValue(Path.GetFullPath(directory), out manifest))
+                            manifest = Read(directory);
+                    }
+                    catch (InvalidOperationException error) when (error.InnerException is InvalidDataException refusal
+                        && LocalStudioDevelopment.IsDevelopmentRefusal(refusal)) { throw; }
+                    catch { continue; } // Broken ordinary library packs do not qualify.
+                    if (manifest?.SchemaVersion == 3 && (manifest.Gameplay != null || manifest.Visuals != null)
+                        && string.Equals(Path.GetFileName(directory), manifest.Id, StringComparison.Ordinal))
+                        hasRuntimePack = true;
+                    // Never stop at the first ordinary schema 3 pack: native discovery gets
+                    // the whole library, including reserved packs absent from activeModDirs.
+                }
+            if (hasRuntimePack) libraryArguments = new[] { "--pack-library", modsRoot };
+        }
+        return new(legacyDirectories, models, environments, uiPacks, skinPacks, scenery, libraryArguments);
     }
 
     /// <summary>Project saved choices and prepared inputs; the planner applies shadow dependencies.</summary>
