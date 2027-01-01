@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
 
@@ -18,7 +19,7 @@ import pack_builder
 from . import extract_assets_3d, formats, map_cache, map_scenery
 from .exporter import compute_sha256
 
-ASSETS_EXTRACTOR_VERSION = "map-assets-2"
+ASSETS_EXTRACTOR_VERSION = "map-assets-3"
 
 
 def _find_texture_archives(game_root: Path, base: str) -> tuple[Path, list[tuple[str, Path]]]:
@@ -103,6 +104,48 @@ def _terrain_placement(node: dict[str, Any]) -> list[list[float]]:
     return extract_assets_3d.make_transform_matrix(translate, rotate, scale)
 
 
+def _polygon_uvs(polygon: dict[str, Any], corner_count: int) -> list[list[float]] | None:
+    """Texture coordinates for each corner of a polygon's first material, or None."""
+    polygon_materials = polygon.get("materials") or []
+    if not polygon_materials or not isinstance(polygon_materials[0], dict):
+        return None
+    coordinates = polygon_materials[0].get("uv_coords")
+    if not isinstance(coordinates, list) or len(coordinates) != corner_count:
+        return None
+    return [[round(point["u"], 4), round(point["v"], 4)] for point in coordinates]
+
+
+def _world_area(nodes: list[dict[str, Any]]) -> dict[str, float]:
+    """The ground rectangle the game keeps scenery in, in world metres."""
+    for node in nodes:
+        world = node.get("data", {}).get("World") if isinstance(node, dict) else None
+        if isinstance(world, dict):
+            area = world["area"]
+            return {
+                "min_x": min(area["left"], area["right"]),
+                "max_x": max(area["left"], area["right"]),
+                "min_z": min(area["top"], area["bottom"]),
+                "max_z": max(area["top"], area["bottom"]),
+            }
+    raise map_cache.CacheError("terrain: The base operation has no world area.")
+
+
+def _node_heights_can_change(
+    model_use_count: int, placement: list[list[float]]
+) -> bool:
+    """Whether map_scenery.apply_terrain_edits accepts height edits on this terrain node.
+
+    It refuses a turned or scaled node, and a model that another node also shows.
+    """
+    only_moved = all(
+        abs(placement[row][column] - (1.0 if row == column else 0.0))
+        <= map_scenery.TRANSFORM_EPSILON
+        for row in range(3)
+        for column in range(3)
+    )
+    return model_use_count == 1 and only_moved
+
+
 def _extract_terrain_with_textures(
     nodes: list[dict[str, Any]],
     models: list[dict[str, Any]],
@@ -111,12 +154,15 @@ def _extract_terrain_with_textures(
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Build welded terrain with per-face texture stems and the needed terrain textures map.
 
-    Vertex welding and polygon triangulation match extract_assets_3d.extract_welded_terrain,
+    `locked_vertices` lists the points whose height the map builder refuses to change, so an
+    editor can leave them alone. Vertex welding and polygon triangulation match extract_assets_3d.extract_welded_terrain,
     which ignores a node's rotation and scale. Here they are applied.
     """
     all_verts: list[list[float]] = []
     all_faces: list[list[int]] = []
     face_textures: list[str | None] = []
+    face_uvs: list[list[list[float]] | None] = []
+    locked_vertices: set[int] = set()
     vert_map: dict[tuple[float, float, float], int] = {}
     needed_textures: dict[str, str] = {}
 
@@ -129,10 +175,16 @@ def _extract_terrain_with_textures(
         and 0 <= node["model_index"] < len(models)
     ]
 
+    model_use_counts = Counter(
+        node.get("model_index") for node in nodes if isinstance(node, dict)
+    )
     for node in terrain_nodes:
         model = models[node["model_index"]]
         # c4 turns some of its terrain nodes, so moving the vertices alone is not enough.
         placement = _terrain_placement(node)
+        heights_can_change = _node_heights_can_change(
+            model_use_counts[node["model_index"]], placement
+        )
 
         local_to_global: list[int] = []
         for vertex in model.get("vertices", []):
@@ -146,6 +198,8 @@ def _extract_terrain_with_textures(
                 vert_map[key] = len(all_verts)
                 all_verts.append([gx, gy, gz])
             local_to_global.append(vert_map[key])
+            if not heights_can_change:
+                locked_vertices.add(vert_map[key])
 
         for polygon in model.get("polygons", []):
             corners = polygon.get("vertex_indices", [])
@@ -155,14 +209,21 @@ def _extract_terrain_with_textures(
             stem = _safe_texture_stem(raw_texture) if raw_texture is not None else None
             if stem is not None and raw_texture is not None:
                 needed_textures.setdefault(stem, raw_texture)
-            for triangle in extract_assets_3d.polygon_triangles(corners, is_strip):
-                all_faces.append([local_to_global[corner] for corner in triangle])
+            uvs = _polygon_uvs(polygon, len(corners))
+            # Triangles of corner positions, not vertices, because texture coordinates belong
+            # to the corners and a vertex can have different ones in each polygon.
+            for triangle in extract_assets_3d.polygon_triangles(range(len(corners)), is_strip):
+                all_faces.append([local_to_global[corners[position]] for position in triangle])
                 face_textures.append(stem)
+                face_uvs.append(None if uvs is None else [uvs[position] for position in triangle])
 
     terrain_document = {
         "vertices": all_verts,
         "faces": all_faces,
         "face_textures": face_textures,
+        "face_uvs": face_uvs,
+        "locked_vertices": sorted(locked_vertices),
+        "area": _world_area(nodes),
     }
     return terrain_document, needed_textures
 

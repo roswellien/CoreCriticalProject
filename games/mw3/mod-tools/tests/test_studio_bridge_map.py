@@ -246,7 +246,12 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
                 {
                     "vertex_indices": [0, 1, 2, 3, 4],
                     "flags": {"tri_strip": False},
-                    "materials": [{"material_index": 0}],
+                    "materials": [
+                        {
+                            "material_index": 0,
+                            "uv_coords": [{"u": 0.5 * corner, "v": 1.0} for corner in range(5)],
+                        }
+                    ],
                 },
                 {
                     "vertex_indices": [0, 2, 4],
@@ -269,7 +274,15 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
             ],
         }
         nodes = [
-            {"name": "World", "flags": {"active": True}, "model_index": -1, "child_indices": []},
+            {
+                "name": "World",
+                "flags": {"active": True},
+                "model_index": -1,
+                "child_indices": [],
+                "data": {
+                    "World": {"area": {"left": -100, "right": 200, "top": 300, "bottom": -400}}
+                },
+            },
             {
                 "name": "g0",
                 "flags": {"active": True, "terrain": True},
@@ -410,6 +423,21 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
                 terrain_doc["face_textures"],
                 ["txground01", "txground01", "txground01", "txabsent02"],
             )
+            # Each triangle keeps the texture coordinates of the corners it was cut from.
+            self.assertEqual(
+                terrain_doc["face_uvs"],
+                [
+                    [[0.0, 1.0], [0.5, 1.0], [1.0, 1.0]],
+                    [[0.0, 1.0], [1.0, 1.0], [1.5, 1.0]],
+                    [[0.0, 1.0], [1.5, 1.0], [2.0, 1.0]],
+                    None,
+                ],
+            )
+            self.assertEqual(
+                terrain_doc["area"],
+                {"min_x": -100, "max_x": 200, "min_z": -400, "max_z": 300},
+            )
+            self.assertEqual(terrain_doc["locked_vertices"], [])
             objects_doc = json.loads(Path(payload["objects"]).read_text(encoding="utf-8"))
             self.assertEqual(list(objects_doc), ["bunker"])
             # 5-gon in bunker model must be split into 3 triangles.
@@ -554,10 +582,57 @@ class StudioBridgeMapInProcessTests(unittest.TestCase):
             "model_index": 0,
             "data": {"Object3d": {"transform": {"RotateTranslateScale": transform}}},
         }
-        document, _ = map_assets._extract_terrain_with_textures([node], [model], [], [])
+        world = {"data": {"World": {"area": {"left": 0, "right": 1, "top": 0, "bottom": 1}}}}
+        document, _ = map_assets._extract_terrain_with_textures([world, node], [model], [], [])
         self.assertEqual(
             document["vertices"], [[10.0, 20.0, 28.0], [10.0, 23.0, 30.0], [11.0, 20.0, 30.0]]
         )
+
+    def test_locked_points_are_those_the_builder_refuses_to_change(self) -> None:
+        def scene(rotation: float = 0.0, scale: float = 1.0, uses: int = 1) -> tuple[list, list]:
+            model = {
+                "vertices": [
+                    {"x": 0.0, "y": 0.0, "z": 0.0},
+                    {"x": 30.0, "y": 0.0, "z": 0.0},
+                    {"x": 0.0, "y": 0.0, "z": 30.0},
+                ],
+                "polygons": [{"vertex_indices": [0, 1, 2]}],
+            }
+            nodes: list = [
+                {"data": {"World": {"area": {"left": 0, "right": 1, "top": 0, "bottom": 1}}}}
+            ]
+            for use in range(uses):
+                transform = {
+                    "translate": {"x": 100.0 * use, "y": 0.0, "z": 0.0},
+                    "rotate": {"x": 0.0, "y": rotation, "z": 0.0},
+                    "scale": {"x": scale, "y": 1.0, "z": 1.0},
+                }
+                nodes.append(
+                    {
+                        "flags": {"terrain": True},
+                        "model_index": 0,
+                        "data": {"Object3d": {"transform": {"RotateTranslateScale": transform}}},
+                    }
+                )
+            return nodes, [model]
+
+        cases = {
+            "plain": ({}, []),
+            "turned": ({"rotation": math.pi / 2}, [0, 1, 2]),
+            "scaled": ({"scale": 2.0}, [0, 1, 2]),
+            "shared": ({"uses": 2}, [0, 1, 2, 3, 4, 5]),
+        }
+        for name, (options, locked) in cases.items():
+            with self.subTest(name):
+                nodes, models = scene(**options)
+                document, _ = map_assets._extract_terrain_with_textures(nodes, models, [], [])
+                self.assertEqual(document["locked_vertices"], locked)
+                # The builder itself must agree about the first point.
+                x, _y, z = document["vertices"][0]
+                edit = {f"{x},{z}": 5.0}
+                if locked:
+                    with self.assertRaises(map_scenery.SceneryError):
+                        map_scenery.apply_terrain_edits(nodes, models, edit)
 
     def test_extract_gamez_node_split_ngons_default_off_and_opt_in(self) -> None:
         nodes = [
