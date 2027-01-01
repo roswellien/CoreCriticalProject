@@ -625,7 +625,7 @@ def fit_movement(motion, refs, gait, chicken, hip_height, failures, check_visual
                                     stride_share=stride_share, hip_drop=hip_drop)
                 report = validate(document, motion, refs, scale, gait, chicken,
                                   stride_share=stride_share)
-                visual = check_visual(document, scale*stride_share)
+                visual = check_visual(document, scale*stride_share, stride_share)
                 if visual["accepted"]:
                     return document, dict(report, **attempt, visual=visual)
                 error = GaitError(gait, "Visual gait check failed.", failures=visual["failures"])
@@ -682,8 +682,9 @@ def prepare_gaits(project, donors, targets, motions, chicken, scenes, output, *,
     hip_height = abs(project["rig"]["bones"][0]["rest"][11])
     for gait in gaits:
         fitted = fit_movement(motions[gait], refs, gait, chicken, hip_height, failures,
-                              lambda document, scale: check_visual(
-                                  project, document, motions[gait], refs, scenes, scale, 0., gait))
+                              lambda document, scale, stride_share: check_visual(
+                                  project, document, motions[gait], refs, scenes, scale, 0., gait,
+                                  stride_share))
         if fitted is None:
             break
         generated[gait], reports[gait] = fitted
