@@ -63,6 +63,15 @@ public partial class MapInspector : UserControl
         foreach (var row in rows.Where(row => row.IsEdited).ToList()) Commit(row);
     }
 
+    /// <summary>Forgets values that are typed but not stored. Returns whether there were any.</summary>
+    public bool DiscardTyping()
+    {
+        var typed = rows.Where(row => row.IsEdited).ToList();
+        foreach (var row in typed) row.IsEdited = false;
+        if (typed.Count > 0) RefreshValues();
+        return typed.Count > 0;
+    }
+
     internal Control EditorFor(string key) => rows.Single(row => row.Field.Key == key).Control;
 
     internal string ErrorFor(string key) => rows.Single(row => row.Field.Key == key).Error.Text;

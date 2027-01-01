@@ -169,15 +169,15 @@ class EnemyCheckTests(unittest.TestCase):
         self.assertIn("at most 24", map_enemies.check_enemies(project)[0])
 
     def test_an_ambush_no_trigger_wakes_is_refused_by_name(self):
-        near = enemy_asset(asset_id="near", ai_stance="ambush", x=10.0, z=10.0)
+        close = enemy_asset(asset_id="close", ai_stance="ambush", x=10.0, z=10.0)
         far = enemy_asset(asset_id="far", ai_stance="ambush", x=900.0, z=900.0)
         trig = MapAsset("t1", "trig_ambush", "Line", 0.0, 0.0, 0.0, trigger_radius=50.0)
-        problems = map_enemies.check_enemies(make_project([near, far, trig]))
+        problems = map_enemies.check_enemies(make_project([close, far, trig]))
         self.assertTrue(any("far" in problem for problem in problems))
-        self.assertFalse(any("near" in problem for problem in problems))
-        problems = map_enemies.check_enemies(make_project([near]))
+        self.assertFalse(any("close" in problem for problem in problems))
+        problems = map_enemies.check_enemies(make_project([close]))
         self.assertTrue(
-            any("near" in problem and "ambush trigger" in problem for problem in problems)
+            any("close" in problem and "ambush trigger" in problem for problem in problems)
         )
 
     def test_a_spawn_ambush_trigger_without_ambush_is_refused(self):
@@ -198,7 +198,7 @@ class EnemyCheckTests(unittest.TestCase):
     def test_objectives_check_refuses_an_ambush_without_a_trigger(self):
         project = make_project([enemy_asset(ai_stance="ambush")])
         problems = map_objectives.check_objectives(project)
-        self.assertTrue(any("spawn_ambush" in problem for problem in problems))
+        self.assertTrue(any("no trigger wakes it" in problem for problem in problems))
 
 
 class EnemyPlanTests(unittest.TestCase):
@@ -446,7 +446,7 @@ class ObjectivesWithEnemiesTests(unittest.TestCase):
         self.project.objectives = {
             "primary": [{"desc": "Kill it", "target": "same"}], "secondary": [],
         }
-        with self.assertRaisesRegex(map_records.RecordError, "exactly one"):
+        with self.assertRaisesRegex(map_records.RecordError, "more than one object"):
             self.compile()
 
     def test_a_spawn_ambush_valve_wakes_the_ambush_mech_in_the_mission_archive_only(self):

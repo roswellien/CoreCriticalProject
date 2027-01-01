@@ -123,12 +123,14 @@ public sealed class MapMission(MapProject project)
     public IReadOnlyList<MapGoalTarget> Targets()
     {
         var targets = new List<MapGoalTarget> { new(AnyEnemy, "All enemies") };
-        // A trigger's type is enough while the map has only one of it.
+        // A trigger's type is enough while the map has only one of it. The builder looks for an
+        // object with that ID first, and always reads "any_enemy" as all enemies.
         targets.AddRange(project.Objects.Where(item => item.IsTrigger)
-            .GroupBy(item => item.AssetType).Where(group => group.Count() == 1)
+            .GroupBy(item => item.AssetType).Where(group => group.Count() == 1
+                && !project.Objects.Any(item => item.AssetId == group.Key))
             .Select(group => new MapGoalTarget(
                 group.Key, $"The {MapObjectCatalog.Find(group.Key).Name.ToLowerInvariant()}")));
-        targets.AddRange(project.Objects.Where(item => !item.IsSpawn).Select(item =>
+        targets.AddRange(project.Objects.Where(CanBeGoal).Select(item =>
             new MapGoalTarget(item.AssetId, NameOf(item))));
         return targets;
     }
@@ -175,6 +177,17 @@ public sealed class MapMission(MapProject project)
         project.EditFields("Change a goal's target", mergeKey: null,
             [(Entries(kind)[index], "target", JsonValue.Create(target))]);
 
+    /// <summary>Whether a goal can aim at this one object.</summary>
+    public static bool CanBeGoal(MapObject item) =>
+        item.AssetId != AnyEnemy && WhyNoGoal(item) is null;
+
+    private static string? WhyNoGoal(MapObject item)
+    {
+        if (item.IsSpawn) return "The start position can't be a goal.";
+        // map_objectives.UNDESTROYABLE_OBJECTS
+        return item.AssetType == "repair_station" ? "A repair station can't be destroyed." : null;
+    }
+
     public static string NameOf(MapObject item) =>
         string.IsNullOrEmpty(item.Name) ? item.AssetId : item.Name;
 
@@ -182,7 +195,7 @@ public sealed class MapMission(MapProject project)
     {
         if (target == AnyEnemy) return null;
         if (project.Objects.FirstOrDefault(item => item.AssetId == target) is { } aim)
-            return aim.IsSpawn ? "The start position can't be a goal." : null;
+            return WhyNoGoal(aim);
         int ofType = project.Objects.Count(item => item.IsTrigger && item.AssetType == target);
         if (ofType == 1) return null;
         if (ofType > 1) return "The map has more than one trigger of this type. Choose one.";

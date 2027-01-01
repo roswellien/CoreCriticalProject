@@ -60,6 +60,25 @@ internal static class MapMissionChecks
         Require(mission.Goals(MapMission.Primary)[0].Problem is not null,
             "A trigger type is a target although the map has two of it.");
 
+        project.Add(new JsonObject
+        {
+            ["asset_id"] = "station", ["asset_type"] = "repair_station",
+            ["x"] = 0, ["y"] = 0, ["z"] = 0
+        });
+        mission.SetTarget(MapMission.Primary, 0, "station");
+        Require(mission.Goals(MapMission.Primary)[0].Problem is not null
+            && mission.Targets().All(target => target.Value != "station"),
+            "Something that can't be destroyed is offered as a goal.");
+
+        // An ID that the builder would read as something else can't name its object.
+        var clash = NewProject(Path.Combine(root, "clash"));
+        foreach (var (id, type) in new[] { ("any_enemy", "bunker"), ("trig_evac", "fuel_tank") })
+            clash.Add(new JsonObject
+                { ["asset_id"] = id, ["asset_type"] = type, ["x"] = 0, ["y"] = 0, ["z"] = 0 });
+        Require(new MapMission(clash).Targets().Select(target => target.Value)
+            .SequenceEqual([MapMission.AnyEnemy, "bunker_1", "zone", "trig_evac"]),
+            "Two targets in the list mean the same.");
+
         // The builder only reads "desc", so an edit moves the text there. Unknown fields stay.
         project.Document["objectives"]!["secondary"] = new JsonArray(new JsonObject
         {
@@ -97,6 +116,42 @@ internal static class MapMissionChecks
         project.History.Undo();
         Require(mission.Goals(MapMission.Primary)[0].Text == "New goal",
             "Typing isn't one undo step.");
+
+        // Undo replaces the box that is typed in, and the cursor has to stay in the new one.
+        var window = new Window { Content = panel, ShowActivated = false, ShowInTaskbar = false };
+        window.Show();
+        TextBox FirstGoal() => (TextBox)((StackPanel)panel.PrimaryGoals.Children[0]).Children[0];
+        FirstGoal().Focus();
+        FirstGoal().Text = "Destroy it";
+        project.History.Undo();
+        Require(FirstGoal().IsFocused, "Undo took the cursor out of a goal's text.");
+
+        // Two goals never share an undo step, also when no box lost the cursor between them.
+        mission.Add(MapMission.Primary);
+        FirstGoal().Text = "One";
+        ((TextBox)((StackPanel)panel.PrimaryGoals.Children[1]).Children[0]).Text = "Two";
+        project.History.Undo();
+        Require(mission.Goals(MapMission.Primary)[0].Text == "One"
+            && mission.Goals(MapMission.Primary)[1].Text == "New goal",
+            "One undo step changed two goals.");
+        mission.Remove(MapMission.Primary, 1);
+        mission.SetText(MapMission.Primary, 0, "New goal");
+
+        // A row can be chosen again after something else was selected on the map.
+        string? wanted = null;
+        panel.ObjectRequested += id => wanted = id;
+        panel.SpecialList.SelectedIndex = 0;
+        panel.ShowSelected("bunker_1");
+        wanted = null;
+        panel.SpecialList.SelectedIndex = 0;
+        Require(wanted == "zone", "A row of the trigger list only works once.");
+
+        panel.Show(mission, null, "Studio can't tell what works.");
+        Require(new[] { panel.GoalsNote, panel.BriefingNote, panel.MusicNote }
+            .All(note => note.Text == "Studio can't tell what works.")
+            && panel.EnemiesNote.Text.Length == 0, "Unknown support looks like full support.");
+        panel.Show(mission, null);
+        window.Close();
 
         var buttons = (WrapPanel)((StackPanel)panel.PrimaryGoals.Children[0]).Children[2];
         string? refusal = null;

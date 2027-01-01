@@ -11,6 +11,7 @@ public partial class MapMissionPanel : UserControl
 {
     private MapMission? mission;
     private MapSupport? support;
+    private string? supportProblem;
     private bool isRefreshing;
     private bool isTyping;
     private int typingRuns;
@@ -37,8 +38,10 @@ public partial class MapMissionPanel : UserControl
     /// <summary>Gives the one selected object, which can become the target of a goal.</summary>
     public Func<MapObject?> SelectedObject { get; set; } = () => null;
 
-    public void Show(MapMission? shown, MapSupport? shownSupport)
+    /// <param name="problem">Why it isn't known what works in the game, or null.</param>
+    public void Show(MapMission? shown, MapSupport? shownSupport, string? problem = null)
     {
+        supportProblem = problem;
         mission = shown;
         support = shownSupport;
         IsEnabled = mission is not null;
@@ -74,6 +77,11 @@ public partial class MapMissionPanel : UserControl
             || mission.Goals(MapMission.Secondary).Count > 0 || mission.HasMarkedObject);
         bool placesEnemies = UnusedNote("enemies").Length == 0
             && mission?.Project.Objects.Any(item => MapObjectCatalog.IsMech(item.AssetType)) == true;
+        if (supportProblem is not null)
+        {
+            EnemiesNote.Text = "";
+            return;
+        }
         EnemiesNote.Text = placesEnemies
             ? "The enemy mechs of this map replace those of its base mission."
                 + (hasGoals ? "" : " Without goals here, the goal is to destroy them all.")
@@ -110,8 +118,8 @@ public partial class MapMissionPanel : UserControl
             && state.Note != support.States.GetValueOrDefault("game") ? state.Note : UnusedNote(row);
 
     private string UnusedNote(string row) =>
-        support is null || support.Fields.TryGetValue(row, out var state) && state.WorksInGame
-            ? "" : support.States.GetValueOrDefault("saved") ?? "";
+        supportProblem ?? (support is null || support.Fields.TryGetValue(row, out var state) && state.WorksInGame
+            ? "" : support.States.GetValueOrDefault("saved") ?? "");
 
     private static IEnumerable<Special> Specials(MapProject project)
     {
@@ -135,13 +143,25 @@ public partial class MapMissionPanel : UserControl
 
     private void ShowGoals(string kind, StackPanel panel)
     {
+        // Undo replaces the boxes too. The one with the cursor gets it back, or the next letters
+        // would act as keys of the map.
+        int typedIn = panel.Children.Cast<StackPanel>().ToList()
+            .FindIndex(goal => goal.Children[0].IsFocused);
+        int cursor = typedIn < 0 ? 0 : GoalText(panel, typedIn).CaretIndex;
         panel.Children.Clear();
         if (mission is null) return;
         var goals = mission.Goals(kind);
         var targets = mission.Targets();
         for (int index = 0; index < goals.Count; index++)
             panel.Children.Add(CreateGoal(kind, index, goals.Count, goals[index], targets));
+        if (typedIn < 0 || typedIn >= goals.Count) return;
+        var box = GoalText(panel, typedIn);
+        box.Focus();
+        box.CaretIndex = Math.Min(cursor, box.Text.Length);
     }
+
+    private static TextBox GoalText(StackPanel goals, int index) =>
+        (TextBox)((StackPanel)goals.Children[index]).Children[0];
 
     private StackPanel CreateGoal(string kind, int index, int count, MapGoal goal,
         IReadOnlyList<MapGoalTarget> targets)
@@ -155,7 +175,7 @@ public partial class MapMissionPanel : UserControl
         };
         AutomationProperties.SetName(text, $"Text of {name}");
         text.TextChanged += (_, _) => StoreTyped(() =>
-            mission!.SetText(kind, index, text.Text, $"goal-{typingRuns}"));
+            mission!.SetText(kind, index, text.Text, $"{kind}-goal-{index}-{typingRuns}"));
         text.LostKeyboardFocus += EndTyping;
         panel.Children.Add(text);
 
@@ -223,10 +243,11 @@ public partial class MapMissionPanel : UserControl
 
     private void UseSelected(string kind, int index)
     {
-        if (SelectedObject() is { IsSpawn: false } item)
+        if (SelectedObject() is { } item && MapMission.CanBeGoal(item))
             mission!.SetTarget(kind, index, item.AssetId);
         else
-            Refused?.Invoke("Select one object on the map first. The start position can't be a goal.");
+            Refused?.Invoke("Select one object on the map first. "
+                + "The start position and repair stations can't be goals.");
     }
 
     // All letters typed in a row in one box are one undo step.
@@ -254,6 +275,16 @@ public partial class MapMissionPanel : UserControl
 
     private void AddPrimary(object sender, RoutedEventArgs e) => mission?.Add(MapMission.Primary);
     private void AddSecondary(object sender, RoutedEventArgs e) => mission?.Add(MapMission.Secondary);
+
+    /// <summary>Follows the map, so that a click on the row of another object always counts.</summary>
+    public void ShowSelected(string? id)
+    {
+        bool wasRefreshing = isRefreshing;
+        isRefreshing = true;
+        SpecialList.SelectedItem = SpecialList.Items.OfType<Special>()
+            .FirstOrDefault(special => special.Id == id);
+        isRefreshing = wasRefreshing;
+    }
 
     private void SpecialSelected(object sender, SelectionChangedEventArgs e)
     {

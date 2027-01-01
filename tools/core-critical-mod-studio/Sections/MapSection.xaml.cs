@@ -303,6 +303,7 @@ public partial class MapSection : UserControl, IStudioSection
         }
         editor = next;
         terrainEditor = null;
+        MapView.View.ShowGhost(null);
         TerrainPanel.Show(null);
         MapSupport? support = null;
         string? supportProblem = null;
@@ -322,7 +323,8 @@ public partial class MapSection : UserControl, IStudioSection
         Palette.Show(editor, support, supportProblem);
         Outliner.Show(editor, support);
         Inspector.Show(editor, support);
-        MissionPanel.Show(editor is null ? null : new MapMission(editor.Project), support);
+        MissionPanel.Show(
+            editor is null ? null : new MapMission(editor.Project), support, supportProblem);
         MissionPanel.Loadout.Show(editor is null ? null : new MapLoadout(editor.Project), support,
             loadoutChoices);
         showLighting = () => _ = ShowLightingAsync(editor, support, supportProblem);
@@ -361,6 +363,7 @@ public partial class MapSection : UserControl, IStudioSection
         ShowObjects();
         // A goal can take the selected object as its target, so the Mission tab stays open.
         if (editor!.Selection.Count > 0 && !MissionTab.IsSelected) ObjectTab.IsSelected = true;
+        MissionPanel.ShowSelected(editor.Selection is [var only] ? only.AssetId : null);
     }
 
     private void PlacingChanged()
@@ -384,6 +387,7 @@ public partial class MapSection : UserControl, IStudioSection
     {
         LeftTabs.IsEnabled = Inspector.IsEnabled = AtmosphereTab.IsEnabled
             = MissionTab.IsEnabled = !IsBusy;
+        PutNewObjectsOnGround();
         UpdateUndoRedo();
         BusyChanged?.Invoke();
     }
@@ -494,6 +498,20 @@ public partial class MapSection : UserControl, IStudioSection
             Math.Max(leastSize, Math.Max(most.X - least.X, most.Z - least.Z) * 1.5));
     }
 
+    // An export needs the project to stay as it is saved, so this waits until the export is over.
+    private void PutNewObjectsOnGround()
+    {
+        if (!putsObjectsOnGround || IsBusy || editor?.Ground is null) return;
+        putsObjectsOnGround = false;
+        bool isUntouched = editor.Project.History is { CanUndo: false, CanRedo: false };
+        var opened = Status.Text;
+        editor.SetOnGround(editor.Project.Objects);
+        // This finishes making the map, so it isn't an edit that the user could undo.
+        if (!isUntouched) return;
+        editor.Project.History.Clear();
+        ShowStatus(opened);
+    }
+
     private void GroundChanged()
     {
         if (editor is not null)
@@ -504,19 +522,7 @@ public partial class MapSection : UserControl, IStudioSection
                 ? new TerrainEditor(
                     editor.Project, loaded.Terrain, loaded.ObjectShapes) : null;
             TerrainPanel.Show(terrainEditor);
-            if (putsObjectsOnGround && editor.Ground is not null)
-            {
-                putsObjectsOnGround = false;
-                bool isUntouched = !editor.Project.History.CanUndo;
-                var opened = Status.Text;
-                editor.SetOnGround(editor.Project.Objects);
-                // This finishes making the map, so it isn't an edit that the user could undo.
-                if (isUntouched)
-                {
-                    editor.Project.History.Clear();
-                    ShowStatus(opened);
-                }
-            }
+            PutNewObjectsOnGround();
         }
         Inspector.IsNorthPositiveZ = MapView.Data?.Recon.IsNorthPositiveZ;
         Inspector.RefreshGround();
@@ -546,9 +552,9 @@ public partial class MapSection : UserControl, IStudioSection
         var refused = TerrainPanel.RefusedPlaces.Select(place => new MapViewItem(
             place, "refused ground", place, 0, Colors.Red, false, RefusedMarkRadius));
         MapView.View.ShowItems([.. items, .. refused]);
+        // The game visits the nav points in the order of the project, not by name.
         var route = objects.Where(item => item.IsSpawn).Take(1)
-            .Concat(objects.Where(item => item.IsNav)
-                .OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase));
+            .Concat(objects.Where(item => item.IsNav));
         MapView.View.ShowRoute(route.Select(MapViewPanel.PositionOf).ToList());
     }
 
@@ -719,8 +725,10 @@ public partial class MapSection : UserControl, IStudioSection
     private void SectionPreviewKeyDown(object sender, KeyEventArgs e)
     {
         bool isPlainKey = Keyboard.Modifiers == ModifierKeys.None;
-        // The filter isn't part of the map, so it keeps the undo of its own text.
-        if (!Outliner.FilterBox.IsKeyboardFocusWithin && HandleShortcut(e.Key, Keyboard.Modifiers)
+        // The filters aren't part of the map, so they keep the undo of their own text.
+        bool isFiltering = Outliner.FilterBox.IsKeyboardFocusWithin
+            || Palette.SearchBox.IsKeyboardFocusWithin;
+        if (!isFiltering && HandleShortcut(e.Key, Keyboard.Modifiers)
             || HandleEditKey(e.Key, Keyboard.Modifiers, HasOwnKeys(e.OriginalSource))
             || isPlainKey && HandleViewKey(
                 e.Key, TakesLetters(e.OriginalSource), MapView.View.IsKeyboardFocusWithin))
@@ -738,8 +746,9 @@ public partial class MapSection : UserControl, IStudioSection
         bool shift = modifiers.HasFlag(ModifierKeys.Shift);
         if (key == Key.Z && !shift)
         {
+            // Typing that isn't stored yet is the newest change, so it is what goes first.
             // Handled even without a step, or the text box would undo its own text.
-            UndoStep();
+            if (!Inspector.DiscardTyping()) UndoStep();
             return true;
         }
         if (key == Key.Y || key == Key.Z && shift)

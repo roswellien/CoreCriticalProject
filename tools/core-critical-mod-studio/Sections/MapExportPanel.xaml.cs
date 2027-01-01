@@ -65,7 +65,9 @@ public partial class MapExportPanel : UserControl
     public void Close()
     {
         operation?.Cancel();
+        // Without this, the message about the old project's game would stay on the next one.
         waiting?.Cancel();
+        waiting = null;
         if (project is not null) project.Changed -= ForgetCheck;
         exports?.Close();
         exports = null;
@@ -124,20 +126,22 @@ public partial class MapExportPanel : UserControl
     internal async Task PlayAsync()
     {
         Started? started = null;
+        var played = project;
         await RunAsync(async (running, cancellation) =>
         {
             if (running.Newest is not { } made)
                 throw new InvalidOperationException("Export the map first, then play it.");
             Report("Installing the map pack…");
             started = await InstallPack(made, cancellation);
-            Report(started.Result.Message);
+            if (IsCurrent(running, cancellation)) Report(started.Result.Message);
         });
-        if (started is not { Result: { Launched: true, SessionObservation: var gameEnded }, Log: { } log })
+        if (started is not { Result: { Launched: true, SessionObservation: var gameEnded }, Log: { } log }
+            || project != played)
             return;
         await FollowGameAsync(log, gameEnded);
     }
 
-    private async Task FollowGameAsync(MapLaunchLog log, Task? gameEnded)
+    internal async Task FollowGameAsync(MapLaunchLog log, Task? gameEnded)
     {
         waiting?.Cancel();
         using var cancellation = new CancellationTokenSource();

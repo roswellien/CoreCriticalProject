@@ -938,7 +938,7 @@ class ObjectiveTriggerTests(unittest.TestCase):
         asset = MapAsset("s1", "trig_sensor", "Alarm", 0.0, 0.0, 0.0)
         self.project.assets = [asset]
         for field, value, expected in (
-            ("trigger_action", "spawn_ambush", "placed enemies"),
+            ("trigger_action", "spawn_ambush", "no enemy to wake"),
             ("trigger_audio", "custom_file", "custom_file"),
             ("trigger_radius", float("nan"), "5 and 500"),
             ("trigger_message", "two\nlines", "one line"),

@@ -71,7 +71,9 @@ public partial class MapPalette : UserControl
         var baseOperation = editor.Project.BaseOperation;
         int placed = editor.Project.Objects.Count(item => item.AssetType == type.Id);
         var problem = MapObjectCatalog.WhyNotInGame(type.Id, baseOperation, support, placed,
-            editor.Project.Objects.Count(MapObjectCatalog.Counts),
+            editor.Project.Objects.Count(item => MapObjectCatalog.Counts(item)
+                && support.ObjectsByBase.GetValueOrDefault(baseOperation)
+                    ?.ContainsKey(item.AssetType) == true),
             enemiesPlaced: editor.Project.Objects.Count(
                 item => MapObjectCatalog.IsMech(item.AssetType)));
         int? limit = support.ObjectsByBase.GetValueOrDefault(baseOperation)

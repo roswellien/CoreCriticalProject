@@ -19,7 +19,7 @@ public sealed class MapEditor
 
     private readonly List<MapObject> selection = [];
     private Vector3? dragStart;
-    private Dictionary<MapObject, (double X, double Z)>? dragged;
+    private Dictionary<MapObject, (double X, double Y, double Z)>? dragged;
     private int dragNumber;
 
     public MapEditor(MapProject project)
@@ -120,7 +120,7 @@ public sealed class MapEditor
         if (dragged is null)
         {
             if (Math.Abs(offsetX) < DragStartMetres && Math.Abs(offsetZ) < DragStartMetres) return;
-            dragged = selection.ToDictionary(item => item, item => (item.X, item.Z));
+            dragged = selection.ToDictionary(item => item, item => (item.X, item.Y, item.Z));
             dragNumber++;
         }
         var places = dragged.ToDictionary(pair => pair.Key, pair =>
@@ -134,9 +134,10 @@ public sealed class MapEditor
 
     public void PointerUp()
     {
+        // A pointer that only passes over the map must not end the undo step of a typed text.
+        if (dragged is not null) Project.History.BreakMerge();
         dragStart = null;
         dragged = null;
-        Project.History.BreakMerge();
     }
 
     public MapObject? Place(string type, Vector3 ground)
@@ -222,13 +223,15 @@ public sealed class MapEditor
     {
         if (!double.IsFinite(value)) return "Enter a number.";
         double rounded = Rounded(value);
-        foreach (var item in selection)
+        // Only the typed coordinate counts, or an object that is outside both ways couldn't be
+        // brought back.
+        bool isInside = Area is not { } area || field switch
         {
-            double x = field == MapFields.X ? rounded : item.X;
-            double z = field == MapFields.Z ? rounded : item.Z;
-            if (field != MapFields.Y && !IsInside(x, z))
-                return $"The game holds objects from {Describe(field)}.";
-        }
+            MapFields.X => rounded >= area.MinX && rounded <= area.MaxX,
+            MapFields.Z => rounded >= area.MinZ && rounded <= area.MaxZ,
+            _ => true
+        };
+        if (!isInside) return $"The game holds objects from {Describe(field)}.";
         Project.SetField(selection.ToList(), field, rounded, "Move");
         return null;
     }
@@ -282,7 +285,9 @@ public sealed class MapEditor
 
     private void CancelDrag()
     {
-        bool moved = dragged!.Any(pair => pair.Key.X != pair.Value.X || pair.Key.Z != pair.Value.Z);
+        // A drag back to the same place can still have put the object on the ground.
+        bool moved = dragged!.Any(
+            pair => (pair.Key.X, pair.Key.Y, pair.Key.Z) != pair.Value);
         PointerUp();
         if (moved) Project.History.Undo();
     }
@@ -304,6 +309,7 @@ public sealed class MapEditor
     {
         // Undo and delete can take a selected object away.
         var present = Project.Objects.ToHashSet();
+        if (dragged?.Keys.All(present.Contains) == false) PointerUp();
         if (selection.All(present.Contains)) return;
         Select(selection.Where(present.Contains).ToList());
     }

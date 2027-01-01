@@ -451,8 +451,18 @@ internal static class MapSectionChecks
         editor.PointerUp();
         Require(project.Objects.Count == 4 && section.Outliner.ObjectList.Items.Count == 4,
             "A click on the map didn't place an object.");
+        editor.StartPlacing("bunker");
         Require(section.HandleEditKey(Key.Escape, ModifierKeys.None, isTyping: false)
             && editor.PlacingType is null, "Esc didn't stop placing.");
+
+        // Ctrl+Z takes back a typed value first, because it is newer than the last step.
+        editor.Select([project.Objects[0]]);
+        var nameBox = (TextBox)section.Inspector.EditorFor(MapFields.Name);
+        var storedName = nameBox.Text;
+        nameBox.Text = "Half typed";
+        section.HandleShortcut(Key.Z, ModifierKeys.Control);
+        Require(nameBox.Text == storedName && project.Objects.Count == 4,
+            "Ctrl+Z left a typed value, or undid an older step under it.");
 
         editor.Select([project.Objects[0]]);
         Require(section.ObjectTab.IsSelected

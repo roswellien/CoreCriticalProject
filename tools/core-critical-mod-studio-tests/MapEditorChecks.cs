@@ -174,6 +174,46 @@ internal static class MapEditorChecks
         editor.Cancel();
         Require(bunker.X == 20 && !editor.IsDragging, "Esc didn't put the dragged object back.");
 
+        // Also an object that stood above the ground, when the pointer is back where it began.
+        editor.SetCoordinate(MapFields.Y, 30);
+        editor.PointerDown(At(20, 20), bunker, addToSelection: false);
+        editor.PointerMove(At(40, 20));
+        editor.PointerMove(At(20, 20));
+        editor.Cancel();
+        Require(bunker is { X: 20, Y: 30 }, "Esc left a dragged object on the ground.");
+        project.History.Undo();
+
+        // Delete works while the mouse button is still down.
+        editor.PointerDown(At(20, 20), bunker, addToSelection: false);
+        editor.PointerMove(At(40, 20));
+        editor.DeleteSelection();
+        editor.PointerMove(At(45, 20));
+        editor.PointerUp();
+        Require(!editor.IsDragging && !project.Objects.Contains(bunker),
+            "A drag went on with a deleted object.");
+        project.History.Undo();
+        project.History.Undo();
+        bunker = project.Objects.Single(item => item.AssetId == bunker.AssetId);
+        nav = project.Objects.First(item => item.IsNav);
+
+        // A pointer that passes over the map doesn't split what is being typed elsewhere.
+        project.SetField([bunker], MapFields.Name, "A", "Rename", "typing");
+        editor.PointerUp();
+        project.SetField([bunker], MapFields.Name, "AB", "Rename", "typing");
+        project.History.Undo();
+        Require(bunker.Name != "A", "A passing pointer split an undo step.");
+
+        // An object that is outside both ways comes back one number at a time.
+        project.Move(new Dictionary<MapObject, (double, double, double)>
+            { [bunker] = (500, 2, 500) });
+        editor.Select([bunker]);
+        Require(editor.SetCoordinate(MapFields.X, 20) is null
+            && editor.SetCoordinate(MapFields.Z, 20) is null && bunker is { X: 20, Z: 20 },
+            "An object outside the map can't be brought back by typing.");
+        project.History.Undo();
+        project.History.Undo();
+        project.History.Undo();
+
         editor.Select([bunker]);
         editor.SetHeightOffset(3);
         Require(bunker is { Y: 5, HeightOffset: 3 }, "A height offset didn't raise the object.");

@@ -179,6 +179,7 @@ public sealed class MapViewport : ContentControl, IDisposable
         BuildGround();
         PlacePicture();
         ShowItems([]);
+        ShowGhost(null);
         ShowPose(CurrentOrFittedPose());
     }
 
@@ -356,7 +357,7 @@ public sealed class MapViewport : ContentControl, IDisposable
         PointerReleased = null;
         RenderingFailed = null;
         ReleaseGraphics();
-        foreach (var group in new[] { ground, picture, objects, overlay }) group.Children.Clear();
+        foreach (var group in new[] { ground, picture, objects, overlay, ghost }) group.Children.Clear();
         groundParts.Clear();
         shapes.Clear();
         data = null;

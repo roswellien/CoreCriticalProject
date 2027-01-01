@@ -322,6 +322,17 @@ internal static class MapExportChecks
         await running;
         Require(panel.Result.Text == shown && !isReported && !panel.IsBusy,
             "A closed project's failure shows for the next one.");
+
+        // The wait for a started game belongs to the project that was played.
+        var following = panel.FollowGameAsync(
+            new MapLaunchLog(root, "ridge", "ridge"), gameEnded: null);
+        Require(panel.Result.Text.Contains("Waiting"), "Nothing says that the map is loading.");
+        panel.Show(project);
+        shown = panel.Result.Text;
+        await following;
+        Require(panel.Result.Text == shown && !shown.Contains("Waiting")
+            && !panel.CancelButton.IsEnabled,
+            "The wait for one project's game shows for the next one.");
         panel.Close();
     }
 
