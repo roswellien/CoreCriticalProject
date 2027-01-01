@@ -963,7 +963,7 @@ public sealed class MapProject : StudioProject
 
     private static bool IsWholeNumber(JsonNode? node) =>
         IsFiniteNumber(node)
-        && node!.TryGetValue<double>(out var number)
+        && node!.AsValue().TryGetValue<double>(out var number)
         && number == Math.Truncate(number);
 
     private static double ReadNumber(JsonObject obj, string key) =>
