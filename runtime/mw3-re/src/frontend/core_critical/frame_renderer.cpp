@@ -1100,6 +1100,16 @@ public:
   bool wants_drawn_camera() const override {
     return can_capture_drawn_camera() && drawn_camera_frame_.active();
   }
+  void set_main_camera_pass(bool active) override {
+    main_camera_pass_ = active && bridge_config_.temporal_inputs;
+  }
+  // True when the draws being emitted have a camera whose history is recorded.
+  bool has_temporal_view() const {
+    return main_camera_pass_ ||
+           (producer_view_.present &&
+            (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
+             producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom));
+  }
   void begin_drawn_frame(std::uintptr_t controller, std::uint32_t mode) override {
     if (!bridge_config_.temporal_inputs) return;
     drawn_camera_frame_.begin(controller, mode);
@@ -3381,6 +3391,7 @@ public:
 
     vk::Draw draw{};
     draw.producer_view = producer_view_;
+    draw.main_camera_pass = main_camera_pass_;
     draw.texture = -1;
     draw.sampler = ((state.address_u == 3 ? 3U : 1U) << 4) |
                    ((state.address_v == 3 ? 3U : 1U) << 8) | 3U;
@@ -3900,6 +3911,7 @@ private:
     suppress_model_draws_ = false;
     local_active_ = false;
     producer_view_ = {};
+    main_camera_pass_ = false;
     discard_gameplay_frame();
     reset_lens_flare_history();
     resident_width_ = resident_height_ = 0;
@@ -4151,6 +4163,7 @@ private:
 
     vk::Draw draw{};
     draw.producer_view = producer_view_;
+    draw.main_camera_pass = main_camera_pass_;
     draw.native_sky = state.native_sky;
     draw.depth_only = depth_only;
     draw.first = first;
@@ -4925,6 +4938,7 @@ private:
     auto draw = staged->draw;
     draw.prepared_model = true;
     draw.producer_view = producer_view_;
+    draw.main_camera_pass = main_camera_pass_;
     draw.scissor = producer_scissor();
     const auto texture = prepared_texture(*source.texture, source.texture_owner);
     apply_surface_material(draw, source, lighting_.normals, bridge_config_.parallax_materials,
@@ -6073,6 +6087,7 @@ private:
   const sdlfe::FrameShape *shape_{};
   vk::Scene scene_{};
   ::platform::ProducerView producer_view_{};
+  bool main_camera_pass_{};
   std::uint64_t producer_reset_generation_{1}, producer_packet_id_{};
   bool producer_failed_{}, producer_generation_exhausted_{};
   testing::ProducerViewObserver* producer_observer_{};

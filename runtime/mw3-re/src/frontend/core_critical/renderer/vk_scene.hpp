@@ -398,6 +398,9 @@ struct Draw {
     std::shared_ptr<const mw34::materials::HeightBinding> height_binding;
     bool geometry_debug_normals{};
     ::platform::ProducerView producer_view{};
+    // Temporal inputs only: drawn with the main view's camera by a pass without a producer view
+    // (the cockpit and the arms seen from it).
+    bool main_camera_pass{};
     // #771: a prepared (replacement) mech draw. Legacy and cpu-reference geometry
     // emit these as TL draws with no model, so this flag is what tells them apart
     // from world draws when choosing the mech or the ground normal strength.
@@ -4175,7 +4178,8 @@ private:
           left.native_sky != right.native_sky || left.sky != right.sky ||
           left.depth_only != right.depth_only || left.canopy_glass != right.canopy_glass ||
           left.scene_color != right.scene_color ||
-          (bridge_config.temporal_inputs && left.static_scenery != right.static_scenery) ||
+          (bridge_config.temporal_inputs && (left.static_scenery != right.static_scenery ||
+                                             left.main_camera_pass != right.main_camera_pass)) ||
           left.effects_reflection_source != right.effects_reflection_source ||
           !::platform::same_producer_view_bits(left.producer_view, right.producer_view) ||
           drawSets[a] != drawSets[b] ||

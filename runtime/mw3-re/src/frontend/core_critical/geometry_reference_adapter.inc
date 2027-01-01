@@ -53,6 +53,7 @@ void emit_reference_geometry(
     const auto &material = materials[range_index];
     vk::Draw draw{};
     draw.producer_view = producer_view_;
+    draw.main_camera_pass = main_camera_pass_;
     draw.geometry_debug_normals = geometry_debug_;
     draw.first = unsigned(scene_.vertices.size() / sizeof(TLVertex));
     draw.texture =

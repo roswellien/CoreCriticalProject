@@ -192,15 +192,24 @@ void poison_temporal_frame(mw34::temporal::Reset reason) noexcept {
   invalidate_camera_history(reason);
 }
 
-int temporal_jitter_role_for_draw(const Scene &s, const Draw &d) const noexcept {
-  if (s.hud || s.frontend_canvas || s.guest_surface_write || d.depth_only || d.wet_pass ||
-      d.canopy_glass || d.effects_color || !d.producer_view.present)
+// The camera history a draw belongs to: 0 main view, 1 zoom view, -1 neither.
+static int temporal_view_role(const Draw &d) noexcept {
+  if (d.main_camera_pass)
+    return 0;
+  if (!d.producer_view.present)
     return -1;
   if (d.producer_view.purpose == ::platform::ProducerPurpose::MainWorld)
     return 0;
   if (d.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom)
     return 1;
   return -1;
+}
+
+int temporal_jitter_role_for_draw(const Scene &s, const Draw &d) const noexcept {
+  if (s.hud || s.frontend_canvas || s.guest_surface_write || d.depth_only || d.wet_pass ||
+      d.canopy_glass || d.effects_color)
+    return -1;
+  return temporal_view_role(d);
 }
 
 // Detect per-view mixing of jittered world scenes (readback_out = false) and
@@ -257,14 +266,12 @@ std::array<float, 2> latch_temporal_jitter_for_role(unsigned role) noexcept {
 std::array<float, 2> temporal_jitter_for_draw(const Scene &s, const Draw &d,
                                               bool readback_out) noexcept {
   if (!bridge_config.temporal_jitter || !temporal_world_open_ || temporal_frame_poisoned_ ||
-      readback_out || s.hud || s.frontend_canvas || s.guest_surface_write || d.depth_only ||
-      d.wet_pass || d.canopy_glass || d.effects_color || !d.producer_view.present)
+      readback_out)
     return {0.f, 0.f};
-  if (d.producer_view.purpose == ::platform::ProducerPurpose::MainWorld)
-    return latch_temporal_jitter_for_role(0);
-  if (d.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom)
-    return latch_temporal_jitter_for_role(1);
-  return {0.f, 0.f};
+  const int role = temporal_jitter_role_for_draw(s, d);
+  if (role < 0)
+    return {0.f, 0.f};
+  return latch_temporal_jitter_for_role(unsigned(role));
 }
 
 std::array<mw34::temporal::AppliedJitter, 2> current_applied_temporal_jitter() noexcept {
@@ -1059,9 +1066,7 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
 
   auto infer_draw_gate_reason = [](const Draw &d) noexcept {
     using Reason = mw34::temporal::TemporalKeyReason;
-    if (!d.producer_view.present ||
-        (d.producer_view.purpose != ::platform::ProducerPurpose::MainWorld &&
-         d.producer_view.purpose != ::platform::ProducerPurpose::WorldZoom))
+    if (temporal_view_role(d) < 0)
       return Reason::wrong_view;
     if (d.height_binding &&
         (!d.model || !d.model->gpu_vertices || d.model->skin || d.static_scenery))
@@ -1081,11 +1086,8 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
     if (!collect_diag)
       return;
     const auto *sidecar = d.temporal_diag.get();
-    const unsigned view_role =
-        !d.producer_view.present ? 2u
-        : d.producer_view.purpose == ::platform::ProducerPurpose::MainWorld ? 0u
-        : d.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom ? 1u
-                                                                            : 2u;
+    const int known_role = temporal_view_role(d);
+    const unsigned view_role = known_role < 0 ? 2u : unsigned(known_role);
     const auto path = infer_diag_path(d, sidecar);
     const std::uintptr_t model_ptr =
         sidecar && sidecar->model_ptr
@@ -1166,21 +1168,20 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
     // not be admitted without matching depth/ownership reconstruction.
     if (!d.key.zenable || !d.key.zwrite || d.key.blend || d.depth_only || d.native_sky ||
         d.sky == 1 || d.sky == 2 || (d.height_binding && d.model->skin) || d.wet_pass ||
-        d.canopy_glass || d.effects_color || d.detail_role || d.geometry_debug_normals ||
-        !d.producer_view.present) {
+        d.canopy_glass || d.effects_color || d.detail_role || d.geometry_debug_normals) {
       record_diag(at, d, infer_draw_gate_reason(d));
       continue;
     }
-    if (d.producer_view.purpose != ::platform::ProducerPurpose::MainWorld &&
-        d.producer_view.purpose != ::platform::ProducerPurpose::WorldZoom) {
+    const int view_role = temporal_view_role(d);
+    if (view_role < 0) {
       record_diag(at, d, mw34::temporal::TemporalKeyReason::wrong_view);
       continue;
     }
 
     const auto &instance = *d.model;
     mw34::temporal::ModelObjectKey key = *instance.temporal_identity;
-    key.view_role =
-        d.producer_view.purpose == ::platform::ProducerPurpose::WorldZoom ? 1u : 0u;
+    key.view_role = unsigned(view_role);
+    key.camera_space = d.main_camera_pass;
 
     std::span<const mw34::skinning::Bone> curr_bones{};
     if (instance.skin) {
@@ -1194,7 +1195,7 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
 
     mw34::temporal::ModelLookupStatus lookup_status{mw34::temporal::ModelLookupStatus::matched};
     const auto *prev = model_history.observe_and_lookup(
-        key, instance.sun_world, curr_bones, expected_prev_frame,
+        key, key.camera_space ? instance.camera : instance.sun_world, curr_bones, expected_prev_frame,
         collect_diag ? &lookup_status : nullptr);
     if (!prev) {
       if (collect_diag) {
@@ -1822,7 +1823,7 @@ void dispatch_temporal_motion() {
     } else {
       const auto &keys = temporal_object_registry_->keys;
       for (std::uint32_t i = 0; i < object_id_count; ++i)
-        dst[i] = model_history.pending_unambiguous(keys[i]) ? 1u : 0u;
+        dst[i] = !model_history.pending_unambiguous(keys[i]) ? 0u : keys[i].camera_space ? 2u : 1u;
     }
   }
 

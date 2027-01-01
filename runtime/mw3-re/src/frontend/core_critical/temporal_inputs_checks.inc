@@ -3145,11 +3145,11 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
   const auto want_case = [&](std::string_view name) {
     return selected_case.empty() || selected_case == "all" || selected_case == name;
   };
-  constexpr std::array<std::string_view, 15> kKnownCases{
+  constexpr std::array<std::string_view, 16> kKnownCases{
       "all",            "off",        "rigid_motion", "camera_object",
       "occlusion",      "reuse",      "source_rev",   "appearance",
       "geometry_swap",  "model_ptr_swap", "reset",    "zoom",
-      "skinned",        "diagnostics", "pom"};
+      "skinned",        "diagnostics", "pom",           "cockpit"};
   require(selected_case.empty() ||
               std::find(kKnownCases.begin(), kKnownCases.end(), selected_case) != kKnownCases.end(),
           "Unknown MW3_TEST_TEMPORAL_P3A_CASE selector");
@@ -3859,6 +3859,90 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
       require(rb_reopen.validity[main_left_idx] == 255 && rb_reopen.validity[zoom_idx] == 0,
               "P3a reopened zoom view did not restart invalid while main stayed valid");
     }
+  }
+
+  // Case "cockpit": a pass with the main camera but no producer view. It must share the main
+  // view's jitter, and keep exact motion although the eye is far from the world origin, where
+  // world coordinates can only be stored to about 2 mm.
+  if (want_case("cockpit")) {
+    local_light_test_env("MW34_TEMPORAL_INPUTS", "1");
+    local_light_test_env("MW34_TEMPORAL_JITTER", "1");
+    sdlfe::CoreCriticalAssets assets{};
+    assets.geometry = "partial";
+    assets.lighting = "flat";
+    auto renderer = make_check_renderer(window, backend, {}, assets);
+    renderer->set_viewport(0, 0, kWidth, kHeight);
+    const auto cockpit_quad = make_quad_resource(0x503a0c01ULL, 1.f, 1.f);
+    const auto origin_cam =
+        temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, main_rect);
+
+    // The pose is given relative to the camera, as a cockpit's is; the world pose follows from it.
+    const auto run_frame = [&](const platform::DrawnCamera &cam,
+                               const std::array<float, 12> &model_to_camera, bool main_camera) {
+      std::array<float, 12> model_to_world{}, world_to_camera{};
+      const float *camera_to_world = cam.view.camera;
+      for (unsigned row = 0; row < 4; ++row)
+        for (unsigned column = 0; column < 3; ++column) {
+          float sum = row == 3 ? camera_to_world[9 + column] : 0.f;
+          for (unsigned i = 0; i < 3; ++i)
+            sum += model_to_camera[row * 3 + i] * camera_to_world[i * 3 + column];
+          model_to_world[row * 3 + column] = sum;
+        }
+      for (unsigned i = 0; i < 12; ++i)
+        world_to_camera[i] = std::bit_cast<float>(cam.inverse[i]);
+      const auto ctx = make_model_context(cam, model_to_world, model_to_camera, world_to_camera,
+                                          native_node, 1101, 11, 1, 0x2011);
+      renderer->begin_drawn_frame(42, 1);
+      renderer->capture_drawn_camera(cam);
+      renderer->begin_gameplay_world();
+      renderer->clear(true, 0, 0, 0);
+      renderer->begin_scene();
+      renderer->set_main_camera_pass(main_camera);
+      require(renderer->submit_model_geometry(cockpit_quad, ctx, {mat_solid}, no_fog) ==
+                  cc::geometry::Submission::submitted,
+              "cockpit model submission failed");
+      renderer->set_main_camera_pass(false);
+      renderer->end_scene();
+      renderer->end_gameplay_world();
+      renderer->end_drawn_frame(true);
+      return cc_mw3_re::testing::temporal_inputs_readback(*renderer);
+    };
+
+    const auto cam1 = temporal_camera_fixture(0, {30000.3f, 51.7f, 30000.9f}, 0.40f, kWidth,
+                                              kHeight, main_rect);
+    const auto cam2 = temporal_camera_fixture(0, {30001.5f, 52.1f, 30001.2f}, 0.34f, kWidth,
+                                              kHeight, main_rect);
+    const auto pose1 = make_m2w({0.02f, 0.01f, 1.6f}, 0.5f);
+    const auto pose2 = make_m2w({0.05f, -0.01f, 1.6f}, 0.5f);
+    const std::size_t center = std::size_t(kHeight / 2) * kWidth + std::size_t(kWidth / 2);
+    (void)run_frame(cam1, pose1, true);
+    (void)run_frame(cam1, pose1, true);
+    const auto readback = run_frame(cam2, pose2, true);
+    std::array<float, 2> jitter{};
+    for (const auto &[view, pair] : renderer->camera_history_state().pairs())
+      if (view.role == 0 && pair.current)
+        jitter = pair.current->jitter;
+    const auto expected =
+        moving_quad_oracle(origin_cam, pose1, origin_cam, pose2, unsigned(kWidth / 2),
+                           unsigned(kHeight / 2), kWidth, kHeight, jitter);
+    std::fprintf(stderr,
+                 "cockpit motion: (%.3f, %.3f), expected (%.3f, %.3f); depth %.6f, expected %.6f; "
+                 "jitter (%.3f, %.3f)\n",
+                 readback.motion[center][0], readback.motion[center][1], expected.expected_dx,
+                 expected.expected_dy, readback.depth[center], expected.expected_depth, jitter[0],
+                 jitter[1]);
+    require(expected.valid && std::abs(jitter[0]) > 0.05f, "cockpit oracle is unusable");
+    require(readback.validity[center] == 255,
+            "a cockpit model had no trusted motion");
+    require(std::abs(readback.motion[center][0] - float(expected.expected_dx)) < 0.02f &&
+                std::abs(readback.motion[center][1] - float(expected.expected_dy)) < 0.02f,
+            "cockpit motion diverged from the camera-relative oracle");
+    require(std::abs(readback.depth[center] - float(expected.expected_depth)) < 1e-4f,
+            "a cockpit model was not drawn with the main view's jitter");
+
+    // The same draw without the pass marked stays untrusted.
+    const auto unmarked = run_frame(cam2, pose2, false);
+    require(unmarked.validity[center] == 0, "an unmarked pass claimed the main view's motion");
   }
 
   // Case "skinned": Prepared GPU skinned (BWMESH4 bone palette) motion &
