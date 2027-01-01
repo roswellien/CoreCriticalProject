@@ -1,4 +1,5 @@
-// Private Renderer members: mip uploads and the world-only FXAA pass.
+// Private Renderer members: mip uploads and the world-only FXAA and Night
+// Visibility passes.
 // No CPU frame transfer, guest framebuffer mutation or supersampling.
 void generate_mips(Tex &texture) {
     // Creation supplies at least one mip and leaves all levels transfer-dst.
@@ -111,6 +112,13 @@ void init_quality() {
     check(f.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
                                       &qualityPipeline),
           "FXAA pipeline");
+    if (night_visibility_enabled()) {
+        nightVisibilityFrag = module(night_visibility_frag_spv, sizeof(night_visibility_frag_spv));
+        stages[1].module = nightVisibilityFrag;
+        check(f.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
+                                          &nightVisibilityPipeline),
+              "Night visibility pipeline");
+    }
     VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, scene_texture_bindings};
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -132,8 +140,15 @@ void record_fxaa() {
     // panels as world content or route them through this filtering pass.
     if (!quality_world_dirty)
         return;
-    if (!qualitySource.image || !qualityPipeline)
-        throw std::runtime_error("FXAA target or pipeline unavailable");
+    const float inverse_target_size[2]{1.f / float(rw), 1.f / float(rh)};
+    record_world_filter(qualityPipeline, inverse_target_size);
+    quality_world_dirty = false;
+    ++fxaa_passes;
+}
+// Copies the world colour aside and redraws it through one full-screen shader.
+void record_world_filter(VkPipeline pipeline, const float (&shader_constants)[2]) {
+    if (!qualitySource.image || !pipeline)
+        throw std::runtime_error("World filter target or pipeline unavailable");
     // The temporary is a color copy, not a second rasterization. The existing
     // depth attachment stays intact; later HUD draws use their depth-disabled pipeline.
     if (in_attachment_layout) {
@@ -185,12 +200,11 @@ void record_fxaa() {
     VkRect2D scissor{{0, 0}, {rw, rh}};
     f.vkCmdSetViewport(cmd, 0, 1, &viewport);
     f.vkCmdSetScissor(cmd, 0, 1, &scissor);
-    f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, qualityPipeline);
+    f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, qualityLayout, 0, 1,
                               &qualitySet, 0, nullptr);
-    const float inverse_target_size[2]{1.f / float(rw), 1.f / float(rh)};
     f.vkCmdPushConstants(cmd, qualityLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                         sizeof inverse_target_size, inverse_target_size);
+                         sizeof shader_constants, shader_constants);
     f.vkCmdDraw(cmd, 3, 1, 0, 0);
     f.vkCmdEndRenderPass(cmd);
     // Color remains resident; the following normal render pass loads these
@@ -200,7 +214,18 @@ void record_fxaa() {
             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-    quality_world_dirty = false;
     in_attachment_layout = true;
-    ++fxaa_passes;
+}
+// Brightens the finished world once per gameplay frame, before the HUD.
+void apply_night_visibility() {
+    if (!night_visibility_enabled() || !gameplay_world_drawn_ || !colorImage.image)
+        return;
+    // The frame's presentation ends the gameplay world again; a second pass
+    // would brighten the HUD and the already brightened world.
+    gameplay_world_drawn_ = false;
+    submit_world_filter([this] {
+        const float shader_constants[2]{bridge_config.night_visibility_gain, 0.f};
+        record_world_filter(nightVisibilityPipeline, shader_constants);
+        ++night_visibility_passes;
+    });
 }

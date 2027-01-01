@@ -12,7 +12,7 @@ copy it to the others.
 | [mech3-re](https://github.com/telltaleatheist/mech3-re) | MechWarrior 3 and the launcher (named BattleTech), and the packaging scripts that build the download | `vX.Y.Z` | MechWarrior 3 alone |
 | [mech3-pm-re](https://github.com/telltaleatheist/mech3-pm-re) | Pirate's Moon: a complete copy of the game with Pirate's Moon's changes in place | `pm-vX.Y.Z` | Pirate's Moon alone |
 | [mech1-remake-re](https://github.com/telltaleatheist/mech1-remake-re) | MechWarrior 1 Remake: MechWarrior (1989)'s campaign on this engine | `mw1-vX.Y.Z` | MechWarrior 1 Remake alone (since mw1-v1.0.7) |
-| [re-setup-kit](https://github.com/telltaleatheist/re-setup-kit) | The shared "find your game files" kit: installed copies, discs, images and archives on Mac, Windows and Linux | none (pinned by commit) | nothing |
+| [re-kit](https://github.com/telltaleatheist/re-kit) | The shared "find your game files" kit: installed copies, discs, images and archives on Mac, Windows and Linux | none (pinned by commit) | nothing |
 
 Rebuilds on other engines, not part of the download (yet):
 [mech1-re](https://github.com/telltaleatheist/mech1-re) (MechWarrior (1989) as our own C++),
@@ -29,7 +29,7 @@ mw3-re  (the original repo; frozen code, the download hub)
        └─ mech3-pm-re       a fork: the whole game with Pirate's Moon's changes in place
             └─ mech1-remake-re   a fork of Pirate's Moon: MW1's campaign on the same engine
 
-re-setup-kit  (a git submodule at extern/re-setup-kit in all three game repos)
+re-kit  (a git submodule at extern/re-kit in all three game repos)
 ```
 
 - **mw3-re is the base of all of them.** mech3-re was pushed with mw3-re's
@@ -210,5 +210,5 @@ file unchanged to every repo that carries it when it changes.
 - Code changes go to the game repos. mw3-re only gets release tags and docs.
 
 More detail: mech3-re's `docs/release.md` (the checklist), `docs/launcher.md`
-(the launcher, the setup kit's contract, updates) and re-setup-kit's
+(the launcher, the setup kit's contract, updates) and re-kit's
 `DESIGN.md`.

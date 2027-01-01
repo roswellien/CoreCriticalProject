@@ -248,6 +248,9 @@ struct WeaponManager {                 // 0x94 bytes, Vehicle +0xd4
   bool online = true;                  // +0x89
   float ammo_value = 0;                // +0x8c  sum of ammo x damage over the bins
   float ammo_value_inv = 0;            // +0x90  1 / the largest that sum has been
+  // Ours (#1151): a dedicated server has no views, so the pilot's controls say which
+  // arm's weapons may fire: the arm's part number, -1 for all weapons.
+  int32_t dedicated_arm_side = -1;
 
   explicit WeaponManager(Handle vehicle);                  // 0x004b00d0
   ~WeaponManager();                                        // 0x004b01d0
@@ -282,6 +285,8 @@ struct WeaponManager {                 // 0x94 bytes, Vehicle +0xd4
   void part_lost(int32_t part);                            // 0x004b1040
   void destroy_all();                                      // 0x004b1110
   bool arm_restriction();                                  // 0x004b2da0
+  // Ours (#1151): the side that arm_restriction() goes by; -1 for all weapons.
+  int32_t arm_side() const;
   void refresh_hud() const;   // the "owner is the player: redraw the groups" tail many methods share
   void ammo_gauge() const;                                 // 0x004b0d80 (its argument is unused)
 

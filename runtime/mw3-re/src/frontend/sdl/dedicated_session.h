@@ -1,6 +1,8 @@
 #pragma once
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <string>
 #include <vector>
@@ -15,11 +17,15 @@ namespace sdlfe {
 constexpr uint32_t kDedicatedCapabilityMagic = 0x44454431u;  // "DED1"
 constexpr uint32_t kDedicatedProtocolVersion = 1u;
 constexpr uint32_t kDedicatedBaseProtocol = 2u;
+constexpr uint8_t kDedicatedMatchQueryVersion = 1u;
+constexpr uint8_t kDedicatedMatchProtocolVersion = 1u;
+constexpr uint8_t kDedicatedRoundProtocolVersion = znet::kDedicatedRoundProtocol;
 constexpr uint32_t kDedicatedMaxPlayers = 64u;
 constexpr size_t kDedicatedMaxPendingPeers = 32u;
 constexpr size_t kDedicatedNameMax = 63u;
 constexpr size_t kDedicatedMaxPacketBytes = 16384u;
 constexpr uint32_t kDedicatedPendingTimeoutMs = 5000u;
+constexpr uint32_t kDedicatedPlaceHoldMs = 120000u;
 constexpr size_t kDedicatedMaxEventsPerService = 64u;
 
 // Validates and trims a pilot name for dedicated membership: rejects overly
@@ -37,6 +43,9 @@ znet::RefusalReason parse_refusal_reason(uint8_t wire_code);
 // Server-side admission and membership state for a dedicated session.
 // Kept separate from ENet framing so peer-connection lifecycle, capacity checks,
 // name uniqueness, single registration, and pending expiry stay self-contained.
+// While a round runs it also keeps the round's two places: a pilot whose
+// connection is lost can come back to its own, and nobody else gets it for a
+// while.
 class DedicatedSession {
  public:
   struct Member {
@@ -49,10 +58,19 @@ class DedicatedSession {
   struct RegisterResult {
     znet::RefusalReason refusal = znet::RefusalReason::kNone;
     Member member;
+    // The returning pilot's old connection, if it still looked alive. It is
+    // forgotten here; the caller has to close it.
+    void* replaced_peer = nullptr;
+  };
+
+  enum class PeerExit : uint8_t {
+    kLost,  // for whatever reason; the pilot may come back
+    kQuit,  // the player chose to leave
   };
 
   bool open(const znet::SessionDesc& desc,
-            uint32_t pending_timeout_ms = kDedicatedPendingTimeoutMs);
+            uint32_t pending_timeout_ms = kDedicatedPendingTimeoutMs,
+            uint32_t place_hold_ms = kDedicatedPlaceHoldMs);
   void close();
 
   bool active() const { return active_; }
@@ -64,16 +82,74 @@ class DedicatedSession {
   bool on_connect(void* peer, uint32_t now_ms);
 
   // Validates a joiner's kHello handshake and advances it to welcomed state.
+  // A valid return key gets its pilot in although the session is full. Any
+  // other key is ignored.
   znet::RefusalReason on_hello(void* peer, uint32_t base_protocol, bool has_dedicated_cap,
-                               uint32_t dedicated_version);
+                               uint32_t dedicated_version,
+                               const znet::DedicatedReturnKey& return_key = {});
 
   // Admits a welcomed peer as a pilot; re-checks capacity, name safety/uniqueness,
-  // and enforces a single registration per connection.
+  // and enforces a single registration per connection. A pilot that showed its
+  // return key gets its earlier id back, and its names unless someone else has
+  // them now.
   RegisterResult on_register(void* peer, const std::string& short_name,
                              const std::string& long_name);
 
   // Removes a disconnected peer; returns its admitted player id, or 0 if pending.
-  uint32_t on_disconnect(void* peer);
+  uint32_t on_disconnect(void* peer, PeerExit exit, uint32_t now_ms);
+
+  // Validates and consumes the single post-admission match availability query
+  // for an admitted peer on this connection, and records the match protocol
+  // both sides agreed on (0: none).
+  bool on_match_query(void* peer, uint8_t agreed_protocol);
+
+  // Takes a pilot's READY or visit to the MechLab. Ignored while a round runs.
+  void set_activity(void* peer, znet::DedicatedLobbyActivity activity);
+  void clear_ready();
+  // The admitted pilots in id order, and what each one does.
+  std::vector<znet::DedicatedLobbyPlayer> lobby_players() const;
+  // The connected peers that agreed to round messages.
+  std::vector<void*> peers_with_rounds() const;
+  // Whether this peer still has to answer exactly this generation's load.
+  bool owes_load_result(void* peer, uint64_t generation) const;
+  // Whether every admitted pilot agreed to round messages (true when empty).
+  bool all_members_support_rounds() const;
+  // Whether any connected pilot still has to answer the last load it was sent.
+  bool load_result_owed() const;
+  std::vector<void*> peers_owing_load_results() const;
+  // Opens the round's two places for the named pilots and marks both as owing
+  // a result for this load. Changes nothing and returns false unless both can
+  // take it.
+  bool begin_round_load(const znet::DedicatedRoundLoad& load);
+  // Consumes the one result a peer owes for exactly this generation.
+  bool accept_load_result(void* peer, uint64_t generation, bool has_loaded);
+  // Whether this peer has a place in the running round of this generation and
+  // has loaded it, so that it may steer its mech.
+  bool may_steer(const void* peer, uint64_t generation) const;
+  // Counts what this pilot has been sent of the running round's craters: returns
+  // how many it had until now, and takes it that it gets all `count` of them.
+  size_t note_craters_sent(void* peer, size_t count);
+  // What this pilot said it wants to have in the next round it gets a place in.
+  void set_mech_choice(void* peer, const znet::DedicatedLoadout& choice);
+  znet::DedicatedLoadoutChoice mech_choice(uint32_t pilot_id) const;
+  // Whether this peer must still be told of the mech that this pilot has in this
+  // place, because it has not been since its load. From now on it counts as told.
+  // Never for a pilot that does not have the place any more.
+  bool note_mech_sent(void* peer, size_t place, uint32_t pilot_id);
+  // The connected peers that were sent this generation's load.
+  std::vector<void*> round_peers(uint64_t generation) const;
+  // Puts an admitted pilot that supports rounds into the running one: into its
+  // own place if it has returned, else into an open one. True if it must now be
+  // sent the load.
+  bool join_round(void* peer);
+  // The running round's load as this peer must receive it, with its own key.
+  znet::DedicatedRoundLoad round_load_for(void* peer) const;
+  // Opens the places whose pilots have been away for too long.
+  void open_expired_places(uint32_t now_ms);
+  // The round is over: its places and return keys are worth nothing any more.
+  void end_round(uint64_t generation);
+  // The next change to the running round's places, false when none.
+  bool receive_place_change(znet::DedicatedPlaceChange* out);
 
   // Removes and returns pending peers whose connection age reached pending_timeout_ms_.
   std::vector<void*> collect_expired_pending(uint32_t now_ms);
@@ -95,10 +171,41 @@ class DedicatedSession {
     PeerStage stage = PeerStage::kConnected;
     uint32_t connected_at_ms = 0;
     uint32_t player_id = 0;
+    bool match_query_answered = false;
+    uint8_t match_protocol = 0;
+    znet::DedicatedLobbyActivity activity = znet::DedicatedLobbyActivity::kNotReady;
+    uint64_t round_generation = 0;  // the last load sent to this peer
+    bool load_result_owed = false;
+    bool has_loaded_round = false;  // its answer to that load
+    size_t craters_sent = 0;        // since that load
+    std::array<uint32_t, 2> mechs_sent = {};  // since then: the pilots, by place
+    znet::DedicatedLoadoutChoice mech_choice;
+    znet::DedicatedReturnKey return_key = {};  // as claimed; may be worthless
   };
 
+  // One of the running round's places. An away pilot has no peer; an open
+  // place has no pilot any more, but the key of one that was away for too long
+  // still works on it.
+  struct Place {
+    uint32_t pilot_id = 0;
+    std::string short_name;
+    std::string long_name;
+    znet::DedicatedReturnKey return_key = {};
+    void* peer = nullptr;
+    bool is_open = false;
+    uint32_t away_since_ms = 0;
+    bool is_held() const { return peer == nullptr && !is_open; }
+  };
+
+  bool is_round_running() const { return running_round_.generation != 0; }
+  Place* find_place_by_key(const znet::DedicatedReturnKey& key);
+  const Place* find_place_by_peer(const void* peer) const;
+  Place* find_place_by_peer(const void* peer);
+  void add_place_change(znet::DedicatedPlaceEvent event, const Place& place,
+                        uint32_t previous_pilot_id = 0);
+  bool is_full() const;  // counting the held places
   uint32_t allocate_id();
-  bool name_in_use(const std::string& short_name) const;
+  bool name_in_use(const std::string& short_name, const Place* own_place) const;
 
   bool active_ = false;
   znet::SessionDesc desc_;
@@ -106,6 +213,10 @@ class DedicatedSession {
   uint32_t pending_timeout_ms_ = kDedicatedPendingTimeoutMs;
   std::map<void*, PeerState> peers_;
   std::map<uint32_t, Member> members_;
+  uint32_t place_hold_ms_ = kDedicatedPlaceHoldMs;
+  znet::DedicatedRoundLoad running_round_;  // generation 0: none; its key is unused
+  std::array<Place, 2> places_;
+  std::deque<znet::DedicatedPlaceChange> place_changes_;
 };
 
 }  // namespace sdlfe

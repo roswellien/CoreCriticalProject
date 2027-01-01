@@ -47,6 +47,56 @@ MAX_INDEX_BYTES = 8 * 1024 * 1024  # Bounds the index JSON read; a part entry is
 MAX_PENDING_BYTES = 512 * 1024 * 1024
 
 
+# The manifest pins the registry and mesh bytes checked by both store paths.
+# Update only after comparing all 87 lamps and both full R4 torso, collar, and lowered hip guards at both LODs
+# with the independent authoring sources.
+MODEL_RELEASE_SHA256 = "8c368f74077b292a81888ef24c5b7e567fd8189f99e019e99a49de78acb996aa"
+MODEL_RELEASE_1_5_7_SHA256 = "bef9464ad2288549e2a27dd81ed56bfd056d3dbe67cf6a39667fefc5e8325203"
+
+
+def _check_model_release(manifest: dict) -> None:
+    pack_id = manifest.get("id")
+    if not isinstance(pack_id, str) or pack_id.lower() != "com.mw3remaster.mw5-mechs":
+        return
+
+    version = manifest.get("version")
+    if not isinstance(version, str):
+        raise ValueError("Version must be a string")
+
+    parts = version.split(".")
+    if len(parts) != 3 or not all(part.isascii() and part.isdecimal() for part in parts):
+        raise ValueError("Version must have exactly three parts")
+
+    if any(part.startswith("0") and part != "0" for part in parts):
+        raise ValueError("Version parts must not have leading zeros")
+
+    version_tuple = tuple(map(int, parts))
+    manifest_data = {k: v for k, v in manifest.items() if k not in ("version", "description")}
+    manifest_json = json.dumps(manifest_data, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(manifest_json.encode()).hexdigest()
+
+    if version_tuple == (1, 5, 7):
+        if digest != MODEL_RELEASE_1_5_7_SHA256:
+            raise ValueError(
+                "MW3 model pack 1.5.7 requires MODEL_RELEASE_1_5_7_SHA256. "
+                "Verify lamp placements and Orion geometry before updating release pins."
+            )
+        return
+
+    if digest == MODEL_RELEASE_1_5_7_SHA256:
+        raise ValueError(
+            "MW3 model pack digest MODEL_RELEASE_1_5_7_SHA256 is only allowed for version 1.5.7."
+        )
+
+    if version_tuple <= (1, 5, 4):
+        return
+
+    if digest != MODEL_RELEASE_SHA256:
+        raise ValueError(
+            "MW3 model pack changed. Verify lamp placements and Orion geometry before updating MODEL_RELEASE_SHA256."
+        )
+
+
 def _require_manifest_schema_2(manifest: dict) -> None:
     """Raise unless the manifest declares store-container manifest schema 2.
 
@@ -106,6 +156,7 @@ def write_store(archive_path: Path, manifest_bytes: bytes, sources: dict[str, Pa
     # Refused before anything is written: the launcher installs a store
     # container only for manifest schema 2.
     _require_manifest_schema_2(manifest)
+    _check_model_release(manifest)
     files = manifest.get("files")
     if not isinstance(files, dict):
         raise ValueError("Manifest has no files table")
@@ -237,6 +288,7 @@ def read_store(archive_path: Path) -> tuple[dict, int]:
         manifest = json.loads(archive.read("pack.json"))
         # The launcher installs a store container only for manifest schema 2.
         _require_manifest_schema_2(manifest)
+        _check_model_release(manifest)
         files = manifest["files"]
         if archive.getinfo(INDEX_NAME).file_size > MAX_INDEX_BYTES:
             raise ValueError("Store index is too large for the launcher")

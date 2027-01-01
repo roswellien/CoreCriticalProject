@@ -27,6 +27,9 @@ int32_t program_view_mode_id();             // the view's camera id, -1 without 
 bool program_view_look(int32_t* look);      // its camera's +0x40 (0, 1 the side views); false without one
 void* program_view_target();                // its target: a mech, or the stealth object (program_stealth())
 Mech* program_view_mech();                  // its target as a mech: null while the view is on the stealth
+void program_aim_preview();
+void program_aim_preview_end();  // ours (BT-50): the reticle put back after the drawing
+void program_controls_view(int32_t v);  // the viewed mech's controls' view state (0x00426780), as TOGGLE_TMODE sets it
 const uint8_t* program_view_camera_zones();
 // For the tests: the view's mode id (-1 none) and the cockpit camera's +0x64
 // (fixed: no mech rotation, set through a fall, 0x00421d50).

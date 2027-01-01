@@ -316,6 +316,7 @@ class ApiPrReviewTests(unittest.TestCase):
             "tools/mw3-remaster-launcher-tests/LauncherChecks.csproj",
             "website/wrangler.jsonc",
             "services/mw3-directory/Server/DirectoryServer.csproj",
+            "runtime/mw3-re/src/frontend/core_critical/shaders/canopy_film.comp",
         ]:
             with self.subTest(path=path):
                 self.assertEqual(validate_safe_path(path), path)
@@ -347,6 +348,9 @@ class ApiPrReviewTests(unittest.TestCase):
             "../x.py",
             ".env",
             "secret.key",
+            "runtime/mw3-re/src/frontend/core_critical/shaders/canopy_film.comp.spv",
+            "runtime/mw3-re/src/frontend/core_critical/shaders/../canopy_film.comp/../x.spv",
+            "runtime/mw3-re/src/frontend/core_critical/shaders/../../../../../../.env/canopy_film.comp",
         ]:
             with self.subTest(path=path):
                 self.assertRaises(domain.AutomationError, validate_safe_path, path)

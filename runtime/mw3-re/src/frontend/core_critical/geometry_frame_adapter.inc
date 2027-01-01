@@ -3,10 +3,24 @@ unsigned opaque_world_range() const override {
 }
 cc::geometry::Mode geometry_mode() const override { return geometry_mode_; }
 cc::geometry::Statistics geometry_statistics() const override {
-  return geometry_statistics_;
+  auto stats = geometry_statistics_;
+  if (geometry_mode_ != cc::geometry::Mode::legacy)
+    stats.cpu_census = cpu_census_.snapshot();
+  return stats;
 }
 void note_cpu_model_geometry() override {
+  (void)note_cpu_model_geometry(cc::geometry::CpuReason::backend_refusal, nullptr, {});
+}
+uint32_t note_cpu_model_geometry(cc::geometry::CpuReason reason, const char *node_name,
+                                 const ::platform::CpuModelIdentity &identity) override {
   ++geometry_statistics_.unsupported_models;
+  if (geometry_mode_ == cc::geometry::Mode::legacy)
+    return cc::geometry::CpuCensus::kNoNameId;
+  return cpu_census_.note_model(reason, group_load_epoch_, identity.node_ptr,
+                                identity.node_serial, identity.model_ptr, node_name);
+}
+cc::geometry::CpuReason last_model_submission_refusal() const noexcept override {
+  return last_model_submission_refusal_;
 }
 std::shared_ptr<const cc::geometry::DetailSlot>
 detailed_model_slot(const char *node_name, const float *positions, uint32_t position_count,
@@ -100,6 +114,7 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
                       const std::vector<cc::geometry::Material> &materials,
                       const cc::geometry::Fog &fog) override {
   VisualFloatScope preserve;
+  last_model_submission_refusal_ = cc::geometry::CpuReason::none;
   validate_damage_tint(context);
   const bool detail_on_gpu_models =
       context.draw_only_detail && renderer_ && renderer_->gpu_models();
@@ -107,15 +122,19 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     return cc::geometry::Submission::unsupported;
   // Prepared replacements must retain their selected visual until their
   // deformation path joins this same early boundary in the next slice.
-  if (prepared_.has_binding(context))
+  if (prepared_.has_binding(context)) {
+    last_model_submission_refusal_ = cc::geometry::CpuReason::prepared_binding_deferred;
     return cc::geometry::Submission::unsupported;
+  }
   if (!source || source->ranges.size() != materials.size() ||
       !context.ordinary || context.morphing || context.overlay ||
       context.opacity != 1.f || !context.model_to_world ||
       !context.model_to_camera || !(context.near_z > 0) ||
-      !(context.far_z > std::max(context.near_z, context.clip_near)))
+      !(context.far_z > std::max(context.near_z, context.clip_near))) {
+    last_model_submission_refusal_ = cc::geometry::CpuReason::backend_invalid_context;
     return cc::geometry::Submission::unsupported;
-  const auto admissions = native_geometry_admissions(source, context, materials);
+  }
+  auto admissions = native_geometry_admissions(source, context, materials);
   ensure_extent();
   if (scene_.hud && !scene_.draws.empty()) {
     flush();
@@ -132,6 +151,11 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
   };
   const auto camera = matrix(context.model_to_camera),
              world = matrix(context.model_to_world);
+  // Relief needs the camera's place, found by inverting the model's transform.
+  // A flattened object has no inverse and no depth to show relief on (#1203).
+  if (mw34::sun::is_flattened(camera))
+    for (auto &admission : admissions)
+      admission.height_binding.reset();
   // Both modern emitters bypass append_draw, so sample the owned native
   // triangles at their common handoff. Fallback draws still measure via TL.
   if (lighting_.enabled && measuring_terrain_albedo())
@@ -178,6 +202,11 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
   for (const auto &material : materials)
     if (material.texture >= 0)
       (void)textures_.at(std::size_t(material.texture));
+  // Surfaces of one colour share their description of the model; it never changes again.
+  // The first colour takes the description built above, so most models need no copy.
+  if (!materials.empty())
+    instance->color = materials.front().color;
+  std::shared_ptr<const vk::ModelInstance> material_instance = instance;
   for (std::size_t range_index = 0; range_index < source->ranges.size();
        ++range_index) {
     const auto &range = source->ranges[range_index];
@@ -185,16 +214,55 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     vk::Draw draw{};
     draw.producer_view = producer_view_;
     draw.geometry_debug_normals = geometry_debug_;
-    auto material_instance = std::make_shared<vk::ModelInstance>(*instance);
-    material_instance->color = material.color;
-    draw.model = std::move(material_instance);
+    if (material_instance->color != material.color) {
+      auto coloured = std::make_shared<vk::ModelInstance>(*instance);
+      coloured->color = material.color;
+      material_instance = std::move(coloured);
+    }
+    draw.model = material_instance;
     draw.first = range.first;
     draw.count = range.count;
     draw.texture =
         material.texture < 0 ? -1 : int(bind_texture(material.texture, false));
-    apply_native_geometry_admission(draw, admissions[range_index]);
+    draw.normal_texture = bind_admitted_normal(admissions[range_index]);
+    draw.height_binding = std::move(admissions[range_index].height_binding);
+    draw.surface_parameters = admissions[range_index].surface_parameters;
     if (draw.height_binding)
       draw.surface_eye = surface_eye;
+    draw.static_scenery =
+        bridge_config_.temporal_inputs && context.static_scenery && !draw.height_binding &&
+        !geometry_debug_ && producer_view_.present &&
+        (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
+         producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom);
+    // Current production POM (sun_scene.frag / parallax_material.glsl) only
+    // displaces UVs and never writes gl_FragDepth, so rigid native POM shares
+    // exact geometric depth and vertex-interpolated object motion. Static POM
+    // stays excluded from static camera-only above and may receive honest
+    // object identity here when available.
+    if (bridge_config_.temporal_inputs && !draw.static_scenery &&
+        !geometry_debug_ && context.temporal.valid && producer_view_.present &&
+        (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
+         producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)) {
+      mw34::temporal::ModelObjectKey key{};
+      key.view_role =
+          producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom ? 1u : 0u;
+      key.kind = 1u;
+      key.node = reinterpret_cast<std::uintptr_t>(context.node);
+      key.node_life = context.temporal.node_life;
+      key.node_serial = context.temporal.node_serial;
+      key.source_revision = context.temporal.source_revision;
+      key.load_epoch = context.temporal.load_epoch;
+      key.geometry_key = geometry->key;
+      key.geometry_hash = geometry->hash;
+      key.model_ptr = context.temporal.model_ptr;
+      key.sub_index = std::uint32_t(range_index);
+      if (key.has_lifetime_proof()) {
+        auto owned_instance = std::make_shared<vk::ModelInstance>(*draw.model);
+        owned_instance->temporal_identity =
+            std::make_shared<mw34::temporal::ModelObjectKey>(key);
+        draw.model = std::move(owned_instance);
+      }
+    }
     draw.sampler = 3U | unsigned(material.address_u) << 4 |
                    unsigned(material.address_v) << 8;
     draw.key = {0, 5, 6, 1, 7, 1, std::uint8_t(range.two_sided ? 1 : 3), 0};
@@ -217,8 +285,35 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     apply_fixture_observation(draw, capture_fixture_range(*source, context, range, material.texture));
     if ((material.color >> 24) == 255)
       apply_headlight_lens_payload(draw, headlight_lenses);
-    scene_.order.push_back({false, unsigned(scene_.draws.size())});
-    scene_.draws.push_back(std::move(draw));
+    const std::size_t draw_index = scene_.draws.size();
+    if (temporal_dump_diagnostics_enabled()) {
+      mw34::temporal::TemporalDrawDiag diag{};
+      diag.path = context.temporal.cockpit
+                      ? mw34::temporal::TemporalDrawPath::cockpit_original
+                      : mw34::temporal::TemporalDrawPath::native_gpu;
+      diag.has_producer_reason = true;
+      if (draw.static_scenery) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::static_scenery;
+      } else if (draw.model && draw.model->temporal_identity) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::eligible_key;
+      } else if (geometry_debug_) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::overlay;
+      } else if (!producer_view_.present ||
+                 (producer_view_.purpose != ::platform::ProducerPurpose::MainWorld &&
+                  producer_view_.purpose != ::platform::ProducerPurpose::WorldZoom)) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::wrong_view;
+      } else {
+        diag.producer_reason = map_temporal_reject_reason(context.temporal.reject_reason);
+      }
+      diag.model_ptr = context.temporal.model_ptr;
+      diag.node_ptr = reinterpret_cast<std::uintptr_t>(context.node);
+      diag.geometry_key = geometry->key;
+      diag.node_name = mw34::temporal::copy_temporal_diag_name(context.temporal.node_name);
+      diag.source_asset = temporal_diag_asset(context.node);
+      record_temporal_draw_diag(draw, diag);
+    }
+    scene_.order.push_back({false, unsigned(draw_index)});
+    add_draw(std::move(draw));
   }
   ++geometry_statistics_.submitted_models;
   geometry_statistics_.skipped_vertices += source->source_vertices;

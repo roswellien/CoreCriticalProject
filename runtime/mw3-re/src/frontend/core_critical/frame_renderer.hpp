@@ -19,6 +19,9 @@
 namespace mw34::vkscene {
 struct Scene;
 }
+namespace mw34::temporal {
+class History;
+}
 
 namespace cc_mw3_re {
 
@@ -63,6 +66,7 @@ public:
   virtual cc::geometry::Statistics geometry_statistics() const = 0;
   virtual SceneBindingStatistics scene_binding_statistics() { return {}; }
   virtual bool observe_producer_views(testing::ProducerViewObserver*) { return false; }
+  virtual mw34::temporal::History camera_history_state() = 0;
 };
 
 RendererBridgeConfig configure_bridge(
@@ -97,6 +101,8 @@ struct StagingTestState {
   std::size_t oversized_packets{}, oversized_log_lines{};
 };
 StagingTestState staging_state(VulkanFrameRenderer &renderer);
+// Whether this renderer prepares scenes while the GPU draws earlier ones (#1150).
+bool scene_overlap(VulkanFrameRenderer &renderer);
 // True when the lighting the renderer submits equals its configured stock lighting
 // (no mission campaign profile applied).
 bool display_lighting_is_stock(VulkanFrameRenderer &renderer);
@@ -112,6 +118,18 @@ void set_skin_cache_budget(VulkanFrameRenderer &renderer, std::size_t bytes);
 // prepared path (or its cpu-reference oracle), as a cockpit draw does.
 void emit_prepared_batch_for_test(VulkanFrameRenderer &renderer, const PreparedBatchDraw &draw,
                                   const ::platform::ModelDrawContext &context);
+// #598: emit one or more prepared batches through emit_prepared() with one
+// shared local diagnostic so checks can exercise multi-batch CPU deformation
+// fallback, first-refusal-wins, and strict diagnostics directly.
+void emit_prepared_for_test(VulkanFrameRenderer &renderer, const PreparedBatchDraw &draw,
+                            const ::platform::ModelDrawContext &context,
+                            std::size_t batch_count = 1);
+// #598: exercise screen-2D buffer-full and unavailable-pipeline handling in
+// partial (counted CPU fallback) and strict gpu (visible failure) modes.
+void set_screen_2d_capacity_for_test(VulkanFrameRenderer &renderer, std::size_t max_records);
+void set_screen_2d_pipeline_unavailable_for_test(VulkanFrameRenderer &renderer, bool unavailable);
+// Remove RTE support or independent FP32 rounding from the queried device properties.
+void set_screen_2d_rounding_unsupported_for_test(VulkanFrameRenderer &renderer, bool independence);
 // Skin texture slots not yet released (queued stale slots and slots without an owner).
 std::size_t pending_skin_retirements(VulkanFrameRenderer &renderer);
 // The projection {near, ax, ay, cx, cy, far} of the producer scene's last GPU model draw.
@@ -211,6 +229,38 @@ struct MissionTargetTestState {
   std::uint64_t target_allocations{};
 };
 MissionTargetTestState mission_target_test_state(VulkanFrameRenderer &renderer);
+// Checks only (#107): toggles only mission_targets_unusable_ without clearing
+// resident targets or prior camera history pairs.
+void set_mission_targets_unusable_for_test(VulkanFrameRenderer &renderer, bool unusable);
+// Checks only (#107): calls reset_drawn_camera_history() while the backend
+// pointer is temporarily null, preserving producer invalidation.
+void reset_drawn_camera_history_with_null_backend_for_test(VulkanFrameRenderer &renderer);
+struct CanopyGpuTestState {
+  std::uint64_t compute_dispatches{};
+  std::uint64_t texture_uploads{};
+  std::uint32_t drop_count{};
+  std::uint32_t field_width{};
+  std::uint32_t field_height{};
+  std::uint32_t render_width{};
+  std::uint32_t render_height{};
+  std::uint64_t bead_texels{};
+  std::uint64_t film_texels{};
+  std::uint64_t film_sum{};
+  bool device_local{};
+};
+CanopyGpuTestState canopy_gpu_test_state(VulkanFrameRenderer &renderer);
+struct TemporalInputsTestReadback {
+  unsigned width{}, height{};
+  bool allocated{};
+  std::uint64_t allocation_count{};
+  std::uint32_t depth_layout{};
+  std::uint32_t motion_layout{};
+  std::uint32_t validity_layout{};
+  std::vector<float> depth;
+  std::vector<std::array<float, 2>> motion;
+  std::vector<std::uint8_t> validity;
+};
+TemporalInputsTestReadback temporal_inputs_readback(VulkanFrameRenderer &renderer);
 } // namespace testing
 
 } // namespace cc_mw3_re

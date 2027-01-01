@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "mech3/controls_cfg.h"
+#include "mech3/mouse_torso.h"
 #include "mech3/zai_brain.h"
 
 // The shared part of a mech's controls (docs/controls.md): the commanded
@@ -142,6 +143,18 @@ struct PlayerControls : MechControls {
   // 0x00427870: the joystick and mouse axes into the frame's inputs.
   void read_axes(float dt, float* throttle, float* turn, float* pitch, float* twist, float* look_pitch,
                  float* look_yaw);
+  bool preview_pointer(float* x, float* y) const;  // ours (BT-50): the pointer's place from the mouse so far
+  // Ours (PRECISE MOUSE, input.md section 15): the torso's yaw and pitch from the mouse.
+  MouseTorsoAxis mouse_yaw, mouse_pitch;
+  bool mouse_turns_torso() const;
+  bool mouse_turn_unfinished() const;
+  void turn_torso_by_mouse(float dt, float key_twist, float key_pitch);
+  // Ours (GYRO AIM, BT-26; input.md section 17): the gyro's rates added over the eased inputs, and taken off them
+  // again before the next frame's easing, so the gyro's part is never eased.
+  float gyro_in[4] = {};   // what the gyro added: twist, pitch, the free look's pitch and yaw
+  float gyro_out[4] = {};  // those four as they were left
+  void gyro_unadd();
+  void gyro_add(float dt);
 };
 
 // Ours (#289): a replay puppet's controls. The replay sets the puppet's pose
@@ -237,6 +250,7 @@ struct ControlsCalls {
   CameraMode* (*view_mode)() = nullptr;
   int (*ai_brain)(MechControls&, float dt) = nullptr;  // AI controls without a brain (the tests'); unset: the smoothing alone
   void (*joy_use)() = nullptr;                   // 0x0051b2c0; unset: zin::joy_use
+  bool (*gyro_take)(float* yaw, float* pitch) = nullptr;  // ours (GYRO AIM, BT-26); unset: zin::gyro_take
 };
 ControlsCalls& controls_calls();
 

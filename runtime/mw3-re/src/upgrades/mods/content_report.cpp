@@ -48,18 +48,23 @@ std::string bounded(std::string text, size_t characters) {
         .get<std::string>();
 }
 
+bool display_safe_text(const std::string &text);
+
 std::string safe_message(const std::string &message) {
     // Existing mod warnings may quote arbitrary authored text, including another
     // machine's paths. Do not just strip this invocation's three folder prefixes.
+    // Bound first: display_safe_text needs the valid UTF-8 that bounded returns.
+    const std::string shown =
+        bounded(message.empty() ? "A mod entry could not be used." : message, 400);
     if (message.find('/') != std::string::npos || message.find('\\') != std::string::npos ||
-        message.find(':') != std::string::npos)
+        message.find(':') != std::string::npos || !display_safe_text(shown))
         return "A mod entry could not be used; check its names, files and requirements.";
-    return bounded(message.empty() ? "A mod entry could not be used." : message, 400);
+    return shown;
 }
 
-bool display_safe_name(const std::string &name) {
+bool display_safe_text(const std::string &name) {
     // Keep in step with ContentReport.cs CheckDisplaySafety (Windows path rules
-    // even on other hosts). Resolution still uses the unchanged authored name.
+    // even on other hosts). Resolution still uses the unchanged authored text.
     const auto ascii_letter = [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
     };
@@ -221,7 +226,7 @@ bool mission_name_reportable(const std::string &name) {
             ++characters;
     // The display check decodes UTF-8 without checking it, so that comes first. The launcher
     // applies the same display rules to every name, not only a skin's.
-    return characters <= kLongestItemName && valid_utf8(name) && display_safe_name(name);
+    return characters <= kLongestItemName && valid_utf8(name) && display_safe_text(name);
 }
 
 // add_item cuts long names, and two missions could then share one, so a name that does not
@@ -829,6 +834,57 @@ void sort_unique(Json &values) {
     values.erase(std::unique(values.begin(), values.end()), values.end());
 }
 
+// The launcher refuses the whole report, for every source, when any text in it could be an
+// absolute path or holds a control character. Mod and pack authors write most of this text,
+// and only skin names have a replacement label (contract 3), so everything else that fails
+// is left out here, once the rows are final. Nothing may look rows up by index after this.
+void leave_out_unsafe_text(Source &source) {
+    const auto unsafe = [](const Json &object, const char *field) {
+        return object.contains(field) && !display_safe_text(object[field].get<std::string>());
+    };
+    auto &value = source.value;
+    size_t texts = 0;
+    size_t rows = 0;
+    for (const char *field : {"name", "version"}) {
+        if (unsafe(value, field)) {
+            value[field] = "";  // a reader shows the source's id instead of an empty name
+            ++texts;
+        }
+    }
+    for (auto &items : value["adds"]) {
+        Json kept = Json::array();
+        for (auto &item : items) {
+            // An item's name identifies it, so a changed name could stand for another item.
+            if (unsafe(item, "name")) {
+                ++rows;
+                continue;
+            }
+            for (const char *field : {"title", "target", "kind"}) {
+                if (unsafe(item, field)) {
+                    item.erase(field);
+                    ++texts;
+                }
+            }
+            kept.push_back(std::move(item));
+        }
+        items = std::move(kept);
+    }
+    Json shown_ticks = Json::array();
+    for (const auto &entry : value["ticked_for"]) {
+        if (display_safe_text(entry.get<std::string>()))
+            shown_ticks.push_back(entry);
+        else
+            ++rows;
+    }
+    value["ticked_for"] = std::move(shown_ticks);
+    if (texts + rows == 0)
+        return;
+    value["problems"].push_back(issue(
+        "report-text-omitted", "warning",
+        "Some text cannot be shown and was left out. Names or details, " + std::to_string(texts) +
+            " in total. Whole entries, " + std::to_string(rows) + " in total."));
+}
+
 } // namespace
 
 std::string content_report(const std::string &install, const std::string &write_dir,
@@ -843,6 +899,9 @@ std::string content_report(const std::string &install, const std::string &write_
         throw std::runtime_error("--game-mode supports single or network");
     if (options.entry.empty() || options.entry.size() > 80)
         throw std::runtime_error("--entry requires a non-empty entry id up to 80 characters");
+    // The report repeats this id, so it must be text a reader can show.
+    if (!display_safe_text(bounded(options.entry, 80)))
+        throw std::runtime_error("--entry requires an entry id that can be shown");
     if (options.hud_artwork.size() > kContentReportLegacyHudInputsLimit)
         throw std::runtime_error(
             "--cc-hud-artwork accepts at most 64 standalone legacy inputs");
@@ -1428,7 +1487,7 @@ std::string content_report(const std::string &install, const std::string &write_
             const auto texture_file = visual.files.find("textures");
             const std::string textures = texture_file != visual.files.end() &&
                 pack_relative_path_valid(texture_file->second) ? texture_file->second : "";
-            if (visual.kind == "skin" && !display_safe_name(visual.name)) {
+            if (visual.kind == "skin" && !display_safe_text(visual.name)) {
                 auto &label = skin_labels[{visual.target, visual.name}];
                 if (label.empty()) {
                     auto &next = next_skin_label[visual.target];
@@ -1460,13 +1519,8 @@ std::string content_report(const std::string &install, const std::string &write_
                 auto &item = add_item(source, category, name, "", used, visual.kind, visual.target, lod);
                 // Index by authored identity, so a replacement cannot merge with
                 // another skin actually named "Skin <n>" or change priority.
-                if (visual.kind == "skin") {
+                if (visual.kind == "skin")
                     item["name"] = bounded(report_name.empty() ? "invalid-entry" : report_name, 80);
-                    // Invalid manifests can retain targets with control characters
-                    // or paths. The optional display field must be safe too.
-                    if (!display_safe_name(visual.target))
-                        item.erase("target");
-                }
                 source.visual_records.push_back(
                     {category, Source::ItemKey{name, "", visual.kind, visual.target, lod},
                      binding, used, textures});
@@ -1599,6 +1653,8 @@ std::string content_report(const std::string &install, const std::string &write_
         }
     }
     for (auto &source : sources) {
+        // A source over a limit still has its own name and version to check.
+        leave_out_unsafe_text(source);
         if (source.limited)
             continue;
         sort_unique(source.value["ticked_for"]);
@@ -1682,8 +1738,19 @@ std::string content_report(const std::string &install, const std::string &write_
         {"sources", Json::array()},
         {"hud", std::move(hud)},
         {"problems", global_problems}};
-    for (const auto &source : sources)
-        document["sources"].push_back(source.value);
+    size_t unnamed_sources = 0;
+    for (const auto &source : sources) {
+        // Everything else about a source refers to it by id, so it cannot be listed without.
+        if (display_safe_text(source.value["id"].get<std::string>()))
+            document["sources"].push_back(source.value);
+        else
+            ++unnamed_sources;
+    }
+    if (unnamed_sources != 0)
+        document["problems"].push_back(issue(
+            "report-text-omitted", "warning",
+            "Mods or packs not listed because their folder names cannot be shown, " +
+                std::to_string(unnamed_sources) + " in total."));
     return document.dump(2, ' ', true, Json::error_handler_t::replace) + "\n";
 }
 

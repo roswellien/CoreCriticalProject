@@ -205,8 +205,9 @@ the probes (`zfix fixed`):
 
 - Buttons 11..15. The binding word's joystick field (bits 22..25) and the
   map's 16 slots hold 15, but the reads, the callbacks, `command()` and the
-  names stop at 10. `zin::joy_last_button()` gives 15 (10 in the probes);
-  the reset clears through it, keeping the quirk's shape.
+  names stop at 10. `zin::joy_last_button()` gives 15 (10 in the probes;
+  16, then 63, then 128, below); the reset clears through it, keeping the
+  quirk's shape (but not past the 128th byte).
 - A pad's d-pad and triggers (mw3-re #14, 2026-12-01). DirectInput gives
   an XInput pad's d-pad as the hat and its triggers as one Z axis (left
   less right); the game reads the hat as the free look and Z as the
@@ -221,6 +222,39 @@ the probes (`zfix fixed`):
   so a controls file's `joybtn(0x10)` reads as no button in the original
   and in older rebuilds. `joy_button_name` names 11..16 on a pad. All of it
   `zfix fixed` (off in the probes).
+- Buttons 17..63 (2026-12-03, a player's HOTAS with more than 16). The
+  field is six bits: bits 22..25 the low four as before, bits 28..29 the
+  high two (`pack`, `joy_field`; nothing else in the word uses 28..31, the
+  original's `pack` leaves them 0). `kJoyButtons` is 64, `joy_high` holds
+  16..63, and `joy_last_button()` gives 63, so the reads, the callbacks,
+  `command()`, the controls screen's wait and the names (`Button N`, the
+  `MSG_JBTN_N` fallback) reach them; SdlInput already copies a raw stick's
+  first 128 buttons. A controls file keeps the number (`joybtn(0x3f)`);
+  the original and older rebuilds keep its low four bits (17 reads as 1,
+  32 as none). Past 63 it wrapped the same way (until 128, below).
+- Buttons 64..128 (2026-12-04, BT-41: a stick with add-on modules has more
+  than 63). The field is eight bits: bits 28..31 the high four (`pack`,
+  `joy_field`, `bind_joy`'s mask), 1..128 with 0 none; 128, DirectInput's
+  ceiling (DIJOYSTATE2's `rgbButtons[128]`), is where SDL's DirectInput
+  backend stops too (its RawInput, IOKit and evdev backends report every
+  button). `kJoyButtons` is 129, `joy_high` holds 16..128 and
+  `joy_last_button()` gives 128. `pack` makes a number past 128 none
+  (eight bits would hold 255, past the tables). The reset's byte past each
+  button stops at the array's end, so 128 clears no byte outside it. A
+  controls file keeps the number (`joybtn(0x80)`); the 63 rebuild keeps
+  its low six bits (0x80 reads as none), the original and older rebuilds
+  its low four. A pad's raw buttons reach 128 too (below).
+- A pad's raw buttons as 17..128 (2026-12-03; 63 until 2026-12-04).
+  SdlInput reads a device SDL maps as a gamepad through the mapping
+  (1..10, 11..16 above), and a stick or HOTAS SDL maps that way lost
+  every button its mapping doesn't name.
+  The gamepad path now also copies the device's raw buttons
+  (`SDL_GetGamepadJoystick`): raw button i is button 17+i, for i < 112. A
+  mapped button reads as both its 1..16 number and its 17+i; `joy_wait_button`
+  scans from 1, so the controls screen binds the 1..16 number and an
+  ordinary pad binds as before. The hat, the trigger axes and
+  `joystick_bound` (bits 11..16) are as they were. In the probes
+  `joy_last_button()` is 10, so none of it reaches the original's path.
 - A stick plugged in after the start. The original opens a stick only in
   `start()`; with none, `joy_flags` stays 0 and `joy_use` counts no user,
   and the app's start (0x00480570) turns UseJoystick off and the axes to
@@ -732,8 +766,11 @@ the hand and the aim, both the original's:
   rates read_axes makes from that motion (0x00427870), at 6/s with a 0.05
   snap, so a stroke's aim trails and overshoots the hand.
 
-PRECISE MOUSE (ours; the Upgrades page's seventh row, off by default;
-mw3.cfg `precisemouse=0/1`, `--precise-mouse`, `--no-precise-mouse`;
+PRECISE MOUSE (ours; the Upgrades page's seventh row, on by default since
+2026-12-29, #1258; mw3.cfg `precise_mouse=0/1`, `--precise-mouse`,
+`--no-precise-mouse`; the older key `precisemouse=` is not read, because
+ACCEPT had saved it as 0 for players who never chose it, so everyone starts
+once with it on; `--original` turns it off for the run;
 `zfix::options().precise_mouse`, read through `zfix::precise_mouse_on()`, so
 never with `fixed` off, on the probes' path; local like WIDE MENUS, not one
 of the five switches the network host sends) takes both away:
@@ -745,22 +782,47 @@ of the five switches the network host sends) takes both away:
   that keeps its fraction past the whole pixel (`pos_frac_x`, `pos_frac_y`;
   `mouse_set`, `mouse_from_cursor` and `mouse_centre` clear it), the pointer's
   `fx`, `fy` from that. The whole counts `dx`, `dy` stay the original's.
-- With twist and pitch both on the mouse in views 0, 1 and 3, the controls
-  take the rates straight (`pitch`, `twist`, the free look's axes), no
-  easing. A held twist or pitch key, a stick, and view 2 (the pointer) are
-  eased as before. Zoom's 0.3x turn (mech_part_update's slow_turn) and the
-  per-view factors (-0.26, -0.16, 1.5 in view 1) stay.
+- With twist and pitch both on the mouse in views 0 and 3, the torso keeps
+  the original's easing, which is its weight (`mech3/mouse_torso`). Easing
+  the rate at 6/s is the same curve as turning, each step, a fixed part of
+  the angle still to go, so the controls keep that angle: no motion is lost
+  to the snap, and the torso ends exactly as far round as the mouse asked.
+- The reticle stays with the view and the arms stay locked to the torso, as
+  in the original, so a shot in mid-turn goes where the mech points then.
+  A reticle that ran ahead to where the hand points was tried and dropped:
+  the weapons and the arms aim at the reticle's point (hud.md section 10), so
+  the arms swung off the torso and shots left without waiting for its weight.
+- Motion past the torso's limit is dropped, so turning back answers at once.
+  The zoom's 0.3x slows the motion made while zoomed, not a turn still owed.
+  A held twist or pitch key is eased on its own.
+- In view 1 the free look takes the mouse's rates straight, with no easing. A
+  stick and view 2 (the pointer) are as before. Zoom's 0.3x turn
+  (mech_part_update's slow_turn) and the per-view factors (-0.26, -0.16, 1.5
+  in view 1) stay. With TORSO AUTO RETURN the inputs are places the torso
+  eases to by itself and are taken straight.
+- Under the fixed clock (fixed-clock.md, BT-50) the reticle in view 2 is drawn
+  with the motion since the last step, before the step takes it. The torso
+  and the cockpit camera are only blended between steps.
+
+From 1.0.76 until this change views 0 and 3 took the rates straight: the torso
+turned and stopped at once, without its weight. The drawing between steps
+turned the camera with the torso, though the step's camera follows it slowly,
+so the view changed speed at every step.
 
 Tests: `sdl_issue10_precise_mouse_slow_diagonal` (SdlInput to zInput, 400
 reads of 0.3 by 0.1 px on a 1280-wide window: on, every read along the
 diagonal, the reads summing to the whole motion, the pointer moving each
 read; off, the original's floats from the whole counts, the same counts on
-and off; the probes' path the same as off), `fix_precise_mouse_aim_unsmoothed`
-(views 0 and 3 the rates straight, view 1 the free look; off and on the
-probes' path one frame of easing; a stick's twist and a held twist key eased
-with the switch on), `options_mouse_sensitivity_slider_headless` (the row
-off at first, under WIDE MENUS, taken and saved by ACCEPT as
-`precisemouse=1`), `options_our_records_take_the_dialogs_font` (its record
+and off; the probes' path the same as off), `fix_precise_mouse_free_look_unsmoothed_torso_eased`
+(view 1 the free look straight; views 0 and 3 one frame of easing on, off and
+on the probes' path; a stick's twist and a held twist key eased with the
+switch on), `precise_mouse_torso_keeps_the_original_easing`,
+`precise_mouse_drops_motion_past_the_torso_limit`,
+`precise_mouse_stroke_finishes_after_the_view_changes`,
+`precise_mouse_zoom_in_mid_stroke_loses_nothing`,
+`precise_mouse_with_keys_and_a_halt`, `options_mouse_sensitivity_slider_headless` (the row
+on at first, under WIDE MENUS, taken and saved by ACCEPT as
+`precise_mouse=0`), `options_our_records_take_the_dialogs_font` (its record
 and box). Breaks, each caught: no exact motion from the host, the pointer
 from whole pixels, the switch read on the probes, a held key unsmoothed, a
 stick unsmoothed, the free look still eased.
@@ -850,6 +912,84 @@ game use. Photo keys are not reserved in menus or excluded launch modes.
 Screenshots go to `screenshots/` beneath the resolved writable profile
 (`--write-dir`, or the runtime preference folder), independently of the original
 installation and the legacy backend's `MW34_PHOTO_REPLAY_DIR` setting.
+
+## 17. MOUSE VECTOR (issue #24, BT-61)
+
+Ours: the Upgrades page's eighth row, off by default; mw3.cfg `mousevector=0/1`, `--mouse-vector`,
+`--no-mouse-vector`; `zfix::options().mouse_vector`, read through `zfix::mouse_vector_on()` (never with `fixed` off,
+so never on the probes' path; local like PRECISE MOUSE, not one of the five the network host sends).
+
+The controls ease twist, pitch and the free look toward the rates read_axes makes (PlayerControls::update, 0x00427d60),
+at 6/s with the value snapped to its target within 0.05, each axis on its own. A small diagonal, one axis already
+within 0.05 and the other not, snaps the near axis while the far one still eases: the aim leans toward the long axis.
+
+With the switch on, the pair (twist, pitch) and the pair of the free look are eased as one vector
+(`approach_vector`): the same 6/s step on each, but the snap only when the remaining length is within 0.05, so the pair
+keeps the target's direction all the way. Only while the mouse drives both axes and no twist or pitch key is held;
+PRECISE MOUSE (which does not ease) takes precedence in its views; a stick and a held key are eased per axis as before.
+
+Test: `fix_mouse_vector_keeps_a_small_diagonals_direction` (a target of about -0.03 twist and -0.2 pitch after one
+frame: on, both at a fifth of their targets; off, the twist snapped to its target and the pitch eased; the probes' path
+as off; the free look the same; a stick the same on and off). Break: the vector snap taken per axis again.
+
+## 17. GYRO AIM (BT-26, 2026-12-21)
+
+Ours: the Upgrades page's tenth and eleventh rows, GYRO AIM (off by default) and GYRO SPEED (0.25X to 4X, 1X to
+start); mw3.cfg `gyroaim=0/1` and `gyrospeed=` (a number, kept to 0.1..8), `--gyro-aim`, `--no-gyro-aim`,
+`--gyro-speed X`; `zfix::options().gyro_aim` and `gyro_speed`, read through `zfix::gyro_aim_on()` (never with `fixed`
+off, so never on the probes' path; local like PRECISE MOUSE, not one of the five the network host sends).
+
+Turning a pad that has a motion sensor (a Switch Pro Controller, a DualShock 4 or DualSense; SDL reports each one's
+gyro) turns the torso by the same angle, times GYRO SPEED: turn the pad 10 degrees left and the torso twists 10 degrees
+left. Tilting it up pitches the torso up. In view 1 (the free look) it moves the look instead; in view 2 (the pointer)
+it does nothing. It adds to whatever else turns the torso (a stick, the mouse, the keys), works in joystick and in
+mouse control alike, and only in a mission with the window focused and the mouse held.
+
+- **The sensor** (`SdlInput`): the pad's gyro and accelerometer are switched on only while GYRO AIM is on
+  (`gyro_sync`, from every `refresh`), and off again with it, when the pad is taken out or closed. Each
+  `SDL_EVENT_GAMEPAD_SENSOR_UPDATE` goes to the filter with the sensor's own timestamp, so all of a pad's samples count
+  (200 a second on a Switch Pro), not one a frame. Outside a mission, without the focus or with the mouse let go, the
+  samples are dropped; so is what was pending when the focus goes.
+- **The filter** (`upgrades/gyro/gyro.h`, no SDL): yaw is the gyro's Y axis (left +), pitch its X (up +), in SDL's
+  axes. A gap between samples counts at most 0.05 s. A bias is learned whenever the pad lies still for a second (each
+  sample within 1.7 degrees/s of the rest's mean, the accelerometer within 0.4 m/s^2 of the rest's first reading),
+  unless that mean is past 0.1 rad/s on any axis (a slow steady turn, not a bias). Rates under 0.7 degrees/s (hand
+  noise) are eased toward nothing (r x |r| / 0.7 degrees/s). These numbers come from the class of IMU the Switch Pro
+  carries (an LSM6DS3-type part, with SDL applying the pad's factory calibration), not from a recording: unchecked.
+- **The aim** (`PlayerControls::gyro_add`, after the 6/s easing): the angle since the last step over the step's dt,
+  times GYRO SPEED, added to twist and pitch (or the free look's pair). The torso turns by dt x that input
+  (Torso::steer 0x00464ce0), so the angle goes through one to one, and zoom's 0.3 applies as it does to the mouse.
+  `gyro_unadd` takes the gyro's part off before the next step's easing, so it is never eased and the eased inputs
+  never carry it; a value something else set meanwhile is left alone.
+- **The centre keys**: CENTER_TORSO (and CENTER_LEGS) set the torso centring, which any twist or pitch input cancels.
+  While it runs, a gyro turn slower than 20 degrees/s is dropped, so a hand's tremor does not cancel it; a deliberate
+  turn does, as the mouse does.
+
+Known limits: a single Joy-Con held sideways reports its gyro in its own axes, and nothing here turns them (not
+checked: yaw and pitch may come out swapped or reversed). A slow steady turn about gravity (under 5.7 degrees/s for more
+than a second) can be taken for a bias. Under the fixed clock the gyro's turn is drawn at the step's rate (not
+previewed as PRECISE MOUSE's is).
+
+**GYRO PAUSE and WHILE HELD** (BT-167): a bindable command, `CMD_GYRO_PAUSE` (command 0x0a, last in the controls
+screen's Cockpit group, unbound to start; its number and the files: controls.md, "Ours: GYRO PAUSE"). While it is held
+the gyro's motion is taken from the filter and dropped (`gyro_add`, after the take), so nothing builds up: let go, and
+the aim goes on from wherever the torso is (ratcheting, as a mouse is lifted). GYRO AIM's row has a third value, WHILE
+HELD (`gyroaim=2`, `--gyro-aim-while-held`, `gyro_aim == 2`): the other way round, the gyro aims only while the command
+is held. An older build reads `gyroaim=2` as off (only `=1` turned it on).
+
+Tests: `gyro_filter_integrates_by_its_clock_and_learns_the_bias` (the filter: a still pad's bias learned, a one-second
+turn of 0.5 and 0.2 rad/s given as 0.5 and 0.2 rad, a slow steady turn not taken for a bias, the noise ease, a stall
+counted as 0.05 s), `sdl_input_virtual_pad_gyro_turns_by_its_own_clock` (SDL's virtual pad with a gyro and an
+accelerometer at 200 Hz, every sample sent at once: the sensors told on and off, the bias learned, the turn given by
+the samples' own clock, nothing outside a mission or with the switch off),
+`gyro_aim_turns_the_torso_and_its_centre_key_brings_it_back_headless` (c1m1: 0.3 rad turned at 1X and 0.6 at 2X; the
+centre key brings the torso back to 0 through a 0.06 rad/s tremor; off and on the probes' path, not read),
+`options_mouse_sensitivity_slider_headless` (the two rows, off and 1X to start, three values, WHILE HELD saved as
+`gyroaim=2`, `gyrospeed=2`), `sdl_input_virtual_pad_gyro_pause_button_holds_the_aim` (BT-167: the virtual pad's d-pad
+up bound to CMD_GYRO_PAUSE; a 0.5 rad/s turn gives the twist 0.5 with it up, nothing while it is pressed and held,
+nothing saved up when it is let go at rest, 0.5 again after; WHILE HELD the reverse).
+Breaks, each caught: no bias learned; the event's clock for the sensor's; no centring gate; the gyro's part left for the
+easing; the switch not read; GYRO SPEED not saved; (BT-167) the pause not read.
 
 ## Open
 

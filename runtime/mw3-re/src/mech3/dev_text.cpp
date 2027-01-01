@@ -95,6 +95,7 @@ void dev_text_init(const int32_t* kept, const int32_t* area) {
   log.set_colors_all(0x996a00, 0x95c7ff);
   const ztwod::Handle font = ztwod::host().font_find("mech_string");
   for (DevText& r : dev_lines().rows) r.set_font(font);  // vt+0x90
+  fps_text().set_font(font);  // ours (#1315): made once a process, so a later game's has the last one's font
   dev_text_reset(kept, area);
 }
 

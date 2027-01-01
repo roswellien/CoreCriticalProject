@@ -1024,9 +1024,12 @@ anything is opened or made (2026-11-11: a package check wants all three programs
   SHA-256 hashing the six campaign environment packs (29 GB) before the window
   opened. `platform/verified_digest.hpp` keeps each member's full hash between
   launches under `<write dir>/cache/derived-v1` (`platform/derived_cache.hpp`),
-  keyed by the running executable's hash and the file's path, size, write time
-  and (Windows) volume, file index and creation time, as the old Python
-  launcher's VerificationCache did; a changed file is hashed again. Caching
+  keyed by the file's path, size, write time and (Windows) volume, file index
+  and creation time, as the old Python launcher's VerificationCache did; a
+  changed file is hashed again and a game update keeps the rest. A first check
+  hashes with the processor's SHA instructions where it has them
+  (`platform/sha256_x86.hpp`) and shows "Checking texture packs: 12 of 29 GB
+  (41%)" (`platform/pack_check_progress.hpp`, #1242). Caching
   decoded textures was measured and dropped: verifying 3.6 GB of cached RGBA
   doubled the mission load (28.7 s against 14.1 s converting). The C#
   launcher's Load Cache setting or `MW3_DISK_CACHE=0` turns it off and
@@ -1061,7 +1064,7 @@ anything is opened or made (2026-11-11: a package check wants all three programs
 
 ## The setup kit's contract (2026-11-21, branch setup-kit)
 
-The shared setup kit (github.com/telltaleatheist/re-setup-kit, `extern/re-setup-kit`)
+The shared setup kit (github.com/telltaleatheist/re-kit, `extern/re-kit`)
 lets each game answer the launcher on its own, so the launcher need not carry
 each game's recipe (DESIGN.md there):
 - `mw3 --status`: one JSON line on stdout, exit 0, no window and no log; the
@@ -1643,7 +1646,7 @@ folder refused), the screens test and PM's GAME FILES test (the headers).
 A player's own start of `mw3` that finds no game files (no `--setup`: a
 launcher that drives the setup downloads them itself) opens the find screen
 as before, and now searches at once, as FIND THE GAME would. While it does,
-the launcher's signed catalog is asked on a thread (re-setup-kit's
+the launcher's signed catalog is asked on a thread (re-kit's
 `catalog_sources`: `reverse-engineered.com/launcher/catalog.json`, then the
 hub's copy on GitHub, each read only when its `.sig` checks against the
 catalog key; `kOriginalCatalogs`, `kOriginalKeys` in launcher.cpp).

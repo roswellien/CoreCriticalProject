@@ -41,6 +41,8 @@ static unsigned leading_full_clear(const Scene &scene) {
   return scene.has_depth ? cleared : 0;
 }
 void destroy_world_target() {
+  if (bridge_config.temporal_inputs)
+    destroy_temporal_targets();
   frame_has_reduced_world = false;
   destroy_range_backdrops();
   for (auto &snapshot : zoom_main_depths_) {
@@ -144,6 +146,14 @@ void select_world_target(bool reduced, bool discard,
                          WorldPromotionReason promotion_reason = WorldPromotionReason::other) {
   if (!worldColor.image || reduced == reduced_world_active)
     return;
+  // Mid-world promotion (for example readback_out or guest_surface_write)
+  // switches to the output target while the gameplay world is still open.
+  // Subsequent draws would escape internal-resolution mask/depth capture, so
+  // poison the entire frame instead of keeping partial temporal inputs.
+  // Normal end_gameplay_world() closes temporal_world_open_ before promoting.
+  if (!reduced && bridge_config.temporal_inputs && temporal_world_open_) {
+    poison_temporal_frame(mw34::temporal::Reset::external_write);
+  }
   settle();
   if (!discard) {
     check(f.vkResetCommandPool(device, commandPool, 0),

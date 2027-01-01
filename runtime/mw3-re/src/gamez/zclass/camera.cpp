@@ -36,6 +36,7 @@
 #include "gamez/zutil/ztimer.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
 #include "mech3/options.h"
+#include "mech3/shot_presentation.h"
 
 namespace zcls {
 
@@ -43,6 +44,37 @@ namespace {
 const char kFile[] = "C:\\zipper\\GameZMech3\\zClass\\Camera.c";
 SceneWalk g_walk;
 WorldRenderHooks g_hooks;
+struct ShotPresentationOffset {
+  bool active = false;
+  float delta[3] = {0.0f, 0.0f, 0.0f};
+};
+ShotPresentationOffset g_shot_offset;
+
+const float* offset_sphere_center(const float* native_center, float local_copy[3]) {
+  if (!g_shot_offset.active) return native_center;
+  local_copy[0] = native_center[0] + g_shot_offset.delta[0];
+  local_copy[1] = native_center[1] + g_shot_offset.delta[1];
+  local_copy[2] = native_center[2] + g_shot_offset.delta[2];
+  return local_copy;
+}
+
+class ShotOffsetScope {
+ public:
+  explicit ShotOffsetScope(const Node* node) : previous_(g_shot_offset) {
+    if (g_shot_offset.active || !node || !mech3::shot_presentation::has_observer()) return;
+    float offset[3] = {0.0f, 0.0f, 0.0f};
+    if (mech3::shot_presentation::resolve_render_offset(node, node->fixture_life, offset)) {
+      g_shot_offset.active = true;
+      std::memcpy(g_shot_offset.delta, offset, sizeof offset);
+    }
+  }
+  ~ShotOffsetScope() { g_shot_offset = previous_; }
+  ShotOffsetScope(const ShotOffsetScope&) = delete;
+  ShotOffsetScope& operator=(const ShotOffsetScope&) = delete;
+
+ private:
+  ShotPresentationOffset previous_;
+};
 // These render-scope and log-deduplication globals are game-thread state:
 // render_world is called by GameEngine::vcall and app_hud's zview_render;
 // FrameRenderer submission serializes the scene before RenderWorker::run.
@@ -326,7 +358,26 @@ void draw_model_of(Node* node, uint32_t mask) {
     std::memcpy(h + 8, &f, 4);
     std::memcpy(h + 0x24, &g_walk.morph_factor, 4);
   }
-  if (zmod::walk_state().draw) zmod::walk_state().draw(node, mask);
+  if (!zmod::walk_state().draw) return;
+  if (!g_shot_offset.active) {
+    zmod::walk_state().draw(node, mask);
+    return;
+  }
+  zmth::Mat34 translated;
+  zmth::push_copy(&translated);
+  auto& stack = zmth::matrix_stack();
+  if (!stack.overflow) {
+    if (stack.is_identity()) zmth::load_identity();
+    zmth::Mat34& top = stack.matrix();
+    top.m[9] += g_shot_offset.delta[0];
+    top.m[10] += g_shot_offset.delta[1];
+    top.m[11] += g_shot_offset.delta[2];
+    stack.is_identity() = 0;
+  }
+  struct PopGuard {
+    ~PopGuard() { zmth::pop(); }
+  } pop_guard;
+  zmod::walk_state().draw(node, mask);
 }
 
 void draw_children(Node* node, uint32_t mask) {
@@ -358,7 +409,9 @@ int32_t render_posed(Node* node, int32_t mode, float* slot, const float* rot, co
       if (node->flags() & kTreeValid) set_nu(node, 0x2c, nu(node, 0x2c) & ~1u);
       if (!g_walk.recompute) recomputed = 1, g_walk.recompute = 1;
     }
-    result = static_cast<int32_t>(zmod::cull_sphere(nf(node, 0x64), &mask, *nf(node, 0x70)));
+    float sphere_center_copy[3];
+    result = static_cast<int32_t>(
+        zmod::cull_sphere(offset_sphere_center(nf(node, 0x64), sphere_center_copy), &mask, *nf(node, 0x70)));
     if (node->raw[0x24] & 0x80) {
       if (result == 0x20) result = 0;
       mask &= ~0x20u;
@@ -422,7 +475,9 @@ int32_t render_object3d(Node* node, int32_t mode) {
       if (node->flags() & kTreeValid) set_nu(node, 0x2c, nu(node, 0x2c) & ~1u);
       if (!g_walk.recompute) recomputed = 1, g_walk.recompute = 1;
     }
-    result = static_cast<int32_t>(zmod::cull_sphere(nf(node, 0x64), &mask, *nf(node, 0x70)));
+    float cull_center_copy[3];
+    result = static_cast<int32_t>(
+        zmod::cull_sphere(offset_sphere_center(nf(node, 0x64), cull_center_copy), &mask, *nf(node, 0x70)));
     flags = node->flags();
     if (flags & 0x80) {
       if (result == 0x20) result = 0;
@@ -479,8 +534,10 @@ int32_t render_object3d(Node* node, int32_t mode) {
     }
     int32_t visible = 1;
     if (g_walk.hidden_surface && g_walk.ring > 0 && mode != 1 && !g_walk.overlay &&
-        (!node->model || static_cast<int32_t>(node->model->count(0x20)) <= 0))
-      visible = zmod::hidden_surface(nf(node, 0x64), *nf(node, 0x70));
+        (!node->model || static_cast<int32_t>(node->model->count(0x20)) <= 0)) {
+      float hidden_center_copy[3];
+      visible = zmod::hidden_surface(offset_sphere_center(nf(node, 0x64), hidden_center_copy), *nf(node, 0x70));
+    }
     if (visible) {
       node->set_flags(node->flags() | kDrawn);
       // Ours (#971): a pack's HD cockpit replaces the whole native cockpit
@@ -525,7 +582,9 @@ int32_t render_animate(Node* node, int32_t mode) {
       if (node->flags() & kTreeValid) set_nu(node, 0x2c, nu(node, 0x2c) & ~1u);
       if (!g_walk.recompute) recomputed = 1, g_walk.recompute = 1;
     }
-    result = static_cast<int32_t>(zmod::cull_sphere(nf(node, 0x64), &mask, *nf(node, 0x70)));
+    float sphere_center_copy[3];
+    result = static_cast<int32_t>(
+        zmod::cull_sphere(offset_sphere_center(nf(node, 0x64), sphere_center_copy), &mask, *nf(node, 0x70)));
     if (node->raw[0x24] & 0x80) {
       if (result == 0x20) result = 0;
       mask &= ~0x20u;
@@ -626,7 +685,9 @@ int32_t render_lod(Node* node, int32_t mode) {
   uint32_t mask = zmod::mask_top();
   int32_t result = 0;
   if (mask != 0 && mode > 1) {
-    result = static_cast<int32_t>(zmod::cull_sphere(nf(node, 0x64), &mask, *nf(node, 0x70)));
+    float lod_center_copy[3];
+    result = static_cast<int32_t>(
+        zmod::cull_sphere(offset_sphere_center(nf(node, 0x64), lod_center_copy), &mask, *nf(node, 0x70)));
     if (node->raw[0x24] & 0x80) {
       if (result == 0x20) result = 0;
       mask &= ~0x20u;
@@ -639,6 +700,8 @@ int32_t render_lod(Node* node, int32_t mode) {
       const float t = (d->get<float>(0xc) - d->get<float>(0x4c)) * distance_scale_squared;
       const float far_squared = d->get<float>(0xc) * distance_scale_squared;
       const float d2 = g_walk.lod[g_walk.lod_level].d2;
+      // Capability is unsafe even when this LoD currently selects factor zero.
+      if (zmod::draw_state().static_world_walk) node->temporal_static_scenery = false;
       g_walk.morph = 1;
       g_walk.morph_factor = t < d2 ? (d2 - t) / (far_squared - t) : 0.0f;
     }
@@ -665,7 +728,11 @@ int32_t render_lod(Node* node, int32_t mode) {
         g_walk.overlay = 1;
         zmod::set_overlay(1);
       }
+      const bool previous_lod_static = zmod::draw_state().static_world_walk;
+      if ((scaled || g_walk.morph) && previous_lod_static)
+        zmod::draw_state().static_world_walk = false;
       for (int32_t i = 0; i < node->child_count(); ++i) render_node(node->children[i], node->child_count());
+      if (previous_lod_static) zmod::draw_state().static_world_walk = true;
       if (scaled) zmth::pop();
       if (faded) pop_opacity();
       if (caster) zmod::set_shadows(saved);
@@ -697,7 +764,9 @@ int32_t render_sequence(Node* node, int32_t mode) {
       set_nu(node, 0x2c, nu(node, 0x2c) & ~1u);
       if (!g_walk.recompute) recomputed = 1, g_walk.recompute = 1;
     }
-    result = static_cast<int32_t>(zmod::cull_sphere(nf(node, 0x64), &mask, *nf(node, 0x70)));
+    float sphere_center_copy[3];
+    result = static_cast<int32_t>(
+        zmod::cull_sphere(offset_sphere_center(nf(node, 0x64), sphere_center_copy), &mask, *nf(node, 0x70)));
     if (node->raw[0x24] & 0x80) {
       if (result == 0x20) result = 0;
       mask &= ~0x20u;
@@ -732,7 +801,9 @@ int32_t render_switch(Node* node, int32_t mode) {
       set_nu(node, 0x2c, nu(node, 0x2c) & ~1u);
       if (!g_walk.recompute) recomputed = 1, g_walk.recompute = 1;
     }
-    result = static_cast<int32_t>(zmod::cull_sphere(nf(node, 0x64), &mask, *nf(node, 0x70)));
+    float sphere_center_copy[3];
+    result = static_cast<int32_t>(
+        zmod::cull_sphere(offset_sphere_center(nf(node, 0x64), sphere_center_copy), &mask, *nf(node, 0x70)));
     if (node->raw[0x24] & 0x80) {
       if (result == 0x20) result = 0;
       mask &= ~0x20u;
@@ -1169,7 +1240,7 @@ int camera_matrices(Node* node, Camera* d, const float* offset) {
   if (interp::photo_drawing())
       return 0; // Ours (#781): keep sound listener history frozen.
   if (!(d->get<uint32_t>(0x10) & 1)) return 0;
-  if (frames().frame < g_walk.listener_frame) return 0;
+  if (draw_frame() < g_walk.listener_frame) return 0;  // ours (BT-47): the flips under the fixed clock
   float v[3] = {0, 0, 0};
   const float dt = ztimer::state().dt;
   const float* p = d->floats(0x68);
@@ -1183,7 +1254,7 @@ int camera_matrices(Node* node, Camera* d, const float* offset) {
   }
   std::memcpy(g_walk.listener_last, p, 12);
   if (g_hooks.listener) g_hooks.listener(g_hooks.ctx, d->floats(0x44), v);
-  g_walk.listener_frame = frames().frame + 1;
+  g_walk.listener_frame = draw_frame() + 1;
   return 0;
 }
 
@@ -1259,9 +1330,31 @@ static bool is_walk_sky_node(const Node* node) {
 void render_node(Node* node, int32_t siblings) {
   FixtureWalkScope fixture_scope(node);
   if (!zmod::zone_visible(node->raw[0x30])) return;
+  ShotOffsetScope shot_offset_scope(node);
   if ((nu(node, 0x2c) & 0x20) && g_walk.pre) g_walk.pre(node);
   const bool horizon = !zvid::draw_state().native_sky && is_walk_sky_node(node);
   const bool previous_sky = horizon && zvid::set_native_sky(true);
+  const bool previous_static = zmod::draw_state().static_world_walk;
+  // A morph-capable model is unknown even at factor zero: returning to zero
+  // does not supply its previous deformation. Retire transient actions/types
+  // permanently too, rather than accidentally re-admitting them one frame
+  // after motion stops. The off path never reads these model fields.
+  if (previous_static && node->temporal_static_scenery &&
+      (horizon || node->action != nullptr ||
+       (node->cls() != 5 && node->cls() != 6 && node->cls() != 11) ||
+       (node->model && (node->model->count(0) != 0 ||
+                        node->model->count(0x1c) != 0 ||
+                        (node->model->header[8] & 8U) != 0 ||
+                        node->model->count(0x20) != 0))))
+    node->temporal_static_scenery = false;
+  // Only unmutated authored ZBD partition subtrees (classes 5/6/11) stay
+  // static. Clearing on any non-static, moved, runtime-linked, animated, or
+  // horizon ancestor automatically invalidates all descendants. When temporal
+  // inputs are off, previous_static is already false so this short-circuits.
+  if (previous_static &&
+      (horizon || !node->temporal_static_scenery || node->action != nullptr ||
+       (node->cls() != 5 && node->cls() != 6 && node->cls() != 11)))
+    zmod::draw_state().static_world_walk = false;
   switch (node->cls()) {
     case 1: render_camera(node, siblings); break;
     case 5: render_object3d(node, siblings); break;
@@ -1273,6 +1366,7 @@ void render_node(Node* node, int32_t siblings) {
     case 11: render_switch(node, siblings); break;
     default: std::fprintf(stderr, "Unrecognized node rendering type: %s\n", node->name()); break;
   }
+  if (previous_static) zmod::draw_state().static_world_walk = true;
   if (horizon) zvid::set_native_sky(previous_sky);
   if ((nu(node, 0x2c) & 0x40) && g_walk.post) g_walk.post(node);
 }
@@ -1491,7 +1585,23 @@ int render_cells(Node* world, Node* camera_node, Camera* cam) {
           if (p.nodes[i]->flags() & 0x8000) render_node(p.nodes[i], count);
         continue;
       }
-      for (int32_t i = 0; i < count; ++i) render_node(p.nodes[i], count);
+      {
+        auto* renderer = zvid::render3d();
+        const bool track_static =
+            renderer && renderer->wants_drawn_camera() && !interp::photo_drawing();
+        struct StaticWorldWalkScope {
+          bool active;
+          bool previous;
+          explicit StaticWorldWalkScope(bool enable)
+              : active(enable), previous(zmod::draw_state().static_world_walk) {
+            if (active) zmod::draw_state().static_world_walk = true;
+          }
+          ~StaticWorldWalkScope() {
+            if (active) zmod::draw_state().static_world_walk = previous;
+          }
+        } static_scope(track_static);
+        for (int32_t i = 0; i < count; ++i) render_node(p.nodes[i], count);
+      }
       // Fade entries (0x44 each; none in the files): node, matrix, near and
       // far on the squared distance (0x0051dfa0 returns it squared), factor.
       const int32_t fades = p.get<int32_t>(0x40);
@@ -1830,6 +1940,20 @@ int render_world(Node* camera_node, int32_t after) {
   horizon_follow();
   zmod::set_camera(g_walk.camera);
   producer_view.begin_emission();
+  if (auto* renderer = zvid::render3d(); renderer && renderer->wants_drawn_camera()) {
+    // This is the world walk's effective camera, after native/aspect/zoom
+    // setup and before restore can replace the blended state. Subtree/MFD,
+    // cockpit and batch draws deliberately have no camera-history hook.
+    platform::DrawnCamera captured;
+    captured.view = zvid::capture_producer_view();
+    captured.context = reinterpret_cast<std::uintptr_t>(world);
+    captured.node = reinterpret_cast<std::uintptr_t>(camera_node);
+    captured.data = reinterpret_cast<std::uintptr_t>(cam);
+    captured.window = reinterpret_cast<std::uintptr_t>(cam->nodes[1]);
+    std::memcpy(captured.inverse.data(), zmth::view().view.m, sizeof(zmth::view().view.m));
+    captured.cut_epoch = interp::camera_history_epoch(camera_node);
+    renderer->capture_drawn_camera(captured);
+  }
   zmod::world_update_lights(world);
   if (g_hooks.world_sounds && !interp::photo_drawing()) g_hooks.world_sounds(g_hooks.ctx, world);
   if (zmod::shadows_on()) {

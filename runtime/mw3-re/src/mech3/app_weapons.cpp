@@ -33,6 +33,7 @@
 #include "mech3/app_mech.h"
 #include "mech3/app_sensors.h"
 #include "mech3/app_view.h"
+#include "mech3/shot_presentation.h"
 #include "mech3/player_view.h"
 #include "mech3/veh_basic.h"
 #include "mech3/cockpit_sound.h"
@@ -336,8 +337,17 @@ void wire_weapons(uint32_t (*log)(const char* key)) {
   // The animations (zeffect): started at a node, following one, on a model.
   r.anim_attached = [](zwep::Handle a, zwep::Handle n, const void* off) -> zwep::Handle {  // 0x00508da0
     note_anim(a);
-    return a ? zeff::anim_start_connector(anim_of(a), nullptr, zn(n), static_cast<const float*>(off), nullptr)
-             : nullptr;
+    zeff::AnimDef* started =
+        a ? zeff::anim_start_connector(anim_of(a), nullptr, zn(n), static_cast<const float*>(off), nullptr) : nullptr;
+    if (started && mech3::shot_presentation::has_observer()) {
+      mech3::shot_presentation::AttachedAnimEvent ev{};
+      ev.anim_instance = reinterpret_cast<mech3::shot_presentation::OpaqueHandle>(started);
+      ev.anim_name = started->name();
+      ev.attach_node = n;
+      if (off) std::memcpy(ev.attach_offset, off, sizeof ev.attach_offset);
+      mech3::shot_presentation::observe_attached_anim(ev);
+    }
+    return started;
   };
   r.anim_follow = [](zwep::Handle a, zwep::Handle n) -> zwep::Handle {                    // 0x00508ee0
     note_anim(a);

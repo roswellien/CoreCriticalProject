@@ -26,12 +26,15 @@
 #include "prepared_models.hpp"
 #include "scenery_placeholder.hpp"
 #include "render_worker.hpp"
+#include "thor_shot.hpp"
 
 #include "frontend/sdl/arena_benchmark.h"
 #include "renderer/campaign_sun_settings.hpp"
+#include "renderer/kept_pixels.hpp"
 #include "renderer/terrain_albedo.hpp"
 #include "renderer/effect_light_observations.hpp"
 #include "renderer/flame_brightness.hpp"
+#include "renderer/night_visibility.hpp"
 #include "renderer/lens_flare.hpp"
 #include "renderer/missile_exhaust.hpp"
 #include "renderer/blast_tracker.hpp"
@@ -51,6 +54,7 @@
 #include "renderer/native_surface_identity.hpp"
 #include "renderer/native_fixture_sources.hpp"
 #include "renderer/fixture_observation_emission.hpp"
+#include "platform/float_state.hpp"
 #include "platform/loading.hpp"
 #include "platform/render3d.h"
 #include "platform/prepared_visuals.h"
@@ -113,17 +117,35 @@ using ::platform::TLVertex;
 using sdlfe::cpu_profile_requested;
 using sdlfe::CpuInterval;
 
-class VisualFloatScope {
+using VisualFloatScope = ::platform::FloatStateScope;
+
+std::atomic<std::size_t> &active_camera_history_renderers() {
+  static std::atomic<std::size_t> count{0};
+  return count;
+}
+
+class CameraHistoryEnableScope {
 public:
-  VisualFloatScope() {
-    if (std::fegetenv(&saved_) != 0)
-      throw std::runtime_error(
-          "Cannot preserve the native floating-point environment");
+  explicit CameraHistoryEnableScope(bool enable) {
+#ifndef MW3_PACKAGE_BUILD
+    if (enable) {
+      active_ = true;
+      if (active_camera_history_renderers().fetch_add(1) == 0)
+        zcls::interp::set_camera_history_enabled(true);
+    }
+#else
+    (void)enable;
+#endif
   }
-  ~VisualFloatScope() { std::fesetenv(&saved_); }
+  ~CameraHistoryEnableScope() {
+    if (active_ && active_camera_history_renderers().fetch_sub(1) == 1)
+      zcls::interp::set_camera_history_enabled(false);
+  }
+  CameraHistoryEnableScope(const CameraHistoryEnableScope &) = delete;
+  CameraHistoryEnableScope &operator=(const CameraHistoryEnableScope &) = delete;
 
 private:
-  std::fenv_t saved_;
+  bool active_{};
 };
 
 
@@ -395,6 +417,25 @@ sdl_surface(SDL_Window *window,
 
 constexpr unsigned no_binding = std::numeric_limits<unsigned>::max();
 
+// What the material catalogs answered for one texture (#1326). Every world surface asks
+// each frame, and the answer only changes with the facts listed first or with the catalogs
+// themselves, so it is kept with the texture until then (see remembered_surface and
+// forget_surface_answers).
+struct SurfaceAnswers {
+  std::uint64_t texture_version{};
+  std::uint64_t group_epoch{};
+  mw34::materials::SurfaceKey key{};
+
+  bool normal_known{};
+  int normal_index{-1};
+
+  // The relief of a region's material catalog also depends on the region and the world.
+  bool height_known{};
+  std::uint64_t region_generation{};
+  std::uint64_t world_epoch{};
+  std::shared_ptr<const mw34::materials::HeightBinding> height;
+};
+
 struct Texture {
   unsigned width{}, height{};
   std::uint64_t version{};
@@ -403,11 +444,25 @@ struct Texture {
   bool held_copy{};
   const ::platform::prepared::Image *replacement{};
   unsigned source_width{}, source_height{};
-  std::vector<std::uint32_t> pixels;
+  // What to send the graphics card. Exactly one source is used (#1277): the
+  // prepared image or normal map a loaded model owns for this renderer's whole
+  // life, a world normal map that can be read from its pack again, or `pixels`.
+  const ::platform::prepared::Image *prepared_image{};
+  const ::platform::prepared::NormalImage *prepared_normal{};
+  int world_normal = -1;
+  // The card has already lost this world normal map once, so it is kept in
+  // `pixels` from now on instead of being read from disk every time.
+  bool world_normal_reloaded{};
+  mw34::texture_staging::KeptPixels pixels;
+  // Whether the slot holds a texture; a released slot has no source at all.
+  bool has_content() const {
+    return prepared_image || prepared_normal || world_normal >= 0 || !pixels.empty();
+  }
   std::string name;
   mw34::materials::SurfaceKey surface_key{};
   std::optional<mw34::materials::SurfaceKey> fixture_visual_key;
   std::uint64_t group_load_epoch{0};
+  SurfaceAnswers surface_answers;
   // What the texture holds; set when the slot is allocated and sent with every
   // upload, so the renderer can count memory by it and pick a storage format (#518).
   vk::TextureSource source{vk::TextureSource::guest};
@@ -550,6 +605,14 @@ namespace {
 
 class FrameRenderer final : public VulkanFrameRenderer {
 public:
+  static std::size_t cpu_primitive_slot(Primitive primitive) noexcept {
+    if (primitive == Primitive::kPoints)
+      return 0;
+    if (primitive == Primitive::kStrip)
+      return 1;
+    return 2;
+  }
+
   explicit FrameRenderer(SDL_Window *window, sdlfe::RendererBackend backend,
                          const sdlfe::CoreCriticalQuality &quality,
                          const sdlfe::CoreCriticalAssets &assets,
@@ -576,6 +639,7 @@ public:
         environment_(assets.environment),
         bridge_config_(configure_bridge(backend, quality, assets)),
         benchmark_run_(assets.benchmark_run),
+        camera_history_scope_(bridge_config_.temporal_inputs && !benchmark_run_),
         prepared_(sanitize_prepared_assets(assets), assets.materials),
         geometry_mode_(parse_geometry(assets.geometry)),
         geometry_debug_(assets.geometry_debug_normals),
@@ -587,6 +651,17 @@ public:
     if (geometry_debug_ && geometry_mode_ == cc::geometry::Mode::legacy)
       throw std::runtime_error(
           "Geometry normal debug requires an explicit geometry mode");
+    if (geometry_mode_ != cc::geometry::Mode::legacy) {
+      // Fixed producer names are admitted before any draws, including their
+      // indexed counter storage. Effect-heavy frames must not intern strings.
+      for (std::size_t index = 1; index < cc::geometry::kCpuReasonCount; ++index) {
+        const auto reason = static_cast<cc::geometry::CpuReason>(index);
+        for (auto primitive : {Primitive::kPoints, Primitive::kStrip, Primitive::kFan})
+          cpu_static_names_[index][cpu_primitive_slot(primitive)] =
+              cpu_census_.intern_static_name(
+                  ::platform::fallback_cpu_draw_name(reason, primitive));
+      }
+    }
     if (!native_wsi_ && !hwnd_) {
       throw std::runtime_error(
           "Direct3D presentation requires a Win32 window handle");
@@ -610,13 +685,15 @@ public:
 #endif
     initialize_renderer();
     if (assets.render_thread) {
-      worker_ = std::make_unique<RenderWorker>(8, staging::native_budget_bytes, [] {
+      constexpr std::size_t kMaxJobs = 16; // Room for one typical gameplay frame avoids producer blocking partway through the frame
+      worker_ = std::make_unique<RenderWorker>(kMaxJobs, staging::native_budget_bytes, [] {
         // Process only synchronous window messages, without consuming
         // input or reentering the game. DXGI may send one while waiting.
         cc_mw3_re::platform::pump_presentation_messages();
       });
       MW3_LOG(I,
-                   "Core Critical render worker: enabled (8 jobs, 1024 MiB)\n");
+                   "Core Critical render worker: enabled (%zu jobs, 1024 MiB)\n", kMaxJobs);
+      choose_scene_overlap();
     }
     std::vector<zcls::ZbdSourceRequest> requests;
     const auto groups = ::platform::prepared::collect_material_target_sources(
@@ -663,6 +740,7 @@ public:
       if (auto *renderer = dynamic_cast<FrameRenderer *>(zvid::render3d()))
         renderer->draw_pending_lens_flares();
     };
+    if (assets.thor_socket) thor_shot_observer_.emplace(prepared_);
   }
 
   bool ok() const override { return true; }
@@ -978,6 +1056,122 @@ public:
     renderer_->producer_view_observer = observer;
     return true;
   }
+  bool can_capture_drawn_camera() const {
+    return bridge_config_.temporal_inputs && !mission_targets_unusable_ &&
+           !producer_failed_ && !producer_generation_exhausted_ &&
+           !frontend_canvas_scope_ && !lab_preview_lighting_;
+  }
+  bool can_complete_drawn_frame() const {
+    return bridge_config_.temporal_inputs && !mission_targets_unusable_ &&
+           !producer_failed_ && !producer_generation_exhausted_ &&
+           !frontend_canvas_scope_ && !lab_preview_lighting_ &&
+           !reset_pending_ && !resident_frontend_ &&
+           resident_width_ != 0 && resident_height_ != 0 && renderer_ != nullptr;
+  }
+  bool wants_drawn_camera() const override {
+    return can_capture_drawn_camera() && drawn_camera_frame_.active();
+  }
+  void begin_drawn_frame(std::uintptr_t controller, std::uint32_t mode) override {
+    if (!bridge_config_.temporal_inputs) return;
+    drawn_camera_frame_.begin(controller, mode);
+  }
+  void capture_drawn_camera(const ::platform::DrawnCamera& camera) override {
+    if (wants_drawn_camera()) drawn_camera_frame_.observe(camera);
+  }
+  void end_drawn_frame(bool drawn = true) override {
+    if (!bridge_config_.temporal_inputs) return;
+    VisualFloatScope preserve;
+    temporal_frame_since_present_ = false;
+    // Finish packets before the completion job, including locally staged light
+    // packets. Re-evaluate after flushing because flush/extent checks may
+    // poison mission targets or producer state.
+    if (drawn && can_capture_drawn_camera()) {
+      flush();
+      complete_local_light_packets();
+    }
+    const bool effective_drawn = drawn && can_complete_drawn_frame();
+    if (!effective_drawn) {
+      (void)drawn_camera_frame_.abort();
+      drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
+      if (renderer_) {
+        const auto discard = [this]() -> std::exception_ptr {
+          try {
+            renderer_->discard_drawn_camera_frame();
+            return {};
+          } catch (...) {
+            return std::current_exception();
+          }
+        };
+        const auto failure = worker_ ? worker_->call(discard) : discard();
+        if (failure)
+          std::rethrow_exception(failure);
+      }
+      return;
+    }
+    // Prepare without advancing the producer clock so an exception before
+    // History::complete leaves the active scope abortable and both clocks
+    // aligned. Run synchronously on the worker when enabled so a diagnostic
+    // completion error is reported to this caller without killing the worker.
+    const auto packet = drawn_camera_frame_.prepare();
+    bool completed = false;
+    const auto complete = [this, &packet, &completed]() -> std::exception_ptr {
+      try {
+        VisualFloatScope preserve_worker_fp;
+        if (producer_observer_) {
+          testing::ProducerViewObservation observation{};
+          observation.stage = testing::ProducerViewStage::camera_history_complete;
+          observation.packet = packet.frame;
+          producer_observer_->producer(observation);
+        }
+        if (!renderer_->has_usable_targets()) {
+          renderer_->discard_drawn_camera_frame();
+          completed = false;
+          return {};
+        }
+        renderer_->complete_drawn_camera_frame(packet);
+        completed = true;
+        return {};
+      } catch (...) {
+        return std::current_exception();
+      }
+    };
+    const auto failure = worker_ ? worker_->call(complete) : complete();
+    if (failure)
+      std::rethrow_exception(failure);
+    if (!completed) {
+      (void)drawn_camera_frame_.abort();
+      drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
+      return;
+    }
+    drawn_camera_frame_.commit();
+    temporal_frame_since_present_ = true;
+  }
+  void reset_drawn_camera_history() override {
+    if (!bridge_config_.temporal_inputs) return;
+    VisualFloatScope preserve;
+    drawn_camera_frame_.invalidate(mw34::temporal::Reset::transition);
+    if (!renderer_) return;
+    submit_renderer_step([this] {
+      renderer_->invalidate_camera_history(mw34::temporal::Reset::transition);
+    });
+  }
+  void set_mission_targets_unusable_for_test(bool unusable) {
+    mission_targets_unusable_ = unusable;
+  }
+  void reset_drawn_camera_history_with_null_backend_for_test() {
+    drain();
+    auto saved = std::move(renderer_);
+    struct Restore {
+      std::unique_ptr<vk::Renderer> &slot;
+      std::unique_ptr<vk::Renderer> saved;
+      ~Restore() { slot = std::move(saved); }
+    } restore{renderer_, std::move(saved)};
+    reset_drawn_camera_history();
+  }
+  mw34::temporal::History camera_history_state() override {
+    if (worker_) worker_->drain();
+    return renderer_->camera_history;
+  }
   ::platform::ProducerViewRestoreToken exchange_producer_view(
       const ::platform::ProducerView& view) override {
     require_producer_live();
@@ -1073,11 +1267,10 @@ public:
             recycled_scene_count_for_test(), retained_scene_capacity_bytes(),
             staging_oversized_packets_, staging_oversized_log_lines_};
   }
-  testing::NamedTextureTestState named_texture_state_for_test(
-      int32_t handle) const {
+  testing::NamedTextureTestState named_texture_state_for_test(int32_t handle) {
     const auto &entry = textures_.at(std::size_t(handle));
     return {entry.width,         entry.height,         entry.source_width,
-            entry.source_height, entry.pixels,
+            entry.source_height, upload_pixels(handle),
             entry.pack16};
   }
   // #521 test switches that act inside a mission. They live on the Renderer,
@@ -1159,6 +1352,8 @@ public:
     const auto handle = create_sourced_texture(
         int(norm_img.width), int(norm_img.height),
         reinterpret_cast<const uint8_t *>(norm_img.pixels32.data()), vk::TextureSource::normal);
+    // The copy just made is given up once it has been sent (upload_pixels).
+    textures_.at(std::size_t(handle)).world_normal = normal_index;
     surface_normal_textures_.emplace(normal_index, handle);
     return handle;
   }
@@ -1248,25 +1443,31 @@ public:
   // Ours (#997): the world rain, and the campaign table's rain for this mission.
   bool wants_world_rain() const override { return bridge_config_.world_rain; }
   bool wants_canopy_drops() const override { return bridge_config_.canopy_drops; }
+  bool wants_gpu_canopy_drops() const override { return bridge_config_.canopy_drops; }
   float campaign_rain_intensity() const override { return campaign_rain_intensity_; }
   // The world wets while it rains and dries after, on the game's clock: a
   // paused or frozen clock holds it, and the zoom view's second call in the
   // same frame adds nothing.
-  // Ours (#997): the water field on the cockpit glass, uploaded to one texture
-  // the glass polygon samples.
-  void canopy_field(const uint8_t *rgba, int width, int height) override {
-    if (!bridge_config_.canopy_drops || !rgba || width <= 0 || height <= 0)
+  // Ours (#1148): Vulkan simulates and rasterizes cockpit droplets on the GPU;
+  // CPU canopy_field pixel uploads are intentionally unused on this backend.
+  void canopy_field(const uint8_t * /*rgba*/, int /*width*/, int /*height*/) override {}
+  void canopy_update(const ::platform::Render3D::CanopyUpdate &update) override {
+    if (!bridge_config_.canopy_drops)
       return;
-    if (canopy_texture_ >= 0 && (canopy_width_ != width || canopy_height_ != height)) {
-      release_texture(canopy_texture_);
-      canopy_texture_ = -1;
+    VisualFloatScope float_scope;
+    auto next = mw34::world_rain::sanitize_canopy_update(update);
+    if (canopy_reset_pending_) {
+      next.reset = 1u;
+      canopy_reset_pending_ = false;
     }
-    if (canopy_texture_ < 0) {
-      canopy_texture_ = create_texture(width, height, rgba, 4);
-      canopy_width_ = width, canopy_height_ = height;
-    } else {
-      update_texture(canopy_texture_, width, height, rgba);
+    if (pending_canopy_update_.active) {
+      next.reset = (next.reset || pending_canopy_update_.reset) ? 1u : 0u;
+      if (!update.reset)
+        next.dt = std::min(mw34::world_rain::kCanopyMaxStepSeconds,
+                           pending_canopy_update_.dt + next.dt);
     }
+    next.active = true;
+    pending_canopy_update_ = next;
   }
   void world_rain_frame(float intensity, float seconds) override {
     if (!bridge_config_.world_rain)
@@ -1357,7 +1558,7 @@ public:
       if (handle < 0 || std::size_t(handle) >= textures_.size())
         return false;
       const auto &entry = textures_[std::size_t(handle)];
-      if (entry.pixels.empty() || entry.width == 0 || entry.height == 0)
+      if (!entry.has_content() || entry.width == 0 || entry.height == 0)
         return false;
       const std::uint64_t key = std::uint64_t(handle) * 2 + 1;
       const auto found = submitted_textures_.find(key);
@@ -1416,7 +1617,8 @@ public:
     log_blast_state_if_changed();
   }
   void sync_freed_texture_receipts() {
-    if (!renderer_)
+    // Every texture bind asks, so the usual "nothing was freed" must cost one read.
+    if (!renderer_ || !renderer_->freed_textures_waiting())
       return;
     bool blast_receipt_lost = false;
     for (const auto freed_key : renderer_->take_freed_texture_keys()) {
@@ -1509,7 +1711,7 @@ public:
             create_texture(int(image.width), int(image.height),
                            reinterpret_cast<const uint8_t *>(image.pixels.data()), 1);
         if (handle < 0 || std::size_t(handle) >= textures_.size() ||
-            textures_[std::size_t(handle)].pixels.empty())
+            !textures_[std::size_t(handle)].has_content())
           throw std::runtime_error("invalid blast sheet texture handle");
         blast_sheet_textures_[index] = handle;
       }
@@ -1558,7 +1760,14 @@ public:
     }
     const auto cell = std::make_tuple(zcls::world_source_epoch(), std::uint32_t(world), x, z);
     const bool changed = streamed_height_cell_ != cell;
-    if (!changed && (streamed_height_deferred_.empty() || budget->used() >= streamed_height_sample_))
+    // The mission's first cell is read here, before play, so the opening view has its
+    // relief. Later cells are read by the cache's loader thread: until one arrives, its
+    // ground is drawn without relief, as when memory is short.
+    const bool first_cell = !streamed_height_cell_;
+    const std::size_t arrived = streamed_height_cache_->collect();
+    const bool room_for_deferred =
+        !streamed_height_deferred_.empty() && budget->used() < streamed_height_sample_;
+    if (!changed && !arrived && !room_for_deferred)
       return;
     if (changed) {
       std::vector<std::size_t> desired;
@@ -1580,18 +1789,28 @@ public:
     }
     std::size_t admitted = 0;
     std::vector<std::size_t> deferred;
+    using Request = mw34::materials::StreamedHeightCache::Request;
     for (auto id : streamed_height_deferred_) {
-      if (streamed_height_cache_->acquire(id))
+      if (first_cell) {
+        if (streamed_height_cache_->acquire(id))
+          ++admitted;
+        else
+          deferred.push_back(id);
+        continue;
+      }
+      const Request request = streamed_height_cache_->request(id);
+      if (request == Request::ready)
         ++admitted;
-      else
+      else if (request == Request::no_room)
         deferred.push_back(id);
     }
     streamed_height_deferred_.swap(deferred);
     streamed_height_sample_ = budget->used();
     MW3_LOG(I,
-                 "[C1_HEIGHT_STREAM] world=%d cell=%d,%d available=%zu deferred=%zu "
+                 "[C1_HEIGHT_STREAM] world=%d cell=%d,%d available=%zu loading=%zu deferred=%zu "
                  "decoded_bytes=%llu peak_decoded_bytes=%llu\n",
-                 world, x, z, admitted, streamed_height_deferred_.size(),
+                 world, x, z, admitted + arrived, streamed_height_cache_->loading(),
+                 streamed_height_deferred_.size(),
                  static_cast<unsigned long long>(streamed_height_sample_),
                  static_cast<unsigned long long>(budget->peak()));
   }
@@ -1651,9 +1870,13 @@ public:
       suppress_model_draws_ = true;
       return;
     }
+    // One local diagnostic covers every batch emitted in this begin_model_draw
+    // scope, seeded from any stock refusal already counted before the callback.
+    ::platform::CpuDrawDiagnostic prepared_cpu_diagnostic = context.cpu_diagnostic;
     if (const auto binding = scenery_binding(context)) {
       ensure_geometry_scene();
-      emit_prepared(scenery_placeholder::draw(unsigned(binding->part), context), context);
+      emit_prepared(scenery_placeholder::draw(unsigned(binding->part), context), context,
+                    prepared_cpu_diagnostic);
       note_scenery_draw(binding->slot, binding->part, binding->position);
       suppress_model_draws_ = true;
       return;
@@ -1673,7 +1896,7 @@ public:
     }
     scene_.hud = false;
     for (const auto &draw : draws.batches)
-      emit_prepared(draw, context);
+      emit_prepared(draw, context, prepared_cpu_diagnostic);
     suppress_model_draws_ = true;
   }
   const char *driver_name() const override {
@@ -1696,6 +1919,7 @@ public:
       }
     }
     frontend_canvas_scope_ = active;
+    if (active) reset_drawn_camera_history();
     scene_.frontend_canvas = active;
     if (scene_.order.empty()) {
       scene_.width = 0;
@@ -2058,8 +2282,8 @@ public:
     // chosen time of day. Only the lighting uses the borrowed id: the mission
     // identity (terrain materials, effect lights) stays the arena map's own.
     const std::string &arena_lighting = ::platform::arena_lighting_mission();
-    const std::string lighting_id =
-        arena_lighting.empty() ? id : arena_lighting;
+    const std::string lighting_id = mw34::campaign::lighting_mission_id(
+        id, arena_lighting, bridge_config_.daytime_lighting);
     mw34::campaign::ResolvedMissionLighting resolved{};
     if (!lighting_id.empty())
       resolved = mw34::campaign::resolve_mission_lighting(lighting_id);
@@ -2068,21 +2292,29 @@ public:
         environment_.get(), lighting_id);
     const bool profile_active =
         campaign_enabled_ && resolved.has_profile && resolved.environment;
+    if (bridge_config_.daytime_lighting && arena_lighting.empty() &&
+        profile_active && resolved.policy.inside)
+      mw34::campaign::apply_daytime_interior(lighting_);
     // Ours (#997): every mission starts dry, with no water on the glass.
     world_wetness_ = 0.0f;
     world_puddles_ = 0.0f;
     wet_camera_valid_ = false;
     lightning_ = {};
-    if (canopy_texture_ >= 0) {
-      release_texture(canopy_texture_);
-      canopy_texture_ = -1;
-    }
+    pending_canopy_update_ = {};
+    canopy_reset_pending_ = true;
     rain_clock_valid_ = false;
     // Ours (#997): the campaign table's rain for an outdoor mission. The world
     // rain's own switch is the opt-in; Settings::weather_enabled is not used
     // here, because this runtime's base settings always leave it off.
-    campaign_rain_intensity_ =
-        profile_active && !resolved.environment->is_interior ? resolved.environment->rain_intensity : 0.0f;
+    // Daytime Lighting (#1287) replaces only the light, so the rain stays the
+    // loaded mission's own. An arena match keeps its borrowed mission's rain.
+    const auto rain_source = arena_lighting.empty()
+                                 ? mw34::campaign::resolve_mission_lighting(id)
+                                 : resolved;
+    campaign_rain_intensity_ = profile_active && rain_source.environment &&
+                                       !rain_source.environment->is_interior
+                                   ? rain_source.environment->rain_intensity
+                                   : 0.0f;
     const bool sun_test_applied = mw34::sun::apply_test_override(
         lighting_, sun_test_, lighting_id, profile_active);
     lighting_.hemisphere = mw34::sun::hemisphere_mission_requested(
@@ -2142,7 +2374,9 @@ public:
         identity.world_index != current_mission_identity_.world_index ||
         identity.number != current_mission_identity_.number;
     current_mission_identity_ = identity;
-    configure_lens_flare_mission(!id.empty() && lighting_id == id, resolved);
+    // Only an arena's borrowed time of day goes without sun glare. Daytime Lighting
+    // (#1287) also borrows a profile, but its sun belongs to the loaded mission.
+    configure_lens_flare_mission(!id.empty() && arena_lighting.empty(), resolved);
     if (id != current_mission_id_ || identity_changed) {
       streamed_height_cache_.reset();
       streamed_height_cell_.reset();
@@ -2178,6 +2412,7 @@ public:
     if (lab_preview_lighting_ == on)
       return;
     lab_preview_lighting_ = on;
+    reset_drawn_camera_history();
     if (!renderer_)
       return;
     // Queued draws were recorded under the previous lighting; submit them first,
@@ -2194,6 +2429,25 @@ public:
     VisualFloatScope preserve;
     ensure_geometry_scene();
     emit_gpu_prepared(draw, context, prepared_fog());
+  }
+  void emit_prepared_for_test(const PreparedBatchDraw &draw,
+                              const ::platform::ModelDrawContext &context,
+                              std::size_t batch_count = 1) {
+    VisualFloatScope preserve;
+    ensure_geometry_scene();
+    ::platform::CpuDrawDiagnostic cpu_diagnostic = context.cpu_diagnostic;
+    for (std::size_t index = 0; index < batch_count; ++index)
+      emit_prepared(draw, context, cpu_diagnostic);
+  }
+  void set_screen_2d_capacity_for_test(std::size_t max_records) {
+    screen_2d_capacity_ = max_records;
+  }
+  void set_screen_2d_pipeline_unavailable_for_test(bool unavailable) {
+    screen_2d_pipeline_unavailable_for_test_ = unavailable;
+  }
+  void set_screen_2d_rounding_unsupported_for_test(bool independence) {
+    drain();
+    renderer_->set_screen_2d_rounding_unsupported_for_test(independence);
   }
   void set_decal_picture_reader_for_test(testing::DecalPictureReader reader) {
     decal_picture_reader_ = std::move(reader);
@@ -2232,6 +2486,20 @@ public:
       return std::nullopt;
     return shown.ground_albedo;
   }
+  void select_prepared_assets(const sdlfe::CoreCriticalAssets &assets) override {
+    drain();
+    // The ended session's scene, skins and poses refer to the models about to change.
+    reset_scene_resources();
+    const auto selected = sanitize_prepared_assets(assets);
+    prepared_.select(selected, assets.materials);
+    // The models kept aside use part of the picture memory allowed, so one can be left out that would
+    // have fitted in a new process.
+    if (!prepared_.holds_all(selected))
+      throw std::runtime_error("not every prepared model could be loaded beside the earlier ones");
+    // A renderer made without models has no pipelines for them, and cannot get them later.
+    if (renderer_ && !prepared_.empty() && !renderer_->gpu_models())
+      throw std::runtime_error("this renderer was started without prepared models");
+  }
   void reset_scene_resources() override {
     forget_hud();
     // Clear pending preload before the empty mission callback so scene teardown
@@ -2257,15 +2525,19 @@ public:
     reset_pending_ = true;
     invalidate_blast_sheets_readiness("renderer-reset");
     prepared_.clear_skin_cache();
+    if (thor_shot_observer_)
+      thor_shot_observer_->reset();
     retire_skin_textures();
     release_cockpit_picture_textures();
     ++group_load_epoch_;
+    cpu_census_.reset_identity_cache();
     prepared_bone_history_.clear();
     for (const auto &[index, handle] : surface_normal_textures_)
       textures_.at(handle) = {};
     surface_normal_textures_.clear();
     retired_page_loads_ += surface_normals_.cache.page_loads;  // the health line's session total
     surface_normals_ = SurfaceNormalState{};
+    forget_surface_answers();
     deferred_material_binding_.reset();
     native_context_ = {};
     logged_first_normal_trace_ = false;
@@ -2279,6 +2551,7 @@ public:
   }
 
   ~FrameRenderer() override {
+    thor_shot_observer_.reset();
     frame_trace::ScopedEvent teardown_ev(frame_trace::EventKind::Scope, false,
                                          frame_trace::active_recorder(),
                                          frame_trace::kScopeTerminalTeardown, 0u);
@@ -2361,7 +2634,7 @@ public:
           (unsigned long long)prepared_reference_vertices_,
           (unsigned long long)early_prepared_models_,
           (unsigned long long)prepared_cpu_fallback_batches_);
-    if (geometry_mode_ != cc::geometry::Mode::legacy)
+    if (geometry_mode_ != cc::geometry::Mode::legacy) {
       MW3_LOG(
           I,
           "Geometry handoff: %llu submitted models, %llu CPU vertex "
@@ -2372,6 +2645,76 @@ public:
           (unsigned long long)geometry_statistics_.skipped_polygons,
           (unsigned long long)geometry_statistics_.unsupported_models,
           (unsigned long long)geometry_statistics_.cpu_draw_calls);
+      ::sdlfe::log::line(
+          ::sdlfe::log::Level::info,
+          "Geometry screen-2D GPU: batches=%llu primitives=%llu "
+          "(canvas-rectangle=%llu canvas-stroke=%llu hud-panel=%llu tint-quad=%llu) "
+          "fallbacks=%llu; sharp_cpu_canvas_draws=%llu\n",
+          (unsigned long long)geometry_statistics_.screen_2d.batches,
+          (unsigned long long)geometry_statistics_.screen_2d.total_primitives,
+          (unsigned long long)geometry_statistics_.screen_2d.canvas_rectangles,
+          (unsigned long long)geometry_statistics_.screen_2d.canvas_strokes,
+          (unsigned long long)geometry_statistics_.screen_2d.hud_panels,
+          (unsigned long long)geometry_statistics_.screen_2d.tint_quads,
+          (unsigned long long)geometry_statistics_.screen_2d.fallbacks,
+          (unsigned long long)geometry_statistics_.sharp_cpu_canvas_draws);
+      const auto census = cpu_census_.snapshot();
+      ::sdlfe::log::line(
+          ::sdlfe::log::Level::info,
+          "Geometry CPU census (cumulative primary-reason invocations): "
+          "models=%llu draws=%llu interned_names=%zu%s\n",
+          (unsigned long long)census.total_models,
+          (unsigned long long)census.total_draws,
+          census.interned_names,
+          census.name_table_capped ? " (capped)" : "");
+      std::vector<const cc::geometry::CpuReasonSummary *> observed;
+      std::string unobserved;
+      for (std::size_t index = 1; index < cc::geometry::kCpuReasonCount; ++index) {
+        const auto &entry = census.reasons[index];
+        if (entry.models || entry.draws) {
+          observed.push_back(&entry);
+        } else {
+          if (!unobserved.empty())
+            unobserved += ", ";
+          unobserved += cc::geometry::cpu_reason_name(entry.reason);
+        }
+      }
+      std::sort(observed.begin(), observed.end(),
+                [](const cc::geometry::CpuReasonSummary *left,
+                   const cc::geometry::CpuReasonSummary *right) {
+                  if (left->draws != right->draws)
+                    return left->draws > right->draws;
+                  if (left->models != right->models)
+                    return left->models > right->models;
+                  return cc::geometry::cpu_reason_index(left->reason) <
+                         cc::geometry::cpu_reason_index(right->reason);
+                });
+      for (const auto *entry : observed) {
+        std::string top;
+        for (const auto &item : entry->top_names) {
+          if (!top.empty())
+            top += ", ";
+          top += item.name;
+          top += ":";
+          top += std::to_string(item.draws);
+          top += "d/";
+          top += std::to_string(item.models);
+          top += "m";
+        }
+        // Destructor only, once per renderer lifetime.
+        // MW3_LOG's per-call-site limiter would drop rows after the tenth.
+        ::sdlfe::log::line(
+            ::sdlfe::log::Level::info,
+            "  [CPU_GEOMETRY] reason=%s models=%llu draws=%llu top=[%s]\n",
+            cc::geometry::cpu_reason_name(entry->reason),
+            (unsigned long long)entry->models,
+            (unsigned long long)entry->draws,
+            top.c_str());
+      }
+      if (!unobserved.empty())
+        ::sdlfe::log::line(::sdlfe::log::Level::info,
+                           "  [CPU_GEOMETRY] unobserved=[%s]\n", unobserved.c_str());
+    }
     if (!terrain_detail_.empty())
       MW3_LOG(I, "[TERRAIN-DETAIL] %llu successful terrain detail lookups; %zu available refined models; %llu GPU model draws (all models)\n",
               (unsigned long long)terrain_detail_models_, terrain_detail_.model_count(),
@@ -2579,7 +2922,7 @@ public:
       // The HUD and menus draw into these every frame, so they are counted
       // apart and never stored at 16 bits (#518).
       entry.source = vk::TextureSource::canvas;
-      if (entry.pixels.empty() || !entry.width || !entry.height)
+      if (!entry.has_content() || !entry.width || !entry.height)
         hud = false;
       references.push_back({std::uint64_t(handle) * 2 + 2,
                             entry.version,
@@ -2661,9 +3004,6 @@ public:
     if (entry.scene_index != no_binding || entry.sharp_index != no_binding) {
       flush();
     }
-    entry.pixels.resize(std::size_t(width) * height);
-    std::memcpy(entry.pixels.data(), rgba,
-                entry.pixels.size() * sizeof(std::uint32_t));
     // The 16-bit storage format comes from the upload key around this call.
     // Only zvid's create_texture and reload_texture set one, keyed by
     // zvid::upload_format; the HUD, movies, menu images and the held frame
@@ -2671,6 +3011,8 @@ public:
     // the texels are exactly its format widened, since the card keeps only
     // that format's bits.
     entry.pack16 = content_pack16(entry, source_key);
+    entry.pixels.store(reinterpret_cast<const std::uint32_t *>(rgba),
+                       std::size_t(width) * height, entry.pack16);
     publish_texture_update(handle, source_key);
   }
 
@@ -2754,6 +3096,7 @@ public:
       if (lighting_.normals)
         surface_normals_.preload_pending = true;
       preload_mission_normal_textures();
+      warm_scene_pipelines();
       log_mission_texture_memory();
       first_world_preload_pending_ = false;
     }
@@ -2794,9 +3137,11 @@ public:
   void begin_gameplay_world() override {
     if (mission_targets_unusable_)
       return;
-    // Reduced world rendering needs the boundary in every lighting mode.
-    // At 100% only flare composition defers implicit FXAA past the tint.
-    if (!bridge_config_.lens_flare && bridge_config_.world_scale_percent >= 100)
+    // Reduced world rendering, temporal inputs and Night Visibility need the
+    // gameplay boundary in every lighting mode. At 100% with temporal off, only
+    // flare composition defers implicit FXAA past the tint.
+    if (!bridge_config_.lens_flare && bridge_config_.world_scale_percent >= 100 &&
+        !bridge_config_.temporal_inputs && bridge_config_.night_visibility_gain == 1.f)
       return;
     require_producer_live();
     // A scene reset retires the backend at the next extent check.
@@ -2805,7 +3150,10 @@ public:
     if (mission_targets_unusable_)
       return;
     pending_flare_view_.reset();
-    submit_renderer_step([this] { renderer_->begin_gameplay_world(); });
+    const bool temporal_active = drawn_camera_frame_.active();
+    submit_renderer_step([this, temporal_active] {
+      renderer_->begin_gameplay_world(temporal_active);
+    });
     gameplay_frame_ = true;
   }
 
@@ -2841,6 +3189,243 @@ public:
         [this, before_zoom, bounds] { renderer_->capture_zoom_flare_depth(before_zoom, bounds); });
   }
 
+  bool supports_gpu_screen_2d() const noexcept override {
+    return geometry_mode_ == cc::geometry::Mode::partial ||
+           geometry_mode_ == cc::geometry::Mode::gpu;
+  }
+
+  cc::geometry::Screen2DSubmission submit_screen_2d(
+      const cc::geometry::Screen2DRecord *records, std::size_t count,
+      const DrawState &state, cc::geometry::CpuReason family,
+      const cc::geometry::Screen2DClip &clip = {}, bool hud_canvas = false) override {
+    if (!supports_gpu_screen_2d())
+      return cc::geometry::Screen2DSubmission::unsupported;
+    VisualFloatScope float_scope;
+    require_producer_live();
+    if (mission_targets_unusable_ || suppress_model_draws_)
+      return cc::geometry::Screen2DSubmission::submitted;
+    if (!records || count == 0)
+      return cc::geometry::Screen2DSubmission::submitted;
+    if (state.blend && state.unsupported_blend)
+      throw std::runtime_error(
+          "Unsupported MW3 alpha blend factor pair: SRCBLEND=" +
+          std::to_string(state.source_blend) + " DESTBLEND=" +
+          std::to_string(state.destination_blend));
+
+    const auto reject_or_fallback = [&](const char *detail) {
+      if (geometry_mode_ == cc::geometry::Mode::gpu) {
+        std::string message = "Strict GPU geometry: GPU 2D submission failed (reason=";
+        message += cc::geometry::cpu_reason_name(family);
+        message += ", detail=";
+        message += detail;
+        message += ")";
+        throw std::runtime_error(message);
+      }
+      ++geometry_statistics_.screen_2d.fallbacks;
+      return cc::geometry::Screen2DSubmission::fallback;
+    };
+
+    if (state.wireframe)
+      return reject_or_fallback("wireframe-unsupported");
+    if (state.texture >= 0)
+      return reject_or_fallback("textured-draw-unsupported");
+    if (screen_2d_pipeline_unavailable_for_test_ || !renderer_)
+      return reject_or_fallback("pipeline-unavailable");
+    if (const char *reason = renderer_->screen_2d_unavailable_reason())
+      return reject_or_fallback(reason);
+
+    const auto first_kind = cc::geometry::screen_2d_kind(records[0]);
+    const std::uint32_t vertex_count =
+        cc::geometry::screen_2d_vertex_count(first_kind, records[0].segment_count,
+                                             records[0].kind_flags);
+    if (vertex_count == 0u)
+      return reject_or_fallback("invalid-primitive");
+    if (first_kind == cc::geometry::Screen2DKind::stroke_circle) {
+      const std::uint32_t segments = records[0].segment_count;
+      if (segments < 16u || segments > 16384u || (segments % 4u) != 0u ||
+          count != 3u * segments)
+        return reject_or_fallback("invalid-circle-segments");
+    }
+    for (std::size_t index = 1; index < count; ++index) {
+      if (cc::geometry::screen_2d_kind(records[index]) != first_kind ||
+          ((records[index].kind_flags ^ records[0].kind_flags) &
+           cc::geometry::kScreen2DStrokeUnclipped) != 0)
+        return reject_or_fallback("mixed-primitive-batch");
+    }
+
+    validate_producer_view(producer_view_);
+    auto viewport = viewport_;
+    if (producer_view_.present && producer_view_.canvas_available) {
+      viewport = {producer_view_.canvas.x, producer_view_.canvas.y,
+                  producer_view_.canvas.width, producer_view_.canvas.height};
+    }
+    if (viewport[2] <= 0 || viewport[3] <= 0)
+      return reject_or_fallback("invalid-viewport");
+
+    const bool hud =
+        hud_canvas || state.sharp ||
+        (state.depth_always && !authenticated_deferred_world_draw());
+
+    // World TL passes (atmosphere, sky/range replay and temporal ownership) consume
+    // TL vertices, not primitive records. Preserve their exact shading and depth
+    // contract through the counted reference route until they support expansion.
+    if (!hud)
+      return reject_or_fallback("world-scene-unsupported");
+
+    ensure_extent();
+    if (!scene_.draws.empty() && scene_.hud != hud) {
+      flush();
+      ensure_extent();
+    }
+    scene_.hud = hud;
+
+    if (count > screen_2d_capacity_ ||
+        scene_.screen_2d_records.size() > screen_2d_capacity_ - count)
+      return reject_or_fallback("buffer-full");
+
+    const float vx = float(viewport[0]);
+    const float vy = float(viewport[1]);
+    const auto scale_x = [&](float x) {
+      return (x - vx) * float(scene_.width) / float(viewport[2]);
+    };
+    const auto scale_y = [&](float y) {
+      return (y - vy) * float(scene_.height) / float(viewport[3]);
+    };
+    const unsigned first_instance = unsigned(scene_.screen_2d_records.size());
+    // Bounded geometric growth avoids per-draw heap reallocations while
+    // respecting screen_2d_capacity_; recycle_scene retains capacity across frames.
+    const std::size_t needed_records = scene_.screen_2d_records.size() + count;
+    if (needed_records > scene_.screen_2d_records.capacity()) {
+      constexpr std::size_t kInitialScreen2DReserve = 512;
+      std::size_t next_capacity =
+          std::max(scene_.screen_2d_records.capacity() * 2, kInitialScreen2DReserve);
+      if (next_capacity < needed_records)
+        next_capacity = needed_records;
+      if (next_capacity > screen_2d_capacity_)
+        next_capacity = screen_2d_capacity_;
+      scene_.screen_2d_records.reserve(next_capacity);
+    }
+    for (std::size_t index = 0; index < count; ++index) {
+      cc::geometry::Screen2DRecord transformed = records[index];
+      if (first_kind == cc::geometry::Screen2DKind::rect) {
+        transformed.data0[0] = scale_x(transformed.data0[0]);
+        transformed.data0[1] = scale_y(transformed.data0[1]);
+        transformed.data0[2] = scale_x(transformed.data0[2]);
+        transformed.data0[3] = scale_y(transformed.data0[3]);
+        if (transformed.data1[1] <= 0.f)
+          transformed.data1[1] = 1.f;
+      } else if (first_kind == cc::geometry::Screen2DKind::quad) {
+        transformed.data0[0] = scale_x(transformed.data0[0]);
+        transformed.data0[1] = scale_y(transformed.data0[1]);
+        transformed.data0[2] = scale_x(transformed.data0[2]);
+        transformed.data0[3] = scale_y(transformed.data0[3]);
+        transformed.data1[0] = scale_x(transformed.data1[0]);
+        transformed.data1[1] = scale_y(transformed.data1[1]);
+        transformed.data1[2] = scale_x(transformed.data1[2]);
+        transformed.data1[3] = scale_y(transformed.data1[3]);
+      }
+      scene_.screen_2d_records.push_back(transformed);
+    }
+
+    vk::Draw draw{};
+    draw.producer_view = producer_view_;
+    draw.texture = -1;
+    draw.sampler = ((state.address_u == 3 ? 3U : 1U) << 4) |
+                   ((state.address_v == 3 ? 3U : 1U) << 8) | 3U;
+    uint8_t source_factor = 5;
+    uint8_t destination_factor = 6;
+    if (state.multiply) {
+      source_factor = 1;
+      destination_factor = 3;
+    } else if (state.brighten) {
+      source_factor = 9;
+      destination_factor = 2;
+    } else if (state.subtract) {
+      source_factor = vk::kReverseSubtractBlend;
+      destination_factor = 2;
+    } else if (state.additive) {
+      source_factor = 2;
+      destination_factor = 2;
+    }
+    draw.key = {uint8_t(state.blend || state.multiply),
+                source_factor,
+                destination_factor,
+                1,
+                uint8_t(state.depth_always ? 8 : 7),
+                uint8_t(state.depth_write),
+                1,
+                0};
+    draw.push.target[0] = float(scene_.width);
+    draw.push.target[1] = float(scene_.height);
+    std::copy(fog_.begin(), fog_.end(), draw.push.fog);
+    // Preserve state.fog identically to append_draw: screen_2d.vert carries
+    // per-record specular alpha for d3d_scene.frag's vertex-fog mix.
+    draw.push.mode[0] = 2u | (state.fog ? 16u : 0u);
+    draw.push.mode[1] = 2u;
+    draw.push.mode[2] = 2u;
+
+    draw.scissor = producer_scissor(hud);
+    // Stroke triangles are clipped and alpha-quantized in logical space by the
+    // vertex shader. An additional rounded scissor can discard half-pixel rows.
+
+    draw.screen_2d = true;
+    draw.screen_2d_kind = first_kind;
+    draw.screen_2d_vertex_count = vertex_count;
+    draw.screen_2d_clip = {0.f, float(viewport[2]), 0.f, float(viewport[3])};
+    if (clip.active)
+      draw.screen_2d_clip = {float(clip.left), float(clip.right),
+                             float(clip.top), float(clip.bottom)};
+    draw.screen_2d_viewport = {vx, vy, float(viewport[2]), float(viewport[3])};
+    draw.first = first_instance;
+    draw.count = unsigned(count);
+
+    geometry_statistics_.screen_2d.total_primitives += count;
+    switch (family) {
+    case cc::geometry::CpuReason::screen_2d_canvas_rectangle:
+      geometry_statistics_.screen_2d.canvas_rectangles += count;
+      break;
+    case cc::geometry::CpuReason::screen_2d_canvas_stroke:
+      geometry_statistics_.screen_2d.canvas_strokes += count;
+      break;
+    case cc::geometry::CpuReason::screen_2d_hud_panel:
+      geometry_statistics_.screen_2d.hud_panels += count;
+      break;
+    case cc::geometry::CpuReason::tint_quad:
+      geometry_statistics_.screen_2d.tint_quads += count;
+      break;
+    default:
+      break;
+    }
+
+    if (!scene_.order.empty() && !scene_.order.back().clear) {
+      auto &previous = scene_.draws.back();
+      const bool can_coalesce =
+          previous.screen_2d &&
+          previous.screen_2d_kind == draw.screen_2d_kind &&
+          previous.screen_2d_vertex_count == draw.screen_2d_vertex_count &&
+          previous.screen_2d_clip == draw.screen_2d_clip &&
+          previous.screen_2d_viewport == draw.screen_2d_viewport &&
+          previous.screen_2d_kind != cc::geometry::Screen2DKind::stroke_circle &&
+          previous.first + previous.count == draw.first &&
+          previous.key.packed() == draw.key.packed() &&
+          std::memcmp(&previous.push, &draw.push, sizeof(draw.push)) == 0 &&
+          std::memcmp(&previous.scissor, &draw.scissor, sizeof(draw.scissor)) == 0 &&
+          ::platform::same_producer_view_bits(previous.producer_view, draw.producer_view);
+      if (can_coalesce) {
+        previous.count += draw.count;
+        observe_producer_draw(previous);
+        return cc::geometry::Screen2DSubmission::submitted;
+      }
+    }
+
+    const std::size_t draw_index = scene_.draws.size();
+    scene_.order.push_back({false, unsigned(draw_index)});
+    scene_.draws.push_back(std::move(draw));
+    observe_producer_draw(scene_.draws.back());
+    ++geometry_statistics_.screen_2d.batches;
+    return cc::geometry::Screen2DSubmission::submitted;
+  }
+
   void draw(Primitive primitive, const TLVertex *vertices, int count,
             const DrawState &state) override {
     require_producer_live();
@@ -2851,18 +3436,34 @@ public:
           "Unsupported MW3 alpha blend factor pair: SRCBLEND=" +
           std::to_string(state.source_blend) + " DESTBLEND=" +
           std::to_string(state.destination_blend));
-    // Only the explicitly marked 2D compositor may supply CPU vertices in
-    // strict mode. Depth-always also occurs in 3D overlays, so it cannot
-    // identify a HUD exemption.
-    if (count > 0 && !state.sharp &&
-        geometry_mode_ != cc::geometry::Mode::legacy) {
-      ++geometry_statistics_.cpu_draw_calls;
-      if (geometry_mode_ == cc::geometry::Mode::gpu)
-        throw std::runtime_error(
-            "Strict GPU geometry: CPU 3D draw is not implemented");
-    }
     if (suppress_model_draws_)
       return;
+    // Only the explicitly marked 2D compositor may supply CPU vertices in
+    // strict mode. Depth-always also occurs in 3D overlays, so it cannot
+    // identify a HUD exemption. Suppressed native draws (replaced in
+    // begin_model_draw) are excluded so replaced models are not double-counted.
+    if (count > 0 && geometry_mode_ != cc::geometry::Mode::legacy) {
+      if (state.sharp) {
+        if (state.texture >= 0)
+          ++geometry_statistics_.sharp_cpu_canvas_draws;
+      } else {
+        const auto reason = ::platform::classify_cpu_draw(primitive, state);
+        std::uint32_t name_id = state.cpu_diagnostic.name_id;
+        // Select the preinterned producer name when a higher-priority classifier
+        // overrode a model diagnostic or the scope requested the static sentinel.
+        // Preserve kNoNameId (0) for unnamed rejected models when reasons match.
+        if (state.cpu_diagnostic.reason != reason ||
+            name_id == cc::geometry::CpuCensus::kStaticNameId) {
+          name_id = cpu_static_names_[cc::geometry::cpu_reason_index(reason)]
+                                      [cpu_primitive_slot(primitive)];
+        }
+        ++geometry_statistics_.cpu_draw_calls;
+        cpu_census_.note_draw(reason, name_id);
+        if (geometry_mode_ == cc::geometry::Mode::gpu)
+          throw std::runtime_error(cc::geometry::strict_draw_error(
+              reason, cpu_census_.name_for(name_id)));
+      }
+    }
     if (state.texture >= 0 &&
         std::size_t(state.texture) < textures_.size() &&
         deferred_material_binding_ &&
@@ -2986,10 +3587,8 @@ public:
                         producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom)))
         return;
       const bool glass = !wet_pass && count > 0 && vertices[0].tu >= mw34::world_rain::kCanopyFieldU;
-      if (glass && canopy_texture_ < 0)
-        return;  // no field uploaded yet
-      if (glass)
-        rain.texture = canopy_texture_;
+      if (glass && !bridge_config_.canopy_drops)
+        return;
       // The pass lies far behind everything (so the transparent sort draws it
       // first) but covers every pixel: it does its own depth reading.
       if (wet_pass)
@@ -3016,8 +3615,10 @@ public:
         submitted = lit;
       }
       append_draw(primitive, submitted, count, rain, false);
-      if (glass && !scene_.order.empty() && !scene_.order.back().clear)
+      if (glass && !scene_.order.empty() && !scene_.order.back().clear) {
         scene_.draws.back().scene_color = true;
+        scene_.draws.back().canopy_glass = true;
+      }
       if (wet_pass && !scene_.order.empty() && !scene_.order.back().clear) {
         auto &pass = scene_.draws.back();
         // u 200 and up: the effects reflection, drawn last, adding the
@@ -3231,6 +3832,8 @@ private:
     renderer_->reset_gameplay_world();
   }
   void clear_producer_work(bool failed) noexcept {
+    temporal_frame_since_present_ = false;
+    try { reset_drawn_camera_history(); } catch (...) {}
     const auto previous_view = producer_view_;
     scene_ = {};
     pending_local_packets_.clear();
@@ -3355,12 +3958,62 @@ private:
     }
     if (found != prepared_normals_.end())
       return found->second;
-    const auto handle = create_sourced_texture(
-        int(image.width), int(image.height),
-        reinterpret_cast<const uint8_t *>(image.pixels.data()), vk::TextureSource::normal);
+    int32_t handle;
+    if (owner) {
+      // As in prepared_texture: a skin's normal map can be evicted under this slot.
+      handle = create_sourced_texture(int(image.width), int(image.height),
+                                      reinterpret_cast<const uint8_t *>(image.pixels.data()),
+                                      vk::TextureSource::normal);
+    } else {
+      handle = create_model_texture(image.width, image.height, vk::TextureSource::normal,
+                                    [&](Texture &entry) { entry.prepared_normal = &image; });
+    }
     prepared_normals_.emplace(&image, handle);
     if (owner) prepared_skin_normal_owners_.emplace(&image, owner);
     return handle;
+  }
+
+  bool temporal_dump_diagnostics_enabled() const noexcept {
+    return bridge_config_.temporal_inputs && !bridge_config_.temporal_dump_frames.empty();
+  }
+
+  // The producer is synchronous. Packets retain this copied label, never the
+  // borrowed native node or source-asset string.
+  static std::array<char, 32> temporal_diag_asset(const void *source_node) noexcept {
+    const auto *node = static_cast<const zcls::Node *>(source_node);
+    return mw34::temporal::copy_temporal_diag_name(
+        node && node->source_asset ? node->source_asset->name.c_str() : nullptr);
+  }
+
+  static mw34::temporal::TemporalKeyReason map_temporal_reject_reason(
+      ::platform::ModelDrawContext::TemporalRejectReason reason) noexcept {
+    using Src = ::platform::ModelDrawContext::TemporalRejectReason;
+    using Dst = mw34::temporal::TemporalKeyReason;
+    switch (reason) {
+    case Src::None:
+    case Src::NoLifetime:
+    case Src::Sky:
+      return Dst::no_lifetime;
+    case Src::Blended:
+      return Dst::blended;
+    case Src::Morphing:
+      return Dst::morphing;
+    case Src::Overlay:
+      return Dst::overlay;
+    case Src::Cycling:
+      return Dst::cycling;
+    case Src::Height:
+      return Dst::height;
+    case Src::WrongView:
+      return Dst::wrong_view;
+    }
+    return Dst::no_lifetime;
+  }
+
+  void record_temporal_draw_diag(vk::Draw &draw,
+                                 const mw34::temporal::TemporalDrawDiag &diag) {
+    if (temporal_dump_diagnostics_enabled())
+      draw.temporal_diag = std::make_shared<mw34::temporal::TemporalDrawDiag>(diag);
   }
 
   void append_draw(Primitive primitive, const TLVertex *vertices, int count,
@@ -3742,6 +4395,16 @@ private:
                             ? 2 | diffuse
                             : (state.alpha_modulate ? 4 : 2) | texture;
     draw.scissor = producer_scissor(hud);
+    draw.static_scenery =
+        bridge_config_.temporal_inputs && state.static_scenery && !hud && !depth_only &&
+        !state.native_sky && !state.sharp && !state.blend && !state.multiply &&
+        !state.additive && !state.brighten && !state.subtract && !state.depth_always &&
+        state.depth_write && !state.alpha_modulate && !draw.height_binding && !draw.detail_role &&
+        !(draw.push.mode[0] & 32U) &&
+        state.effect_sprite.kind == ::platform::EffectSpriteKind::None &&
+        producer_view_.present &&
+        (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
+         producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom);
     if (native_ground_draw_eligible(state, hud, depth_only, geometry_debug_,
                                     primitive == Primitive::kPoints)) {
       apply_fixture_observation(draw, deferred_fixture_observation(state.texture));
@@ -3759,7 +4422,7 @@ private:
     }
     if (!scene_.order.empty() && !scene_.order.back().clear) {
       auto &previous = scene_.draws.back();
-      if (!previous.model && previous.depth_only == draw.depth_only &&
+      if (!previous.model && !previous.screen_2d && previous.depth_only == draw.depth_only &&
           previous.native_sky == draw.native_sky &&
           ::platform::same_producer_view_bits(previous.producer_view, draw.producer_view) &&
           previous.texture == draw.texture &&
@@ -3782,6 +4445,8 @@ private:
           previous.prepared_model == draw.prepared_model &&
           previous.producer == draw.producer && previous.stable_key == draw.stable_key &&
           previous.key.packed() == draw.key.packed() && !previous.wet_pass &&
+          !previous.canopy_glass && !draw.canopy_glass &&
+          (!bridge_config_.temporal_inputs || previous.static_scenery == draw.static_scenery) &&
           previous.effects_reflection_source == draw.effects_reflection_source &&
           std::memcmp(&previous.push, &draw.push, sizeof(draw.push)) == 0) {
         if (previous.lit_normals && draw.lit_normals) {
@@ -3803,12 +4468,38 @@ private:
           previous.raw_fog = std::move(merged_fog);
         }
         previous.count += drawn;
+        if (temporal_dump_diagnostics_enabled() && previous.temporal_diag)
+          ++previous.temporal_diag->logical_draws;
         observe_producer_draw(previous);
         return;
       }
     }
-    scene_.order.push_back({false, unsigned(scene_.draws.size())});
-    scene_.draws.push_back(std::move(draw));
+    const std::size_t draw_index = scene_.draws.size();
+    if (temporal_dump_diagnostics_enabled()) {
+      mw34::temporal::TemporalDrawDiag diag{};
+      diag.path = mw34::temporal::TemporalDrawPath::cpu_tl;
+      diag.has_producer_reason = true;
+      if (draw.static_scenery) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::static_scenery;
+      } else if (draw.height_binding) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::height;
+      } else if (draw.detail_role) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::cycling;
+      } else if (hud || depth_only || state.depth_always) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::overlay;
+      } else if (state.blend || state.multiply || !state.depth_write) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::blended;
+      } else if (!producer_view_.present ||
+                 (producer_view_.purpose != ::platform::ProducerPurpose::MainWorld &&
+                  producer_view_.purpose != ::platform::ProducerPurpose::WorldZoom)) {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::wrong_view;
+      } else {
+        diag.producer_reason = mw34::temporal::TemporalKeyReason::no_lifetime;
+      }
+      record_temporal_draw_diag(draw, diag);
+    }
+    scene_.order.push_back({false, unsigned(draw_index)});
+    add_draw(std::move(draw));
     observe_producer_draw(scene_.draws.back());
     if (sharp)
       ++gpu_sharp_draws_;
@@ -3943,7 +4634,7 @@ private:
     }
     const auto free =
         std::find_if(textures_.begin(), textures_.end(),
-                     [](const Texture &entry) { return entry.pixels.empty(); });
+                     [](const Texture &entry) { return !entry.has_content(); });
     const auto handle = int32_t(free - textures_.begin());
     if (free == textures_.end()) {
       textures_.emplace_back();
@@ -3977,6 +4668,41 @@ private:
     }
   }
 
+  // Makes a texture slot whose texels stay in an image a loaded model owns.
+  // PreparedModels keeps those images unchanged for as long as this renderer
+  // exists, so the slot needs no copy (#1277). `set_source` points it at the image.
+  template <class SetSource>
+  int32_t create_model_texture(unsigned width, unsigned height, vk::TextureSource source,
+                               SetSource set_source) {
+    const auto handle = allocate_texture_slot(int(width), int(height), source);
+    mw34::materials::SurfaceKey source_key{};
+    mw34::materials::get_active_surface_key(&source_key);
+    set_source(textures_.at(std::size_t(handle)));
+    publish_texture_update(handle, source_key);
+    return handle;
+  }
+
+  // The RGBA8 texels to send to the graphics card for a texture.
+  std::vector<std::uint32_t> upload_pixels(int32_t handle) {
+    auto &entry = textures_.at(std::size_t(handle));
+    if (entry.prepared_image)
+      return image_pixels(*entry.prepared_image);
+    if (entry.prepared_normal)
+      return entry.prepared_normal->pixels;
+    if (entry.world_normal < 0 || entry.world_normal_reloaded)
+      return entry.pixels.expand();
+    // A world normal map is sent once and then only again if the card ran out of
+    // memory and freed it (#496) or the send failed. Its first send gives up the
+    // copy. If it is needed again, a card this short of memory may ask often, so
+    // it is read once more and kept.
+    if (!entry.pixels.empty())
+      return entry.pixels.take();
+    const auto &image = surface_normal_image(entry.world_normal);
+    entry.pixels.store(image.pixels32.data(), image.pixels32.size(), entry.pack16);
+    entry.world_normal_reloaded = true;
+    return entry.pixels.expand();
+  }
+
   int32_t create_owned_texture(int width, int height, std::vector<std::uint32_t> pixels,
                                vk::TextureSource source, mw34::texture_staging::Pack16 pack16) {
     const auto handle = allocate_texture_slot(width, height, source);
@@ -3988,9 +4714,9 @@ private:
     if (entry.scene_index != no_binding || entry.sharp_index != no_binding) {
       flush();
     }
-    // Prepared albedo conversion already owns this complete RGBA plane. Keep
-    // that allocation instead of zeroing and copying a second full image.
-    entry.pixels = std::move(pixels);
+    // The caller already owns this complete RGBA plane. Keep that allocation
+    // instead of copying a second full image, unless it fits in 16 bits.
+    entry.pixels.store(std::move(pixels), pack16);
     entry.pack16 = pack16;
     publish_texture_update(handle, source_key);
     return handle;
@@ -4055,12 +4781,21 @@ private:
       textures_.at(found->second).group_load_epoch = group_load_epoch_;
       return found->second;
     }
-    auto pixels = image_pixels(image);
-    const auto handle =
-        create_owned_texture(int(image.width), int(image.height), std::move(pixels),
-                             vk::TextureSource::prepared_skin,
-                             // image_pixels widened the prepared RGB565 plane, alpha 255 (#518).
-                             mw34::texture_staging::Pack16::r5g6b5);
+    // image_pixels widens the prepared RGB565 plane, alpha 255 (#518).
+    constexpr auto pack16 = mw34::texture_staging::Pack16::r5g6b5;
+    int32_t handle;
+    if (owner) {
+      // An alternate skin can be dropped from its cache while this slot is still
+      // drawn, so the slot needs its own copy.
+      handle = create_owned_texture(int(image.width), int(image.height), image_pixels(image),
+                                    vk::TextureSource::prepared_skin, pack16);
+    } else {
+      handle = create_model_texture(image.width, image.height, vk::TextureSource::prepared_skin,
+                                    [&](Texture &entry) {
+                                      entry.prepared_image = &image;
+                                      entry.pack16 = pack16;
+                                    });
+    }
     // The prepared reader preserves a declared hash without checking it. This
     // immutable slot gets an exact key from its complete visible RGB565 plane.
     textures_.at(handle).surface_key = prepared_fixture_key(image);
@@ -4100,7 +4835,8 @@ private:
   }
 
   void emit_prepared(const PreparedBatchDraw &source,
-                     const ::platform::ModelDrawContext &context) {
+                     const ::platform::ModelDrawContext &context,
+                     ::platform::CpuDrawDiagnostic &cpu_diagnostic) {
     VisualFloatScope guard;
     CpuInterval interval(cpu_profile_ ? &prepared_emit_ticks_ : nullptr);
     if (geometry_mode_ != cc::geometry::Mode::legacy &&
@@ -4108,11 +4844,32 @@ private:
       emit_gpu_prepared(source, context, prepared_fog());
       return;
     }
-    if (geometry_mode_ == cc::geometry::Mode::gpu)
-      throw std::runtime_error(
-          "Strict GPU geometry: prepared deformation is not implemented");
-    if (geometry_mode_ != cc::geometry::Mode::legacy)
+    if (geometry_mode_ != cc::geometry::Mode::legacy) {
+      // First-refusal-wins: if the stock producer already counted a refusal
+      // before begin_model_draw, keep its reason and interned name across all
+      // late CPU prepared batches. Otherwise count prepared_cpu_deformation
+      // once on the first CPU-deformed batch of this model invocation.
+      if (cpu_diagnostic.reason == cc::geometry::CpuReason::none) {
+        const auto *node = static_cast<const zcls::Node *>(context.node);
+        const char *node_name = node ? node->name() : nullptr;
+        const std::uintptr_t node_ptr = reinterpret_cast<std::uintptr_t>(node);
+        const std::uint32_t node_serial = node ? node->serial : 0;
+        const std::uintptr_t model_ptr =
+            reinterpret_cast<std::uintptr_t>(node ? node->model : nullptr);
+        ++geometry_statistics_.unsupported_models;
+        const std::uint32_t name_id = cpu_census_.note_model(
+            cc::geometry::CpuReason::prepared_cpu_deformation,
+            group_load_epoch_, node_ptr, node_serial, model_ptr, node_name);
+        cpu_diagnostic = {cc::geometry::CpuReason::prepared_cpu_deformation, name_id};
+      }
+      if (geometry_mode_ == cc::geometry::Mode::gpu) {
+        ++geometry_statistics_.cpu_draw_calls;
+        cpu_census_.note_draw(cpu_diagnostic.reason, cpu_diagnostic.name_id);
+        throw std::runtime_error(cc::geometry::strict_draw_error(
+            cpu_diagnostic.reason, cpu_census_.name_for(cpu_diagnostic.name_id)));
+      }
       ++prepared_cpu_fallback_batches_;
+    }
     const auto staged = prepared_draw_cache_.get(
         source, context, viewport_, scene_.width, scene_.height,
         prepared_geometry(*source.batch), lighting_.enabled,
@@ -4133,9 +4890,13 @@ private:
                            staged->vertices.end());
     cpu_clipped_triangles_ += staged->clipped_triangles;
     if (draw.count) {
+      if (geometry_mode_ != cc::geometry::Mode::legacy) {
+        ++geometry_statistics_.cpu_draw_calls;
+        cpu_census_.note_draw(cpu_diagnostic.reason, cpu_diagnostic.name_id);
+      }
       apply_fixture_observation(draw, capture_fixture_prepared(source, texture));
       scene_.order.push_back({false, unsigned(scene_.draws.size())});
-      scene_.draws.push_back(std::move(draw));
+      add_draw(std::move(draw));
       observe_producer_draw(scene_.draws.back());
       ++prepared_batches_;
     }
@@ -4163,7 +4924,14 @@ private:
       return;
     }
     VisualFloatScope float_scope;
-    if (!terrain_albedo_.freeze([&](int handle) -> const Texture & { return textures_.at(handle); }))
+    struct GroundTexels {
+      std::uint64_t version;
+      std::vector<std::uint32_t> pixels;
+    };
+    const auto ground_texels = [&](int handle) {
+      return GroundTexels{textures_.at(handle).version, upload_pixels(handle)};
+    };
+    if (!terrain_albedo_.freeze(ground_texels))
       return;
     // The backend reads mutable lighting settings when it renders packets.
     // Finish all posted work before changing them.
@@ -4203,8 +4971,17 @@ private:
       throw std::logic_error("Core editor routing requires its producer thread");
   }
 
+  // Scenes overlap on the GPU only with the render thread, so the single-threaded path
+  // stays as it was (#1150). The renderer reads MW3_CC_SCENE_OVERLAP=0 or 1 itself;
+  // that wins, for comparisons.
+  void choose_scene_overlap() {
+    if (worker_ && !std::getenv("MW3_CC_SCENE_OVERLAP"))
+      renderer_->set_scene_overlap(true);
+  }
+
   void initialize_renderer() {
     forget_hud();
+    const bool replacing_renderer = bool(renderer_);
     if (renderer_) {
       // A normal scene reset retires the old device's owner on the producer.
       // Never turn a failed editor/device lifetime into automatic recovery.
@@ -4223,6 +5000,8 @@ private:
     ++device_generation_;
     mission_targets_admitted_ = false;
     mission_targets_device_generation_ = 0;
+    pending_canopy_update_ = {};
+    canopy_reset_pending_ = true;
     renderer_ = std::make_unique<vk::Renderer>(
         vk::Renderer::ColorTarget::rgba8, std::move(source), quality_,
         !prepared_.empty() || geometry_mode_ != cc::geometry::Mode::legacy ||
@@ -4232,7 +5011,14 @@ private:
         // even when the original models stay on the CPU path.
         geometry_mode_ != cc::geometry::Mode::legacy || !terrain_detail_.empty(),
         bridge_config_);
+    if (bridge_config_.temporal_inputs && replacing_renderer) {
+      // Device recreation can happen after begin_drawn_frame. Retain only the
+      // producer's completed clock, never snapshots containing old GPU handles.
+      renderer_->camera_history = mw34::temporal::History{drawn_camera_frame_.completed_frame()};
+      renderer_->invalidate_camera_history(mw34::temporal::Reset::transition);
+    }
     renderer_->set_health_session(health_session_);
+    choose_scene_overlap();
 #ifndef MW3_PACKAGE_BUILD
     renderer_->set_optional_upload_cap_bytes(dev_zoom_cap_bytes_);
     renderer_->set_zoom_stats_enabled(dev_zoom_stats_enabled_);
@@ -4616,7 +5402,7 @@ private:
       if (handle < 0 || std::size_t(handle) >= textures_.size())
         return;
       const auto &slot = textures_[std::size_t(handle)];
-      if (!slot.pixels.empty() && slot.group_load_epoch == group_load_epoch_ &&
+      if (slot.has_content() && slot.group_load_epoch == group_load_epoch_ &&
           slot.surface_key.hash && seen.insert(handle).second)
         handles.push_back(handle);
     };
@@ -4654,6 +5440,23 @@ private:
   // Outside a loading session the call is a no-op.
   static void preload_checkpoint() noexcept { ::platform::loading::checkpoint(); }
 
+  // Has the driver compile the scene's shaders while the mission loads, not when an
+  // effect is first seen in play. Pipelines already built cost nothing here.
+  void warm_scene_pipelines() {
+    if (!renderer_ || producer_failed_)
+      return;
+    VisualFloatScope float_scope;
+    if (worker_)
+      worker_->drain();
+    renderer_->begin_preload();
+    struct PreloadGuard {
+      vk::Renderer &renderer;
+      ~PreloadGuard() { renderer.end_preload(); }
+    } preload_guard{*renderer_};
+    for (std::size_t index = 0; renderer_->warm_scene_pipeline(index); ++index)
+      preload_checkpoint();
+  }
+
   void preload_texture_handle(int32_t handle, PreloadTextureStage stage,
                               std::vector<PendingTextureReceipt> &pending) {
     preload_checkpoint();
@@ -4677,18 +5480,23 @@ private:
     if (pending.size() == pending.capacity())
       pending.reserve(std::max<std::size_t>(16, pending.size() * 2));
     const std::uint64_t staged_bytes =
-        std::uint64_t(entry.pixels.size()) * sizeof(std::uint32_t);
+        std::uint64_t(texture_width) * texture_height * sizeof(std::uint32_t);
     vk::TextureRef texture_ref{texture_key,
                                texture_version,
                                texture_width,
                                texture_height,
                                vk::TexFormat::rgba8888,
                                {},
-                               entry.pixels,
+                               upload_pixels(handle),
                                entry.source,
                                entry.pack16};
     if (!renderer_->preload_texture(texture_ref)) {
       preload_test_state_.failed_texture_handle = handle;
+      // Not sent: a world normal map that gave up its copy gets it back, so its
+      // first draw does not have to read the pack again.
+      auto &unsent = textures_.at(std::size_t(handle));
+      if (unsent.world_normal >= 0 && unsent.pixels.empty())
+        unsent.pixels.store(std::move(texture_ref.pixels32), unsent.pack16);
       return;
     }
     pending.push_back({texture_key, receipt_stamp, staged_bytes, stage});
@@ -4808,7 +5616,7 @@ private:
         const auto source_count = textures_.size();
         for (std::size_t index = 0; index < source_count; ++index) {
           const auto &slot = textures_[index];
-          if (!slot.pixels.empty() && slot.group_load_epoch == group_load_epoch_ &&
+          if (slot.has_content() && slot.group_load_epoch == group_load_epoch_ &&
               slot.surface_key.hash && seen.insert(int32_t(index)).second)
             normal_handles.push_back(int32_t(index));
         }
@@ -4958,7 +5766,7 @@ private:
           if (renderer_->preload_stopped())
             break;
           if (handle < 0 || std::size_t(handle) >= textures_.size() ||
-              textures_[std::size_t(handle)].pixels.empty())
+              !textures_[std::size_t(handle)].has_content())
             break;
           preload_texture_handle(handle, PreloadTextureStage::effects, pending_receipts);
         }
@@ -5023,12 +5831,12 @@ private:
   unsigned bind_texture(int handle, bool sharp) {
     // #496: the renderer frees textures when video memory runs out during play.
     // Dropping their receipts makes the next frame that draws one send its
-    // pixels again, which this frontend keeps for every live texture. The
+    // pixels again, which upload_pixels() can produce for every live texture. The
     // receipt comes back once they are sent, so later frames don't copy them
     // again; if that upload fails too, the renderer reports the key again.
     sync_freed_texture_receipts();
     auto &entry = textures_.at(handle);
-    if (entry.pixels.empty()) {
+    if (!entry.has_content()) {
       throw std::runtime_error("mw3-re draw references a released texture");
     }
     const auto key = std::uint64_t(handle) * 2 + unsigned(sharp) + 1;
@@ -5057,7 +5865,7 @@ private:
         current->second != std::array<std::uint64_t, 3>{ref.hash, w, h}) {
       // Held readback is already straight RGBA at the output extent. Its
       // nearest SSAA sampling must preserve alpha-zero RGB as well.
-      ref.pixels32 = entry.pixels;
+      ref.pixels32 = upload_pixels(handle);
       if (receipts_to_restore_.erase(ref.key))
         submitted_textures_[ref.key] = {ref.hash, w, h};
     }
@@ -5116,9 +5924,10 @@ private:
   // The main view's camera for the wet screen pass (world_rain_camera).
   std::array<float, 12> wet_camera_{};
   bool wet_camera_valid_ = false;
-  // Ours (#997): the cockpit glass's water field texture (-1 none yet).
-  int32_t canopy_texture_ = -1;
-  int canopy_width_ = 0, canopy_height_ = 0;
+  // Ours (#1148): pending GPU canopy droplet update attached once to the next
+  // non-HUD, non-canvas scene packet.
+  mw34::world_rain::CanopySceneUpdate pending_canopy_update_{};
+  bool canopy_reset_pending_ = true;
   float rain_clock_ = 0.0f;
   bool rain_clock_valid_ = false;
   bool display_hdr_ = false;
@@ -5151,6 +5960,8 @@ private:
   // profile database (no borrowed native pointers).
   ::platform::MissionIdentity current_mission_identity_{};
   std::string current_mission_id_;
+  std::string mission_region_, region_mission_id_; // See mission_region().
+  std::uint64_t mission_region_generation_{};      // Counts changes of mission_region().
   bool mission_world_loaded_{};
   mw34::campaign::ResolvedMissionLighting current_mission_lighting_{};
   mw34::flare::LampSlots flare_slots_;
@@ -5165,6 +5976,7 @@ private:
   // Validate the original request before sanitizing or loading prepared models.
   const RendererBridgeConfig bridge_config_;
   sdlfe::benchmark::Run* benchmark_run_{};
+  CameraHistoryEnableScope camera_history_scope_;
   std::optional<double> benchmark_time_;
   sdlfe::benchmark::EffectCounts benchmark_effects_;
   uint64_t benchmark_swapchain_{};
@@ -5175,6 +5987,8 @@ private:
   // How many stock terrain models drew the refined mesh, for the shutdown log.
   mutable uint64_t terrain_detail_models_{};
   cc::geometry::Statistics geometry_statistics_;
+  std::size_t screen_2d_capacity_{cc::geometry::kMaxScreen2DPrimitivesPerScene};
+  bool screen_2d_pipeline_unavailable_for_test_{false};
   struct NativeGeometry {
     std::weak_ptr<const cc::geometry::Resource> source;
     std::shared_ptr<const vk::ModelGeometry> geometry;
@@ -5202,6 +6016,8 @@ private:
   bool strict_wait_timed_out_ = false;
   std::mutex recycle_mutex_;
   std::vector<vk::Scene> recycled_scenes_;
+  // Draws in the largest scene so far in this mission.
+  std::size_t most_scene_draws_ = 0;
   std::map<std::uint64_t, std::array<std::uint64_t, 3>> submitted_textures_;
   // Receipts dropped because the renderer freed the texture (#496), restored
   // once its pixels have been sent again.
@@ -5255,11 +6071,17 @@ private:
   std::uint64_t prepared_batches_{}, retired_model_draws_{},
       cpu_clipped_triangles_{}, named_textures_{};
   bool suppress_model_draws_{};
+  cc::geometry::CpuReason last_model_submission_refusal_{
+      cc::geometry::CpuReason::backend_refusal};
+  cc::geometry::CpuCensus cpu_census_;
+  std::array<std::array<std::uint32_t, 3>, cc::geometry::kCpuReasonCount> cpu_static_names_{};
   std::uint64_t retired_model_uploads_{};
   std::uint64_t retired_lit_draws_{}, retired_normal_draws_{};
   unsigned texture_limit_{}, resident_width_{}, resident_height_{};
   bool resident_frontend_{false}, resident_mission_targets_{false};
   bool frontend_canvas_scope_{false};
+  mw34::temporal::DrawnFrame drawn_camera_frame_;
+  bool temporal_frame_since_present_{};
   struct FailedResizeExtent {
     unsigned width{0};
     unsigned height{0};
@@ -5271,6 +6093,7 @@ private:
   int held_width_{}, held_height_{};
   int32_t present_window_width_{}, present_window_height_{};
   bool window_bound_{}, presented_{}, reported_resident_{}, reset_pending_{};
+  bool window_was_hidden_{};
   const bool cpu_profile_ = cpu_profile_requested();
   mw34::timing::ProducerResourceTiming producer_resource_timing_{};
   std::uint64_t render_ticks_{}, transport_ticks_{};
@@ -5286,6 +6109,7 @@ private:
   const bool prepared_cache_enabled_;
   const std::size_t local_staging_budget_;
   PreparedDrawCache prepared_draw_cache_;
+  std::optional<ThorShotObserver> thor_shot_observer_;
 };
 
 } // namespace
@@ -5372,6 +6196,8 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   config.missile_exhaust = !assets.missile_exhaust_explicit || assets.missile_exhaust;
   config.enhanced_explosions_catalog = assets.enhanced_explosions_catalog;
   config.blast_sheets = assets.blast_sheets;
+  config.night_visibility_gain = mw34::night_visibility::shadow_gain(assets.night_visibility);
+  config.daytime_lighting = assets.daytime_lighting;
   config.world_rain = assets.world_rain_explicit && assets.world_rain;
   config.canopy_drops = config.world_rain && assets.canopy_drops;
   if (assets.environment) {
@@ -5395,6 +6221,8 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
   // above stays verbatim: stage_mw3_re_runtime.py detects the vsync capability
   // from it.
   if (assets.benchmark_run) config.vsync = false;
+  // A benchmark compares the presented pixels and must not pay for the monitor.
+  config.performance_monitor = assets.performance_monitor && !assets.benchmark_run;
   config.require_immediate_present = assets.benchmark_run != nullptr;
   config.strict_swapchain_readback = assets.benchmark_run && assets.benchmark_run->strict();
 #ifndef MW3_PACKAGE_BUILD
@@ -5409,7 +6237,19 @@ RendererBridgeConfig configure_bridge(sdlfe::RendererBackend backend,
     throw std::runtime_error("Benchmark does not allow active renderer diagnostics");
   if (assets.benchmark_run && config.world_scale_percent != 100)
     throw std::runtime_error("Benchmark requires --cc-world-scale 100");
+#ifdef MW3_PACKAGE_BUILD
   config.temporal_inputs = false;
+  config.temporal_jitter = false;
+  config.temporal_dump_frames.clear();
+  config.temporal_dump_dir.clear();
+#else
+  if (assets.benchmark_run) {
+    config.temporal_inputs = false;
+    config.temporal_jitter = false;
+    config.temporal_dump_frames.clear();
+    config.temporal_dump_dir.clear();
+  }
+#endif
   config.gpu_models = (assets.geometry != "legacy");
   config.geometry = assets.geometry;
   config.render_thread = assets.render_thread;
@@ -5556,6 +6396,40 @@ void testing::emit_prepared_batch_for_test(VulkanFrameRenderer &renderer,
     typed->emit_prepared_batch_for_test(draw, context);
 }
 
+void testing::emit_prepared_for_test(VulkanFrameRenderer &renderer,
+                                     const PreparedBatchDraw &draw,
+                                     const ::platform::ModelDrawContext &context,
+                                     std::size_t batch_count) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->emit_prepared_for_test(draw, context, batch_count);
+}
+
+void testing::set_screen_2d_capacity_for_test(VulkanFrameRenderer &renderer,
+                                              std::size_t max_records) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_screen_2d_capacity_for_test(max_records);
+}
+
+void testing::set_screen_2d_pipeline_unavailable_for_test(VulkanFrameRenderer &renderer,
+                                                          bool unavailable) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_screen_2d_pipeline_unavailable_for_test(unavailable);
+}
+
+void testing::set_screen_2d_rounding_unsupported_for_test(VulkanFrameRenderer &renderer,
+                                                        bool independence) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_screen_2d_rounding_unsupported_for_test(independence);
+}
+
 std::size_t testing::pending_skin_retirements(VulkanFrameRenderer &renderer) {
     auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
     if (!typed)
@@ -5613,6 +6487,9 @@ PreloadTestState preload_test_state(VulkanFrameRenderer &renderer) {
 }
 bool has_texture_receipt(VulkanFrameRenderer &renderer, int32_t handle, bool sharp) {
   return preload_impl(renderer).texture_receipt_for_test(handle, sharp);
+}
+bool scene_overlap(VulkanFrameRenderer &renderer) {
+  return preload_impl(renderer).backend_for_test().scene_overlap();
 }
 bool is_texture_gpu_resident(VulkanFrameRenderer &renderer, int32_t handle, bool sharp) {
   return preload_impl(renderer).backend_for_test().texture_resident(std::uint64_t(handle) * 2 + unsigned(sharp) + 1);
@@ -5698,6 +6575,41 @@ MissionTargetTestState mission_target_test_state(VulkanFrameRenderer &renderer) 
           backend.target_generation(),
           backend.zoom_vram_stats().target_allocations};
 }
+void set_mission_targets_unusable_for_test(VulkanFrameRenderer &renderer, bool unusable) {
+  preload_impl(renderer).set_mission_targets_unusable_for_test(unusable);
+}
+void reset_drawn_camera_history_with_null_backend_for_test(VulkanFrameRenderer &renderer) {
+  preload_impl(renderer).reset_drawn_camera_history_with_null_backend_for_test();
+}
+CanopyGpuTestState canopy_gpu_test_state(VulkanFrameRenderer &renderer) {
+  auto &backend = preload_impl(renderer).backend_for_test();
+  const auto probe = backend.probe_canopy_for_test();
+  return {probe.compute_dispatches,
+          backend.uploads,
+          probe.drop_count,
+          probe.field_width,
+          probe.field_height,
+          probe.render_width,
+          probe.render_height,
+          probe.bead_texels,
+          probe.film_texels,
+          probe.film_sum,
+          probe.device_local};
+}
+TemporalInputsTestReadback temporal_inputs_readback(VulkanFrameRenderer &renderer) {
+  auto &backend = preload_impl(renderer).backend_for_test();
+  auto rb = backend.temporal_inputs_readback_for_test();
+  return {rb.width,
+          rb.height,
+          rb.allocated,
+          rb.allocation_count,
+          static_cast<std::uint32_t>(rb.depth_layout),
+          static_cast<std::uint32_t>(rb.motion_layout),
+          static_cast<std::uint32_t>(rb.validity_layout),
+          std::move(rb.depth),
+          std::move(rb.motion),
+          std::move(rb.validity)};
+}
 
 struct RigidCaptureTestAccess {
     static FrameRenderer &impl(VulkanFrameRenderer &renderer) {
@@ -5742,12 +6654,14 @@ struct RigidCaptureTestAccess {
         const int idx = int(r.surface_normals_.cache.textures.size());
         r.surface_normals_.cache.textures.push_back(std::move(record));
         r.surface_normals_.cache.register_authored(key, idx);
+        r.forget_surface_answers();
     }
     static void seed_authored_no_normal(VulkanFrameRenderer &renderer,
                                         const mw34::materials::SurfaceKey &key) {
         auto &r = impl(renderer);
         r.surface_normals_.loaded = true;
         r.surface_normals_.cache.register_authored(key, -1);
+        r.forget_surface_answers();
     }
     static void mutate_normal_record(VulkanFrameRenderer &renderer, int index,
                                      std::uint32_t width, std::uint32_t height,
@@ -5783,7 +6697,7 @@ struct RigidCaptureTestAccess {
         auto &slot = impl(renderer).textures_.at(std::size_t(handle));
         slot.width = width;
         slot.height = height;
-        slot.pixels = std::move(pixels);
+        slot.pixels.store(std::move(pixels), mw34::texture_staging::Pack16::none);
     }
 };
 

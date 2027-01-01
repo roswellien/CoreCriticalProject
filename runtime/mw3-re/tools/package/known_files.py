@@ -1,4 +1,4 @@
-"""The files our Setups installed before they wrote rebuild-files.sha256 (2026-11-29; re-setup-kit docs/plan-old-installs.md,
+"""The files our Setups installed before they wrote rebuild-files.sha256 (2026-11-29; re-kit docs/plan-old-installs.md,
 the record-less path): every name and SHA-256 any such release's win64 zip held, so an earlier Setup's folder that no
 uninstaller points to is cleared of exactly what we shipped there, file by sum. Each Setup installed its zip's folder
 as it was (installer.iss's one Source: "{#Dist}\\*", made from the folder the zip was, nothing written between), plus
@@ -103,7 +103,7 @@ def build(cache_text):
         _, h, name = line.split('\t')
         pairs.add((name, h))
     out = ['# The files our Setups installed before rebuild-files.sha256, by name and SHA-256 (tools/package/known_files.py',
-           '# build; re-setup-kit docs/plan-old-installs.md). Generated: do not edit.']
+           '# build; re-kit docs/plan-old-installs.md). Generated: do not edit.']
     out += [f'{h}  {name}' for name, h in sorted(pairs)]
     return '\n'.join(out) + '\n'
 

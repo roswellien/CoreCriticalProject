@@ -44,6 +44,17 @@ class EffectSpriteScope {
   platform::EffectSprite previous_;
 };
 
+// Host-only CPU geometry census attribution for synchronous and deferred draws.
+class CpuDrawDiagnosticScope {
+ public:
+  explicit CpuDrawDiagnosticScope(const platform::CpuDrawDiagnostic& diagnostic) noexcept;
+  ~CpuDrawDiagnosticScope() noexcept;
+  CpuDrawDiagnosticScope(const CpuDrawDiagnosticScope&) = delete;
+  CpuDrawDiagnosticScope& operator=(const CpuDrawDiagnosticScope&) = delete;
+ private:
+  platform::CpuDrawDiagnostic previous_;
+};
+
 // A caller labels one world invocation. An untyped nested walk cannot inherit it.
 class ProducerPurposeScope {
  public:

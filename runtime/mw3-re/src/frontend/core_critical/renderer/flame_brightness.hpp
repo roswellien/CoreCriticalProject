@@ -49,6 +49,9 @@ inline double frame_brightness(const std::vector<std::uint32_t> &pixels) {
 
 class FlameBrightness {
 public:
+  // Whether share() still has to measure this frame, and so reads its pixels.
+  bool needs_pixels(const materials::SurfaceKey &key) const { return frames_.count(key) == 0; }
+
   // The share of the brightest frame seen so far for this fire's look, from 0
   // to 1. A frame is measured once and remembered by its surface key, which
   // identifies its pixels. The first frame seen of a look is its own brightest

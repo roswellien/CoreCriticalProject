@@ -113,6 +113,168 @@ def make_sources(root):
 
 
 @unittest.skipUnless(zstd, "needs Python 3.14 compression.zstd")
+class ModelReleaseTests(unittest.TestCase):
+    def test_approved_pack_and_unapproved_readback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "candidate.mw3pack"
+            _, sources, manifest_bytes = make_sources(Path(temp))
+            manifest = json.loads(manifest_bytes)
+            manifest["id"] = "com.mw3remaster.mw5-mechs"
+            manifest["native_payload"] = {"required_capabilities": {"mech-headlights": 2}}
+            pinned = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+            expected_digest = hashlib.sha256(pinned).hexdigest()
+            manifest.update(version="1.5.5", description="Test model pack")
+            data = json.dumps(manifest).encode()
+
+            with mock.patch.object(pack_store, "MODEL_RELEASE_SHA256", expected_digest):
+                write_store(path, data, sources)
+                self.assertEqual(read_store(path)[0], manifest)
+                pack_store._check_model_release(dict(manifest, version="1.10.0"))
+                for change in ({"native_payload": {}}, {"files": {}}, {"files": {"mesh": {}}}):
+                    with self.subTest(change=change), self.assertRaises(ValueError):
+                        pack_store._check_model_release(dict(manifest, **change))
+
+            with self.assertRaisesRegex(ValueError, "MODEL_RELEASE_SHA256"):
+                read_store(path)
+            with self.assertRaisesRegex(ValueError, "MODEL_RELEASE_SHA256"):
+                write_store(path, data, sources)
+
+    def test_malformed_version_and_release_boundary(self):
+        check = pack_store._check_model_release
+        check({"id": "unrelated"})
+        check({"id": None})
+        model = {"id": "com.mw3remaster.mw5-mechs"}
+        check(dict(model, version="1.5.4"))
+        for version in (None, "1.0", "1.05.3", "1.-1.0", "1. 1.0", "1.5.5", "1.10.0", "2.0.0"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                check(dict(model, version=version))
+
+    def test_1_5_7_cross_version_guard(self):
+        def canonical_digest(manifest_dict):
+            canonical = {
+                k: v for k, v in manifest_dict.items() if k not in ("version", "description")
+            }
+            payload = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()
+            return hashlib.sha256(payload).hexdigest()
+
+        def rewrite_manifest(source_path, dest_path, manifest_dict):
+            with zipfile.ZipFile(source_path) as src, zipfile.ZipFile(dest_path, "w") as dst:
+                for info in src.infolist():
+                    raw = (
+                        json.dumps(manifest_dict).encode()
+                        if info.filename == "pack.json"
+                        else src.read(info.filename)
+                    )
+                    dst.writestr(info.filename, raw, compress_type=info.compress_type)
+
+        self.assertEqual(
+            pack_store.MODEL_RELEASE_1_5_7_SHA256,
+            "bef9464ad2288549e2a27dd81ed56bfd056d3dbe67cf6a39667fefc5e8325203",
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, sources, manifest_bytes = make_sources(root)
+            old_base = json.loads(manifest_bytes)
+            old_base["id"] = "com.mw3remaster.mw5-mechs"
+            old_base["native_payload"] = {"required_capabilities": {"mech-headlights": 2}}
+            new_base = json.loads(json.dumps(old_base))
+            new_base["native_payload"]["release_tag"] = "1.5.7-verified"
+
+            old_digest = canonical_digest(old_base)
+            new_digest = canonical_digest(new_base)
+            self.assertNotEqual(old_digest, new_digest)
+
+            old_manifest = dict(old_base, version="1.5.5", description="Historical pin")
+            new_manifest = dict(new_base, version="1.5.7", description="Verified 1.5.7 pin")
+            old_path = root / "old.mw3pack"
+            new_path = root / "new.mw3pack"
+
+            with (
+                mock.patch.object(pack_store, "MODEL_RELEASE_SHA256", old_digest),
+                mock.patch.object(pack_store, "MODEL_RELEASE_1_5_7_SHA256", new_digest),
+            ):
+                # Both pins succeed on write and read for their respective versions.
+                write_store(old_path, json.dumps(old_manifest).encode(), sources)
+                self.assertEqual(read_store(old_path)[0], old_manifest)
+                write_store(new_path, json.dumps(new_manifest).encode(), sources)
+                self.assertEqual(read_store(new_path)[0], new_manifest)
+                pack_store._check_model_release(dict(new_manifest, description="Other text"))
+
+                # Historical <=1.5.4 bypass remains intact for non-1.5.7 digests.
+                legacy_manifest = dict(old_base, version="1.5.4", description="Legacy")
+                legacy_path = root / "legacy.mw3pack"
+                write_store(legacy_path, json.dumps(legacy_manifest).encode(), sources)
+                self.assertEqual(read_store(legacy_path)[0], legacy_manifest)
+                pack_store._check_model_release(
+                    {"id": "com.mw3remaster.mw5-mechs", "version": "1.5.4", "files": {"a": {}}}
+                )
+
+                # 1.5.7 rejects the old digest on both write and read.
+                old_as_157 = dict(old_base, version="1.5.7", description="Cross-version")
+                with self.assertRaisesRegex(ValueError, "MODEL_RELEASE_1_5_7_SHA256"):
+                    write_store(root / "bad-157.mw3pack", json.dumps(old_as_157).encode(), sources)
+                tampered_157 = root / "tampered-157.mw3pack"
+                rewrite_manifest(old_path, tampered_157, old_as_157)
+                with self.assertRaisesRegex(ValueError, "MODEL_RELEASE_1_5_7_SHA256"):
+                    read_store(tampered_157)
+
+                # New digest is rejected under every other version, including <=1.5.4.
+                for wrong_version in (
+                    "0.9.0",
+                    "1.5.4",
+                    "1.5.5",
+                    "1.5.6",
+                    "1.5.8",
+                    "1.10.0",
+                    "2.0.0",
+                ):
+                    candidate = dict(new_base, version=wrong_version, description="Wrong version")
+                    with self.subTest(wrong_version=wrong_version):
+                        with self.assertRaisesRegex(ValueError, "MODEL_RELEASE_1_5_7_SHA256"):
+                            pack_store._check_model_release(candidate)
+                for wrong_version in ("1.5.4", "1.5.5"):
+                    candidate = dict(new_base, version=wrong_version, description="Wrong version")
+                    with self.subTest(store_wrong_version=wrong_version):
+                        with self.assertRaisesRegex(ValueError, "MODEL_RELEASE_1_5_7_SHA256"):
+                            write_store(
+                                root / f"wrong-{wrong_version}.mw3pack",
+                                json.dumps(candidate).encode(),
+                                sources,
+                            )
+                        tampered = root / f"tampered-{wrong_version}.mw3pack"
+                        rewrite_manifest(new_path, tampered, candidate)
+                        with self.assertRaisesRegex(ValueError, "MODEL_RELEASE_1_5_7_SHA256"):
+                            read_store(tampered)
+
+                # Corruption of 1.5.7 payload is rejected on write, read and direct check.
+                for change in ({"native_payload": {}}, {"files": {}}, {"files": {"mesh": {}}}):
+                    corrupt = dict(new_manifest, **change)
+                    with self.subTest(change=change):
+                        with self.assertRaisesRegex(ValueError, "MODEL_RELEASE_1_5_7_SHA256"):
+                            pack_store._check_model_release(corrupt)
+                corrupt_157 = dict(new_manifest, native_payload={})
+                with self.assertRaisesRegex(ValueError, "MODEL_RELEASE_1_5_7_SHA256"):
+                    write_store(
+                        root / "corrupt-157.mw3pack", json.dumps(corrupt_157).encode(), sources
+                    )
+                tampered_corrupt = root / "tampered-corrupt-157.mw3pack"
+                rewrite_manifest(new_path, tampered_corrupt, corrupt_157)
+                with self.assertRaisesRegex(ValueError, "MODEL_RELEASE_1_5_7_SHA256"):
+                    read_store(tampered_corrupt)
+
+                # Malformed versions with the new digest are rejected.
+                for bad_version in (None, "1.5", "01.5.7", "1.5.07", "1.5.7.0"):
+                    with self.subTest(bad_version=bad_version), self.assertRaises(ValueError):
+                        pack_store._check_model_release(dict(new_base, version=bad_version))
+
+            # Unmocked real constants reject the synthetic 1.5.7 archive on both read and write.
+            with self.assertRaisesRegex(ValueError, "MODEL_RELEASE_1_5_7_SHA256"):
+                read_store(new_path)
+            with self.assertRaisesRegex(ValueError, "MODEL_RELEASE_1_5_7_SHA256"):
+                write_store(root / "unmocked-157.mw3pack", json.dumps(new_manifest).encode(), sources)
+
+
+@unittest.skipUnless(zstd, "needs Python 3.14 compression.zstd")
 class PackStoreTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

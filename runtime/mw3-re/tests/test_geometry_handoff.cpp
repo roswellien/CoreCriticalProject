@@ -1,12 +1,24 @@
 #include "frontend/core_critical/renderer/geometry/resource.hpp"
+#include "frontend/core_critical/renderer/geometry/terrain_detail.hpp"
+#include "gamez/zclass/cls_data.h"
+#include "gamez/zclass/camera.h"
 #include "gamez/zclass/cls_node.h"
+#include "gamez/zclass/interp.h"
+#include "gamez/zclass/object3d.h"
 #include "gamez/zmath/zmth_matrix.h"
 #include "gamez/zmodel/gmod_const.h"
+#include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zmodel/gmod_draw.h"
 #include "gamez/zmodel/gmod_geometry.h"
+#include "gamez/zmodel/gmod_init.h"
 #include "gamez/zmodel/gmod_fog.h"
 #include "gamez/zmodel/gmod_fogcalc.h"
+#include "gamez/zmodel/gmod_puff.h"
+#include "gamez/zrender/zrndr_draw.h"
+#include "gamez/zrender/zrndr_fog.h"
 #include "gamez/zvideo/zvid_ddd3d.h"
+#include "mech3/app_hud.h"
+#include "mech3/hud.h"
 
 #include <array>
 #include <cfenv>
@@ -30,10 +42,41 @@ void require(bool value, const char *message) {
 }
 
 struct Renderer : platform::Render3D {
+    std::shared_ptr<const cc::geometry::DetailSlot> detail_slot;
+    std::shared_ptr<const cc::geometry::DetailSlot> detailed_model_slot(
+        const char *, const float *, uint32_t, uint32_t, std::uintptr_t) const override {
+        return detail_slot;
+    }
     cc::geometry::Mode mode = cc::geometry::Mode::partial;
     std::shared_ptr<const cc::geometry::Resource> submitted;
     unsigned legacy_draws{}, unsupported{};
     unsigned range{};
+    cc::geometry::CpuReason last_reason = cc::geometry::CpuReason::none;
+    std::string last_name;
+    cc::geometry::CpuReason refusal_reason = cc::geometry::CpuReason::backend_refusal;
+    std::uint64_t census_epoch = 1;
+    cc::geometry::CpuCensus census;
+    std::vector<std::pair<cc::geometry::CpuReason, std::string>> draw_log;
+    platform::DrawState last_draw_state{};
+    struct Screen2DBatch {
+        std::vector<cc::geometry::Screen2DRecord> records;
+        platform::DrawState state;
+        cc::geometry::CpuReason family{cc::geometry::CpuReason::none};
+        cc::geometry::Screen2DClip clip{};
+        bool hud_canvas{};
+    };
+    std::vector<Screen2DBatch> screen_2d_batches;
+    std::vector<char> draw_order;
+    bool gpu_screen_2d = false;
+    bool screen_2d_fallback = false;
+    bool screen_2d_strict_fail = false;
+    std::uint64_t sharp_cpu_canvas_draws = 0;
+    bool capture_model_context = false;
+    platform::CpuDrawDiagnostic counted_model_diagnostic{};
+    bool wants_model_context() const override { return capture_model_context; }
+    void begin_model_draw(const platform::ModelDrawContext &context) override {
+        counted_model_diagnostic = context.cpu_diagnostic;
+    }
     unsigned opaque_world_range() const override { return range; }
     bool accept = true;
     bool prepared = false;
@@ -45,6 +88,25 @@ struct Renderer : platform::Render3D {
       return cc::geometry::Submission::submitted;
     }
     cc::geometry::Mode geometry_mode() const override { return mode; }
+    bool supports_gpu_screen_2d() const noexcept override { return gpu_screen_2d; }
+    cc::geometry::Screen2DSubmission submit_screen_2d(
+        const cc::geometry::Screen2DRecord *records, std::size_t count,
+        const platform::DrawState &state, cc::geometry::CpuReason family,
+        const cc::geometry::Screen2DClip &clip = {}, bool hud_canvas = false) override {
+        if (!gpu_screen_2d ||
+            (mode != cc::geometry::Mode::partial && mode != cc::geometry::Mode::gpu))
+            return cc::geometry::Screen2DSubmission::unsupported;
+        if (screen_2d_strict_fail && mode == cc::geometry::Mode::gpu)
+            throw std::runtime_error(
+                std::string("Strict GPU geometry: GPU 2D submission failed (reason=") +
+                cc::geometry::cpu_reason_name(family) + ", detail=pipeline-unavailable)");
+        if (screen_2d_fallback)
+            return cc::geometry::Screen2DSubmission::fallback;
+        draw_order.push_back('g');
+        screen_2d_batches.push_back(
+            {{records, records + count}, state, family, clip, hud_canvas});
+        return cc::geometry::Screen2DSubmission::submitted;
+    }
     cc::geometry::Submission submit_model_geometry(
         std::shared_ptr<const cc::geometry::Resource> source, const platform::ModelDrawContext &,
         const std::vector<cc::geometry::Material> &materials, const cc::geometry::Fog &) override {
@@ -57,6 +119,19 @@ struct Renderer : platform::Render3D {
         return cc::geometry::Submission::submitted;
     }
     void note_cpu_model_geometry() override { ++unsupported; }
+    uint32_t note_cpu_model_geometry(cc::geometry::CpuReason reason, const char *node_name,
+                                     const platform::CpuModelIdentity &identity) override {
+        ++unsupported;
+        last_reason = reason;
+        last_name = std::string(cc::geometry::bounded_cpu_name(node_name));
+        if (mode == cc::geometry::Mode::legacy)
+            return cc::geometry::CpuCensus::kNoNameId;
+        return census.note_model(reason, census_epoch, identity.node_ptr, identity.node_serial,
+                                 identity.model_ptr, node_name);
+    }
+    cc::geometry::CpuReason last_model_submission_refusal() const noexcept override {
+        return refusal_reason;
+    }
     int32_t create_texture(int, int, const uint8_t *, uint8_t) override { return 0; }
     void release_texture(int32_t) override {}
     void update_texture(int32_t, int, int, const uint8_t *) override {}
@@ -64,9 +139,30 @@ struct Renderer : platform::Render3D {
     void clear(bool, uint8_t, uint8_t, uint8_t) override {}
     void begin_scene() override {}
     void end_scene() override {}
-    void draw(platform::Primitive, const platform::TLVertex *, int,
-              const platform::DrawState &) override {
+    void draw(platform::Primitive primitive, const platform::TLVertex *, int count,
+              const platform::DrawState &state) override {
         ++legacy_draws;
+        draw_order.push_back('d');
+        last_draw_state = state;
+        if (count > 0 && mode != cc::geometry::Mode::legacy) {
+            if (state.sharp) {
+                if (state.texture >= 0)
+                    ++sharp_cpu_canvas_draws;
+                return;
+            }
+            const auto reason = platform::classify_cpu_draw(primitive, state);
+            std::uint32_t name_id = state.cpu_diagnostic.name_id;
+            if (state.cpu_diagnostic.reason != reason ||
+                name_id == cc::geometry::CpuCensus::kStaticNameId) {
+                name_id = census.intern_static_name(
+                    platform::fallback_cpu_draw_name(reason, primitive));
+            }
+            census.note_draw(reason, name_id);
+            draw_log.emplace_back(reason, std::string(census.name_for(name_id)));
+            if (mode == cc::geometry::Mode::gpu)
+                throw std::runtime_error(
+                    cc::geometry::strict_draw_error(reason, census.name_for(name_id)));
+        }
     }
     void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
     void present() override {}
@@ -827,7 +923,8 @@ void check_material_publication_order() {
                             "Far-safe RGB packing did not reject after publication");
                 } else if (mode == cc::geometry::Mode::gpu) {
                     require(!returned &&
-                                producer_error == "Strict GPU geometry: unsupported model family" &&
+                                producer_error ==
+                                    "Strict GPU geometry: unsupported model (reason=far-plane, name=(unnamed))" &&
                                 fixture.renderer.unsupported == 1,
                             "Strict far fallback did not precede RGB packing");
                 } else {
@@ -943,7 +1040,9 @@ void check_native_sky_handoff() {
         zvid::set_native_sky(true);
         std::fesetround(FE_UPWARD);
         std::feraiseexcept(FE_DIVBYZERO);
-        require_sky_decline(fixture, "Strict GPU geometry: unsupported model family");
+        require_sky_decline(
+            fixture,
+            "Strict GPU geometry: unsupported model (reason=native-sky, name=(unnamed))");
         throw std::runtime_error("Authored sky fixture unwind");
     } catch (const std::runtime_error &error) {
         require(std::string_view(error.what()) == "Authored sky fixture unwind",
@@ -1083,6 +1182,619 @@ void check_far_regressions() {
     std::cout << "Far regression groups: " << std::size(groups) - failures << "/"
               << std::size(groups) << ", cases attempted: " << far_cases << '\n';
     require(failures == 0, "Native far coverage regression");
+}
+
+void set_node_name(zcls::Node &node, const char *name) {
+    std::memset(node.raw, 0, 0x24);
+    if (name)
+        std::strncpy(reinterpret_cast<char *>(node.raw), name, 0x23);
+}
+
+void check_cpu_geometry_census() {
+    using Reason = cc::geometry::CpuReason;
+    // A real refined sidecar bypasses submit_geometry for the entire source
+    // model. Its uncarved polygon must still be counted and rejected in strict mode.
+    {
+        FarFixture fixture;
+        set_node_name(fixture.node, "carved_ground");
+        std::array<zmod::Polygon, 2> polygons{fixture.polygon, fixture.polygon};
+        fixture.model.polygons = polygons.data();
+        fixture.count(0x10, 2);
+        auto mesh = std::make_shared<cc::geometry::DetailMesh>();
+        mesh->positions = fixture.positions;
+        mesh->normals = {0, 0, -1};
+        mesh->polygons.resize(2);
+        for (std::uint32_t index = 0; index < 3; ++index) {
+            cc::geometry::DetailCorner corner{};
+            corner.position = index;
+            corner.color[0] = corner.color[1] = corner.color[2] = 255;
+            mesh->polygons[0].push_back(corner);
+        }
+        mesh->carved = {1, 0};
+        auto slot = std::make_shared<cc::geometry::DetailSlot>();
+        slot->set_mesh(mesh);
+        fixture.renderer.detail_slot = slot;
+        zvid::install_model_draw_table();
+        fixture.draw(0);
+        const auto partial = fixture.renderer.census.snapshot();
+        require(fixture.model.detail_draw && fixture.renderer.legacy_draws == 1 &&
+                    partial.at(Reason::carved_detail_remainder).models == 1 &&
+                    partial.at(Reason::carved_detail_remainder).draws == 1 &&
+                    partial.at(Reason::carved_detail_remainder).top_names[0].name ==
+                        "carved_ground",
+                "Carved terrain remainder bypassed CPU census attribution");
+        fixture.renderer.mode = cc::geometry::Mode::gpu;
+        std::string error;
+        try {
+            fixture.draw(0);
+        } catch (const std::runtime_error &failure) {
+            error = failure.what();
+        }
+        require(error.find("reason=carved-detail-remainder") != std::string::npos &&
+                    error.find("name=carved_ground") != std::string::npos &&
+                    fixture.renderer.legacy_draws == 1 && zmth::matrix_stack().top == 0 &&
+                    zvid::draw_state().cpu_diagnostic.reason == Reason::none,
+                "Strict carved remainder lost reason/name or failed to unwind");
+    }
+    // 1. Every model-level rejection producer reports its exact primary reason and name.
+    {
+        auto check_reason = [](const char *label, Reason expected, auto configure) {
+            FarFixture fixture;
+            set_node_name(fixture.node, label);
+            fixture.node.serial = 42;
+            zmth::matrix_stack().top = 1;
+            zmth::matrix_stack().slot[1] = &fixture.camera;
+            configure(fixture);
+            const bool submitted = zmod::submit_geometry(fixture.node);
+            require(!submitted && fixture.renderer.unsupported == 1 &&
+                        fixture.renderer.last_reason == expected &&
+                        fixture.renderer.last_name == label,
+                    "Model rejection producer reported wrong census reason or name");
+            const auto snap = fixture.renderer.census.snapshot();
+            require(snap.total_models == 1 && snap.at(expected).models == 1 &&
+                        snap.at(expected).top_names.size() == 1 &&
+                        snap.at(expected).top_names[0].name == label,
+                    "Model census snapshot did not reconcile single rejection");
+        };
+
+        check_reason("no_mat", Reason::no_matrix,
+                     [](FarFixture &) { zmth::matrix_stack().top = 0; });
+        check_reason("sky_dome", Reason::native_sky,
+                     [](FarFixture &) { zvid::set_native_sky(true); });
+        check_reason("tree_billboard", Reason::billboard_model,
+                     [](FarFixture &f) { f.count(0, 1); });
+        check_reason("pt_cloud", Reason::point_model,
+                     [](FarFixture &f) { f.count(0, 2); });
+        check_reason("odd_type", Reason::other_model_type,
+                     [](FarFixture &f) { f.count(0, 9); });
+        check_reason("morph_mech", Reason::morph_model,
+                     [](FarFixture &f) { f.count(0x1c, 3); });
+        check_reason("lamp_post", Reason::model_lights,
+                     [](FarFixture &f) { f.count(0x20, 1); });
+        check_reason("empty_mesh", Reason::missing_geometry,
+                     [](FarFixture &f) { f.count(0x10, 0); });
+        check_reason("hud_overlay", Reason::overlay_model,
+                     [](FarFixture &) { zmod::draw_state().overlay = 1; });
+        check_reason("second_pass", Reason::second_pass_model,
+                     [](FarFixture &) { zmod::draw_state().second_pass = 1; });
+        check_reason("fade_hull", Reason::model_opacity,
+                     [](FarFixture &) { zmod::draw_state().opacity = 0.5f; });
+        check_reason("tread_belt", Reason::uv_scroll, [](FarFixture &f) {
+            const float scroll = 0.25f;
+            std::memcpy(f.model.header + 0x28, &scroll, sizeof(scroll));
+        });
+        check_reason("no_mat_poly", Reason::missing_material,
+                     [](FarFixture &f) { f.polygon.material = nullptr; });
+        check_reason("glass_alpha", Reason::material_alpha,
+                     [](FarFixture &f) { f.material.alpha = 128; });
+        check_reason("cycle_screen", Reason::texture_cycle,
+                     [](FarFixture &f) { f.material.flags = 4; });
+        check_reason("decal_prio", Reason::material_priority,
+                     [](FarFixture &f) { f.polygon.priority = 2; });
+        check_reason("bad_arity", Reason::polygon_arity,
+                     [](FarFixture &f) { f.polygon.flags = 2; });
+        check_reason("no_tex", Reason::missing_texture, [](FarFixture &f) {
+            f.material.flags = 1;
+            f.material.texture = nullptr;
+        });
+        check_reason("no_uvs", Reason::missing_uvs, [](FarFixture &f) {
+            f.material.flags = 1;
+            f.polygon.uvs = nullptr;
+        });
+        check_reason("cutout_tex", Reason::texture_alpha_type, [](FarFixture &f) {
+            f.material.flags = 1;
+            f.texture.type = 5;
+        });
+        check_reason("bad_handle", Reason::invalid_texture_handle, [](FarFixture &f) {
+            f.material.flags = 1;
+            f.texture.handle = -1;
+        });
+        check_reason("bad_addr", Reason::unsupported_texture_addressing, [](FarFixture &f) {
+            f.material.flags = 1;
+            f.texture.address_u = 2;
+        });
+        check_reason("far_ridge", Reason::far_plane,
+                     [](FarFixture &f) { f.depths(12, 12, 12); });
+        check_reason("backend_no", Reason::backend_refusal,
+                     [](FarFixture &f) { f.renderer.accept = false; });
+        check_reason("prep_defer", Reason::prepared_binding_deferred, [](FarFixture &f) {
+            f.renderer.accept = false;
+            f.renderer.refusal_reason = Reason::prepared_binding_deferred;
+        });
+        check_reason("bad_backend_context", Reason::backend_invalid_context, [](FarFixture &f) {
+            f.renderer.accept = false;
+            f.renderer.refusal_reason = Reason::backend_invalid_context;
+        });
+    }
+
+    // 2. Primary precedence with simultaneous blockers (no double count) + cycle pointer unchanged.
+    {
+        FarFixture fixture;
+        set_node_name(fixture.node, "multi_blocker");
+        fixture.count(0x1c, 2); // morph
+        fixture.count(0x20, 1); // model lights
+        fixture.material.alpha = 100;
+        zmth::matrix_stack().top = 1;
+        zmth::matrix_stack().slot[1] = &fixture.camera;
+        require(!zmod::submit_geometry(fixture.node) && fixture.renderer.unsupported == 1 &&
+                    fixture.renderer.last_reason == Reason::morph_model,
+                "Simultaneous blockers did not pick authoritative primary reason once");
+        const auto snap = fixture.renderer.census.snapshot();
+        require(snap.total_models == 1 && snap.at(Reason::morph_model).models == 1 &&
+                    snap.at(Reason::model_lights).models == 0 &&
+                    snap.at(Reason::material_alpha).models == 0,
+                "Simultaneous blockers double-counted secondary reasons");
+
+        // Live cycle pointer without flags&4 still admits GPU geometry.
+        FarFixture cycle_ptr;
+        zmod::Cycle cycle{};
+        cycle_ptr.material.cycle = &cycle;
+        cycle_ptr.material.flags = 0;
+        zmth::matrix_stack().top = 1;
+        zmth::matrix_stack().slot[1] = &cycle_ptr.camera;
+        require(zmod::submit_geometry(cycle_ptr.node) && cycle_ptr.renderer.unsupported == 0,
+                "Census widened refusal for cycle pointer without flags&4");
+    }
+
+    // 3. Strict mode names exact reason and node, including early point model, and unwinds state.
+    {
+        FarFixture strict;
+        strict.renderer.mode = cc::geometry::Mode::gpu;
+        set_node_name(strict.node, "star_pts");
+        strict.count(0, 2);
+        std::string err;
+        try {
+            zmod::draw_model(&strict.node, 0x3f);
+        } catch (const std::runtime_error &error) {
+            err = error.what();
+        }
+        require(err == "Strict GPU geometry: unsupported model (reason=point-model, name=star_pts)" &&
+                    zmth::matrix_stack().top == 0 &&
+                    zvid::draw_state().cpu_diagnostic.reason == Reason::none,
+                "Strict point model did not report exact reason/name or unwind state");
+
+        FarFixture strict_alpha;
+        strict_alpha.renderer.mode = cc::geometry::Mode::gpu;
+        set_node_name(strict_alpha.node, "cockpit_glass");
+        strict_alpha.material.alpha = 120;
+        err.clear();
+        try {
+            zmod::draw_model(&strict_alpha.node, 0x3f);
+        } catch (const std::runtime_error &error) {
+            err = error.what();
+        }
+        require(err == "Strict GPU geometry: unsupported model (reason=material-alpha, name=cockpit_glass)" &&
+                    zmth::matrix_stack().top == 0 &&
+                    zvid::draw_state().cpu_diagnostic.reason == Reason::none,
+                "Strict material-alpha model did not report exact reason/name or unwind state");
+    }
+
+    // 4. Queued transparent & overlay attribution survives scope exit and flush order.
+    {
+        FarFixture fixture;
+        zvid::install_model_draw_table();
+        zvid::reset_producer_transport();
+
+        // Model A queues a transparent polygon (material_alpha).
+        set_node_name(fixture.node, "glass_a");
+        fixture.node.serial = 101;
+        fixture.material.alpha = 128;
+        fixture.draw(0);
+        require(zvid::draw_state().cpu_diagnostic.reason == Reason::none,
+                "draw_model leaked cpu_diagnostic scope after transparent queue");
+
+        // Model B queues an overlay polygon (overlay_model).
+        FarFixture overlay_node;
+        set_node_name(overlay_node.node, "hud_ovl_b");
+        overlay_node.node.serial = 202;
+        zvid::set_render3d(&fixture.renderer);
+        zvid::install_model_draw_table();
+        zmod::draw_state().overlay = 1;
+        overlay_node.draw(0);
+        zmod::draw_state().overlay = 0;
+        require(zvid::draw_state().cpu_diagnostic.reason == Reason::none,
+                "draw_model leaked cpu_diagnostic scope after overlay queue");
+
+        // Model C draws immediately (uv_scroll) BEFORE queues flush.
+        FarFixture scroll_node;
+        set_node_name(scroll_node.node, "tread_c");
+        scroll_node.node.serial = 303;
+        zvid::set_render3d(&fixture.renderer);
+        zvid::install_model_draw_table();
+        const float scroll = 0.5f;
+        std::memcpy(scroll_node.model.header + 0x28, &scroll, sizeof(scroll));
+        scroll_node.draw(0);
+
+        // Flush transparent and overlay queues AFTER all model scopes have exited.
+        zvid::flush_transparent();
+        zvid::flush_overlay();
+
+        const auto snap = fixture.renderer.census.snapshot();
+        require(snap.at(Reason::material_alpha).models == 1 &&
+                    snap.at(Reason::material_alpha).draws == 1 &&
+                    snap.at(Reason::material_alpha).top_names[0].name == "glass_a",
+                "Queued transparent draw lost original model reason/name at flush");
+        require(snap.at(Reason::overlay_model).models == 1 &&
+                    snap.at(Reason::overlay_model).draws == 1 &&
+                    snap.at(Reason::overlay_model).top_names[0].name == "hud_ovl_b",
+                "Queued overlay draw lost original model reason/name at flush");
+        require(snap.at(Reason::uv_scroll).models == 1 &&
+                    snap.at(Reason::uv_scroll).draws == 1 &&
+                    snap.at(Reason::uv_scroll).top_names[0].name == "tread_c",
+                "Immediate uv_scroll draw lost reason/name");
+        std::uint64_t sum_models = 0, sum_draws = 0;
+        for (const auto &entry : snap.reasons) {
+            sum_models += entry.models;
+            sum_draws += entry.draws;
+        }
+        require(sum_models == snap.total_models && sum_draws == snap.total_draws &&
+                    snap.total_models == 3 && snap.total_draws == 3,
+                "Census category totals failed to reconcile across immediate and queued draws");
+    }
+
+    // 5. Non-model CPU 3D producers: clear_fan, draw_tint_quad, draw_sprite, flare, effects.
+    {
+        FarFixture fixture;
+        zvid::install_model_draw_table();
+        zvid::reset_producer_transport();
+
+        const float fan_pts[9]{1.f, 1.f, 0.5f, 10.f, 1.f, 0.5f, 5.f, 10.f, 0.5f};
+        zvid::clear_fan(fan_pts, 3);
+
+        const int32_t rect[4]{0, 0, 32, 32};
+        zvid::set_tint_quad(0xffff, rect, 0.5);
+        zvid::draw_tint_quad();
+
+        const auto saved_fog_active = zrndr::device_fog().active;
+        zrndr::device_fog().active = 1;
+        zmod::draw_state().clip.side_04 = 0;
+        zmod::draw_state().clip.side_08 = 0;
+        const float max_xy = 64.f;
+        std::memcpy(&zmod::draw_state().clip.side_1c, &max_xy, 4);
+        std::memcpy(&zmod::draw_state().clip.side_20, &max_xy, 4);
+        const float sprite_pos[3]{16.f, 16.f, 0.5f};
+        require(zrndr::draw_sprite(sprite_pos, &fixture.entry, 4.f, 1.f, 0) ==
+                    zrndr::SpriteDrawResult::Dispatched,
+                "Generic billboard draw_sprite failed to dispatch");
+        {
+            const zvid::FlareDiagnosticScope flare(0, 8.f);
+            require(zrndr::draw_sprite(sprite_pos, &fixture.entry, 4.f, 1.f, 0) ==
+                        zrndr::SpriteDrawResult::Dispatched,
+                    "Flare draw_sprite failed to dispatch");
+        }
+        {
+            platform::EffectSprite rain{};
+            rain.kind = platform::EffectSpriteKind::Rain;
+            const zvid::EffectSpriteScope rain_scope(rain);
+            require(zrndr::draw_sprite(sprite_pos, &fixture.entry, 4.f, 1.f, 0) ==
+                        zrndr::SpriteDrawResult::Dispatched,
+                    "Rain draw_sprite failed to dispatch");
+        }
+        zcls::Camera camera{};
+        camera.floats(0xb8)[2] = 1;
+        camera.floats(0x1b8)[2] = 1;
+        camera.floats(0xc4)[2] = 10;
+        camera.floats(0x1c4)[2] = -1;
+        struct CameraScope {
+            zcls::Camera *previous = zmod::walk_state().camera;
+            ~CameraScope() { zmod::walk_state().camera = previous; }
+        } camera_scope;
+        zmod::walk_state().camera = &camera;
+        zmod::Particle particle{};
+        particle.pos[2] = 3;
+        particle.size = 1.5f;
+        particle.age = 0.5f;
+        particle.life = particle.inv_life = 1;
+        particle.far_start = particle.far_end = 100;
+        particle.textures.push_back({0, &fixture.entry});
+        zmod::particle_draw(particle, fixture.camera.m, 1, 16);
+        particle.presentation_tag = zmod::kPuffTagMissileTrail;
+        zmod::particle_draw(particle, fixture.camera.m, 1, 16);
+        zvid::flush_transparent();
+        zrndr::device_fog().active = saved_fog_active;
+
+        const auto snap = fixture.renderer.census.snapshot();
+        require(snap.at(Reason::clear_fan).draws == 1 &&
+                    snap.at(Reason::clear_fan).top_names[0].name == "clear-fan" &&
+                    snap.at(Reason::tint_quad).draws == 1 &&
+                    snap.at(Reason::tint_quad).top_names[0].name == "tint-quad" &&
+                    snap.at(Reason::sprite_billboard).draws == 1 &&
+                    snap.at(Reason::sprite_billboard).top_names[0].name == "sprite-billboard" &&
+                    snap.at(Reason::lens_flare).draws == 1 &&
+                    snap.at(Reason::lens_flare).top_names[0].name == "lens-flare" &&
+                    snap.at(Reason::weather_rain).draws == 1 &&
+                    snap.at(Reason::weather_rain).top_names[0].name == "weather-rain" &&
+                    snap.at(Reason::particle_sprite).draws == 1 &&
+                    snap.at(Reason::particle_sprite).top_names[0].name == "particle-sprite" &&
+                    snap.at(Reason::effect_missile_trail).draws == 1 &&
+                    snap.at(Reason::effect_missile_trail).top_names[0].name == "effect-missile-trail" &&
+                    snap.total_draws == 7 &&
+                    zvid::draw_state().cpu_diagnostic.reason == Reason::none,
+                "Non-model CPU 3D producers did not attribute cleanly");
+    }
+
+    // Unnamed models keep a real name ID through queued draws and late callbacks.
+    {
+        FarFixture fixture;
+        zvid::install_model_draw_table();
+        zvid::reset_producer_transport();
+        fixture.renderer.capture_model_context = true;
+        fixture.material.alpha = 128;
+        fixture.draw(0);
+        zvid::flush_transparent();
+        const auto snapshot = fixture.renderer.census.snapshot();
+        const auto &reason = snapshot.at(Reason::material_alpha);
+        require(reason.models == 1 && reason.draws == 1 && reason.top_names.size() == 1 &&
+                    reason.top_names[0].name == "(unnamed)" &&
+                    reason.top_names[0].models == 1 && reason.top_names[0].draws == 1,
+                "Unnamed model count and queued draw were split across names");
+        require(fixture.renderer.counted_model_diagnostic.reason == Reason::material_alpha &&
+                    fixture.renderer.counted_model_diagnostic.name_id ==
+                        cc::geometry::CpuCensus::kNoNameId,
+                "Late model callback lost its already-counted refusal diagnostic");
+    }
+    {
+        Renderer renderer;
+        const auto model_name = renderer.census.note_model(
+            Reason::material_alpha, 1, 1, 1, 1, "outer_model");
+        platform::DrawState state;
+        state.cpu_diagnostic = {Reason::material_alpha, model_name};
+        state.effect_sprite.kind = platform::EffectSpriteKind::Rain;
+        renderer.draw(platform::Primitive::kFan, nullptr, 3, state);
+        state.effect_sprite = {};
+        state.flare_diagnostic.slot = 0;
+        renderer.draw(platform::Primitive::kFan, nullptr, 3, state);
+        const auto snapshot = renderer.census.snapshot();
+        require(snapshot.at(Reason::weather_rain).top_names[0].name == "weather-rain" &&
+                    snapshot.at(Reason::lens_flare).top_names[0].name == "lens-flare",
+                "Overriding effect or flare inherited the outer model name");
+    }
+    {
+        zcls::Node node{};
+        std::memset(node.raw, 'N', 0x24);
+        node.put<uint32_t>(0x24, 0x020a7f01);
+        node.put<uint32_t>(0x28, 0x01020304);
+        cc::geometry::CpuCensus census;
+        const auto first = census.note_model(Reason::model_lights, 1, 1, 1, 1, node.name());
+        const std::string expected(0x24, 'N');
+        require(census.name_for(first) == expected,
+                "Unterminated node name read binary fields after its 36-byte field");
+        node.put<uint32_t>(0x24, 0x11223344);
+        const auto second = census.note_model(Reason::model_lights, 2, 1, 1, 1, node.name());
+        require(second == first && census.snapshot().interned_names == 1,
+                "Changing node flags invented another model name");
+        require(cc::geometry::strict_model_error(Reason::model_lights, node.name()).find(
+                    "name=" + expected + ")") != std::string::npos,
+                "Strict model error read beyond the node name field");
+        std::memcpy(node.raw, "a\n\x02\x7f" "b", 6);
+        const auto clean = census.note_model(Reason::model_lights, 3, 1, 1, 1, node.name());
+        const auto safe_name = census.name_for(clean);
+        require(safe_name.size() == 5 && safe_name.front() == 'a' && safe_name.back() == 'b',
+                "Sanitizing a model name lost its printable bytes");
+        for (unsigned char byte : safe_name)
+            require(byte >= 0x20 && byte != 0x7f,
+                    "Interned node name retained an ASCII control byte");
+        const auto error = cc::geometry::strict_model_error(Reason::model_lights, node.name());
+        require(error.find(std::string(safe_name)) != std::string::npos,
+                "Strict model error did not use the sanitized census name");
+        const auto draw_error = cc::geometry::strict_draw_error(Reason::model_lights, "a\nb");
+        require(draw_error.find('\n') == std::string::npos,
+                "Strict draw error retained an ASCII control byte");
+    }
+    {
+        cc::geometry::CpuCensus census;
+        std::uint32_t first{};
+        for (std::uintptr_t identity = 1; identity <= census.kMaxInternedNames; ++identity) {
+            const auto name = "bounded_" + std::to_string(identity);
+            const auto id = census.note_model(Reason::material_alpha, 1, identity, 1,
+                                              identity, name.c_str());
+            require(id != census.kOverflowNameId, "Name table capped before its admitted limit");
+            if (identity == 1)
+                first = id;
+        }
+        const auto overflow = census.note_model(Reason::material_alpha, 1,
+            census.kMaxInternedNames + 1, 1, 1, "overflow");
+        census.note_draw(Reason::material_alpha, overflow);
+        const auto existing = census.intern_static_name("bounded_1");
+        const auto snapshot = census.snapshot();
+        require(overflow == census.kOverflowNameId && existing == first &&
+                    snapshot.interned_names == census.kMaxInternedNames &&
+                    snapshot.name_table_capped &&
+                    snapshot.at(Reason::material_alpha).top_names[0].name == "(other)" &&
+                    snapshot.at(Reason::material_alpha).top_names[0].models == 1 &&
+                    snapshot.at(Reason::material_alpha).top_names[0].draws == 1,
+                "Name table saturation lost bounds, existing IDs or overflow counts");
+    }
+    {
+        cc::geometry::CpuCensus census;
+        const auto old_name = census.note_model(Reason::model_lights, 1, 1, 7, 2, "old_epoch");
+        census.note_draw(Reason::model_lights, old_name);
+        for (std::uintptr_t identity = 2; identity <= census.kMaxIdentityCache; ++identity)
+            census.intern_model_name(1, identity, 7, 2, "old_epoch");
+        census.reset_identity_cache();
+        const auto new_name = census.note_model(Reason::model_lights, 2, 1, 7, 2, "new_epoch");
+        census.note_draw(Reason::model_lights, new_name);
+        const auto snapshot = census.snapshot();
+        require(new_name != old_name && new_name != census.kOverflowNameId &&
+                    census.name_for(old_name) == "old_epoch" &&
+                    census.name_for(new_name) == "new_epoch" &&
+                    snapshot.total_models == 2 && snapshot.total_draws == 2 &&
+                    snapshot.at(Reason::model_lights).top_names.size() == 2 &&
+                    !snapshot.name_table_capped,
+                "Epoch reset retained a saturated identity cache or lost historical counts");
+    }
+
+    // 6. Top-5 ordering (draws desc, models desc, name asc) & identity/epoch interning.
+    {
+        cc::geometry::CpuCensus census;
+        const auto id_a = census.note_model(Reason::material_alpha, 1, 0x100, 1, 0x200, "z_alpha");
+        census.note_draw(Reason::material_alpha, id_a);
+        census.note_draw(Reason::material_alpha, id_a);
+        // Same identity hits cache without adding a second interned name.
+        const auto id_a2 = census.note_model(Reason::material_alpha, 1, 0x100, 1, 0x200, "ignored");
+        require(id_a2 == id_a, "Same model identity did not reuse interned name ID");
+        // Recycled pointer with new serial gets its own name.
+        const auto id_b = census.note_model(Reason::material_alpha, 1, 0x100, 2, 0x200, "a_tie");
+        census.note_draw(Reason::material_alpha, id_b);
+        const auto id_c = census.note_model(Reason::material_alpha, 1, 0x101, 3, 0x201, "b_tie");
+        census.note_draw(Reason::material_alpha, id_c);
+        const auto id_d = census.note_model(Reason::material_alpha, 1, 0x102, 4, 0x202, "c_high");
+        census.note_draw(Reason::material_alpha, id_d);
+        census.note_draw(Reason::material_alpha, id_d);
+        census.note_draw(Reason::material_alpha, id_d);
+        const auto id_e = census.note_model(Reason::material_alpha, 1, 0x103, 5, 0x203, "d_mid");
+        census.note_model(Reason::material_alpha, 1, 0x103, 5, 0x203, "d_mid");
+        census.note_draw(Reason::material_alpha, id_e);
+        const auto id_f = census.note_model(Reason::material_alpha, 1, 0x104, 6, 0x204, "e_zero");
+        (void)id_f;
+        const auto snap = census.snapshot();
+        const auto &top = snap.at(Reason::material_alpha).top_names;
+        require(top.size() == 5 &&
+                    top[0].name == "c_high" && top[0].draws == 3 &&
+                    top[1].name == "z_alpha" && top[1].draws == 2 &&
+                    top[2].name == "d_mid" && top[2].draws == 1 && top[2].models == 2 &&
+                    top[3].name == "a_tie" && top[3].draws == 1 && top[3].models == 1 &&
+                    top[4].name == "b_tie" && top[4].draws == 1 && top[4].models == 1,
+                "Top-5 census ordering or deterministic tie-breaking failed");
+    }
+
+    // Late frequent names must remain eligible for the top list, even after
+    // hundreds of other names in the same family have been observed.
+    {
+        cc::geometry::CpuCensus census;
+        for (std::uintptr_t identity = 1; identity <= 300; ++identity) {
+            const auto name = "cold_" + std::to_string(identity);
+            census.note_model(Reason::material_alpha, 1, identity, 1, identity, name.c_str());
+        }
+        const auto hot = census.note_model(Reason::material_alpha, 1, 301, 1, 301, "late_hot");
+        for (unsigned draw = 0; draw < 500; ++draw)
+            census.note_draw(Reason::material_alpha, hot);
+        const auto snapshot = census.snapshot();
+        require(snapshot.at(Reason::material_alpha).top_names[0].name == "late_hot" &&
+                    snapshot.at(Reason::material_alpha).top_names[0].draws == 500 &&
+                    !snapshot.name_table_capped,
+                "Late frequent model names were silently lost from the top list");
+    }
+    {
+        cc::geometry::CpuCensus census;
+        for (std::uintptr_t identity = 1; identity <= census.kMaxIdentityCache; ++identity)
+            census.intern_model_name(1, identity, 1, identity, "shared_name");
+        const auto before = census.snapshot().name_intern_requests;
+        const auto id = census.intern_model_name(1, census.kMaxIdentityCache + 1, 1, 1,
+                                                 "must_not_collect_this_name");
+        const auto after = census.snapshot();
+        require(id == census.kOverflowNameId && after.name_table_capped &&
+                    after.name_intern_requests == before && after.interned_names == 1,
+                "Saturated identity cache continued to collect model names");
+    }
+
+    // 7. Legacy off path produces zero census work and keeps CpuDrawDiagnostic neutral.
+    {
+        FarFixture legacy;
+        legacy.renderer.mode = cc::geometry::Mode::legacy;
+        set_node_name(legacy.node, "legacy_mesh");
+        legacy.material.alpha = 128;
+        legacy.draw(0);
+        const auto snap = legacy.renderer.census.snapshot();
+        require(legacy.renderer.unsupported == 0 && snap.total_models == 0 &&
+                    snap.total_draws == 0 && snap.interned_names == 0 &&
+                    zvid::draw_state().cpu_diagnostic.reason == Reason::none,
+                "Legacy off path mutated CPU geometry census or diagnostic state");
+    }
+
+    // 8. HUD panel flat_quad producer: deferred transparent attribution, scope
+    // restoration and legacy neutral diagnostics.
+    {
+        require(std::string_view(cc::geometry::cpu_reason_name(
+                    Reason::screen_2d_canvas_rectangle)) == "screen-2d-canvas-rectangle" &&
+                    std::string_view(cc::geometry::cpu_reason_name(
+                        Reason::screen_2d_canvas_stroke)) == "screen-2d-canvas-stroke" &&
+                    std::string_view(cc::geometry::cpu_reason_name(Reason::screen_2d_hud_panel)) ==
+                        "screen-2d-hud-panel",
+                "Screen-space 2D census reason names did not match expected static strings");
+
+        struct HudHooksGuard {
+            HudHooksGuard() { mech3::wire_hud(); }
+            ~HudHooksGuard() { mech3::unwire_hud(); }
+        } hud_hooks_guard;
+
+        const float panel_corners[4][3]{
+            {10.f, 20.f, 0.9f}, {10.f, 60.f, 0.9f}, {90.f, 60.f, 0.9f}, {90.f, 20.f, 0.9f}};
+
+        {
+            FarFixture fixture;
+            zvid::reset_producer_transport();
+            {
+                const zvid::CpuDrawDiagnosticScope outer({Reason::material_alpha, 77u});
+                mech3::hud_hooks().flat_quad(panel_corners, 0x0400, 153);
+                require(zvid::transparent_queue().count == 1 &&
+                            fixture.renderer.legacy_draws == 0 &&
+                            zvid::draw_state().cpu_diagnostic.reason == Reason::material_alpha &&
+                            zvid::draw_state().cpu_diagnostic.name_id == 77u,
+                        "HUD panel flat_quad failed to queue or restore outer diagnostic scope");
+            }
+            require(zvid::draw_state().cpu_diagnostic.reason == Reason::none,
+                    "Outer diagnostic scope did not restore neutral state before flush");
+            zvid::flush_transparent();
+            const auto snap = fixture.renderer.census.snapshot();
+            require(fixture.renderer.legacy_draws == 1 && !fixture.renderer.last_draw_state.sharp &&
+                        fixture.renderer.last_draw_state.cpu_diagnostic.reason ==
+                            Reason::screen_2d_hud_panel &&
+                        fixture.renderer.last_draw_state.cpu_diagnostic.name_id ==
+                            cc::geometry::CpuCensus::kStaticNameId &&
+                        snap.total_draws == 1 && snap.total_models == 0 &&
+                        snap.at(Reason::screen_2d_hud_panel).draws == 1 &&
+                        snap.at(Reason::screen_2d_hud_panel).models == 0 &&
+                        snap.at(Reason::screen_2d_hud_panel).top_names.size() == 1 &&
+                        snap.at(Reason::screen_2d_hud_panel).top_names[0].name ==
+                            "screen-2d-hud-panel" &&
+                        snap.at(Reason::screen_2d_hud_panel).top_names[0].draws == 1 &&
+                        snap.at(Reason::unlabelled_transparent).draws == 0 &&
+                        snap.at(Reason::unlabelled_overlay).draws == 0 &&
+                        zvid::draw_state().cpu_diagnostic.reason == Reason::none,
+                    "Deferred HUD panel transparent flush did not attribute cleanly");
+        }
+
+        {
+            FarFixture legacy;
+            legacy.renderer.mode = cc::geometry::Mode::legacy;
+            zvid::reset_producer_transport();
+            mech3::hud_hooks().flat_quad(panel_corners, 0x0400, 153);
+            require(zvid::transparent_queue().count == 1 &&
+                        zvid::draw_state().cpu_diagnostic.reason == Reason::none,
+                    "Legacy HUD panel flat_quad mutated diagnostic state while queueing");
+            zvid::flush_transparent();
+            const auto snap = legacy.renderer.census.snapshot();
+            require(legacy.renderer.legacy_draws == 1 && !legacy.renderer.last_draw_state.sharp &&
+                        legacy.renderer.last_draw_state.cpu_diagnostic.reason == Reason::none &&
+                        legacy.renderer.last_draw_state.cpu_diagnostic.name_id ==
+                            cc::geometry::CpuCensus::kStaticNameId &&
+                        snap.total_draws == 0 &&
+                        zvid::draw_state().cpu_diagnostic.reason == Reason::none,
+                    "Legacy HUD panel flat_quad did not retain neutral diagnostics");
+        }
+    }
+    std::cout << "CPU geometry per-reason census checks pass\n";
 }
 } // namespace
 
@@ -1235,6 +1947,7 @@ int main() try {
                  "rejection pass\n";
     check_native_sky_handoff();
     check_far_regressions();
+    check_cpu_geometry_census();
     {
         auto check_raw_ordinals = [&](std::uint32_t poly_count) {
             float pos[]{-1, -1, 3, 1, -1, 3, 0, 1, 3, 1, 1, 3};
@@ -1447,6 +2160,391 @@ int main() try {
         std::feclearexcept(FE_ALL_EXCEPT);
         zvid::set_render3d(nullptr);
         std::cout << "Raw rigid source extraction, cache isolation and preflight checks pass\n";
+    }
+    // Temporal-only cycling-material rejection: material.cycle (even without
+    // flags & 4) keeps rigid_source_supported() true for default GPU rendering,
+    // while conservatively rejecting both static_scenery and P3a temporal.valid.
+    {
+        FarState guard;
+        struct HistoryEnableGuard {
+            bool prev = zcls::interp::camera_history_enabled();
+            ~HistoryEnableGuard() { zcls::interp::set_camera_history_enabled(prev); }
+        } history_guard;
+        float pos[]{-1.f, -1.f, 3.f, 1.f, -1.f, 3.f, 0.f, 1.f, 3.f};
+        uint32_t idx[]{0, 1, 2};
+        zmod::Cycle cycle{};
+        zmod::Material mat{};
+        mat.alpha = 255;
+        mat.flags = 0;
+        mat.r = 255.f;
+        zmod::Polygon poly{};
+        poly.flags = 3u;
+        poly.vertex_indices = idx;
+        poly.material = &mat;
+        zmod::Model cyc_model{};
+        cyc_model.vertices = pos;
+        cyc_model.polygons = &poly;
+        const uint32_t one = 1u, three = 3u;
+        std::memcpy(cyc_model.header + 0x10, &one, 4);
+        std::memcpy(cyc_model.header + 0x14, &three, 4);
+
+        zcls::Node cyc_node{};
+        cyc_node.model = &cyc_model;
+        cyc_node.fixture_life = 77u;
+        cyc_node.temporal_static_scenery = true;
+        zmth::Mat34 world_m{};
+        zmth::Mat34 cam_m{};
+        zmth::matrix_stack().top = 1;
+        zmth::matrix_stack().slot[0] = &world_m;
+        zmth::matrix_stack().slot[1] = &cam_m;
+        zmod::draw_state().overlay = 0;
+        zmod::draw_state().second_pass = 0;
+        zmod::draw_state().opacity = 1.f;
+        zvid::set_native_sky(false);
+
+        // Temporal OFF: default context stays false and does not touch polygons.
+        zcls::interp::set_camera_history_enabled(false);
+        zmod::draw_state().static_world_walk = false;
+        mat.cycle = &cycle;
+        require(zmod::rigid_source_supported(cyc_model, {false, false, 1.f}),
+                "Cycling material without flags&4 broke default rigid_source_supported");
+        const auto off_ctx = zmod::current_model_context(cyc_node);
+        require(!off_ctx.static_scenery && !off_ctx.temporal.valid,
+                "Temporal-off context unexpectedly enabled static_scenery or temporal.valid");
+
+        // Temporal ON: clean material is admitted for both static and moving.
+        zcls::interp::set_camera_history_enabled(true);
+        zmod::draw_state().static_world_walk = true;
+        mat.cycle = nullptr;
+        const auto clean_ctx = zmod::current_model_context(cyc_node);
+        require(clean_ctx.static_scenery,
+                "Clean rigid model was rejected from static_scenery");
+#ifndef MW3_PACKAGE_BUILD
+        require(clean_ctx.temporal.valid,
+                "Clean rigid model was rejected from P3a moving temporal eligibility");
+#endif
+        // Live cycle pointer without flags&4: GPU source still supported, but
+        // temporal static and moving eligibility both reject conservatively.
+        mat.cycle = &cycle;
+        require(zmod::rigid_source_supported(cyc_model, {false, false, 1.f}),
+                "Cycling material check altered rigid_source_supported");
+        const auto cyc_ctx = zmod::current_model_context(cyc_node);
+        require(!cyc_ctx.static_scenery && !cyc_ctx.temporal.valid,
+                "Cycling material (material.cycle != nullptr) was admitted for temporal motion");
+
+        // flags&4 alone also rejected in temporal context.
+        mat.cycle = nullptr;
+        mat.flags = 4u;
+        const auto flag_ctx = zmod::current_model_context(cyc_node);
+        require(!flag_ctx.static_scenery && !flag_ctx.temporal.valid,
+                "Cycling material (flags & 4) was admitted for temporal motion");
+        std::cout << "Temporal cycling-material rejection check passed\n";
+    }
+    // P3a appearance vs structural motion-source revision continuity check.
+    {
+        FarState guard;
+        struct HistoryEnableGuard {
+            bool prev = zcls::interp::camera_history_enabled();
+            ~HistoryEnableGuard() { zcls::interp::set_camera_history_enabled(prev); }
+        } history_guard;
+        zcls::Object3d obj_data{};
+        zcls::Node node{};
+        node.put<int32_t>(0x34, 5);
+        node.data = &obj_data;
+        struct NodeRetireGuard {
+            zcls::Node *node{};
+            ~NodeRetireGuard() {
+                if (node)
+                    zcls::fixture_source_retire(node);
+            }
+        } retire_guard{&node};
+        zcls::fixture_source_begin(&node);
+        const std::uint64_t life1 = node.fixture_life;
+        require(life1 != 0, "P3a appearance check failed to register fixture_life");
+
+        // Temporal OFF: motion-source revision query must return nullopt without allocation.
+        zcls::interp::set_camera_history_enabled(false);
+        require(!zcls::fixture_motion_source_revision(life1).has_value(),
+                "fixture_motion_source_revision returned a value while camera history was off");
+
+#ifndef MW3_PACKAGE_BUILD
+        zcls::interp::set_camera_history_enabled(true);
+        const auto p0 = zcls::fixture_source_proof(life1);
+        const auto m0 = zcls::fixture_motion_source_revision(life1);
+        require(p0.has_value() && m0.has_value() && *m0 == p0->source_revision,
+                "fixture_motion_source_revision did not seed from proof.source_revision");
+
+        float pos[]{-1.f, -1.f, 3.f, 1.f, -1.f, 3.f, 0.f, 1.f, 3.f};
+        uint32_t idx[]{0, 1, 2};
+        zmod::Material mat{};
+        mat.alpha = 255;
+        mat.flags = 0;
+        mat.r = 255.f;
+        zmod::Polygon poly{};
+        poly.flags = 3u;
+        poly.vertex_indices = idx;
+        poly.material = &mat;
+        zmod::Model model{};
+        model.vertices = pos;
+        model.polygons = &poly;
+        const uint32_t one = 1u, three = 3u;
+        std::memcpy(model.header + 0x10, &one, 4);
+        std::memcpy(model.header + 0x14, &three, 4);
+        node.model = &model;
+
+        zmth::Mat34 world_m{};
+        zmth::Mat34 cam_m{};
+        zmth::matrix_stack().top = 1;
+        zmth::matrix_stack().slot[0] = &world_m;
+        zmth::matrix_stack().slot[1] = &cam_m;
+        zmod::draw_state().overlay = 0;
+        zmod::draw_state().second_pass = 0;
+        zmod::draw_state().opacity = 1.f;
+        zvid::set_native_sky(false);
+
+        const auto ctx0 = zmod::current_model_context(node);
+        require(ctx0.temporal.valid && ctx0.temporal.source_revision == *m0,
+                "current_model_context did not use initial motion_source_revision");
+
+        // Actual 3 HUD MFD tint calls: original proof advances +3, motion revision stays stable.
+        const float tint_rgb[3]{0.2f, 0.8f, 0.3f};
+        require(zcls::object3d_set_blend(&node, tint_rgb, 0.5f) == 0 &&
+                    zcls::object3d_use_blend(&node, 1) == 0 &&
+                    zcls::object3d_use_blend(&node, 0) == 0,
+                "HUD tint Object3d blend setters failed");
+        const auto p1 = zcls::fixture_source_proof(life1);
+        const auto m1 = zcls::fixture_motion_source_revision(life1);
+        const auto ctx1 = zmod::current_model_context(node);
+        require(p1.has_value() && p1->source_revision == p0->source_revision + 3 &&
+                    m1.has_value() && *m1 == *m0 && ctx1.temporal.valid &&
+                    ctx1.temporal.source_revision == *m0,
+                "HUD tint calls invalidated motion_source_revision or broke proof.source_revision");
+
+        // Idempotent set_camera_history_enabled(true) must preserve the existing
+        // motion counter rather than resetting and reseeding from proof.source_revision.
+        zcls::interp::set_camera_history_enabled(true);
+        const auto m_idem = zcls::fixture_motion_source_revision(life1);
+        const auto ctx_idem = zmod::current_model_context(node);
+        require(m_idem.has_value() && *m_idem == *m0 && *m_idem != p1->source_revision &&
+                    ctx_idem.temporal.valid && ctx_idem.temporal.source_revision == *m0,
+                "Idempotent set_camera_history_enabled(true) unexpectedly reseeded motion revision");
+
+        // Opacity setters also advance proof.source_revision without breaking motion continuity.
+        require(zcls::object3d_set_opacity(&node, 1.0f) == 0 &&
+                    zcls::object3d_use_opacity(&node, 0) == 0,
+                "Object3d opacity setters failed");
+        const auto p_op = zcls::fixture_source_proof(life1);
+        const auto m_op = zcls::fixture_motion_source_revision(life1);
+        require(p_op.has_value() && p_op->source_revision == p1->source_revision + 2 &&
+                    m_op.has_value() && *m_op == *m0,
+                "Opacity setters invalidated motion_source_revision or broke proof.source_revision");
+
+        // Structural fixture_source_changed advances both proof and motion revision.
+        zcls::fixture_source_changed(&node);
+        const auto p2 = zcls::fixture_source_proof(life1);
+        const auto m2 = zcls::fixture_motion_source_revision(life1);
+        const auto ctx2 = zmod::current_model_context(node);
+        require(p2.has_value() && p2->source_revision == p_op->source_revision + 1 &&
+                    m2.has_value() && *m2 == *m0 + 1 && ctx2.temporal.valid &&
+                    ctx2.temporal.source_revision == *m2,
+                "Structural fixture_source_changed did not advance motion_source_revision");
+
+        // Disable history, perform structural + appearance edits while off, then
+        // re-enable: off query must return nullopt and re-enable must reseed to
+        // the exact current proof.source_revision (not the prior motion counter).
+        zcls::interp::set_camera_history_enabled(false);
+        require(!zcls::fixture_motion_source_revision(life1).has_value(),
+                "fixture_motion_source_revision returned a value after disabling history");
+        zcls::fixture_source_changed(&node);
+        require(zcls::object3d_set_blend(&node, tint_rgb, 0.25f) == 0 &&
+                    zcls::object3d_use_blend(&node, 1) == 0 &&
+                    zcls::object3d_use_blend(&node, 0) == 0,
+                "Appearance setters failed while camera history was disabled");
+        const auto p_off = zcls::fixture_source_proof(life1);
+        require(p_off.has_value() && p_off->source_revision == p2->source_revision + 4 &&
+                    !zcls::fixture_motion_source_revision(life1).has_value(),
+                "Off-path edits did not advance proof.source_revision or returned motion revision");
+
+        zcls::interp::set_camera_history_enabled(true);
+        const auto m_reseeded = zcls::fixture_motion_source_revision(life1);
+        const auto ctx_reseeded = zmod::current_model_context(node);
+        require(m_reseeded.has_value() && *m_reseeded == p_off->source_revision &&
+                    *m_reseeded != *m2 && *m_reseeded != *m2 + 1 && ctx_reseeded.temporal.valid &&
+                    ctx_reseeded.temporal.source_revision == p_off->source_revision,
+                "Re-enabling camera history did not reseed motion revision from current proof");
+
+        // Retire and re-register at the exact same Node address: new life cannot reuse old value.
+        zcls::fixture_source_retire(&node);
+        require(!zcls::fixture_motion_source_revision(life1).has_value(),
+                "Retired life still returned a motion_source_revision");
+        zcls::fixture_source_begin(&node);
+        const std::uint64_t life2 = node.fixture_life;
+        const auto p_new = zcls::fixture_source_proof(life2);
+        const auto m_new = zcls::fixture_motion_source_revision(life2);
+        const auto ctx_new = zmod::current_model_context(node);
+        require(life2 != 0 && life2 != life1 && p_new.has_value() && p_new->source_revision == 1 &&
+                    m_new.has_value() && *m_new == 1 && *m_new != *m_reseeded &&
+                    ctx_new.temporal.valid && ctx_new.temporal.node_life == life2 &&
+                    ctx_new.temporal.source_revision == 1,
+                "Same-address re-registered node reused stale motion_source_revision");
+#endif
+        std::cout << "Temporal appearance vs motion-source revision check passed\n";
+    }
+    // #598: GPU screen-2D handoff checks for screen-2d-hud-panel (transparent queue
+    // and opaque flat_quad), tint-quad, interleaved transparent order, partial
+    // fallback, strict failure, first-3D-family strict rejection, and sharp canvas count.
+    {
+        using Reason = cc::geometry::CpuReason;
+        using Kind = cc::geometry::Screen2DKind;
+        const auto run_hud_panel_and_tint = [&](cc::geometry::Mode mode, bool gpu_2d,
+                                                bool fallback, bool strict_fail) {
+            FarState guard;
+            Renderer recorder;
+            recorder.mode = mode;
+            recorder.gpu_screen_2d = gpu_2d;
+            recorder.screen_2d_fallback = fallback;
+            recorder.screen_2d_strict_fail = strict_fail;
+            zvid::set_render3d(&recorder);
+            zvid::reset_producer_transport();
+            zvid::reset_tint_quad();
+            zvid::set_tint_depth(0.99f);
+            zvid::device_state().primitive = 6;
+
+            // Queue one translucent HUD panel quad (sz=0.5), one textured transparent
+            // quad (sz=0.25, farther), and a second HUD panel quad (sz=0.75, nearer).
+            zvid::TLVertex *tl = zvid::draw_buffers().tl;
+            auto set_panel_verts = [&](float x0, float y0, float x1, float y1, float z) {
+                tl[0].sx = x0; tl[0].sy = y0; tl[0].sz = z;
+                tl[1].sx = x1; tl[1].sy = y0; tl[1].sz = z;
+                tl[2].sx = x1; tl[2].sy = y1; tl[2].sz = z;
+                tl[3].sx = x0; tl[3].sy = y1; tl[3].sz = z;
+            };
+            {
+                const zvid::CpuDrawDiagnosticScope scope({Reason::screen_2d_hud_panel});
+                set_panel_verts(10.f, 20.f, 110.f, 80.f, 0.5f);
+                zvid::draw_flat(0x07e0u, 128, 4, 0, 0);
+            }
+            zvid::D3DTexture tex{};
+            if (mode != cc::geometry::Mode::gpu) {
+                tex.handle = 7;
+                tex.type = 4;
+                set_panel_verts(0.f, 0.f, 50.f, 50.f, 0.25f);
+                zvid::draw_textured_white(4, &tex, 0, 0.5f, 0);
+            }
+            {
+                const zvid::CpuDrawDiagnosticScope scope({Reason::screen_2d_hud_panel});
+                set_panel_verts(20.f, 30.f, 120.f, 90.f, 0.75f);
+                zvid::draw_flat(0xf800u, 192, 4, 0, 0);
+            }
+            const auto queued_before_flush = zvid::transparent_queue().count;
+            zvid::flush_transparent();
+            require(zvid::transparent_queue().count == 0 && queued_before_flush >= 2,
+                    "Transparent queue guest state was not preserved across GPU 2D flush");
+
+            // Tint quad: preserves guest pending/state writes and routes to GPU 2D rect.
+            const int32_t tint_rect[4]{0, 0, 640, 480};
+            zvid::set_tint_quad(0x001fu, tint_rect, 0.5);
+            zvid::draw_tint_quad();
+            require(zvid::device_state().alpha_blend == 0 && zvid::device_state().z_write == 1,
+                    "draw_tint_quad did not restore guest DeviceState");
+            return recorder;
+        };
+
+        // Legacy and cpu-reference stay on CPU TL path.
+        for (const auto mode : {cc::geometry::Mode::legacy, cc::geometry::Mode::cpu_reference}) {
+            const auto rec = run_hud_panel_and_tint(mode, true, false, false);
+            require(rec.screen_2d_batches.empty() && rec.legacy_draws == 4,
+                    "Legacy or cpu-reference routed HUD panel or tint quad to GPU 2D");
+            if (mode == cc::geometry::Mode::cpu_reference) {
+                const auto snap = rec.census.snapshot();
+                require(snap.reasons[cc::geometry::cpu_reason_index(Reason::screen_2d_hud_panel)].draws == 2 &&
+                            snap.reasons[cc::geometry::cpu_reason_index(Reason::tint_quad)].draws == 1,
+                        "cpu-reference lost screen-2d-hud-panel or tint-quad CPU census counts");
+            }
+        }
+
+        // Partial mode routes HUD panels + tint quad to GPU 2D while preserving
+        // exact transparent depth sort order against the interleaved textured quad.
+        {
+            const auto rec = run_hud_panel_and_tint(cc::geometry::Mode::partial, true, false, false);
+            const std::vector<char> expected_order{'d', 'g', 'g', 'g'};
+            require(rec.draw_order == expected_order,
+                    "Partial mode broke depth-sorted order between textured transparent poly and GPU 2D panels");
+            require(rec.screen_2d_batches.size() == 3 && rec.legacy_draws == 1,
+                    "Partial mode did not offload HUD panels and tint quad to GPU 2D");
+            require(rec.screen_2d_batches[0].family == Reason::screen_2d_hud_panel &&
+                        cc::geometry::screen_2d_kind(rec.screen_2d_batches[0].records[0]) == Kind::quad &&
+                        rec.screen_2d_batches[0].records[0].data2[0] == 0.5f &&
+                        rec.screen_2d_batches[1].family == Reason::screen_2d_hud_panel &&
+                        rec.screen_2d_batches[1].records[0].data2[0] == 0.75f &&
+                        rec.screen_2d_batches[2].family == Reason::tint_quad &&
+                        cc::geometry::screen_2d_kind(rec.screen_2d_batches[2].records[0]) == Kind::rect &&
+                        rec.screen_2d_batches[2].records[0].data0[2] == 640.f &&
+                        rec.screen_2d_batches[2].records[0].data0[3] == 480.f &&
+                        rec.screen_2d_batches[2].records[0].data1[0] == 0.99f &&
+                        rec.screen_2d_batches[2].records[0].specular == 0xff000000u,
+                    "GPU 2D HUD panel or tint quad record payload mismatch");
+            const auto snap = rec.census.snapshot();
+            require(snap.reasons[cc::geometry::cpu_reason_index(Reason::screen_2d_hud_panel)].draws == 0 &&
+                        snap.reasons[cc::geometry::cpu_reason_index(Reason::tint_quad)].draws == 0,
+                    "Successful GPU 2D submissions were wrongly counted in CPU census");
+        }
+
+        // Strict gpu mode admits HUD panels and tint quad with zero CPU census,
+        // counts textured state.sharp canvas draws separately, and still rejects
+        // the first 3D CPU draw family visibly.
+        {
+            const auto rec = run_hud_panel_and_tint(cc::geometry::Mode::gpu, true, false, false);
+            require(rec.screen_2d_batches.size() == 3 && rec.legacy_draws == 0 &&
+                        rec.census.snapshot().total_draws == 0,
+                    "Strict gpu mode did not admit GPU 2D HUD panels and tint quad cleanly");
+        }
+        {
+            Renderer strict_rec;
+            strict_rec.mode = cc::geometry::Mode::gpu;
+            strict_rec.gpu_screen_2d = true;
+            platform::TLVertex quad[4]{};
+            platform::DrawState sharp_state{};
+            sharp_state.sharp = true;
+            sharp_state.texture = 3;
+            strict_rec.draw(platform::Primitive::kFan, quad, 4, sharp_state);
+            require(strict_rec.sharp_cpu_canvas_draws == 1 &&
+                        strict_rec.census.snapshot().total_draws == 0,
+                    "Textured sharp CPU canvas draw was not counted separately from CPU census");
+            platform::DrawState world_3d{};
+            world_3d.sharp = false;
+            world_3d.cpu_diagnostic = {Reason::particle_sprite};
+            bool rejected_3d = false;
+            try {
+                strict_rec.draw(platform::Primitive::kFan, quad, 4, world_3d);
+            } catch (const std::runtime_error &err) {
+                rejected_3d = std::string_view(err.what()).find("particle-sprite") !=
+                              std::string_view::npos;
+            }
+            require(rejected_3d, "Strict gpu mode failed to reject first 3D CPU family");
+        }
+
+        // Partial fallback counts HUD panels and tint quad in CPU census; strict gpu
+        // throws visibly on unavailable pipeline.
+        {
+            const auto rec = run_hud_panel_and_tint(cc::geometry::Mode::partial, true, true, false);
+            const auto snap = rec.census.snapshot();
+            require(rec.screen_2d_batches.empty() &&
+                        snap.reasons[cc::geometry::cpu_reason_index(Reason::screen_2d_hud_panel)].draws == 2 &&
+                        snap.reasons[cc::geometry::cpu_reason_index(Reason::tint_quad)].draws == 1,
+                    "Partial GPU 2D fallback did not count HUD panels and tint quad in CPU census");
+        }
+        {
+            bool strict_threw = false;
+            try {
+                (void)run_hud_panel_and_tint(cc::geometry::Mode::gpu, true, false, true);
+            } catch (const std::runtime_error &err) {
+                strict_threw = std::string_view(err.what()).find("screen-2d-hud-panel") !=
+                               std::string_view::npos;
+            }
+            require(strict_threw, "Strict gpu mode did not fail visibly on unavailable GPU 2D pipeline");
+        }
+        std::cout << "Screen-2D GPU handoff check passed\n";
     }
     return 0;
 } catch (const std::exception &error) {

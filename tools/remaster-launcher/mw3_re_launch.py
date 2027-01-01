@@ -36,7 +36,10 @@ _PREVIEW_FIELDS = frozenset({"draw_distance", "fog_distance", "hud", "hud_text",
                              "stock_headlight_catalog", "replacement_headlights",
                              "enhanced_explosions", "supports_enhanced_explosions", "blast_sheets",
                              "world_rain", "supports_world_rain",
-                             "canopy_drops", "supports_canopy_drops"})
+                             "canopy_drops", "supports_canopy_drops",
+                             "performance_monitor", "supports_performance_monitor",
+                             "night_visibility", "supports_night_visibility",
+                             "daytime_lighting", "supports_daytime_lighting"})
 _BLAST_SHEET_FILES = (
     "dust_burst.mw3h",
     "fireball_dome.mw3h",
@@ -48,6 +51,8 @@ _BLAST_SHEET_FILES = (
 )
 _MAX_BLAST_SHEETS_DECODED_BYTES = 256 * 1024 * 1024
 _MWFX1_MIN_LIFETIME = struct.unpack("<f", struct.pack("<f", 0.01))[0]
+# The runtime's --cc-night-visibility levels (#1283); keep in step with night_visibility.hpp.
+_PREVIEW_NIGHT_VISIBILITY = ("off", "low", "medium", "high")
 # The runtime's --cc-mech-normals levels (#771); keep in step with mech_normal_strength().
 _PREVIEW_MECH_NORMAL_MAPS = ("off", "light", "normal", "strong", "ultra")
 # Keep the planner in step with kViewDistanceOptions; 800 is the original scenery range.
@@ -609,7 +614,24 @@ def _pack_replacement_profile(manifest, payload, model, mesh_member, mesh_path):
     return {"chassis": model["id"], "mesh_sha256": digest, "lamps": lamps}
 
 
-def _model_pack_arguments(root, taken=None, replacement_profiles=None):
+def _runtime_capabilities(runtime):
+    """Lazily read capabilities from runtime.json under the selected runtime root."""
+    runtime_path = Path(str(runtime))
+    descriptor_path = runtime_path / "runtime.json"
+    for item in (descriptor_path, *descriptor_path.parents):
+        if item.is_symlink() or (hasattr(item, "is_junction") and item.is_junction()):
+            raise ValueError("Links are not supported in the selected runtime descriptor")
+    if not descriptor_path.is_file():
+        return {}
+    if not descriptor_path.resolve().is_relative_to(runtime_path.resolve()):
+        raise ValueError("Runtime descriptor leaves the selected runtime root")
+    descriptor = _read_pack_json(descriptor_path)
+    if type(descriptor) is not dict:
+        raise ValueError("Invalid native runtime descriptor")
+    return descriptor.get("capabilities", {})
+
+
+def _model_pack_arguments(root, taken=None, replacement_profiles=None, *, host_capabilities=None):
     """Turn a prepared-native-v1 mech pack into prepared-model CLI arguments.
 
     `taken` maps each chassis already supplied by an earlier enabled pack to that pack's root. Such a
@@ -629,14 +651,47 @@ def _model_pack_arguments(root, taken=None, replacement_profiles=None):
     registry_name = payload.get("registry")
     registry_path = _pack_member(root, registry_name)
     registry = _read_pack_json(registry_path)
-    if replacement_profiles is not None and isinstance(registry, dict):
-        declarations = registry.get("models")
-        if isinstance(declarations, list) and any(
-            isinstance(row, dict) and "replacement_headlights" in row for row in declarations
-        ):
-            pins = manifest.get("files")
-            pin = pins.get(registry_name, {}) if isinstance(pins, dict) else {}
-            registry = _read_pack_json(registry_path, pin)
+    req_caps = payload.get("required_capabilities")
+    requires_thor_socket = isinstance(req_caps, dict) and "thor-visual-muzzle" in req_caps
+    declarations = registry.get("models") if isinstance(registry, dict) else None
+    has_thor_socket_decl = isinstance(declarations, list) and any(
+        isinstance(row, dict) and "thor_socket" in row for row in declarations
+    )
+    needs_replacement_pin = (
+        replacement_profiles is not None
+        and isinstance(declarations, list)
+        and any(isinstance(row, dict) and "replacement_headlights" in row for row in declarations)
+    )
+    if requires_thor_socket or has_thor_socket_decl or needs_replacement_pin:
+        pins = manifest.get("files")
+        pin = pins.get(registry_name) if isinstance(pins, dict) else None
+        if type(pin) is not dict:
+            raise ValueError(f"Pack registry fails integrity check: {registry_path}")
+        registry = _read_pack_json(registry_path, pin)
+    thor_validator = None
+    thor_pack_root = None
+    if requires_thor_socket or has_thor_socket_decl:
+        from content_capabilities import require as require_capabilities
+        from prepared_mech_packs import (
+            canonical_pack_root,
+            resolve as resolve_pack_member,
+            validate_thor_socket,
+        )
+        thor_pack_root = canonical_pack_root(root)
+        resolve_pack_member(thor_pack_root, registry_name)
+        if not requires_thor_socket or type(req_caps.get("thor-visual-muzzle")) is not int or req_caps.get("thor-visual-muzzle") != 1:
+            raise ValueError("thor_socket requires thor-visual-muzzle capability version 1")
+        caps = host_capabilities() if callable(host_capabilities) else host_capabilities
+        ident = manifest.get("id", str(root))
+        if caps is None:
+            raise ValueError(
+                f"Pack '{ident}' requires thor-visual-muzzle version 1; "
+                "host capabilities were not provided"
+            )
+        require_capabilities({"content_capabilities": caps}, payload, ident)
+        if not has_thor_socket_decl:
+            raise ValueError("thor-visual-muzzle capability requires a Thor model thor_socket declaration")
+        thor_validator = validate_thor_socket
     models = registry.get("models") if type(registry) is dict else None
     if type(models) is not list or len(models) > _MAX_REGISTRY_MODELS:
         raise ValueError(f"Invalid mech pack registry: {root}")
@@ -644,19 +699,35 @@ def _model_pack_arguments(root, taken=None, replacement_profiles=None):
     overridden = []
     skipped_materials = []
     taken = {} if taken is None else taken
+    seen_thor_in_pack = False
+    thor_socket_seen = False
     for model in models:
         if type(model) is not dict:
             raise ValueError(f"Invalid mech pack registry entry: {root}")
+        if "thor_socket" in model:
+            if model.get("id") != "thor":
+                raise ValueError("thor_socket is only supported on the thor model")
+            if model.get("backend") != "native" or model.get("status") not in _RUNTIME_MODEL_STATUSES:
+                raise ValueError("thor_socket requires an active native thor model")
+            if thor_socket_seen:
+                raise ValueError("Duplicate thor_socket declaration in registry")
+            thor_socket_seen = True
         if model.get("backend") != "native" or model.get("status") not in _RUNTIME_MODEL_STATUSES:
             continue
         chassis = model.get("id")
         files = model.get("environment")
         if type(chassis) is not str or re.fullmatch(r"[a-z0-9]+", chassis) is None or type(files) is not dict:
             raise ValueError(f"Invalid mech pack registry entry: {root}")
+        if chassis == "thor":
+            if seen_thor_in_pack:
+                raise ValueError("Duplicate thor model entry in registry")
+            seen_thor_in_pack = True
         if chassis in taken:
             overridden.append({"chassis": chassis, "kept_from": taken[chassis]})
             continue
         supplied = False
+        thor_mesh_members = {}
+        thor_mesh_paths = {}
         for level, infix in ((0, ""), (1, "LOD1_")):
             prefix = f"MW34_{chassis.upper()}_{infix}"
             material_key = prefix + "SURFACE_MATERIALS"
@@ -674,6 +745,9 @@ def _model_pack_arguments(root, taken=None, replacement_profiles=None):
                     })
                 continue
             mesh_path = _pack_member(root, mesh)
+            if chassis == "thor":
+                thor_mesh_members[level] = mesh
+                thor_mesh_paths[level] = mesh_path
             arguments += ["--cc-model", chassis, str(level), mesh_path, _pack_member(root, textures)]
             if level == 0 and replacement_profiles is not None:
                 profile = _pack_replacement_profile(manifest, payload, model, mesh, mesh_path)
@@ -717,8 +791,20 @@ def _model_pack_arguments(root, taken=None, replacement_profiles=None):
                         "reason": f"surface-material sidecar is missing or invalid: {error}",
                     })
             supplied = True
+        if chassis == "thor" and "thor_socket" in model:
+            validated = thor_validator(
+                manifest,
+                payload,
+                model,
+                (thor_mesh_members.get(0), thor_mesh_members.get(1)),
+                (thor_mesh_paths.get(0), thor_mesh_paths.get(1)),
+                pack_root=thor_pack_root,
+            )
+            arguments.extend(validated["cli_args"])
         if supplied:
             taken[chassis] = root
+    if requires_thor_socket and not thor_socket_seen:
+        raise ValueError("thor-visual-muzzle capability requires a Thor model thor_socket declaration")
     return arguments, overridden, skipped_materials
 
 
@@ -1059,6 +1145,12 @@ def _preview_choices(preview):
         "supports_world_rain": False,
         "canopy_drops": False,
         "supports_canopy_drops": False,
+        "performance_monitor": False,
+        "supports_performance_monitor": False,
+        "night_visibility": "off",
+        "supports_night_visibility": False,
+        "daytime_lighting": False,
+        "supports_daytime_lighting": False,
     }
     choices.update(preview)
     distance = choices["draw_distance"]
@@ -1082,7 +1174,9 @@ def _preview_choices(preview):
             raise ValueError(f"Invalid native preview {field}")
     for field in ("dynamic_lighting", "shadows", "headlights", "water_detail", "cloud_detail",
                   "replacement_headlights", "enhanced_explosions", "supports_enhanced_explosions",
-                  "world_rain", "supports_world_rain", "canopy_drops", "supports_canopy_drops"):
+                  "world_rain", "supports_world_rain", "canopy_drops", "supports_canopy_drops",
+                  "performance_monitor", "supports_performance_monitor",
+                  "supports_night_visibility", "daytime_lighting", "supports_daytime_lighting"):
         if type(choices[field]) is not bool:
             raise ValueError(f"Native preview {field} selection must be Boolean")
     if choices["headlights"] and not choices["dynamic_lighting"]:
@@ -1090,6 +1184,10 @@ def _preview_choices(preview):
     mech_normals = choices["mech_normal_maps"]
     if mech_normals is not None and mech_normals not in _PREVIEW_MECH_NORMAL_MAPS:
         raise ValueError("Native mech normal maps must be off, light, normal, strong or ultra")
+    if choices["daytime_lighting"] and not choices["dynamic_lighting"]:
+        raise ValueError("Native daytime lighting requires dynamic lighting")
+    if choices["night_visibility"] not in _PREVIEW_NIGHT_VISIBILITY:
+        raise ValueError("Native night visibility must be off, low, medium or high")
     missile_exhaust = choices["missile_exhaust"]
     if missile_exhaust is not None and type(missile_exhaust) is not bool:
         raise ValueError("Native preview missile_exhaust selection must be Boolean")
@@ -1392,9 +1490,20 @@ def plan_launch(request):
             argv.extend(("--cc-geometry", preview["geometry"]))
         supplied_chassis = {}
         replacement_profiles = [] if preview["headlights"] and preview["replacement_headlights"] else None
+        runtime_caps_loaded = False
+        runtime_caps = None
+
+        def load_runtime_capabilities():
+            nonlocal runtime_caps_loaded, runtime_caps
+            if not runtime_caps_loaded:
+                runtime_caps = _runtime_capabilities(runtime)
+                runtime_caps_loaded = True
+            return runtime_caps
+
         for pack in preview["model_packs"]:
             arguments, overridden, skipped_materials = _model_pack_arguments(
-                pack, supplied_chassis, replacement_profiles)
+                pack, supplied_chassis, replacement_profiles,
+                host_capabilities=load_runtime_capabilities)
             argv.extend(arguments)
             overridden_models.extend({"root": pack, **item} for item in overridden)
             skipped.extend({"root": pack, "feature": "skin_textures" if "skin" in item else "surface_materials", **item}
@@ -1609,6 +1718,27 @@ def plan_launch(request):
             skipped_features.append({
                 "feature": "canopy_drops",
                 "reason": "The selected MW3-RE runtime does not advertise support for canopy raindrops.",
+            })
+        if preview["supports_performance_monitor"]:
+            argv.extend(("--cc-performance-monitor", "1" if preview["performance_monitor"] else "0"))
+        elif preview["performance_monitor"]:
+            skipped_features.append({
+                "feature": "performance_monitor",
+                "reason": "The installed game version has no performance monitor. Update the game.",
+            })
+        if preview["supports_night_visibility"]:
+            argv.extend(("--cc-night-visibility", preview["night_visibility"]))
+        elif preview["night_visibility"] != "off":
+            skipped_features.append({
+                "feature": "night_visibility",
+                "reason": "The installed game version has no Night Visibility setting. Update the game.",
+            })
+        if preview["supports_daytime_lighting"]:
+            argv.extend(("--cc-daytime-lighting", "1" if preview["daytime_lighting"] else "0"))
+        elif preview["daytime_lighting"]:
+            skipped_features.append({
+                "feature": "daytime_lighting",
+                "reason": "The installed game version has no Daytime Lighting setting. Update the game.",
             })
     for asset in request["assets"]:
         argv.extend(("--assets", asset))

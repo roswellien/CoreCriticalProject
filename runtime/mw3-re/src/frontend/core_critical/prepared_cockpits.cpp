@@ -652,13 +652,55 @@ std::optional<CockpitOwner> cockpit_owner(const zcls::Node *cockpit_root) {
     return CockpitOwner{std::string(key->chassis), mech_root};
 }
 
+PreparedFiles prepared_files(std::vector<std::string> paths,
+                             const ::platform::prepared::PackModelSource *source) {
+    PreparedFiles files;
+    if (source) {
+        files.pack = source->pack;
+        if (source->files)
+            files.sizes = source->files->files;
+    }
+    for (const auto &path : paths) {
+        // A file that is missing keeps the default time; loading it says what is wrong.
+        std::error_code missing;
+        const auto time = std::filesystem::last_write_time(std::filesystem::u8path(path), missing);
+        files.written.push_back(missing ? std::filesystem::file_time_type{} : time);
+    }
+    files.paths = std::move(paths);
+    return files;
+}
+
 PreparedCockpits::PreparedCockpits(
     const std::vector<sdlfe::PreparedCockpitBinding> &bindings,
     const std::shared_ptr<::mw34::materials::SurfaceDecodedBudget> &budget) {
+    select(bindings, budget);
+}
+
+void PreparedCockpits::select(
+    const std::vector<sdlfe::PreparedCockpitBinding> &bindings,
+    const std::shared_ptr<::mw34::materials::SurfaceDecodedBudget> &budget) {
+    std::move(cockpits_.begin(), cockpits_.end(), std::back_inserter(unselected_));
+    cockpits_.clear();
+    // Growing would copy the cockpits already chosen, and so change their addresses.
+    cockpits_.reserve(bindings.size());
     for (const auto &binding : bindings) {
         const auto pack = binding.pack_source ? binding.pack_source->pack : std::string{};
+        auto files = prepared_files({binding.mesh, binding.textures, binding.marks,
+                                     binding.normals.value_or(""), binding.materials.value_or("")},
+                                    binding.pack_source.get());
+        const auto kept = std::find_if(
+            unselected_.begin(), unselected_.end(), [&](const Cockpit &cockpit) {
+                return cockpit.model == binding.model && cockpit.files == files;
+            });
+        if (kept != unselected_.end()) {
+            cockpits_.push_back(std::move(*kept));
+            unselected_.erase(kept);
+            cockpits_.back().disabled = false;
+            continue;
+        }
         try {
             cockpits_.push_back(load_cockpit(binding, budget));
+            cockpits_.back().files = std::move(files);
             const auto &loaded = cockpits_.back();
             MW3_LOG(I,
                     "Prepared cockpit loaded: %s from %s, BWMESH%u, %zu batches, %zu glass, "
@@ -746,6 +788,7 @@ PreparedCockpits::draw(const Cockpit &cockpit, const ::platform::ModelDrawContex
                 draw.native_texture = live.screen_textures[slot].handle;
                 draw.native_address_u = live.screen_textures[slot].address_u;
                 draw.native_address_v = live.screen_textures[slot].address_v;
+                draw.temporal_animated_screen = true;
             }
             draws.push_back(std::move(draw));
         }

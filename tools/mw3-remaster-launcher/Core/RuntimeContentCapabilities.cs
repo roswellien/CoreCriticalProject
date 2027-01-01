@@ -32,7 +32,9 @@ public static class RuntimeContentCapabilities
         foreach (var (name, version) in payload.RequiredCapabilities)
             if ((!Profiles.ContainsValue(name) && name != "mech-headlights" &&
                  name != LegacyChassisSkins.Capability && name != ChassisAppearances.Capability &&
-                 name != "surface-materials") || version < 1)
+                 name != "surface-materials" && name != "thor-visual-muzzle") ||
+                version < 1 ||
+                (name == "thor-visual-muzzle" && (payload.Profile != "prepared-native-v1" || version != 1)))
                 throw new InvalidDataException("Unsupported content capability requirement: " + name);
     }
 

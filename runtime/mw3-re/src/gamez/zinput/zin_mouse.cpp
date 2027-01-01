@@ -22,6 +22,36 @@ void scale_all(State& s) {
   m.fdy = static_cast<float>(m.dy) * s.scale_y;
   m.fdz = static_cast<float>(m.dz) * s.scale_z;
 }
+
+// Ours (#1156): the pointer's scaled place (fx, fy) from where the mouse
+// really is, not from its whole pixel. The mouse moves over a 640-wide screen,
+// so a whole pixel there is several of a modern screen's, and the reticle and
+// the shots aimed through it moved in those hops. The parts the reads cut off
+// are already carried to the next one (frac_x here, mouse_carry in the host),
+// so adding them back changes neither the mouse's speed nor its whole pixel.
+// `pending` is motion the host holds that no read has taken yet, in counts.
+void place_from_fractions(const State& s, MouseInfo& m, float pending_x, float pending_y) {
+  float carry_x = 0.0f, carry_y = 0.0f;
+  if (!zfix::options().fixed || !s.di || !s.di->mouse_carry(&carry_x, &carry_y)) return;
+  float x = static_cast<float>(m.x) + s.frac_x + (carry_x + pending_x) * s.accel_x - s.place_from_x;
+  float y = static_cast<float>(m.y) + s.frac_y + (carry_y + pending_y) * s.accel_y - s.place_from_y;
+  if (s.no_clamp == 0) {
+    x = std::clamp(x, 0.0f, static_cast<float>(s.width - 1));
+    y = std::clamp(y, 0.0f, static_cast<float>(s.height - 1));
+  }
+  m.fx = (x - static_cast<float>(s.centre_x)) * s.scale_x;
+  m.fy = (y - static_cast<float>(s.centre_y)) * s.scale_y;
+}
+
+// Ours (#1156): the pointer was put at its whole pixel plus (part_x, part_y).
+// The fractions carried so far stay carried, for the mouse's speed, but the
+// place now starts without them (place_from_x).
+void pointer_put(State& s, float part_x, float part_y) {
+  float carry_x = 0.0f, carry_y = 0.0f;
+  if (s.di) s.di->mouse_carry(&carry_x, &carry_y);
+  s.place_from_x = s.frac_x + carry_x * s.accel_x - part_x;
+  s.place_from_y = s.frac_y + carry_y * s.accel_y - part_y;
+}
 }  // namespace
 
 // Mech3.exe 1.2 @ 0x0051b3c0
@@ -54,6 +84,8 @@ void mouse_set(float fx, float fy) {
   s.pos_frac_x = s.pos_frac_y = 0.0f;  // ours (PRECISE MOUSE)
   s.mouse.x = static_cast<int32_t>(static_cast<float>(s.centre_x) * fx) + s.centre_x;
   s.mouse.y = static_cast<int32_t>(static_cast<float>(s.centre_y) * fy) + s.centre_y;
+  pointer_put(s, static_cast<float>(s.centre_x) * fx - static_cast<float>(s.mouse.x - s.centre_x),
+              static_cast<float>(s.centre_y) * fy - static_cast<float>(s.mouse.y - s.centre_y));
   mouse_to_cursor();
 }
 
@@ -67,6 +99,7 @@ void mouse_from_cursor(int32_t x, int32_t y) {
   s.mouse.y = y;
   s.mouse.fx = static_cast<float>(x - s.centre_x) * s.scale_x;
   s.mouse.fy = static_cast<float>(y - s.centre_y) * s.scale_y;
+  pointer_put(s, 0.0f, 0.0f);
 }
 
 // Mech3.exe 1.2 @ 0x0051b560
@@ -77,6 +110,7 @@ void mouse_centre() {
   s.pos_frac_x = s.pos_frac_y = 0.0f;  // ours (PRECISE MOUSE)
   s.mouse.fx = 0.0f;
   s.mouse.fy = 0.0f;
+  pointer_put(s, 0.0f, 0.0f);
   mouse_to_cursor();
 }
 
@@ -188,6 +222,57 @@ int32_t mouse_read(bool callbacks) {
   return hr;
 }
 
+// Ours (GYRO AIM, BT-26; docs/input.md section 17)
+bool gyro_take(float* yaw, float* pitch) {
+  State& s = state();
+  *yaw = *pitch = 0.0f;
+  return s.di && s.di->gyro_take(yaw, pitch);
+}
+
+void gyro_drop() {
+  if (State& s = state(); s.di) s.di->gyro_drop();
+}
+
+// Ours (BT-50, docs/fixed-clock.md): mouse_integrate's arithmetic on the motion the host holds so far.
+bool mouse_preview(MouseInfo* out) {
+  State& s = state();
+  float ux = 0, uy = 0;
+  int32_t wx = 0, wy = 0;
+  if (!s.mouse_open || !s.di || !s.di->mouse_pending(&ux, &uy, &wx, &wy)) return false;
+  MouseInfo m = s.mouse;
+  m.dx = static_cast<int32_t>(static_cast<float>(wx) * s.accel_x + s.frac_x);
+  m.dy = static_cast<int32_t>(static_cast<float>(wy) * s.accel_y + s.frac_y);
+  const bool exact = zfix::precise_mouse_on();
+  const float ex = ux * s.accel_x, ey = uy * s.accel_y;
+  MouseInfo at_last_read = m;  // #1156: the pending motion is added to this whole pixel
+  float nx = static_cast<float>(m.x) + s.pos_frac_x + ex, ny = static_cast<float>(m.y) + s.pos_frac_y + ey;
+  m.x += m.dx;
+  m.y += m.dy;
+  if (exact) {
+    if (s.no_clamp == 0) {
+      nx = std::clamp(nx, 0.0f, static_cast<float>(s.width - 1));
+      ny = std::clamp(ny, 0.0f, static_cast<float>(s.height - 1));
+    }
+    m.x = static_cast<int32_t>(std::floor(nx)), m.y = static_cast<int32_t>(std::floor(ny));
+  }
+  if (s.no_clamp == 0) m.x = std::clamp(m.x, 0, s.width - 1), m.y = std::clamp(m.y, 0, s.height - 1);
+  m.fx = static_cast<float>(m.x - s.centre_x) * s.scale_x;
+  m.fy = static_cast<float>(m.y - s.centre_y) * s.scale_y;
+  m.fdx = static_cast<float>(m.dx) * s.scale_x;
+  m.fdy = static_cast<float>(m.dy) * s.scale_y;
+  if (exact) {
+    m.fdx = ex * s.scale_x, m.fdy = ey * s.scale_y;
+    m.fx = (nx - static_cast<float>(s.centre_x)) * s.scale_x;
+    m.fy = (ny - static_cast<float>(s.centre_y)) * s.scale_y;
+  } else {
+    at_last_read.fx = m.fx, at_last_read.fy = m.fy;  // kept when the host has no fractions
+    place_from_fractions(s, at_last_read, ux, uy);
+    m.fx = at_last_read.fx, m.fy = at_last_read.fy;
+  }
+  *out = m;
+  return true;
+}
+
 // Mech3.exe 1.2 @ 0x0051b910
 // The read's counts times the acceleration (cut toward zero) moved onto the
 // position, kept on the screen; the wheel unscaled and unclamped.
@@ -234,6 +319,8 @@ void mouse_integrate() {
     m.fdx = ex * s.scale_x, m.fdy = ey * s.scale_y;
     m.fx = (nx - static_cast<float>(s.centre_x)) * s.scale_x;
     m.fy = (ny - static_cast<float>(s.centre_y)) * s.scale_y;
+  } else {
+    place_from_fractions(s, m, 0.0f, 0.0f);
   }
 }
 

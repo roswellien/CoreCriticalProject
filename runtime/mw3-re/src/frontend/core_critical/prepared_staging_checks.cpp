@@ -12,6 +12,7 @@
 #include "prepared_draw_cache.hpp"
 #include "prepared_models.hpp"
 #include "frame_renderer.hpp"
+#include "platform/float_state.hpp"
 #include "platform/prepared_skins.h"
 #include "gamez/zreader/zreader.h"
 #include "mech3/mech_names.h"
@@ -28,7 +29,9 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cfenv>
 #include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -38,6 +41,7 @@
 #include <limits>
 #include <sstream>
 #include <type_traits>
+#include <utility>
 #if defined(_WIN32)
 #include <process.h>
 #else
@@ -635,6 +639,20 @@ void check_prepared_models_surface_materials() {
                 launcher_draw.batches[0].surface_material != nullptr,
             "Core Critical runtime options did not bind the selected surface materials");
 
+    // A part scaled flat is left to the game's own model, and only while flat.
+    const float flat_part[]{1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0};
+    zcls::object3d_set_matrix(panel, flat_part);
+    require(!launcher_selected.draw(context).replace,
+            "A flattened part must fall back to the game's own model");
+    ancestry.push_back(1);
+    require(!cc_mw3_re::original_headlight_socket(context, "control", &ancestry) &&
+                ancestry.empty(),
+            "A flattened part must give no headlight socket");
+    const float ordinary_part[]{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    zcls::object3d_set_matrix(panel, ordinary_part);
+    require(launcher_selected.draw(context).batches.size() == 1,
+            "A part no longer flat must use the pack's model again");
+
     // Skin switching uses the production selection path, including the Lab's
     // independent node instance and distinct close/distance payloads.
     {
@@ -951,6 +969,14 @@ void check_prepared_models_surface_materials() {
                         without_parallax.surface_eye == baseline.surface_eye,
                     "Height data without a normal map changed ordinary material shading");
             cc_mw3_re::apply_surface_material(on, source, true, true, 7, 11);
+            auto flattened = source;
+            for (unsigned row = 0; row < 3; ++row)
+                flattened.camera[4 * row + 1] = 0;
+            mw34::vkscene::Draw flat{};
+            cc_mw3_re::apply_surface_material(flat, flattened, true, true, 7, 11);
+            require(!flat.height_binding && flat.surface_parameters == std::array<float, 4>{} &&
+                        flat.surface_eye == std::array<float, 4>{},
+                    "A flattened model must take plain lighting");
             retained = on.height_binding;
             require(retained && retained->image == source.height_binding->image &&
                         retained->producer_epoch == 7 && retained->texture_version == 11 &&
@@ -2266,8 +2292,52 @@ void check_streamed_height_cache() {
     }
     require(rejected && budget->used() == baseline && budget->peak() == baseline + cliff.bytes,
             "Corrupt streamed image was published or leaked its reservation");
+
+    // The same images through the loader thread.
+    using Request = StreamedHeightCache::Request;
+    const auto collect_when_loaded = [&cache] {
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (cache.loading()) {
+            if (cache.collect())
+                return true;
+            require(std::chrono::steady_clock::now() < give_up, "Height loader never finished");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+    cache.select({0, 1});
+    require(cache.request(0) == Request::loading && cache.request(1) == Request::loading &&
+                cache.loading() == 1 && budget->used() == baseline + cliff.bytes,
+            "A shared image was requested twice");
+    require(!cache.find(0), "A streamed image was visible before collect() published it");
+    require(collect_when_loaded() && cache.request(0) == Request::ready && cache.find(0) &&
+                cache.find(0) == cache.find(1) && cache.find(0)->pixels.front() == 127 &&
+                cache.find(0)->hash == normal_hash(cache.find(0)->pixels.data(),
+                                                   cache.find(0)->pixels.size()),
+            "The loader thread changed a streamed height image");
+
+    cache.select({0, 2});
+    require(cache.request(2) == Request::no_room && !cache.loading(),
+            "A request without room was queued");
+    cache.select({2});
+    require(cache.request(2) == Request::loading, "Freed room was not used by the next request");
+    cache.select({0}); // the player turned back before the image was ready
+    require(!collect_when_loaded() && !cache.loading() && budget->used() == baseline,
+            "An image nobody wants any more was kept");
+
+    cache.select({3});
+    require(cache.request(3) == Request::loading, "Corrupt image was not requested");
+    rejected = false;
+    try {
+        (void)collect_when_loaded();
+    } catch (const std::runtime_error &) {
+        rejected = true;
+    }
+    require(rejected && !cache.find(3) && !cache.loading() && budget->used() == baseline,
+            "The loader thread published a corrupt image or leaked its reservation");
 }
 
+#include "live_hierarchy_checks.inc"
 #include "pack_visual_checks.inc"
 
 int main() {
@@ -2275,7 +2345,10 @@ int main() {
         if (const char *name = std::getenv("MW3_TEST"); name && *name) {
             const std::string selected(name);
             if (selected == "pack_visuals") check_pack_visuals();
-            else if (selected == "pack_visuals_explicit") check_pack_visuals("explicit");
+            else if (selected == "live_hierarchy") {
+                check_float_state_scope();
+                check_live_hierarchy_cache();
+            } else if (selected == "pack_visuals_explicit") check_pack_visuals("explicit");
             else if (selected == "pack_visuals_contract") check_pack_visuals("contract");
             else if (selected == "pack_visuals_logs") check_pack_visuals("logs");
             else if (selected == "pack_visuals_limits") check_pack_visuals("limits");
@@ -2286,6 +2359,8 @@ int main() {
             else require(false, "Unknown prepared staging MW3_TEST name");
             return 0;
         }
+        check_float_state_scope();
+        check_live_hierarchy_cache();
         check_pack_visuals();
         checks();
         check_prepared_models_surface_materials();

@@ -23,8 +23,8 @@ namespace MW3RemasterLauncher.Core
         public int CdAudioVolume { get; set; } = 80;
         public bool InstantReplay { get; set; } = false;
         public bool PerformanceMonitor { get; set; } = false;
-        // Off until the RX 9070 benchmark shows the same gain as the RTX 5070 (issue #252).
-        public bool RenderThread { get; set; } = false;
+        // Draws on a second thread, so the game can prepare the next frame meanwhile (#252).
+        public bool RenderThread { get; set; } = true;
         public bool Vsync { get; set; } = false;
         // On by default: it does nothing until an enabled cinematics pack supplies an HD clip (#625).
         public bool UpscaledCutscenes { get; set; } = true;
@@ -47,6 +47,10 @@ namespace MW3RemasterLauncher.Core
         public bool EnhancedExplosions { get; set; } = false;
         // Opt-in world weather (rain, puddles and reflections) (#1039, #1049). Default off.
         public bool WorldRain { get; set; } = false;
+        /// <summary>#1283: brightens dark missions for players who struggle to see them.</summary>
+        public string NightVisibility { get; set; } = "off";
+        /// <summary>#1287: lights every mission as daytime, indoors with near-daylight fill. Needs Dynamic Lighting.</summary>
+        public bool DaytimeLighting { get; set; }
         // Opt-in cockpit canopy raindrops when world weather is enabled (#1039, #1049). Default off.
         public bool CanopyDrops { get; set; } = false;
         // Remembers full environment pack hashes under the profile's cache folder so the next
@@ -60,6 +64,8 @@ namespace MW3RemasterLauncher.Core
         public bool AutomaticAssetPackChecks { get; set; } = false;
         public bool AutomaticCrashReports { get; set; } = false;
         public int ReplayVideoSettingsVersion { get; set; } = 0;
+        // 0: saved while the render thread was still off by default; 1: saved since.
+        public int RenderThreadSettingsVersion { get; set; } = 0;
         public List<string> ActivePacks { get; set; } = new();
         // Empty keeps the legacy pack root under the launcher data folder.
         public string PackFolder { get; set; } = string.Empty;
@@ -118,6 +124,9 @@ namespace MW3RemasterLauncher.Core
                     if (!saved.RootElement.TryGetProperty(nameof(LauncherSettings.InitialSetupCompleted), out _))
                         settings.InitialSetupCompleted = true;
                     if (settings.ReplayVideoSettingsVersion < 1) settings.InstantReplay = false;
+                    // Older files always contain "RenderThread": false, even if the player never
+                    // touched it, so turn it on once. A later choice to turn it off is kept.
+                    if (settings.RenderThreadSettingsVersion < 1) settings.RenderThread = true;
                     return settings;
                 }
                 catch (JsonException ex)
@@ -148,6 +157,7 @@ namespace MW3RemasterLauncher.Core
         public void Save()
         {
             Current.ReplayVideoSettingsVersion = 1;
+            Current.RenderThreadSettingsVersion = 1;
             var temporary = _settingsPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {

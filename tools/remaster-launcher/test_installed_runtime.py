@@ -396,14 +396,14 @@ class InstalledPreparationTests(unittest.TestCase):
                 "third_party/stb/stb_image.h": "/* stb_image - v2.34 - public domain\n",
             }
             for relative, text in kit_files.items():
-                path = copy / "extern/re-setup-kit" / relative
+                path = copy / "extern/re-kit" / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text, encoding="utf-8")
 
             components = producer._vendored_components(copy)
             names = [name for name, _, _ in components]
             # Everything mw3.exe compiles in from the tree, the setup kit and its libraries included (#766).
-            self.assertEqual(names, ["pl_mpeg", "enet", "miniupnpc", "imgui", "rmlui", "re-setup-kit", "miniz",
+            self.assertEqual(names, ["pl_mpeg", "enet", "miniupnpc", "imgui", "rmlui", "re-kit", "miniz",
                                      "monocypher", "stb", "saira-condensed"])
             for name, _, files in components:
                 for path in files.values():
@@ -411,10 +411,10 @@ class InstalledPreparationTests(unittest.TestCase):
                         self.assertTrue(path.is_file())
             # miniz moved into the setup kit with the merge; the old copy must not be what gets staged.
             miniz = dict((name, files) for name, _, files in components)["miniz"]
-            self.assertIn("extern/re-setup-kit", miniz["LICENSE"].as_posix())
+            self.assertIn("extern/re-kit", miniz["LICENSE"].as_posix())
 
             # A different stb_truetype than the pinned one is refused.
-            header = copy / "extern/re-setup-kit/third_party/stb/stb_truetype.h"
+            header = copy / "extern/re-kit/third_party/stb/stb_truetype.h"
             header.write_text("// stb_truetype.h - v1.29 - public domain\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "Unexpected vendored static component version"):
                 producer._vendored_components(copy)
@@ -422,17 +422,81 @@ class InstalledPreparationTests(unittest.TestCase):
     def test_source_capabilities_for_current_repository(self):
         import stage_mw3_re_runtime as producer
 
-        repo_caps = producer._source_capabilities(Path(__file__).resolve().parents[2])
+        repo = Path(__file__).resolve().parents[2]
+        repo_caps = producer._source_capabilities(repo)
         # This repo reads lancemate rows and wires the photo controller (#781).
         repo_defaults = tuple(
             (name, (1, 2, 3) if name == "input-bindings" else versions)
             for name, versions in producer._DEFAULT_CAPABILITIES)
-        self.assertEqual(repo_caps, repo_defaults + (
+        # Thor visual muzzle wiring lands across separate renderer and observer PRs; expect v1
+        # only once both components' headers are present in the checkout.
+        thor_renderer_present = (
+            repo / "runtime/mw3-re/src/frontend/core_critical/thor_shot.hpp"
+        ).is_file()
+        thor_observer_present = (
+            repo / "runtime/mw3-re/src/gamez/zweapon/zwep_presentation.h"
+        ).is_file()
+        expect_thor_visual_muzzle = thor_renderer_present and thor_observer_present
+        expected_caps = repo_defaults + (
             ("prepared-mechs", (1,)), ("mesh-payload", (1, 2, 3, 4, 5, 6, 7)),
             ("normal-map", (1, 2, 3)), ("surface-materials", (1,)),
-            ("mech-headlights", (2,)), ("environment-resources", (1,)), ("c1-height-stream", (1,)), ("hd-movie", (1,)),
-            ("mech-normal-maps", (1,)), ("missile-exhaust", (1,)), ("ui-artwork", (1,)),
-        ))
+            ("mech-headlights", (2,)), ("environment-resources", (1,)),
+            ("c1-height-stream", (1,)), ("hd-movie", (1,)),
+            ("mech-normal-maps", (1,)), ("missile-exhaust", (1,)),
+            ("performance-monitor", (1,)), ("night-visibility", (1,)),
+            ("daytime-lighting", (1,)), ("ui-artwork", (1,)),
+        )
+        if expect_thor_visual_muzzle:
+            expected_caps += (("thor-visual-muzzle", (1,)),)
+        self.assertEqual(repo_caps, expected_caps)
+
+    def test_thor_visual_muzzle_capability_requires_all_six_source_files(self):
+        import stage_mw3_re_runtime as producer
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            files = {
+                "runtime/mw3-re/src/frontend/sdl/mw3_main.cpp": (
+                    '"--cc-thor-socket"\n'
+                    "cc_mw3_re::thor_socket::parse_cli_option(\n"
+                ),
+                "runtime/mw3-re/src/frontend/core_critical/frame_renderer.cpp": (
+                    '#include "thor_shot.hpp"\n'
+                    "thor_shot_observer_.emplace(prepared_);\n"
+                ),
+                "runtime/mw3-re/src/frontend/core_critical/thor_shot.hpp": (
+                    "class ThorShotObserver final : public mech3::shot_presentation::Observer\n"
+                ),
+                "runtime/mw3-re/src/frontend/core_critical/prepared_models.cpp": (
+                    "PreparedModels::thor_muzzle(\n"
+                    "validate_thor_lod_layout(\n"
+                ),
+                "runtime/mw3-re/src/gamez/zclass/camera.cpp": (
+                    "mech3::shot_presentation::resolve_render_offset(\n"
+                ),
+                "runtime/mw3-re/src/mech3/weapon.cpp": (
+                    "shot_presentation::ScopedFire\n"
+                ),
+            }
+            for relative, text in files.items():
+                path = source / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+
+            self.assertIn(("thor-visual-muzzle", (1,)), producer._source_capabilities(source))
+            for relative, text in files.items():
+                path = source / relative
+                for marker in text.splitlines():
+                    with self.subTest(file=relative, missing=marker):
+                        path.write_text(text.replace(marker, ""), encoding="utf-8")
+                        self.assertNotIn(("thor-visual-muzzle", (1,)),
+                                         producer._source_capabilities(source))
+                        path.write_text(text, encoding="utf-8")
+                with self.subTest(removed=relative):
+                    path.unlink()
+                    self.assertNotIn(("thor-visual-muzzle", (1,)),
+                                     producer._source_capabilities(source))
+                    path.write_text(text, encoding="utf-8")
 
     def test_headlight_capability_requires_all_three_markers(self):
         import stage_mw3_re_runtime as producer
@@ -527,6 +591,37 @@ class InstalledPreparationTests(unittest.TestCase):
             renderer.write_text(renderer.read_text(encoding="utf-8")
                                 + "config.missile_exhaust = true;\n", encoding="utf-8")
             self.assertIn(("missile-exhaust", (1,)), producer._source_capabilities(capable_source))
+            # The performance monitor also needs the drawing step in the renderer (#1262).
+            main_source.write_text(main_source.read_text(encoding="utf-8")
+                                   + "--cc-performance-monitor\na.cc_assets.performance_monitor =\n",
+                                   encoding="utf-8")
+            renderer.write_text(renderer.read_text(encoding="utf-8")
+                                + "config.performance_monitor = true;\n", encoding="utf-8")
+            self.assertNotIn(("performance-monitor", (1,)), producer._source_capabilities(capable_source))
+            scene = core_critical / "renderer/vk_scene.hpp"
+            scene.write_text(scene.read_text(encoding="utf-8")
+                             + "draw_performance_monitor(swap_target);\n", encoding="utf-8")
+            self.assertIn(("performance-monitor", (1,)), producer._source_capabilities(capable_source))
+            # Night Visibility likewise needs the option, the renderer copy and the pass (#1283).
+            main_source.write_text(main_source.read_text(encoding="utf-8")
+                                   + "--cc-night-visibility\na.cc_assets.night_visibility =\n",
+                                   encoding="utf-8")
+            renderer.write_text(renderer.read_text(encoding="utf-8")
+                                + "config.night_visibility_gain = 1;\n", encoding="utf-8")
+            self.assertNotIn(("night-visibility", (1,)), producer._source_capabilities(capable_source))
+            scene.write_text(scene.read_text(encoding="utf-8")
+                             + "apply_night_visibility();\n", encoding="utf-8")
+            self.assertIn(("night-visibility", (1,)), producer._source_capabilities(capable_source))
+            # Daytime Lighting needs the option, the renderer copy and its use (#1287).
+            main_source.write_text(main_source.read_text(encoding="utf-8")
+                                   + "--cc-daytime-lighting\na.cc_assets.daytime_lighting =\n",
+                                   encoding="utf-8")
+            renderer.write_text(renderer.read_text(encoding="utf-8")
+                                + "config.daytime_lighting = 1;\n", encoding="utf-8")
+            self.assertNotIn(("daytime-lighting", (1,)), producer._source_capabilities(capable_source))
+            renderer.write_text(renderer.read_text(encoding="utf-8")
+                                + "bridge_config_.daytime_lighting\n", encoding="utf-8")
+            self.assertIn(("daytime-lighting", (1,)), producer._source_capabilities(capable_source))
 
     def test_ui_artwork_capability_requires_every_hud_and_menu_link(self):
         import stage_mw3_re_runtime as producer

@@ -1,11 +1,16 @@
 #include "mech3/mission_launch.h"
 
 #include <cstring>
+#include <memory>
+#include <optional>
 
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zutil/zfix.h"
+#include "mech3/dedicated_loadout.h"
+#include "mech3/dedicated_mech.h"
 #include "mech3/mech3_interp.h"
 #include "mech3/mech_build.h"
+#include "mech3/mech_config.h"
 #include "mech3/mech_control.h"
 #include "mech3/mech_names.h"
 #include "mech3/mech_reader.h"
@@ -24,14 +29,21 @@ LaunchHooks g_default_hooks;
 LaunchHooks* g_hooks = &g_default_hooks;
 Mech* g_launched = nullptr;
 bool g_spectator = false;  // ours (#287)
+std::optional<DedicatedSpawn> g_dedicated_spawn;  // ours (#1151)
+// The launched mech's, if its pilot made it. The mech uses it as long as it is there, so
+// it stays until the next such launch.
+std::unique_ptr<Config> g_dedicated_config;
 
 }  // namespace
 
 void set_launch_hooks(LaunchHooks* h) { g_hooks = h ? h : &g_default_hooks; }
 LaunchHooks& launch_hooks() { return *g_hooks; }
 Mech* launched_mech() { return g_launched; }
+void forget_launched_mech() { g_launched = nullptr; }
 void set_launch_spectator(bool spectator) { g_spectator = spectator; }
 bool launch_spectator() { return g_spectator; }
+void set_dedicated_spawn(const DedicatedSpawn& spawn) { g_dedicated_spawn = spawn; }
+void clear_dedicated_spawn() { g_dedicated_spawn.reset(); }
 
 ai::AivRecord* LaunchHooks::aiv_read_named(ai::AivRecord& rec, const char* name) { return rec.read_named(name); }
 // The legacy raw row: the slot's +0x10 skin index into the definition's
@@ -134,9 +146,15 @@ bool launch_player() {
   }
   PlayerControls* ctl = player_controls(mode);
   const Handle slot = h.game_slot(game);
-  const int32_t index = static_cast<int32_t>(h.field32(slot, 0x04));
+  // Ours (#1151): a dedicated round has the server's mech, not the pilot's own.
+  const bool is_dedicated_launch = g_dedicated_spawn && h.game_type(game) == 3;
+  const int32_t index = is_dedicated_launch ? g_dedicated_spawn->mech.roster
+                                            : static_cast<int32_t>(h.field32(slot, 0x04));
   MechData* data = b.mech_data(index, 1);
-  Mech* m = mech_new(data, ctl, h.config_of(h.field32(slot, 0x08)), "player");
+  Config* config = nullptr;
+  if (!is_dedicated_launch) config = h.config_of(h.field32(slot, 0x08));
+  else if (data) config = config_for(g_dedicated_spawn->mech, &g_dedicated_config);
+  Mech* m = mech_new(data, ctl, config, "player");
   g_launched = m;
   if (!m) {
     b.message_box(0xf30, mech_name(index));
@@ -144,7 +162,7 @@ bool launch_player() {
   }
   // The slot's selected skin of the definition's; a definition without skins
   // reads through null in the exe (every shipped one has them).
-  if (const SkinSet* skins = b.dfn(m->pilot->roster)->skins) {
+  if (const SkinSet* skins = b.dfn(m->pilot->roster)->skins; skins && !is_dedicated_launch) {
     if (Skin* skin = h.slot_skin(slot, *skins)) mech_set_skin(*m, skin);
   }
   // The team masks, as player.cpp sets them (0x0049f924).
@@ -158,7 +176,8 @@ bool launch_player() {
   h.view_set_camera(h.view(), static_cast<uint32_t>(cam));
   h.camera_update(h.h(h.field32(h.view(), 0x04)));
   h.pilot_set_mech(pilot, *m);
-  h.pilot_place(pilot, pos, yaw);
+  if (is_dedicated_launch) place_dedicated_mech(*m, g_dedicated_spawn->position, g_dedicated_spawn->yaw);
+  else h.pilot_place(pilot, pos, yaw);
   const int32_t zone = zmod::zones().mode;  // [0x005ea1d0]: every node passes while it attaches again
   zmod::zones().mode = 0;
   h.mech_attach_view(*m);
@@ -199,10 +218,10 @@ bool launch_player() {
         h.instant_action();
         const uint8_t* o = static_cast<const uint8_t*>(missions);
         h.objectives(h.h(h.low(o + 0x7c)), h.h(h.low(o + 0x80)), h.h(h.low(o + 0x84)), h.h(h.low(o + 0x88)));
-      } else {
+      } else if (!is_dedicated_launch) {
         h.multiplayer(pilot);
       }
-      save_launch_pilot(h, pilot);
+      if (!is_dedicated_launch) save_launch_pilot(h, pilot);
       break;
     }
     case 4: {
@@ -222,6 +241,12 @@ bool launch_player() {
     // passes 0x14 (the missing HUD + 0x14) and writes through it (a crash);
     // there is no HUD to reset.
     if (screen || !zfix::options().fixed) h.hud_43d920(h.h(h.low(screen) + 0x14));
+  }
+  if (is_dedicated_launch) {
+    // The server's mech is powered up. Doing it from "down" also shows the HUD.
+    m->powered_down = true;
+    m->hud_saved = 1;
+    m->power(0);
   }
   finish_launch(h, missions);
   return true;

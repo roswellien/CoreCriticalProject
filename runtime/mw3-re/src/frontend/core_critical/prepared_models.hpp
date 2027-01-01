@@ -4,8 +4,10 @@
 #include "frontend/sdl/sdl_render3d.h"
 #include "platform/prepared_model_emission.h"
 #include "renderer/surface_materials.hpp"
+#include "live_hierarchy.hpp"
 #include "prepared_cockpits.hpp"
 #include "prepared_skin_cache.hpp"
+#include "thor_socket.hpp"
 
 #include "renderer/prepared_skinning.hpp"
 
@@ -139,6 +141,13 @@ struct PreparedBatchDraw {
     // otherwise the batch's own HD texture, opaque, since BWTEX1 has no alpha.
     const std::string *library_texture{};
     PreparedDrawIdentity identity{};
+    // Ours (#1199): temporal-only stable identity populated only while
+    // MW34_TEMPORAL_INPUTS is active, leaving `identity` and `stable_key`
+    // unchanged when temporal inputs are off.
+    PreparedDrawIdentity temporal_identity{};
+    // Ours (#1199): temporal-only marker set for animated HD cockpit screens
+    // (stock cycling MFD animations). Read only while MW34_TEMPORAL_INPUTS is on.
+    bool temporal_animated_screen = false;
 };
 struct PreparedModelDraw {
     bool replace{};
@@ -180,7 +189,17 @@ class PreparedModels {
     const CpuStatistics &cpu_statistics() const { return cpu_statistics_; }
     explicit PreparedModels(const sdlfe::CoreCriticalAssets &options,
                             const std::vector<PreparedMaterialBinding> &materials = {});
-    void reset_poses() const { for (const auto &model : models_) model.pose.reset(); }
+    // Make exactly the models and cockpits of `options` active, for a game session with other
+    // mods. Files that are already loaded are not read again. A model that is no longer selected
+    // is kept aside, because the renderer finds its GPU copies by the address of its pictures.
+    // Call it between sessions, with no scene being recorded. The named textures and the
+    // surface-material budget stay as the constructor set them. If it throws, the selection is
+    // incomplete and the caller must not go on drawing with it.
+    void select(const sdlfe::CoreCriticalAssets &options,
+                const std::vector<PreparedMaterialBinding> &materials);
+    // Whether every model and cockpit of `options` was loaded; one that cannot be is left out.
+    bool holds_all(const sdlfe::CoreCriticalAssets &options) const;
+    void reset_poses() const;
     bool empty() const { return models_.empty() && cockpits_.empty(); }
     struct LoadedAssets {
         std::size_t lods{}, normals{}, materials{}, skins{}, pack_lods{}, cockpits{};
@@ -220,6 +239,8 @@ class PreparedModels {
     std::optional<::platform::prepared::Matrix>
     batch_headlight_socket(const ::platform::ModelDrawContext &context, std::size_t batch_index,
                            std::vector<std::uintptr_t> *ancestry = nullptr) const;
+    std::optional<std::array<float, 3>>
+    thor_muzzle(const ::platform::ModelDrawContext &context) const;
 
   private:
     struct SkinEmission {
@@ -228,6 +249,7 @@ class PreparedModels {
     };
     struct Model {
         std::string source_asset, pack, mesh_sha256;
+        PreparedFiles files;
         bool distance_lod{};
         mutable bool disabled{};
         mutable PoseReuse<> pose;
@@ -240,27 +262,47 @@ class PreparedModels {
         std::map<int32_t, std::string> skin_normals;
         mutable std::set<int32_t> failed_skins;
         ::platform::prepared::Mesh mesh;
-        ::platform::prepared::Textures textures;
-        ::platform::prepared::Normals normals;
+        // Shared by every model that names the same file, such as a mech's near
+        // and distant models (#1277). Never null; normals can be empty.
+        std::shared_ptr<const ::platform::prepared::Textures> textures;
+        std::shared_ptr<const ::platform::prepared::Normals> normals =
+            std::make_shared<const ::platform::prepared::Normals>();
         std::map<size_t, ::mw34::emission::Record> emissions;
         mutable std::map<int32_t, SkinEmission> skin_emissions;
         std::shared_ptr<::mw34::materials::SurfaceMaterialPack> surface_materials;
         std::vector<std::shared_ptr<const ::mw34::materials::HeightBinding>> height_bindings;
     };
+    enum class BatchSocketFailurePolicy {
+        OrdinaryHeadlight,
+        ReadOnly,
+    };
     void disable_pack_model(const Model &, const std::exception &) const;
+    static live_hierarchy::Cache::Entry::ModelCheck &
+    model_check(live_hierarchy::Cache::Entry &hierarchy, const Model &selected);
+    static void require_model_sources(const zcls::Node &root, const Model &selected);
     PreparedModelDraw draw_impl(const ::platform::ModelDrawContext &, bool, bool) const;
     std::optional<::platform::prepared::Matrix> donor_headlight_socket_impl(
         const ::platform::ModelDrawContext &, const std::string &,
         std::vector<std::uintptr_t> *) const;
+    std::optional<::platform::prepared::Matrix>
+    batch_socket_lookup(const ::platform::ModelDrawContext &context, std::size_t batch_index,
+                        BatchSocketFailurePolicy failure_policy,
+                        std::vector<std::uintptr_t> *ancestry = nullptr) const;
     const Model *model_for_asset(const std::string &source_asset) const;
     ::platform::prepared::Textures named_;
     std::vector<Model> models_;
+    // A list never moves its elements when it grows, so the pictures keep their addresses.
+    std::list<Model> unselected_;
     PreparedCockpits cockpits_;
+    // Held by pointer so the drawing calls, which are const, can fill it.
+    const std::shared_ptr<live_hierarchy::Cache> hierarchies_ =
+        std::make_shared<live_hierarchy::Cache>();
     mutable PreparedSkinCache skin_cache_;
     mutable bool warned_skin_eviction_{};
     const bool cpu_profile_ = sdlfe::cpu_profile_requested();
     mutable CpuStatistics cpu_statistics_;
     std::shared_ptr<::mw34::materials::SurfaceDecodedBudget> surface_budget_;
+    std::optional<thor_socket::Config> thor_socket_;
 };
 
 } // namespace cc_mw3_re
