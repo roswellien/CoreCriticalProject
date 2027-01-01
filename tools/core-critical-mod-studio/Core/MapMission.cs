@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace CoreCriticalModStudio.Core;
 
@@ -52,14 +53,51 @@ public sealed class MapMission(MapProject project)
         get
         {
             if (string.IsNullOrWhiteSpace(Briefing)) return null;
-            var lines = Briefing.Split('\n');
-            if (lines.Length > BriefingLines)
-                return $"The game shows {BriefingLines} lines. The briefing has {lines.Length}.";
-            int tooLong = Array.FindIndex(lines, line => line.Length > BriefingLineLength);
-            return tooLong < 0 ? null
-                : $"Line {tooLong + 1} has {lines[tooLong].Length} characters, and "
-                    + $"{BriefingLineLength} fit. Press Enter to start a new line.";
+            var typedLines = Briefing.Split('\n');
+            for (int index = 0; index < typedLines.Length; index++)
+                if (LineProblem(typedLines[index]) is { } problem)
+                    return $"Line {index + 1} {problem}";
+            int shownLines = typedLines.Sum(line => WrapLine(line).Count);
+            return shownLines <= BriefingLines ? null
+                : $"The game shows {BriefingLines} lines. The briefing takes {shownLines}.";
         }
+    }
+
+    private static string? LineProblem(string typedLine)
+    {
+        int longestWord = typedLine.Split(' ').Max(word => word.Length);
+        if (longestWord > BriefingLineLength)
+            return $"has a word of {longestWord} characters, and {BriefingLineLength} fit.";
+        // The game's fonts have only these characters.
+        foreach (char character in typedLine)
+            if (character is < ' ' or > '~')
+                return character == '\t' ? "has a tab. Use spaces."
+                    : $"has \u201c{character}\u201d. Use plain English letters, digits and signs.";
+        // The game takes the text as a format, where a % stands for a value.
+        if (typedLine.Contains('%')) return "has a % sign, which the game can't show here.";
+        return WrapLine(typedLine).Any(line => line.StartsWith("MSG_", StringComparison.Ordinal))
+            ? "starts with MSG_, which the game reads as the name of one of its own texts." : null;
+    }
+
+    /// <summary>A typed line as the game shows it, wrapped like map_briefing.screen_lines.</summary>
+    private static List<string> WrapLine(string typedLine)
+    {
+        var lines = new List<string>();
+        var current = "";
+        foreach (Match match in Regex.Matches(typedLine, "( *)([^ ]+)"))
+        {
+            var spacesAndWord = match.Value;
+            if (current.Length + spacesAndWord.Length <= BriefingLineLength)
+            {
+                current += spacesAndWord;
+                continue;
+            }
+            if (current.Length > 0) lines.Add(current);
+            current = match.Groups[2].Value;
+        }
+        // A blank line is shown as a gap.
+        if (current.Length > 0 || lines.Count == 0) lines.Add(current);
+        return lines;
     }
 
     public void SetMusic(string track) => SetField(MusicField, track, "Change the music", null);

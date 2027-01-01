@@ -124,6 +124,17 @@ internal static class MapMissionChecks
             "The game would refuse the line ends, or a line that is too long isn't named.");
         panel.BriefingBox.Text = string.Concat(Enumerable.Repeat("x\r\n", MapMission.BriefingLines));
         Require(panel.BriefingProblem.Text.Contains("21"), "Too many lines aren't named.");
+        // 20 words of 9 letters take two lines and a bit, so seven such lines are too many.
+        var longLine = string.Join(' ', Enumerable.Repeat("nineteens", 20));
+        panel.BriefingBox.Text = string.Join("\r\n", Enumerable.Repeat(longLine, 6));
+        Require(panel.BriefingProblem.Text.Length == 0, "A long line that the game wraps is refused.");
+        panel.BriefingBox.Text = string.Join("\r\n", Enumerable.Repeat(longLine, 7));
+        Require(panel.BriefingProblem.Text.Contains("21"), "Wrapped lines aren't counted.");
+        foreach (var refused in new[] { "50% left", "Caf\u00e9", "MSG_WIN", longLine[..79] + " MSG_WIN" })
+        {
+            panel.BriefingBox.Text = "One\r\n" + refused;
+            Require(panel.BriefingProblem.Text.Contains("Line 2"), $"\u201c{refused}\u201d isn't refused.");
+        }
         panel.BriefingBox.Text = "Short.";
         Require(panel.BriefingProblem.Text.Length == 0, "A problem stays after it was fixed.");
         string? wanted = null;
