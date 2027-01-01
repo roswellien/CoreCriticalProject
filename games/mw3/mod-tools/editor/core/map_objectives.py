@@ -314,7 +314,7 @@ def _condition(project: Any, goal: dict, aiv: Any, objects: dict, triggers: dict
     # in the mission could ever meet this goal.
     if not placed.get("definitions") or not placed.get("has_healthy_subnode"):
         raise map_records.RecordError(
-            f"Objective target {asset.asset_id!r} can't be destroyed, so its goal can never be met"
+            f"{map_scenery._asset_label(asset)} can't be destroyed, so its goal can never be met"
         )
     return ["node_change", description + [
         "node", [placed["name"], "healthy"], "state", ["inactive"],

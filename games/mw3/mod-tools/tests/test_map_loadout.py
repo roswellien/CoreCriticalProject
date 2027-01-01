@@ -171,6 +171,15 @@ class MapLoadoutTest(unittest.TestCase):
         self.assertEqual(len(set(map_loadout.WEAPON_TITLES.values())),
                          len(map_loadout.WEAPON_TITLES))
 
+    def test_messages_name_a_weapon_as_the_editor_does(self):
+        for weapon, title in (("Laser_Large", "Large Laser"), ("PPC", "PPC")):
+            problems = map_loadout.check_loadout(
+                {"player_mech": "mech_madcat", "weapons": {"right_arm": weapon}}, self.folder
+            )["problems"]
+            self.assertTrue(problems)
+            self.assertIn(title, problems[0])
+            self.assertNotIn("_Large", problems[0])
+
     def test_public_names_and_shape_basics(self):
         self.assertEqual(map_loadout.RECORD_NAME, "player_loadout.zrd")
         self.assertEqual(map_loadout.shape_problems(None),

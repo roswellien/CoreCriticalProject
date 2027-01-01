@@ -130,6 +130,12 @@ def _alias_table() -> dict[str, tuple[str, ...]]:
 
 WEAPON_ALIASES = _alias_table()
 
+# What an editor and the messages call the weapons that a mech can have.
+WEAPON_TITLES = {
+    game_id: title for game_id, title in WEAPON_DISPLAY_NAMES.items()
+    if game_id not in NON_MOUNTABLE_WEAPONS
+}
+
 # The drop_config part keys a weapon may go on, including the head, which some mechs
 # have mounts on. Part ids are mech_names.cpp's part_id; lleg and rleg are the thighs.
 DROP_PARTS = {**PART_TO_GAME_PART, "head": "head"}
@@ -328,7 +334,7 @@ def _mountable_weapons(weapons_record: list[Any]) -> list[dict[str, str]]:
     defined = set(_named(_list_value(weapons_record, "BALLISTICS") or {}))
     not_offered = NON_MOUNTABLE_WEAPONS | OPTION_ONLY_WEAPONS
     return [
-        {"id": id, "name": WEAPON_DISPLAY_NAMES.get(id, id)}
+        {"id": id, "name": WEAPON_TITLES[id]}
         for id in WEAPON_NAMES if id not in not_offered and id in defined
     ]
 
@@ -825,8 +831,8 @@ def _place_weapons(
             continue
         if game_id in OPTION_ONLY_WEAPONS:
             problems.append(
-                f"drop_config.weapons: {name!r} isn't in every version of the game. "
-                "Choose another weapon."
+                f"drop_config.weapons: {WEAPON_TITLES[game_id]} isn't in every version of the "
+                "game. Choose another weapon."
             )
             continue
         mass = _weapon_mass(rec, game_id)
@@ -834,7 +840,7 @@ def _place_weapons(
             other = "Clan" if tech == SPHERE else "Inner Sphere"
             article = "a" if other == "Clan" else "an"
             problems.append(
-                f"drop_config.weapons: the {mech} can't carry {game_id}: "
+                f"drop_config.weapons: the {mech} can't carry {WEAPON_TITLES[game_id]}: "
                 f"it is {article} {other} weapon."
             )
             continue
@@ -869,7 +875,8 @@ def _place_ammunition(
             ammo_part = next((n for n in AMMO_PART_ORDER if free.get(n, 0) >= 1), "")
         if not ammo_part:
             problems.append(
-                f"drop_config.weapons: no part has a free slot for the ammunition of {entry[0]}."
+                "drop_config.weapons: no part has a free slot for the ammunition of "
+                f"{WEAPON_TITLES[entry[0]]}."
             )
             break
         free[ammo_part] -= 1

@@ -381,10 +381,10 @@ def _left_out_goal_problems(
     for goal in goals:
         target = goal.get("target")
         if isinstance(target, str) and target in left_out_ids:
-            label = goal.get("id") or goal.get("desc") or "goal"
+            label = goal.get("desc") or goal.get("id") or "goal"
             problems.append(_problem(
                 "objectives",
-                f"Objective {label!r}: its target is one of the objects left out of the map.",
+                f"Goal {label!r}: its target is one of the objects left out of the map.",
                 field="objectives",
             ))
     for asset in left_out:
