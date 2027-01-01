@@ -672,8 +672,15 @@ struct WiredPlayerHooks : PlayerHooks {
     return o && is_launched_mech(o) ? o : nullptr;
   }
   void mech_set_config(Handle m, Handle cfg) override {
-    if (void* p = ai_mech(m)) program_mech_configure(p, e->object_of(cfg));
-    else PlayerHooks::mech_set_config(m, cfg);
+    if (void* p = ai_mech(m)) {
+      program_mech_configure(p, e->object_of(cfg));
+      // Ours (#1446): this hook serves both the campaign's lancemates
+      // (player.cpp's launch_lancemates) and Instant Action's line-up
+      // (action_lineup); only the campaign's mechs are scaled.
+      if (game_type() == 1) program_mech_apply_ammo_multiplier(p);
+    } else {
+      PlayerHooks::mech_set_config(m, cfg);
+    }
   }
   int32_t mech_roster(Handle m) override {
     void* p = ai_mech(m);
