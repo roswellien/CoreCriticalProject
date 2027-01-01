@@ -1,13 +1,16 @@
+using System.Diagnostics;
 using System.IO;
 using System.Numerics;
+using System.Reflection;
 using System.Text.Json.Nodes;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Media.Media3D;
 using CoreCriticalModStudio.Core;
 using CoreCriticalModStudio.Viewer;
 using MeshGeometry3D = HelixToolkit.SharpDX.MeshGeometry3D;
 
-// These checks lay out the real viewer without calling Start, so they need no graphics device.
+// These checks lay out the real viewer without drawing, so they need no graphics device.
 internal static class ViewerChecks
 {
     private static readonly Size WideView = new(1200, 500);
@@ -50,6 +53,7 @@ internal static class ViewerChecks
         CheckUserMovement();
         CheckRepeatedClose();
         CheckInvalidBases();
+        CheckMouse();
         return Task.CompletedTask;
     }
 
@@ -236,6 +240,103 @@ internal static class ViewerChecks
         Require(chosen is not null, "A view the user chose would not be saved.");
         view.ShowScene([Box(Vector3.Zero, Vector3.One)]);
         RequireSameView(view, chosen!, "A late fit replaced the view the user chose.");
+    }
+
+    /// <summary>
+    /// Requires the scene to reach 95 % of the way to both edges, across or up, and no further.
+    /// </summary>
+    internal static void RequireFilled(StudioViewport view, string description)
+    {
+        var projection = view.Camera.CreateViewMatrix()
+            * view.Camera.CreateProjectionMatrix(view.ActualWidth / view.ActualHeight);
+        var lowest = new Vector2(float.PositiveInfinity);
+        var highest = new Vector2(float.NegativeInfinity);
+        foreach (var point in view.ShownMeshes.SelectMany(mesh => mesh.Geometry.Positions!))
+        {
+            var clip = Vector4.Transform(new Vector4(point, 1), projection);
+            Require(clip.W > 0, $"Part of the scene is behind the camera: {description}.");
+            var place = new Vector2(clip.X, clip.Y) / clip.W;
+            lowest = Vector2.Min(lowest, place);
+            highest = Vector2.Max(highest, place);
+        }
+        bool Reaches(float low, float high) =>
+            Math.Abs(low + 0.95f) < 0.002f && Math.Abs(high - 0.95f) < 0.002f;
+        bool inside = Math.Min(lowest.X, lowest.Y) > -0.952f
+            && Math.Max(highest.X, highest.Y) < 0.952f;
+        Require(inside && (Reaches(lowest.X, highest.X) || Reaches(lowest.Y, highest.Y)),
+            $"The scene spans {lowest} to {highest} of the view: {description}.");
+    }
+
+    /// <summary>
+    /// Sends the wheel and the right button to the running viewport and lets its own handlers
+    /// move the camera. Without a graphics device no frame is drawn, so the frame clock is
+    /// turned by hand.
+    /// </summary>
+    private static void CheckMouse()
+    {
+        using var view = new StudioViewport();
+        view.BeginProject(savedView: null);
+        view.Start(() => null);
+        Resize(view, WideView);
+        view.ShowScene([Box(new Vector3(-1, 0, -1), new Vector3(1, 4, 1))]);
+        view.FrameAlong(new Vector3D(-1, -0.3, -0.5));
+        RequireFilled(view, "before the mouse is used");
+        Resize(view, NarrowView);
+        RequireFilled(view, "after a resize");
+        Resize(view, WideView);
+
+        // Helix keeps these parts to itself.
+        const BindingFlags anyAccess =
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        object controller = view.Viewport!.GetType().GetField("cameraController", anyAccess)!
+            .GetValue(view.Viewport)!;
+        var showFrame = controller.GetType().GetMethod("OnTimeStep", anyAccess)!;
+        var mouse = InputManager.Current.PrimaryMouseDevice;
+        long time = 0;
+        double Distance() => view.Camera.LookDirection.Length;
+        void TurnWheel(int amount)
+        {
+            view.Viewport.RaiseEvent(new MouseWheelEventArgs(mouse, 0, amount)
+            {
+                RoutedEvent = UIElement.MouseWheelEvent
+            });
+            for (int frame = 0; frame < 20; frame++)
+                showFrame.Invoke(controller, [time += Stopwatch.Frequency / 60]);
+        }
+
+        double before = Distance();
+        TurnWheel(120);
+        double closer = Distance();
+        Require(closer < before * 0.95, "Turning the wheel forwards must come closer.");
+        TurnWheel(-120);
+        Require(Distance() > closer * 1.05, "Turning the wheel back must move away.");
+
+        object rotate = controller.GetType()
+            .GetField("rotateHandler", anyAccess)!.GetValue(controller)!;
+        void Drag(string step, Point place) => rotate.GetType()
+            .GetMethod(step, anyAccess, [typeof(Point)])!.Invoke(rotate, [place]);
+        bool IsTurning() => (bool)rotate.GetType().GetProperty("IsActive", anyAccess)!
+            .GetValue(rotate)!;
+        Require(!IsTurning(), "The view must not turn before a button is pressed.");
+        view.Viewport.RaiseEvent(new MouseButtonEventArgs(mouse, 0, MouseButton.Right)
+        {
+            RoutedEvent = UIElement.MouseDownEvent
+        });
+        Require(IsTurning(), "The right button must start turning the view.");
+        // The position of a real mouse can't be set here, so the handler gets the drag directly.
+        var lookBefore = view.Camera.LookDirection;
+        double distanceBefore = Distance();
+        Drag("Started", new Point(600, 250));
+        Drag("Delta", new Point(700, 250));
+        Drag("Completed", new Point(700, 250));
+        Require(Vector3D.AngleBetween(lookBefore, view.Camera.LookDirection) > 10
+            && Math.Abs(Distance() - distanceBefore) < 0.001,
+            "Dragging must turn the view around the scene without changing the distance.");
+
+        var chosen = view.Camera.Position;
+        Resize(view, NarrowView);
+        Require((view.Camera.Position - chosen).Length < 0.0001,
+            "A resize must not undo the view that the person chose.");
     }
 
     private static void CheckRepeatedClose()

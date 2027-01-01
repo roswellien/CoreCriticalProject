@@ -60,6 +60,8 @@ public partial class StudioViewport : UserControl, IDisposable
     private object? selectedItem;
     private Rect3D sceneBounds = Rect3D.Empty;
     private bool fitRequested;
+    // After FrameAlong the scene keeps filling the view until the person moves the camera.
+    private bool keepsFilled;
     // True once the camera shows a restored, fitted or user-chosen view worth saving.
     private bool settled;
     private bool renderingFailed;
@@ -83,6 +85,8 @@ public partial class StudioViewport : UserControl, IDisposable
 
     public PerspectiveCamera Camera => camera;
 
+    internal Viewport3DX? Viewport => viewport;
+
     // What is on screen. Checks compare these with the editor without a graphics device.
     internal IReadOnlyList<ViewerMesh> ShownMeshes => shown.Select(item => item.Mesh).ToList();
     internal ViewerSkeleton? ShownSkeleton { get; private set; }
@@ -95,13 +99,17 @@ public partial class StudioViewport : UserControl, IDisposable
     public StudioCamera? CurrentView =>
         !renderingFailed && (settled || UserMovedCamera()) ? Snapshot(camera) : null;
 
-    public void Start()
+    public void Start() => Start(() => new DefaultEffectsManager());
+
+    // Checks pass a function that returns nothing. The view then has its mouse handlers and
+    // camera, but draws nothing and needs no graphics device.
+    internal void Start(Func<DefaultEffectsManager?> createEffects)
     {
         if (disposed || renderingFailed || viewport is not null) return;
         try
         {
             // Assign each owned object before configuring it, so a failure can release it.
-            effects = new DefaultEffectsManager();
+            effects = createEffects();
             viewport = new Viewport3DX();
             viewport.RenderExceptionOccurred += RenderExceptionOccurred;
             viewport.EffectsManager = effects;
@@ -137,6 +145,7 @@ public partial class StudioViewport : UserControl, IDisposable
         placeholder = Snapshot(camera);
         settled = savedView is not null;
         fitRequested = savedView is null;
+        keepsFilled = false;
         if (savedView is not null)
             SetView(ToPoint(savedView.Position), ToVector(savedView.Look), ToVector(savedView.Up));
         if (viewport is not null) viewport.Camera = camera;
@@ -202,7 +211,10 @@ public partial class StudioViewport : UserControl, IDisposable
         });
     }
 
-    /// <summary>Frames the whole scene again, looking along a direction in the viewer's frame.</summary>
+    /// <summary>
+    /// Fills the view with the scene, looking along a direction in the viewer's frame. It stays
+    /// filled when the scene or the size changes, until the person turns or zooms.
+    /// </summary>
     public void FrameAlong(Vector3D look)
     {
         if (disposed) return;
@@ -212,6 +224,7 @@ public partial class StudioViewport : UserControl, IDisposable
         placeholder = Snapshot(camera);
         settled = false;
         fitRequested = true;
+        keepsFilled = true;
         FitWhenReady();
     }
 
@@ -230,14 +243,20 @@ public partial class StudioViewport : UserControl, IDisposable
     // Meshes and layout can become ready in either order, so both call this.
     private void FitWhenReady()
     {
-        if (disposed || !fitRequested) return;
+        if (disposed || !(fitRequested || keepsFilled)) return;
         if (UserMovedCamera())
         {
+            keepsFilled = false;
             // The user chose a view while waiting; a late fit would snap away from it.
             FinishFraming();
             return;
         }
         if (sceneBounds.IsEmpty || ActualWidth <= 0 || ActualHeight <= 0) return;
+        if (keepsFilled)
+        {
+            FillView();
+            return;
+        }
         // Both Helix's projection and CameraFit use the vertical field of view. ViewerChecks
         // compares the result with Helix's own projection matrix.
         bool fitted = CameraFit.TryFit(sceneBounds, camera.LookDirection, basis.Up,
@@ -246,6 +265,20 @@ public partial class StudioViewport : UserControl, IDisposable
         // Leave the request open when the bounds are unusable, so a later valid load can fit.
         if (!fitted) return;
         SetView(position, look, up);
+        FinishFraming();
+    }
+
+    private void FillView()
+    {
+        var points = shown.Where(item => item.Mesh.Geometry.Positions is not null)
+            .SelectMany(item => item.Mesh.Geometry.Positions!);
+        bool fitted = CameraFit.TryFitOutline(points, camera.LookDirection, basis.Up,
+            camera.FieldOfView, ActualWidth / ActualHeight, camera.NearPlaneDistance,
+            camera.FarPlaneDistance, out var position, out var look);
+        if (!fitted) return;
+        SetView(position, look, basis.Up);
+        // Comparing with this view later shows whether the person has moved the camera.
+        placeholder = Snapshot(camera);
         FinishFraming();
     }
 
