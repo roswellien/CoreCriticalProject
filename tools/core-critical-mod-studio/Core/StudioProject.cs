@@ -299,4 +299,72 @@ public abstract class StudioProject
                 break;
         }
     }
+
+    /// <summary>One file a project creation wrote, with the exact bytes it wrote.</summary>
+    internal sealed record CreatedFile(string RelativePath, byte[] WrittenBytes);
+
+    /// <summary>
+    /// Refuses a by-name creation whose folder already exists in any form, even as an empty
+    /// folder that appeared meanwhile. By name the folder is always
+    /// &lt;work folder&gt;/&lt;kind folder&gt;/&lt;name&gt;, so at most the project folder and the
+    /// kind's subfolder may be missing: the work folder itself is never created again here.
+    /// </summary>
+    internal static void RequireFreshProjectFolder(
+        string folder, bool requireNewFolder, ProjectFileAccess.PinnedDirectoryPrefix prefix)
+    {
+        if (!requireNewFolder) return;
+        if (prefix.TargetExists || File.Exists(folder))
+            throw new IOException(
+                $"A project with this name already exists: {folder}. Choose another name.");
+        if (prefix.MissingSegments.Count > 2)
+            throw new IOException(
+                $"The work folder is no longer there, so \"{folder}\" can't be created. "
+                + "Choose the work folder again.");
+    }
+
+    /// <summary>
+    /// Removes only what a failed project creation made: its files, but only while their bytes
+    /// are still the ones written; then its subfolders from the deepest up; then the project
+    /// folder, each only while empty. A file somebody else put there stops the cleanup and
+    /// stays.
+    /// </summary>
+    internal static void RemoveFailedCreation(
+        string projectFolder,
+        bool createdProjectFolder,
+        IReadOnlyList<CreatedFile> writtenFiles,
+        IReadOnlyList<string>? createdSubfolders = null)
+    {
+        foreach (var file in writtenFiles)
+            DeleteIfUnchanged(Path.Combine(projectFolder, file.RelativePath), file.WrittenBytes);
+        if (createdSubfolders is not null)
+        {
+            var deepestFirst = createdSubfolders
+                .OrderByDescending(relative =>
+                    relative.Count(character => character == Path.DirectorySeparatorChar))
+                .ThenByDescending(relative => relative, StringComparer.Ordinal);
+            foreach (var relative in deepestFirst)
+                DeleteIfEmpty(Path.Combine(projectFolder, relative));
+        }
+        if (createdProjectFolder)
+            DeleteIfEmpty(projectFolder);
+    }
+
+    // Another program can have changed the file since this one wrote it. Then it is theirs.
+    internal static void DeleteIfUnchanged(string path, byte[] written)
+    {
+        try
+        {
+            if (File.Exists(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(written))
+                File.Delete(path);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private static void DeleteIfEmpty(string path)
+    {
+        try { Directory.Delete(path, recursive: false); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
 }

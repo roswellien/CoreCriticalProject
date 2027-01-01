@@ -23,11 +23,6 @@ public static class MapRules
         new("^(?:0|[1-9][0-9]{0,4})\\.(?:0|[1-9][0-9]{0,4})\\.(?:0|[1-9][0-9]{0,4})$",
             RegexOptions.Compiled);
 
-    // Names Windows treats as devices whatever their extension, so they can never be files.
-    private static readonly Regex WindowsDeviceName =
-        new("^(CON|CONIN\\$|CONOUT\\$|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
     // Matches content_report.cpp display_safe_text's path-like patterns.
     private static readonly Regex UnsafePathPattern =
         new("[a-zA-Z]:[\\\\/]|\\\\\\\\|file:[\\\\/]+",
@@ -49,7 +44,7 @@ public static class MapRules
                 + "underscores, starting with a letter or digit.";
         if (StockWorlds.Contains(id.ToLowerInvariant()))
             return $"'{id}' is a stock world name and cannot be a pack ID.";
-        if (WindowsDeviceName.IsMatch(id))
+        if (NewProjectFolder.IsDeviceName(id))
             return $"'{id}' is a reserved Windows device name.";
         if (!PathIsSafe(id))
             return $"'{id}' is not a safe pack folder name.";
@@ -164,7 +159,7 @@ public static class MapRules
                 return false;
             if (part.Any(character => character is '<' or '>' or ':' or '"' or '|' or '?' or '*'))
                 return false;
-            if (WindowsDeviceName.IsMatch(part.Split('.')[0]))
+            if (NewProjectFolder.IsDeviceName(part))
                 return false;
         }
         return true;

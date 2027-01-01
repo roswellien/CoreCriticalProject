@@ -78,14 +78,17 @@ public sealed class MechProject : StudioProject
         ProjectFileAccess.PinnedDirectory pinnedFolder,
         ProjectFileAccess.FileAccessHooks? hooks = null) => new(pinnedFolder, hooks);
 
-    public static MechProject Create(string folder, string templateFolder, string? installRoot = null) =>
-        CreateInternal(folder, templateFolder, installRoot, hooks: null);
+    public static MechProject Create(
+        string folder, string templateFolder, string? installRoot = null,
+        bool requireNewFolder = false) =>
+        CreateInternal(folder, templateFolder, installRoot, hooks: null, requireNewFolder);
 
     internal static MechProject CreateInternal(
         string folder,
         string templateFolder,
         string? installRoot,
-        ProjectFileAccess.FileAccessHooks? hooks)
+        ProjectFileAccess.FileAccessHooks? hooks,
+        bool requireNewFolder = false)
     {
         RequireOutsideInstall(folder, installRoot);
         folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
@@ -94,6 +97,9 @@ public sealed class MechProject : StudioProject
             || folder.StartsWith(templateFolder + Path.DirectorySeparatorChar,
                 StringComparison.OrdinalIgnoreCase))
             throw new IOException("Create the project outside the template folder.");
+        if (requireNewFolder && (File.Exists(folder) || Directory.Exists(folder)))
+            throw new IOException(
+                $"A project with this name already exists: {folder}. Choose another name.");
 
         ProjectFileAccess.PinnedDirectory pinnedTemplate;
         try
@@ -105,9 +111,15 @@ public sealed class MechProject : StudioProject
             throw new DirectoryNotFoundException("The Hatamoto project template is missing.");
         }
 
+        bool createdFolder = false;
+        MechProject? opened = null;
+        Exception? failure = null;
+        var writtenFiles = new List<CreatedFile>();
+        var createdSubfolders = new List<string>();
         using (pinnedTemplate)
         using (var destPrefix = ProjectFileAccess.PinExistingPrefix(folder, hooks))
         {
+            RequireFreshProjectFolder(folder, requireNewFolder, destPrefix);
             if (destPrefix.TargetExists
                 && !ProjectFileAccess.IsDirectoryEmpty(destPrefix.ExistingAncestor))
                 throw new IOException("Choose an empty folder for the new project.");
@@ -116,11 +128,12 @@ public sealed class MechProject : StudioProject
             ReadTemplateEntries(pinnedTemplate, [], entries, hooks);
             ValidateAndPrepareTemplateEntries(entries);
 
-            using var createdTarget = destPrefix.TargetExists
-                ? null
-                : ProjectFileAccess.CreateAndPinRelativeDirectory(
+            createdFolder = !destPrefix.TargetExists;
+            using var createdTarget = createdFolder
+                ? ProjectFileAccess.CreateAndPinRelativeDirectory(
                     destPrefix.ExistingAncestor, destPrefix.MissingSegments,
-                    allowExistingIntermediate: true, allowExistingLeaf: false, hooks);
+                    allowExistingIntermediate: true, allowExistingLeaf: false, hooks)
+                : null;
             var pinnedTarget = createdTarget ?? destPrefix.ExistingAncestor;
             if (destPrefix.TargetExists && !ProjectFileAccess.IsDirectoryEmpty(pinnedTarget))
                 throw new IOException("Choose an empty folder for the new project.");
@@ -133,10 +146,12 @@ public sealed class MechProject : StudioProject
                 foreach (var entry in entries)
                 {
                     var destDir = EnsurePinnedSubdirectory(
-                        pinnedTarget, entry.DirectorySegments, subdirMap, ownedSubdirs, hooks);
+                        pinnedTarget, entry.DirectorySegments, subdirMap, ownedSubdirs,
+                        createdSubfolders, hooks);
                     ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
                         destDir, entry.DestinationLeafName, entry.Bytes,
                         expectedContentMatcher: null, expectExisting: false, hooks);
+                    writtenFiles.Add(new CreatedFile(RelativePathOf(entry), entry.Bytes));
                 }
 
                 var kind = DetectPinned(pinnedTarget, hooks);
@@ -146,7 +161,11 @@ public sealed class MechProject : StudioProject
                         $"Expected a mech project, but found a {kind.ToString().ToLowerInvariant()} "
                         + "project.");
                 }
-                return OpenDetected(pinnedTarget, hooks);
+                opened = OpenDetected(pinnedTarget, hooks);
+            }
+            catch (Exception error)
+            {
+                failure = error;
             }
             finally
             {
@@ -154,6 +173,15 @@ public sealed class MechProject : StudioProject
                     ownedSubdirs[i].Dispose();
             }
         }
+        if (failure is not null)
+        {
+            // The pins above block delete-sharing, so they are released now; remove only what
+            // this call made: its files, its subfolders from the deepest up, then the project
+            // folder, each only while empty.
+            RemoveFailedCreation(folder, createdFolder, writtenFiles, createdSubfolders);
+            throw failure;
+        }
+        return opened!;
     }
 
     private sealed record TemplateEntry(
@@ -272,6 +300,7 @@ public sealed class MechProject : StudioProject
         IReadOnlyList<string> segments,
         Dictionary<string, ProjectFileAccess.PinnedDirectory> subdirMap,
         List<ProjectFileAccess.PinnedDirectory> ownedSubdirs,
+        List<string> createdSubfolders,
         ProjectFileAccess.FileAccessHooks? hooks)
     {
         var current = pinnedTarget;
@@ -285,10 +314,19 @@ public sealed class MechProject : StudioProject
                     current, [segment], allowExistingIntermediate: false, allowExistingLeaf: false, hooks);
                 subdirMap[key] = next;
                 ownedSubdirs.Add(next);
+                createdSubfolders.Add(key.Replace('/', Path.DirectorySeparatorChar));
             }
             current = next;
         }
         return current;
+    }
+
+    private static string RelativePathOf(TemplateEntry entry)
+    {
+        var prefix = string.Join(Path.DirectorySeparatorChar, entry.DirectorySegments);
+        return prefix.Length == 0
+            ? entry.DestinationLeafName
+            : prefix + Path.DirectorySeparatorChar + entry.DestinationLeafName;
     }
 
     public JsonObject Lod(int index)

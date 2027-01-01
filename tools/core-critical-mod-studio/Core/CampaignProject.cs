@@ -122,21 +122,31 @@ public sealed class CampaignProject : StudioProject
     }
 
     public static CampaignProject Create(
-        string folder, string id, string title, string? installRoot = null) =>
-        CreateInternal(folder, id, title, installRoot, hooks: null);
+        string folder, string id, string title, string? installRoot = null,
+        bool requireNewFolder = false) =>
+        CreateInternal(folder, id, title, installRoot, hooks: null, requireNewFolder);
 
     internal static CampaignProject CreateInternal(
         string folder,
         string id,
         string title,
         string? installRoot,
-        ProjectFileAccess.FileAccessHooks? hooks)
+        ProjectFileAccess.FileAccessHooks? hooks,
+        bool requireNewFolder = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(folder);
         ArgumentNullException.ThrowIfNull(id);
         ArgumentNullException.ThrowIfNull(title);
+        // The campaign id becomes a folder name when the campaign is installed as a pack
+        // entry, so a device name is refused here as well.
+        if (NewProjectFolder.IsDeviceName(id))
+            throw new ArgumentException(
+                $"\"{id}\" is a reserved Windows device name.", nameof(id));
         RequireOutsideInstall(folder, installRoot);
         folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+        if (requireNewFolder && (File.Exists(folder) || Directory.Exists(folder)))
+            throw new IOException(
+                $"A project with this name already exists: {folder}. Choose another name.");
 
         var campaignDocument = new JsonObject
         {
@@ -152,35 +162,61 @@ public sealed class CampaignProject : StudioProject
         var campaignCandidate = JsonFieldWriter.CreateNew(campaignDocument, "campaign.json");
         var studioCandidate = JsonFieldWriter.CreateNew(studioDocument, "studio.json");
 
-        using var destPrefix = ProjectFileAccess.PinExistingPrefix(folder, hooks);
-        if (destPrefix.TargetExists
-            && !ProjectFileAccess.IsDirectoryEmpty(destPrefix.ExistingAncestor))
-            throw new IOException("Choose an empty folder for the new project.");
-
-        using var createdTarget = destPrefix.TargetExists
-            ? null
-            : ProjectFileAccess.CreateAndPinRelativeDirectory(
-                destPrefix.ExistingAncestor, destPrefix.MissingSegments,
-                allowExistingIntermediate: true, allowExistingLeaf: false, hooks);
-        var pinnedTarget = createdTarget ?? destPrefix.ExistingAncestor;
-        if (destPrefix.TargetExists && !ProjectFileAccess.IsDirectoryEmpty(pinnedTarget))
-            throw new IOException("Choose an empty folder for the new project.");
-
-        ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
-            pinnedTarget, "campaign.json", campaignCandidate.Bytes,
-            expectedContentMatcher: null, expectExisting: false, hooks);
-        ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
-            pinnedTarget, "studio.json", studioCandidate.Bytes,
-            expectedContentMatcher: null, expectExisting: false, hooks);
-
-        var kind = DetectPinned(pinnedTarget, hooks);
-        if (kind != ProjectKind.Campaign)
+        bool createdFolder = false;
+        CampaignProject? opened = null;
+        Exception? failure = null;
+        using (var destPrefix = ProjectFileAccess.PinExistingPrefix(folder, hooks))
         {
-            throw new InvalidDataException(
-                $"Expected a campaign project, but found a {kind.ToString().ToLowerInvariant()} "
-                + "project.");
+            RequireFreshProjectFolder(folder, requireNewFolder, destPrefix);
+            if (destPrefix.TargetExists
+                && !ProjectFileAccess.IsDirectoryEmpty(destPrefix.ExistingAncestor))
+                throw new IOException("Choose an empty folder for the new project.");
+
+            createdFolder = !destPrefix.TargetExists;
+            using var createdTarget = createdFolder
+                ? ProjectFileAccess.CreateAndPinRelativeDirectory(
+                    destPrefix.ExistingAncestor, destPrefix.MissingSegments,
+                    allowExistingIntermediate: true, allowExistingLeaf: false, hooks)
+                : null;
+            var pinnedTarget = createdTarget ?? destPrefix.ExistingAncestor;
+            if (destPrefix.TargetExists && !ProjectFileAccess.IsDirectoryEmpty(pinnedTarget))
+                throw new IOException("Choose an empty folder for the new project.");
+
+            try
+            {
+                ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
+                    pinnedTarget, "campaign.json", campaignCandidate.Bytes,
+                    expectedContentMatcher: null, expectExisting: false, hooks);
+                ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
+                    pinnedTarget, "studio.json", studioCandidate.Bytes,
+                    expectedContentMatcher: null, expectExisting: false, hooks);
+
+                var kind = DetectPinned(pinnedTarget, hooks);
+                if (kind != ProjectKind.Campaign)
+                {
+                    throw new InvalidDataException(
+                        $"Expected a campaign project, but found a "
+                        + $"{kind.ToString().ToLowerInvariant()} project.");
+                }
+                opened = OpenDetected(pinnedTarget, hooks);
+            }
+            catch (Exception error)
+            {
+                failure = error;
+            }
         }
-        return OpenDetected(pinnedTarget, hooks);
+        if (failure is not null)
+        {
+            // The pins above block delete-sharing, so they are released now; remove only what
+            // this call wrote, leaving anything else alone.
+            RemoveFailedCreation(folder, createdFolder,
+            [
+                new CreatedFile("studio.json", studioCandidate.Bytes),
+                new CreatedFile("campaign.json", campaignCandidate.Bytes)
+            ]);
+            throw failure;
+        }
+        return opened!;
     }
 
     public static new CampaignProject Open(string folder, string? installRoot = null) =>

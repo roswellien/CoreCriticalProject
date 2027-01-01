@@ -36,9 +36,19 @@ public static class NewProjectFolder
     };
 
     // Path.GetInvalidFileNameChars is smaller on Linux than on Windows, so the characters
-    // Windows forbids are listed here too; that keeps SafeName's result the same on both.
+    // Windows forbids are listed here too; that keeps the results the same on both.
     private static readonly char[] WindowsInvalidNameChars =
         ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+
+    private static readonly HashSet<char> InvalidNameChars = BuildInvalidNameChars();
+
+    private static HashSet<char> BuildInvalidNameChars()
+    {
+        var invalid = new HashSet<char>(Path.GetInvalidFileNameChars());
+        foreach (var ch in WindowsInvalidNameChars)
+            invalid.Add(ch);
+        return invalid;
+    }
 
     /// <summary>
     /// Returns the full path of the folder the project should be created in. This never creates,
@@ -84,17 +94,21 @@ public static class NewProjectFolder
     public static string SafeName(string projectName)
     {
         ArgumentNullException.ThrowIfNull(projectName);
-        var invalid = new HashSet<char>(Path.GetInvalidFileNameChars());
-        foreach (var ch in WindowsInvalidNameChars)
-            invalid.Add(ch);
         var builder = new StringBuilder(projectName.Length);
         foreach (char ch in projectName)
         {
             // Control characters have no readable glyph, so they become a space as well.
-            builder.Append(invalid.Contains(ch) || char.IsControl(ch) ? ' ' : ch);
+            builder.Append(InvalidNameChars.Contains(ch) || char.IsControl(ch) ? ' ' : ch);
         }
         // One space stands for every run of white space.
         var name = Regex.Replace(builder.ToString(), @"\s+", " ");
+        // "nul.txt" is refused too, so the part before the first dot must not be a device name;
+        // the words are appended to that part, which keeps the rest of the name. This runs
+        // before the length cut, so the appended words can't push the name past the limit.
+        int dot = name.IndexOf('.');
+        var head = (dot < 0 ? name : name[..dot]).Trim();
+        if (DeviceNames.Contains(head))
+            name = dot < 0 ? head + " project" : head + " project" + name[dot..];
         if (name.Length > MaxNameLength)
         {
             int cut = MaxNameLength;
@@ -108,12 +122,100 @@ public static class NewProjectFolder
         name = name.Trim(' ', '.');
         if (name.Length == 0)
             return "New project";
-        // "nul.txt" is refused too, so the part before the first dot must not be a device name;
-        // the words are appended to that part, which keeps the rest of the name.
+        return name;
+    }
+
+    /// <summary>
+    /// True for a Windows device name such as CON, NUL or com¹, also when the name only has it
+    /// before a dot, like "con.txt". One test shared by every name check in the Studio.
+    /// </summary>
+    public static bool IsDeviceName(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
         int dot = name.IndexOf('.');
         var head = (dot < 0 ? name : name[..dot]).Trim();
-        if (DeviceNames.Contains(head))
-            name = dot < 0 ? head + " project" : head + " project" + name[dot..];
-        return name;
+        return DeviceNames.Contains(head);
+    }
+
+    /// <summary>
+    /// Why a typed project name can't become the new folder's name, or null when it can. Every
+    /// name <see cref="SafeName"/> returns is accepted, so the typed name and the picker's name
+    /// agree.
+    /// </summary>
+    public static string? CheckName(string? name)
+    {
+        if (string.IsNullOrEmpty(name))
+            return "Type a name for the project.";
+        if (name.Length > MaxNameLength)
+            return $"The name is more than {MaxNameLength} characters long, because the files "
+                + "inside the project need the rest of Windows' path limit. Shorten the name.";
+        foreach (char ch in name)
+        {
+            if (char.IsControl(ch))
+                return "The name has a character that can't be seen, such as a tab. Remove it.";
+            if (InvalidNameChars.Contains(ch))
+                return $"The name has \"{ch}\", which Windows forbids in a folder name. "
+                    + "Remove it.";
+        }
+        if (name[0] == ' ')
+            return "The name can't start with a space. Remove it.";
+        if (name[name.Length - 1] == ' ')
+            return "The name can't end with a space, because Windows drops it. Remove it.";
+        if (name[name.Length - 1] == '.')
+            return "The name can't end with a dot, because Windows drops it. Remove it.";
+        if (IsDeviceName(name))
+            return $"\"{name}\" is a reserved Windows device name. Choose another name.";
+        return null;
+    }
+
+    /// <summary>
+    /// The next free name in <paramref name="parent"/> for a project called
+    /// <paramref name="name"/>: the name itself, then " 2", " 3", ... The result is never longer
+    /// than 60 characters and never names an existing file or folder there, whatever the letter
+    /// case.
+    /// </summary>
+    public static string NextFreeName(string parent, string name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(parent);
+        ArgumentNullException.ThrowIfNull(name);
+        var baseName = SafeName(name);
+        for (int n = 1; n <= MaxChildTries; n++)
+        {
+            var candidate = CandidateFor(baseName, n);
+            if (!NameExists(parent, candidate))
+                return candidate;
+        }
+        throw new IOException(
+            $"Every name for \"{baseName}\" in \"{parent}\" is taken. "
+            + "Choose another folder for the new project.");
+
+        static string CandidateFor(string baseName, int number)
+        {
+            var suffix = number == 1 ? "" : " " + number;
+            var maxBase = MaxNameLength - suffix.Length;
+            var cut = baseName.Length > maxBase ? baseName[..maxBase] : baseName;
+            // Windows drops a trailing space or dot, so the cut must not leave one behind.
+            return cut.TrimEnd(' ', '.') + suffix;
+        }
+    }
+
+    /// <summary>
+    /// True when a file or folder with this name exists in the parent, whatever the letter
+    /// case. One test shared by <see cref="NextFreeName"/> and the name windows, so a taken
+    /// name is seen the same way while typing and when the folder is made.
+    /// </summary>
+    public static bool NameExists(string parent, string name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(parent);
+        ArgumentNullException.ThrowIfNull(name);
+        if (!Directory.Exists(parent))
+            return false;
+        foreach (var entry in Directory.EnumerateFileSystemEntries(parent))
+        {
+            var entryName = Path.GetFileName(entry);
+            if (string.Equals(entryName, name, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 }

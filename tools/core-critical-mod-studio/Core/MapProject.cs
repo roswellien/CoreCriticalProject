@@ -187,20 +187,25 @@ public sealed class MapProject : StudioProject
         ProjectFileAccess.FileAccessHooks? hooks = null) => new(pinnedFolder, hooks);
 
     public static MapProject Create(
-        string folder, JsonObject document, string? installRoot = null) =>
-        CreateInternal(folder, document, installRoot, hooks: null);
+        string folder, JsonObject document, string? installRoot = null,
+        bool requireNewFolder = false) =>
+        CreateInternal(folder, document, installRoot, hooks: null, requireNewFolder);
 
     internal static MapProject CreateInternal(
         string folder,
         JsonObject document,
         string? installRoot,
-        ProjectFileAccess.FileAccessHooks? hooks)
+        ProjectFileAccess.FileAccessHooks? hooks,
+        bool requireNewFolder = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(folder);
         ArgumentNullException.ThrowIfNull(document);
         RequireOutsideInstall(folder, installRoot);
         folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
         ValidateDocument(document);
+        if (requireNewFolder && (File.Exists(folder) || Directory.Exists(folder)))
+            throw new IOException(
+                $"A project with this name already exists: {folder}. Choose another name.");
 
         // Give duplicate or empty asset ids a fresh unique id before writing, so the new project
         // opens clean instead of starting dirty with opening renames.
@@ -211,12 +216,11 @@ public sealed class MapProject : StudioProject
             new JsonObject { ["type"] = "map" }, "studio.json");
 
         bool createdFolder = false;
-        bool wroteProject = false;
-        bool wroteStudio = false;
         MapProject? opened = null;
         Exception? failure = null;
         using (var destPrefix = ProjectFileAccess.PinExistingPrefix(folder, hooks))
         {
+            RequireFreshProjectFolder(folder, requireNewFolder, destPrefix);
             if (destPrefix.TargetExists
                 && !ProjectFileAccess.IsDirectoryEmpty(destPrefix.ExistingAncestor))
                 throw new IOException("Choose an empty folder for the new project.");
@@ -234,11 +238,9 @@ public sealed class MapProject : StudioProject
                 ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
                     pinnedTarget, "project.json", projectCandidate.Bytes,
                     expectedContentMatcher: null, expectExisting: false, hooks);
-                wroteProject = true;
                 ProjectFileAccess.WriteAtomicallyInPinnedDirectory(
                     pinnedTarget, "studio.json", studioCandidate.Bytes,
                     expectedContentMatcher: null, expectExisting: false, hooks);
-                wroteStudio = true;
                 var kind = DetectPinned(pinnedTarget, hooks);
                 if (kind != ProjectKind.Map)
                 {
@@ -256,18 +258,13 @@ public sealed class MapProject : StudioProject
         }
         if (failure is not null)
         {
-            // The pins above block delete-sharing, so they are released now; remove only the
-            // files this call wrote and the folder it created, leaving anything else alone.
-            if (wroteStudio)
-                DeleteIfUnchanged(Path.Combine(folder, "studio.json"), studioCandidate.Bytes);
-            if (wroteProject)
-                DeleteIfUnchanged(Path.Combine(folder, "project.json"), projectCandidate.Bytes);
-            if (createdFolder)
-            {
-                try { Directory.Delete(folder, recursive: false); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-            }
+            // The pins above block delete-sharing, so they are released now; remove only what
+            // this call wrote, leaving anything else alone.
+            RemoveFailedCreation(folder, createdFolder,
+            [
+                new CreatedFile("studio.json", studioCandidate.Bytes),
+                new CreatedFile("project.json", projectCandidate.Bytes)
+            ]);
             throw failure;
         }
         return opened!;
@@ -999,17 +996,5 @@ public sealed class MapProject : StudioProject
         {
             throw new InvalidDataException($"Malformed {relativeName}: {error.Message}", error);
         }
-    }
-
-    // Another program can have changed the file since this one wrote it. Then it is theirs.
-    private static void DeleteIfUnchanged(string path, byte[] written)
-    {
-        try
-        {
-            if (File.Exists(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(written))
-                File.Delete(path);
-        }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
     }
 }
