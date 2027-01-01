@@ -13427,21 +13427,38 @@ TEST(mission_c1m1_nav_waynet_headless) {
   mech3::options() = mech3::Options{};
 }
 
-// The polygon each model is tested from first, which the last query leaves behind, put back to 0:
-// where a wall has two polygons in one place, it decides which one answers.
-void forget_first_polygons(zcls::Node* n) {
+template <typename Visit> void visit_models(zcls::Node* n, Visit visit) {
   if (!n) return;
-  if (n->model) std::memset(n->model->header + 0x58, 0, 4);
-  for (int32_t i = 0; i < n->child_count(); ++i) forget_first_polygons(n->children[i]);
+  if (n->model) visit(*n->model);
+  for (int32_t i = 0; i < n->child_count(); ++i) visit_models(n->children[i], visit);
 }
-void forget_first_polygons_of_world(zcls::Node* world) {
-  forget_first_polygons(world);
+// Every model placed in the world: its children's and its cells'.
+template <typename Visit> void visit_world_models(zcls::Node* world, Visit visit) {
+  visit_models(world, visit);
   auto* w = static_cast<zcls::World*>(world->data);
   for (int32_t z = 0; z < w->get<int32_t>(0x8c); ++z)
     for (int32_t x = 0; x < w->get<int32_t>(0x88); ++x) {
       zcls::Partition& part = w->rows[z][x];
-      for (int32_t i = 0; i < part.get<int16_t>(0x3a); ++i) forget_first_polygons(part.nodes[i]);
+      for (int32_t i = 0; i < part.get<int16_t>(0x3a); ++i) visit_models(part.nodes[i], visit);
     }
+}
+
+// The polygon each model is tested from first, which the last query leaves behind, put back to 0:
+// where a wall has two polygons in one place, it decides which one answers.
+void forget_first_polygon(zmod::Model& model) { std::memset(model.header + 0x58, 0, 4); }
+
+// Whether a polygon names a vertex the model has not got: its place would be whatever the model
+// tested before it left behind, which a kept model does not leave.
+bool has_a_corner_past_its_vertices(const zmod::Model& model) {
+  uint32_t polygons, vertices;
+  std::memcpy(&polygons, model.header + 0x10, 4);
+  std::memcpy(&vertices, model.header + 0x14, 4);
+  for (uint32_t i = 0; i < polygons; ++i) {
+    const zmod::Polygon& p = model.polygons[i];
+    for (uint32_t corner = 0; corner < (p.flags & 0xff); ++corner)
+      if (p.vertex_indices[corner] >= vertices) return true;
+  }
+  return false;
 }
 
 // The pilots' walking map built with the world's boxes and placed models kept (zcls::SteadyWorld,
@@ -13474,10 +13491,11 @@ TEST(mission_nav_tiles_are_the_same_in_a_steady_world_headless) {
     mech3::set_app(&app);
     EXPECT(app.init_instance());
     mech3::GameEngine::Launch l;
-    if (const char* mission = std::getenv("MW3_NAV_MISSION")) std::sscanf(mission, "%d:%d", &l.index, &l.number);
+    const char* mission = std::getenv("MW3_NAV_MISSION");
+    if (mission) std::sscanf(mission, "%d:%d", &l.index, &l.number);
     engine.set_launch(l);
     app.post_intro_ = &mech3::states().load;
-    int frames = 0, cells = 0, walls = 0, different = 0;
+    int frames = 0, cells = 0, walls = 0, different = 0, models = 0, broken_models = 0;
     struct Took {
       double all_ms = 0, longest_batch_ms = 0;
     } plain_took, steady_took;
@@ -13488,11 +13506,16 @@ TEST(mission_nav_tiles_are_the_same_in_a_steady_world_headless) {
       zcls::Node* world = mech3::world_hooks().world;
       float at[9] = {};
       mech3::hud_object_place(engine.object_of(engine.field32(engine.pilot(), 0x14)), at);
-      const int tile_x = nav::tile_of(nav::cell_of(at[0])), tile_z = nav::tile_of(nav::cell_of(at[2]));
+      visit_world_models(world, [&](const zmod::Model& model) {
+        ++models;
+        broken_models += has_a_corner_past_its_vertices(model);
+      });
+      const int tile_x = nav::tile_of(nav::cell_of(at[0]));
+      const int tile_z = nav::tile_of(nav::cell_of(at[2]));
       auto build = [&](nav::Grid& grid, bool keep_world) {
         constexpr int kPlacesInABatch = 768;  // the queue's share of a frame
         Took took;
-        forget_first_polygons_of_world(world);
+        visit_world_models(world, forget_first_polygon);
         grid.reset(&nav::zcls_world());
         for (int z = -1; z <= 1; ++z)
           for (int x = -1; x <= 1; ++x)
@@ -13504,7 +13527,9 @@ TEST(mission_nav_tiles_are_the_same_in_a_steady_world_headless) {
                 int steps = kPlacesInABatch;
                 done = grid.build(tile_x + x, tile_z + z, &steps);
               }
-              const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+              const std::chrono::duration<double, std::milli> batch =
+                  std::chrono::steady_clock::now() - start;
+              const double ms = batch.count();
               took.all_ms += ms;
               took.longest_batch_ms = std::max(took.longest_batch_ms, ms);
             }
@@ -13528,10 +13553,14 @@ TEST(mission_nav_tiles_are_the_same_in_a_steady_world_headless) {
     pump.limit = 1200;
     pump.stop = [&] { return frames > 3; };
     app.run(pump);
-    std::fprintf(stderr, "  walking map: %d cells, %d walled, %d different; plain %.0f ms, longest batch %.2f; steady %.0f ms, longest %.2f\n", cells, walls,
-                 different, plain_took.all_ms, plain_took.longest_batch_ms, steady_took.all_ms, steady_took.longest_batch_ms);
+    std::fprintf(stderr,
+                 "  walking map: %d cells, %d walled, %d different; plain %.0f ms, longest batch %.2f; "
+                 "steady %.0f ms, longest %.2f; %d models, %d broken\n",
+                 cells, walls, different, plain_took.all_ms, plain_took.longest_batch_ms,
+                 steady_took.all_ms, steady_took.longest_batch_ms, models, broken_models);
     EXPECT(cells > 0);
-    if (!std::getenv("MW3_NAV_MISSION")) EXPECT(walls > 0);  // c1m1's start has some, c4m2's none
+    EXPECT(models > 0 && broken_models == 0);
+    if (!mission) EXPECT(walls > 0);  // c1m1's start has some, c4m2's none
     EXPECT(different == 0);
     app.stop_game();
     app.exit_instance();

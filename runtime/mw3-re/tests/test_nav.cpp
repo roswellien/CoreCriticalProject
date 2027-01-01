@@ -642,7 +642,8 @@ namespace {
 // the first must not answer for the second. Its roof is a strip whose two triangles lean
 // different ways, over a flat floor.
 struct TwicePlacedWorld {
-  static constexpr uint32_t kActive = 4, kGround = 8, kIntersect = 0x10, kHasBox = 0x100, kStrip = 0x400;
+  static constexpr uint32_t kActive = 4, kGround = 8, kIntersect = 0x10, kHasBox = 0x100;
+  static constexpr uint32_t kStrip = 0x400;
   static constexpr int kObject3d = 5;
 
   float vertices[8 * 3] = {-10, 0,   -10, -10, 0,   10, 10, 5,   -10, 10, -3,  10,   // the roof
@@ -668,9 +669,11 @@ struct TwicePlacedWorld {
 
     place(building, building_data, 0, 1, 0);
     building.model = &model;
-    place(other, other_data, 0, 0, 0);  // a second child: a node alone under its parent skips its box
+    // A second child, because a node alone under its parent skips its box.
+    place(other, other_data, 0, 0, 0);
     for (int i = 0; i < 2; ++i) {
       place(parents[i], parent_data[i], 100.0f * i, 3.0f * i, 0);
+      if (i == 1) turn_a_quarter(parent_data[i]);
       parents[i].children = under_parent, parents[i].put<int32_t>(0x5c, 2);
     }
 
@@ -690,6 +693,11 @@ struct TwicePlacedWorld {
     node.data = &data;
     const float matrix[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, x, y, z};
     std::memcpy(data.raw + 0x30, matrix, sizeof matrix);
+  }
+
+  static void turn_a_quarter(zcls::Object3d& data) {
+    const float turned[9] = {0, 0, 1, 0, 1, 0, -1, 0, 0};
+    std::memcpy(data.raw + 0x30, turned, sizeof turned);
   }
 
   struct Answers {
@@ -719,8 +727,9 @@ struct TwicePlacedWorld {
     for (size_t i = 0; i < a.ground.size(); ++i) {
       const auto &ga = a.ground[i], &gb = b.ground[i];
       const auto &sa = a.segments[i], &sb = b.segments[i];
-      if (ga.count != gb.count || std::memcmp(ga.hit, gb.hit, ga.count * sizeof ga.hit[0]) != 0) return false;
-      if (sa.count != sb.count || std::memcmp(sa.hit, sb.hit, sa.count * sizeof sa.hit[0]) != 0) return false;
+      if (ga.count != gb.count || sa.count != sb.count) return false;
+      if (std::memcmp(ga.hit, gb.hit, ga.count * sizeof ga.hit[0]) != 0) return false;
+      if (std::memcmp(sa.hit, sb.hit, sa.count * sizeof sa.hit[0]) != 0) return false;
     }
     return true;
   }
@@ -750,4 +759,11 @@ TEST(nav_a_steady_world_answers_as_one_worked_out_each_time) {
   const auto moved = w->ask(w->kSecondOnly);
   EXPECT(!w->same(edited, moved));
   EXPECT(w->same(moved, w->ask_steady(w->kSecondOnly)));
+
+  // Within one stretch the building is not read again: an edit there, which no caller may make,
+  // goes unseen.
+  const zcls::SteadyWorld steady;
+  w->ask(w->kSecondOnly);
+  w->vertices[1] = 0;
+  EXPECT(w->same(moved, w->ask(w->kSecondOnly)));
 }

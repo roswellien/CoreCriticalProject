@@ -71,7 +71,8 @@ void ground_children(Node* node, const int32_t* mask, bool all) {
 }
 
 // What a SteadyWorld keeps for a node, with the parent's matrix it was worked out for. A node can
-// be reached under another matrix, and then it is worked out again.
+// be reached under another matrix, and then it is worked out again. The node's own matrix is not
+// compared: only a cell's fades change it during a query, and no world has any.
 template <typename Value> struct Kept {
   zmth::Mat34 parent;
   bool parent_is_identity = false;
@@ -285,7 +286,9 @@ void work_out_world_box(Node* node, WorldBox& box) {
 
 std::unordered_map<const Node*, Kept<WorldBox>> g_kept_boxes;
 
-const WorldBox& world_box(Node* node) { return kept_or_fresh(g_kept_boxes, node, work_out_world_box); }
+const WorldBox& world_box(Node* node) {
+  return kept_or_fresh(g_kept_boxes, node, work_out_world_box);
+}
 
 // Mech3.exe 1.2 @ 0x004f1640. Masks out the segments whose box misses the
 // node's (both boxes in world space); 1 when none is left. With
@@ -305,7 +308,8 @@ int box_segments_test(Node* node, int32_t* mask) {
     else
       any = 1;
   }
-  if (any && (node->flags() & 0x20)) any = zmod::box_segments(node, g_sq.out, g_sq.segs, mask, g_sq.count, box.corners);
+  if (any && (node->flags() & 0x20))
+    any = zmod::box_segments(node, g_sq.out, g_sq.segs, mask, g_sq.count, box.corners);
   return any == 0;
 }
 

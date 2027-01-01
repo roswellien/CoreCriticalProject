@@ -89,7 +89,9 @@ struct PlacedModel {
   zmth::Mat34 matrix;
   bool matrix_is_identity = false;
   // False for a model this can't keep: a polygon without three corners takes its normal from what
-  // the last one left in g_s.poly, and a corner number past the vertices reads g_s.world's rest.
+  // the last one left in g_s.poly, and a corner number past the vertices reads what an earlier
+  // model left in g_s.world. The missions' models have none of those (the nav test in
+  // test_program.cpp counts them); the answer would be chance with or without keeping.
   bool usable = false;
   std::vector<float> vertices;
   std::vector<uint32_t> first_piece;  // each polygon's first place in `normals`
@@ -147,8 +149,11 @@ PlacedModel* placed_model(const zcls::Node* node, Model& model) {
   placed.normal_known.assign(pieces, 0);
   return &placed;
 }
-int32_t ground_core(zcls::Node* node, zcls::GroundHits* out, const float* probes, const int32_t* mask,
-                    int32_t count, float top, const float* v, const Polygon& poly, const float* kept_normal);
+
+// polygon_ground (below), with the polygon's normal when it is already known, else null.
+int32_t ground_core(zcls::Node* node, zcls::GroundHits* out, const float* probes,
+                    const int32_t* mask, int32_t count, float top, const float* v,
+                    const Polygon& poly, const float* kept_normal);
 
 // One polygon of the model: a strip is tested as its triangles (the count
 // byte set to 3 while they are), a plain polygon whole. `degenerate` is
@@ -162,7 +167,7 @@ int32_t test_polygon(zcls::Node* node, Polygon& p, const float* world, const flo
   };
   const uint32_t flags = p.flags;
   const uint32_t n = flags & 0xff;
-  if (!(flags & 0x400)) {
+  if (!(flags & kStrip)) {
     for (uint32_t i = 0; i < n; ++i) copy_vertex(g_s.poly + 3 * i, world, p.vertex_indices[i]);
     return test_piece(0);
   }
@@ -390,7 +395,7 @@ void model_segments(zcls::Node* node, Model* model, const float* segs, const int
     const uint32_t flags = p.flags;
     const uint32_t n = flags & 0xff;
     const bool textured = p.material && (p.material->flags & 1);
-    if (!(flags & 0x400)) {
+    if (!(flags & kStrip)) {
       for (uint32_t i = 0; i < n; ++i) copy_vertex(g_s.poly + 3 * i, world, p.vertex_indices[i]);
       test_piece(0, textured, p.uvs, &all);
       return all;
@@ -419,13 +424,10 @@ void model_segments(zcls::Node* node, Model* model, const float* segs, const int
   }
 }
 
-// Mech3.exe 1.2 @ 0x0054c330. Inside means on the inner side of every edge,
-// walked backwards, within 0.0001; the height is the polygon's plane at the
-// probe. A record's next slot gets the normal and height even when the
-// probe is above top (and so not counted).
 namespace {
-int32_t ground_core(zcls::Node* node, zcls::GroundHits* out, const float* probes, const int32_t* mask,
-                    int32_t count, float top, const float* v, const Polygon& poly, const float* kept_normal) {
+int32_t ground_core(zcls::Node* node, zcls::GroundHits* out, const float* probes,
+                    const int32_t* mask, int32_t count, float top, const float* v,
+                    const Polygon& poly, const float* kept_normal) {
   using zgeo::X;
   int32_t all_in = 1, any = 1;
   float n[3];
@@ -487,6 +489,10 @@ int32_t ground_core(zcls::Node* node, zcls::GroundHits* out, const float* probes
 }
 }  // namespace
 
+// Mech3.exe 1.2 @ 0x0054c330. Inside means on the inner side of every edge,
+// walked backwards, within 0.0001; the height is the polygon's plane at the
+// probe. A record's next slot gets the normal and height even when the
+// probe is above top (and so not counted).
 int32_t polygon_ground(zcls::Node* node, zcls::GroundHits* out, const float* probes, const int32_t* mask,
                        int32_t count, float top, const float* v, const Polygon& poly) {
   return ground_core(node, out, probes, mask, count, top, v, poly, nullptr);
@@ -506,8 +512,8 @@ void model_ground(zcls::Node* node, Model* model, const float* probes, const int
   int32_t top_bits;
   std::memcpy(&top_bits, &top, 4);
   const uint32_t cached = hdr(*model, 0x58);
-  if (test_polygon(node, model->polygons[cached], world, probes, mask, count, top, out, top_bits, placed,
-                   cached))
+  if (test_polygon(node, model->polygons[cached], world, probes, mask, count, top, out, top_bits,
+                   placed, cached))
     return;
   int32_t r = 0;
   for (uint32_t i = 0; i < hdr(*model, 0x10) && !r; ++i) {
@@ -728,7 +734,7 @@ int32_t segment_polygon(const Polygon& p, const float* verts, zcls::LineHit* slo
   const int32_t two = (flags >> 8) & 1;
   const bool textured = p.material && (p.material->flags & 2);
   float uv_out[2];
-  if (!(flags & 0x400)) {
+  if (!(flags & kStrip)) {
     for (uint32_t i = 0; i < n; ++i) copy_vertex(g_s.poly + 3 * i, verts, p.vertex_indices[i]);
     return textured ? polygon_segment_uv(slot, a, b, g_s.poly, p.uvs, uv_out, static_cast<int32_t>(n), two)
                     : polygon_segment(slot, a, b, g_s.poly, static_cast<int32_t>(n), two);
