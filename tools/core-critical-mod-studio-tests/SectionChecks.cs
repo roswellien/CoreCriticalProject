@@ -19,20 +19,29 @@ internal static class SectionChecks
         var window = new MainWindow();
         try
         {
-            foreach (var item in new[]
-                { window.MapRailItem, window.CampaignRailItem, window.ContentRailItem })
-            {
-                RequireCannotSelect(item);
-                Require(window.MechRailItem.IsChecked == true && item.IsChecked == false,
-                    $"{item.Name} replaced the mech section.");
-            }
-            foreach (var item in new[]
-                { window.NewMapMenuItem, window.NewCampaignMenuItem, window.NewContentMenuItem })
-            {
-                Require(!item.IsEnabled && ((string)item.Header).Contains("coming soon"),
-                    $"{item.Name} can be used, or does not say that it is coming soon.");
-            }
-            Require(window.NewMechMenuItem.IsEnabled, "A new mech project cannot be created.");
+            RequireCannotSelect(window.ContentRailItem);
+            Require(window.MechRailItem.IsChecked == true && window.ContentRailItem.IsChecked == false,
+                "Content replaced the mech section.");
+            // The Map rail item is enabled now and selects the map section.
+            Select(window.MapRailItem);
+            Require(window.MapRailItem.IsChecked == true
+                && window.MapEditor.Visibility == Visibility.Visible
+                && window.MechEditor.Visibility == Visibility.Collapsed,
+                "Selecting the Map rail item did not show the map section.");
+            Select(window.MechRailItem);
+            Require(window.MechRailItem.IsChecked == true
+                && window.MechEditor.Visibility == Visibility.Visible
+                && window.MapEditor.Visibility == Visibility.Collapsed,
+                "Selecting the Mech rail item did not show the mech section again.");
+            Require(!window.NewContentMenuItem.IsEnabled
+                && ((string)window.NewContentMenuItem.Header).Contains("coming soon"),
+                "NewContentMenuItem can be used, or does not say that it is coming soon.");
+            Require(window.NewMapMenuItem.IsEnabled
+                && ((string)window.NewMapMenuItem.Header).Contains("Map"),
+                "New project > Map is not available.");
+            Require(window.NewMechMenuItem.IsEnabled && window.NewCampaignMenuItem.IsEnabled
+                && window.CampaignRailItem.IsEnabled,
+                "A new mech or campaign project cannot be created.");
             RequireFitsMinimumWidth(window);
         }
         finally { window.Close(); }
@@ -90,9 +99,40 @@ internal static class SectionChecks
                 RequireUnchanged($"Opening {problem}");
             }
 
-            window.PickFolder = _ => second;
+            // Without the template no folder would work, so none is asked for.
+            window.PickFolder = _ => throw new Exception("A folder was asked for.");
+            section.Status.Text = "";
             Click(window.NewMechMenuItem);
-            RequireUnchanged("Creating a project that was refused");
+            Require(section.Status.Text.Contains("template is missing"),
+                "The missing mech template was not reported.");
+            RequireUnchanged("Creating a mech without the template");
+
+            // A folder with a project in it, "Choose another folder", then a cancelled picker.
+            var template = section.Layout!.TemplatePath;
+            Directory.CreateDirectory(template);
+            section.Status.Text = "";
+            Click(window.NewMechMenuItem);
+            Require(section.Status.Text.Contains("template is missing"),
+                "A template folder without its project was taken for a template.");
+            File.Copy(Path.Combine(second, "project.json"),
+                Path.Combine(template, "project.example.json"));
+            bool openExisting = false;
+            var offered = new List<string>();
+            window.AskToOpenExisting = offeredFolder =>
+            {
+                offered.Add(offeredFolder);
+                return openExisting;
+            };
+            int picks = 0;
+            window.PickFolder = _ =>
+            {
+                picks++;
+                return picks == 1 ? second : null;
+            };
+            Click(window.NewMechMenuItem);
+            Require(picks == 2 && offered.SequenceEqual([Path.GetFullPath(second)]),
+                "New mech did not ask about the project in the folder, then for another folder.");
+            RequireUnchanged("Choosing another folder and cancelling");
 
             window.PickFolder = _ => null;
             Click(window.OpenMenuItem);
@@ -115,6 +155,47 @@ internal static class SectionChecks
                 "Opening another project kept state from the previous one.");
             Require(MechProject.Open(first).Project["model"]!.GetValue<string>() == "hatamoto_x",
                 "Answering Yes did not save the previous project.");
+
+            // A project that can be read but not shown asks for another folder.
+            openExisting = true;
+            var broken = ViewerChecks.CreateProject(
+                root, "section-broken", withSources: false, studio: null);
+            var brokenFile = Path.Combine(broken, "project.json");
+            var brokenProject = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(brokenFile))!;
+            brokenProject["lods"]![1]!["source"] = 5;
+            File.WriteAllText(brokenFile, brokenProject.ToJsonString());
+            var folderProblems = new List<string>();
+            window.ShowFolderProblem = folderProblems.Add;
+            var openBefore = section.Project;
+            picks = 0;
+            window.PickFolder = _ =>
+            {
+                picks++;
+                return picks == 1 ? broken : null;
+            };
+            Click(window.NewMechMenuItem);
+            Require(picks == 2 && folderProblems.Single().Contains("can't be opened")
+                && section.Project == openBefore,
+                "A damaged project ended New mech, or replaced the open one.");
+
+            // "Open it" opens the mech that is in the folder.
+            var third = ViewerChecks.CreateProject(
+                root, "section-third", withSources: false, studio: null);
+            window.PickFolder = _ => third;
+            Click(window.NewMechMenuItem);
+            Require(section.Project!.Folder == Path.GetFullPath(third),
+                "Open it did not open the mech in the chosen folder.");
+
+            // A folder with other files gets a new folder inside it, and its files stay.
+            var occupied = Path.Combine(root, "mech-occupied");
+            Directory.CreateDirectory(occupied);
+            File.WriteAllText(Path.Combine(occupied, "keep.txt"), "keep");
+            window.PickFolder = _ => occupied;
+            Click(window.NewMechMenuItem);
+            var newMech = Path.GetFullPath(Path.Combine(occupied, "New Mech"));
+            Require(section.Project!.Folder == newMech && section.Status.Text.Contains(newMech)
+                && File.ReadAllText(Path.Combine(occupied, "keep.txt")) == "keep",
+                "New mech did not use a new folder inside the chosen one.");
 
             int questionsWithEdits = questions;
             window.Close();
@@ -173,9 +254,6 @@ internal static class SectionChecks
         }
         return new Dictionary<string, string>
         {
-            ["a map project"] = Create("section-map", "project.json",
-                """{"format":"MW3_MAP_PACK_V1"}"""),
-            ["a campaign project"] = Create("section-campaign", "campaign.json", "{}"),
             ["a content project"] = Create("section-content", "studio.json",
                 """{"type":"content"}"""),
             ["a damaged project"] = Create("section-damaged", "project.json", "{"),
@@ -183,6 +261,13 @@ internal static class SectionChecks
             ["a project with a damaged source"] = Create("section-source", "project.json",
                 """{"version":1,"lods":[{"parts":{}},{"source":5,"parts":{}}]}""")
         };
+    }
+
+    // Selects the item the way a screen reader does.
+    private static void Select(RadioButton item)
+    {
+        ISelectionItemProvider provider = new RadioButtonAutomationPeer(item);
+        provider.Select();
     }
 
     // Selects the item the way a screen reader does, which WPF refuses for a disabled control.

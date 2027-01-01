@@ -49,8 +49,31 @@ ENV_FIELDS = [
 ]
 
 
-def _clamp(v: float, low: float, high: float) -> float:
-    return max(low, min(high, float(v)))
+# What the renderer multiplies the ambient light by on an SDR display, and once more indoors.
+SDR_AMBIENT_GAIN = 1.2
+SDR_INDOOR_GAIN = 1.4
+
+# The least light a preset may leave on open ground, in the open and in shadow. It is that of the
+# darkest outdoor missions of the game (c3m4, c4m1): darker than that nobody can find the way.
+LEAST_OPEN_LIGHT = 0.12
+LEAST_SHADOW_LIGHT = 0.09
+
+# The strongest sun in the game's own missions (c1m1, 7 degrees above the horizon). A sun on the
+# horizon lights flat ground very little, however strong it is.
+STRONGEST_SUN = 3.2
+
+# The light from sunset to sunrise: hours after noon, the sun's or moon's light on open ground,
+# the light in shadow, and the brightness of surfaces the sun doesn't light (night_world_gain:
+# 1 by day, about 0.24 at night in the game's own missions).
+LOW_LIGHT = (
+    (5.5, 0.24, 0.17, 1.0),     # 17:30, the sun still stands 10 degrees high
+    (6.0, 0.04, 0.26, 0.9),     # 18:00, the sun sets and the sky still lights the ground
+    (8.0, 0.184, 0.136, 0.6),   # 20:00, dusk: darker than sunset, brighter than night
+    (9.5, 0.17, 0.095, 0.24),   # 21:30, full moonlight, as in the night mission c1m2
+    (17.0, 0.17, 0.095, 0.24),  # 05:00
+    (18.0, 0.04, 0.19, 0.8),    # 06:00, the sun rises
+    (19.0, 0.28, 0.165, 1.0),   # 07:00, the morning's own light
+)
 
 
 @dataclass
@@ -67,7 +90,8 @@ class EnvironmentConfig:
     sun_strength: float = 0.90
     ambient_color: List[float] = field(default_factory=lambda: [0.38, 0.32, 0.45])
     ambient_strength: float = 0.22
-    night_world_gain: float = 0.0
+    # Brightness of world surfaces the sun does not light: 1 by day, lower at night.
+    night_world_gain: float = 1.0
 
     # Sky & Horizon
     sky_tint: List[float] = field(default_factory=lambda: [0.38, 0.28, 0.48])
@@ -124,11 +148,12 @@ class EnvironmentConfig:
         self.ambient_strength = val
 
     def to_dict(self) -> Dict[str, Any]:
+        validate_environment(self)  # Ours (#1019): saved projects obey the binary bounds too.
         return {
             "preset_name": self.preset_name,
             "time_of_day": round(self.time_of_day, 2),
-            "azimuth": round(self.azimuth, 2),
-            "elevation": round(self.elevation, 2),
+            "azimuth": self.azimuth,
+            "elevation": self.elevation,
             "sun_color": [round(c, 3) for c in self.sun_color],
             "sun_strength": round(self.sun_strength, 3),
             "ambient_color": [round(c, 3) for c in self.ambient_color],
@@ -140,8 +165,9 @@ class EnvironmentConfig:
             "sky_glow_strength": round(self.sky_glow_strength, 3),
             "sky_glow_focus": round(self.sky_glow_focus, 3),
             "sky_grade": [round(c, 3) for c in self.sky_grade],
-            "horizon_low": round(self.horizon_low, 3),
-            "horizon_high": round(self.horizon_high, 3),
+            # Ours (#1019): rounding can collapse an otherwise valid narrow horizon interval.
+            "horizon_low": self.horizon_low,
+            "horizon_high": self.horizon_high,
             "haze_color": [round(c, 3) for c in self.haze_color],
             "haze_scale": [round(c, 3) for c in self.haze_scale],
             "fog_distance": round(self.fog_distance, 1),
@@ -165,6 +191,16 @@ class EnvironmentConfig:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "EnvironmentConfig":
+        # Ours (#1019): validate before coercion can hide an invalid flag or number.
+        candidate = cls()
+        for name, _, _, _ in ENV_FIELDS:
+            if name in data:
+                setattr(candidate, name, data[name])
+        candidate.sun_strength = data.get("sun_strength", data.get("strength", 0.90))
+        candidate.ambient_strength = data.get("ambient_strength", data.get("ambient", 0.22))
+        candidate.time_of_day = data.get("time_of_day", 18.0)
+        candidate.env_lights = data.get("env_lights", [])
+        validate_environment(candidate)
         return cls(
             preset_name=data.get("preset_name", "sunset"),
             time_of_day=float(data.get("time_of_day", 18.0)),
@@ -174,7 +210,7 @@ class EnvironmentConfig:
             sun_strength=float(data.get("sun_strength", data.get("strength", 0.90))),
             ambient_color=list(data.get("ambient_color", [0.38, 0.32, 0.45])),
             ambient_strength=float(data.get("ambient_strength", data.get("ambient", 0.22))),
-            night_world_gain=float(data.get("night_world_gain", 0.0)),
+            night_world_gain=float(data.get("night_world_gain", 1.0)),
             sky_tint=list(data.get("sky_tint", [0.38, 0.28, 0.48])),
             sky_brightness=float(data.get("sky_brightness", 1.0)),
             sky_glow_color=list(data.get("sky_glow_color", [1.0, 0.55, 0.25])),
@@ -205,7 +241,51 @@ class EnvironmentConfig:
         )
 
 
-def solve_time_of_day(hour: float, base_azimuth: float = 180.0) -> EnvironmentConfig:
+def _brightness(color: List[float]) -> float:
+    """How bright a linear colour looks (the renderer's own weights, sun_lighting.hpp)."""
+    return 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2]
+
+
+def light_on_open_ground(env: EnvironmentConfig) -> Tuple[float, float]:
+    """The light on flat ground, in the open and in shadow, as the game shows it on an SDR display.
+
+    The renderer adds the sun by the sine of its height to the ambient light, and brightens the
+    ambient light for SDR (display_ambient in sun_lighting.hpp), more for an indoor map
+    (mission_sun_settings in campaign_sun_settings.hpp). Multiplied by the ground texture's
+    colour it is what reaches the screen, before the same lift of dark colours for every map.
+    """
+    sdr_ambient_gain = SDR_AMBIENT_GAIN * (SDR_INDOOR_GAIN if env.is_interior else 1.0)
+    shadow = env.ambient_strength * _brightness(env.ambient_color) * sdr_ambient_gain
+    if env.is_interior:
+        return shadow, shadow  # The game takes an indoor map's sun away.
+    sun = env.sun_strength * _brightness(env.sun_color) * math.sin(math.radians(env.elevation))
+    return shadow + sun, shadow
+
+
+def _set_light(env: EnvironmentConfig, sun: float, shadow: float) -> None:
+    """Choose the strengths that give this light on open ground, whatever the colours and height."""
+    height = math.sin(math.radians(env.elevation))
+    env.sun_strength = min(STRONGEST_SUN, sun / (_brightness(env.sun_color) * height))
+    env.ambient_strength = shadow / (_brightness(env.ambient_color) * SDR_AMBIENT_GAIN)
+
+
+def _set_low_light(env: EnvironmentConfig, hour: float) -> None:
+    """The light from sunset to sunrise, sliding evenly from one row of LOW_LIGHT to the next."""
+    hours_after_noon = (hour - 12.0) % 24.0
+    for start, end in zip(LOW_LIGHT, LOW_LIGHT[1:]):
+        if start[0] <= hours_after_noon <= end[0]:
+            share = (hours_after_noon - start[0]) / (end[0] - start[0])
+            sun, shadow, gain = (
+                first + share * (last - first) for first, last in zip(start[1:], end[1:])
+            )
+            _set_light(env, sun, shadow)
+            env.night_world_gain = gain
+            return
+
+
+def solve_time_of_day(
+    hour: float, base_azimuth: float = 180.0, base_world: str = "c1"
+) -> EnvironmentConfig:
     """Compute realistic sun position, sky temperature, and ambient bounce from 24-hr time."""
     h = hour % 24.0
 
@@ -226,15 +306,18 @@ def solve_time_of_day(hour: float, base_azimuth: float = 180.0) -> EnvironmentCo
         el = math.sin(night_progress * math.pi) * 35.0  # Moon reaches 35 deg
         az = (270.0 + night_progress * 180.0) % 360.0
 
-    cfg = EnvironmentConfig(time_of_day=h, azimuth=az, elevation=max(1.0, el))
+    # Ours (#1019): the compass reverses with the base world's map scale (mpp).
+    if base_world not in ("c1", "c2", "c3", "c4", "c4b", "t1"):
+        raise ValueError(f"Unknown lighting base world: {base_world}")
+    offset = 270.0 if base_world in ("c3", "c4", "c4b") else 90.0
+    cfg = EnvironmentConfig(time_of_day=h, azimuth=(az + offset) % 360.0,
+                            elevation=max(1.0, el))
 
     if 5.0 <= h < 7.0:
         # Dawn / Twilight
         t = (h - 5.0) / 2.0
         cfg.preset_name = "dawn"
-        cfg.sun_strength = 0.4 + t * 0.4
         cfg.sun_color = [1.0, 0.55 + t * 0.25, 0.3 + t * 0.3]
-        cfg.ambient_strength = 0.15 + t * 0.10
         cfg.ambient_color = [0.45, 0.35, 0.60]
         cfg.sky_tint = [0.40, 0.30, 0.55]
         cfg.sky_glow_color = [1.0, 0.45, 0.20]
@@ -270,9 +353,7 @@ def solve_time_of_day(hour: float, base_azimuth: float = 180.0) -> EnvironmentCo
         # Golden Hour / Sunset
         t = (h - 17.5) / 2.0
         cfg.preset_name = "sunset"
-        cfg.sun_strength = 1.0 - t * 0.3
         cfg.sun_color = [1.0, 0.70 - t * 0.3, 0.40 - t * 0.2]
-        cfg.ambient_strength = 0.22 - t * 0.05
         cfg.ambient_color = [0.45, 0.30, 0.45]
         cfg.sky_tint = [0.38, 0.28, 0.48]
         cfg.sky_glow_color = [1.0, 0.50, 0.20]
@@ -280,55 +361,52 @@ def solve_time_of_day(hour: float, base_azimuth: float = 180.0) -> EnvironmentCo
     elif 19.5 <= h < 21.5:
         # Dusk / Twilight
         cfg.preset_name = "dusk"
-        cfg.sun_strength = 0.25
         cfg.sun_color = [0.65, 0.35, 0.45]
-        cfg.ambient_strength = 0.12
         cfg.ambient_color = [0.22, 0.22, 0.38]
         cfg.sky_tint = [0.18, 0.16, 0.30]
-        cfg.night_world_gain = 0.35
         cfg.fog_distance = 900.0
     else:
         # Night / Midnight
         cfg.preset_name = "night"
-        cfg.sun_strength = 0.18  # Soft moon light
         cfg.sun_color = [0.55, 0.65, 0.85]
-        cfg.ambient_strength = 0.08
         cfg.ambient_color = [0.12, 0.15, 0.25]
         cfg.sky_tint = [0.08, 0.10, 0.18]
-        cfg.night_world_gain = 0.70
         cfg.fog_distance = 800.0
 
+    if not 7.0 <= h < 17.5:
+        _set_low_light(cfg, h)
     return cfg
 
 
-def get_environment_preset(name: str) -> EnvironmentConfig:
+def get_environment_preset(name: str, base_world: str = "c1") -> EnvironmentConfig:
     """Return configured atmosphere & weather for a named preset."""
     n = name.lower().strip()
     if n == "dawn":
-        return solve_time_of_day(6.0)
+        return solve_time_of_day(6.0, base_world=base_world)
     elif n == "morning":
-        return solve_time_of_day(9.0)
+        return solve_time_of_day(9.0, base_world=base_world)
     elif n == "noon":
-        return solve_time_of_day(12.5)
+        return solve_time_of_day(12.5, base_world=base_world)
     elif n == "afternoon":
-        return solve_time_of_day(15.5)
+        return solve_time_of_day(15.5, base_world=base_world)
     elif n in ("sunset", "golden_hour"):
-        return solve_time_of_day(18.2)
+        # A little before sunset: after it only the moon would light the map.
+        return solve_time_of_day(17.5, base_world=base_world)
     elif n == "dusk":
-        return solve_time_of_day(20.0)
+        return solve_time_of_day(20.0, base_world=base_world)
     elif n == "night":
-        return solve_time_of_day(23.5)
+        return solve_time_of_day(23.5, base_world=base_world)
     elif n in ("pitch_black", "stealth"):
-        cfg = solve_time_of_day(1.0)
+        cfg = solve_time_of_day(1.0, base_world=base_world)
         cfg.preset_name = "pitch_black"
-        cfg.sun_strength = 0.04
-        cfg.ambient_strength = 0.03
-        cfg.night_world_gain = 0.95
+        # As dark as a map may be. The name stays for old files; nobody can play in the dark.
+        _set_light(cfg, LEAST_OPEN_LIGHT - LEAST_SHADOW_LIGHT + 0.003, LEAST_SHADOW_LIGHT + 0.002)
+        cfg.night_world_gain = 0.2
         cfg.sky_tint = [0.03, 0.04, 0.07]
         cfg.fog_distance = 500.0
         return cfg
     elif n in ("rain", "storm", "thunderstorm"):
-        cfg = solve_time_of_day(14.0)
+        cfg = solve_time_of_day(14.0, base_world=base_world)
         cfg.preset_name = "storm"
         cfg.sun_strength = 0.45
         cfg.sun_color = [0.75, 0.80, 0.85]
@@ -341,7 +419,7 @@ def get_environment_preset(name: str) -> EnvironmentConfig:
         cfg.has_lightning = True
         return cfg
     elif n in ("dust", "sandstorm"):
-        cfg = solve_time_of_day(13.0)
+        cfg = solve_time_of_day(13.0, base_world=base_world)
         cfg.preset_name = "dust"
         cfg.sun_strength = 0.55
         cfg.sun_color = [1.0, 0.85, 0.60]
@@ -353,7 +431,7 @@ def get_environment_preset(name: str) -> EnvironmentConfig:
         cfg.heat_shimmer = 0.50
         return cfg
     elif n in ("smog", "industrial"):
-        cfg = solve_time_of_day(11.0)
+        cfg = solve_time_of_day(11.0, base_world=base_world)
         cfg.preset_name = "smog"
         cfg.sun_strength = 0.50
         cfg.sun_color = [0.85, 0.80, 0.65]
@@ -365,12 +443,11 @@ def get_environment_preset(name: str) -> EnvironmentConfig:
         cfg.wet_reflection = 0.40
         return cfg
     elif n in ("volcanic", "caldera"):
-        cfg = solve_time_of_day(19.0)
+        cfg = solve_time_of_day(19.0, base_world=base_world)
         cfg.preset_name = "volcanic"
-        cfg.sun_strength = 0.40
         cfg.sun_color = [1.0, 0.50, 0.25]
-        cfg.ambient_strength = 0.20
         cfg.ambient_color = [0.35, 0.22, 0.20]
+        _set_light(cfg, 0.10, 0.13)
         cfg.sky_tint = [0.22, 0.15, 0.15]
         cfg.fog_distance = 650.0
         cfg.volcanic_ash = 0.70
@@ -379,8 +456,9 @@ def get_environment_preset(name: str) -> EnvironmentConfig:
     elif n in ("interior", "bunker", "sealed"):
         cfg = EnvironmentConfig(preset_name="interior", is_interior=True)
         cfg.sun_strength = 0.0
-        cfg.ambient_strength = 0.15
+        cfg.ambient_strength = 0.35  # About the light of the game's indoor mission c2m2.
         cfg.ambient_color = [0.30, 0.32, 0.35]
+        cfg.night_world_gain = 0.0  # As in the game's indoor missions: only lamps light these.
         cfg.sky_tint = [0.0, 0.0, 0.0]
         cfg.fog_distance = 300.0
         cfg.horizon_low = 0.0
@@ -389,14 +467,63 @@ def get_environment_preset(name: str) -> EnvironmentConfig:
         cfg.has_lightning = False
         return cfg
     else:
-        return solve_time_of_day(18.0)
+        return solve_time_of_day(18.0, base_world=base_world)
+
+
+# Ours (#1019): both binary and original-lighting writers share these bounds.
+def _bounded_number(value: Any, low: float, high: float, name: str) -> None:
+    if type(value) not in (int, float) or not low <= value <= high or not math.isfinite(value):
+        raise ValueError(f"lighting.{name} must be finite and in [{low}, {high}]")
+
+
+def validate_environment(env: EnvironmentConfig) -> None:
+    """Refuse invalid values rather than silently changing the map maker's lighting."""
+    _bounded_number(env.time_of_day, 0.0, 24.0, "time_of_day")
+    for name, count, low, high in ENV_FIELDS:
+        value = getattr(env, name)
+        if count == 0:
+            if type(value) is not bool:
+                raise ValueError(f"lighting.{name} must be a boolean")
+        elif count == 1:
+            _bounded_number(value, low, high, name)
+        else:
+            if not isinstance(value, (list, tuple)) or len(value) != count:
+                raise ValueError(f"lighting.{name} must have {count} components")
+            for component in value:
+                _bounded_number(component, low, high, name)
+    if env.horizon_low >= env.horizon_high and not (
+        env.is_interior and env.horizon_low == env.horizon_high == 0.0
+    ):
+        raise ValueError("lighting.horizon_low must be below horizon_high")
+    low_on_disk, high_on_disk = struct.unpack(
+        "<2f", struct.pack("<2f", env.horizon_low, env.horizon_high)
+    )
+    if low_on_disk >= high_on_disk and not (
+        env.is_interior and low_on_disk == high_on_disk == 0.0
+    ):
+        raise ValueError("lighting.horizon interval collapses at binary32 precision")
+    if not isinstance(env.env_lights, (list, tuple)) or len(env.env_lights) > 64:
+        raise ValueError("lighting.env_lights must contain at most 64 lights")
+    for light in env.env_lights:
+        if not isinstance(light, (list, tuple)) or len(light) != 3:
+            raise ValueError("lighting.env_lights needs start, end and color vectors")
+        for index, vector in enumerate(light):
+            if not isinstance(vector, (list, tuple)) or len(vector) != 4:
+                raise ValueError("lighting.env_lights vectors must have four components")
+            for component in vector:
+                low, high = (0.0, 64.0) if index == 2 else (-1000000.0, 1000000.0)
+                _bounded_number(component, low, high, "env_lights")
+        _bounded_number(light[0][3], 0.0, 10000.0, "env_lights radius")
 
 
 def encode_mw34env1(mission_ident: str, env: EnvironmentConfig) -> bytes:
     """Encode an EnvironmentConfig into the byte-exact native MW34ENV1 wire format."""
+    validate_environment(env)
     ident_ascii = mission_ident.strip().lower().encode("ascii")
     if not (1 <= len(ident_ascii) <= 16):
         raise ValueError(f"Mission identifier must be 1-16 ASCII bytes: {mission_ident}")
+    if any(character not in b"abcdefghijklmnopqrstuvwxyz0123456789_-" for character in ident_ascii):
+        raise ValueError("Mission identifier must contain plain letters, digits, '_' or '-'")
 
     # Build binary stream
     buf = bytearray(b"MW34ENV1")
@@ -406,51 +533,8 @@ def encode_mw34env1(mission_ident: str, env: EnvironmentConfig) -> bytes:
     buf += struct.pack("<I", len(ident_ascii))
     buf += ident_ascii
 
-    # 33 Bounded Fields
-    raw_dict = {
-        "azimuth": _clamp(env.azimuth, -360.0, 360.0),
-        "elevation": _clamp(env.elevation, 0.0, 90.0),
-        "sun_color": [_clamp(c, 0.0, 4.0) for c in env.sun_color],
-        "sun_strength": _clamp(env.sun_strength, 0.0, 4.0),
-        "ambient_color": [_clamp(c, 0.0, 4.0) for c in env.ambient_color],
-        "ambient_strength": _clamp(env.ambient_strength, 0.0, 2.0),
-        "night_world_gain": _clamp(env.night_world_gain, 0.0, 1.0),
-        "sky_tint": [_clamp(c, 0.0, 4.0) for c in env.sky_tint],
-        "sky_brightness": _clamp(env.sky_brightness, 0.0, 4.0),
-        "sky_glow_color": [_clamp(c, 0.0, 4.0) for c in env.sky_glow_color],
-        "sky_glow_strength": _clamp(env.sky_glow_strength, 0.0, 4.0),
-        "sky_glow_focus": _clamp(env.sky_glow_focus, 0.0, 20.0),
-        "sky_grade": [_clamp(c, 0.0, 1.0) for c in env.sky_grade],
-        "horizon_low": _clamp(env.horizon_low, 0.0, 0.9),
-        "horizon_high": _clamp(env.horizon_high, 0.0, 1.0),
-        "haze_color": [_clamp(c, 0.0, 1.0) for c in env.haze_color],
-        "haze_scale": [_clamp(c, 0.0, 4.0) for c in env.haze_scale],
-        "fog_distance": _clamp(env.fog_distance, 0.0, 10000.0),
-        "shadows": bool(env.shadows),
-        "shadow_range": _clamp(env.shadow_range, 0.0, 10000.0),
-        "shadow_bias": _clamp(env.shadow_bias, 0.0, 10.0),
-        "shadow_darkness": _clamp(env.shadow_darkness, 0.0, 1.0),
-        "rain_intensity": _clamp(env.rain_intensity, 0.0, 1.0),
-        "wet_reflection": _clamp(env.wet_reflection, 0.0, 1.0),
-        "has_lightning": bool(env.has_lightning),
-        "valley_fog_altitude": _clamp(env.valley_fog_altitude, -10000.0, 10000.0),
-        "valley_fog_density": _clamp(env.valley_fog_density, 0.0, 4.0),
-        "dust_intensity": _clamp(env.dust_intensity, 0.0, 1.0),
-        "smog_intensity": _clamp(env.smog_intensity, 0.0, 1.0),
-        "heat_shimmer": _clamp(env.heat_shimmer, 0.0, 1.0),
-        "volcanic_ash": _clamp(env.volcanic_ash, 0.0, 1.0),
-        "lava_glow": _clamp(env.lava_glow, 0.0, 1.0),
-        "is_interior": bool(env.is_interior),
-    }
-
-    # Ensure horizon interval is valid
-    if raw_dict["horizon_low"] >= raw_dict["horizon_high"] and not (
-        raw_dict["is_interior"] and raw_dict["horizon_low"] == raw_dict["horizon_high"] == 0.0
-    ):
-        raw_dict["horizon_high"] = min(1.0, raw_dict["horizon_low"] + 0.1)
-
     for name, count, low, high in ENV_FIELDS:
-        val = raw_dict[name]
+        val = getattr(env, name)
         if count == 0:
             buf += struct.pack("<I", 1 if val else 0)
         elif count == 1:

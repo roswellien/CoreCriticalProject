@@ -57,6 +57,55 @@ int32_t mission_dir_index(const char* dir) {
   return -1;
 }
 
+// Ours (#1346): the launch's world, for mech3/mission_launch.cpp, which cannot
+// include mech3/mission.h beside mech3/mech.h (the two Handle types clash).
+int32_t launch_world_index() { return missions().current; }
+const char* launch_world_dir(int32_t index) { return mission_dir(index); }
+bool launch_world_is_added(int32_t index) { return index >= 9 && index < mission_dir_count(); }
+
+// Ours (#1345): a single stock base cannot inherit from another added world.
+std::map<std::string, int32_t>& mod_world_bases() {
+  static std::map<std::string, int32_t> bases;
+  return bases;
+}
+
+int32_t mission_base_index(int32_t index) {
+  if (index < 9 || index >= mission_dir_count()) return index;
+  std::string world = mission_dir(index);
+  for (char& letter : world)
+    if (letter >= 'A' && letter <= 'Z') letter = static_cast<char>(letter + ('a' - 'A'));
+  const auto base = mod_world_bases().find(world);
+  if (base == mod_world_bases().end() || base->second < 0 || base->second > 5) return index;
+  return base->second;
+}
+
+const char* mission_base_dir(int32_t index) { return mission_dir(mission_base_index(index)); }
+
+// Ours (#1347): the maps of c4b's missions go by c4, as their briefings have them.
+std::string mission_base_map_name(int32_t index, int32_t number, bool is_instant_action) {
+  if (mission_base_index(index) == index) return "";
+  std::string world = mission_base_dir(index);
+  if (world == "c4b") world = "c4";
+  return world + (is_instant_action ? std::string("ia") : "m" + std::to_string(number));
+}
+
+std::vector<std::string> mission_texture_folders(const std::vector<std::string>& roots,
+                                                const std::string& world,
+                                                const std::string& base) {
+  std::vector<std::string> folders;
+  for (const std::string& root : roots) folders.push_back(root + "/zbd/" + world);
+  if (!base.empty() && base != world)
+    for (const std::string& root : roots)
+      folders.push_back(root + "/zbd/" + base);
+  for (const std::string& root : roots) folders.push_back(root + "/zbd");
+  return folders;
+}
+
+platform::MissionIdentity mission_renderer_identity(int32_t type, int32_t index, int32_t number,
+                                                     bool loaded) {
+  return platform::make_mission_identity(type, mission_base_index(index), number, loaded);
+}
+
 // Mech3.exe 1.2 @ 0x004902a0: the megabytes of textures to load, 0 in
 // software. A 3D card's own memory, capped by the TextureMemory option
 // (TEXMEM_MAX no cap; 12, 10 and 8 MB all cap at 8; 6, 4, 2). Always true.
@@ -174,6 +223,9 @@ bool Missions::load_world(int32_t index) {
   h.progress_text(format("MechWarrior3 (%s) (%s)", "PRODUCTION", h.version_number()).c_str());
   h.progress_text(h.video_driver_name());
   h.progress_text(h.video_mode_name());
+  // Ours (#1345): establish the base pools before any optional map-specific overrides.
+  if (mission_base_index(index) != index)
+    h.interp_source(format("support\\%ssize.gw", mission_base_dir(index)).c_str());
   h.interp_source(format("support\\%ssize.gw", name.c_str()).c_str());  // its result is ignored
   h.classes_reset();
   h.models_reset();
@@ -725,6 +777,9 @@ bool Missions::cleanup(bool unload) {
   char block[0x20];
   block_name(number, block);
   h.voice_release(format("%s%s", mission_dir(current), block).c_str());  // the mission's lines, "c1m1"
+  // Ours (#1345): mirror the mission voice release; absent or unloaded sets are harmless.
+  if (mission_base_index(current) != current)
+    h.voice_release(format("%s%s", mission_base_dir(current), block).c_str());
   h.fn_431800();
   h.fn_50b2f0();
   if (unload) {
