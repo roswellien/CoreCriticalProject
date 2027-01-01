@@ -1,0 +1,41 @@
+<Window x:Class="CoreCriticalModStudio.SetupWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Set up your work folder" Width="620" SizeToContent="Height" MaxHeight="480"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Background="{StaticResource BrushGround}" Foreground="{StaticResource BrushInk}"
+        FontFamily="{StaticResource FontBody}" FontSize="13">
+    <DockPanel Margin="16">
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,12,0,0" LastChildFill="False">
+            <Button x:Name="ChooseButton" Content="Choose folder…" Click="ChooseClick"
+                    DockPanel.Dock="Left" Padding="12,5"
+                    AutomationProperties.Name="Choose the work folder"
+                    Style="{StaticResource StudioButton}" />
+            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                <Button x:Name="UseButton" Content="Use this folder" IsDefault="True"
+                        Click="UseClick" Padding="16,5" Margin="0,0,8,0" IsEnabled="False"
+                        AutomationProperties.Name="Use this folder as the work folder"
+                        Style="{StaticResource StudioPrimaryButton}" />
+                <Button x:Name="SkipButton" Content="Skip" IsCancel="True" Click="SkipClick"
+                        Padding="16,5" Style="{StaticResource StudioButton}" />
+            </StackPanel>
+        </DockPanel>
+        <!-- The text scrolls when the window is too low for it; the buttons stay. -->
+        <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False">
+            <StackPanel>
+                <TextBlock x:Name="Explanation" TextWrapping="Wrap" Margin="0,0,0,10"
+                           Text="Studio puts your new projects in this folder. You can change it later with File › Settings…" />
+                <TextBlock x:Name="PathText" TextWrapping="Wrap" FontWeight="SemiBold"
+                           AutomationProperties.Name="Work folder path" />
+                <TextBlock x:Name="FreeSpaceText" TextWrapping="Wrap"
+                           Foreground="{StaticResource BrushMuted}"
+                           AutomationProperties.Name="Free space on the work folder's drive" />
+                <TextBlock x:Name="WarningText" TextWrapping="Wrap" Margin="0,8,0,0"
+                           Foreground="{StaticResource BrushAmber}"
+                           AutomationProperties.Name="Work folder warnings" />
+                <TextBlock x:Name="ReasonText" Style="{StaticResource StudioErrorText}"
+                           AutomationProperties.Name="Why this folder can't be the work folder" />
+            </StackPanel>
+        </ScrollViewer>
+    </DockPanel>
+</Window>

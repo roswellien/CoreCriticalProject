@@ -1,7 +1,7 @@
 using System.ComponentModel;
 using System.IO;
 using System.Text;
-using System.Text.RegularExpressions;
+using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -11,20 +11,45 @@ using Microsoft.Win32;
 
 namespace CoreCriticalModStudio;
 
+/// <summary>One folder the picker is asked for: its title and the folder it starts in.</summary>
+internal sealed record FolderPickerRequest(string Title, string? StartFolder);
+
+/// <summary>What to do when the saved work folder is no longer there.</summary>
+internal enum MissingWorkFolderChoice
+{
+    /// <summary>Open the settings page and choose a new work folder.</summary>
+    ChooseFolder,
+
+    /// <summary>Use the folder picker for this one project, as before.</summary>
+    Picker,
+
+    /// <summary>Don't make a project now.</summary>
+    Cancel
+}
+
 /// <summary>
 /// The Studio frame: title bar, section rail, File menu and closing. One section holds the open
 /// project at a time and owns everything that edits it.
 /// </summary>
 public partial class MainWindow : Window
 {
-    private static readonly Regex WindowsDeviceNamePattern =
-        new(@"\A(con|conin\$|conout\$|prn|aux|nul|com[0-9]|lpt[0-9])\z", RegexOptions.Compiled);
-
     private static readonly HashSet<string> ReservedCampaignIds =
         new(StringComparer.Ordinal) { "mw3", "ia", "mp" };
 
-    public MainWindow()
+    private readonly ModStudioSettings settings;
+    private readonly Func<WorkFolderContext> workFolderContext;
+    private bool loadProblemShown;
+
+    public MainWindow() : this(new ModStudioSettings(), WorkFolderContext.Real)
     {
+    }
+
+    // Checks pass their own settings file and a made-up work-folder context, so they never
+    // read or write this computer's real settings file, drives or registry.
+    internal MainWindow(ModStudioSettings settings, Func<WorkFolderContext> workFolderContext)
+    {
+        this.settings = settings;
+        this.workFolderContext = workFolderContext;
         InitializeComponent();
         // Without a target the commands would go to the text box that has the focus, and undo its
         // text instead of the map's last edit.
@@ -34,8 +59,15 @@ public partial class MainWindow : Window
         AskToSaveChanges = ShowSaveQuestion;
         ShowFolderProblem = ShowFolderProblemMessage;
         AskToOpenExisting = ShowOpenExistingQuestion;
+        AskMissingWorkFolder = ShowMissingWorkFolderQuestion;
         LoadMapSupport = MapSupport.Load;
         ShowNewMapDialog = ShowNewMapDialogWindow;
+        ShowNewProjectDialog = ShowNewProjectDialogWindow;
+        ShowSetupDialog = ShowSetupDialogWindow;
+        // One settings object for the whole window: a change in one section works in the
+        // others at once, without a restart.
+        MechEditor.Settings = settings;
+        MapEditor.Settings = settings;
         sections =
         [
             new(MechEditor, MechEditor, MechRailItem),
@@ -51,6 +83,9 @@ public partial class MainWindow : Window
         ShowSelectedSection();
     }
 
+    /// <summary>The one per-machine settings object the window and every section share.</summary>
+    internal ModStudioSettings Settings => settings;
+
     private readonly SectionPlace[] sections;
     private bool viewsMayStart;
 
@@ -58,13 +93,16 @@ public partial class MainWindow : Window
         IStudioSection Section, UIElement Element, RadioButton RailItem);
 
     // Checks replace these dialogs, which would otherwise wait for a person.
-    internal Func<string, string?> PickFolder { get; set; }
+    internal Func<FolderPickerRequest, string?> PickFolder { get; set; }
     internal Func<string, string?> PickFile { get; set; }
     internal Func<MessageBoxResult> AskToSaveChanges { get; set; }
     internal Action<string> ShowFolderProblem { get; set; }
     internal Func<string, bool> AskToOpenExisting { get; set; }
+    internal Func<string, MissingWorkFolderChoice> AskMissingWorkFolder { get; set; }
     internal Func<ModStudioLayout, MapSupport> LoadMapSupport { get; set; }
-    internal Func<ModStudioLayout, MapSupport, NewMapChoice?> ShowNewMapDialog { get; set; }
+    internal Func<NewMapDialogRequest, NewMapChoice?> ShowNewMapDialog { get; set; }
+    internal Func<NewProjectDialogRequest, NewProjectChoice?> ShowNewProjectDialog { get; set; }
+    internal Action<bool> ShowSetupDialog { get; set; }
 
     private bool IsAnyBusy => sections.Any(place => place.Section.IsBusy);
     private bool HasUnsavedChanges => sections.Any(place => place.Section.HasUnsavedChanges);
@@ -132,9 +170,10 @@ public partial class MainWindow : Window
             // Without the template no folder would work, so don't ask for one.
             if (!Directory.Exists(layout.TemplatePath))
                 throw new DirectoryNotFoundException("The Hatamoto project template is missing.");
-            await CreateInChosenFolderAsync(
-                "Choose where to keep your new mech", "New Mech", layout,
-                folder => MechProject.Create(folder, layout.TemplatePath, layout.InstallRoot),
+            await NewProjectAsync("New mech", ProjectKind.Mech, "New Mech",
+                "Choose where to keep your new mech",
+                (folder, name, byName) => MechProject.Create(folder, layout.TemplatePath,
+                    layout.InstallRoot, requireNewFolder: byName),
                 async created =>
                 {
                     await MechEditor.UseProjectAsync(created);
@@ -151,9 +190,9 @@ public partial class MainWindow : Window
         try
         {
             var layout = EnsureLayout();
-            await CreateInChosenFolderAsync(
-                "Choose where to keep your new campaign", "New Campaign", layout,
-                folder => CreateCampaignProject(folder, layout),
+            await NewProjectAsync("New campaign", ProjectKind.Campaign, "New Campaign",
+                "Choose where to keep your new campaign",
+                (folder, name, byName) => CreateCampaignProject(folder, layout, byName),
                 async created =>
                 {
                     await CampaignEditor.UseProjectAsync(created);
@@ -173,10 +212,9 @@ public partial class MainWindow : Window
             section.ShowStatus($"Your new {kind} is in {created.Folder}. {openedStatus}");
     }
 
-    // A new map starts in the New Map dialog, then goes into a folder outside the game install.
-    // The map document is built before the folder is asked for, so a refused folder only re-asks
-    // for the folder and nothing typed in the dialog is lost. A cancelled step leaves the open
-    // project as it was.
+    // A new map starts in the New Map dialog, then goes into the work folder's Maps folder by
+    // its title, or into a folder the user picks when there is no work folder. A cancelled
+    // step leaves the open project as it was.
     private async void NewMapProject(object sender, RoutedEventArgs e)
     {
         if (IsAnyBusy || !ConfirmDiscard()) return;
@@ -184,41 +222,77 @@ public partial class MainWindow : Window
         {
             var layout = EnsureLayout();
             var support = LoadMapSupport(layout);
-            var choice = ShowNewMapDialog(layout, support);
-            if (choice is null) return;
-            var document = MapTemplates.CreateDocument(
-                choice.PackId, choice.Title, choice.BaseOperation, choice.Layout, support);
-            var projectName = MapProject.ReadString(document, "pack_title") ?? choice.Title;
-            await CreateInChosenFolderAsync(
-                "Choose where to keep your new map", projectName, layout,
-                folder => MapProject.Create(folder, document, layout.InstallRoot),
-                created => MapEditor.UseProjectAsync(created, isNew: true,
-                    openedText: $"Your new map is in {created.Folder}."));
+            if (!TryGetWorkFolder(out var work)) return;
+            var kindFolder = work is null ? null : WorkFolder.FolderFor(work, ProjectKind.Map);
+            NewMapChoice? choice = null;
+            while (true)
+            {
+                choice = ShowNewMapDialog(new NewMapDialogRequest(support, kindFolder, choice));
+                if (choice is null) return;
+                // The map document is built before the folder is asked for, so a refused
+                // folder only re-asks for the folder and nothing typed in the dialog is lost.
+                var document = MapTemplates.CreateDocument(
+                    choice.PackId, choice.Title, choice.BaseOperation, choice.Layout, support);
+                var projectName = MapProject.ReadString(document, "pack_title") ?? choice.Title;
+                if (choice.InAnotherFolder || kindFolder is null)
+                {
+                    var done = await CreateInChosenFolderAsync(
+                        "Choose where to keep your new map", projectName, layout,
+                        folder => MapProject.Create(folder, document, layout.InstallRoot),
+                        created => MapEditor.UseProjectAsync(created, isNew: true,
+                            openedText: $"Your new map is in {created.Folder}."));
+                    // Without a work folder a cancelled picker ends the command, as before.
+                    if (done || kindFolder is null) return;
+                    continue;
+                }
+                MapProject made;
+                try
+                {
+                    made = MapProject.Create(
+                        Path.Combine(kindFolder, choice.Title), document, layout.InstallRoot,
+                        requireNewFolder: true);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    // The folder may have appeared meanwhile; say why and ask again, with
+                    // everything still typed in.
+                    ShowFolderProblem(error.Message);
+                    continue;
+                }
+                await MapEditor.UseProjectAsync(made, isNew: true,
+                    openedText: $"Your new map is in {made.Folder}.");
+                return;
+            }
         }
         catch (Exception error) { VisibleSection.Section.ShowError(error); }
     }
 
-    // Imports a loose map JSON file: read it, then create the project in a folder the user picks.
+    // Imports a loose map JSON file: read it, then create the project by name in the work
+    // folder, or in a folder the user picks.
     private async void ImportMapProject(object sender, RoutedEventArgs e)
     {
         if (IsAnyBusy || !ConfirmDiscard()) return;
         if (PickFile("Choose a map project JSON file to import") is { } file)
-            await ImportMapAsync(_ => file, "Choose where to keep the imported map", false,
+            await ImportMapAsync(_ => file, "Import map",
+                "Choose where to keep the imported map", demo: false, putOnGround: false,
                 path => $"The imported map is in {path}.");
     }
 
-    // The shipped demo map is copied into a folder the user picks, outside the game install.
+    // The shipped demo map is copied into the work folder by name, or into a folder the user
+    // picks; the copy gets a new title and ID, so two copies don't replace each other.
     private async void NewMapDemo(object sender, RoutedEventArgs e)
     {
         if (IsAnyBusy || !ConfirmDiscard()) return;
-        await ImportMapAsync(layout => layout.MapDemoPath,
-            "Choose where to keep your copy of the demo map", true,
+        await ImportMapAsync(layout => layout.MapDemoPath, "Map demo",
+            "Choose where to keep your copy of the demo map", demo: true, putOnGround: true,
             path => $"Your copy of the demo map is in {path}.");
     }
 
     private async Task ImportMapAsync(
         Func<ModStudioLayout, string> findFile,
+        string dialogTitle,
         string pickerTitle,
+        bool demo,
         bool putOnGround,
         Func<string, string> openedText)
     {
@@ -227,30 +301,120 @@ public partial class MainWindow : Window
             var layout = EnsureLayout();
             var file = findFile(layout);
             var imported = MapImport.Read(file);
-            // The new folder is named after the map's title, or after the file when it has none.
-            var projectName = MapProject.ReadString(imported.Document, "pack_title")
+            // The name starts as the map's title, or as the file's name when it has none.
+            var initialName = MapProject.ReadString(imported.Document, "pack_title")
                 ?? Path.GetFileNameWithoutExtension(file);
-            await CreateInChosenFolderAsync(pickerTitle, projectName, layout,
-                folder => MapProject.Create(folder, imported.Document, layout.InstallRoot),
+            await NewProjectAsync(dialogTitle, ProjectKind.Map, initialName, pickerTitle,
+                (folder, name, byName) =>
+                {
+                    var document = (JsonObject)imported.Document.DeepClone();
+                    if (name is not null)
+                    {
+                        // Two demo copies with one ID would replace each other when installed.
+                        document["pack_title"] = name;
+                        if (demo) document["pack_id"] = MapRules.SuggestId(name);
+                    }
+                    return MapProject.Create(folder, document, layout.InstallRoot,
+                        requireNewFolder: byName);
+                },
                 created => MapEditor.UseProjectAsync(created, imported.Notes, isNew: putOnGround,
                     openedText: openedText(created.Folder)));
         }
         catch (Exception error) { VisibleSection.Section.ShowError(error); }
     }
 
+    // One new project: by name in the work folder when there is one, otherwise through the
+    // folder picker exactly as before. "Choose another folder…" in the name window and a
+    // missing work folder lead to the picker too; cancelling the first one's picker returns to
+    // the name window with everything still typed in. "create" takes the folder, the name typed
+    // in the name window (null without one) and whether the folder has to be new.
+    private async Task NewProjectAsync<T>(
+        string dialogTitle,
+        ProjectKind kind,
+        string initialName,
+        string pickerTitle,
+        Func<string, string?, bool, T> create,
+        Func<T, Task> showCreated)
+        where T : StudioProject
+    {
+        var layout = EnsureLayout();
+        if (!TryGetWorkFolder(out var work)) return;
+        if (work is null)
+        {
+            await CreateInChosenFolderAsync(pickerTitle, initialName, layout,
+                folder => create(folder, null, false), showCreated);
+            return;
+        }
+        var kindFolder = WorkFolder.FolderFor(work, kind);
+        // A map's title may hold characters that a folder's name can't.
+        var name = NewProjectFolder.SafeName(initialName);
+        while (true)
+        {
+            var choice = ShowNewProjectDialog(
+                new NewProjectDialogRequest(dialogTitle, kindFolder, name));
+            if (choice is null || choice.Result == NewProjectDialogResult.Cancel) return;
+            if (choice.Result == NewProjectDialogResult.ChooseAnotherFolder)
+            {
+                name = choice.Name;
+                // The name may still be unusable, because this button works all the time.
+                var typedName = NewProjectFolder.CheckName(name) is null ? name : null;
+                var done = await CreateInChosenFolderAsync(pickerTitle, name, layout,
+                    folder => create(folder, typedName, false), showCreated);
+                if (done) return;
+                continue;
+            }
+            name = choice.Name;
+            T created;
+            try
+            {
+                created = create(Path.Combine(kindFolder, name), name, true);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                // Say why and return to the window with everything typed.
+                ShowFolderProblem(error.Message);
+                continue;
+            }
+            await showCreated(created);
+            return;
+        }
+    }
+
+    // Gives the work folder for a new project, or null to use the folder picker. Returns false
+    // when the user cancelled. A saved work folder that is gone is never made again silently,
+    // and its setting is never cleared, because it may be on a drive that comes back.
+    private bool TryGetWorkFolder(out string? work)
+    {
+        work = settings.WorkFolder;
+        if (work is null || Directory.Exists(work)) return true;
+        switch (AskMissingWorkFolder(work))
+        {
+            case MissingWorkFolderChoice.Picker:
+                work = null;
+                return true;
+            case MissingWorkFolderChoice.ChooseFolder:
+                OpenSettingsPage();
+                work = settings.WorkFolder;
+                return work is not null && Directory.Exists(work);
+            default:
+                return false;
+        }
+    }
+
     // Asks for a folder, creates the project in it and shows it, until a folder is accepted or
     // the picker is cancelled. The picker opens again after a refused folder, so that nothing
     // typed in the New Map dialog is lost: only the folder is asked for again. A folder that
-    // already holds a project can be opened instead, whatever kind of project it is.
-    private async Task CreateInChosenFolderAsync<T>(
+    // already holds a project can be opened instead, whatever kind of project it is. Returns
+    // true when a project was created or opened, false when the picker was cancelled.
+    private async Task<bool> CreateInChosenFolderAsync<T>(
         string pickerTitle, string projectName, ModStudioLayout layout, Func<string, T> create,
         Func<T, Task> showCreated)
         where T : StudioProject
     {
         while (true)
         {
-            var folder = PickFolder(pickerTitle);
-            if (folder is null) return;
+            var folder = PickFolder(new FolderPickerRequest(pickerTitle, null));
+            if (folder is null) return false;
             T created;
             try
             {
@@ -261,7 +425,7 @@ public partial class MainWindow : Window
                 if (!AskToOpenExisting(existing.Folder)) continue;
                 if (ReadExistingProject(existing.Folder, layout) is not { } opened) continue;
                 await OpenInSectionAsync(opened);
-                return;
+                return true;
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
@@ -269,7 +433,7 @@ public partial class MainWindow : Window
                 continue;
             }
             await showCreated(created);
-            return;
+            return true;
         }
     }
 
@@ -287,15 +451,17 @@ public partial class MainWindow : Window
 
     private async void OpenProject(object sender, RoutedEventArgs e) =>
         await ReplaceProjectAsync("Open a project folder",
-            (folder, layout) => StudioProject.Open(folder, layout.InstallRoot));
+            (folder, layout) => StudioProject.Open(folder, layout.InstallRoot),
+            OpenStartFolder());
 
     // The current project stays open, with its edits, until its replacement has been read.
     // Changes are offered for saving first because the user may reopen the same folder.
     private async Task ReplaceProjectAsync(
-        string pickerTitle, Func<string, ModStudioLayout, StudioProject> readProject)
+        string pickerTitle, Func<string, ModStudioLayout, StudioProject> readProject,
+        string? startFolder = null)
     {
         if (IsAnyBusy || !ConfirmDiscard()) return;
-        var folder = PickFolder(pickerTitle);
+        var folder = PickFolder(new FolderPickerRequest(pickerTitle, startFolder));
         if (folder is null) return;
         try
         {
@@ -304,6 +470,22 @@ public partial class MainWindow : Window
             await OpenInSectionAsync(replacement);
         }
         catch (Exception error) { VisibleSection.Section.ShowError(error); }
+    }
+
+    // File > Open starts in the work folder's subfolder for the visible section's kind, or in
+    // the work folder itself, when they exist.
+    private string? OpenStartFolder()
+    {
+        var work = settings.WorkFolder;
+        if (work is null || !Directory.Exists(work)) return null;
+        var kind = VisibleSection.Section switch
+        {
+            MapSection => ProjectKind.Map,
+            CampaignSection => ProjectKind.Campaign,
+            _ => ProjectKind.Mech
+        };
+        var subfolder = WorkFolder.FolderFor(work, kind);
+        return Directory.Exists(subfolder) ? subfolder : work;
     }
 
     private ModStudioLayout EnsureLayout()
@@ -324,13 +506,15 @@ public partial class MainWindow : Window
             + "supported yet.")
     };
 
-    private static CampaignProject CreateCampaignProject(string folder, ModStudioLayout layout)
+    private static CampaignProject CreateCampaignProject(
+        string folder, ModStudioLayout layout, bool requireNewFolder = false)
     {
         var trimmed = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
         var folderName = Path.GetFileName(trimmed);
         var id = CampaignIdFromFolderName(folderName);
         var title = string.IsNullOrWhiteSpace(folderName) ? "New Campaign" : folderName;
-        return CampaignProject.Create(folder, id, title, layout.InstallRoot);
+        return CampaignProject.Create(folder, id, title, layout.InstallRoot,
+            requireNewFolder: requireNewFolder);
     }
 
     internal static string CampaignIdFromFolderName(string folderName)
@@ -359,7 +543,7 @@ public partial class MainWindow : Window
         if (candidate.Length > 32)
             candidate = candidate[..32].TrimEnd('_', '-');
         if (candidate.Length == 0 || ReservedCampaignIds.Contains(candidate)
-            || WindowsDeviceNamePattern.IsMatch(candidate))
+            || NewProjectFolder.IsDeviceName(candidate))
         {
             return "new_campaign";
         }
@@ -419,7 +603,11 @@ public partial class MainWindow : Window
         return true;
     }
 
-    private void SetBlender(object sender, RoutedEventArgs e) => MechEditor.SetBlender();
+    private void SetBlender(object sender, RoutedEventArgs e)
+    {
+        MechEditor.SetBlender();
+        ShowLoadProblemOnce();
+    }
 
     private async void SetMech3Ax(object sender, RoutedEventArgs e)
     {
@@ -428,8 +616,40 @@ public partial class MainWindow : Window
             // The answer belongs where the user is, which can be another section.
             if (await MapEditor.SetMech3AxAsync() is { } message)
                 VisibleSection.Section.ShowStatus(message);
+            ShowLoadProblemOnce();
         }
         catch (Exception error) { VisibleSection.Section.ShowError(error); }
+    }
+
+    // File > Settings… opens the setup page again; its second button is then Cancel and
+    // changes nothing.
+    private void OpenSettings(object sender, RoutedEventArgs e) => OpenSettingsPage();
+
+    private void OpenSettingsPage()
+    {
+        try { ShowSetupDialog(true); }
+        catch (Exception error) { ShowFolderProblem(error.Message); }
+        ShowLoadProblemOnce();
+    }
+
+    // Opens the setup page once, when the newest page wasn't finished or skipped yet. The app
+    // calls this after the main window is shown; checks replace ShowSetupDialog, so no check
+    // ever waits for it.
+    internal void ShowSetupIfNeeded()
+    {
+        if (settings.SetupSeen >= 1) return;
+        // Studio works without a work folder, so a setup page that fails must not stop it.
+        try { ShowSetupDialog(false); }
+        catch (Exception error) { ShowFolderProblem(error.Message); }
+        ShowLoadProblemOnce();
+    }
+
+    // A save that could not read the old settings file says so, once.
+    internal void ShowLoadProblemOnce()
+    {
+        if (loadProblemShown || settings.LoadProblem is null) return;
+        loadProblemShown = true;
+        ShowFolderProblem(settings.LoadProblem);
     }
 
     private void UpdateMenuAvailability()
@@ -453,9 +673,11 @@ public partial class MainWindow : Window
         Title = $"{name} — Core Critical Mod Studio";
     }
 
-    private string? ShowFolderPicker(string title)
+    private string? ShowFolderPicker(FolderPickerRequest request)
     {
-        var picker = new OpenFolderDialog { Title = title };
+        var picker = new OpenFolderDialog { Title = request.Title };
+        if (!string.IsNullOrEmpty(request.StartFolder) && Directory.Exists(request.StartFolder))
+            picker.InitialDirectory = request.StartFolder;
         return picker.ShowDialog(this) == true ? picker.FolderName : null;
     }
 
@@ -470,10 +692,32 @@ public partial class MainWindow : Window
         return picker.ShowDialog(this) == true ? picker.FileName : null;
     }
 
-    private NewMapChoice? ShowNewMapDialogWindow(ModStudioLayout layout, MapSupport support)
+    private NewMapChoice? ShowNewMapDialogWindow(NewMapDialogRequest request)
     {
-        var dialog = new NewMapWindow(support) { Owner = this };
-        return dialog.ShowDialog() == true ? dialog.Choice : null;
+        var dialog = new NewMapWindow(request) { Owner = this };
+        dialog.ShowDialog();
+        return dialog.Choice;
+    }
+
+    private NewProjectChoice? ShowNewProjectDialogWindow(NewProjectDialogRequest request)
+    {
+        var dialog = new NewProjectWindow(request) { Owner = this };
+        dialog.ShowDialog();
+        return dialog.Choice;
+    }
+
+    private void ShowSetupDialogWindow(bool fromSettingsPage)
+    {
+        var dialog = new SetupWindow(settings, workFolderContext, fromSettingsPage)
+        { Owner = this };
+        dialog.ShowDialog();
+    }
+
+    private MissingWorkFolderChoice ShowMissingWorkFolderQuestion(string saved)
+    {
+        var dialog = new MissingWorkFolderWindow(saved) { Owner = this };
+        dialog.ShowDialog();
+        return dialog.Choice;
     }
 
     private MessageBoxResult ShowSaveQuestion() =>

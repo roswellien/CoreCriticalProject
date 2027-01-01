@@ -18,8 +18,9 @@ namespace CoreCriticalModStudio.Sections;
 /// </summary>
 public partial class MechSection : UserControl, IStudioSection
 {
-    // Per-machine settings (the Blender path), stored outside any project folder.
-    private readonly ModStudioSettings studioSettings = new();
+    // The one per-machine settings object the window hands to every section, so a change in
+    // one section works in the others at once, without a restart.
+    internal ModStudioSettings Settings { get; set; } = new();
     private readonly List<ObjectRow>[] objects = [[], []];
     private readonly CancellationTokenSource lifetime = new();
     private ConversionRuns? conversions;
@@ -86,7 +87,7 @@ public partial class MechSection : UserControl, IStudioSection
         string?[] sourcePaths = [SourcePathOf(opened, 0), SourcePathOf(opened, 1)];
         var bones = ReadBones(opened);
         var openedConversions = Layout is null ? null
-            : new ConversionRuns(opened, CreateBridge(Layout), studioSettings);
+            : new ConversionRuns(opened, CreateBridge(Layout), Settings);
 
         ClearCheckedExport();
         conversions = openedConversions;
@@ -236,8 +237,8 @@ public partial class MechSection : UserControl, IStudioSection
         if (picker.ShowDialog(OwnerWindow) != true) return;
         try
         {
-            studioSettings.Blender = picker.FileName;
-            studioSettings.Save();
+            Settings.Blender = picker.FileName;
+            Settings.Save();
             Status.Text = "Blender saved for this computer.";
         }
         catch (Exception error) { ShowError(error); }
@@ -263,7 +264,7 @@ public partial class MechSection : UserControl, IStudioSection
         bool StillCurrent() => !IsClosed && ReferenceEquals(Project, current);
         // Check Blender before calling the bridge so the message names Set Blender…
         // instead of the bridge's CLI wording; the bridge keeps its own message.
-        if (BlendImport.RequiresBlender(source, studioSettings.Blender))
+        if (BlendImport.RequiresBlender(source, Settings.Blender))
         {
             Status.Text = BlendImport.SetBlenderMessage;
             return;
@@ -285,7 +286,7 @@ public partial class MechSection : UserControl, IStudioSection
             var results = await Task.Run(async () =>
             {
                 await client.InspectAsync(workspace.ProjectPath, lod, workspace.GeometryPath,
-                    studioSettings.Blender, cancellation.Token);
+                    Settings.Blender, cancellation.Token);
                 var scene = SceneFile.Read(workspace.GeometryPath);
                 return scene.Objects.GroupBy(item => item.Name).Select(group => new ObjectRow(
                     group.Key, group.Sum(item => item.Vertices.Count / 3),
@@ -516,7 +517,7 @@ public partial class MechSection : UserControl, IStudioSection
             var client = CreateBridge(Layout);
             var result = await Task.Run(async () =>
             {
-                var runs = new ConversionRuns(current, client, studioSettings);
+                var runs = new ConversionRuns(current, client, Settings);
                 var run = await runs.ConvertAsync(cancellation.Token);
                 return (Runs: runs, Run: run, Cleanup: runs.CleanupWarnings.ToArray());
             }, cancellation.Token);
@@ -653,7 +654,7 @@ public partial class MechSection : UserControl, IStudioSection
         try
         {
             Layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
-            conversions ??= new ConversionRuns(current, CreateBridge(Layout), studioSettings);
+            conversions ??= new ConversionRuns(current, CreateBridge(Layout), Settings);
             var exports = new PackExports(new ExportSource(current, conversions), CreateBridge(Layout),
                 Layout, LauncherPaths.DataRoot, ResolveLauncherInputs);
             var export = await Task.Run(() => exports.ExportAsync(cancellation.Token, ShowPhase));

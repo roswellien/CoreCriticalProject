@@ -17,22 +17,25 @@ namespace CoreCriticalModStudio.Sections;
 /// </summary>
 public partial class MapViewPanel : UserControl
 {
-    private readonly ModStudioSettings settings;
+    // The one settings object the window hands to the map section and its panels, so a
+    // change works at once, without a restart.
+    internal ModStudioSettings Settings { get; set; } = new();
     private CancellationTokenSource? loading;
     private MapBases.Base? shownBase;
     private bool isSelectingMode;
 
-    public MapViewPanel() : this(new ModStudioSettings())
+    public MapViewPanel()
     {
-    }
-
-    internal MapViewPanel(ModStudioSettings settings)
-    {
-        this.settings = settings;
         InitializeComponent();
         LoadGround = LoadGroundAsync;
         PickMech3AxFolder = ShowMech3AxPicker;
         View.PointerMoved += ShowPointer;
+    }
+
+    // Checks pass their own settings file, so they never touch the real per-computer one.
+    internal MapViewPanel(ModStudioSettings settings) : this()
+    {
+        Settings = settings;
     }
 
     /// <summary>Raised when the ground was replaced, by data or by the plain grid.</summary>
@@ -184,8 +187,8 @@ public partial class MapViewPanel : UserControl
             ShowMessage(problem, canRetry: false);
             return problem;
         }
-        settings.Mech3Ax = folder;
-        settings.Save();
+        Settings.Mech3Ax = folder;
+        Settings.Save();
         if (Data is null) await ShowBaseAsync(shownBase);
         return "Mech3AX saved for this computer.";
     }
@@ -195,7 +198,7 @@ public partial class MapViewPanel : UserControl
     {
         var layout = Layout ?? throw new InvalidOperationException("Mod Tools were not found.");
         // Finding the folders reads and hashes files, so it also stays off the window's thread.
-        var folders = await Task.Run(() => MapTools.Find(settings, LauncherPaths.DataRoot,
+        var folders = await Task.Run(() => MapTools.Find(Settings, LauncherPaths.DataRoot,
             MapTools.CacheFolder, layout.InstallRoot), cancellation);
         var files = await new MapBridge(layout).PreparePreviewAsync(
             baseOperation, folders, progress, cancellation);
@@ -218,7 +221,7 @@ public partial class MapViewPanel : UserControl
         RetryButton.Visibility = canRetry ? Visibility.Visible : Visibility.Collapsed;
         CancelButton.Visibility = canCancel ? Visibility.Visible : Visibility.Collapsed;
         bool needsMech3Ax = !canCancel && shownBase is { Available: true }
-            && MapTools.CheckMech3Ax(settings.Mech3Ax) is not null;
+            && MapTools.CheckMech3Ax(Settings.Mech3Ax) is not null;
         SetMech3AxButton.Visibility = needsMech3Ax ? Visibility.Visible : Visibility.Collapsed;
     }
 

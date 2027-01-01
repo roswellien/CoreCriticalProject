@@ -413,6 +413,17 @@ the Hatamoto model renders correctly or that the native game reaches Instant Act
 pack active. For the attended check, import a fitted candidate, map both LODs, convert,
 export and install. Record the result in Instant Action.
 
+### The work folder
+
+Mod Studio asks for a work folder the first time it starts. It makes `Mechs`, `Maps`, `Campaigns` and
+`Content` in it, and changes nothing that is already there. After that, every new project only needs a
+name, and Studio makes its folder in the matching one. **Choose another folder…** puts one project
+somewhere else. **Skip** keeps the old way, where you choose a folder for each project. **File >
+Settings…** changes the work folder later; your existing projects stay where they are.
+
+The folder must be on a local NTFS drive, outside the launcher, its packs and the game. Studio warns
+about OneDrive and about less than 5 GB of free space, but lets you use the folder.
+
 ### Campaigns
 
 **File > New project > Campaign…** makes a campaign project: `campaign.json`, plus a `studio.json`

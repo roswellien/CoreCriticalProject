@@ -16,7 +16,7 @@ internal static class SectionChecks
 {
     public static Task CheckRail(Application application)
     {
-        var window = new MainWindow();
+        var window = CheckWindows.CreateWindow();
         try
         {
             RequireCannotSelect(window.ContentRailItem);
@@ -55,7 +55,7 @@ internal static class SectionChecks
         var first = ViewerChecks.CreateProject(root, "section-first", withSources: true, studio: null);
         var second = ViewerChecks.CreateProject(root, "section-second", withSources: false, studio: null);
 
-        var window = new MainWindow();
+        var window = CheckWindows.CreateWindow(root);
         var section = window.MechEditor;
         int questions = 0;
         var answer = MessageBoxResult.No;
@@ -196,7 +196,8 @@ internal static class SectionChecks
             + " \"layout\": {\"lod\": 0, " + unknownLayoutField + "}}";
         var folder = ViewerChecks.CreateProject(
             root, "section-unknown-view", withSources: false, studio);
-        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var window = CheckWindows.CreateWindow(root);
+        window.AskToSaveChanges = () => MessageBoxResult.No;
         try
         {
             var section = window.MechEditor;

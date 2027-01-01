@@ -17,7 +17,7 @@ internal static class CampaignSectionChecks
 {
     public static Task CheckRailAndLayout(Application application)
     {
-        var window = new MainWindow();
+        var window = CheckWindows.CreateWindow();
         try
         {
             Require(window.MechRailItem.IsChecked == true
@@ -177,7 +177,8 @@ internal static class CampaignSectionChecks
             throw new Exception("Unexpected campaign bridge command: " + command);
         });
 
-        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var window = CheckWindows.CreateWindow(root);
+        window.AskToSaveChanges = () => MessageBoxResult.No;
         var section = window.CampaignEditor;
         section.Layout = layout;
         section.CreateBridge = _ => bridge;
@@ -500,7 +501,7 @@ internal static class CampaignSectionChecks
             """{"type":"content"}""");
         var damagedCampaign = Folder(root, "damaged-campaign");
         File.WriteAllText(Path.Combine(damagedCampaign, "campaign.json"), "{");
-        var window = new MainWindow();
+        var window = CheckWindows.CreateWindow(root);
         var campaign = window.CampaignEditor;
         var mech = window.MechEditor;
         int questions = 0;
@@ -719,7 +720,8 @@ internal static class CampaignSectionChecks
             throw new Exception("Unexpected command: " + command);
         });
 
-        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var window = CheckWindows.CreateWindow(root);
+        window.AskToSaveChanges = () => MessageBoxResult.No;
         var section = window.CampaignEditor;
         section.Layout = layout;
         section.CreateBridge = _ => bridge;

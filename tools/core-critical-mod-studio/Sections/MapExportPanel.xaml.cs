@@ -42,6 +42,10 @@ public partial class MapExportPanel : UserControl
 
     public ModStudioLayout? Layout { get; set; }
 
+    // The one settings object the window hands to the map section, so a change works at
+    // once, without a restart.
+    internal ModStudioSettings Settings { get; set; } = new();
+
     /// <summary>Saves the open project, and returns false when that failed.</summary>
     public Func<bool>? Save { get; set; }
 
@@ -267,7 +271,7 @@ public partial class MapExportPanel : UserControl
             () => LauncherSettingsSnapshot.Resolve(layout, LauncherPaths.DataRoot),
             // Read again for each export, because Mech3AX can be chosen while the map is open.
             () => MapTools.Find(
-                new ModStudioSettings(), LauncherPaths.DataRoot, MapTools.CacheFolder, layout.InstallRoot),
+                Settings, LauncherPaths.DataRoot, MapTools.CacheFolder, layout.InstallRoot),
             (archive, inputs, cancellation) => new BridgeClient(layout).CheckPackAsync(
                 archive, inputs.RuntimeExecutable, inputs.StockRoot, cancellation));
     }

@@ -150,6 +150,8 @@
                     <MenuItem x:Name="SaveMenuItem" Header="_Save" Click="SaveProject"
                               Style="{StaticResource StudioMenuItem}" />
                     <Separator Style="{StaticResource StudioMenuSeparator}" />
+                    <MenuItem x:Name="SettingsMenuItem" Header="S_ettings…" Click="OpenSettings"
+                              Style="{StaticResource StudioMenuItem}" />
                     <MenuItem Header="Set _Blender…" Click="SetBlender" Style="{StaticResource StudioMenuItem}" />
                     <MenuItem Header="Set Mech3_AX…" Click="SetMech3Ax" Style="{StaticResource StudioMenuItem}" />
                 </MenuItem>

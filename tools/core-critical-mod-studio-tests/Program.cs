@@ -43,6 +43,7 @@ try
     Check("project kinds and durable JSON edits", () => ProjectKindChecks.Run(Folder("project-kind-checks")));
     Check("the folder for a new project",
         () => NewProjectFolderChecks.Run(Folder("new-project-folder")));
+    Check("the work folder and projects by name", WorkFolderChecks.Run);
     Check("a texture can be loaded again", MapViewChecks.RunTextures);
     await CheckAsync("the map ground is drawn again after leaving the section",
         () => wpf.RunAsync("Ground after leaving",
@@ -254,6 +255,10 @@ try
     await CheckAsync("the question about a project that is already in the folder",
         () => wpf.RunAsync("Open existing project dialog",
             _ => MapSectionChecks.CheckOpenExistingWindow(), TimeSpan.FromSeconds(30)));
+    await CheckAsync("the work folder setup and the new-project windows",
+        () => wpf.RunAsync("Work folder windows",
+            application => WorkFolderWindowChecks.Run(application, Folder("work-folder-windows")),
+            TimeSpan.FromSeconds(60)));
     await CheckAsync("map import with its cancels and failures",
         () => wpf.RunAsync("Map import",
             application => MapSectionChecks.CheckImport(application, Folder("map-ui-import")),
@@ -749,7 +754,7 @@ async Task WindowExportLifecycle()
     var inputs = new LauncherInputs(new LauncherSettings(), fixture.Stock, Path.Combine(root, "runtime.exe"));
     await wpf!.RunAsync("WPF export/install fixture", async application =>
     {
-        var window = new CoreCriticalModStudio.MainWindow();
+        var window = CheckWindows.CreateWindow(root);
         // A check that fails with unsaved edits must not wait for a person to answer.
         window.AskToSaveChanges = () => System.Windows.MessageBoxResult.No;
         var section = window.MechEditor;
@@ -1000,7 +1005,7 @@ async Task WindowEditorFeedback()
     {
         // Initialize the real WPF controls without Show/Loaded: no render device,
         // tool discovery, picker or message box is involved.
-        var window = new CoreCriticalModStudio.MainWindow();
+        var window = CheckWindows.CreateWindow(root);
         // Closing with the edits this check leaves behind must not wait for a person to answer.
         window.AskToSaveChanges = () => System.Windows.MessageBoxResult.No;
         var section = window.MechEditor;
@@ -1114,7 +1119,7 @@ async Task WindowMalformedProjectData()
     var project = MechProject.Open(folder);
     await wpf!.RunAsync("WPF malformed-data fixture", async _ =>
     {
-        var window = new CoreCriticalModStudio.MainWindow();
+        var window = CheckWindows.CreateWindow(root);
         // A check that fails with unsaved edits must not wait for a person to answer.
         window.AskToSaveChanges = () => System.Windows.MessageBoxResult.No;
         var section = window.MechEditor;

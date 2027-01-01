@@ -21,6 +21,19 @@ public partial class MapSection : UserControl, IStudioSection
 {
     private const double RefusedMarkRadius = 12;
 
+    // The one settings object the window hands to this section; the map panels get it too.
+    private ModStudioSettings settings = new();
+    internal ModStudioSettings Settings
+    {
+        get => settings;
+        set
+        {
+            settings = value;
+            MapView.Settings = value;
+            ExportPanel.Settings = value;
+        }
+    }
+
     private bool loadingEditors;
     private bool writingFromEditor;
 
@@ -59,7 +72,7 @@ public partial class MapSection : UserControl, IStudioSection
         LoadLightingChoices = baseOperation =>
             new MapBridge(RequireLayout()).DescribeLightingAsync(baseOperation);
         // Checks replace these, which need Python and the game.
-        FindMapFolders = () => MapTools.Find(new ModStudioSettings(), LauncherPaths.DataRoot,
+        FindMapFolders = () => MapTools.Find(Settings, LauncherPaths.DataRoot,
             MapTools.CacheFolder, RequireLayout().InstallRoot);
         LoadLoadoutChoices = (folders, cancellation) =>
             new MapBridge(RequireLayout()).LoadoutChoicesAsync(folders, cancellation);

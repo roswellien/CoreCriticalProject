@@ -94,7 +94,8 @@ internal static class MapSectionChecks
     {
         var notesFolder = CreateMapFolder(root, "open-notes", NotesMapJson);
         var trainingFolder = CreateMapFolder(root, "open-training", TrainingMapJson);
-        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var window = CheckWindows.CreateWindow(root);
+        window.AskToSaveChanges = () => MessageBoxResult.No;
         var section = window.MapEditor;
         section.Layout = MakeLayout(root);
         try
@@ -143,7 +144,8 @@ internal static class MapSectionChecks
     public static async Task CheckErrorDetails(Application application, string root)
     {
         var folder = CreateMapFolder(root, "error-map", CleanMapJson);
-        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var window = CheckWindows.CreateWindow(root);
+        window.AskToSaveChanges = () => MessageBoxResult.No;
         var section = window.MapEditor;
         section.Layout = MakeLayout(root);
         try
@@ -184,7 +186,8 @@ internal static class MapSectionChecks
     public static async Task CheckFieldEditsAndErrors(Application application, string root)
     {
         var folder = CreateMapFolder(root, "fields-map", CleanMapJson);
-        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var window = CheckWindows.CreateWindow(root);
+        window.AskToSaveChanges = () => MessageBoxResult.No;
         var section = window.MapEditor;
         section.Layout = MakeLayout(root);
         try
@@ -283,7 +286,8 @@ internal static class MapSectionChecks
     public static async Task CheckUndoRedo(Application application, string root)
     {
         var folder = CreateMapFolder(root, "undo-map", CleanMapJson);
-        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var window = CheckWindows.CreateWindow(root);
+        window.AskToSaveChanges = () => MessageBoxResult.No;
         var section = window.MapEditor;
         section.Layout = MakeLayout(root);
         try
@@ -370,7 +374,8 @@ internal static class MapSectionChecks
     public static async Task CheckListFilter(Application application, string root)
     {
         var folder = CreateMapFolder(root, "filter-map", CleanMapJson);
-        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var window = CheckWindows.CreateWindow(root);
+        window.AskToSaveChanges = () => MessageBoxResult.No;
         var section = window.MapEditor;
         section.Layout = MakeLayout(root);
         try
@@ -524,7 +529,8 @@ internal static class MapSectionChecks
     public static Task CheckNewMap(Application application, string root)
     {
         var support = MapSupport.Parse(SupportJson);
-        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var window = CheckWindows.CreateWindow(root);
+        window.AskToSaveChanges = () => MessageBoxResult.No;
         var section = window.MapEditor;
         section.Layout = MakeLayout(root);
         window.LoadMapSupport = _ => support;
@@ -554,7 +560,7 @@ internal static class MapSectionChecks
             foreach (var template in MapTemplates.All)
             {
                 var folder = Path.Combine(root, "new-" + template.Id);
-                window.ShowNewMapDialog = (_, _) =>
+                window.ShowNewMapDialog = _ =>
                     new NewMapChoice("Layout Map", "layout_map_" + template.Id, "c1", template);
                 window.PickFolder = _ => folder;
                 Click(window.NewMapMenuItem);
@@ -587,7 +593,7 @@ internal static class MapSectionChecks
             foreach (var baseId in new[] { "c2", "c3", "c4", "c4b" })
             {
                 var folder = Path.Combine(root, "new-blank-" + baseId);
-                window.ShowNewMapDialog = (_, _) =>
+                window.ShowNewMapDialog = _ =>
                     new NewMapChoice("Empty Map", "empty_map", baseId, MapTemplates.Blank);
                 window.PickFolder = _ => folder;
                 Click(window.NewMapMenuItem);
@@ -603,7 +609,7 @@ internal static class MapSectionChecks
                         $"Layout {template.Id} must not be offered on {baseId}.");
                 }
                 var folder = Path.Combine(root, "new-refused-" + baseId);
-                window.ShowNewMapDialog = (_, _) =>
+                window.ShowNewMapDialog = _ =>
                     new NewMapChoice("Refused Map", "refused_map", baseId, MapTemplates.Outpost);
                 window.PickFolder = _ => folder;
                 section.Status.Text = "";
@@ -615,7 +621,7 @@ internal static class MapSectionChecks
             }
 
             // Cancelling the New Map dialog changes nothing.
-            window.ShowNewMapDialog = (_, _) => null;
+            window.ShowNewMapDialog = _ => null;
             // The window shows an exception as a message, so the call itself is counted.
             int pickerCalls = 0;
             window.PickFolder = _ => { pickerCalls++; return null; };
@@ -624,7 +630,7 @@ internal static class MapSectionChecks
                 "A cancelled dialog replaced the project.");
 
             // Cancelling the folder picker changes nothing.
-            window.ShowNewMapDialog = (_, _) =>
+            window.ShowNewMapDialog = _ =>
                 new NewMapChoice("Cancelled Folder", "cancelled_folder", "c1",
                     MapTemplates.Blank);
             window.PickFolder = _ => null;
@@ -636,7 +642,7 @@ internal static class MapSectionChecks
             var occupied = Path.Combine(root, "new-occupied");
             Directory.CreateDirectory(occupied);
             File.WriteAllText(Path.Combine(occupied, "keep.txt"), "keep");
-            window.ShowNewMapDialog = (_, _) =>
+            window.ShowNewMapDialog = _ =>
                 new NewMapChoice("Occupied Map", "occupied_map", "c1", MapTemplates.Blank);
             window.PickFolder = _ => occupied;
             section.Status.Text = "";
@@ -656,14 +662,14 @@ internal static class MapSectionChecks
             var goodFolder = Path.Combine(root, "new-good");
             var pickerTitles = new List<string>();
             int picks = 0;
-            window.PickFolder = title =>
+            window.PickFolder = request =>
             {
-                pickerTitles.Add(title);
+                pickerTitles.Add(request.Title);
                 picks++;
                 return picks == 1 ? takenFolder : goodFolder;
             };
             int dialogs = 0;
-            window.ShowNewMapDialog = (_, _) =>
+            window.ShowNewMapDialog = _ =>
             {
                 dialogs++;
                 return new NewMapChoice("Retry Map", "retry_map", "c1", MapTemplates.Blank);
@@ -772,7 +778,8 @@ internal static class MapSectionChecks
 
     public static Task CheckImport(Application application, string root)
     {
-        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var window = CheckWindows.CreateWindow(root);
+        window.AskToSaveChanges = () => MessageBoxResult.No;
         var section = window.MapEditor;
         section.Layout = MakeLayout(root);
         window.LoadMapSupport = _ => MapSupport.Parse(SupportJson);
@@ -833,7 +840,7 @@ internal static class MapSectionChecks
     public static Task CheckSaveQuestion(Application application, string root)
     {
         var folder = CreateMapFolder(root, "saveq-map", CleanMapJson);
-        var window = new MainWindow();
+        var window = CheckWindows.CreateWindow(root);
         int questions = 0;
         var answer = MessageBoxResult.Cancel;
         window.AskToSaveChanges = () => { questions++; return answer; };
@@ -851,7 +858,7 @@ internal static class MapSectionChecks
             int before = questions;
             // The window shows an exception as a message, so the calls themselves are counted.
             int laterSteps = 0;
-            window.ShowNewMapDialog = (_, _) => { laterSteps++; return null; };
+            window.ShowNewMapDialog = _ => { laterSteps++; return null; };
             window.PickFolder = _ => { laterSteps++; return null; };
             Click(window.NewMapMenuItem);
             Require(questions == before + 1 && section.Project.Title == "Edited Title"
@@ -870,7 +877,7 @@ internal static class MapSectionChecks
             // Answering No lets the dialog and the next step run.
             answer = MessageBoxResult.No;
             var newFolder = Path.Combine(root, "saveq-new");
-            window.ShowNewMapDialog = (_, _) =>
+            window.ShowNewMapDialog = _ =>
                 new NewMapChoice("Fresh Map", "fresh_map", "c1", MapTemplates.Blank);
             window.PickFolder = _ => newFolder;
             Click(window.NewMapMenuItem);
@@ -890,7 +897,8 @@ internal static class MapSectionChecks
 
     public static Task CheckNewMapWindow()
     {
-        var dialog = new NewMapWindow(MapSupport.Parse(SupportJson));
+        var dialog = new NewMapWindow(
+            new NewMapDialogRequest(MapSupport.Parse(SupportJson)));
         dialog.TitleEditor.Text = "Dust Bowl";
         Require(dialog.PackIdEditor.Text == MapRules.SuggestId("Dust Bowl")
             && dialog.OkButton.IsEnabled, "The dialog doesn't suggest an ID, or refuses it.");
@@ -945,7 +953,8 @@ internal static class MapSectionChecks
         CampaignProject.Create(campaignFolder, "switch_camp", "Switch Campaign");
         var mapFolder = CreateMapFolder(root, "switch-map", CleanMapJson);
 
-        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var window = CheckWindows.CreateWindow(root);
+        window.AskToSaveChanges = () => MessageBoxResult.No;
         var mech = window.MechEditor;
         var map = window.MapEditor;
         var campaign = window.CampaignEditor;
@@ -1000,7 +1009,7 @@ internal static class MapSectionChecks
     public static async Task CheckClosing(Application application, string root)
     {
         var folder = CreateMapFolder(root, "close-map", CleanMapJson);
-        var window = new MainWindow();
+        var window = CheckWindows.CreateWindow(root);
         int questions = 0;
         window.AskToSaveChanges = () => { questions++; return MessageBoxResult.Cancel; };
         var section = window.MapEditor;
@@ -1027,7 +1036,8 @@ internal static class MapSectionChecks
     public static Task CheckAutomationNamesAndMinSize(Application application, string root)
     {
         var folder = CreateMapFolder(root, "layout-map", CleanMapJson);
-        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var window = CheckWindows.CreateWindow(root);
+        window.AskToSaveChanges = () => MessageBoxResult.No;
         var section = window.MapEditor;
         section.Layout = MakeLayout(root);
         try
@@ -1097,7 +1107,8 @@ internal static class MapSectionChecks
     public static async Task CheckLockedDuringExport(Application application, string root)
     {
         var folder = CreateMapFolder(root, "locked-map", CleanMapJson);
-        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var window = CheckWindows.CreateWindow(root);
+        window.AskToSaveChanges = () => MessageBoxResult.No;
         var section = window.MapEditor;
         section.Layout = MakeLayout(root);
         try
