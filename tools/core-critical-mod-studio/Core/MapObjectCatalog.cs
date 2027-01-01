@@ -84,13 +84,15 @@ public static class MapObjectCatalog
     /// What keeps one more object of a type out of the game, or null when it works there. Every
     /// type can still be placed and saved.
     /// </summary>
+    /// <param name="triggerAction">What a placed trigger does. Null for one not placed yet.</param>
     public static string? WhyNotInGame(
-        string type, string baseOperation, MapSupport support, int alreadyPlaced)
+        string type, string baseOperation, MapSupport support, int alreadyPlaced,
+        string? triggerAction = null)
     {
         ArgumentNullException.ThrowIfNull(support);
         string saved = support.States.GetValueOrDefault("saved", "Saved, not used in game yet.");
         if (type.StartsWith("trig_", StringComparison.Ordinal))
-            return Works(support, "triggers") ? null : saved;
+            return TriggerWorks(support, triggerAction) ? null : saved;
         if (type is "spawn" or "nav") return Works(support, type) ? null : saved;
         if (!support.ObjectsByBase.TryGetValue(baseOperation, out var counts)
             || !counts.TryGetValue(type, out var limit))
@@ -98,6 +100,15 @@ public static class MapObjectCatalog
         return limit is { } most && alreadyPlaced >= most
             ? $"{baseOperation} has room for {most}, and all are used." : null;
     }
+
+    /// <summary>
+    /// The support table has a row for each action that works. Any of them is enough for a trigger
+    /// that isn't placed yet, because its action can still be chosen.
+    /// </summary>
+    public static bool TriggerWorks(MapSupport support, string? action) =>
+        action is not null ? Works(support, "triggers." + action)
+            : support.Fields.Any(field => field.Value.WorksInGame
+                && field.Key.StartsWith("triggers.", StringComparison.Ordinal));
 
     private static bool Works(MapSupport support, string field) =>
         support.Fields.TryGetValue(field, out var state) && state.WorksInGame;

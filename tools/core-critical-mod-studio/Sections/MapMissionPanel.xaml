@@ -1,0 +1,58 @@
+<UserControl x:Class="CoreCriticalModStudio.Sections.MapMissionPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel>
+            <TextBlock Text="Goals" FontWeight="SemiBold" />
+            <TextBlock TextWrapping="Wrap" FontSize="11" Margin="0,2,0,4"
+                       Foreground="{StaticResource BrushMuted}"
+                       Text="Goals count when the map is played as a single mission. Instant Action keeps its own waves. Without goals here, the map keeps those of its base mission." />
+            <TextBlock x:Name="GoalsNote" TextWrapping="Wrap" FontSize="11" Margin="0,0,0,4"
+                       Foreground="{StaticResource BrushMuted}"
+                       AutomationProperties.Name="Goals in the game" />
+            <TextBlock Text="Primary" Margin="0,4,0,2" />
+            <StackPanel x:Name="PrimaryGoals" />
+            <Button x:Name="AddPrimaryButton" Content="Add a primary goal" Click="AddPrimary"
+                    HorizontalAlignment="Left" Padding="10,4" Style="{StaticResource StudioButton}" />
+            <TextBlock Text="Secondary" Margin="0,10,0,2" />
+            <StackPanel x:Name="SecondaryGoals" />
+            <Button x:Name="AddSecondaryButton" Content="Add a secondary goal" Click="AddSecondary"
+                    HorizontalAlignment="Left" Padding="10,4" Style="{StaticResource StudioButton}" />
+
+            <TextBlock Text="Briefing" FontWeight="SemiBold" Margin="0,16,0,0" />
+            <TextBlock x:Name="BriefingNote" TextWrapping="Wrap" FontSize="11" Margin="0,2,0,4"
+                       Foreground="{StaticResource BrushMuted}"
+                       AutomationProperties.Name="Briefing in the game" />
+            <TextBox x:Name="BriefingBox" Height="110" AcceptsReturn="True" TextWrapping="Wrap"
+                     VerticalScrollBarVisibility="Auto" TextChanged="BriefingChanged"
+                     LostKeyboardFocus="EndTyping" AutomationProperties.Name="Briefing text"
+                     Style="{StaticResource StudioTextBox}" />
+            <Label Content="Music" Target="{Binding ElementName=MusicPicker}"
+                   Style="{StaticResource StudioLabel}" />
+            <ComboBox x:Name="MusicPicker" SelectionChanged="MusicSelected"
+                      AutomationProperties.Name="Music" Style="{StaticResource StudioComboBox}" />
+            <TextBlock x:Name="MusicNote" TextWrapping="Wrap" FontSize="11" Margin="0,2,0,0"
+                       Foreground="{StaticResource BrushMuted}"
+                       AutomationProperties.Name="Music in the game" />
+
+            <TextBlock Text="Triggers and marked objects" FontWeight="SemiBold" Margin="0,16,0,0" />
+            <TextBlock TextWrapping="Wrap" FontSize="11" Margin="0,2,0,4"
+                       Foreground="{StaticResource BrushMuted}"
+                       Text="Place triggers from the Place tab. Choose one here to edit it under Object." />
+            <ListBox x:Name="SpecialList" MaxHeight="220" SelectionChanged="SpecialSelected"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     AutomationProperties.Name="Triggers and marked objects"
+                     Style="{StaticResource StudioListBox}">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <StackPanel Margin="4,2">
+                            <TextBlock Text="{Binding Name}" TextWrapping="Wrap" />
+                            <TextBlock Text="{Binding Details}" FontSize="11" TextWrapping="Wrap"
+                                       Foreground="{StaticResource BrushMuted}" />
+                        </StackPanel>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

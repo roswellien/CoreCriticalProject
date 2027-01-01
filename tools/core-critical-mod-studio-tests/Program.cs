@@ -56,6 +56,12 @@ try
     Check("terrain heights in a project", SculptChecks.RunSaving);
     Check("a stroke is one undo step and takes its objects along",
         () => SculptChecks.RunEditing(Folder("terrain-editing")));
+    Check("mission goals", () => MapMissionChecks.RunGoals(Folder("map-goals")));
+    Check("triggers are labelled by their action", MapMissionChecks.RunTriggerLabels);
+    await CheckAsync("the mission tab",
+        () => wpf.RunAsync("Mission tab",
+            application => MapMissionChecks.RunPanelAsync(application, Folder("map-ui-mission")),
+            TimeSpan.FromSeconds(30)));
     Check("a map's own lighting", () => MapLightingChecks.RunDocument(Folder("map-lighting")));
     Check("the sun stands where the game has it", MapLightingChecks.RunDirection);
     Check("every lighting field has a name", () => MapLightingChecks.RunNames());

@@ -51,6 +51,8 @@ public partial class MapSection : UserControl, IStudioSection
         ExportPanel.Save = SaveProject;
         ExportPanel.Failed += ShowError;
         ExportPanel.ObjectRequested += SelectObject;
+        MissionPanel.ObjectRequested += SelectObject;
+        MissionPanel.SelectedObject = () => editor?.Selection is [var only] ? only : null;
         ExportPanel.BusyChanged += ShowBusy;
     }
 
@@ -249,6 +251,7 @@ public partial class MapSection : UserControl, IStudioSection
         Palette.Show(editor, support, supportProblem);
         Outliner.Show(editor, support);
         Inspector.Show(editor, support);
+        MissionPanel.Show(editor is null ? null : new MapMission(editor.Project), support);
         _ = ShowLightingAsync(editor, support);
     }
 
@@ -276,7 +279,8 @@ public partial class MapSection : UserControl, IStudioSection
     private void SelectionChanged()
     {
         ShowObjects();
-        if (editor!.Selection.Count > 0) ObjectTab.IsSelected = true;
+        // A goal can take the selected object as its target, so the Mission tab stays open.
+        if (editor!.Selection.Count > 0 && !MissionTab.IsSelected) ObjectTab.IsSelected = true;
     }
 
     private void PlacingChanged()
@@ -288,16 +292,18 @@ public partial class MapSection : UserControl, IStudioSection
     {
         if (editor?.Project.Objects.FirstOrDefault(item => item.AssetId == id) is not { } wanted)
             return;
+        var tabInUse = RightTabs.SelectedItem;
         editor.Select([wanted]);
         ShowSelectionInView();
-        // Selecting brings the Object tab forward, but the list of problems is what's in use.
-        ExportTab.IsSelected = true;
+        // Selecting brings the Object tab forward, but the list that was clicked is in use.
+        RightTabs.SelectedItem = tabInUse;
     }
 
     // An export reads the saved files, so the map can't change until it's done.
     private void ShowBusy()
     {
-        LeftTabs.IsEnabled = Inspector.IsEnabled = AtmosphereTab.IsEnabled = !IsBusy;
+        LeftTabs.IsEnabled = Inspector.IsEnabled = AtmosphereTab.IsEnabled
+            = MissionTab.IsEnabled = !IsBusy;
         UpdateUndoRedo();
         BusyChanged?.Invoke();
     }
@@ -566,6 +572,7 @@ public partial class MapSection : UserControl, IStudioSection
             // Comparing the saved heights takes too long for each step of a drag.
             if (editor?.IsDragging != true) TerrainPanel.ProjectChanged();
             AtmospherePanel.Refresh();
+            if (editor?.IsDragging != true) MissionPanel.Refresh();
         }
         UpdateUndoRedo();
     }

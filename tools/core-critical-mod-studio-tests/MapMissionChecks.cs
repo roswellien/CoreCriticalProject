@@ -1,0 +1,131 @@
+using System.IO;
+using System.Text.Json.Nodes;
+using System.Windows;
+using System.Windows.Controls;
+using CoreCriticalModStudio.Core;
+using CoreCriticalModStudio.Sections;
+
+internal static class MapMissionChecks
+{
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new Exception(message);
+    }
+
+    private static MapProject NewProject(string folder)
+    {
+        var project = MapProject.Create(folder, MapProject.NewDocument("raid", "Raid", "c1"));
+        foreach (var (id, type) in new[]
+            { ("p_spawn", "spawn"), ("bunker_1", "bunker"), ("zone", "trig_evac") })
+            project.Add(new JsonObject
+            {
+                ["asset_id"] = id, ["asset_type"] = type, ["name"] = "", ["x"] = 0, ["y"] = 0,
+                ["z"] = 0, ["trigger_action"] = "evac_complete"
+            });
+        return project;
+    }
+
+    public static void RunGoals(string root)
+    {
+        var project = NewProject(Path.Combine(root, "goals"));
+        var mission = new MapMission(project);
+        mission.Add(MapMission.Primary);
+        mission.Add(MapMission.Primary);
+        mission.Add(MapMission.Secondary);
+        var goals = mission.Goals(MapMission.Primary);
+        Require(goals.Select(goal => goal.Id).SequenceEqual(["obj_pri_1", "obj_pri_2"])
+            && goals.All(goal => goal.Target == MapMission.AnyEnemy && goal.Problem is null),
+            "New goals have no ID of their own, or no target.");
+
+        mission.Move(MapMission.Primary, 1, -1);
+        mission.Move(MapMission.Primary, 0, -1);
+        Require(mission.Goals(MapMission.Primary)[0].Id == "obj_pri_2", "A goal didn't move up.");
+        project.History.Undo();
+        Require(mission.Goals(MapMission.Primary)[0].Id == "obj_pri_1", "Undo lost the order.");
+
+        // The three kinds of target, and what can't be one.
+        Require(mission.Targets().Select(target => target.Value)
+            .SequenceEqual([MapMission.AnyEnemy, "trig_evac", "bunker_1", "zone"]),
+            "The list of targets is wrong.");
+        foreach (var (target, isGood) in new[]
+            { ("bunker_1", true), ("trig_evac", true), ("fuel_tank", false), ("p_spawn", false) })
+        {
+            mission.SetTarget(MapMission.Primary, 0, target);
+            Require(mission.Goals(MapMission.Primary)[0].Problem is null == isGood,
+                $"The target {target} is judged wrongly.");
+        }
+        mission.SetTarget(MapMission.Primary, 0, "trig_evac");
+        project.Duplicate([project.Objects[2]], 10, 10);
+        Require(mission.Goals(MapMission.Primary)[0].Problem is not null,
+            "A trigger type is a target although the map has two of it.");
+
+        // The browser's other name for the text, and what Studio doesn't know, stay.
+        project.Document["objectives"]!["secondary"] = new JsonArray(new JsonObject
+        {
+            ["id"] = "a", ["description"] = "Old", ["target"] = "any_enemy", ["extra"] = 1
+        }, 7);
+        mission.SetText(MapMission.Secondary, 0, "New");
+        mission.Add(MapMission.Secondary);
+        var saved = project.Document["objectives"]!["secondary"]!.AsArray();
+        Require(saved[0]!["description"]!.GetValue<string>() == "New"
+            && !saved[0]!.AsObject().ContainsKey("desc") && saved[0]!["extra"] is not null
+            && saved.Count == 3 && mission.Goals(MapMission.Secondary).Count == 2,
+            "An edit changed a goal's other fields or threw something away.");
+    }
+
+    public static Task RunPanelAsync(Application application, string root)
+    {
+        var project = NewProject(Path.Combine(root, "panel"));
+        var mission = new MapMission(project);
+        mission.Add(MapMission.Primary);
+        mission.SetTarget(MapMission.Primary, 0, "gone_1");
+        mission.SetMusic("my_song");
+        var panel = new MapMissionPanel();
+        panel.Show(mission, null);
+        project.Changed += panel.Refresh;
+        var goal = (StackPanel)panel.PrimaryGoals.Children[0];
+        var text = (TextBox)goal.Children[0];
+        var target = (ComboBox)goal.Children[1];
+        Require(((ComboBoxItem)target.SelectedItem).Content.ToString()!.Contains("not known")
+            && ((ComboBoxItem)panel.MusicPicker.SelectedItem).Content.ToString()!.Contains("my_song")
+            && goal.Children.Count == 4, "An unknown value was replaced, or isn't named.");
+
+        text.Text = "Destroy the b";
+        text.Text = "Destroy the bunker";
+        Require(panel.PrimaryGoals.Children[0] == goal, "Typing replaced the box that is typed in.");
+        project.History.Undo();
+        Require(mission.Goals(MapMission.Primary)[0].Text == "New goal",
+            "Typing isn't one undo step.");
+
+        panel.SelectedObject = () => project.Objects[1];
+        var buttons = (WrapPanel)((StackPanel)panel.PrimaryGoals.Children[0]).Children[2];
+        SectionChecks.Click((Button)buttons.Children[0]);
+        Require(mission.Goals(MapMission.Primary)[0] is { Target: "bunker_1", Problem: null },
+            "The selected object didn't become the target.");
+
+        panel.BriefingBox.Text = "Find the bunker.";
+        Require(mission.Briefing == "Find the bunker.", "The briefing wasn't stored.");
+        string? wanted = null;
+        panel.ObjectRequested += id => wanted = id;
+        panel.SpecialList.SelectedIndex = 0;
+        Require(panel.SpecialList.Items.Count == 1 && wanted == "zone",
+            "A trigger isn't listed, or doesn't lead to its object.");
+        return Task.CompletedTask;
+    }
+
+    public static void RunTriggerLabels()
+    {
+        var support = MapSupport.Parse("""
+            {"schema": "mw3-map-support-v1",
+             "states": {"game": "Works.", "saved": "Saved only."},
+             "fields": {"triggers.evac_complete": {"state": "game"},
+                        "triggers.spawn_ambush": {"state": "saved", "issue": 1020}},
+             "object_limit": null, "objects": {}}
+            """);
+        string? Why(string? action) =>
+            MapObjectCatalog.WhyNotInGame("trig_evac", "c1", support, 0, action);
+        Require(Why("evac_complete") is null && Why("spawn_ambush") is not null
+            && Why("something_new") is not null && Why(null) is null,
+            "A trigger isn't labelled by what it does.");
+    }
+}

@@ -1,0 +1,155 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace CoreCriticalModStudio.Core;
+
+/// <summary>One goal of a mission.</summary>
+/// <param name="Target">What must be destroyed or reached.</param>
+/// <param name="Problem">Why the target can't work on this map, or null.</param>
+public sealed record MapGoal(string Id, string Text, string Target, string? Problem);
+
+public sealed record MapGoalTarget(string Value, string Name);
+
+/// <summary>
+/// The goals and the briefing of one map project. Without goals of its own, a map keeps those of
+/// the mission it is built on.
+/// </summary>
+public sealed class MapMission(MapProject project)
+{
+    public const string Primary = "primary";
+    public const string Secondary = "secondary";
+    public const string AnyEnemy = "any_enemy";
+    private const string Objectives = "objectives";
+    private const string BriefingField = "briefing_text";
+    private const string MusicField = "audio_track";
+
+    // The browser editor writes a goal's text under either name.
+    private const string TextField = "desc";
+    private const string OtherTextField = "description";
+
+    public static readonly IReadOnlyList<MapFieldChoice> MusicChoices =
+    [
+        new("action_theme_1", "Combat"), new("action_theme_2", "Heavy combat"),
+        new("ambient_winds", "Barren winds"), new("tranquil_night", "Quiet night")
+    ];
+
+    public MapProject Project => project;
+
+    public string Briefing => Text(Section, BriefingField);
+    public string Music => Text(Section, MusicField);
+
+    public void SetBriefing(string text, string? mergeKey = null) =>
+        SetField(BriefingField, text, "Change the briefing", mergeKey);
+
+    public void SetMusic(string track) => SetField(MusicField, track, "Change the music", null);
+
+    public IReadOnlyList<MapGoal> Goals(string kind) => Entries(kind).Select(entry =>
+    {
+        var target = Text(entry, "target");
+        return new MapGoal(Text(entry, "id"), Text(entry, TextKeyOf(entry)), target,
+            ProblemOf(target));
+    }).ToList();
+
+    /// <summary>What a goal can aim at on this map: the same three kinds as the map builder.</summary>
+    public IReadOnlyList<MapGoalTarget> Targets()
+    {
+        var targets = new List<MapGoalTarget> { new(AnyEnemy, "All enemies") };
+        // A trigger's type is enough while the map has only one of it.
+        targets.AddRange(project.Objects.Where(item => item.IsTrigger)
+            .GroupBy(item => item.AssetType).Where(group => group.Count() == 1)
+            .Select(group => new MapGoalTarget(
+                group.Key, $"The {MapObjectCatalog.Find(group.Key).Name.ToLowerInvariant()}")));
+        targets.AddRange(project.Objects.Where(item => !item.IsSpawn).Select(item =>
+            new MapGoalTarget(item.AssetId, NameOf(item))));
+        return targets;
+    }
+
+    public void Add(string kind)
+    {
+        var goal = new JsonObject
+        {
+            ["id"] = NewId(kind), [TextField] = "New goal", ["target"] = AnyEnemy,
+            ["completed"] = false
+        };
+        StoreList(kind, "Add a goal", list => list.Add(goal));
+    }
+
+    public void Remove(string kind, int index) =>
+        StoreList(kind, "Remove a goal", list => list.RemoveAt(index));
+
+    public void Move(string kind, int index, int step)
+    {
+        int next = index + step;
+        if (next < 0 || next >= Entries(kind).Count) return;
+        StoreList(kind, "Move a goal", list =>
+        {
+            var goal = list[index];
+            list.RemoveAt(index);
+            list.Insert(next, goal);
+        });
+    }
+
+    public void SetText(string kind, int index, string text, string? mergeKey = null) =>
+        StoreEntry(kind, index, TextKeyOf, text, "Change a goal", mergeKey);
+
+    public void SetTarget(string kind, int index, string target) =>
+        StoreEntry(kind, index, _ => "target", target, "Change a goal's target", null);
+
+    public static string NameOf(MapObject item) =>
+        string.IsNullOrEmpty(item.Name) ? item.AssetId : item.Name;
+
+    private string? ProblemOf(string target)
+    {
+        if (target == AnyEnemy) return null;
+        if (project.Objects.FirstOrDefault(item => item.AssetId == target) is { } aim)
+            return aim.IsSpawn ? "The start position can't be a goal." : null;
+        int ofType = project.Objects.Count(item => item.IsTrigger && item.AssetType == target);
+        if (ofType == 1) return null;
+        if (ofType > 1) return "The map has more than one trigger of this type. Choose one.";
+        return target.Length == 0 ? "Choose a target."
+            : $"\"{target}\" isn't on this map. Choose another target.";
+    }
+
+    private JsonObject? Section => project.Document[Objectives] as JsonObject;
+
+    private List<JsonObject> Entries(string kind) =>
+        (Section?[kind] as JsonArray)?.OfType<JsonObject>().ToList() ?? [];
+
+    private static string TextKeyOf(JsonObject entry) =>
+        !entry.ContainsKey(TextField) && entry.ContainsKey(OtherTextField)
+            ? OtherTextField : TextField;
+
+    private static string Text(JsonObject? owner, string key) =>
+        owner?[key] is JsonValue value && value.GetValueKind() == JsonValueKind.String
+            ? value.GetValue<string>() : "";
+
+    private string NewId(string kind)
+    {
+        var used = Entries(Primary).Concat(Entries(Secondary))
+            .Select(entry => Text(entry, "id")).ToHashSet();
+        var start = kind == Primary ? "obj_pri_" : "obj_sec_";
+        int number = 1;
+        while (used.Contains(start + number)) number++;
+        return start + number;
+    }
+
+    private void SetField(string key, string text, string label, string? mergeKey) =>
+        project.SetDocumentField([Objectives], key, JsonValue.Create(text), label, mergeKey);
+
+    // An entry that isn't an object stays in the list, but it has no place on the screen.
+    private void StoreList(string kind, string label, Action<List<JsonNode?>> change)
+    {
+        var all = (Section?[kind] as JsonArray)?.Select(entry => entry?.DeepClone()).ToList() ?? [];
+        var goals = all.Where(entry => entry is JsonObject).ToList();
+        change(goals);
+        var others = all.Where(entry => entry is not JsonObject);
+        project.SetDocumentField([Objectives], kind, new JsonArray([.. goals, .. others]), label);
+    }
+
+    private void StoreEntry(string kind, int index, Func<JsonObject, string> keyOf, string value,
+        string label, string? mergeKey)
+    {
+        var entry = Entries(kind)[index];
+        project.EditFields(label, mergeKey, [(entry, keyOf(entry), JsonValue.Create(value))]);
+    }
+}
