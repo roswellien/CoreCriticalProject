@@ -2902,6 +2902,7 @@ TEST(mods_campaign_file) {
   };
   EXPECT(refused_at("name=X\ndescription=\nmission=c1 1\n", 2, "no value"));
   EXPECT(refused_at("name=X\npicture=\nmission=c1 1\n", 2, "no value"));
+  EXPECT(refused_at("name=X\nauthor=\nmission=c1 1\n", 2, "no value"));
   EXPECT(refused_at("name=X\ndescription=A\ndescription=B\nmission=c1 1\n", 3, "a second description= line"));
   EXPECT(refused_at("name=X\npicture=a.rgba\npicture=b.rgba\nmission=c1 1\n", 3, "a second picture= line"));
   EXPECT(refused_at("name=X\nauthor=A\nauthor=B\nmission=c1 1\n", 3, "a second author= line"));
@@ -2911,7 +2912,7 @@ TEST(mods_campaign_file) {
   EXPECT(refused_at("name=X\nauthor=a\x7f" "b\nmission=c1 1\n", 2, "control character"));
   EXPECT(refused_at("name=X\npicture=art/ca\x7f" "rd.rgba\nmission=c1 1\n", 2, "control character"));
   // A picture that is no safe pack-relative lowercase .rgba file in the mod.
-  for (const char* bad : {"/x.rgba", "C:/x.rgba", "a\\b.rgba", "../x.rgba", "a//b.rgba", "con.rgba", "x.png", "x.RGBA"})
+  for (const char* bad : {"/x.rgba", "C:/x.rgba", "a\\b.rgba", "../x.rgba", "a//b.rgba", "con.rgba", "x.png", "x.RGBA", ".rgba", "art/.rgba"})
     EXPECT(refused_at(std::string("name=X\npicture=") + bad + "\nmission=c1 1\n", 2, "picture"));
 }
 

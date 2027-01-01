@@ -566,10 +566,10 @@ class PackCheckerTests(unittest.TestCase):
         self.assertEqual(pack_checker._item_line({"name": "Vintage (Alt)", "kind": "skin"}),
                          "Vintage (Alt), skin")
 
-    def test_report_1_9_capabilities_example_is_accepted_and_an_unknown_name_refused(self) -> None:
+    def test_report_capabilities_example_is_accepted_and_an_unknown_name_refused(self) -> None:
         text = (EXAMPLES / "example-content-report-capabilities.json").read_text(encoding="utf-8")
         report = pack_checker.parse_report(text)
-        self.assertEqual(report["report_version"], "1.9")
+        self.assertEqual(report["report_version"], "1.10")
         self.assertEqual(report["capabilities"], {"campaign-card-keys": [1]})
 
         report["capabilities"]["no-such-capability"] = [1]

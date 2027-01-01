@@ -260,7 +260,7 @@ class ModCampaignGame : public CampaignGame {
   bool world_start() const;          // the first line, or one several worlds can lead to
   bool last() const;                 // the win chose the end, else the list's last line
   const struct CampaignMission* entry() const;  // its line, null past the list
-  // Ours (#1020): the win's outcome, made once (WinState::enter hands it over
+  // Ours (#1020): the win's outcome (WinState::enter hands it over
   // while the mission's objectives are still loaded), so last() and
   // advance() give the same answer for the one win.
   void set_win_outcome(SecondaryOutcome outcome);
