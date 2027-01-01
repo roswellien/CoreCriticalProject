@@ -253,18 +253,21 @@ const float kTraceStart = 0.4;
 const float kTraceReach = 1400.0;
 // Whether the reflected ray passes near any effect light on its way across the
 // screen. It looks along the whole path the trace could take, one tile's width
-// at a time. A marked tile reaches one tile beyond the light in it, further
+// at a time, from the pixel itself: a hit in the trace's first step can lie
+// anywhere between the pixel and that step. A marked tile reaches one tile beyond the light in it, further
 // than the trace's blur (9 pixels) or the light search's width, so a path
 // without a marked tile cannot find light.
 bool wetPathNearLight(vec3 P, vec3 R, vec2 screen) {
+    if (P.z < 1.0) return true;  // too near the eye to follow; let the trace decide
     float reach = R.z < 0.0 ? min(kTraceReach, (1.0 - P.z) / R.z) : kTraceReach;
-    vec3 A = P + R * kTraceStart, B = P + R * max(reach, kTraceStart);
-    if (A.z < 1.0) return true;  // too near the eye to follow; let the trace decide
-    vec2 a = wetPixelOf(A.xy / A.z), b = wetPixelOf(B.xy / max(B.z, 1.0));
+    vec3 B = P + R * max(reach, kTraceStart);
+    vec2 a = wetPixelOf(P.xy / P.z), b = wetPixelOf(B.xy / max(B.z, 1.0));
     vec2 path = b - a;
     float pathLength = length(path);
     float tileSize = float(wetTileSize(ivec2(screen)));
-    int steps = int(ceil(min(pathLength, 16384.0) / tileSize));
+    // No path crosses more tiles than this before it leaves the screen.
+    const float kMostTiles = float(2 * kWetTileGrid);
+    int steps = int(ceil(min(pathLength / tileSize, kMostTiles)));
     vec2 stride = path / max(pathLength, 1e-3) * tileSize;
     for (int i = 0; i <= steps; ++i) {
         vec2 pixel = a + stride * float(i);

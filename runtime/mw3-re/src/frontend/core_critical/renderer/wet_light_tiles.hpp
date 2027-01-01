@@ -51,20 +51,21 @@ public:
   const Words &words() const { return words_; }
 
 private:
-  // Marks the columns the triangle spans between two heights.
-  void mark_row(const std::array<std::array<float, 2>, 3> &corners, int row, float band_top,
-                float band_bottom) {
-    float left = INFINITY, right = -INFINITY;
-    const auto include = [&](float x) {
+  // Marks the columns the triangle spans between two heights. Worked out in
+  // double, where the difference of two huge floats cannot overflow.
+  void mark_row(const std::array<std::array<float, 2>, 3> &corners, int row, double band_top,
+                double band_bottom) {
+    double left = INFINITY, right = -INFINITY;
+    const auto include = [&](double x) {
       left = std::min(left, x);
       right = std::max(right, x);
     };
     for (int i = 0; i < 3; ++i) {
-      const auto &from = corners[i];
-      const auto &to = corners[(i + 1) % 3];
+      const std::array<double, 2> from{corners[i][0], corners[i][1]};
+      const std::array<double, 2> to{corners[(i + 1) % 3][0], corners[(i + 1) % 3][1]};
       if (from[1] >= band_top && from[1] <= band_bottom)
         include(from[0]);
-      for (const float y : {band_top, band_bottom}) {
+      for (const double y : {band_top, band_bottom}) {
         const bool crosses = (from[1] < y) != (to[1] < y);
         if (crosses)
           include(from[0] + (to[0] - from[0]) * ((y - from[1]) / (to[1] - from[1])));
@@ -78,8 +79,8 @@ private:
       for (int x = first; x <= last; ++x)
         words_[std::size_t(y) * kWordsPerRow + x / 32] |= 1u << (x % 32);
   }
-  int tile_at(float pixel, int count) const {
-    return int(std::clamp(std::floor(pixel / size_), 0.0f, float(count - 1)));
+  int tile_at(double pixel, int count) const {
+    return int(std::clamp(std::floor(pixel / size_), 0.0, double(count - 1)));
   }
 
   float size_;

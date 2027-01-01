@@ -7390,7 +7390,8 @@ private:
       for (unsigned i = 0; i < n; ++i)
         if (q[i].queueCount && (q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
             (!(effects_settings.enabled || bridge_config.lens_flare ||
-               bridge_config.canopy_drops || bridge_config.temporal_inputs) ||
+               bridge_config.canopy_drops || bridge_config.temporal_inputs ||
+               bridge_config.world_rain) ||
              (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT))) {
           if (forPresent && !bridge_requested) {
             VkBool32 ok = VK_FALSE;

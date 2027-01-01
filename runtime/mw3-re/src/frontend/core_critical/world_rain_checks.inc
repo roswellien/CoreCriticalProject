@@ -85,6 +85,10 @@ void check_world_rain() {
     WetLightTiles none(kWidth, kHeight), one_light(kWidth, kHeight), unknown(kWidth, kHeight);
     one_light.mark_triangle({{{1000, 700}, {1010, 700}, {1000, 710}}});
     unknown.mark_triangle({{{NAN, 0}, {1, 0}, {0, 1}}});
+    WetLightTiles huge(kWidth, kHeight);
+    huge.mark_triangle({{{-2e38f, 0}, {2e38f, kHeight}, {2e38f, 0}}});
+    require(marked_at(huge, 10, 500) && marked_at(huge, kWidth - 10, 500),
+            "A light far larger than the screen must mark all it covers");
     require(!marked_at(none, 1000, 700), "A screen without light has a marked tile");
     require(marked_at(one_light, 1005, 705) && !marked_at(one_light, 1005, 705 + 3 * tile) &&
                 !marked_at(one_light, 1005 + 3 * tile, 705),
