@@ -36,6 +36,10 @@ public partial class MapSection : UserControl, IStudioSection
         MapView.View.PointerReleased += _ => EndDrag();
         Outliner.ZoomRequested += ShowSelectionInView;
         AskToChangeBase = ShowBaseQuestion;
+        ExportPanel.Save = SaveProject;
+        ExportPanel.Failed += ShowError;
+        ExportPanel.ObjectRequested += SelectObject;
+        ExportPanel.BusyChanged += ShowBusy;
     }
 
     public event Action? BusyChanged;
@@ -55,17 +59,17 @@ public partial class MapSection : UserControl, IStudioSection
     internal Func<string, bool> AskToChangeBase { get; set; }
     public StudioProject? OpenProject => Project;
     public bool HasUnsavedChanges => Project?.IsDirty ?? false;
-    public bool IsBusy => false;
+    public bool IsBusy => ExportPanel.IsBusy;
     internal bool IsClosed { get; private set; }
 
     public ModStudioLayout? Layout
     {
         get => MapView.Layout;
-        set => MapView.Layout = value;
+        set => MapView.Layout = ExportPanel.Layout = value;
     }
 
-    internal bool CanUndo => Project?.History.CanUndo ?? false;
-    internal bool CanRedo => Project?.History.CanRedo ?? false;
+    internal bool CanUndo => !IsBusy && Project?.History.CanUndo == true;
+    internal bool CanRedo => !IsBusy && Project?.History.CanRedo == true;
 
     /// <summary>
     /// Starts the map view, and reads the ground if that hasn't happened yet. A hidden section
@@ -89,6 +93,7 @@ public partial class MapSection : UserControl, IStudioSection
         if (IsClosed) return;
         IsClosed = true;
         DetachProject();
+        ExportPanel.Close();
         MapView.CancelLoading();
         MapView.View.Dispose();
     }
@@ -107,6 +112,7 @@ public partial class MapSection : UserControl, IStudioSection
         restoresSavedView = true;
         putsObjectsOnGround = isNew && opened.Objects.Count > 0;
         UseEditor(new MapEditor(opened));
+        ExportPanel.Show(opened);
         LoadProjectEditors();
         UpdateUndoRedo();
         ShowOpeningNotes(importNotes);
@@ -123,6 +129,7 @@ public partial class MapSection : UserControl, IStudioSection
         DetachProject();
         Project = null;
         UseEditor(null);
+        ExportPanel.Show(null);
         ShowBaseInView();
         LoadProjectEditors();
         UpdateUndoRedo();
@@ -238,9 +245,30 @@ public partial class MapSection : UserControl, IStudioSection
         if (editor?.PlacingType is null) MapView.View.ShowGhost(null);
     }
 
-    private void PointerPressed(MapPointer pointer) => editor?.PointerDown(pointer.Ground,
-        pointer.Item as MapObject,
-        (pointer.Modifiers & (ModifierKeys.Shift | ModifierKeys.Control)) != 0);
+    private void SelectObject(string id)
+    {
+        if (editor?.Project.Objects.FirstOrDefault(item => item.AssetId == id) is not { } wanted)
+            return;
+        editor.Select([wanted]);
+        ShowSelectionInView();
+        // Selecting brings the Object tab forward, but the list of problems is what's in use.
+        ExportTab.IsSelected = true;
+    }
+
+    // An export reads the saved files, so the map can't change until it's done.
+    private void ShowBusy()
+    {
+        LeftTabs.IsEnabled = Inspector.IsEnabled = !IsBusy;
+        UpdateUndoRedo();
+        BusyChanged?.Invoke();
+    }
+
+    private void PointerPressed(MapPointer pointer)
+    {
+        if (IsBusy) return;
+        editor?.PointerDown(pointer.Ground, pointer.Item as MapObject,
+            (pointer.Modifiers & (ModifierKeys.Shift | ModifierKeys.Control)) != 0);
+    }
 
     private void PointerMoved(MapPointer pointer)
     {
@@ -439,7 +467,7 @@ public partial class MapSection : UserControl, IStudioSection
         RedoButton.IsEnabled = canRedo;
         UndoButton.ToolTip = canUndo ? $"Undo: {Project!.History.UndoLabel}" : "Nothing to undo";
         RedoButton.ToolTip = canRedo ? $"Redo: {Project!.History.RedoLabel}" : "Nothing to redo";
-        bool hasProject = Project is not null;
+        bool hasProject = Project is not null && !IsBusy;
         FieldsPanel.IsEnabled = hasProject;
         BasePicker.IsEnabled = hasProject;
         UndoStateChanged?.Invoke();
@@ -508,7 +536,7 @@ public partial class MapSection : UserControl, IStudioSection
     internal bool HandleEditKey(Key key, ModifierKeys modifiers, bool isTyping)
     {
         // In a text box these keys edit the text.
-        if (editor is null || isTyping) return false;
+        if (editor is null || isTyping || IsBusy) return false;
         switch (key)
         {
             case Key.D when modifiers == ModifierKeys.Control:

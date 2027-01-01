@@ -143,6 +143,9 @@
                 <TabItem x:Name="ObjectTab" Header="Object" Style="{StaticResource StudioTabItem}">
                     <sections:MapInspector x:Name="Inspector" Margin="0,8,0,0" />
                 </TabItem>
+                <TabItem x:Name="ExportTab" Header="Export" Style="{StaticResource StudioTabItem}">
+                    <sections:MapExportPanel x:Name="ExportPanel" Margin="0,8,0,0" />
+                </TabItem>
             </TabControl>
         </Grid>
     </DockPanel>

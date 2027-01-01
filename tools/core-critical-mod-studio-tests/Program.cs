@@ -173,6 +173,10 @@ try
         () => wpf.RunAsync("Map object editing",
             application => MapSectionChecks.CheckObjectEditing(application, Folder("map-ui-edit")),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("the export tab lists what it would leave out",
+        () => wpf.RunAsync("Map export tab",
+            application => MapExportChecks.RunPanelAsync(application, Folder("map-ui-export")),
+            TimeSpan.FromSeconds(30)));
     await CheckAsync("map object list filter",
         () => wpf.RunAsync("Map filter",
             application => MapSectionChecks.CheckListFilter(application, Folder("map-ui-filter")),

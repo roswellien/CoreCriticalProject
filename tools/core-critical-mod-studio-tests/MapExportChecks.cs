@@ -1,6 +1,8 @@
 using System.IO;
 using System.Text.Json.Nodes;
+using System.Windows;
 using CoreCriticalModStudio.Core;
+using CoreCriticalModStudio.Sections;
 using MW3RemasterLauncher.Core;
 
 internal static class MapExportChecks
@@ -233,6 +235,77 @@ internal static class MapExportChecks
         });
         Require(!second.Launched && started is null, "A second game started beside a running one.");
     }
+
+    /// <summary>The export tab shows what it would leave out, and plays only what it exported.</summary>
+    public static async Task RunPanelAsync(Application application, string root)
+    {
+        var stock = Directory.CreateDirectory(Path.Combine(root, "stock")).FullName;
+        var project = MapProject.Create(
+            Path.Combine(root, "map"), MapProject.NewDocument("ridge", "Ridge", "c1"));
+        var found = new JsonArray();
+        bool wasBuilt = false;
+        var bridge = new MapBridge("bridge.py", (arguments, _, _) =>
+        {
+            string After(string option) => arguments[arguments.ToList().IndexOf(option) + 1];
+            var reply = new JsonObject
+            {
+                ["pack_id"] = "ridge", ["title"] = "Ridge", ["version"] = "1.0.0",
+                ["instant_action"] = true,
+                ["missions"] = new JsonArray(new JsonObject { ["world"] = "ridge", ["number"] = 1 }),
+                ["not_in_game"] = new JsonArray(
+                    new JsonObject { ["field"] = "lighting.fog", ["issue"] = 1019 })
+            };
+            if (arguments[3] == "map-check-project")
+            {
+                reply["problems"] = found.DeepClone();
+                return Task.FromResult(reply);
+            }
+            wasBuilt = true;
+            throw new InvalidDataException("The build was reached.");
+        });
+        var panel = new MapExportPanel
+        {
+            Save = () => { project.Save(); return true; },
+            CreateExports = shown => new MapExports(shown, bridge,
+                () => new LauncherInputs(new LauncherSettings(), stock, "mw3.exe"),
+                () => new MapToolFolders(stock, root, root), (_, _, _) => Task.CompletedTask)
+        };
+        panel.Show(project);
+        Require(!panel.PlayButton.IsEnabled && !panel.SkipButton.IsEnabled,
+            "An unchecked map can already be exported in part or played.");
+
+        found.Add(Problem("unsupported_object", "The tripod isn't in the game.", skippable: true));
+        string? wanted = null;
+        panel.ObjectRequested += id => wanted = id;
+        await panel.ExportAsync(skipUnsupported: false);
+        Require(!wasBuilt && panel.ProblemList.Items.Count == 1 && panel.SkipButton.IsEnabled
+            && panel.NotInGame.Text.Contains("#1019"),
+            "Objects were left out without asking, or the lists are missing.");
+        panel.ProblemList.SelectedIndex = 0;
+        Require(wanted == "tripod_1", "A problem doesn't lead to its object.");
+
+        project.Title = "Ridge 2";
+        Require(panel.ProblemList.Items.Count == 0 && !panel.SkipButton.IsEnabled,
+            "An edit kept the old list.");
+
+        found.Add(Problem("title", "The title is missing.", skippable: false));
+        await panel.ExportAsync(skipUnsupported: true);
+        Require(!wasBuilt && !panel.SkipButton.IsEnabled && panel.Result.Text.Contains("must be"),
+            "A problem that can't be left out didn't stop the export.");
+
+        bool isBusySeen = false;
+        panel.BusyChanged += () => isBusySeen |= panel.IsBusy;
+        await panel.PlayAsync();
+        Require(isBusySeen && !panel.IsBusy && panel.Result.Text.Contains("Export the map first"),
+            "A map without a pack was played, or the panel stayed busy.");
+        panel.Close();
+    }
+
+    private static JsonObject Problem(string code, string message, bool skippable) => new()
+    {
+        ["code"] = code, ["message"] = message, ["field"] = "assets",
+        ["asset_id"] = skippable ? "tripod_1" : null, ["skippable"] = skippable
+    };
 
     private static ContentReport Report(params JsonObject[] sources) =>
         ContentReport.Parse(new JsonObject
