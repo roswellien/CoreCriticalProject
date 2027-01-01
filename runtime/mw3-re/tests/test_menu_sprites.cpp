@@ -854,7 +854,7 @@ void transient_menu_artwork_checks() {
   high->pixels.assign(96, 0xff2266aau);
 
   MenuTestHost host;
-  HostGuard guard(&host);
+  ScopedHost scoped_host(&host);
   {
     Recorder recorder;
     auto options = menu_options();
