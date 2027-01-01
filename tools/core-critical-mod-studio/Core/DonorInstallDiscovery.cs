@@ -850,6 +850,12 @@ public static class DonorInstallDiscovery
                     continue;
                 }
 
+                var epicRoot = ValidateAndNormalizeDirectoryPath(item.InstallLocation, protectedRoots, "Epic install");
+                var epicMarker = Path.Combine(epicRoot, ".egstore");
+                ExportSource.RequireUnlinkedPath(epicMarker, allowMissing: true);
+                if (!Directory.Exists(epicMarker))
+                    throw new InvalidDataException("Epic install is missing its .egstore directory.");
+
                 TryAddValidatedCandidate(
                     item.InstallLocation,
                     DonorStore.Epic,
@@ -1353,6 +1359,7 @@ public static class DonorInstallDiscovery
         }
 
         string normalized = Path.GetFullPath(rawPath).TrimEnd('\\', '/');
+        RequireLocalDrive(new DriveInfo(Path.GetPathRoot(normalized)!).DriveType);
         if (normalized.Length == 2 && normalized[1] == ':')
         {
             throw new ArgumentException(
@@ -1361,6 +1368,12 @@ public static class DonorInstallDiscovery
         }
 
         return normalized;
+    }
+
+    internal static void RequireLocalDrive(DriveType type)
+    {
+        if (type == DriveType.Network)
+            throw new ArgumentException("Mapped network drives are not supported for donor installs.");
     }
 
     private static bool IsProtectedLocation(string normalizedPath, IReadOnlyList<string> protectedRoots)
@@ -1633,13 +1646,18 @@ public static class DonorInstallDiscovery
     {
         var records = new List<RegistryInstallRecord>();
 
-        ReadSubkeyInstallRecords(
-            RegistryHive.LocalMachine,
-            RegistryView.Registry64,
-            @"SOFTWARE\Microsoft\GamingServices\PackageRepository\Package",
-            pathValueNames: new[] { "Root" },
-            nameValueNames: new[] { "DisplayName" },
-            records);
+        using (var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+        using (var packages = machine.OpenSubKey(@"SOFTWARE\Microsoft\GamingServices\PackageRepository\Package", writable: false))
+        {
+            if (packages is not null)
+                records.AddRange(ReadGamingServicesRecords(packages.GetValueNames(), id =>
+                {
+                    using var package = machine.OpenSubKey(
+                        @"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModel\PackageRepository\Packages\" + id,
+                        writable: false);
+                    return package?.GetValue("Path") as string;
+                }));
+        }
 
         ReadSubkeyInstallRecords(
             RegistryHive.CurrentUser,
@@ -1649,6 +1667,25 @@ public static class DonorInstallDiscovery
             nameValueNames: new[] { "DisplayName" },
             records);
 
+        return records;
+    }
+
+    internal static IReadOnlyList<RegistryInstallRecord> ReadGamingServicesRecords(
+        IEnumerable<string> packageIds, Func<string, string?> readPackagePath)
+    {
+        var records = new List<RegistryInstallRecord>();
+        foreach (var id in packageIds.Take(MaxManifestCount))
+        {
+            if (string.IsNullOrWhiteSpace(id) || id.Contains('\\') || id.Contains('/')) continue;
+            var path = readPackagePath(id);
+            if (string.IsNullOrWhiteSpace(path)) continue;
+            // Gaming Services stores extended DOS paths. Strip only that prefix;
+            // UNC/device namespaces still fail the normal local-path validation.
+            if (path.StartsWith(@"\\?\", StringComparison.Ordinal)
+                && path.Length >= 7 && char.IsAsciiLetter(path[4]) && path[5] == ':' && path[6] == '\\')
+                path = path[4..];
+            records.Add(new RegistryInstallRecord(path, id, id, "GamingServices Package -> AppModel Packages Path"));
+        }
         return records;
     }
 

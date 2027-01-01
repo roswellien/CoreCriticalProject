@@ -62,6 +62,9 @@ internal sealed class Mw5PackageProvider : AbstractFileProvider
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(180);
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private static readonly Encoding StrictUtf16Le = new UnicodeEncoding(bigEndian: false, byteOrderMark: false, throwOnInvalidBytes: true);
+    // CUE otherwise logs export deserialization failures and returns partial objects.
+    // All Studio CUE operations are serialized while this process-global switch is set.
+    private static readonly object SerializationGate = new();
 
     private sealed record FileStamp(string FullPath, long Length, DateTime LastWriteTimeUtc);
 
@@ -77,6 +80,7 @@ internal sealed class Mw5PackageProvider : AbstractFileProvider
     private long _totalReadBytes;
     private int _readCount;
     private Exception? _failure;
+    private Exception? _installFailure;
     private bool _disposed;
 
     public DonorInstall Install { get; }
@@ -133,8 +137,7 @@ internal sealed class Mw5PackageProvider : AbstractFileProvider
     internal T LoadSingleExport<T>(string packagePath) where T : UObject
     {
         var package = LoadPackage(packagePath);
-        if (package.ExportMapLength > 4096)
-            throw new InvalidDataException($"Package export count exceeds 4096: {packagePath}");
+        RequireExportCount(package.ExportMapLength, packagePath);
         var matches = package.GetExports().OfType<T>().Take(2).ToArray();
         ThrowIfFailed();
         if (matches.Length != 1)
@@ -145,47 +148,72 @@ internal sealed class Mw5PackageProvider : AbstractFileProvider
     public T RunOperation<T>(CancellationToken cancellationToken, Func<T> operation)
     {
         ArgumentNullException.ThrowIfNull(operation);
-        ThrowIfDisposed();
-        ThrowIfFailed();
+        lock (SerializationGate)
+        {
+            ThrowIfDisposed();
+            if (_installFailure is not null)
+                ExceptionDispatchInfo.Capture(_installFailure).Throw();
 
-        var previousToken = _operationToken;
-        var previousDeadline = _operationDeadlineUtc;
-        _operationToken = cancellationToken;
-        _operationDeadlineUtc = DateTimeOffset.UtcNow + OperationTimeout;
+            _failure = null;
+            _totalReadBytes = 0;
+            _readCount = 0;
+            var previousFatal = CUE4Parse.Globals.FatalObjectSerializationErrors;
+            CUE4Parse.Globals.FatalObjectSerializationErrors = true;
 
-        try
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var result = operation();
-            ThrowIfFailed();
-            VerifyMountedFilesUnchanged();
-            return result;
+            var previousToken = _operationToken;
+            var previousDeadline = _operationDeadlineUtc;
+            _operationToken = cancellationToken;
+            _operationDeadlineUtc = DateTimeOffset.UtcNow + OperationTimeout;
+
+            try
+            {
+                VerifyMountedFilesUnchanged();
+                cancellationToken.ThrowIfCancellationRequested();
+                var result = operation();
+                ThrowIfFailed();
+                VerifyMountedFilesUnchanged();
+                return result;
+            }
+            catch (Exception ex)
+            {
+                RecordFailure(ex);
+                throw;
+            }
+            finally
+            {
+                _operationToken = previousToken;
+                _operationDeadlineUtc = previousDeadline;
+                CUE4Parse.Globals.FatalObjectSerializationErrors = previousFatal;
+            }
         }
-        catch (Exception ex)
-        {
-            RecordFailure(ex);
-            throw;
-        }
-        finally
-        {
-            _operationToken = previousToken;
-            _operationDeadlineUtc = previousDeadline;
-        }
+    }
+
+    internal static void RequireExportCount(int count, string packagePath)
+    {
+        if (count < 0 || count > 4096)
+            throw new InvalidDataException($"Package export count exceeds 4096: {packagePath}");
     }
 
     public void VerifyMountedFilesUnchanged()
     {
         ThrowIfDisposed();
-
-        foreach (var stamp in _fileStamps)
+        try
         {
-            ExportSource.RequireUnlinkedPath(stamp.FullPath);
-            var info = new FileInfo(stamp.FullPath);
-            if (!info.Exists)
-                throw new IOException("A mounted donor archive or receipt file disappeared.");
+            foreach (var stamp in _fileStamps)
+            {
+                ExportSource.RequireUnlinkedPath(stamp.FullPath);
+                var info = new FileInfo(stamp.FullPath);
+                if (!info.Exists)
+                    throw new IOException("A mounted donor archive or receipt file disappeared.");
 
-            if (info.Length != stamp.Length || info.LastWriteTimeUtc != stamp.LastWriteTimeUtc)
-                throw new IOException("Donor install files changed while mounted; re-open the catalog.");
+                if (info.Length != stamp.Length || info.LastWriteTimeUtc != stamp.LastWriteTimeUtc)
+                    throw new IOException("Donor install files changed while mounted; re-open the catalog.");
+            }
+        }
+        catch (Exception ex)
+        {
+            _installFailure ??= ex;
+            throw;
         }
     }
 
@@ -336,7 +364,8 @@ internal sealed class Mw5PackageProvider : AbstractFileProvider
             var gameRelativePakPath = GetGameRelativePath(fullRoot, pakPath);
 
             ExportSource.RequireUnlinkedPath(pakPath);
-            var stream = new FileStream(pakPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var stream = new FileStream(pakPath, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
             _streams.Add(stream);
 
             var stamp = CaptureStamp(pakPath, stream);

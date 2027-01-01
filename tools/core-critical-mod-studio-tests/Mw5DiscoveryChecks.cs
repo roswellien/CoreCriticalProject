@@ -323,6 +323,7 @@ public static class Mw5DiscoveryChecks
         string epicInstall = Path.Combine(root, "epic-mw5");
         string epicPaks = Path.Combine(epicInstall, "MW5Mercs", "Content", "Paks");
         Directory.CreateDirectory(epicPaks);
+        Directory.CreateDirectory(Path.Combine(epicInstall, ".egstore"));
         WriteSyntheticUnrealPak(Path.Combine(epicPaks, "MW5Mercs-WindowsNoEditor.pak"), version: 11);
 
         // Include one malformed manifest, one unrelated game, and one valid MW5 manifest.
@@ -347,6 +348,14 @@ public static class Mw5DiscoveryChecks
         Require(
             ContainsDiagnostic(result.Diagnostics, DonorStore.Epic, "epic_manifest_error"),
             "Malformed Epic manifest must emit a diagnostic without erasing valid manifests.");
+        Directory.Delete(Path.Combine(epicInstall, ".egstore"));
+        var missingMarker = DonorInstallDiscovery.Discover(new DonorDiscoverySources
+        {
+            GetEpicManifestsDirectory = () => manifestsDir
+        });
+        Require(missingMarker.Candidates.Count == 0
+            && ContainsDiagnostic(missingMarker.Diagnostics, DonorStore.Epic, "epic_manifest_error"),
+            "Epic manifests without an .egstore marker must refuse with a diagnostic.");
     }
 
     private static void CheckGogAndMicrosoftStoreDiscovery(string root)
