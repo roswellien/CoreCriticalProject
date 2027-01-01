@@ -1121,16 +1121,10 @@
           "System.Xml.ReaderWriter": "4.3.0"
         }
       },
-      "ZstdSharp.Port": {
-        "type": "Transitive",
-        "resolved": "0.9.1",
-        "contentHash": "aPp8RlT857yr/2KcUs1VxeSGnsdyJVoUwxcQWl1EWlt540GJ7C8ufR+nRwUX/4M5DQScwL3FkcJxw0cE7UKrAg=="
-      },
       "Core Critical Launcher": {
         "type": "Project",
         "dependencies": {
-          "System.Management": "[8.0.0, 8.0.0]",
-          "ZstdSharp.Port": "[0.9.1, 0.9.1]"
+          "System.Management": "[8.0.0, 8.0.0]"
         }
       }
     },
