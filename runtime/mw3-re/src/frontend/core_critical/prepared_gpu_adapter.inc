@@ -547,7 +547,8 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
         !draw.height_binding || (source.donor_bones.empty() && !instance->skin);
     if (bridge_config_.temporal_inputs && !blended && reject_reason_allowed &&
         height_temporal_allowed && !source.temporal_animated_screen && !geometry_debug_ &&
-        !context.morphing && !context.overlay && !context.second_pass && has_temporal_view()) {
+        !context.morphing && !context.overlay && !context.second_pass && has_temporal_view() &&
+        main_camera_motion_allowed(context)) {
       const auto &tid = source.identity.cockpit
                             ? source.identity
                             : (source.temporal_identity.generation ? source.temporal_identity
@@ -648,7 +649,7 @@ void emit_gpu_prepared(const PreparedBatchDraw &source,
             context.temporal.reject_reason == TemporalReject::Sky
                 ? TemporalReject::Sky
                 : TemporalReject::Overlay);
-      } else if (!has_temporal_view() ||
+      } else if (!has_temporal_view() || !main_camera_motion_allowed(context) ||
                  context.temporal.reject_reason == TemporalReject::WrongView) {
         diag.producer_reason = mw34::temporal::TemporalKeyReason::wrong_view;
       } else if (!reject_reason_allowed) {

@@ -3878,7 +3878,8 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
 
     // The pose is given relative to the camera, as a cockpit's is; the world pose follows from it.
     const auto run_frame = [&](const platform::DrawnCamera &cam,
-                               const std::array<float, 12> &model_to_camera, bool main_camera) {
+                               const std::array<float, 12> &model_to_camera, bool main_camera,
+                               float projection_offset = 0.f) {
       std::array<float, 12> model_to_world{}, world_to_camera{};
       const float *camera_to_world = cam.view.camera;
       for (unsigned row = 0; row < 4; ++row)
@@ -3890,8 +3891,9 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
         }
       for (unsigned i = 0; i < 12; ++i)
         world_to_camera[i] = std::bit_cast<float>(cam.inverse[i]);
-      const auto ctx = make_model_context(cam, model_to_world, model_to_camera, world_to_camera,
-                                          native_node, 1101, 11, 1, 0x2011);
+      auto ctx = make_model_context(cam, model_to_world, model_to_camera, world_to_camera,
+                                    native_node, 1101, 11, 1, 0x2011);
+      ctx.cx += projection_offset;
       renderer->begin_drawn_frame(42, 1);
       renderer->capture_drawn_camera(cam);
       renderer->begin_gameplay_world();
@@ -3940,7 +3942,14 @@ void check_temporal_p3a_gpu_models(SDL_Window *window, sdlfe::RendererBackend ba
     require(std::abs(readback.depth[center] - float(expected.expected_depth)) < 1e-4f,
             "a cockpit model was not drawn with the main view's jitter");
 
+    // A pass projected differently from the main view has no motion to offer.
+    (void)run_frame(cam2, pose2, true);
+    const auto other_projection = run_frame(cam2, pose2, true, 1.f);
+    require(other_projection.validity[center] == 0,
+            "a pass with another projection claimed the main view's motion");
+
     // The same draw without the pass marked stays untrusted.
+    (void)run_frame(cam2, pose2, true);
     const auto unmarked = run_frame(cam2, pose2, false);
     require(unmarked.validity[center] == 0, "an unmarked pass claimed the main view's motion");
   }

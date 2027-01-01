@@ -1110,12 +1110,25 @@ public:
             (producer_view_.purpose == ::platform::ProducerPurpose::MainWorld ||
              producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom));
   }
+  // Motion for a main-camera pass is computed with the main view's projection, so a model may only
+  // use it when it was projected the same way this frame.
+  bool main_camera_motion_allowed(const ::platform::ModelDrawContext &context) const {
+    return !main_camera_pass_ ||
+           (main_projection_ && context.near_z == main_projection_->near_z &&
+            context.fx_near == main_projection_->fx_near &&
+            context.fy_near == main_projection_->fy_near && context.cx == main_projection_->cx &&
+            context.cy == main_projection_->cy);
+  }
   void begin_drawn_frame(std::uintptr_t controller, std::uint32_t mode) override {
     if (!bridge_config_.temporal_inputs) return;
     drawn_camera_frame_.begin(controller, mode);
+    main_projection_.reset();
   }
   void capture_drawn_camera(const ::platform::DrawnCamera& camera) override {
-    if (wants_drawn_camera()) drawn_camera_frame_.observe(camera);
+    if (!wants_drawn_camera()) return;
+    drawn_camera_frame_.observe(camera);
+    if (camera.view.purpose == ::platform::ProducerPurpose::MainWorld)
+      main_projection_ = camera.view.projection;
   }
   void end_drawn_frame(bool drawn = true) override {
     if (!bridge_config_.temporal_inputs) return;
@@ -6088,6 +6101,7 @@ private:
   vk::Scene scene_{};
   ::platform::ProducerView producer_view_{};
   bool main_camera_pass_{};
+  std::optional<::platform::ProducerProjection> main_projection_; // of this frame's main view
   std::uint64_t producer_reset_generation_{1}, producer_packet_id_{};
   bool producer_failed_{}, producer_generation_exhausted_{};
   testing::ProducerViewObserver* producer_observer_{};

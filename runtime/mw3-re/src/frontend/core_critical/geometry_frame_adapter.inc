@@ -448,7 +448,8 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
     // stays excluded from static camera-only above and may receive honest
     // object identity here when available.
     if (bridge_config_.temporal_inputs && !material.transparent && !draw.static_scenery &&
-        !geometry_debug_ && context.temporal.valid && has_temporal_view()) {
+        !geometry_debug_ && context.temporal.valid && has_temporal_view() &&
+        main_camera_motion_allowed(context)) {
         mw34::temporal::ModelObjectKey key{};
         key.view_role = producer_view_.purpose == ::platform::ProducerPurpose::WorldZoom ? 1u : 0u;
         key.camera_space = main_camera_pass_;
@@ -516,7 +517,7 @@ submit_model_geometry(std::shared_ptr<const cc::geometry::Resource> source,
           diag.producer_reason = mw34::temporal::TemporalKeyReason::eligible_key;
       } else if (geometry_debug_) {
           diag.producer_reason = mw34::temporal::TemporalKeyReason::overlay;
-      } else if (!has_temporal_view()) {
+      } else if (!has_temporal_view() || !main_camera_motion_allowed(context)) {
           diag.producer_reason = mw34::temporal::TemporalKeyReason::wrong_view;
       } else {
           diag.producer_reason = map_temporal_reject_reason(context.temporal.reject_reason);

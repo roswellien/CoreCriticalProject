@@ -52,7 +52,7 @@ the same inputs (P2-P3) and are out of scope here.
 | P1 | World at its own internal resolution, HUD at output resolution | Done in development builds behind `--cc-world-scale 50..100` ([#896](https://github.com/roswellien/CoreCriticalProject/issues/896), [#925](https://github.com/roswellien/CoreCriticalProject/issues/925)): in a mission the world, including the zoom window, is drawn at internal resolution and promoted once per frame in `Renderer::end_gameplay_world`, before the HUD; 100% is byte-identical to before. The unused coverage replay path was removed in [#983](https://github.com/roswellien/CoreCriticalProject/issues/983). See [world resolution](fidelityfx-world-resolution.md#one-promotion-per-frame-p1b-december-7-2026). |
 | P2a | Camera history | Done in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107), merged in [#1117](https://github.com/roswellien/CoreCriticalProject/pull/1117)): each world walk inside `CoreState::frame`'s blended scope copies its effective camera, history completes once per drawn frame, main view and zoom window keep separate history, and transitions, pause, photo mode, Mech Lab and cuts reset it. Off by default, in package builds and in benchmarks. |
 | P2b | Jitter, sampled depth, camera motion for static scenery | Done in development builds behind `MW34_TEMPORAL_INPUTS=1` and optional `MW34_TEMPORAL_JITTER=1` ([#107](https://github.com/roswellien/CoreCriticalProject/issues/107), merged in [#1198](https://github.com/roswellien/CoreCriticalProject/pull/1198)): authored analytic CPU/Vulkan checks pass, and live `c2m1` turn dumps showed 37-53% valid static scenery at ~57 px motion. FSR remains off with no player UI. |
-| P3 | Motion for moving geometry and effect masks | P3a moving GPU-model motion (rigid native, rigid/skinned prepared `BWMESH4` batches, and rigid non-morphing/non-cycling POM under the current UV-only contract on the `native_geometry.vert` path in tracked main/zoom views) implemented in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#1199](https://github.com/roswellien/CoreCriticalProject/issues/1199)); skinned/morph-capable/cycling POM, legacy GPU draws, and untracked cockpit/first-person passes stay invalid. Live gameplay validation for P3a is not yet claimed. P3b: the reactive mask and the labelled resolve of upscaler inputs are implemented in the same development builds; motion for CPU/TL-transformed moving geometry and skinned/morph POM, sky motion and sun glare are not started. |
+| P3 | Motion for moving geometry and effect masks | P3a moving GPU-model motion (rigid native, rigid/skinned prepared `BWMESH4` batches, and rigid non-morphing/non-cycling POM under the current UV-only contract on the `native_geometry.vert` path in tracked main/zoom views) implemented in development builds behind `MW34_TEMPORAL_INPUTS=1` ([#1199](https://github.com/roswellien/CoreCriticalProject/issues/1199)); skinned/morph-capable/cycling POM, legacy GPU draws, and CPU-drawn or blended cockpit parts stay invalid. Live gameplay validation for P3a is not yet claimed. P3b: the reactive mask and the labelled resolve of upscaler inputs are implemented in the same development builds; motion for CPU/TL-transformed moving geometry and skinned/morph POM, sky motion and sun glare are not started. |
 | P4 | FSR dispatch before the HUD | First development version behind `MW34_FSR=1`: FSR 3.1.6 upscales or anti-aliases the live world picture on the RX 9070. See [P4 first dispatch](#p4-first-dispatch). |
 | P5-P6 | Settings and deployment, frame generation | Not started; P5 needs the owner's approval. |
 
@@ -265,7 +265,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | World-view stock player/enemy mechs, limbs, torso and vehicles | CPU/TL (`gmod_draw.cpp` -> `TLVertex`); **P3a INVALID** (P3b) | Opaque rigid non-morphing non-scrolling models (including rigid POM under the current UV-only contract) passing `source_supported` & `far_plane_safe` -> **GPU (`submit_model_geometry`) -> P3a supported** under tracked main/zoom views (static POM stays excluded from static camera-only and may receive object motion when it has honest object identity). Light-bearing, morph-capable, transparent, UV-scrolling, or far-plane-failing models fall back to CPU/TL in `partial` (throw in `gpu`) -> **INVALID** | CPU/TL (`emit_reference_geometry`); **P3a INVALID** |
 | Prepared / MW5 / updated packs (rigid & skinned `BWMESH4`) | Unclipped rigid batches use legacy GPU `ModelInstance::world` (`world_scene.vert`/`sun_world.vert` via `prepare_draw`, explicitly **P3a INVALID** — not implemented in P3a); clipped or `BWMESH4` skinned batches fall back to CPU/TL (**P3a INVALID**) | Opaque non-POM batches (both rigid and GPU-skinned `BWMESH4` bone palettes) and rigid non-morphing/non-cycling POM batches under the current UV-only contract -> **GPU (`emit_gpu_prepared`) -> P3a supported**. Blended/fading (`opacity < 1` or `texture_alpha`) and skinned, morph-capable, or cycling POM batches stay **INVALID** (P3b) | CPU/TL (`emit_reference_geometry`); **P3a INVALID** |
-| First-person torso/arms and native/HD cockpit subtree | Native cockpit CPU/TL (`wants_prepared_cockpit` false); prepared player parts can use the legacy rigid GPU path. **P3a INVALID** | Eligible native parts and prepared HD cockpit batches can be **GPU-drawn**, including opaque body/screens and blended glass/decals. Their ordinary first-person subtree scope is untracked, so **P3a INVALID**, including opaque batches | CPU/TL (`emit_reference_geometry`); **P3a INVALID** |
+| First-person torso/arms and native/HD cockpit subtree | Native cockpit CPU/TL (`wants_prepared_cockpit` false); prepared player parts can use the legacy rigid GPU path. **P3a INVALID** | Eligible native parts and prepared HD cockpit batches can be **GPU-drawn**, including opaque body/screens and blended glass/decals. Opaque rigid models and batches have motion through the main-camera pass described below; blended and CPU/TL draws stay **INVALID** | CPU/TL (`emit_reference_geometry`); **P3a INVALID** |
 
   `legacy` is the geometry default. The renderer constructor still enables its
   older GPU model path when prepared models are installed (`!prepared_.empty()`),
@@ -274,9 +274,12 @@ flowchart LR
 
   `GameEngine::view_draw_node()` calls the three-argument `render_subtree()`, which
   forces `ProducerPurpose::Original`; unlike `render_world()`, it supplies no drawn
-  camera snapshot. These cockpit/first-person passes must not inherit the main
-  camera's history. The P3a adapter admits only tracked `MainWorld`/`WorldZoom` draws;
-  admitting these auxiliary GPU passes needs an explicit camera/pose contract.
+  camera snapshot. These cockpit/first-person passes do not inherit the main
+  camera's history by themselves. `view_draw_node()` marks its pass with
+  `Render3D::set_main_camera_pass()`, and the contract for such a pass is: its draws get the
+  main view's jitter; a model's pose is recorded relative to the camera
+  (`ModelObjectKey::camera_space`), because world coordinates round too coarsely this close to
+  the eye; and a model gets motion only if its projection equals the main view's in that frame.
 
 - **Controls and off-path guarantee.** Development-only behind `MW34_TEMPORAL_INPUTS=1`
   (forced off in `MW3_PACKAGE_BUILD` and benchmarks). When off, zero temporal shaders,
@@ -387,8 +390,8 @@ builds and benchmark runs never use it, and a build without the SDK refuses to s
   filtering, so distant ground sparkled and FSR averaged the sparkle into blur. It now does, with
   or without FSR. FSR's own sharpening is 0.5 when the world is enlarged and off at 100%;
   `MW34_FSR_SHARPNESS` (0 to 1) overrides both.
-- **Not done.** A check that fails when GPU-drawn geometry loses its filtering, cockpit and CPU-drawn
-  object motion, sky motion, sun flares, the zoom window's own jitter, the integrated GPU, and
+- **Not done.** A check that fails when GPU-drawn geometry loses its filtering, CPU-drawn object
+  motion, a live check of cockpit motion, sky motion, sun flares, the zoom window's own jitter, the integrated GPU, and
   any speed measurement. Nothing here is a player setting.
 
 ## Ordered implementation PRs
