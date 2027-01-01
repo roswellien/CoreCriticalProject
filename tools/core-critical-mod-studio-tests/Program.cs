@@ -224,6 +224,11 @@ try
             application => MapSectionChecks.CheckAutomationNamesAndMinSize(
                 application, Folder("map-ui-layout")),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("no key changes a map while it is exported",
+        () => wpf.RunAsync("Map locked during export",
+            application => MapSectionChecks.CheckLockedDuringExport(
+                application, Folder("map-ui-locked")),
+            TimeSpan.FromSeconds(30)));
     Check("map support metadata matches the real map_support.json and the templates",
         () => MapSectionChecks.CheckSupportAgainstRealFile());
     Console.WriteLine($"Mod Studio checks: {passed} passed.");
