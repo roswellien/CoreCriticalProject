@@ -385,6 +385,11 @@ class Render3D {
   virtual bool compute_native_alpha(std::vector<std::uint32_t>&) { return false; }
   virtual bool supports_sorted_model_geometry() const noexcept { return false; }
   virtual bool supports_native_alpha() const noexcept { return false; }
+  virtual cc::geometry::CpuReason preflight_model_geometry(
+      std::shared_ptr<const cc::geometry::Resource>, const ModelDrawContext&,
+      const std::vector<cc::geometry::Material>&) {
+    return cc::geometry::CpuReason::backend_refusal;
+  }
   virtual void draw_deferred_model_geometry(std::shared_ptr<const DeferredModelGeometry>) {
       throw std::runtime_error("Deferred GPU model geometry is unsupported");
   }

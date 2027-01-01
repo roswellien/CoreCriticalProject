@@ -1288,7 +1288,8 @@ public:
   }
   static testing::PacketByteBreakdown packet_byte_breakdown_for_test(const vk::Scene &scene) {
     const auto terms = packet_byte_terms(scene);
-    return {terms.geometry, terms.lit_normals, terms.raw_fog, checked_packet_total(terms)};
+    return {terms.geometry, terms.lit_normals, terms.raw_fog, checked_packet_total(terms),
+            terms.native_alpha};
   }
   testing::StagingTestState staging_state_for_test() {
     return {staging_peak_bytes_,        staging_early_completions_, staging_early_log_lines_,
@@ -2451,6 +2452,19 @@ public:
     ::platform::CpuDrawDiagnostic cpu_diagnostic = context.cpu_diagnostic;
     for (std::size_t index = 0; index < batch_count; ++index)
       emit_prepared(draw, context, cpu_diagnostic);
+  }
+  testing::NativeAlphaTestState native_alpha_state_for_test() {
+    drain();
+    return {renderer_->native_alpha_pipeline_creations_for_test(),
+            renderer_->native_hypot_contract_checks_for_test(), renderer_->native_alpha_ready()};
+  }
+  void set_native_alpha_storage_limit_for_test(std::size_t bytes) {
+    drain();
+    renderer_->set_native_alpha_storage_limit_for_test(bytes);
+  }
+  void set_native_hypot_contract_for_test(std::optional<bool> qualified) {
+    drain();
+    renderer_->set_native_hypot_contract_for_test(qualified);
   }
   void set_screen_2d_capacity_for_test(std::size_t max_records) {
     screen_2d_capacity_ = max_records;
@@ -6414,6 +6428,27 @@ void testing::emit_prepared_for_test(VulkanFrameRenderer &renderer,
     typed->emit_prepared_for_test(draw, context, batch_count);
 }
 
+testing::NativeAlphaTestState testing::native_alpha_state_for_test(VulkanFrameRenderer &renderer) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    return typed->native_alpha_state_for_test();
+}
+
+void testing::set_native_alpha_storage_limit_for_test(VulkanFrameRenderer &renderer, std::size_t bytes) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_native_alpha_storage_limit_for_test(bytes);
+}
+
+void testing::set_native_hypot_contract_for_test(VulkanFrameRenderer &renderer, std::optional<bool> qualified) {
+    auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
+    if (!typed)
+        throw std::runtime_error("Renderer is not a FrameRenderer");
+    typed->set_native_hypot_contract_for_test(qualified);
+}
+
 void testing::set_screen_2d_capacity_for_test(VulkanFrameRenderer &renderer,
                                               std::size_t max_records) {
     auto *typed = dynamic_cast<FrameRenderer *>(&renderer);
@@ -6690,19 +6725,19 @@ struct RigidCaptureTestAccess {
     static void set_slot_surface_key(VulkanFrameRenderer &renderer, int handle,
                                      const mw34::materials::SurfaceKey &key) {
         auto &slot = impl(renderer).textures_.at(std::size_t(handle));
-        slot.forget_derived_bindings();
+        slot.sorted_model_pixels.reset();
         slot.surface_key = key;
     }
     static void set_slot_version(VulkanFrameRenderer &renderer, int handle,
                                  std::uint64_t version) {
         auto &slot = impl(renderer).textures_.at(std::size_t(handle));
-        slot.forget_derived_bindings();
+        slot.sorted_model_pixels.reset();
         slot.version = version;
     }
     static void set_slot_group_epoch(VulkanFrameRenderer &renderer, int handle,
                                      std::uint64_t epoch) {
         auto &slot = impl(renderer).textures_.at(std::size_t(handle));
-        slot.forget_derived_bindings();
+        slot.sorted_model_pixels.reset();
         slot.group_load_epoch = epoch;
     }
     static std::array<bool, 2> texture_cache_state(VulkanFrameRenderer &renderer, int handle) {
@@ -6713,7 +6748,7 @@ struct RigidCaptureTestAccess {
                                 unsigned width, unsigned height,
                                 std::vector<std::uint32_t> pixels) {
         auto &slot = impl(renderer).textures_.at(std::size_t(handle));
-        slot.forget_derived_bindings();
+        slot.sorted_model_pixels.reset();
         slot.prepared_image = nullptr;
         slot.prepared_normal = nullptr;
         slot.world_normal = -1;

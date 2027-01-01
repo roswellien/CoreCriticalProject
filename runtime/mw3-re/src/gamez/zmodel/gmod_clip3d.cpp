@@ -85,7 +85,7 @@ bool clip3d_flat(const ClipPlanes& clip, int32_t& count) {
 }
 
 bool clip3d_depth(const ClipPlanes &clip, int32_t &count, Clip3dBuffers &b, bool bounded) {
-    int r = pre_test(clip, count, b.cam);
+  int r = pre_test(clip, count, b.cam);
     if (r >= 0)
         return r != 0;
     if (bounded) {
@@ -99,21 +99,21 @@ bool clip3d_depth(const ClipPlanes &clip, int32_t &count, Clip3dBuffers &b, bool
         if (required > Clip3dBuffers::kVerts)
             throw std::length_error("Transparent near clip capacity exceeded");
     }
-    int out = 0;
-    int prev = count - 1;
-    for (int i = 0; i < count; ++i) {
-        bool in = at_or_beyond(b.cam[i][2], clip.near_z);
+  int out = 0;
+  int prev = count - 1;
+  for (int i = 0; i < count; ++i) {
+    bool in = at_or_beyond(b.cam[i][2], clip.near_z);
         if (in != at_or_beyond(b.cam[prev][2], clip.near_z))
             cut(b, clip.near_z, i, prev, out++);
         if (in)
             keep(b, i, out++);
-        prev = i;
-    }
-    count = out;
+    prev = i;
+  }
+  count = out;
     if (out < 3)
         return false;
-    copy_cam_back(b, out);
-    return true;
+  copy_cam_back(b, out);
+  return true;
 }
 
 // Mech3.exe 1.2 @ 0x00527a30

@@ -127,6 +127,14 @@ void emit_prepared_for_test(VulkanFrameRenderer &renderer, const PreparedBatchDr
                             std::size_t batch_count = 1);
 // #598: exercise screen-2D buffer-full and unavailable-pipeline handling in
 // partial (counted CPU fallback) and strict gpu (visible failure) modes.
+struct NativeAlphaTestState {
+  std::array<unsigned, 4> pipelines{};
+  unsigned hypot_contract_checks{};
+  bool ready{};
+};
+NativeAlphaTestState native_alpha_state_for_test(VulkanFrameRenderer &renderer);
+void set_native_alpha_storage_limit_for_test(VulkanFrameRenderer &renderer, std::size_t bytes);
+void set_native_hypot_contract_for_test(VulkanFrameRenderer &renderer, std::optional<bool> qualified);
 void set_screen_2d_capacity_for_test(VulkanFrameRenderer &renderer, std::size_t max_records);
 void set_screen_2d_pipeline_unavailable_for_test(VulkanFrameRenderer &renderer, bool unavailable);
 // Remove RTE support or independent FP32 rounding from the queried device properties.
@@ -136,9 +144,9 @@ std::size_t pending_skin_retirements(VulkanFrameRenderer &renderer);
 // The projection {near, ax, ay, cx, cy, far} of the producer scene's last GPU model draw.
 std::array<float, 6> last_model_projection(VulkanFrameRenderer &renderer);
 
-// The geometry, lit-normal and raw-fog terms and the checked total of one packet's byte count.
+// Retained allocation terms and the checked total of one packet's byte count.
 struct PacketByteBreakdown {
-  std::size_t geometry{}, lit_normals{}, raw_fog{}, total{};
+  std::size_t geometry{}, lit_normals{}, raw_fog{}, total{}, native_alpha{};
 };
 PacketByteBreakdown packet_byte_breakdown(const mw34::vkscene::Scene &scene);
 

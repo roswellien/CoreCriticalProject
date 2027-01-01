@@ -80,6 +80,7 @@
 #include "platform/wsi_surface.hpp"
 #include "platform/wsi_win32_dxgi.hpp"
 #include "preload_budget.hpp"
+#include "platform/sha256.hpp"
 #include "prepared_skinning.hpp"
 #include "prepared_skinning_check_comp.h"
 #include "renderer_bridge_config.hpp"
@@ -145,6 +146,8 @@
 #endif
 
 namespace mw34::vkscene {
+// Fixture-only returned-error injection; no launch or runtime setting writes it.
+inline std::atomic<VkResult> native_alpha_pipeline_failure_for_test{VK_SUCCESS};
 struct NativeAlphaRetirement {
     std::function<void()> free;
     std::shared_ptr<NativeAlphaRetirement> next;
@@ -192,7 +195,6 @@ struct NativeAlphaOutput {
     std::vector<std::uint32_t> input;
     VkDescriptorSet compute_set{};
     VkBuffer upload{};
-    bool recorded{};
     std::function<void()> release;
     void reset() noexcept {
         buffer = {};
@@ -8047,12 +8049,6 @@ private:
       return m;
     };
     vert = module(d3d_scene_vert_spv, sizeof(d3d_scene_vert_spv));
-    if (native_alpha_available()) {
-        nativeAlphaVert = module(native_alpha_vert_spv, sizeof(native_alpha_vert_spv));
-        if (lighting_settings.enabled)
-            sunNativeAlphaVert =
-                module(sun_native_alpha_vert_spv, sizeof(sun_native_alpha_vert_spv));
-    }
     if (screen_2d_rounding_supported(screen_2d_float_controls_))
       screen2dVert = module(screen_2d_vert_spv, sizeof(screen_2d_vert_spv));
     frag = module(d3d_scene_frag_spv, sizeof(d3d_scene_frag_spv));
@@ -8236,7 +8232,22 @@ private:
     }
     white.valid = true;
     flatNormal.valid = true;
-    native_alpha_ready_.store(native_alpha_available());
+    native_alpha_ready_.store(false);
+    if (native_alpha_available() && (bridge_config.geometry == "partial" || bridge_config.geometry == "gpu")) {
+      try {
+        ensure_native_alpha_draw_modules();
+        ensure_native_alpha_batch_pipeline();
+        native_alpha_ready_.store(true);
+      } catch (const std::exception &error) {
+        if (nativeAlphaVert)
+          f.vkDestroyShaderModule(device, nativeAlphaVert, nullptr);
+        if (sunNativeAlphaVert)
+          f.vkDestroyShaderModule(device, sunNativeAlphaVert, nullptr);
+        nativeAlphaVert = sunNativeAlphaVert = VK_NULL_HANDLE;
+        // Admission must see the counted native route before any model is queued.
+        MW3_LOG(W, "Native alpha unavailable: %s; retaining CPU model admission\n", error.what());
+      }
+    }
   }
   unsigned type(VkMemoryRequirements r, VkMemoryPropertyFlags flags) {
     for (unsigned i = 0; i < memory.memoryTypeCount; ++i)

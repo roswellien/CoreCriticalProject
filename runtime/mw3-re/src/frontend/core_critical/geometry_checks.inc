@@ -2333,7 +2333,8 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
 // Independent TL draws supply their own state. This compares the production
 // GPU range/queue adapter against a separately authored CPU route, so a shared
 // wrong alpha/depth state cannot make both sides pass.
-void check_sorted_model_alpha(SDL_Window *window, sdlfe::RendererBackend backend) {
+void check_sorted_model_alpha(SDL_Window *window, sdlfe::RendererBackend backend,
+                              bool versions_only = false) {
     auto *previous = zvid::render3d();
     int original_width{}, original_height{};
     SDL_GetWindowSize(window, &original_width, &original_height);
@@ -2347,6 +2348,7 @@ void check_sorted_model_alpha(SDL_Window *window, sdlfe::RendererBackend backend
             SDL_PumpEvents();
         }
     } restore{previous, window, original_width, original_height};
+    if (!versions_only)
     for (bool lighting_on : {false, true})
         for (unsigned extent : {32U, 64U})
             for (uint32_t colour : {0xffffffffU, 0xffa16f35U})
@@ -2562,6 +2564,94 @@ void check_sorted_model_alpha(SDL_Window *window, sdlfe::RendererBackend backend
                     require(images[0] == images[1], "Sorted GPU alpha differs from the independent "
                                                     "CPU route at an exact pixel");
                 }
+    for (bool reuse_handle : {false, true}) {
+        std::array<std::vector<uint32_t>, 2> version_images;
+        for (unsigned gpu = 0; gpu < 2; ++gpu) {
+            sdlfe::CoreCriticalAssets options;
+            options.geometry = "partial";
+            SDL_SetWindowSize(window, 32, 32);
+            SDL_PumpEvents();
+            auto renderer = make_check_renderer(window, backend, {}, options);
+            renderer->set_viewport(0, 0, 32, 32);
+            zvid::set_render3d(renderer.get());
+            renderer->begin_scene();
+            renderer->clear(true, 0, 0, 255);
+            const uint8_t red[]{255, 0, 0, 255};
+            const uint8_t green[]{0, 255, 0, 255, 0, 255, 0, 255,
+                                  0, 255, 0, 255, 0, 255, 0, 255};
+            const auto red_handle = renderer->create_texture(1, 1, red, 0);
+            const float positions[]{-.5f, -.5f, 2, .5f, -.5f, 2, .5f, .5f, 2, -.5f, .5f, 2};
+            const uint32_t indices[]{3, 2, 1, 0};
+            const float uv[]{0, 0, 1, 0, 1, 1, 0, 1};
+            auto resource = cc::geometry::register_resource(
+                positions, 4, nullptr, 0, {{4, indices, nullptr, uv, false, true}});
+            std::array<float, 12> matrix{1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+            platform::ModelDrawContext context;
+            context.model_to_camera = context.model_to_world = matrix.data();
+            context.ordinary = true;
+            context.near_z = context.clip_near = 1;
+            context.far_z = 10;
+            context.fx_near = context.fy_near = context.cy = 16;
+            const std::vector<cc::geometry::TransparentPiece> pieces{{0, 0, 6, 4, 0x3f000000}};
+            context.transparent_pieces = &pieces;
+            cc::geometry::Material material;
+            material.texture = red_handle;
+            material.transparent = true;
+            material.color = 0xffffffff;
+            const auto emit = [&](int handle, float centre) {
+                if (gpu) {
+                    context.cx = centre;
+                    material.texture = handle;
+                    require(renderer->submit_model_geometry(resource, context, {material}, {}) ==
+                                cc::geometry::Submission::submitted,
+                            "Retained texture version did not queue");
+                } else {
+                    const platform::TLVertex vertices[]{
+                        {centre - 4, 12, .5f, .5f, 0xffffffff, 0xff000000, 0, 0},
+                        {centre + 4, 12, .5f, .5f, 0xffffffff, 0xff000000, 1, 0},
+                        {centre + 4, 20, .5f, .5f, 0xffffffff, 0xff000000, 1, 1},
+                        {centre - 4, 20, .5f, .5f, 0xffffffff, 0xff000000, 0, 1}};
+                    platform::DrawState draw;
+                    draw.texture = handle;
+                    draw.blend = draw.alpha_modulate = true;
+                    draw.depth_write = false;
+                    draw.queue = platform::DrawQueue::Transparent;
+                    renderer->draw(platform::Primitive::kFan, vertices, 4, draw);
+                }
+            };
+            emit(red_handle, 8);
+            int green_handle;
+            if (!gpu) {
+                green_handle = renderer->create_texture(reuse_handle ? 2 : 1,
+                                                       reuse_handle ? 2 : 1, green, 0);
+            } else if (reuse_handle) {
+                renderer->release_texture(red_handle);
+                green_handle = renderer->create_texture(2, 2, green, 0);
+                require(green_handle == red_handle, "Texture reuse witness did not reuse its slot");
+            } else {
+                renderer->update_texture(red_handle, 1, 1, green);
+                green_handle = red_handle;
+            }
+            emit(green_handle, 24);
+            if (gpu) {
+                require(zvid::transparent_queue().count == 2,
+                        "Texture update prematurely flushed the native queue");
+                zvid::flush_transparent();
+            }
+            renderer->end_scene();
+            int width{}, height{};
+            require(renderer->read_back(&version_images[gpu], &width, &height) &&
+                        width == 32 && height == 32 &&
+                        version_images[gpu][16 * 32 + 8] == 0xffff0000 &&
+                        version_images[gpu][16 * 32 + 24] == 0xff00ff00,
+                    "One native flush aliased retained red/green texture versions");
+            zvid::set_render3d(nullptr);
+        }
+        require(version_images[0] == version_images[1],
+                "Retained texture versions differ from independent exact TL pixels");
+    }
+    std::puts("Retained texture versions: red/update/green and differently sized handle reuse exact");
+    if (!versions_only)
     std::puts("Sorted model alpha: exact independent CPU pixels, 0/85/255 texels, queue capacity "
               "and flush ownership passed; persistent texture snapshot reuse after lease retirement");
 }

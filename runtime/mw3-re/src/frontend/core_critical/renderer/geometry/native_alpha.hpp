@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -114,6 +115,7 @@ enum PolygonWord : unsigned {
     visible,
     output_indices,
     skip_native,
+    reserved_indices,
 };
 
 inline std::size_t packet_words(const std::vector<std::uint32_t> &words) {
@@ -134,6 +136,17 @@ inline void materialize_diagnostic_words(std::vector<std::uint32_t> &words) {
         for (unsigned i = 0; i < 64; ++i)
             words[words[record_offset] + 8 * i + 1] = words[words[point_offset] + i];
     }
+}
+inline bool diagnostic_uses_native_hypot(const std::vector<std::uint32_t> &words) {
+    if (words.size() < 4)
+        return false;
+    if (words[version] == 5985)
+        return true;
+    if (words.size() < header_words || words[version] != 5984 || words[native_inputs])
+        return false;
+    float inverse_range;
+    std::memcpy(&inverse_range, &words[edge_inv], sizeof(inverse_range));
+    return (words[model_flags] & 2u) && inverse_range > 0;
 }
 inline void validate_words(const std::vector<std::uint32_t> &words) {
     profile::Scope timer(profile::validate);
@@ -209,6 +222,9 @@ inline void validate_words(const std::vector<std::uint32_t> &words) {
     for (unsigned i = 0; i < words[polygons]; ++i) {
         const auto p = words[polygon_offset] + polygon_words * i;
         const auto n = words[p + flags] & 255;
+        if (words[native_inputs] &&
+            (words[p + reserved_indices] > (capacity - 2) * 3 || words[p + reserved_indices] % 3))
+            throw std::invalid_argument("Native alpha reserved index count outside contract");
         if (words[p + skip_native] > 1)
             throw std::invalid_argument("Native alpha omission flag outside contract");
         if (n < 3 || n > 64 || (words[p + flags] & 1024))
@@ -232,10 +248,14 @@ inline void validate_words(const std::vector<std::uint32_t> &words) {
         range(writes, words[p + output], capacity * 8);
         if (words[stateful])
             range(writes, words[p + output_indices], (capacity - 2) * 3);
+        const bool vertex_normal_reads = words[vertex_shading] && words[normals];
+        const bool bake_normal_reads = words[refresh_cache] && !(words[p + flags] & 256u) &&
+                                       !words[no_sun] && (words[light_flags] & 256u);
+        const bool reads_normals = (words[p + flags] & 512u) &&
+                                   (vertex_normal_reads || bake_normal_reads);
         for (unsigned j = 0; j < n; ++j) {
             if (words[words[p + indices] + j] >= words[vertices] ||
-                ((words[p + flags] & 512) &&
-                 words[words[p + normal_indices] + j] >= words[normals]))
+                (reads_normals && words[words[p + normal_indices] + j] >= words[normals]))
                 throw std::invalid_argument("Native alpha diagnostic source index outside model");
         }
     }
