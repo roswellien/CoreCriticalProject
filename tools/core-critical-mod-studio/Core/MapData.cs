@@ -155,7 +155,8 @@ public sealed record MapData(
             return read(document.RootElement);
         }
         catch (Exception error) when (error is JsonException or InvalidDataException
-            or KeyNotFoundException or InvalidOperationException or FormatException)
+            or KeyNotFoundException or InvalidOperationException or FormatException
+            or ArgumentException)
         {
             throw new InvalidDataException(
                 $"The prepared map file {Path.GetFileName(path)} is damaged: {error.Message}",

@@ -108,8 +108,10 @@ public static class MapCamera
         MapCameraPose pose, MapViewMode mode, Point3D place, Size window)
     {
         var (halfWidth, _) = HalfSizeAtOneMetre(pose, mode, window);
-        double distance = mode == MapViewMode.Free ? (place - pose.Position).Length : 1;
-        return 2 * halfWidth * distance / window.Width;
+        // The same depth as ToScreen uses. The straight distance is longer towards the edges.
+        double depth = mode == MapViewMode.Free
+            ? Vector3D.DotProduct(place - pose.Position, Axes(pose).Forward) : 1;
+        return 2 * halfWidth * depth / window.Width;
     }
 
     private static (Vector3D Forward, Vector3D Right, Vector3D Up) Axes(MapCameraPose pose)
