@@ -1115,10 +1115,13 @@ target_link_libraries(mw3early_exit_checks PRIVATE mw3core rekit_test_build)
 target_include_directories(mw3early_exit_checks PRIVATE tests extern/re-kit/tests)
 target_compile_definitions(mw3early_exit_checks PRIVATE MW3_TEST_TMP_ROOT="${CMAKE_BINARY_DIR}")
 add_test(NAME mw3early_exit_code COMMAND mw3early_exit_checks)
-set_tests_properties(mw3early_exit_code PROPERTIES WILL_FAIL TRUE TIMEOUT 15)
+set_tests_properties(mw3early_exit_code PROPERTIES WILL_FAIL TRUE)
 add_test(NAME mw3early_exit_message COMMAND mw3early_exit_checks)
-set_tests_properties(mw3early_exit_message PROPERTIES TIMEOUT 15
+set_tests_properties(mw3early_exit_message PROPERTIES
   PASS_REGULAR_EXPRESSION "FAILED early_exit_is_reported_as_a_failure ended the test program")
+# A test filter meant for mw3tests, inherited from the shell, would leave the aborting test out.
+set_tests_properties(mw3early_exit_code mw3early_exit_message PROPERTIES TIMEOUT 15
+  ENVIRONMENT "MW3_TEST=early_exit_is_reported_as_a_failure;MW3_SKIP=")
 if(NOT EMSCRIPTEN)
   target_sources(mw3tests PRIVATE
     tests/test_net_enet.cpp
