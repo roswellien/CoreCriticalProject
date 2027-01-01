@@ -484,7 +484,7 @@ The **Map** section edits map projects, the same `project.json` that the browser
 1. **File > Set Mech3AX…** chooses the folder with the Mech3AX converters, once per computer. The
    launcher must already know where your original game is.
 2. **File > New project > Map…** starts a map on one of the game's base operations. **Map demo…**
-   opens a copy of a small example. **Import map JSON…** reads a file that the browser editor saved.
+   opens a copy of a small example. **Import map…** reads a file that the browser editor saved.
 3. The first time you use a base, its ground is read from your game. That takes a few minutes. The
    result is kept on your computer, under the launcher's data folder, and is never part of a project.
 4. Choose an object under **Place** and click the ground. Drag objects to move them, or type exact
