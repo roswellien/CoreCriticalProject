@@ -339,7 +339,6 @@ internal static class CampaignMapImportChecks
         duringRefresh.Choices.Enqueue(0);
         duringRefresh.YesNo.Enqueue(true);
         duringRefresh.Maps.Enqueue(Library());
-        duringRefresh.Maps.Enqueue(Library());              // cancelled second call
         duringRefresh.Maps.Enqueue(Library(InstalledRidge(duringRefresh))); // the refresh
         var refreshResult = await duringRefresh.CreateImport().RunAsync(
             duringRefresh.Campaign, () => duringRefresh.StillCurrent, null,
@@ -517,7 +516,7 @@ internal static class CampaignMapImportChecks
                     Questions.Add((title, message));
                     return YesNo.Count > 0 ? YesNo.Dequeue() : false;
                 },
-                OpenMapProject = folder => MapProject.Open(folder, Layout.InstallRoot),
+                OpenMapProject = folder => Map = MapProject.Open(folder, Layout.InstallRoot),
                 CreateExports = map =>
                 {
                     Exports = new MapExports(map, Bridge, () => Inputs,
@@ -606,6 +605,7 @@ internal static class CampaignMapImportChecks
                     }
                     return Task.FromResult(new JsonObject
                     {
+                        ["ok"] = true,
                         ["pack_id"] = f.PackId,
                         ["title"] = "Ridge",
                         ["version"] = f.PackVersion,
@@ -618,6 +618,7 @@ internal static class CampaignMapImportChecks
                 case "map-prepare":
                     return Task.FromResult(new JsonObject
                     {
+                        ["ok"] = true,
                         ["base"] = "c1",
                         ["caches"] = new JsonObject
                         {
@@ -627,6 +628,7 @@ internal static class CampaignMapImportChecks
                 case "map-extract-assets":
                     return Task.FromResult(new JsonObject
                     {
+                        ["ok"] = true,
                         ["base"] = "c1",
                         ["terrain"] = MakeFile(f.Cache, "terrain.json"),
                         ["objects"] = MakeFile(f.Cache, "objects.json"),
@@ -649,6 +651,7 @@ internal static class CampaignMapImportChecks
                     {
                         ["archive"] = built,
                         ["sha256"] = PackExports.HashArchive(built),
+                        ["ok"] = true,
                         ["pack_id"] = f.PackId,
                         ["title"] = "Ridge",
                         ["version"] = f.PackVersion,
