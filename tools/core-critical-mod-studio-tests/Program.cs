@@ -155,6 +155,10 @@ try
         () => wpf.RunAsync("Map undo/redo",
             application => MapSectionChecks.CheckUndoRedo(application, Folder("map-ui-undo")),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("map view follows the base and is saved with the project",
+        () => wpf.RunAsync("Map view and project",
+            application => MapSectionChecks.CheckMapView(application, Folder("map-ui-view")),
+            TimeSpan.FromSeconds(30)));
     await CheckAsync("map object list filter",
         () => wpf.RunAsync("Map filter",
             application => MapSectionChecks.CheckListFilter(application, Folder("map-ui-filter")),

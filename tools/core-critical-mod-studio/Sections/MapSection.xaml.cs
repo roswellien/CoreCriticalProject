@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using CoreCriticalModStudio.Core;
 
@@ -9,8 +10,7 @@ namespace CoreCriticalModStudio.Sections;
 /// <summary>
 /// Edits one map project: its header fields with live MapRules errors, its base operation and
 /// its object list. Every edit goes through the project's MapHistory, so Undo and Redo act on
-/// the project as a whole, not on single controls. The middle panel is a placeholder until a
-/// 3D map view exists.
+/// the project as a whole, not on single controls.
 /// </summary>
 public partial class MapSection : UserControl, IStudioSection
 {
@@ -18,11 +18,16 @@ public partial class MapSection : UserControl, IStudioSection
     private bool loadingEditors;
     private bool writingFromEditor;
 
+    private bool isActive;
+    private string? baseInView;
+    private bool restoresSavedView;
+
     public MapSection()
     {
         InitializeComponent();
         ObjectList.ItemsSource = objectRows;
         PopulateBasePicker();
+        MapView.GroundChanged += GroundChanged;
     }
 
     public event Action? BusyChanged;
@@ -39,14 +44,30 @@ public partial class MapSection : UserControl, IStudioSection
     public bool IsBusy => false;
     internal bool IsClosed { get; private set; }
 
-    public ModStudioLayout? Layout { get; set; }
+    public ModStudioLayout? Layout
+    {
+        get => MapView.Layout;
+        set => MapView.Layout = value;
+    }
 
     internal bool CanUndo => Project?.History.CanUndo ?? false;
     internal bool CanRedo => Project?.History.CanRedo ?? false;
 
-    // This section has nothing that only runs while it is visible; the map view is a
-    // placeholder until a 3D view exists.
-    public void SetActive(bool active) { }
+    /// <summary>
+    /// Starts the map view, and reads the ground if that hasn't happened yet. A hidden section
+    /// uses no graphics device, and never starts reading game files.
+    /// </summary>
+    public void SetActive(bool active)
+    {
+        isActive = active;
+        if (!active)
+        {
+            MapView.View.Stop();
+            return;
+        }
+        MapView.View.Start();
+        ShowBaseInView();
+    }
 
     /// <summary>Releases the section. The window calls this once it is certain to close.</summary>
     public void Shutdown()
@@ -54,6 +75,8 @@ public partial class MapSection : UserControl, IStudioSection
         if (IsClosed) return;
         IsClosed = true;
         DetachProject();
+        MapView.CancelLoading();
+        MapView.View.Dispose();
     }
 
     internal Task UseProjectAsync(MapProject opened, IReadOnlyList<string>? importNotes = null)
@@ -62,10 +85,13 @@ public partial class MapSection : UserControl, IStudioSection
         DetachProject();
         Project = opened;
         opened.Changed += ProjectChanged;
+        baseInView = null;
+        restoresSavedView = true;
         LoadProjectEditors();
         ReloadObjectList();
         UpdateUndoRedo();
         ShowOpeningNotes(importNotes);
+        ShowBaseInView();
         ProjectOpened?.Invoke(opened);
         BusyChanged?.Invoke();
         return Task.CompletedTask;
@@ -77,6 +103,7 @@ public partial class MapSection : UserControl, IStudioSection
         if (Project is null) return;
         DetachProject();
         Project = null;
+        ShowBaseInView();
         LoadProjectEditors();
         ReloadObjectList();
         UpdateUndoRedo();
@@ -90,6 +117,7 @@ public partial class MapSection : UserControl, IStudioSection
         if (Project is null) return true;
         try
         {
+            StoreView();
             // MapRules problems stay visible but do not block saving; they stop a later export.
             Project.Save();
             Status.Text = "Map saved.";
@@ -122,6 +150,55 @@ public partial class MapSection : UserControl, IStudioSection
     {
         if (Project is null || !Project.History.CanRedo) return;
         Project.History.Redo();
+    }
+
+    // The ground loads in the background. The panel shows its progress and its problems.
+    private void ShowBaseInView()
+    {
+        if (Project is null)
+        {
+            baseInView = null;
+            _ = MapView.ShowBaseAsync(null);
+        }
+        else if (isActive)
+        {
+            LoadBaseInView();
+        }
+    }
+
+    // Checks call this directly, because an active section also starts the graphics device.
+    internal void LoadBaseInView()
+    {
+        // Undo and redo reach this after every step, and most don't change the base.
+        if (baseInView == Project!.BaseOperation) return;
+        baseInView = Project.BaseOperation;
+        _ = MapView.ShowBaseAsync(MapBases.Find(baseInView));
+    }
+
+    private void GroundChanged()
+    {
+        ShowObjects();
+        // A camera only fits the ground it was saved over, so it waits for that ground.
+        if (!restoresSavedView || Project is null || MapView.Data is null) return;
+        restoresSavedView = false;
+        MapView.RestoreView(MapViewState.Parse(Project.Studio));
+    }
+
+    private void StoreView()
+    {
+        // Without the ground the camera is not the one the project was saved with, so keep that.
+        if (MapView.Data is not null && !restoresSavedView)
+            Project!.SetStudioView(MapView.CaptureView().ToJson());
+    }
+
+    private void ShowObjects()
+    {
+        var objects = Project?.Objects ?? [];
+        MapView.View.ShowItems(objects.Select(item => MapViewPanel.ItemFor(item, false)).ToList());
+        var route = objects.Where(item => item.IsSpawn).Take(1)
+            .Concat(objects.Where(item => item.IsNav)
+                .OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase));
+        MapView.View.ShowRoute(route.Select(MapViewPanel.PositionOf).ToList());
     }
 
     private void DetachProject()
@@ -250,6 +327,8 @@ public partial class MapSection : UserControl, IStudioSection
             // from the project without recording new steps.
             LoadProjectEditors();
             ReloadObjectList();
+            ShowBaseInView();
+            ShowObjects();
         }
         UpdateUndoRedo();
     }
@@ -294,7 +373,9 @@ public partial class MapSection : UserControl, IStudioSection
     // own text undo would otherwise win the key. Other sections keep their boxes' own undo.
     private void SectionPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (HandleShortcut(e.Key, Keyboard.Modifiers))
+        bool isPlainKey = Keyboard.Modifiers == ModifierKeys.None;
+        if (HandleShortcut(e.Key, Keyboard.Modifiers) || isPlainKey && HandleViewKey(
+            e.Key, TakesLetters(e.OriginalSource), MapView.View.IsKeyboardFocusWithin))
             e.Handled = true;
     }
 
@@ -319,6 +400,38 @@ public partial class MapSection : UserControl, IStudioSection
         }
         return false;
     }
+
+    /// <summary>Does what a key means for the map view. Returns false when it means nothing.</summary>
+    internal bool HandleViewKey(Key key, bool isTyping, bool isViewFocused)
+    {
+        if (Project is null || isTyping) return false;
+        switch (key)
+        {
+            case Key.T:
+                MapView.SetMode(MapViewMode.Top);
+                return true;
+            case Key.O:
+                MapView.SetMode(MapViewMode.Free);
+                return true;
+            case Key.I:
+                MapView.SetMode(MapViewMode.Isometric);
+                return true;
+            case Key.M:
+                MapView.TogglePicture();
+                return true;
+            // Everywhere else Tab moves the focus, as it does in any window.
+            case Key.Tab when isViewFocused:
+                MapView.SetMode(MapView.View.Mode == MapViewMode.Top
+                    ? MapViewMode.Free : MapViewMode.Top);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // A letter typed in one of these belongs to it: text, or the first letter of an entry.
+    private static bool TakesLetters(object source) =>
+        source is TextBoxBase or ComboBox or ComboBoxItem or ListBox or ListBoxItem;
 
     /// <summary>One row of the object list: name, type and side.</summary>
     internal sealed class MapObjectRow

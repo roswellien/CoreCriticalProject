@@ -1,4 +1,5 @@
 using System.IO;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 using System.Windows;
@@ -344,6 +345,64 @@ internal static class MapSectionChecks
         finally { window.Close(); }
     }
 
+    /// <summary>The ground follows the project's base, and the camera is saved with it.</summary>
+    public static async Task CheckMapView(Application application, string root)
+    {
+        var section = new MapSection();
+        var asked = new List<string>();
+        var data = MapViewChecks.SlopeData(Path.Combine(root, "view-data"));
+        section.MapView.LoadGround = (baseOperation, _, _) =>
+        {
+            asked.Add(baseOperation);
+            return Task.FromResult(data with { Base = baseOperation });
+        };
+        ViewerChecks.Resize(section, new Size(1000, 600));
+        var folder = CreateMapFolder(root, "view", CleanMapJson);
+        await section.UseProjectAsync(MapProject.Open(folder));
+        Require(asked.Count == 0, "A hidden map section read the game's files.");
+
+        section.LoadBaseInView();
+        Require(asked.SequenceEqual(["c1"]) && section.MapView.Data is not null,
+            "The ground of the project's base isn't shown.");
+        section.Project!.SetBaseOperation("c2");
+        section.LoadBaseInView();
+        Require(asked.SequenceEqual(["c1", "c2"]), "Another base didn't bring its own ground.");
+        section.Project.Title = "Same ground";
+        section.Project.History.Undo();
+        section.LoadBaseInView();
+        Require(asked.Count == 2, "An edit of another field read the ground again.");
+        section.Project.History.Undo();
+        section.LoadBaseInView();
+        Require(asked.SequenceEqual(["c1", "c2", "c1"]), "Undo left the other base's ground.");
+
+        // Single letters switch the view, but not while someone types.
+        Require(!section.HandleViewKey(Key.O, isTyping: true, isViewFocused: false)
+            && section.MapView.View.Mode == MapViewMode.Top, "A typed letter switched the view.");
+        Require(section.HandleViewKey(Key.O, isTyping: false, isViewFocused: false)
+            && section.MapView.View.Mode == MapViewMode.Free, "O didn't show the 3D view.");
+        Require(!section.HandleViewKey(Key.Tab, isTyping: false, isViewFocused: false)
+            && section.HandleViewKey(Key.Tab, isTyping: false, isViewFocused: true)
+            && section.MapView.View.Mode == MapViewMode.Top,
+            "Tab must move the focus, except in the map view, where it switches the view.");
+
+        section.HandleViewKey(Key.I, isTyping: false, isViewFocused: false);
+        section.MapView.View.LookAt(new Vector3(20, 10, 30), 40);
+        var pose = section.MapView.View.CurrentPose;
+        Require(section.SaveProject(), "The map wasn't saved.");
+        section.CloseProject();
+        Require(section.MapView.Data is null, "A closed project left its ground.");
+
+        await section.UseProjectAsync(MapProject.Open(folder));
+        section.LoadBaseInView();
+        var restored = section.MapView.View.CurrentPose;
+        Require(section.MapView.View.Mode == MapViewMode.Isometric
+            && section.MapView.ModeSelector.SelectedIndex == 2
+            && (restored.Position - pose.Position).Length < 0.01
+            && Math.Abs(restored.Width - pose.Width) < 0.01,
+            "The saved view didn't come back.");
+        section.Shutdown();
+    }
+
     public static Task CheckNewMap(Application application, string root)
     {
         var support = MapSupport.Parse(SupportJson);
@@ -671,7 +730,7 @@ internal static class MapSectionChecks
             foreach (var control in new DependencyObject[]
             {
                 section.StatusStrip, section.Status, section.Details, section.FilterBox,
-                section.ObjectList, section.MapViewPlaceholder, section.MapViewNotice,
+                section.ObjectList, section.MapView.View, section.MapView.ModeSelector,
                 section.ProjectPanel, section.FieldsPanel, section.TitleEditor,
                 section.TitleError, section.PackIdEditor, section.PackIdError,
                 section.AuthorEditor, section.AuthorError, section.VersionEditor,
@@ -707,7 +766,7 @@ internal static class MapSectionChecks
                 new Size(window.MinWidth, window.MinHeight));
             foreach (var element in new FrameworkElement[]
             {
-                section.FilterBox, section.ObjectList, section.MapViewPlaceholder,
+                section.FilterBox, section.ObjectList, section.MapView,
                 section.ProjectPanel, section.TitleEditor, section.PackIdEditor,
                 section.AuthorEditor, section.VersionEditor, section.DescriptionEditor,
                 section.BasePicker, section.UndoButton, section.RedoButton

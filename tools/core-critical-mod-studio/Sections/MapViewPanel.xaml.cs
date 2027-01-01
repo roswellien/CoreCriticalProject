@@ -1,7 +1,9 @@
 using System.Globalization;
+using System.Numerics;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Media3D;
 using CoreCriticalModStudio.Core;
 using CoreCriticalModStudio.Viewer;
 using Microsoft.Win32;
@@ -116,6 +118,47 @@ public partial class MapViewPanel : UserControl
     {
         View.ShowPicture = !View.ShowPicture;
         PictureSwitch.IsChecked = View.ShowPicture;
+    }
+
+    public MapViewState CaptureView()
+    {
+        var pose = View.CurrentPose;
+        var camera = new StudioCamera(
+            [pose.Position.X, pose.Position.Y, pose.Position.Z],
+            [pose.Look.X, pose.Look.Y, pose.Look.Z], [pose.Up.X, pose.Up.Y, pose.Up.Z]);
+        return new MapViewState(View.Mode, camera, pose.Width);
+    }
+
+    public void RestoreView(MapViewState saved)
+    {
+        if (saved.Camera is { } camera)
+        {
+            View.Restore(saved.Mode, new MapCameraPose(
+                new Point3D(camera.Position[0], camera.Position[1], camera.Position[2]),
+                new Vector3D(camera.Look[0], camera.Look[1], camera.Look[2]),
+                new Vector3D(camera.Up[0], camera.Up[1], camera.Up[2]),
+                // Only the free view has no width, and it doesn't use one.
+                saved.Width ?? 1000));
+        }
+        SetMode(saved.Mode);
+    }
+
+    public static Vector3 PositionOf(MapObject item) =>
+        new((float)item.X, (float)item.Y, (float)item.Z);
+
+    /// <summary>How the map view shows one object of a project.</summary>
+    public static MapViewItem ItemFor(MapObject item, bool isSelected)
+    {
+        var colour = item.IsTrigger ? Colors.MediumPurple : item.IsNav ? Colors.Gold
+            : item.Faction switch
+            {
+                "player" => Colors.LimeGreen,
+                "friendly" => Colors.DeepSkyBlue,
+                "enemy" => Colors.IndianRed,
+                _ => Colors.LightGray
+            };
+        return new MapViewItem(item, item.AssetType, PositionOf(item), item.YawDegrees, colour,
+            isSelected, item.IsTrigger ? item.TriggerRadius : null);
     }
 
     /// <summary>Asks for the Mech3AX folder, saves it for this computer and loads again.</summary>
