@@ -269,6 +269,18 @@ def minimum_triangles(part):
     return max(closed_floor, topology_floor)
 
 
+def keep_above_ground(source, reduced):
+    """Lift corners that simplifying pushed below the source's lowest point.
+
+    A fitted mech stands on that point, so one such corner puts a foot into the ground.
+    """
+    ground = min(vertex["position"][2] for obj in source["objects"] for vertex in obj["vertices"])
+    for obj in reduced["objects"]:
+        for vertex in obj["vertices"]:
+            x, y, z = vertex["position"]
+            vertex["position"] = [x, y, max(z, ground)]
+
+
 def reduce_scene(scene, target, height, *, blender=None, temporary_root=None):
     """Apply Collapse per boundary partition, then refuse an unreachable target."""
     count = sum(len(obj["vertices"]) // 3 for obj in scene["objects"])
@@ -321,6 +333,7 @@ def reduce_scene(scene, target, height, *, blender=None, temporary_root=None):
             after, kept = before, kept + 1
         accepted.append(after)
     reduced = _scene(accepted)
+    keep_above_ground(scene, reduced)
     actual = sum(len(obj["vertices"]) // 3 for obj in reduced["objects"])
     require(actual <= target, "lod target", f"Protected boundaries retain {actual} of {count} triangles, above target {target}; choose a higher target or authored LOD 1.")
     return reduced, {"source_triangles": count, "target_triangles": target, "triangles": actual,
