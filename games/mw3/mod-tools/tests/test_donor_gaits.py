@@ -1,0 +1,189 @@
+"""Authored numerical contracts, shared with the actual native solver test."""
+import copy
+import json
+import math
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+TOOLS = Path(__file__).resolve().parents[1]
+ROOT = TOOLS.parents[2]
+sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(ROOT/'tools/packs'))
+import donor_gaits as g
+from donor_gait_check import integrate_velocity, retarget
+
+FIXTURE = ROOT/'tests/fixtures/donor-gaits/parity-v1.json'
+
+
+def authored_frames(factor=1.):
+    parents = dict(hip=None, torso='hip', lthigh='hip', rthigh='hip', lcalf='lthigh',
+                   rcalf='rthigh', lfoot='hip', rfoot='hip')
+    points = dict(hip=[0, 5, 0], torso=[0, 1, 0], lthigh=[-1, 0, 0], rthigh=[1, 0, 0],
+                  lcalf=[0, -3, 2], rcalf=[0, -3, 2], lfoot=[-1, -5, 0], rfoot=[1, -5, 0])
+    local, world = {}, {}
+    for name, point in points.items():
+        matrix = np.eye(4)
+        matrix[:3, 3] = np.array(point)*factor
+        local[name] = matrix
+        parent = parents[name]
+        world[name] = world[parent]@matrix if parent else matrix.copy()
+    return dict(local=local, world=world, parents=parents)
+
+
+def authored_references(factor):
+    donor, target = authored_frames(), authored_frames(factor)
+    return dict(donor=[donor, donor], target=[target, target],
+                donor_legs=[{s:g.leg_geometry(donor,s) for s in 'lr'}]*2,
+                target_legs=[{s:g.leg_geometry(target,s) for s in 'lr'}]*2,
+                height=10, epsilon=1e-4)
+
+
+def authored_controller(factor=1.):
+    frames = authored_frames(factor)
+    names = list(frames['local'])
+    nodes = []
+    for name, matrix in frames['local'].items():
+        parent = frames['parents'][name]
+        nodes.append(dict(name=name, parent_indices=[names.index(parent)] if parent else [],
+                          child_indices=[i for i,n in enumerate(names) if frames['parents'][n] == name],
+                          data={'Object3d':{'transform':{'Matrix':{f'r{col}{row}':float(matrix[row,col])
+                                                                 for row in range(3) for col in range(4)}}}}))
+    return dict(nodes=nodes, basis=dict(forward='-Z',up='+Y',units=1))
+
+
+class DonorGaitTests(unittest.TestCase):
+    def setUp(self):
+        self.data = json.loads(FIXTURE.read_text())
+
+    def test_refusing_reach_and_native_angles_from_hand_calculation(self):
+        for row in self.data['legs']:
+            with self.subTest(row['name']):
+                geometry = {key: np.float32(row[key]) for key in ('a', 'b', 'hip_x')}
+                geometry.update(t=np.array(row['t'], np.float32), reach=np.float32(row['a']+row['b']))
+                if not row['admitted']:
+                    with self.assertRaises(g.GaitError):
+                        g.solve_leg(geometry, row['p'], row['chicken'])
+                else:
+                    actual = g.solve_leg(geometry, row['p'], row['chicken'])
+                    for name in ('cosine', 'knee', 'thigh', 'roll'):
+                        self.assertAlmostEqual(actual[name], row[name], delta=1e-6)
+
+    def test_native_duration_footfall_order_rate_and_velocity(self):
+        actual = g.initialize(self.data['motion'], 'walk')
+        expected = self.data['native']
+        for name in ('duration', 'stride', 'mult', 'best'):
+            self.assertAlmostEqual(actual[name], expected[name], delta=1e-6)
+        np.testing.assert_allclose(actual['events'], expected['events'], atol=1e-6)
+        np.testing.assert_allclose(actual['velocities'][:, 2], expected['velocity'], atol=1e-4)
+        # N keys give N velocity intervals, although serialized stride is N-1.
+        self.assertAlmostEqual(integrate_velocity(actual['velocities'], 0, float(actual['duration']), actual['duration']), -4, delta=1e-5)
+
+    def test_wrapped_translation_uses_appended_first_key(self):
+        tracks, duration = g.decode_motion(self.data['motion'], 'walk')
+        row = self.data['wrapped']
+        time = float(duration)*row['time_fraction']
+        self.assertAlmostEqual(g.sample(tracks['hip'], time, duration)[0][2], row['hip_z'])
+        self.assertAlmostEqual(g.sample(tracks['lfoot'], time, duration)[0][2], row['left_z'])
+
+    def test_bad_timing_counts_and_quaternions_refuse(self):
+        for field, value in (('loop_time', 0), ('loop_time', float('nan')), ('frame_count', 1)):
+            document = copy.deepcopy(self.data['motion'])
+            document[field] = value
+            with self.assertRaises(g.GaitError):
+                g.decode_motion(document, 'walk')
+        document = copy.deepcopy(self.data['motion'])
+        document['parts'][0]['frames'].pop()
+        with self.assertRaises(g.GaitError):
+            g.decode_motion(document, 'walk')
+
+    def test_scalar_first_and_native_shortest_path(self):
+        np.testing.assert_array_equal(g.quat_matrix([1, 0, 0, 0]), np.eye(4))
+        np.testing.assert_allclose(g.slerp([1, 0, 0, 0], [-1, 0, 0, 0], .3), [1, 0, 0, 0], atol=1e-7)
+        q = [math.cos(.4), math.sin(.4), 0, 0]
+        np.testing.assert_allclose(g.matrix_quat(g.quat_matrix(q)), q, atol=1e-7)
+
+    def test_visual_solver_hand_calculation_and_clamp_counterexample(self):
+        visual = self.data['visual']
+        bones, references, current = [], [], {}
+        for row in visual['bones']:
+            matrix = np.eye(4)
+            matrix[:3, 3] = row['point']
+            bones.append(dict(name=row['name'], control=row['control'], parent=row['parent'], rest=matrix.reshape(-1).tolist()))
+            references.append(dict(name=row['control'], rest=matrix.reshape(-1).tolist()))
+            current[row['control']] = matrix
+        rig = dict(bones=bones, references=references, walk_x=[0, 0], walk_z=[1, 1], hip_drop=0, ground_reference=True)
+        current['lfoot'][0, 3] += 1
+        world, _, clamps = retarget(rig, current)
+        self.assertEqual(clamps, 0)
+        np.testing.assert_allclose(world[7, :3, 3], visual['left_knee'], atol=1e-7)
+        for first, second in visual['segments']:
+            expected = np.linalg.norm(np.array(visual['bones'][first]['point'])-visual['bones'][second]['point'])
+            self.assertAlmostEqual(np.linalg.norm(world[first, :3, 3]-world[second, :3, 3]), expected)
+        current['lfoot'][0, 3] = 20
+        self.assertGreater(retarget(rig, current)[2], 0)
+
+    def test_transfer_shorter_longer_and_unequal_height_anchors(self):
+        for factor in (.7, 1.4):
+            refs = authored_references(factor)
+            document = g.transfer(self.data['motion'], refs, factor, 'walk')
+            tracks, _ = g.decode_motion(document, 'walk')
+            self.assertAlmostEqual(tracks['hip'][0][0, 1], 5*factor, delta=1e-6)
+            self.assertAlmostEqual(tracks['lfoot'][0][0, 1], -5*factor, delta=1e-6)
+            self.assertAlmostEqual(tracks['lfoot'][0][0, 2], -factor, delta=1e-6)
+            self.assertAlmostEqual(document['loop_time'], 4/30, delta=1e-7)
+            self.assertAlmostEqual(g.validate(document, self.data['motion'], refs, factor, 'walk', False)['stride'], 3*factor, delta=1e-6)
+
+    def test_stride_exactly_one_and_below_one(self):
+        refs = authored_references(1.)
+        for stride in (1., .99999):
+            donor = copy.deepcopy(self.data['motion'])
+            for i, frame in enumerate(donor['parts'][0]['frames']):
+                frame['translation']['z'] = -i*stride/3
+            document = g.transfer(donor, refs, 1., 'walk')
+            if stride < 1:
+                with self.assertRaisesRegex(g.GaitError, 'stride'):
+                    g.validate(document, donor, refs, 1., 'walk', False)
+            else:
+                self.assertEqual(g.validate(document, donor, refs, 1., 'walk', False)['stride'], 1.)
+                self.assertEqual(g.initialize(document, 'walk')['mult'], 1.)
+
+    def test_rotation_delta_keeps_target_rest_and_ignored_translation(self):
+        refs = authored_references(1.)
+        target = refs['target'][0]
+        target['local']['torso'] = g.quat_matrix([math.cos(.2), 0, math.sin(.2), 0])
+        target['local']['torso'][:3, 3] = [0, 2, 0]
+        target['world']['torso'] = target['world']['hip']@target['local']['torso']
+        document = g.transfer(self.data['motion'], refs, 1., 'walk')
+        track = g.decode_motion(document, 'walk')[0]['torso']
+        np.testing.assert_allclose(track[0], np.tile([0, 2, 0], (4, 1)), atol=1e-6)
+        np.testing.assert_allclose(g.quat_matrix(track[1][0]), g.quat_matrix([math.cos(.2), 0, math.sin(.2), 0]), atol=1e-6)
+
+    def test_lod_standing_landmarks_rotations_basis_and_knee_sign_refuse(self):
+        donor, target = authored_controller(), authored_controller(1.4)
+        refs = g.references([donor, donor], [target, target], {'parts':[]}, 10.)
+        self.assertAlmostEqual(refs['s0'], 1.4, delta=1e-6)
+        g.validate_knee_stance(refs['target'][0], True, 1e-4)
+        with self.assertRaisesRegex(g.GaitError, 'knee direction'):
+            g.validate_knee_stance(refs['target'][0], False, 1e-4)
+        distant = copy.deepcopy(target)
+        distant['nodes'][-1]['data']['Object3d']['transform']['Matrix']['r31'] += .01
+        with self.assertRaisesRegex(g.GaitError, 'landmark'):
+            g.references([donor, donor], [target, distant], {'parts':[]}, 10.)
+        tilted = copy.deepcopy(target)
+        tilted['basis']['up'] = '+Z'
+        with self.assertRaisesRegex(g.GaitError, 'basis'):
+            g.references([donor, donor], [target, tilted], {'parts':[]}, 10.)
+
+    def test_transition_forcing_and_literal_out_of_range_refusal(self):
+        bounds = g.validate_transitions([['motion',['stand',['trans',[0,0]],'step',['trans',[.01,.03]]]]])
+        self.assertEqual(bounds['stand'], [0,.01])
+        self.assertEqual(bounds['step'], [0,.05])
+        with self.assertRaisesRegex(g.GaitError, 'bounds'):
+            g.validate_transitions([['motion',['run',['trans',[.8,1.45]]]]])
+
+
+if __name__ == '__main__':
+    unittest.main()

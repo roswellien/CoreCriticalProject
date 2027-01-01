@@ -53,7 +53,7 @@ public sealed record DonorFitRun(
         if (Warnings.Count == 0) lines.Add("No warnings.");
         else
         {
-            lines.Add($"Warnings ({Warnings.Count}):");
+            lines.Add($"Fit and movement checks ({Warnings.Count}):");
             foreach (string warning in Warnings) lines.Add("• " + warning);
         }
         return string.Join("\n", lines);

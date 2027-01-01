@@ -1,0 +1,364 @@
+"""Measure the fixed-length visual pose, ground contact and native-speed slip.
+
+This is the offline counterpart of donor_retarget.hpp's unhinged fitted rig.
+The shared authored parity fixture tests both implementations. Render inputs are
+saved here, from these same measured poses, rather than from a preview script.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+
+from donor_gaits import (AXIS, F, MOVING, controller_frames, initialize, leg_geometry,
+                         pose, quat_matrix, require, sample, solve_leg)
+
+
+def rotation(matrix):
+    result = matrix.copy()
+    result[:3, 3] = 0
+    result[:3, :3] /= np.linalg.norm(result[:3, :3], axis=0)
+    return result
+
+
+def swing(first, second):
+    first, second = first/np.linalg.norm(first), second/np.linalg.norm(second)
+    cosine = max(-1., min(1., float(first@second)))
+    axis = np.cross(first, second)
+    result = np.eye(4)
+    if cosine < -.999999:
+        axis = np.cross(first, [1, 0, 0] if abs(first[0]) < .8 else [0, 1, 0])
+        axis /= np.linalg.norm(axis)
+        result[:3, :3] = 2*np.outer(axis, axis)-np.eye(3)
+    else:
+        x, y, z = axis
+        cross = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+        result[:3, :3] += cross+cross@cross/(1+cosine)
+    return result
+
+
+def retarget(rig, current, drop=None):
+    """Return world matrices, locomotion blend and every reach clamp."""
+    require(not any(rig.get(flag, False) for flag in ("hinge_axes", "source_joint_pose")),
+            "This fitted gait check needs an explicit profile for the selected rig policy.")
+    bones = rig["bones"]
+    rest = {b["name"]: np.asarray(b["rest"], float).reshape(4, 4) for b in bones}
+    reference = {r["name"]: np.asarray(r["rest"], float).reshape(4, 4) for r in rig["references"]}
+    h, h0 = current["hip"][:3, 3], reference["hip"][:3, 3]
+    change = 0.
+    for name in ("lfoot", "rfoot", "lthigh", "rthigh"):
+        if name in current:
+            change = max(change, float(np.linalg.norm(current[name][:3, 3]-h-reference[name][:3, 3]+h0)),
+                         float(np.max(np.abs(current[name][:3, :3]-reference[name][:3, :3]))))
+    blend = max(0., min(1., (change-.005)/.075))
+    blend = blend*blend*(3-2*blend)
+    travel = (h-h0).copy()
+    travel[2] = 0
+    current = {name: matrix.copy() for name, matrix in current.items()}
+    for matrix in current.values():
+        matrix[:3, 3] -= travel
+    root_delta = current["hip"][:3, 3]-reference["hip"][:3, 3]
+    root_delta[2] -= blend*(rig["hip_drop"] if drop is None else drop)
+    def rotated(bone, control, origin):
+        result = rotation(current[control]) @ np.linalg.inv(rotation(reference[control])) @ rest[bone]
+        result[:3, 3] = origin
+        return result
+    def point(matrix, position):
+        return (matrix @ np.append(position, 1))[:3]
+    want = {"Pelvis": rotated("Pelvis", "hip", rest["Pelvis"][:3, 3]+root_delta)}
+    body = want["Pelvis"] @ np.linalg.inv(rest["Pelvis"])
+    want["Torso_Twist"] = rotated("Torso_Twist", "torso", point(body, rest["Torso_Twist"][:3, 3]))
+    torso = want["Torso_Twist"] @ np.linalg.inv(rest["Torso_Twist"])
+    for side, prefix in (("Left", "l"), ("Right", "r")):
+        upper, lower = "Upperarm_"+side, "Forearm_"+side
+        want[upper] = rotated(upper, prefix+"arm", point(torso, rest[upper][:3, 3]))
+        arm = want[upper] @ np.linalg.inv(rest[upper])
+        want[lower] = (rotated(lower, prefix+"hand", point(arm, rest[lower][:3, 3]))
+                       if prefix+"hand" in current else arm @ rest[lower])
+    if "Torso_Head" in rest and "head" in current:
+        want["Torso_Head"] = rotated("Torso_Head", "head", point(torso, rest["Torso_Head"][:3, 3]))
+    clamps = 0
+    for index, side in enumerate(("Left", "Right")):
+        prefix = "l" if index == 0 else "r"
+        thigh, calf, foot = (part+"_"+side for part in ("Thigh", "Calf", "Foot0"))
+        h0, k0, a0 = (rest[name][:3, 3] for name in (thigh, calf, foot))
+        reference_foot = reference[prefix+"foot"][:3, 3].copy()
+        reference_foot[0] += (rig["walk_x"][index]-reference_foot[0])*blend
+        if rig["ground_reference"]:
+            reference_foot[2] += (rig["walk_z"][index]-reference_foot[2])*blend
+        goal = a0+current[prefix+"foot"][:3, 3]-reference_foot
+        ankle = point(np.linalg.inv(body), goal)
+        upper, lower = np.linalg.norm(k0-h0), np.linalg.norm(a0-k0)
+        ky = k0[1]
+        r1 = math.sqrt(max(1e-10, upper*upper-(ky-h0[1])**2))
+        dy = ankle[1]-ky
+        if abs(dy) >= lower:
+            dy = math.copysign(lower*.999, dy)
+            ankle[1] = ky+dy
+            clamps += 1
+        r2 = math.sqrt(max(1e-10, lower*lower-dy*dy))
+        dx, dz = ankle[0]-h0[0], ankle[2]-h0[2]
+        distance = math.hypot(dx, dz)
+        if distance < 1e-8:
+            dx, dz, distance = 1e-8, 0., 1e-8
+        target = max(abs(r1-r2)+1e-6, min(r1+r2-1e-6, distance))
+        if target != distance:
+            dx, dz = dx*target/distance, dz*target/distance
+            distance = target
+            ankle[0], ankle[2] = h0[0]+dx, h0[2]+dz
+            clamps += 1
+        goal = point(body, ankle)
+        ux, uz = dx/distance, dz/distance
+        along = (r1*r1-r2*r2+distance*distance)/(2*distance)
+        height = math.sqrt(max(0., r1*r1-along*along))
+        old = a0-h0
+        sign = 1 if (k0[0]-h0[0])*(-old[2])+(k0[2]-h0[2])*old[0] >= 0 else -1
+        knee = np.array([h0[0]+ux*along-sign*uz*height, ky,
+                         h0[2]+uz*along+sign*ux*height])
+        kw = point(body, knee)
+        old_upper, new_upper = (k0-h0).copy(), (knee-h0).copy()
+        old_upper[1] = new_upper[1] = 0
+        want[thigh] = rotation(body) @ swing(old_upper, new_upper) @ rest[thigh]
+        want[thigh][:3, 3] = point(body, h0)
+        want[calf] = swing(a0-k0, goal-kw) @ rest[calf]
+        want[calf][:3, 3] = kw
+        if "Knee_"+side in rest:
+            want["Knee_"+side] = want[calf] @ np.linalg.inv(rest[calf]) @ rest["Knee_"+side]
+        want[foot] = rotated(foot, prefix+"foot", goal)
+        foot_delta = want[foot] @ np.linalg.inv(rest[foot])
+        for bone in bones:
+            if bone["control"].startswith(prefix+"toe") and bone["control"] in current:
+                want[bone["name"]] = rotated(bone["name"], bone["control"], point(foot_delta, rest[bone["name"]][:3, 3]))
+    world = []
+    for bone in bones:
+        name, parent = bone["name"], bone["parent"]
+        matrix = want.get(name)
+        if matrix is None:
+            matrix = (world[parent] @ np.linalg.inv(rest[bones[parent]["name"]]) @ rest[name]
+                      if parent >= 0 else rest[name].copy())
+        world.append(matrix)
+    for matrix in world:
+        matrix[:3, 3] += travel
+    return np.asarray(world), blend, clamps
+
+
+def control_pose(frames, tracks, time, duration):
+    local = {name: matrix.copy() for name, matrix in frames["local"].items()}
+    for name, track in tracks.items():
+        position, q = sample(track, time, duration)
+        matrix = pose(position, q, zero_travel=name == "hip")
+        if name not in ("hip", "lfoot", "rfoot"):
+            matrix[:3, 3] = local[name][:3, 3]
+        local[name] = matrix
+    if "chicken" in frames:
+        if "legs" not in frames:
+            frames["legs"] = {s: leg_geometry(frames, s) for s in "lr"}
+        geometry = frames["legs"]
+        for side in "lr":
+            result = solve_leg(geometry[side], local[side+"foot"][:3, 3], frames["chicken"],
+                               "visual-input", side, float(time)*30)
+            pitch, roll = result["thigh"], result["roll"]
+            thigh_rotation = (quat_matrix([math.cos(roll/2), 0, 0, math.sin(roll/2)]) @
+                              quat_matrix([math.cos(pitch/2), math.sin(pitch/2), 0, 0]))
+            knee = result["knee"]
+            calf_rotation = quat_matrix([math.cos(knee/2), math.sin(knee/2), 0, 0])
+            for name, matrix in ((side+"thigh", thigh_rotation), (side+"calf", calf_rotation)):
+                matrix[:3, 3] = local[name][:3, 3]
+                local[name] = matrix
+    world = {}
+    def visit(name):
+        if name not in world:
+            parent = frames["parents"][name]
+            world[name] = (visit(parent) if parent else np.eye(4)) @ local[name]
+        return world[name]
+    for name in local:
+        visit(name)
+    return {name: AXIS @ matrix @ AXIS.T for name, matrix in world.items()}
+
+
+def scene_vertices(scene):
+    vertices = {}
+    for obj in scene["objects"]:
+        for corner in obj["vertices"]:
+            owner = corner["weights"][0][0]
+            require(len(corner["weights"]) == 1 and corner["weights"][0][1] == 1,
+                    "Gait check requires rigid ownership.")
+            vertices.setdefault(owner, []).append(corner["position"]+[1])
+    return {name: np.asarray(points) for name, points in vertices.items()}
+
+
+def stock_sole_vertices(controller, standing):
+    frames = controller_frames(controller, standing)
+    vertices = {}
+    for node in controller["nodes"]:
+        name, model = node["name"].lower(), node.get("model_index")
+        ancestor = name
+        while ancestor and ancestor not in ("lfoot", "rfoot"):
+            ancestor = frames["parents"][ancestor]
+        if ancestor and model is not None and model >= 0:
+            points = controller["models"][model]["vertices"]
+            if points:
+                vertices[name] = (ancestor[0], np.array([[p[a] for a in "xyz"]+[1] for p in points]))
+    return vertices
+
+
+def integrate_velocity(velocities, start, end, duration):
+    """Exact integral of the native 60-key linear velocity track in phase time.
+
+    Actual velocity is rate*v and dt=dphase/rate, so the rate cancels here.
+    This includes the velocity closing key, not the serialized hip discontinuity.
+    """
+    total = 0.
+    n = len(velocities)
+    cuts = [start]+[float(duration)*i/n for i in range(1, n) if start < float(duration)*i/n < end]+[end]
+    def value(time):
+        first, second, fraction = __import__("donor_gaits").phase(time, duration, n)
+        return float((velocities[second, 2]-velocities[first, 2])*fraction+velocities[first, 2])
+    for first, last in zip(cuts, cuts[1:]):
+        total += .5*(value(first)+value(last))*(last-first)
+    return total
+
+
+def check_visual(project, document, donor_document, refs, scenes, scale, drop, gait):
+    target = initialize(document, gait)
+    stock = initialize(donor_document, gait)
+    duration = target["duration"]
+    # Include each key of the actual native 60-frame playback and midpoints.
+    times = [float(F(F(i)*duration/F(120))) for i in range(121)]
+    failures, lod_reports = [], []
+    for lod, scene in enumerate(scenes):
+        rig = project["rig"]
+        names = [b["name"] for b in rig["bones"]]
+        index = {name: i for i, name in enumerate(names)}
+        rest = np.array([np.array(b["rest"]).reshape(4, 4) for b in rig["bones"]])
+        inverses = np.linalg.inv(rest)
+        vertices = scene_vertices(scene)
+        soles = {s: [name for name in vertices if name in ("Foot0_"+s, "Toe_"+s)] for s in ("Left", "Right")}
+        require(all(soles.values()), "Both fitted feet need sole geometry.")
+        standing_low = [min(float(vertices[name][:, 2].min()) for name in soles[s]) for s in ("Left", "Right")]
+        require(max(map(abs, standing_low)) <= refs["epsilon"], "Standing sole is not on the ground.")
+        full_height = max(points[:, 2].max() for points in vertices.values())-min(points[:, 2].min() for points in vertices.values())
+        require(abs(full_height-project["target_height"]) <= refs["epsilon"], "Standing height changed.")
+        poses, deltas, clamp_frames, gaps, length_change, bends, low, ankle = [], [], [], {}, 0., [], [], []
+        for i, time in enumerate(times):
+            current = control_pose(refs["target"][lod], target["tracks"], time, duration)
+            world, blend, clamps = retarget(rig, current, drop)
+            delta = world @ inverses
+            poses.append(world)
+            deltas.append(delta)
+            if clamps:
+                clamp_frames.append(dict(frame=i/2, phase=time/float(duration), clamps=clamps))
+            for joint, first, last in (("hip", "Pelvis", "Thigh"), ("knee", "Thigh", "Calf"),
+                                       ("ankle", "Calf", "Foot0"), ("shoulder", "Torso_Twist", "Upperarm"),
+                                       ("elbow", "Upperarm", "Forearm")):
+                for side in ("Left", "Right"):
+                    a = first if first in index else first+"_"+side
+                    b = last+"_"+side
+                    pivot = np.append(rest[index[b]][:3, 3], 1)
+                    gap = float(np.linalg.norm((delta[index[a]]@pivot-delta[index[b]]@pivot)[:3]))
+                    gaps[joint+"_"+side] = max(gaps.get(joint+"_"+side, 0), gap)
+            frame_low, frame_ankle = [], []
+            for side in ("Left", "Right"):
+                h, k, a = (index[part+"_"+side] for part in ("Thigh", "Calf", "Foot0"))
+                for first, second in ((h, k), (k, a), (index["Upperarm_"+side], index["Forearm_"+side])):
+                    length = np.linalg.norm(world[second, :3, 3]-world[first, :3, 3])
+                    original = np.linalg.norm(rest[second, :3, 3]-rest[first, :3, 3])
+                    length_change = max(length_change, abs(float(length/original)-1))
+                body = world[index["Pelvis"]] @ inverses[index["Pelvis"]]
+                local_knee = (np.linalg.inv(body) @ np.append(world[k, :3, 3], 1))[:3]
+                local_ankle = (np.linalg.inv(body) @ np.append(world[a, :3, 3], 1))[:3]
+                old_chain = rest[a, :3, 3]-rest[h, :3, 3]
+                old_upper = rest[k, :3, 3]-rest[h, :3, 3]
+                chain, upper = local_ankle-rest[h, :3, 3], local_knee-rest[h, :3, 3]
+                original_sign = old_upper[0]*(-old_chain[2])+old_upper[2]*old_chain[0]
+                new_sign = upper[0]*(-chain[2])+upper[2]*chain[0]
+                if original_sign*new_sign < -refs["epsilon"]**2:
+                    bends.append(dict(frame=i/2, side=side, signed_bend=float(new_sign)))
+                frame_low.append(min(float((vertices[name]@delta[index[name]].T)[:, 2].min()) for name in soles[side]))
+                frame_ankle.append(float(-world[a, 0, 3]))  # donor X is native -Z
+            low.append(frame_low)
+            ankle.append(frame_ankle)
+        low, ankle = np.asarray(low), np.asarray(ankle)
+        if clamp_frames:
+            failures.append(dict(lod=lod, check="reach_clamps", frames=clamp_frames))
+        if max(gaps.values()) > refs["epsilon"] or length_change > 1e-5:
+            failures.append(dict(lod=lod, check="joints_or_lengths", gaps=gaps, length_change=length_change))
+        if bends:
+            failures.append(dict(lod=lod, check="knee_direction", frames=bends))
+        # Stock sole penetration is a measured baseline, not an invented plane.
+        # Its geometry is provided separately so fitted drawables cannot hide it.
+        stock_soles = refs.get("stock_soles", [None, None])[lod]
+        stock_low = []
+        for time in times:
+            current = control_pose(refs["donor"][lod], stock["tracks"], time, duration)
+            minima = []
+            for side in "lr":
+                points = [float((vertices_ @ (AXIS.T@current[name]@AXIS).T)[:, 1].min())
+                          for name, (owner, vertices_) in (stock_soles or {}).items() if owner == side]
+                minima.append(min(points) if points else 0.)
+            stock_low.append(minima)
+        stock_low = np.asarray(stock_low)
+        for i in range(len(times)):
+            for side in range(2):
+                if low[i, side] < min(0., stock_low[i, side])-refs["epsilon"]:
+                    failures.append(dict(lod=lod, check="sole_penetration", frame=i/2,
+                                         side=side, measured=float(low[i, side]), stock=float(stock_low[i, side])))
+            if gait in MOVING and min(low[i]) > refs["epsilon"]:
+                failures.append(dict(lod=lod, check="ground_support", frame=i/2, error=float(min(low[i]))))
+        slip, slip_failures = [], []
+        if gait in MOVING:
+            previous_wd = None
+            for i, time in enumerate(times):
+                current_d = control_pose(refs["donor"][lod], stock["tracks"], time, duration)
+                wd = np.array([-current_d[s+"foot"][0, 3] for s in "lr"])
+                if i:
+                    travel_t = integrate_velocity(target["velocities"], times[i-1], time, duration)
+                    travel_d = integrate_velocity(stock["velocities"], times[i-1], time, duration)
+                    for side, prefix in enumerate("lr"):
+                        # Native contact is ankle height relative to its standing reference.
+                        def contact(at):
+                            frame = control_pose(refs["donor"][lod], stock["tracks"], at, duration)
+                            return abs(frame[prefix+"foot"][2, 3]-refs["donor"][lod]["world"][prefix+"foot"][1, 3]) <= .2
+                        if contact(times[i-1]) and contact(time):
+                            fitted_slip = abs(travel_t+ankle[i, side]-ankle[i-1, side])
+                            stock_slip = abs(travel_d+wd[side]-previous_wd[side])
+                            allowed = scale*stock_slip+refs["epsilon"]
+                            row = dict(frame=i/2, side=prefix, slip=float(fitted_slip), stock=float(stock_slip), allowed=float(allowed))
+                            slip.append(row)
+                            if fitted_slip > allowed:
+                                slip_failures.append(row)
+                previous_wd = wd
+            if slip_failures:
+                failures.append(dict(lod=lod, check="stance_slip", frames=slip_failures))
+        lod_reports.append(dict(lod=lod, reach_clamps=sum(row["clamps"] for row in clamp_frames),
+                                clamp_frames=clamp_frames, gaps=gaps, length_change=length_change,
+                                minimum_sole=low.min(axis=0).tolist(), maximum_support=float(np.min(low, axis=1).max()),
+                                standing_height=float(full_height), knee_errors=bends, stance_slip=slip))
+    return dict(accepted=not failures, hip_drop=drop, scale=scale, cadence_factor=target['mult']/stock['mult'],
+                mult=target["mult"], lods=lod_reports, failures=failures)
+
+
+def write_strip_poses(output, project, document, refs, scenes, drop, gait):
+    native = initialize(document, gait)
+    rig = project["rig"]
+    vertices, owners = [], []
+    names = [b["name"] for b in rig["bones"]]
+    for obj in scenes[0]["objects"]:
+        for corner in obj["vertices"]:
+            vertices.append(corner["position"]+[1])
+            owners.append(names.index(corner["weights"][0][0]))
+    vertices, owners = np.asarray(vertices), np.asarray(owners)
+    inverse_rest = np.linalg.inv(np.array([np.array(b["rest"]).reshape(4, 4) for b in rig["bones"]]))
+    frames = []
+    for i in range(8):
+        time = float(native["duration"])*i/8
+        current = control_pose(refs["target"][0], native["tracks"], time, native["duration"])
+        world, _, clamps = retarget(rig, current, drop)
+        require(clamps == 0, "Strip pose clamps; regenerate the gait proposal.", gait, frame=i)
+        delta = world @ inverse_rest
+        posed = np.einsum("nij,nj->ni", delta[owners], vertices)[:, :3]
+        frames.append(posed)
+    np.savez_compressed(Path(output)/f"{project['model']}_{gait}-strip.npz", v=np.asarray(frames, F),
+                        owner=owners[::3], names=np.asarray(names), height=project["target_height"])
