@@ -1,0 +1,514 @@
+"""Tests of the server manager, with a stand-in for the game server.
+
+  python -m unittest test_server_manager      (in this folder)
+
+With MW3SERVER set to a real mw3server, its --check-config is asked about the lists, too.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import http.client
+import io
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import catalogue
+import game_server
+import passwords
+import server_settings
+import web
+from game_server import GameServer, GameServerError, Status
+from machine import ConfigError, Machine, read_config
+
+HERE = Path(__file__).resolve().parent
+PASSWORD = "correct horse battery"
+
+
+def make_program(folder: Path) -> Path:
+    """A program file that runs fake_mw3server.py."""
+    fake = HERE / "fake_mw3server.py"
+    if os.name == "nt":
+        program = folder / "mw3server.cmd"
+        program.write_text(f'@"{sys.executable}" "{fake}" %*\n')
+    else:
+        program = folder / "mw3server"
+        program.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake}" "$@"\n')
+        program.chmod(0o755)
+    return program
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def wait_until(condition, timeout_s: float = 15) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("waited too long")
+        time.sleep(0.02)
+
+
+class MachineTestCase(unittest.TestCase):
+    """Gives each test a machine with an empty folder."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name)
+        self.config = self.write_config()
+        self.machine = Machine(self.config)
+        # What the servers print goes to the journal of the machine, not into the test's output.
+        output = contextlib.redirect_stdout(io.StringIO())
+        output.__enter__()
+        self.addCleanup(output.__exit__, None, None, None)
+        self.addCleanup(lambda: self.machine.stop_all())
+
+    def write_config(self, **changes):
+        settings = {
+            "title": "Hermod",
+            "address": "127.0.0.1",
+            "port": free_port(),
+            "allowed_network": "127.0.0.0/8",
+            "program": make_program(self.folder).name,
+            "game_dir": "game",
+            "data_dir": "data",
+            "game_ports": [27930, 27940, 27941],
+            "host_names": ["Hermod"],
+        } | changes
+        path = self.folder / "machine.toml"
+        lines = [f"{key} = {json.dumps(value)}" for key, value in settings.items()]
+        path.write_text("\n".join(lines), encoding="utf-8")
+        return read_config(path)
+
+    def start_server(self, name: str = "Test") -> GameServer:
+        server = self.machine.create()
+        self.rename(server, name)
+        server.start()
+        return server
+
+    def rename(self, server: GameServer, name: str) -> None:
+        settings = server_settings.merge(server.settings)
+        settings["server"]["name"] = name
+        self.machine.change_settings(server.id, settings)
+
+
+class SettingsTest(MachineTestCase):
+    def test_file_says_what_was_set(self) -> None:
+        name = 'A "b" \\ \t ü 🤖 \x7f'
+        given = {"server": {"name": name}, "maps": {"rotation": ["c1mp1", "c1mp1"]}}
+        settings = server_settings.merge(given)
+        text = server_settings.to_toml(settings, "10.0.0.1", "C:\\game")
+        content = tomllib.loads(text)
+        self.assertEqual(content["server"]["name"], name)
+        self.assertEqual(content["server"]["address"], "10.0.0.1")
+        self.assertEqual(content["server"]["game_dir"], "C:\\game")
+        self.assertEqual(content["maps"]["rotation"], ["c1mp1", "c1mp1"])
+        path = self.folder / "server.toml"
+        path.write_text(text, encoding="utf-8")
+        self.assertEqual(server_settings.read(path), settings)
+
+    def test_refuses_what_it_does_not_know(self) -> None:
+        for given in (
+            None,
+            [],
+            {"server": []},
+            {"other": {}},
+            {"server": {"address": "0.0.0.0"}},
+            {"server": {"game_dir": "/etc"}},
+            {"server": {"port": "27930"}},
+            {"server": {"port": True}},
+            {"server": {"max_players": 2.5}},
+            {"start": {"automatic": 1}},
+            {"maps": {"rotation": []}},
+            {"maps": {"rotation": ["c9mp9"]}},
+            {"maps": {"rotation": [["c1mp1"]]}},
+            {"mechs": {"stock_variants": "none"}},
+            {"mechs": {"stock_variants": ["Timber Wolf: Primary"]}},
+        ):
+            with self.subTest(given=given), self.assertRaises(server_settings.SettingsError):
+                server_settings.merge(given)
+
+    def test_keeps_the_old_file_if_the_server_refuses_the_new_one(self) -> None:
+        server = self.machine.create()
+        before = server.settings_path.read_bytes()
+        settings = server_settings.merge(server.settings)
+        settings["server"]["max_players"] = 99
+        with self.assertRaisesRegex(server_settings.SettingsError, "must be from 2 to 8"):
+            self.machine.change_settings(server.id, settings)
+        self.assertEqual(server.settings_path.read_bytes(), before)
+        self.assertEqual(server.settings["server"]["max_players"], 8)
+        self.rename(server, "New")
+        self.assertEqual((server.folder / "server.toml.bak").read_bytes(), before)
+        self.assertEqual([path.name for path in server.folder.glob("*.new")], [])
+
+    def test_name_that_cannot_be_stored(self) -> None:
+        server = self.machine.create()
+        with self.assertRaises(server_settings.SettingsError):
+            self.rename(server, "\ud800")
+        self.assertEqual(server_settings.read(server.settings_path), server.settings)
+
+    @unittest.skipUnless(os.environ.get("MW3SERVER"), "needs MW3SERVER")
+    def test_real_server_takes_all_choices(self) -> None:
+        program = Path(os.environ["MW3SERVER"])
+        path = self.folder / "real.toml"
+        everything = {
+            "maps": {"rotation": sorted(catalogue.MAP_IDS)},
+            "mechs": {"stock_variants": sorted(catalogue.VARIANTS)},
+        }
+        for given in ({}, everything):
+            settings = server_settings.merge(given)
+            text = server_settings.to_toml(settings, "127.0.0.1", "game")
+            server_settings.write(path, text, program)
+        for mech in catalogue.MECHS:
+            # Accepted at its own weight, refused below: so the tons are right.
+            settings = server_settings.merge({"mechs": {"stock_variants": mech["variants"]}})
+            settings["mechs"]["max_tons"] = mech["tons"]
+            text = server_settings.to_toml(settings, "127.0.0.1", "game")
+            server_settings.write(path, text, program)
+            if mech["tons"] > 30:
+                settings["mechs"]["max_tons"] = mech["tons"] - 5
+                text = server_settings.to_toml(settings, "127.0.0.1", "game")
+                with self.assertRaises(server_settings.SettingsError):
+                    server_settings.write(path, text, program)
+
+
+class StatusTest(unittest.TestCase):
+    def read(self, *lines: str) -> Status:
+        status = Status()
+        for line in lines:
+            status.read_line(line, 100.0)
+        return status
+
+    def test_round(self) -> None:
+        lines = ["Listening 1.2.3.4:5 0/8", "Next Map c1mp1", "Players 2/8"]
+        lines += ["Player 7 Anna Lee", "Player 9 Bob", "Players Listed 2", "Lobby Timer 60"]
+        status = self.read(*lines)
+        self.assertEqual(status.players, {7: "Anna Lee", 9: "Bob"})
+        self.assertEqual((status.phase, status.timer_ends_at), ("lobby", 160.0))
+        lines += ["World Loading 1 7 9", "Next Map c1mp2"]
+        status = self.read(*lines)
+        self.assertEqual((status.phase, status.map_id), ("loading", "c1mp1"))
+        self.assertIsNone(status.timer_ends_at)
+        lines += ["Round Active 1", "Pilot Away 1 9", "Players 1/8", "Player 7 Anna Lee"]
+        status = self.read(*lines, "Players Listed 1")
+        self.assertEqual((status.phase, status.away), ("round", {9}))
+        status = self.read(
+            *lines, "Round Result 1 winner 7 7 5 0 9 1 2", "World Ended 1 kill_limit"
+        )
+        self.assertEqual(status.phase, "lobby")
+        self.assertEqual(status.away, set())
+        self.assertEqual(status.last_result["winner"], "Anna Lee")
+        self.assertEqual(status.last_result["map"], "c1mp1")
+        bob = {"name": "Bob", "kills": 1, "suicides": 2}
+        self.assertEqual(status.last_result["scores"][1], bob)
+
+    def test_draw_and_strangers(self) -> None:
+        status = self.read("Round Result 3 draw 7 1 0 9 2 0")
+        self.assertEqual(status.last_result["winner"], "")
+        self.assertEqual(status.last_result["scores"][0]["name"], "Pilot 9")
+
+    def test_timer_stops(self) -> None:
+        self.assertIsNone(self.read("Lobby Timer 60", "Lobby Timer Stopped").timer_ends_at)
+
+
+class GameServerTest(MachineTestCase):
+    def test_runs_and_takes_commands(self) -> None:
+        server = self.start_server("Arena")
+        wait_until(lambda: server.describe()["state"] == "running")
+        server.send("join 7 Anna Lee")
+        player = {"id": 7, "name": "Anna Lee", "away": False}
+        wait_until(lambda: server.describe()["players"] == [player])
+        server.send("map c1mp2")
+        wait_until(lambda: server.describe()["next_map"] == "c1mp2")
+        server.send("kick 8")
+        wait_until(lambda: server.describe()["refusal_count"] == 1)
+        server.send("kick 7")
+        wait_until(lambda: server.describe()["players"] == [])
+        for line in ("", "Players", "Lobby Timer x", "Round Result 1 winner 2 3", "Player 7"):
+            server.send(f"print {line}")
+        server.send("map c1mp1")
+        wait_until(lambda: server.describe()["next_map"] == "c1mp1")
+        log = server.log_after(0)
+        texts = [line["text"] for line in log["lines"]]
+        self.assertIn("Pilot Dropped 7 operator", texts)
+        self.assertNotIn("Players Listed 0", texts)
+        self.assertEqual(server.log_after(log["count"])["lines"], [])
+        server.stop()
+        self.assertEqual(server.describe()["state"], "stopped")
+        with self.assertRaises(GameServerError):
+            server.send("load")
+
+    def test_new_settings_count_from_the_next_start(self) -> None:
+        server = self.start_server("Old")
+        wait_until(lambda: server.describe()["state"] == "running")
+        self.rename(server, "New")
+        self.assertEqual(server.describe()["name"], "Old")
+        self.assertTrue(server.describe()["has_new_settings"])
+        server.restart()
+        wait_until(lambda: server.describe()["state"] == "running")
+        self.assertEqual(server.describe()["name"], "New")
+        self.assertFalse(server.describe()["has_new_settings"])
+
+    def test_starts_again_after_a_crash(self) -> None:
+        with mock.patch.object(game_server, "FIRST_RETRY_S", 0.1):
+            server = self.start_server("crash")
+            wait_until(lambda: "Failed to bind" in server.describe()["problem"])
+            self.assertEqual(server.describe()["state"], "failed")
+            self.rename(server, "fine")
+            wait_until(lambda: server.describe()["state"] == "running")
+            self.assertEqual(server.describe()["problem"], "")
+
+    def test_stop_during_the_wait_after_a_crash(self) -> None:
+        server = self.start_server("crash")
+        wait_until(lambda: server.describe()["state"] == "failed")
+        began_at = time.monotonic()
+        server.stop()
+        self.assertLess(time.monotonic() - began_at, 2)
+
+    @unittest.skipIf(os.name == "nt", "the stand-in's .cmd file would be killed, not the stand-in")
+    def test_ends_one_that_does_not_stop(self) -> None:
+        with mock.patch.object(game_server, "STOP_TIMEOUT_S", 0.5):
+            server = self.start_server("stuck")
+            wait_until(lambda: server.describe()["state"] == "running")
+            server.stop()
+        self.assertEqual(server.describe()["state"], "stopped")
+
+    def test_start_and_stop_at_the_same_time(self) -> None:
+        server = self.start_server()
+        changes = [server.restart, server.stop, server.start] * 4
+        threads = [threading.Thread(target=change) for change in changes]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+            self.assertFalse(thread.is_alive())
+        server.stop()
+        self.assertIsNone(server._process)
+
+
+class MachineTest(MachineTestCase):
+    def test_several_servers(self) -> None:
+        first, second = self.start_server("One"), self.start_server("Two")
+        for server in (first, second):
+            wait_until(lambda server=server: server.describe()["state"] == "running")
+        ports = [server.describe()["port"] for server in self.machine.servers()]
+        self.assertEqual(ports, [27930, 27940])
+        first.stop()
+        self.assertEqual(second.describe()["state"], "running")
+        self.machine.create()
+        with self.assertRaisesRegex(GameServerError, "All ports"):
+            self.machine.create()
+
+    def test_ports(self) -> None:
+        first, second = self.machine.create(), self.machine.create()
+        for port in (first.settings["server"]["port"], 27999):
+            settings = server_settings.merge(second.settings)
+            settings["server"]["port"] = port
+            with self.subTest(port=port), self.assertRaises(server_settings.SettingsError):
+                self.machine.change_settings(second.id, settings)
+
+    def test_same_servers_after_a_restart_of_the_machine(self) -> None:
+        running, stopped = self.start_server("One"), self.start_server("Two")
+        stopped.stop()
+        self.machine.stop_all()
+        self.assertEqual(running.describe()["state"], "stopped")
+        self.machine = Machine(self.config)
+        self.machine.start_wanted()
+        again = self.machine.server(running.id)
+        wait_until(lambda: again.describe()["state"] == "running")
+        self.assertEqual(self.machine.server(stopped.id).describe()["state"], "stopped")
+
+    def test_remove_keeps_the_settings(self) -> None:
+        server = self.start_server()
+        with self.assertRaisesRegex(GameServerError, "Stop the server first"):
+            self.machine.remove(server.id)
+        server.stop()
+        self.machine.remove(server.id)
+        self.assertEqual(self.machine.servers(), [])
+        kept = list((self.config.data_dir / "removed").glob("*/server.toml"))
+        self.assertEqual(len(kept), 1)
+        with self.assertRaises(GameServerError):
+            server.start()
+
+    def test_broken_settings_leave_the_others_alone(self) -> None:
+        good, bad = self.machine.create(), self.machine.create()
+        bad.settings_path.write_text("[server", encoding="utf-8")
+        self.machine = Machine(self.config)
+        self.assertEqual([server.id for server in self.machine.servers()], [good.id])
+
+    def test_wrong_machine_file(self) -> None:
+        for changes in (
+            {"allowed_network": "0.0.0.0/0"},
+            {"address": "localhost"},
+            {"game_ports": []},
+            {"game_ports": [1, 1]},
+            {"game_ports": ["27930"]},
+            {"surprise": 1},
+            {"port": 0},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ConfigError):
+                self.write_config(**changes)
+
+
+class PasswordTest(MachineTestCase):
+    def test_password_file(self) -> None:
+        path = self.folder / "password.json"
+        password_file = passwords.PasswordFile(path)
+        self.assertFalse(password_file.matches(""))
+        with self.assertRaises(ValueError):
+            password_file.set("short")
+        password_file.set(PASSWORD)
+        self.assertNotIn(PASSWORD, path.read_text())
+        self.assertTrue(password_file.matches(PASSWORD))
+        for wrong in ("", PASSWORD + " ", "\ud800" * 10, "x" * 100_000):
+            self.assertFalse(password_file.matches(wrong))
+        if os.name != "nt":
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+
+class WebTest(MachineTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.password_file = passwords.PasswordFile(self.folder / "password.json")
+        self.password_file.set(PASSWORD)
+        self.page = web.ControlServer(self.machine, self.password_file)
+        thread = threading.Thread(target=self.page.serve_forever, args=(0.05,))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.page.server_close)
+        self.addCleanup(self.page.shutdown)
+        self.host = f"127.0.0.1:{self.config.port}"
+        self.cookie = ""
+
+    def ask(self, method: str, path: str, body: object = None, **headers) -> tuple[int, dict]:
+        connection = http.client.HTTPConnection("127.0.0.1", self.config.port, timeout=10)
+        sent = {"Host": self.host, "Cookie": self.cookie}
+        if method == "POST":
+            sent["X-MW3-Control"] = "1"
+        sent |= {name.replace("_", "-"): value for name, value in headers.items()}
+        data = None if body is None and method == "GET" else json.dumps(body or {})
+        connection.request(method, path, data, sent)
+        response = connection.getresponse()
+        content = response.read()
+        self.headers = response.headers
+        connection.close()
+        is_json = response.headers["Content-Type"] == "application/json"
+        return response.status, json.loads(content) if is_json else {}
+
+    def sign_in(self) -> None:
+        status, _ = self.ask("POST", "/api/sign-in", {"password": PASSWORD})
+        self.assertEqual(status, 200)
+        self.cookie = self.headers["Set-Cookie"].split(";")[0]
+
+    def test_everything_needs_a_sign_in(self) -> None:
+        server = self.machine.create()
+        base = f"/api/servers/{server.id}"
+        for path in ("/api/servers", f"{base}/log", f"{base}/settings", "/api/other"):
+            self.assertEqual(self.ask("GET", path)[0], 401, path)
+        for path in ("/api/servers", f"{base}/action", f"{base}/settings", "/api/sign-out"):
+            self.assertEqual(self.ask("POST", path, {"action": "start"})[0], 401, path)
+        self.assertEqual(server.describe()["state"], "stopped")
+        status, start = self.ask("GET", "/api/start")
+        self.assertEqual(status, 200)
+        self.assertEqual(set(start), {"title", "is_signed_in", "has_password", "shortest_password"})
+
+    def test_sign_in_and_out(self) -> None:
+        self.sign_in()
+        self.assertIn("HttpOnly; SameSite=Strict", self.headers["Set-Cookie"])
+        self.assertEqual(self.ask("GET", "/api/servers"), (200, {"servers": []}))
+        self.assertEqual(self.ask("POST", "/api/sign-out")[0], 200)
+        self.assertEqual(self.ask("GET", "/api/servers")[0], 401)
+
+    def test_new_password_ends_sign_ins(self) -> None:
+        self.sign_in()
+        self.password_file.set(PASSWORD + "2")
+        self.assertEqual(self.ask("GET", "/api/servers")[0], 401)
+
+    def test_wrong_tries(self) -> None:
+        for _ in range(passwords.MOST_WRONG_TRIES - 1):
+            self.assertEqual(self.ask("POST", "/api/sign-in", {"password": "no"})[0], 403)
+        self.assertEqual(self.ask("POST", "/api/sign-in", {"password": "no"})[0], 429)
+        self.assertEqual(self.ask("POST", "/api/sign-in", {"password": PASSWORD})[0], 429)
+        later = time.monotonic() + passwords.WRONG_TRIES_COUNT_FOR_S + 1
+        with mock.patch.object(passwords.time, "monotonic", return_value=later):
+            self.sign_in()
+
+    def test_requests_from_elsewhere(self) -> None:
+        self.sign_in()
+        self.assertEqual(self.ask("GET", "/", Host="evil.example")[0], 421)
+        self.assertEqual(self.ask("GET", "/", Host=f"HERMOD:{self.config.port}")[0], 200)
+        for headers in (
+            {"Origin": "http://evil.example"},
+            {"Origin": "null"},
+            {"X_MW3_Control": "0"},
+        ):
+            self.assertEqual(self.ask("POST", "/api/servers", **headers)[0], 403, headers)
+        self.assertEqual(self.machine.servers(), [])
+        origin = f"http://{self.host}"
+        self.assertEqual(self.ask("POST", "/api/servers", Origin=origin)[0], 200)
+
+    def test_other_networks_get_no_answer(self) -> None:
+        for address, is_allowed in (("127.0.0.9", True), ("10.10.10.5", False), ("8.8.8.8", False)):
+            self.assertEqual(self.page.verify_request(None, (address, 1)), is_allowed)
+
+    def test_bad_requests(self) -> None:
+        self.sign_in()
+        self.assertEqual(self.ask("POST", "/api/servers", Content_Length="99999999")[0], 413)
+        self.assertEqual(self.ask("POST", "/api/servers", Content_Length="-1")[0], 413)
+        self.assertEqual(self.ask("POST", "/api/servers", [1])[0], 400)
+        for path in ("/../machine.toml", "/app.js/..", "//etc/passwd", "/api/servers/../x/log"):
+            self.assertEqual(self.ask("GET", path)[0], 404, path)
+
+    def test_page_files(self) -> None:
+        for path in ("/", "/app.js", "/settings.js", "/tools.js", "/style.css"):
+            self.assertEqual(self.ask("GET", path)[0], 200, path)
+        self.assertIn("default-src 'none'", self.headers["Content-Security-Policy"])
+
+    def test_control_of_a_server(self) -> None:
+        self.sign_in()
+        status, answer = self.ask("POST", "/api/servers")
+        self.assertEqual(status, 200)
+        base = f"/api/servers/{answer['id']}"
+        act = lambda action, value=None: self.ask(
+            "POST", f"{base}/action", {"action": action, "value": value}
+        )
+        settings = self.ask("GET", f"{base}/settings")[1]["settings"]
+        settings["server"]["name"] = "Ünïcode"
+        self.assertEqual(self.ask("POST", f"{base}/settings", {"settings": settings})[0], 200)
+        self.assertEqual(act("start"), (200, {}))
+        describe = lambda: self.ask("GET", "/api/servers")[1]["servers"][0]
+        wait_until(lambda: describe()["state"] == "running")
+        self.assertEqual(describe()["name"], "Ünïcode")
+        self.assertEqual(act("next_map", "c2mp1")[0], 200)
+        wait_until(lambda: describe()["next_map"] == "c2mp1")
+        for action, value in (
+            ("next_map", "c1mp1\nkick 7"),
+            ("next_map", ["c1mp1"]),
+            ("kick", "7\nload"),
+            ("kick", None),
+            ("explode", None),
+            (None, None),
+        ):
+            self.assertEqual(act(action, value)[0], 400, (action, value))
+        self.assertEqual(act("remove")[0], 409)
+        self.assertEqual(act("stop")[0], 200)
+        self.assertEqual(act("kick", 7)[0], 409)
+        self.assertEqual(act("remove")[0], 200)
+        self.assertEqual(act("start")[0], 409)
+
+
+if __name__ == "__main__":
+    unittest.main()
