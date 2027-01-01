@@ -10,8 +10,8 @@
     "objects.placement": { "state": "game" },
     "objects.combat": { "state": "saved", "issue": 1019 },
     "objects.objective": { "state": "saved", "issue": 1020 },
-    "spawn": { "state": "saved", "issue": 1347 },
-    "nav": { "state": "saved", "issue": 1347 },
+    "spawn": { "state": "game" },
+    "nav": { "state": "game" },
     "triggers": { "state": "saved", "issue": 1020 },
     "objectives": { "state": "saved", "issue": 1020 },
     "briefing": { "state": "saved", "issue": 1020 },
@@ -24,20 +24,46 @@
     "lighting.fog": { "state": "saved", "issue": 1019 },
     "lighting.rain": { "state": "saved", "issue": 1019 },
     "lighting.weather": { "state": "saved", "issue": 1019 },
-    "textures": { "state": "saved", "issue": 1345 }
+    "textures": { "state": "game" }
   },
-  "object_limit": null,
+  "object_limit": 200,
   "objects": {
     "c1": {
-      "bunker": 3,
-      "city_building": 9,
-      "factory": 1,
-      "repair_station": 4,
-      "turret_srm": 8
+      "bunker": null,
+      "city_building": null,
+      "factory": null,
+      "repair_station": null,
+      "turret_srm": null,
+      "turret_streak": null,
+      "crate": null,
+      "barrels": null
     },
-    "c2": {},
-    "c3": {},
-    "c4": {},
-    "c4b": {}
+    "c2": {
+      "boat": null,
+      "cabin": null,
+      "crate": null,
+      "farm": null,
+      "turret_lbx": null,
+      "turret_small_laser": null,
+      "turret_srm": null
+    },
+    "c3": {
+      "turret_ams": null,
+      "turret_laser": null,
+      "turret_srm": null,
+      "turret_ultra": null
+    },
+    "c4": {
+      "hangar": null,
+      "turret_ams": null,
+      "turret_lrm": null,
+      "turret_ppc": null,
+      "turret_srm": null,
+      "turret_ultra": null
+    },
+    "c4b": {
+      "crate": null,
+      "turret_ultra": null
+    }
   }
 }

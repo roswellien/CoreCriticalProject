@@ -32,6 +32,12 @@ from editor.core import (  # noqa: E402
 )
 from editor.core.map_pack import MapAsset, MapPackProject, TerrainConfig  # noqa: E402
 from test_map_pack_cache import LOCK_SCRIPT, authored_maps  # noqa: E402
+from test_map_pack_records import (  # noqa: E402
+    make_aiv_document,
+    make_objectives_document,
+    make_waynet_document,
+    pairs,
+)
 from test_map_pack_scenery import (  # noqa: E402
     make_object_node,
     make_terrain_model,
@@ -72,12 +78,14 @@ class ConversionPaths(unittest.TestCase):
 
     def test_every_conversion_uses_explicit_tools(self):
         with mock.patch.object(formats.subprocess, "run", side_effect=self.convert):
-            for kind in ("reader", "gamez"):
+            for kind in ("reader", "gamez", "anim"):
                 folder = self.root / kind
                 unpack = getattr(formats, f"unpack_{kind}_zbd")
-                pack = getattr(formats, f"pack_{kind}_zbd")
                 unpack(self.source, folder, mech3ax_dir=self.tools)
                 self.assertEqual((folder / "nodes.json").read_bytes(), b"authored data")
+                if kind == "anim":
+                    continue  # A map's pack carries single definitions, never a packed bank.
+                pack = getattr(formats, f"pack_{kind}_zbd")
                 output = self.root / f"{kind}.zbd"
                 pack(folder, output, mech3ax_dir=self.tools)
                 self.assertEqual(output.read_bytes(), b"packed")
@@ -290,17 +298,35 @@ def _sample_gamez_scene() -> tuple[list[dict], list[dict]]:
         left=-200.0, top=-100.0, right=100.0, bottom=100.0, rows=2, columns=3
     )
     terrain_model = make_terrain_model([(10.0, 0.0, 20.0), (-50.0, 2.0, -30.0)])
+    # Ground surfaces for the start/nav lookup: a floor quad at y=0 over the
+    # whole area and a hill quad at y=6 over (0..20, 10..30).
+    floor_model = make_terrain_model(
+        [
+            (-200.0, 0.0, -100.0),
+            (100.0, 0.0, -100.0),
+            (100.0, 0.0, 100.0),
+            (-200.0, 0.0, 100.0),
+        ]
+    )
+    floor_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
+    hill_model = make_terrain_model(
+        [(0.0, 6.0, 10.0), (20.0, 6.0, 10.0), (20.0, 6.0, 30.0), (0.0, 6.0, 30.0)]
+    )
+    hill_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
     nodes = [
         world,
         make_object_node("rbunk01", cell_x=0, cell_z=0),
         make_object_node("tur_srm01", cell_x=0, cell_z=0),
         make_object_node("comcntr", cell_x=1, cell_z=0),
         make_terrain_node("g0", 0, terrain_model, cell_x=2, cell_z=0, transform="Initial"),
+        make_terrain_node("g_floor", 1, floor_model, cell_x=2, cell_z=1, transform="Initial"),
+        make_terrain_node("g_hill", 2, hill_model, cell_x=0, cell_z=0, transform="Initial"),
     ]
-    world["data"]["World"]["partitions"][0][0]["node_indices"] = [1, 2]
+    world["data"]["World"]["partitions"][0][0]["node_indices"] = [1, 2, 6]
     world["data"]["World"]["partitions"][0][1]["node_indices"] = [3]
     world["data"]["World"]["partitions"][0][2]["node_indices"] = [4]
-    return nodes, [terrain_model]
+    world["data"]["World"]["partitions"][1][2]["node_indices"] = [5]
+    return nodes, [terrain_model, floor_model, hill_model]
 
 
 def _folder_snapshot(folder: Path) -> dict[str, bytes]:
@@ -332,6 +358,7 @@ class MapWorldBuilderTests(unittest.TestCase):
         for base, definition in map_cache.BASE_WORLDS.items():
             for relative in (
                 "gamez.zbd",
+                "anim.zbd",
                 "reader.zbd",
                 f"readerm{definition.mission_number}.zbd",
             ):
@@ -341,28 +368,20 @@ class MapWorldBuilderTests(unittest.TestCase):
 
         self.interp_entries = _sample_interp_entries()
         self.packed_gamez_payloads: list[tuple[list[dict], list[dict]]] = []
-        self.slots = {
-            "c1": {
-                "bunker": ((1, "rbunk01"),),
-                "turret_srm": ((2, "tur_srm01"),),
-                "comm_center": ((3, "comcntr"),),
-            }
-        }
+        self.packed_reader_payloads: dict[str, dict[str, object]] = {}
 
         for name in (
             "unpack_gamez_zbd",
+            "unpack_anim_zbd",
             "unpack_reader_zbd",
             "unpack_interp_zbd",
             "extract_single_texture",
             "pack_gamez_zbd",
+            "pack_reader_zbd",
         ):
             patcher = mock.patch.object(formats, name, side_effect=getattr(self, f"_stub_{name}"))
             patcher.start()
             self.addCleanup(patcher.stop)
-
-        slots_patch = mock.patch.object(map_scenery, "OBJECT_SLOTS", self.slots)
-        slots_patch.start()
-        self.addCleanup(slots_patch.stop)
 
     def _write_source(self, relative: str) -> Path:
         path = self.install / "zbd" / relative
@@ -375,6 +394,19 @@ class MapWorldBuilderTests(unittest.TestCase):
         (folder / "data.json").write_text("[]", encoding="utf-8")
         if source.resolve() == (self.install / "zbd/reader.zbd").resolve():
             (folder / "maps.zrd.json").write_text(json.dumps(authored_maps()), encoding="utf-8")
+            return folder
+        # As in the game: the world's reader holds the nets and objectives of every mission,
+        # and a mission's own archive holds its starts.
+        documents = {}
+        if source.name == "reader.zbd":
+            for name in ("waynet_1", "waynet_4", "waynet_ia1"):
+                points = ("Able", "Baker", "Charlie")
+                documents[f"{name}.zrd"] = make_waynet_document(name, points)
+            documents["objectives.zrd"] = make_objectives_document()
+        elif source.name.startswith("reader"):
+            documents["aiv.zrd"] = make_aiv_document()
+        for name, document in documents.items():
+            (folder / f"{name}.json").write_text(json.dumps(document), encoding="utf-8")
         return folder
 
     def _stub_unpack_gamez_zbd(self, source, folder, *, mech3ax_dir):
@@ -382,6 +414,22 @@ class MapWorldBuilderTests(unittest.TestCase):
         nodes, models = _sample_gamez_scene()
         (folder / "nodes.json").write_text(json.dumps(nodes), encoding="utf-8")
         (folder / "models.json").write_text(json.dumps(models), encoding="utf-8")
+        (folder / "materials.json").write_text("[]", encoding="utf-8")
+        (folder / "metadata.json").write_text(json.dumps({
+            "node_array_size": 20000, "node_last_free": len(nodes),
+        }), encoding="utf-8")
+        return folder
+
+    # Ours (#1363): all data is authored; no original template or definition is in the test.
+    def _stub_unpack_anim_zbd(self, source, folder, *, mech3ax_dir):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "metadata.json").write_text(json.dumps({
+            "anim_def_names": ["rbunk01-hit_bunker01-healthy"], "script_names": [],
+        }), encoding="utf-8")
+        (folder / "rbunk01-hit_bunker01-healthy.json").write_text(json.dumps({
+            "name": "rbunk01", "anim_name": "hit_bunker01", "anim_root_name": "healthy",
+            "activation": "WeaponHit", "ptrs": {"anim_ptr": 42}, "sequences": [],
+        }), encoding="utf-8")
         return folder
 
     def _stub_unpack_interp_zbd(self, source, output, *, mech3ax_dir):
@@ -400,6 +448,15 @@ class MapWorldBuilderTests(unittest.TestCase):
         self.packed_gamez_payloads.append((nodes, models))
         payload = json.dumps({"nodes": nodes, "models": models}).encode("utf-8")
         Path(output_zbd).write_bytes(payload)
+        return Path(output_zbd)
+
+    def _stub_pack_reader_zbd(self, source_dir, output_zbd, *, mech3ax_dir):
+        self.assertEqual(Path(mech3ax_dir), self.tools)
+        payload = {}
+        for path in sorted(Path(source_dir).rglob("*.zrd.json")):
+            payload[path.name] = json.loads(path.read_text(encoding="utf-8"))
+        self.packed_reader_payloads[Path(output_zbd).name] = payload
+        Path(output_zbd).write_bytes(f"packed {Path(output_zbd).name}".encode("ascii"))
         return Path(output_zbd)
 
     def _prepare(self, base: str = "c1") -> dict[str, Path]:
@@ -475,6 +532,7 @@ class MapWorldBuilderTests(unittest.TestCase):
             "mod/zbd/iron-ridge/reader.zbd",
             "mod/zbd/iron-ridge/readerm1.zbd",
             "mod/zbd/iron-ridge/readeria1.zbd",
+            "mod/zbd/iron-ridge/anim/rbunk02-hit_bunker02-healthy.json",
         }
         expected_c4b = {
             "pack.json",
@@ -507,7 +565,10 @@ class MapWorldBuilderTests(unittest.TestCase):
                     self.assertEqual(manifest["gameplay"], {"root": "mod"})
 
                     mod_txt = archive.read("mod/mod.txt").decode("utf-8")
-                    self.assertIn(f"world={pack_id}\n", mod_txt)
+                    # Ours (#1345): the base declaration follows its world for old readers.
+                    self.assertIn(
+                        f"world={pack_id}\nworld_base={pack_id} {base}\n", mod_txt
+                    )
                     if base == "c1":
                         self.assertIn(f"ia_world={pack_id} Iron Ridge Outpost\n", mod_txt)
                         self.assertEqual(manifest["provides"]["maps"], ["Iron Ridge Outpost"])
@@ -538,10 +599,15 @@ class MapWorldBuilderTests(unittest.TestCase):
                         self.assertIsNone(drive_pattern.search(content), text_name)
 
                     # Unmodified reader archives are byte copies of the install's archives.
-                    self.assertEqual(
-                        archive.read(f"mod/zbd/{pack_id}/reader.zbd"),
-                        (self.install / f"zbd/{base}/reader.zbd").read_bytes(),
-                    )
+                    mission_number = map_cache.BASE_WORLDS[base].mission_number
+                    unchanged = ["reader.zbd", f"readerm{mission_number}.zbd"]
+                    if map_cache.BASE_WORLDS[base].has_instant_action:
+                        unchanged.append("readeria1.zbd")
+                    for arc in unchanged:
+                        self.assertEqual(
+                            archive.read(f"mod/zbd/{pack_id}/{arc}"),
+                            (self.install / f"zbd/{base}/{arc}").read_bytes(),
+                        )
 
                 # Extract and verify with check_pack.py directly.
                 extracted = self.root / f"extracted-{base}"
@@ -549,13 +615,14 @@ class MapWorldBuilderTests(unittest.TestCase):
                     archive.extractall(extracted)
                 self.assertEqual(check_pack.check_pack(extracted), [])
 
-        # Confirm edited gamez kept moved object and raised terrain vertex.
+        # Ours (#1363): the appended copy moves; the base object remains at its original position.
         c1_nodes, c1_models = self.packed_gamez_payloads[0]
         self.assertEqual(
-            c1_nodes[1]["data"]["Object3d"]["transform"]["RotateTranslateScale"]["translate"],
+            c1_nodes[-1]["data"]["Object3d"]["transform"]["RotateTranslateScale"]["translate"],
             {"x": 25.0, "y": 4.0, "z": -40.0},
         )
-        self.assertEqual(c1_nodes[1]["area_partition"], {"x": 2, "z": 1})
+        self.assertEqual(c1_nodes[-1]["area_partition"], {"x": 2, "z": 1})
+        self.assertEqual(c1_nodes[1], _sample_gamez_scene()[0][1])
         self.assertEqual(c1_models[0]["vertices"][0]["y"], 18.5)
 
     def test_two_maps_on_one_base_share_no_conflicting_world_files(self) -> None:
@@ -585,6 +652,98 @@ class MapWorldBuilderTests(unittest.TestCase):
         # Each build edits its own copy: map B must not start from map A's terrain.
         self.assertEqual(_folder_snapshot(self.cache), cache_before)
         self.assertEqual(_folder_snapshot(self.install), install_before)
+
+    def test_spawn_and_nav_rewrite_records_and_changed_archives_are_repacked(self) -> None:
+        self._prepare("c1")
+        project = self._sample_project()
+        project.assets = [
+            MapAsset("s1", "spawn", "Start", 10.0, 8.0, 20.0, yaw_deg=90.0, faction="player"),
+            MapAsset("n1", "nav", "Alpha", 30.0, 1.0, -40.0),
+            MapAsset("n2", "nav", "Beta", -60.0, 0.0, 50.0),
+        ]
+        out_path = self.output_dir / "start-nav.mw3pack"
+        map_pack.build_mw3pack(
+            project,
+            out_path,
+            game_root=self.install,
+            mech3ax_dir=self.tools,
+            cache_dir=self.cache,
+        )
+        # The three reader archives changed, so they are packed from the cache
+        # instead of copied from the install.
+        with zipfile.ZipFile(out_path) as archive:
+            for arc in ("reader.zbd", "readerm1.zbd", "readeria1.zbd"):
+                packed = archive.read(f"mod/zbd/iron-ridge/{arc}")
+                self.assertTrue(packed.startswith(b"packed "), arc)
+                self.assertNotEqual(packed, (self.install / f"zbd/c1/{arc}").read_bytes())
+        payloads = self.packed_reader_payloads
+        self.assertEqual(set(payloads), {"reader.zbd", "readerm1.zbd", "readeria1.zbd"})
+
+        # The start stands on the hill, 6 m up, which is nearest to the project's 8 m.
+        for arc in ("readerm1.zbd", "readeria1.zbd"):
+            aiv = pairs(payloads[arc]["aiv.zrd.json"][0])
+            for name in ("player", "stealth"):
+                self.assertEqual(aiv[name][1:3], [[10.0, 6.0, 20.0], 90.0])
+        reader = payloads["reader.zbd"]
+        for name in ("waynet_1.zrd.json", "waynet_ia1.zrd.json"):
+            net = pairs(reader[name][0])
+            self.assertEqual(net["node_00"][1], [10.0, 6.0, 20.0])
+            self.assertEqual(net["node_01"][1], [30.0, 0.0, -40.0])
+            self.assertEqual(net["node_02"][4], ["Beta"])
+            self.assertNotIn("node_03", net)
+        # The other documents of a packed archive stay in it as they were.
+        self.assertEqual(
+            reader["waynet_4.zrd.json"],
+            make_waynet_document("waynet_4", ("Able", "Baker", "Charlie")),
+        )
+
+    def test_spawn_and_nav_work_on_c4b_mission_4_without_instant_action(self) -> None:
+        self._prepare("c4b")
+        project = self._sample_project(pack_id="volcano-outpost", base="c4b")
+        project.assets = [
+            MapAsset("s1", "spawn", "Start", 10.0, 8.0, 20.0, yaw_deg=45.0, faction="player"),
+            MapAsset("n1", "nav", "Alpha", 30.0, 1.0, -40.0),
+        ]
+        out_path = self.output_dir / "c4b-start-nav.mw3pack"
+        map_pack.build_mw3pack(
+            project,
+            out_path,
+            game_root=self.install,
+            mech3ax_dir=self.tools,
+            cache_dir=self.cache,
+        )
+        with zipfile.ZipFile(out_path) as archive:
+            names = set(archive.namelist())
+            self.assertIn("mod/zbd/volcano-outpost/readerm4.zbd", names)
+            self.assertNotIn("mod/zbd/volcano-outpost/readeria1.zbd", names)
+            self.assertNotIn("ia_world=", archive.read("mod/mod.txt").decode("utf-8"))
+        payloads = self.packed_reader_payloads
+        self.assertEqual(set(payloads), {"reader.zbd", "readerm4.zbd"})
+        aiv = pairs(payloads["readerm4.zbd"]["aiv.zrd.json"][0])
+        self.assertEqual(aiv["player"][1], [10.0, 6.0, 20.0])
+        self.assertEqual(aiv["player"][2], 45.0)
+        net = pairs(payloads["reader.zbd"]["waynet_4.zrd.json"][0])
+        self.assertEqual(net["node_00"][1], [10.0, 6.0, 20.0])
+        self.assertEqual(net["node_01"][4], ["Alpha"])
+        self.assertNotIn("node_02", net)
+
+    def test_spawn_outside_the_ground_is_refused(self) -> None:
+        self._prepare("c1")
+        project = self._sample_project()
+        project.assets = [
+            MapAsset("s1", "spawn", "Far Start", 500.0, 0.0, 500.0, faction="player")
+        ]
+        before = _folder_snapshot(self.output_dir)
+        with self.assertRaisesRegex(map_scenery.SceneryError, "outside the ground"):
+            map_pack.build_mw3pack(
+                project,
+                self.output_dir / "far-start.mw3pack",
+                game_root=self.install,
+                mech3ax_dir=self.tools,
+                cache_dir=self.cache,
+            )
+        self.assertEqual(_folder_snapshot(self.output_dir), before)
+        self.assertEqual(self.packed_reader_payloads, {})
 
     def test_refusals_leave_output_folder_byte_identical(self) -> None:
         self._prepare("c1")
@@ -685,16 +844,55 @@ class MapWorldBuilderTests(unittest.TestCase):
                 "drop_config:",
             ),
             (
-                "spawn asset",
-                make_bad(lambda p: p.assets.append(MapAsset("s1", "spawn", "Start", 0.0, 0.0, 0.0))),
+                "enemy spawn",
+                make_bad(
+                    lambda p: p.assets.append(MapAsset("s1", "spawn", "Foe Start", 0.0, 0.0, 0.0))
+                ),
                 export_err,
-                "points can't be exported yet",
+                "faction",
             ),
             (
-                "nav asset",
-                make_bad(lambda p: p.assets.append(MapAsset("n1", "nav", "Able", 0.0, 0.0, 0.0))),
+                "two player spawns",
+                make_bad(
+                    lambda p: p.assets.extend(
+                        [
+                            MapAsset("s1", "spawn", "First", 0.0, 0.0, 0.0, faction="player"),
+                            MapAsset("s2", "spawn", "Second", 1.0, 0.0, 1.0, faction="player"),
+                        ]
+                    )
+                ),
                 export_err,
-                "points can't be exported yet",
+                "one start position",
+            ),
+            (
+                "eleven nav points",
+                make_bad(
+                    lambda p: p.assets.extend(
+                        MapAsset(f"n{i}", "nav", f"P{i}", 0.0, 0.0, 0.0) for i in range(11)
+                    )
+                ),
+                export_err,
+                "room for 10",
+            ),
+            (
+                "empty nav name",
+                make_bad(lambda p: p.assets.append(MapAsset("n1", "nav", "   ", 0.0, 0.0, 0.0))),
+                export_err,
+                "1-32",
+            ),
+            (
+                "MSG_ nav name",
+                make_bad(
+                    lambda p: p.assets.append(MapAsset("n1", "nav", "MSG_Hello", 0.0, 0.0, 0.0))
+                ),
+                export_err,
+                "MSG_",
+            ),
+            (
+                "non-ascii nav name",
+                make_bad(lambda p: p.assets.append(MapAsset("n1", "nav", "Nö", 0.0, 0.0, 0.0))),
+                export_err,
+                "plain letters",
             ),
             (
                 "unknown asset type",
@@ -703,10 +901,10 @@ class MapWorldBuilderTests(unittest.TestCase):
                 "unsupported object type",
             ),
             (
-                "object on non-c1",
+                "object missing on this base",
                 make_bad(lambda p: setattr(p, "base_operation", "c2")),
                 export_err,
-                "does not support object",
+                "unsupported object type",
             ),
             (
                 "nan coordinate",
@@ -727,9 +925,12 @@ class MapWorldBuilderTests(unittest.TestCase):
                 "outside the world area",
             ),
             (
-                "exhausted pool",
+                "object count exceeds the map limit",
                 make_bad(
-                    lambda p: p.assets.append(MapAsset("b2", "bunker", "Extra Bunker", 0.0, 0.0, 0.0))
+                    lambda p: p.assets.extend(
+                        MapAsset(f"b{index}", "bunker", f"Extra Bunker {index}", 0.0, 0.0, 0.0)
+                        for index in range(200)
+                    )
                 ),
                 scenery_err,
                 "Extra Bunker",
@@ -1141,14 +1342,23 @@ class StockMapWorldBuilderTests(unittest.TestCase):
                     models = json.loads((unpacked_gamez / "models.json").read_text(encoding="utf-8"))
                     grid = map_scenery._WorldGrid(nodes, "verify")
 
+                    # Ours (#1363): find only appended roots, leaving the original scenery intact.
+                    original_generation = map_cache.current_generation(cache, "c1_gamez")
+                    original_nodes = json.loads(
+                        (original_generation / "nodes.json").read_text(encoding="utf-8")
+                    )
                     used_indices: set[int] = set()
                     for asset in project.assets:
                         if asset.asset_type.startswith("trig_"):
                             continue
                         slot_index = next(
-                            idx
-                            for idx, _ in map_scenery.OBJECT_SLOTS["c1"][asset.asset_type]
-                            if idx not in used_indices
+                            index for index in range(len(original_nodes), len(nodes))
+                            if index not in used_indices
+                            and nodes[index]["parent_indices"] == [0]
+                            and re.fullmatch(
+                                re.escape(map_scenery.OBJECT_TEMPLATES["c1"][asset.asset_type])
+                                + r"[0-9]+", nodes[index]["name"]
+                            )
                         )
                         used_indices.add(slot_index)
                         node = nodes[slot_index]

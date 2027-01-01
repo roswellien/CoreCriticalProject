@@ -181,6 +181,11 @@ CanopyPrepared prepare_canopy(const Scene &s) {
 
   const bool buffers_recreated = !canopy_drops_a_.buffer || !canopy_drops_b_.buffer ||
                                  !canopy_scratch_.buffer || !canopy_film_.buffer;
+  // Every scene shares this state. Earlier ones may still be drawing with it, so they
+  // finish before any of it is replaced or its descriptors are rewritten.
+  if (buffers_recreated || !canopy_field_tex_.image || canopy_field_height_ != field_h ||
+      !canopy_descriptor_valid_)
+    wait_spare_slots();
   ensure_device_buffer(canopy_drops_a_, drops_bytes, storage_usage, false);
   ensure_device_buffer(canopy_drops_b_, drops_bytes, storage_usage, false);
   ensure_device_buffer(canopy_scratch_, scratch_bytes, storage_usage, false);

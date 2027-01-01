@@ -7,8 +7,10 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 #include "gamez/zutil/zutl_path.h"
+#include "mech3/mission.h"
 #include "upgrades/mods/content_io.h"
 
 namespace fs = std::filesystem;
@@ -69,6 +71,28 @@ std::string script_db(const std::vector<std::vector<std::string>>& lines) {
       if (f.size() > 3 && f.compare(f.size() - 3, 3, ".gs") == 0 && f.find_first_of("/\\") == std::string::npos) return l[1].substr(0, l[1].size() - 3);
     }
   return {};
+}
+
+// Ours (#1345): an explicit animation archive can differ from the script's mesh DB.
+bool script_uses_other_animations(const std::vector<std::vector<std::string>>& lines,
+                                  const std::string& world, const std::string& database) {
+  for (const auto& words : lines) {
+    if (words.size() < 2 || lower(words[0]) != "animsetzbdfile") continue;
+    std::string path = lower(words[1]);
+    std::replace(path.begin(), path.end(), '\\', '/');
+    for (const auto& variable : {std::make_pair(std::string("%rtime%"), std::string("zbd")),
+                                 std::make_pair(std::string("%db%"), lower(database))}) {
+      const size_t position = path.find(variable.first);
+      if (position != std::string::npos)
+        path.replace(position, variable.first.size(), variable.second);
+    }
+    const std::string prefix = "zbd/", suffix = "/anim.zbd";
+    if (path.rfind(prefix, 0) != 0 || path.size() <= prefix.size() + suffix.size()) continue;
+    if (path.compare(path.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+    const std::string folder = path.substr(4, path.size() - 4 - suffix.size());
+    return world_name_ok(folder) && folder != lower(world);
+  }
+  return false;
 }
 
 std::vector<std::vector<std::string>> text_script(const std::string& file) {
@@ -183,7 +207,8 @@ std::vector<std::vector<std::string>> interp_archive_script(const std::string& f
   return out;
 }
 
-std::vector<FoundWorld> found_worlds(const std::string& root) {
+std::vector<FoundWorld> found_worlds(const std::string& root,
+                                    const std::map<std::string, int32_t>& bases) {
   std::vector<FoundWorld> out;
   std::error_code ec;
   const std::string zbd = zutl::any_case(root, "zbd");
@@ -202,6 +227,9 @@ std::vector<FoundWorld> found_worlds(const std::string& root) {
     if (!world) continue;
     FoundWorld w;
     w.folder = name;
+    const auto base = bases.find(lower(name));
+    if (base != bases.end() && base->second >= 0 && base->second < 6)
+      w.base = mission_dir(base->second);
     for (fs::directory_iterator f(dir, ec), fend; !ec && f != fend; f.increment(ec)) {
       if (!f->is_regular_file(ec)) continue;
       const std::string file = f->path().filename().string();
@@ -214,14 +242,18 @@ std::vector<FoundWorld> found_worlds(const std::string& root) {
     const std::string text = zutl::any_case(root, name + ".gs");
     w.script_root = !text.empty() && fs::is_regular_file(text, ec);
     w.script_archive = std::find(scripts.begin(), scripts.end(), lower(name) + ".gs") != scripts.end();
-    const std::string db = script_db(w.script_archive ? interp_archive_script(interp, name + ".gs") : w.script_root ? text_script(text) : decltype(text_script(text)){});
+    std::vector<std::vector<std::string>> script;
+    if (w.script_archive) script = interp_archive_script(interp, name + ".gs");
+    else if (w.script_root) script = text_script(text);
+    const std::string db = script_db(script);
     if (!db.empty() && lower(db) != lower(name)) w.reads_from = db;
     auto lacks = [&](const WorldFile& need) {
       const std::string p = zutl::any_case(dir, need.name);
       if (p.empty() || !fs::is_regular_file(p, ec)) w.lacks.push_back(need.name);
     };
-    for (const WorldFile& need : kOwnFiles) lacks(need);
-    if (w.reads_from.empty())
+    for (const WorldFile& need : kOwnFiles)
+      if (w.base.empty() || std::string(need.name) != "rtexture.zbd") lacks(need);
+    if (w.reads_from.empty() && !script_uses_other_animations(script, name, db))
       for (const WorldFile& need : kSceneryFiles) lacks(need);
     out.push_back(std::move(w));
   }
@@ -275,7 +307,12 @@ std::vector<std::string> found_world_sentences(const FoundWorld& w) {
   if (!w.script_root && !w.script_archive)
     out.push_back("Its build script " + w.folder + ".gs is in neither the mod's zbd\\interp.zbd nor its folder: nothing on it can load.");
   if (!w.reads_from.empty())
-    out.push_back("Its script takes " + w.reads_from + "'s scenery (its gamez.zbd and animations); its missions, world records and textures are its own.");
+    out.push_back("Its script takes " + w.reads_from +
+                  "'s scenery (its gamez.zbd and animations); its missions, world records" +
+                  (w.base.empty() ? " and textures are its own." : " are its own."));
+  if (!w.base.empty())
+    out.push_back("The world " + w.folder + " uses " + w.base +
+                  "'s textures, sounds and lighting.");  // Ours (#1345)
   if (!w.lacks.empty()) {
     std::vector<std::string> what;
     for (const std::string& l : w.lacks) what.push_back(l + " (" + what_of(l) + ")");

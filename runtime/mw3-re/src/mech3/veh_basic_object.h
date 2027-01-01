@@ -57,6 +57,7 @@ struct EngineSound {
   void set(const char* name);         // 0x004adb20
   void release();                     // 0x004adcd0
   int32_t play(const float* pos, const float* vel, uint8_t doppler);  // 0x004adce0: -1 without an entry
+  void drop();  // 0x004adb40, plus our fix: a dead vehicle's voice goes quiet
 };
 
 // The motion animation at +0xf0 (0x004aec00 zeroes it, a body the linker

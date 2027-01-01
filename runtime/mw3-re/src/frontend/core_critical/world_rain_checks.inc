@@ -48,6 +48,54 @@ void check_world_rain() {
   const std::uint32_t dark = lit_colour(0xff8080acU, night);
   require((dark & 0xffU) > 0 && (dark & 0xffU) < 0x40U, "A drop at night is not faint but visible");
 
+  // The wet ground skips its light search in unmarked tiles (#1338), so every
+  // tile a triangle touches, and those beside it, must be marked.
+  {
+    constexpr int kWidth = 6880, kHeight = 1440;
+    const float tile = float(WetLightTiles::tile_size(kWidth, kHeight));
+    const auto marked_at = [&](const WetLightTiles &tiles, float x, float y) {
+      const int column = int(std::clamp(x, 0.0f, float(kWidth - 1)) / tile);
+      const int row = int(std::clamp(y, 0.0f, float(kHeight - 1)) / tile);
+      return tiles.marked(column, row);
+    };
+    std::mt19937 random(1338);
+    std::uniform_real_distribution<float> across(-500.0f, kWidth + 500.0f);
+    std::uniform_real_distribution<float> down(-300.0f, kHeight + 300.0f);
+    std::uniform_real_distribution<float> share(0.0f, 1.0f);
+    for (int triangle = 0; triangle < 400; ++triangle) {
+      const std::array<std::array<float, 2>, 3> corners{
+          {{across(random), down(random)}, {across(random), down(random)}, {across(random), down(random)}}};
+      WetLightTiles tiles(kWidth, kHeight);
+      tiles.mark_triangle(corners);
+      for (int point = 0; point < 200; ++point) {
+        const float to_second = share(random), to_third = share(random) * (1.0f - to_second);
+        std::array<float, 2> at{};
+        for (int axis = 0; axis < 2; ++axis)
+          at[axis] = corners[0][axis] + to_second * (corners[1][axis] - corners[0][axis]) +
+                     to_third * (corners[2][axis] - corners[0][axis]);
+        const bool on_screen = at[0] >= 0 && at[0] < kWidth && at[1] >= 0 && at[1] < kHeight;
+        if (!on_screen)
+          continue;
+        for (const float x : {-0.99f, 0.0f, 0.99f})
+          for (const float y : {-0.99f, 0.0f, 0.99f})
+            require(marked_at(tiles, at[0] + x * tile, at[1] + y * tile),
+                    "A screen tile near an effect's light is not marked");
+      }
+    }
+    WetLightTiles none(kWidth, kHeight), one_light(kWidth, kHeight), unknown(kWidth, kHeight);
+    one_light.mark_triangle({{{1000, 700}, {1010, 700}, {1000, 710}}});
+    unknown.mark_triangle({{{NAN, 0}, {1, 0}, {0, 1}}});
+    WetLightTiles huge(kWidth, kHeight);
+    huge.mark_triangle({{{-2e38f, 0}, {2e38f, kHeight}, {2e38f, 0}}});
+    require(marked_at(huge, 10, 500) && marked_at(huge, kWidth - 10, 500),
+            "A light far larger than the screen must mark all it covers");
+    require(!marked_at(none, 1000, 700), "A screen without light has a marked tile");
+    require(marked_at(one_light, 1005, 705) && !marked_at(one_light, 1005, 705 + 3 * tile) &&
+                !marked_at(one_light, 1005 + 3 * tile, 705),
+            "A small light marks tiles far from it");
+    require(marked_at(unknown, 3000, 1000), "A light with no known place must mark every tile");
+  }
+
   // Wetness: heavy rain soaks the world in about a minute, light rain in two
   // and less deeply, and it dries over about three once the rain stops.
   auto run = [](float wetness, float intensity, float seconds) {
@@ -63,6 +111,21 @@ void check_world_rain() {
   require(run(1.0f, 0.0f, 200.0f) == 0.0f, "The world does not dry fully");
   require(next_wetness(0.0f, 1.0f, 100.0f) == next_wetness(0.0f, 1.0f, kLongestStep), "A long pause soaks at once");
   require(next_wetness(0.3f, 1.0f, -1.0f) == 0.3f, "A clock running backwards changes the wetness");
+  // Puddles: a downpour fills them in about six minutes, and they never pass full.
+  auto fill_puddles = [](float puddles, float intensity, float seconds) {
+    for (int frame = 0; frame < int(seconds * 60.0f); ++frame)
+      puddles = next_puddles(puddles, intensity, 1.0f / 60.0f);
+    return puddles;
+  };
+  const float half_filled = fill_puddles(0.0f, 1.0f, 180.0f);
+  require(half_filled > 0.45f && half_filled < 0.55f,
+          "Heavy rain does not fill puddles in about six minutes");
+  require(fill_puddles(0.0f, 1.0f, 900.0f) == 1.0f, "Puddles do not stop at full");
+  const float light_rain_depth = fill_puddles(0.0f, 0.35f, 900.0f);
+  require(light_rain_depth < 0.65f &&
+              fill_puddles(0.0f, 0.35f, 300.0f) < light_rain_depth &&
+              fill_puddles(0.0f, 0.35f, 400.0f) == light_rain_depth,
+          "Light rain does not reach its shallower puddles in about six minutes");
   // Porosity: painted metal holds a film, ground soaks.
   require(kMechPorosity < kGroundPorosity, "Mechs soak more than the ground");
   require(material_porosity(1.0f, 0.0f) == 0.9f && material_porosity(0.2f, 1.0f) == 0.1f,
