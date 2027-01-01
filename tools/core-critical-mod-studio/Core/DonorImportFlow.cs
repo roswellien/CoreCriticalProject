@@ -103,6 +103,11 @@ public static class DonorImportFlow
     public const string SetBlenderMessage =
         "This donor import requires Blender 5.2.2. Select it in File > Set Blender… before importing.";
 
+    // Choices that name joints, faces or sizes of one imported model. Another import needs new ones.
+    private static readonly string[] ModelSpecificFitFields =
+        ["donor_import", "accepted", "joint_mappings", "part_assignments", "preset", "authored_lod1",
+            "pivots", "pose_rotations", "source_basis", "lod0_target_triangles", "lod1_target_triangles"];
+
     private static readonly Regex RunFolderPattern =
         new(@"\Aimport-(\d{3,})\z", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
@@ -272,45 +277,26 @@ public static class DonorImportFlow
             }, cancellation);
             cancellation.ThrowIfCancellationRequested();
 
-            // Snapshot prior Fit fields so any save/transaction/external-edit failure
-            // restores the exact previous in-memory selection.
-            bool hadDonorImport = project.Fit.ContainsKey("donor_import");
-            var prevDonorImport = project.Fit["donor_import"]?.DeepClone();
-            bool hadAccepted = project.Fit.ContainsKey("accepted");
-            var prevAccepted = project.Fit["accepted"]?.DeepClone();
-            bool hadJointMappings = project.Fit.ContainsKey("joint_mappings");
-            var prevJointMappings = project.Fit["joint_mappings"]?.DeepClone();
-            bool hadPartAssignments = project.Fit.ContainsKey("part_assignments");
-            var prevPartAssignments = project.Fit["part_assignments"]?.DeepClone();
-            bool hadPreset = project.Fit.ContainsKey("preset");
-            var prevPreset = project.Fit["preset"]?.DeepClone();
-            bool hadAuthoredLod1 = project.Fit.ContainsKey("authored_lod1");
-            var prevAuthoredLod1 = project.Fit["authored_lod1"]?.DeepClone();
-
+            // Keep the previous choices, so a failed save restores the exact in-memory selection.
+            var previous = ModelSpecificFitFields.ToDictionary(field => field,
+                field => (Existed: project.Fit.ContainsKey(field), Value: project.Fit[field]?.DeepClone()));
             try
             {
                 // Record the new immutable run reference and invalidate any downstream fit state
                 // without modifying any previous immutable donor/import-### directory.
+                foreach (string field in ModelSpecificFitFields) project.Fit.Remove(field);
                 project.Fit["donor_import"] = new JsonObject
                 {
                     ["path"] = relativeImportPath,
                     ["sha256"] = importSha256
                 };
                 project.Fit["accepted"] = null;
-                project.Fit.Remove("joint_mappings");
-                project.Fit.Remove("part_assignments");
-                project.Fit.Remove("preset");
-                project.Fit.Remove("authored_lod1");
                 project.Save();
             }
             catch
             {
-                RestoreField(project.Fit, "donor_import", hadDonorImport, prevDonorImport);
-                RestoreField(project.Fit, "accepted", hadAccepted, prevAccepted);
-                RestoreField(project.Fit, "joint_mappings", hadJointMappings, prevJointMappings);
-                RestoreField(project.Fit, "part_assignments", hadPartAssignments, prevPartAssignments);
-                RestoreField(project.Fit, "preset", hadPreset, prevPreset);
-                RestoreField(project.Fit, "authored_lod1", hadAuthoredLod1, prevAuthoredLod1);
+                foreach (var (field, (existed, value)) in previous)
+                    RestoreField(project.Fit, field, existed, value);
                 throw;
             }
 

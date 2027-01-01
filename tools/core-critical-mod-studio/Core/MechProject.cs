@@ -54,6 +54,7 @@ public sealed partial class MechProject : StudioProject
         }
         else
         {
+            if (Fit is not null && Studio["state"] is not null) ValidateAcceptedFit(Fit);
             Project = Load(pinnedFolder, [], "project.json", required: true, hooks)!;
             if (!IsMechProjectDocument(Project))
                 throw new InvalidDataException(
@@ -618,6 +619,7 @@ public sealed partial class MechProject : StudioProject
 
         public JsonFieldWriter? Snapshot => savedSnapshot;
         public string RelativePath => relativePath;
+        public JsonObject Model => model;
         public void Accept(JsonFieldWriter candidate) => savedSnapshot = candidate;
 
         public bool HasUnsavedChanges =>

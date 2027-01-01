@@ -23,6 +23,9 @@ public sealed class BridgeClient
     private readonly Func<LauncherInputs>? resolveDonorInputs;
     private readonly Func<IReadOnlyList<string>, TimeSpan, CancellationToken, Task<JsonObject>> run;
 
+    // Simplifying a mech can need two Blender runs of up to ten minutes each.
+    public static readonly TimeSpan FitTimeout = TimeSpan.FromMinutes(30);
+
     public BridgeClient(ModStudioLayout layout)
     {
         bridgePath = layout.BridgePath;
@@ -40,6 +43,18 @@ public sealed class BridgeClient
         this.bridgePath = bridgePath;
         this.run = run;
         this.resolveDonorInputs = resolveDonorInputs;
+    }
+
+    /// <summary>The folder with the bridge and its data, such as the fitting presets.</summary>
+    public string ToolsFolder => Path.GetDirectoryName(Path.GetFullPath(bridgePath))!;
+
+    /// <summary>The game folder and runtime chosen in the launcher's setup.</summary>
+    public LauncherInputs ResolveDonorInputs()
+    {
+        var inputs = resolveDonorInputs?.Invoke();
+        if (string.IsNullOrWhiteSpace(inputs?.RuntimeExecutable) || string.IsNullOrWhiteSpace(inputs.StockRoot))
+            throw new InvalidOperationException("Open launcher setup to select the runtime and stock installation.");
+        return inputs;
     }
 
     // Executable and stock paths come exclusively from the launcher settings resolver.
@@ -72,10 +87,7 @@ public sealed class BridgeClient
             "--request", Path.GetFullPath(request) };
         if (needsStock)
         {
-            var inputs = resolveDonorInputs?.Invoke()
-                ?? throw new InvalidOperationException("Open launcher setup to select the runtime and stock installation.");
-            if (string.IsNullOrWhiteSpace(inputs.RuntimeExecutable) || string.IsNullOrWhiteSpace(inputs.StockRoot))
-                throw new InvalidOperationException("Open launcher setup to select the runtime and stock installation.");
+            var inputs = ResolveDonorInputs();
             RequireLocalMachinePath(inputs.RuntimeExecutable, nameof(inputs.RuntimeExecutable));
             RequireLocalMachinePath(inputs.StockRoot, nameof(inputs.StockRoot));
             arguments.AddRange(["--runtime", Path.GetFullPath(inputs.RuntimeExecutable),
@@ -89,7 +101,8 @@ public sealed class BridgeClient
             if (!string.IsNullOrWhiteSpace(uvGeneration))
                 arguments.AddRange(["--uv-generation", uvGeneration]);
         }
-        return SendPackAsync(arguments, BuildTimeout, cancellation);
+        var timeout = operation == "donor-fit" ? FitTimeout : BuildTimeout;
+        return SendPackAsync(arguments, timeout, cancellation);
     }
 
     private static void RequireLocalMachinePath(string path, string parameter)
@@ -297,6 +310,9 @@ public sealed class BridgeException : IOException
     public string Context { get; }
     public string Detail { get; }
 
+    /// <summary>The joints, parts or faces a fit was refused for; empty for other commands.</summary>
+    public IReadOnlyList<string> Ids { get; private init; } = [];
+
     public BridgeException(string context, string message, Exception? inner = null)
         : base(string.IsNullOrEmpty(context) ? message : $"{context}: {message}", inner)
     {
@@ -314,6 +330,9 @@ public sealed class BridgeException : IOException
             && messageValue.TryGetValue<string>(out var messageText)
             ? messageText
             : "The bridge rejected the request.";
-        return new BridgeException(context, message, inner);
+        var ids = (result["ids"] as JsonArray ?? [])
+            .Select(id => id is JsonValue value && value.TryGetValue<string>(out var text) ? text : null)
+            .OfType<string>().ToList();
+        return new BridgeException(context, message, inner) { Ids = ids };
     }
 }
