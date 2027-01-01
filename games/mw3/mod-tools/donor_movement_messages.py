@@ -22,6 +22,15 @@ VISIBLE_PROBLEMS = {
     "stance_slip": "a foot slides while it stands on the ground",
 }
 
+# Messages of donor_gaits.py and donor_gait_check.py that real mechs ran into, in words that fit
+# into a sentence.
+PLAIN_MESSAGES = {
+    "Standing sole is not on the ground.": "a foot does not stand on the ground",
+    "The foot comes down at another moment than on the MW3 mech.": (
+        "a foot comes down at another moment than on the MW3 mech"
+    ),
+}
+
 
 def _join(words):
     """Return "a", "a and b" or "a, b and c"."""
@@ -37,7 +46,9 @@ def _describe_failure(failure):
     ]
     if problems:
         return _join(dict.fromkeys(problems))
-    # These texts are for developers, so they only follow the plain part of the message.
+    if failure["message"] in PLAIN_MESSAGES:
+        return PLAIN_MESSAGES[failure["message"]]
+    # The other texts are for developers, so they only follow the plain part of the message.
     return f"{failure['message'].rstrip('.')} ({failure['side']}, frame {failure['frame']:g})"
 
 

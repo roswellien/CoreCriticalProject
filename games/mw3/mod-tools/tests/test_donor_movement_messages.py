@@ -6,8 +6,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import donor_gait_check  # noqa: E402
+import donor_gaits  # noqa: E402
 from donor_gaits import step_rate  # noqa: E402
-from donor_movement_messages import movement_messages, step_rate_note  # noqa: E402
+from donor_movement_messages import (  # noqa: E402
+    PLAIN_MESSAGES,
+    movement_messages,
+    step_rate_note,
+)
 
 
 def refused(**failure):
@@ -30,6 +36,17 @@ class MovementMessageTests(unittest.TestCase):
         )
         warnings, _ = movement_messages(refused(gait="reference"))
         self.assertIn("is the standing pose: Authored (left, frame 12).", warnings[0])
+
+    def test_messages_that_real_mechs_ran_into_are_plain(self):
+        sources = "".join(
+            Path(module.__file__).read_text(encoding="utf-8")
+            for module in (donor_gaits, donor_gait_check)
+        )
+        for message, plain in PLAIN_MESSAGES.items():
+            # A message that is reworded there would silently show its developer wording here.
+            self.assertIn(f'"{message}"', sources)
+            warnings, _ = movement_messages(refused(gait="stand", message=message))
+            self.assertTrue(warnings[0].endswith(f"The problem is standing: {plain}."))
 
     def test_movements_that_work_only_give_notes(self):
         unchanged = {"reduction": 0.0, "hip_drop": 0.0}
