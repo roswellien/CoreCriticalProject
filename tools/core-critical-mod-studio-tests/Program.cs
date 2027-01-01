@@ -92,6 +92,7 @@ int passed = 0;
 WpfTestApplication? wpf = null;
 try
 {
+    if (args.Contains("--p10-regressions-only")) return await LocalDevelopmentPackChecks.RunP10RegressionsAsync(root);
     // Uses the shared fixtures, so it runs here, after the temporary root exists.
     if (args.Contains("--local-development-export-probe")) return await LocalDevelopmentExportProbe();
     wpf = await WpfTestApplication.StartAsync();

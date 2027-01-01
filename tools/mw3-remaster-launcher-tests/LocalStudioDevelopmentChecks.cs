@@ -14,7 +14,7 @@ namespace MW3RemasterLauncherTests
     /// the receipt store, and the pack transaction (install, replace, rollback, uninstall) that
     /// keeps installed bytes and receipt matching. Authored fixtures only; no game data.
     /// </summary>
-    public static class LocalStudioDevelopmentChecks
+    public static partial class LocalStudioDevelopmentChecks
     {
         private static void Require(bool condition, string message)
         {
@@ -178,6 +178,7 @@ namespace MW3RemasterLauncherTests
         public static void Run()
         {
             Console.WriteLine("Running local Mod Studio development pack checks...");
+            Require(RunP10Regressions() == 0, "Local development regressions failed.");
             ReservedVersionPolicy();
             OrdinaryInstallRefusal().Wait();
             GoodLocalInstall().Wait();

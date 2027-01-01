@@ -12,7 +12,7 @@ using MW3RemasterLauncher.Core;
 /// development context to the bridge, and InstallAndTest hands the checked export and
 /// its digest to the launcher's receipt transaction. Authored fixtures only.
 /// </summary>
-internal static class LocalDevelopmentPackChecks
+internal static partial class LocalDevelopmentPackChecks
 {
         private static void Require(bool condition, string message)
         {
@@ -153,6 +153,7 @@ internal static class LocalDevelopmentPackChecks
         /// <summary>In-process checks: bridge flags, install through the real launcher transaction.</summary>
         public static async Task CheckAsync(string root)
         {
+            Require(await RunP10RegressionsAsync(root) == 0, "Studio development regressions failed.");
             // The export guard: when this process has the donor import feature off, a local
             // development export refuses before touching any source or bridge.
             if (!DonorImportFeature.Enabled)

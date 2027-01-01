@@ -860,7 +860,7 @@ public partial class MechSection : UserControl
         public void Report(PackInstallProgress value) => report(value);
     }
 
-    private sealed class WindowPackInstaller(PackManager manager, Action starting)
+    public sealed class WindowPackInstaller(PackManager manager, Action starting)
         : IStudioPackInstaller
     {
         public void Refresh(List<string> activePacks) => manager.RefreshPacks(activePacks);

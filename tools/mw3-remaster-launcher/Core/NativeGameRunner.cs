@@ -402,6 +402,27 @@ public sealed class NativeGameRunner
         return PackLibraryArguments(packLibrary.Root);
     }
 
+    public sealed record LaunchPackSelection(IReadOnlyList<string> ActiveDirectories,
+        IReadOnlyList<string> Models, IReadOnlyList<string> Environments,
+        IReadOnlyList<string> UiPacks, IReadOnlyList<string> SkinPacks,
+        IReadOnlyList<string> Scenery, IReadOnlyList<string> LibraryArguments);
+
+    /// <summary>The pack selection used by native launch, before starting any process.</summary>
+    public static LaunchPackSelection SelectLaunchPacks(LauncherSettings settings, string dataRoot,
+        bool packsOffForSession, IEnumerable<string> activeModDirs, string runtimeExecutable,
+        Action<string>? log = null)
+    {
+        var activePacks = activeModDirs.ToList();
+        foreach (var directory in activePacks)
+            LocalStudioDevelopment.RequireLaunchAdmission(directory, runtimeExecutable);
+        var scenery = new List<string>();
+        var (models, environments) = SelectPreviewPacks(activePacks, scenery);
+        var uiPacks = SelectUiPacks(activePacks, log);
+        var skinPacks = SelectSkinPacks(activePacks, log);
+        var libraryArguments = LaunchPackLibraryArguments(settings, dataRoot, packsOffForSession);
+        return new(activePacks, models, environments, uiPacks, skinPacks, scenery, libraryArguments);
+    }
+
     /// <summary>Project saved choices and prepared inputs; the planner applies shadow dependencies.</summary>
     public static Mw3RePlanningOptions PlanningOptionsForSettings(LauncherSettings settings,
         Mw3ReRuntimeContract contract, int drawDistance, IReadOnlyList<string> models,
@@ -629,15 +650,14 @@ public sealed class NativeGameRunner
         var python = FindPlannerPython();
 
         var drawDistance = PreviewDrawDistance(settings.DrawDistance, out _);
-        var activePacks = activeModDirs.ToList();
-        // A local Mod Studio development pack (reserved min_engine_version 0.0.0) launches only
-        // with its matching receipt and the runtime that tested it; an older runtime refuses it.
-        foreach (var directory in activePacks)
-            LocalStudioDevelopment.RequireLaunchAdmission(directory, contract.Executable);
-        var scenery = new List<string>();
-        var (models, environments) = SelectPreviewPacks(activePacks, scenery);
-        var uiPacks = SelectUiPacks(activePacks, log);
-        var skinPacks = SelectSkinPacks(activePacks, log);
+        var packSelection = SelectLaunchPacks(settings, _dataRoot, PacksOffForSession,
+            activeModDirs, contract.Executable, log);
+        var activePacks = packSelection.ActiveDirectories;
+        var models = packSelection.Models;
+        var environments = packSelection.Environments;
+        var scenery = packSelection.Scenery;
+        var uiPacks = packSelection.UiPacks;
+        var skinPacks = packSelection.SkinPacks;
         var writeDirectory = StandardWriteDirectory(_dataRoot);
         log("Startup: Preparing controls...");
         var (inputBindings, headlightBindings) = PrepareLaunchControls(launchControls, _dataRoot,
@@ -717,7 +737,7 @@ public sealed class NativeGameRunner
             log("Music pack not used for this launch: " + error.Message);
         }
 
-        var packLibraryArguments = LaunchPackLibraryArguments(settings, _dataRoot, PacksOffForSession);
+        var packLibraryArguments = packSelection.LibraryArguments;
         argv.Add("--launcher-ticks");
         argv.AddRange(packLibraryArguments);
         if (packLibraryArguments.Count == 2)
