@@ -110,6 +110,10 @@ internal static class SectionChecks
             // A folder with a project in it, "Choose another folder", then a cancelled picker.
             var template = section.Layout!.TemplatePath;
             Directory.CreateDirectory(template);
+            section.Status.Text = "";
+            Click(window.NewMechMenuItem);
+            Require(section.Status.Text.Contains("template is missing"),
+                "A template folder without its project was taken for a template.");
             File.Copy(Path.Combine(second, "project.json"),
                 Path.Combine(template, "project.example.json"));
             bool openExisting = false;
@@ -152,8 +156,29 @@ internal static class SectionChecks
             Require(MechProject.Open(first).Project["model"]!.GetValue<string>() == "hatamoto_x",
                 "Answering Yes did not save the previous project.");
 
-            // "Open it" opens the mech that is in the folder.
+            // A project that can be read but not shown asks for another folder.
             openExisting = true;
+            var broken = ViewerChecks.CreateProject(
+                root, "section-broken", withSources: false, studio: null);
+            var brokenFile = Path.Combine(broken, "project.json");
+            var brokenProject = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(brokenFile))!;
+            brokenProject["lods"]![1]!["source"] = 5;
+            File.WriteAllText(brokenFile, brokenProject.ToJsonString());
+            var folderProblems = new List<string>();
+            window.ShowFolderProblem = folderProblems.Add;
+            var openBefore = section.Project;
+            picks = 0;
+            window.PickFolder = _ =>
+            {
+                picks++;
+                return picks == 1 ? broken : null;
+            };
+            Click(window.NewMechMenuItem);
+            Require(picks == 2 && folderProblems.Single().Contains("can't be opened")
+                && section.Project == openBefore,
+                "A damaged project ended New mech, or replaced the open one.");
+
+            // "Open it" opens the mech that is in the folder.
             var third = ViewerChecks.CreateProject(
                 root, "section-third", withSources: false, studio: null);
             window.PickFolder = _ => third;

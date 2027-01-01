@@ -1,6 +1,7 @@
 using System.IO;
 using System.Numerics;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -47,6 +48,8 @@ internal static class MapDrawingChecks
                 MapProject.NewDocument("slope", "Slope", "c1")));
             section.LoadBaseInView();
             int before = await GroundPixelsAsync(view);
+            // No real button is down, and the panel would end the stroke.
+            section.TerrainPanel.IsButtonHeld = () => true;
             section.TerrainPanel.Press(new Vector3(90, 45, 10));
             section.TerrainPanel.Paint(0.1);
             int during = await GroundPixelsAsync(view);
@@ -54,6 +57,16 @@ internal static class MapDrawingChecks
             await section.TerrainPanel.LastCheck!;
             RequireSameGround(before, during, "starting a stroke");
             RequireSameGround(before, await GroundPixelsAsync(view), "a stroke");
+
+            // Another window takes the mouse away, and no event says that the button went up.
+            section.TerrainPanel.Press(new Vector3(90, 45, 10));
+            ((UIElement)view.Content).RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice, 0)
+            {
+                RoutedEvent = Mouse.LostMouseCaptureEvent
+            });
+            if (section.TerrainPanel.IsPainting)
+                throw new Exception("A stroke goes on after the view lost the mouse.");
+            await section.TerrainPanel.LastCheck!;
             section.Shutdown();
         });
     }
