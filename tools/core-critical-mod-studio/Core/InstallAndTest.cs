@@ -55,6 +55,11 @@ public sealed class InstallAndTest
     private readonly Func<ExportRun, LauncherInputs, string, CancellationToken, Task> checkPack;
     private readonly IReadOnlyList<string> launchArguments;
 
+    /// <summary>Where the pack went, for a section's details.</summary>
+    public static string InstalledDetails(PackManifest installed) =>
+        "Installed at: " + installed.DirectoryPath + Environment.NewLine
+        + "Refresh or restart the launcher to list it.";
+
     public InstallAndTest(ModStudioLayout layout, string dataRoot, BridgeClient bridge,
         Func<LauncherInputs>? loadInputs = null,
         Func<IReadOnlyList<int>>? runningGames = null,

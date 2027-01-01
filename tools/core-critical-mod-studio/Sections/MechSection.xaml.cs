@@ -709,8 +709,8 @@ public partial class MechSection : UserControl, IStudioSection
             ClearCheckedExport();
             Status.Text = result.Message;
             Details.AppendText(result.Message + "\n");
-            Details.AppendText("Installed at: " + result.InstalledPack.DirectoryPath + "\n"
-                + "Refresh or restart the launcher to list it.\n");
+            Details.AppendText(
+                InstallAndTest.InstalledDetails(result.InstalledPack) + Environment.NewLine);
             foreach (var warning in result.Warnings)
                 Details.AppendText(warning.EntryId + ": " + warning.Reason + "\n");
             if (result.Launched)

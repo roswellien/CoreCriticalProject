@@ -11,6 +11,7 @@ using System.Windows.Input;
 using CoreCriticalModStudio;
 using CoreCriticalModStudio.Core;
 using CoreCriticalModStudio.Sections;
+using MW3RemasterLauncher.Core;
 
 // Checks the Map section UI, the New Map and Import map flows in MainWindow, section switching
 // and the map support metadata. The window is never shown, so no graphics device is needed.
@@ -925,6 +926,32 @@ internal static class MapSectionChecks
             Require(section.HasOwnKeys(section.ExportPanel.ProblemList)
                 && !section.HasOwnKeys(section.Outliner.ObjectList),
                 "Delete in the list of problems deletes objects, or no longer does in theirs.");
+        }
+        finally { window.Close(); }
+    }
+
+    public static async Task CheckInstallDetails(Application application, string root)
+    {
+        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var section = window.MapEditor;
+        section.Layout = MakeLayout(root);
+        try
+        {
+            var (map, createExports) = CampaignMapImportChecks.ExportableMap(root);
+            await section.UseProjectAsync(map);
+            var installedFolder = Path.Combine(root, "library", "ridge");
+            var installed = new InstallAndTestResult(
+                new PackManifest { Id = "ridge", DirectoryPath = installedFolder },
+                Launched: false, Cancelled: false, "Installed.", null, null);
+            section.ExportPanel.CreateExports = createExports;
+            section.ExportPanel.InstallPack = (_, _) =>
+                Task.FromResult(new MapExportPanel.Started(installed, null));
+            await section.ExportPanel.ExportAsync(skipUnsupported: false);
+            await section.ExportPanel.PlayAsync();
+            Require(section.Status.Text == "Installed.", "The status line hides the install.");
+            Require(section.Details.Text.Contains(installedFolder)
+                && section.Details.Text.Contains("restart the launcher"),
+                "The details don't say where the pack is and how the launcher lists it.");
         }
         finally { window.Close(); }
     }

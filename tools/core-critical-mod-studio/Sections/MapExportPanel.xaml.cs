@@ -40,6 +40,9 @@ public partial class MapExportPanel : UserControl
     /// <summary>Says what was just done, or why it wasn't.</summary>
     public event Action<string>? Reported;
 
+    /// <summary>Gives technical facts about what was just done, such as the installed folder.</summary>
+    public event Action<string>? DetailsReported;
+
     public ModStudioLayout? Layout { get; set; }
 
     /// <summary>Saves the open project, and returns false when that failed.</summary>
@@ -130,6 +133,7 @@ public partial class MapExportPanel : UserControl
             Report("Installing the map pack…");
             started = await InstallPack(made, cancellation);
             Report(started.Result.Message);
+            DetailsReported?.Invoke(InstallAndTest.InstalledDetails(started.Result.InstalledPack));
         });
         if (started is not { Result: { Launched: true, SessionObservation: var gameEnded }, Log: { } log })
             return;

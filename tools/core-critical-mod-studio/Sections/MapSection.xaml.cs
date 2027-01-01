@@ -65,6 +65,7 @@ public partial class MapSection : UserControl, IStudioSection
         ExportPanel.Save = SaveProject;
         ExportPanel.Failed += ShowError;
         ExportPanel.Reported += ShowStatus;
+        ExportPanel.DetailsReported += details => Details.Text = details;
         ExportPanel.ObjectRequested += SelectObject;
         MissionPanel.ObjectRequested += SelectObject;
         MissionPanel.Refused += ShowStatus;

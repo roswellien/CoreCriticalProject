@@ -265,6 +265,11 @@ try
             application => MapSectionChecks.CheckLockedDuringExport(
                 application, Folder("map-ui-locked")),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("the map's details name the installed pack's folder",
+        () => wpf.RunAsync("Map install details",
+            application => MapSectionChecks.CheckInstallDetails(
+                application, Folder("map-ui-install-details")),
+            TimeSpan.FromSeconds(30)));
     Check("map support metadata matches the real map_support.json and the templates",
         () => MapSectionChecks.CheckSupportAgainstRealFile());
     Console.WriteLine($"Mod Studio checks: {passed} passed.");

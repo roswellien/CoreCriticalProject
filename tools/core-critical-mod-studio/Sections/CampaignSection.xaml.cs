@@ -438,7 +438,7 @@ public partial class CampaignSection : UserControl, IStudioSection
             ClearCheckedExport();
             var technicalLines = new List<string>
             {
-                "Installed at: " + result.InstalledPack.DirectoryPath
+                InstallAndTest.InstalledDetails(result.InstalledPack)
             };
             Details.AppendText(result.Message + "\n");
             foreach (var warning in result.Warnings)
