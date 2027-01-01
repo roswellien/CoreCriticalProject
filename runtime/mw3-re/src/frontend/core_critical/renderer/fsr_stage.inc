@@ -17,6 +17,8 @@ static constexpr VkImageUsageFlags kFsrOutputUsage =
 VkExtent2D fsr_render_size_{}, fsr_output_size_{};
 // The history continues only when consecutive drawn frames were upscaled.
 std::uint64_t fsr_last_frame_{};
+// The sets that recorded the last two upscales, oldest first.
+std::array<std::uint64_t, 2> fsr_upscale_serials_{};
 std::chrono::steady_clock::time_point fsr_last_time_{};
 std::uint64_t fsr_dispatches_{}, fsr_resets_{}, fsr_skipped_frames_{};
 // Frame whose motion was resolved before the HUD, so completion need not repeat it.
@@ -76,11 +78,19 @@ void destroy_fsr() noexcept {
   destroy_fsr_targets();
 }
 
-void ensure_fsr_targets(const mw34::fsr::Frame &frame) {
+bool fsr_targets_fit(const mw34::fsr::Frame &frame) const {
   const auto same = [](VkExtent2D a, VkExtent2D b) {
     return a.width == b.width && a.height == b.height;
   };
-  if (same(fsr_render_size_, frame.render_size) && same(fsr_output_size_, frame.output_size))
+  return same(fsr_render_size_, frame.render_size) && same(fsr_output_size_, frame.output_size);
+}
+bool fsr_ready_for(const mw34::fsr::Frame &frame) const {
+  return fsr_ && fsr_targets_fit(frame);
+}
+
+// The caller has waited for all submitted work.
+void ensure_fsr_targets(const mw34::fsr::Frame &frame) {
+  if (fsr_targets_fit(frame))
     return;
   destroy_fsr_targets();
   image(fsr_color_.image, fsr_color_.memory, fsr_color_.view, frame.render_size.width,
@@ -123,6 +133,7 @@ template <typename Record> void submit_fsr_commands(const char *what, Record &&r
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   check(f.vkBeginCommandBuffer(cmd, &begin), what);
+  record_wait_for_earlier_scenes();
   record();
   check(f.vkEndCommandBuffer(cmd), what);
   check(f.vkResetFences(device, 1, &fence), what);
@@ -140,8 +151,11 @@ bool prepare_fsr_inputs(const mw34::temporal::DrawnFrame::Packet &packet) {
     ++fsr_skipped_frames_;
     return false;
   }
-  settle();
-  ensure_fsr(*fsr_frame_);
+  if (!fsr_ready_for(*fsr_frame_)) {
+    settle();
+    ensure_fsr(*fsr_frame_);
+  }
+  take_scene_slot();
   submit_fsr_commands("FSR colour copy", [this] {
     const auto attachment = in_attachment_layout ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                                                  : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -179,7 +193,11 @@ void upscale_world_with_fsr(std::uint64_t drawn_frame) {
   const float elapsed = std::chrono::duration<float, std::milli>(now - fsr_last_time_).count();
   // FSR wants a real, positive frame time. After a pause the history is reset anyway.
   frame.milliseconds_since_last_frame = frame.reset ? 16.f : std::clamp(elapsed, 0.1f, 100.f);
-  settle();
+  take_scene_slot();
+  // The SDK reuses its own constants and descriptors after a few frames and does not say how
+  // many. Two upscales in flight is what any renderer with two frames in flight gives it.
+  wait_scene_serial(fsr_upscale_serials_[0]);
+  fsr_upscale_serials_ = {fsr_upscale_serials_[1], scene_serial_};
   submit_fsr_commands("FSR upscale", [this, &frame] {
     barrier(fsr_output_.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
             VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,

@@ -3013,7 +3013,10 @@ private:
         quality_world_dirty = false;
         select_world_target(true, upload_in, WorldPromotionReason::other);
       }
-      settle();
+      if (!overlap_scene_)
+        settle();
+      else if (scene_pending) // Changing the target has used the set.
+        advance_scene_slot();
     }
     if (upload_in)
       quality_world_dirty = false;
