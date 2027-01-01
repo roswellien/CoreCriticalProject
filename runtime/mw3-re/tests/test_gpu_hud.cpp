@@ -211,7 +211,7 @@ class Recorder : public sdlfe::FrameRenderer {
     return int(images.size() - 1);
   }
   void release_texture(int32_t handle) override { released.push_back(handle); }
-  // Only panel static (#1415) refills a texture in these tests; any other update is a mistake.
+  // Only panel static and HD labels (#1415) refill textures here; other updates are mistakes.
   bool updates_allowed = false;
   unsigned updates = 0;
   std::vector<uint32_t> last_upload; // the newest pixels, from a create or an update
