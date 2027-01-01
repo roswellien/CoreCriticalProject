@@ -676,6 +676,8 @@ class MapWorldBuilderTests(unittest.TestCase):
                                   ("own-night", EnvironmentConfig(azimuth=-27.5,
                                                                   rain_intensity=0.7))):
             project = self._sample_project(pack_id=pack_id)
+            # No objects: a trigger would change the mission archives, and lighting must not.
+            project.assets = []
             project.lighting = lighting
             output = self.output_dir / f"{pack_id}.mw3pack"
             map_world.build_mw3pack(project, output, game_root=self.install,

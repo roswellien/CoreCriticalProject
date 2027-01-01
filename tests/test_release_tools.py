@@ -508,7 +508,7 @@ class ReleaseToolsTests(unittest.TestCase):
             pack_builder = MapPackBuilder(packs_root=root / "packs", game_root=root / "game")
             project = MapPackProject("safe_id", "A title & a command")
             project.lighting.strength = "1 & command"
-            with self.assertRaisesRegex(ValueError, "finite numbers"):
+            with self.assertRaisesRegex(ValueError, "sun_strength must be finite"):
                 pack_builder.build(project)
             self.assertFalse((root / "packs/safe_id").exists())
             project.base_operation = "../../escape"
