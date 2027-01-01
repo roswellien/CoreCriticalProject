@@ -84,6 +84,7 @@ public sealed record MapData(
             Number(area, "min_z"), Number(area, "max_z"));
         if (limits.MinX >= limits.MaxX || limits.MinZ >= limits.MaxZ)
             throw new InvalidDataException("the map area is empty");
+        if (mesh.Vertices.Length == 0) throw new InvalidDataException("the ground is empty");
         return new MapTerrain(mesh, textures, coordinates, locked, limits);
     }
 
