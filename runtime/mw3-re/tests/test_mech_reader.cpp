@@ -183,7 +183,7 @@ TEST(map_loadout_gate) {
 
 // Ours (#1346): the record reads as one of the mech's own loadout bodies, and the
 // faults name the record's wrong parts.
-TEST(map_loadout_record) {
+TEST(map_loadout_record_reads_or_names_its_fault) {
   mech3::set_save_all([](mech3::ConfigList*) {});  // the made definition's dtor saves nothing here
   mech3::set_weapon_lab(test_weapon_lab);
   zrdr::init();
