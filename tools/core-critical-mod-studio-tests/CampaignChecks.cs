@@ -369,16 +369,27 @@ internal static class CampaignChecks
             && pinnedDirs.Any(d => d.Equals(folderFull, StringComparison.OrdinalIgnoreCase)),
             "SetCardPicture did not copy card.png through safe file helpers or set CardPicture.");
 
-        // Replacing an earlier card.png overwrites it cleanly.
+        // A second picture takes the next free name: the saved project may still use the first.
         project.SetCardPicture(pngTwo);
-        Require(project.CardPicture == "card.png"
-            && File.ReadAllBytes(cardPngPath).SequenceEqual(pngTwoBytes),
-            "SetCardPicture did not replace an earlier card.png.");
+        Require(project.CardPicture == "card-2.png"
+            && File.ReadAllBytes(Path.Combine(folder, "card-2.png")).SequenceEqual(pngTwoBytes)
+            && File.ReadAllBytes(cardPngPath).SequenceEqual(pngOneBytes),
+            "Choosing a second picture changed the first before the project was saved.");
+
+        // A picture the caller refuses changes neither the project nor its folder.
+        var filesBefore = Directory.GetFiles(folder).Length;
+        Expect<InvalidDataException>(
+            () => project.SetCardPicture(
+                jpegSrc, _ => throw new InvalidDataException("not an image")),
+            "SetCardPicture ignored a refused picture.");
+        Require(project.CardPicture == "card-2.png"
+            && Directory.GetFiles(folder).Length == filesBefore,
+            "A refused picture was still copied into the project.");
 
         // Picking the project's own card.png in place keeps its bytes.
         project.SetCardPicture(cardPngPath);
         Require(project.CardPicture == "card.png"
-            && File.ReadAllBytes(cardPngPath).SequenceEqual(pngTwoBytes),
+            && File.ReadAllBytes(cardPngPath).SequenceEqual(pngOneBytes),
             "SetCardPicture failed when given the project's existing card.png.");
 
         // .jpeg -> card.jpg and .bmp -> card.bmp.

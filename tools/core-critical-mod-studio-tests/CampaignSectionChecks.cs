@@ -524,7 +524,27 @@ internal static class CampaignSectionChecks
                 Require(exclusive.Length > 0, "Copied card.png was empty.");
             }
 
-            // Choosing a second PNG replaces card.png and updates the preview.
+            // A broken file is refused, and the picture already chosen stays.
+            var brokenPng = Path.Combine(root, "broken.png");
+            File.WriteAllText(brokenPng, "not a valid png");
+            section.PickPictureFile = () => brokenPng;
+            SectionChecks.Click(section.ChoosePictureButton);
+            Require(section.Project.CardPicture == "card.png"
+                && section.CardPicturePreview.Source is BitmapImage,
+                "A broken picture replaced the good one.");
+
+            // A photo stored on its side previews upright, as the export writes it.
+            const ushort turnedRight = 6;
+            var turnedJpg = WriteTestImage(Path.Combine(picSources, "turned.jpg"), 32, 16,
+                r: 90, g: 90, b: 90, cameraOrientation: turnedRight);
+            section.PickPictureFile = () => turnedJpg;
+            SectionChecks.Click(section.ChoosePictureButton);
+            Require(section.CardPicturePreview.Source is BitmapImage turned
+                && turned.PixelWidth == 16 && turned.PixelHeight == 32,
+                "A photo stored on its side was not turned upright in the preview.");
+            File.Delete(Path.Combine(picProjectFolder, "card.jpg"));
+
+            // Choosing a second PNG updates the preview.
             section.PickPictureFile = () => tallPng;
             SectionChecks.Click(section.ChoosePictureButton);
             Require(section.CardPicturePreview.Source is BitmapImage secondBitmap
@@ -1116,7 +1136,8 @@ internal static class CampaignSectionChecks
     }
 
     private static string WriteTestImage(
-        string path, int width, int height, byte r, byte g, byte b)
+        string path, int width, int height, byte r, byte g, byte b,
+        ushort? cameraOrientation = null)
     {
         int stride = width * 4;
         var pixels = new byte[stride * height];
@@ -1135,7 +1156,13 @@ internal static class CampaignSectionChecks
             ".bmp" => new BmpBitmapEncoder(),
             _ => new PngBitmapEncoder()
         };
-        encoder.Frames.Add(BitmapFrame.Create(source));
+        BitmapMetadata? metadata = null;
+        if (cameraOrientation is { } orientation)
+        {
+            metadata = new BitmapMetadata("jpg");
+            metadata.SetQuery("/app1/ifd/{ushort=274}", orientation);
+        }
+        encoder.Frames.Add(BitmapFrame.Create(source, null, metadata, null));
         using var stream = File.Create(path);
         encoder.Save(stream);
         return path;

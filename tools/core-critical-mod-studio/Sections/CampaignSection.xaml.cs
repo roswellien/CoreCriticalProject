@@ -646,6 +646,7 @@ public partial class CampaignSection : UserControl
     private static BitmapImage DecodeCardPicture(byte[] bytes, string fileName)
     {
         int sourceWidth;
+        Rotation rotation;
         using (var probeStream = new MemoryStream(bytes, writable: false))
         {
             var decoder = BitmapDecoder.Create(
@@ -656,6 +657,7 @@ public partial class CampaignSection : UserControl
                 throw new InvalidDataException($"'{fileName}' does not contain an image.");
             var frame = decoder.Frames[0];
             sourceWidth = frame.PixelWidth;
+            rotation = CameraRotation(frame);
             if (frame.PixelWidth < 1 || frame.PixelHeight < 1
                 || frame.PixelWidth > CampaignProject.MaxCardPictureSide
                 || frame.PixelHeight > CampaignProject.MaxCardPictureSide)
@@ -676,10 +678,37 @@ public partial class CampaignSection : UserControl
         // image in memory. Smaller pictures are not enlarged.
         if (sourceWidth > MaxPreviewPixelWidth)
             bitmap.DecodePixelWidth = MaxPreviewPixelWidth;
+        bitmap.Rotation = rotation;
         bitmap.StreamSource = decodeStream;
         bitmap.EndInit();
         bitmap.Freeze();
         return bitmap;
+    }
+
+    // A camera stores a turned photo as it was taken, with an orientation number beside it. The
+    // export turns the picture upright by that number, so the preview must too.
+    private static Rotation CameraRotation(BitmapFrame frame)
+    {
+        const string orientationQuery = "/app1/ifd/{ushort=274}";
+        try
+        {
+            if (frame.Metadata is not BitmapMetadata metadata
+                || !metadata.ContainsQuery(orientationQuery))
+                return Rotation.Rotate0;
+            return Convert.ToInt32(metadata.GetQuery(orientationQuery)) switch
+            {
+                3 => Rotation.Rotate180,
+                6 => Rotation.Rotate90,
+                8 => Rotation.Rotate270,
+                _ => Rotation.Rotate0,
+            };
+        }
+        catch (Exception error) when (error is NotSupportedException or ArgumentException
+            or InvalidOperationException or IOException or FormatException or InvalidCastException)
+        {
+            // PNG and BMP files have no such number.
+            return Rotation.Rotate0;
+        }
     }
 
     private string? ShowPicturePicker()
@@ -768,7 +797,9 @@ public partial class CampaignSection : UserControl
         if (string.IsNullOrWhiteSpace(chosen)) return;
         try
         {
-            Project.SetCardPicture(chosen);
+            // Decoded first, so a broken file never takes the place of a good picture.
+            Project.SetCardPicture(
+                chosen, bytes => DecodeCardPicture(bytes, Path.GetFileName(chosen)));
             MarkProjectEdited();
             RefreshCardPicturePreview(Project);
             UpdateCardPictureButtons();
