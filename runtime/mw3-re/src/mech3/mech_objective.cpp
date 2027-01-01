@@ -686,6 +686,16 @@ void add_mobile_hq(const char* desc, std::unique_ptr<ObjectiveGroup>& fail, Obje
   }
 }
 
+// Ours (#1020): "field_bases" ("off") in an added map's mission block. The original's missions
+// never have it. Their field bases belong to the mission; on a map with goals of its own they are
+// left over from the base world, and losing them must not lose the map.
+bool field_bases_count(Node* block) {
+  const Node* value = zrdr::find_flat(block, "field_bases", 1);
+  if (!value || value->type != zrdr::List || value->list[0].i < 2) return true;
+  const Node& word = value->list[1];
+  return word.type != zrdr::String || std::strcmp(word.s, "off") != 0;
+}
+
 // Mech3.exe 1.2 @ 0x0045c340
 bool read_objectives(Node* block, Objectives& o, ObjectiveHooks& h) {
   if (!block) return false;
@@ -698,7 +708,7 @@ bool read_objectives(Node* block, Objectives& o, ObjectiveHooks& h) {
   read_group(block, "secondary", h.message(0x16e), o.secondary, h);
   read_group(block, "final", h.message(0xf03), o.final, h);
   read_group(block, "fail", h.message(0xf04), o.fail, h);
-  if (h.game_type() == 1) add_mobile_hq(h.message(0xf04), o.fail, h);
+  if (h.game_type() == 1 && field_bases_count(block)) add_mobile_hq(h.message(0xf04), o.fail, h);
   if (o.fail) o.fail->goal_count = 1;
   int32_t n = 0;
   for (auto* g : {&o.primary, &o.secondary, &o.final, &o.fail})

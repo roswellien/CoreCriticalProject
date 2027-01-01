@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import math
+import unicodedata
 from collections.abc import Callable
 from typing import Any
 
@@ -133,6 +134,8 @@ def check_objectives(project: Any) -> list[str]:
         problems.append("Objectives: a map needs a primary goal, or its mission can't be won.")
     objectives = getattr(project, "objectives", {})
     if isinstance(objectives, dict):
+        if not isinstance(objectives.get("protect_field_bases", False), bool):
+            problems.append("Objectives protect_field_bases: must be true or false.")
         if objectives.get("final"):
             problems.append("Objectives final: isn't read. List these goals as primary ones.")
         if objectives.get("fail"):
@@ -283,7 +286,7 @@ def _enemy_names(aiv: Any) -> list[str]:
 
 
 def _condition(project: Any, goal: dict, aiv: Any, objects: dict, triggers: dict) -> list:
-    description = ["desc", [goal["desc"]]]
+    description = ["desc", [map_records.stored_text(goal["desc"])]]
     asset = _resolve_target(project, goal["target"])
     if asset is None:
         enemies = _enemy_names(aiv)
@@ -339,6 +342,25 @@ def _valve_fail(group: Any, valves: set[str]) -> bool:
             return False
         conditions += 1
     return conditions > 0
+
+
+def _surviving_failures(group: Any, valves: set[str]) -> list:
+    """The base's failure conditions that still work on the map.
+
+    Any one of them loses the mission (read_objectives sets the group's goal_count to 1),
+    so each is kept or dropped on its own, as the mission boundary next to a lost building.
+    """
+    if not isinstance(group, list) or len(group) % 2:
+        return []
+    kept: list = []
+    has_condition = False
+    for kind, args in zip(group[::2], group[1::2], strict=True):
+        is_condition = kind not in ("desc", "sound", "visible", "silent")
+        if is_condition and not _valve_fail([kind, args], valves):
+            continue
+        has_condition = has_condition or is_condition
+        kept += [kind, args]
+    return kept if has_condition else []
 
 
 def _surviving_valves(aiv: Any, valves: Any) -> set[str]:
@@ -435,7 +457,7 @@ def plan_edits(
             if action in ("sound_alarm", "radio_callout"):
                 actions += ["sound_once", [AUDIO_NAMES[asset.trigger_audio], 1]]
             if asset.trigger_message:
-                actions += ["message", [asset.trigger_message, 1]]
+                actions += ["message", [map_records.stored_text(asset.trigger_message), 1]]
             valves.extend([valve, actions])
         _put(tags, "vlist", watches)
         player[4:] = tags
@@ -491,10 +513,54 @@ def plan_edits(
             primary, final = final, []
         failure = _value(previous, "fail", [])
         replacement = ["primary", primary, "secondary", secondary, "final", final,
-                       "fail", failure if _valve_fail(failure, available) else []]
+                       "fail", _surviving_failures(failure, available)]
+        # The game itself adds a failure: every mobile field base in the world destroyed. They
+        # come with the base world, so they count only on a map that asks for it.
+        if not project.objectives.get("protect_field_bases", False):
+            replacement += ["field_bases", ["off"]]
         # Preserve mission metadata outside the four groups, including any briefing references.
         for key, value in zip(previous[::2], previous[1::2], strict=True):
             if key not in ("primary", "secondary", "final", "fail"):
                 replacement.extend([key, value])
         _put(record, block, replacement)
+    return result
+
+
+def _shown_title(title: str) -> str:
+    """The title in the characters of the game's own fonts, or nothing if none are left."""
+    plain = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode("ascii")
+    return " ".join(plain.split())
+
+
+def put_title(
+    title: str,
+    load: Callable[[str, str], Any],
+    *,
+    mission_number: int,
+    edits: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Return the edits with the map's title heading its mission's objectives.
+
+    Without a text of its own the objectives screen names the base's place in the campaign,
+    such as "Operation 4, Mission 1", which would be wrong on any added map.
+    """
+    shown = _shown_title(title)
+    if not shown:
+        return edits
+    result = copy.deepcopy(edits)
+    changed = result.setdefault("reader", {})
+    if "objectives.zrd" not in changed:
+        changed["objectives.zrd"] = copy.deepcopy(load("reader", "objectives.zrd"))
+    record = map_records._record(changed["objectives.zrd"])
+    block = f"m{mission_number}"
+    previous = _list_value(record, block)
+    if not isinstance(previous, list) or len(previous) % 2 != 0:
+        raise map_records.RecordError(
+            f"objectives.zrd: {block} is not a list of names and values"
+        )
+    replacement: list = ["desc", [map_records.stored_text(shown)]]
+    for key, value in zip(previous[::2], previous[1::2], strict=True):
+        if key != "desc":
+            replacement.extend([key, value])
+    _put(record, block, replacement)
     return result

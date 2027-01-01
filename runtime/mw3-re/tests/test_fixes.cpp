@@ -54,6 +54,7 @@
 #include "upgrades/settings/upgrades.h"
 #include "upgrades/sounds/menu_sounds.h"
 #include "mech3/mech_config.h"
+#include "mech3/mech_objective.h"
 #include "mech3/mech_reader.h"
 #include "mech3/message_panel.h"
 #include "mech3/mech_hud.h"
@@ -1771,6 +1772,127 @@ TEST(map_trigger_message_is_owned_literal_once_and_resets_next_mission) {
   }
   EXPECT(hooks.lines.size() == 2);
   set_valve_hooks(previous_hooks);
+}
+
+// Ours (#1020): a map's goal text that is just a field's name, stored with a space at the
+// end as the map builder stores it, must not change how the goal is read.
+// An added map's field bases are left over from its base world: with "field_bases" ("off") losing
+// them doesn't lose the map. Without it, as in every original mission, it does.
+TEST(map_field_bases_lose_a_mission_unless_the_map_turns_that_off) {
+  using namespace mech3;
+  struct FieldBaseHooks : ObjectiveHooks {
+    std::string json;
+    zrdr::Node* load(const char*) override {
+      std::string why;
+      return zrdr::parse_json(json.c_str(), &why);
+    }
+    const char* localize(const char* name) override { return name; }
+    const char* message(int32_t) override { return nullptr; }
+    std::string message_with(int32_t, const char* text) override { return text ? text : ""; }
+    int32_t game_type() override { return 1; }  // a campaign's mission, as an added map's is
+    zgame::Handle sound_find(const char*) override { return 0; }
+    zgame::Handle entity_find(const char* name) override {
+      return std::strncmp(name, "mobilehq_0", 10) == 0 ? name[10] - '0' : 0;
+    }
+    uint8_t entity_flag(zgame::Handle) override { return 1; }
+    const char* entity_label(zgame::Handle) override { return "base"; }
+    zgame::Handle nav_find(const char*) override { return 0; }
+    void nav_show(zgame::Handle, uint8_t) override {}
+    zgame::Handle node_find(const char*) override { return 0; }
+    zgame::Handle subnode_find(zgame::Handle, const char*) override { return 0; }
+    zgame::Handle valve_find(const char*) override { return 5; }
+    void report(int32_t, int32_t, const char*, const char*, zgame::Handle) override {}
+  } hooks;
+  auto failures = [&](const std::string& extra) {
+    hooks.json = R"([["m1", [)" + extra +
+                 R"("fail", ["valve_change", ["desc", ["Left"], "valve", ["outside"], "value", [1]]]]]])";
+    Objectives read;
+    EXPECT(objectives_load("objectives.zrd", "m1", read, hooks, nullptr));
+    return read.fail ? static_cast<int>(read.fail->items.size()) : 0;
+  };
+  EXPECT(failures("") == 2);  // the boundary, and the three field bases as one
+  EXPECT(failures(R"("field_bases", ["on"], )") == 2);
+  EXPECT(failures(R"("field_bases", ["off"], )") == 1);
+  EXPECT(failures(R"("desc", ["field_bases "], )") == 2);  // a title is no switch
+}
+
+TEST(map_goal_text_named_like_a_field_reads_as_any_other_text) {
+  using namespace mech3;
+  struct GoalHooks : ObjectiveHooks {
+    std::string json;
+    zrdr::Node* load(const char*) override {
+      std::string why;
+      return zrdr::parse_json(json.c_str(), &why);
+    }
+    const char* localize(const char* name) override { return name; }
+    const char* message(int32_t) override { return nullptr; }
+    std::string message_with(int32_t, const char* text) override { return text ? text : ""; }
+    int32_t game_type() override { return 0; }
+    zgame::Handle sound_find(const char* name) override { return name ? 1 : 0; }
+    zgame::Handle entity_find(const char*) override { return 0; }
+    zgame::Handle nav_find(const char* name) override { return name ? 2 : 0; }
+    void nav_show(zgame::Handle, uint8_t) override {}
+    zgame::Handle node_find(const char* name) override { return std::strcmp(name, "barn_01") == 0 ? 3 : 0; }
+    zgame::Handle subnode_find(zgame::Handle, const char* name) override {
+      return std::strcmp(name, "healthy") == 0 ? 4 : 0;
+    }
+    zgame::Handle valve_find(const char* name) override { return std::strcmp(name, "map_trigger_1") == 0 ? 5 : 0; }
+    void report(int32_t, int32_t, const char*, const char*, zgame::Handle) override {}
+  } hooks;
+  // Everything the reader took from one goal, except its text, as one line to compare.
+  auto describe = [](const Objective& goal) {
+    std::string line = std::to_string(goal.kind);
+    for (long long field : {static_cast<long long>(goal.nav), static_cast<long long>(goal.sound),
+                            static_cast<long long>(goal.valve), static_cast<long long>(goal.value),
+                            static_cast<long long>(goal.visible), static_cast<long long>(goal.silent),
+                            static_cast<long long>(goal.persist.has_value()),
+                            static_cast<long long>(goal.salvage != nullptr),
+                            static_cast<long long>(goal.node_salvage.size())})
+      line += " " + std::to_string(field);
+    if (goal.kind == Objective::kNodeChange) {
+      const auto& change = static_cast<const NodeChangeObjective&>(goal);
+      line += " node " + std::to_string(change.node) + " " + std::to_string(change.active);
+    } else if (goal.kind == Objective::kValveChange) {
+      const auto& change = static_cast<const ValveChangeObjective&>(goal);
+      line += " valve " + std::to_string(change.watch) + " " + std::to_string(change.target);
+    } else if (goal.kind == Objective::kDestroy) {
+      line += " entity " + static_cast<const DestroyObjective&>(goal).name.value_or("none");
+    }
+    return line;
+  };
+  // The three kinds of goal a map can have, all with the same text, in two groups.
+  auto read = [&](const std::string& text) {
+    const std::string desc = "\"desc\", [\"" + text + "\"], ";
+    const std::string goals = "[\"destroy_entity\", [" + desc + "\"foe_01\"], \"node_change\", [" + desc +
+                              "\"node\", [\"barn_01\", \"healthy\"], \"state\", [\"inactive\"]], \"valve_change\", [" +
+                              desc + "\"valve\", [\"map_trigger_1\"], \"value\", [1]]]";
+    hooks.json = "[\"m1\", [\"primary\", " + goals + ", \"secondary\", " + goals +
+                 ", \"final\", [], \"fail\", []]]";
+    Objectives objectives;
+    std::string line = objectives_load("objectives.zrd", "m1", objectives, hooks) ? "read" : "not read";
+    for (const auto* group : {&objectives.primary, &objectives.secondary}) {
+      line += " |";
+      if (*group)
+        for (const auto& goal : (*group)->items) line += " (" + describe(*goal) + ")";
+    }
+    return line;
+  };
+  const std::string expected = read("Destroy the barn");
+  EXPECT(expected.find("node 4 0") != std::string::npos);
+  EXPECT(expected.find("valve 5 1") != std::string::npos);
+  EXPECT(expected.find("entity foe_01") != std::string::npos);
+  const char* const kFieldNames[] = {
+      "active", "button", "cmd", "cond_salvage", "desc", "entity", "fail", "final", "goal_count", "group",
+      "key", "list", "m1", "nav", "node", "part", "persist", "point", "primary", "radius", "salvage",
+      "secondary", "set_valve", "silent", "simultaneous", "sound", "state", "test", "value", "valve",
+      "velocity", "visible", "weapon"};
+  for (const char* name : kFieldNames) {
+    const std::string found = read(std::string(name) + " ");
+    if (found != expected) std::printf("  goal text \"%s \": %s\n", name, found.c_str());
+    EXPECT(found == expected);
+  }
+  // Without the space such a text does change the goal, so the check above can fail.
+  EXPECT(read("node") != expected);
 }
 
 // Delayed updates (fixes.md, ai.md section 13): a lone timer whose update

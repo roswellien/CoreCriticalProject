@@ -621,15 +621,21 @@ class MapWorldBuilderTests(unittest.TestCase):
 
                     # Unmodified reader archives are byte copies of the install's archives.
                     mission_number = map_cache.BASE_WORLDS[base].mission_number
-                    # Ours (#1020): the c1 fixture's trigger now edits both mission archives.
-                    unchanged = ["reader.zbd"]
-                    if base == "c4b":
-                        unchanged.append(f"readerm{mission_number}.zbd")
+                    # The c1 fixture's trigger edits both mission archives, and the map's title
+                    # every map's reader.zbd.
+                    unchanged = [f"readerm{mission_number}.zbd"] if base == "c4b" else []
                     for arc in unchanged:
                         self.assertEqual(
                             archive.read(f"mod/zbd/{pack_id}/{arc}"),
                             (self.install / f"zbd/{base}/{arc}").read_bytes(),
                         )
+                    self.assertEqual(
+                        archive.read(f"mod/zbd/{pack_id}/reader.zbd"), b"packed reader.zbd"
+                    )
+                    if base == "c4b":  # built last, so its records are the ones kept
+                        record = self.packed_reader_payloads["reader.zbd"]["objectives.zrd.json"]
+                        self.assertEqual(pairs(record[0])["m4"][:2],
+                                         ["desc", ["Iron Ridge Outpost"]])
                     if base == "c1":
                         for arc in ("readerm1.zbd", "readeria1.zbd"):
                             self.assertEqual(
@@ -782,7 +788,7 @@ class MapWorldBuilderTests(unittest.TestCase):
             net = pairs(reader[name][0])
             self.assertEqual(net["node_00"][1], [10.0, 6.0, 20.0])
             self.assertEqual(net["node_01"][1], [30.0, 0.0, -40.0])
-            self.assertEqual(net["node_02"][4], ["Beta"])
+            self.assertEqual(net["node_02"][4], ["Beta "])
             self.assertNotIn("node_03", net)
         # The other documents of a packed archive stay in it as they were.
         self.assertEqual(
@@ -874,11 +880,12 @@ class MapWorldBuilderTests(unittest.TestCase):
         self.assertEqual(
             manifests,
             {
+                "reader.zbd": ["aiv.zrd"],  # packed for the map's title
                 "readerm1.zbd": ["aiv.zrd", "player_loadout.zrd"],
                 "readeria1.zbd": ["aiv.zrd", "player_loadout.zrd"],
             },
         )
-        for archive in manifests:
+        for archive in ("readerm1.zbd", "readeria1.zbd"):
             packed = self.packed_reader_payloads[archive]["player_loadout.zrd.json"]
             self.assertEqual(packed, [record])
 
@@ -966,7 +973,7 @@ class MapWorldBuilderTests(unittest.TestCase):
         self.assertEqual(aiv["player"][2], 45.0)
         net = pairs(payloads["reader.zbd"]["waynet_4.zrd.json"][0])
         self.assertEqual(net["node_00"][1], [10.0, 6.0, 20.0])
-        self.assertEqual(net["node_01"][4], ["Alpha"])
+        self.assertEqual(net["node_01"][4], ["Alpha "])
         self.assertNotIn("node_02", net)
 
     def test_spawn_outside_the_ground_is_refused(self) -> None:
@@ -1330,13 +1337,16 @@ class MapWorldBuilderTests(unittest.TestCase):
 
         def mutate_install_mid_export(source_dir, output_zbd, *, mech3ax_dir):
             result = original_pack_gamez(source_dir, output_zbd, mech3ax_dir=mech3ax_dir)
-            (self.install / "zbd/c1/reader.zbd").write_bytes(b"changed mid export")
+            (self.install / "zbd/c1/readerm1.zbd").write_bytes(b"changed mid export")
             return result
 
         with mock.patch.object(formats, "pack_gamez_zbd", side_effect=mutate_install_mid_export):
+            # Without assets the mission's archive isn't edited, so it is copied from the install.
+            untouched = self._sample_project()
+            untouched.assets = []
             with self.assertRaisesRegex(map_world.MapExportError, "changed during export"):
                 map_pack.build_mw3pack(
-                    self._sample_project(),
+                    untouched,
                     out_path,
                     game_root=self.install,
                     mech3ax_dir=self.tools,
@@ -1345,7 +1355,7 @@ class MapWorldBuilderTests(unittest.TestCase):
                 )
         self.assertEqual(out_path.read_bytes(), b"previous working pack")
         # Restore install & cache for remaining checks.
-        self._write_source("c1/reader.zbd")
+        self._write_source("c1/readerm1.zbd")
         self._prepare("c1")
 
         # 3. pack_builder.build_pack failure

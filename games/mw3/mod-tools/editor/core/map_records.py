@@ -102,6 +102,16 @@ def move_player_start(document: Any, position: Position, yaw: float) -> None:
         start[2] = yaw
 
 
+def stored_text(text: str) -> str:
+    """An authored line as the records hold it.
+
+    The game finds a field by searching every string of a record, the texts included: a
+    goal described as just "salvage" would be taken for that field. No field's name has a
+    space, so an invisible one at the end keeps a one-word text apart.
+    """
+    return text if " " in text else text + " "
+
+
 def write_nav_points(
     document: Any, start: Position | None, points: Sequence[NavPoint]
 ) -> set[str]:
@@ -141,7 +151,7 @@ def write_nav_points(
                 list(point.position),
                 next_point,
                 "name",
-                [point.name],
+                [stored_text(point.name)],
                 "auxname",
                 [NAV_AUXNAMES[number - 1]],
             ],

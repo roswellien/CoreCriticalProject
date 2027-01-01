@@ -138,6 +138,13 @@ class PlayerStartTests(unittest.TestCase):
 
 
 class NavPointTests(unittest.TestCase):
+    def test_a_point_named_like_a_field_keeps_its_auxname(self) -> None:
+        # The game searches every string of a node for its fields, the name included.
+        document = make_waynet_document()
+        map_records.write_nav_points(document, None, [NavPoint("auxname", [1.0, 2.0, 3.0])])
+        node = pairs(document[0])["node_01"]
+        self.assertEqual(node[3:], ["name", ["auxname "], "auxname", ["Able"]])
+
     def test_points_replace_the_bases_own_in_order(self) -> None:
         document = make_waynet_document(point_names=("Able", "Baker", "Charlie"))
         points = [NavPoint("Ridge", [1.0, 2.0, 3.0]), NavPoint("Gate", [4.0, 5.0, 6.0])]
@@ -154,9 +161,9 @@ class NavPointTests(unittest.TestCase):
                     "node_00",
                     [12, [7.0, 8.0, 9.0], [1], "name", ["MSG_START"], "auxname", ["Start"]],
                     "node_01",
-                    [12, [1.0, 2.0, 3.0], [2], "name", ["Ridge"], "auxname", ["Able"]],
+                    [12, [1.0, 2.0, 3.0], [2], "name", ["Ridge "], "auxname", ["Able"]],
                     "node_02",
-                    [12, [4.0, 5.0, 6.0], None, "name", ["Gate"], "auxname", ["Baker"]],
+                    [12, [4.0, 5.0, 6.0], None, "name", ["Gate "], "auxname", ["Baker"]],
                 ]
             ],
         )
@@ -768,6 +775,50 @@ class ObjectiveTriggerTests(unittest.TestCase):
         self.project.objectives[group].append({"desc": f"Reach {target}", "target": target,
                                                **fields})
 
+    def test_field_bases_lose_a_map_with_its_own_goals_only_if_it_asks_for_that(self) -> None:
+        self.goal("any_enemy")
+        block = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
+        self.assertEqual(block["field_bases"], ["off"])
+        self.project.objectives["protect_field_bases"] = True
+        block = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
+        self.assertNotIn("field_bases", block)
+        self.project.objectives["protect_field_bases"] = "yes"
+        self.assertEqual(map_objectives.check_objectives(self.project),
+                         ["Objectives protect_field_bases: must be true or false."])
+
+    def titled(self, title: str, edits=None, mission: int = 1) -> dict:
+        return map_objectives.put_title(
+            title, lambda archive, name: self.base[archive, name],
+            mission_number=mission, edits=edits or {},
+        )
+
+    def test_the_maps_title_heads_its_mission_and_everything_else_stays(self) -> None:
+        before = copy.deepcopy(self.base)
+        stock = pairs(before["reader", "objectives.zrd"][0])
+        blocks = pairs(self.titled("Frozen Pass")["reader"]["objectives.zrd"][0])
+        self.assertEqual(blocks["m1"][:2], ["desc", ["Frozen Pass"]])
+        self.assertEqual(pairs(blocks["m1"][2:]), pairs(stock["m1"]))
+        self.assertEqual({name: value for name, value in blocks.items() if name != "m1"},
+                         {name: value for name, value in stock.items() if name != "m1"})
+        self.assertEqual(self.base, before)
+
+    def test_the_title_keeps_the_maps_own_goals_and_replaces_an_older_title(self) -> None:
+        self.goal("any_enemy")
+        compiled = self.compile()
+        once = self.titled("First", compiled)
+        block = pairs(self.titled("Second Name", once)["reader"]["objectives.zrd"][0])["m1"]
+        self.assertEqual(block.count("desc"), 1)
+        goals = pairs(compiled["reader"]["objectives.zrd"][0])["m1"]
+        self.assertEqual(pairs(block), {"desc": ["Second Name"], **pairs(goals)})
+
+    def test_a_title_is_stored_as_text_the_game_can_show_and_not_mistake(self) -> None:
+        for title, stored in (("primary", "primary "), ("Zürich  Nord", "Zurich Nord")):
+            with self.subTest(title=title):
+                block = pairs(self.titled(title)["reader"]["objectives.zrd"][0])["m1"]
+                self.assertEqual(block[:2], ["desc", [stored]])
+        # Nothing of this title is in the game's fonts, so the base's own heading stays.
+        self.assertEqual(self.titled("\u5c71\u9053"), {})
+
     def test_each_target_compiles_to_the_readers_form_and_other_blocks_stay(self) -> None:
         self.project.assets = [
             MapAsset("b1", "bunker", "Bunker", 0.0, 0.0, 0.0),
@@ -901,6 +952,49 @@ class ObjectiveTriggerTests(unittest.TestCase):
             groups = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
             self.assertEqual(groups["fail"], failure if expected else [])
             self.assertEqual(groups["desc"], ["Map"])
+
+    def test_each_failure_condition_survives_on_its_own(self) -> None:
+        self.goal("any_enemy")
+        block = pairs(self.base["reader", "objectives.zrd"][0])["m1"]
+        boundary = ["valve_change", ["valve", ["boundary"], "value", [1]]]
+        lost_building = ["node_change", ["node", ["hangar_01"], "state", ["inactive"]]]
+        both = ["obj_list", ["list", lost_building + boundary]]  # Lost only when both hold.
+        block[:] = ["fail", ["silent", [1]] + lost_building + boundary + both]
+        groups = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
+        self.assertEqual(groups["fail"], ["silent", [1]] + boundary)
+        block[:] = ["fail", ["silent", [1]] + lost_building]
+        groups = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
+        self.assertEqual(groups["fail"], [])
+
+    def test_no_text_is_stored_as_a_field_name_the_game_knows(self) -> None:
+        # The game searches the whole record for a field's name, the texts included.
+        # Every name mech_objective.cpp and zrdrvalve.cpp look for:
+        goal_fields = (
+            "active button cmd cond_salvage desc entity fail final goal_count group key list m1 "
+            "nav node part persist point primary radius salvage secondary set_valve silent "
+            "simultaneous sound state test value valve velocity visible weapon"
+        ).split()
+        valve_fields = (
+            "all_nonzero all_zero animation animation_once any_nonzero any_zero attack_strategy "
+            "canleave delayupdate destroy message missionabort missioncomplete missionreset "
+            "namelist scan_aim scan_hit scan_time setteam shutdown sound sound_once teleport "
+            "update value"
+        ).split()
+        for name in sorted({*goal_fields, *valve_fields}):
+            with self.subTest(text=name):
+                self.project.assets = [
+                    MapAsset("s1", "trig_sensor", "Sensor", 300.0, 2.0, 5.0,
+                             trigger_action="radio_callout", trigger_audio="hq_roger",
+                             trigger_message=name),
+                ]
+                self.project.objectives = {
+                    "primary": [{"desc": name, "target": "any_enemy"}], "secondary": [],
+                }
+                result = self.compile()
+                goal = pairs(pairs(result["reader"]["objectives.zrd"][0])["m1"])["primary"]
+                self.assertEqual(goal[1][:2], ["desc", [f"{name} "]])
+                valve = pairs(result["readerm1"]["valves.zrd"][0])["map_trigger_1"]
+                self.assertEqual(valve[-2:], ["message", [f"{name} ", 1]])
 
     def test_mines_use_float_ground_points_keep_base_mines_and_only_m_blocks(self) -> None:
         self.project.assets = [MapAsset("m1", "trig_minefield", "Mines", 0.0, 9.0, 0.0,
