@@ -80,7 +80,8 @@ model-needs and fog-factor/send code before queuing owned inputs. It performs
 no admitted-model colour calculation or TL emission. Device capability publication
 is atomic: renderer initialization must build both production polygon pipelines
 before source admission. Mission loading also builds the scene pipelines that
-draw the result, so the first blended model does not make the driver compile. A failed build retains counted native rendering.
+draw the result, so the first blended model does not make the driver compile.
+A graphics queue without compute support keeps counted native rendering too. A failed build retains counted native rendering.
 
 Point/spot/multiple lights, tint, projected-light combinations and strips keep
 `transparent-native-lighting` or `transparent-native-state` refusals. Production

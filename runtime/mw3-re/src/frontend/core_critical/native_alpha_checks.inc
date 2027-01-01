@@ -2357,17 +2357,30 @@ void check_native_alpha_polygons(SDL_Window *window, sdlfe::RendererBackend back
                                             }, Reason::transparent_native_cache);
                                             polygon.normal_indices = keep_indices;
                                         }
+                                        enum class AlphaFailure { compute_pipeline, scene_pipeline, queue };
+                                        for (const auto failure : {AlphaFailure::compute_pipeline, AlphaFailure::scene_pipeline, AlphaFailure::queue})
                                         for (const auto mode : {"partial", "gpu"}) {
                                             sdlfe::CoreCriticalAssets failed_options;
                                             failed_options.geometry = mode;
                                             struct PipelineFailureReset {
-                                                ~PipelineFailureReset() { mw34::vkscene::native_alpha_pipeline_failure_for_test.store(VK_SUCCESS); }
+                                                ~PipelineFailureReset() {
+                                                    mw34::vkscene::native_alpha_pipeline_failure_for_test.store(VK_SUCCESS);
+                                                    mw34::vkscene::native_alpha_scene_pipeline_failure_for_test.store(VK_SUCCESS);
+                                                    mw34::vkscene::graphics_queue_without_compute_for_test.store(false);
+                                                }
                                             } reset_failure;
-                                            mw34::vkscene::native_alpha_pipeline_failure_for_test.store(VK_ERROR_INITIALIZATION_FAILED);
+                                            if (failure == AlphaFailure::compute_pipeline)
+                                                mw34::vkscene::native_alpha_pipeline_failure_for_test.store(VK_ERROR_INITIALIZATION_FAILED);
+                                            else if (failure == AlphaFailure::scene_pipeline)
+                                                mw34::vkscene::native_alpha_scene_pipeline_failure_for_test.store(VK_ERROR_INITIALIZATION_FAILED);
+                                            else
+                                                mw34::vkscene::graphics_queue_without_compute_for_test.store(true);
                                             auto failed = make_check_renderer(window, backend, {}, failed_options);
-                                            mw34::vkscene::native_alpha_pipeline_failure_for_test.store(VK_SUCCESS);
+                                            require(failed->supports_native_alpha() == (failure == AlphaFailure::scene_pipeline),
+                                                    "Native alpha support did not follow the startup failure");
+                                            cc_mw3_re::testing::warm_scene_pipelines_for_test(*failed);
                                             require(!failed->supports_native_alpha() && !failed->supports_sorted_model_geometry(),
-                                                    "Failed production pipelines advertised native alpha support");
+                                                    "A missing queue or pipeline advertised native alpha support");
                                             zvid::set_render3d(failed.get());
                                             const auto before_state = zmod::draw_state();
                                             const auto before_buffers = zmod::draw_buffers();

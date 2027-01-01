@@ -149,8 +149,10 @@
 #endif
 
 namespace mw34::vkscene {
-// Fixture-only returned-error injection; no launch or runtime setting writes it.
+// Fixture-only failure injection; no launch or runtime setting writes these.
 inline std::atomic<VkResult> native_alpha_pipeline_failure_for_test{VK_SUCCESS};
+inline std::atomic<VkResult> native_alpha_scene_pipeline_failure_for_test{VK_SUCCESS};
+inline std::atomic<bool> graphics_queue_without_compute_for_test{};
 struct NativeAlphaRetirement {
     std::function<void()> free;
     std::shared_ptr<NativeAlphaRetirement> next;
@@ -4987,6 +4989,7 @@ private:
   std::uint32_t instance_api_version_{};
   std::vector<std::string> enabled_device_extensions_;
   unsigned family{}, width{}, height{}, descriptorCapacity{};
+  bool queue_supports_compute_{};
   bool rgba{};
   Buffer upload, readback, vertexBuffer, normalBuffer, fogBuffer, texUpload, sunBuffer, skinBuffer,
       effectBuffer;
@@ -6994,6 +6997,7 @@ public:
       return true;
     }
     try {
+      check(native_alpha_scene_pipeline_failure_for_test.load(), "native alpha scene pipeline");
       build();
     } catch (const std::exception &error) {
       // No model is admitted yet, so all of them can still take the CPU route.
@@ -7613,6 +7617,8 @@ private:
             family = i;
             device_name = p.deviceName;
             driver_version = p.driverVersion;
+            queue_supports_compute_ = (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0 &&
+                                      !graphics_queue_without_compute_for_test.load();
             selected_timestamp_valid_bits = q[i].timestampValidBits;
             selected_timestamp_period = p.limits.timestampPeriod;
           }
