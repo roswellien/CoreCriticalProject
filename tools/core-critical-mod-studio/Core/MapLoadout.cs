@@ -72,7 +72,8 @@ public sealed record MapLoadoutChoices(
             aliases[name] = ids;
         }
         var byKey = options.Object("mechs");
-        var mechs = new Dictionary<string, MapLoadoutMech>(StringComparer.Ordinal);
+        // A saved mech id matches whatever case it was written in.
+        var mechs = new Dictionary<string, MapLoadoutMech>(StringComparer.OrdinalIgnoreCase);
         foreach (var (key, _) in options.Members("mechs"))
         {
             var mech = ReadMech(key, byKey.Object(key));
@@ -119,6 +120,16 @@ public sealed class MapLoadout(MapProject project)
         "left_arm", "right_arm", "left_torso", "right_torso", "center_torso",
         "left_leg", "right_leg", "head"
     ];
+
+    /// <summary>
+    /// The part keys the builder takes in "weapons", as map_loadout.DROP_PARTS names them. The
+    /// other parts of <see cref="Parts"/> can't hold a weapon, and the builder refuses their key
+    /// itself, even with an empty list.
+    /// </summary>
+    public static readonly IReadOnlySet<string> WeaponParts = new HashSet<string>(
+    [
+        "left_arm", "right_arm", "left_torso", "right_torso", "center_torso", "head"
+    ], StringComparer.Ordinal);
 
     // The orders the browser editor's demo writes for a lancemate.
     public static readonly IReadOnlyList<MapFieldChoice> OrderChoices =
@@ -187,14 +198,19 @@ public sealed class MapLoadout(MapProject project)
         project.EditFields("Use the pilots' own mechs", mergeKey: null, edits);
     }
 
-    /// <summary>The weapons of each part, as a list whether one name or a list was saved.</summary>
+    /// <summary>
+    /// The weapons of each part, as a list whether one name or a list was saved. A part whose
+    /// saved value is an explicit null is included with no names, so that it can be removed.
+    /// </summary>
     public IReadOnlyDictionary<string, IReadOnlyList<string>> Weapons()
     {
         var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
         if (Drop?["weapons"] is JsonObject weapons)
             foreach (var (part, node) in weapons)
-                if (NamesOf(node) is { } names)
-                    result[part] = names;
+            {
+                if (NamesOf(node) is { } names) result[part] = names;
+                else if (node is null) result[part] = [];
+            }
         return result;
     }
 
@@ -221,6 +237,12 @@ public sealed class MapLoadout(MapProject project)
         names.RemoveAt(index);
         StoreWeapons(part, names, $"Remove a weapon on the {PartName(part)}");
     }
+
+    /// <summary>
+    /// Takes a part's key out of "weapons" entirely, as removing its last weapon does.
+    /// </summary>
+    public void RemovePart(string part) =>
+        StoreWeapons(part, [], $"Remove the {PartName(part)}");
 
     public void SetArmorTons(double tons) =>
         project.SetDocumentField([Section], "armor_tons", JsonValue.Create(tons),
@@ -285,10 +307,34 @@ public sealed class MapLoadout(MapProject project)
     private IReadOnlyList<string> WeaponNames(string part) =>
         Weapons().TryGetValue(part, out var names) ? names : [];
 
-    // A part's weapons are always written as a list, as the builder reads them.
-    private void StoreWeapons(string part, IReadOnlyList<string> names, string label) =>
-        project.SetDocumentField([Section, "weapons"], part,
-            new JsonArray(names.Select(name => (JsonNode)JsonValue.Create(name)).ToArray()), label);
+    // A part's weapons are always written as a list, as the builder reads them. A part that
+    // can't hold weapons loses its key when its last weapon goes, because the builder refuses
+    // the key itself; when no key would be left, "weapons": {} would mean the stock weapons,
+    // so an empty list on a part that can hold them says the part has none instead.
+    private void StoreWeapons(string part, IReadOnlyList<string> names, string label)
+    {
+        var edits = new List<(JsonObject Owner, string Key, JsonNode? Value)>();
+        var drop = DropForEdit(edits);
+        JsonObject weapons;
+        if (drop["weapons"] is JsonObject existing) weapons = existing;
+        else
+        {
+            weapons = [];
+            edits.Add((drop, "weapons", weapons));
+        }
+        if (names.Count == 0 && !WeaponParts.Contains(part))
+        {
+            edits.Add((weapons, part, null));
+            if (weapons.Count <= 1)
+                edits.Add((weapons, "center_torso", new JsonArray()));
+        }
+        else
+        {
+            edits.Add((weapons, part, new JsonArray(
+                names.Select(name => (JsonNode)JsonValue.Create(name)).ToArray())));
+        }
+        project.EditFields(label, mergeKey: null, edits);
+    }
 
     private void StoreLancemates(string label, Action<List<JsonObject>> change)
     {
@@ -325,14 +371,25 @@ public sealed class MapLoadout(MapProject project)
         Drop?[key] is { } node && JsonNumber.TryRead(node, out var number) ? number : null;
 
     private int? Whole(string key) =>
-        Number(key) is { } number && number == Math.Truncate(number) ? (int)number : null;
+        Number(key) is { } number && number == Math.Truncate(number)
+        && number is >= int.MinValue and <= int.MaxValue ? (int)number : null;
 
-    /// <summary>A part's weapons: one name or a list of names.</summary>
+    /// <summary>
+    /// A part's weapons: one name or a list of names. "none" and "" mean no weapon
+    /// (map_loadout._no_weapon), so they are left out.
+    /// </summary>
     internal static IReadOnlyList<string>? NamesOf(JsonNode? node) => node switch
     {
-        JsonArray list => list.Select(TextOf).OfType<string>().ToList(),
-        _ => TextOf(node) is { } name ? [name] : null
+        JsonArray list => list.Select(TextOf).OfType<string>().Where(IsWeaponName).ToList(),
+        _ => TextOf(node) is { } name && IsWeaponName(name) ? [name] : null
     };
+
+    private static bool IsWeaponName(string name)
+    {
+        var trimmed = name.Trim();
+        return trimmed.Length > 0
+            && !trimmed.Equals("none", StringComparison.OrdinalIgnoreCase);
+    }
 
     private static string? TextOf(JsonNode? node) =>
         node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;

@@ -43,18 +43,21 @@ internal static class MapDrawingChecks
         var view = section.MapView.View;
         return WithViewAsync(application, section, view, async () =>
         {
-            await section.UseProjectAsync(MapProject.Create(Path.Combine(folder, "map"),
-                MapProject.NewDocument("slope", "Slope", "c1")));
-            section.LoadBaseInView();
-            int before = await GroundPixelsAsync(view);
-            section.TerrainPanel.Press(new Vector3(90, 45, 10));
-            section.TerrainPanel.Paint(0.1);
-            int during = await GroundPixelsAsync(view);
-            section.TerrainPanel.Release();
-            await section.TerrainPanel.LastCheck!;
-            RequireSameGround(before, during, "starting a stroke");
-            RequireSameGround(before, await GroundPixelsAsync(view), "a stroke");
-            section.Shutdown();
+            try
+            {
+                await section.UseProjectAsync(MapProject.Create(Path.Combine(folder, "map"),
+                    MapProject.NewDocument("slope", "Slope", "c1")));
+                section.LoadBaseInView();
+                int before = await GroundPixelsAsync(view);
+                section.TerrainPanel.Press(new Vector3(90, 45, 10));
+                section.TerrainPanel.Paint(0.1);
+                int during = await GroundPixelsAsync(view);
+                section.TerrainPanel.Release();
+                await section.TerrainPanel.LastCheck!;
+                RequireSameGround(before, during, "starting a stroke");
+                RequireSameGround(before, await GroundPixelsAsync(view), "a stroke");
+            }
+            finally { section.Shutdown(); }
         });
     }
 

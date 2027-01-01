@@ -15,6 +15,12 @@ public partial class MapMissionPanel : UserControl
     private bool isRefreshing;
     private bool isTyping;
     private int typingRuns;
+    // What the goal rows and the special list were last built from, so a refresh that changes
+    // neither keeps the controls, and a click on a button is not lost.
+    private sealed record GoalsShape(MapMission? Mission, int Count, string Targets);
+    private GoalsShape? primaryShape;
+    private GoalsShape? secondaryShape;
+    private IReadOnlyList<Special>? shownSpecials;
 
     public MapMissionPanel()
     {
@@ -63,7 +69,13 @@ public partial class MapMissionPanel : UserControl
         var briefing = (mission?.Briefing ?? "").ReplaceLineEndings();
         if (BriefingBox.Text != briefing) BriefingBox.Text = briefing;
         ShowChoice(MusicPicker, mission?.Music ?? "");
-        SpecialList.ItemsSource = mission is null ? null : Specials(mission.Project).ToList();
+        // Only when the list differs, so that a click on a row isn't lost.
+        var specials = mission is null ? null : Specials(mission.Project).ToList();
+        if (specials is null || shownSpecials is null || !specials.SequenceEqual(shownSpecials))
+        {
+            shownSpecials = specials;
+            SpecialList.ItemsSource = specials;
+        }
         ShowHeadings();
         ShowEnemiesNote();
         LoadoutEditor.Refresh();
@@ -150,16 +162,44 @@ public partial class MapMissionPanel : UserControl
         int typedIn = panel.Children.Cast<StackPanel>().ToList()
             .FindIndex(goal => goal.Children[0].IsFocused);
         int cursor = typedIn < 0 ? 0 : GoalText(panel, typedIn).CaretIndex;
-        panel.Children.Clear();
-        if (mission is null) return;
-        var goals = mission.Goals(kind);
-        var targets = mission.Targets();
-        for (int index = 0; index < goals.Count; index++)
-            panel.Children.Add(CreateGoal(kind, index, goals.Count, goals[index], targets));
-        if (typedIn < 0 || typedIn >= goals.Count) return;
+        var goals = mission?.Goals(kind) ?? [];
+        var targets = mission?.Targets() ?? [];
+        var shape = new GoalsShape(mission, goals.Count,
+            string.Join("|", targets.Select(target => $"{target.Value}={target.Name}")));
+        // Build again only when the goals, the mission or the list of targets changed, so that a
+        // click on a button that also ends typing elsewhere is not lost.
+        bool rebuild = kind == MapMission.Primary
+            ? primaryShape != shape
+            : secondaryShape != shape;
+        if (rebuild)
+        {
+            if (kind == MapMission.Primary) primaryShape = shape;
+            else secondaryShape = shape;
+            panel.Children.Clear();
+            for (int index = 0; index < goals.Count; index++)
+                panel.Children.Add(CreateGoal(kind, index, goals.Count, goals[index], targets));
+        }
+        else
+        {
+            for (int index = 0; index < goals.Count; index++)
+                UpdateGoal(panel, index, goals[index]);
+        }
+        if (typedIn < 0 || typedIn >= panel.Children.Count) return;
         var box = GoalText(panel, typedIn);
         box.Focus();
         box.CaretIndex = Math.Min(cursor, box.Text.Length);
+    }
+
+    // Updates one goal row in place: its text, its target and its problem text.
+    private void UpdateGoal(StackPanel panel, int index, MapGoal goal)
+    {
+        var row = (StackPanel)panel.Children[index];
+        var text = (TextBox)row.Children[0];
+        if (text.Text != goal.Text) text.Text = goal.Text;
+        ShowChoice((ComboBox)row.Children[1], goal.Target);
+        var problem = (TextBlock)row.Children[3];
+        problem.Text = goal.Problem ?? "";
+        problem.Visibility = goal.Problem is null ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private static TextBox GoalText(StackPanel goals, int index) =>
@@ -206,13 +246,13 @@ public partial class MapMissionPanel : UserControl
         buttons.Children.Add(CreateButton("Remove", $"Remove {name}", true,
             () => mission!.Remove(kind, index)));
         panel.Children.Add(buttons);
-        if (goal.Problem is not null)
+        // Always there, collapsed when there is no problem, so an update finds it in place.
+        panel.Children.Add(new TextBlock
         {
-            panel.Children.Add(new TextBlock
-            {
-                Text = goal.Problem, Style = (Style)FindResource("StudioErrorText")
-            });
-        }
+            Text = goal.Problem ?? "",
+            Visibility = goal.Problem is null ? Visibility.Collapsed : Visibility.Visible,
+            Style = (Style)FindResource("StudioErrorText")
+        });
         return panel;
     }
 

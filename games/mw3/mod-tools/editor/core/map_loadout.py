@@ -322,11 +322,19 @@ def _weapon_aliases(weapons: list[dict[str, str]]) -> dict[str, list[str]]:
     """Each other name that a saved map may have, with the weapons it can mean. A mech gets the
     first of them that it can carry, as _weapon_id_of does, so the Studio copies no list."""
     offered = {weapon["id"] for weapon in weapons}
-    aliases = {
-        name: [game_id for game_id in game_ids if game_id in offered]
-        for name, game_ids in WEAPON_ALIASES.items()
-    }
-    return {name: game_ids for name, game_ids in aliases.items() if game_ids}
+    aliases = {}
+    for name, game_ids in WEAPON_ALIASES.items():
+        # A name that is itself a weapon's own id means that weapon only. An alias that would
+        # also mean another weapon is left out, so a saved name like "PPC" (the option-only
+        # weapon's id) reads as that weapon and the Studio shows it as not known, instead of
+        # offering the other weapon under its name.
+        own_id = WEAPON_ID_OF_UPPER.get(name.upper())
+        if own_id is not None and game_ids != (own_id,):
+            continue
+        offered_ids = [game_id for game_id in game_ids if game_id in offered]
+        if offered_ids:
+            aliases[name] = offered_ids
+    return aliases
 
 
 def _mountable_weapons(weapons_record: list[Any]) -> list[dict[str, str]]:

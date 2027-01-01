@@ -105,6 +105,7 @@ public partial class MapTerrainPanel : UserControl
         }
         editor.Settings = Settings;
         if (editor.Ground.ChangedCount > 0 || editor.Ground.UnknownKeys.Count > 0) ShowNewGround();
+        else CheckText.Text = "This is the original ground.";
     }
 
     /// <summary>Follows undo, redo and other edits of the project.</summary>
@@ -138,7 +139,10 @@ public partial class MapTerrainPanel : UserControl
         if (!IsPainting) return;
         Paint();
         paintTimer.Stop();
-        if (editor!.End()) ShowNewGround();
+        // Whatever End returns, the ground is shown again, so a stroke that changed nothing
+        // doesn't leave the panel on "Checking…".
+        editor!.End();
+        ShowNewGround();
     }
 
     /// <summary>Takes an unfinished stroke back. Returns false when there is none.</summary>
@@ -149,6 +153,28 @@ public partial class MapTerrainPanel : UserControl
         editor!.CancelStroke();
         ShowNewGround();
         return true;
+    }
+
+    /// <summary>
+    /// Takes a stroke back and stops the check, without starting a new one, for a section that
+    /// is hidden.
+    /// </summary>
+    public void Pause()
+    {
+        paintTimer.Stop();
+        if (IsPainting) editor!.CancelStroke();
+        StopChecking();
+    }
+
+    /// <summary>
+    /// Checks again for a section that is shown again, when the ground was changed or has
+    /// heights that belong to no point.
+    /// </summary>
+    public void Resume()
+    {
+        if (editor is null) return;
+        if (editor.Ground.ChangedCount > 0 || editor.Ground.UnknownKeys.Count > 0) ShowNewGround();
+        else CheckText.Text = "This is the original ground.";
     }
 
     public void ChangeRadius(bool larger) =>
@@ -212,9 +238,13 @@ public partial class MapTerrainPanel : UserControl
             var (check, ground) = await CheckGround(editor.Project.Document, cancellation.Token);
             // A newer stroke makes this answer out of date.
             if (checking != cancellation) return;
+            // The checked ground is the one the game would have, so the objects follow it.
+            editor.UseChecked(ground);
             TerrainChecked?.Invoke(ground);
-            ShowRefusals(check.Refused, check.UnknownKeys);
-            CheckText.Text = check.Refused.Count == 0 && check.UnknownKeys.Count == 0
+            // The copy the builder got had no keys that aren't places, so they're still listed.
+            var unknown = check.UnknownKeys.Concat(editor.Ground.UnknownKeys).Distinct().ToList();
+            ShowRefusals(check.Refused, unknown);
+            CheckText.Text = check.Refused.Count == 0 && unknown.Count == 0
                 ? "The game can have this ground, as shown."
                 : "The game can't have all of this ground. An export stops on it.";
         }
@@ -246,7 +276,9 @@ public partial class MapTerrainPanel : UserControl
     private Vector3 PlaceOf(int point)
     {
         var place = editor!.Ground.Place(point);
-        return new Vector3(place.X, (float)editor.Ground.Height(point), place.Y);
+        // The shown ground can hide the mark, so put it on the checked ground when there is one.
+        double height = editor.CheckedHeightAt(place.X, place.Y) ?? editor.Ground.Height(point);
+        return new Vector3(place.X, (float)height, place.Y);
     }
 
     private void ShowCounts()

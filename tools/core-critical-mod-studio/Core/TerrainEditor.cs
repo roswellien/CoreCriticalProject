@@ -16,8 +16,18 @@ public sealed class TerrainEditor
 
     private readonly MapGround surface;
     private readonly MapFooting footing;
+    private readonly IReadOnlyDictionary<string, MapMesh>? shapes;
+    // The ground the builder checked, with the same shapes. Null when no check ran since the
+    // heights last changed.
+    private MapGround? checkedSurface;
+    private MapFooting? checkedFooting;
     private BrushStroke? stroke;
     private IReadOnlyList<(MapObject Item, double Ground)> standing = [];
+    // The objects the last stored step measured, which follow the checked ground.
+    private List<MapObject> followers = [];
+    private string? strokeLabel;
+    private string? strokeMergeKey;
+    private int strokeNumber;
     private JsonNode? shown;
 
     /// <param name="shapes">Says how wide each object is, so its whole base follows.</param>
@@ -26,6 +36,7 @@ public sealed class TerrainEditor
     {
         Project = project;
         Terrain = terrain;
+        this.shapes = shapes;
         Ground = new SculptGround(terrain);
         surface = new MapGround(terrain.Mesh);
         footing = new MapFooting(surface, shapes);
@@ -50,6 +61,10 @@ public sealed class TerrainEditor
         if (shown is not null && JsonNode.DeepEquals(shown, saved ?? [])) return false;
         shown = saved?.DeepClone() ?? new JsonObject();
         stroke = null;
+        // Another set of heights means the last check is no longer about them.
+        followers = [];
+        checkedSurface = null;
+        checkedFooting = null;
         Ground.Load(saved);
         ShowOnSurface(Enumerable.Range(0, Ground.Count));
         return true;
@@ -119,54 +134,111 @@ public sealed class TerrainEditor
 
     private bool Store(string label, IReadOnlyList<(MapObject Item, double Ground)> before)
     {
-        var edits = new List<(JsonObject Owner, string Key, JsonNode? Value)>();
         var document = Project.Document;
         var terrain = document[TerrainField] as JsonObject;
-        if (terrain is null) edits.Add((document, TerrainField, terrain = []));
-        var saved = terrain[SculptGround.HeightsField] as JsonObject;
+        var saved = terrain?[SculptGround.HeightsField] as JsonObject;
         var next = Ground.ToJson(saved);
-        // Only the keys that changed go into the step, because a large map has thousands.
-        if (saved is null) edits.Add((terrain, SculptGround.HeightsField, saved = []));
-        foreach (var key in saved.Select(pair => pair.Key).Where(key => !next.ContainsKey(key)))
-            edits.Add((saved, key, null));
+        // Compare first, then build the edits: a stroke that changes no height must not add an
+        // empty "terrain" or "height_modifications" object as an undo step.
+        var changedKeys = new List<(string Key, JsonNode? Value)>();
+        foreach (var key in saved?.Select(pair => pair.Key)
+            .Where(key => !next.ContainsKey(key)) ?? [])
+            changedKeys.Add((key, null));
         foreach (var (key, value) in next)
         {
-            if (!JsonNode.DeepEquals(saved[key], value)) edits.Add((saved, key, value!.DeepClone()));
+            if (saved is null || !JsonNode.DeepEquals(saved[key], value))
+                changedKeys.Add((key, value!.DeepClone()));
         }
-        if (edits.Count == 0) return false;
+        if (changedKeys.Count == 0) return false;
+        // An object that is gone since it was measured is left out.
+        var present = Project.Objects.ToHashSet();
+        var objectEdits = new List<(JsonObject Owner, string Key, JsonNode? Value)>();
         foreach (var (item, height) in before)
         {
-            double change = (GroundUnder(item, height) ?? height) - height;
+            if (!present.Contains(item)) continue;
+            double change = (GroundUnder(item, height, surface, footing) ?? height) - height;
+            if (Math.Abs(change) >= SmallestObjectMove)
+                objectEdits.Add((item.Node, MapFields.Y, JsonValue.Create(
+                    Math.Round(item.Y + change, 2))));
+        }
+        var edits = new List<(JsonObject Owner, string Key, JsonNode? Value)>();
+        if (terrain is null) edits.Add((document, TerrainField, terrain = []));
+        if (saved is null) edits.Add((terrain!, SculptGround.HeightsField, saved = []));
+        foreach (var (key, value) in changedKeys) edits.Add((saved!, key, value));
+        edits.AddRange(objectEdits);
+        // Set first, so the project's own notice of this step doesn't read it all back.
+        shown = next;
+        // A new merge key per stroke, so the check's move of the objects joins this step.
+        strokeLabel = label;
+        strokeMergeKey = $"sculpt:{++strokeNumber}";
+        followers = [.. before.Where(pair => present.Contains(pair.Item))
+            .Select(pair => pair.Item)];
+        // The heights changed, so the last check is no longer about them.
+        checkedSurface = null;
+        checkedFooting = null;
+        Project.EditFields(label, strokeMergeKey, edits);
+        return true;
+    }
+
+    /// <summary>
+    /// Takes over the ground the builder checked: it is the one the game would have, so the
+    /// objects the last step moved follow it. Joins that step's undo, when it can.
+    /// </summary>
+    public void UseChecked(MapTerrain terrain)
+    {
+        ArgumentNullException.ThrowIfNull(terrain);
+        checkedSurface = new MapGround(terrain.Mesh);
+        checkedFooting = new MapFooting(checkedSurface, shapes);
+        var moved = followers;
+        followers = [];
+        if (moved.Count == 0 || strokeMergeKey is null) return;
+        // An edit now would delete what can be redone, so the objects stay where the step put them.
+        if (Project.History.CanRedo) return;
+        var present = Project.Objects.ToHashSet();
+        var edits = new List<(JsonObject Owner, string Key, JsonNode? Value)>();
+        foreach (var item in moved)
+        {
+            if (!present.Contains(item)) continue;
+            double onChecked = GroundUnder(item, item.Y, checkedSurface, checkedFooting!) ?? item.Y;
+            double onSurface = GroundUnder(item, item.Y, surface, footing) ?? item.Y;
+            double change = onChecked - onSurface;
             if (Math.Abs(change) >= SmallestObjectMove)
                 edits.Add((item.Node, MapFields.Y, JsonValue.Create(
                     Math.Round(item.Y + change, 2))));
         }
-        // Set first, so the project's own notice of this step doesn't read it all back.
-        shown = next;
-        Project.EditFields(label, null, edits);
-        return true;
+        if (edits.Count == 0) return;
+        // The same label and merge key as the step, so this is still one undo step.
+        Project.EditFields(strokeLabel!, strokeMergeKey, edits);
     }
 
-    // Objects beside the ground are left out, because nothing under them can move.
+    /// <summary>The checked ground's height at a place, when one was checked, else null.</summary>
+    public double? CheckedHeightAt(double x, double z) => checkedSurface?.HeightAt(x, z);
+
+    // Objects beside the ground are left out, because nothing under them can move. Before a
+    // stroke, Reset and Remove they are measured on the checked ground when there is one.
     private List<(MapObject Item, double Ground)> GroundUnderObjects()
     {
+        var (ground, onFooting) = checkedSurface is { } checkedGround
+            ? (checkedGround, checkedFooting!)
+            : (surface, footing);
         var found = new List<(MapObject, double)>();
         foreach (var item in Project.Objects)
         {
-            if (GroundUnder(item, item.Y) is { } height) found.Add((item, height));
+            if (GroundUnder(item, item.Y, ground, onFooting) is { } height) found.Add((item, height));
         }
         return found;
     }
 
     // An object under a bridge belongs to the ground below it, also after that ground rose. The
     // middle between the two tells them apart. Elsewhere there is only one ground.
-    private double? GroundUnder(MapObject item, double near)
+    private static double? GroundUnder(
+        MapObject item, double near, MapGround ground, MapFooting onFooting)
     {
-        if (surface.HeightAt(item.X, item.Z) is not { } top) return null;
+        if (ground.HeightAt(item.X, item.Z) is not { } top) return null;
         double belowBridge = top - SmallestBridgeGap;
-        bool isBelow = surface.HeightAt(item.X, item.Z, belowBridge) is { } lower
+        bool isBelow = ground.HeightAt(item.X, item.Z, belowBridge) is { } lower
             && near < (top + lower) / 2;
-        return footing.HeightFor(item.AssetType, item.X, item.Z, item.YawDegrees,
+        return onFooting.HeightFor(item.AssetType, item.X, item.Z, item.YawDegrees,
             isBelow ? belowBridge : null);
     }
 

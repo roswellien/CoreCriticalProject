@@ -103,6 +103,11 @@ try
             application => MapLightingChecks.RunCorrectionAsync(
                 application, Folder("map-ui-corrected")),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("lighting choices are shared per base and stop with the section",
+        () => wpf.RunAsync("Shared lighting choices",
+            application => MapLightingChecks.RunSharedChoicesAsync(
+                application, Folder("map-ui-shared")),
+            TimeSpan.FromSeconds(30)));
     await CheckAsync("the ground tab checks each stroke",
         () => wpf.RunAsync("Ground tab",
             application => SculptChecks.RunPanelAsync(application, Folder("terrain-ui")),
@@ -230,6 +235,11 @@ try
     await CheckAsync("map view follows the base and is saved with the project",
         () => wpf.RunAsync("Map view and project",
             application => MapSectionChecks.CheckMapView(application, Folder("map-ui-view")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("the mech choices stop with the map section",
+        () => wpf.RunAsync("Map choices stop",
+            application => MapSectionChecks.CheckLoadoutChoicesStopAsync(
+                application, Folder("map-ui-choices")),
             TimeSpan.FromSeconds(30)));
     await CheckAsync("map objects are edited from the map, the list and the keys",
         () => wpf.RunAsync("Map object editing",

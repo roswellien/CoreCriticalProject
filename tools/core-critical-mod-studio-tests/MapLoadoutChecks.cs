@@ -134,6 +134,50 @@ internal static class MapLoadoutChecks
         Require(loadout.Weapons()["right_arm"].SequenceEqual(["BFG-9000"]),
             "An unknown weapon wasn't kept.");
 
+        // A part that can't hold weapons loses its key when its last weapon goes; when no key
+        // would be left, an empty center_torso says so instead of "weapons": {} (the stock).
+        var dropWeapons = project.Document["drop_config"]!.AsObject();
+        dropWeapons["weapons"] = new JsonObject { ["left_leg"] = new JsonArray("MGUN") };
+        loadout.RemoveWeapon("left_leg", 0);
+        var savedWeapons = dropWeapons["weapons"]!.AsObject();
+        Require(!savedWeapons.ContainsKey("left_leg")
+            && savedWeapons["center_torso"] is JsonArray { Count: 0 },
+            "Removing the last weapon of a part that can't hold weapons kept its key.");
+        dropWeapons["weapons"] = new JsonObject
+        {
+            ["left_leg"] = new JsonArray("MGUN"),
+            ["right_arm"] = new JsonArray("ERPPC")
+        };
+        loadout.RemoveWeapon("left_leg", 0);
+        savedWeapons = dropWeapons["weapons"]!.AsObject();
+        Require(!savedWeapons.ContainsKey("left_leg") && savedWeapons["right_arm"] is JsonArray,
+            "Removing the last weapon of a no-weapon part left its key or dropped another.");
+        dropWeapons["weapons"] = new JsonObject { ["left_leg"] = new JsonArray() };
+        loadout.RemovePart("left_leg");
+        savedWeapons = dropWeapons["weapons"]!.AsObject();
+        Require(!savedWeapons.ContainsKey("left_leg")
+            && savedWeapons["center_torso"] is JsonArray { Count: 0 },
+            "\"Remove this part\" didn't take the key out.");
+
+        // "none" and "" mean no weapon.
+        Require(MapLoadout.NamesOf(JsonNode.Parse("""["MGUN", "none", ""]"""))!
+                .SequenceEqual(["MGUN"])
+            && MapLoadout.NamesOf(JsonValue.Create("NONE")) is null
+            && MapLoadout.NamesOf(JsonValue.Create("")) is null,
+            "\"none\" and \"\" don't mean no weapon.");
+
+        // A whole number outside the int range reads as null.
+        dropWeapons["heatsinks"] = JsonValue.Create(1e20);
+        Require(loadout.HeatSinks is null, "A heat sink count outside the int range wasn't null.");
+
+        // The mech names ignore case.
+        var mixed = (JsonObject)Options().DeepClone();
+        mixed["mechs"]!["madcat"]!["player_mech"] = "MECH_MADCAT";
+        var mixedChoices = MapLoadoutChoices.Read(mixed);
+        Require(mixedChoices.Mech("mech_madcat") is not null
+            && mixedChoices.Mechs.ContainsKey("MECH_MADCAT"),
+            "The mech names don't ignore case.");
+
         // Lancemates: add, change, remove; unknown fields stay.
         loadout.AddLancemate("Sgt. Epona Rhi", "mech_orion", "free_fire");
         var entries = loadout.Lancemates();
@@ -283,8 +327,10 @@ internal static class MapLoadoutChecks
 
         // The check: wait, cancel the check before, ignore an older answer, say a failure.
         var answers = new Queue<TaskCompletionSource<MapLoadoutCheck>>();
-        panel.Check = (_, _) =>
+        var tokens = new List<CancellationToken>();
+        panel.Check = (_, token) =>
         {
+            tokens.Add(token);
             var answer = new TaskCompletionSource<MapLoadoutCheck>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
             answers.Enqueue(answer);
@@ -295,7 +341,8 @@ internal static class MapLoadoutChecks
         Require(answers.Count == 1, "An edit didn't schedule a check.");
         loadout.SetJumpJets(2); // cancels the running check and schedules another
         await WaitAsync(() => answers.Count == 2);
-        Require(answers.Count == 2, "A second edit didn't schedule another check.");
+        Require(answers.Count == 2 && tokens.Count == 2 && tokens[0].IsCancellationRequested,
+            "A second edit didn't cancel the first check's token.");
         answers.Dequeue().SetResult(new MapLoadoutCheck(["old problem"], 90, 100));
         await Task.Delay(150);
         Require(!ShownProblems(panel).Contains("old problem"),
@@ -318,7 +365,21 @@ internal static class MapLoadoutChecks
         await WaitAsync(() => panel.CheckNote.Text.Contains("couldn't be checked"));
         Require(panel.CheckNote.Text.Contains("couldn't be checked")
             && panel.CheckNote.Text.Contains("bridge down"), "A failed check doesn't say so.");
-        panel.Close(); // cancels a running check
+
+        // Close cancels a check that is really running.
+        panel.Check = (_, token) =>
+        {
+            tokens.Add(token);
+            var answer = new TaskCompletionSource<MapLoadoutCheck>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            answers.Enqueue(answer);
+            return answer.Task;
+        };
+        loadout.SetHeatSinks(15);
+        await WaitAsync(() => answers.Count == 1);
+        panel.Close();
+        Require(tokens.Count > 0 && tokens[^1].IsCancellationRequested,
+            "Close didn't cancel a running check's token.");
 
         CheckRows(panel, loadout);
 

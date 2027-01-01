@@ -26,7 +26,9 @@ public partial class MapSection : UserControl, IStudioSection
 
     private MapEditor? editor;
     private TerrainEditor? terrainEditor;
-    private readonly Dictionary<string, MapLightingChoices> lightingChoices = [];
+    // One token for the section's own background reads, cancelled when it is shut down.
+    private readonly CancellationTokenSource sectionCancellation = new();
+    private readonly Dictionary<string, Task<MapLightingChoices>> lightingChoices = [];
     private string? lightingBase;
     private MapEditor? checkedForOldLighting;
     private MapLighting? oldLighting;
@@ -54,8 +56,8 @@ public partial class MapSection : UserControl, IStudioSection
         TerrainPanel.TerrainChecked += ShowTerrain;
         TerrainPanel.RefusalsChanged += ShowObjects;
         AtmospherePanel.LightChanged += light => MapView.View.SetLight(light);
-        LoadLightingChoices = baseOperation =>
-            new MapBridge(RequireLayout()).DescribeLightingAsync(baseOperation);
+        LoadLightingChoices = (baseOperation, cancellation) =>
+            new MapBridge(RequireLayout()).DescribeLightingAsync(baseOperation, cancellation);
         // Checks replace these, which need Python and the game.
         FindMapFolders = () => MapTools.Find(new ModStudioSettings(), LauncherPaths.DataRoot,
             MapTools.CacheFolder, RequireLayout().InstallRoot);
@@ -92,7 +94,10 @@ public partial class MapSection : UserControl, IStudioSection
     internal Func<string, bool> AskToChangeBase { get; set; }
 
     // Checks replace this, because it needs Python.
-    internal Func<string, Task<MapLightingChoices>> LoadLightingChoices { get; set; }
+    internal Func<string, CancellationToken, Task<MapLightingChoices>> LoadLightingChoices
+    {
+        get; set;
+    }
 
     // Checks replace these, which need the game's folders, Python and the prepared cache.
     internal Func<MapToolFolders> FindMapFolders { get; set; }
@@ -124,12 +129,14 @@ public partial class MapSection : UserControl, IStudioSection
         isActive = active;
         if (!active)
         {
-            TerrainPanel.CancelStroke();
+            // A stroke is taken back and a check stopped, but no new check is started.
+            TerrainPanel.Pause();
             MapView.View.Stop();
             return;
         }
         MapView.View.Start();
         ShowBaseInView();
+        TerrainPanel.Resume();
     }
 
     /// <summary>Releases the section. The window calls this once it is certain to close.</summary>
@@ -137,6 +144,8 @@ public partial class MapSection : UserControl, IStudioSection
     {
         if (IsClosed) return;
         IsClosed = true;
+        // The section's own reads stop with it.
+        sectionCancellation.Cancel();
         DetachProject();
         MissionPanel.Loadout.Close();
         ExportPanel.Close();
@@ -221,7 +230,14 @@ public partial class MapSection : UserControl, IStudioSection
 
     internal void UndoStep()
     {
-        if (Project is null || !CanUndo) return;
+        if (Project is null) return;
+        // An unfinished brush stroke is the newest change, so it goes back first.
+        if (TerrainPanel.CancelStroke())
+        {
+            ShowStatus("The brush stroke was taken back.");
+            return;
+        }
+        if (!CanUndo) return;
         // Undo and Redo move the history without recording a new step; the Changed handler
         // below refreshes the fields from the project.
         var step = Project.History.UndoLabel;
@@ -231,7 +247,14 @@ public partial class MapSection : UserControl, IStudioSection
 
     internal void RedoStep()
     {
-        if (Project is null || !CanRedo) return;
+        if (Project is null) return;
+        // An unfinished brush stroke is the newest change, so it goes back first.
+        if (TerrainPanel.CancelStroke())
+        {
+            ShowStatus("The brush stroke was taken back.");
+            return;
+        }
+        if (!CanRedo) return;
         var step = Project.History.RedoLabel;
         Project.History.Redo();
         ShowStatus($"Done again: {step}.");
@@ -268,12 +291,17 @@ public partial class MapSection : UserControl, IStudioSection
         loadoutChoicesTried = true;
         try
         {
-            var folders = await Task.Run(FindMapFolders);
-            loadoutChoices = await LoadLoadoutChoices(folders, CancellationToken.None);
+            var folders = await Task.Run(FindMapFolders, sectionCancellation.Token);
+            // The section can be shut down while the folders are being found.
+            if (sectionCancellation.IsCancellationRequested) return;
+            loadoutChoices = await LoadLoadoutChoices(folders, sectionCancellation.Token);
+            if (sectionCancellation.IsCancellationRequested) return;
             if (Project is not null) MissionPanel.Loadout.SetChoices(loadoutChoices);
         }
         catch (Exception error)
         {
+            // A section that is closing shows no error.
+            if (sectionCancellation.IsCancellationRequested) return;
             // The next ground that is shown tries again.
             loadoutChoicesTried = false;
             if (Project is not null) MissionPanel.Loadout.SetChoices(null, error.Message);
@@ -347,13 +375,26 @@ public partial class MapSection : UserControl, IStudioSection
         AtmospherePanel.Show(null, null);
         lightingBase = shown?.Project.BaseOperation;
         if (shown is null || lightingBase is not { } wantedBase) return;
-        // The base can change while its presets are still being read.
-        bool IsStillWanted() => editor == shown && lightingBase == wantedBase;
+        // The base can change while its presets are still being read, and the section can close.
+        bool IsStillWanted() => !IsClosed && editor == shown && lightingBase == wantedBase;
         try
         {
-            // They belong to the installed map tools, so they are read only once for each base.
-            if (!lightingChoices.TryGetValue(wantedBase, out var choices))
-                choices = lightingChoices[wantedBase] = await LoadLightingChoices(wantedBase);
+            // They belong to the installed map tools, so they are read only once for each base;
+            // a second project on the same base shares the one running request.
+            if (!lightingChoices.TryGetValue(wantedBase, out var request))
+                lightingChoices[wantedBase] = request =
+                    LoadLightingChoices(wantedBase, sectionCancellation.Token);
+            MapLightingChoices choices;
+            try
+            {
+                choices = await request;
+            }
+            catch
+            {
+                // A failed request is taken out again, so the next base or project tries again.
+                lightingChoices.Remove(wantedBase);
+                throw;
+            }
             if (!IsStillWanted()) return;
             var lighting = new MapLighting(shown.Project, choices);
             AtmospherePanel.Show(lighting, support, supportProblem);
@@ -488,6 +529,17 @@ public partial class MapSection : UserControl, IStudioSection
         var bridge = new MapBridge(RequireLayout());
         var copy = (JsonObject)document.DeepClone();
         copy["assets"] = new JsonArray();
+        // The export reads the saved file, so the check gets the resolved base operation, as
+        // Save writes it. A name BaseOperation doesn't know is kept as it is.
+        copy["base_operation"] = Project!.BaseOperation;
+        // A key of height_modifications that isn't a place, such as "here", makes the builder
+        // refuse the whole file, so it is taken out of the copy.
+        if (copy["terrain"] is JsonObject terrainCopy
+            && terrainCopy[SculptGround.HeightsField] is JsonObject heights)
+        {
+            foreach (var key in heights.Select(pair => pair.Key).ToList())
+                if (!SculptGround.IsPlaceKey(key)) heights.Remove(key);
+        }
         var folder = Directory.CreateTempSubdirectory("mod-studio-ground-").FullName;
         try
         {

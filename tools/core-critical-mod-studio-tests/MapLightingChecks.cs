@@ -14,6 +14,13 @@ internal static class MapLightingChecks
         if (!condition) throw new Exception(message);
     }
 
+    private static T RequireThrows<T>(Action action, string message) where T : Exception
+    {
+        try { action(); }
+        catch (T error) { return error; }
+        throw new Exception(message);
+    }
+
     private static JsonObject Values(double hour, double sun) => new()
     {
         ["preset_name"] = "test", ["time_of_day"] = hour, ["azimuth"] = 90.0, ["elevation"] = 30.0,
@@ -23,12 +30,14 @@ internal static class MapLightingChecks
         ["horizon_low"] = 0.0, ["horizon_high"] = 0.45, ["is_interior"] = false
     };
 
-    private static MapLightingChoices Choices()
+    private static JsonObject Field(string name, int count, double most, string? group) => new()
     {
-        JsonObject Field(string name, int count, double most, string? group) => new()
-        {
-            ["name"] = name, ["count"] = count, ["least"] = 0, ["most"] = most, ["group"] = group
-        };
+        ["name"] = name, ["count"] = count, ["least"] = 0, ["most"] = most, ["group"] = group
+    };
+
+    // The reply of the map tools, before it goes through text as the bridge gives it.
+    private static JsonObject Reply()
+    {
         var reply = new JsonObject
         {
             ["fields"] = new JsonArray(Field("azimuth", 1, 360, "sun"),
@@ -49,9 +58,14 @@ internal static class MapLightingChecks
                 ["title"] = "Night", ["old"] = Values(23.5, 0.01), ["new"] = Values(23.5, 0.5)
             })
         };
-        // Through text, as it comes from the bridge.
-        return MapLightingChoices.Read(JsonNode.Parse(reply.ToJsonString())!.AsObject());
+        return reply;
     }
+
+    // Through text, as it comes from the bridge.
+    private static MapLightingChoices ReadText(JsonObject reply) =>
+        MapLightingChoices.Read(JsonNode.Parse(reply.ToJsonString())!.AsObject());
+
+    private static MapLightingChoices Choices() => ReadText(Reply());
 
     private static MapProject NewProject(string folder) =>
         MapProject.Create(folder, MapProject.NewDocument("dusk", "Dusk", "c1"));
@@ -102,6 +116,46 @@ internal static class MapLightingChecks
         own["is_interior"] = "no";
         Require(lighting.Problems().Count == 4 && MapLight.From(lighting) is null,
             "A broken value isn't named, or is shown in the view.");
+
+        // An explicit null is a value of its own: it is named, and counts as different.
+        var fresh = NewProject(Path.Combine(root, "nulls"));
+        var ownLighting = new MapLighting(fresh, Choices());
+        ownLighting.UseOwn();
+        var freshOwn = fresh.Document["lighting"]!.AsObject();
+        Require(ownLighting.Matches(ownLighting.Choices.Defaults, ownLighting.Choices.Defaults),
+            "The defaults don't match themselves.");
+        freshOwn["time_of_day"] = null;
+        Require(ownLighting.Problems().Any(problem => problem == "Time of day isn't readable."),
+            "An explicit null time of day isn't named.");
+        freshOwn["time_of_day"] = 18;
+        // A field of one number doesn't take an array.
+        freshOwn["elevation"] = new JsonArray(30.0);
+        Require(ownLighting.Problems().Any(problem => problem == "Sun height isn't readable."),
+            "A field of one number accepted an array.");
+        freshOwn["elevation"] = 30;
+        Require(ownLighting.Problems().Count == 0 && MapLight.From(ownLighting) is not null,
+            "A readable lighting isn't shown as light.");
+        freshOwn["elevation"] = 95;
+        Require(MapLight.From(ownLighting) is null, "A field outside its limits is shown as light.");
+        freshOwn["elevation"] = 30;
+        freshOwn["sun_strength"] = null;
+        Require(ownLighting.Problems().Any(problem => problem == "Sun strength isn't readable.")
+            && !ownLighting.Matches(ownLighting.Choices.Defaults, ownLighting.Choices.Defaults),
+            "An explicit null isn't named, or counts as the same in Matches.");
+
+        // The choices refuse a field count outside 0 to 3, and nulls in presets and the day.
+        var tooMany = Reply();
+        tooMany["fields"]!.AsArray().Add(Field("extra", 4, 1, null));
+        RequireThrows<InvalidDataException>(() => ReadText(tooMany),
+            "A field count outside 0 to 3 was accepted.");
+        var nullPreset = Reply();
+        nullPreset["presets"]![0]!["values"]!.AsObject()["sun_strength"] = null;
+        RequireThrows<InvalidDataException>(() => ReadText(nullPreset),
+            "A null in a preset's values was accepted.");
+        var nullDay = Reply();
+        nullDay["day"]![0]!.AsObject()["azimuth"] = null;
+        RequireThrows<InvalidDataException>(() => ReadText(nullDay),
+            "A null in a day step was accepted.");
     }
 
     public static void RunDirection()
@@ -158,6 +212,46 @@ internal static class MapLightingChecks
         panel.BoxesFor("sun_color")[1].Text = "0,75";
         panel.CommitPending();
         Require(lighting.Numbers("sun_color") is [1, 0.75, 0.25], "A typed colour wasn't stored.");
+
+        // A refused value keeps its error until a refresh clears it.
+        panel.BoxesFor("elevation")[0].Text = "95";
+        panel.CommitPending();
+        Require(panel.ErrorFor("elevation").Contains("0 to 90"), "A refused value shows no error.");
+        panel.Refresh();
+        Require(panel.ErrorFor("elevation").Length == 0, "A refresh didn't clear the error.");
+        // A readable colour has its swatch; an unreadable one loses it.
+        var swatch = panel.SwatchFor("sun_color");
+        Require(swatch is not null && swatch.Background is not null,
+            "A readable colour has no swatch.");
+        project.Document["lighting"]!.AsObject()["sun_color"] = "red";
+        panel.Refresh();
+        Require(swatch.Background is null && panel.ErrorFor("sun_color").Length == 0,
+            "An unreadable colour kept its swatch, or a refresh showed an error.");
+
+        // Leaving one box of a colour for another box of the same row doesn't commit yet, so the
+        // three boxes are one undo step.
+        var window = new Window { Content = panel, ShowActivated = false, ShowInTaskbar = false };
+        window.Show();
+        var colour = panel.BoxesFor("sun_color");
+        project.Document["lighting"]!.AsObject()["sun_color"] = new JsonArray(1.0, 0.75, 0.25);
+        panel.Refresh();
+        var colourBefore = lighting.Numbers("sun_color");
+        Require(colourBefore is [1, 0.75, 0.25], "A readable colour wasn't read back.");
+        colour[0].Focus();
+        colour[0].Text = "0.9";
+        colour[1].Focus();
+        Require(lighting.Numbers("sun_color")!.SequenceEqual(colourBefore!),
+            "Moving inside one colour's boxes committed too early.");
+        colour[1].Text = "0,6";
+        colour[2].Text = "0.1";
+        colour[2].Focus();
+        panel.BoxesFor("elevation")[0].Focus();
+        Require(lighting.Numbers("sun_color") is [0.9, 0.6, 0.1],
+            "Leaving the colour's row didn't store its three boxes.");
+        project.History.Undo();
+        Require(lighting.Numbers("sun_color")!.SequenceEqual(colourBefore!),
+            "A colour's three boxes weren't one undo step.");
+        window.Close();
         return Task.CompletedTask;
     }
 
@@ -167,7 +261,7 @@ internal static class MapLightingChecks
         var section = new MapSection();
         var asked = new List<string>();
         TaskCompletionSource? slow = null;
-        section.LoadLightingChoices = async baseOperation =>
+        section.LoadLightingChoices = async (baseOperation, _) =>
         {
             asked.Add(baseOperation);
             if (slow is not null) await slow.Task;
@@ -195,7 +289,7 @@ internal static class MapLightingChecks
     /// <summary>A map with the too dark values of an old preset gets the corrected ones.</summary>
     public static async Task RunCorrectionAsync(Application application, string root)
     {
-        var section = new MapSection { LoadLightingChoices = _ => Task.FromResult(Choices()) };
+        var section = new MapSection { LoadLightingChoices = (_, _) => Task.FromResult(Choices()) };
         MapProject Saved(string name, JsonObject? lighting)
         {
             var project = NewProject(Path.Combine(root, name));
@@ -244,7 +338,7 @@ internal static class MapLightingChecks
 
         // The first map of a session is open before its presets are read. The note comes then.
         var presets = new TaskCompletionSource<MapLightingChoices>();
-        var slow = new MapSection { LoadLightingChoices = _ => presets.Task };
+        var slow = new MapSection { LoadLightingChoices = (_, _) => presets.Task };
         var first = Saved("first", Values(23.5, 0.01));
         await slow.UseProjectAsync(first);
         Require(slow.Status.Text == "Map opened.", "The map didn't open before its presets.");
@@ -256,6 +350,76 @@ internal static class MapLightingChecks
             && new MapLighting(first, Choices()).Numbers("sun_strength") is [0.5],
             "The first map of a session wasn't corrected, or nothing says so.");
         slow.Shutdown();
+    }
+
+    /// <summary>
+    /// Two projects on one base share one running request, which stops with the section.
+    /// </summary>
+    public static async Task RunSharedChoicesAsync(Application application, string root)
+    {
+        int calls = 0;
+        var gate = new TaskCompletionSource<MapLightingChoices>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var seen = new TaskCompletionSource<CancellationToken>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var section = new MapSection
+        {
+            LoadLightingChoices = (_, token) =>
+            {
+                calls++;
+                seen.TrySetResult(token);
+                return gate.Task;
+            }
+        };
+        await section.UseProjectAsync(NewProject(Path.Combine(root, "shared-first")));
+        await MapLoadoutChecks.WaitAsync(() => seen.Task.IsCompleted);
+        Require(calls == 1, "Opening a map didn't read its base's lighting.");
+        var token = seen.Task.Result;
+        Require(!token.IsCancellationRequested,
+            "The lighting choices' token was cancelled too early.");
+
+        // A second project on the same base shares the one running request.
+        await section.UseProjectAsync(NewProject(Path.Combine(root, "shared-second")));
+        await Task.Delay(150);
+        Require(calls == 1, "A second project on the same base started another request.");
+        gate.SetResult(Choices());
+        await MapLoadoutChecks.WaitAsync(() => section.AtmospherePanel.IsEnabled);
+        Require(section.AtmospherePanel.IsEnabled && calls == 1,
+            "The shared request didn't reach the second project.");
+        section.Shutdown();
+        Require(token.IsCancellationRequested,
+            "Shutdown didn't cancel the lighting choices' token.");
+
+        // A failed request is taken out again, so the next project on the base tries again, and
+        // a section that was shut down shows no error for its stopped request.
+        int retries = 0;
+        var late = new TaskCompletionSource<MapLightingChoices>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var retrying = new MapSection
+        {
+            LoadLightingChoices = (_, _) =>
+            {
+                retries++;
+                started.TrySetResult();
+                if (retries == 1)
+                    return Task.FromException<MapLightingChoices>(
+                        new InvalidDataException("bridge down"));
+                return late.Task;
+            }
+        };
+        await retrying.UseProjectAsync(NewProject(Path.Combine(root, "retry")));
+        await MapLoadoutChecks.WaitAsync(() => started.Task.IsCompleted);
+        Require(retries == 1 && retrying.AtmospherePanel.LoadProblem.Text.Contains("bridge down"),
+            "A failed request wasn't reported.");
+        await retrying.UseProjectAsync(NewProject(Path.Combine(root, "retry-again")));
+        await MapLoadoutChecks.WaitAsync(() => retries == 2);
+        retrying.Shutdown();
+        late.SetException(new InvalidDataException("bridge down"));
+        await Task.Delay(150);
+        Require(retries == 2 && retrying.AtmospherePanel.LoadProblem.Text.Length == 0,
+            "A shut-down section showed an error for its stopped request, or read again.");
     }
 
     /// <summary>Every field that the map tools describe has a name on the screen.</summary>

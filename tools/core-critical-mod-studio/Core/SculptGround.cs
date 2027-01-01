@@ -94,15 +94,17 @@ public sealed class SculptGround
         var unknown = new List<string>();
         foreach (var (key, value) in saved ?? [])
         {
+            // A number read from a file converts to any type; one made in code only to its own,
+            // so it is read through its text too.
             if (!TryReadKey(key, out double x, out double z)
-                || value is not JsonValue number || number.GetValueKind() != JsonValueKind.Number)
+                || !JsonNumber.TryRead(value, out var number))
             {
                 unknown.Add(key);
                 continue;
             }
             var matches = PointsNear(x, z);
             if (matches.Count == 0) unknown.Add(key);
-            foreach (int point in matches) SetHeight(point, number.GetValue<double>());
+            foreach (int point in matches) SetHeight(point, number);
         }
         UnknownKeys = unknown;
     }
@@ -135,10 +137,19 @@ public sealed class SculptGround
     public IReadOnlyList<int> PointsOf(string key) =>
         TryReadKey(key, out double x, out double z) ? PointsNear(x, z) : [];
 
+    /// <summary>
+    /// Whether a saved key names a place as "x,z", the only kind the builder reads.
+    /// </summary>
+    public static bool IsPlaceKey(string key) => TryReadKey(key, out _, out _);
+
     public static double Rounded(double height) => Math.Round(height, 1);
 
     private List<int> PointsNear(double x, double z) =>
-        PointsWithin(new Vector2((float)x, (float)z), PlaceTolerance * 2)
+        // The search runs on the mesh's float vertices, while a corner's saved place can be
+        // rounded away from its vertex on both axes, up to 0.15 m each. Such a key sits about
+        // 0.21 m from the vertex diagonally, outside the old 0.2 m radius, so search 0.3 m; the
+        // per-axis test below on the exact places still decides the match.
+        PointsWithin(new Vector2((float)x, (float)z), PlaceTolerance * 3)
             .Where(point => Math.Abs(terrain.Places[point].X - x) <= PlaceTolerance
                 && Math.Abs(terrain.Places[point].Z - z) <= PlaceTolerance)
             .ToList();

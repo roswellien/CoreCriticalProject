@@ -431,6 +431,38 @@ internal static class MapSectionChecks
         section.Shutdown();
     }
 
+    /// <summary>The mech choices stop with the section, and a shutdown shows no error.</summary>
+    public static async Task CheckLoadoutChoicesStopAsync(Application application, string root)
+    {
+        var section = new MapSection();
+        var data = MapViewChecks.SlopeData(Path.Combine(root, "choices-data"));
+        section.MapView.LoadGround = (_, _, _) => Task.FromResult(data);
+        section.FindMapFolders = () => new MapToolFolders("game", "mech3ax", "cache");
+        var seen = new TaskCompletionSource<CancellationToken>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        section.LoadLoadoutChoices = async (_, token) =>
+        {
+            seen.TrySetResult(token);
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            throw new InvalidOperationException("The wait can only end by being cancelled.");
+        };
+        var folder = CreateMapFolder(root, "choices", CleanMapJson);
+        await section.UseProjectAsync(MapProject.Open(folder));
+        section.LoadBaseInView();
+        await MapLoadoutChecks.WaitAsync(() => seen.Task.IsCompleted);
+        var token = seen.Task.Result;
+        Require(!token.IsCancellationRequested,
+            "The loadout choices' token was cancelled while the section was open.");
+        var loadoutPanel = section.MissionPanel.Loadout;
+        var noteBefore = loadoutPanel.MissingNote.Text;
+        section.Shutdown();
+        Require(token.IsCancellationRequested,
+            "Shutdown didn't cancel the running loadout choices.");
+        await Task.Delay(150);
+        Require(loadoutPanel.MissingNote.Text == noteBefore,
+            "A shut-down section showed an error for its stopped choices.");
+    }
+
     /// <summary>A click on the map, the palette, the list and the keys all edit one project.</summary>
     public static async Task CheckObjectEditing(Application application, string root)
     {

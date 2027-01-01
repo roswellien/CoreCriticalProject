@@ -17,6 +17,10 @@ public sealed class MapEditor
     // Rounding X and Z on a steep slope can raise the ground a little above the point clicked.
     private const double RoundingHeight = 0.5;
 
+    // Heights are rounded to 0.1 m when an object is placed and to 0.01 m after sculpting, so a
+    // difference below 0.06 m is that rounding, and not a height of the object's own.
+    private const double StoodOnGroundTolerance = 0.06;
+
     private readonly List<MapObject> selection = [];
     private Vector3? dragStart;
     private Dictionary<MapObject, (double X, double Y, double Z)>? dragged;
@@ -245,7 +249,8 @@ public sealed class MapEditor
         var edits = new List<(JsonObject, string, JsonNode?)>();
         foreach (var item in selection)
         {
-            bool stoodOnGround = Math.Abs(HeightFor(item, item.X, item.Z) - item.Y) < 0.01;
+            bool stoodOnGround =
+                Math.Abs(HeightFor(item, item.X, item.Z) - item.Y) < StoodOnGroundTolerance;
             edits.Add((item.Node, MapFields.YawDegrees, degrees));
             if (stoodOnGround && footing?.HeightFor(
                 item.AssetType, item.X, item.Z, degrees) is { } height)

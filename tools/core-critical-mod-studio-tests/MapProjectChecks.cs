@@ -946,6 +946,31 @@ internal static class MapProjectChecks
         Require(MapProject.Open(plainFolder).BaseOperation == "c1",
             "Both keys missing did not default to c1.");
 
+        // Saving writes the resolved base when the saved one is missing or an old alias, and
+        // never replaces a name it doesn't know.
+        var aliasFolder = Folder(root, "base-save-alias");
+        WriteMapProject(aliasFolder,
+            """{"format":"MW3_MAP_PACK_V1","base_operation":"desert","assets":[]}""");
+        MapProject.Open(aliasFolder).Save();
+        Require(SavedBase(aliasFolder) == "c2",
+            "Saving didn't write the resolved base_operation for an old alias.");
+        var missingFolder = Folder(root, "base-save-missing");
+        WriteMapProject(missingFolder,
+            """{"format":"MW3_MAP_PACK_V1","terrain":{"biome":"volcanic"},"assets":[]}""");
+        MapProject.Open(missingFolder).Save();
+        Require(SavedBase(missingFolder) == "c3",
+            "Saving didn't write the resolved base_operation when it was missing.");
+        var unknownFolder = Folder(root, "base-save-unknown");
+        WriteMapProject(unknownFolder,
+            """{"format":"MW3_MAP_PACK_V1","base_operation":"nonsense","assets":[]}""");
+        MapProject.Open(unknownFolder).Save();
+        Require(SavedBase(unknownFolder) == "nonsense",
+            "Saving replaced a base name it doesn't know.");
+
+        static string? SavedBase(string folder) => JsonNode.Parse(
+            File.ReadAllText(Path.Combine(folder, "project.json")))!["base_operation"]
+            ?.GetValue<string>();
+
         var setFolder = Folder(root, "base-set");
         WriteMapProject(setFolder, """{"format":"MW3_MAP_PACK_V1","assets":[]}""");
         var project = MapProject.Open(setFolder);

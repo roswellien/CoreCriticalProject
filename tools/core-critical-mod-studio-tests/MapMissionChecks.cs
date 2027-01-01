@@ -191,6 +191,16 @@ internal static class MapMissionChecks
         Require(mission.Goals(MapMission.Primary)[0] is { Target: "bunker_1", Problem: null },
             "The selected object didn't become the target.");
 
+        // An edit of the loadout updates the goal rows in place, so a click on a goal's button
+        // that also ends typing elsewhere is not lost; the trigger list keeps its rows too.
+        var rowButtons = (WrapPanel)((StackPanel)panel.PrimaryGoals.Children[0]).Children[2];
+        var specialsBefore = panel.SpecialList.ItemsSource;
+        project.SetDocumentField([MapLoadout.Section], "tonnage", 75, "Tonnage");
+        Require(ReferenceEquals(rowButtons,
+                (WrapPanel)((StackPanel)panel.PrimaryGoals.Children[0]).Children[2])
+            && ReferenceEquals(specialsBefore, panel.SpecialList.ItemsSource),
+            "An edit of the loadout rebuilt the goal rows or the trigger list.");
+
         Require(panel.GoalsSection is { IsExpanded: true, Header: "Goals (1)" }
             && panel.BriefingSection is { IsExpanded: false, Header: "Briefing" },
             "The headings don't say what is below them.");

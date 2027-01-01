@@ -652,6 +652,14 @@ public sealed class MapProject : StudioProject
         // the other written on disk.
         RequireUnchangedOnDisk();
 
+        // The export reads the saved file, so a missing base_operation or an old alias is
+        // written resolved. BaseOperation returns a name it doesn't know unchanged, so no
+        // unknown name is replaced.
+        var resolvedBase = BaseOperation;
+        if (!string.Equals(ReadString(Document, "base_operation"), resolvedBase,
+            StringComparison.Ordinal))
+            Document["base_operation"] = resolvedBase;
+
         // Both files are also turned into text first, because a value that can't be stored must
         // stop the save before either file changes.
         var studioModel = studioStore?.Root ?? pendingStudio ?? new JsonObject { ["type"] = "map" };

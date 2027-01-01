@@ -599,6 +599,8 @@ class MapLoadoutCheckTest(unittest.TestCase):
         aliases = options["weapon_aliases"]
         self.assertEqual(aliases["clan er ppc"], ["ERPPC"])
         self.assertEqual(aliases["machine gun"], ["MGUN"])
+        # "ppc" is the plain PPC's own id with another meaning, so it is not offered as ER PPC.
+        self.assertNotIn("ppc", aliases)
         offered = {entry["id"] for entry in options["weapons"]}
         for entry in options["weapons"]:
             self.assertTrue(entry["name"])

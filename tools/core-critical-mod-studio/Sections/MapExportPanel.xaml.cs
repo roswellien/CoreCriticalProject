@@ -192,6 +192,8 @@ public partial class MapExportPanel : UserControl
     {
         if (IsBusy || project is null) return;
         waiting?.Cancel();
+        // Cleared, so the cancelled wait can't write over the new operation's status.
+        waiting = null;
         using var cancellation = new CancellationTokenSource();
         var shown = project;
         operation = cancellation;

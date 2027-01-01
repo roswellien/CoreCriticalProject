@@ -292,6 +292,24 @@ class MapExportTests(unittest.TestCase):
             [("spawn", "wrong_side", True), ("spawn", "second", True), ("nav", "nameless", True)],
         )
 
+    def test_a_patrol_enemy_without_a_usable_nav_point_fails_the_check(self) -> None:
+        # Ours (#1020): a nav point that is left out doesn't count, like a trigger that is, so
+        # the check names the patrol enemy instead of the export failing midway through.
+        patrol = an_object("mech_madcat", faction="enemy", ai_stance="patrol", name="Walker")
+        # A nav point that is kept counts for the patrol.
+        self.write(assets=[patrol, an_object("nav", asset_id="good", name="Able")])
+        self.assertEqual(map_export.check_project(self.folder)["problems"], [])
+        # One that the builder refuses (a nameless one) is left out, and the patrol has none.
+        self.write(assets=[patrol, an_object("nav", asset_id="bad", name="")])
+        problems = map_export.check_project(self.folder)["problems"]
+        self.assertEqual(
+            [(problem["code"], problem["asset_id"], problem["skippable"]) for problem in problems],
+            [("nav", "bad", True), ("objectives", "mech_madcat_1", False)],
+        )
+        self.assertIn("a patrol needs nav points", problems[1]["message"])
+        with self.assertRaisesRegex(map_world.MapExportError, "a patrol needs nav points"):
+            self.build(skip_unsupported=True)
+
     def test_drop_config_shape_is_checked(self) -> None:
         self.write(drop_config={"player_mech": "mech_madcat"})
         self.assertEqual(map_export.check_project(self.folder)["problems"], [])

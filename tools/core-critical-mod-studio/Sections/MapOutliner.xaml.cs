@@ -74,7 +74,7 @@ public partial class MapOutliner : UserControl
                 : support is null ? null
                 : MapObjectCatalog.WhyNotInGame(
                     item.AssetType, editor.Project.BaseOperation, support, before, allPlaced,
-                    item.IsTrigger ? item.TriggerAction : null, enemiesPlaced);
+                    item.IsTrigger ? item.TriggerAction : null, item.Faction, enemiesPlaced);
             if (problem is null && MapObjectCatalog.Counts(item)) allPlaced++;
             if (MapObjectCatalog.IsMech(item.AssetType)) enemiesPlaced++;
             rows.Add(new Row(item, problem));

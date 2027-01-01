@@ -35,6 +35,15 @@ internal static class MapEditorChecks
             .Select(match => "mech_" + match.Groups[1].Value)
             .Where(type => type != "mech_elemental").ToList();
         Require(mechs.Count == 18, "The game's mechs were not read.");
+        // The mechs the game has are exactly the roster's, and every other mech_* says so.
+        Require(mechs.ToHashSet().SetEquals(MapObjectCatalog.GameMechs),
+            "The game's mechs differ from the roster's: " + string.Join(", ",
+                mechs.ToHashSet().Except(MapObjectCatalog.GameMechs)
+                    .Concat(MapObjectCatalog.GameMechs.Except(mechs))));
+        foreach (var notInGame in new[] { "mech_dragonfly", "mech_marauder", "mech_ghost" })
+            Require(MapObjectCatalog.WhyNotInGame(notInGame, "c1", support, 0)
+                == "The game has no such mech.",
+                $"{notInGame} isn't labelled as a mech the game doesn't have.");
         // The builder can also place tripod turrets, which the browser never offered.
         var expected = browser.Concat(builder).Concat(mechs).Append("turret_tripod").ToHashSet();
         Require(browser.Count > 30 && known.SetEquals(expected),

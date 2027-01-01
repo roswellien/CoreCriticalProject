@@ -180,6 +180,8 @@ public sealed class MapViewport : ContentControl, IDisposable
         PlacePicture();
         ShowItems([]);
         ShowGhost(null);
+        // Another map leaves no brush ring behind.
+        ShowBrush(null, 0);
         ShowPose(CurrentOrFittedPose());
     }
 
@@ -358,9 +360,11 @@ public sealed class MapViewport : ContentControl, IDisposable
         RenderingFailed = null;
         CameraMoved = null;
         ReleaseGraphics();
-        foreach (var group in new[] { ground, picture, objects, overlay, ghost }) group.Children.Clear();
+        foreach (var group in new[] { ground, picture, objects, overlay, ghost, brush })
+            group.Children.Clear();
         groundParts.Clear();
         shapes.Clear();
+        groundMaterials.Clear();
         data = null;
         terrain = null;
         items = [];

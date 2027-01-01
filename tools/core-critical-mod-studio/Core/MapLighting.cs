@@ -34,14 +34,23 @@ public sealed record MapLightingChoices(IReadOnlyList<MapLightingField> Fields,
     {
         try
         {
-            var fields = reply["fields"]!.AsArray().Select(item => new MapLightingField(
-                item!["name"]!.GetValue<string>(), item["count"]!.GetValue<int>(),
-                item["least"]!.GetValue<double>(), item["most"]!.GetValue<double>(),
-                item["group"]?.GetValue<string>())).ToList();
+            var fields = new List<MapLightingField>();
+            foreach (var item in reply["fields"]!.AsArray())
+            {
+                var name = item!["name"]!.GetValue<string>();
+                // A colour has 3 numbers, a switch 0; anything else can't be shown.
+                if (!JsonNumber.TryRead(item["count"], out var count)
+                    || count < 0 || count > 3)
+                    throw new InvalidOperationException(
+                        $"The lighting field {name} has a count outside 0 to 3.");
+                fields.Add(new MapLightingField(name, (int)count, item["least"]!.GetValue<double>(),
+                    item["most"]!.GetValue<double>(), item["group"]?.GetValue<string>()));
+            }
             var presets = reply["presets"]!.AsArray().Select(item => new MapLightingPreset(
                 item!["id"]!.GetValue<string>(), item["title"]!.GetValue<string>(),
-                item["values"]!.AsObject())).ToList();
-            var day = reply["day"]!.AsArray().Select(item => item!.AsObject()).ToList();
+                RequireNoNulls(item["values"]!.AsObject(), "a preset"))).ToList();
+            var day = reply["day"]!.AsArray().Select(item =>
+                RequireNoNulls(item!.AsObject(), "a step of the day")).ToList();
             if (fields.Count == 0 || day.Count == 0) throw new InvalidOperationException("It is empty.");
             var corrections = (reply["replaced"]?.AsArray() ?? []).Select(item =>
                 new MapLightingCorrection(item!["title"]!.GetValue<string>(),
@@ -57,6 +66,15 @@ public sealed record MapLightingChoices(IReadOnlyList<MapLightingField> Fields,
         {
             throw new InvalidDataException("The map tools described the lighting wrongly.", error);
         }
+    }
+
+    // An explicit null is a value of its own, and no field of a preset or a day step may hold one.
+    private static JsonObject RequireNoNulls(JsonObject values, string what)
+    {
+        foreach (var (key, value) in values)
+            if (value is null)
+                throw new InvalidOperationException($"The {what} has a null value for {key}.");
+        return values;
     }
 }
 
@@ -158,6 +176,12 @@ public sealed class MapLighting(MapProject project, MapLightingChoices choices)
                     problems.Add($"{name} isn't readable.");
                 continue;
             }
+            // A field of one number doesn't take an array.
+            if (field.Count == 1 && Value(field.Name) is JsonArray)
+            {
+                problems.Add($"{name} isn't readable.");
+                continue;
+            }
             var numbers = Numbers(field.Name);
             if (numbers?.Length != field.Count) problems.Add($"{name} isn't readable.");
             else if (numbers.Any(number => number < field.Least || number > field.Most))
@@ -167,14 +191,21 @@ public sealed class MapLighting(MapProject project, MapLightingChoices choices)
         if (Numbers("horizon_low") is [var low] && Numbers("horizon_high") is [var high] && low >= high
             && !(Flag("is_interior") && low == 0 && high == 0))
             problems.Add("The lower edge of the horizon must be below its upper edge.");
+        // The time of day isn't one of the fields the map tools describe, but the game refuses
+        // one that isn't a number from 0 to 24 (validate_environment in environment.py).
+        var timeName = MapLightingNames.Of("time_of_day");
+        if (Numbers("time_of_day") is not [var hour])
+            problems.Add($"{timeName} isn't readable.");
+        else if (hour < 0 || hour > 24)
+            problems.Add($"{timeName} must be 0 to 24.");
         return problems;
     }
 
-    private bool Matches(JsonObject values, JsonObject defaults) =>
+    internal bool Matches(JsonObject values, JsonObject defaults) =>
         project.Document[Field] is JsonObject own && values.All(pair =>
             // The name is only a label: the browser editor gives the same values other names.
             pair.Key == "preset_name"
-                || IsSame(own[NameIn(own, pair.Key)] ?? defaults[pair.Key], pair.Value));
+                || IsSame(ValueIn(own, NameIn(own, pair.Key), defaults[pair.Key]), pair.Value));
 
     private static bool IsSame(JsonNode? saved, JsonNode? wanted)
     {
@@ -189,8 +220,15 @@ public sealed class MapLighting(MapProject project, MapLightingChoices choices)
     private JsonNode? Value(string name)
     {
         var own = project.Document[Field] as JsonObject;
-        return own?[NameIn(own, name)] ?? choices.Defaults[name];
+        if (own is null) return choices.Defaults[name];
+        var key = NameIn(own, name);
+        // An explicit JSON null is not a missing key: it reads as null, and Problems names it.
+        return own.ContainsKey(key) ? own[key] : choices.Defaults[name];
     }
+
+    // The saved value of a key, or the default when the key is missing; an explicit null stays.
+    private static JsonNode? ValueIn(JsonObject own, string key, JsonNode? fallback) =>
+        own.ContainsKey(key) ? own[key] : fallback;
 
     private static string NameIn(JsonObject own, string name) =>
         !own.ContainsKey(name) && OldNames.TryGetValue(name, out var old) && own.ContainsKey(old)
@@ -215,6 +253,7 @@ public static class MapLightingNames
 {
     private static readonly Dictionary<string, string> Fields = new()
     {
+        ["time_of_day"] = "Time of day",
         ["azimuth"] = "Sun direction (degrees)", ["elevation"] = "Sun height (degrees)",
         ["sun_color"] = "Sun colour", ["sun_strength"] = "Sun strength",
         ["ambient_color"] = "Ambient colour", ["ambient_strength"] = "Ambient strength",
@@ -254,7 +293,16 @@ public sealed record MapLight(
 {
     public static MapLight? From(MapLighting lighting)
     {
-        if (!lighting.IsOwn || Single("azimuth") is not { } azimuth
+        if (!lighting.IsOwn) return null;
+        // A field outside its limits is refused by the panel too, so it isn't shown as light.
+        foreach (var field in lighting.Choices.Fields)
+        {
+            if (field.Count == 0) continue;
+            if (lighting.Numbers(field.Name) is { } numbers
+                && numbers.Any(number => number < field.Least || number > field.Most))
+                return null;
+        }
+        if (Single("azimuth") is not { } azimuth
             || Single("elevation") is not { } elevation
             || Colour("sun_color", "sun_strength") is not { } sun
             || Colour("ambient_color", "ambient_strength") is not { } ambient

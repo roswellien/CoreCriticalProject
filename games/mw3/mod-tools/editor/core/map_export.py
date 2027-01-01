@@ -429,11 +429,13 @@ def _check(
         # With parts left out, a goal on a dropped object could never be met in game.
         problems.extend(_left_out_goal_problems(project, kept))
     # Ours (#1020): studio_bridge's map-check-project and the builder share these messages.
-    # A trigger that can only be left out is already listed. A goal that aims at it is a fault.
-    with_usable_triggers = copy.copy(project)
-    with_usable_triggers.assets = [
+    # A trigger that can only be left out is already listed, and so is a nav point: a patrol
+    # enemy without any usable nav point must fail here too, not in the middle of an export.
+    with_usable_points = copy.copy(project)
+    with_usable_points.assets = [
         asset for asset in project.assets
-        if not asset.asset_type.startswith("trig_") or any(asset is item for item in kept)
+        if (not asset.asset_type.startswith("trig_") and asset.asset_type != "nav")
+        or any(asset is item for item in kept)
     ]
     problems.extend(
         _problem(
@@ -442,7 +444,7 @@ def _check(
             field="objectives",
             asset_id=_named_asset_id(message, project),
         )
-        for message in map_objectives.check_objectives(with_usable_triggers)
+        for message in map_objectives.check_objectives(with_usable_points)
     )
     if project.drop_config:
         if not _reaches_game(table, "drop_config.player"):

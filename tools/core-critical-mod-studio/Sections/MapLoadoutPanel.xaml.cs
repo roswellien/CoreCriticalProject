@@ -96,6 +96,8 @@ public partial class MapLoadoutPanel : UserControl
         isRefreshing = true;
         try
         {
+            // A refresh from a switch, a mech change, undo or redo clears an old error.
+            NumberError.Text = "";
             // On for a new map: without a player_mech the pilot's own mech decides.
             bool isOwn = loadout?.IsOwn == true;
             OwnSwitch.IsChecked = !isOwn;
@@ -157,7 +159,9 @@ public partial class MapLoadoutPanel : UserControl
                 {
                     Content = MapLoadoutChoices.NameOfMech(mech.Id), Tag = mech.Id
                 });
-        ShowChoice(MechPicker, loadout?.MechId ?? "");
+        // The mech names ignore case, so the picker selects the mech whatever case it was saved in.
+        var mechId = loadout?.MechId ?? "";
+        ShowChoice(MechPicker, choices?.Mech(mechId)?.Id ?? mechId);
     }
 
     // The rows are only built again when their number changes. Otherwise a click on a button would
@@ -166,19 +170,21 @@ public partial class MapLoadoutPanel : UserControl
     {
         var mech = CurrentMech();
         var weapons = loadout?.Weapons() ?? new Dictionary<string, IReadOnlyList<string>>();
-        var shown = new List<(string Part, int Mounts, IReadOnlyList<string> Saved)>();
+        var shown = new List<(string Part, int Mounts, IReadOnlyList<string> Saved, bool HasKey)>();
         // A part this version doesn't know is shown too, so that its weapons can be removed.
         foreach (var part in MapLoadout.Parts.Union(weapons.Keys))
         {
             int mounts = mech?.Mounts.TryGetValue(part, out var mountList) == true
                 ? mountList.Count : 0;
-            IReadOnlyList<string> saved = weapons.TryGetValue(part, out var names) ? names : [];
-            // A part without a mount can't hold a weapon, but a saved one must stay removable.
-            if (mounts > 0 || saved.Count > 0) shown.Add((part, mounts, saved));
+            bool hasKey = weapons.ContainsKey(part);
+            IReadOnlyList<string> saved = hasKey ? weapons[part] : [];
+            // A part without a mount can't hold a weapon, but a saved one must stay removable,
+            // also when its saved value is an empty list or null.
+            if (mounts > 0 || saved.Count > 0 || hasKey) shown.Add((part, mounts, saved, hasKey));
         }
 
         var layout = (mech?.Id ?? "") + "|" + string.Join("|",
-            shown.Select(part => $"{part.Part}:{part.Mounts}:{part.Saved.Count}"));
+            shown.Select(part => $"{part.Part}:{part.Mounts}:{part.Saved.Count}:{part.HasKey}"));
         if (layout != partLayout || !ReferenceEquals(choices, partChoices))
         {
             partLayout = layout;
@@ -186,14 +192,14 @@ public partial class MapLoadoutPanel : UserControl
             weaponPickers.Clear();
             Parts.Children.Clear();
             foreach (var part in shown)
-                Parts.Children.Add(CreatePart(part.Part, part.Mounts, part.Saved.Count));
+                Parts.Children.Add(CreatePart(part.Part, part.Mounts, part.Saved.Count, part.HasKey));
         }
         var saves = shown.SelectMany(part => part.Saved).ToList();
         for (int index = 0; index < saves.Count; index++)
             ShowWeapon(weaponPickers[index], saves[index]);
     }
 
-    private StackPanel CreatePart(string part, int mounts, int weaponCount)
+    private StackPanel CreatePart(string part, int mounts, int weaponCount, bool hasKey)
     {
         var panel = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
         var name = MapLoadout.PartName(part);
@@ -207,6 +213,10 @@ public partial class MapLoadoutPanel : UserControl
         if (mounts > 0)
             panel.Children.Add(CreateButton("Add a weapon", $"Add a weapon on the {name}",
                 () => loadout!.AddWeapon(part, CurrentMech()!.Weapons[0])));
+        else if (hasKey && weaponCount == 0)
+            // The builder refuses this part's key itself, so removing it takes the key out.
+            panel.Children.Add(CreateButton("Remove this part", $"Remove the {name}",
+                () => loadout!.RemovePart(part)));
         return panel;
     }
 
@@ -392,10 +402,11 @@ public partial class MapLoadoutPanel : UserControl
         if (!MapObjectFields.TryReadNumber(text, out var number)
             || (row.Whole && (number != Math.Truncate(number) || Math.Abs(number) > int.MaxValue)))
         {
+            Refresh();
+            // Set after the refresh, so that the refresh doesn't clear it again.
             NumberError.Text = row.Whole
                 ? "Enter a whole number. The old value was kept."
                 : "Enter a number. The old value was kept.";
-            Refresh();
             return;
         }
         NumberError.Text = "";
@@ -523,6 +534,12 @@ public partial class MapLoadoutPanel : UserControl
         {
             if (IsStale(run, serial, project)) return;
             failure = error.Message;
+        }
+        finally
+        {
+            // The run has ended, so its token source is released; a later cancel finds none.
+            if (ReferenceEquals(checkRun, run)) checkRun = null;
+            run.Dispose();
         }
         if (IsStale(run, serial, project)) return;
         lastCheck = result;

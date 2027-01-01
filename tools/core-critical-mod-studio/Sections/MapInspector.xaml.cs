@@ -109,7 +109,7 @@ public partial class MapInspector : UserControl
             };
             Fields.Children.Add(note);
             notes.Add((note, group.ToList()));
-            foreach (var field in group) AddRow(field);
+            foreach (var field in group) AddRow(field, types);
         }
         RefreshValues();
     }
@@ -139,9 +139,9 @@ public partial class MapInspector : UserControl
             ? $"Turned to {MapCompass.PointFor(turns[0], north)} on the compass." : "";
     }
 
-    private void AddRow(MapObjectField field)
+    private void AddRow(MapObjectField field, IReadOnlyList<string> types)
     {
-        var control = CreateControl(field);
+        var control = CreateControl(field, types);
         AutomationProperties.SetName(control, field.Name);
         var error = new TextBlock { Style = (Style)FindResource("StudioErrorText") };
         AutomationProperties.SetName(error, field.Name + " error");
@@ -167,13 +167,13 @@ public partial class MapInspector : UserControl
         ListenTo(row);
     }
 
-    private Control CreateControl(MapObjectField field)
+    private Control CreateControl(MapObjectField field, IReadOnlyList<string> types)
     {
         switch (field.Kind)
         {
             case MapFieldKind.Choice:
                 var picker = new ComboBox { Style = (Style)FindResource("StudioComboBox") };
-                foreach (var choice in field.Choices!)
+                foreach (var choice in MapObjectFields.ChoicesFor(field, types))
                     picker.Items.Add(new ComboBoxItem { Content = choice.Name, Tag = choice.Value });
                 return picker;
             case MapFieldKind.Switch:
@@ -294,14 +294,20 @@ public partial class MapInspector : UserControl
                     box.IsChecked = shared is null ? null : shared == "true";
                     break;
                 case ComboBox picker:
-                    ShowChoice(picker, shared);
+                    ShowChoice(picker, shared, RefusedNote(row, shared));
                     break;
             }
         }
         isRefreshing = false;
     }
 
-    private static void ShowChoice(ComboBox picker, string? value)
+    // A saved side that the builder refuses for a mech stays visible, and says so.
+    private string? RefusedNote(Row row, string? shared) =>
+        row.Field.Key == MapFields.Faction && shared is not null && shared != "enemy"
+        && editor!.Selection.All(item => MapObjectCatalog.IsMech(item.AssetType))
+            ? "the game only takes enemy mechs" : null;
+
+    private static void ShowChoice(ComboBox picker, string? value, string? refusedNote = null)
     {
         foreach (var old in picker.Items.Cast<ComboBoxItem>()
             .Where(option => option.Name == "Unknown").ToList()) picker.Items.Remove(old);
@@ -309,7 +315,12 @@ public partial class MapInspector : UserControl
         // A value from another tool is shown as it is, and stays until someone picks another.
         if (!string.IsNullOrEmpty(value) && options.All(option => (string)option.Tag != value))
         {
-            var unknown = new ComboBoxItem { Name = "Unknown", Content = value, Tag = value };
+            var unknown = new ComboBoxItem
+            {
+                Name = "Unknown",
+                Content = refusedNote is null ? value : $"{value} (refused: {refusedNote})",
+                Tag = value
+            };
             picker.Items.Add(unknown);
             options.Add(unknown);
         }

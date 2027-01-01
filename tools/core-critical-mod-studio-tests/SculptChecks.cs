@@ -160,6 +160,24 @@ internal static class SculptChecks
             && reopened.UnknownKeys.Count == 0, "Loading nothing didn't restore the ground.");
         Require(reopened.PointsOf("100.0312,100").SequenceEqual([Middle])
             && reopened.PointsOf("x").Count == 0, "A refused key can't be found on the map.");
+
+        // A number made in code, such as an integer, is read like one from a file.
+        var wholeSaved = new JsonObject { ["100.0312,100"] = 20 };
+        var wholeGround = new SculptGround(Flat());
+        wholeGround.Load(wholeSaved);
+        Require(wholeGround.Height(Middle) == 20 && wholeGround.UnknownKeys.Count == 0,
+            "An integer height wasn't read.");
+
+        // A corner whose saved place is rounded away from its vertex on both axes is still
+        // found: the key sits about 0.21 m from the vertex diagonally, past the old 0.2 m.
+        var offset = Flat();
+        var places = offset.Places.ToArray();
+        places[Middle] = (100.15, 100.15);
+        var offsetGround = new SculptGround(offset with { Places = places });
+        offsetGround.Load(new JsonObject { ["100.2,100.2"] = 42.0 });
+        Require(offsetGround.Height(Middle) == 42 && offsetGround.UnknownKeys.Count == 0
+            && offsetGround.PointsOf("100.2,100.2").SequenceEqual([Middle]),
+            "A corner whose place is rounded on both axes wasn't found.");
     }
 
     private static MapProject ProjectOnGround(string folder)
@@ -236,6 +254,56 @@ internal static class SculptChecks
         project.History.Undo();
         Require(editor.Reload() && editor.Ground.ChangedCount == changed - 1,
             "Reset can't be undone.");
+
+        // A stroke that changes no height adds no step, and no empty terrain objects.
+        var bareDocument = MapProject.NewDocument("bare", "Bare", "c1");
+        bareDocument.Remove("terrain");
+        var bare = MapProject.Create(Path.Combine(root, "bare"), bareDocument);
+        var tiny = new TerrainEditor(bare, Flat())
+        {
+            Settings = new BrushSettings(BrushMode.Raise, 30, 1)
+        };
+        tiny.Begin(Start);
+        tiny.MoveTo(new Vector2(100, 100), 0.01);
+        Require(!tiny.End() && !bare.History.CanUndo && !bare.Document.ContainsKey("terrain"),
+            "A stroke that changed no height added an empty terrain object as a step.");
+
+        // The objects follow the checked ground, in the stroke's own undo step.
+        var checkedProject = ProjectOnGround(Path.Combine(root, "checked"));
+        var checkedEditor = new TerrainEditor(checkedProject, Flat())
+        {
+            Settings = new BrushSettings(BrushMode.Raise, 30, 20)
+        };
+        var follower = checkedProject.Objects[0];
+        PaintMiddle(checkedEditor);
+        // The builder's checked ground has another height over the same place.
+        var flat = Flat();
+        var vertices = flat.Mesh.Vertices.ToArray();
+        vertices[Middle] = vertices[Middle] with { Y = 15 };
+        var checkedTerrain = flat with { Mesh = new MapMesh(vertices, flat.Mesh.Triangles) };
+        checkedEditor.UseChecked(checkedTerrain);
+        Require(Math.Abs(follower.Y - 15.5) < 0.02, "An object didn't follow the checked ground.");
+        checkedProject.History.Undo();
+        Require(follower.Y == 10.5 && checkedEditor.Reload()
+            && checkedEditor.Ground.ChangedCount == 0,
+            "One undo didn't take the stroke and the follow of the objects back.");
+        checkedProject.History.Redo();
+        Require(Math.Abs(follower.Y - 15.5) < 0.02, "Redo didn't bring the checked ground back.");
+
+        // A refused point with an object on it, followed by Remove, leaves the object on the
+        // ground that is shown.
+        var refusedProject = ProjectOnGround(Path.Combine(root, "refused"));
+        var refusedEditor = new TerrainEditor(refusedProject, Flat())
+        {
+            Settings = new BrushSettings(BrushMode.Raise, 30, 20)
+        };
+        var onRefused = refusedProject.Objects[0];
+        PaintMiddle(refusedEditor);
+        refusedEditor.UseChecked(checkedTerrain);
+        Require(refusedEditor.Remove([refusedEditor.Ground.KeyOf(Middle)]),
+            "Removing the refused point failed.");
+        Require(Math.Abs(onRefused.Y - 10.5) < 0.02,
+            "Remove didn't leave the object on the shown ground.");
     }
 
     public static async Task RunPanelAsync(Application application, string root)
@@ -253,6 +321,8 @@ internal static class SculptChecks
         panel.TerrainChecked += _ => checkedGrounds++;
         panel.Show(editor);
         Require(answers.Count == 0, "The original ground was checked.");
+        Require(panel.CheckText.Text == "This is the original ground.",
+            "An unchanged ground doesn't say it is the original one.");
 
         void Stroke()
         {
@@ -275,6 +345,35 @@ internal static class SculptChecks
             && panel.RefusedPlaces.Count == 1 && panel.RemoveButton.Visibility == Visibility.Visible
             && panel.CheckText.Text.Contains("An export stops"),
             "A refused stroke isn't named, or isn't marked on the map.");
+
+        // A stroke that changes nothing still ends with a check, so the panel doesn't hang on
+        // "Checking…".
+        int answersBefore = answers.Count;
+        panel.Press(Start);
+        panel.Paint(0);
+        panel.Release();
+        Require(answers.Count == answersBefore + 1,
+            "A stroke that changed nothing didn't start a check again.");
+        answers[^1].SetResult((new MapTerrainCheck("", 1, [], []), Flat()));
+        await panel.LastCheck;
+
+        // Undo takes an unfinished stroke back first, and says so.
+        var section = new MapSection();
+        var data = MapViewChecks.SlopeData(Path.Combine(root, "stroke-data"));
+        section.MapView.LoadGround = (_, _, _) => Task.FromResult(data);
+        section.TerrainPanel.CheckGround = (_, _) =>
+            Task.FromResult((new MapTerrainCheck("", 1, [], []), data.Terrain));
+        await section.UseProjectAsync(MapProject.Create(Path.Combine(root, "stroke-map"),
+            MapProject.NewDocument("stroke", "Stroke", "c1")));
+        section.LoadBaseInView();
+        section.TerrainPanel.Press(new Vector3(90, 45, 10));
+        section.TerrainPanel.Paint(0.1);
+        Require(section.TerrainPanel.IsPainting, "The stroke didn't start.");
+        section.UndoStep();
+        Require(!section.TerrainPanel.IsPainting
+            && section.Status.Text == "The brush stroke was taken back.",
+            "Undo didn't take the unfinished stroke back.");
+        section.Shutdown();
 
         double radius = panel.Settings.Radius;
         panel.ChangeRadius(larger: true);

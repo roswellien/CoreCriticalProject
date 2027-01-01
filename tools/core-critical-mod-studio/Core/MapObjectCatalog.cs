@@ -85,8 +85,17 @@ public static class MapObjectCatalog
         new("trig_minefield", "Minefield", Triggers, "neutral")
     ];
 
-    // The browser Map Studio offered this one, so older maps can hold it.
-    private const string NoGameMech = "mech_marauder";
+    /// <summary>
+    /// The mechs the game has, as "mech_" plus each name of map_loadout.GAME_MECHS (the 18 of
+    /// MECH_ROSTER without the Elemental). Every other mech_* is refused by the game.
+    /// </summary>
+    public static readonly IReadOnlySet<string> GameMechs = new HashSet<string>(
+    [
+        "mech_annihilator", "mech_avatar", "mech_blackhawk", "mech_bushwacker", "mech_cauldron",
+        "mech_champion", "mech_daishi", "mech_firefly", "mech_madcat", "mech_orion", "mech_owens",
+        "mech_puma", "mech_shadowcat", "mech_strider", "mech_sunder", "mech_supernova", "mech_thor",
+        "mech_vulture"
+    ], StringComparer.Ordinal);
 
     /// <summary>A known type, or one made up from the ID for a type only the project knows.</summary>
     public static MapObjectType Find(string id) =>
@@ -102,10 +111,12 @@ public static class MapObjectCatalog
     /// <param name="alreadyPlaced">Objects of this type before this one.</param>
     /// <param name="allPlaced">Objects of every type before this one.</param>
     /// <param name="triggerAction">What a placed trigger does. Null for one not placed yet.</param>
+    /// <param name="faction">The placed object's side. Null for one not placed yet.</param>
     /// <param name="enemiesPlaced">Mechs of every type before this one.</param>
     public static string? WhyNotInGame(
         string type, string baseOperation, MapSupport support, int alreadyPlaced,
-        int allPlaced = 0, string? triggerAction = null, int enemiesPlaced = 0)
+        int allPlaced = 0, string? triggerAction = null, string? faction = null,
+        int enemiesPlaced = 0)
     {
         ArgumentNullException.ThrowIfNull(support);
         string saved = support.States.GetValueOrDefault("saved", "Saved, not used in game yet.");
@@ -115,7 +126,10 @@ public static class MapObjectCatalog
         if (IsMech(type))
         {
             if (!Works(support, "enemies")) return saved;
-            if (type == NoGameMech) return "The game has no such mech.";
+            if (!GameMechs.Contains(type)) return "The game has no such mech.";
+            // The builder only takes "enemy" for a mech (map_enemies.py).
+            if (faction is not null && faction != "enemy")
+                return "A mech must be on the enemy side; the game refuses another side.";
             return enemiesPlaced < MostEnemies ? null
                 : $"A map has room for {MostEnemies} enemy mechs, and all are used.";
         }

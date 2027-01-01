@@ -81,6 +81,9 @@ public partial class MapAtmospherePanel : UserControl
     internal string ErrorFor(string field) =>
         rows.Single(row => row.Field.Name == field).Error.Text;
 
+    internal Border? SwatchFor(string field) =>
+        rows.Single(row => row.Field.Name == field).Swatch;
+
     private void Rebuild()
     {
         rows.Clear();
@@ -179,7 +182,13 @@ public partial class MapAtmospherePanel : UserControl
         {
             if (!isRefreshing) row.IsEdited = true;
         };
-        box.LostKeyboardFocus += (_, _) => Commit(row);
+        box.LostKeyboardFocus += (_, e) =>
+        {
+            // Leaving one box for another of the same row doesn't commit yet, so a colour with
+            // three boxes is one undo step, and an unreadable value can still be filled in.
+            if (e.NewFocus is TextBox other && row.Boxes.Contains(other)) return;
+            Commit(row);
+        };
         box.KeyDown += (_, pressed) =>
         {
             if (pressed.Key == Key.Enter) Commit(row);
@@ -220,6 +229,7 @@ public partial class MapAtmospherePanel : UserControl
 
     private void ShowValue(Row row)
     {
+        row.Error.Text = "";
         if (row.Switch is not null)
         {
             row.Switch.IsChecked = lighting!.Flag(row.Field.Name);
@@ -229,9 +239,12 @@ public partial class MapAtmospherePanel : UserControl
         for (int index = 0; index < row.Boxes.Count; index++)
             row.Boxes[index].Text = numbers is not null && index < numbers.Length
                 ? numbers[index].ToString("0.####", CultureInfo.InvariantCulture) : "";
-        if (row.Swatch is not null && numbers is { Length: 3 })
-            row.Swatch.Background = new SolidColorBrush(Color.FromRgb(
-                Shade(numbers[0]), Shade(numbers[1]), Shade(numbers[2])));
+        // A colour that isn't readable loses its swatch too.
+        if (row.Swatch is not null)
+            row.Swatch.Background = numbers is { Length: 3 }
+                ? new SolidColorBrush(Color.FromRgb(
+                    Shade(numbers[0]), Shade(numbers[1]), Shade(numbers[2])))
+                : null;
     }
 
     private static byte Shade(double part) => (byte)Math.Round(Math.Clamp(part, 0, 1) * 255);

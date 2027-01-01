@@ -93,6 +93,17 @@ public static class MapObjectFields
         ])
     ];
 
+    /// <summary>
+    /// The choices to offer for a field of the selected objects. The builder only takes "enemy"
+    /// for a mech's side (map_enemies.py), so when every selected object is a mech only Enemy is
+    /// offered; a saved other value stays visible and is labelled as refused.
+    /// </summary>
+    public static IReadOnlyList<MapFieldChoice> ChoicesFor(
+        MapObjectField field, IReadOnlyList<string> types) =>
+        field.Key == MapFields.Faction && types.Count > 0 && types.All(MapObjectCatalog.IsMech)
+            ? [new("enemy", "Enemy")]
+            : field.Choices ?? [];
+
     /// <summary>Whether a field means anything for a type of object.</summary>
     public static bool AppliesTo(MapObjectField field, string type)
     {
