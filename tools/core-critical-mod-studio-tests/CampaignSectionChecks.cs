@@ -235,7 +235,7 @@ internal static class CampaignSectionChecks
                 "Failed background map load did not report error or left editing disabled.");
 
             // "From map project…" asks for a map project folder; a cancelled picker changes nothing.
-            section.PickMapProjectFolder = () => null;
+            section.PickMapProjectFolder = _ => null;
             await section.AddFromMapProjectAsync();
             Require(section.Status.Text.Contains("no map project folder")
                 && section.Project!.Missions.Count == 0

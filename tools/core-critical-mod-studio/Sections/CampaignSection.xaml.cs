@@ -89,7 +89,7 @@ public partial class CampaignSection : UserControl, IStudioSection
     internal Func<string, string, bool> AskYesNoQuestion { get; set; }
     internal Func<string, IReadOnlyList<string>, int> AskChoiceQuestion { get; set; }
     internal Func<MapProject, MapExports> CreateMapExports { get; set; }
-    internal Func<ExportRun, IProgress<PackInstallProgress>, Action<string>?,
+    internal Func<ExportRun, IProgress<PackInstallProgress>?, Action<string>?,
         CancellationToken, Task<InstallAndTestResult>>? InstallOnlyPack { get; set; }
 
     // This section has nothing that only runs while it is visible.
