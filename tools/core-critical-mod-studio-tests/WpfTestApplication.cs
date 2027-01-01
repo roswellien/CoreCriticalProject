@@ -10,7 +10,8 @@ internal sealed class WpfTestApplication
     private readonly Thread thread;
     private readonly TaskCompletionSource<Application> started =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly TaskCompletionSource<Exception> unhandledFailure =
+    // Each check gets a new one, so that one check's error doesn't fail the checks after it.
+    private volatile TaskCompletionSource<Exception> unhandledFailure =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private WpfTestApplication()
@@ -34,6 +35,10 @@ internal sealed class WpfTestApplication
     {
         var application = await started.Task;
         var dispatcher = application.Dispatcher;
+        unhandledFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        // A check that failed earlier can have left windows, which aren't this check's fault.
+        int windowsBefore = await dispatcher.InvokeAsync(() => application.Windows.Count)
+            .Task.WaitAsync(timeout);
         Task running = dispatcher.InvokeAsync(() => check(application)).Task.Unwrap();
         Task finished;
         try
@@ -52,7 +57,8 @@ internal sealed class WpfTestApplication
         if (unhandledFailure.Task.IsCompleted)
             throw new Exception($"{name} raised an unhandled WPF error.", await unhandledFailure.Task);
         int openWindows = await dispatcher.InvokeAsync(() => application.Windows.Count);
-        if (openWindows != 0) throw new Exception($"{name} left {openWindows} window(s) open.");
+        if (openWindows > windowsBefore)
+            throw new Exception($"{name} left {openWindows - windowsBefore} window(s) open.");
     }
 
     public void Shutdown()
