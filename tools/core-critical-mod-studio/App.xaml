@@ -328,6 +328,13 @@
                             <ControlTemplate.Triggers>
                                 <Trigger Property="IsExpanded" Value="True">
                                     <Setter TargetName="Body" Property="Visibility" Value="Visible" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
             <!-- Scroll bars, sliders and check boxes. These have no key, because most of them stand
                  inside other controls, where no name can be given. They apply to Studio only. -->
             <Style x:Key="StudioScrollArea" TargetType="RepeatButton">
