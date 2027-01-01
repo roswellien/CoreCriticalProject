@@ -606,7 +606,12 @@ def place_objects(
             copied["name"] = root_name
             if copied.get("anim_root_name") == template_name:
                 copied["anim_root_name"] = root_name  # Else it would start at the base's object.
-            copied["anim_name"] = _new_name(definition["anim_name"], names, 31)
+            animation_name = definition.get("anim_name")
+            if not isinstance(animation_name, str):
+                raise SceneryError(
+                    f"object: {label}: a destruction animation of {template_name} has no name."
+                )
+            copied["anim_name"] = _new_name(animation_name, names, 31)
             copied_definitions.append(copied)
         for index in indices:
             node = copy.deepcopy(nodes[index])
@@ -637,7 +642,10 @@ def place_objects(
                 raise SceneryError(f"object: {label}: template has an invalid area_partition.")
             copied_root["area_partition"] = {"x": column, "z": row}
         scale = transform.get("scale") or {"x": 1.0, "y": 1.0, "z": 1.0}
-        minimum_y, maximum_y = _node_world_y_range(copied_root, y, scale["y"])
+        scale_y = _as_finite_float(scale.get("y"))
+        if scale_y is None:
+            raise SceneryError(f"object: {label}: template has an invalid scale.")
+        minimum_y, maximum_y = _node_world_y_range(copied_root, y, scale_y)
         links.append((row, column, in_cell, in_children, minimum_y, maximum_y))
         records.append({
             "asset_id": str(getattr(asset, "asset_id", "")), "asset_type": kind,

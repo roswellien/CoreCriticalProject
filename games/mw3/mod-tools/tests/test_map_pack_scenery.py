@@ -355,6 +355,18 @@ class ObjectPlacementTests(unittest.TestCase):
         self.assertIsNone(copied["RotateTranslateScale"]["original"])
         self.assertEqual(template["original"], {"r00": 1.0})
 
+    def test_damaged_template_data_is_refused_by_name(self) -> None:
+        bunker = [MapAsset("bad", "bunker", "Rejected", 0.0, 0.0, 0.0)]
+        transform = self.nodes[1]["data"]["Object3d"]["transform"]["RotateTranslateScale"]
+        scale = transform["scale"]
+        transform["scale"] = {"x": 1.0}
+        with self.assertRaisesRegex(SceneryError, "Rejected.*scale"):
+            self.place(bunker)
+        transform["scale"] = scale
+        del self.definitions[0]["anim_name"]
+        with self.assertRaisesRegex(SceneryError, "Rejected.*animation"):
+            self.place(bunker)
+
     def test_a_template_with_an_unknown_model_is_refused(self) -> None:
         self.models = self.models[:12]
         before = copy.deepcopy(self.nodes)
