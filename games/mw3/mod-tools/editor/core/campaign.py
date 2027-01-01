@@ -326,6 +326,9 @@ MAX_CARD_DESCRIPTION_BYTES = 300
 CAMPAIGN_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}", re.ASCII)
 MISSION_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
 SEMVER_PATTERN = re.compile(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}", re.ASCII)
+# A mission row splits on spaces and tabs, so the game reads a world as one plain word. The pack
+# lists each mission as "<world>/<n>" in at most 80 characters, which leaves 77 for the world.
+WORLD_NAME_PATTERN = re.compile(r"[^\s/\\.:]{1,77}")
 # Reserved Windows device names cannot be safe filenames for <id>.txt or pack folders.
 WINDOWS_DEVICE_NAME_PATTERN = re.compile(
     r"(CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[0-9]|LPT[0-9])",
@@ -665,6 +668,18 @@ def _validate_mission_map(
                 "mission-unchosen",
                 f"Mission {position} has no chosen map mission; choose a map pack, "
                 "world and mission number (1 to 99).",
+                index,
+            )
+        )
+        return
+
+    if not WORLD_NAME_PATTERN.fullmatch(world):
+        problems.append(
+            _problem(
+                "map-unusable",
+                f"Mission {position} uses a world name from map pack '{pack_id}' that a "
+                "campaign cannot use; world names must be one word of at most 77 characters "
+                "without /, \\, . or :. Choose another mission.",
                 index,
             )
         )

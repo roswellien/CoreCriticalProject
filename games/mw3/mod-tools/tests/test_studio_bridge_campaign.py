@@ -1743,6 +1743,17 @@ class CampaignBridgeTests(unittest.TestCase):
                     )
                 removed_file.write_bytes(saved)
 
+    def test_world_names_the_game_cannot_read_are_refused(self) -> None:
+        # The runtime's report accepts these names, but a mission row cannot carry them.
+        for world in ("al\tpha", "al pha", "al.pha", "al:pha", "a" * 78):
+            with self.subTest(world=world):
+                project = _sample_project()
+                project["missions"][0]["world"] = world
+                problems = campaign.campaign_problems(
+                    project, [_make_pack("map_a", worlds=(world,))], {world: ["map_a"]}
+                )
+                self.assertEqual([problem["code"] for problem in problems], ["map-unusable"])
+
     def test_mission_without_a_fingerprint_must_accept_the_installed_map(self) -> None:
         project = _sample_project()
         del project["missions"][0]["pack_fingerprint"]

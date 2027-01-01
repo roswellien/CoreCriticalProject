@@ -436,8 +436,8 @@ export and install the map first.
   campaign's pilot screen (`--entry <id>~<id> --entry-play`). Studio does not confirm that the game
   got there.
 
-Two installed packs that declare the same world are refused, because the game would use only one of
-them. Loose mods in the player's own `mods` folder are not checked.
+A mission is refused when two installed packs declare its world, because the game would use only one
+of them. Loose mods in the player's own `mods` folder are not checked.
 
 The commands behind these buttons are `campaign-maps`, `campaign-validate`, `campaign-build` and
 `campaign-check` in [`studio_bridge.py`](studio_bridge.py). Automated checks use small placeholder

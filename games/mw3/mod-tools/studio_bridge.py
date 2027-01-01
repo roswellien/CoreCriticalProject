@@ -15,6 +15,10 @@ Commands:
   field/object context instead of convert()'s wrapper text.
 - `build-pack`: build a complete source with native admission and return its archive.
 - `check-pack`: check an archive against the runtime and stock installation.
+- `campaign-maps`: list the installed map packs and their missions.
+- `campaign-validate`: list every problem in a campaign project.
+- `campaign-build`: compile a campaign project into a checked pack.
+- `campaign-check`: check a campaign pack together with the map packs it needs.
 
 Area handlers live in fixed sibling modules (such as `studio_bridge_mech.py`) loaded
 by exact local path. Inputs stay read-only; Blender runs offline with scene
