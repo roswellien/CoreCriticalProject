@@ -570,7 +570,9 @@ class PackCheckerTests(unittest.TestCase):
         text = (EXAMPLES / "example-content-report-capabilities.json").read_text(encoding="utf-8")
         report = pack_checker.parse_report(text)
         self.assertEqual(report["report_version"], "1.10")
-        self.assertEqual(report["capabilities"], {"campaign-card-keys": [1]})
+        self.assertEqual(
+            report["capabilities"], {"campaign-card-keys": [1], "campaign-branches": [1]}
+        )
 
         report["capabilities"]["no-such-capability"] = [1]
         with self.assertRaises(pack_checker.ReportUnreadableError) as raised:
