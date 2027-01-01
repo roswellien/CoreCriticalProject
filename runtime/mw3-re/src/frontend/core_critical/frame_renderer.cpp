@@ -5235,8 +5235,10 @@ private:
 
   // The once-per-scene cleanup. A mission keeps thousands of preloaded entries, and looking
   // at every one at each scene start took about 2.5% of the main thread's time. This looks
-  // at the next few entries instead and continues where the last scene stopped, so a dead
-  // entry is still dropped within a few scenes. A cache miss keeps the full scan above.
+  // at the next few entries instead and continues where the last scene stopped. One pass over
+  // 5,000 entries takes about 80 scenes, so a dead entry's copy in main memory can stay that
+  // much longer. It is never drawn meanwhile, because a lookup checks the source again. A
+  // cache miss keeps the full scan above.
   void prune_native_geometry_slice() {
     ++native_geometry_prune_passes_;
     constexpr std::size_t entries_per_scene = 64;

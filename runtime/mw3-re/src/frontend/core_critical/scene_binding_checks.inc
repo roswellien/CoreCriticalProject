@@ -347,6 +347,9 @@ void check_scene_bindings(SDL_Window *window, sdlfe::RendererBackend backend) {
     require(direct_adopted.textures == 0 &&
                 direct_adopted.storage_adoptions > direct_orphan.storage_adoptions,
             "Direct orphan adoption precondition was not reached");
+    // The clipped Scene held storage of its own, so the exchange must leave that in the pool.
+    require(direct_adopted.recycled_scenes == direct_orphan.recycled_scenes,
+            "Storage adoption threw away the producer Scene's own storage");
     submit();
     renderer->end_scene();
     require(read() == expected,
