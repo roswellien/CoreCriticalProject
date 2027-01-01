@@ -1,0 +1,71 @@
+<UserControl x:Class="CoreCriticalModStudio.Sections.MapLoadoutPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <StackPanel>
+        <TextBlock Text="Player's mech" FontWeight="SemiBold" Margin="0,16,0,0" />
+        <TextBlock x:Name="MissingNote" TextWrapping="Wrap" FontSize="11" Margin="0,2,0,4"
+                   Foreground="{StaticResource BrushMuted}"
+                   AutomationProperties.Name="What the loadout editor is missing" />
+        <StackPanel x:Name="EditorFields">
+            <CheckBox x:Name="OwnSwitch" Content="The pilot's own mech" Click="OwnSwitched"
+                      Foreground="{StaticResource BrushInk}" Margin="0,2,0,2"
+                      AutomationProperties.Name="The pilot's own mech" />
+            <TextBlock TextWrapping="Wrap" FontSize="11" Margin="0,0,0,4"
+                       Foreground="{StaticResource BrushMuted}"
+                       Text="Used in Instant Action and single missions. In a campaign the pilot's own mech decides." />
+            <TextBlock x:Name="OwnNote" TextWrapping="Wrap" FontSize="11" Margin="0,0,0,4"
+                       Foreground="{StaticResource BrushMuted}"
+                       AutomationProperties.Name="Player's mech in the game" />
+            <StackPanel x:Name="OwnFields">
+                <Label Content="Mech" Target="{Binding ElementName=MechPicker}"
+                       Style="{StaticResource StudioLabel}" />
+                <ComboBox x:Name="MechPicker" SelectionChanged="MechSelected"
+                          AutomationProperties.Name="Mech" Style="{StaticResource StudioComboBox}" />
+                <TextBlock x:Name="TonsText" Margin="0,4,0,4"
+                           AutomationProperties.Name="Loadout tons" />
+                <StackPanel x:Name="Parts" />
+                <Label Content="Armour (tons)" Target="{Binding ElementName=ArmorBox}"
+                       Style="{StaticResource StudioLabel}" />
+                <TextBox x:Name="ArmorBox" Width="90" HorizontalAlignment="Left"
+                         AutomationProperties.Name="Armour in tons"
+                         Style="{StaticResource StudioTextBox}" />
+                <Label Content="Heat sinks" Target="{Binding ElementName=SinksBox}"
+                       Style="{StaticResource StudioLabel}" />
+                <TextBox x:Name="SinksBox" Width="90" HorizontalAlignment="Left"
+                         AutomationProperties.Name="Heat sinks"
+                         Style="{StaticResource StudioTextBox}" />
+                <Label Content="Jump jets" Target="{Binding ElementName=JetsBox}"
+                       Style="{StaticResource StudioLabel}" />
+                <TextBox x:Name="JetsBox" Width="90" HorizontalAlignment="Left"
+                         AutomationProperties.Name="Jump jets"
+                         Style="{StaticResource StudioTextBox}" />
+                <TextBlock x:Name="NumberError" TextWrapping="Wrap"
+                           Style="{StaticResource StudioErrorText}"
+                           AutomationProperties.Name="Loadout number error" />
+                <TextBlock x:Name="CheckNote" TextWrapping="Wrap" FontSize="11" Margin="0,4,0,0"
+                           Foreground="{StaticResource BrushMuted}"
+                           AutomationProperties.Name="Loadout check" />
+                <ItemsControl x:Name="ProblemList" AutomationProperties.Name="Loadout problems">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <TextBlock Text="{Binding}" TextWrapping="Wrap"
+                                       Style="{StaticResource StudioErrorText}" />
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </StackPanel>
+
+            <TextBlock Text="Lancemates" FontWeight="SemiBold" Margin="0,16,0,0" />
+            <TextBlock x:Name="LanceNote" TextWrapping="Wrap" FontSize="11" Margin="0,2,0,4"
+                       Foreground="{StaticResource BrushMuted}"
+                       AutomationProperties.Name="Lancemates in the game" />
+            <StackPanel x:Name="LanceList" />
+            <Button x:Name="AddLanceButton" Content="Add a lancemate" Click="AddLance"
+                    HorizontalAlignment="Left" Padding="10,4" Style="{StaticResource StudioButton}"
+                    AutomationProperties.Name="Add a lancemate" />
+        </StackPanel>
+        <TextBlock x:Name="KeptNote" TextWrapping="Wrap" FontSize="11" Margin="0,8,0,0"
+                   Foreground="{StaticResource BrushMuted}"
+                   AutomationProperties.Name="Kept drop config fields" />
+    </StackPanel>
+</UserControl>

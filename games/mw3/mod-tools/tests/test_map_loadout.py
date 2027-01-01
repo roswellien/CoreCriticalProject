@@ -317,5 +317,67 @@ class MapLoadoutTest(unittest.TestCase):
         self.assertAlmostEqual(mass, 22.5)
 
 
+class MapLoadoutCheckTest(unittest.TestCase):
+    """check_loadout: the same rules as _compile, plus the mass they weighed."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name)
+        write_cache(self.folder)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_stock_loadout_reports_its_mass_and_limit(self):
+        check = map_loadout.check_loadout({"player_mech": "mech_madcat"}, self.folder)
+        self.assertEqual(check["problems"], [])
+        self.assertEqual(check["max_tons"], 75)  # kMaxMass for the Mad Cat
+        expected = map_loadout.body_mass("madcat", MADCAT_BODY, WEAPONS_DOCUMENT)
+        self.assertAlmostEqual(check["tons"], expected)
+
+    def test_too_heavy_still_reports_the_real_mass(self):
+        heavy = {"player_mech": "mech_madcat", "weapons": {
+            "right_arm": ["ERPPC"] * 3, "left_torso": ["ERPPC"] * 3,
+            "right_torso": ["ERPPC"] * 3, "center_torso": ["ERPPC"]}}
+        check = map_loadout.check_loadout(heavy, self.folder)
+        self.assertTrue(any("heavier" in problem for problem in check["problems"]))
+        self.assertIsNotNone(check["tons"])
+        self.assertGreater(check["tons"], check["max_tons"])
+
+    def test_without_a_buildable_body_the_mass_is_null(self):
+        check = map_loadout.check_loadout({"nonsense": 1}, self.folder)
+        self.assertTrue(check["problems"])
+        self.assertIsNone(check["tons"])
+        self.assertIsNone(check["max_tons"])
+        check = map_loadout.check_loadout({"player_mech": "mech_ghost"}, self.folder)
+        self.assertTrue(check["problems"])
+        self.assertIsNone(check["tons"])
+        self.assertIsNone(check["max_tons"])
+        # a refused weapon placement leaves no loadout to weigh
+        check = map_loadout.check_loadout(
+            {"player_mech": "mech_madcat", "weapons": {"head": "MGUN"}}, self.folder)
+        self.assertTrue(check["problems"])
+        self.assertIsNone(check["tons"])
+        self.assertEqual(check["max_tons"], 75)
+
+    def test_ignored_keys_alone_report_no_mass(self):
+        check = map_loadout.check_loadout({"lancemates": [], "drop_type": "x", "tonnage": 75},
+                                          self.folder)
+        self.assertEqual(check["problems"], [])
+        self.assertIsNone(check["tons"])
+        self.assertIsNone(check["max_tons"])
+
+    def test_options_carry_every_name_a_saved_value_matches(self):
+        options = map_loadout.loadout_options(self.folder)
+        by_id = {entry["id"]: entry for entry in options["weapons"]}
+        self.assertIn("clan er ppc", by_id["ERPPC"]["names"])
+        self.assertIn("erppc", by_id["ERPPC"]["names"])
+        self.assertIn("machine gun", by_id["MGUN"]["names"])
+        self.assertIn("mgun", by_id["MGUN"]["names"])
+        for entry in options["weapons"]:
+            self.assertIn(entry["id"].lower(), entry["names"])
+            self.assertTrue(entry["name"])
+
+
 if __name__ == "__main__":
     unittest.main()

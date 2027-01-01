@@ -32,6 +32,12 @@ public sealed record MapBuildResult(
 /// <summary>A height change the builder can't make. The keys name its points.</summary>
 public sealed record MapTerrainRefusal(string Message, IReadOnlyList<string> Keys);
 
+/// <summary>
+/// The bridge's check of one drop_config: its refusals, and the mass it weighed. Tons is null
+/// when no loadout could be built, MaxTons when no mech is known.
+/// </summary>
+public sealed record MapLoadoutCheck(IReadOnlyList<string> Problems, double? Tons, double? MaxTons);
+
 /// <param name="UnknownKeys">Saved heights that belong to no point of this base.</param>
 public sealed record MapTerrainCheck(string TerrainFile, int ChangedPoints,
     IReadOnlyList<MapTerrainRefusal> Refused, IReadOnlyList<string> UnknownKeys);
@@ -119,6 +125,29 @@ public sealed class MapBridge
         MapLightingChoices.Read(await client.SendPackAsync(
             ["-I", "-B", bridgePath, "map-describe-lighting"], BridgeClient.CheckTimeout,
             cancellation));
+
+    /// <summary>What a map's drop loadout may use, from the prepared global reader cache.</summary>
+    public async Task<MapLoadoutChoices> LoadoutChoicesAsync(
+        MapToolFolders folders, CancellationToken cancellation = default)
+    {
+        var reply = await SendAsync("map-loadout-options", [], folders,
+            BridgeClient.CheckTimeout, cancellation);
+        // The choices come from the generation the map view prepared, inside the cache folder.
+        reply.PathInside("cache", folders.Cache);
+        return MapLoadoutChoices.Read(reply.Object("options"));
+    }
+
+    /// <summary>Checks one drop_config document, saved as a file, against the cache.</summary>
+    public async Task<MapLoadoutCheck> CheckLoadoutAsync(
+        string dropConfigFile, string cacheFolder, CancellationToken cancellation = default)
+    {
+        var reply = await SendAsync("map-check-loadout",
+            ["--drop-config", Path.GetFullPath(dropConfigFile),
+                "--cache-dir", Path.GetFullPath(cacheFolder)],
+            folders: null, BridgeClient.CheckTimeout, cancellation);
+        return new MapLoadoutCheck(reply.Texts("problems"),
+            reply.OptionalNumber("tons"), reply.OptionalNumber("max_tons"));
+    }
 
     /// <summary>Exports a saved project as an archive inside an existing folder.</summary>
     public async Task<MapBuildResult> BuildPackAsync(string project, string outputFolder,

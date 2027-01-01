@@ -62,6 +62,13 @@ try
         () => wpf.RunAsync("Mission tab",
             application => MapMissionChecks.RunPanelAsync(application, Folder("map-ui-mission")),
             TimeSpan.FromSeconds(30)));
+    Check("the player's mech loadout", () => MapLoadoutChecks.RunDocument(Folder("map-loadout")));
+    await CheckAsync("map loadout bridge replies",
+        () => MapLoadoutChecks.RunBridgeAsync(Folder("map-loadout-bridge")));
+    await CheckAsync("the player's mech panel",
+        () => wpf.RunAsync("Loadout panel",
+            application => MapLoadoutChecks.RunPanelAsync(application, Folder("map-ui-loadout")),
+            TimeSpan.FromSeconds(30)));
     Check("a map's own lighting", () => MapLightingChecks.RunDocument(Folder("map-lighting")));
     Check("the sun stands where the game has it", MapLightingChecks.RunDirection);
     Check("every lighting field has a name", () => MapLightingChecks.RunNames());

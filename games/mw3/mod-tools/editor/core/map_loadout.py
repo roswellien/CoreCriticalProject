@@ -222,14 +222,21 @@ def _weapon_id_of(name: Any) -> str | None:
     return WPN_NAME_TO_GAME_ID.get(text.lower())
 
 
-def _mountable_weapons(weapons_record: list[Any]) -> list[dict[str, str]]:
-    """The weapons a mech may mount, each with the name the Studio shows for it."""
+def _mountable_weapons(weapons_record: list[Any]) -> list[dict[str, Any]]:
+    """The weapons a mech may mount, each with the name the Studio shows for it and every
+    name _weapon_id_of matches to it, so the Studio needs no copy of that rule."""
     defined = set(_named(_list_value(weapons_record, "BALLISTICS") or {}))
     shown = {game_id: display.strip().title() for display, game_id in WPN_NAME_TO_GAME_ID.items()}
-    return [
-        {"id": id, "name": shown.get(id, id)}
-        for id in WEAPON_NAMES if id not in NON_MOUNTABLE_WEAPONS and id in defined
-    ]
+    result: list[dict[str, Any]] = []
+    for game_id in WEAPON_NAMES:
+        if game_id in NON_MOUNTABLE_WEAPONS or game_id not in defined:
+            continue
+        names = {game_id.lower()}
+        names.update(
+            display for display, target in WPN_NAME_TO_GAME_ID.items() if target == game_id
+        )
+        result.append({"id": game_id, "name": shown.get(game_id, game_id), "names": sorted(names)})
+    return result
 
 
 def _equipment_items(equipment: Any, mech_tech: int):
@@ -908,9 +915,15 @@ def _whole_problems(
     return problems
 
 
-def _compile(drop_config: Any, options: Mapping[str, Any]) -> tuple[list[Any] | None, list[str]]:
-    """The player_loadout.zrd record (or None when no key reaches the game) and every
-    refusal, each a 'drop_config.<key>: ...' sentence."""
+def _checked(
+    drop_config: Any, options: Mapping[str, Any]
+) -> tuple[list[Any] | None, list[str], list[Any] | None]:
+    """The compiled record, every refusal, and the body the refusals were weighed on.
+
+    The body is None when the shape is refused or the loadout itself couldn't be built,
+    because then there is no loadout whose mass could be weighed; a loadout that is only
+    too heavy still has its body, so its real mass can be reported.
+    """
     problems = shape_problems(drop_config)
     body: list[Any] | None = None
     if not problems and any(key in drop_config for key in GAME_KEYS):
@@ -921,23 +934,49 @@ def _compile(drop_config: Any, options: Mapping[str, Any]) -> tuple[list[Any] | 
         else:
             weapons_document = options.get("_weapons_document")
             rec = _record(weapons_document) if weapons_document is not None else []
-            body, build_problems, firepoint_parts = _build_body(mech, drop_config, options, rec)
+            built, build_problems, firepoint_parts = _build_body(mech, drop_config, options, rec)
             problems += build_problems
             if not build_problems:
+                body = built
                 problems += _whole_problems(mech, body, drop_config, options, rec, firepoint_parts)
     if problems:
-        return None, problems
+        return None, problems, body
     if body is None:
-        return None, []  # no key reaches the game: no record is written
+        return None, [], None  # no key reaches the game: no record is written
     mech = _mech_of(drop_config)
     record = ["version", [RECORD_VERSION], "mech", [mech], "configuration", [body]]
-    return record, []
+    return record, [], body
+
+
+def _compile(drop_config: Any, options: Mapping[str, Any]) -> tuple[list[Any] | None, list[str]]:
+    """The player_loadout.zrd record (or None when no key reaches the game) and every
+    refusal, each a 'drop_config.<key>: ...' sentence."""
+    record, problems, _body = _checked(drop_config, options)
+    return record, problems
 
 
 def loadout_problems(drop_config: Any, options_or_documents: Any) -> list[str]:
     """Why the drop loadout is refused, each a plain sentence naming the key."""
     _record, problems = _compile(drop_config, _resolve(options_or_documents))
     return problems
+
+
+def check_loadout(drop_config: Any, options_or_documents: Any) -> dict[str, Any]:
+    """The Studio's check of one drop_config: every refusal, and the mass the rules weighed.
+
+    `tons` is the loadout's real mass (body_mass), also when it is too heavy, and null when
+    no body could be built; `max_tons` is the mech's own limit, or null without a known mech.
+    """
+    options = _resolve(options_or_documents)
+    _record_value, problems, body = _checked(drop_config, options)
+    tons: float | None = None
+    max_tons: float | None = None
+    mech = _mech_of(drop_config) if isinstance(drop_config, dict) else None
+    if mech is not None and mech in options.get("mechs", {}):
+        max_tons = MAX_MASS[MECH_ROSTER_INDEX[mech]]
+        if body is not None:
+            tons = body_mass(mech, body, options.get("_weapons_document"))
+    return {"problems": problems, "tons": tons, "max_tons": max_tons}
 
 
 def compile_loadout(drop_config: Any, options_or_documents: Any) -> list[Any] | None:

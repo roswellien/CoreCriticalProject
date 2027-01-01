@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 from pathlib import Path
 from typing import Any
 
@@ -108,6 +109,28 @@ def map_loadout_options(
         )
     options = map_loadout.loadout_options(generation)
     return {"ok": True, "cache": str(generation), "options": options}
+
+
+def map_check_loadout(drop_config_file: Path, *, cache_dir: Path) -> dict[str, Any]:
+    """Check one drop_config document against the prepared global reader cache."""
+    # The same generation map-loadout-options reads, so a check weighs what a build accepts.
+    generation = map_cache.current_generation(cache_dir, "global_reader")
+    if generation is None:
+        raise ValueError(
+            "cache: no prepared global reader cache in the cache folder; run map-prepare first."
+        )
+    try:
+        drop_config = json.loads(Path(drop_config_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        message = f"drop-config: the drop config file could not be read: {error}"
+        raise ValueError(message) from error
+    check = map_loadout.check_loadout(drop_config, generation)
+    return {
+        "ok": True,
+        "problems": check["problems"],
+        "tons": check["tons"],
+        "max_tons": check["max_tons"],
+    }
 
 
 def map_build_pack(

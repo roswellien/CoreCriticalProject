@@ -365,10 +365,17 @@ internal static class MapSectionChecks
             asked.Add(baseOperation);
             return Task.FromResult(data with { Base = baseOperation });
         };
+        int foldersAsked = 0;
+        section.FindMapFolders = () =>
+        {
+            foldersAsked++;
+            throw new InvalidDataException("No game folder.");
+        };
         ViewerChecks.Resize(section, new Size(1000, 600));
         var folder = CreateMapFolder(root, "view", CleanMapJson);
         await section.UseProjectAsync(MapProject.Open(folder));
-        Require(asked.Count == 0, "A hidden map section read the game's files.");
+        Require(asked.Count == 0 && foldersAsked == 0,
+            "A hidden map section read the game's files.");
 
         section.LoadBaseInView();
         Require(asked.SequenceEqual(["c1"]) && section.MapView.Data is not null,
@@ -418,6 +425,7 @@ internal static class MapSectionChecks
         var section = new MapSection();
         var data = MapViewChecks.SlopeData(Path.Combine(root, "edit-data"));
         section.MapView.LoadGround = (_, _, _) => Task.FromResult(data);
+        section.FindMapFolders = () => throw new InvalidDataException("No game folder.");
         var folder = CreateMapFolder(root, "edit", CleanMapJson);
         await section.UseProjectAsync(MapProject.Open(folder));
         section.LoadBaseInView();

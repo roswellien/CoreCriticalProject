@@ -26,6 +26,7 @@ Commands:
 - `map-describe-lighting`: list the lighting fields, limits and presets, without reading the game.
 - `map-build-pack`: export a map project as an archive in an existing folder.
 - `map-loadout-options`: list the weapons and mechs a map's drop loadout may use.
+- `map-check-loadout`: check one drop_config document against the prepared cache.
 
 Area handlers live in fixed sibling modules (such as `studio_bridge_mech.py`) loaded
 by exact local path. Inputs stay read-only; Blender runs offline with scene
@@ -303,6 +304,13 @@ def build_parser() -> _BridgeParser:
     map_loadout_parser.add_argument("--game-root", type=Path, required=True)
     map_loadout_parser.add_argument("--mech3ax-dir", type=Path, required=True)
     map_loadout_parser.add_argument("--cache-dir", type=Path, required=True)
+
+    map_check_loadout_parser = subparsers.add_parser(
+        "map-check-loadout",
+        help="check one drop_config document against the prepared global reader cache",
+    )
+    map_check_loadout_parser.add_argument("--drop-config", type=Path, required=True)
+    map_check_loadout_parser.add_argument("--cache-dir", type=Path, required=True)
     return parser
 
 
@@ -396,6 +404,11 @@ def main(arguments: list[str] | None = None) -> int:
                 game_root=args.game_root,
                 mech3ax_dir=args.mech3ax_dir,
                 cache_dir=args.cache_dir,
+            )
+        elif args.command == "map-check-loadout":
+            map_area = _load_area_module(MAP_AREA_MODULE, MAP_AREA_PATH)
+            payload = map_area.map_check_loadout(
+                args.drop_config, cache_dir=args.cache_dir
             )
         else:
             raise _BridgeArgumentError(f"unknown command: {args.command}")

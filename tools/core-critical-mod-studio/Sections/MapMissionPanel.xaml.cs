@@ -25,6 +25,9 @@ public partial class MapMissionPanel : UserControl
 
     internal sealed record Special(string Id, string Name, string Details);
 
+    /// <summary>The player's mech editor at the end of the Mission tab.</summary>
+    internal MapLoadoutPanel Loadout => LoadoutEditor;
+
     /// <summary>Asks for an object to be selected, by its id.</summary>
     public event Action<string>? ObjectRequested;
 
@@ -57,8 +60,12 @@ public partial class MapMissionPanel : UserControl
         if (BriefingBox.Text != (mission?.Briefing ?? "")) BriefingBox.Text = mission?.Briefing ?? "";
         ShowChoice(MusicPicker, mission?.Music ?? "");
         SpecialList.ItemsSource = mission is null ? null : Specials(mission.Project).ToList();
+        LoadoutEditor.Refresh();
         isRefreshing = false;
     }
+
+    /// <summary>Stores the loadout numbers that are still being typed.</summary>
+    public void CommitPending() => LoadoutEditor.CommitPending();
 
     private string UnusedNote(string row) =>
         support is null || support.Fields.TryGetValue(row, out var state) && state.WorksInGame

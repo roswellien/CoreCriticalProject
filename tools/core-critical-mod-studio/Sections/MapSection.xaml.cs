@@ -8,6 +8,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using CoreCriticalModStudio.Core;
 using CoreCriticalModStudio.Viewer;
+using MW3RemasterLauncher.Core;
 
 namespace CoreCriticalModStudio.Sections;
 
@@ -26,6 +27,8 @@ public partial class MapSection : UserControl, IStudioSection
     private MapEditor? editor;
     private TerrainEditor? terrainEditor;
     private MapLightingChoices? lightingChoices;
+    private MapLoadoutChoices? loadoutChoices;
+    private bool loadoutChoicesTried;
     private bool putsObjectsOnGround;
     private bool isActive;
     private string? baseInView;
@@ -48,6 +51,14 @@ public partial class MapSection : UserControl, IStudioSection
         TerrainPanel.RefusalsChanged += ShowObjects;
         AtmospherePanel.LightChanged += light => MapView.View.SetLight(light);
         LoadLightingChoices = () => new MapBridge(RequireLayout()).DescribeLightingAsync();
+        // Checks replace these, which need Python and the game.
+        FindMapFolders = () => MapTools.Find(new ModStudioSettings(), LauncherPaths.DataRoot,
+            MapTools.CacheFolder, RequireLayout().InstallRoot);
+        LoadLoadoutChoices = (folders, cancellation) =>
+            new MapBridge(RequireLayout()).LoadoutChoicesAsync(folders, cancellation);
+        LoadoutCheck = CheckLoadoutAsync;
+        MapView.GroundChanged += () => _ = LoadLoadoutChoicesAsync();
+        MissionPanel.Loadout.Check = (drop, cancellation) => LoadoutCheck(drop, cancellation);
         ExportPanel.Save = SaveProject;
         ExportPanel.Failed += ShowError;
         ExportPanel.ObjectRequested += SelectObject;
@@ -76,6 +87,14 @@ public partial class MapSection : UserControl, IStudioSection
 
     // Checks replace this, because it needs Python.
     internal Func<Task<MapLightingChoices>> LoadLightingChoices { get; set; }
+
+    // Checks replace these, which need the game's folders, Python and the prepared cache.
+    internal Func<MapToolFolders> FindMapFolders { get; set; }
+    internal Func<MapToolFolders, CancellationToken, Task<MapLoadoutChoices>> LoadLoadoutChoices
+    {
+        get; set;
+    }
+    internal Func<JsonObject, CancellationToken, Task<MapLoadoutCheck>> LoadoutCheck { get; set; }
     public StudioProject? OpenProject => Project;
     public bool HasUnsavedChanges => Project?.IsDirty ?? false;
     public bool IsBusy => ExportPanel.IsBusy;
@@ -113,6 +132,7 @@ public partial class MapSection : UserControl, IStudioSection
         if (IsClosed) return;
         IsClosed = true;
         DetachProject();
+        MissionPanel.Loadout.Close();
         ExportPanel.Close();
         TerrainPanel.Stop();
         MapView.CancelLoading();
@@ -152,6 +172,7 @@ public partial class MapSection : UserControl, IStudioSection
         DetachProject();
         Project = null;
         UseEditor(null);
+        MissionPanel.Loadout.Close();
         ExportPanel.Show(null);
         ShowBaseInView();
         Outliner.FilterBox.Text = "";
@@ -169,6 +190,7 @@ public partial class MapSection : UserControl, IStudioSection
         {
             Inspector.CommitPending();
             AtmospherePanel.CommitPending();
+            MissionPanel.CommitPending();
             StoreView();
             // MapRules problems stay visible but do not block saving; they stop a later export.
             Project.Save();
@@ -227,6 +249,42 @@ public partial class MapSection : UserControl, IStudioSection
         _ = MapView.ShowBaseAsync(MapBases.Find(baseInView));
     }
 
+    private async Task LoadLoadoutChoicesAsync()
+    {
+        // Loading the ground prepares the game data that the choices come from. They are the same
+        // for every base, so they are read once.
+        if (loadoutChoicesTried || Project is null || MapView.Data is null) return;
+        loadoutChoicesTried = true;
+        try
+        {
+            var folders = await Task.Run(FindMapFolders);
+            loadoutChoices = await LoadLoadoutChoices(folders, CancellationToken.None);
+            if (Project is not null) MissionPanel.Loadout.SetChoices(loadoutChoices);
+        }
+        catch (Exception error)
+        {
+            // The next ground that is shown tries again.
+            loadoutChoicesTried = false;
+            if (Project is not null) MissionPanel.Loadout.SetChoices(null, error.Message);
+        }
+    }
+
+    // The loadout check reads a saved drop_config, so it gets a copy in a temporary file that is
+    // deleted afterwards.
+    private async Task<MapLoadoutCheck> CheckLoadoutAsync(
+        JsonObject dropConfig, CancellationToken cancellation)
+    {
+        var bridge = new MapBridge(RequireLayout());
+        var folder = Directory.CreateTempSubdirectory("mod-studio-loadout-").FullName;
+        try
+        {
+            var file = Path.Combine(folder, "drop_config.json");
+            await File.WriteAllTextAsync(file, dropConfig.ToJsonString(), cancellation);
+            return await bridge.CheckLoadoutAsync(file, MapTools.CacheFolder, cancellation);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     private void UseEditor(MapEditor? next)
     {
         if (editor is not null)
@@ -257,6 +315,8 @@ public partial class MapSection : UserControl, IStudioSection
         Outliner.Show(editor, support);
         Inspector.Show(editor, support);
         MissionPanel.Show(editor is null ? null : new MapMission(editor.Project), support);
+        MissionPanel.Loadout.Show(editor is null ? null : new MapLoadout(editor.Project), support,
+            loadoutChoices);
         _ = ShowLightingAsync(editor, support, supportProblem);
     }
 
