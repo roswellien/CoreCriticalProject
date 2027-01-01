@@ -50,6 +50,16 @@ def _text_fault(value: Any, *, empty: bool = False) -> str | None:
     return None
 
 
+def _stored_text(text: str) -> str:
+    """An authored line as the records hold it.
+
+    The game finds a field by searching every string of a record, the texts included: a
+    goal described as just "salvage" would be taken for that field. No field's name has a
+    space, so an invisible one at the end keeps a one-word text apart.
+    """
+    return text if " " in text else text + " "
+
+
 def _resolve_target(project: Any, target: Any) -> Any | None:
     if target == "any_enemy":
         return None
@@ -280,7 +290,7 @@ def _enemy_names(aiv: Any) -> list[str]:
 
 
 def _condition(project: Any, goal: dict, aiv: Any, objects: dict, triggers: dict) -> list:
-    description = ["desc", [goal["desc"]]]
+    description = ["desc", [_stored_text(goal["desc"])]]
     asset = _resolve_target(project, goal["target"])
     if asset is None:
         enemies = _enemy_names(aiv)
@@ -336,6 +346,25 @@ def _valve_fail(group: Any, valves: set[str]) -> bool:
             return False
         conditions += 1
     return conditions > 0
+
+
+def _surviving_failures(group: Any, valves: set[str]) -> list:
+    """The base's failure conditions that still work on the map.
+
+    Any one of them loses the mission (read_objectives sets the group's goal_count to 1),
+    so each is kept or dropped on its own, as the mission boundary next to a lost building.
+    """
+    if not isinstance(group, list) or len(group) % 2:
+        return []
+    kept: list = []
+    has_condition = False
+    for kind, args in zip(group[::2], group[1::2], strict=True):
+        is_condition = kind not in ("desc", "sound", "visible", "silent")
+        if is_condition and not _valve_fail([kind, args], valves):
+            continue
+        has_condition = has_condition or is_condition
+        kept += [kind, args]
+    return kept if has_condition else []
 
 
 def _surviving_valves(aiv: Any, valves: Any) -> set[str]:
@@ -432,7 +461,7 @@ def plan_edits(
             if action in ("sound_alarm", "radio_callout"):
                 actions += ["sound_once", [AUDIO_NAMES[asset.trigger_audio], 1]]
             if asset.trigger_message:
-                actions += ["message", [asset.trigger_message, 1]]
+                actions += ["message", [_stored_text(asset.trigger_message), 1]]
             valves.extend([valve, actions])
         _put(tags, "vlist", watches)
         player[4:] = tags
@@ -488,7 +517,7 @@ def plan_edits(
             primary, final = final, []
         failure = _value(previous, "fail", [])
         replacement = ["primary", primary, "secondary", secondary, "final", final,
-                       "fail", failure if _valve_fail(failure, available) else []]
+                       "fail", _surviving_failures(failure, available)]
         # Preserve mission metadata outside the four groups, including any briefing references.
         for key, value in zip(previous[::2], previous[1::2], strict=True):
             if key not in ("primary", "secondary", "final", "fail"):

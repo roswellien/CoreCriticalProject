@@ -856,6 +856,32 @@ class ObjectiveTriggerTests(unittest.TestCase):
             self.assertEqual(groups["fail"], failure if expected else [])
             self.assertEqual(groups["desc"], ["Map"])
 
+    def test_each_failure_condition_survives_on_its_own(self) -> None:
+        self.goal("any_enemy")
+        block = pairs(self.base["reader", "objectives.zrd"][0])["m1"]
+        boundary = ["valve_change", ["valve", ["boundary"], "value", [1]]]
+        lost_building = ["node_change", ["node", ["hangar_01"], "state", ["inactive"]]]
+        both = ["obj_list", ["list", lost_building + boundary]]  # Lost only when both hold.
+        block[:] = ["fail", ["silent", [1]] + lost_building + boundary + both]
+        groups = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
+        self.assertEqual(groups["fail"], ["silent", [1]] + boundary)
+        block[:] = ["fail", ["silent", [1]] + lost_building]
+        groups = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
+        self.assertEqual(groups["fail"], [])
+
+    def test_a_one_word_text_is_never_one_of_the_games_field_names(self) -> None:
+        # The game searches the whole record for a field's name, the texts included.
+        self.project.assets = [MapAsset("s1", "trig_sensor", "Sensor", 300.0, 2.0, 5.0,
+                                        trigger_action="radio_callout", trigger_audio="hq_roger",
+                                        trigger_message="shutdown")]
+        self.goal("any_enemy")
+        self.project.objectives["primary"][0]["desc"] = "cond_salvage"
+        result = self.compile()
+        goal = pairs(pairs(result["reader"]["objectives.zrd"][0])["m1"])["primary"]
+        self.assertEqual(goal[1][:2], ["desc", ["cond_salvage "]])
+        valve = pairs(result["readerm1"]["valves.zrd"][0])["map_trigger_1"]
+        self.assertEqual(valve[-2:], ["message", ["shutdown ", 1]])
+
     def test_mines_use_float_ground_points_keep_base_mines_and_only_m_blocks(self) -> None:
         self.project.assets = [MapAsset("m1", "trig_minefield", "Mines", 0.0, 9.0, 0.0,
                                         trigger_radius=500.0)]
