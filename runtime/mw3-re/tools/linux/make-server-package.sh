@@ -4,7 +4,8 @@
 #   tools/linux/make-server-package.sh BUILD_DIR OUTPUT.tar.gz
 #
 # The package holds no game files. Its programs need the C library of the computer that
-# built them or a newer one, so build on the oldest system that is to host.
+# built them or a newer one, so build on the oldest system that is to host. Debian 12's own
+# g++ 12 crashes while compiling this project; run the script with CXX=g++-11 there.
 set -euo pipefail
 
 if [ $# -ne 2 ]; then
@@ -17,7 +18,7 @@ output=$2
 
 # The C++ library goes into the programs: the host may have an older one.
 cmake -S "$source_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release -DMW3_DEDICATED_ROUNDS=ON \
-  -DMW3_PACKAGE=ON -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+  -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
 cmake --build "$build_dir" --parallel "${JOBS:-4}" --target mw3server mw3world
 
 staging=$(mktemp -d)
