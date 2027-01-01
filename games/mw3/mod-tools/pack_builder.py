@@ -41,12 +41,13 @@ import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import sys
 import tempfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
 MOD_TOOLS_DIR = Path(__file__).resolve().parent
@@ -72,6 +73,12 @@ ARCHIVE_COMPRESSION_LEVEL = 9
 # The finished archive is hashed in chunks of this size, so printing its SHA-256
 # never needs the whole archive in memory at once.
 HASH_CHUNK_SIZE = 1024 * 1024
+# Stock worlds recognized by the runtime (found_worlds.cpp game_world_name).
+STOCK_WORLDS = frozenset({"c1", "c2", "c3", "c4", "c4b", "t1", "lab", "dev1", "dev2"})
+_WORLD_FILE_SUFFIXES = ("gamez.zbd", "gamez/metadata.json", "gamez.zip")
+_MISSION_FILE_SUFFIXES = (".zbd", ".zbd.entries", ".zip")
+_MAX_REPORTABLE_MISSION_NAME = 80
+_UNSAFE_PATH_PATTERN = re.compile(r"[a-zA-Z]:[\\/]|\\\\|file:[\\/]+", re.IGNORECASE)
 
 
 class PackBuildError(Exception):
@@ -239,13 +246,402 @@ def _file_inside(source_folder: Path, relative: str) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def _ascii_lower(text: str) -> str:
+    """Lowercase ASCII letters only, matching content_io::lower in the runtime."""
+    return "".join(
+        chr(ord(character) + 32) if "A" <= character <= "Z" else character
+        for character in text
+    )
+
+
+def _is_ascii_letter(character: str) -> bool:
+    return ("a" <= character <= "z") or ("A" <= character <= "Z")
+
+
+def _world_name_ok(name: str) -> bool:
+    """Match found_worlds.cpp world_name_ok."""
+    return bool(name) and not any(character in name for character in "/\\. ")
+
+
+def _plain_campaign_name(text: str) -> bool:
+    """Match mod_campaign.cpp plain_name."""
+    return bool(text) and not any(character in text for character in "/\\. \t")
+
+
+def _parse_campaign_number(text: str, low: int, high: int) -> int | None:
+    """Match mod_campaign.cpp number(s, lo, hi): 1-4 ASCII digits in [low, high]."""
+    if not text or len(text) > 4:
+        return None
+    if not all("0" <= character <= "9" for character in text):
+        return None
+    value = int(text)
+    return value if low <= value <= high else None
+
+
+def _mission_file_number(filename: str) -> int | None:
+    """Match found_worlds.cpp mission_file_number: readerm<1..99>.zbd, no leading zero."""
+    folded = _ascii_lower(filename)
+    prefix = "readerm"
+    extension = ".zbd"
+    shortest = len(prefix) + 1 + len(extension)
+    longest = shortest + 1
+    if not (shortest <= len(folded) <= longest):
+        return None
+    if not folded.startswith(prefix) or not folded.endswith(extension):
+        return None
+    digits = folded[len(prefix) : -len(extension)]
+    if not all("0" <= character <= "9" for character in digits) or digits[0] == "0":
+        return None
+    return int(digits)
+
+
+def _display_safe_text(name: str) -> bool:
+    """Match content_report.cpp display_safe_text (Windows path and control-char rules)."""
+    if name and (
+        name[0] in ("/", "\\")
+        or (len(name) >= 2 and _is_ascii_letter(name[0]) and name[1] == ":")
+    ):
+        return False
+    if _UNSAFE_PATH_PATTERN.search(name):
+        return False
+    for index, character in enumerate(name):
+        codepoint = ord(character)
+        if codepoint <= 0x1F or 0x7F <= codepoint <= 0x9F:
+            return False
+        if index == 0 or name[index - 1] != "/":
+            continue
+        before_slash = name[index - 2] if index >= 2 else ""
+        allowed_prefix = index >= 2 and (
+            _is_ascii_letter(before_slash)
+            or ("0" <= before_slash <= "9")
+            or before_slash in "_:/\\-"
+        )
+        is_whitespace = (
+            codepoint in (0x20, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000)
+            or 0x2000 <= codepoint <= 0x200A
+        )
+        if not allowed_prefix and not is_whitespace:
+            return False
+    return True
+
+
+def _mission_name_reportable(name: str) -> bool:
+    """Contract 3: whole '<world>/<n>' is valid UTF-8, <= 80 chars, and display-safe."""
+    if len(name) > _MAX_REPORTABLE_MISSION_NAME:
+        return False
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return _display_safe_text(name)
+
+
+def _lookup_entry(root: Path, relative: str) -> Path | None:
+    """Resolve a pack-relative path without regard to case and without following links."""
+    if not relative or "\\" in relative or _is_link(root) or not root.is_dir():
+        return None
+    current = root
+    for part in relative.split("/"):
+        if part in ("", ".", "..") or not current.is_dir():
+            return None
+        target_lower = _ascii_lower(part)
+        try:
+            entries = sorted(current.iterdir(), key=lambda entry: entry.name)
+        except OSError:
+            return None
+        matched: Path | None = None
+        for entry in entries:
+            if _ascii_lower(entry.name) == target_lower:
+                matched = entry
+                break
+        if matched is None or _is_link(matched):
+            return None
+        current = matched
+    return current
+
+
+def _regular_file(root: Path, relative: str) -> Path | None:
+    entry = _lookup_entry(root, relative)
+    if entry is None or _is_link(entry):
+        return None
+    try:
+        return entry if stat.S_ISREG(entry.stat().st_mode) else None
+    except OSError:
+        return None
+
+
+def _regular_dir(root: Path, relative: str) -> Path | None:
+    entry = _lookup_entry(root, relative)
+    if entry is None or _is_link(entry):
+        return None
+    try:
+        return entry if stat.S_ISDIR(entry.stat().st_mode) else None
+    except OSError:
+        return None
+
+
+def _has_world_file(gameplay_dir: Path, world: str) -> bool:
+    if not _world_name_ok(world):
+        return False
+    return any(
+        _regular_file(gameplay_dir, f"zbd/{world}/{suffix}") is not None
+        for suffix in _WORLD_FILE_SUFFIXES
+    )
+
+
+def _has_mission_file(gameplay_dir: Path, world: str, number: int) -> bool:
+    if not _world_name_ok(world):
+        return False
+    return any(
+        _regular_file(gameplay_dir, f"zbd/{world}/readerm{number}{suffix}") is not None
+        for suffix in _MISSION_FILE_SUFFIXES
+    )
+
+
+def _take_campaign_bases(words: list[str]) -> tuple[bool, list[str]]:
+    """Validate and remove one optional `bases=0..3` token, matching mod_campaign.cpp."""
+    for index, word in enumerate(words):
+        if _ascii_lower(word).startswith("bases="):
+            if _parse_campaign_number(word[6:], 0, 3) is None:
+                return False, words
+            return True, words[:index] + words[index + 1 :]
+    return True, words
+
+
+def _parse_campaign_missions(path: Path) -> list[tuple[str, int]] | None:
+    """Parse a campaign file using mod_campaign.cpp's rules; None when it would not load."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+    name = ""
+    movie_start = ""
+    movie_end = ""
+    waiting_for_op_mission = False
+    missions: list[tuple[str, int]] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            return None
+        raw_key, _, raw_value = line.partition("=")
+        key = _ascii_lower(raw_key.strip())
+        value = raw_value.strip()
+
+        if key in ("name", "movie_start", "movie_end", "stock"):
+            if not value:
+                return None
+            if key == "name":
+                if name:
+                    return None
+                name = value
+            elif key == "movie_start":
+                if movie_start or not _plain_campaign_name(value):
+                    return None
+                movie_start = value
+            elif key == "movie_end":
+                if movie_end or not _plain_campaign_name(value):
+                    return None
+                movie_end = value
+            elif key == "stock":
+                if _ascii_lower(value) != "default":
+                    return None
+        elif key == "op":
+            ok, words = _take_campaign_bases(value.split())
+            if not ok or not words or waiting_for_op_mission:
+                return None
+            waiting_for_op_mission = True
+        elif key == "mission":
+            ok, words = _take_campaign_bases(value.split())
+            if not ok or len(words) < 2 or len(words) > 4:
+                return None
+            world = words[0]
+            number = _parse_campaign_number(words[1], 1, 99)
+            if not _plain_campaign_name(world) or number is None:
+                return None
+            for extra in words[2:]:
+                if extra != "-" and not _plain_campaign_name(extra):
+                    return None
+            waiting_for_op_mission = False
+            if len(missions) >= 99:
+                return None
+            missions.append((world, number))
+        else:
+            return None
+
+    if waiting_for_op_mission or not name or not missions:
+        return None
+    return missions
+
+
+def _campaign_id(reference: str) -> str:
+    """Derive a campaign's id from its filename, stripping a trailing '.txt' if longer."""
+    stem = PurePosixPath(reference).name
+    if len(stem) > 4 and _ascii_lower(stem).endswith(".txt"):
+        stem = stem[:-4]
+    return stem
+
+
+def discover_missions(source_folder: Path, gameplay_root: str) -> list[tuple[str, int]]:
+    """Return distinct (world, number) pairs a gameplay pack provides.
+
+    Follows contract 3's mission rules using only what the pack itself contains:
+    - Each campaign is judged whole. The first campaign file that loads holds
+      its id (compared without case) even when incomplete; later files with the
+      same id supply nothing.
+    - Stock-world missions with a valid number (1-99) pass. Missions on the
+      pack's own worlds require a valid `world=` row, a build script, and a
+      mission file (`.zbd`, `.zbd.entries`, or `.zip`). A script that could
+      only live in the pack's `interp.zbd`, or a mission on another pack's
+      world, cannot be confirmed here: the campaign still supplies its missions
+      but does not suppress the standalone world fallback.
+    - When no campaign has every mission confirmed, each valid `world=` row
+      with a loose `<world>.gs` contributes its regular `readerm<1..99>.zbd`
+      files (canonical ASCII digits, no leading zero).
+
+    Returns every discovered mission regardless of display safety; callers
+    writing `provides` filter unreportable names separately.
+    """
+    source_folder = Path(source_folder)
+    if not isinstance(gameplay_root, str) or not check_pack.path_is_safe(gameplay_root):
+        return []
+    gameplay_dir = _regular_dir(source_folder, gameplay_root)
+    if gameplay_dir is None:
+        return []
+    mod_txt = _regular_file(gameplay_dir, "mod.txt")
+    if mod_txt is None:
+        return []
+
+    rows = _mod_file_rows(mod_txt)
+    declared_worlds: set[str] = set()
+    valid_worlds: list[str] = []
+    valid_worlds_lower: set[str] = set()
+    campaign_refs: list[str] = []
+    seen_campaign_paths: set[str] = set()
+
+    for key, value in rows:
+        if key == "world":
+            world_lower = _ascii_lower(value)
+            if world_lower:
+                declared_worlds.add(world_lower)
+            if (
+                _world_name_ok(value)
+                and world_lower not in STOCK_WORLDS
+                and world_lower not in valid_worlds_lower
+                and _has_world_file(gameplay_dir, value)
+            ):
+                valid_worlds.append(value)
+                valid_worlds_lower.add(world_lower)
+        elif key == "campaign":
+            # Normalize Windows backslash separators before checking pack paths.
+            reference = value.replace("\\", "/")
+            full_relative = f"{gameplay_root}/{reference}"
+            if check_pack.path_is_safe(full_relative):
+                norm_key = _ascii_lower(PurePosixPath(reference).as_posix())
+                if norm_key in seen_campaign_paths:
+                    continue
+                seen_campaign_paths.add(norm_key)
+            campaign_refs.append(reference)
+
+    has_pack_interp = _regular_file(gameplay_dir, "zbd/interp.zbd") is not None
+    claimed_ids: set[str] = set()
+    missions: list[tuple[str, int]] = []
+    seen_missions: set[tuple[str, int]] = set()
+    any_confirmed_campaign = False
+
+    for reference in campaign_refs:
+        if not check_pack.path_is_safe(f"{gameplay_root}/{reference}"):
+            continue
+        campaign_path = _regular_file(gameplay_dir, reference)
+        if campaign_path is None:
+            continue
+        campaign_missions = _parse_campaign_missions(campaign_path)
+        if campaign_missions is None:
+            continue
+        id_key = _ascii_lower(_campaign_id(reference))
+        if id_key in claimed_ids:
+            continue
+        # First campaign file that loads claims its id even if a mission fails below.
+        claimed_ids.add(id_key)
+
+        campaign_failed = False
+        all_confirmed = True
+        for world, number in campaign_missions:
+            world_lower = _ascii_lower(world)
+            if world_lower in STOCK_WORLDS:
+                continue
+            is_own_world = world_lower in declared_worlds or _has_world_file(gameplay_dir, world)
+            if is_own_world:
+                if world_lower not in valid_worlds_lower:
+                    campaign_failed = True
+                    break
+                if not _has_mission_file(gameplay_dir, world, number):
+                    campaign_failed = True
+                    break
+                if _regular_file(gameplay_dir, f"{world}.gs") is not None:
+                    continue
+                if has_pack_interp:
+                    # A script that could only live in the pack's interp.zbd cannot be
+                    # confirmed here, so do not let it suppress the world fallback.
+                    all_confirmed = False
+                    continue
+                campaign_failed = True
+                break
+            else:
+                # Another pack's world cannot be confirmed without seeing other packs.
+                all_confirmed = False
+
+        if campaign_failed:
+            continue
+        for pair in campaign_missions:
+            if pair not in seen_missions:
+                seen_missions.add(pair)
+                missions.append(pair)
+        if all_confirmed:
+            any_confirmed_campaign = True
+
+    if not any_confirmed_campaign:
+        for world in valid_worlds:
+            if _regular_file(gameplay_dir, f"{world}.gs") is None:
+                continue
+            world_dir = _regular_dir(gameplay_dir, f"zbd/{world}")
+            if world_dir is None:
+                continue
+            numbers: set[int] = set()
+            try:
+                children = list(world_dir.iterdir())
+            except OSError:
+                continue
+            for entry in children:
+                number = _mission_file_number(entry.name)
+                if number is None or _is_link(entry):
+                    continue
+                try:
+                    is_regular = stat.S_ISREG(entry.stat().st_mode)
+                except OSError:
+                    continue
+                if is_regular:
+                    numbers.add(number)
+            for number in sorted(numbers):
+                pair = (world, number)
+                if pair not in seen_missions:
+                    seen_missions.add(pair)
+                    missions.append(pair)
+
+    return missions
+
+
 def build_provides(source_folder: Path, manifest: dict[str, Any]) -> dict[str, list[str]]:
     """The `provides` summary that contract 1 reserves for the pack tool.
 
     The names come from what the pack contains: mech and weapon names from mod.txt's
     `mech=` and `weapon=` rows, map names from its `ia_world=` rows, campaign names
-    and missions from the campaign files its `campaign=` rows name, and skin names
-    from the manifest's `visuals`. Empty groups are left out.
+    from the campaign files its `campaign=` rows name, missions from
+    `discover_missions()`, and skin names from the manifest's `visuals`. Empty groups
+    are left out.
     """
     mechs: list[str] = []
     weapons: list[str] = []
@@ -273,7 +669,7 @@ def build_provides(source_folder: Path, manifest: dict[str, Any]) -> dict[str, l
                 elif key == "campaign":
                     # The runtime's mod loader also accepts backslash separators in
                     # a campaign reference on Windows; normalize before the pack-path
-                    # check, or the campaign and its missions would be dropped.
+                    # check, or the campaign would be dropped.
                     campaign_reference = value.replace("\\", "/")
                     campaign = _file_inside(source_folder, f"{root}/{campaign_reference}")
                     if campaign is None:
@@ -281,11 +677,21 @@ def build_provides(source_folder: Path, manifest: dict[str, Any]) -> dict[str, l
                     for campaign_key, campaign_value in _mod_file_rows(campaign):
                         if campaign_key == "name":
                             add(campaigns, campaign_value)
-                        elif campaign_key == "mission":
-                            # `mission=<world> <number> ...`, named like a target.
-                            words = campaign_value.split()
-                            if len(words) >= 2:
-                                add(missions, f"{words[0]}/{words[1]}")
+            omitted_missions: set[str] = set()
+            for world, number in discover_missions(source_folder, root):
+                mission_name = f"{world}/{number}"
+                if _mission_name_reportable(mission_name):
+                    add(missions, mission_name)
+                else:
+                    omitted_missions.add(mission_name)
+            if omitted_missions:
+                # Write warnings to stderr so callers capturing stdout as structured
+                # JSON (such as studio_bridge) never have their output corrupted.
+                print(
+                    f"warning: omitted {len(omitted_missions)} mission(s) from provides "
+                    "because their names cannot be shown",
+                    file=sys.stderr,
+                )
     visuals = manifest.get("visuals")
     if isinstance(visuals, list):
         for visual in visuals:

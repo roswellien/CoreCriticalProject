@@ -21,7 +21,7 @@ import tempfile
 import unittest
 import unittest.mock
 import zipfile
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -764,6 +764,358 @@ class PackBuilderTests(unittest.TestCase):
                 self.assertEqual([p.code for p in refused.exception.problems], ["stock-share-invalid"])
                 self.assertEqual(list(destination.glob("*.mw3pack")), [])
         self.assertEqual(tree_digest(stock), stock_before)
+
+    def _gameplay_source(
+        self,
+        name: str,
+        mod_rows: str,
+        extra_files: dict[str, str] | None = None,
+        *,
+        provides: dict | None = None,
+    ) -> Path:
+        manifest: dict = {
+            "schema_version": 3,
+            "game_id": "mw3",
+            "id": name,
+            "name": f"Pack {name}",
+            "version": "1.0.0",
+            "gameplay": {"root": "mod"},
+        }
+        if provides is not None:
+            manifest["provides"] = provides
+        files = {"mod/mod.txt": f"name=Pack {name}\n{mod_rows}"}
+        if extra_files:
+            files.update(extra_files)
+        return write_source(self.root / name, manifest, files)
+
+    def _built_manifest(self, source: Path, out_name: str) -> tuple[dict, str, str]:
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+            archive = pack_builder.build_pack(source, self.output / out_name)
+        extracted = unpack(archive, self.root / f"unpacked-{out_name}")
+        self.assertEqual(check_pack.check_pack(extracted), [])
+        manifest = json.loads((extracted / "pack.json").read_text(encoding="utf-8"))
+        return manifest, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+    def test_discover_missions_world_fallback_and_filename_rules(self) -> None:
+        source = self._gameplay_source(
+            "world-fallback",
+            "world=coast\nworld=ridge\nworld=noscript\nworld=dirscript\n",
+            {
+                "mod/coast.gs": "x",
+                "mod/zbd/coast/gamez.zbd": "x",
+                "mod/zbd/coast/readerm1.zbd": "x",
+                "mod/zbd/coast/readerm4.zbd": "x",
+                "mod/zbd/coast/ReaderM12.ZBD": "x",
+                # Ignored by standalone world discovery: bad numbers, non-zbd, mp, dir.
+                "mod/zbd/coast/readerm0.zbd": "x",
+                "mod/zbd/coast/readerm02.zbd": "x",
+                "mod/zbd/coast/readerm100.zbd": "x",
+                "mod/zbd/coast/readerm5.zip": "x",
+                "mod/zbd/coast/readermp1.zbd": "x",
+                "mod/zbd/coast/readerm7.zbd/inside.dat": "x",
+                "mod/ridge.gs": "x",
+                "mod/zbd/ridge/gamez.zbd": "x",
+                "mod/zbd/ridge/readerm4.zbd": "x",
+                "mod/zbd/noscript/gamez.zbd": "x",
+                "mod/zbd/noscript/readerm1.zbd": "x",
+                "mod/dirscript.gs/inside.dat": "x",
+                "mod/zbd/dirscript/gamez.zbd": "x",
+                "mod/zbd/dirscript/readerm1.zbd": "x",
+                # Stray world files without a world= row do not count.
+                "mod/stray.gs": "x",
+                "mod/zbd/stray/gamez.zbd": "x",
+                "mod/zbd/stray/readerm1.zbd": "x",
+            },
+        )
+        self.assertEqual(
+            pack_builder.discover_missions(source, "mod"),
+            [("coast", 1), ("coast", 4), ("coast", 12), ("ridge", 4)],
+        )
+        manifest, stdout_text, stderr_text = self._built_manifest(source, "world-fallback")
+        self.assertEqual(stdout_text, "")
+        self.assertEqual(stderr_text, "")
+        self.assertEqual(
+            manifest["provides"],
+            {"missions": ["coast/1", "coast/4", "coast/12", "ridge/4"]},
+        )
+
+    def test_discover_missions_c1_and_c4b_map_layouts(self) -> None:
+        c1_source = self._gameplay_source(
+            "c1-map",
+            "world=c1-map\nia_world=c1-map Coastal Map\n",
+            {
+                "mod/c1-map.gs": "x",
+                "mod/zbd/c1-map/gamez.zbd": "x",
+                "mod/zbd/c1-map/readerm1.zbd": "x",
+                "mod/zbd/c1-map/readeria1.zbd": "x",
+            },
+        )
+        self.assertEqual(pack_builder.discover_missions(c1_source, "mod"), [("c1-map", 1)])
+        c1_manifest, _, _ = self._built_manifest(c1_source, "c1-map")
+        self.assertEqual(
+            c1_manifest["provides"],
+            {"maps": ["Coastal Map"], "missions": ["c1-map/1"]},
+        )
+
+        c4b_source = self._gameplay_source(
+            "c4b-map",
+            "world=c4b-map\n",
+            {
+                "mod/c4b-map.gs": "x",
+                "mod/zbd/c4b-map/gamez.zbd": "x",
+                "mod/zbd/c4b-map/readerm4.zbd": "x",
+            },
+        )
+        self.assertEqual(pack_builder.discover_missions(c4b_source, "mod"), [("c4b-map", 4)])
+        c4b_manifest, _, _ = self._built_manifest(c4b_source, "c4b-map")
+        self.assertEqual(c4b_manifest["provides"], {"missions": ["c4b-map/4"]})
+        self.assertNotIn("maps", c4b_manifest["provides"])
+
+    def test_discover_missions_incomplete_campaign_alone_and_beside_complete(self) -> None:
+        world_files = {
+            "mod/coast.gs": "x",
+            "mod/zbd/coast/gamez.zbd": "x",
+            "mod/zbd/coast/readerm1.zbd": "x",
+            "mod/zbd/coast/readerm3.zbd": "x",
+        }
+        # Two-mission campaign missing mission 2's file: excluded whole -> fallback runs.
+        alone = self._gameplay_source(
+            "part-alone",
+            "world=coast\ncampaign=part.txt\n",
+            {
+                **world_files,
+                "mod/part.txt": "name=Part\nmission=coast 1\nmission=coast 2\n",
+            },
+        )
+        self.assertEqual(
+            pack_builder.discover_missions(alone, "mod"),
+            [("coast", 1), ("coast", 3)],
+        )
+
+        # Beside a complete campaign in either order: complete wins and suppresses fallback.
+        for label, order in (
+            ("part-first", "campaign=part.txt\ncampaign=whole.txt\n"),
+            ("whole-first", "campaign=whole.txt\ncampaign=part.txt\n"),
+        ):
+            with self.subTest(order=label):
+                both = self._gameplay_source(
+                    f"both-{label}",
+                    f"world=coast\n{order}",
+                    {
+                        **world_files,
+                        "mod/part.txt": "name=Part\nmission=coast 1\nmission=coast 2\n",
+                        "mod/whole.txt": "name=Whole\nmission=coast 1\nmission=c1 2\n",
+                    },
+                )
+                self.assertEqual(
+                    pack_builder.discover_missions(both, "mod"),
+                    [("coast", 1), ("c1", 2)],
+                )
+
+    def test_discover_missions_campaign_forms_numbers_interp_and_other_worlds(self) -> None:
+        # Campaign accepts .zbd, .zbd.entries and .zip mission files.
+        for suffix in (".zbd", ".zbd.entries", ".zip"):
+            with self.subTest(suffix=suffix):
+                src = self._gameplay_source(
+                    f"form-{suffix.replace('.', '_')}",
+                    "world=coast\ncampaign=story.txt\n",
+                    {
+                        "mod/coast.gs": "x",
+                        "mod/zbd/coast/gamez.zbd": "x",
+                        f"mod/zbd/coast/readerm6{suffix}": "x",
+                        "mod/story.txt": "name=Story\nmission=coast 6\n",
+                    },
+                )
+                self.assertEqual(pack_builder.discover_missions(src, "mod"), [("coast", 6)])
+
+        # Campaign naming three other packs' worlds keeps all three.
+        three_other = self._gameplay_source(
+            "three-other",
+            "campaign=story.txt\n",
+            {
+                "mod/story.txt": (
+                    "name=Guest\n"
+                    "mission=other_a 1\n"
+                    "mission=other_b 2\n"
+                    "mission=other_c 3\n"
+                ),
+            },
+        )
+        self.assertEqual(
+            pack_builder.discover_missions(three_other, "mod"),
+            [("other_a", 1), ("other_b", 2), ("other_c", 3)],
+        )
+
+        # Leading-zero number in a campaign parses to canonical int; non-numeric fails load.
+        leading = self._gameplay_source(
+            "leading-zero",
+            "campaign=story.txt\n",
+            {"mod/story.txt": "name=Story\nmission=c1 01\n"},
+        )
+        self.assertEqual(pack_builder.discover_missions(leading, "mod"), [("c1", 1)])
+
+        non_numeric = self._gameplay_source(
+            "non-numeric",
+            "world=coast\ncampaign=bad.txt\n",
+            {
+                "mod/coast.gs": "x",
+                "mod/zbd/coast/gamez.zbd": "x",
+                "mod/zbd/coast/readerm1.zbd": "x",
+                "mod/bad.txt": "name=Bad\nmission=coast x\n",
+            },
+        )
+        self.assertEqual(pack_builder.discover_missions(non_numeric, "mod"), [("coast", 1)])
+
+        # Unregistered own world folder fails the campaign and falls back to registered worlds.
+        unregistered = self._gameplay_source(
+            "unregistered-own",
+            "world=ridge\ncampaign=story.txt\n",
+            {
+                "mod/coast.gs": "x",
+                "mod/zbd/coast/gamez.zbd": "x",
+                "mod/zbd/coast/readerm1.zbd": "x",
+                "mod/ridge.gs": "x",
+                "mod/zbd/ridge/gamez.zbd": "x",
+                "mod/zbd/ridge/readerm4.zbd": "x",
+                "mod/story.txt": "name=Story\nmission=coast 1\n",
+            },
+        )
+        self.assertEqual(pack_builder.discover_missions(unregistered, "mod"), [("ridge", 4)])
+
+        # Script only in pack interp.zbd cannot be confirmed: keeps mission and allows fallback.
+        interp_only = self._gameplay_source(
+            "interp-only",
+            "world=coast\nworld=ridge\ncampaign=story.txt\n",
+            {
+                "mod/zbd/interp.zbd": "x",
+                "mod/zbd/coast/gamez.zbd": "x",
+                "mod/zbd/coast/readerm1.zbd": "x",
+                "mod/ridge.gs": "x",
+                "mod/zbd/ridge/gamez.zbd": "x",
+                "mod/zbd/ridge/readerm4.zbd": "x",
+                "mod/story.txt": "name=Story\nmission=coast 1\n",
+            },
+        )
+        self.assertEqual(
+            pack_builder.discover_missions(interp_only, "mod"),
+            [("coast", 1), ("ridge", 4)],
+        )
+
+    def test_discover_missions_campaign_id_collision_ignores_case(self) -> None:
+        base_files = {
+            "mod/coast.gs": "x",
+            "mod/zbd/coast/gamez.zbd": "x",
+            "mod/zbd/coast/readerm1.zbd": "x",
+            "mod/again/ONE.txt": "name=Second\nmission=c1 2\n",
+        }
+        # First loads and is incomplete: it still holds the id against again/ONE.txt.
+        held = self._gameplay_source(
+            "id-held",
+            "world=coast\ncampaign=one.txt\ncampaign=again/ONE.txt\n",
+            {
+                **base_files,
+                "mod/one.txt": "name=First\nmission=coast 1\nmission=coast 2\n",
+            },
+        )
+        self.assertEqual(pack_builder.discover_missions(held, "mod"), [("coast", 1)])
+
+        # First fails to load: second claims the id and suppresses fallback.
+        not_loaded = self._gameplay_source(
+            "id-not-loaded",
+            "world=coast\ncampaign=one.txt\ncampaign=again/ONE.txt\n",
+            {
+                **base_files,
+                "mod/one.txt": "mission=coast\n",
+            },
+        )
+        self.assertEqual(pack_builder.discover_missions(not_loaded, "mod"), [("c1", 2)])
+
+    def test_provides_ignores_caller_provides_and_omits_empty_missions(self) -> None:
+        source = self._gameplay_source(
+            "no-missions",
+            "",
+            provides={"missions": ["fake/1"], "maps": ["Fake"]},
+        )
+        manifest, _, _ = self._built_manifest(source, "no-missions")
+        self.assertNotIn("provides", manifest)
+
+    def test_unreportable_mission_names_are_omitted_with_counted_warning(self) -> None:
+        fits_world = "x" * 78  # fits_world + "/1" is 80 chars, fits_world + "/12" is 81 chars.
+        too_long_world = "y" * 79  # too_long_world + "/1" is 81 chars.
+
+        cases = [
+            ("unsafe-campaign", "arena+", True, [1, 12], [], 2),
+            ("unsafe-fallback", "arena+", False, [1, 12], [], 2),
+            ("length-campaign", fits_world, True, [1, 12], [f"{fits_world}/1"], 1),
+            ("length-fallback", fits_world, False, [1, 12], [f"{fits_world}/1"], 1),
+            ("over80-campaign", too_long_world, True, [1], [], 1),
+            ("over80-fallback", too_long_world, False, [1], [], 1),
+        ]
+        for label, world, from_campaign, numbers, expected_listed, expected_omitted in cases:
+            with self.subTest(case=label):
+                files = {
+                    f"mod/{world}.gs": "x",
+                    f"mod/zbd/{world}/gamez.zbd": "x",
+                }
+                for number in numbers:
+                    files[f"mod/zbd/{world}/readerm{number}.zbd"] = "x"
+                mod_rows = f"world={world}\n"
+                if from_campaign:
+                    mod_rows += "world=fallback_world\ncampaign=story.txt\n"
+                    files["mod/fallback_world.gs"] = "x"
+                    files["mod/zbd/fallback_world/gamez.zbd"] = "x"
+                    files["mod/zbd/fallback_world/readerm1.zbd"] = "x"
+                    mission_lines = "".join(f"mission={world} {n}\n" for n in numbers)
+                    files["mod/story.txt"] = f"name=Story\n{mission_lines}"
+
+                source = self._gameplay_source(label, mod_rows, files)
+                # discover_missions keeps every mission before display filtering, and
+                # a complete campaign whose names are all omitted still suppresses fallback.
+                self.assertEqual(
+                    pack_builder.discover_missions(source, "mod"),
+                    [(world, n) for n in numbers],
+                )
+                manifest, stdout_text, stderr_text = self._built_manifest(source, label)
+                self.assertEqual(stdout_text, "")
+                provides = manifest.get("provides", {})
+                if expected_listed:
+                    self.assertEqual(provides.get("missions"), expected_listed)
+                else:
+                    self.assertNotIn("missions", provides)
+                warning_lines = [line for line in stderr_text.splitlines() if line.strip()]
+                self.assertEqual(len(warning_lines), 1)
+                self.assertIn(str(expected_omitted), warning_lines[0])
+                self.assertNotIn(world, warning_lines[0])
+
+    def test_discover_missions_refuses_linked_world_directories(self) -> None:
+        outside = self.root / "outside-world"
+        outside.mkdir()
+        (outside / "gamez.zbd").write_text("x", encoding="utf-8")
+        (outside / "readerm1.zbd").write_text("x", encoding="utf-8")
+        source = self._gameplay_source(
+            "linked-world",
+            "world=coast\n",
+            {"mod/coast.gs": "x"},
+        )
+        zbd_dir = source / "mod" / "zbd"
+        zbd_dir.mkdir(parents=True)
+        link = zbd_dir / "coast"
+        try:
+            os.symlink(outside, link, target_is_directory=True)
+        except OSError as error:
+            if os.name != "nt":
+                self.skipTest(f"cannot create a directory link: {error}")
+            result = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode:
+                self.skipTest(f"cannot create a junction: {result.stderr}")
+        self.addCleanup(lambda: os.rmdir(link) if os.name == "nt" else link.unlink())
+        self.assertEqual(pack_builder.discover_missions(source, "mod"), [])
 
 
 if __name__ == "__main__":
