@@ -49,6 +49,33 @@ ENV_FIELDS = [
 ]
 
 
+# What the renderer multiplies the ambient light by on an SDR display, and once more indoors.
+SDR_AMBIENT_GAIN = 1.2
+SDR_INDOOR_GAIN = 1.4
+
+# The least light a preset may leave on open ground, in the open and in shadow. It is that of the
+# darkest outdoor missions of the game (c3m4, c4m1): darker than that nobody can find the way.
+LEAST_OPEN_LIGHT = 0.12
+LEAST_SHADOW_LIGHT = 0.09
+
+# The strongest sun in the game's own missions (c1m1, 7 degrees above the horizon). A sun on the
+# horizon lights flat ground very little, however strong it is.
+STRONGEST_SUN = 3.2
+
+# The light from sunset to sunrise: hours after noon, the sun's or moon's light on open ground,
+# the light in shadow, and the brightness of surfaces the sun doesn't light (night_world_gain:
+# 1 by day, about 0.24 at night in the game's own missions).
+LOW_LIGHT = (
+    (5.5, 0.24, 0.17, 1.0),     # 17:30, the sun still stands 10 degrees high
+    (6.0, 0.04, 0.26, 0.9),     # 18:00, the sun sets and the sky still lights the ground
+    (8.0, 0.184, 0.136, 0.6),   # 20:00, dusk: darker than sunset, brighter than night
+    (9.5, 0.17, 0.095, 0.24),   # 21:30, full moonlight, as in the night mission c1m2
+    (17.0, 0.17, 0.095, 0.24),  # 05:00
+    (18.0, 0.04, 0.19, 0.8),    # 06:00, the sun rises
+    (19.0, 0.28, 0.165, 1.0),   # 07:00, the morning's own light
+)
+
+
 @dataclass
 class EnvironmentConfig:
     """Full atmosphere, lighting and dynamic weather configuration."""
@@ -63,7 +90,8 @@ class EnvironmentConfig:
     sun_strength: float = 0.90
     ambient_color: List[float] = field(default_factory=lambda: [0.38, 0.32, 0.45])
     ambient_strength: float = 0.22
-    night_world_gain: float = 0.0
+    # Brightness of world surfaces the sun does not light: 1 by day, lower at night.
+    night_world_gain: float = 1.0
 
     # Sky & Horizon
     sky_tint: List[float] = field(default_factory=lambda: [0.38, 0.28, 0.48])
@@ -182,7 +210,7 @@ class EnvironmentConfig:
             sun_strength=float(data.get("sun_strength", data.get("strength", 0.90))),
             ambient_color=list(data.get("ambient_color", [0.38, 0.32, 0.45])),
             ambient_strength=float(data.get("ambient_strength", data.get("ambient", 0.22))),
-            night_world_gain=float(data.get("night_world_gain", 0.0)),
+            night_world_gain=float(data.get("night_world_gain", 1.0)),
             sky_tint=list(data.get("sky_tint", [0.38, 0.28, 0.48])),
             sky_brightness=float(data.get("sky_brightness", 1.0)),
             sky_glow_color=list(data.get("sky_glow_color", [1.0, 0.55, 0.25])),
@@ -211,6 +239,48 @@ class EnvironmentConfig:
             is_interior=bool(data.get("is_interior", False)),
             env_lights=list(data.get("env_lights", [])),
         )
+
+
+def _brightness(color: List[float]) -> float:
+    """How bright a linear colour looks (the renderer's own weights, sun_lighting.hpp)."""
+    return 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2]
+
+
+def light_on_open_ground(env: EnvironmentConfig) -> Tuple[float, float]:
+    """The light on flat ground, in the open and in shadow, as the game shows it on an SDR display.
+
+    The renderer adds the sun by the sine of its height to the ambient light, and brightens the
+    ambient light for SDR (display_ambient in sun_lighting.hpp), more for an indoor map
+    (mission_sun_settings in campaign_sun_settings.hpp). Multiplied by the ground texture's
+    colour it is what reaches the screen, before the same lift of dark colours for every map.
+    """
+    sdr_ambient_gain = SDR_AMBIENT_GAIN * (SDR_INDOOR_GAIN if env.is_interior else 1.0)
+    shadow = env.ambient_strength * _brightness(env.ambient_color) * sdr_ambient_gain
+    if env.is_interior:
+        return shadow, shadow  # The game takes an indoor map's sun away.
+    sun = env.sun_strength * _brightness(env.sun_color) * math.sin(math.radians(env.elevation))
+    return shadow + sun, shadow
+
+
+def _set_light(env: EnvironmentConfig, sun: float, shadow: float) -> None:
+    """Choose the strengths that give this light on open ground, whatever the colours and height."""
+    height = math.sin(math.radians(env.elevation))
+    env.sun_strength = min(STRONGEST_SUN, sun / (_brightness(env.sun_color) * height))
+    env.ambient_strength = shadow / (_brightness(env.ambient_color) * SDR_AMBIENT_GAIN)
+
+
+def _set_low_light(env: EnvironmentConfig, hour: float) -> None:
+    """The light from sunset to sunrise, sliding evenly from one row of LOW_LIGHT to the next."""
+    hours_after_noon = (hour - 12.0) % 24.0
+    for start, end in zip(LOW_LIGHT, LOW_LIGHT[1:]):
+        if start[0] <= hours_after_noon <= end[0]:
+            share = (hours_after_noon - start[0]) / (end[0] - start[0])
+            sun, shadow, gain = (
+                first + share * (last - first) for first, last in zip(start[1:], end[1:])
+            )
+            _set_light(env, sun, shadow)
+            env.night_world_gain = gain
+            return
 
 
 def solve_time_of_day(
@@ -247,9 +317,7 @@ def solve_time_of_day(
         # Dawn / Twilight
         t = (h - 5.0) / 2.0
         cfg.preset_name = "dawn"
-        cfg.sun_strength = 0.4 + t * 0.4
         cfg.sun_color = [1.0, 0.55 + t * 0.25, 0.3 + t * 0.3]
-        cfg.ambient_strength = 0.15 + t * 0.10
         cfg.ambient_color = [0.45, 0.35, 0.60]
         cfg.sky_tint = [0.40, 0.30, 0.55]
         cfg.sky_glow_color = [1.0, 0.45, 0.20]
@@ -285,9 +353,7 @@ def solve_time_of_day(
         # Golden Hour / Sunset
         t = (h - 17.5) / 2.0
         cfg.preset_name = "sunset"
-        cfg.sun_strength = 1.0 - t * 0.3
         cfg.sun_color = [1.0, 0.70 - t * 0.3, 0.40 - t * 0.2]
-        cfg.ambient_strength = 0.22 - t * 0.05
         cfg.ambient_color = [0.45, 0.30, 0.45]
         cfg.sky_tint = [0.38, 0.28, 0.48]
         cfg.sky_glow_color = [1.0, 0.50, 0.20]
@@ -295,24 +361,20 @@ def solve_time_of_day(
     elif 19.5 <= h < 21.5:
         # Dusk / Twilight
         cfg.preset_name = "dusk"
-        cfg.sun_strength = 0.25
         cfg.sun_color = [0.65, 0.35, 0.45]
-        cfg.ambient_strength = 0.12
         cfg.ambient_color = [0.22, 0.22, 0.38]
         cfg.sky_tint = [0.18, 0.16, 0.30]
-        cfg.night_world_gain = 0.35
         cfg.fog_distance = 900.0
     else:
         # Night / Midnight
         cfg.preset_name = "night"
-        cfg.sun_strength = 0.18  # Soft moon light
         cfg.sun_color = [0.55, 0.65, 0.85]
-        cfg.ambient_strength = 0.08
         cfg.ambient_color = [0.12, 0.15, 0.25]
         cfg.sky_tint = [0.08, 0.10, 0.18]
-        cfg.night_world_gain = 0.70
         cfg.fog_distance = 800.0
 
+    if not 7.0 <= h < 17.5:
+        _set_low_light(cfg, h)
     return cfg
 
 
@@ -328,7 +390,8 @@ def get_environment_preset(name: str, base_world: str = "c1") -> EnvironmentConf
     elif n == "afternoon":
         return solve_time_of_day(15.5, base_world=base_world)
     elif n in ("sunset", "golden_hour"):
-        return solve_time_of_day(18.2, base_world=base_world)
+        # A little before sunset: after it only the moon would light the map.
+        return solve_time_of_day(17.5, base_world=base_world)
     elif n == "dusk":
         return solve_time_of_day(20.0, base_world=base_world)
     elif n == "night":
@@ -336,9 +399,9 @@ def get_environment_preset(name: str, base_world: str = "c1") -> EnvironmentConf
     elif n in ("pitch_black", "stealth"):
         cfg = solve_time_of_day(1.0, base_world=base_world)
         cfg.preset_name = "pitch_black"
-        cfg.sun_strength = 0.04
-        cfg.ambient_strength = 0.03
-        cfg.night_world_gain = 0.95
+        # As dark as a map may be. The name stays for old files; nobody can play in the dark.
+        _set_light(cfg, LEAST_OPEN_LIGHT - LEAST_SHADOW_LIGHT + 0.003, LEAST_SHADOW_LIGHT + 0.002)
+        cfg.night_world_gain = 0.2
         cfg.sky_tint = [0.03, 0.04, 0.07]
         cfg.fog_distance = 500.0
         return cfg
@@ -382,10 +445,9 @@ def get_environment_preset(name: str, base_world: str = "c1") -> EnvironmentConf
     elif n in ("volcanic", "caldera"):
         cfg = solve_time_of_day(19.0, base_world=base_world)
         cfg.preset_name = "volcanic"
-        cfg.sun_strength = 0.40
         cfg.sun_color = [1.0, 0.50, 0.25]
-        cfg.ambient_strength = 0.20
         cfg.ambient_color = [0.35, 0.22, 0.20]
+        _set_light(cfg, 0.10, 0.13)
         cfg.sky_tint = [0.22, 0.15, 0.15]
         cfg.fog_distance = 650.0
         cfg.volcanic_ash = 0.70
@@ -394,8 +456,9 @@ def get_environment_preset(name: str, base_world: str = "c1") -> EnvironmentConf
     elif n in ("interior", "bunker", "sealed"):
         cfg = EnvironmentConfig(preset_name="interior", is_interior=True)
         cfg.sun_strength = 0.0
-        cfg.ambient_strength = 0.15
+        cfg.ambient_strength = 0.35  # About the light of the game's indoor mission c2m2.
         cfg.ambient_color = [0.30, 0.32, 0.35]
+        cfg.night_world_gain = 0.0  # As in the game's indoor missions: only lamps light these.
         cfg.sky_tint = [0.0, 0.0, 0.0]
         cfg.fog_distance = 300.0
         cfg.horizon_low = 0.0

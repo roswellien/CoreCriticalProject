@@ -28,6 +28,8 @@ public partial class MapSection : UserControl, IStudioSection
     private TerrainEditor? terrainEditor;
     private readonly Dictionary<string, MapLightingChoices> lightingChoices = [];
     private string? lightingBase;
+    private MapEditor? checkedForOldLighting;
+    private MapLighting? oldLighting;
     private MapLoadoutChoices? loadoutChoices;
     private bool loadoutChoicesTried;
     private bool putsObjectsOnGround;
@@ -308,6 +310,7 @@ public partial class MapSection : UserControl, IStudioSection
             editor.Refused -= ShowStatus;
         }
         editor = next;
+        oldLighting = null;
         terrainEditor = null;
         MapView.View.ShowGhost(null);
         TerrainPanel.Show(null);
@@ -350,15 +353,29 @@ public partial class MapSection : UserControl, IStudioSection
             // They belong to the installed map tools, so they are read only once for each base.
             if (!lightingChoices.TryGetValue(wantedBase, out var choices))
                 choices = lightingChoices[wantedBase] = await LoadLightingChoices(wantedBase);
-            if (IsStillWanted())
-                AtmospherePanel.Show(
-                    new MapLighting(shown.Project, choices), support, supportProblem);
+            if (!IsStillWanted()) return;
+            var lighting = new MapLighting(shown.Project, choices);
+            AtmospherePanel.Show(lighting, support, supportProblem);
+            // Only once after opening: who undoes the correction wants the old values.
+            if (checkedForOldLighting == shown) return;
+            checkedForOldLighting = shown;
+            oldLighting = lighting;
+            CorrectOldLighting();
         }
         catch (Exception error)
         {
             if (IsStillWanted())
                 AtmospherePanel.Show(null, null, "The lighting can't be edited. " + error.Message);
         }
+    }
+
+    private void CorrectOldLighting()
+    {
+        // An export reads the saved files, so the map can't change until it's done.
+        if (oldLighting is not { } lighting || IsBusy) return;
+        oldLighting = null;
+        lighting.UseCorrected();
+        if (lighting.CorrectedNote is { } note) ShowStatus(note);
     }
 
     private ModStudioLayout RequireLayout() =>
@@ -395,6 +412,7 @@ public partial class MapSection : UserControl, IStudioSection
             = MissionTab.IsEnabled = !IsBusy;
         PutNewObjectsOnGround();
         UpdateUndoRedo();
+        CorrectOldLighting();
         BusyChanged?.Invoke();
     }
 

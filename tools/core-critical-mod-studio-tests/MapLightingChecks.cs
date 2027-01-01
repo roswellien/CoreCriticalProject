@@ -37,12 +37,17 @@ internal static class MapLightingChecks
                 Field("ambient_strength", 1, 2, "sun"), Field("sky_tint", 3, 4, "sky"),
                 Field("horizon_low", 1, 0.9, "sky"), Field("horizon_high", 1, 1, "sky"),
                 Field("is_interior", 0, 1, null)),
-            ["defaults"] = Values(18, 0.9),
+            ["defaults"] = Values(18, 0.9), ["old_defaults"] = Values(18, 0.01),
             ["presets"] = new JsonArray(new JsonObject
             {
                 ["id"] = "noon", ["title"] = "Noon", ["values"] = Values(12, 1.15)
             }),
-            ["day"] = new JsonArray(Values(0, 0.1), Values(6, 0.4), Values(12, 1.15), Values(18, 0.9))
+            ["day"] = new JsonArray(
+                Values(0, 0.1), Values(6, 0.4), Values(12, 1.15), Values(18, 0.9)),
+            ["replaced"] = new JsonArray(new JsonObject
+            {
+                ["title"] = "Night", ["old"] = Values(23.5, 0.01), ["new"] = Values(23.5, 0.5)
+            })
         };
         // Through text, as it comes from the bridge.
         return MapLightingChoices.Read(JsonNode.Parse(reply.ToJsonString())!.AsObject());
@@ -184,6 +189,57 @@ internal static class MapLightingChecks
         await System.Windows.Threading.Dispatcher.Yield();
         Require(section.AtmospherePanel.IsEnabled && section.Project.BaseOperation == "c1",
             "Going back to a base didn't bring its times back.");
+        section.Shutdown();
+    }
+
+    /// <summary>A map with the too dark values of an old preset gets the corrected ones.</summary>
+    public static async Task RunCorrectionAsync(Application application, string root)
+    {
+        var section = new MapSection { LoadLightingChoices = _ => Task.FromResult(Choices()) };
+        MapProject Saved(string name, JsonObject? lighting)
+        {
+            var project = NewProject(Path.Combine(root, name));
+            project.Document[MapLighting.Field] = lighting;
+            return project;
+        }
+
+        // Whole numbers, another name and fields left out at their old defaults don't matter.
+        var old = Values(23.5, 0.01);
+        old["preset_name"] = "stealth";
+        old["azimuth"] = 90;
+        old.Remove("horizon_high");
+        old.Remove("sun_strength");
+        var night = Saved("night", old);
+        var before = old.DeepClone();
+        await section.UseProjectAsync(night);
+        var panel = section.AtmospherePanel;
+        Require(new MapLighting(night, Choices()).Numbers("sun_strength") is [0.5],
+            "A map with an old preset's values didn't get the corrected ones.");
+        Require(panel.CorrectedNote.Text.Contains("Night")
+            && panel.CorrectedNote.Visibility == Visibility.Visible
+            && section.Status.Text.Contains("Night"),
+            "Nothing says that the lighting was corrected.");
+        night.History.Undo();
+        Require(JsonNode.DeepEquals(night.Document[MapLighting.Field], before)
+            && panel.CorrectedNote.Text.Length == 0, "Undo didn't bring the old values back.");
+        night.SetBaseOperation("c3");
+        night.SetBaseOperation("c1");
+        Require(JsonNode.DeepEquals(night.Document[MapLighting.Field], before),
+            "The lighting was corrected again after it was undone.");
+
+        // One changed value means that someone chose this lighting. No lighting is the base's own.
+        var changed = Values(23.5, 0.01);
+        changed["sky_brightness"] = 0.9;
+        foreach (var (name, lighting) in new (string, JsonObject?)[]
+            { ("changed", changed), ("new", Values(23.5, 0.5)), ("base", null) })
+        {
+            var project = Saved(name, lighting);
+            var saved = lighting?.DeepClone();
+            await section.UseProjectAsync(project);
+            Require(JsonNode.DeepEquals(project.Document[MapLighting.Field], saved)
+                && !project.History.CanUndo && panel.CorrectedNote.Text.Length == 0,
+                $"The lighting of the map \"{name}\" was changed on opening.");
+        }
         section.Shutdown();
     }
 

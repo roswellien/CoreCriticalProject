@@ -13,7 +13,7 @@ for _import_dir in (str(MOD_TOOLS_DIR), str(REPO_ROOT / "tools" / "packs")):
     if _import_dir not in sys.path:
         sys.path.insert(0, _import_dir)
 
-from editor.core import environment, map_lighting  # noqa: E402
+from editor.core import environment, map_lighting, old_lighting  # noqa: E402
 
 
 class DescribeLightingTests(unittest.TestCase):
@@ -68,6 +68,23 @@ class DescribeLightingTests(unittest.TestCase):
         presets = [preset["values"] for preset in self.reply["presets"]]
         for values in [self.reply["defaults"], *presets, *self.reply["day"]]:
             self.assertNotIn("env_lights", values)
+
+    def test_old_and_new_presets_have_the_same_names(self) -> None:
+        self.assertEqual(map_lighting.PRESETS, old_lighting.PRESET_TITLES)
+
+    def test_every_replaced_lighting_leads_to_one_that_is_offered(self) -> None:
+        for base in ("c1", "c2", "c3", "c4", "c4b"):
+            reply = map_lighting.describe_lighting(base)
+            offered = [preset["values"] for preset in reply["presets"]]
+            offered += [reply["defaults"], *reply["day"]]
+            for entry in reply["replaced"]:
+                with self.subTest(base=base, title=entry["title"]):
+                    self.assertEqual(entry["old"].keys(), entry["new"].keys())
+                    self.assertIn(entry["new"], offered)
+
+    def test_a_field_that_an_old_map_lacks_has_its_old_default(self) -> None:
+        self.assertEqual(self.reply["old_defaults"]["night_world_gain"], 0.0)
+        self.assertEqual(self.reply["defaults"]["night_world_gain"], 1.0)
 
 
 if __name__ == "__main__":

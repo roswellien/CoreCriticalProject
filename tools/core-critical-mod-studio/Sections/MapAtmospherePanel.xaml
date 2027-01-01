@@ -7,6 +7,9 @@
                       Foreground="{StaticResource BrushInk}" Margin="0,0,0,8" />
             <TextBlock x:Name="LoadProblem" AutomationProperties.Name="Lighting problem"
                        Style="{StaticResource StudioErrorText}" />
+            <TextBlock x:Name="CorrectedNote" TextWrapping="Wrap" Margin="0,0,0,8"
+                       AutomationProperties.Name="Corrected lighting"
+                       Foreground="{StaticResource BrushInk}" />
             <StackPanel x:Name="OwnFields">
                 <Label Content="Preset" Target="{Binding ElementName=PresetPicker}"
                        Style="{StaticResource StudioLabel}" />
