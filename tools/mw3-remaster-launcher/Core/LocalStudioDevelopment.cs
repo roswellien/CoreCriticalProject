@@ -506,6 +506,14 @@ public static class LocalStudioDevelopment
         {
             throw DevelopmentRefusal(id, error.Message, error);
         }
+        catch (Exception error) when (error is InvalidDataException or JsonException)
+        {
+            // Native discovery can read metadata that the stricter C# schema refuses.
+            // Recognizing a reserved value here can only refuse it, never authorize it.
+            if (HasReservedVersionInRejectedMetadata(manifestFile))
+                throw DevelopmentRefusal(id, error.Message, error);
+            throw;
+        }
         if (!reserved)
             throw DevelopmentRefusal(id, "the installed manifest no longer matches its development receipt");
         try
@@ -530,6 +538,48 @@ public static class LocalStudioDevelopment
         {
             throw DevelopmentRefusal(id, error.Message, error);
         }
+    }
+
+    private static bool HasReservedVersionInRejectedMetadata(string manifestFile)
+    {
+        // Both native pack finders accept up to 4 MiB, including files beyond the
+        // launcher's ordinary metadata cap. Bound the actual read even if a file grows.
+        const int nativeManifestLimit = 4 * 1024 * 1024;
+        try
+        {
+            PackStorage.EnsureNoLinks(manifestFile);
+            using var input = new FileStream(manifestFile, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (input.Length > nativeManifestLimit) return false;
+            using var bytes = new MemoryStream();
+            var buffer = new byte[8192];
+            while (true)
+            {
+                var remaining = nativeManifestLimit + 1 - (int)bytes.Length;
+                var count = input.Read(buffer, 0, Math.Min(buffer.Length, remaining));
+                if (count == 0) break;
+                if (bytes.Length + count > nativeManifestLimit) return false;
+                bytes.Write(buffer, 0, count);
+            }
+            PackStorage.EnsureNoLinks(manifestFile);
+            // Refusal does not require the strict UTF-8 policy used for pack acceptance.
+            var text = Encoding.UTF8.GetString(bytes.ToArray());
+            if (text.Length > 0 && text[0] == '\uFEFF') text = text[1..];
+            var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(text),
+                new JsonReaderOptions { MaxDepth = int.MaxValue });
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return false;
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == 1
+                    && reader.ValueTextEquals("min_engine_version") && reader.Read()
+                    && reader.TokenType == JsonTokenType.String
+                    && PackCheck.IsReservedEngineVersion(reader.GetString())) return true;
+            }
+        }
+        catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or JsonException)
+        {
+            // Ordinary optional read failures keep their existing policy at the caller.
+        }
+        return false;
     }
 
     internal static bool IsDevelopmentRefusal(InvalidDataException error) =>
@@ -912,8 +962,32 @@ public static class LocalStudioDevelopment
             var name = Path.GetFileName(file);
             if (name.StartsWith('.')) continue;
             var id = PackStorage.ValidateId(Path.GetFileNameWithoutExtension(name));
-            if (!Directory.Exists(PackStorage.Resolve(root, id))
-                && !Directory.Exists(PackStorage.Resolve(root, ".rollback-" + id))) DeleteAll(root, id);
+            var target = PackStorage.Resolve(root, id);
+            var previous = PackStorage.Resolve(root, ".rollback-" + id);
+            if (!Directory.Exists(target) && !Directory.Exists(previous))
+            {
+                DeleteAll(root, id);
+                continue;
+            }
+            var saved = RollbackReceiptPath(root, id);
+            if (!Directory.Exists(target) || !Directory.Exists(previous) || !File.Exists(saved)) continue;
+            try
+            {
+                PackStorage.EnsureNoLinks(saved);
+                if (new FileInfo(saved).Length > StudioDevelopmentReceipt.MaxBytes) continue;
+                var activeReceipt = Read(root, id);
+                var savedReceipt = StudioDevelopmentReceipt.ParseStrict(File.ReadAllBytes(saved));
+                if (activeReceipt is null || activeReceipt != savedReceipt || activeReceipt.PackId != id) continue;
+                var ordinary = PackStorage.ReadManifest(Path.Combine(target, PackCheck.ManifestName));
+                // Older release activation could leave both copies of the prior authorization.
+                // Clear only that exact verified rollback pair, never an unrelated development receipt.
+                if (ordinary.Id == id && ordinary.GameId == GameCatalog.Mw3 && ReceiptMatches(savedReceipt, previous))
+                    DeleteActive(root, id);
+            }
+            catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or JsonException)
+            {
+                // Unproven or unreadable evidence stays fail-closed in normal discovery admission.
+            }
         }
         foreach (var file in Directory.GetFiles(folder, RollbackPrefix + "*.json"))
         {

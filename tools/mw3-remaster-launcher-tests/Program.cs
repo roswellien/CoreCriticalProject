@@ -5,6 +5,19 @@ using MW3RemasterLauncherTests;
 
 System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
 
+if (args is ["--p10-compatibility-only"])
+{
+    Environment.ExitCode = await LocalStudioDevelopmentChecks.RunCompatibilityRegressions();
+    return;
+}
+
+if (args is ["--p10-ordinary-tick-only"])
+{
+    await LocalStudioDevelopmentChecks.OrdinaryGameplayReEnable();
+    Console.WriteLine("Ordinary gameplay re-enable: 1 passed, 0 failed, 0 skipped.");
+    return;
+}
+
 if (args is ["--p10-transaction-child", var transactionRoot, var transactionScenario, var transactionStop])
 {
     Environment.ExitCode = await LocalStudioDevelopmentChecks.RunTransactionChild(transactionRoot, transactionScenario, transactionStop);

@@ -139,8 +139,22 @@ namespace MW3RemasterLauncher.Core
                 // Unticking remains possible when a previously discovered development
                 // pack has lost its receipt. Enabling must admit the current on-disk bytes.
                 if (ticked)
-                    LocalStudioDevelopment.ReadAdmittedManifest(_modsRoot, pack.DirectoryPath,
-                        knownDevelopment: pack.IsLocalStudioDevelopment);
+                {
+                    var knownDevelopment = pack.IsLocalStudioDevelopment
+                        || PackCheck.IsReservedEngineVersion(pack.MinEngineVersion);
+                    try
+                    {
+                        LocalStudioDevelopment.ReadAdmittedManifest(_modsRoot, pack.DirectoryPath,
+                            knownDevelopment: knownDevelopment);
+                    }
+                    catch (Exception error) when (!knownDevelopment
+                        && PackEntryTicks.IsDiscoveryFailure(error)
+                        && !(error is InvalidDataException refusal && LocalStudioDevelopment.IsDevelopmentRefusal(refusal)))
+                    {
+                        // Ordinary rows always allowed tick edits without reopening optional metadata.
+                        // Known development failures are converted to admission refusals by the reader.
+                    }
+                }
                 EntryTicks.SetTickUnderGate(pack, entry, ticked);
             }
             _ = RefreshContentReportAsync();

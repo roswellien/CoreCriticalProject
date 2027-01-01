@@ -4,6 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using MW3RemasterLauncher.Core;
 
 namespace MW3RemasterLauncherTests;
@@ -16,6 +17,7 @@ public static partial class LocalStudioDevelopmentChecks
         {
             ("finding 1: mixed library receipt loss", () => MixedLibraryAdmission(false)),
             ("finding 1: mixed library runtime mismatch", () => MixedLibraryAdmission(true)),
+            ("finding 1: native-readable reserved metadata cannot bypass admission", NativeReadableReservedAdmission),
             ("finding 2: admitted Studio launch selection", AdmittedLaunchSelection),
             ("finding 3: legacy schema 1 reserved version", () => LegacyReservedVersion(1)),
             ("finding 3: legacy schema 2 reserved version", () => LegacyReservedVersion(2)),
@@ -26,6 +28,9 @@ public static partial class LocalStudioDevelopmentChecks
             ("finding 8: gameplay re-enable receipt loss", () => GameplayReEnable(false)),
             ("finding 8: gameplay re-enable changed payload", () => GameplayReEnable(true)),
             ("finding 9: unreadable ordinary optional pack", UnreadableOrdinarySelection),
+            ("ordinary gameplay re-enable preserves ticks with a locked manifest", OrdinaryGameplayReEnable),
+            ("ordinary gameplay re-enable preserves ticks with malformed metadata", OrdinaryMalformedGameplayReEnable),
+            ("legacy interrupted release replacement preserves admission", LegacyInterruptedReleaseReplacement),
             ("ordinary startup does not read payload or runtime bytes", OrdinarySelectionCost),
             ("transaction recovery at every disk boundary", EveryTransactionBoundary)
         };
@@ -40,6 +45,29 @@ public static partial class LocalStudioDevelopmentChecks
             }
         }
         Console.WriteLine($"P10 launcher regressions: {cases.Length - failed} passed, {failed} failed, 0 skipped.");
+        return failed == 0 ? 0 : 1;
+    }
+
+    public static async Task<int> RunCompatibilityRegressions()
+    {
+        var cases = new (string Name, Func<Task> Run)[]
+        {
+            ("ordinary locked-manifest gameplay re-enable", OrdinaryGameplayReEnable),
+            ("legacy interrupted development-to-release activation", LegacyInterruptedReleaseReplacement),
+            ("ordinary malformed-metadata gameplay re-enable", OrdinaryMalformedGameplayReEnable),
+            ("native-readable reserved metadata admission", NativeReadableReservedAdmission)
+        };
+        var failed = 0;
+        foreach (var test in cases)
+        {
+            try { await test.Run(); Console.WriteLine("PASS " + test.Name); }
+            catch (Exception error)
+            {
+                failed++;
+                Console.WriteLine("FAIL " + test.Name + ": " + error.GetType().Name + ": " + error.Message);
+            }
+        }
+        Console.WriteLine($"P10 compatibility regressions: {cases.Length - failed} passed, {failed} failed, 0 skipped.");
         return failed == 0 ? 0 : 1;
     }
 
@@ -68,6 +96,44 @@ public static partial class LocalStudioDevelopmentChecks
             else File.Delete(LocalStudioDevelopment.ReceiptPath(manager.ModsRoot, pack.Id));
             Expect<InvalidOperationException>(() => NativeGameRunner.SelectLaunchPacks(new LauncherSettings(), root,
                 false, manager.GetActivePackDirectories(), runtime), "Normal PLAY exposed a refused development pack through a mixed library.");
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    private static async Task NativeReadableReservedAdmission()
+    {
+        var root = NewRoot("native-readable-reserved");
+        try
+        {
+            var (manager, pack, runtime) = await MixedLibrary(root);
+            File.Delete(LocalStudioDevelopment.ReceiptPath(manager.ModsRoot, pack.Id));
+            var manifestPath = Path.Combine(pack.DirectoryPath, "pack.json");
+            var manifest = JsonNode.Parse(File.ReadAllText(manifestPath))!.AsObject();
+            // Native gameplay discovery ignores unknown root fields while retaining this layout.
+            Require(manifest["schema_version"]!.GetValue<int>() == 3
+                && manifest["id"]!.GetValue<string>() == pack.Id
+                && manifest["game_id"]!.GetValue<string>() == "mw3"
+                && manifest["gameplay"]!["root"]!.GetValue<string>() == "mod"
+                && manifest["min_engine_version"]!.GetValue<string>() == "0.0.0"
+                && File.Exists(Path.Combine(pack.DirectoryPath, "mod", "mod.txt")),
+                "The fixture lost its native-readable gameplay fields.");
+            foreach (var variant in new[] { "unknown root field", "launcher size limit", "UTF-8 BOM" })
+            {
+                var largerThanLauncherLimit = variant == "launcher size limit";
+                manifest["unknown_root_field"] = largerThanLauncherLimit
+                    ? JsonValue.Create(new string('x', PackStorage.MaxJsonBytes)) : JsonValue.Create(true);
+                var manifestBytes = Encoding.UTF8.GetBytes(manifest.ToJsonString());
+                if (variant == "UTF-8 BOM")
+                    manifestBytes = Encoding.UTF8.GetPreamble().Concat(manifestBytes).ToArray();
+                File.WriteAllBytes(manifestPath, manifestBytes);
+                var bytes = new FileInfo(manifestPath).Length;
+                Require(bytes < 4 * 1024 * 1024 && (!largerThanLauncherLimit || bytes > PackStorage.MaxJsonBytes),
+                    "The fixture does not fit the native discovery metadata limit.");
+                Expect<InvalidOperationException>(() => NativeGameRunner.SelectLaunchPacks(new LauncherSettings(), root,
+                    false, manager.GetActivePackDirectories(), runtime),
+                    "Mixed-library selection exposed native-readable reserved content after C# schema refusal: "
+                    + variant);
+            }
         }
         finally { Directory.Delete(root, true); }
     }
@@ -263,6 +329,79 @@ public static partial class LocalStudioDevelopmentChecks
             var selected = NativeGameRunner.SelectLaunchPacks(new LauncherSettings(), root, false, [pack.DirectoryPath], runtime);
             Require(selected.Models.Count == 0 && selected.UiPacks.Count == 0 && selected.SkinPacks.Count == 0,
                 "An unreadable optional pack was selected.");
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    public static Task OrdinaryGameplayReEnable() => OrdinaryGameplayReEnableMetadata(malformed: false);
+
+    private static Task OrdinaryMalformedGameplayReEnable() => OrdinaryGameplayReEnableMetadata(malformed: true);
+
+    private static async Task OrdinaryGameplayReEnableMetadata(bool malformed)
+    {
+        var root = NewRoot("ordinary-gameplay-locked");
+        try
+        {
+            var (manager, _, _) = await MixedLibrary(root);
+            var pack = manager.Packs.Single(candidate => candidate.Id == "ordinary-pack");
+            var entry = new PackCampaignEntry("ia", "Instant Action");
+            manager.SetEntryTick(pack, entry, false);
+            var tickFile = Path.Combine(manager.EntryTicks.WriteDirectory, "campaigns", "ia", "mods.txt");
+            var preserved = Encoding.UTF8.GetBytes("; keep the existing comment\r\nmod=dev-pack\r\nunknown=value\n");
+            File.WriteAllBytes(tickFile, preserved);
+            var manifestPath = Path.Combine(pack.DirectoryPath, "pack.json");
+            if (malformed) File.WriteAllText(manifestPath, "{ malformed metadata");
+            using var manifest = malformed ? null : new FileStream(manifestPath,
+                FileMode.Open, FileAccess.Read, FileShare.None);
+            using var payload = new FileStream(Path.Combine(pack.DirectoryPath, "mod", "mod.txt"),
+                FileMode.Open, FileAccess.Read, FileShare.None);
+
+            manager.SetEntryTick(pack, entry, true);
+
+            var after = File.ReadAllBytes(tickFile);
+            Require(after.AsSpan().StartsWith(preserved), "Ordinary re-enable changed other tick-file bytes.");
+            Require(Encoding.UTF8.GetString(after).Split('\n')
+                .Count(line => line.TrimEnd('\r') == "mod=ordinary-pack") == 1,
+                "An unreadable ordinary manifest prevented its cached gameplay row from enabling.");
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    private static async Task LegacyInterruptedReleaseReplacement()
+    {
+        var root = NewRoot("legacy-release-replacement");
+        try
+        {
+            var manager = NewManager(root);
+            var runtime = WriteRuntime(root, "runtime.bin", "authored runtime");
+            var preparation = Directory.CreateDirectory(Path.Combine(root, "preparation")).FullName;
+            var development = BuildArchive(Path.Combine(root, "development.mw3pack"), "dev-pack", "1.0.0",
+                "0.0.0", "working development build");
+            var release = BuildArchive(Path.Combine(root, "release.mw3pack"), "dev-pack", "1.1.0",
+                "1.0.0", "working ordinary release");
+            await manager.InstallLocalModStudioDevelopmentAsync(development,
+                RequestFor(development, preparation, runtime));
+            await manager.InstallPackAsync(release);
+            var receiptFolder = LocalStudioDevelopment.Folder(manager.ModsRoot);
+            Require(!File.Exists(Path.Combine(receiptFolder, ".transaction.json")), "Fixture retained a transaction journal.");
+            var saved = Path.Combine(receiptFolder, ".rollback-dev-pack.json");
+            var active = LocalStudioDevelopment.ReceiptPath(manager.ModsRoot, "dev-pack");
+            // Older activation could stop after installing release bytes but before clearing authorization.
+            File.Copy(saved, active);
+
+            manager.RefreshPacks();
+
+            Require(manager.Packs.Count == 1 && manager.Packs.Single().Version == "1.1.0"
+                && !manager.Packs.Single().IsLocalStudioDevelopment,
+                "Legacy interrupted release activation stranded the working ordinary pack.");
+            Require(!File.Exists(active), "The ordinary release retained active development authorization.");
+            manager.RollbackPack(manager.Packs.Single());
+            var restored = manager.Packs.Single();
+            Require(restored.Version == "1.0.0" && restored.IsLocalStudioDevelopment,
+                "The previous development version lost its rollback identity.");
+            Require(LocalStudioDevelopment.TryAdmit(manager.ModsRoot, restored.DirectoryPath, out _, out var reason),
+                "Legacy release activation lost retained development admission: " + reason);
+            NativeGameRunner.SelectLaunchPacks(new LauncherSettings(), root, false, [restored.DirectoryPath], runtime);
         }
         finally { Directory.Delete(root, true); }
     }
