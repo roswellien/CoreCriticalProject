@@ -853,6 +853,30 @@ class MapWorldBuilderTests(unittest.TestCase):
         )
         self.assertTrue(zipfile.is_zipfile(out_path))
 
+    def test_file_that_appears_during_export_is_not_overwritten(self) -> None:
+        self._prepare("c1")
+        out_path = self.output_dir / "late.mw3pack"
+
+        # The early "already exists" check has passed by the time the GameZ file is packed, so
+        # only the final publish step can protect a file another program saves here meanwhile.
+        def save_other_file_mid_export(source_dir, output_zbd, *, mech3ax_dir):
+            result = self._stub_pack_gamez_zbd(source_dir, output_zbd, mech3ax_dir=mech3ax_dir)
+            out_path.write_bytes(b"saved by another program")
+            return result
+
+        with mock.patch.object(
+            formats, "pack_gamez_zbd", side_effect=save_other_file_mid_export
+        ):
+            with self.assertRaisesRegex(map_world.MapExportError, "already exists"):
+                map_pack.build_mw3pack(
+                    self._sample_project(),
+                    out_path,
+                    game_root=self.install,
+                    mech3ax_dir=self.tools,
+                    cache_dir=self.cache,
+                )
+        self.assertEqual(out_path.read_bytes(), b"saved by another program")
+
     def test_same_cache_and_output_folder_and_busy_lock_refusal(self) -> None:
         self._prepare("c1")
         # Same folder for cache and output takes the one lock once and succeeds.
