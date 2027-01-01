@@ -158,7 +158,7 @@ public static class MapTemplates
             ?? throw new InvalidOperationException(
                 $"Base '{resolved}' has no known centre yet, so its starting layouts are not "
                 + "offered.");
-        var (centreX, centreZ) = centre.Value;
+        var (centreX, centreZ) = centre;
         var assets = (JsonArray)document["assets"]!;
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var item in template.Objects)
