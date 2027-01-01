@@ -117,15 +117,30 @@ public static partial class LocalStudioDevelopmentChecks
                 && manifest["min_engine_version"]!.GetValue<string>() == "0.0.0"
                 && File.Exists(Path.Combine(pack.DirectoryPath, "mod", "mod.txt")),
                 "The fixture lost its native-readable gameplay fields.");
-            foreach (var variant in new[] { "unknown root field", "launcher size limit", "UTF-8 BOM" })
+            foreach (var variant in new[] { "unknown root field", "launcher size limit",
+                "UTF-8 BOM", "escaped property" })
             {
                 var largerThanLauncherLimit = variant == "launcher size limit";
                 manifest["unknown_root_field"] = largerThanLauncherLimit
                     ? JsonValue.Create(new string('x', PackStorage.MaxJsonBytes)) : JsonValue.Create(true);
-                var manifestBytes = Encoding.UTF8.GetBytes(manifest.ToJsonString());
+                var serialized = manifest.ToJsonString();
+                if (variant == "escaped property")
+                    serialized = serialized.Replace("\"min_engine_version\"",
+                        "\"min_engine_\\u0076ersion\"", StringComparison.Ordinal);
+                var manifestBytes = Encoding.UTF8.GetBytes(serialized);
                 if (variant == "UTF-8 BOM")
                     manifestBytes = Encoding.UTF8.GetPreamble().Concat(manifestBytes).ToArray();
                 File.WriteAllBytes(manifestPath, manifestBytes);
+                if (variant == "escaped property")
+                {
+                    var written = File.ReadAllBytes(manifestPath);
+                    Require(Encoding.UTF8.GetString(written).Contains(
+                        "\"min_engine_\\u0076ersion\"", StringComparison.Ordinal),
+                        "The escaped-property fixture did not write a JSON escape to disk.");
+                    using var parsed = JsonDocument.Parse(written);
+                    Require(parsed.RootElement.GetProperty("min_engine_version").GetString() == "0.0.0",
+                        "The escaped property did not resolve to the reserved minimum engine version.");
+                }
                 var bytes = new FileInfo(manifestPath).Length;
                 Require(bytes < 4 * 1024 * 1024 && (!largerThanLauncherLimit || bytes > PackStorage.MaxJsonBytes),
                     "The fixture does not fit the native discovery metadata limit.");
