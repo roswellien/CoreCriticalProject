@@ -336,8 +336,8 @@ Same development-only switch as P2b and P3a. Nothing consumes these planes yet.
   frame and follows colour clears.
 - **Coverage.** Alpha blending gives the source alpha; additive, brightening and
   subtracting draws give their largest colour channel; multiplying draws give one
-  minus their smallest channel; missile exhaust, blasts and falling rain give vertex
-  alpha, because this pass does not evaluate the shape that the colour shader draws
+  minus their smallest channel; missile exhaust, blasts, falling rain, single rain
+  splashes and lightning bolts give vertex alpha, because this pass does not evaluate the shape that the colour shader draws
   from UVs or an explosion sheet. Fire and exhaust keep vertex alpha at 1 and fade
   through colour, so their whole square stays at the cap until they end. Values stop at
   `230/255` (0.9). Soft edges are ignored and an effect later covered by an opaque draw

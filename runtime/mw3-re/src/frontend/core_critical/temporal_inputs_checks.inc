@@ -838,7 +838,53 @@ void check_temporal_zoom_fallback() {
           "an effect over the zoom view hid the motion of the plane behind it");
 }
 
+// The upscaler's motion pass needs more storage images than Vulkan guarantees, so a
+// device without them must be refused by name and not by an invalid pipeline layout.
+void check_temporal_storage_image_limit() {
+  constexpr int kWidth = 96, kHeight = 64;
+  struct LimitReset {
+    ~LimitReset() { mw34::vkscene::storage_image_limit_for_test.store(0); }
+  } limit_reset;
+  auto config = cc_mw3_re::RendererBridgeConfig::from_diagnostic_env(false, false);
+  config.temporal_jitter = false;
+  const platform::ProducerRect full{0, 0, kWidth, kHeight};
+  const auto camera = temporal_camera_fixture(0, {0.f, 0.f, 0.f}, 0.f, kWidth, kHeight, full);
+  mw34::vkscene::Scene scene{};
+  scene.width = kWidth;
+  scene.height = kHeight;
+  scene.has_depth = true;
+  mw34::vkscene::Clear clear{};
+  clear.flags = 3;
+  clear.rects.push_back({{0, 0}, {kWidth, kHeight}});
+  scene.clears.push_back(clear);
+  scene.order.push_back({true, 0});
+  // The temporal stage is set up by the first world frame, so each case draws one.
+  const auto failure_with_limit = [&](std::uint32_t limit, bool temporal_inputs) {
+    mw34::vkscene::storage_image_limit_for_test.store(limit);
+    config.temporal_inputs = temporal_inputs;
+    try {
+      mw34::vkscene::Renderer renderer(mw34::vkscene::Renderer::ColorTarget::rgba8, {},
+                                       {1, 1, 1, false}, false, {}, false, config);
+      mw34::temporal::DrawnFrame frame;
+      frame.begin(42, 1);
+      frame.observe(camera);
+      renderer.begin_gameplay_world(frame.active());
+      renderer.render(scene, false, false);
+      renderer.end_gameplay_world();
+    } catch (const std::runtime_error &error) {
+      return std::string(error.what());
+    }
+    return std::string();
+  };
+  require(failure_with_limit(4, true).find("5 compute storage images") != std::string::npos,
+          "a device with four storage images was not refused");
+  require(failure_with_limit(5, true).empty(), "a device with five storage images was refused");
+  require(failure_with_limit(4, false).empty(),
+          "the storage image limit was applied with temporal inputs off");
+}
+
 void check_temporal_effect_inputs() {
+  check_temporal_storage_image_limit();
   check_temporal_effect_masks(100, false);
   check_temporal_effect_masks(100, true);
   check_temporal_effect_masks(75, true);
