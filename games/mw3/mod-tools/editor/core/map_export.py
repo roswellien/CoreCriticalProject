@@ -47,10 +47,6 @@ LIGHTING_GROUPS = {
         "ambient_color",
         "ambient_strength",
         "night_world_gain",
-        "shadows",
-        "shadow_range",
-        "shadow_bias",
-        "shadow_darkness",
     ),
     "sky": (
         "sky_tint",
@@ -62,10 +58,16 @@ LIGHTING_GROUPS = {
         "horizon_low",
         "horizon_high",
     ),
-    "haze": ("haze_color", "haze_scale"),
+    "haze": ("haze_color",),
     "fog": ("fog_distance",),
     "rain": ("rain_intensity",),
     "weather": (
+        # Ours (#1019): these profile fields have no renderer consumer.
+        "shadows",
+        "shadow_range",
+        "shadow_bias",
+        "shadow_darkness",
+        "haze_scale",
         "wet_reflection",
         "has_lightning",
         "valley_fog_altitude",
@@ -178,6 +180,8 @@ def read_project_document(project_folder: Path) -> dict[str, Any]:
         ("lighting", dict, "an object"),
         ("objectives", dict, "an object"),
     ):
+        if name == "lighting" and document.get(name) is None:
+            continue  # Ours (#1019): null keeps the base's own lighting.
         if name in document and not isinstance(document[name], expected):
             raise ValueError(f"project: {name} must be {described}.")
     drop_config = document.get("drop_config")
@@ -207,7 +211,8 @@ def _load_project(document: dict[str, Any]) -> MapPackProject:
     try:
         return MapPackProject.from_dict(document)
     except (TypeError, ValueError, AttributeError, OverflowError) as error:
-        raise ValueError(f"project: project.json has a value of the wrong type: {error}") from error
+        message = f"project: project.json has a value that can't be used: {error}"
+        raise ValueError(message) from error
 
 
 def _problem(
@@ -327,6 +332,7 @@ def _not_in_game(
         "triggers": any(item.asset_type.startswith("trig_") for item in project.assets),
         "objectives": bool(objectives.get("primary") or objectives.get("secondary")),
         "briefing": bool(objectives.get("briefing_text")),
+        "music": bool(objectives.get("audio_track")),
         "drop_config.lance": bool(drop_config.get("lancemates")),
         "drop_config.drop_type": bool(drop_config.get("drop_type")),
         "drop_config.tonnage": drop_config.get("tonnage") is not None,

@@ -116,6 +116,12 @@ def check_objectives(project: Any) -> list[str]:
             _resolve_target(project, goal.get("target"))
         except ValueError as error:
             problems.append(f"Objective {label!r}: {error}.")
+    # The game counts a mission as won only through its primary goals.
+    if goals and all(group.startswith("secondary") for group, _ in goals):
+        problems.append("Objectives: a map needs a primary goal, or its mission can't be won.")
+    objectives = getattr(project, "objectives", {})
+    if isinstance(objectives, dict) and objectives.get("final"):
+        problems.append("Objectives final: isn't read. List these goals as primary ones.")
     for asset in project.assets:
         if not asset.asset_type.startswith("trig_"):
             continue
@@ -173,6 +179,23 @@ def _region(asset: Any, name: str) -> list:
     if len(corners) != 16 or not map_records._contains(corners, centre):
         raise map_records.RecordError(f"trigger {asset.asset_id!r} has a degenerate region")
     return document
+
+
+def _refuse_start_inside_goal(project: Any, goals: list[tuple[str, dict]], aiv: Any) -> None:
+    """Refuse a goal trigger around the player's start: entering counts at once."""
+    player = _value(map_records._record(aiv), "player")
+    start = player[1] if isinstance(player, list) and len(player) > 1 else None
+    if not isinstance(start, list) or len(start) < 3:
+        return
+    for _, goal in goals:
+        asset = _resolve_target(project, goal["target"])
+        if asset is None or not asset.asset_type.startswith("trig_"):
+            continue
+        if math.hypot(start[0] - asset.x, start[2] - asset.z) <= asset.trigger_radius:
+            raise map_records.RecordError(
+                f"trigger {map_scenery._asset_label(asset)}: the player starts inside it, so its "
+                "goal is met at once. Move it away from the start or make it smaller"
+            )
 
 
 def _mine_points(asset: Any) -> list[list[float]]:
@@ -381,6 +404,7 @@ def plan_edits(
         valves = result.get(archive, {}).get("valves.zrd")
         if valves is None:
             valves = load(archive, "valves.zrd")
+        _refuse_start_inside_goal(project, goals, aiv)
         available = _surviving_valves(aiv, valves)
         record = map_records._record(document("reader", "objectives.zrd"))
         block = f"m{mission_number}"

@@ -20,7 +20,9 @@ from typing import Dict, Any, List, Optional, Tuple
 
 from .formats import pack_gamez_zbd, pack_reader_zbd
 from .exporter import compute_sha256, build_bank_file
-from .environment import EnvironmentConfig, encode_mw34env1, get_environment_preset
+from .environment import (
+    EnvironmentConfig, encode_mw34env1, get_environment_preset, validate_environment,
+)
 from .map_scenery import SceneryError, apply_terrain_edits
 from ..config import cache_directory, game_directory
 
@@ -92,7 +94,7 @@ class MapPackProject:
     description: str = "Custom standalone map pack for MechWarrior 3"
     base_operation: str = "c1"  # Base operation environment template
     terrain: TerrainConfig = field(default_factory=TerrainConfig)
-    lighting: LightingConfig = field(default_factory=LightingConfig)
+    lighting: Optional[LightingConfig] = field(default_factory=LightingConfig)
     assets: List[MapAsset] = field(default_factory=list)
     # Ours (#1020): an untouched map inherits its base mission's goals.
     objectives: Dict[str, Any] = field(default_factory=lambda: {"primary": [], "secondary": []})
@@ -116,7 +118,7 @@ class MapPackProject:
                 "roughness": self.terrain.roughness,
                 "height_modifications": self.terrain.height_modifications,
             },
-            "lighting": self.lighting.to_dict(),
+            "lighting": self.lighting.to_dict() if self.lighting is not None else None,
             "objectives": self.objectives,
             "drop_config": self.drop_config,
             "assets": [
@@ -150,7 +152,9 @@ class MapPackProject:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "MapPackProject":
         tc = data.get("terrain", {})
-        lc = data.get("lighting", {})
+        lc = data.get("lighting")  # Ours (#1019): absent and null inherit the base.
+        if lc is not None and not isinstance(lc, dict):
+            raise ValueError("lighting must be an object or null")
         assets = [
             MapAsset(
                 asset_id=a.get("asset_id", ""),
@@ -195,7 +199,7 @@ class MapPackProject:
                 roughness=float(tc.get("roughness", 0.5)),
                 height_modifications=tc.get("height_modifications", {}),
             ),
-            lighting=EnvironmentConfig.from_dict(lc) if isinstance(lc, dict) else EnvironmentConfig(),
+            lighting=EnvironmentConfig.from_dict(lc) if lc is not None else None,
             objectives=data.get("objectives", {"primary": [], "secondary": []}),
             drop_config=drop_config,
             assets=assets,
@@ -460,6 +464,8 @@ class MapPackBuilder:
 
     def build(self, project: MapPackProject) -> Path:
         """Compile project assets and data into an isolated map pack folder."""
+        # Ours (#1019): the prototype's summary also accepts inherited lighting.
+        lighting = project.lighting or EnvironmentConfig(preset_name="base")
         if project.base_operation == "flat":
             project.base_operation = "t1"
         pack_folder = pack_directory(self.packs_root, project.pack_id)
@@ -468,13 +474,14 @@ class MapPackBuilder:
         # These values enter a CMD launcher. Require real finite numbers before
         # creating any files; labels and arbitrary strings never become shell text.
         for value in (
-            project.lighting.azimuth,
-            project.lighting.elevation,
-            project.lighting.strength,
-            project.lighting.ambient,
+            lighting.azimuth,
+            lighting.elevation,
+            lighting.strength,
+            lighting.ambient,
         ):
             if type(value) not in (int, float) or not math.isfinite(value):
                 raise ValueError("Launcher lighting values must be finite numbers.")
+        validate_environment(lighting)
         pack_folder.mkdir(parents=True, exist_ok=True)
         zbd_folder = pack_folder / f"zbd/{project.base_operation}"
         zbd_folder.mkdir(parents=True, exist_ok=True)
@@ -752,17 +759,17 @@ class MapPackBuilder:
                 "sculpted_vertices_count": len(project.terrain.height_modifications),
             },
             "lighting_summary": {
-                "preset": project.lighting.preset_name,
-                "time_of_day": project.lighting.time_of_day,
-                "sun_azimuth": project.lighting.azimuth,
-                "sun_elevation": project.lighting.elevation,
+                "preset": lighting.preset_name,
+                "time_of_day": lighting.time_of_day,
+                "sun_azimuth": lighting.azimuth,
+                "sun_elevation": lighting.elevation,
                 "weather": {
-                    "rain": project.lighting.rain_intensity,
-                    "wetness": project.lighting.wet_reflection,
-                    "lightning": project.lighting.has_lightning,
-                    "dust": project.lighting.dust_intensity,
-                    "smog": project.lighting.smog_intensity,
-                    "is_interior": project.lighting.is_interior,
+                    "rain": lighting.rain_intensity,
+                    "wetness": lighting.wet_reflection,
+                    "lightning": lighting.has_lightning,
+                    "dust": lighting.dust_intensity,
+                    "smog": lighting.smog_intensity,
+                    "is_interior": lighting.is_interior,
                 },
             },
             "objectives_summary": {
@@ -794,21 +801,26 @@ class MapPackBuilder:
 
         # 5. Compile MW34ENV1 Native Binary Lighting & Weather Catalog
         env_file = pack_folder / "environment.json"
-        env_file.write_text(json.dumps(project.lighting.to_dict(), indent=2), encoding="utf-8")
+        environment_data = project.lighting.to_dict() if project.lighting is not None else None
+        env_file.write_text(json.dumps(environment_data, indent=2), encoding="utf-8")
 
         mission_lighting_bin = pack_folder / "mission-lighting.bin"
         mission_ident = f"{project.base_operation}m1"
-        try:
+        if project.lighting is None:
+            # An incremental prototype export must not keep an older authored profile.
+            mission_lighting_bin.unlink(missing_ok=True)
+        else:
             raw_env_bytes = encode_mw34env1(mission_ident, project.lighting)
             mission_lighting_bin.write_bytes(raw_env_bytes)
             modified_records.append({
                 "target": "mission-lighting.bin",
                 "size_bytes": len(raw_env_bytes),
                 "sha256": compute_sha256(mission_lighting_bin),
-                "summary": f"MW34ENV1 binary catalog ({project.lighting.preset_name}, ToD {project.lighting.time_of_day:.1f}h)",
+                "summary": (
+                    f"MW34ENV1 binary catalog ({lighting.preset_name}, "
+                    f"ToD {lighting.time_of_day:.1f}h)"
+                ),
             })
-        except Exception as e:
-            print(f"Warning: could not encode MW34ENV1 catalog: {e}")
 
         # 6. Generate Tactical Briefing Text Dossier
         briefing_file = pack_folder / "briefing.txt"
@@ -881,7 +893,7 @@ echo ======================================================================
 echo   MECHWARRIOR 3 - CUSTOM MISSION LAUNCH
 echo   Map Title: {project.pack_title} [{project.pack_id}]
 echo   Operation: {project.base_operation.upper()} - Biome: {project.terrain.biome}
-echo   Atmosphere: {project.lighting.preset_name.upper()} - Time: {project.lighting.time_of_day:.1f}h
+echo   Atmosphere: {lighting.preset_name.upper()} - Time: {lighting.time_of_day:.1f}h
 echo ======================================================================
 echo.
 if exist "%MAP_DIR%briefing.txt" type "%MAP_DIR%briefing.txt"

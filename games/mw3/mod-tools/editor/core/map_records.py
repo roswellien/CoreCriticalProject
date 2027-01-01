@@ -8,9 +8,12 @@ flat list of names and values: [["player", [...], "stealth", [...]]].
 from __future__ import annotations
 
 import copy
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+from .environment import EnvironmentConfig, validate_environment
 
 # The game finds a nav point's spoken line by its auxname: "nav" plus the name. It has lines
 # for the first five; the others are silent.
@@ -333,6 +336,52 @@ def _fit_region(
             _refuse_points_inside(region, points)
         else:
             _widen_region(region, points, margin)
+
+
+# Ours (#1019): world.zrd is also read by Original lighting and older runtimes.
+def write_map_lighting(document: Any, lighting: EnvironmentConfig, world_far: float) -> None:
+    """Change only sun orientation and fog in each mission and Instant Action block."""
+    validate_environment(lighting)
+    if type(world_far) not in (int, float) or not 0.0 < world_far <= 1000000.0:
+        raise RecordError("the world's camera has no finite positive far range")
+    distance = min(lighting.fog_distance, world_far)
+
+    def set_value(record: list[Any], name: str, value: Any) -> None:
+        place = _value_place(record, name)
+        if place is None:
+            record.extend([name, value])
+        else:
+            record[place] = value
+
+    record = _record(document)
+    changed = False
+    for name, block in zip(record[::2], record[1::2], strict=True):
+        if not isinstance(name, str) or re.fullmatch(r"(?:m|ia)\d+", name) is None:
+            continue
+        _record([block])
+        for field_name in ("sun", "fog"):
+            place = _value_place(block, field_name)
+            if place is None:
+                block.extend([field_name, []])
+            else:
+                _record([block[place]])
+        sun = block[_value_place(block, "sun")]
+        # Light.c transforms -Z into the outgoing ray; sun_lighting uses its opposite.
+        set_value(sun, "orientation", [-lighting.elevation, 90.0 - lighting.azimuth, 0.0])
+        fog = block[_value_place(block, "fog")]
+        set_value(fog, "color", list(lighting.haze_color))
+        for range_name in ("range", "hwrange"):
+            set_value(fog, range_name, [distance * 0.5, distance])
+        # A missing node must still be a string for the original's sky lookup.
+        if _value_place(fog, "node") is None:
+            set_value(fog, "node", [""])
+        if _value_place(fog, "altitude") is None:
+            set_value(fog, "altitude", [0.0, 100.0])
+        if _value_place(fog, "state") is None:
+            set_value(fog, "state", [1])
+        changed = True
+    if not changed:
+        raise RecordError("world.zrd has no mission or Instant Action blocks")
 
 
 def plan_edits(

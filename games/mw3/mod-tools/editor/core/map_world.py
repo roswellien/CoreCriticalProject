@@ -21,6 +21,7 @@ import pack_builder
 
 from . import formats, map_cache, map_loadout, map_objectives, map_records, map_scenery
 from .exporter import compute_sha256
+from .environment import EnvironmentConfig, encode_mw34env1, validate_environment
 
 PACK_ID_PATTERN = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,31}\Z")
 VERSION_PATTERN = re.compile(
@@ -205,6 +206,18 @@ def _validate_project_inputs(
         raise MapExportError(
             f"base: Unsupported base operation {base!r}; expected one of {allowed}."
         )
+
+    # Ours (#1019): fail before cache reads or staging, even for fields only saved in the file.
+    lighting = getattr(project, "lighting", None)
+    if lighting is not None:
+        if not isinstance(lighting, EnvironmentConfig):
+            raise MapExportError("lighting: Expected an environment object or null.")
+        try:
+            validate_environment(lighting)
+        except ValueError as error:
+            # The message names its field as lighting.<name>; this prefix already says lighting.
+            message = str(error).removeprefix("lighting.")
+            raise MapExportError(f"lighting: {message}.") from error
 
     drop_config = getattr(project, "drop_config", None)
     if drop_config is not None:
@@ -644,9 +657,10 @@ def build_mw3pack(
                 f"{_format_terrain_list(terrain_result.unmatched)}."
             )
 
-        # A start and nav points stand on the edited ground. Where the map has several
-        # surfaces above each other, they take the one nearest to their own height.
+        # The start and nav points stand on the edited ground. One Ground serves the whole
+        # map, built after the edits above.
         water = map_scenery.water_material_indexes(materials)
+        ground = map_scenery.Ground(nodes, models, water)
         start_position: list[float] | None = None
         start_yaw = 0.0
         nav_points: list[map_records.NavPoint] = []
@@ -658,7 +672,13 @@ def build_mw3pack(
                 for value in (asset.x, asset.y, asset.z, asset.yaw_deg)
             )
             label = map_scenery._asset_label(asset)
-            height = map_scenery.ground_height(nodes, models, x, z, y, label, water)
+            # The game lifts a mech it places onto a surface just above; a nav point stays.
+            step = (
+                map_scenery.MECH_GROUND_STEP
+                if asset.asset_type == "spawn"
+                else map_scenery.KEEP_SURFACE
+            )
+            height = ground.place(x, z, y, label, step)
             position = [x, height, z]
             if asset.asset_type == "spawn":
                 start_position, start_yaw = position, yaw
@@ -691,12 +711,29 @@ def build_mw3pack(
                 objects=records,
                 edits=reader_edits,
                 reserved_names=reserved_names,
-                ground=lambda point, label: map_scenery.ground_height(
-                    nodes, models, point[0], point[2], point[1], label, water
+                ground=lambda point, label: ground.place(
+                    point[0], point[2], point[1], label, map_scenery.KEEP_SURFACE
                 ),
             )
         except map_records.RecordError as error:
             raise MapExportError(f"records: {error}.") from error
+
+        # Ours (#1019): keep presence distinct from the default preset's numeric values.
+        lighting_bytes = None
+        if project.lighting is not None:
+            cameras = [
+                node.get("data", {}).get("Camera", {})
+                for node in nodes if node.get("name") == "camera1"
+            ]
+            world_far = cameras[0].get("clip_far") if len(cameras) == 1 else None
+            try:
+                world_document = load_record("reader", "world.zrd")
+                map_records.write_map_lighting(world_document, project.lighting, world_far)
+                reader_edits.setdefault("reader", {})["world.zrd"] = world_document
+                # The entry's label is not a lookup key: its folder owns this one profile.
+                lighting_bytes = encode_mw34env1("map", project.lighting)
+            except (map_records.RecordError, ValueError) as error:
+                raise MapExportError(f"lighting: {error}.") from error
 
         # Ours (#1346): the map's own drop loadout, as a new player_loadout.zrd record
         # in the mission's and Instant Action's own reader archives (never the base
@@ -747,6 +784,8 @@ def build_mw3pack(
                 mod_root = pack_source / "mod"
                 world_dir = mod_root / "zbd" / pack_id
                 world_dir.mkdir(parents=True)
+                if lighting_bytes is not None:
+                    (world_dir / "mission-lighting.bin").write_bytes(lighting_bytes)
 
                 # Copy the cached GameZ generation before editing and repacking so the
                 # immutable cache folder is never written to.

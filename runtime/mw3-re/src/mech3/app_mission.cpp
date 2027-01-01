@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "gamez/zmodel/gmod_const.h"
+#include "mech3/map_lighting.hpp"  // Ours (#1019).
 #include "gamez/zsave/zsave.h"
 #include "gamez/zrender/zrndr_draw.h"
 #include "gamez/zclass/camera.h"
@@ -2719,6 +2720,7 @@ void GameEngine::resolve_mission_target_size(uint32_t* width, uint32_t* height) 
 }
 
 void GameEngine::clear_mission_admission(bool notify_renderer) {
+  platform::map_lighting().reset();  // Ours (#1019): also clear on unload and failed admission.
   ++mission_generation_;
   clear_pending_in_game_vmode_state();
   vmode_is_gameplay_ = false;
@@ -3033,6 +3035,7 @@ void GameEngine::missions_start(uint32_t list) {
   const platform::MissionIdentity identity = mission_renderer_identity(
       launch_.type, static_cast<int32_t>(launch_.index),
       static_cast<int32_t>(launch_.number), !m.failed);
+  load_map_lighting(static_cast<int32_t>(launch_.index), !m.failed);  // Ours (#1019).
   zvid::producer_mission_changed(identity);
   uint32_t target_w = 0, target_h = 0;
   uint32_t drawable_w = 0, drawable_h = 0;

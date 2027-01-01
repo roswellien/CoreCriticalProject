@@ -274,7 +274,8 @@ class MapExportTests(unittest.TestCase):
                               objective_desc="Destroy bunker"), an_object("trig_evac")],
             objectives={"primary": [{"desc": "Win", "target": "bunker_1"}],
                         "briefing_text": "Go"},
-            lighting={"time_of_day": 6.0, "fog_distance": 800, "rain_intensity": 0.5},
+            lighting={"time_of_day": 6.0, "fog_distance": 800, "rain_intensity": 0.5,
+                      "wet_reflection": 0.5, "shadow_range": 500.0},
         )
         result = map_export.check_project(self.folder)
         self.assertEqual(result["problems"], [])
@@ -284,9 +285,7 @@ class MapExportTests(unittest.TestCase):
             {
                 "objects.combat",
                 "briefing",
-                "lighting.time_of_day",
-                "lighting.fog",
-                "lighting.rain",
+                "lighting.weather",
             },
         )
 

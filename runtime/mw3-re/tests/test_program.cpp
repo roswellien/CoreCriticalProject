@@ -9,6 +9,7 @@
 #include "mech3/mech_skin.h"
 #include "mech3/veh_controls.h"
 #include <array>
+#include "platform/map_lighting.hpp"  // Ours (#1019).
 // The program's pieces that run without a window (docs/program.md): the
 // message DLL, the mounts and write dir, the music lookup, and the start-up
 // through InitInstance and the original main loop to the main menu's state.
@@ -15991,6 +15992,51 @@ TEST(world_rain_table_and_queue_limits) {
   stock.wind_x = 3.0f;
   const auto wet = mech3::rain_for_mission(stock, 0.55f);
   EXPECT(wet.intensity == 0.55f && wet.wind_x == 3.0f);
+  // Ours (#1019): zero is an authored dry map, not permission to inherit stock rain.
+  EXPECT(mech3::rain_for_mission(stock, 0.0f).intensity == stock.intensity);
+  const auto dry_map = mech3::rain_for_mission(stock, 0.0f, true);
+  EXPECT(dry_map.intensity == 0.0f && dry_map.wind_x == stock.wind_x);
+  {
+    struct RainRenderer : platform::Render3D {
+      bool wants = true, enhanced = true;
+      int32_t create_texture(int, int, const uint8_t*, uint8_t) override { return 1; }
+      void release_texture(int32_t) override {}
+      void update_texture(int32_t, int, int, const uint8_t*) override {}
+      void set_viewport(int, int, int, int) override {}
+      void clear(bool, uint8_t, uint8_t, uint8_t) override {}
+      void begin_scene() override {}
+      void end_scene() override {}
+      void draw(platform::Primitive, const platform::TLVertex*, int,
+                const platform::DrawState&) override {}
+      void set_fog_color(uint8_t, uint8_t, uint8_t) override {}
+      void present() override {}
+      bool wants_world_rain() const override { return wants; }
+      bool enhanced_campaign_lighting() const noexcept override { return enhanced; }
+    } renderer;
+    struct RestoreRain {
+      platform::Render3D* renderer = zvid::render3d();
+      mech3::WorldWeather weather = mech3::mission_weather();
+      std::optional<mw34::campaign::MissionEnvironment> map = platform::map_lighting();
+      ~RestoreRain() {
+        zvid::set_render3d(renderer);
+        mech3::mission_weather() = weather;
+        platform::map_lighting() = map;
+      }
+    } restore;
+    zvid::set_render3d(&renderer);
+    mech3::mission_weather() = stock;
+    platform::map_lighting().emplace();
+    EXPECT(mech3::world_rain_replaces_original());
+    renderer.wants = false;
+    EXPECT(!mech3::world_rain_replaces_original());
+    renderer.wants = true;
+    renderer.enhanced = false;
+    mech3::mission_weather() = {};
+    EXPECT(!mech3::world_rain_replaces_original());
+    renderer.enhanced = true;
+    platform::map_lighting().reset();
+    EXPECT(!mech3::world_rain_replaces_original());
+  }
 
   EXPECT(mech3::rain_for_mission(mech3::WorldWeather{}, -0.1f).intensity == 0.0f);
   EXPECT(mech3::rain_for_mission(mech3::WorldWeather{}, 0.0f).intensity == 0.0f);

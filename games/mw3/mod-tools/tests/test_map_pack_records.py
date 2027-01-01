@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from editor.core import map_objectives, map_records, map_scenery, map_world
 from editor.core.map_pack import MapAsset, MapPackProject
 from editor.core.map_records import NavPoint, RecordError
+from editor.core.environment import EnvironmentConfig
 from test_map_pack_scenery import make_terrain_model, make_terrain_node, make_world_node
 
 
@@ -70,6 +71,51 @@ def make_objectives_document() -> list:
             ["primary", ["valve_change", ["nav", ["Baker"], "valve", ["ia"], "value", [1]]]],
         ]
     ]
+
+
+# Ours (#1019): authored world records preserve unrelated weather and mission properties.
+def make_lighting_document() -> list:
+    return [[
+        "m1", ["sun", ["orientation", [1.0, 2.0, 3.0], "ambient", [0.25]],
+               "fog", ["color", [0.1, 0.2, 0.3], "range", [50.0, 1000.0],
+                       "hwrange", [100.0, 1200.0], "node", ["clouds"],
+                       "altitude", [10.0, 30.0], "state", [1]],
+               "weather", ["type", ["RAIN"]]],
+        "ia1", ["sun", ["orientation", [4.0, 5.0, 6.0]]],
+        "m4", ["ambient_temperature", [30.0]],
+        "mp1", ["sun", ["orientation", [7.0, 8.0, 9.0]]],
+    ]]
+
+
+class MapLightingRecordTests(unittest.TestCase):
+    def test_sun_and_fog_reach_all_missions_and_ia_with_clipped_distance(self):
+        for distance, expected in ((250.0, 250.0), (1500.0, 900.0)):
+            document = make_lighting_document()
+            original = copy.deepcopy(document)
+            environment = EnvironmentConfig(azimuth=115.0, elevation=35.0,
+                                            haze_color=[0.3, 0.5, 0.7], fog_distance=distance)
+            map_records.write_map_lighting(document, environment, 900.0)
+            blocks = pairs(document[0])
+            for name in ("m1", "m4", "ia1"):
+                block = pairs(blocks[name])
+                self.assertEqual(pairs(block["sun"])["orientation"], [-35.0, -25.0, 0.0])
+                fog = pairs(block["fog"])
+                self.assertEqual(fog["color"], [0.3, 0.5, 0.7])
+                self.assertEqual(fog["range"], [expected * 0.5, expected])
+                self.assertEqual(fog["hwrange"], fog["range"])
+            self.assertEqual(blocks["mp1"], pairs(original[0])["mp1"])
+            first = pairs(blocks["m1"])
+            self.assertEqual(first["weather"], pairs(pairs(original[0])["m1"])["weather"])
+            self.assertEqual(pairs(first["sun"])["ambient"], [0.25])
+            self.assertEqual(pairs(first["fog"])["node"], ["clouds"])
+            self.assertEqual(pairs(first["fog"])["altitude"], [10.0, 30.0])
+
+    def test_bad_world_ranges_and_record_shapes_are_refused(self):
+        for far in (None, True, 0.0, -1.0, float("nan"), float("inf"), 1000001.0):
+            with self.subTest(far=far), self.assertRaises(RecordError):
+                map_records.write_map_lighting(make_lighting_document(), EnvironmentConfig(), far)
+        with self.assertRaises(RecordError):
+            map_records.write_map_lighting([["m1", ["sun", [1]]]], EnvironmentConfig(), 900.0)
 
 
 class PlayerStartTests(unittest.TestCase):
@@ -404,21 +450,25 @@ class SpawnNavValidationTests(unittest.TestCase):
 
 
 def make_ground_scene() -> tuple[list[dict], list[dict]]:
-    """A floor quad at y=0 and a hill quad lifted to y=6 by its node's ty."""
+    """A floor quad at y=0 and a hill quad lifted to y=6 by its node's ty.
+
+    Every face winds so the game's directed edge test takes it as ground (its normal
+    points up): corner 0, then the corners counterclockwise seen from above.
+    """
     world = make_world_node(
         left=-100.0, top=-100.0, right=100.0, bottom=100.0, rows=1, columns=1
     )
     floor_model = make_terrain_model(
         [
             (-100.0, 0.0, -100.0),
-            (100.0, 0.0, -100.0),
-            (100.0, 0.0, 100.0),
             (-100.0, 0.0, 100.0),
+            (100.0, 0.0, 100.0),
+            (100.0, 0.0, -100.0),
         ]
     )
     floor_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
     hill_model = make_terrain_model(
-        [(-10.0, 0.0, -10.0), (10.0, 0.0, -10.0), (10.0, 0.0, 10.0), (-10.0, 0.0, 10.0)]
+        [(-10.0, 0.0, -10.0), (-10.0, 0.0, 10.0), (10.0, 0.0, 10.0), (10.0, 0.0, -10.0)]
     )
     hill_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
     hill_transform = {
@@ -434,6 +484,60 @@ def make_ground_scene() -> tuple[list[dict], list[dict]]:
         make_terrain_node("hill", 1, hill_model, cell_x=0, cell_z=0, transform=hill_transform),
     ]
     return nodes, [floor_model, hill_model]
+
+
+def _make_two_surface_scene(top_y: float) -> tuple[list[dict], list[dict]]:
+    """A floor quad at y=0 over the whole area and one quad at top_y over (0, 0)."""
+    world = make_world_node(
+        left=-100.0, top=-100.0, right=100.0, bottom=100.0, rows=1, columns=1
+    )
+    floor_model = make_terrain_model(
+        [
+            (-100.0, 0.0, -100.0),
+            (-100.0, 0.0, 100.0),
+            (100.0, 0.0, 100.0),
+            (100.0, 0.0, -100.0),
+        ]
+    )
+    floor_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
+    top_model = make_terrain_model(
+        [(-5.0, top_y, -5.0), (-5.0, top_y, 5.0), (5.0, top_y, 5.0), (5.0, top_y, -5.0)]
+    )
+    top_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
+    nodes = [
+        world,
+        make_terrain_node("floor", 0, floor_model, cell_x=0, cell_z=0),
+        make_terrain_node("top", 1, top_model, cell_x=0, cell_z=0),
+    ]
+    return nodes, [floor_model, top_model]
+
+
+def _add_surface(
+    nodes: list[dict],
+    models: list[dict],
+    name: str,
+    corners: list[tuple[float, float, float]],
+    *,
+    strip: bool = False,
+    active: bool = True,
+    altitude_surface: bool = True,
+    terrain: bool = True,
+    parent: int = 0,
+    transform: object = "Initial",
+) -> dict:
+    """Append one node with one polygon over `corners` (wound up), and return the node."""
+    model = make_terrain_model(corners)
+    model["polygons"] = [
+        {"vertex_indices": list(range(len(corners))), "flags": {"tri_strip": strip}}
+    ]
+    node = make_terrain_node(name, len(models), model, cell_x=0, cell_z=0, transform=transform)
+    node["flags"]["active"] = active
+    node["flags"]["terrain"] = terrain
+    node["flags"]["altitude_surface"] = altitude_surface
+    node["parent_indices"] = [parent]
+    nodes.append(node)
+    models.append(model)
+    return node
 
 
 class GroundLookupTests(unittest.TestCase):
@@ -473,9 +577,9 @@ class GroundLookupTests(unittest.TestCase):
         prop_model = make_terrain_model(
             [
                 (-100.0, 99.0, -100.0),
-                (100.0, 99.0, -100.0),
-                (100.0, 99.0, 100.0),
                 (-100.0, 99.0, 100.0),
+                (100.0, 99.0, 100.0),
+                (100.0, 99.0, -100.0),
             ]
         )
         prop_model["polygons"] = [{"vertex_indices": [0, 1, 2, 3], "flags": {}}]
@@ -488,7 +592,7 @@ class GroundLookupTests(unittest.TestCase):
     def test_ground_reflects_terrain_edits(self) -> None:
         nodes, models = make_ground_scene()
         triangle_model = make_terrain_model(
-            [(0.0, 0.0, 0.0), (50.0, 0.0, 0.0), (0.0, 0.0, 50.0)]
+            [(0.0, 0.0, 0.0), (0.0, 0.0, 50.0), (50.0, 0.0, 0.0)]
         )
         triangle_model["polygons"] = [{"vertex_indices": [0, 1, 2], "flags": {}}]
         nodes.append(make_terrain_node("tilt", 2, triangle_model, cell_x=0, cell_z=0))
@@ -500,6 +604,132 @@ class GroundLookupTests(unittest.TestCase):
         self.assertEqual(len(heights), 2)
         self.assertAlmostEqual(sorted(heights)[1], 12.0, delta=1e-6)
         self.assertEqual(sorted(heights)[0], 0.0)
+
+    def test_a_face_seen_from_below_is_not_ground(self) -> None:
+        nodes, models = make_ground_scene()
+        # The same quad wound the other way faces down, and the game's directed edge
+        # test refuses it.
+        _add_surface(
+            nodes,
+            models,
+            "ceiling",
+            [(-20.0, 50.0, -20.0), (20.0, 50.0, -20.0), (20.0, 50.0, 20.0), (-20.0, 50.0, 20.0)],
+        )
+        self.assertEqual(sorted(map_scenery.ground_heights(nodes, models, 0.0, 0.0)), [0.0, 6.0])
+
+    def test_a_point_exactly_on_an_outer_edge_is_ground(self) -> None:
+        nodes, models = make_ground_scene()
+        # (-100, 0) lies exactly on the floor quad's edge; the game's 0.0001 tolerance
+        # keeps the point on the ground.
+        self.assertEqual(map_scenery.ground_heights(nodes, models, -100.0, 0.0), [0.0])
+
+    def test_a_strip_counts_with_the_games_corner_order(self) -> None:
+        nodes, models = make_ground_scene()
+        # point_polygon (gmod_hit.cpp 0x0054be40) cuts a strip into (v0, v1, v2) and
+        # (v1, v3, v2) — not consecutive triples, whose second triangle would wind
+        # down and count for nothing.
+        _add_surface(
+            nodes,
+            models,
+            "strip",
+            [(30.0, 7.0, 0.0), (30.0, 7.0, 10.0), (40.0, 7.0, 0.0), (40.0, 7.0, 10.0)],
+            strip=True,
+        )
+        # (32, 2) lies in the first triangle; (38, 8) only in the second.
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 32.0, 2.0), [0.0, 7.0])
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 38.0, 8.0), [0.0, 7.0])
+
+    def test_a_bridge_without_the_terrain_flag_counts(self) -> None:
+        nodes, models = make_ground_scene()
+        _add_surface(
+            nodes,
+            models,
+            "bridge",
+            [(-5.0, 9.0, -5.0), (-5.0, 9.0, 5.0), (5.0, 9.0, 5.0), (5.0, 9.0, -5.0)],
+            terrain=False,
+        )
+        self.assertEqual(
+            sorted(map_scenery.ground_heights(nodes, models, 0.0, 0.0)), [0.0, 6.0, 9.0]
+        )
+
+    def test_an_inactive_node_is_left_out(self) -> None:
+        nodes, models = make_ground_scene()
+        nodes[2]["flags"]["active"] = False  # the hill
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 0.0, 0.0), [0.0])
+
+    def test_a_child_inherits_its_parents_rotation(self) -> None:
+        nodes, models = make_ground_scene()
+        yaw_90 = {
+            "RotateTranslateScale": {
+                "rotate": {"x": 0.0, "y": math.pi / 2, "z": 0.0},
+                "translate": {"x": 0.0, "y": 0.0, "z": 0.0},
+                "scale": {"x": 1.0, "y": 1.0, "z": 1.0},
+            }
+        }
+        parent = make_terrain_node(
+            "rot_parent", 0, models[0], cell_x=0, cell_z=0, transform=yaw_90
+        )
+        parent["model_index"] = -1  # a grouping node: no model of its own
+        nodes.append(parent)
+        parent_index = len(nodes) - 1
+        # The runtime's matrix for a yaw of +90 degrees turns the child's +x axis
+        # toward -z (rotate_y, zmth_matrix.cpp 0x005207b0: Ry = [[c,0,s],[0,1,0],
+        # [-s,0,c]]), so this quad — local x in [10, 20], z in [0, 10] — lands at
+        # z = -x, over (0..10, -20..-10).
+        child = _add_surface(
+            nodes,
+            models,
+            "child_quad",
+            [(10.0, 5.0, 0.0), (10.0, 5.0, 10.0), (20.0, 5.0, 10.0), (20.0, 5.0, 0.0)],
+            parent=parent_index,
+        )
+        parent["child_indices"] = [nodes.index(child)]
+        self.assertEqual(
+            sorted(map_scenery.ground_heights(nodes, models, 5.0, -15.0)), [0.0, 5.0]
+        )
+        # Where the quad would sit without the rotation, only the floor is.
+        self.assertEqual(map_scenery.ground_heights(nodes, models, 15.0, 5.0), [0.0])
+
+    def test_a_part_named_destroyed_does_not_count(self) -> None:
+        nodes, models = make_ground_scene()
+        _add_surface(
+            nodes,
+            models,
+            "destroyed",
+            [(-20.0, 99.0, -20.0), (-20.0, 99.0, 20.0), (20.0, 99.0, 20.0), (20.0, 99.0, -20.0)],
+        )
+        self.assertEqual(sorted(map_scenery.ground_heights(nodes, models, 0.0, 0.0)), [0.0, 6.0])
+
+    def test_a_node_with_a_damaged_transform_is_left_out(self) -> None:
+        nodes, models = make_ground_scene()
+        # A transform that is neither "Initial" nor a RotateTranslateScale is damaged.
+        _add_surface(
+            nodes,
+            models,
+            "broken",
+            [(-20.0, 40.0, -20.0), (-20.0, 40.0, 20.0), (20.0, 40.0, 20.0), (20.0, 40.0, -20.0)],
+            transform={"NotARotateTranslateScale": {}},
+        )
+        self.assertEqual(sorted(map_scenery.ground_heights(nodes, models, 0.0, 0.0)), [0.0, 6.0])
+
+    def test_a_start_under_a_surface_6m_up_is_placed_on_it(self) -> None:
+        nodes, models = _make_two_surface_scene(6.0)
+        ground = map_scenery.Ground(nodes, models)
+        self.assertEqual(
+            ground.place(0.0, 0.0, 0.0, "Start", map_scenery.MECH_GROUND_STEP), 6.0
+        )
+
+    def test_a_start_under_a_surface_15m_up_stays_below_it(self) -> None:
+        nodes, models = _make_two_surface_scene(15.0)
+        ground = map_scenery.Ground(nodes, models)
+        self.assertEqual(
+            ground.place(0.0, 0.0, 0.0, "Start", map_scenery.MECH_GROUND_STEP), 0.0
+        )
+
+    def test_a_nav_point_stays_below_a_surface_that_would_lift_a_start(self) -> None:
+        nodes, models = _make_two_surface_scene(6.0)
+        ground = map_scenery.Ground(nodes, models)
+        self.assertEqual(ground.place(0.0, 0.0, 0.0, "Nav", map_scenery.KEEP_SURFACE), 0.0)
 
 
 # Ours (#1020): these records exercise the archive builder without original game data.
@@ -536,7 +766,7 @@ class ObjectiveTriggerTests(unittest.TestCase):
             MapAsset("b1", "bunker", "Bunker", 0.0, 0.0, 0.0),
             MapAsset("t1", "turret_srm", "Turret", 0.0, 0.0, 0.0),
             MapAsset("n1", "nav", "Ridge", 0.0, 0.0, 0.0),
-            MapAsset("e1", "trig_evac", "Evac", 0.0, 0.0, 0.0),
+            MapAsset("e1", "trig_evac", "Evac", 200.0, 0.0, 200.0),
         ]
         for target in ("any_enemy", "b1", "t1", "n1", "trig_evac"):
             self.goal(target, completed=True)
@@ -569,6 +799,27 @@ class ObjectiveTriggerTests(unittest.TestCase):
         self.assertEqual(blocks["ia1"], pairs(before["reader", "objectives.zrd"][0])["ia1"])
         self.assertEqual(self.base, before)
 
+    def test_goals_that_can_never_or_at_once_be_met_are_refused(self) -> None:
+        # The game wins a mission through its primary goals only.
+        self.goal("any_enemy", "secondary")
+        self.assertIn("needs a primary goal",
+                      " ".join(map_objectives.check_objectives(self.project)))
+        self.goal("any_enemy")
+        self.assertEqual(map_objectives.check_objectives(self.project), [])
+        self.project.objectives["final"] = [{"desc": "Leave", "target": "any_enemy"}]
+        self.assertIn("isn't read", " ".join(map_objectives.check_objectives(self.project)))
+        del self.project.objectives["final"]
+
+        start = pairs(self.base["readerm1", "aiv.zrd"][0])["player"][1]
+        evac = MapAsset("e1", "trig_evac", "Evac", start[0] + 30.0, 0.0, start[2])
+        self.project.assets = [evac]
+        self.compile()  # Without a goal on it, a trigger around the start is allowed.
+        self.goal("e1")
+        with self.assertRaisesRegex(RecordError, "starts inside"):
+            self.compile()
+        evac.trigger_radius = 20.0
+        self.compile()
+
     def test_audio_actions_use_only_mission_loaded_sound_names(self) -> None:
         asset = MapAsset("a1", "trig_sensor", "Callout", 0.0, 0.0, 0.0)
         self.project.assets = [asset]
@@ -588,7 +839,7 @@ class ObjectiveTriggerTests(unittest.TestCase):
                     ])
 
     def test_evac_alone_and_implicit_object_goals_keep_their_order(self) -> None:
-        self.project.assets = [MapAsset("e1", "trig_evac", "Evac", 0.0, 0.0, 0.0)]
+        self.project.assets = [MapAsset("e1", "trig_evac", "Evac", 200.0, 0.0, 200.0)]
         self.goal("e1")
         groups = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
         self.assertEqual(groups["primary"][0], "valve_change")
@@ -617,6 +868,8 @@ class ObjectiveTriggerTests(unittest.TestCase):
         for archive in ("readerm1", "readeria1"):
             region = result[archive]["reg_map_trigger_3.zrd"]
             self.assertEqual(len(map_records._corners(region)), 16)
+            # The game drops a region whose version or name isn't the expected one.
+            self.assertEqual(region[0][:4], ["version", [108], "name", ["reg_map_trigger_3"]])
             self.assertTrue(holds(region, 3.0, 5.0))
             self.assertFalse(holds(region, 100.0, 100.0))
             player = pairs(result[archive]["aiv.zrd"][0])["player"]
