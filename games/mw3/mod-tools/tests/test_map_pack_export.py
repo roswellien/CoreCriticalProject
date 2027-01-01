@@ -146,6 +146,14 @@ class MapExportTests(unittest.TestCase):
         with mock.patch.object(map_export, "load_support", return_value=table):
             self.assertEqual(map_export.check_project(self.folder)["problems"], [])
 
+    def test_objects_past_the_map_limit_are_named(self) -> None:
+        table = map_export.load_support()
+        table["object_limit"] = 2
+        self.write(assets=[an_object("bunker", number) for number in (1, 2, 3)])
+        with mock.patch.object(map_export, "load_support", return_value=table):
+            problems = map_export.check_project(self.folder)["problems"]
+        self.assertEqual([item["asset_id"] for item in problems], ["bunker_3"])
+
     def test_field_that_works_in_game_is_neither_stopped_nor_noted(self) -> None:
         self.write(assets=[an_object("spawn")])
         self.set_state("spawn", "game")

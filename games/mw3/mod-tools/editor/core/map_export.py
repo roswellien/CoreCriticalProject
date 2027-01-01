@@ -156,6 +156,7 @@ def _split_objects(
     kept: list[MapAsset] = []
     problems = []
     counts = table["objects"].get(project.base_operation, {})
+    object_limit = table["object_limit"]
     placed: dict[str, int] = {}
     for asset in project.assets:
         kind = asset.asset_type
@@ -180,6 +181,9 @@ def _split_objects(
                     f"{label}: {project.base_operation} has room for {limit} {kind!r}, "
                     "and earlier objects use them all."
                 )
+            elif object_limit is not None and sum(placed.values()) > object_limit:
+                code = "object_count"
+                message = f"{label}: a map has room for {object_limit} objects."
         if code is None:
             kept.append(asset)
         else:
