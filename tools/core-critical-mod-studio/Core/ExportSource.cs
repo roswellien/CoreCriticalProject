@@ -95,9 +95,10 @@ public sealed class ExportSource
 
     public StagedExportSource Stage(string stockInstallRoot)
     {
+        // A mech without a confirmed fit gets that message first, because it says what to do.
+        project.RequireActive();
         if (IsDonor)
             throw new InvalidDataException("Donor export requires verified preparation before staging.");
-        project.RequireActive();
         PackLibrary.RequireOrdinaryPath(stockInstallRoot);
         if (!Path.IsPathFullyQualified(stockInstallRoot))
             throw new ArgumentException("The validated stock installation must be an absolute path.");
