@@ -53,7 +53,8 @@ public static class MapObjectCatalog
         new("comm_center", "Radar dish", Facilities, "neutral"),
         new("fuel_tank", "Coolant silo", Facilities, "neutral"),
         new("city_building", "City building", Facilities, "neutral"),
-        new("repair_station", "Mobile field base", Facilities, "neutral"),
+        // The game repairs at a station only in multiplayer.
+        new("repair_station", "Repair station (scenery only)", Facilities, "neutral"),
         new("factory", "Mech factory", Facilities, "neutral"),
         new("hangar", "Hangar", Facilities, "neutral"),
         new("bridge_span", "Bridge span", Props, "neutral"),
