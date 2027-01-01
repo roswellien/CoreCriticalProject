@@ -216,6 +216,8 @@ TEST(mod_campaign_kept_save_needs_a_clean_world) {
   h.answer = 2;                                                                   // No
   g = win_first();
   EXPECT(g && g->mission == 2 && !g->world_start() && g->needs_clean_world());
+  h.loaded.clear();
+  EXPECT(g && g->restore() && h.loaded.size() == 1);  // and the kept save is really loaded
   mech3::campaign_leave();
   drop_all();
   mech3::set_pilot_hooks(nullptr);
