@@ -722,6 +722,8 @@ class DonorFileImportTests(unittest.TestCase):
         coll_dir = self.root / "obj_case_collision"
         (coll_dir / "a").mkdir(parents=True)
         (coll_dir / "a" / "Red.png").write_bytes(b"PNG-CASE")
+        # Linux keeps both spellings as two files; Windows writes the same file again.
+        (coll_dir / "a" / "red.png").write_bytes(b"PNG-CASE")
         (coll_dir / "mats.mtl").write_text(
             "newmtl m1\nmap_Kd a/Red.png\nnewmtl m2\nmap_Kd a/red.png\n", encoding="utf-8"
         )

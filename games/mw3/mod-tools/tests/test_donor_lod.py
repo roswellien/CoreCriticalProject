@@ -16,6 +16,9 @@ sys.path.insert(0,str(TOOLS.parents[2]/'tools/packs'))
 from donor_lod import minimum_triangles,partitions,reduce_scene,validate_authored_scene,validate_partition
 from mech_model_converter.data import ConversionError
 
+# These tests never start Blender, but it must be a plain file: on Linux, python itself is a link.
+STAND_IN_BLENDER=Path(__file__).resolve()
+
 
 def vertex(position,uv=None):
     return dict(position=position,normal=[0,0,1],uv=uv or [position[0],position[1]],weights=[['Pelvis',1.0]])
@@ -38,7 +41,7 @@ class DonorLodTests(unittest.TestCase):
                 seen.append(source)
                 raise RuntimeError('owned test stop')
             with mock.patch('donor_lod.subprocess.run',side_effect=stop),self.assertRaisesRegex(RuntimeError,'owned test stop'):
-                reduce_scene(scene,7,2,blender=Path(sys.executable),temporary_root=root)
+                reduce_scene(scene,7,2,blender=STAND_IN_BLENDER,temporary_root=root)
             self.assertEqual(len(seen),1)
             self.assertEqual(list(root.iterdir()),[])
 
@@ -61,7 +64,7 @@ class DonorLodTests(unittest.TestCase):
             target.write_text(json.dumps(document))
             return SimpleNamespace(returncode=0,stderr=b'')
         with mock.patch('donor_lod.subprocess.run',side_effect=propose):
-            output,report=reduce_scene(scene,15,2,blender=Path(sys.executable))
+            output,report=reduce_scene(scene,15,2,blender=STAND_IN_BLENDER)
         self.assertLessEqual(sum(len(obj['vertices'])//3 for obj in output['objects']),15)
         self.assertEqual({obj['name'] for obj in output['objects']},{'closed_0','closed_1'})
         self.assertEqual(report['source_triangles'],16)
@@ -180,7 +183,7 @@ class DonorLodTests(unittest.TestCase):
             document['blender']='authored';target.write_text(json.dumps(document))
             return SimpleNamespace(returncode=0,stderr=b'')
         with mock.patch('donor_lod.subprocess.run',side_effect=propose):
-            output,report=reduce_scene(scene,7,1,blender=Path(sys.executable))
+            output,report=reduce_scene(scene,7,1,blender=STAND_IN_BLENDER)
         self.assertEqual((report['pieces_kept_whole'],report['triangles']),(1,6))
         self.assertLess(max(row['position'][2] for obj in output['objects'] for row in obj['vertices']),1)
 

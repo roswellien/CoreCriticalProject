@@ -261,6 +261,8 @@ class DonorBlendScanTests(unittest.TestCase):
         tex_dir = self.root / "tex"
         tex_dir.mkdir()
         (tex_dir / "Armor.png").write_bytes(b"PNG-case")
+        # Linux keeps both spellings as two files; Windows writes the same file again.
+        (tex_dir / "armor.png").write_bytes(b"PNG-case")
         colliding_blend = self.root / "case_collide.blend"
         colliding_blend.write_bytes(
             _build_blend_bytes(images=[("//tex/Armor.png", False), ("//tex/armor.png", False)])
