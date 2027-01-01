@@ -1768,10 +1768,10 @@ namespace {
 // way the debriefing's results reads them (which 1, the shown ones only)
 // while they are still loaded (the debriefing reads them on this same
 // screen, after this enter): none shown, all shown done, or not all done.
-SecondaryOutcome secondary_outcome(const std::vector<Engine::Objective>& objectives) {
+SecondaryOutcome secondary_outcome(Engine& en) {
   int32_t shown = 0, done = 0;
-  for (const Engine::Objective& o : objectives)
-    if (o.shown) {
+  for (const Engine::Objective& o : en.debrief_objectives(1))
+    if (o.shown && en.objective_text(o.obj)) {  // one without a text is not on the screen either
       ++shown;
       if (o.done) ++done;
     }
@@ -1803,7 +1803,7 @@ bool WinState::enter() {
       // results reads them on this same screen, after this) and handed to the
       // campaign before campaign_ends_at is asked, so last() and advance()
       // give the same answer for the one win.
-      en.campaign_win_outcome(secondary_outcome(en.debrief_objectives(1)));
+      en.campaign_win_outcome(secondary_outcome(en));
       campaign_won_ = en.campaign_ends_at(campaign, mission) ? 1 : 0;  // Op 4 Mission 6 (ours: a hook)
     } else en.mission_results(1, 1);
   }

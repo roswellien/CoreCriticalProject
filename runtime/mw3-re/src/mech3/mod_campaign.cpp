@@ -58,6 +58,8 @@ bool take_id(std::vector<std::string>& words, std::string* id, std::string* why)
     if (lower(words[i]).rfind("id=", 0) != 0) continue;
     const std::string word = words[i], value = word.substr(3);
     words.erase(words.begin() + static_cast<long>(i));
+    for (const std::string& other : words)
+      if (lower(other).rfind("id=", 0) == 0) return *why = other + ": a second id", false;
     if (value.empty() || value.size() > 64)
       return *why = word + ": an id is 1 to 64 letters, digits, _ or -", false;
     for (char c : value)

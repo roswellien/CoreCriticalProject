@@ -807,6 +807,9 @@ class Engine : public zgame::AppHooks {
   // 1 and Op 4 Mission 4: a world's start); a mod campaign's by its list.
   virtual bool campaign_ends_at(int32_t op, int32_t mission) { return op == 4 && mission == 6; }
   virtual bool campaign_world_start(int32_t op, int32_t mission) { return mission == 1 || (op == 4 && mission == 4); }
+  // Ours (#1020): the mission that follows a win starts afresh the very world the won mission leaves loaded
+  // (a mod campaign's join of several worlds); never in the original's campaign.
+  virtual bool campaign_next_reloads_world() { return false; }
   // Ours (#1020): a won mission's secondary-objective outcome, handed over at
   // the win while the objectives are still loaded (the Win State, the same
   // read the debriefing makes), before campaign_ends_at is asked; the

@@ -975,6 +975,10 @@ bool GameEngine::campaign_world_start(int32_t op, int32_t mission) {
   const ModCampaignGame* mod = mod_game(launch_);
   return mod ? mod->world_start() : Engine::campaign_world_start(op, mission);
 }
+bool GameEngine::campaign_next_reloads_world() {
+  const ModCampaignGame* mod = mod_game(launch_);
+  return mod && mod->world_start() && missions().current == mod->world_index();
+}
 // Ours (#1020): the win's secondary-objective outcome, handed to the launch's
 // mod campaign game (the original's campaign does not branch: the Engine's
 // default takes it and does nothing).

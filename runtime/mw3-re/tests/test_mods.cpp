@@ -2985,6 +2985,7 @@ TEST(mods_campaign_branches) {
   EXPECT(refused("name=X\nmission=c1 1 id=a.b\n", "line 2: mission=c1 1 id=a.b: id=a.b: an id is letters, digits, _ or -"));
   EXPECT(refused("name=X\nmission=c1 1 id=end\n", "line 2: mission=c1 1 id=end: id=end: an id is never end"));
   EXPECT(refused("name=X\nmission=c1 1 id=END\n", "line 2: mission=c1 1 id=END: id=END: an id is never end"));
+  EXPECT(refused("name=X\nmission=c1 1 id=a id=b\n", "line 2: mission=c1 1 id=a id=b: id=b: a second id"));
   EXPECT(refused("name=X\nmission=c1 1 id=a\nmission=c2 1 id=A\n",
                  "line 3: mission=c2 1 id=A: the id A is already a mission's above"));
   EXPECT(refused("name=X\nnext=b\nmission=c1 1 id=a\nmission=c1 2 id=b\n",

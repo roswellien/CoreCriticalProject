@@ -1,6 +1,7 @@
 // The pilot, its file and the pilot list (docs/pilot.md).
 #include "mech3/pilot.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -13,6 +14,7 @@
 #include "gamez/zutil/zfix.h"
 #include "gamez/zutil/zutl_path.h"
 #include "mech3/mech_names.h"
+#include "mech3/mod_campaign.h"
 #include "mech3/mod_rows_file.h"
 #include "mech3/patch_import.h"
 
@@ -454,6 +456,9 @@ bool Pilot::record_mission(bool next) {
       filed = false;
     }
     if (fix && filed) pilot_hooks().save_world(g->path(), 2);
+    // Ours (#1020): a campaign that branches can file a game again that is not the last one. The last
+    // is what the pilot resumes (select_game), so the one played on from goes there. The first is the new one.
+    if (entered_campaign()) std::stable_partition(campaigns.begin() + 1, campaigns.end(), [g](const Game* c) { return c != g; });
     current = g;
   }
   save();
