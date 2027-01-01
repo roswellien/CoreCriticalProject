@@ -184,6 +184,62 @@ class DonorLodTests(unittest.TestCase):
         self.assertEqual((report['pieces_kept_whole'],report['triangles']),(1,6))
         self.assertLess(max(row['position'][2] for obj in output['objects'] for row in obj['vertices']),1)
 
+    def raised_middles(self,names):
+        return {'version':1,'objects':[dict(name=name,material='white',vertices=self.pyramid(index*3))
+                                       for index,name in enumerate(names)]}
+
+    def propose_flat(self,damage=None):
+        """Stands in for Blender: drops each raised middle, and can spoil the piece called 'spoiled'."""
+        import json
+        def run(command,**kwargs):
+            source,target=map(Path,command[-2:]);document=json.loads(source.read_text())
+            for part in document['partitions']:
+                middle=next(i for i,row in enumerate(part['vertices']) if row['position'][2]>0)
+                if part['target']>=len(part['faces']): continue
+                border=[i for face in part['faces'] for i in face if i!=middle]
+                part['faces']=[[border[0],border[1],border[3]],[border[0],border[3],border[5]]]
+                if damage and part['name']=='spoiled': damage(part)
+            document['blender']='authored';target.write_text(json.dumps(document))
+            return SimpleNamespace(returncode=0,stderr=b'')
+        return mock.patch('donor_lod.subprocess.run',side_effect=run)
+
+    def test_automatic_target_rises_to_the_lowest_reachable_count_and_a_typed_one_refuses(self):
+        scene=self.raised_middles(('a','b','c'))
+        # Blender turns one piece over, so only the other two can lose their faces.
+        def spoil(part): part['faces']=[list(reversed(face)) for face in part['faces']]
+        with self.propose_flat(spoil):
+            scene['objects'][2]['name']='spoiled'
+            output,report=reduce_scene(scene,5,10,blender=Path(sys.executable),automatic=True)
+            self.assertEqual((report['target_triangles'],report['triangles'],report['pieces_kept_whole']),(8,8,1))
+            spoiled=next(obj for obj in output['objects'] if obj['name']=='spoiled')
+            self.assertEqual(len(spoiled['vertices'])//3,4)
+            for target in (5,7):
+                with self.subTest(target=target),self.assertRaisesRegex(ConversionError,'Set the target to 8 or more'):
+                    reduce_scene(scene,target,10,blender=Path(sys.executable))
+            # The number in the refusal has to work when a person types it.
+            _,typed=reduce_scene(scene,8,10,blender=Path(sys.executable))
+            self.assertEqual((typed['target_triangles'],typed['triangles']),(8,8))
+
+    def test_automatic_target_never_exceeds_the_full_model_or_replaces_a_reachable_one(self):
+        scene=self.raised_middles(('spoiled',))
+        with self.propose_flat(lambda part: part.update(refused='authored failure')):
+            _,report=reduce_scene(scene,1,10,blender=Path(sys.executable),automatic=True)
+        self.assertEqual((report['target_triangles'],report['triangles']),(4,4))
+        scene=self.raised_middles(('a','b'))
+        with self.propose_flat():
+            _,report=reduce_scene(scene,7,10,blender=Path(sys.executable),automatic=True)
+        self.assertEqual(report['target_triangles'],7)
+        self.assertLessEqual(report['triangles'],7)
+
+    def test_lowest_reachable_count_keeps_the_standing_height(self):
+        scene=self.raised_middles(('a','b'))
+        for row in scene['objects'][1]['vertices']:
+            if row['position'][2]>0: row['position'][2]=1
+        with self.propose_flat():
+            output,report=reduce_scene(scene,1,1,blender=Path(sys.executable),automatic=True)
+        self.assertEqual(report['triangles'],6)
+        self.assertEqual(max(row['position'][2] for obj in output['objects'] for row in obj['vertices']),1)
+
     def test_closed_pieces_are_only_compared_with_pieces_in_the_same_place(self):
         points=[[0,0,0],[1,0,0],[0,1,0],[0,0,1]];faces=[[0,2,1],[0,1,3],[1,2,3],[0,3,2]];count=40
         scene={'version':1,'objects':[dict(name='bolts',material='white',vertices=[
@@ -219,6 +275,24 @@ class DonorLodTests(unittest.TestCase):
         output,report=reduce_scene(scene,120,1,blender=Path(os.environ['DONOR_TEST_BLENDER']))
         self.assertLessEqual(sum(len(obj['vertices'])//3 for obj in output['objects']),120)
         self.assertEqual(report['blender'].split()[0],'5.2.2')
+
+    @unittest.skipUnless(os.environ.get('DONOR_TEST_BLENDER'),'Set DONOR_TEST_BLENDER for the automatic target.')
+    def test_blender_automatic_target_is_the_number_a_person_can_type(self):
+        vertices=[]
+        for y in range(10):
+            for x in range(10):
+                for a,b in ((x,y),(x+1,y),(x+1,y+1),(x,y),(x+1,y+1),(x,y+1)):
+                    vertices.append(dict(position=[a,b,0],uv=[a/10,b/10],normal=[0,0,1],weights=[['Pelvis',1.0]]))
+        scene={'version':1,'objects':[{'name':'flat','material':'white','vertices':vertices}]}
+        blender=Path(os.environ['DONOR_TEST_BLENDER'])
+        _,automatic=reduce_scene(scene,5,10,blender=blender,automatic=True)
+        lowest=automatic['target_triangles']
+        # Forty protected border corners need at least 38 triangles.
+        self.assertTrue(38<=lowest<200,lowest)
+        with self.assertRaisesRegex(ConversionError,f'Set the target to {lowest} or more'):
+            reduce_scene(scene,lowest-1,10,blender=blender)
+        _,typed=reduce_scene(scene,lowest,10,blender=blender)
+        self.assertLessEqual(typed['triangles'],lowest)
 
     @unittest.skipUnless(os.environ.get('DONOR_TEST_BLENDER'),'Set DONOR_TEST_BLENDER for curved normal qualification.')
     def test_blender_curved_grid_preserves_supplied_boundary_normals(self):

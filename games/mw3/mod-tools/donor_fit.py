@@ -127,7 +127,27 @@ def source_basis(basis):
         return np.array([[1,0,0,0],[0,0,-1,0],[0,1,0,0],[0,0,0,1]], float)
     if (forward, up) == ("-Z", "+Y"):
         return NATIVE_TO_DONOR.copy()
-    raise FitError("basis", "Source forward axis is unverified; set a verified source orientation.")
+    raise FitError("basis", "The file does not say which way the model faces. Choose the direction it faces, then fit again.")
+
+
+def basis_from_sides(basis, skeleton, direct):
+    """Work out which way a model faces from where its named left and right joints are.
+
+    Some MW5 exports leave the forward axis open. With the up axis known, the side
+    that the left joints are on settles it. Returns None when it does not.
+    """
+    places = {owner: np.asarray(_array(skeleton["joints"][key]["rest"]))[:3,3] for key, owner in direct.items()}
+    across = sum((places[f"{part}_Left"]-places[f"{part}_Right"] for part in ("Thigh", "Calf", "Foot0", "Upperarm")
+                  if f"{part}_Left" in places and f"{part}_Right" in places), np.zeros(3))
+    length = np.linalg.norm(across)
+    if length <= 1e-8 or basis["up"] != "+Y":
+        return None
+    for forward in ("+X", "-Z"):
+        known = dict(basis, forward=forward)
+        # In donor space the left side is +Y. 0.95 allows a stance that is not quite even.
+        if (source_basis(known)[:3,:3] @ across)[1]/length >= .95:
+            return known
+    return None
 
 
 def _native_local(node):
@@ -732,9 +752,15 @@ def run_donor_fit(request_path, *, blender=None):
     stock_height = float(np.ptp(stock_positions[:,2]))
     target_height = settings["target_height"] or stock_height
     _check(stock_height > 0 and .5 <= target_height/stock_height <= 2, "target_height", "Height must be 0.5–2 times the motion donor standing height.")
-    basis = source_basis(settings.get("source_basis",imports["basis"]))
     direct, mapping, names = map_joints(skeleton, table["aliases"], settings.get("joint_mappings",{}))
     warnings = []
+    orientation = settings.get("source_basis",imports["basis"])
+    if orientation["forward"] == "unverified":
+        known = basis_from_sides(orientation,skeleton,direct)
+        if known:
+            orientation = known
+            warnings.append(f"The file does not say which way the model faces. Its left and right joints show that it faces {known['forward']}.")
+    basis = source_basis(orientation)
     if skeleton["joints"]:
         selected = select_joints(skeleton,table["aliases"],direct,canonical,settings)
         for key, owner in settings.get("joint_mappings",{}).items():
@@ -839,14 +865,24 @@ def run_donor_fit(request_path, *, blender=None):
             budget0 = _preflight(scene,materials,stage)
         except ValueError as error:
             raise FitError("LOD 0", f"{source_count} triangles exceed the {MAX_ALLOCATION_BYTES} byte converter budget. Set an explicit lod0_target_triangles and regenerate; no faces were dropped. {error}") from error
-        target1 = settings.get("lod1_target_triangles",preset["lod1_target_triangles"])
+        typed_target = settings.get("lod1_target_triangles")
+        target1 = typed_target or preset["lod1_target_triangles"]
         if settings.get("authored_lod1"):
             authored_path = _verified(project_root,settings["authored_lod1"])
             lod1 = read_json(authored_path,512*1024*1024)
             validate_authored_scene(scene,lod1,target_height)
             reduction1 = dict(authored=True,target_triangles=target1)
         else:
-            lod1,reduction1 = reduce_scene(scene,target1,target_height,blender=blender,temporary_root=stage)
+            lod1,reduction1 = reduce_scene(scene,target1,target_height,blender=blender,temporary_root=stage,
+                                           automatic=typed_target is None)
+            if typed_target is None and reduction1["triangles"] < reduction1["source_triangles"]:
+                used = reduction1["target_triangles"]
+                reason = (f"the lowest this model can reach. The usual {target1} is out of its reach" if used > target1
+                          else "the usual number")
+                warnings.append(f"LOD 1: no triangle target was set, so {used} was used, {reason}.")
+            elif typed_target is None and reduction1["source_triangles"] > target1:
+                warnings.append(f"LOD 1: no face could be removed safely, so the distance model keeps all "
+                                f"{reduction1['triangles']} triangles of the full model.")
         height_error1 = _check_output_height(lod1,target_height,preset["height_tolerance"],1)
         budget1 = _preflight(lod1,materials,stage)
         for level,reduction in enumerate((reduction0,reduction1)):

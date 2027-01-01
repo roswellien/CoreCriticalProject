@@ -78,6 +78,16 @@ def reduce_partition(part):
     return result
 
 
+def propose(part):
+    """One unusable piece must not stop the others; the host decides what to do about it."""
+    try:
+        return reduce_partition(part)
+    except ValueError as error:
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj, do_unlink=True)
+        return {"id": part["id"], "refused": str(error)}
+
+
 def main():
     arguments = sys.argv[sys.argv.index("--") + 1:]
     source, target = map(Path, arguments)
@@ -85,7 +95,7 @@ def main():
     if data["version"] != 1 or bpy.app.version != (5, 2, 2):
         raise ValueError("Unsupported request or Blender version.")
     result = {"version": 1, "blender": bpy.app.version_string,
-              "partitions": [reduce_partition(part) for part in data["partitions"]]}
+              "partitions": [propose(part) for part in data["partitions"]]}
     target.write_text(json.dumps(result, allow_nan=False, separators=(",", ":")), encoding="utf-8")
 
 

@@ -269,9 +269,112 @@ def minimum_triangles(part):
     return max(closed_floor, topology_floor)
 
 
-def reduce_scene(scene, target, height, *, blender=None, temporary_root=None):
-    """Apply Collapse per boundary partition, then refuse an unreachable target."""
-    count = sum(len(obj["vertices"]) // 3 for obj in scene["objects"])
+def _face_count(scene):
+    return sum(len(obj["vertices"]) // 3 for obj in scene["objects"])
+
+
+def _run_blender(parts, blender, temporary_root):
+    """Ask Blender for one simplified proposal per entry; nothing is admitted here."""
+    script = Path(__file__).with_name("donor_lod_blender.py")
+    with tempfile.TemporaryDirectory(prefix="donor-lod-",dir=temporary_root) as temporary:
+        input_path, output_path = Path(temporary)/"input.json", Path(temporary)/"output.json"
+        input_path.write_text(json.dumps({"version": 1, "partitions": parts}, allow_nan=False), encoding="utf-8")
+        command = [str(blender), "--factory-startup", "--disable-autoexec", "--offline-mode", "--background",
+                   "--threads", "2", "--python-exit-code", "3", "--python", str(script), "--", str(input_path), str(output_path)]
+        result = subprocess.run(command, capture_output=True, timeout=600,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        require(result.returncode == 0 and output_path.is_file(), "blender",
+                "Distance reduction failed: " + result.stderr.decode(errors="replace")[-1000:])
+        from mech_model_converter.data import read_json
+        output = read_json(output_path, 512 * 1024 * 1024)
+    require(output.get("version") == 1 and len(output.get("partitions", [])) == len(parts), "LOD", "Incomplete partition output.")
+    return output
+
+
+def _share_target(parts, minimums, target):
+    """Split one triangle target over the pieces, in proportion to what each can lose."""
+    weights = [len(part["faces"]) - minimum for part, minimum in zip(parts, minimums)]
+    # Collapse removes interior triangles in pairs, and its ratio is a float.
+    # Leave rounding room per reducible partition instead of spending the entire
+    # global cap before Blender has proposed its discrete face counts.
+    available = max(0, target - sum(minimums) - 2 * sum(weight > 0 for weight in weights))
+    allocation_target = sum(minimums) + available
+    denominator = sum(weights)
+    allocations = [minimum + math.floor(available * weight / denominator)
+                   for minimum, weight in zip(minimums, weights)]
+    for index in sorted(range(len(parts)), key=lambda i: (-(available * weights[i] / denominator % 1), i))[:allocation_target-sum(allocations)]:
+        allocations[index] += 1
+    return [dict(part, target=min(len(part["faces"]), allocation))
+            for part, allocation in zip(parts, allocations)]
+
+
+def _reduce_to_target(parts, minimums, target, height, blender, temporary_root):
+    """Simplify every piece by its share of the target."""
+    output = _run_blender(_share_target(parts, minimums, target), blender, temporary_root)
+    accepted, kept = [], 0
+    for before, after in zip(parts, output["partitions"]):
+        require("refused" not in after, before["id"], str(after.get("refused")))
+        try:
+            validate_partition(before, after, height)
+        except LeftSourceArea:
+            # Collapse overshoots on a few small, sharp pieces. Their original
+            # faces cost little and look right, so use those instead.
+            after, kept = before, kept + 1
+        accepted.append(after)
+    return accepted, kept, output["blender"]
+
+
+def _keeps_standing_height(before, after, lowest, highest, height):
+    """A piece that touches the ground or the very top must still reach it."""
+    old = [vertex["position"][2] for vertex in before["vertices"]]
+    new = [after["vertices"][index]["position"][2] for face in after["faces"] for index in face]
+    margin = SURFACE_MARGIN * height
+    keeps_bottom = min(old) > lowest or min(new) <= lowest + margin
+    keeps_top = max(old) < highest or max(new) >= highest - margin
+    return keeps_bottom and keeps_top
+
+
+def _reduce_as_far_as_possible(parts, minimums, height, blender, temporary_root):
+    """Find the fewest faces each piece can really reach while it passes every check.
+
+    The counted minimum is only a lower limit: Blender often stops above it, or makes
+    a piece that fails a check. Each piece is therefore tried at several sizes, and
+    keeps its own faces when none of them is good.
+    """
+    proposals, sources = [], []
+    for index, (part, minimum) in enumerate(zip(parts, minimums)):
+        removable = len(part["faces"]) - minimum
+        for size in sorted({minimum + removable * step // 4 for step in range(4)}):
+            if size < len(part["faces"]):
+                proposals.append(dict(part, target=size))
+                sources.append(index)
+    accepted, version = list(parts), None
+    levels = [vertex["position"][2] for part in parts for vertex in part["vertices"]]
+    lowest, highest = min(levels), max(levels)
+    if proposals:
+        output = _run_blender(proposals, blender, temporary_root)
+        version = output["blender"]
+        for index, after in zip(sources, output["partitions"]):
+            if "refused" in after or len(after["faces"]) >= len(accepted[index]["faces"]):
+                continue
+            try:
+                validate_partition(parts[index], after, height)
+            except ConversionError:
+                continue
+            if _keeps_standing_height(parts[index], after, lowest, highest, height):
+                accepted[index] = after
+    kept = sum(accepted[index] is parts[index] for index in set(sources))
+    return accepted, kept, version
+
+
+def reduce_scene(scene, target, height, *, blender=None, temporary_root=None, automatic=False):
+    """Simplify each protected piece, and refuse a target the model cannot reach.
+
+    automatic means that nobody asked for this target. Where it is out of reach, the
+    lowest count the model can reach is used instead of a refusal. A target that a
+    person set is never changed: the refusal names the lowest one that works.
+    """
+    count = _face_count(scene)
     require(type(target) is int and target > 0, "lod target", "Expected a positive triangle target.")
     if count <= target:
         return scene, {"source_triangles": count, "target_triangles": target, "triangles": count,
@@ -282,48 +385,27 @@ def reduce_scene(scene, target, height, *, blender=None, temporary_root=None):
     require(blender.is_file(), "blender", "Configured Blender executable is missing.")
     parts = partitions(scene)
     minimums = [minimum_triangles(part) for part in parts]
-    minimum_total = sum(minimums)
-    require(target >= minimum_total, "lod target",
-            f"{count} source triangles need at least {minimum_total} triangles in {len(parts)} protected partitions, above target {target}; choose a higher target or authored LOD 1.")
-    weights = [len(part["faces"]) - minimum for part, minimum in zip(parts, minimums)]
-    # Collapse removes interior triangles in pairs, and its ratio is a float.
-    # Leave rounding room per reducible partition instead of spending the entire
-    # global cap before Blender has proposed its discrete face counts.
-    available = max(0, target - minimum_total - 2 * sum(weight > 0 for weight in weights))
-    allocation_target = minimum_total + available
-    denominator = sum(weights)
-    allocations = [minimum + math.floor(available * weight / denominator)
-                   for minimum, weight in zip(minimums, weights)]
-    for index in sorted(range(len(parts)), key=lambda i: (-(available * weights[i] / denominator % 1), i))[:allocation_target-sum(allocations)]:
-        allocations[index] += 1
-    for part, allocation in zip(parts, allocations):
-        part["target"] = min(len(part["faces"]), allocation)
-    script = Path(__file__).with_name("donor_lod_blender.py")
-    with tempfile.TemporaryDirectory(prefix="donor-lod-",dir=temporary_root) as temporary:
-        input_path, output_path = Path(temporary)/"input.json", Path(temporary)/"output.json"
-        input_path.write_text(json.dumps({"version": 1, "partitions": parts}, allow_nan=False), encoding="utf-8")
-        command = [str(blender), "--factory-startup", "--disable-autoexec", "--offline-mode", "--background",
-                   "--threads", "4", "--python-exit-code", "3", "--python", str(script), "--", str(input_path), str(output_path)]
-        result = subprocess.run(command, capture_output=True, timeout=600,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        require(result.returncode == 0 and output_path.is_file(), "blender",
-                "Distance reduction failed: " + result.stderr.decode(errors="replace")[-1000:])
-        from mech_model_converter.data import read_json
-        output = read_json(output_path, 512 * 1024 * 1024)
-    require(output.get("version") == 1 and len(output.get("partitions", [])) == len(parts), "LOD", "Incomplete partition output.")
-    accepted, kept = [], 0
-    for before, after in zip(parts, output["partitions"]):
+    reduced = None
+    if target >= sum(minimums):
         try:
-            validate_partition(before, after, height)
-        except LeftSourceArea:
-            # Collapse overshoots on a few small, sharp pieces. Their original
-            # faces cost little and look right, so use those instead.
-            after, kept = before, kept + 1
-        accepted.append(after)
-    reduced = _scene(accepted)
-    actual = sum(len(obj["vertices"]) // 3 for obj in reduced["objects"])
-    require(actual <= target, "lod target", f"Protected boundaries retain {actual} of {count} triangles, above target {target}; choose a higher target or authored LOD 1.")
+            accepted, kept, version = _reduce_to_target(parts, minimums, target, height, blender, temporary_root)
+            reduced = _scene(accepted)
+        except ConversionError as error:
+            # A failed run of Blender itself would only fail again.
+            if str(error).startswith("blender:"):
+                raise
+    if reduced is None or _face_count(reduced) > target:
+        accepted, kept, version = _reduce_as_far_as_possible(parts, minimums, height, blender, temporary_root)
+        reduced = _scene(accepted)
+        lowest = _face_count(reduced)
+        if automatic:
+            target = max(target, lowest)
+        require(lowest <= target, "lod target",
+                f"This model of {count} triangles cannot go down to {target}: its {len(parts)} protected pieces need "
+                f"{lowest}. Set the target to {lowest} or more, or select an authored LOD 1.")
+    actual = _face_count(reduced)
+    script = Path(__file__).with_name("donor_lod_blender.py")
     return reduced, {"source_triangles": count, "target_triangles": target, "triangles": actual,
-                     "partitions": len(parts), "pieces_kept_whole": kept, "blender": output["blender"],
+                     "partitions": len(parts), "pieces_kept_whole": kept, "blender": version,
                      "protected_junction_faces": sum(part["protected_junction_faces"] for part in parts),
                      "script_sha256": hashlib.sha256(script.read_bytes()).hexdigest()}

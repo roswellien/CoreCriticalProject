@@ -17,7 +17,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 ROOT = TOOLS.parents[2]
 sys.path.insert(0,str(TOOLS))
 sys.path.insert(0,str(ROOT/'tools/packs'))
-from donor_fit import (FitError,NATIVE_TO_DONOR,_array,_fit_controller,_knee_kind,_preflight,_quaternion,_seam_motion,
+from donor_fit import (FitError,NATIVE_TO_DONOR,_array,basis_from_sides,_fit_controller,_knee_kind,_preflight,_quaternion,_seam_motion,
                        _controller_geometry,controller_standing,map_joints,pose_source,
                        rigid_triangles,run_donor_fit,seed_rigid_attachments,select_joints,source_basis)
 from donor_file_import import _build_glb_bytes,import_donor_file
@@ -502,6 +502,39 @@ class DonorFitTests(unittest.TestCase):
             self.assertEqual(error.exception.ids,['lod_0'])
             self.assertFalse((root/'fit/run-002').exists())
 
+    def test_unverified_forward_axis_comes_from_the_left_and_right_joints(self):
+        def skeleton(left):
+            def rest(side):
+                matrix=np.eye(4);matrix[:3,3]=np.asarray(left,float)*side+[.3,4,.2]
+                return matrix.reshape(-1).tolist()
+            return dict(joints=dict(l=dict(rest=rest(1)),r=dict(rest=rest(-1))))
+        direct=dict(l='Thigh_Left',r='Thigh_Right')
+        unknown=dict(forward='unverified',up='+Y',units=1)
+        for left,forward in (([0,0,-1],'+X'),([-1,0,0],'-Z'),([0,0,1],None),([1,0,-1],None),([0,1,0],None),([0,0,0],None)):
+            with self.subTest(left=left):
+                known=basis_from_sides(unknown,skeleton(left),direct)
+                self.assertEqual(known and known['forward'],forward)
+        self.assertIsNone(basis_from_sides(unknown,skeleton([0,0,-1]),dict(l='Thigh_Left')))
+        with self.assertRaisesRegex(FitError,'Choose the direction'): source_basis(unknown)
+
+    def test_report_names_an_automatic_distance_target_and_stays_silent_for_a_typed_one(self):
+        for typed,chosen,expected in ((None,25000,'25000 was used, the lowest'),(None,19937,'19937 was used, the usual'),(1,1,None)):
+            with self.subTest(typed=typed,chosen=chosen),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary);request_path,settings=authored_project(root)
+                settings.pop('authored_lod1')
+                if typed: settings['lod1_target_triangles']=typed
+                save_json(root/'fit.json',settings)
+                asked=[]
+                def reduced(scene,target,height,*,automatic=False,**kwargs):
+                    asked.append((target,automatic))
+                    return scene,dict(source_triangles=30000,target_triangles=chosen,triangles=chosen,partitions=1,blender=None)
+                with mock.patch('donor_fit.reduce_scene',side_effect=reduced):
+                    report=json.loads(Path(run_donor_fit(request_path)['report']).read_text())
+                self.assertEqual(asked,[(typed or 19937,typed is None)])
+                lines=[line for line in report['warnings'] if line.startswith('LOD 1: no')]
+                self.assertEqual(len(lines),1 if expected else 0)
+                if expected: self.assertIn(expected,lines[0])
+
     def test_both_lod_reductions_receive_the_owned_fit_staging_directory(self):
         from donor_lod import reduce_scene
         with tempfile.TemporaryDirectory() as temporary:
@@ -509,11 +542,13 @@ class DonorFitTests(unittest.TestCase):
             settings.pop('authored_lod1');settings['lod0_target_triangles']=1
             save_json(root/'fit.json',settings)
             calls=[]
-            def checked(scene,target,height,*,blender=None,temporary_root=None):
+            def checked(scene,target,height,*,blender=None,temporary_root=None,automatic=False):
                 self.assertIsNotNone(temporary_root)
                 self.assertTrue(temporary_root.is_relative_to(root/'fit'))
                 self.assertTrue(temporary_root.is_dir())
                 calls.append(temporary_root)
+                # Only the distance model's target was left to the fitter.
+                self.assertEqual(automatic,len(calls)==2)
                 return reduce_scene(scene,target,height,blender=blender,temporary_root=temporary_root)
             with mock.patch('donor_fit.reduce_scene',side_effect=checked):
                 result=run_donor_fit(request_path)
