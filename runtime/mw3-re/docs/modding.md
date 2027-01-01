@@ -706,6 +706,8 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   exactly one trigger. `any_enemy` names every team 2 record in that mission's `aiv.zrd` (including
   records whose omitted team defaults to 2). No matching enemies is refused at build time.
   Unknown, ambiguous and unsupported targets are refused with the goal's name.
+  A map whose goals are all secondary is refused, because the game wins a mission only through its
+  primary goals. So is a goal on a trigger that the player's start lies in, which would be met at once.
 - Turret goals use `destroy_entity`; other supported objects watch the `healthy` child becoming
   inactive with `node_change`. The root stays active after destruction. `node_change` checks
   the current state, rather than requiring a recorded transition. `destroy_entity` arguments

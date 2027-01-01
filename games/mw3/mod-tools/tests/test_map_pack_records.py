@@ -536,7 +536,7 @@ class ObjectiveTriggerTests(unittest.TestCase):
             MapAsset("b1", "bunker", "Bunker", 0.0, 0.0, 0.0),
             MapAsset("t1", "turret_srm", "Turret", 0.0, 0.0, 0.0),
             MapAsset("n1", "nav", "Ridge", 0.0, 0.0, 0.0),
-            MapAsset("e1", "trig_evac", "Evac", 0.0, 0.0, 0.0),
+            MapAsset("e1", "trig_evac", "Evac", 200.0, 0.0, 200.0),
         ]
         for target in ("any_enemy", "b1", "t1", "n1", "trig_evac"):
             self.goal(target, completed=True)
@@ -569,6 +569,27 @@ class ObjectiveTriggerTests(unittest.TestCase):
         self.assertEqual(blocks["ia1"], pairs(before["reader", "objectives.zrd"][0])["ia1"])
         self.assertEqual(self.base, before)
 
+    def test_goals_that_can_never_or_at_once_be_met_are_refused(self) -> None:
+        # The game wins a mission through its primary goals only.
+        self.goal("any_enemy", "secondary")
+        self.assertIn("needs a primary goal",
+                      " ".join(map_objectives.check_objectives(self.project)))
+        self.goal("any_enemy")
+        self.assertEqual(map_objectives.check_objectives(self.project), [])
+        self.project.objectives["final"] = [{"desc": "Leave", "target": "any_enemy"}]
+        self.assertIn("isn't read", " ".join(map_objectives.check_objectives(self.project)))
+        del self.project.objectives["final"]
+
+        start = pairs(self.base["readerm1", "aiv.zrd"][0])["player"][1]
+        evac = MapAsset("e1", "trig_evac", "Evac", start[0] + 30.0, 0.0, start[2])
+        self.project.assets = [evac]
+        self.compile()  # Without a goal on it, a trigger around the start is allowed.
+        self.goal("e1")
+        with self.assertRaisesRegex(RecordError, "starts inside"):
+            self.compile()
+        evac.trigger_radius = 20.0
+        self.compile()
+
     def test_audio_actions_use_only_mission_loaded_sound_names(self) -> None:
         asset = MapAsset("a1", "trig_sensor", "Callout", 0.0, 0.0, 0.0)
         self.project.assets = [asset]
@@ -588,7 +609,7 @@ class ObjectiveTriggerTests(unittest.TestCase):
                     ])
 
     def test_evac_alone_and_implicit_object_goals_keep_their_order(self) -> None:
-        self.project.assets = [MapAsset("e1", "trig_evac", "Evac", 0.0, 0.0, 0.0)]
+        self.project.assets = [MapAsset("e1", "trig_evac", "Evac", 200.0, 0.0, 200.0)]
         self.goal("e1")
         groups = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
         self.assertEqual(groups["primary"][0], "valve_change")
@@ -617,6 +638,8 @@ class ObjectiveTriggerTests(unittest.TestCase):
         for archive in ("readerm1", "readeria1"):
             region = result[archive]["reg_map_trigger_3.zrd"]
             self.assertEqual(len(map_records._corners(region)), 16)
+            # The game drops a region whose version or name isn't the expected one.
+            self.assertEqual(region[0][:4], ["version", [108], "name", ["reg_map_trigger_3"]])
             self.assertTrue(holds(region, 3.0, 5.0))
             self.assertFalse(holds(region, 100.0, 100.0))
             player = pairs(result[archive]["aiv.zrd"][0])["player"]
