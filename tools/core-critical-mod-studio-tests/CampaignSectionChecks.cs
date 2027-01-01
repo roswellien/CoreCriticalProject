@@ -43,6 +43,22 @@ internal static class CampaignSectionChecks
             var section = window.CampaignEditor;
             Require(section.SavedOnlyHeading.Text == "Saved, not used in game yet",
                 "The saved-only heading is missing or changed.");
+            Require(!section.SavedOnlyExpander.IsExpanded,
+                "The saved-only expander must start closed.");
+            Require(section.OperationPanel.Visibility == Visibility.Collapsed
+                && section.Details.Visibility == Visibility.Collapsed,
+                "The idle operation panel and the empty details box must start collapsed.");
+            Require(section.MissionTitleHint.Text
+                == "Names the mission in this list. The game doesn't show it yet.",
+                "The mission title hint is missing or changed.");
+            Require(section.InstallButton.ToolTip is string installTip
+                && installTip == "Export the campaign first."
+                && ToolTipService.GetShowOnDisabled(section.InstallButton)
+                && ToolTipService.GetIsEnabled(section.InstallButton),
+                "Install and play lost its export-first tooltip or its show-while-disabled flag.");
+            Require(ScrollViewer.GetHorizontalScrollBarVisibility(section.MissionList)
+                == ScrollBarVisibility.Disabled,
+                "A long mission problem must wrap instead of scrolling sideways.");
             Require(section.BranchHint.Text
                 == "A mission without secondary objectives uses Next mission.",
                 "The branch hint under the three lists is missing or changed.");
@@ -71,6 +87,12 @@ internal static class CampaignSectionChecks
                 section.UseChosenMapButton
             })
             {
+                // The idle operation panel is collapsed, so its Cancel button has no size.
+                if (button == section.CancelButton
+                    && section.OperationPanel.Visibility != Visibility.Visible)
+                {
+                    continue;
+                }
                 var bounds = button.TransformToAncestor(section)
                     .TransformBounds(new Rect(button.RenderSize));
                 Require(bounds.Width > 0 && bounds.Left >= 0
@@ -90,7 +112,8 @@ internal static class CampaignSectionChecks
             {
                 section.ContentScroll, section.RefreshMapsButton, section.CheckButton,
                 section.ExportButton, section.InstallButton, section.CancelButton,
-                section.OperationProgress, section.CancellationNote, section.StatusStrip,
+                section.OperationProgress, section.CancellationNote, section.OperationPanel,
+                section.StatusStrip,
                 section.Status, section.Details, section.TitleEditor, section.IdEditor,
                 section.IdNote, section.VersionEditor, section.AuthorEditor,
                 section.DescriptionEditor, section.CardPicturePreview, section.CardPictureName,
@@ -99,7 +122,8 @@ internal static class CampaignSectionChecks
                 section.MapMissionPicker, section.AddMissionButton, section.FromMapProjectButton,
                 section.RemoveButton, section.MoveUpButton, section.MoveDownButton,
                 section.AcceptMapUpdateButton, section.UseChosenMapButton, section.MissionList,
-                section.SavedOnlyHeading, section.MissionTitleEditor, section.BriefingEditor,
+                section.SavedOnlyHeading, section.SavedOnlyExpander, section.MissionTitleHint,
+                section.MissionTitleEditor, section.BriefingEditor,
                 section.NextMissionPicker, section.SecondaryCompletePicker,
                 section.SecondaryFailedPicker, section.BranchConditionsError,
                 section.BranchHint, section.BranchesUnsupportedNote,
@@ -178,6 +202,33 @@ internal static class CampaignSectionChecks
                             ["usable"] = false,
                             ["problem"] = "missing alpha.gs",
                             ["missions"] = new JsonArray()
+                        },
+                        new JsonObject
+                        {
+                            ["id"] = "map_a2",
+                            ["name"] = "Map A",
+                            ["version"] = "2.0.0",
+                            ["fingerprint"] = "fp-a2x",
+                            ["usable"] = true,
+                            ["problem"] = null,
+                            ["missions"] = new JsonArray
+                            {
+                                new JsonObject { ["world"] = "alpha", ["number"] = 1 }
+                            }
+                        },
+                        new JsonObject
+                        {
+                            ["id"] = "map_w",
+                            ["name"] = "",
+                            ["version"] = "1.0.0",
+                            ["fingerprint"] = "fp-w",
+                            ["usable"] = true,
+                            ["problem"] = null,
+                            ["missions"] = new JsonArray
+                            {
+                                new JsonObject { ["world"] = "alpha", ["number"] = 1 },
+                                new JsonObject { ["world"] = "beta", ["number"] = 1 }
+                            }
                         }
                     }
                 });
@@ -247,12 +298,22 @@ internal static class CampaignSectionChecks
             await section.RefreshMapsAsync();
             Require(section.CardMenuNote.Text == CampaignSection.CardNotShownMessage,
                 "The card note still promised a card that the installed game can't show.");
+            Require(section.Details.Visibility == Visibility.Collapsed,
+                "The details box did not collapse while its text is empty.");
             var packOptions = section.MapPackPicker.Items.OfType<CampaignSection.MapPackOption>()
                 .ToList();
-            Require(packOptions.Count == 2, "Map pack picker did not list both packs.");
+            Require(packOptions.Count == 4, "Map pack picker did not list all four packs.");
+            Require(packOptions.Single(option => option.Map.Id == "map_a").DisplayText
+                    == "Map A (map_a) v1.0.0"
+                && packOptions.Single(option => option.Map.Id == "map_a2").DisplayText
+                    == "Map A (map_a2) v2.0.0",
+                "Two packs with one name did not show their IDs in brackets.");
+            Require(packOptions.Single(option => option.Map.Id == "map_w").DisplayText
+                == "map_w v1.0.0",
+                "A pack without a name did not show its ID with its version.");
             var badPack = packOptions.Single(option => option.Map.Id == "map_bad");
-            Require(badPack.DisplayText.Contains("missing alpha.gs"),
-                "Unusable map pack did not show its problem.");
+            Require(badPack.DisplayText == "Broken Map — unusable: missing alpha.gs",
+                "Unusable map pack did not show 'NAME — unusable: reason'.");
             section.MapPackPicker.SelectedItem = badPack;
             Require(!section.AddMissionButton.IsEnabled,
                 "An unusable map pack could still be added.");
@@ -267,11 +328,13 @@ internal static class CampaignSectionChecks
             section.MapMissionPicker.SelectedIndex = 1;
             SectionChecks.Click(section.AddMissionButton);
             Require(section.Rows.Count == 2
-                && section.Rows[0].SourceSummary == "map_a / alpha 1"
-                && section.Rows[1].SourceSummary == "map_a / alpha 2"
+                && section.Rows[0].SourceSummary == "map_a, alpha mission 1"
+                && section.Rows[1].SourceSummary == "map_a, alpha mission 2"
                 && section.Rows[0].Heading.StartsWith("1. ", StringComparison.Ordinal)
                 && section.Rows[1].Heading.StartsWith("2. ", StringComparison.Ordinal),
                 "Added missions did not display expected position and map summary.");
+            Require(!section.SavedOnlyExpander.IsExpanded,
+                "The saved-only expander did not stay closed for missions without errors.");
 
             section.MissionList.SelectedIndex = 1;
             SectionChecks.Click(section.MoveUpButton);
@@ -316,13 +379,13 @@ internal static class CampaignSectionChecks
             List<CampaignSection.BranchTargetOption> FailedOptions() =>
                 section.SecondaryFailedPicker.Items.OfType<CampaignSection.BranchTargetOption>().ToList();
             Require(NextOptions().Select(o => o.Display).SequenceEqual(
-                    new[] { "Next in the list", "2: alpha 2", "End of campaign" }),
+                    new[] { "Next in the list", "2: Map A, mission 2", "End of campaign" }),
                 "Next mission list did not offer the default, later missions and end.");
             Require(CompleteOptions().Select(o => o.Display).SequenceEqual(
-                    new[] { "No branch", "2: alpha 2", "End of campaign" }),
+                    new[] { "No branch", "2: Map A, mission 2", "End of campaign" }),
                 "Secondary complete list did not offer no branch, later missions and end.");
             Require(FailedOptions().Select(o => o.Display).SequenceEqual(
-                    new[] { "No branch", "2: alpha 2", "End of campaign" }),
+                    new[] { "No branch", "2: Map A, mission 2", "End of campaign" }),
                 "Secondary failed list did not offer no branch, later missions and end.");
             Require(section.NextMissionPicker.SelectedItem is CampaignSection.BranchTargetOption nextSel
                 && nextSel.Value is null
@@ -376,6 +439,8 @@ internal static class CampaignSectionChecks
                 && section.Project!.Missions[0].SalvageConfig?["repair_points"]?.GetValue<int>()
                     == 400,
                 "Invalid salvage JSON did not show an inline error or corrupted the model.");
+            Require(section.SavedOnlyExpander.IsExpanded,
+                "A broken salvage text did not open the saved-only expander.");
             Require(!section.SaveProject()
                 && section.Status.Text.Contains("Salvage must be valid JSON")
                 && File.ReadAllBytes(campaignPath).SequenceEqual(beforeInvalidSave),
@@ -414,6 +479,9 @@ internal static class CampaignSectionChecks
             Require(section.Rows[0].Problem.Contains("Mission 1 map changed")
                 && section.Details.Text.Contains("Campaign-wide problem text"),
                 "Check did not route mission and campaign-wide problems separately.");
+            Require(section.Details.Visibility == Visibility.Visible
+                && section.Details.Height == 100,
+                "The filled details box did not become visible at height 100.");
 
             // Refresh maps with a newer version and accept the update.
             mapAVersion = "1.1.0";
@@ -729,6 +797,32 @@ internal static class CampaignSectionChecks
                 && section.CardPicturePreview.Source is null
                 && section.CardPictureError.Text.Contains("missing.png"),
                 "Missing card picture did not show its error message cleanly.");
+
+            // Plain names: the mission list of a pack and the title of an added mission.
+            var currentPacks = section.MapPackPicker.Items.OfType<CampaignSection.MapPackOption>()
+                .ToList();
+            section.MapPackPicker.SelectedItem =
+                currentPacks.Single(option => option.Map.Id == "map_a2");
+            Require(section.MapMissionPicker.Items.OfType<CampaignSection.MapMissionOption>()
+                    .Select(option => option.DisplayText).SequenceEqual(new[] { "Mission 1" }),
+                "A one-mission pack did not list its mission as 'Mission 1'.");
+            SectionChecks.Click(section.AddMissionButton);
+            var oneMissionRow = section.Rows[section.Rows.Count - 1];
+            Require(oneMissionRow.Entry.Title == "Map A"
+                && oneMissionRow.SourceSummary == "map_a2, alpha mission 1",
+                "A mission from a one-mission pack did not get the pack's plain name as title.");
+
+            section.MapPackPicker.SelectedItem =
+                currentPacks.Single(option => option.Map.Id == "map_w");
+            Require(section.MapMissionPicker.Items.OfType<CampaignSection.MapMissionOption>()
+                    .Select(option => option.DisplayText)
+                    .SequenceEqual(new[] { "alpha, mission 1", "beta, mission 1" }),
+                "A pack with two worlds did not list 'WORLD, mission N'.");
+            SectionChecks.Click(section.AddMissionButton);
+            var worldRow = section.Rows[section.Rows.Count - 1];
+            Require(worldRow.Entry.Title == "map_w, alpha mission 1"
+                && worldRow.SourceSummary == "map_w, alpha mission 1",
+                "A mission from a two-world pack did not get 'NAME, WORLD mission N'.");
         }
         finally { window.Close(); }
     }
@@ -978,6 +1072,7 @@ internal static class CampaignSectionChecks
             // Successful export displays archive, SHA-256 and every note.
             await section.ExportCurrentAsync();
             Require(section.CheckedExport is not null && section.InstallButton.IsEnabled
+                && !ToolTipService.GetIsEnabled(section.InstallButton)
                 && section.Details.Text.Contains(section.CheckedExport.Run.Archive)
                 && section.Details.Text.Contains(section.CheckedExport.Run.Sha256)
                 && section.Details.Text.Contains("card keys left out")
@@ -997,12 +1092,14 @@ internal static class CampaignSectionChecks
             var cancelledExport = section.ExportCurrentAsync();
             await buildEntered.Task;
             Require(section.IsBusy && section.CancelButton.IsEnabled
+                && section.OperationPanel.Visibility == Visibility.Visible
                 && !window.ProjectMenu.IsEnabled,
                 "Building did not disable the menu or enable Cancel.");
             SectionChecks.Click(section.CancelButton);
             await cancelledExport;
             Require(!section.IsBusy && section.CheckedExport is null
                 && !section.InstallButton.IsEnabled
+                && section.OperationPanel.Visibility == Visibility.Collapsed
                 && section.Status.Text.Contains("Export cancelled"),
                 "Cancelled export retained CheckedExport or wrong status.");
             holdBuild = false;
@@ -1099,6 +1196,7 @@ internal static class CampaignSectionChecks
                 await entered.Task;
                 Require(section.IsBusy && section.CancelButton.IsEnabled
                     && !section.ExportButton.IsEnabled && !section.InstallButton.IsEnabled
+                    && section.OperationPanel.Visibility == Visibility.Visible
                     && !window.ProjectMenu.IsEnabled,
                     "Install busy state left conflicting controls enabled.");
                 Require(!section.OperationProgress.IsIndeterminate
@@ -1114,12 +1212,14 @@ internal static class CampaignSectionChecks
                 {
                     SectionChecks.Click(section.CancelButton);
                     Require(observed.IsCancellationRequested && !operation.IsCompleted
-                        && section.CancellationNote.Text.Contains("Waiting for installation"),
+                        && section.CancellationNote.Text.Contains("Waiting for installation")
+                        && section.OperationPanel.Visibility == Visibility.Visible,
                         "Install cancellation did not wait for transaction or note deferral.");
                 }
                 finish.SetResult();
                 await operation;
                 Require(!section.IsBusy && !section.CancelButton.IsEnabled
+                    && section.OperationPanel.Visibility == Visibility.Collapsed
                     && window.ProjectMenu.IsEnabled && section.CheckedExport is null,
                     "Install did not restore UI state or clear CheckedExport.");
                 string expectedText = mode switch

@@ -13,6 +13,7 @@ internal static class CampaignChecks
         CheckExternalEditRefusal(root);
         CheckNonEmptyAndInstallLocationRefusal(root);
         CheckMissionOperationsAndUniqueIds(root);
+        CheckAddMissionTitles(root);
         CheckAcceptMapUpdate(root);
         CheckSetMissionMap(root);
         CheckCardPicture(root);
@@ -266,6 +267,31 @@ internal static class CampaignChecks
             "RemoveMission accepted out-of-range index.");
         Expect<ArgumentOutOfRangeException>(() => reopened.MoveMission(0, 3),
             "MoveMission accepted out-of-range target.");
+    }
+
+    // A mission added from a pack is titled with the pack's plain name, plus the mission
+    // number or the world when the pack holds more than one of them.
+    private static void CheckAddMissionTitles(string root)
+    {
+        var folder = Folder(root, "mission-titles");
+        var project = CampaignProject.Create(folder, "titles", "Titles");
+        var single = MakeMap("solo", "Solo Pack", "1.0.0", "fp-s", ("solo", 1));
+        var two = MakeMap("duo", "Duo Pack", "1.0.0", "fp-d", ("duo", 1), ("duo", 2));
+        var worlds = MakeMap("worlds", "Worlds Pack", "1.0.0", "fp-w", ("alpha", 1), ("beta", 2));
+        var unnamed = MakeMap("plain_id", "", "1.0.0", "fp-p", ("plain_id", 1));
+
+        Require(project.AddMission(single.Missions[0]).Title == "Solo Pack",
+            "A mission from a one-mission pack did not get the pack's name as title.");
+        Require(project.AddMission(two.Missions[1]).Title == "Duo Pack, mission 2",
+            "A mission from a two-mission pack did not get ', mission N' in its title.");
+        Require(project.AddMission(worlds.Missions[1]).Title == "Worlds Pack, beta mission 2",
+            "A mission from a two-world pack did not get ', WORLD mission N' in its title.");
+        Require(project.AddMission(unnamed.Missions[0]).Title == "plain_id",
+            "A pack without a name did not give its ID as the mission's title.");
+
+        Require(CampaignProject.PlainMissionListText(single.Missions[0]) == "Mission 1"
+            && CampaignProject.PlainMissionListText(worlds.Missions[1]) == "beta, mission 2",
+            "PlainMissionListText did not give 'Mission N' or 'WORLD, mission N'.");
     }
 
     private static void CheckAcceptMapUpdate(string root)

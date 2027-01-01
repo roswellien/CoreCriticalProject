@@ -302,8 +302,7 @@ public sealed class CampaignMapImport
                 else
                 {
                     int choice = AskChoice($"Choose the mission of '{manifest.Id}' to add",
-                        pack.Missions.Select(candidate => $"{candidate.World} {candidate.Number}")
-                            .ToList());
+                        pack.Missions.Select(CampaignProject.PlainMissionListText).ToList());
                     if (choice < 0 || choice >= pack.Missions.Count)
                         return Stopped("Cancelled: no mission was chosen.", details, library);
                     mission = pack.Missions[choice];

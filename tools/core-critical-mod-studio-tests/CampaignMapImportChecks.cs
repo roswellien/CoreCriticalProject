@@ -408,7 +408,7 @@ internal static class CampaignMapImportChecks
         Require(severalResult.AddedMission is { World: "ridge", MissionNumber: 2 }
             && several.Campaign.Missions.Count == 1
             && several.ChoiceQuestions.Count == 2
-            && several.ChoiceQuestions[1].Options.SequenceEqual(new[] { "ridge 1", "ridge 2" }),
+            && several.ChoiceQuestions[1].Options.SequenceEqual(new[] { "Mission 1", "Mission 2" }),
             "A pack with several missions did not offer the choice or added the wrong one.");
     }
 

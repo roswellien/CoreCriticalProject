@@ -273,7 +273,10 @@
                             <Border x:Name="Chrome" Background="{TemplateBinding Background}"
                                     BorderBrush="{TemplateBinding BorderBrush}"
                                     BorderThickness="{TemplateBinding BorderThickness}">
-                                <ScrollViewer Focusable="False">
+                                <!-- Lets a list turn sideways scrolling off, so long rows wrap. -->
+                                <ScrollViewer Focusable="False"
+                                              HorizontalScrollBarVisibility="{TemplateBinding ScrollViewer.HorizontalScrollBarVisibility}"
+                                              VerticalScrollBarVisibility="{TemplateBinding ScrollViewer.VerticalScrollBarVisibility}">
                                     <ItemsPresenter />
                                 </ScrollViewer>
                             </Border>

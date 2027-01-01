@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using CoreCriticalModStudio.Core;
 using Microsoft.Win32;
@@ -58,6 +59,9 @@ public partial class CampaignSection : UserControl, IStudioSection
         PickExportedPackFile = ShowPackFilePicker;
         AskYesNoQuestion = ShowYesNoQuestion;
         AskChoiceQuestion = ShowChoiceQuestion;
+        // The hint says why the button is grey, so it must not show on a usable button.
+        InstallButton.IsEnabledChanged += (_, _) =>
+            ToolTipService.SetIsEnabled(InstallButton, !InstallButton.IsEnabled);
         CreateMapExports = CreateDefaultMapExports;
         CardMenuNote.Text = CardShownMessage;
     }
@@ -589,10 +593,27 @@ public partial class CampaignSection : UserControl, IStudioSection
                 SalvageError.Text = row.SalvageError ?? "";
                 PilotRosterError.Text = row.PilotRosterError ?? "";
             }
+            RefreshSavedOnlyExpander(row);
             RefreshBranchPickers();
         }
         finally { loadingMissionEditors = false; }
         UpdateMissionButtons();
+    }
+
+    // The saved-only fields sit in a closed expander; selecting a mission with a salvage or
+    // roster error opens it so the error is seen.
+    private void RefreshSavedOnlyExpander(MissionRow? row) =>
+        SavedOnlyExpander.IsExpanded = row is not null
+            && (!string.IsNullOrEmpty(row.SalvageError)
+                || !string.IsNullOrEmpty(row.PilotRosterError));
+
+    private void OpenSavedOnlyExpanderOnError(MissionRow row)
+    {
+        if (!string.IsNullOrEmpty(row.SalvageError)
+            || !string.IsNullOrEmpty(row.PilotRosterError))
+        {
+            SavedOnlyExpander.IsExpanded = true;
+        }
     }
 
     // Rebuilds the three branch lists for the selected mission. Runs whenever missions are
@@ -726,6 +747,17 @@ public partial class CampaignSection : UserControl, IStudioSection
     {
         var previousPackId = (MapPackPicker.SelectedItem as MapPackOption)?.Map.Id;
         var options = loadedMaps.Select(map => new MapPackOption(map)).ToList();
+        // Packs that share a name need their IDs in brackets to tell them apart.
+        foreach (var sameName in options
+            .Where(option => !string.IsNullOrWhiteSpace(option.Map.Name))
+            .GroupBy(option => option.Map.Name, StringComparer.Ordinal))
+        {
+            if (sameName.Count() > 1)
+            {
+                foreach (var option in sameName)
+                    option.ShowIdInBrackets = true;
+            }
+        }
         MapPackPicker.ItemsSource = options;
         var chosen = options.FirstOrDefault(option => option.Map.Id == previousPackId)
             ?? options.FirstOrDefault(option => option.Map.Usable)
@@ -768,6 +800,10 @@ public partial class CampaignSection : UserControl, IStudioSection
         UpdateAddMissionButton();
         UpdateMissionButtons();
         RefreshBranchPickers();
+        // The cancel row only takes room while an operation runs or the note has text.
+        OperationPanel.Visibility = value || CancellationNote.Text.Length > 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
         BusyChanged?.Invoke();
     }
 
@@ -921,6 +957,9 @@ public partial class CampaignSection : UserControl, IStudioSection
             ItemsSource = options,
             Margin = new Thickness(12, 12, 12, 4)
         };
+        // A plain window is white; the rest of the Studio is dark.
+        if (TryFindResource("BrushGround") is Brush background)
+            window.Background = background;
         AutomationProperties.SetName(list, "Choices");
         list.SelectedIndex = 0;
         var ok = new Button
@@ -1158,6 +1197,7 @@ public partial class CampaignSection : UserControl, IStudioSection
             row.SalvageError = error;
             SalvageError.Text = error!;
         }
+        OpenSavedOnlyExpanderOnError(row);
     }
 
     private void PilotRosterEdited(object sender, TextChangedEventArgs e)
@@ -1180,6 +1220,7 @@ public partial class CampaignSection : UserControl, IStudioSection
             row.PilotRosterError = error;
             PilotRosterError.Text = error!;
         }
+        OpenSavedOnlyExpanderOnError(row);
     }
 
     private void MapPackSelectionChanged(object sender, SelectionChangedEventArgs e) =>
@@ -1570,23 +1611,26 @@ public partial class CampaignSection : UserControl, IStudioSection
     {
         public CampaignMap Map { get; } = map;
 
+        // Set when another listed pack has the same name, so the ID goes into brackets.
+        internal bool ShowIdInBrackets { get; set; }
+
         public string DisplayText
         {
             get
             {
+                var name = string.IsNullOrWhiteSpace(Map.Name) ? Map.Id : Map.Name;
+                if (ShowIdInBrackets && !string.IsNullOrWhiteSpace(Map.Name))
+                    name = $"{name} ({Map.Id})";
                 if (!Map.Usable)
                 {
                     var problem = string.IsNullOrWhiteSpace(Map.Problem)
                         ? "cannot be used"
                         : Map.Problem;
-                    return $"{Map.Id} — unusable: {problem}";
+                    return $"{name} — unusable: {problem}";
                 }
-                var label = string.IsNullOrWhiteSpace(Map.Name)
-                    ? Map.Id
-                    : $"{Map.Id} ({Map.Name})";
                 return string.IsNullOrWhiteSpace(Map.Version)
-                    ? label
-                    : $"{label} v{Map.Version}";
+                    ? name
+                    : $"{name} v{Map.Version}";
             }
         }
 
@@ -1596,7 +1640,7 @@ public partial class CampaignSection : UserControl, IStudioSection
     internal sealed class MapMissionOption(CampaignMapMission mission)
     {
         public CampaignMapMission Mission { get; } = mission;
-        public string DisplayText => $"{Mission.World} {Mission.Number}";
+        public string DisplayText => CampaignProject.PlainMissionListText(Mission);
         public override string ToString() => DisplayText;
     }
 
@@ -1666,9 +1710,13 @@ public partial class CampaignSection : UserControl, IStudioSection
                     && !string.IsNullOrWhiteSpace(Entry.World)
                     && Entry.MissionNumber is not null;
                 if (hasTriple)
-                    return $"{Entry.PackId} / {Entry.World} {Entry.MissionNumber}";
+                {
+                    return string.Equals(Entry.World, Entry.PackId, StringComparison.Ordinal)
+                        ? $"{Entry.PackId}, mission {Entry.MissionNumber}"
+                        : $"{Entry.PackId}, {Entry.World} mission {Entry.MissionNumber}";
+                }
                 if (!string.IsNullOrWhiteSpace(Entry.PackId))
-                    return $"{Entry.PackId} / (choose map mission)";
+                    return $"{Entry.PackId}, (choose map mission)";
                 return "(choose map mission)";
             }
         }

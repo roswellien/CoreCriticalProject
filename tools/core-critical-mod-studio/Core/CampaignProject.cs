@@ -229,6 +229,44 @@ public sealed class CampaignProject : StudioProject
         ProjectFileAccess.PinnedDirectory pinnedFolder,
         ProjectFileAccess.FileAccessHooks? hooks = null) => new(pinnedFolder, hooks);
 
+    /// <summary>
+    /// The plain list name of one pack mission: "Mission 1", or "WORLD, mission 1" when the
+    /// pack spans more than one world.
+    /// </summary>
+    public static string PlainMissionListText(CampaignMapMission mission)
+    {
+        ArgumentNullException.ThrowIfNull(mission);
+        bool spansWorlds = SpansWorlds(mission.Map);
+        return spansWorlds
+            ? $"{mission.World}, mission {mission.Number}"
+            : $"Mission {mission.Number}";
+    }
+
+    /// <summary>
+    /// The title a mission added from a pack gets: the pack's name (its ID when it has none),
+    /// with ", mission N" when the pack holds more than one mission, or ", WORLD mission N"
+    /// when it spans more than one world.
+    /// </summary>
+    public static string PlainMissionTitle(CampaignMapMission choice)
+    {
+        ArgumentNullException.ThrowIfNull(choice);
+        var pack = choice.Map ?? throw new ArgumentNullException(nameof(choice.Map));
+        var name = string.IsNullOrWhiteSpace(pack.Name) ? pack.Id : pack.Name;
+        if (SpansWorlds(pack))
+            return $"{name}, {choice.World} mission {choice.Number}";
+        return pack.Missions.Count > 1
+            ? $"{name}, mission {choice.Number}"
+            : name;
+    }
+
+    private static bool SpansWorlds(CampaignMap pack)
+    {
+        ArgumentNullException.ThrowIfNull(pack);
+        return pack.Missions.Select(mission => mission.World)
+            .Distinct(StringComparer.Ordinal)
+            .Count() > 1;
+    }
+
     public CampaignMissionEntry AddMission(CampaignMapMission choice)
     {
         ArgumentNullException.ThrowIfNull(choice);
@@ -238,7 +276,7 @@ public sealed class CampaignProject : StudioProject
         var missionNode = new JsonObject
         {
             ["mission_id"] = missionId,
-            ["title"] = $"{choice.World} {choice.Number}",
+            ["title"] = PlainMissionTitle(choice),
             ["pack_id"] = choice.Map.Id,
             ["world"] = choice.World,
             ["mission_number"] = choice.Number,
