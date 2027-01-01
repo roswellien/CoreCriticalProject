@@ -107,13 +107,16 @@ public partial class MapLoadoutPanel : UserControl
                     ?? "The mechs and weapons are read from the game once the map view shows the "
                         + "ground. Until then the loadout can't be changed."
                 : "";
-            // Without the choices nothing can be offered or checked, so the editor is read-only.
-            EditorFields.IsEnabled = choices is not null;
+            // Without the choices nothing can be offered or checked, so the fields are read-only. The
+            // headings still open, to show what is saved.
+            MechFields.IsEnabled = LanceFields.IsEnabled = choices is not null;
             ShowMech();
             ShowParts();
             ShowNumbers();
             ShowLancemates();
             ShowKept();
+            LanceSection.Header =
+                Heading("Lancemates", loadout?.Lancemates().Count ?? 0, false, LanceNote.Text);
         }
         finally { isRefreshing = false; }
         ScheduleCheck();
@@ -128,6 +131,15 @@ public partial class MapLoadoutPanel : UserControl
 
     /// <summary>Cancels a running check; Close and Shutdown call this.</summary>
     public void Close() => CancelCheck();
+
+    /// <summary>A heading that says what is below it while it's closed.</summary>
+    /// <param name="unusedNote">What the game doesn't use of it, or an empty text.</param>
+    internal static string Heading(string name, int count, bool hasProblem, string unusedNote)
+    {
+        var heading = hasProblem ? $"⚠ {name}" : name;
+        if (count > 0) heading += $" ({count})";
+        return unusedNote.Length > 0 ? $"{heading}, not used in game yet" : heading;
+    }
 
     private string UnusedNote(string row) =>
         support is null || support.Fields.TryGetValue(row, out var state) && state.WorksInGame
@@ -554,5 +566,7 @@ public partial class MapLoadoutPanel : UserControl
             TonsText.Text = CurrentMech() is { } mech
                 ? string.Create(CultureInfo.InvariantCulture, $"of {mech.Tons:0} tons") : "";
         }
+        bool hasProblem = checkFailure is not null || lastCheck is { Problems.Count: > 0 };
+        MechSection.Header = Heading("Player's mech", 0, hasProblem, OwnNote.Text);
     }
 }

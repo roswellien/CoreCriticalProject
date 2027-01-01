@@ -43,6 +43,14 @@ public sealed class MapMission(MapProject project)
 
     public void SetMusic(string track) => SetField(MusicField, track, "Change the music", null);
 
+    /// <summary>
+    /// Whether the map has only secondary goals. The game counts a mission as won through its
+    /// primary goals, and a marked object is one of these.
+    /// </summary>
+    public bool LacksPrimaryGoal => Goals(Secondary).Count > 0 && Goals(Primary).Count == 0
+        && !project.Objects.Any(item => item is { IsObjective: true, IsTrigger: false,
+            IsNav: false, IsSpawn: false });
+
     public IReadOnlyList<MapGoal> Goals(string kind) => Entries(kind).Select(entry =>
     {
         var target = Text(entry, "target");

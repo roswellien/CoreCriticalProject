@@ -107,6 +107,15 @@ internal static class MapMissionChecks
         Require(mission.Goals(MapMission.Primary)[0] is { Target: "bunker_1", Problem: null },
             "The selected object didn't become the target.");
 
+        Require(panel.GoalsSection is { IsExpanded: true, Header: "Goals (1)" }
+            && panel.BriefingSection is { IsExpanded: false, Header: "Briefing" },
+            "The headings don't say what is below them.");
+        mission.Remove(MapMission.Primary, 0);
+        mission.Add(MapMission.Secondary);
+        Require(panel.GoalsProblem.Text.Contains("primary") && mission.LacksPrimaryGoal
+            && ((string)panel.GoalsSection.Header).StartsWith('⚠'),
+            "Nothing says that the mission can't be won.");
+
         panel.BriefingBox.Text = "Find the bunker.";
         Require(mission.Briefing == "Find the bunker.", "The briefing wasn't stored.");
         string? wanted = null;

@@ -64,6 +64,7 @@ public partial class MapSection : UserControl, IStudioSection
         MissionPanel.Loadout.Check = (drop, cancellation) => LoadoutCheck(drop, cancellation);
         ExportPanel.Save = SaveProject;
         ExportPanel.Failed += ShowError;
+        ExportPanel.Reported += ShowStatus;
         ExportPanel.ObjectRequested += SelectObject;
         MissionPanel.ObjectRequested += SelectObject;
         MissionPanel.Refused += ShowStatus;
@@ -220,13 +221,17 @@ public partial class MapSection : UserControl, IStudioSection
         if (Project is null || !CanUndo) return;
         // Undo and Redo move the history without recording a new step; the Changed handler
         // below refreshes the fields from the project.
+        var step = Project.History.UndoLabel;
         Project.History.Undo();
+        ShowStatus($"Undone: {step}.");
     }
 
     internal void RedoStep()
     {
         if (Project is null || !CanRedo) return;
+        var step = Project.History.RedoLabel;
         Project.History.Redo();
+        ShowStatus($"Done again: {step}.");
     }
 
     // The ground loads in the background. The panel shows its progress and its problems.
@@ -502,9 +507,14 @@ public partial class MapSection : UserControl, IStudioSection
             {
                 putsObjectsOnGround = false;
                 bool isUntouched = !editor.Project.History.CanUndo;
+                var opened = Status.Text;
                 editor.SetOnGround(editor.Project.Objects);
                 // This finishes making the map, so it isn't an edit that the user could undo.
-                if (isUntouched) editor.Project.History.Clear();
+                if (isUntouched)
+                {
+                    editor.Project.History.Clear();
+                    ShowStatus(opened);
+                }
             }
         }
         Inspector.RefreshGround();
@@ -658,6 +668,8 @@ public partial class MapSection : UserControl, IStudioSection
             else AtmospherePanel.Refresh();
             if (editor?.IsDragging != true) MissionPanel.Refresh();
         }
+        // Undo and redo say it in their own words afterwards.
+        if (Project?.History.UndoLabel is { } step) ShowStatus($"Last change: {step}.");
         UpdateUndoRedo();
     }
 

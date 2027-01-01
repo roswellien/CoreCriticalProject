@@ -291,7 +291,7 @@ internal static class MapExportChecks
         panel.ObjectRequested += id => wanted = id;
         await panel.ExportAsync(skipUnsupported: false);
         Require(!wasBuilt && panel.ProblemList.Items.Count == 1 && panel.SkipButton.IsEnabled
-            && panel.NotInGame.Text.Contains("#1019"),
+            && panel.NotInGame.Text.EndsWith("yet: fog."),
             "Objects were left out without asking, or the lists are missing.");
         panel.ProblemList.SelectedIndex = 0;
         Require(wanted == "tripod_1", "A problem doesn't lead to its object.");

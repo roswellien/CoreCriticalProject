@@ -79,7 +79,9 @@ public static class MapObjectCatalog
     /// <summary>A known type, or one made up from the ID for a type only the project knows.</summary>
     public static MapObjectType Find(string id) =>
         All.FirstOrDefault(type => type.Id == id)
-        ?? new MapObjectType(id, id.Replace('_', ' '), Props, "neutral");
+        ?? (id.StartsWith("trig_", StringComparison.Ordinal)
+            ? new MapObjectType(id, "Trigger (type not known)", Triggers, "neutral")
+            : new MapObjectType(id, $"{id.Replace('_', ' ')} (not known)", Props, "neutral"));
 
     /// <summary>
     /// What keeps one more object of a type out of the game, or null when it works there. Every

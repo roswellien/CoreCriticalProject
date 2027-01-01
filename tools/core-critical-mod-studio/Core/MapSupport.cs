@@ -18,6 +18,28 @@ public sealed class MapSupport
         public bool WorksInGame => string.Equals(State, "game", StringComparison.Ordinal);
     }
 
+    private static readonly Dictionary<string, string> FieldNames = new(StringComparer.Ordinal)
+    {
+        ["terrain.heights"] = "ground heights", ["objects.placement"] = "objects",
+        ["objects.combat"] = "side, health and computer pilot of objects",
+        ["objects.objective"] = "objects marked as an objective", ["spawn"] = "start position",
+        ["nav"] = "nav points", ["triggers"] = "triggers",
+        ["triggers.evac_complete"] = "evacuation triggers",
+        ["triggers.sound_alarm"] = "alarm triggers",
+        ["triggers.radio_callout"] = "radio message triggers",
+        ["triggers.minefield_detonate"] = "minefields", ["triggers.spawn_ambush"] = "ambushes",
+        ["objectives"] = "goals", ["briefing"] = "briefing", ["music"] = "music",
+        ["drop_config.player"] = "player's mech", ["drop_config.lance"] = "lancemates",
+        ["drop_config.drop_type"] = "drop type", ["drop_config.tonnage"] = "drop tonnage",
+        ["lighting.time_of_day"] = "time of day", ["lighting.sun"] = "sun and shadows",
+        ["lighting.sky"] = "sky", ["lighting.haze"] = "haze", ["lighting.fog"] = "fog",
+        ["lighting.rain"] = "rain", ["lighting.weather"] = "other weather",
+        ["textures"] = "ground textures"
+    };
+
+    /// <summary>What a row of the table is called on the screen, or the row's own key.</summary>
+    public static string NameOf(string field) => FieldNames.GetValueOrDefault(field, field);
+
     private static readonly IReadOnlyDictionary<string, int?> EmptyObjects =
         new Dictionary<string, int?>(StringComparer.Ordinal);
 

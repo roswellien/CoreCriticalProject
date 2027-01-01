@@ -60,8 +60,28 @@ public partial class MapMissionPanel : UserControl
         if (BriefingBox.Text != (mission?.Briefing ?? "")) BriefingBox.Text = mission?.Briefing ?? "";
         ShowChoice(MusicPicker, mission?.Music ?? "");
         SpecialList.ItemsSource = mission is null ? null : Specials(mission.Project).ToList();
+        ShowHeadings();
         LoadoutEditor.Refresh();
         isRefreshing = false;
+    }
+
+    // A closed heading still says how much stands below it.
+    private void ShowHeadings()
+    {
+        var primary = mission?.Goals(MapMission.Primary) ?? [];
+        var secondary = mission?.Goals(MapMission.Secondary) ?? [];
+        bool lacksPrimary = mission?.LacksPrimaryGoal == true;
+        GoalsProblem.Text = lacksPrimary
+            ? "The mission can't be won with only secondary goals. Add a primary goal." : "";
+        bool hasProblem = lacksPrimary || primary.Concat(secondary).Any(goal => goal.Problem is not null);
+        GoalsSection.Header = MapLoadoutPanel.Heading(
+            "Goals", primary.Count + secondary.Count, hasProblem, GoalsNote.Text);
+        BriefingSection.Header = MapLoadoutPanel.Heading(
+            "Briefing", mission is { Briefing.Length: > 0 } ? 1 : 0, false, BriefingNote.Text);
+        MusicSection.Header = MapLoadoutPanel.Heading(
+            "Music", mission is { Music.Length: > 0 } ? 1 : 0, false, MusicNote.Text);
+        TriggersSection.Header = MapLoadoutPanel.Heading(
+            "Triggers and marked objects", SpecialList.Items.Count, false, "");
     }
 
     /// <summary>Stores the loadout numbers that are still being typed.</summary>

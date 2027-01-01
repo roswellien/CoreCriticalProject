@@ -309,7 +309,12 @@ internal static class MapLoadoutChecks
         // Without the choices the saved values are shown read-only, with what is missing.
         var readOnly = new MapLoadoutPanel();
         readOnly.Show(loadout, null, null);
-        Require(!readOnly.OwnSwitch.IsEnabled && !readOnly.EditorFields.IsEnabled
+        readOnly.MechSection.IsExpanded = true;
+        // The fields join the panel when it is laid out with the heading open.
+        readOnly.Measure(new Size(300, 2000));
+        readOnly.Arrange(new Rect(0, 0, 300, 2000));
+        Require(!readOnly.OwnSwitch.IsEnabled && !readOnly.LanceFields.IsEnabled
+            && readOnly.MechSection.IsEnabled
             && readOnly.MissingNote.Text.Length > 0 && readOnly.OwnSwitch.IsChecked == false
             && readOnly.OwnFields.Visibility == Visibility.Visible,
             "Without choices the panel isn't read-only, or doesn't say what is missing.");
