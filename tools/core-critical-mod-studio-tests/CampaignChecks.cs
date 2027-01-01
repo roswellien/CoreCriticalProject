@@ -387,6 +387,19 @@ internal static class CampaignChecks
             && Directory.GetFiles(folder).Length == filesBefore,
             "A refused picture was still copied into the project.");
 
+        // A file over the size limit is refused before the picture decoder sees it.
+        var hugeSrc = Path.Combine(sources, "huge.png");
+        using (var huge = new FileStream(hugeSrc, FileMode.CreateNew))
+            huge.SetLength(CampaignProject.MaxCardPictureBytes + 1);
+        Expect<InvalidDataException>(
+            () => project.SetCardPicture(
+                hugeSrc, _ => throw new Exception("An oversized picture was decoded.")),
+            "SetCardPicture accepted a picture over the size limit.");
+        File.Delete(hugeSrc);
+        Require(project.CardPicture == "card-2.png"
+            && Directory.GetFiles(folder).Length == filesBefore,
+            "An oversized picture was still copied into the project.");
+
         // Picking the project's own card.png in place keeps its bytes.
         project.SetCardPicture(cardPngPath);
         Require(project.CardPicture == "card.png"
