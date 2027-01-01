@@ -1634,6 +1634,15 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
         }
     } guard;
 
+    // configure_bridge() forces temporal inputs off in a player build, even with
+    // MW34_TEMPORAL_INPUTS=1. Use the build type, not the renderer's own setting, so a
+    // development build that loses its temporal inputs still fails.
+#ifdef MW3_PACKAGE_BUILD
+    constexpr bool build_allows_temporal_inputs = false;
+#else
+    constexpr bool build_allows_temporal_inputs = true;
+#endif
+
     constexpr int width = 64, height = 64, pitch = width * 2;
     // The adapter runner's shared window is 32x32. Use an owned target large
     // enough for every authored primitive instead of clipping half the fixture.
@@ -1796,8 +1805,12 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
             require(renderer->asset_statistics().lit_draws >= 2,
                     "Panel fixture did not exercise lit receiver and directional haze panels");
             auto temporal = cc_mw3_re::testing::temporal_inputs_readback(*renderer);
-            require(temporal.allocated && !temporal.depth.empty(),
-                    "Panel fixture did not allocate and write temporal inputs");
+            if (build_allows_temporal_inputs)
+                require(temporal.allocated && !temporal.depth.empty(),
+                        "Panel fixture did not allocate and write temporal inputs");
+            else
+                require(!temporal.allocated && temporal.allocation_count == 0,
+                        "Player build allocated temporal inputs for the panel fixture");
             if (out_temporal)
                 *out_temporal = std::move(temporal);
         }
@@ -1949,7 +1962,10 @@ void check_gpu_screen_2d(SDL_Window *window, sdlfe::RendererBackend backend) {
         require(atmosphere_stats.screen_2d.fallbacks == 2 &&
                 atmosphere_stats.cpu_census.at(Reason::screen_2d_hud_panel).draws == 2,
                 "World panels escaped the counted CPU atmosphere/temporal route");
-        std::fprintf(stderr, "Lit sky/temporal world panel comparison: zero differences, 2 fallbacks\n");
+        std::fprintf(stderr,
+                     "Lit sky/temporal world panel comparison: zero differences, 2 fallbacks, "
+                     "temporal inputs %s\n",
+                     build_allows_temporal_inputs ? "compared" : "off in a player build");
     }
 
     // Fractional output densities expose half-pixel clip boundaries, rounded
