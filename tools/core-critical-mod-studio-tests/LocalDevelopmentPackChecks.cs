@@ -150,187 +150,259 @@ internal static partial class LocalDevelopmentPackChecks
             return null;
         }
 
-        /// <summary>In-process checks: bridge flags, install through the real launcher transaction.</summary>
+        /// <summary>Ordinary API compatibility and bare-flag refusal in the default-off process.</summary>
         public static async Task CheckAsync(string root)
         {
             Require(await RunP10RegressionsAsync(root) == 0, "Studio development regressions failed.");
-            // The export guard: when this process has the donor import feature off, a local
-            // development export refuses before touching any source or bridge.
-            if (!DonorImportFeature.Enabled)
-            {
-                var fixture = LauncherFixture(root, "guard");
-                var exports = new PackExports(null!, new BridgeClient("bridge.py",
-                    (_, _, _) => throw new Exception("Guarded export reached the bridge.")),
-                    fixture.Layout, fixture.Data);
-                await ExpectAsync<InvalidOperationException>(
-                    () => exports.ExportAsync(localModStudioDevelopment: true),
-                    "A local development export ran while the donor import feature is disabled.");
-                Require(exports.CheckedExport is null, "Guarded export retained a checked run.");
-            }
+            var fixture = LauncherFixture(root, "guard");
+            var calls = new List<IReadOnlyList<string>>();
+            var bridge = RecordingChecker(calls);
+            var exports = new PackExports(null!, bridge, fixture.Layout, fixture.Data);
+            var refused = false;
+            try { await exports.ExportAsync(localModStudioDevelopment: true); }
+            catch (Exception error) when (error is InvalidOperationException or InvalidDataException) { refused = true; }
+            Require(refused && exports.CheckedExport is null && calls.Count == 0,
+                "A bare development flag reached source staging or the bridge.");
+            await ExpectAsync<InvalidDataException>(() => bridge.BuildPackAsync(root, Path.Combine(root, "output"),
+                fixture.Runtime, fixture.Stock, localModStudio: true), "Bare bridge build flag was accepted.");
+            await ExpectAsync<InvalidDataException>(() => bridge.CheckPackAsync(Path.Combine(root, "copied.mw3pack"),
+                fixture.Runtime, fixture.Stock, localModStudio: true), "Bare bridge check flag was accepted.");
+            Require(calls.Count == 0, "A refused development bridge call reached the child command.");
 
-            // Bridge argument forwarding for both pack commands.
+            // Ordinary checked exports retain the public constructor and ordinary install path.
+            var output = Folder(root, "ordinary-export");
+            var archive = BuildArchive(Path.Combine(output, "released.mw3pack"), "released-pack", "1.0.0", "ordinary");
+            var export = CheckedExport(output, archive, development: false);
+            using var cancellation = new CancellationTokenSource();
+            var service = new InstallAndTest(fixture.Layout, fixture.Data, bridge,
+                loadInputs: () => LauncherSettingsSnapshot.Resolve(fixture.Layout, fixture.Data),
+                runningGames: () => Array.Empty<int>(),
+                createInstaller: (data, library) => new InstallAndTest.LauncherPackInstaller(new PackManager(data,
+                    entryTicks: new PackEntryTicks(data, gameIsRunning: () => false), packLibraryRoot: library)));
+            var result = await service.InstallAsync(export, new CancelAfterInstallation(cancellation), cancellation: cancellation.Token);
+            Require(result.Cancelled && !result.Launched && calls.Count == 1 && !calls[0].Contains("--local-mod-studio"),
+                "Ordinary export installation changed its bridge context or launched during the check.");
+            Require(!File.Exists(LocalStudioDevelopment.ReceiptPath(Path.Combine(fixture.Data, "mods"), "released-pack")),
+                "An ordinary installation created a development receipt.");
+            var reserved = BuildArchive(Path.Combine(output, "reserved.mw3pack"), "reserved-pack", "0.0.0", "ordinary refusal");
+            await ExpectAsync<InvalidDataException>(() => service.InstallAsync(CheckedExport(output, reserved, false)),
+                "An ordinary Studio install admitted a reserved archive.");
+        }
+
+        private sealed record PreparedFixture(ModStudioLayout Layout, string Data, string Stock, string Runtime,
+            MechProject Project, LauncherInputs Inputs, string Input, string Report, DevelopmentPreparation Preparation,
+            BridgeClient Bridge, PackExports Exports, List<IReadOnlyList<string>> Calls);
+
+        private static PreparedFixture Prepared(string root, string name, Action<IReadOnlyList<string>>? duringCheck = null)
+        {
+            var launcher = LauncherFixture(root, name);
+            var projectRoot = Folder(root, name + "-project");
+            Directory.CreateDirectory(Path.Combine(projectRoot, "source", "payload"));
+            File.WriteAllText(Path.Combine(projectRoot, "project.json"),
+                """{"version":1,"model":"thor","lods":[{},{}]}""");
+            File.WriteAllText(Path.Combine(projectRoot, "studio.json"), "{}");
+            File.WriteAllText(Path.Combine(projectRoot, "source", "mech-source.json"), "{}");
+            File.WriteAllText(Path.Combine(projectRoot, "source", "payload", "pack.json"), "{}");
+            var input = Path.Combine(projectRoot, "input.bin");
+            File.WriteAllText(input, "authored preparation input");
+            var project = MechProject.Open(projectRoot);
+            var preparationRoot = Folder(projectRoot, Path.Combine("build", "prepare-authored"));
+            var source = Folder(preparationRoot, "source");
+            var template = BuildArchive(Path.Combine(preparationRoot, "fixture.mw3pack"), "studio-dev", "0.0.0", "authored prepared build");
+            ZipFile.ExtractToDirectory(template, Path.Combine(source, "payload"));
+            File.WriteAllText(Path.Combine(source, "mech-source.json"), "{}");
+            var inputs = LauncherSettingsSnapshot.Resolve(launcher.Layout, launcher.Data);
+            var sourceFiles = new JsonObject();
+            foreach (var path in Directory.GetFileSystemEntries(source, "*", SearchOption.AllDirectories))
             {
-                var calls = new List<IReadOnlyList<string>>();
-                var bridge = new BridgeClient("bridge path.py", (arguments, _, _) =>
+                var directory = Directory.Exists(path);
+                sourceFiles[Path.GetRelativePath(source, path).Replace('\\', '/')] = Entry(path, directory);
+            }
+            var inputFiles = new JsonObject();
+            foreach (var path in new[] { Path.Combine(projectRoot, "project.json"), Path.Combine(projectRoot, "studio.json"),
+                launcher.Runtime, Path.Combine(launcher.Stock, "Mech3.exe"), input })
+                inputFiles[Path.GetFullPath(path)] = Entry(path, false);
+            var report = Path.Combine(preparationRoot, "report.json");
+            File.WriteAllText(report, new JsonObject
+            {
+                ["version"] = 1, ["engine_mode"] = "development", ["project_root"] = projectRoot,
+                ["runtime_path"] = launcher.Runtime, ["stock_root"] = launcher.Stock,
+                ["source_files"] = sourceFiles, ["input_files"] = inputFiles
+            }.ToJsonString());
+            var preparation = DevelopmentPreparation.ReadVerified(project, report, Sha256File(report), inputs, [input]);
+            var calls = new List<IReadOnlyList<string>>();
+            var bridge = new BridgeClient("bridge.py", (arguments, _, _) =>
+            {
+                calls.Add(arguments);
+                if (arguments[3] == "build-pack")
                 {
-                    calls.Add(arguments);
-                    return Task.FromResult(new JsonObject
-                    {
-                        ["ok"] = true,
-                        ["archive"] = Path.Combine(root, "out", "a.mw3pack"),
-                        ["pack"] = Path.Combine(root, "out", "a.mw3pack"),
-                        ["message"] = "checked"
-                    });
-                });
-                var source = Path.Combine(root, "src");
-                var output = Path.Combine(root, "out");
-                var runtime = Path.Combine(root, "rt", "mw3.exe");
-                var stock = Path.Combine(root, "stock");
-                await bridge.BuildPackAsync(source, output, runtime, stock, CancellationToken.None, localModStudio: true);
-                await bridge.CheckPackAsync(Path.Combine(output, "a.mw3pack"), runtime, stock, CancellationToken.None, localModStudio: true);
-                await bridge.BuildPackAsync(source, output, runtime, stock);
-                await bridge.CheckPackAsync(Path.Combine(output, "a.mw3pack"), runtime, stock);
-                Require(calls.Count == 4, "Bridge pack calls were lost.");
-                Require(calls[0].Contains("--local-mod-studio") && calls[1].Contains("--local-mod-studio"),
-                    "The development context was not forwarded on build-pack and check-pack.");
-                Require(!calls[2].Contains("--local-mod-studio") && !calls[3].Contains("--local-mod-studio"),
-                    "An ordinary pack command carried --local-mod-studio.");
-                Require(calls[0][3] == "build-pack" && calls[1][3] == "check-pack", "Pack command order changed.");
-            }
-
-            // A checked development export installs through the real PackManager transaction.
-            {
-                var fixture = LauncherFixture(root, "install");
-                var settings = LauncherSettingsSnapshot.Load(fixture.Data);
-                var exportDirectory = Folder(root, "install-export");
-                var archive = BuildArchive(Path.Combine(exportDirectory, "studio-dev.mw3pack"),
-                    "studio-dev", "0.0.0", "studio build one");
-                var export = CheckedExport(exportDirectory, archive, development: true);
-                var calls = new List<IReadOnlyList<string>>();
-                var checker = RecordingChecker(calls);
-                var process = new StudioProcess();
-                var completion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-                var launched = false;
-                var service = new InstallAndTest(fixture.Layout, fixture.Data, checker,
-                    loadInputs: () => LauncherSettingsSnapshot.Resolve(settings, fixture.Layout, fixture.Data),
-                    runningGames: () => Array.Empty<int>(),
-                    createInstaller: (data, library) => new InstallAndTest.LauncherPackInstaller(new PackManager(data,
-                        entryTicks: new PackEntryTicks(data, gameIsRunning: () => false), packLibraryRoot: library)),
-                    launch: (_, _, _, _) => { launched = true; return new StudioLaunch(process, completion.Task); });
-                var result = await service.InstallAsync(export);
-                Require(result.Launched && launched, "Development install did not launch the session.");
-                Require(calls.Count == 1 && calls[0].Contains("--local-mod-studio"),
-                    "Install did not re-check the development export with the development context.");
-                var mods = Path.Combine(fixture.Data, "mods");
-                var packDirectory = Path.Combine(mods, "studio-dev");
-                Require(result.InstalledPack.DirectoryPath == packDirectory
-                    && File.Exists(Path.Combine(packDirectory, "mod", "mod.txt")),
-                    "Development pack was not installed into the resolved library.");
-                var receipt = Path.Combine(mods, LocalStudioDevelopment.FolderName, "studio-dev.json");
-                Require(File.Exists(receipt), "The launcher receipt was not written beside the pack.");
-                var parsed = LocalStudioDevelopment.Read(mods, "studio-dev");
-                Require(parsed != null && parsed.ArchiveSha256 == export.Sha256
-                    && parsed.RuntimeSha256 == Sha256File(fixture.Runtime),
-                    "The receipt does not bind the checked archive and tested runtime.");
-                var manager = new PackManager(fixture.Data,
-                    entryTicks: new PackEntryTicks(fixture.Data, gameIsRunning: () => false));
-                manager.RefreshPacks();
-                Require(manager.DiscoveryErrors.Count == 0
-                    && manager.Packs.Single(pack => pack.Id == "studio-dev").IsLocalStudioDevelopment,
-                    "The installed development pack was not admitted at discovery.");
-                completion.SetResult(0);
-                await result.SessionObservation!;
-            }
-
-            // The archive changing after the check is refused.
-            {
-                var fixture = LauncherFixture(root, "tamper");
-                var settings = LauncherSettingsSnapshot.Load(fixture.Data);
-                var exportDirectory = Folder(root, "tamper-export");
-                var archive = BuildArchive(Path.Combine(exportDirectory, "studio-dev.mw3pack"),
-                    "studio-dev", "0.0.0", "tamper target");
-                var export = CheckedExport(exportDirectory, archive, development: true);
-                var calls = new List<IReadOnlyList<string>>();
-                var checker = RecordingChecker(calls, _ => File.AppendAllText(export.Archive, "changed after check"));
-                var service = new InstallAndTest(fixture.Layout, fixture.Data, checker,
-                    loadInputs: () => LauncherSettingsSnapshot.Resolve(settings, fixture.Layout, fixture.Data),
-                    runningGames: () => Array.Empty<int>(),
-                    createInstaller: (_, _) => { throw new Exception("Tampered archive created an installer."); });
-                await ExpectAsync<InvalidDataException>(() => service.InstallAsync(export),
-                    "An archive changed after the check was installed.");
-                Require(!Directory.Exists(Path.Combine(fixture.Data, "mods", "studio-dev")),
-                    "Tampered archive left an installed pack.");
-            }
-
-            // An ordinary (non-development) export never sends the flag, and a reserved archive
-            // without the development context is refused by the ordinary launcher path.
-            {
-                var fixture = LauncherFixture(root, "ordinary");
-                var settings = LauncherSettingsSnapshot.Load(fixture.Data);
-                var exportDirectory = Folder(root, "ordinary-export");
-                var releaseArchive = BuildArchive(Path.Combine(exportDirectory, "studio-rel.mw3pack"),
-                    "studio-rel", "1.0.0", "release build");
-                var release = CheckedExport(exportDirectory, releaseArchive, development: false);
-                var calls = new List<IReadOnlyList<string>>();
-                var checker = RecordingChecker(calls);
-                var process = new StudioProcess();
-                var completion = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-                var service = new InstallAndTest(fixture.Layout, fixture.Data, checker,
-                    loadInputs: () => LauncherSettingsSnapshot.Resolve(settings, fixture.Layout, fixture.Data),
-                    runningGames: () => Array.Empty<int>(),
-                    createInstaller: (data, library) => new InstallAndTest.LauncherPackInstaller(new PackManager(data,
-                        entryTicks: new PackEntryTicks(data, gameIsRunning: () => false), packLibraryRoot: library)),
-                    launch: (_, _, _, _) => new StudioLaunch(process, completion.Task));
-                var result = await service.InstallAsync(release);
-                Require(result.Launched && calls.Count == 1 && !calls[0].Contains("--local-mod-studio"),
-                    "An ordinary export sent --local-mod-studio or skipped its check.");
-                Require(!File.Exists(Path.Combine(fixture.Data, "mods", LocalStudioDevelopment.FolderName, "studio-rel.json")),
-                    "An ordinary install wrote a development receipt.");
-                completion.SetResult(0);
-                await result.SessionObservation!;
-
-                // The same reserved archive without the development export is refused ordinarily.
-                var devArchive = BuildArchive(Path.Combine(exportDirectory, "studio-dev.mw3pack"),
-                    "studio-dev", "0.0.0", "local test build");
-                var devExport = CheckedExport(exportDirectory, devArchive, development: false);
-                calls.Clear();
-                await ExpectAsync<InvalidDataException>(() => service.InstallAsync(devExport),
-                    "Studio installed a reserved local build without the development context.");
-                try { await service.InstallAsync(devExport); }
-                catch (InvalidDataException error)
-                {
-                    Require(error.Message.Contains(PackCheck.ReservedEngineVersionCode)
-                        && error.Message.Contains("local Mod Studio test build")
-                        && error.Message.Contains("your own Mod Studio"),
-                        "Ordinary refusal lost its code or guidance: " + error.Message);
+                    var output = ArgValue(arguments, "--output")!;
+                    Directory.CreateDirectory(output);
+                    var archive = Path.Combine(output, "authored.mw3pack");
+                    // The mocked builder packages the actual verified staged payload.
+                    ZipFile.CreateFromDirectory(Path.Combine(ArgValue(arguments, "--source")!, "payload"), archive);
+                    return Task.FromResult(new JsonObject { ["ok"] = true, ["archive"] = archive });
                 }
-                Require(!File.Exists(Path.Combine(fixture.Data, "mods", LocalStudioDevelopment.FolderName, "studio-dev.json")),
-                    "Refused ordinary install wrote a receipt.");
-            }
+                duringCheck?.Invoke(arguments);
+                return Task.FromResult(new JsonObject { ["ok"] = true, ["pack"] = ArgValue(arguments, "--pack"), ["message"] = "checked" });
+            });
+            var exports = new PackExports(null!, bridge, launcher.Layout, launcher.Data, () => inputs);
+            return new(launcher.Layout, launcher.Data, launcher.Stock, launcher.Runtime, project, inputs, input,
+                report, preparation, bridge, exports, calls);
 
-            // A test installer that does not implement the development path gets a clear refusal.
+            static JsonObject Entry(string path, bool directory) => new()
             {
-                var fixture = LauncherFixture(root, "default-installer");
-                var settings = LauncherSettingsSnapshot.Load(fixture.Data);
-                var exportDirectory = Folder(root, "default-export");
-                var archive = BuildArchive(Path.Combine(exportDirectory, "studio-dev.mw3pack"),
-                    "studio-dev", "0.0.0", "default installer target");
-                var export = CheckedExport(exportDirectory, archive, development: true);
-                var installer = new StudioInstaller();
-                var service = new InstallAndTest(fixture.Layout, fixture.Data, RecordingChecker(new List<IReadOnlyList<string>>()),
-                    loadInputs: () => LauncherSettingsSnapshot.Resolve(settings, fixture.Layout, fixture.Data),
-                    runningGames: () => Array.Empty<int>(),
-                    createInstaller: (_, _) => installer,
-                    launch: (_, _, _, _) => throw new Exception("Refused install launched."));
-                await ExpectAsync<InvalidDataException>(() => service.InstallAsync(export),
-                    "The default installer accepted a development request.");
+                ["directory"] = directory, ["bytes"] = directory ? 0 : new FileInfo(path).Length,
+                ["sha256"] = directory ? "" : Sha256File(path)
+            };
+        }
+
+        private static Task<ExportRun> Export(PreparedFixture fixture, Action<string>? status = null) =>
+            fixture.Exports.ExportAsync(status: status, localModStudioDevelopment: true, preparation: fixture.Preparation);
+
+        private static InstallAndTest Installer(PreparedFixture fixture, Action? starting = null, Action? creating = null) =>
+            new(fixture.Layout, fixture.Data, fixture.Bridge, loadInputs: () => fixture.Inputs,
+                runningGames: () => Array.Empty<int>(), createInstaller: (data, library) =>
+                {
+                    creating?.Invoke();
+                    return new CoreCriticalModStudio.Sections.MechSection.WindowPackInstaller(new PackManager(data,
+                        entryTicks: new PackEntryTicks(data, gameIsRunning: () => false), packLibraryRoot: library),
+                        starting ?? (() => { }));
+                });
+
+        public static async Task<int> RunEvidenceProbeAsync(string root)
+        {
+            Require(DonorImportFeature.Enabled, "The evidence probe needs the process-local donor opt-in.");
+            var passed = 0;
+            await CopiedExportRefused(root);
+            passed++;
+            var basic = Prepared(root, "evidence-qualified");
+            var export = await Export(basic);
+            Require(basic.Calls.Count == 2 && basic.Calls.All(call => call.Contains("--local-mod-studio"))
+                && basic.Calls[0][3] == "build-pack" && basic.Calls[1][3] == "check-pack",
+                "Qualified export did not forward both development commands.");
+            Require(export.PreparationReportPath == basic.Report && export.PreparationReportSha256 == Sha256File(basic.Report),
+                "The checked export lost its preparation report binding.");
+            passed++;
+            await WindowInstallerDevelopment(root);
+            passed++;
+            foreach (var change in new[] { "report", "source", "staged-source", "input", "project", "dirty-project", "runtime", "stock", "archive", "clone", "copy", "superseded" })
+            {
+                var fixture = Prepared(root, "evidence-" + change);
+                var checkedExport = await Export(fixture);
+                switch (change)
+                {
+                    case "report": File.AppendAllText(fixture.Report, " "); break;
+                    case "source": File.AppendAllText(Path.Combine(fixture.Preparation.SourceDirectory, "payload", "mod", "mod.txt"), "changed"); break;
+                    case "staged-source": File.AppendAllText(Path.Combine(checkedExport.Directory, "source", "payload", "mod", "mod.txt"), "changed"); break;
+                    case "input": File.AppendAllText(fixture.Input, "changed"); break;
+                    case "project": File.AppendAllText(Path.Combine(fixture.Project.Folder, "project.json"), " "); break;
+                    case "dirty-project": fixture.Project.Project["model"] = "changed"; break;
+                    case "runtime": File.AppendAllText(fixture.Runtime, "changed"); break;
+                    case "stock": File.AppendAllText(Path.Combine(fixture.Stock, "Mech3.exe"), "changed"); break;
+                    case "archive": File.AppendAllText(checkedExport.Archive, "changed"); break;
+                    case "clone": checkedExport = checkedExport with { }; break;
+                    case "copy":
+                        var copied = Path.Combine(root, "copied-checked.mw3pack");
+                        File.Copy(checkedExport.Archive, copied);
+                        checkedExport = checkedExport with { Archive = copied };
+                        break;
+                    case "superseded": await Export(fixture); break;
+                }
+                var callsBefore = fixture.Calls.Count;
+                var refused = false;
+                try { await Installer(fixture).InstallAsync(checkedExport); }
+                catch (Exception error) when (error is InvalidDataException or InvalidOperationException or IOException) { refused = true; }
+                Require(refused && fixture.Calls.Count == callsBefore && !Directory.Exists(Path.Combine(fixture.Data, "mods", "studio-dev")),
+                    "Stale development " + change + " reached rechecking or installation.");
+                passed++;
             }
+            // The first check and the install-time check both revalidate after the child returns.
+            foreach (var duringInstall in new[] { false, true })
+            {
+                PreparedFixture? changing = null;
+                var mutate = false;
+                changing = Prepared(root, "during-check-" + duringInstall, _ =>
+                {
+                    if (mutate) File.AppendAllText(changing!.Report, " ");
+                });
+                if (duringInstall)
+                {
+                    var current = await Export(changing);
+                    mutate = true;
+                    await ExpectAsync<InvalidDataException>(() => Installer(changing).InstallAsync(current),
+                        "Preparation changed during install recheck was accepted.");
+                    Require(!Directory.Exists(Path.Combine(changing.Data, "mods", "studio-dev")), "Failed recheck installed a pack.");
+                }
+                else
+                {
+                    mutate = true;
+                    await ExpectAsync<InvalidDataException>(() => Export(changing), "Preparation changed during export check was accepted.");
+                    Require(changing.Exports.CheckedExport is null, "Failed export retained checked evidence.");
+                }
+                passed++;
+            }
+            var beforeCheck = Prepared(root, "before-development-check");
+            await ExpectAsync<InvalidDataException>(() => Export(beforeCheck, phase =>
+            {
+                if (phase == "Checking") File.AppendAllText(beforeCheck.Report, " ");
+            }), "Development checking used a preparation changed immediately before the check.");
+            Require(beforeCheck.Calls.Count == 1, "Stale preparation reached the first development check.");
+            passed++;
+            var beforeInstall = Prepared(root, "before-development-install");
+            var installExport = await Export(beforeInstall);
+            await ExpectAsync<InvalidDataException>(() => Installer(beforeInstall,
+                creating: () => File.AppendAllText(beforeInstall.Report, " ")).InstallAsync(installExport),
+                "Development installation used preparation changed after the recheck.");
+            Require(beforeInstall.Calls.Count == 3 && !Directory.Exists(Path.Combine(beforeInstall.Data, "mods", "studio-dev")),
+                "The final evidence guard did not stop installation.");
+            passed++;
+            foreach (var change in new[] { "mode", "project-root", "missing-input", "extra-source" })
+            {
+                var malformed = Prepared(root, "invalid-report-" + change);
+                var report = JsonNode.Parse(File.ReadAllText(malformed.Report))!.AsObject();
+                switch (change)
+                {
+                    case "mode": report["engine_mode"] = "release"; break;
+                    case "project-root": report["project_root"] = root; break;
+                    case "missing-input": report["input_files"]!.AsObject().Remove(malformed.Runtime); break;
+                    case "extra-source": File.WriteAllText(Path.Combine(malformed.Preparation.SourceDirectory, "unlisted.bin"), "unlisted"); break;
+                }
+                File.WriteAllText(malformed.Report, report.ToJsonString());
+                var refused = false;
+                try { DevelopmentPreparation.ReadVerified(malformed.Project, malformed.Report, Sha256File(malformed.Report),
+                    malformed.Inputs, [malformed.Input]); }
+                catch (Exception error) when (error is InvalidDataException or IOException) { refused = true; }
+                Require(refused, "Malformed preparation report was accepted: " + change);
+                passed++;
+            }
+            var preexisting = Prepared(root, "preexisting-output");
+            await ExpectAsync<InvalidDataException>(() => Export(preexisting, phase =>
+            {
+                if (phase != "Building") return;
+                var run = Directory.GetDirectories(Path.Combine(preexisting.Project.Folder, "build"), "pack-*").Single();
+                Directory.CreateDirectory(Path.Combine(run, "output"));
+                File.Copy(Path.Combine(preexisting.Preparation.Directory, "fixture.mw3pack"), Path.Combine(run, "output", "copied.mw3pack"));
+            }), "A preexisting copied archive was accepted as a fresh build.");
+            Require(preexisting.Calls.Count == 0, "Preexisting build output reached the bridge.");
+            passed++;
+            // Even with the donor guard on, public flags and an export flag alone confer no evidence.
+            var bare = Prepared(root, "bare-flags");
+            await ExpectAsync<InvalidDataException>(() => bare.Exports.ExportAsync(localModStudioDevelopment: true), "Bare export flag was accepted.");
+            await ExpectAsync<InvalidDataException>(() => bare.Bridge.BuildPackAsync(root, root, bare.Runtime, bare.Stock,
+                localModStudio: true), "Bare build flag was accepted with guard enabled.");
+            await ExpectAsync<InvalidDataException>(() => bare.Bridge.CheckPackAsync(export.Archive, bare.Runtime, bare.Stock,
+                localModStudio: true), "Bare check flag was accepted with guard enabled.");
+            Require(bare.Calls.Count == 0, "Bare flag reached a development bridge command.");
+            passed++;
+            Console.WriteLine(new JsonObject { ["ok"] = true, ["flags"] = basic.Calls.Count(call => call.Contains("--local-mod-studio")), ["export_flag"] = export.LocalModStudioDevelopment,
+                ["passed"] = passed, ["failed"] = 0, ["skipped"] = 0 }.ToJsonString());
+            return 0;
         }
 
         /// <summary>
         /// Child-process probe: with the donor import feature enabled in the child, the export
-        /// forwards --local-mod-studio on build-pack and check-pack. Program.cs owns the probe
-        /// itself because it reuses the export fixture helpers.
+        /// verifies preparation freshness, forwarding and installation through the real window adapter.
         /// </summary>
         public static async Task ProbeAsync()
         {
@@ -348,5 +420,8 @@ internal static partial class LocalDevelopmentPackChecks
                 "The probe did not forward --local-mod-studio on both pack commands: " + result.ToJsonString());
             Require(result["export_flag"]?.GetValue<bool>() == true,
                 "The checked export did not record the development context.");
+            Require(result["passed"]?.GetValue<int>() == 25 && result["failed"]?.GetValue<int>() == 0
+                && result["skipped"]?.GetValue<int>() == 0, "Evidence probe coverage changed: " + result.ToJsonString());
+            Console.WriteLine("Development preparation evidence: " + result["passed"] + " passed, 0 failed, 0 skipped.");
         }
 }

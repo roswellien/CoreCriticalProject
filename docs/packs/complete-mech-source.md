@@ -229,3 +229,52 @@ releases for the coming donor export are assigned by the release maintainer in
 compared by integer component; while a required gate such as `stock_shares_v1` or
 `cockpit_visual_v1` is still null, that export's release mode is refused and only the
 explicit local development path remains. `0.0.0` is never an assigned release.
+
+
+The Studio preparation intake is available ahead of the donor preparation command.
+It does not generate closure data or qualify a donor. A preparation adapter calls
+`DevelopmentPreparation.ReadVerified` with the open, saved project, the report's
+absolute path and SHA-256, the independently resolved launcher inputs, and the
+complete input list that the adapter actually used. The donor feature guard must
+be enabled in this Studio process. The report must live inside this project's
+`build/` directory, beside the prepared `source/` tree, and have this closed v1
+field set:
+
+- `version`: `1`; `engine_mode`: `development`.
+- `project_root`, `runtime_path`, `stock_root`: absolute identities matching the
+  caller's project and launcher inputs. They never choose command-line paths.
+- `source_files`: the exact prepared source inventory, including directories,
+  keyed by safe relative paths with `/` separators.
+- `input_files`: absolute file identities matching the adapter's independent input
+  list plus the runtime, selected stock executable, and all present project
+  documents (`project.json`, `studio.json`, `fit.json`, `loadout.json`, and
+  `normal-maps.json`). The adapter must include every other file its preparation
+  consumed, including stock resources and selected model/configuration inputs.
+
+Each inventory entry has exactly `directory` (boolean), `bytes` (nonnegative
+integer), and `sha256` (64 hexadecimal digits for files, empty for directories).
+Directory entries have zero bytes and cannot appear in `input_files`. Source keys
+use portable `/` separators; native separators are used only for filesystem access.
+Hexadecimal digest casing is accepted either way and normalized for comparisons.
+The report
+is capped at 2 MiB, each table at 10,000 entries, and each inventory at the pack
+size limit. Links, case collisions, unlisted source entries, stale bytes, changed
+project documents and unsaved project edits refuse the preparation. These tables
+are build-only evidence and never enter the pack payload.
+
+`PackExports` copies that exact source into a fresh owned pack run, builds into
+previously absent output, then checks the returned archive with its SHA-256 and
+preparation revalidated. Only that successful call creates process-owned checked
+export evidence. It binds the archive path and digest, staged source, report path
+and digest, current input hashes and owning export instance. A bare development
+boolean, a copied archive, a report assertion, or a cloned/reopened export cannot
+supply it. Public bridge calls carrying only the development boolean refuse.
+
+Install & Test revalidates this evidence immediately before its development check
+and immediately before the real installer call, with the archive held against
+writes. A report/source/input/runtime change requires preparing and exporting
+again. `ExportRun.PreparationReportPath` and `PreparationReportSha256` expose the
+bound report identity for diagnostics; the launcher receipt retains the matching
+preparation directory. The ordinary authored-source export and ordinary archive
+install APIs keep their existing behavior. Donor preparation and UI orchestration
+remain separate integration work.

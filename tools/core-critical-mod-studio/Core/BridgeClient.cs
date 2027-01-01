@@ -215,8 +215,27 @@ public sealed class BridgeClient
     public static readonly TimeSpan BuildTimeout = TimeSpan.FromMinutes(12);
     public static readonly TimeSpan CheckTimeout = TimeSpan.FromMinutes(6);
 
-    public async Task<string> BuildPackAsync(string source, string output, string runtime,
+    public Task<string> BuildPackAsync(string source, string output, string runtime,
         string stock, CancellationToken cancellation = default, bool localModStudio = false)
+    {
+        if (localModStudio)
+            throw new InvalidDataException("Development build requires verified Studio preparation evidence.");
+        return BuildPackCoreAsync(source, output, runtime, stock, cancellation, false);
+    }
+
+    internal Task<string> BuildDevelopmentPackAsync(string source, string output, LauncherInputs inputs,
+        DevelopmentPreparation preparation, CancellationToken cancellation)
+    {
+        preparation.RequireCurrent(inputs);
+        ExportSource.RequireSameInventory(preparation.SourceInventory, ExportSource.Inventory(source, 10000, PackStorage.MaxExpandedBytes),
+            "The staged development source differs from its preparation.");
+        ExportSource.RequireUnlinkedPath(output, allowMissing: true);
+        if (Path.Exists(output)) throw new InvalidDataException("Development build output must be fresh.");
+        return BuildPackCoreAsync(source, output, inputs.RuntimeExecutable, inputs.StockRoot, cancellation, true);
+    }
+
+    private async Task<string> BuildPackCoreAsync(string source, string output, string runtime,
+        string stock, CancellationToken cancellation, bool localModStudio)
     {
         var expectedOutput = Path.TrimEndingDirectorySeparator(Path.GetFullPath(output));
         var arguments = new List<string>
@@ -238,8 +257,25 @@ public sealed class BridgeClient
         return archive;
     }
 
-    public async Task<string> CheckPackAsync(string pack, string runtime, string stock,
+    public Task<string> CheckPackAsync(string pack, string runtime, string stock,
         CancellationToken cancellation = default, bool localModStudio = false)
+    {
+        if (localModStudio)
+            throw new InvalidDataException("Development checking requires an archive built by this Studio process.");
+        return CheckPackCoreAsync(pack, runtime, stock, cancellation, false);
+    }
+
+    internal Task<string> CheckDevelopmentPackAsync(string pack, LauncherInputs inputs,
+        DevelopmentBuild built, CancellationToken cancellation)
+    {
+        built.RequireCurrent(inputs);
+        if (!Path.GetFullPath(pack).Equals(built.Archive, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("The development check is for a different archive.");
+        return CheckPackCoreAsync(pack, inputs.RuntimeExecutable, inputs.StockRoot, cancellation, true);
+    }
+
+    private async Task<string> CheckPackCoreAsync(string pack, string runtime, string stock,
+        CancellationToken cancellation, bool localModStudio)
     {
         var expectedPack = Path.GetFullPath(pack);
         var arguments = new List<string>

@@ -93,6 +93,12 @@ WpfTestApplication? wpf = null;
 try
 {
     if (args.Contains("--p10-regressions-only")) return await LocalDevelopmentPackChecks.RunP10RegressionsAsync(root);
+    if (args.Contains("--p10-window-installer-probe"))
+    {
+        await LocalDevelopmentPackChecks.WindowInstallerDevelopment(root);
+        Console.WriteLine("{\"ok\":true}");
+        return 0;
+    }
     // Uses the shared fixtures, so it runs here, after the temporary root exists.
     if (args.Contains("--local-development-export-probe")) return await LocalDevelopmentExportProbe();
     wpf = await WpfTestApplication.StartAsync();
@@ -3465,47 +3471,7 @@ async Task StudioSessionObservation()
 // Child-process probe for the local Mod Studio development export: spawned with the donor
 // import feature enabled, so PackExports accepts the development context and must forward
 // --local-mod-studio on both pack commands.
-async Task<int> LocalDevelopmentExportProbe()
-{
-    Require(DonorImportFeature.Enabled, "The probe child must run with the donor import feature enabled.");
-    var fixture = await ExportFixture("local-development-export");
-    var inputs = LauncherInputFixture("local-development-export-inputs");
-    var settings = LauncherSettingsSnapshot.Load(inputs.Data);
-    // The export fixture's stock is the admitted stock for both staging and bridge calls.
-    File.Copy(Path.Combine(inputs.Stock, "Mech3.exe"), Path.Combine(fixture.Stock, "Mech3.exe"));
-    settings.GamePath = Path.Combine(fixture.Stock, "Mech3.exe");
-    var calls = new List<IReadOnlyList<string>>();
-    string? lastArchive = null;
-    var bridge = new BridgeClient("bridge.py", (arguments, _, _) =>
-    {
-        calls.Add(arguments);
-        if (arguments[3] == "build-pack")
-        {
-            var output = ArgValue(arguments, "--output")!;
-            Directory.CreateDirectory(output);
-            lastArchive = Path.Combine(output, "authored.mw3pack");
-            File.WriteAllText(lastArchive, "authored development archive bytes");
-            return Task.FromResult(new JsonObject { ["ok"] = true, ["archive"] = lastArchive });
-        }
-        return Task.FromResult(new JsonObject { ["ok"] = true, ["pack"] = lastArchive, ["message"] = "checked" });
-    });
-    var exports = new PackExports(new ExportSource(fixture.Project, fixture.Runs, ExportTime), bridge,
-        inputs.Layout, inputs.Data, () => LauncherSettingsSnapshot.Resolve(settings, inputs.Layout, inputs.Data));
-    var export = await exports.ExportAsync(localModStudioDevelopment: true);
-    Require(export.LocalModStudioDevelopment && exports.CheckedExport == export
-        && export.Sha256 == PackExports.HashArchive(export.Archive),
-        "The development export did not record its context or digest.");
-    Require(calls.Count == 2 && calls.All(call => call.Contains("--local-mod-studio"))
-        && calls[0][3] == "build-pack" && calls[1][3] == "check-pack",
-        "The development context was not forwarded on both pack commands.");
-    Console.WriteLine(new JsonObject
-    {
-        ["ok"] = true,
-        ["flags"] = calls.Count(call => call.Contains("--local-mod-studio")),
-        ["export_flag"] = export.LocalModStudioDevelopment
-    }.ToJsonString());
-    return 0;
-}
+Task<int> LocalDevelopmentExportProbe() => LocalDevelopmentPackChecks.RunEvidenceProbeAsync(root);
 
 bool TryCreateDirLink(string linkPath, string targetPath, out string? reason)
 {

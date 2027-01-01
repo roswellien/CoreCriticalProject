@@ -90,17 +90,19 @@ public sealed class InstallAndTest
             throw new InvalidOperationException(NativeGameRunner.ModularExtraArgumentsRefusal);
         RequireGameClosed();
         RequireCheckedBytes(export);
-        await bridge.CheckPackAsync(export.Archive, inputs.RuntimeExecutable, inputs.StockRoot, cancellation,
-            export.LocalModStudioDevelopment);
+        var developmentBuild = export.LocalModStudioDevelopment ? export.RequireDevelopment(inputs) : null;
+        if (developmentBuild is not null)
+            await bridge.CheckDevelopmentPackAsync(export.Archive, inputs, developmentBuild, cancellation);
+        else
+            await bridge.CheckPackAsync(export.Archive, inputs.RuntimeExecutable, inputs.StockRoot, cancellation);
         // Keep the bytes stable from the final hash check through the installer read.
         using var archiveGuard = new FileStream(export.Archive, FileMode.Open, FileAccess.Read, FileShare.Read);
         RequireCheckedBytes(export);
         cancellation.ThrowIfCancellationRequested();
         // A local Mod Studio development export carries its evidence into the launcher's
         // receipt transaction; the archive digest is re-verified against the checked bytes.
-        var development = export.LocalModStudioDevelopment
-            ? BuildDevelopmentRequest(export, inputs)
-            : null;
+        developmentBuild?.RequireCurrent(inputs, export);
+        var development = developmentBuild is not null ? BuildDevelopmentRequest(export, inputs) : null;
 
         // Both construction and Refresh create coordination/storage files. They belong strictly
         // after the read-only guards and final cancellation check.
@@ -110,6 +112,7 @@ public sealed class InstallAndTest
         installer.Refresh(new List<string>(activePacks));
         var activeDirectories = installer.ActiveDirectories.ToArray();
         cancellation.ThrowIfCancellationRequested();
+        developmentBuild?.RequireCurrent(inputs, export);
         var installed = await installer.InstallAsync(export, development, progress);
         foreach (var warning in installed.DefaultTickWarnings)
             Log(log, warning.EntryId + ": " + warning.Reason);
@@ -163,8 +166,9 @@ public sealed class InstallAndTest
 
     /// <summary>
     /// The verified evidence for a local Mod Studio development install: the checked archive's
-    /// digest, this export run's preparation directory, and the digest and version of the
-    /// runtime that the export was checked against.
+    /// digest, the verified preparation directory, and the digest and version of the
+    /// runtime that the export was checked against. The process-owned export evidence
+    /// retains the preparation report's exact path and digest.
     /// </summary>
     private static LocalStudioDevelopmentRequest BuildDevelopmentRequest(ExportRun export, LauncherInputs inputs)
     {
@@ -187,7 +191,7 @@ public sealed class InstallAndTest
         if (runtimeVersion.Length == 0 || runtimeVersion.Length > 80)
             throw new InvalidDataException("The tested runtime does not report a usable version.");
         return new LocalStudioDevelopmentRequest(archiveSha256,
-            Path.GetFullPath(export.Directory), runtimeSha256, runtimeVersion);
+            export.RequireDevelopment(inputs).Preparation.Directory, runtimeSha256, runtimeVersion);
     }
 
     private static void RequireWritableRootOutsideStock(string writable, string stock)

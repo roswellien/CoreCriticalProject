@@ -57,22 +57,33 @@ internal static partial class LocalDevelopmentPackChecks
             "Forged origin created a development receipt.");
     }
 
-    private static async Task WindowInstallerDevelopment(string root)
+    public static async Task WindowInstallerDevelopment(string root)
     {
-        var fixture = LauncherFixture(root, "p10-window");
-        var output = Folder(root, "p10-window-export");
-        var archive = BuildArchive(Path.Combine(output, "window.mw3pack"), "window-pack", "0.0.0", "real window adapter");
-        var export = CheckedExport(output, archive, development: true);
-        var manager = new PackManager(fixture.Data,
-            entryTicks: new PackEntryTicks(fixture.Data, gameIsRunning: () => false));
+        if (!DonorImportFeature.Enabled)
+        {
+            var child = new ContentToolClient(Environment.ProcessPath!);
+            var childResult = await child.RunAsync(["--p10-window-installer-probe"], timeout: TimeSpan.FromSeconds(120),
+                environment: new Dictionary<string, string?> { [DonorImportFeature.EnvironmentVariable] = "1" });
+            Require(childResult["ok"]?.GetValue<bool>() == true, "The real window installer child failed.");
+            return;
+        }
+        var fixture = Prepared(root, "p10-window");
+        var export = await Export(fixture);
         var startingCalls = 0;
-        // This is the actual adapter constructed by MechSection's Install button, without creating a WPF window.
-        IStudioPackInstaller installer = new MechSection.WindowPackInstaller(manager, () => startingCalls++);
-        var request = new LocalStudioDevelopmentRequest(export.Sha256, output, Sha256File(fixture.Runtime), "1.2.3-test");
-        var installed = await installer.InstallAsync(export, request, null);
-        Require(startingCalls == 1, "The window adapter did not preserve its Installing phase callback.");
-        var admitted = LocalStudioDevelopment.TryAdmit(manager.ModsRoot, installed.DirectoryPath, out _, out var error);
-        Require(installed.IsLocalStudioDevelopment && admitted,
-            "The window adapter did not install matching development evidence: " + error);
+        using var cancellation = new CancellationTokenSource();
+        var result = await Installer(fixture, () => startingCalls++).InstallAsync(export,
+            new CancelAfterInstallation(cancellation), cancellation: cancellation.Token);
+        Require(result.Cancelled && !result.Launched && startingCalls == 1,
+            "The real window adapter did not preserve its phase or attempted a game launch.");
+        var manager = new PackManager(fixture.Data, entryTicks: new PackEntryTicks(fixture.Data, gameIsRunning: () => false));
+        manager.RefreshPacks();
+        var installed = manager.Packs.Single();
+        Require(installed.IsLocalStudioDevelopment && LocalStudioDevelopment.TryAdmit(manager.ModsRoot,
+            installed.DirectoryPath, out _, out _), "The window adapter did not install matching development evidence.");
+        var selected = NativeGameRunner.SelectLaunchPacks(fixture.Inputs.Settings, fixture.Data, false,
+            [installed.DirectoryPath], fixture.Runtime);
+        Require(selected.LibraryArguments.SequenceEqual(new[] { "--pack-library", manager.ModsRoot })
+            && selected.Models.Count == 0 && selected.UiPacks.Count == 0 && selected.SkinPacks.Count == 0,
+            "The real installed window export failed production launch selection.");
     }
 }
