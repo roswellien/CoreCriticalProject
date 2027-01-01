@@ -14,15 +14,21 @@ internal static class CampaignMapImportChecks
     {
         await CheckInstallOnlyAsync(root);
         CheckSharedFactory(root);
+        CheckReadPackManifestAndHash(root);
         await CheckHappyBuildImportAsync(root);
         await CheckSkippableProblemsAsync(root);
         await CheckBlockingProblemStopsAsync(root);
         await CheckExportedPackAsync(root);
+        await CheckSwappedExportedPackAsync(root);
         await CheckCancelAtEachStepAsync(root);
+        await CheckCancelWithoutInstallAttemptAsync(root);
+        await CheckCancelAtMissionChoiceAsync(root);
         await CheckReplacedProjectAsync(root);
         await CheckPackAfterInstallAsync(root);
         await CheckSamePackAlreadyInstalledAsync(root);
+        await CheckBrokenInstalledPackAsync(root);
         await CheckReplaceQuestionAsync(root);
+        await CheckDirtyMapProjectAsync(root);
     }
 
     // ----- InstallAndTest.InstallOnlyAsync -----
@@ -95,9 +101,29 @@ internal static class CampaignMapImportChecks
         });
         var result = await service.InstallOnlyAsync(run);
         Require(!result.Launched && !result.Cancelled && !result.Warnings.Any()
-            && result.Message.Contains("Pack installed at")
+            && result.Message == "Installed."
             && events.SequenceEqual(new[] { "check-pack", "factory", "refresh", "install" }),
             "InstallOnlyAsync did not check, install and stop without launching.");
+
+        // A modular content profile only blocks a launch; InstallOnlyAsync never launches.
+        var modularSettings = new LauncherSettings
+        {
+            GamePath = stock, PackFolder = library, ModularContentProfile = "arena"
+        };
+        var modularInputs = new LauncherInputs(modularSettings, stock, runtime);
+        var modularService = new InstallAndTest(layout, data, bridge,
+            loadInputs: () => modularInputs,
+            runningGames: () => Array.Empty<int>(),
+            createInstaller: (_, _) => new FakeInstaller
+            {
+                InstallAction = (_, _) => Task.FromResult(installed)
+            },
+            launch: (_, _, _, _) => throw new Exception("The game was started."));
+        var modularOnly = await modularService.InstallOnlyAsync(run);
+        Require(!modularOnly.Launched && modularOnly.Message == "Installed.",
+            "InstallOnlyAsync refused a modular content profile although it never launches.");
+        await ExpectAsync<InvalidOperationException>(() => modularService.InstallAsync(run),
+            "InstallAsync lost its modular-content-profile refusal.");
 
         // A cancel that arrives while the installer writes keeps the transaction and says so.
         using var cts = new CancellationTokenSource();
@@ -126,6 +152,29 @@ internal static class CampaignMapImportChecks
         var exports = MapExports.CreateDefault(map, layout, Folder(root, "factory-data"));
         Require(exports.Newest is null, "A fresh shared MapExports claimed a checked pack.");
         exports.Close();
+    }
+
+    // ----- one-open manifest read and archive hash -----
+
+    private static void CheckReadPackManifestAndHash(string root)
+    {
+        var archive = WritePackZip(
+            Path.Combine(Folder(root, "manifest-hash-packs"), "ridge-1.0.0.mw3pack"),
+            "ridge", "1.0.0");
+        var (manifest, hash) = CampaignMapImport.ReadPackManifestAndHash(archive);
+        Require(hash == PackExports.HashArchive(archive)
+            && manifest.Id == "ridge" && manifest.Version == "1.0.0"
+            && manifest.Fingerprint == PackJsonFingerprint("ridge", "1.0.0")
+            && CampaignMapImport.ReadPackManifest(archive) == manifest,
+            "ReadPackManifestAndHash did not read the manifest and hash the same open file.");
+
+        // Replacing the file changes what the same reader sees, so a post-check re-hash
+        // can tell a swapped archive from the checked one.
+        WritePackZip(archive, "other", "9.9.9");
+        var swapped = CampaignMapImport.ReadPackManifestAndHash(archive);
+        Require(swapped.Sha256 != hash && swapped.Manifest.Id == "other"
+            && swapped.Manifest.Fingerprint != manifest.Fingerprint,
+            "ReadPackManifestAndHash did not notice a replaced archive.");
     }
 
     // ----- the import flow -----
@@ -159,7 +208,7 @@ internal static class CampaignMapImportChecks
             && f.MapsCalls == 2 && result.RefreshedMaps!.Packs.Count == 1
             && result.Status.Contains("Added mission m01")
             && result.DetailLines.Any(line => line.Contains("not used in the game yet")
-                && line.Contains("lighting.fog") && line.Contains("#1019")),
+                && line.Contains("fog") && !line.Contains("#1019")),
             "The happy import lost the game check, the install, the refresh or the not-in-game note.");
         Require(!result.InstalledNotAdded, "A successful import was marked installed-not-added.");
 
@@ -264,6 +313,24 @@ internal static class CampaignMapImportChecks
             "A non-.mw3pack file was not refused.");
     }
 
+    // A .mw3pack swapped between the manifest read, the game check and the install hash is
+    // refused instead of installed.
+    private static async Task CheckSwappedExportedPackAsync(string root)
+    {
+        var f = NewFixture(root, "exported-swapped");
+        f.ExportedPackFile = WritePackZip(
+            Path.Combine(Folder(root, "exported-swapped-packs"), "ridge-1.0.0.mw3pack"),
+            "ridge", "1.0.0");
+        f.SwapDuringCheck = true;
+        f.Choices.Enqueue(1);              // use an exported pack
+        await ExpectAsync<InvalidDataException>(() => f.CreateImport().RunAsync(
+            f.Campaign, () => f.StillCurrent, null, f.Cancellation.Token),
+            "A pack swapped during the game check was not refused.");
+        Require(f.ImportChecks.Count == 1 && f.Installs.Count == 0
+            && f.Campaign.Missions.Count == 0,
+            "A swapped pack was installed or added to the campaign.");
+    }
+
     private static async Task CheckCancelAtEachStepAsync(string root)
     {
         // Cancel during the project check: nothing is built or installed.
@@ -317,7 +384,7 @@ internal static class CampaignMapImportChecks
         var racedResult = await raced.CreateImport().RunAsync(
             raced.Campaign, () => raced.StillCurrent, null, raced.Cancellation.Token);
         Require(racedResult.InstalledNotAdded && racedResult.AddedMission is null
-            && raced.Campaign.Missions.Count == 0 && raced.Installs.Count == 1 && raced.MapsCalls == 3
+            && raced.Campaign.Missions.Count == 0 && raced.Installs.Count == 1 && raced.MapsCalls == 2
             && racedResult.Status.Contains("installed, not added"),
             "A cancel racing a landed install was not reported as installed, not added.");
 
@@ -348,6 +415,41 @@ internal static class CampaignMapImportChecks
             && refreshResult.Status.Contains("installed, not added")
             && refreshResult.RefreshedMaps!.Packs.Count == 1,
             "A cancel during the post-install refresh did not refresh and report.");
+    }
+
+    // Cancelling while the same pack is already installed (install skipped) is a plain cancel,
+    // not "installed, not added": this operation never installed anything.
+    private static async Task CheckCancelWithoutInstallAttemptAsync(string root)
+    {
+        var f = NewFixture(root, "cancel-skipped-install");
+        f.Choices.Enqueue(0);                          // build
+        f.Maps.Enqueue(Library(InstalledRidge(f)));    // same usable bytes: install skipped
+        f.CancelDuringRefresh = true;                  // the post-skip refresh is cancelled
+        f.Maps.Enqueue(Library(InstalledRidge(f)));
+        await ExpectAsync<OperationCanceledException>(() => f.CreateImport().RunAsync(
+            f.Campaign, () => f.StillCurrent, null, f.Cancellation.Token),
+            "A cancel on the skipped-install path did not surface as a plain cancel.");
+        Require(f.Campaign.Missions.Count == 0 && f.Installs.Count == 0 && f.MapsCalls == 2,
+            "A cancel on the skipped-install path installed or added something.");
+    }
+
+    // A cancel that lands while the mission-choice question is open must not add the mission,
+    // but an already completed install is still reported installed-not-added.
+    private static async Task CheckCancelAtMissionChoiceAsync(string root)
+    {
+        var f = NewFixture(root, "cancel-at-choice");
+        f.Choices.Enqueue(0);                          // build
+        f.YesNo.Enqueue(true);                         // install
+        f.Maps.Enqueue(Library());
+        f.Maps.Enqueue(Library(TwoMissionRidge(f)));   // the refresh
+        f.CancelDuringMissionChoice = true;
+        f.Choices.Enqueue(1);                          // a valid choice, then cancel
+        f.Maps.Enqueue(Library(TwoMissionRidge(f)));   // the probe in the cancel handler
+        var result = await f.CreateImport().RunAsync(
+            f.Campaign, () => f.StillCurrent, null, f.Cancellation.Token);
+        Require(result.InstalledNotAdded && result.AddedMission is null
+            && f.Campaign.Missions.Count == 0 && f.Installs.Count == 1,
+            "A cancel at the mission choice still added the mission.");
     }
 
     private static async Task CheckReplacedProjectAsync(string root)
@@ -408,8 +510,11 @@ internal static class CampaignMapImportChecks
         Require(severalResult.AddedMission is { World: "ridge", MissionNumber: 2 }
             && several.Campaign.Missions.Count == 1
             && several.ChoiceQuestions.Count == 2
+            && several.ChoiceQuestions[0].Sentence.Contains("Changes made since that export")
+            && several.ChoiceQuestions[1].Title.Contains("Choose the mission")
+            && several.ChoiceQuestions[1].Sentence == "The pack has more than one mission."
             && several.ChoiceQuestions[1].Options.SequenceEqual(new[] { "Mission 1", "Mission 2" }),
-            "A pack with several missions did not offer the choice or added the wrong one.");
+            "A pack with several missions did not offer the explained choice or added the wrong one.");
     }
 
     private static async Task CheckSamePackAlreadyInstalledAsync(string root)
@@ -427,7 +532,61 @@ internal static class CampaignMapImportChecks
             "An already installed identical pack did not skip the install and say so.");
     }
 
-    private static async Task CheckReplaceQuestionAsync(string root)
+    // An installed pack with the same bytes but a damaged payload is not "the same bytes":
+    // the flow must offer to replace it instead of failing later.
+    private static async Task CheckBrokenInstalledPackAsync(string root)
+    {
+        var f = NewFixture(root, "already-broken");
+        f.Choices.Enqueue(0);                          // build
+        f.YesNo.Enqueue(true);                         // install over the broken one
+        f.Maps.Enqueue(Library(BrokenRidge(f)));       // same version and fingerprint, unusable
+        f.Maps.Enqueue(Library(InstalledRidge(f)));    // the refresh after the install
+        var result = await f.CreateImport().RunAsync(
+            f.Campaign, () => f.StillCurrent, null, f.Cancellation.Token);
+        Require(result.AddedMission is not null && f.Installs.Count == 1
+            && f.Questions.Count == 1
+            && f.Questions[0].Message.Contains("replaces the installed version"),
+            "A damaged installed pack did not prompt a reinstall.");
+    }
+
+    // Opening a map project with duplicate asset ids dirties it; the repair is written only
+    // after the modder agrees, and a No stops without touching the files.
+    private static async Task CheckDirtyMapProjectAsync(string root)
+    {
+        var no = NewFixture(root, "dirty-no");
+        MakeDirtyMap(no);
+        var projectPath = Path.Combine(no.MapFolder, "project.json");
+        var before = File.ReadAllBytes(projectPath);
+        no.YesNo.Enqueue(false);                       // do not save the repairs
+        var stopped = await no.CreateImport().RunAsync(
+            no.Campaign, () => no.StillCurrent, null, no.Cancellation.Token);
+        Require(stopped.AddedMission is null && no.Campaign.Missions.Count == 0
+            && stopped.Status.Contains("not saved")
+            && no.Questions.Count == 1
+            && no.Questions[0].Message.Contains("duplicate asset_id")
+            && File.ReadAllBytes(projectPath).SequenceEqual(before)
+            && no.Calls.Count == 0 && no.Installs.Count == 0,
+            "Answering No to saving a dirty map project still wrote or checked it.");
+
+        var yes = NewFixture(root, "dirty-yes");
+        MakeDirtyMap(yes);
+        var yesPath = Path.Combine(yes.MapFolder, "project.json");
+        var yesBefore = File.ReadAllBytes(yesPath);
+        yes.YesNo.Enqueue(true);                       // save the repairs
+        yes.Choices.Enqueue(0);                        // build
+        yes.YesNo.Enqueue(true);                       // install
+        yes.Maps.Enqueue(Library());
+        yes.Maps.Enqueue(Library(InstalledRidge(yes)));
+        var result = await yes.CreateImport().RunAsync(
+            yes.Campaign, () => yes.StillCurrent, null, yes.Cancellation.Token);
+        Require(result.AddedMission is not null
+            && yes.Questions[0].Message.Contains("duplicate asset_id")
+            && !File.ReadAllBytes(yesPath).SequenceEqual(yesBefore)
+            && yes.Calls.Contains("map-check-project"),
+            "Answering Yes did not save the opening repairs before checking.");
+    }
+
+    private static void CheckReplaceQuestionAsync(string root)
     {
         // A different version is installed: the question says it replaces version X with Y.
         var f = NewFixture(root, "replace-no");
@@ -484,6 +643,8 @@ internal static class CampaignMapImportChecks
         public bool CancelDuringBuild;
         public bool CancelDuringRefresh;
         public bool ReplaceDuringInstall;
+        public bool SwapDuringCheck;
+        public bool CancelDuringMissionChoice;
         public string InstallMode = "ok";
         public string? BuiltArchive;
         public bool BuildSawSkip;
@@ -496,7 +657,8 @@ internal static class CampaignMapImportChecks
         public readonly Queue<int> Choices = new();
         public readonly Queue<bool> YesNo = new();
         public readonly List<(string Title, string Message)> Questions = new();
-        public readonly List<(string Title, IReadOnlyList<string> Options)> ChoiceQuestions = new();
+        public readonly List<(string Title, string Sentence, IReadOnlyList<string> Options)>
+            ChoiceQuestions = new();
         public bool StillCurrent = true;
         public CancellationTokenSource Cancellation = new();
 
@@ -506,9 +668,11 @@ internal static class CampaignMapImportChecks
             {
                 PickMapProjectFolder = _ => MapFolder,
                 PickExportedPack = _ => ExportedPackFile,
-                AskChoice = (title, options) =>
+                AskChoice = (title, sentence, options) =>
                 {
-                    ChoiceQuestions.Add((title, options));
+                    ChoiceQuestions.Add((title, sentence, options));
+                    if (CancelDuringMissionChoice && ChoiceQuestions.Count == 2)
+                        Cancellation.Cancel();
                     return Choices.Count > 0 ? Choices.Dequeue() : -1;
                 },
                 AskYesNo = (title, message) =>
@@ -532,6 +696,8 @@ internal static class CampaignMapImportChecks
                 CheckPack = (archive, _, _) =>
                 {
                     ImportChecks.Add(archive);
+                    if (SwapDuringCheck && archive == ExportedPackFile)
+                        WritePackZip(archive, "other", "9.9.9");
                     return Task.CompletedTask;
                 },
                 ResolveInputsAndLibrary = () => (Inputs, ModsRoot),
@@ -679,6 +845,28 @@ internal static class CampaignMapImportChecks
 
     private static CampaignMap InstalledRidge(Fixture f) =>
         PackWithOneMission(f.PackId, f.PackVersion, PackJsonFingerprint(f.PackId, f.PackVersion));
+
+    // Same id, version and fingerprint as the built pack, but a damaged payload.
+    private static CampaignMap BrokenRidge(Fixture f)
+    {
+        var missions = new List<CampaignMapMission>();
+        var map = new CampaignMap(f.PackId, "Ridge", f.PackVersion,
+            PackJsonFingerprint(f.PackId, f.PackVersion), false, "missing payload file",
+            missions.AsReadOnly());
+        missions.Add(new CampaignMapMission(map, f.PackId, 1));
+        return map;
+    }
+
+    // Overwrites the map project's project.json with duplicate asset ids, so opening it
+    // renames them in memory and marks the project dirty.
+    private static void MakeDirtyMap(Fixture f)
+    {
+        var document = MapProject.NewDocument(f.PackId, "Ridge", "c1");
+        document["assets"] = new JsonArray(
+            new JsonObject { ["asset_id"] = "prop_1", ["asset_type"] = "prop" },
+            new JsonObject { ["asset_id"] = "prop_1", ["asset_type"] = "prop" });
+        File.WriteAllText(Path.Combine(f.MapFolder, "project.json"), document.ToJsonString());
+    }
 
     private static CampaignMap PackWithOneMission(string id, string version, string fingerprint)
     {

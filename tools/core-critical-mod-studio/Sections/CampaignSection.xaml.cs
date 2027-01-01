@@ -46,6 +46,8 @@ public partial class CampaignSection : UserControl, IStudioSection
     private int mapLoadSequence;
     private bool installationInProgress;
     private bool launchStarting;
+    // True only for "Install and play": that operation starts the game after the install.
+    private bool launchWillFollow;
     private bool loadingProjectEditors;
     private bool loadingMissionEditors;
     private bool branchesSupported;
@@ -91,7 +93,7 @@ public partial class CampaignSection : UserControl, IStudioSection
     internal Func<string, string?> PickMapProjectFolder { get; set; }
     internal Func<string, string?> PickExportedPackFile { get; set; }
     internal Func<string, string, bool> AskYesNoQuestion { get; set; }
-    internal Func<string, IReadOnlyList<string>, int> AskChoiceQuestion { get; set; }
+    internal Func<string, string, IReadOnlyList<string>, int> AskChoiceQuestion { get; set; }
     internal Func<MapProject, MapExports> CreateMapExports { get; set; }
     internal Func<ExportRun, IProgress<PackInstallProgress>?, Action<string>?,
         CancellationToken, Task<InstallAndTestResult>>? InstallOnlyPack { get; set; }
@@ -180,6 +182,9 @@ public partial class CampaignSection : UserControl, IStudioSection
         {
             MissionList.SelectedItem = invalid.Row;
             MissionList.ScrollIntoView(invalid.Row);
+            // Selecting the row again is a no-op when it is already selected, so open the
+            // expander directly too.
+            OpenSavedOnlyExpanderOnError(invalid.Row);
             Status.Text = invalid.Message;
             Details.Text = invalid.Message;
             return false;
@@ -204,7 +209,33 @@ public partial class CampaignSection : UserControl, IStudioSection
     public void ShowError(Exception error)
     {
         Status.Text = error.Message;
-        Details.Text = error.ToString();
+        ShowErrorDetails(error);
+    }
+
+    // An error the modder can act on shows only its message in Details; the full exception
+    // text, stack trace included, goes to the Technical details expander.
+    private void ShowErrorDetails(Exception error)
+    {
+        if (error is IOException or InvalidOperationException or InvalidDataException
+            or UnauthorizedAccessException)
+        {
+            Details.Text = error.Message;
+            SetTechnicalDetails(error.ToString());
+        }
+        else
+        {
+            Details.Text = error.ToString();
+        }
+    }
+
+    // Fills the Technical details expander, which stays collapsed while it has nothing.
+    internal void SetTechnicalDetails(string text)
+    {
+        if (TechnicalDetailsText is null) return;
+        TechnicalDetailsText.Text = text;
+        TechnicalDetails.Visibility = string.IsNullOrEmpty(text)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
     }
 
     // Internal because a check's fake installer reports the same phases as the real one.
@@ -304,18 +335,23 @@ public partial class CampaignSection : UserControl, IStudioSection
             if (!StillCurrent()) return;
             AcceptCheckedExport(export);
             Status.Text = "Export checked: " + export.Run.Archive;
+            // Details shows only what the modder sees; hash, entry ID and build-folder
+            // bookkeeping go to the Technical details expander.
             var detailLines = new List<string>
             {
-                "Checked archive: " + export.Run.Archive,
-                "SHA-256: " + export.Run.Sha256,
-                "Entry ID: " + export.EntryId
+                "Exported and checked: " + export.Run.Archive
             };
             foreach (var note in export.Notes)
                 detailLines.Add("Note: " + note);
-            detailLines.Add(
-                "Export folders, including failed or cancelled runs, are retained. "
-                + "Remove unneeded build folders manually when no operation is running.");
             Details.Text = string.Join("\n", detailLines);
+            var technicalLines = new List<string>
+            {
+                "SHA-256: " + export.Run.Sha256,
+                "Entry ID: " + export.EntryId,
+                "Export folders, including failed or cancelled runs, are retained. "
+                + "Remove unneeded build folders manually when no operation is running."
+            };
+            SetTechnicalDetails(string.Join("\n", technicalLines));
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
@@ -341,6 +377,7 @@ public partial class CampaignSection : UserControl, IStudioSection
         bool StillCurrent() => !IsClosed && ReferenceEquals(Project, current);
 
         using var cancellation = BeginOperation();
+        launchWillFollow = true;
         ShowPhase("Checking");
         var progress = new InstallProgress(value =>
         {
@@ -390,18 +427,26 @@ public partial class CampaignSection : UserControl, IStudioSection
 
             if (!StillCurrent()) return;
             ClearCheckedExport();
-            Status.Text = result.Message;
+            var technicalLines = new List<string>
+            {
+                "Installed at: " + result.InstalledPack.DirectoryPath
+            };
             Details.AppendText(result.Message + "\n");
             foreach (var warning in result.Warnings)
                 Details.AppendText(warning.EntryId + ": " + warning.Reason + "\n");
             if (result.Launched)
             {
-                Status.Text +=
-                    " Game process started; reaching the pilot screen is not confirmed.";
+                Status.Text = "Installed. The game is starting.";
+                technicalLines.Add("Launch arguments: --entry " + export.EntryId + " --entry-play");
                 Details.AppendText(
-                    $"Game process started with --entry {export.EntryId} --entry-play; "
-                    + "reaching the pilot screen is not confirmed.\n");
+                    "Game process started; reaching the pilot screen is not confirmed.\n");
             }
+            else
+            {
+                // A completed install whose launch failed says so plainly, with the reason.
+                Status.Text = result.Message;
+            }
+            SetTechnicalDetails(string.Join("\n", technicalLines));
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
@@ -469,7 +514,7 @@ public partial class CampaignSection : UserControl, IStudioSection
         {
             if (!StillValid()) return;
             Status.Text = "Could not load installed maps: " + error.Message;
-            Details.Text = error.ToString();
+            ShowErrorDetails(error);
         }
         finally
         {
@@ -517,6 +562,7 @@ public partial class CampaignSection : UserControl, IStudioSection
         operationCancellation = null;
         installationInProgress = false;
         launchStarting = false;
+        launchWillFollow = false;
         OperationProgress.Visibility = Visibility.Collapsed;
         CancellationNote.Text = "";
         if (previous is not null && !wasStarting)
@@ -940,22 +986,41 @@ public partial class CampaignSection : UserControl, IStudioSection
         == MessageBoxResult.Yes;
 
     // A small modal list for the import's questions with more than two answers: build the map
-    // or use an exported pack, and which of several missions to add.
-    private int ShowChoiceQuestion(string title, IReadOnlyList<string> options)
+    // or use an exported pack, and which of several missions to add. A heading and one
+    // sentence sit above the list so the question is never bare.
+    private int ShowChoiceQuestion(string title, string sentence, IReadOnlyList<string> options)
     {
         var window = new Window
         {
             Title = title,
-            Width = 440,
+            Width = 520,
             SizeToContent = SizeToContent.Height,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Owner = Window.GetWindow(this),
             ResizeMode = ResizeMode.NoResize
         };
+        var heading = new TextBlock
+        {
+            Text = title,
+            FontWeight = FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(12, 12, 12, 4)
+        };
+        AutomationProperties.SetName(heading, "Question");
+        var explanation = new TextBlock
+        {
+            Text = sentence,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = TryFindResource("BrushMuted") as Brush ?? Brushes.Transparent,
+            Margin = new Thickness(12, 0, 12, 4)
+        };
+        AutomationProperties.SetName(explanation, "Explanation");
         var list = new ListBox
         {
             ItemsSource = options,
-            Margin = new Thickness(12, 12, 12, 4)
+            Margin = new Thickness(12, 4, 12, 4),
+            // A pack can list many missions; the buttons must stay on screen.
+            MaxHeight = 300
         };
         // A plain window is white; the rest of the Studio is dark.
         if (TryFindResource("BrushGround") is Brush background)
@@ -987,7 +1052,7 @@ public partial class CampaignSection : UserControl, IStudioSection
             HorizontalAlignment = HorizontalAlignment.Right,
             Children = { cancel, ok }
         };
-        window.Content = new StackPanel { Children = { list, buttons } };
+        window.Content = new StackPanel { Children = { heading, explanation, list, buttons } };
         void Choose(bool accept)
         {
             window.DialogResult = accept;
@@ -1057,6 +1122,7 @@ public partial class CampaignSection : UserControl, IStudioSection
     {
         foreach (var row in missionRows) row.Problem = "";
         if (Details is not null) Details.Text = "";
+        SetTechnicalDetails("");
     }
 
     private void MarkProjectEdited()
@@ -1274,8 +1340,14 @@ public partial class CampaignSection : UserControl, IStudioSection
                 ?? (() => LauncherSettingsSnapshot.Resolve(layout, LauncherPaths.DataRoot));
             var installProgress = new InstallProgress(
                 value => { if (StillCurrent()) ShowInstallProgress(value); });
+            // A queued progress report must not overwrite the final status, so it is dropped
+            // once this operation is no longer the running one.
             var buildProgress = new Progress<string>(
-                text => { if (StillCurrent()) Status.Text = text; });
+                text =>
+                {
+                    if (StillCurrent() && ReferenceEquals(operationCancellation, cancellation))
+                        Status.Text = text;
+                });
             // The installer logs from a background thread.
             void Log(string message) => OnUi(() =>
             {
@@ -1312,7 +1384,15 @@ public partial class CampaignSection : UserControl, IStudioSection
             ShowPhase("Preparing");
             var result = await import.RunAsync(current, StillCurrent,
                 new CampaignMapImportUi(
-                    phase => { if (StillCurrent()) Status.Text = phase; },
+                    phase =>
+                    {
+                        if (!StillCurrent()) return;
+                        Status.Text = phase;
+                        // Once the flow moves past the install, the install transaction is over,
+                        // so its cancel note and flags must not outlive it.
+                        if (!phase.StartsWith("Installing", StringComparison.Ordinal))
+                            ClearInstallPhase();
+                    },
                     buildProgress, installProgress, Log),
                 cancellation.Token);
 
@@ -1320,6 +1400,7 @@ public partial class CampaignSection : UserControl, IStudioSection
             if (result.RefreshedMaps is { } maps) ApplyMapLibrary(maps);
             foreach (var line in result.DetailLines)
                 Details.AppendText(line + "\n");
+            SetTechnicalDetails(string.Join("\n", result.TechnicalLines));
             Status.Text = result.Status;
             if (result.AddedMission is { } entry)
             {
@@ -1440,10 +1521,20 @@ public partial class CampaignSection : UserControl, IStudioSection
         if (!IsBusy || launchStarting || operationCancellation is null) return;
         operationCancellation.Cancel();
         CancelButton.IsEnabled = false;
+        // Only an operation that would have started the game says the game will not start.
         CancellationNote.Text = installationInProgress
-            ? "Cancellation requested. Waiting for installation to finish; "
-                + "the game will not start."
+            ? "Cancellation requested. Waiting for installation to finish"
+                + (launchWillFollow ? "; the game will not start." : ".")
             : "Cancellation requested. Waiting for the current operation to stop.";
+    }
+
+    // The install transaction of "From map project…" is over once the flow moves on; its
+    // phase flags and cancel note must not stay behind for the refresh step.
+    private void ClearInstallPhase()
+    {
+        installationInProgress = false;
+        CancellationNote.Text = "";
+        OperationProgress.IsIndeterminate = true;
     }
 
     private CancellationTokenSource BeginOperation()
@@ -1452,6 +1543,7 @@ public partial class CampaignSection : UserControl, IStudioSection
         operationCancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         installationInProgress = false;
         launchStarting = false;
+        launchWillFollow = false;
         CancellationNote.Text = "";
         OperationProgress.Visibility = Visibility.Visible;
         OperationProgress.IsIndeterminate = true;
@@ -1465,6 +1557,7 @@ public partial class CampaignSection : UserControl, IStudioSection
         operationCancellation = null;
         installationInProgress = false;
         launchStarting = false;
+        launchWillFollow = false;
         OperationProgress.Visibility = Visibility.Collapsed;
         CancellationNote.Text = "";
         SetBusy(false);

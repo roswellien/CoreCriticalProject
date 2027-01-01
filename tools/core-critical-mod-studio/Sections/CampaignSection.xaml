@@ -38,6 +38,16 @@
             <TextBlock x:Name="Status" Text="Create or open a campaign project to begin."
                        TextWrapping="Wrap" AutomationProperties.Name="Campaign status" />
         </StatusBar>
+        <!-- Technical details sit under the details box and stay collapsed while empty. -->
+        <Expander x:Name="TechnicalDetails" DockPanel.Dock="Bottom" Margin="12,0,12,8"
+                  Header="Details" IsExpanded="False" Visibility="Collapsed"
+                  AutomationProperties.Name="Technical details"
+                  Style="{StaticResource StudioExpander}">
+            <TextBox x:Name="TechnicalDetailsText" IsReadOnly="True" TextWrapping="Wrap"
+                     VerticalScrollBarVisibility="Auto" MaxHeight="120" Padding="8"
+                     AutomationProperties.Name="Technical details text"
+                     Style="{StaticResource StudioTextBox}" />
+        </Expander>
         <TextBox x:Name="Details" DockPanel.Dock="Bottom" Margin="12,0,12,8"
                  IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
                  Padding="8" AutomationProperties.Name="Campaign details and problems"
@@ -314,26 +324,26 @@
                                       AutomationProperties.Name="Next mission target"
                                       Style="{StaticResource StudioComboBox}" />
 
-                            <Label Content="If all secondary objectives are done" Margin="0,6,0,0"
+                            <Label Content="If all secondary goals are done" Margin="0,6,0,0"
                                    Target="{Binding ElementName=SecondaryCompletePicker}"
                                    Style="{StaticResource StudioLabel}" />
                             <ComboBox x:Name="SecondaryCompletePicker"
                                       SelectionChanged="BranchTargetChanged"
-                                      AutomationProperties.Name="Secondary objectives complete branch"
+                                      AutomationProperties.Name="Secondary goals complete branch"
                                       Style="{StaticResource StudioComboBox}" />
 
-                            <Label Content="If a secondary objective is missed" Margin="0,6,0,0"
+                            <Label Content="If a secondary goal is missed" Margin="0,6,0,0"
                                    Target="{Binding ElementName=SecondaryFailedPicker}"
                                    Style="{StaticResource StudioLabel}" />
                             <ComboBox x:Name="SecondaryFailedPicker"
                                       SelectionChanged="BranchTargetChanged"
-                                      AutomationProperties.Name="Secondary objective missed branch"
+                                      AutomationProperties.Name="Secondary goal missed branch"
                                       Style="{StaticResource StudioComboBox}" />
                             <TextBlock x:Name="BranchConditionsError" Margin="0,2,0,0"
                                        AutomationProperties.Name="Unknown branch conditions"
                                        Style="{StaticResource StudioErrorText}" />
                             <TextBlock x:Name="BranchHint" Margin="0,4,0,0"
-                                       Text="A mission without secondary objectives uses Next mission."
+                                       Text="A mission without secondary goals uses Next mission."
                                        Foreground="{StaticResource BrushMuted}" FontSize="11"
                                        TextWrapping="Wrap"
                                        AutomationProperties.Name="Branch hint" />
@@ -342,19 +352,15 @@
                                        AutomationProperties.Name="Branches unsupported note"
                                        Style="{StaticResource StudioErrorText}" />
 
-                            <!-- The saved-only fields sit in a closed expander; the code opens
-                                 it when a salvage or roster error needs to be seen. -->
+                            <!-- The saved-only fields sit below a thin rule, in a closed
+                                 expander; the code opens it when a salvage or roster error
+                                 needs to be seen. -->
+                            <Border Height="1" Margin="0,14" Background="{StaticResource BrushRule}"
+                                    AutomationProperties.Name="Saved settings separator" />
                             <Expander x:Name="SavedOnlyExpander" IsExpanded="False"
-                                      Margin="0,10,0,0"
-                                      Foreground="{StaticResource BrushInk}"
-                                      AutomationProperties.Name="Saved only mission details">
-                                <Expander.Header>
-                                    <TextBlock x:Name="SavedOnlyHeading"
-                                               Text="Saved, not used in game yet"
-                                               FontWeight="SemiBold"
-                                               Foreground="{StaticResource BrushAmber}"
-                                               AutomationProperties.Name="Saved, not used in game yet" />
-                                </Expander.Header>
+                                      Header="Other saved settings (not used in game yet)"
+                                      AutomationProperties.Name="Other saved settings"
+                                      Style="{StaticResource StudioExpander}">
                                 <StackPanel>
                                     <Label Content="Briefing text" Margin="0,6,0,0"
                                            Target="{Binding ElementName=BriefingEditor}"

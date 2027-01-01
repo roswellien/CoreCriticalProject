@@ -196,6 +196,11 @@ try
             application => CampaignSectionChecks.CheckExportAndInstallLifecycle(
                 application, Folder("campaign-ui-export")),
             TimeSpan.FromSeconds(30)));
+    await CheckAsync("campaign 'From map project…' success, cancel and replaced-project paths",
+        () => wpf.RunAsync("Campaign map import UI",
+            application => CampaignSectionChecks.CheckAddFromMapProjectFlow(
+                application, Folder("campaign-ui-import")),
+            TimeSpan.FromSeconds(30)));
     await CheckAsync("map section opens a map project and shows its notes",
         () => wpf.RunAsync("Map open",
             application => MapSectionChecks.CheckOpen(application, Folder("map-ui-open")),
@@ -3477,7 +3482,7 @@ async Task InstallTransactionContract()
             var expected = mode == "launch-failure" ? "protected launch failure"
                 : new GameAlreadyRunningException(new[] { 909 }).Message;
             Require(!result.Launched && result.LaunchFailure == expected
-                && result.Message.Contains("Pack installed; launch failed"), "Partial launch failure lost installed result or exact error.");
+                && result.Message.Contains("The game did not start: " + expected), "Partial launch failure lost installed result or exact error.");
             process.Dispose();
         }
         else

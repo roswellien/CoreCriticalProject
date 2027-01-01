@@ -132,7 +132,7 @@ public sealed class InstallAndTest
         var (libraryRoot, modsRoot) = ResolvePackLibrary(settings, dataRoot);
         RequireWritableRootOutsideStock(dataRoot, inputs.StockRoot);
         RequireWritableRootOutsideStock(modsRoot, inputs.StockRoot);
-        if (!string.IsNullOrWhiteSpace(settings.ModularContentProfile))
+        if (!installOnly && !string.IsNullOrWhiteSpace(settings.ModularContentProfile))
             throw new InvalidOperationException(NativeGameRunner.ModularExtraArgumentsRefusal);
         RequireGameClosed();
         RequireCheckedBytes(export);
@@ -153,8 +153,9 @@ public sealed class InstallAndTest
         var installed = await installer.InstallAsync(export.Archive, progress);
         foreach (var warning in installed.DefaultTickWarnings)
             Log(log, warning.EntryId + ": " + warning.Reason);
-        var installedMessage = "Pack installed at " + installed.DirectoryPath
-            + ". Refresh or restart the launcher to list it.";
+        // The modder gets the plain fact; the installed path is reported separately (the
+        // Studio shows it under its Technical details).
+        var installedMessage = "Installed.";
         if (installOnly)
         {
             // No launch follows, so a cancel can only stop whatever comes after the transaction.
@@ -198,9 +199,9 @@ public sealed class InstallAndTest
         }
         catch (Exception error)
         {
-            Log(log, "Pack installed; launch failed. " + error.Message);
+            Log(log, "Installed; the game did not start. " + error.Message);
             return new InstallAndTestResult(installed, false, false,
-                installedMessage + " Pack installed; launch failed. " + error.Message,
+                installedMessage + " The game did not start: " + error.Message,
                 error.Message, null);
         }
     }

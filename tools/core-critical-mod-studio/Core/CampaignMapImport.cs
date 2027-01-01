@@ -12,6 +12,9 @@ namespace CoreCriticalModStudio.Core;
 /// <param name="AddedMission">The mission added to the campaign, or null when none was added.</param>
 /// <param name="Status">The one-line result for the section's status line.</param>
 /// <param name="DetailLines">Lines for the section's details box (problems, notes, log).</param>
+/// <param name="TechnicalLines">
+/// Lines for the section's Technical details expander (for example the install path).
+/// </param>
 /// <param name="RefreshedMaps">
 /// The installed maps as refreshed after the install, when the flow got that far; the section
 /// shows them in its pickers.
@@ -23,6 +26,7 @@ public sealed record CampaignMapImportResult(
     CampaignMissionEntry? AddedMission,
     string Status,
     IReadOnlyList<string> DetailLines,
+    IReadOnlyList<string> TechnicalLines,
     CampaignMapLibrary? RefreshedMaps,
     bool InstalledNotAdded);
 
@@ -69,7 +73,7 @@ public sealed class CampaignMapImport
         // clean cancel instead of a blocked window.
         PickMapProjectFolder = _ => null;
         PickExportedPack = _ => null;
-        AskChoice = (_, _) => -1;
+        AskChoice = (_, _, _) => -1;
         AskYesNo = (_, _) => false;
 
         // Tools.
@@ -90,7 +94,7 @@ public sealed class CampaignMapImport
     // The dialogs the flow asks through. Checks replace them with answers.
     public Func<string, string?> PickMapProjectFolder { get; set; }
     public Func<string, string?> PickExportedPack { get; set; }
-    public Func<string, IReadOnlyList<string>, int> AskChoice { get; set; }
+    public Func<string, string, IReadOnlyList<string>, int> AskChoice { get; set; }
     public Func<string, string, bool> AskYesNo { get; set; }
 
     // The tools the flow runs. Checks replace them with fakes.
@@ -117,11 +121,12 @@ public sealed class CampaignMapImport
         ArgumentNullException.ThrowIfNull(stillCurrent);
         ui ??= new CampaignMapImportUi(null, null, null, null);
         var details = new List<string>();
+        var technical = new List<string>();
 
         // Step 1: the map project folder, its check, and what the reply leaves out of the game.
         var folder = PickMapProjectFolder("Choose a map project folder to add as a mission");
         if (folder is null)
-            return Stopped("Cancelled: no map project folder was chosen.", details);
+            return Stopped("Cancelled: no map project folder was chosen.", details, technical);
         cancellation.ThrowIfCancellationRequested();
         var mapProject = await Task.Run(() => OpenMapProject(folder), cancellation);
         MapExports? exports = null;
@@ -131,40 +136,55 @@ public sealed class CampaignMapImport
         PackArchiveManifest manifest = null!;
 
         // A cancel that landed after the install still refreshes the map list and says so.
-        async Task<CampaignMapImportResult> InstalledNotAddedAsync()
+        async Task<CampaignMapImportResult> InstalledNotAddedAsync(CampaignMapLibrary? refreshed)
         {
-            var refreshed = await Task.Run(
+            refreshed ??= await Task.Run(
                 () => ListMaps(inputs, modsRoot, CancellationToken.None), CancellationToken.None);
             return new CampaignMapImportResult(null,
                 $"Pack '{manifest.Id}' installed, not added: the operation was cancelled.",
-                details, refreshed, InstalledNotAdded: true);
+                details, technical, refreshed, InstalledNotAdded: true);
         }
 
         try
         {
             exports = CreateExports(mapProject);
-            // An export reads the saved files, so opening renames are saved first, like the
-            // map section's export does.
-            if (mapProject.IsDirty && !await Task.Run(() => SaveMap(mapProject), cancellation))
-                return Stopped("The map project could not be saved, so nothing was checked.", details);
+            if (!stillCurrent())
+                return Stopped("The campaign project was closed or replaced; nothing was added.",
+                    details, technical);
+            if (mapProject.IsDirty)
+            {
+                // Opening repaired duplicate or empty object ids in memory; write that repair
+                // to disk only after asking, with the repairs listed.
+                bool save = AskYesNo("Save the map project first?",
+                    "Opening the map project renamed objects with duplicate or empty ids:\n"
+                    + string.Join("\n", mapProject.OpeningNotes)
+                    + "\n\nSave the map project with these changes before checking it?");
+                if (!save)
+                    return Stopped(
+                        "Stopped: the map project was not saved, so nothing was checked.",
+                        details, technical);
+                if (!await Task.Run(() => SaveMap(mapProject), cancellation))
+                    return Stopped("The map project could not be saved, so nothing was checked.",
+                        details, technical);
+            }
             ui.Status?.Invoke("Checking the map project…");
             var check = await Task.Run(() => exports.CheckAsync(cancellation), cancellation);
             cancellation.ThrowIfCancellationRequested();
             if (!stillCurrent())
-                return Stopped("The campaign project was closed or replaced; nothing was added.", details);
+                return Stopped("The campaign project was closed or replaced; nothing was added.",
+                    details, technical);
 
             foreach (var problem in check.Problems)
                 details.Add(ProblemLine(problem));
             if (check.NotInGame.Count > 0)
                 details.Add("Saved, but not used in the game yet: " + string.Join(", ",
-                    check.NotInGame.Select(field => field.Issue is { } issue
-                        ? $"{field.Field} (#{issue})" : field.Field)) + ".");
+                    check.NotInGame.Select(field => MapSupport.NameOf(field.Field)).Distinct()) + ".");
 
             var blocking = check.Problems.Where(problem => !problem.Skippable).ToList();
             if (blocking.Count > 0)
                 return Stopped(
                     $"The map project has {blocking.Count} problem(s) that can't be left out; "
-                    + "fix them in the map project and try again.", details);
+                    + "fix them in the map project and try again.", details, technical);
 
             bool skipUnsupported = false;
             if (check.Problems.Count > 0)
@@ -174,7 +194,8 @@ public sealed class CampaignMapImport
                     $"The game can't use {check.Problems.Count} thing(s) in this map yet:\n{listed}"
                     + "\n\nLeave them out of the pack? The map project keeps them.");
                 if (!leaveOut)
-                    return Stopped("Stopped: the unsupported objects were not left out.", details);
+                    return Stopped("Stopped: the unsupported objects were not left out.",
+                        details, technical);
                 skipUnsupported = true;
             }
 
@@ -183,9 +204,11 @@ public sealed class CampaignMapImport
 
             // Step 2: build the project now, or use a pack that was already exported.
             int source = AskChoice("Add a mission from a map project",
+                "Build the map as it is now, or use a pack you exported earlier. "
+                + "Changes made since that export are then missing.",
                 ["Build the map project now", "Use a pack that was already exported"]);
             if (source < 0)
-                return Stopped("Cancelled: no pack source was chosen.", details);
+                return Stopped("Cancelled: no pack source was chosen.", details, technical);
             cancellation.ThrowIfCancellationRequested();
 
             ExportRun run;
@@ -202,33 +225,49 @@ public sealed class CampaignMapImport
                     throw new InvalidDataException(
                         "The built pack's id differs from the map project's pack id.");
                 run = export.Run;
-                manifest = await Task.Run(() => ReadPackManifest(run.Archive), cancellation);
+                // Read the manifest and hash the archive from one open file, so the archive
+                // cannot be swapped between them.
+                var (builtManifest, builtHash) = await Task.Run(
+                    () => ReadPackManifestAndHash(run.Archive), cancellation);
+                if (!string.Equals(builtHash, run.Sha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("The built pack changed after it was exported.");
+                if (!string.Equals(builtManifest.Id, check.PackId, StringComparison.Ordinal))
+                    throw new InvalidDataException(
+                        "The built pack's id differs from the map project's pack id.");
+                manifest = builtManifest;
             }
             else
             {
                 var file = PickExportedPack("Choose an exported .mw3pack of this map project");
                 if (file is null)
-                    return Stopped("Cancelled: no exported pack was chosen.", details);
+                    return Stopped("Cancelled: no exported pack was chosen.", details, technical);
                 if (!Path.IsPathFullyQualified(file)
                     || !Path.GetExtension(file).Equals(".mw3pack", StringComparison.OrdinalIgnoreCase))
-                    return Stopped($"'{file}' is not an .mw3pack archive.", details);
+                    return Stopped($"'{file}' is not an .mw3pack archive.", details, technical);
                 cancellation.ThrowIfCancellationRequested();
-                manifest = await Task.Run(() => ReadPackManifest(file), cancellation);
-                if (!string.Equals(manifest.Id, check.PackId, StringComparison.Ordinal))
+                var full = Path.GetFullPath(file);
+                // Manifest and hash come from one open file, so the pack cannot change between
+                // them; the re-hash after the game's check catches a swap during the check.
+                var (packManifest, preHash) = await Task.Run(
+                    () => ReadPackManifestAndHash(full), cancellation);
+                if (!string.Equals(packManifest.Id, check.PackId, StringComparison.Ordinal))
                     return Stopped(
-                        $"The pack '{Path.GetFileName(file)}' holds pack id '{manifest.Id}', which "
-                        + $"is not this map project's pack id '{check.PackId}'.", details);
+                        $"The pack '{Path.GetFileName(file)}' holds pack id '{packManifest.Id}', which "
+                        + $"is not this map project's pack id '{check.PackId}'.", details, technical);
                 // The exported pack must pass the game's own check and is hashed for the install.
                 ui.Status?.Invoke("Checking the pack with the game…");
-                await Task.Run(() => CheckPack(Path.GetFullPath(file), inputs, cancellation),
-                    cancellation);
-                var full = Path.GetFullPath(file);
-                var hash = await Task.Run(() => PackExports.HashArchive(full), cancellation);
-                run = new ExportRun(Path.GetDirectoryName(full)!, full, hash);
+                await Task.Run(() => CheckPack(full, inputs, cancellation), cancellation);
+                var postHash = await Task.Run(() => PackExports.HashArchive(full), cancellation);
+                if (!string.Equals(postHash, preHash, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException(
+                        "The pack changed after its manifest was read; choose the pack file again.");
+                run = new ExportRun(Path.GetDirectoryName(full)!, full, postHash);
+                manifest = packManifest;
             }
 
             // Step 4: install the archive into the Studio's pack library, without the game.
             bool installed = false;
+            bool installAttempted = false;
             try
             {
                 ui.Status?.Invoke("Reading the installed map packs…");
@@ -237,7 +276,9 @@ public sealed class CampaignMapImport
                 var installedBefore = before.Packs.FirstOrDefault(
                     pack => string.Equals(pack.Id, manifest.Id, StringComparison.Ordinal));
 
-                bool sameBytes = installedBefore is not null
+                // A damaged installation does not count as "the same bytes": it must be
+                // replaced, not skipped.
+                bool sameBytes = installedBefore is { Usable: true }
                     && string.Equals(installedBefore.Version, manifest.Version, StringComparison.Ordinal)
                     && string.Equals(installedBefore.Fingerprint, manifest.Fingerprint,
                         StringComparison.OrdinalIgnoreCase);
@@ -253,22 +294,25 @@ public sealed class CampaignMapImport
                     if (installedBefore is not null)
                         question += $" It replaces the installed version {installedBefore.Version}.";
                     if (!AskYesNo("Install the map pack", question))
-                        return Stopped("Not installed: nothing was changed.", details);
+                        return Stopped("Not installed: nothing was changed.", details, technical);
                     cancellation.ThrowIfCancellationRequested();
                     if (!stillCurrent())
                         return Stopped(
-                            "The campaign project was closed or replaced; nothing was added.", details);
+                            "The campaign project was closed or replaced; nothing was added.",
+                            details, technical);
 
                     ui.Status?.Invoke("Installing the map pack…");
+                    installAttempted = true;
                     var installResult = await Task.Run(
                         () => InstallOnly(run, ui.InstallProgress, ui.InstallLog, cancellation),
                         cancellation);
                     installed = true;
                     details.Add(installResult.Message);
+                    technical.Add("Installed at: " + installResult.InstalledPack.DirectoryPath);
                     foreach (var warning in installResult.Warnings)
                         details.Add(warning.EntryId + ": " + warning.Reason);
                     if (installResult.Cancelled)
-                        return await InstalledNotAddedAsync();
+                        return await InstalledNotAddedAsync(null);
                 }
 
                 // Step 5: refresh the installed maps and pick a mission of the installed pack.
@@ -278,21 +322,21 @@ public sealed class CampaignMapImport
                 cancellation.ThrowIfCancellationRequested();
                 if (!stillCurrent())
                     return Stopped("The campaign project was closed or replaced; nothing was added.",
-                        details, library);
+                        details, technical, library);
                 var pack = library.Packs.FirstOrDefault(
                     candidate => string.Equals(candidate.Id, manifest.Id, StringComparison.Ordinal));
                 if (pack is null)
                     return Stopped(
                         $"Pack '{manifest.Id}' is not listed as an installed map pack after the "
-                        + "install; nothing was added.", details, library);
+                        + "install; nothing was added.", details, technical, library);
                 if (!pack.Usable)
                     return Stopped(
                         $"The installed pack '{manifest.Id}' can't be used: "
                         + (string.IsNullOrWhiteSpace(pack.Problem) ? "no reason was given." : pack.Problem),
-                        details, library);
+                        details, technical, library);
                 if (pack.Missions.Count == 0)
                     return Stopped($"The installed pack '{manifest.Id}' lists no mission to add.",
-                        details, library);
+                        details, technical, library);
 
                 CampaignMapMission mission;
                 if (pack.Missions.Count == 1)
@@ -302,9 +346,10 @@ public sealed class CampaignMapImport
                 else
                 {
                     int choice = AskChoice($"Choose the mission of '{manifest.Id}' to add",
+                        "The pack has more than one mission.",
                         pack.Missions.Select(CampaignProject.PlainMissionListText).ToList());
                     if (choice < 0 || choice >= pack.Missions.Count)
-                        return Stopped("Cancelled: no mission was chosen.", details, library);
+                        return Stopped("Cancelled: no mission was chosen.", details, technical, library);
                     mission = pack.Missions[choice];
                 }
 
@@ -312,29 +357,29 @@ public sealed class CampaignMapImport
                 // id, version and fingerprint — but only while its project is still the open one.
                 if (!stillCurrent())
                     return Stopped("The campaign project was closed or replaced; nothing was added.",
-                        details, library);
+                        details, technical, library);
+                cancellation.ThrowIfCancellationRequested();
                 var entry = project.AddMission(mission);
                 return new CampaignMapImportResult(entry,
                     $"Added mission {entry.MissionId}: {entry.World} {entry.MissionNumber} "
                     + $"from pack '{mission.Map.Id}' version {mission.Map.Version}.",
-                    details, library, InstalledNotAdded: false);
+                    details, technical, library, InstalledNotAdded: false);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
-                if (!installed)
-                {
-                    // The cancel may have raced the installer's transaction, which cannot be
-                    // undone once it is writing: ask the library before deciding it did nothing.
-                    if (manifest is null) throw;
-                    var probe = await Task.Run(
-                        () => ListMaps(inputs, modsRoot, CancellationToken.None), CancellationToken.None);
-                    var landed = probe.Packs.FirstOrDefault(
-                        candidate => string.Equals(candidate.Id, manifest.Id, StringComparison.Ordinal)
-                            && string.Equals(candidate.Fingerprint, manifest.Fingerprint,
-                                StringComparison.OrdinalIgnoreCase));
-                    if (landed is null) throw;
-                }
-                return await InstalledNotAddedAsync();
+                // Without an install attempt there is nothing to probe for: a plain cancel.
+                if (!installed && !installAttempted) throw;
+                if (manifest is null) throw;
+                // The cancel may have raced the installer's transaction, which cannot be
+                // undone once it is writing: ask the library before deciding it did nothing.
+                var probe = await Task.Run(
+                    () => ListMaps(inputs, modsRoot, CancellationToken.None), CancellationToken.None);
+                var landed = probe.Packs.FirstOrDefault(
+                    candidate => string.Equals(candidate.Id, manifest.Id, StringComparison.Ordinal)
+                        && string.Equals(candidate.Fingerprint, manifest.Fingerprint,
+                            StringComparison.OrdinalIgnoreCase));
+                if (landed is null) throw;
+                return await InstalledNotAddedAsync(probe);
             }
         }
         finally
@@ -345,8 +390,10 @@ public sealed class CampaignMapImport
     }
 
     private static CampaignMapImportResult Stopped(
-        string status, List<string> details, CampaignMapLibrary? refreshedMaps = null) =>
-        new(null, status, details.ToArray(), refreshedMaps, InstalledNotAdded: false);
+        string status, List<string> details, List<string>? technical = null,
+        CampaignMapLibrary? refreshedMaps = null) =>
+        new(null, status, details.ToArray(), (technical ?? new List<string>()).ToArray(),
+            refreshedMaps, InstalledNotAdded: false);
 
     private static string ProblemLine(MapProblem problem) =>
         problem.ObjectId is { Length: > 0 } id
@@ -357,39 +404,26 @@ public sealed class CampaignMapImport
     /// Reads a .mw3pack's pack.json: its id, its version, and the fingerprint the campaign-maps
     /// reply reports for the installed copy (the SHA-256 of the manifest bytes).
     /// </summary>
-    public static PackArchiveManifest ReadPackManifest(string archive)
+    public static PackArchiveManifest ReadPackManifest(string archive) =>
+        ReadPackManifestAndHash(archive).Manifest;
+
+    /// <summary>
+    /// Reads a .mw3pack's pack.json and hashes the whole archive from one open file, so the
+    /// archive cannot be swapped between the manifest read and the hash.
+    /// </summary>
+    public static (PackArchiveManifest Manifest, string Sha256) ReadPackManifestAndHash(
+        string archive)
     {
         if (!Path.IsPathFullyQualified(archive)
             || !Path.GetExtension(archive).Equals(".mw3pack", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException($"'{archive}' is not an absolute .mw3pack archive path.");
         ExportSource.RequireUnlinkedPath(archive);
         using var stream = new FileStream(archive, FileMode.Open, FileAccess.Read, FileShare.Read);
-        using var zip = new ZipArchive(stream, ZipArchiveMode.Read);
-        var entry = zip.GetEntry("pack.json")
-            ?? zip.Entries.FirstOrDefault(candidate =>
-            {
-                var name = candidate.FullName.Replace('\\', '/');
-                return name.EndsWith("/pack.json", StringComparison.OrdinalIgnoreCase);
-            });
-        if (entry is null)
-            throw new InvalidDataException($"'{archive}' contains no pack.json.");
-        if (entry.Length > PackStorage.MaxJsonBytes)
-            throw new InvalidDataException($"The pack.json in '{archive}' is too large.");
-        byte[] bytes;
-        using (var entryStream = entry.Open())
-        {
-            using var memory = new MemoryStream();
-            var buffer = new byte[81920];
-            int read;
-            while ((read = entryStream.Read(buffer, 0, buffer.Length)) > 0)
-            {
-                if (memory.Length + read > PackStorage.MaxJsonBytes)
-                    throw new InvalidDataException($"The pack.json in '{archive}' is too large.");
-                memory.Write(buffer, 0, read);
-            }
-            bytes = memory.ToArray();
-        }
-
+        // Hash first, then rewind and read the manifest: both come from the same open file.
+        var sha256 = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+        stream.Position = 0;
+        using var zip = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true);
+        var bytes = ReadPackJsonBytes(zip, archive);
         var fingerprint = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
         JsonNode? root;
         try
@@ -410,6 +444,31 @@ public sealed class CampaignMapImport
             && versionValue.TryGetValue<string>(out var versionText)
                 ? versionText
                 : "";
-        return new PackArchiveManifest(id!, version ?? "", fingerprint);
+        return (new PackArchiveManifest(id!, version ?? "", fingerprint), sha256);
+    }
+
+    private static byte[] ReadPackJsonBytes(ZipArchive zip, string archive)
+    {
+        var entry = zip.GetEntry("pack.json")
+            ?? zip.Entries.FirstOrDefault(candidate =>
+            {
+                var name = candidate.FullName.Replace('\\', '/');
+                return name.EndsWith("/pack.json", StringComparison.OrdinalIgnoreCase);
+            });
+        if (entry is null)
+            throw new InvalidDataException($"'{archive}' contains no pack.json.");
+        if (entry.Length > PackStorage.MaxJsonBytes)
+            throw new InvalidDataException($"The pack.json in '{archive}' is too large.");
+        using var entryStream = entry.Open();
+        using var memory = new MemoryStream();
+        var buffer = new byte[81920];
+        int read;
+        while ((read = entryStream.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            if (memory.Length + read > PackStorage.MaxJsonBytes)
+                throw new InvalidDataException($"The pack.json in '{archive}' is too large.");
+            memory.Write(buffer, 0, read);
+        }
+        return memory.ToArray();
     }
 }

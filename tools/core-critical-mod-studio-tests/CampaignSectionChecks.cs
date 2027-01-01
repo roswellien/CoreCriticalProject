@@ -1,4 +1,7 @@
 using System.IO;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Automation;
@@ -41,13 +44,21 @@ internal static class CampaignSectionChecks
                 "Selecting the Campaign rail item did not show Campaign without closing Mech.");
 
             var section = window.CampaignEditor;
-            Require(section.SavedOnlyHeading.Text == "Saved, not used in game yet",
-                "The saved-only heading is missing or changed.");
+            Require(Equals(section.SavedOnlyExpander.Header, "Other saved settings (not used in game yet)"),
+                "The saved-only expander header is missing or changed.");
+            Require(section.TryFindResource("StudioExpander") is Style expanderStyle
+                && ReferenceEquals(section.SavedOnlyExpander.Style, expanderStyle)
+                && ReferenceEquals(section.TechnicalDetails.Style, expanderStyle),
+                "The saved-only and technical-details expanders do not use the shared StudioExpander style.");
+            Require(Equals(section.TechnicalDetails.Header, "Details")
+                && !section.TechnicalDetails.IsExpanded,
+                "The technical-details expander must start closed with the header 'Details'.");
             Require(!section.SavedOnlyExpander.IsExpanded,
                 "The saved-only expander must start closed.");
             Require(section.OperationPanel.Visibility == Visibility.Collapsed
-                && section.Details.Visibility == Visibility.Collapsed,
-                "The idle operation panel and the empty details box must start collapsed.");
+                && section.Details.Visibility == Visibility.Collapsed
+                && section.TechnicalDetails.Visibility == Visibility.Collapsed,
+                "The idle operation panel and the empty details boxes must start collapsed.");
             Require(section.MissionTitleHint.Text
                 == "Names the mission in this list. The game doesn't show it yet.",
                 "The mission title hint is missing or changed.");
@@ -60,8 +71,13 @@ internal static class CampaignSectionChecks
                 == ScrollBarVisibility.Disabled,
                 "A long mission problem must wrap instead of scrolling sideways.");
             Require(section.BranchHint.Text
-                == "A mission without secondary objectives uses Next mission.",
+                == "A mission without secondary goals uses Next mission.",
                 "The branch hint under the three lists is missing or changed.");
+            Require(AutomationProperties.GetName(section.SecondaryCompletePicker)
+                    == "Secondary goals complete branch"
+                && AutomationProperties.GetName(section.SecondaryFailedPicker)
+                    == "Secondary goal missed branch",
+                "The branch lists' automation names did not switch to 'goals'.");
             Require(section.BranchesUnsupportedNote.Visibility == Visibility.Collapsed,
                 "The branches unsupported note must start hidden.");
             Require(section.IdNote.Text == "Changing the ID starts new saves.",
@@ -100,13 +116,13 @@ internal static class CampaignSectionChecks
                     $"{button.Name} does not fit at the window's minimum width.");
             }
 
-            // The three branch lists sit above the "Saved, not used in game yet" heading.
+            // The three branch lists sit above the saved-only expander, below a thin rule.
             var pickerTop = section.NextMissionPicker.TransformToAncestor(section)
                 .Transform(new Point(0, 0)).Y;
-            var headingTop = section.SavedOnlyHeading.TransformToAncestor(section)
+            var headingTop = section.SavedOnlyExpander.TransformToAncestor(section)
                 .Transform(new Point(0, 0)).Y;
             Require(pickerTop >= 0 && headingTop >= 0 && pickerTop < headingTop,
-                "The branch lists are not above the 'Saved, not used in game yet' heading.");
+                "The branch lists are not above the saved-only expander.");
 
             foreach (var control in new DependencyObject[]
             {
@@ -114,7 +130,8 @@ internal static class CampaignSectionChecks
                 section.ExportButton, section.InstallButton, section.CancelButton,
                 section.OperationProgress, section.CancellationNote, section.OperationPanel,
                 section.StatusStrip,
-                section.Status, section.Details, section.TitleEditor, section.IdEditor,
+                section.Status, section.Details, section.TechnicalDetails,
+                section.TechnicalDetailsText, section.TitleEditor, section.IdEditor,
                 section.IdNote, section.VersionEditor, section.AuthorEditor,
                 section.DescriptionEditor, section.CardPicturePreview, section.CardPictureName,
                 section.ChoosePictureButton, section.RemovePictureButton,
@@ -122,7 +139,7 @@ internal static class CampaignSectionChecks
                 section.MapMissionPicker, section.AddMissionButton, section.FromMapProjectButton,
                 section.RemoveButton, section.MoveUpButton, section.MoveDownButton,
                 section.AcceptMapUpdateButton, section.UseChosenMapButton, section.MissionList,
-                section.SavedOnlyHeading, section.SavedOnlyExpander, section.MissionTitleHint,
+                section.SavedOnlyExpander, section.MissionTitleHint,
                 section.MissionTitleEditor, section.BriefingEditor,
                 section.NextMissionPicker, section.SecondaryCompletePicker,
                 section.SecondaryFailedPicker, section.BranchConditionsError,
@@ -445,6 +462,10 @@ internal static class CampaignSectionChecks
                 && section.Status.Text.Contains("Salvage must be valid JSON")
                 && File.ReadAllBytes(campaignPath).SequenceEqual(beforeInvalidSave),
                 "Invalid salvage JSON did not block Save with the field error.");
+            // Even with the broken row already selected, Save must reopen the expander.
+            section.SavedOnlyExpander.IsExpanded = false;
+            Require(!section.SaveProject() && section.SavedOnlyExpander.IsExpanded,
+                "Save did not reopen the saved-only expander for the already selected broken row.");
             section.SalvageEditor.Text = """{"enabled":true,"repair_points":400}""";
             Require(section.SalvageError.Text == "",
                 "Fixing salvage JSON did not clear the error.");
@@ -1063,22 +1084,41 @@ internal static class CampaignSectionChecks
             await section.CheckCurrentAsync();
             Require(calls.Count == 0 && section.Status.Text.Contains("Save the campaign"),
                 "Check ran on an unsaved campaign.");
+            Require(section.Details.Text == "Save the campaign project before checking."
+                && !section.Details.Text.Contains("   at ")
+                && section.TechnicalDetails.Visibility == Visibility.Visible
+                && section.TechnicalDetailsText.Text.Contains("   at "),
+                "An actionable error showed a stack trace in Details or hid the full text from "
+                + "the technical details.");
             await section.ExportCurrentAsync();
             Require(calls.Count == 0 && section.CheckedExport is null
                 && section.Status.Text.Contains("Save the campaign"),
                 "Export ran on an unsaved campaign.");
             Require(section.SaveProject(), "Could not save before export.");
 
-            // Successful export displays archive, SHA-256 and every note.
+            // A successful export shows only the archive and the notes in Details; the hash,
+            // entry ID and build-folder note sit under the closed Technical details expander.
             await section.ExportCurrentAsync();
             Require(section.CheckedExport is not null && section.InstallButton.IsEnabled
-                && !ToolTipService.GetIsEnabled(section.InstallButton)
-                && section.Details.Text.Contains(section.CheckedExport.Run.Archive)
-                && section.Details.Text.Contains(section.CheckedExport.Run.Sha256)
-                && section.Details.Text.Contains("card keys left out")
-                && section.Details.Text.Contains("second export note"),
-                "Export did not display archive, SHA-256 and all notes.");
+                && !ToolTipService.GetIsEnabled(section.InstallButton),
+                "Export did not make the pack installable.");
             var checkedExport = section.CheckedExport!;
+            Require(section.Details.Text
+                    .StartsWith("Exported and checked: " + checkedExport.Run.Archive, StringComparison.Ordinal)
+                && section.Details.Text.Contains("card keys left out")
+                && section.Details.Text.Contains("second export note")
+                && !section.Details.Text.Contains("SHA-256")
+                && !section.Details.Text.Contains("Entry ID")
+                && !section.Details.Text.Contains("   at "),
+                "Export did not show only the exported file and the notes in Details.");
+            Require(!section.TechnicalDetails.IsExpanded
+                && section.TechnicalDetails.Visibility == Visibility.Visible
+                && section.TechnicalDetailsText.Text.Contains("SHA-256: " + checkedExport.Run.Sha256)
+                && section.TechnicalDetailsText.Text.Contains("Entry ID: " + checkedExport.EntryId)
+                && section.TechnicalDetailsText.Text.Contains("build folders"),
+                "Export did not put the hash, entry ID and build-folder note under Technical details.");
+            Require(section.Status.Text.Contains("Export checked: " + checkedExport.Run.Archive),
+                "Export did not name the checked archive in the status line.");
 
             // Any edit clears the checked export.
             section.TitleEditor.Text = "Changed After Export";
@@ -1147,8 +1187,12 @@ internal static class CampaignSectionChecks
             await section.InstallCurrentAsync();
             Require(ReferenceEquals(section.CheckedExport, checkedExport)
                 && section.InstallButton.IsEnabled
-                && section.Status.Text.Contains("Simulated install fail"),
-                "Failed install prevented retry or hid the error.");
+                && section.Status.Text.Contains("Simulated install fail")
+                && section.Details.Text == "Simulated install fail"
+                && !section.Details.Text.Contains("   at ")
+                && section.TechnicalDetails.Visibility == Visibility.Visible
+                && section.TechnicalDetailsText.Text.Contains("   at "),
+                "Failed install prevented retry, hid the error or showed a stack trace in Details.");
 
             // Cancel, launch-failure and launched modes match MechSection phases and guards.
             Action<string>? sessionLog = null;
@@ -1171,7 +1215,7 @@ internal static class CampaignSectionChecks
                     if (mode == "cancel")
                     {
                         return new InstallAndTestResult(installed, false, true,
-                            "Pack installed at fixture. Installation completed; launch cancelled.",
+                            "Installed. Installation completed; launch cancelled.",
                             null, null);
                     }
                     section.ShowPhase("Starting");
@@ -1185,10 +1229,10 @@ internal static class CampaignSectionChecks
                     if (mode == "launch-failure")
                     {
                         return new InstallAndTestResult(installed, false, false,
-                            "Pack installed; launch failed. detail", "detail", null);
+                            "Installed. The game did not start: detail", "detail", null);
                     }
                     return new InstallAndTestResult(installed, true, false,
-                        "Pack installed at fixture.", null, sessionEnded.Task);
+                        "Installed.", null, sessionEnded.Task);
                 };
 
                 section.AcceptCheckedExport(checkedExport);
@@ -1225,17 +1269,29 @@ internal static class CampaignSectionChecks
                 string expectedText = mode switch
                 {
                     "cancel" => "launch cancelled",
-                    "launch-failure" => "Pack installed; launch failed.",
-                    _ => "reaching the pilot screen is not confirmed"
+                    "launch-failure" => "did not start",
+                    _ => "Installed. The game is starting."
                 };
                 Require(section.Status.Text.Contains(expectedText),
                     $"Missing expected install status for {mode}: {section.Status.Text}");
                 if (mode == "launched")
                 {
-                    Require(section.Status.Text.Contains("Game process started")
+                    Require(section.Status.Text == "Installed. The game is starting."
                         && section.Details.Text.Contains(
-                            "--entry iron_march~iron_march --entry-play"),
-                        "Launched campaign did not note process start and entry arguments.");
+                            "reaching the pilot screen is not confirmed")
+                        && section.Details.Text.Contains("Installed.")
+                        && section.TechnicalDetails.Visibility == Visibility.Visible
+                        && section.TechnicalDetailsText.Text.Contains(
+                            "--entry iron_march~iron_march --entry-play")
+                        && section.TechnicalDetailsText.Text.Contains(installed.DirectoryPath),
+                        "Launched campaign did not show the plain status, the launch arguments and "
+                        + "the install path under Technical details.");
+                }
+                if (mode == "launch-failure")
+                {
+                    Require(section.Status.Text.Contains("detail")
+                        && section.Details.Text.Contains("did not start"),
+                        "An install whose game did not start did not say so plainly with the reason.");
                 }
             }
 
@@ -1307,6 +1363,202 @@ internal static class CampaignSectionChecks
         }
     }
 
+    // "From map project…" end to end through the section: success, cancel at the source
+    // question, and a project closed while the install runs.
+    public static async Task CheckAddFromMapProjectFlow(Application application, string root)
+    {
+        var stock = Folder(root, "flow-stock");
+        var library = Folder(root, "flow-library");
+        var cache = Folder(root, "flow-cache");
+        var layout = MakeLayout(root, "flow-app");
+        var runtime = Path.Combine(root, "mw3.exe");
+        var inputs = new LauncherInputs(
+            new LauncherSettings { GamePath = stock, PackFolder = library }, stock, runtime);
+        var installedPackPath = Path.Combine(library, "ridge");
+
+        // The campaign-maps reply lists whatever the fake installer "landed".
+        var packs = new JsonArray();
+        JsonArray PackReply()
+        {
+            var missions = new JsonArray(new JsonObject { ["world"] = "ridge", ["number"] = 1 });
+            return new JsonArray(new JsonObject
+            {
+                ["id"] = "ridge", ["name"] = "Ridge", ["version"] = "1.0.0",
+                ["fingerprint"] = PackJsonFingerprint("ridge", "1.0.0"),
+                ["usable"] = true, ["problem"] = null, ["missions"] = missions
+            });
+        }
+        var campaignBridge = new CampaignBridge("bridge.py", (arguments, _, _) =>
+        {
+            if (arguments[3] == "campaign-maps")
+            {
+                return Task.FromResult(new JsonObject
+                {
+                    ["ok"] = true, ["card_keys_supported"] = false,
+                    ["branches_supported"] = false,
+                    ["packs"] = (JsonArray)packs.DeepClone()!
+                });
+            }
+            throw new Exception("Unexpected campaign bridge command: " + arguments[3]);
+        });
+        var mapBridge = new MapBridge("bridge.py", (arguments, _, _) =>
+        {
+            switch (arguments[3])
+            {
+                case "map-check-project":
+                    return Task.FromResult(new JsonObject
+                    {
+                        ["ok"] = true, ["pack_id"] = "ridge", ["title"] = "Ridge",
+                        ["version"] = "1.0.0", ["instant_action"] = true,
+                        ["missions"] = new JsonArray(
+                            new JsonObject { ["world"] = "ridge", ["number"] = 1 }),
+                        ["problems"] = new JsonArray(), ["not_in_game"] = new JsonArray()
+                    });
+                case "map-prepare":
+                    return Task.FromResult(new JsonObject
+                    {
+                        ["ok"] = true, ["base"] = "c1",
+                        ["caches"] = new JsonObject
+                        {
+                            ["c1_recon"] = Directory.CreateDirectory(
+                                Path.Combine(cache, "c1_recon")).FullName
+                        }
+                    });
+                case "map-extract-assets":
+                    return Task.FromResult(new JsonObject
+                    {
+                        ["ok"] = true, ["base"] = "c1",
+                        ["terrain"] = MakeFile(cache, "terrain.json"),
+                        ["objects"] = MakeFile(cache, "objects.json"),
+                        ["textures"] = Directory.CreateDirectory(
+                            Path.Combine(cache, "textures")).FullName,
+                        ["missing_textures"] = new JsonArray()
+                    });
+                case "map-build-pack":
+                    var output = ArgValue(arguments, "--output")!;
+                    Directory.CreateDirectory(output);
+                    var built = Path.Combine(output, "ridge-1.0.0.mw3pack");
+                    WritePackZip(built, "ridge", "1.0.0");
+                    return Task.FromResult(new JsonObject
+                    {
+                        ["ok"] = true, ["archive"] = built,
+                        ["sha256"] = PackExports.HashArchive(built),
+                        ["pack_id"] = "ridge", ["title"] = "Ridge", ["version"] = "1.0.0",
+                        ["instant_action"] = true,
+                        ["missions"] = new JsonArray(
+                            new JsonObject { ["world"] = "ridge", ["number"] = 1 }),
+                        ["left_out"] = new JsonArray(), ["not_in_game"] = new JsonArray()
+                    });
+                default:
+                    throw new Exception("Unexpected map command: " + arguments[3]);
+            }
+        });
+
+        var mapFolder = Path.Combine(root, "flow-map");
+        MapProject.Create(mapFolder, MapProject.NewDocument("ridge", "Ridge", "c1"));
+
+        MainWindow NewWindow(out CampaignSection section)
+        {
+            var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+            section = window.CampaignEditor;
+            section.Layout = layout;
+            section.CreateBridge = _ => campaignBridge;
+            section.ResolveLauncherInputs = () => inputs;
+            section.PickMapProjectFolder = _ => mapFolder;
+            section.CreateMapExports = map => new MapExports(map, mapBridge, () => inputs,
+                () => new MapToolFolders(stock, root, cache),
+                (_, _, _) => Task.CompletedTask);
+            return window;
+        }
+
+        async Task<(MainWindow Window, CampaignSection Section)> OpenCampaignAsync(string name)
+        {
+            var window = NewWindow(out var section);
+            var folder = Path.Combine(root, name);
+            CampaignProject.Create(folder, name, name);
+            await section.UseProjectAsync(CampaignProject.Open(folder));
+            return (window, section);
+        }
+
+        // Success: build, install, refresh, add the mission, report it plainly.
+        {
+            var (window, section) = await OpenCampaignAsync("flow-ok");
+            var choices = new List<(string Title, string Sentence)>();
+            var installs = new List<ExportRun>();
+            section.AskChoiceQuestion = (title, sentence, _) =>
+            {
+                choices.Add((title, sentence));
+                return 0;
+            };
+            section.AskYesNoQuestion = (_, _) => true;
+            section.InstallOnlyPack = (run, _, _, _) =>
+            {
+                installs.Add(run);
+                packs = PackReply();
+                return Task.FromResult(new InstallAndTestResult(
+                    new PackManifest { Id = "ridge", Version = "1.0.0", DirectoryPath = installedPackPath },
+                    false, false, "Installed.", null, null));
+            };
+            try
+            {
+                await section.AddFromMapProjectAsync();
+                Require(section.Project!.Missions.Count == 1 && section.Rows.Count == 1
+                    && section.Rows[0].Entry.PackId == "ridge"
+                    && section.Rows[0].Entry.MissionId == "m01"
+                    && section.Status.Text.Contains("Added mission m01")
+                    && section.Details.Text.Contains("Installed.")
+                    && section.TechnicalDetails.Visibility == Visibility.Visible
+                    && section.TechnicalDetailsText.Text.Contains("Installed at: " + installedPackPath)
+                    && installs.Count == 1 && choices.Count == 1
+                    && choices[0].Title == "Add a mission from a map project"
+                    && choices[0].Sentence.Contains("Changes made since that export"),
+                    "The from-map-project flow did not build, install, add and report the mission.");
+                Require(section.MapPackPicker.Items.OfType<CampaignSection.MapPackOption>()
+                        .Any(option => option.Map.Id == "ridge"),
+                    "The refreshed installed maps did not reach the pack picker.");
+            }
+            finally { window.Close(); }
+        }
+
+        // Cancel at the source question: nothing is built, installed or added.
+        {
+            var (window, section) = await OpenCampaignAsync("flow-cancel");
+            section.AskChoiceQuestion = (_, _, _) => -1;
+            try
+            {
+                await section.AddFromMapProjectAsync();
+                Require(section.Project!.Missions.Count == 0 && section.Rows.Count == 0
+                    && section.Status.Text.Contains("no pack source was chosen")
+                    && !section.IsBusy && section.TechnicalDetails.Visibility == Visibility.Collapsed,
+                    "A cancelled source choice still built, installed or added a mission.");
+            }
+            finally { window.Close(); }
+        }
+
+        // The project is closed while the install runs: nothing is applied to it.
+        {
+            var (window, section) = await OpenCampaignAsync("flow-replaced");
+            section.AskChoiceQuestion = (_, _, _) => 0;
+            section.AskYesNoQuestion = (_, _) => true;
+            section.InstallOnlyPack = (run, _, _, _) =>
+            {
+                packs = PackReply();
+                // The fake runs on a background thread; the project is closed on the UI thread.
+                application.Dispatcher.Invoke(() => section.CloseProject());
+                return Task.FromResult(new InstallAndTestResult(
+                    new PackManifest { Id = "ridge", Version = "1.0.0", DirectoryPath = installedPackPath },
+                    false, false, "Installed.", null, null));
+            };
+            try
+            {
+                await section.AddFromMapProjectAsync();
+                Require(section.Project is null && section.Rows.Count == 0 && !section.IsBusy,
+                    "A project closed during the install was still written to.");
+            }
+            finally { if (!section.IsClosed) window.Close(); }
+        }
+    }
+
     private static CampaignBridge EmptyMapsBridge() =>
         new("bridge.py", (_, _, _) => Task.FromResult(new JsonObject
         {
@@ -1341,6 +1593,34 @@ internal static class CampaignSectionChecks
             if (arguments[index] == flag) return arguments[index + 1];
         }
         return null;
+    }
+
+    private static string PackJson(string id, string version) =>
+        "{\"schema_version\":3,\"game_id\":\"mw3\",\"id\":\"" + id + "\",\"name\":\"" + id
+        + "\",\"version\":\"" + version
+        + "\",\"author\":\"Tester\",\"description\":\"\",\"gameplay\":{\"root\":\"mod\"}}";
+
+    private static string PackJsonFingerprint(string id, string version) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(PackJson(id, version))))
+            .ToLowerInvariant();
+
+    private static string WritePackZip(string path, string id, string version)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        using var zip = new ZipArchive(stream, ZipArchiveMode.Create);
+        var entry = zip.CreateEntry("pack.json");
+        using var writer = new StreamWriter(entry.Open());
+        writer.Write(PackJson(id, version));
+        return path;
+    }
+
+    private static string MakeFile(string folder, string name)
+    {
+        Directory.CreateDirectory(folder);
+        var file = Path.Combine(folder, name);
+        File.WriteAllText(file, name);
+        return file;
     }
 
     private static TaskCompletionSource NewSignal() =>
