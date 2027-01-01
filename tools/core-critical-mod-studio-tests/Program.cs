@@ -134,6 +134,8 @@ try
         () => CampaignChecks.RunBridgeAsync(Folder("campaign-bridge")));
     await CheckAsync("campaign exports and install-and-test hooks",
         () => CampaignChecks.RunExportsAndInstallAsync(Folder("campaign-exports")));
+    await CheckAsync("campaign map-project import and install-only rules",
+        () => CampaignMapImportChecks.RunAsync(Folder("campaign-map-import")));
     await CheckAsync("campaign rail switching, layout and saved-only controls",
         () => wpf.RunAsync("Campaign rail", CampaignSectionChecks.CheckRailAndLayout,
             TimeSpan.FromSeconds(20)));

@@ -234,11 +234,13 @@ internal static class CampaignSectionChecks
                 && !section.IsBusy && section.TitleEditor.IsEnabled,
                 "Failed background map load did not report error or left editing disabled.");
 
-            // "From map project…" shows the planned unavailability message.
-            SectionChecks.Click(section.FromMapProjectButton);
-            Require(section.Status.Text == CampaignSection.FromMapProjectMessage
-                && section.Details.Text.Contains(CampaignSection.FromMapProjectMessage),
-                "From map project button did not display the expected message.");
+            // "From map project…" asks for a map project folder; a cancelled picker changes nothing.
+            section.PickMapProjectFolder = () => null;
+            await section.AddFromMapProjectAsync();
+            Require(section.Status.Text.Contains("no map project folder")
+                && section.Project!.Missions.Count == 0
+                && !section.HasUnsavedChanges && !section.IsBusy,
+                "A cancelled map-project picker did not stop the import cleanly.");
 
             // Refresh maps loads both usable and unusable packs.
             failMapInputs = false;

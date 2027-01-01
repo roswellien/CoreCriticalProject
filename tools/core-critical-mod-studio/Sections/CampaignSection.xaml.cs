@@ -4,6 +4,7 @@ using System.IO;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media.Imaging;
 using CoreCriticalModStudio.Core;
@@ -19,10 +20,6 @@ namespace CoreCriticalModStudio.Sections;
 /// </summary>
 public partial class CampaignSection : UserControl, IStudioSection
 {
-    internal const string FromMapProjectMessage =
-        "Adding a mission from a map project is not available yet. "
-        + "Export the map, install it, then choose it here.";
-
     // Shown under the branch lists when the runtime does not report campaign-branches
     // and the project uses branches or a chosen next mission; the same text the Python
     // check reports as the branches-unsupported problem.
@@ -51,6 +48,11 @@ public partial class CampaignSection : UserControl, IStudioSection
         InitializeComponent();
         MissionList.ItemsSource = missionRows;
         PickPictureFile = ShowPicturePicker;
+        PickMapProjectFolder = ShowMapProjectFolderPicker;
+        PickExportedPackFile = ShowPackFilePicker;
+        AskYesNoQuestion = ShowYesNoQuestion;
+        AskChoiceQuestion = ShowChoiceQuestion;
+        CreateMapExports = CreateDefaultMapExports;
     }
 
     public event Action? BusyChanged;
@@ -73,6 +75,15 @@ public partial class CampaignSection : UserControl, IStudioSection
     internal Func<CampaignExport, IProgress<PackInstallProgress>, Action<string>,
         CancellationToken, Task<InstallAndTestResult>>? InstallPack { get; set; }
     internal Func<string?> PickPictureFile { get; set; }
+
+    // The dialogs and tools behind "From map project…". Checks replace them with fakes.
+    internal Func<string, string?> PickMapProjectFolder { get; set; }
+    internal Func<string, string?> PickExportedPackFile { get; set; }
+    internal Func<string, string, bool> AskYesNoQuestion { get; set; }
+    internal Func<string, IReadOnlyList<string>, int> AskChoiceQuestion { get; set; }
+    internal Func<MapProject, MapExports> CreateMapExports { get; set; }
+    internal Func<ExportRun, IProgress<PackInstallProgress>, Action<string>?,
+        CancellationToken, Task<InstallAndTestResult>>? InstallOnlyPack { get; set; }
 
     // This section has nothing that only runs while it is visible.
     public void SetActive(bool active) { }
@@ -432,12 +443,7 @@ public partial class CampaignSection : UserControl, IStudioSection
             }, cancellation.Token);
 
             if (!StillValid()) return;
-            loadedMaps.Clear();
-            loadedMaps.AddRange(library.Packs);
-            branchesSupported = library.BranchesSupported;
-            PopulateMapPickers();
-            UpdateMissionButtons();
-            RefreshBranchPickers();
+            ApplyMapLibrary(library);
             Status.Text = loadedMaps.Count == 0
                 ? "No installed map packs found."
                 : $"Loaded {loadedMaps.Count} installed map pack(s).";
@@ -475,6 +481,18 @@ public partial class CampaignSection : UserControl, IStudioSection
         if (previous is null) return;
         try { previous.Cancel(); }
         catch (ObjectDisposedException) { }
+    }
+
+    // Puts a freshly read map library into the pickers; the map load and the map-project
+    // import both end here.
+    private void ApplyMapLibrary(CampaignMapLibrary library)
+    {
+        loadedMaps.Clear();
+        loadedMaps.AddRange(library.Packs);
+        branchesSupported = library.BranchesSupported;
+        PopulateMapPickers();
+        UpdateMissionButtons();
+        RefreshBranchPickers();
     }
 
     private void DetachRunningOperation()
@@ -822,6 +840,92 @@ public partial class CampaignSection : UserControl, IStudioSection
         return picker.ShowDialog(Window.GetWindow(this)) == true ? picker.FileName : null;
     }
 
+    private string? ShowMapProjectFolderPicker(string title)
+    {
+        var picker = new OpenFolderDialog { Title = title };
+        return picker.ShowDialog(Window.GetWindow(this)) == true ? picker.FolderName : null;
+    }
+
+    private string? ShowPackFilePicker(string title)
+    {
+        var picker = new OpenFileDialog
+        {
+            Title = title,
+            Filter = "Map packs (*.mw3pack)|*.mw3pack"
+        };
+        return picker.ShowDialog(Window.GetWindow(this)) == true ? picker.FileName : null;
+    }
+
+    private bool ShowYesNoQuestion(string title, string message) => MessageBox.Show(
+        Window.GetWindow(this), message, title, MessageBoxButton.YesNo, MessageBoxImage.Question)
+        == MessageBoxResult.Yes;
+
+    // A small modal list for the import's questions with more than two answers: build the map
+    // or use an exported pack, and which of several missions to add.
+    private int ShowChoiceQuestion(string title, IReadOnlyList<string> options)
+    {
+        var window = new Window
+        {
+            Title = title,
+            Width = 440,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Owner = Window.GetWindow(this),
+            ResizeMode = ResizeMode.NoResize
+        };
+        var list = new ListBox
+        {
+            ItemsSource = options,
+            Margin = new Thickness(12, 12, 12, 4)
+        };
+        AutomationProperties.SetName(list, "Choices");
+        list.SelectedIndex = 0;
+        var ok = new Button
+        {
+            Content = "OK", IsDefault = true, Padding = new Thickness(18, 4, 18, 4),
+            Margin = new Thickness(0, 4, 8, 12), HorizontalAlignment = HorizontalAlignment.Right
+        };
+        AutomationProperties.SetName(ok, "OK");
+        var cancel = new Button
+        {
+            Content = "Cancel", IsCancel = true, Padding = new Thickness(18, 4, 18, 4),
+            Margin = new Thickness(0, 4, 12, 12), HorizontalAlignment = HorizontalAlignment.Right
+        };
+        AutomationProperties.SetName(cancel, "Cancel");
+        if (TryFindResource("StudioButton") is Style buttonStyle)
+        {
+            ok.Style = buttonStyle;
+            cancel.Style = buttonStyle;
+        }
+        if (TryFindResource("StudioListBox") is Style listStyle)
+            list.Style = listStyle;
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Children = { cancel, ok }
+        };
+        window.Content = new StackPanel { Children = { list, buttons } };
+        void Choose(bool accept)
+        {
+            window.DialogResult = accept;
+            window.Close();
+        }
+        ok.Click += (_, _) => Choose(true);
+        cancel.Click += (_, _) => Choose(false);
+        list.MouseDoubleClick += (_, _) =>
+        {
+            if (list.SelectedIndex >= 0) Choose(true);
+        };
+        return window.ShowDialog() == true && list.SelectedIndex >= 0 ? list.SelectedIndex : -1;
+    }
+
+    private MapExports CreateDefaultMapExports(MapProject shown)
+    {
+        var layout = Layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
+        return MapExports.CreateDefault(shown, layout, LauncherPaths.DataRoot);
+    }
+
     private void UpdateAddMissionButton()
     {
         var pack = (MapPackPicker.SelectedItem as MapPackOption)?.Map;
@@ -1058,11 +1162,105 @@ public partial class CampaignSection : UserControl, IStudioSection
         Status.Text = $"Added mission {entry.MissionId}: {entry.World} {entry.MissionNumber}.";
     }
 
-    private void AddFromMapProject(object sender, RoutedEventArgs e)
+    private async void AddFromMapProject(object sender, RoutedEventArgs e) =>
+        await AddFromMapProjectAsync();
+
+    /// <summary>
+    /// Runs "From map project…": check a map project, build or take its pack, install it into
+    /// the pack library without starting the game, refresh the installed maps and add a mission
+    /// of the installed pack. CampaignMapImport holds the steps; this only wires the dialogs,
+    /// the tools and the section's own controls to it.
+    /// </summary>
+    internal async Task AddFromMapProjectAsync()
     {
-        if (IsBusy) return;
-        Status.Text = FromMapProjectMessage;
-        Details.Text = FromMapProjectMessage;
+        if (IsBusy || Project is null) return;
+        var current = Project;
+        bool StillCurrent() => !IsClosed && ReferenceEquals(Project, current);
+
+        try { RequireSavedProject(current, "adding a mission from a map project"); }
+        catch (Exception error) { ShowError(error); return; }
+
+        using var cancellation = BeginOperation();
+        try
+        {
+            var layout = Layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
+            var resolveInputs = ResolveLauncherInputs
+                ?? (() => LauncherSettingsSnapshot.Resolve(layout, LauncherPaths.DataRoot));
+            var installProgress = new InstallProgress(
+                value => { if (StillCurrent()) ShowInstallProgress(value); });
+            var buildProgress = new Progress<string>(
+                text => { if (StillCurrent()) Status.Text = text; });
+            // The installer logs from a background thread.
+            void Log(string message) => OnUi(() =>
+            {
+                if (StillCurrent()) Details.AppendText(message + "\n");
+            });
+
+            async Task<InstallAndTestResult> InstallOnlyAsync(ExportRun run,
+                IProgress<PackInstallProgress>? progress, Action<string>? log, CancellationToken token)
+            {
+                // The same installer the campaign's Install and play uses, minus the launch.
+                var service = new InstallAndTest(layout, LauncherPaths.DataRoot,
+                    new BridgeClient(layout),
+                    loadInputs: resolveInputs,
+                    createInstaller: (data, library) => new WindowPackInstaller(
+                        new PackManager(data, packLibraryRoot: library),
+                        () => { if (StillCurrent()) ShowPhase("Installing"); }));
+                return await service.InstallOnlyAsync(run, progress, log, token);
+            }
+
+            var import = new CampaignMapImport(layout, LauncherPaths.DataRoot, resolveInputs)
+            {
+                PickMapProjectFolder = PickMapProjectFolder,
+                PickExportedPack = PickExportedPackFile,
+                AskChoice = AskChoiceQuestion,
+                AskYesNo = AskYesNoQuestion,
+                CreateExports = CreateMapExports,
+                ResolveInputsAndLibrary = () => CampaignExports.ResolveInputsAndLibrary(
+                    resolveInputs, LauncherPaths.DataRoot),
+                ListMaps = (inputs, modsRoot, token) => CreateBridge(layout).ListMapsAsync(
+                    inputs.RuntimeExecutable, inputs.StockRoot, modsRoot, token),
+                InstallOnly = InstallOnlyPack
+                    ?? ((run, progress, log, token) => InstallOnlyAsync(run, progress, log, token)),
+            };
+            ShowPhase("Preparing");
+            var result = await import.RunAsync(current, StillCurrent,
+                new CampaignMapImportUi(
+                    phase => { if (StillCurrent()) Status.Text = phase; },
+                    buildProgress, installProgress, Log),
+                cancellation.Token);
+
+            if (!StillCurrent()) return;
+            if (result.RefreshedMaps is { } maps) ApplyMapLibrary(maps);
+            foreach (var line in result.DetailLines)
+                Details.AppendText(line + "\n");
+            Status.Text = result.Status;
+            if (result.AddedMission is { } entry)
+            {
+                var row = new MissionRow(entry, missionRows.Count);
+                missionRows.Add(row);
+                ClearMissionProblems();
+                MissionList.SelectedItem = row;
+                MissionList.ScrollIntoView(row);
+                MarkProjectEdited();
+                UpdateMissionButtons();
+                RefreshBranchPickers();
+            }
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            if (!StillCurrent()) return;
+            Status.Text = "Adding a mission from a map project was cancelled.";
+        }
+        catch (Exception error)
+        {
+            if (!StillCurrent()) return;
+            ShowError(error);
+        }
+        finally
+        {
+            if (ReferenceEquals(operationCancellation, cancellation)) EndOperation();
+        }
     }
 
     private void RemoveSelectedMission(object sender, RoutedEventArgs e)
@@ -1321,19 +1519,6 @@ public partial class CampaignSection : UserControl, IStudioSection
         : IProgress<PackInstallProgress>
     {
         public void Report(PackInstallProgress value) => report(value);
-    }
-
-    private sealed class WindowPackInstaller(PackManager manager, Action starting)
-        : IStudioPackInstaller
-    {
-        public void Refresh(List<string> activePacks) => manager.RefreshPacks(activePacks);
-        public IReadOnlyList<string> ActiveDirectories => manager.GetActivePackDirectories();
-        public Task<PackManifest> InstallAsync(
-            string archive, IProgress<PackInstallProgress>? progress)
-        {
-            starting();
-            return manager.InstallPackAsync(archive, progress);
-        }
     }
 
     internal sealed class MapPackOption(CampaignMap map)

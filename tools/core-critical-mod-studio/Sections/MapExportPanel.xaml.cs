@@ -247,17 +247,8 @@ public partial class MapExportPanel : UserControl
     private ModStudioLayout FindLayout() =>
         Layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
 
-    private MapExports CreateDefaultExports(MapProject shown)
-    {
-        var layout = FindLayout();
-        var settings = new ModStudioSettings();
-        return new MapExports(shown, new MapBridge(layout),
-            () => LauncherSettingsSnapshot.Resolve(layout, LauncherPaths.DataRoot),
-            () => MapTools.Find(
-                settings, LauncherPaths.DataRoot, MapTools.CacheFolder, layout.InstallRoot),
-            (archive, inputs, cancellation) => new BridgeClient(layout).CheckPackAsync(
-                archive, inputs.RuntimeExecutable, inputs.StockRoot, cancellation));
-    }
+    private MapExports CreateDefaultExports(MapProject shown) =>
+        MapExports.CreateDefault(shown, FindLayout(), LauncherPaths.DataRoot);
 
     private async Task<Started> InstallAsync(MapExport made, CancellationToken cancellation)
     {

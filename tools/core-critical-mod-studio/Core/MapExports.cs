@@ -40,6 +40,27 @@ public sealed class MapExports
 
     public void Forget() => Newest = null;
 
+    /// <summary>
+    /// The default exports for a map project: the real map bridge, the launcher's inputs and
+    /// tool folders, and the game's own pack check. Both sections that export a map share this
+    /// factory, so checks replace it in one place.
+    /// </summary>
+    public static MapExports CreateDefault(MapProject project, ModStudioLayout layout, string dataRoot)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        ArgumentNullException.ThrowIfNull(layout);
+        PackLibrary.RequireOrdinaryPath(dataRoot);
+        if (!Path.IsPathFullyQualified(dataRoot))
+            throw new ArgumentException(
+                "The launcher data root must be an absolute path.", nameof(dataRoot));
+        var settings = new ModStudioSettings();
+        return new MapExports(project, new MapBridge(layout),
+            () => LauncherSettingsSnapshot.Resolve(layout, dataRoot),
+            () => MapTools.Find(settings, dataRoot, MapTools.CacheFolder, layout.InstallRoot),
+            (archive, inputs, cancellation) => new BridgeClient(layout).CheckPackAsync(
+                archive, inputs.RuntimeExecutable, inputs.StockRoot, cancellation));
+    }
+
     /// <summary>What stops an export of the saved project, and what the game won't use.</summary>
     public Task<MapCheckResult> CheckAsync(CancellationToken cancellation = default)
     {

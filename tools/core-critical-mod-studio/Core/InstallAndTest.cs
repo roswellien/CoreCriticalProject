@@ -12,6 +12,21 @@ public interface IStudioPackInstaller
     Task<PackManifest> InstallAsync(string archive, IProgress<PackInstallProgress>? progress);
 }
 
+/// <summary>
+/// The Studio's pack installer over the launcher's PackManager. <paramref name="starting"/> runs
+/// when the transaction begins writing, from which point a cancel can no longer undo it.
+/// </summary>
+public sealed class WindowPackInstaller(PackManager manager, Action starting) : IStudioPackInstaller
+{
+    public void Refresh(List<string> activePacks) => manager.RefreshPacks(activePacks);
+    public IReadOnlyList<string> ActiveDirectories => manager.GetActivePackDirectories();
+    public Task<PackManifest> InstallAsync(string archive, IProgress<PackInstallProgress>? progress)
+    {
+        starting();
+        return manager.InstallPackAsync(archive, progress);
+    }
+}
+
 public sealed record StudioLaunch(Process Process, Task<int>? SessionCompletion);
 
 public sealed record InstallAndTestResult(PackManifest InstalledPack, bool Launched,
@@ -88,11 +103,28 @@ public sealed class InstallAndTest
     /// Gets the pack folder after the installation. It returns the launch arguments, or throws to
     /// keep the game from starting. Without it the constructor's arguments are used.
     /// </param>
-    public async Task<InstallAndTestResult> InstallAsync(ExportRun export,
+    public Task<InstallAndTestResult> InstallAsync(ExportRun export,
         IProgress<PackInstallProgress>? progress = null, Action<string>? log = null,
         CancellationToken cancellation = default,
         Func<LauncherInputs, string, CancellationToken, Task<IReadOnlyList<string>>>? chooseLaunch
-            = null)
+            = null) =>
+        InstallCoreAsync(export, progress, log, cancellation, chooseLaunch, installOnly: false);
+
+    /// <summary>
+    /// Installs a checked pack into the pack library without starting the game. The guards, the
+    /// pack check, the byte guard and the installer transaction are the ones InstallAsync runs
+    /// (RequireGameClosed included, and the archive guard stays open until the install ends);
+    /// only the launch is left out.
+    /// </summary>
+    public Task<InstallAndTestResult> InstallOnlyAsync(ExportRun export,
+        IProgress<PackInstallProgress>? progress = null, Action<string>? log = null,
+        CancellationToken cancellation = default) =>
+        InstallCoreAsync(export, progress, log, cancellation, chooseLaunch: null, installOnly: true);
+
+    private async Task<InstallAndTestResult> InstallCoreAsync(ExportRun export,
+        IProgress<PackInstallProgress>? progress, Action<string>? log, CancellationToken cancellation,
+        Func<LauncherInputs, string, CancellationToken, Task<IReadOnlyList<string>>>? chooseLaunch,
+        bool installOnly)
     {
         cancellation.ThrowIfCancellationRequested();
         var inputs = loadInputs();
@@ -123,6 +155,14 @@ public sealed class InstallAndTest
             Log(log, warning.EntryId + ": " + warning.Reason);
         var installedMessage = "Pack installed at " + installed.DirectoryPath
             + ". Refresh or restart the launcher to list it.";
+        if (installOnly)
+        {
+            // No launch follows, so a cancel can only stop whatever comes after the transaction.
+            if (cancellation.IsCancellationRequested)
+                return new InstallAndTestResult(installed, false, true,
+                    installedMessage + " Installation completed; cancelled.", null, null);
+            return new InstallAndTestResult(installed, false, false, installedMessage, null, null);
+        }
         if (cancellation.IsCancellationRequested)
             return new InstallAndTestResult(installed, false, true,
                 installedMessage + " Installation completed; launch cancelled.", null, null);
