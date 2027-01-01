@@ -50,14 +50,15 @@ internal static class NewProjectFolderChecks
         // A folder that directly holds a project manifest is refused with its message.
         foreach (var manifest in new[] { "studio.json", "project.json", "campaign.json" })
         {
-            var project = Folder(suiteRoot, "project-" + manifest);
-            File.WriteAllText(Path.Combine(project, manifest), "{}");
+            var projectFolder = Folder(suiteRoot, "project-" + manifest);
+            File.WriteAllText(Path.Combine(projectFolder, manifest), "{}");
             var error = RequireThrows<ExistingProjectException>(
-                () => NewProjectFolder.Choose(project, "My Map", install),
+                () => NewProjectFolder.Choose(projectFolder, "My Map", install),
                 $"A folder holding {manifest} was not refused.");
-            Require(error.Folder == Path.GetFullPath(project) && error.Message.Contains(
+            Require(error.Folder == Path.GetFullPath(projectFolder) && error.Message.Contains(
                     "already holds a Studio project", StringComparison.Ordinal)
-                && error.Message.Contains(Path.GetFullPath(project), StringComparison.Ordinal),
+                && error.Message.Contains(
+                    Path.GetFullPath(projectFolder), StringComparison.Ordinal),
                 $"The {manifest} refusal lost its message: " + error.Message);
         }
 
