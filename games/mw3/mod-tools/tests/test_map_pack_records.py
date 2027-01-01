@@ -26,7 +26,7 @@ def make_aiv_document() -> list:
     return [
         [
             "player",
-            [0, [10.0, 0.0, -20.0], 90.0, 1, "vlist", [[1.0, 2.0, 3.0, 4.0]]],
+            [0, [10.0, 0.0, -20.0], 90.0, 1, "vlist", [watch("reg_other", inside=1)]],
             "stealth",
             [0, [1.0, 2.0, 3.0], 45.0],
             "enemy_01",
@@ -140,6 +140,102 @@ class NavPointTests(unittest.TestCase):
         del document[0][4:6]
         with self.assertRaisesRegex(RecordError, "node_00"):
             map_records.write_nav_points(document, None, [point])
+
+
+def make_region(name: str, *corners: tuple[float, float]) -> list:
+    """The form of the game's region files; corners are (x, z), in the game's order."""
+    record: list = ["version", [108], "name", [name]]
+    for number, (x, z) in enumerate(corners):
+        following = [(number + 1) % len(corners)]
+        record += [f"node_{number:02d}", [12, [x, 1.0, z], following]]
+    return [record]
+
+
+def square(name: str, left: float, top: float, right: float, bottom: float) -> list:
+    return make_region(name, (left, top), (left, bottom), (right, bottom), (right, top))
+
+
+def watch(region: str, *, inside: int = 0, outside: int = 0) -> list:
+    """One entry of the player's vlist, in the game's form."""
+    return [1, 0, 0.25, 0, 0, 0.1, 0, 0.8, inside, region, 0, 0.0, 0, 60.0, 1, "valve", outside]
+
+
+def holds(region: list, x: float, z: float) -> bool:
+    """The runtime's own region test, written out: never on the outer side of an edge."""
+    nodes = [value for name, value in pairs(region[0]).items() if name.startswith("node_")]
+    for _, (first_x, _, first_z), (following,) in nodes:
+        second_x, _, second_z = nodes[following][1]
+        normal_x, normal_z = second_z - first_z, -(second_x - first_x)
+        if (x - first_x) * normal_x + (z - first_z) * normal_z < 0:
+            return False
+    return True
+
+
+class RegionTests(unittest.TestCase):
+    """The base mission's own regions around the start and the play area."""
+
+    def setUp(self) -> None:
+        aiv = make_aiv_document()
+        aiv[0][1][5] = [
+            watch("reg_p1", inside=1),
+            watch("reg_inside_x", outside=1),
+            watch("reg_outside_x", outside=1),
+        ]
+        self.base = {
+            "aiv.zrd": aiv,
+            "waynet_4.zrd": make_waynet_document("waynet_4"),
+            "objectives.zrd": make_objectives_document(),
+            "reg_p1.zrd": square("reg_p1", 0.0, -30.0, 20.0, -10.0),
+            "reg_inside_x.zrd": square("reg_inside_x", -500.0, -500.0, 500.0, 500.0),
+            "reg_outside_x.zrd": square("reg_outside_x", -900.0, -900.0, 900.0, 900.0),
+        }
+
+    def edits(self, start: list[float]) -> dict:
+        edits = map_records.plan_edits(
+            lambda archive, name: self.base[name],
+            mission_number=4,
+            has_instant_action=False,
+            start=start,
+            yaw=0.0,
+            points=[],
+        )
+        return edits["readerm4"]
+
+    def test_the_fixture_squares_hold_their_middle(self) -> None:
+        self.assertTrue(holds(self.base["reg_inside_x.zrd"], 0.0, 0.0))
+        self.assertFalse(holds(self.base["reg_inside_x.zrd"], 501.0, 0.0))
+
+    def test_the_start_region_moves_with_the_start(self) -> None:
+        region = self.edits([110.0, 5.0, 80.0])["reg_p1.zrd"]
+        self.assertEqual(region[0][5][1], [100.0, 6.0, 70.0])
+        self.assertTrue(holds(region, 110.0, 80.0))
+
+    def test_a_region_that_is_somewhere_else_stays(self) -> None:
+        self.base["reg_p1.zrd"] = square("reg_p1", 200.0, 200.0, 220.0, 220.0)
+        self.assertNotIn("reg_p1.zrd", self.edits([110.0, 5.0, 80.0]))
+
+    def test_a_boundary_that_holds_the_start_stays(self) -> None:
+        self.assertEqual(set(self.edits([110.0, 5.0, 80.0])), {"aiv.zrd", "reg_p1.zrd"})
+
+    def test_a_boundary_widens_around_a_start_outside_it(self) -> None:
+        edits = self.edits([2000.0, 5.0, 0.0])
+        warning, loss = edits["reg_inside_x.zrd"], edits["reg_outside_x.zrd"]
+        for region in (warning, loss):
+            self.assertTrue(holds(region, 2000.0, 0.0))
+            self.assertTrue(holds(region, -400.0, -400.0), "the base's area must stay inside")
+            self.assertTrue(holds(region, 1000.0, 0.0), "the way between must be inside")
+        # Walking on, the player is warned first and loses later.
+        self.assertFalse(holds(warning, 2300.0, 0.0))
+        self.assertTrue(holds(loss, 2300.0, 0.0))
+        self.assertFalse(holds(loss, 2700.0, 0.0))
+
+    def test_a_start_where_the_base_mission_is_lost_is_refused(self) -> None:
+        # As on c4b: both regions lie away from the start, and the second one is to stay out of.
+        self.base["reg_inside_x.zrd"] = square("reg_inside_x", 50.0, 0.0, 400.0, 400.0)
+        self.base["reg_outside_x.zrd"] = square("reg_outside_x", 100.0, 50.0, 300.0, 300.0)
+        with self.assertRaisesRegex(RecordError, "x 110, z 80 lies where"):
+            self.edits([110.0, 5.0, 80.0])
+        self.assertEqual(set(self.edits([-300.0, 5.0, 80.0])), {"aiv.zrd", "reg_p1.zrd"})
 
 
 class PlanTests(unittest.TestCase):

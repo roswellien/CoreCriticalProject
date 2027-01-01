@@ -27,7 +27,16 @@ NAV_AUXNAMES = (
     "Juliet",
 )
 MAX_NAV_POINTS = len(NAV_AUXNAMES)
-NAV_NODE_KIND = 12  # The first value of every nav point in the original files.
+NODE_KIND = 12  # The first value of every nav point and region corner in the original files.
+
+# The region around the base's start. Standing in it sets off the mission's opening events.
+START_REGION = "reg_p1"
+# The player is warned outside the first region and loses the mission outside the second. A
+# widened one leaves this much room around the map's points, in metres, so the warning is first.
+BOUNDARY_MARGINS = {"reg_inside_": 200.0, "reg_outside_": 600.0}
+
+# Where one entry of the player's `vlist` names a region. Such an entry sets a valve.
+REGION_NAME = 9
 
 Position = list[float]
 
@@ -115,7 +124,7 @@ def write_nav_points(
         nodes += [
             f"node_{number:02d}",
             [
-                NAV_NODE_KIND,
+                NODE_KIND,
                 list(point.position),
                 next_point,
                 "name",
@@ -151,6 +160,126 @@ def _drop_nav_names_inside(value: Any, gone: set[str]) -> None:
                 continue
         _drop_nav_names_inside(value[place], gone)
         place += 1
+
+
+def _corners(region: Any) -> list[Position]:
+    record = _record(region)
+    return [
+        value[1]
+        for name, value in zip(record[::2], record[1::2], strict=True)
+        if str(name).startswith("node_")
+    ]
+
+
+def _set_corners(region: Any, corners: list[Position]) -> None:
+    record = _record(region)
+    header: list[Any] = []
+    for name, value in zip(record[::2], record[1::2], strict=True):
+        if not str(name).startswith("node_"):
+            header += [name, value]
+    nodes: list[Any] = []
+    for number, corner in enumerate(corners):
+        # Each corner names the next one, and the last names the first.
+        following = (number + 1) % len(corners)
+        nodes += [f"node_{number:02d}", [NODE_KIND, list(corner), [following]]]
+    record[:] = header + nodes
+
+
+def _side(first: Position, second: Position, point: Position) -> float:
+    """Above 0 on the inner side of a region's edge, below 0 outside, seen from above."""
+    return (point[0] - first[0]) * (second[2] - first[2]) - (point[2] - first[2]) * (
+        second[0] - first[0]
+    )
+
+
+def _contains(corners: list[Position], point: Position) -> bool:
+    """Whether a region holds a point, by the game's own test: inside every edge.
+
+    So a region can't have dents, and its corners must go round in the order `_hull` returns.
+    Evidence: RegionEdge::outside and EdgeNet::inside in the runtime's zainet_region.cpp.
+    """
+    following = corners[1:] + corners[:1]
+    return all(
+        _side(first, second, point) >= 0
+        for first, second in zip(corners, following, strict=True)
+    )
+
+
+def _hull(points: list[Position]) -> list[Position]:
+    """The smallest region that holds every point."""
+
+    def half(ordered: list[Position]) -> list[Position]:
+        kept: list[Position] = []
+        for point in ordered:
+            while len(kept) >= 2 and _side(kept[-2], kept[-1], point) <= 0:
+                kept.pop()
+            kept.append(point)
+        return kept[:-1]
+
+    ordered = sorted(points, key=lambda point: (point[0], point[2]))
+    return half(ordered) + half(ordered[::-1])
+
+
+def _widen_region(region: Any, points: Sequence[Position], margin: float) -> None:
+    """Widen a region that leaves one of the points out."""
+    corners = _corners(region)
+    if all(_contains(corners, point) for point in points):
+        return
+    around = [
+        [x + side_x * margin, y, z + side_z * margin]
+        for x, y, z in points
+        for side_x in (-1, 1)
+        for side_z in (-1, 1)
+    ]
+    _set_corners(region, _hull(corners + around))
+
+
+def _move_region(region: Any, old: Position, new: Position) -> None:
+    """Move a region by as much as the start moves."""
+    moved = [
+        [corner[axis] + new[axis] - old[axis] for axis in range(3)] for corner in _corners(region)
+    ]
+    _set_corners(region, moved)
+
+
+def _refuse_points_inside(region: Any, points: Sequence[Position]) -> None:
+    corners = _corners(region)
+    for point in points:
+        if _contains(corners, point):
+            raise RecordError(
+                f"the start or nav point at x {point[0]:.0f}, z {point[2]:.0f} lies where the "
+                "base mission is lost"
+            )
+
+
+def _player_regions(aiv: Any) -> list[str]:
+    """The regions the player's record watches, each once."""
+    record = _record(aiv)
+    place = _value_place(record, "player")
+    player = record[place] if place is not None else []
+    if "vlist" not in player:
+        return []
+    names = [entry[REGION_NAME] for entry in player[player.index("vlist") + 1]]
+    return list(dict.fromkeys(name for name in names if isinstance(name, str)))
+
+
+def _fit_region(
+    region: Any, name: str, base_start: Position, start: Position | None, points: list[Position]
+) -> None:
+    """Make one region of the base mission suit the map's own start and points."""
+    holds_base_start = _contains(_corners(region), base_start)
+    if name == START_REGION:
+        if start is not None and holds_base_start:
+            _move_region(region, base_start, start)
+        return
+    for prefix, margin in BOUNDARY_MARGINS.items():
+        if not name.startswith(prefix):
+            continue
+        if holds_base_start:
+            _widen_region(region, points, margin)
+        elif prefix == "reg_outside_":
+            # The other way round: the base mission is lost by going into this region.
+            _refuse_points_inside(region, points)
 
 
 def plan_edits(
@@ -189,7 +318,24 @@ def plan_edits(
             edits.setdefault(archive, {})[name] = edited
         return result
 
+    authored = ([start] if start is not None else []) + [point.position for point in points]
     for archive, waynet, block in missions:
+        aiv = load(archive, "aiv.zrd")
+        record = _record(aiv)
+        place = _value_place(record, "player")
+        if place is None:
+            raise RecordError(f"{archive}.zbd, aiv.zrd: 'player' is missing")
+        base_start = record[place][1]
+        for region in _player_regions(aiv):
+            if region != START_REGION and not region.startswith(tuple(BOUNDARY_MARGINS)):
+                continue
+            change(
+                archive,
+                f"{region}.zrd",
+                lambda document, name=region, old=base_start: _fit_region(
+                    document, name, old, start, authored
+                ),
+            )
         if start is not None:
             change(archive, "aiv.zrd", lambda document: move_player_start(document, start, yaw))
         gone = change("reader", waynet, lambda document: write_nav_points(document, start, points))

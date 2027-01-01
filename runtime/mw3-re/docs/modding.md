@@ -623,6 +623,10 @@ mod/zbd/<id>/readeria1.zbd   base Instant Action map 1 (c1-c4 only; omitted on c
   the HUD shows: 1 to 32 plain characters, not starting with `MSG_`. The game speaks the first five
   as Able to Echo whatever their name is, and is silent for the rest. An objective marked on a nav
   point that is gone loses the mark, not the objective. Without `nav` assets, the base's points stay.
+- The base's opening events are set off around its start (`reg_p1`), so that region moves with the
+  start. The base warns the player outside one region and ends the mission outside another. Both are
+  widened when they leave out the start or a nav point. On `c4b` the region that ends the mission is
+  one to stay out of, and a point in it is refused.
 - The start and nav points go to the ground of the edited map below or above them, the surface
   nearest to their own height. A place outside the ground is refused.
 - A reader archive with a changed record is packed again from the builder's cache. The others are
