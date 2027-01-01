@@ -143,6 +143,8 @@ def check_objectives(project: Any) -> list[str]:
         problems.append("Objectives: a map needs a primary goal, or its mission can't be won.")
     objectives = getattr(project, "objectives", {})
     if isinstance(objectives, dict):
+        if not isinstance(objectives.get("protect_field_bases", False), bool):
+            problems.append("Objectives protect_field_bases: must be true or false.")
         if objectives.get("final"):
             problems.append("Objectives final: isn't read. List these goals as primary ones.")
         if objectives.get("fail"):
@@ -519,6 +521,10 @@ def plan_edits(
         failure = _value(previous, "fail", [])
         replacement = ["primary", primary, "secondary", secondary, "final", final,
                        "fail", _surviving_failures(failure, available)]
+        # The game itself adds a failure: every mobile field base in the world destroyed. They
+        # come with the base world, so they count only on a map that asks for it.
+        if not project.objectives.get("protect_field_bases", False):
+            replacement += ["field_bases", ["off"]]
         # Preserve mission metadata outside the four groups, including any briefing references.
         for key, value in zip(previous[::2], previous[1::2], strict=True):
             if key not in ("primary", "secondary", "final", "fail"):

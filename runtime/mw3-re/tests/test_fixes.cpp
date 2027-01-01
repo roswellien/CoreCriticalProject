@@ -1776,6 +1776,46 @@ TEST(map_trigger_message_is_owned_literal_once_and_resets_next_mission) {
 
 // Ours (#1020): a map's goal text that is just a field's name, stored with a space at the
 // end as the map builder stores it, must not change how the goal is read.
+// An added map's field bases are left over from its base world: with "field_bases" ("off") losing
+// them doesn't lose the map. Without it, as in every original mission, it does.
+TEST(map_field_bases_lose_a_mission_unless_the_map_turns_that_off) {
+  using namespace mech3;
+  struct FieldBaseHooks : ObjectiveHooks {
+    std::string json;
+    zrdr::Node* load(const char*) override {
+      std::string why;
+      return zrdr::parse_json(json.c_str(), &why);
+    }
+    const char* localize(const char* name) override { return name; }
+    const char* message(int32_t) override { return nullptr; }
+    std::string message_with(int32_t, const char* text) override { return text ? text : ""; }
+    int32_t game_type() override { return 1; }  // a campaign's mission, as an added map's is
+    zgame::Handle sound_find(const char*) override { return 0; }
+    zgame::Handle entity_find(const char* name) override {
+      return std::strncmp(name, "mobilehq_0", 10) == 0 ? name[10] - '0' : 0;
+    }
+    uint8_t entity_flag(zgame::Handle) override { return 1; }
+    const char* entity_label(zgame::Handle) override { return "base"; }
+    zgame::Handle nav_find(const char*) override { return 0; }
+    void nav_show(zgame::Handle, uint8_t) override {}
+    zgame::Handle node_find(const char*) override { return 0; }
+    zgame::Handle subnode_find(zgame::Handle, const char*) override { return 0; }
+    zgame::Handle valve_find(const char*) override { return 5; }
+    void report(int32_t, int32_t, const char*, const char*, zgame::Handle) override {}
+  } hooks;
+  auto failures = [&](const std::string& extra) {
+    hooks.json = R"([["m1", [)" + extra +
+                 R"("fail", ["valve_change", ["desc", ["Left"], "valve", ["outside"], "value", [1]]]]]])";
+    Objectives read;
+    EXPECT(objectives_load("objectives.zrd", "m1", read, hooks, nullptr));
+    return read.fail ? static_cast<int>(read.fail->items.size()) : 0;
+  };
+  EXPECT(failures("") == 2);  // the boundary, and the three field bases as one
+  EXPECT(failures(R"("field_bases", ["on"], )") == 2);
+  EXPECT(failures(R"("field_bases", ["off"], )") == 1);
+  EXPECT(failures(R"("desc", ["field_bases "], )") == 2);  // a title is no switch
+}
+
 TEST(map_goal_text_named_like_a_field_reads_as_any_other_text) {
   using namespace mech3;
   struct GoalHooks : ObjectiveHooks {

@@ -412,6 +412,7 @@ One block per mission (`m1`, `m2`, ...). Each group holds `type (arguments)` pai
 | `secondary` | m<n> | a group | none | - | Optional goals. |
 | `final` | m<n> | a group | none | - | Goals after the primary ones. |
 | `fail` | m<n> | a group | none | one failed condition fails | What loses the mission. |
+| `field_bases` | m<n> | `off` or another word | on | - | `off`: losing every mobile field base doesn't lose the mission. Ours: the original always counts them. |
 | `sound` | a condition | a sound | none | - | Played when it is met. |
 | `visible` | a condition | flag | 1 | - | Shown in the list. |
 | `silent` | a condition | flag | 0 | - | Met without a word. |

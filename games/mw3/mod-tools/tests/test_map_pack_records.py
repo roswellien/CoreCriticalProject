@@ -722,6 +722,17 @@ class ObjectiveTriggerTests(unittest.TestCase):
         self.project.objectives[group].append({"desc": f"Reach {target}", "target": target,
                                                **fields})
 
+    def test_field_bases_lose_a_map_with_its_own_goals_only_if_it_asks_for_that(self) -> None:
+        self.goal("any_enemy")
+        block = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
+        self.assertEqual(block["field_bases"], ["off"])
+        self.project.objectives["protect_field_bases"] = True
+        block = pairs(pairs(self.compile()["reader"]["objectives.zrd"][0])["m1"])
+        self.assertNotIn("field_bases", block)
+        self.project.objectives["protect_field_bases"] = "yes"
+        self.assertEqual(map_objectives.check_objectives(self.project),
+                         ["Objectives protect_field_bases: must be true or false."])
+
     def titled(self, title: str, edits=None, mission: int = 1) -> dict:
         return map_objectives.put_title(
             title, lambda archive, name: self.base[archive, name],
