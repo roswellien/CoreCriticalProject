@@ -1,0 +1,638 @@
+using System.IO;
+using System.Numerics;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Media.Media3D;
+using CoreCriticalModStudio.Core;
+using HelixToolkit;
+using HelixToolkit.Geometry;
+using HelixToolkit.Maths;
+using HelixToolkit.SharpDX;
+using HelixToolkit.Wpf.SharpDX;
+using DiffuseMaterial = HelixToolkit.Wpf.SharpDX.DiffuseMaterial;
+using MeshGeometry3D = HelixToolkit.SharpDX.MeshGeometry3D;
+using OrthographicCamera = HelixToolkit.Wpf.SharpDX.OrthographicCamera;
+using PerspectiveCamera = HelixToolkit.Wpf.SharpDX.PerspectiveCamera;
+using ProjectionCamera = HelixToolkit.Wpf.SharpDX.ProjectionCamera;
+
+namespace CoreCriticalModStudio.Viewer;
+
+/// <summary>One thing shown on the map. Key is the editor's own object for it.</summary>
+public sealed record MapViewItem(object Key, string Type, Vector3 Position, double YawDegrees,
+    System.Windows.Media.Color Colour, bool Selected, double? Radius = null);
+
+/// <summary>Where the pointer is: the ground under it and the item it is on.</summary>
+public sealed record MapPointer(Vector3? Ground, object? Item, ModifierKeys Modifiers);
+
+/// <summary>
+/// The 3D view of a map: ground, mission map picture, objects, and top, free and isometric
+/// cameras. The editor owns the project and decides what a click means. Creating the control uses
+/// no graphics device; <see cref="Start"/> does.
+/// </summary>
+public sealed class MapViewport : ContentControl, IDisposable
+{
+    private const double NearPlane = 1;
+    private const double FarPlane = 30000;
+    private const double PickDistancePixels = 12;
+    private const double PlainGridSize = 4000;
+    private const int RingSegments = 64;
+
+    private static readonly PhongMaterial PlainGround = new()
+    {
+        DiffuseColor = new Color4(0.42f, 0.46f, 0.38f, 1), SpecularColor = new Color4(0, 0, 0, 1)
+    };
+
+    private readonly GroupModel3D ground = new() { IsHitTestVisible = false };
+    private readonly GroupModel3D picture = new() { IsHitTestVisible = false };
+    private readonly GroupModel3D objects = new() { IsHitTestVisible = false };
+    private readonly GroupModel3D overlay = new() { IsHitTestVisible = false };
+    private readonly TopMostGroup3D raised = new() { EnableTopMost = false };
+    private readonly AmbientLight3D ambient = new() { Color = Colors.DimGray };
+    private readonly DirectionalLight3D sun = new()
+    {
+        Color = Colors.White, Direction = new Vector3D(-1, -2, -1)
+    };
+    private readonly Dictionary<string, MeshGeometry3D> shapes = new(StringComparer.Ordinal);
+    private readonly Dictionary<MapViewMode, MapCameraPose> lastPoses = [];
+    private readonly List<GroundPart> groundParts = [];
+
+    private Viewport3DX? viewport;
+    private DefaultEffectsManager? effects;
+    private MapData? data;
+    private MapGround? terrain;
+    private IReadOnlyList<MapViewItem> items = [];
+    private MapViewMode mode = MapViewMode.Top;
+    private bool showPictureInTop = true;
+    private bool showPictureInOthers;
+    private bool renderingFailed;
+    private bool disposed;
+
+    public MapViewport()
+    {
+        Focusable = true;
+        HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        VerticalContentAlignment = VerticalAlignment.Stretch;
+        raised.Children.Add(objects);
+        raised.Children.Add(overlay);
+        SizeChanged += (_, _) => ShowPose(CurrentOrFittedPose());
+    }
+
+    // The triangles of the ground that share one texture, and their corners in that mesh.
+    private sealed record GroundPart(MeshGeometryModel3D Model, int[] Corners);
+
+    public event Action<MapPointer>? PointerMoved;
+    public event Action<MapPointer>? PointerPressed;
+    public event Action<MapPointer>? PointerReleased;
+
+    /// <summary>Raised once if the 3D view cannot start or stops working.</summary>
+    public event Action<Exception>? RenderingFailed;
+
+    public MapViewMode Mode => mode;
+    public MapGround? Ground => terrain;
+    public bool HasFailed => renderingFailed;
+
+    /// <summary>Why the mission map picture can't be shown although it is on, or null.</summary>
+    public string? PictureProblem { get; private set; }
+
+    /// <summary>
+    /// Whether this view shows the mission map picture. The top view and the other two remember
+    /// their own choice, because the picture hides the shape of the ground.
+    /// </summary>
+    public bool ShowPicture
+    {
+        get => mode == MapViewMode.Top ? showPictureInTop : showPictureInOthers;
+        set
+        {
+            if (mode == MapViewMode.Top) showPictureInTop = value;
+            else showPictureInOthers = value;
+            PlacePicture();
+        }
+    }
+
+    /// <summary>Makes the renderer. A check replaces it to draw without a graphics card.</summary>
+    internal static Func<DefaultEffectsManager> CreateEffects { get; set; } = () => new();
+
+    public void Start()
+    {
+        if (disposed || renderingFailed || viewport is not null) return;
+        try
+        {
+            // Assign each owned object before configuring it, so a failure can release it.
+            effects = CreateEffects();
+            viewport = new Viewport3DX();
+            viewport.RenderExceptionOccurred += (_, e) =>
+            {
+                e.Handled = true;
+                // Rendering is still on the call stack, so release its resources afterwards.
+                Dispatcher.InvokeAsync(() => FailRendering(e.Exception));
+            };
+            viewport.EffectsManager = effects;
+            viewport.ModelUpDirection = new Vector3D(0, 1, 0);
+            viewport.BackgroundColor = Colors.DarkSlateGray;
+            viewport.ShowViewCube = false;
+            viewport.UseDefaultGestures = false;
+            foreach (var item in new Element3D[] { ambient, sun, ground, picture, raised })
+                viewport.Items.Add(item);
+            viewport.MouseMove += (_, e) => PointerMoved?.Invoke(PointerAt(e.GetPosition(viewport)));
+            viewport.PreviewMouseLeftButtonDown += (_, e) =>
+            {
+                Focus();
+                PointerPressed?.Invoke(PointerAt(e.GetPosition(viewport)));
+            };
+            viewport.PreviewMouseLeftButtonUp += (_, e) =>
+                PointerReleased?.Invoke(PointerAt(e.GetPosition(viewport)));
+            Content = viewport;
+            ApplyMode();
+        }
+        catch (Exception error) { FailRendering(error); }
+    }
+
+    /// <summary>Frees the graphics device and keeps the scene and the cameras.</summary>
+    public void Stop()
+    {
+        if (viewport is null) return;
+        RememberPose();
+        // Detach what is kept, because disposing the viewport disposes the items still in it.
+        viewport.Items.Clear();
+        ReleaseGraphics();
+    }
+
+    /// <summary>Shows another base operation, or the plain grid when there is no data.</summary>
+    public void ShowMap(MapData? shown)
+    {
+        if (disposed) return;
+        data = shown;
+        terrain = shown is null ? null : new MapGround(shown.Terrain.Mesh);
+        shapes.Clear();
+        lastPoses.Clear();
+        BuildGround();
+        PlacePicture();
+        ShowItems([]);
+        ShowPose(CurrentOrFittedPose());
+    }
+
+    /// <summary>Shows changed heights after <see cref="MapGround.SetHeight"/>.</summary>
+    public void RefreshGround()
+    {
+        if (terrain is null || data is null) return;
+        var normals = VertexNormals();
+        foreach (var part in groundParts)
+        {
+            var geometry = (MeshGeometry3D)part.Model.Geometry!;
+            for (int corner = 0; corner < part.Corners.Length; corner++)
+            {
+                geometry.Positions![corner] = terrain.Vertices[part.Corners[corner]];
+                geometry.Normals![corner] = normals[part.Corners[corner]];
+            }
+            geometry.UpdateVertices();
+            geometry.UpdateBounds();
+        }
+    }
+
+    public void ShowItems(IReadOnlyList<MapViewItem> shown)
+    {
+        items = shown;
+        objects.Children.Clear();
+        overlay.Children.Clear();
+        if (disposed || renderingFailed) return;
+        foreach (var item in shown)
+        {
+            var colour = item.Selected ? Colors.Orange : item.Colour;
+            objects.Children.Add(new MeshGeometryModel3D
+            {
+                Geometry = ShapeFor(item.Type),
+                Material = new PhongMaterial
+                {
+                    DiffuseColor = colour.ToColor4(), SpecularColor = new Color4(0, 0, 0, 1),
+                    // A little light of its own keeps the shaded side readable.
+                    EmissiveColor = new Color4(colour.R / 1020f, colour.G / 1020f,
+                        colour.B / 1020f, 1)
+                },
+                Transform = PlacementOf(item)
+            });
+            if (item.Radius is { } radius)
+                overlay.Children.Add(CreateRing(item.Position, radius, colour));
+        }
+        // A building is less than a pixel wide when the whole map shows, so each item also gets a
+        // dot that keeps its size on the screen.
+        foreach (var group in shown.GroupBy(item => item.Selected ? Colors.Orange : item.Colour))
+        {
+            overlay.Children.Add(new PointGeometryModel3D
+            {
+                Geometry = new PointGeometry3D
+                {
+                    Positions = new Vector3Collection(group.Select(item => item.Position))
+                },
+                Color = group.Key, Size = new Size(9, 9), Figure = PointFigure.Ellipse
+            });
+        }
+    }
+
+    /// <summary>Joins points with a line, for the route from the start to each nav point.</summary>
+    public void ShowRoute(IReadOnlyList<Vector3> points)
+    {
+        if (disposed || renderingFailed || points.Count < 2) return;
+        var line = new LineBuilder();
+        for (int index = 1; index < points.Count; index++)
+            line.AddLine(points[index - 1], points[index]);
+        overlay.Children.Add(new LineGeometryModel3D
+        {
+            Geometry = line.ToLineGeometry3D(), Color = Colors.Gold, Thickness = 1.5
+        });
+    }
+
+    public void SetMode(MapViewMode next)
+    {
+        if (disposed || next == mode) return;
+        RememberPose();
+        mode = next;
+        PlacePicture();
+        ApplyMode();
+    }
+
+    public void FitMap() => ShowPose(FittedPose());
+
+    public void LookAt(Vector3 target, double size) => ShowPose(MapCamera.Aim(
+        CurrentOrFittedPose(), new Point3D(target.X, target.Y, target.Z), size, mode));
+
+    /// <summary>The camera to save with the project.</summary>
+    public MapCameraPose CurrentPose => CurrentOrFittedPose();
+
+    public void Restore(MapViewMode savedMode, MapCameraPose pose)
+    {
+        if (disposed) return;
+        mode = savedMode;
+        lastPoses[savedMode] = pose;
+        PlacePicture();
+        ApplyMode();
+    }
+
+    /// <summary>
+    /// The item nearest to a point on the screen: one whose dot is close, or else one whose shape
+    /// the pointer is on.
+    /// </summary>
+    internal static object? ItemAt(IEnumerable<MapViewItem> shown, Point pointer,
+        Func<Vector3, Point?> toScreen, Func<MapViewItem, double> radiusInPixels)
+    {
+        object? nearest = null;
+        double nearestScore = double.PositiveInfinity;
+        foreach (var item in shown)
+        {
+            if (toScreen(item.Position) is not { } screen) continue;
+            double distance = (screen - pointer).Length;
+            double reach = Math.Max(PickDistancePixels, radiusInPixels(item));
+            // Compared with its own size, so a small object in front of a large one can be picked.
+            double score = distance / reach;
+            if (distance <= reach && score < nearestScore) (nearest, nearestScore) = (item.Key, score);
+        }
+        return nearest;
+    }
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        PointerMoved = null;
+        PointerPressed = null;
+        PointerReleased = null;
+        RenderingFailed = null;
+        ReleaseGraphics();
+        foreach (var group in new[] { ground, picture, objects, overlay }) group.Children.Clear();
+        groundParts.Clear();
+        shapes.Clear();
+        data = null;
+        terrain = null;
+        items = [];
+    }
+
+    private MapPointer PointerAt(Point position)
+    {
+        if (ActualWidth <= 0 || ActualHeight <= 0)
+            return new MapPointer(null, null, Keyboard.Modifiers);
+        var (origin, direction) = MapCamera.RayThrough(
+            CurrentPose, mode, position, new Size(ActualWidth, ActualHeight));
+        var hit = terrain is null
+            ? HitPlainGrid(origin, direction) : terrain.FirstHit(origin, direction);
+        var item = ItemAt(items, position, ToScreen, ShownRadius);
+        return new MapPointer(hit, item, Keyboard.Modifiers);
+    }
+
+    private static Vector3? HitPlainGrid(Vector3 origin, Vector3 direction)
+    {
+        if (Math.Abs(direction.Y) < 1e-6) return null;
+        float distance = -origin.Y / direction.Y;
+        return distance >= 0 ? origin + direction * distance : null;
+    }
+
+    private Point? ToScreen(Vector3 position) => MapCamera.ToScreen(CurrentPose, mode,
+        new Point3D(position.X, position.Y, position.Z), new Size(ActualWidth, ActualHeight));
+
+    private double ShownRadius(MapViewItem item)
+    {
+        var bounds = ShapeFor(item.Type).Bound;
+        float radius = Math.Max(bounds.Width, bounds.Depth) / 2;
+        double metres = MapCamera.MetresPerUnit(CurrentPose, mode,
+            new Point3D(item.Position.X, item.Position.Y, item.Position.Z),
+            new Size(ActualWidth, ActualHeight));
+        return metres > 0 ? radius / metres : 0;
+    }
+
+    private void ApplyMode()
+    {
+        raised.EnableTopMost = mode == MapViewMode.Top;
+        if (viewport is null) return;
+        bool top = mode == MapViewMode.Top;
+        viewport.IsRotationEnabled = !top;
+        viewport.InputBindings.Clear();
+        viewport.InputBindings.Add(new MouseBinding(
+            top ? ViewportCommands.Pan : ViewportCommands.Rotate,
+            new MouseGesture(MouseAction.RightClick)));
+        viewport.InputBindings.Add(new MouseBinding(
+            ViewportCommands.Pan, new MouseGesture(MouseAction.MiddleClick)));
+        viewport.Camera = mode == MapViewMode.Free
+            ? new PerspectiveCamera { FieldOfView = MapCamera.FieldOfView }
+            : new OrthographicCamera();
+        ShowPose(lastPoses.TryGetValue(mode, out var pose) ? pose : FittedPose());
+    }
+
+    private void RememberPose() => lastPoses[mode] = CurrentOrFittedPose();
+
+    private MapCameraPose CurrentOrFittedPose()
+    {
+        if (viewport?.Camera is ProjectionCamera camera && camera.LookDirection.Length > 0
+            && lastPoses.ContainsKey(mode))
+        {
+            double width = camera is OrthographicCamera orthographic ? orthographic.Width : 0;
+            return new MapCameraPose(
+                camera.Position, camera.LookDirection, camera.UpDirection, width);
+        }
+        return lastPoses.TryGetValue(mode, out var pose) ? pose : FittedPose();
+    }
+
+    private MapCameraPose FittedPose()
+    {
+        double half = PlainGridSize / 2;
+        var area = data?.Terrain.Area ?? new MapArea(-half, half, -half, half);
+        return MapCamera.Fit(mode, area, 0, ActualHeight > 0 ? ActualWidth / ActualHeight : 1,
+            data?.Recon.IsNorthPositiveZ ?? true);
+    }
+
+    private void ShowPose(MapCameraPose pose)
+    {
+        // Before the control has a size, a fitted view would be wrong and then be remembered.
+        if (ActualWidth > 0 && ActualHeight > 0) lastPoses[mode] = pose;
+        if (viewport?.Camera is not ProjectionCamera camera) return;
+        camera.Position = pose.Position;
+        camera.LookDirection = pose.Look;
+        camera.UpDirection = pose.Up;
+        camera.NearPlaneDistance = NearPlane;
+        camera.FarPlaneDistance = FarPlane;
+        if (camera is OrthographicCamera orthographic) orthographic.Width = pose.Width;
+    }
+
+    private void BuildGround()
+    {
+        ground.Children.Clear();
+        groundParts.Clear();
+        if (disposed || renderingFailed) return;
+        if (data is null || terrain is null)
+        {
+            ground.Children.Add(CreatePlainGrid());
+            return;
+        }
+        var normals = VertexNormals();
+        var source = data.Terrain;
+        var byTexture = Enumerable.Range(0, source.Mesh.Triangles.Length / 3)
+            .GroupBy(triangle => source.TriangleTextures[triangle]);
+        foreach (var group in byTexture)
+        {
+            var corners = group.SelectMany(triangle => new[]
+            {
+                source.Mesh.Triangles[triangle * 3], source.Mesh.Triangles[triangle * 3 + 1],
+                source.Mesh.Triangles[triangle * 3 + 2]
+            }).ToArray();
+            var coordinates = group.SelectMany(triangle =>
+                source.TriangleTextureCoordinates[triangle] ?? new Vector2[3]);
+            var geometry = new MeshGeometry3D
+            {
+                Positions = new Vector3Collection(corners.Select(corner => terrain.Vertices[corner])),
+                Normals = new Vector3Collection(corners.Select(corner => normals[corner])),
+                TextureCoordinates = new Vector2Collection(coordinates),
+                Indices = new IntCollection(Enumerable.Range(0, corners.Length))
+            };
+            var model = new MeshGeometryModel3D
+            {
+                Geometry = geometry, Material = GroundMaterial(group.Key),
+                // The game also shows some ground from behind, such as the inside of a tunnel.
+                CullMode = SharpDX.Direct3D11.CullMode.None
+            };
+            groundParts.Add(new GroundPart(model, corners));
+            ground.Children.Add(model);
+        }
+    }
+
+    private PhongMaterial GroundMaterial(string? texture)
+    {
+        var file = texture is null ? null : data!.TextureFile(texture);
+        if (file is null) return PlainGround;
+        return new PhongMaterial
+        {
+            DiffuseColor = new Color4(1, 1, 1, 1), SpecularColor = new Color4(0, 0, 0, 1),
+            DiffuseMap = ImageTexture.Create(File.ReadAllBytes(file))
+        };
+    }
+
+    private Vector3[] VertexNormals()
+    {
+        var normals = new Vector3[terrain!.Vertices.Count];
+        var triangles = data!.Terrain.Mesh.Triangles;
+        for (int first = 0; first < triangles.Length; first += 3)
+        {
+            int a = triangles[first], b = triangles[first + 1], c = triangles[first + 2];
+            var normal = Vector3.Cross(terrain.Vertices[b] - terrain.Vertices[a],
+                terrain.Vertices[c] - terrain.Vertices[a]);
+            // Ground faces up whichever way its corners are listed.
+            if (normal.Y < 0) normal = -normal;
+            normals[a] += normal;
+            normals[b] += normal;
+            normals[c] += normal;
+        }
+        for (int index = 0; index < normals.Length; index++)
+            normals[index] = normals[index].LengthSquared() > 0
+                ? Vector3.Normalize(normals[index]) : Vector3.UnitY;
+        return normals;
+    }
+
+    // The picture is read again for each view, and its file can be gone or damaged by then.
+    private void PlacePicture()
+    {
+        picture.Children.Clear();
+        PictureProblem = null;
+        if (disposed || renderingFailed || data is null || !ShowPicture) return;
+        try { AddPicture(data.Recon); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException
+            or NotSupportedException or FileFormatException or ArgumentException)
+        {
+            PictureProblem = "The mission map picture can't be shown: " + error.Message;
+        }
+    }
+
+    private void AddPicture(MapRecon recon)
+    {
+        var image = new BitmapImage();
+        using (var stream = File.OpenRead(recon.ImageFile))
+        {
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.StreamSource = stream;
+            image.EndInit();
+        }
+        // Above every hill, so none can cover it in the top view. The objects are drawn over it.
+        double height = mode == MapViewMode.Top
+            ? terrain!.Vertices.Max(vertex => vertex.Y) + 10 : 0;
+        var corners = MapCamera.ReconCorners(
+            recon, image.PixelWidth, image.PixelHeight, height);
+        picture.Children.Add(new MeshGeometryModel3D
+        {
+            Geometry = new MeshGeometry3D
+            {
+                Positions = new Vector3Collection(corners.Select(corner =>
+                    new Vector3((float)corner.X, (float)corner.Y, (float)corner.Z))),
+                Normals = new Vector3Collection(Enumerable.Repeat(Vector3.UnitY, 4)),
+                TextureCoordinates = new Vector2Collection(
+                    [new(0, 0), new(1, 0), new(1, 1), new(0, 1)]),
+                Indices = new IntCollection([0, 2, 1, 0, 3, 2])
+            },
+            Material = new DiffuseMaterial
+            {
+                DiffuseColor = new Color4(1, 1, 1, 0.88f), EnableUnLit = true,
+                DiffuseMap = ImageTexture.Create(File.ReadAllBytes(recon.ImageFile))
+            },
+            IsTransparent = true, CullMode = SharpDX.Direct3D11.CullMode.None
+        });
+    }
+
+    private MeshGeometry3D ShapeFor(string type)
+    {
+        if (shapes.TryGetValue(type, out var known)) return known;
+        return shapes[type] = data is not null && data.ObjectShapes.TryGetValue(type, out var mesh)
+            ? ToGeometry(mesh) : MarkerFor(type);
+    }
+
+    private static MeshGeometry3D ToGeometry(MapMesh mesh)
+    {
+        var positions = mesh.Triangles.Select(corner => mesh.Vertices[corner]).ToArray();
+        var normals = new Vector3[positions.Length];
+        for (int first = 0; first < positions.Length; first += 3)
+        {
+            var normal = Vector3.Cross(positions[first + 1] - positions[first],
+                positions[first + 2] - positions[first]);
+            normal = normal.LengthSquared() > 0 ? Vector3.Normalize(normal) : Vector3.UnitY;
+            normals[first] = normals[first + 1] = normals[first + 2] = normal;
+        }
+        return new MeshGeometry3D
+        {
+            Positions = new Vector3Collection(positions), Normals = new Vector3Collection(normals),
+            Indices = new IntCollection(Enumerable.Range(0, positions.Length))
+        };
+    }
+
+    // Shapes for what has no model in the prepared data. They are as tall as a mech, about 12 m.
+    private static MeshGeometry3D MarkerFor(string type)
+    {
+        var builder = new MeshBuilder();
+        if (type == "spawn")
+        {
+            builder.AddCone(new Vector3(0, 12, 0), new Vector3(0, -1, 0), 5, 0, 12, true, true, 24);
+            builder.AddArrow(new Vector3(0, 1, 0), new Vector3(0, 1, -14), 1.5f);
+        }
+        else if (type == "nav")
+        {
+            builder.AddCylinder(Vector3.Zero, new Vector3(0, 14, 0), 0.5f, 12);
+            builder.AddSphere(new Vector3(0, 16, 0), 3);
+        }
+        else if (type.StartsWith("trig_", StringComparison.Ordinal))
+            builder.AddOctahedron(new Vector3(0, 6, 0), Vector3.UnitX, Vector3.UnitY, 6, 10);
+        else if (type.StartsWith("mech_", StringComparison.Ordinal))
+        {
+            builder.AddBox(new Vector3(0, 8, 0), 7, 7, 5);
+            builder.AddBox(new Vector3(-2, 2, 0), 2, 4, 2);
+            builder.AddBox(new Vector3(2, 2, 0), 2, 4, 2);
+        }
+        else builder.AddBox(new Vector3(0, 4, 0), 8, 8, 8);
+        return builder.ToMeshGeometry3D();
+    }
+
+    private static MatrixTransform3D PlacementOf(MapViewItem item)
+    {
+        var matrix = Matrix3D.Identity;
+        matrix.Rotate(new System.Windows.Media.Media3D.Quaternion(
+            new Vector3D(0, 1, 0), item.YawDegrees));
+        matrix.Translate(new Vector3D(item.Position.X, item.Position.Y, item.Position.Z));
+        return new MatrixTransform3D(matrix);
+    }
+
+    private LineGeometryModel3D CreateRing(
+        Vector3 centre, double radius, System.Windows.Media.Color colour)
+    {
+        var points = Enumerable.Range(0, RingSegments + 1).Select(step =>
+        {
+            double angle = step * 2 * Math.PI / RingSegments;
+            double x = centre.X + Math.Cos(angle) * radius, z = centre.Z + Math.Sin(angle) * radius;
+            // Just above the ground, so the ring follows hills without sinking into them.
+            double y = (terrain?.HeightAt(x, z) ?? centre.Y) + 0.5;
+            return new Vector3((float)x, (float)y, (float)z);
+        }).ToArray();
+        var line = new LineBuilder();
+        for (int index = 1; index < points.Length; index++)
+            line.AddLine(points[index - 1], points[index]);
+        return new LineGeometryModel3D
+        {
+            Geometry = line.ToLineGeometry3D(), Color = colour, Thickness = 1.5
+        };
+    }
+
+    private static LineGeometryModel3D CreatePlainGrid()
+    {
+        const int step = 100;
+        int half = (int)PlainGridSize / 2;
+        var grid = new LineBuilder();
+        for (int offset = -half; offset <= half; offset += step)
+        {
+            grid.AddLine(new Vector3(offset, 0, -half), new Vector3(offset, 0, half));
+            grid.AddLine(new Vector3(-half, 0, offset), new Vector3(half, 0, offset));
+        }
+        return new LineGeometryModel3D
+        {
+            Geometry = grid.ToLineGeometry3D(), Color = Colors.DimGray, Thickness = 0.5
+        };
+    }
+
+    private void FailRendering(Exception error)
+    {
+        if (disposed || renderingFailed) return;
+        renderingFailed = true;
+        ReleaseGraphics();
+        Content = new TextBlock
+        {
+            Text = "The 3D view is unavailable. The rest of the Map section still works.",
+            Foreground = Brushes.White, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(20)
+        };
+        RenderingFailed?.Invoke(error);
+    }
+
+    private void ReleaseGraphics()
+    {
+        if (viewport is not null)
+        {
+            Content = null;
+            viewport.Dispose();
+            viewport = null;
+        }
+        effects?.Dispose();
+        effects = null;
+    }
+}
