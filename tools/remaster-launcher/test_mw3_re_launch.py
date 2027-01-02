@@ -1624,6 +1624,35 @@ class NativePreviewPlanTests(unittest.TestCase):
                   self.assertRaisesRegex(ValueError, "must be Boolean")):
                 self.plan(self.request(**{field: 1}))
 
+    def test_ammo_multiplier_needs_a_runtime_that_has_it(self):
+        # #1446: like Night Visibility, an older runtime gets a reason instead of the flag. The
+        # flag is sent at 1x too, so a runtime with the capability always sees the saved value.
+        def skipped(result):
+            return [item["feature"] for item in result["skipped_features"]]
+
+        for multiplier in ("0.5", "1", "1.5", "2", "3"):
+            with self.subTest(multiplier=multiplier):
+                result = self.plan(self.request(ammo_multiplier=multiplier,
+                                                supports_ammo_multiplier=True))
+                argv = result["argv"]
+                self.assertEqual(argv[argv.index("--cc-ammo-multiplier") + 1], multiplier)
+                self.assertNotIn("ammo_multiplier", skipped(result))
+        older = self.plan(self.request(ammo_multiplier="2"))
+        self.assertNotIn("--cc-ammo-multiplier", older["argv"])
+        self.assertIn({
+            "feature": "ammo_multiplier",
+            "reason": "The installed game version has no Ammo setting. Update the game.",
+        }, older["skipped_features"])
+        untouched = self.plan(self.request(ammo_multiplier="1"))
+        self.assertNotIn("--cc-ammo-multiplier", untouched["argv"])
+        self.assertNotIn("ammo_multiplier", skipped(untouched))
+        for bad in ("4", 2):
+            with (self.subTest(bad=bad),
+                  self.assertRaisesRegex(ValueError, "must be 0.5, 1, 1.5, 2 or 3")):
+                self.plan(self.request(ammo_multiplier=bad))
+        with self.assertRaisesRegex(ValueError, "must be Boolean"):
+            self.plan(self.request(supports_ammo_multiplier=1))
+
     def test_performance_monitor_choice_needs_a_runtime_that_has_it(self):
         # #1262: a runtime without the monitor would refuse the flag, so it gets a reason instead.
         def skipped(result):
