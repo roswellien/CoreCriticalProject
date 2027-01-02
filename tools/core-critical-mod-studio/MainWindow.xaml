@@ -116,6 +116,7 @@
                 <MenuItem Header="_File" Style="{StaticResource StudioMenuItem}">
                     <MenuItem Header="_New project" Style="{StaticResource StudioSubmenuHeader}">
                         <MenuItem x:Name="NewMechMenuItem" Header="_Mech…" Click="NewMechProject"
+                                  ToolTip="Choose a model name and start with Empty or a named example"
                                   Style="{StaticResource StudioMenuItem}" />
                         <MenuItem x:Name="NewMapMenuItem" Header="Map (coming soon)" IsEnabled="False"
                                   Style="{StaticResource StudioMenuItem}" />

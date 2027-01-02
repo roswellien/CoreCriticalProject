@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "donor-import-request-v1.schema.json",
+  "title": "donor-import-request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "source_kind",
+    "input",
+    "output"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "source_kind": {
+      "enum": [
+        "file",
+        "mw5",
+        "mw4",
+        "mwo"
+      ]
+    },
+    "input": {
+      "$ref": "#/$defs/absolute_path"
+    },
+    "output": {
+      "$ref": "#/$defs/absolute_path"
+    }
+  },
+  "$defs": {
+    "absolute_path": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 32767,
+      "pattern": "^(?!.*(?:^|[\\\\/])\\.{1,2}(?:[\\\\/]|$))(?:[A-Za-z]:[\\\\/]|/(?!/))[^\\x00-\\x1f]+$",
+      "description": "Local absolute path. A consumer must verify ownership and refuse UNC, reparse points and changing inputs."
+    }
+  }
+}

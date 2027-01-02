@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "height_tolerance": 0.02,
+  "standing_drift_tolerance": 0.000001,
+  "boundary_position_tolerance": 0.000001,
+  "boundary_uv_tolerance": 0.000001,
+  "boundary_normal_tolerance": 0.0001,
+  "lod1_target_triangles": 19937,
+  "target_evidence": "docs/packs/mech-model-converter.md: prepared Hatamoto-Chi distance model 19937 triangles; Raven 7128 triangles",
+  "articulation_degrees": {"Calf_Left":25,"Calf_Right":-25,"Torso_Twist":20,"Upperarm_Left":25,"Upperarm_Right":-25}
+}

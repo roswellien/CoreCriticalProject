@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "stock-inventory-input-v1.schema.json",
+  "title": "stock-inventory-input v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "roster",
+    "model",
+    "omissions"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "roster": {
+      "$ref": "#/$defs/roster"
+    },
+    "model": {
+      "$ref": "#/$defs/model"
+    },
+    "omissions": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 2,
+      "items": {
+        "enum": [
+          "narc_visual",
+          "chassis_voice"
+        ]
+      },
+      "uniqueItems": true
+    }
+  },
+  "$defs": {
+    "roster": {
+      "type": "string",
+      "pattern": "^[a-z0-9_-]{1,19}$"
+    },
+    "model": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,14}$",
+      "not": {
+        "enum": [
+          "soil",
+          "icon"
+        ]
+      }
+    }
+  }
+}
