@@ -3,6 +3,27 @@ using MW3RemasterLauncher.Core;
 using System.Text.Json.Nodes;
 using MW3RemasterLauncherTests;
 
+System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+
+if (args is ["--p10-compatibility-only"])
+{
+    Environment.ExitCode = await LocalStudioDevelopmentChecks.RunCompatibilityRegressions();
+    return;
+}
+
+if (args is ["--p10-ordinary-tick-only"])
+{
+    await LocalStudioDevelopmentChecks.OrdinaryGameplayReEnable();
+    Console.WriteLine("Ordinary gameplay re-enable: 1 passed, 0 failed, 0 skipped.");
+    return;
+}
+
+if (args is ["--p10-transaction-child", var transactionRoot, var transactionScenario, var transactionStop])
+{
+    Environment.ExitCode = await LocalStudioDevelopmentChecks.RunTransactionChild(transactionRoot, transactionScenario, transactionStop);
+    return;
+}
+
 if (args.Length is 5 or 7 or 9 && args[0] == "--native-session-fixture")
 {
     Environment.ExitCode = await NativeSessionChecks.RunFixture(args);
@@ -149,6 +170,12 @@ if (args.Length == 1 && args[0] == "--content-report-only") { await ContentRepor
 if (args.Length == 2 && args[0] == "--check-pack-rows") { ContentReportChecks.RunPackRows(args[1]); return; }
 if (args.Length == 1 && args[0] == "--pack-schema-embedded-only") { PackContractChecks.CheckEmbeddedSchema(); return; }
 if(args.Length==1 && args[0]=="--pack-contracts-only") { PackContractChecks.Run(); return; }
+if (args.Length == 1 && args[0] == "--p10-regressions-only")
+{
+    Environment.ExitCode = LocalStudioDevelopmentChecks.RunP10Regressions();
+    return;
+}
+if (args.Length == 1 && args[0] == "--local-studio-development-only") { LocalStudioDevelopmentChecks.Run(); return; }
 
 if(args.Length==3&&args[0]=="--check-loading-indicator")
 {
@@ -574,6 +601,7 @@ if (!profilesOnly)
 PackStorageChecks.Run();
 PackLibraryChecks.Run();
 PackContractChecks.Run();
+LocalStudioDevelopmentChecks.Run();
 PackEntryTickChecks.Run();
 await ContentReportChecks.Run(openWindow: false);
 UniversalLauncherChecks.Run();

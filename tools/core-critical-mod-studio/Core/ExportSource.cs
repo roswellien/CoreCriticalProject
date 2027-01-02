@@ -34,8 +34,40 @@ public sealed class ExportSource
         this.copyFile = copyFile ?? ((source, destination) => File.Copy(source, destination));
     }
 
+    internal sealed record PreparedStage(string Directory, string Source, string Output);
+
+    internal static PreparedStage StagePreparedDevelopment(DevelopmentPreparation preparation, LauncherInputs inputs)
+    {
+        preparation.RequireCurrent(inputs);
+        var run = Path.Combine(preparation.ProjectDirectory, "build", "pack-" + Guid.NewGuid().ToString("N"));
+        RequireUnlinkedPath(run, allowMissing: true);
+        if (Path.Exists(run)) throw new IOException("Pack output already exists.");
+        if (PackLibrary.IsAtOrInside(run, inputs.StockRoot) || PackLibrary.IsAtOrInside(inputs.StockRoot, run))
+            throw new IOException("The prepared build directory overlaps the stock installation.");
+        var source = Path.Combine(run, "source");
+        System.IO.Directory.CreateDirectory(source);
+        foreach (var (relative, entry) in preparation.SourceInventory.OrderBy(item => item.Key, StringComparer.Ordinal))
+        {
+            var original = Path.Combine(preparation.SourceDirectory, relative);
+            var destination = Path.Combine(source, relative);
+            RequireUnlinkedPath(original);
+            RequireUnlinkedPath(destination, allowMissing: true);
+            if (entry.IsDirectory) System.IO.Directory.CreateDirectory(destination);
+            else
+            {
+                System.IO.Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                File.Copy(original, destination);
+                RequireUnlinkedPath(destination);
+            }
+        }
+        preparation.RequireCurrent(inputs);
+        RequireSameInventory(preparation.SourceInventory, Inventory(source, 10000, PackStorage.MaxExpandedBytes), "The prepared source copy changed during staging.");
+        return new(run, source, Path.Combine(run, "output"));
+    }
+
     public StagedExportSource Stage(string stockInstallRoot)
     {
+        project.RequireActive();
         PackLibrary.RequireOrdinaryPath(stockInstallRoot);
         if (!Path.IsPathFullyQualified(stockInstallRoot))
             throw new ArgumentException("The validated stock installation must be an absolute path.");
@@ -264,13 +296,15 @@ public sealed class ExportSource
         }
     }
 
-    private static Dictionary<string, SourceEntry> Inventory(string source)
+    internal static Dictionary<string, SourceEntry> Inventory(string source,
+        int maxEntries = int.MaxValue, long maxBytes = long.MaxValue)
     {
         RequireUnlinkedPath(source);
         if (!System.IO.Directory.Exists(source))
             throw new DirectoryNotFoundException("The complete source directory is missing.");
         var inventory = new Dictionary<string, SourceEntry>(StringComparer.Ordinal);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long totalBytes = 0;
         var pending = new Stack<string>();
         pending.Push(source);
         while (pending.Count > 0)
@@ -282,6 +316,8 @@ public sealed class ExportSource
             {
                 RequireUnlinkedPath(entry);
                 var relative = Path.GetRelativePath(source, entry);
+                if (inventory.Count >= maxEntries)
+                    throw new InvalidDataException("The prepared source contains too many entries.");
                 if (!names.Add(relative))
                     throw new InvalidDataException($"Case-colliding source path '{relative}'.");
                 var attributes = File.GetAttributes(entry);
@@ -294,6 +330,9 @@ public sealed class ExportSource
                 {
                     RequireUnlinkedPath(entry);
                     using var stream = File.OpenRead(entry);
+                    if (stream.Length > maxBytes - totalBytes)
+                        throw new InvalidDataException("The prepared source exceeds its size limit.");
+                    totalBytes += stream.Length;
                     inventory.Add(relative, new SourceEntry(false, stream.Length,
                         Convert.ToHexString(SHA256.HashData(stream))));
                 }
@@ -302,7 +341,7 @@ public sealed class ExportSource
         return inventory;
     }
 
-    private static void RequireSameInventory(
+    internal static void RequireSameInventory(
         Dictionary<string, SourceEntry> expected, Dictionary<string, SourceEntry> actual,
         string message)
     {
@@ -319,7 +358,7 @@ public sealed class ExportSource
     }
 
     private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
-    private sealed record SourceEntry(bool IsDirectory, long Bytes, string Sha256);
+    internal sealed record SourceEntry(bool IsDirectory, long Bytes, string Sha256);
     private sealed record Overlay(
         string Destination, ConversionArtifact Artifact, JsonObject Binding, string Role);
 }

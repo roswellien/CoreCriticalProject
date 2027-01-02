@@ -153,6 +153,11 @@ def input_pack(source, *, native_runtime=None, stock_root=None):
                 folder, native_runtime=native_runtime, stock_root=stock_root
             )
             require(not problems, "pack", "; ".join(p.line() for p in problems))
+        else:
+            # The full check cannot run without the files table (the schema requires
+            # it), but the reserved development min_engine_version is still refused.
+            problems = pack_builder.check_pack.reserved_engine_version_problems(manifest)
+            require(not problems, "pack", "; ".join(p.line() for p in problems))
         yield folder
 
 

@@ -285,5 +285,13 @@ namespace MW3RemasterLauncher.Core
 
         [JsonIgnore]
         public bool IsOfficial { get; set; } = false;
+
+        /// <summary>
+        /// True when this schema 3 pack carries the reserved development min_engine_version
+        /// and was admitted through a valid local Mod Studio development receipt. Ordinary
+        /// validation never sets this; it comes only from LocalStudioDevelopment.TryAdmit.
+        /// </summary>
+        [JsonIgnore]
+        public bool IsLocalStudioDevelopment { get; internal set; }
     }
 }

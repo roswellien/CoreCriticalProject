@@ -6,10 +6,16 @@
 #include "gamez/zclass/cls_mechlib_json.h"
 
 #include <cmath>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <nlohmann-json/json.hpp>
+#include <set>
+#include <stdexcept>
+#include <tuple>
 
 #include "gamez/zutil/zutl_json.h"
+#include "gamez/zutil/zutl_path.h"
 
 #pragma STDC FP_CONTRACT OFF  // mech3ax's sums, unfused (CLAUDE.md, FPU)
 
@@ -449,6 +455,227 @@ bool object3d_from_json(const zutl_json::Value& node, const std::string& path, s
   if (!object3d(j, node, path, o)) return *why = j.r.why, false;
   *out = std::move(o.b);
   return true;
+}
+
+namespace {
+using Document = nlohmann::json;
+
+// Read the archive member itself, rather than a resolved native tree: resolving
+// replaces material indices and pointer evidence and registers global nodes.
+struct ModelDocumentReader {
+  const uint8_t* bytes;
+  size_t size, cursor = 0;
+  Document nodes = Document::array(), models = Document::array();
+  std::set<std::string> names;
+
+  void need(bool valid, const char* why) const {
+    if (!valid) throw std::runtime_error(why);
+  }
+  size_t take(size_t count) {
+    need(count <= size - cursor, "truncated mechlib controller member");
+    const auto start = cursor;
+    cursor += count;
+    return start;
+  }
+  uint32_t word(size_t at) const {
+    uint32_t value;
+    std::memcpy(&value, bytes + at, 4);
+    return value;
+  }
+  int32_t integer(size_t at) const { return static_cast<int32_t>(word(at)); }
+  float number(size_t at) const {
+    float value;
+    std::memcpy(&value, bytes + at, 4);
+    need(std::isfinite(value), "nonfinite controller value");
+    return value;
+  }
+  Document vector(size_t at, const char* const* keys, size_t count) const {
+    Document result = Document::object();
+    for (size_t i = 0; i < count; ++i) result[keys[i]] = number(at + 4 * i);
+    return result;
+  }
+  Document xyz(size_t at) const {
+    static const char* const keys[] = {"x", "y", "z"};
+    return vector(at, keys, 3);
+  }
+  Document rgb(size_t at) const {
+    static const char* const keys[] = {"r", "g", "b"};
+    return vector(at, keys, 3);
+  }
+  Document box(size_t at) const { return {{"a", xyz(at)}, {"b", xyz(at + 12)}}; }
+  template<size_t N>
+  static uint32_t known_mask(const std::pair<const char*, uint32_t> (&known)[N]) {
+    uint32_t mask = 0;
+    for (const auto& item : known) mask |= item.second;
+    return mask;
+  }
+  template<size_t N>
+  Document flags(uint32_t value, const std::pair<const char*, uint32_t> (&known)[N]) const {
+    Document result = Document::object();
+    for (const auto& [key, mask] : known)
+      if (mask && (value & mask)) result[key] = true;
+    return result;
+  }
+  Document object(size_t at) const {
+    const auto bits = word(at);
+    // Object3d flags (object3d.cpp): 0x01 changed, 0x02 opacity, 0x04 color,
+    // 0x08 Initial, 0x10 Matrix, 0x20 unk25. Refuse unknown or contradictory bits.
+    need((bits & ~0x3fu) == 0, "unsupported controller Object3d flags");
+    need(!((bits & 8u) && (bits & 16u)), "contradictory controller Object3d transform flags");
+    static const char* const keys[] = {"r00", "r01", "r02", "r10", "r11", "r12", "r20", "r21", "r22", "r30", "r31", "r32"};
+    Document transform;
+    if (bits & 8) {
+      transform = "Initial";
+    } else if (bits & 16) {
+      transform = {{"Matrix", vector(at + 48, keys, 12)}};
+    } else {
+      transform = {{"RotateTranslateScale", {{"rotate", xyz(at + 24)}, {"translate", xyz(at + 84)},
+                                             {"scale", xyz(at + 36)}, {"original", vector(at + 48, keys, 12)}}}};
+    }
+    uint32_t signs = 0;
+    for (int i = 0; i < 15; ++i) {
+      const auto offset = i < 12 ? at + 48 + i * 4 : at + 24 + (i - 12) * 4;
+      if (word(offset) == 0x80000000u) signs |= 1u << i;
+    }
+    return {{"Object3d", {{"opacity", bits & 2 ? Document(number(at + 4)) : Document(nullptr)},
+                          {"color", bits & 4 ? rgb(at + 8) : Document(nullptr)}, {"unk", number(at + 20)},
+                          {"signs", signs}, {"transform", transform}}}};
+  }
+  Document model() {
+    const auto at = take(0x5c);
+    const auto polygon_count = word(at + 16), vertex_count = word(at + 20), normal_count = word(at + 24), morph_count = word(at + 28);
+    need(word(at) < 3 && word(at + 4) < 4, "unsupported controller model type");
+    need((word(at + 8) & ~known_mask(kModelFlags)) == 0, "unsupported controller model flags");
+    need(word(at + 32) == 0, "mechlib controller point lights are unsupported");
+    need(polygon_count <= kMost && vertex_count <= kMost && normal_count <= kMost && morph_count <= vertex_count,
+         "controller model count limit");
+    (void)number(at + 36);  // morph factor must be finite
+    Document result = {{"model_type", kModelTypes[word(at)]}, {"facade_mode", kFacadeModes[word(at + 4)]},
+                       {"flags", flags(word(at + 8), kModelFlags)}, {"parent_count", word(at + 12)},
+                       {"lights", Document::array()}, {"texture_scroll", {{"u", number(at + 40)}, {"v", number(at + 44)}}},
+                       {"bbox_mid", xyz(at + 72)}, {"bbox_diag", number(at + 84)},
+                       {"polygons_ptr", word(at + 52)}, {"vertices_ptr", word(at + 56)}, {"normals_ptr", word(at + 60)},
+                       {"lights_ptr", word(at + 64)}, {"morphs_ptr", word(at + 68)}};
+    for (const auto& [key, count] : {std::pair{"vertices", vertex_count}, std::pair{"normals", normal_count}, std::pair{"morphs", morph_count}}) {
+      auto values = Document::array();
+      const auto start = take(size_t(count) * 12);
+      for (uint32_t i = 0; i < count; ++i) values.push_back(xyz(start + size_t(i) * 12));
+      result[key] = std::move(values);
+    }
+    const auto records = take(size_t(polygon_count) * 36);
+    auto polygons = Document::array();
+    for (uint32_t i = 0; i < polygon_count; ++i) {
+      const auto record = records + size_t(i) * 36;
+      const auto bits = word(record), corners = bits & 255;
+      // Known polygon bits: 0xff corner count, 0x100 show_backface, 0x200 normals, 0x400 tri_strip.
+      need((bits & ~0x7ffu) == 0, "unsupported controller polygon flags");
+      need(corners >= 3, "controller polygon has fewer than three corners");
+      need(integer(record + 4) >= -50 && integer(record + 4) <= 50, "invalid controller polygon priority");
+      const bool has_normals_flag = (bits & 0x200u) != 0;
+      const uint32_t normal_ptr = word(record + 12);
+      need(!has_normals_flag || normal_ptr != 0, "controller polygon normal flag without pointer");
+      Document polygon = {{"flags", flags(bits, kPolygonFlags)}, {"priority", integer(record + 4)},
+                          {"vertex_indices_ptr", word(record + 8)}, {"normal_indices_ptr", normal_ptr},
+                          {"uvs_ptr", word(record + 16)}, {"vertex_colors_ptr", word(record + 20)},
+                          {"matl_refs_ptr", word(record + 24)}};
+      auto zones = Document::array();
+      const auto zone = word(record + 32);
+      need((zone & 255) <= 3, "controller polygon zone count");
+      for (uint32_t k = 0; k < (zone & 255); ++k) {
+        const auto zone_id = static_cast<int8_t>(zone >> (8 * (k + 1)));
+        need(zone_id >= -1, "invalid controller polygon zone");
+        zones.push_back(zone_id);
+      }
+      polygon["zone_set"] = zones;
+      for (const auto& [key, present, limit] : {std::tuple{"vertex_indices", true, vertex_count},
+                                              std::tuple{"normal_indices", has_normals_flag && normal_ptr != 0, normal_count}}) {
+        if (!present) { polygon[key] = nullptr; continue; }
+        auto values = Document::array();
+        const auto start = take(size_t(corners) * 4);
+        for (uint32_t k = 0; k < corners; ++k) {
+          need(word(start + k * 4) < limit, "controller polygon index outside model");
+          values.push_back(word(start + k * 4));
+        }
+        polygon[key] = std::move(values);
+      }
+      Document uv = nullptr;
+      if (word(record + 16)) {
+        uv = Document::array();
+        const auto start = take(size_t(corners) * 8);
+        for (uint32_t k = 0; k < corners; ++k) uv.push_back({{"u", number(start + k * 8)}, {"v", number(start + k * 8 + 4)}});
+      }
+      auto colors = Document::array();
+      if (word(record + 20)) {
+        const auto start = take(size_t(corners) * 12);
+        for (uint32_t k = 0; k < corners; ++k) colors.push_back(rgb(start + k * 12));
+      }
+      polygon["vertex_colors"] = std::move(colors);
+      need(word(record + 28) <= 65535, "controller polygon material index");
+      polygon["materials"] = Document::array({{{"material_index", word(record + 28)}, {"uv_coords", uv}}});
+      polygons.push_back(std::move(polygon));
+    }
+    result["polygons"] = std::move(polygons);
+    return result;
+  }
+  size_t tree(int parent, size_t depth) {
+    // 0-based depth < 64 matches read_tree's 1-based depth <= 64 limit.
+    need(depth < 64 && nodes.size() < 4096, "controller node depth/count limit");
+    const auto at = take(0xd0), object_at = take(0x90), index = nodes.size();
+    const auto end = std::find(bytes + at, bytes + at + 36, uint8_t(0));
+    need(end != bytes + at + 36 && end != bytes + at, "invalid controller node name");
+    const std::string raw_name(reinterpret_cast<const char*>(bytes + at), reinterpret_cast<const char*>(end));
+    const std::string name = zutl::utf8_text(raw_name);
+    need(names.insert(name).second, "duplicate controller node name");
+    need(integer(at + 52) == 5, "controller node is not Object3d");
+    const auto node_flags = word(at + 36);
+    // Bits 0-1 are runtime changed/active state overwritten by read_node.
+    need((node_flags & ~(known_mask(kNodeFlags) | 3u)) == 0, "unsupported controller node flags");
+    const auto children = word(at + 92);
+    need(children <= 4096, "controller child count limit");
+    const char* active_bbox = "Node";
+    if (node_flags & 0x400) active_bbox = "Child";
+    else if (node_flags & 0x200) active_bbox = "Model";
+    Document node = {{"name", name}, {"flags", flags(node_flags, kNodeFlags)}, {"update_flags", word(at + 44)},
+                     {"zone_id", static_cast<int8_t>(word(at + 48))}, {"model_index", nullptr},
+                     {"area_partition", nullptr}, {"virtual_partition", nullptr}, {"active_bbox", active_bbox},
+                     {"parent_indices", parent < 0 ? Document::array() : Document::array({parent})}, {"child_indices", Document::array()},
+                     {"node_bbox", box(at + 116)}, {"model_bbox", box(at + 140)}, {"child_bbox", box(at + 164)},
+                     {"field192", integer(at + 192)}, {"field196", integer(at + 196)}, {"field200", integer(at + 200)}, {"field204", integer(at + 204)},
+                     {"data", object(object_at)}, {"data_ptr", word(at + 56)}, {"parent_array_ptr", word(at + 88)},
+                     {"child_array_ptr", word(at + 96)}, {"index", integer(at + 60)}};
+    if (integer(at + 76) != -1 || integer(at + 80) != -1) node["area_partition"] = {{"x", integer(at + 76)}, {"z", integer(at + 80)}};
+    if (word(at + 60)) {
+      need(models.size() < 4096, "controller model count limit");
+      node["model_index"] = models.size();
+      models.push_back(model());
+    }
+    nodes.push_back(std::move(node));
+    for (uint32_t i = 0; i < children; ++i) {
+      const auto child = tree(static_cast<int>(index), depth + 1);
+      nodes[index]["child_indices"].push_back(child);
+    }
+    return index;
+  }
+};
+} // namespace
+
+bool mechlib_model_to_json(const uint8_t* entry, size_t size, std::string* json, std::string* why) {
+  try {
+    if (!json) throw std::runtime_error("missing controller JSON output");
+    json->clear();
+    if (!entry || size > 64 * 1024 * 1024) throw std::runtime_error("controller member byte limit");
+    ModelDocumentReader reader{entry, size};
+    reader.tree(-1, 0);
+    if (reader.cursor != size) throw std::runtime_error("trailing controller member bytes");
+    std::string encoded = Document({{"nodes", reader.nodes}, {"models", reader.models}}).dump();
+    if (encoded.size() > 64 * 1024 * 1024) throw std::runtime_error("controller JSON byte limit");
+    *json = std::move(encoded);
+    return true;
+  } catch (const std::exception& error) {
+    if (json) json->clear();
+    if (why) *why = error.what();
+    return false;
+  }
 }
 
 }  // namespace zcls

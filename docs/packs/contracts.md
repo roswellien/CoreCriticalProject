@@ -72,6 +72,7 @@ launcher use the same codes, so a pack author sees the same word everywhere.
 | `visual-field-forbidden` | A visual has a field its kind does not allow: `lod` or `name` on a `cockpit` | error | Pack check |
 | `cockpit-marks-invalid` | A cockpit's `marks` file is bad JSON, fails its schema, repeats a screen slot or a damage material, or marks a damage material as glass or a screen too | error | Pack check |
 | `cockpit-min-engine-missing` | A pack with a cockpit binding has no `min_engine_version` | error | Pack check |
+| `min-engine-version-reserved` | `min_engine_version` is the reserved development value `0.0.0` in ordinary validation | error | Pack check |
 | `visual-target-unknown` | Nothing enabled provides the visual's target | error | Runtime |
 | `pack-id-clash` | A pack's `id` is also a folder in the player's `mods\` | error | Runtime |
 | `pack-dependency-missing` | A pack this one depends on is absent, off or too old | error | Runtime |
@@ -143,7 +144,8 @@ This contract defines schema version 3:
     name once installed.
   - `version` is three numbers, `1.4.0`.
 - **Compatibility:** `min_engine_version`, `dependencies` (each `id`, optional
-  `min_version`, optional `optional`), `conflicts`.
+  `min_version`, optional `optional`), `conflicts`. `min_engine_version` is a numeric
+  triple; `0.0.0` is the reserved development value (see [Rules](#rules)).
 - **`files`:** every file in the pack except `pack.json`, each with `sha256` (lowercase)
   and `bytes`, and an optional `format`.
 - **`gameplay`:** `root`, the folder inside the pack that holds an ordinary mod: a
@@ -222,6 +224,49 @@ number is not assigned here. Runtime profile checks are required even with that 
   checker passes `parse_constant` and refuses them.
 - **Multiplayer.** A pack with a `gameplay` section counts toward the multiplayer match
   check. A pack with only `visuals` never does.
+- **Reserved development engine version.** `min_engine_version` `0.0.0` is reserved for a
+  local Mod Studio development pack: it is a valid numeric triple, but never a real first
+  supporting release. The Python pack tools refuse it in ordinary validation everywhere —
+  on a pack folder, on an unpacked archive and on a bare manifest alike — with
+  `min-engine-version-reserved`. The launcher's C# check refuses it the same way:
+  `PackCheck` reports `min-engine-version-reserved` on a pack folder, an unpacked
+  archive and a bare manifest (`PackCheck.CheckManifest`), comparing version numbers, not
+  text, so `00.0.0` is reserved too, while a malformed value stays `manifest-invalid`.
+  Ordinary installs — `PackManager.InstallPack`/`InstallPackAsync` and every import,
+  download and update — refuse `0.0.0` with a plain message telling the holder of the
+  local test build to ask for a released pack or build and test it in their own Mod
+  Studio. Only an explicit out-of-band local context accepts it: the
+  `local_mod_studio=True` keyword in Python (`--local-mod-studio` on `tools/packs/check_pack.py`,
+  `pack_builder.py`, `pack_checker.py`, `complete_mech_builder.py`, and the `build-pack`/`check-pack` bridge
+  commands) or the `LocalModStudioDevelopment` context in the launcher C#. No field or file
+  inside a pack, project or archive can grant that context, and it relaxes no other check:
+  file tables, stock-share and cockpit admission and every other rule still apply.
+  Shared, imported, release and published packs always refuse `0.0.0`. A local Studio
+  install is bound to its evidence by a launcher-owned receipt at
+  `<pack library>/.studio-development/<pack id>.json`, outside the pack tree (pack
+  discovery skips dot-folders): a closed field set, a size cap, no duplicate keys, and a
+  validated pack id before the id reaches a path. The receipt records the checked archive's
+  digest, the installed manifest and file-inventory digests, the Studio preparation
+  directory and the tested runtime's digest and version. The launcher couples the receipt
+  to the existing pack transaction — install, replace, rollback, uninstall and a release
+  replacing a local build. Before changing development payloads or receipts, a bounded
+  launcher-owned journal records the owned staging name, both payload identities, receipt
+  snapshots and the commit decision. Recovery runs before pending-file cleanup: an
+  uncommitted replacement or rollback restores the working version and its receipt;
+  a committed transaction finishes retaining its rollback pair. Fresh uncommitted installs
+  may be discarded. Uninstall records its intent and revokes both receipts before removing
+  payload bytes; recovery finishes removal and clears orphan receipts. Older interrupted
+  pending receipts are recovered only when their manifest, inventory and checked payload
+  match. Ordinary packs do not acquire payload hashing or a development journal. Discovery,
+  re-enable and launch still refuse any development bytes without matching admission;
+  launch additionally requires the runtime executable that tested the pack, so an older
+  runtime refuses it. Copying or publishing the archive carries no receipt. The
+  per-feature first supporting releases for the coming donor export are assigned by the
+  release maintainer in
+  [tools/release/donor-import-engine-gates.json](../../tools/release/donor-import-engine-gates.json)
+  (schema [donor-import-engine-gates-v1.schema.json](schemas/donor-import-engine-gates-v1.schema.json));
+  no current pack tool reads that file, and while a required gate is null the donor
+  export's release mode is blocked and only the explicit local development path remains.
 
 ### Explicit mech stock sharing
 

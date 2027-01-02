@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "stock-summary-v1.schema.json",
+  "title": "stock-summary v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "run",
+    "motion_donor",
+    "stock_build",
+    "runtime",
+    "stock_inputs",
+    "containers",
+    "members",
+    "definition",
+    "controllers",
+    "motions"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "run": {
+      "$ref": "#/$defs/stable_id"
+    },
+    "motion_donor": {
+      "$ref": "#/$defs/model"
+    },
+    "stock_build": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "runtime": {
+      "$ref": "#/$defs/file"
+    },
+    "stock_inputs": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/archive_file"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "containers": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/archive_file"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "members": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "sha256",
+          "bytes",
+          "container"
+        ],
+        "properties": {
+          "path": {
+            "$ref": "#/$defs/relative_path"
+          },
+          "sha256": {
+            "$ref": "#/$defs/sha256"
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 536870912
+          },
+          "container": {
+            "$ref": "#/$defs/stable_id"
+          }
+        }
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "definition": {
+      "$ref": "#/$defs/file"
+    },
+    "controllers": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {
+        "$ref": "#/$defs/file"
+      }
+    },
+    "motions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stand",
+        "step",
+        "walk",
+        "trot",
+        "run",
+        "limp"
+      ],
+      "properties": {
+        "stand": {
+          "$ref": "#/$defs/file"
+        },
+        "step": {
+          "$ref": "#/$defs/file"
+        },
+        "walk": {
+          "$ref": "#/$defs/file"
+        },
+        "trot": {
+          "$ref": "#/$defs/file"
+        },
+        "run": {
+          "$ref": "#/$defs/file"
+        },
+        "limp": {
+          "$ref": "#/$defs/file"
+        }
+      }
+    }
+  },
+  "description": "Immutable donor snapshot. This is distinct from final edited-loadout inventory.",
+  "$defs": {
+    "stable_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
+    },
+    "model": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,14}$",
+      "not": {
+        "enum": [
+          "soil",
+          "icon"
+        ]
+      }
+    },
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 536870912
+        }
+      }
+    },
+    "relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^(?!/)(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|$))[^\\\\:\\x00-\\x1f]+(?<!/)$",
+      "description": "Project/game-relative, forward-slash path; consumers also reject links, escapes and aliases."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "archive_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ],
+      "properties": {
+        "path": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "description": "Hashed source/archive byte length, not a decoded per-LOD allocation; JSON-safe integer bound."
+    }
+  }
+}

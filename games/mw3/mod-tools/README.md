@@ -194,8 +194,9 @@ These options are available on `export-template` (pack or library source), `list
 stock-share verification also runs on rebuilt packs. The stock installation is
 read-only. Omitting either option refuses a stock-sharing archive or installed pack
 and names both required options; packs without stock shares need neither. An
-authoring folder without the builder-owned file table is not checked when it is
-read, but `build` and `update` verify the pack they write.
+authoring folder without the builder-owned file table is not fully checked when it is
+read — the reserved development `min_engine_version` is still refused there — but
+`build` and `update` verify the pack they write.
 
 ```powershell
 python games/mw3/mod-tools/skin_builder.py export-template corecritical-hatamoto-chi-0.1.6.mw3pack --target mech-model:hatamoto --native-runtime local/native-build/mw3-production.exe --stock-root "G:/Games/MW3/MechWarrior 3" --output local/hatamoto-paint
