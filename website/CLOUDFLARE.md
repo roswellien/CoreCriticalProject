@@ -160,15 +160,14 @@ player selected.
 - Nothing is stored about visitors. Counting how many addresses one asks for happens in
   Cloudflare's cache and is forgotten after 10 minutes.
 
-It has a database of its own, bound as `SERVER_LIST_DB`. Until that exists, the list answers with
-HTTP 503 and the rest of the site works as before. To set it up, in `website/`:
+It has a database of its own, `corecritical-server-list`, bound as `SERVER_LIST_DB` in
+`wrangler.jsonc`. It was created with its table on January 1, 2027. Without the binding the list
+answers with HTTP 503 and the rest of the site works as before. To create its table again, in
+`website/`:
 
 ```powershell
-npx --yes wrangler@4.151.0 d1 create corecritical-server-list
 npx --yes wrangler@4.151.0 d1 execute corecritical-server-list --remote --file migrations/server-list/0001_server_hosts.sql
 ```
-
-Then add the binding with the new database's id to `wrangler.jsonc`.
 
 The free plan allows 100,000 written rows a day for the whole account. So there is room for 40
 machines; the limits are in `functions/_lib/server-list/hosts.js`. To keep a machine out, put its
