@@ -333,6 +333,72 @@ TEST(mech_source_inventory_native_sound_groups_10_12_shapes_and_corrupt_wav) {
     EXPECT(fixture.refusal().find("cyclic") != std::string::npos);
 }
 
+// MW3's own soundsH.zbd and soundsL.zbd list some sounds more than once.
+TEST(mech_source_inventory_accepts_repeated_sounds_only_when_identical) {
+    Fixture fixture;
+    const auto bank_with = [&](const std::string &first, const std::string &second) {
+        zutl_zar::Entry entries[2]{};
+        entries[0].length = static_cast<uint32_t>(first.size());
+        std::strcpy(entries[0].name, "button.wav");
+        entries[1].start = entries[0].length;
+        entries[1].length = static_cast<uint32_t>(second.size());
+        std::strcpy(entries[1].name, "Button.WAV");
+        auto bank = first + second;
+        bank.append(reinterpret_cast<const char *>(entries), sizeof entries);
+        overlay_word(bank, 1);
+        overlay_word(bank, 2);
+        put(fixture.stock / "zbd/soundsH.zbd", bank);
+    };
+    const auto sound = overlay_wave(7);
+    bank_with(sound, sound);
+    EXPECT(fixture.refusal().empty());
+    auto same_length = sound;
+    same_length.back() ^= 1;
+    for (const auto &other : {same_length, overlay_wave(9), sound + "x"}) {
+        bank_with(sound, other);
+        EXPECT(fixture.refusal().find("ambiguous stock member name: Button.WAV") != std::string::npos);
+    }
+}
+
+// Made-up archives can't show what MW3's own files hold, so this one reads a real install.
+// It only reads. MW3_DONOR_TEST_INSTALL names an install other than the build's MW3_GAME_DIR.
+TEST(mech_source_inventory_reads_a_real_install) {
+    const char *chosen = std::getenv("MW3_DONOR_TEST_INSTALL");
+    const auto install = fs::absolute(fs::u8path(chosen ? chosen : MW3_GAME_DIR)).lexically_normal();
+    const auto sound_bank = install / "zbd/soundsH.zbd";
+    if (!fs::is_regular_file(sound_bank)) {
+        std::printf("  skipped: no MechWarrior 3 install at %s (set MW3_DONOR_TEST_INSTALL)\n",
+                    install.u8string().c_str());
+        EXPECT(chosen == nullptr);
+        return;
+    }
+    Fixture fixture;
+    // The made-up "StockEject" isn't in MW3, so this mech brings its own eject effect.
+    fixture.own_effect("forge_eject", effect("forge_eject", "forge_print.flt"));
+    const std::string made_up = "\"StockEject\"";
+    fixture.definition.replace(fixture.definition.find(made_up), made_up.size(),
+                               "\"forge_eject\" \"node\" (\"forge_print.flt\")");
+    fixture.publish();
+    const auto size_before = fs::file_size(sound_bank);
+    const auto written_before = fs::last_write_time(sound_bank);
+    Json result;
+    try {
+        result = Json::parse(
+            mech3::inventory_mech_source(fixture.source, {install.generic_u8string()}, fixture.runtime));
+    } catch (const std::exception &error) {
+        std::printf("  the real install was refused: %s\n", error.what());
+        EXPECT(false);
+        return;
+    }
+    EXPECT(result.at("failures").empty());
+    EXPECT(result.at("worlds").size() > 1);
+    bool sound_bank_recorded = false;
+    for (const auto &input : result.at("stock_inputs"))
+        sound_bank_recorded |= mech3::content_io::lower(input.at("path").get<std::string>()) == "zbd/soundsh.zbd";
+    EXPECT(sound_bank_recorded);
+    EXPECT(fs::file_size(sound_bank) == size_before && fs::last_write_time(sound_bank) == written_before);
+}
+
 TEST(mech_source_inventory_sorted_nested_wavs_and_case_resolved_root) {
     Fixture fixture;
     for (const char *name : {"nested/Root.WAV", "zbd/nested/Other.WAV", "zbd/Upper.WAV"})
