@@ -122,6 +122,9 @@ public sealed class ConversionRuns
             throw new IOException(
                 $"Conversion output already exists for {timestamp}; refusing to overwrite.");
 
+        // Held until the converter has read them.
+        using var acceptedFit = AcceptedFitFiles.Hold(project.Folder, project.Fit, savedProject);
+
         // Blender comes strictly from per-machine settings, never from studio.json.
         var conversion = await bridge.ConvertAsync(
             projectJsonPath, absoluteDirectory, settings.Blender, cancellation);

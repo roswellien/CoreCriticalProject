@@ -107,6 +107,7 @@ internal static class DonorActivationChecks
         finally { otherWriter?.Dispose(); }
 
         ConfirmOnce(fixture, template.Folder);
+        await CheckAcceptedFilesAsync(template.Folder, Path.Combine(root, "converted"));
         // Last, because it changes the game folder that all cases share.
         var gameFile = File.ReadAllBytes(fixture.ReaderPath);
         string changedGame = Path.Combine(root, "changed-game");
@@ -224,6 +225,67 @@ internal static class DonorActivationChecks
         DonorFitChecks.RequireRefusal(
             () => DonorFitConfirmation.Confirm(active, reviewed, fixture.CreateBridge()),
             "already", "A confirmed project was confirmed again.");
+    }
+
+    /// <summary>Convert must use the files that were confirmed, or refuse before it starts.</summary>
+    private static async Task CheckAcceptedFilesAsync(string confirmed, string root)
+    {
+        int copies = 0;
+
+        // Returns the message that Convert refused with, or null if it started the converter.
+        async Task<string?> ConvertAsync(Action<string> change)
+        {
+            string folder = Path.Combine(root, $"copy-{++copies}");
+            DonorFitFixture.CopyFolder(confirmed, folder);
+            change(folder);
+            bool started = false;
+            bool couldChangeMeanwhile = true;
+            var bridge = new BridgeClient("unused-bridge.py", (_, _, _) =>
+            {
+                started = true;
+                couldChangeMeanwhile = CanBeChanged(Path.Combine(folder, "fit/run-001/lod0.json"));
+                throw new IOException("the converter would run now");
+            });
+            var runs = new ConversionRuns(MechProject.Open(folder), bridge,
+                new ModStudioSettings(Path.Combine(root, "settings.json")));
+            try { await runs.ConvertAsync(); }
+            catch (Exception error) when (!started) { return error.Message; }
+            catch (IOException)
+            {
+                DonorFitChecks.Require(!couldChangeMeanwhile,
+                    "The confirmed model could change while it was being converted.");
+            }
+            return null;
+        }
+
+        string? untouched = await ConvertAsync(_ => { });
+        DonorFitChecks.Require(
+            untouched is null, "An unchanged confirmed fit was refused: " + untouched);
+        string[] files = ["fit/run-001/lod0.json", "fit/run-001/lod1.json", "fit/run-001/fit-report.json"];
+        foreach (string file in files)
+        {
+            string? refusal = await ConvertAsync(
+                folder => ChangeLastByte(Path.Combine(folder, file)));
+            DonorFitChecks.Require(refusal is not null && refusal.StartsWith(file)
+                && refusal.Contains("fit it again"),
+                $"A changed {file} was not refused plainly: {refusal ?? "it was converted"}");
+        }
+        string? deleted = await ConvertAsync(
+            folder => File.Delete(Path.Combine(folder, "fit/run-001/lod0.json")));
+        DonorFitChecks.Require(deleted is not null && deleted.Contains("deleted"),
+            "A deleted model was not refused plainly: " + deleted);
+
+        // Someone who replaced the far-away model with their own no longer needs the fitted one.
+        string? replaced = await ConvertAsync(folder =>
+        {
+            string projectPath = Path.Combine(folder, "project.json");
+            File.Copy(Path.Combine(folder, "fit/run-001/lod1.json"), Path.Combine(folder, "own.json"));
+            string text = File.ReadAllText(projectPath);
+            File.WriteAllText(projectPath, text.Replace("fit/run-001/lod1.json", "own.json"));
+            ChangeLastByte(Path.Combine(folder, "fit/run-001/lod1.json"));
+        });
+        DonorFitChecks.Require(
+            replaced is null, "A file that isn't used any more was checked: " + replaced);
     }
 
     /// <summary>Keeps the file's length, so that only its digest can show the change.</summary>
