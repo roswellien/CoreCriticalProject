@@ -49,6 +49,9 @@ namespace MW3RemasterLauncher.Core
         public bool WorldRain { get; set; } = false;
         /// <summary>#1283: brightens dark missions for players who struggle to see them.</summary>
         public string NightVisibility { get; set; } = "off";
+        /// <summary>#1446: campaign ammo multiplier; "1" keeps the original counts.</summary>
+        // One of "0.5", "1", "1.5", "2" or "3".
+        public string AmmoMultiplier { get; set; } = "1";
         /// <summary>#1287: lights every mission as daytime, indoors with near-daylight fill. Needs Dynamic Lighting.</summary>
         public bool DaytimeLighting { get; set; }
         /// <summary>#869: which upscaler draws the 3D world, "off" or "fsr".</summary>
