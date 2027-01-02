@@ -630,6 +630,75 @@ class InstalledPreparationTests(unittest.TestCase):
                                    + "mech3::set_ammo_multiplier(\n", encoding="utf-8")
             self.assertIn(("ammo-multiplier", (1,)), producer._source_capabilities(capable_source))
 
+    def test_fidelityfx_files_must_be_the_reviewed_ones(self):
+        import fidelityfx_files
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source, sdk = Path(temporary) / "source", Path(temporary) / "sdk"
+            names = (*fidelityfx_files.DLL_SOURCES, fidelityfx_files.NOTICE_SOURCE)
+            pins = {}
+            for name in names:
+                (sdk / name).parent.mkdir(parents=True, exist_ok=True)
+                (sdk / name).write_bytes(name.encode())
+                pins[name] = hashlib.sha256(name.encode()).hexdigest()
+            pin_file = source / fidelityfx_files.PIN_FILE
+            pin_file.parent.mkdir(parents=True)
+            pin_file.write_text(json.dumps({"sdk_version": "1.2.3", "sdk_files": pins}),
+                                encoding="utf-8")
+            version, files = fidelityfx_files.checked_sdk(source, sdk)
+            self.assertEqual((version, set(files)), ("1.2.3", set(names)))
+            staged = fidelityfx_files.staged_dlls(files)
+            self.assertEqual({name for name, _ in staged}, fidelityfx_files.STAGED_DLLS)
+            self.assertTrue(fidelityfx_files.has_complete_bundle(staged))
+            self.assertFalse(fidelityfx_files.has_complete_bundle(staged[:1]))
+            (sdk / names[0]).write_bytes(b"another version")
+            with self.assertRaisesRegex(ValueError, "not the reviewed version"):
+                fidelityfx_files.checked_sdk(source, sdk)
+
+    def test_game_and_recipe_pin_the_same_fidelityfx_dlls(self):
+        import fidelityfx_files
+
+        repository = Path(__file__).resolve().parents[2]
+        pins = json.loads((repository / fidelityfx_files.PIN_FILE).read_text(encoding="utf-8"))
+        upscaler = (repository / "runtime/mw3-re/src/frontend/core_critical/renderer"
+                    / "fsr_upscaler.cpp").read_text(encoding="utf-8")
+        for name in fidelityfx_files.DLL_SOURCES:
+            self.assertIn(pins["sdk_files"][name], upscaler)
+
+    def test_fsr_capability_needs_the_option_the_sdk_build_and_the_dlls(self):
+        import fidelityfx_files
+        import stage_mw3_re_runtime as producer
+
+        capability = ("fsr-upscaling", (1,))
+        dlls = tuple((name, b"dll") for name in fidelityfx_files.STAGED_DLLS)
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            frontend = source / "runtime/mw3-re/src/frontend"
+            files = {
+                frontend / "sdl/mw3_main.cpp": '"--cc-upscaler"\na.cc_assets.upscaler = value;\n',
+                frontend / "core_critical/frame_renderer.cpp":
+                    "configure_upscaler(config, assets);\n",
+                source / "mw3.exe": "--cc-upscaler amd_fidelityfx_upscaler_vk.dll",
+            }
+            for path, text in files.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+
+            def declared(generated_files=dlls):
+                return capability in producer._source_capabilities(
+                    source, executable=source / "mw3.exe", generated_files=generated_files)
+
+            self.assertTrue(declared())
+            self.assertFalse(declared(dlls[:1]))
+            for path, text in files.items():
+                with self.subTest(missing=path.name):
+                    path.write_text("", encoding="utf-8")
+                    self.assertFalse(declared())
+                    path.write_text(text, encoding="utf-8")
+            # An executable built without AMD's SDK parses the option but cannot run FSR.
+            (source / "mw3.exe").write_text("--cc-upscaler", encoding="utf-8")
+            self.assertFalse(declared())
+
     def test_ui_artwork_capability_requires_every_hud_and_menu_link(self):
         import stage_mw3_re_runtime as producer
 
@@ -722,12 +791,15 @@ class InstalledPreparationTests(unittest.TestCase):
                 "sdl3_sound": root / "sdl3-sound" / "cmake", "vulkan_headers": root / "vulkan",
                 "glslang": root / "glslangValidator.exe", "dxc": root / "dxc.exe",
                 "archive_prefix": root / "archive", "archive_lib": root / "archive.lib",
-                "zlib_lib": root / "zlib.lib", "lzma_lib": root / "lzma.lib", "freetype": root / "freetype"})
+                "zlib_lib": root / "zlib.lib", "lzma_lib": root / "lzma.lib", "freetype": root / "freetype",
+                "fidelityfx_sdk": root / "fidelityfx"})
             # Like SDL3 and SDL3_ttf, --sdl3-sound names the package's cmake directory.
             self.assertEqual(options["SDL3_sound_DIR"], root / "sdl3-sound" / "cmake")
             # --freetype is a static FreeType install prefix: mw3 links it through RmlUi.
             self.assertEqual(options["Freetype_ROOT"], root / "freetype")
             self.assertEqual(options["CMAKE_DISABLE_FIND_PACKAGE_SDL3_sound"], "FALSE")
+            # Without AMD's SDK the packaged game would be built without FSR (#869).
+            self.assertEqual(options["MW3_FIDELITYFX_SDK_DIR"], root / "fidelityfx")
 
     def test_staged_coordinator_prepares_without_the_development_checkout(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1654,7 +1726,7 @@ def native_recipe_tests(inputs):
                              runtime_version="1.2.3",
                              build=self.root / "never-built", output=self.root / "never-staged")
             for name in ("sdl3", "sdl3_ttf", "sdl3_sound", "archive_prefix", "vulkan_headers", "ttf_notices",
-                         "freetype", "explosion_resources"):
+                         "freetype", "explosion_resources", "fidelityfx_sdk"):
                 directory = self.root / ("path-" + name)
                 directory.mkdir()
                 arguments[name] = directory

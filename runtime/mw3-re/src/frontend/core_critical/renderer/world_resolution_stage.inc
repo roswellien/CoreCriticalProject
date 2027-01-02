@@ -154,7 +154,9 @@ void select_world_target(bool reduced, bool discard,
   if (!reduced && bridge_config.temporal_inputs && temporal_world_open_) {
     poison_temporal_frame(mw34::temporal::Reset::external_write);
   }
-  settle();
+  // Without a copy this only changes which images later scenes draw to.
+  if (!discard || !can_overlap_scenes())
+    take_scene_slot();
   if (!discard) {
     check(f.vkResetCommandPool(device, commandPool, 0),
           "reset world transfer pool");
@@ -165,6 +167,7 @@ void select_world_target(bool reduced, bool discard,
         vk_trace_, trace::Stream::Scene, trace::SubmissionKind::AuxWorldTransfer);
     check(f.vkBeginCommandBuffer(cmd, &begin), "begin world transfer");
     aux_trace.on_cmd_began(cmd);
+    record_wait_for_earlier_scenes();
     auto source_color_layout =
         in_attachment_layout ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;

@@ -44,7 +44,13 @@ support in both the selected source and built `mw3.exe` are verified. Both the
 full install (`NativePreviewIncluded`) and upgrade-only
 (`NativePreviewUpgradeOnly`) paths in `tools/mw3-remaster-launcher/installer.iss`
 use `recursesubdirs` over `NativePreview\*`, so they consume all pinned files
-under `resources/` and `metadata/`. It stops
+under `resources/` and `metadata/`.
+
+`--fidelityfx-sdk` is the `Kits/FidelityFX` folder of AMD's FidelityFX SDK, outside Git. The
+recipe checks it against `tools/fidelityfx-probe/dependencies.json`, builds FSR into the game and
+stages AMD's two DLLs under `resources/fidelityfx/` with their licence under
+`licenses/fidelityfx/` (see `fidelityfx_files.py`). It then declares `fsr-upscaling` v1, which
+makes the launcher offer its FSR settings. The DLLs add about 35 MiB to the runtime. The recipe stops
 on missing prerequisites; it never downloads dependencies or installs, activates
 or runs the payload.
 The pinned witness records local pre/post observations, not authenticated source

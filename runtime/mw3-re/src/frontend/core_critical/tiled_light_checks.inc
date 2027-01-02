@@ -37,6 +37,7 @@ bool tiled_expected(const mw34::tiled::View &v, const mw34::effects::Light &l, u
   }
   radius *= std::sqrt(gramBound);
   radius += 1e-5 * (1 + length(world) + length(translation) + length(center) + radius);
+  radius += 2.0 * v.depth[2];
   if (center[2] + radius < v.depth[0] || center[2] - radius > v.depth[1])
     return false;
   const double left = x * 16, right = std::min((x + 1) * 16, v.extent[0]);
@@ -626,6 +627,176 @@ void check_tiled_model_view_dedup() {
                        "1e-6 billboard rejection and reference pixels passed\n");
 }
 
+// Beyond the map's edge the game repeats map blocks by moving the camera (#1293). Every copy
+// must use the scene's one view and be lit exactly like the same block really standing there.
+void check_tiled_repeated_blocks() {
+  using namespace mw34;
+  sun::Settings settings{};
+  settings.enabled = true;
+  settings.strength = 0;
+  settings.ambient = .1f;
+  cc_mw3_re::RendererBridgeConfig config{};
+  config.effect_lights = true;
+  config.effect_light_catalog = "diagnostic-owned-scene";
+  vkscene::Renderer renderer(vkscene::Renderer::ColorTarget::rgba8, {},
+                             vkscene::Renderer::Quality{1, 1, 1, false}, true, settings, true,
+                             config);
+  // The turn and distance are those of the game frame that showed the problem.
+  const tiled::Mat34 scene_camera{.939692616f, 0, .342020154f, 3426.85864f, 0, -1, 0,
+                                  -26.8790474f, .342020154f, 0, -.939692616f, -57.7450943f};
+  const auto scene_eye = tiled::inverse_affine(scene_camera);
+  auto moved = make_tiled_view_scene(true);
+  const auto prototype = moved.draws.front();
+  moved.draws.clear();
+  moved.order.clear();
+  moved.vertices.clear();
+  // The light is one unit in front of the eye, the ground four.
+  auto &light = moved.effect_lights.lights[0];
+  light = {{0, 0, 0, 10}, {0, 0, 0, 0}, {1, 1, 1, 1}};
+  for (unsigned axis = 0; axis < 3; ++axis) {
+    light.start[axis] = scene_eye[axis * 4 + 3] + scene_eye[axis * 4 + 2];
+    light.end[axis] = light.start[axis];
+  }
+  auto standing = moved;
+  constexpr unsigned copies = 100;
+  for (unsigned index = 0; index < copies; ++index) {
+    const float block = 256;
+    const float move[3]{(float(index % 10) - 5) * block, 0, (float(index / 10) - 4) * block};
+    auto geometry = std::make_shared<vkscene::ModelGeometry>();
+    geometry->key = 20000 + index;
+    // Two rows of 50 blocks fill the picture, each over a pixel wide and so visible.
+    const float width = 4.f / 50;
+    const float left = -2 + width * float(index % 50), right = left + width;
+    const float top = index < 50 ? -1.f : 0.f, bottom = top + 1;
+    for (const auto &point : std::array<std::array<float, 3>, 6>{{{left, top, 4},
+                                                                  {right, top, 4},
+                                                                  {right, bottom, 4},
+                                                                  {left, top, 4},
+                                                                  {right, bottom, 4},
+                                                                  {left, bottom, 4}}})
+      geometry->vertices.push_back({point[0], point[1], point[2], 0, 0, -1, 0, 0});
+    geometry->hash = materials::normal_hash(
+        geometry->vertices.data(), geometry->vertices.size() * sizeof(vkscene::ModelVertex));
+    const auto add = [&](vkscene::Scene &scene, const tiled::Mat34 &camera,
+                         const tiled::Mat34 &world, bool wrapped) {
+      auto instance = std::make_shared<vkscene::ModelInstance>();
+      instance->world_to_camera = camera;
+      instance->has_world_to_camera = true;
+      instance->sun_world = world;
+      instance->camera = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+      instance->geometry = geometry;
+      instance->sun_normal = world;
+      instance->sun_eligible = true;
+      instance->gpu_vertices = true;
+      instance->projection = {1, 64, 32, 32, 16, 100};
+      instance->geometry_near = 1;
+      instance->color = 0xffffffff;
+      auto draw = prototype;
+      draw.model = instance;
+      draw.sun_tl.reset();
+      draw.lit_normals.reset();
+      draw.first = 0;
+      if (wrapped)
+        std::copy_n(move, 3, draw.producer_view.wrap_offset);
+      scene.draws.push_back(draw);
+      scene.order.push_back({false, index});
+    };
+    auto moved_world = scene_eye;
+    for (unsigned axis = 0; axis < 3; ++axis)
+      moved_world[axis * 4 + 3] += move[axis];
+    add(moved, tiled::inverse_affine(moved_world), moved_world, true);
+    add(standing, scene_camera, scene_eye, false);
+  }
+  auto dark = standing;
+  dark.effect_lights.params[0] = 0;
+  renderer.render(dark);
+  renderer.render(standing);
+  require(standing.color != dark.color, "The test light does not reach the map blocks");
+  renderer.render(moved);
+  require(renderer.tiled_views_last == 1 && renderer.tiled_all_light_draws_last == 0,
+          "Repeated map blocks did not share the scene's light view");
+  const auto channels = [](std::uint16_t rgb565) {
+    return std::array<int, 3>{rgb565 >> 11, rgb565 >> 5 & 63, rgb565 & 31};
+  };
+  for (std::size_t pixel = 0; pixel < moved.color.size(); ++pixel) {
+    const auto got = channels(moved.color[pixel]), expected = channels(standing.color[pixel]);
+    // The move is undone in float32, thousands of units from the origin: allow one step.
+    for (unsigned channel = 0; channel < 3; ++channel)
+      require(std::abs(got[channel] - expected[channel]) <= 1,
+              "A repeated map block is lit in the wrong place");
+  }
+
+  // Near the world's origin the copies' rounding is larger than the camera's own position.
+  auto near_eye = scene_eye;
+  near_eye[3] = 1.7f, near_eye[7] = 11.9f, near_eye[11] = -2.3f;
+  const float farthest[3]{18 * 256, 0, 18 * 256};
+  const auto near_view_of = [&](const tiled::Mat34 &camera) {
+    auto made = tiled::draw_view(camera, {1, 64, 32, 32, 16, 100}, 64, 32, 64, 32);
+    made.depth[2] = tiled::wrap_rounding(farthest);
+    return made;
+  };
+  const auto near_view = near_view_of(tiled::inverse_affine(near_eye));
+  std::vector<tiled::View> near_views{near_view};
+  for (int block = -18; block <= 18; ++block) {
+    const float move[3]{float(block) * 256, 0, float(-block) * 256};
+    auto moved_eye = near_eye;
+    for (unsigned axis = 0; axis < 3; ++axis)
+      moved_eye[axis * 4 + 3] += move[axis];
+    near_views.push_back(
+        near_view_of(tiled::without_wrap(tiled::inverse_affine(moved_eye), move)));
+  }
+  // Any of them may be drawn first and so own the light lists.
+  for (const auto &owner : near_views)
+    for (const auto &copy : near_views)
+      require(tiled::same_view(owner, copy), "A distant copy missed the scene's light view");
+
+  // A tiny light just past a tile's edge for one camera reaches the tile for another that
+  // shares its lists, so the lists must hold it. Without repeated blocks nothing is widened.
+  {
+    const tiled::Mat34 origin{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    const float slack = tiled::wrap_rounding(farthest);
+    auto owner = tiled::make_view(origin, {32, -32, 32, 24}, 1, 100, 64, 48);
+    owner.depth[2] = slack;
+    auto sharer = owner;
+    sharer.camera[3] = -.9f * slack;
+    require(tiled::same_view(owner, sharer), "The two cameras were meant to share a view");
+    effects::Uniform tiny{};
+    tiny.params[0] = 1;
+    tiny.lights[0] = {{.5f * slack, 0, 4, .0001f}, {.5f * slack, 0, 4, 0}, {1, 1, 1, 1}};
+    const auto reaches_left_tile = [&](const tiled::View &seen) {
+      const auto lists = renderer.probe_tiled_lists(std::vector<tiled::View>{seen}, tiny);
+      const auto left_of_centre = (1 * seen.extent[2] + 1) * tiled::words_per_tile;
+      return lists[0][left_of_centre] == 1;
+    };
+    auto unwidened = owner;
+    unwidened.depth[2] = 0;
+    auto sharer_alone = sharer;
+    sharer_alone.depth[2] = 0;
+    require(!reaches_left_tile(unwidened) && reaches_left_tile(sharer_alone),
+            "The tiny light does not separate the two cameras");
+    require(reaches_left_tile(owner), "Shared light lists lost a light one camera needs");
+  }
+
+  auto beside = tiled::draw_view(tiled::inverse_affine(near_eye), {1, 64, 32, 32, 16, 100}, 64,
+                                 32, 64, 32);
+  const auto not_moved = beside;
+  beside.camera[3] += .003f;
+  require(!tiled::same_view(not_moved, beside),
+          "Two cameras near the origin shared a light view in a frame without repeated blocks");
+
+  auto other = tiled::draw_view(scene_camera, {1, 64, 32, 32, 16, 100}, 64, 32, 64, 32);
+  const auto view = other;
+  other.camera[3] += 1;
+  require(!tiled::same_view(view, other), "Cameras one unit apart shared a light view");
+  other = view;
+  other.camera[0] += .001f;
+  require(!tiled::same_view(view, other), "Cameras turned apart shared a light view");
+  other = view;
+  other.depth[1] += 1;
+  require(!tiled::same_view(view, other), "Different view distances shared a light view");
+  std::fprintf(stderr, "Tiled repeated map blocks: %u copies, one view, same light passed\n",
+               copies);
+}
 void check_tiled_profile_flags() {
   char *prior = nullptr;
   size_t length = 0;
@@ -875,6 +1046,7 @@ void check_tiled_gpu() {
   std::fprintf(stderr, "Tiled light GPU: exact masks, 64-light ordering, isolated views, maximum "
                        "extent and rejection recovery passed\n");
   check_tiled_model_view_dedup();
+  check_tiled_repeated_blocks();
   check_tiled_view_render();
   check_tiled_overflow_render();
 }

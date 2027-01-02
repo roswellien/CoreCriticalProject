@@ -65,6 +65,9 @@ struct Node {                      // 0xd4-byte pool slot
   uint32_t source_model_vertices = 0;
   int32_t prepared_skin_index = 0; // Host-only per-instance visual selection.
   std::uint64_t fixture_life = 0; // Never serialized or copied by copy_node_base.
+  // What fixture_source_refresh last wrote to this life's proof, packed by
+  // packed_fixture_state. Lets the world walk leave an unchanged proof alone.
+  std::uint64_t fixture_state_written = 0;
   uint32_t serial = 0;            // ours (BT-49): new at each node_alloc, so the drawing's blend knows a reused slot
 
   template <typename T> T get(int off) const {
