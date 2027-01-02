@@ -639,8 +639,6 @@ public sealed class NativeGameRunner
             writeDirectory, validation.GameDirectory, settings, controllerProfile, log, contract);
         var options = PlanningOptionsForSettings(settings, contract, drawDistance, models,
             environments, headlightBindings, uiPacks, skinPacks, scenery);
-        if (GraphicsPreferences.ReplacedUpscalingNote(settings) is string replacedUpscaling)
-            log(replacedUpscaling);
         if (!contract.SupportsMechNormalMaps)
             log("Mech normal maps: this runtime has no strength setting; using its built-in strength.");
         if (!contract.SupportsMissileExhaust)

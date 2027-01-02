@@ -38,24 +38,6 @@ public sealed record GraphicsPreferences(int Width, int Height, string WindowMod
         IsKnownUpscaleSharpness(s.UpscaleSharpness) ? s.UpscaleSharpness : "auto",
         IsKnownFsrVersion(s.FsrVersion) ? s.FsrVersion : "auto");
 
-    /// <summary>Log text naming the saved values that were replaced, or null for none.</summary>
-    public static string? ReplacedUpscalingNote(LauncherSettings s)
-    {
-        var used = SavedUpscaling(s);
-        var replaced = new List<string>();
-        void Compare(string name, string saved, string usedValue)
-        {
-            if (saved != usedValue) replaced.Add($"{name} \"{saved}\" (using \"{usedValue}\")");
-        }
-        Compare("upscaler", s.Upscaler, used.Upscaler);
-        Compare("quality", s.UpscaleMode, used.Mode);
-        Compare("sharpness", s.UpscaleSharpness, used.Sharpness);
-        Compare("FSR version", s.FsrVersion, used.FsrVersion);
-        if (replaced.Count == 0) return null;
-        return "Upscaling: this launcher does not know the saved " +
-            string.Join(", ", replaced) + ".";
-    }
-
     private static bool IsKnownUpscaler(string value) => value is "off" or "fsr";
     private static bool IsKnownUpscaleMode(string value) =>
         value is "native" or "quality" or "balanced" or "performance";

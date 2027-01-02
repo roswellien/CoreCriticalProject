@@ -63,14 +63,6 @@ static class GraphicsPreferencesChecks
               FsrVersion = null };
         if (!HasDefaults(GraphicsPreferences.From(unknownSaved)))
             throw new Exception("Unknown saved upscaling values did not read as the defaults.");
-        var note = GraphicsPreferences.ReplacedUpscalingNote(
-            new LauncherSettings { Upscaler = "fsr", UpscaleSharpness = "60" });
-        if (note == null || !note.Contains("sharpness \"60\" (using \"auto\")") ||
-            note.Contains("fsr"))
-            throw new Exception("The note must name the replaced value and no other: " + note);
-        var knownChoices = new LauncherSettings { Upscaler = "fsr" };
-        if (GraphicsPreferences.ReplacedUpscalingNote(knownChoices) != null)
-            throw new Exception("Known upscaling values were reported as replaced.");
 
         choice.ApplyTo(settings.Current);
         settings.Save();
