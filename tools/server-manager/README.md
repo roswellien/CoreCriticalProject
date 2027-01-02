@@ -69,6 +69,22 @@ docker exec -it mw3-servers python3 /server-manager/server_manager.py set-passwo
 
 `/tmp` must be writable for the account, or the lobby works and every round fails.
 
+## The public server list
+
+On the page, each server has the switch **Show this server to everybody in the launcher**. It is
+off at first and counts at once. While it is on and the server runs, the manager tells
+corecritical.dev every minute, and soon after a change: name, map, number of players, state, game
+version and port. It never sends the players' names.
+
+- The list shows no address. Somebody who selects the server in the launcher does get its address,
+  because the game needs it to connect.
+- The players need a way to the server: its port (UDP) opened in the firewall and forwarded on the
+  router to the same port. The list itself does not check that.
+- If the list cannot be reached, the page says so and the game goes on. A server that stops is off
+  the list at once, and one whose machine fails after two and a half minutes.
+- `data/server-list-secret` proves that a report comes from this machine. With a new one the list
+  takes the same servers for others, and players lose them from their favourites.
+
 ## Good to know
 
 - New settings count from the next start of a server. The page says so until then. They are
@@ -86,6 +102,7 @@ docker exec -it mw3-servers python3 /server-manager/server_manager.py set-passwo
 | `machine.py`                         | `machine.toml`, and the list of game servers   |
 | `game_server.py`                     | Runs one game server and understands its lines |
 | `server_settings.py`, `catalogue.py` | `server.toml`; the game's maps and mechs       |
+| `server_list.py`                     | Reports servers to the public list             |
 | `web.py`, `passwords.py`             | The page's interface and sign-in               |
 | `page/`                              | The page, with the look of the launcher        |
 

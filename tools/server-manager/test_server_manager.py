@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import contextlib
 import http.client
+import http.server
 import io
 import json
 import os
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -25,10 +27,12 @@ from unittest import mock
 import catalogue
 import game_server
 import passwords
+import server_list
 import server_settings
 import web
 from game_server import GameServer, GameServerError, Status
 from machine import ConfigError, Machine, read_config
+from server_list import ServerList
 
 HERE = Path(__file__).resolve().parent
 PASSWORD = "correct horse battery"
@@ -410,6 +414,9 @@ class MachineTest(MachineTestCase):
             {"game_ports": ["27930"]},
             {"surprise": 1},
             {"port": 0},
+            {"server_list_url": "http://corecritical.dev/api/servers"},
+            {"server_list_url": "https://"},
+            {"server_list_url": "https://corecritical.dev:x/"},
         ):
             with self.subTest(changes=changes), self.assertRaises(ConfigError):
                 self.write_config(**changes)
@@ -436,7 +443,8 @@ class WebTest(MachineTestCase):
         super().setUp()
         self.password_file = passwords.PasswordFile(self.folder / "password.json")
         self.password_file.set(PASSWORD)
-        self.page = web.ControlServer(self.machine, self.password_file)
+        not_running_list = ServerList(self.machine, "http://127.0.0.1:1/")
+        self.page = web.ControlServer(self.machine, self.password_file, not_running_list)
         thread = threading.Thread(target=self.page.serve_forever, args=(0.05,))
         thread.start()
         self.addCleanup(thread.join)
@@ -596,6 +604,11 @@ class WebTest(MachineTestCase):
         describe = lambda: self.ask("GET", "/api/servers")[1]["servers"][0]
         wait_until(lambda: describe()["state"] == "running")
         self.assertEqual(describe()["name"], "Ünïcode")
+        self.assertFalse(describe()["is_public"])
+        self.assertEqual(act("set_public", True)[0], 200)
+        self.assertTrue(describe()["is_public"])
+        self.assertEqual(describe()["public_list"], {"is_listed": False, "problem": ""})
+        self.assertEqual(act("set_public", "yes")[0], 400)
         self.assertEqual(act("next_map", "c2mp1")[0], 200)
         wait_until(lambda: describe()["next_map"] == "c2mp1")
         for action, value in (
@@ -612,6 +625,243 @@ class WebTest(MachineTestCase):
         self.assertEqual(act("kick", 7)[0], 409)
         self.assertEqual(act("remove")[0], 200)
         self.assertEqual(act("start")[0], 409)
+
+
+class FakeList(http.server.ThreadingHTTPServer):
+    """Stands in for the public list on the website. It remembers what it was told."""
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _FakeListHandler)
+        self.url = f"http://127.0.0.1:{self.server_port}/api/servers"
+        self.reports: list[dict] = []
+        self.answer = (200, {"report_again_seconds": 60})
+
+
+class _FakeListHandler(http.server.BaseHTTPRequestHandler):
+    server: FakeList
+
+    def log_message(self, format: str, *args) -> None:
+        pass
+
+    def do_POST(self) -> None:
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.reports.append(json.loads(body))
+        status, answer = self.server.answer
+        self.send_response(status)
+        self.end_headers()
+        self.wfile.write(json.dumps(answer).encode())
+
+
+def free_game_ports(count: int) -> list[int]:
+    probes = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(count)]
+    for probe in probes:
+        probe.bind(("127.0.0.1", 0))
+    ports = [probe.getsockname()[1] for probe in probes]
+    for probe in probes:
+        probe.close()
+    return ports
+
+
+class ServerListTest(MachineTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.config = self.write_config(game_ports=free_game_ports(3))
+        self.machine = Machine(self.config)
+        self.addCleanup(lambda: self.machine.stop_all())
+        self.list = FakeList()
+        thread = threading.Thread(target=self.list.serve_forever, args=(0.05,))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.list.server_close)
+        self.addCleanup(self.list.shutdown)
+        for name, value in {
+            "LOOK_EVERY_S": 0.02,
+            "LEAST_BETWEEN_REPORTS_S": 0.1,
+            "_QUESTION_TIMEOUT_S": 0.3,
+        }.items():
+            patch = mock.patch.object(server_list, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.reporter = ServerList(self.machine, self.list.url)
+
+    def start_reporting(self) -> None:
+        self.reporter.start()
+        self.addCleanup(self.reporter.stop)
+
+    def start_public_server(self, name: str) -> GameServer:
+        server = self.start_server(name)
+        server.set_public(True)
+        wait_until(lambda: server.describe()["state"] == "running")
+        return server
+
+    def test_reports_only_public_servers(self) -> None:
+        public = self.start_public_server("Ünïcode")
+        hidden = self.start_server("Hidden")
+        wait_until(lambda: hidden.describe()["state"] == "running")
+        public.send("join 7 Anna")
+        wait_until(lambda: public.describe()["player_count"] == 1)
+        self.start_reporting()
+        wait_until(lambda: self.reporter.describe(public.id)["is_listed"])
+        report = self.list.reports[0]
+        self.assertRegex(report["secret"], "^[0-9a-f]{64}$")
+        expected = {
+            "key": public.id,
+            "name": "Ünïcode",
+            "port": public.settings["server"]["port"],
+            "local_address": None,
+            "protocol": 2,
+            "game_version": 40,
+            "players": 1,
+            "max_players": 8,
+            "map": "Beachhead",
+            "state": "lobby",
+        }
+        self.assertEqual(report["servers"], [expected])
+        self.assertEqual(report["format"], 1)
+        self.assertNotIn("Anna", json.dumps(report))
+        hidden_state = {"is_listed": False, "problem": ""}
+        self.assertEqual(self.reporter.describe(hidden.id), hidden_state)
+        # Nothing has changed, so the next report is due in a minute.
+        time.sleep(0.4)
+        self.assertEqual(len(self.list.reports), 1)
+
+    def test_tells_of_changes_and_of_the_end(self) -> None:
+        server = self.start_public_server("Test")
+        self.start_reporting()
+        wait_until(lambda: self.reporter.describe(server.id)["is_listed"])
+        server.send("map c2mp1")
+        wait_until(lambda: len(self.list.reports) == 2)
+        self.assertEqual(self.list.reports[1]["servers"][0]["map"], "Lake Bed")
+        server.set_public(False)
+        wait_until(lambda: len(self.list.reports) == 3)
+        self.assertEqual(self.list.reports[2]["servers"], [])
+        server.set_public(True)
+        wait_until(lambda: len(self.list.reports) == 4)
+        wait_until(lambda: self.reporter.describe(server.id)["is_listed"])
+        self.reporter.stop()
+        self.assertEqual(self.list.reports[4]["servers"], [])
+        self.assertFalse(self.reporter.describe(server.id)["is_listed"])
+        self.assertEqual(len({report["secret"] for report in self.list.reports}), 1)
+
+    def test_nothing_is_sent_if_nothing_is_public(self) -> None:
+        server = self.start_server()
+        wait_until(lambda: server.describe()["state"] == "running")
+        self.start_reporting()
+        time.sleep(0.4)
+        self.reporter.stop()
+        self.assertEqual(self.list.reports, [])
+        self.assertFalse((self.config.data_dir / "server-list-secret").exists())
+
+    def test_says_what_is_wrong(self) -> None:
+        server = self.start_public_server("Test")
+        self.list.answer = (403, {"error": "blocked"})
+        self.start_reporting()
+        describe = lambda: self.reporter.describe(server.id)
+        wait_until(lambda: "address" in describe()["problem"])
+        self.assertFalse(describe()["is_listed"])
+        self.list.answer = (429, {"error": "too_soon"})
+        server.send("map c2mp1")
+        wait_until(lambda: len(self.list.reports) >= 4)  # It tries again without waiting long.
+        self.list.answer = (200, {})
+        wait_until(lambda: describe() == {"is_listed": True, "problem": ""})
+
+    def test_list_out_of_reach(self) -> None:
+        server = self.start_public_server("Test")
+        reporter = ServerList(self.machine, "http://127.0.0.1:1/")
+        reporter.start()
+        wait_until(lambda: "reached" in reporter.describe(server.id)["problem"])
+        reporter.stop()
+
+    def test_slow_list_holds_up_nothing(self) -> None:
+        """It sends a byte at a time, and would go on like that for a long time."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def trickle() -> None:
+            with contextlib.suppress(OSError):
+                connection, _ = listener.accept()
+                with connection:
+                    while True:
+                        connection.send(b"H")
+                        time.sleep(0.05)
+
+        threading.Thread(target=trickle, daemon=True).start()
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}/"
+        reporter = ServerList(self.machine, url)
+        began_at = time.monotonic()
+        self.assertEqual(reporter._send([], 0.4), "unreachable")
+        self.assertLess(time.monotonic() - began_at, 2)
+
+    def test_late_connection_sends_nothing(self) -> None:
+        connect = http.client.HTTPConnection.connect
+
+        def connect_late(connection) -> None:
+            time.sleep(0.4)
+            connect(connection)
+
+        with mock.patch.object(http.client.HTTPConnection, "connect", connect_late):
+            self.assertEqual(self.reporter._send([], 0.1), "unreachable")
+            time.sleep(0.6)
+        self.assertEqual(self.list.reports, [])
+
+    def test_strange_answers_of_the_list(self) -> None:
+        for answer in (b"", b"[" * 4000, b"[]", b'{"error": ""}', b"\xff"):
+            self.assertEqual(server_list._reason_in(answer, 500), "error 500")
+
+    def test_stopping_never_fails(self) -> None:
+        server = self.start_public_server("Test")
+        self.start_reporting()
+        wait_until(lambda: self.reporter.describe(server.id)["is_listed"])
+        with mock.patch.object(self.reporter, "_send", side_effect=RecursionError):
+            self.reporter.stop()
+
+    def test_switched_off_while_it_is_asked(self) -> None:
+        server = self.start_public_server("Test")
+        ask = server_list.ask_game_server
+
+        def ask_slowly(*arguments) -> dict | None:
+            answer = ask(*arguments)
+            server.set_public(False)
+            return answer
+
+        with mock.patch.object(server_list, "ask_game_server", ask_slowly):
+            self.reporter._look()
+        self.assertEqual(self.list.reports, [])
+        self.assertEqual(self.reporter.describe(server.id)["problem"], "")
+
+    def test_one_silent_server_does_not_blame_the_other(self) -> None:
+        good = self.start_public_server("Good")
+        silent = self.start_public_server("Silent")
+        ask = server_list.ask_game_server
+        silent_port = silent.settings["server"]["port"]
+
+        def ask_one(address, port, stop_wanted) -> dict | None:
+            return None if port == silent_port else ask(address, port, stop_wanted)
+
+        with mock.patch.object(server_list, "ask_game_server", ask_one):
+            self.reporter._look()
+        self.assertEqual(self.reporter.describe(good.id), {"is_listed": True, "problem": ""})
+        self.assertIn("does not answer", self.reporter.describe(silent.id)["problem"])
+        # It is asked again soon, and not only with the next regular report.
+        time.sleep(0.1)
+        self.reporter._look()
+        self.assertEqual(len(self.list.reports[1]["servers"]), 2)
+        self.assertEqual(self.reporter.describe(silent.id), {"is_listed": True, "problem": ""})
+
+    def test_secret_stays_and_is_private(self) -> None:
+        path = self.folder / "secret"
+        first = server_list._read_or_make_secret(path)
+        self.assertEqual(server_list._read_or_make_secret(path), first)
+        if os.name != "nt":
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        for broken in (b"broken", b"\xff" * 64, b"x" * 64):
+            path.write_bytes(broken)
+            self.assertRegex(server_list._read_or_make_secret(path), "^[0-9a-f]{64}$")
+
+    def test_strange_answers_of_a_game_server(self) -> None:
+        for answer in (b"", b"MW3R!", b"other", b"MW3R!" + b"\xff" * 30):
+            with self.assertRaises((ValueError, struct.error)):
+                server_list._read_answer(answer)
 
 
 if __name__ == "__main__":

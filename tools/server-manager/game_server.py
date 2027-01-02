@@ -148,6 +148,8 @@ class GameServer:
         self._program = program
         # Its presence says that the server is to run, also after the machine has restarted.
         self._wanted_path = folder / "wanted"
+        # Its presence says that the server is to be in the public list (server_list.py).
+        self._public_path = folder / "public"
         # Held for reading and changing everything below, never while waiting for the program.
         self._lock = threading.RLock()
         # Held for the whole of a start or a stop, so that two of them never mix.
@@ -167,6 +169,20 @@ class GameServer:
     @property
     def is_wanted(self) -> bool:
         return self._wanted_path.exists()
+
+    @property
+    def is_public(self) -> bool:
+        return self._public_path.exists()
+
+    def set_public(self, is_public: bool) -> None:
+        """Counts at once, unlike the settings, and the game server knows nothing of it."""
+        with self._change_lock:
+            if self._is_retired:
+                raise GameServerError("This server does not exist any more.")
+            if is_public:
+                self._public_path.touch()
+            else:
+                self._public_path.unlink(missing_ok=True)
 
     @property
     def is_on(self) -> bool:
@@ -277,6 +293,7 @@ class GameServer:
                 "refusal": status.refusal,
                 "refusal_count": status.refusal_count,
                 "has_new_settings": has_new_settings,
+                "is_public": self.is_public,
             }
 
     def log_after(self, count: int) -> dict:
