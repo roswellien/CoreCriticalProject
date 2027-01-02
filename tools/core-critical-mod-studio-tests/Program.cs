@@ -41,6 +41,7 @@ try
     Check("project file handles and concurrent creation", () => ProjectFileAccessChecks.Run(Folder("file-access")));
     Check("project storage and directory creation", () => ProjectKindChecks.RunStorage(Folder("project-storage")));
     Check("project kinds and durable JSON edits", () => ProjectKindChecks.Run(Folder("project-kind-checks")));
+    Check("map project document model, history, rules and import", () => MapProjectChecks.Run(Folder("map-project")));
     Check("new project template and non-empty folder refusal", NewProject);
     Check("projects refuse launcher install folders before reading or copying", ProjectInstallLocation);
     await CheckAsync("WPF checked exports, read-only input guards and installation lifecycle", WindowExportLifecycle);
@@ -102,6 +103,77 @@ try
     await CheckAsync("checked authored packs install through the real temporary library", RealStudioInstallation);
     await CheckAsync("install cancellation, launch argv, warnings and pack order stay session-local", InstallTransactionContract);
     await CheckAsync("Studio observes delayed and faulted sessions and disposes exactly once", StudioSessionObservation);
+    Check("campaign project round trip, edits and validation",
+        () => CampaignChecks.RunProject(Folder("campaign-project")));
+    await CheckAsync("campaign bridge arguments, response validation and errors",
+        () => CampaignChecks.RunBridgeAsync(Folder("campaign-bridge")));
+    await CheckAsync("campaign exports and install-and-test hooks",
+        () => CampaignChecks.RunExportsAndInstallAsync(Folder("campaign-exports")));
+    await CheckAsync("campaign rail switching, layout and saved-only controls",
+        () => wpf.RunAsync("Campaign rail", CampaignSectionChecks.CheckRailAndLayout,
+            TimeSpan.FromSeconds(20)));
+    await CheckAsync("campaign editing, map missions, validation and odd JSON round-trip",
+        () => wpf.RunAsync("Campaign editing",
+            _ => CampaignSectionChecks.CheckProjectEditingAndPersistence(
+                Folder("campaign-ui-edit")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("campaign save prompts, failed open and section switching",
+        () => wpf.RunAsync("Campaign switching",
+            _ => CampaignSectionChecks.CheckSwitchingAndSavePrompts(
+                Folder("campaign-ui-switch")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("campaign export, install, cancel, failure and late-result handling",
+        () => wpf.RunAsync("Campaign export/install",
+            application => CampaignSectionChecks.CheckExportAndInstallLifecycle(
+                application, Folder("campaign-ui-export")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map section opens a map project and shows its notes",
+        () => wpf.RunAsync("Map open",
+            application => MapSectionChecks.CheckOpen(application, Folder("map-ui-open")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map section edits each field with live rule errors",
+        () => wpf.RunAsync("Map fields",
+            application => MapSectionChecks.CheckFieldEditsAndErrors(
+                application, Folder("map-ui-fields")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map undo and redo from buttons, menu and keys, and the list after undo",
+        () => wpf.RunAsync("Map undo/redo",
+            application => MapSectionChecks.CheckUndoRedo(application, Folder("map-ui-undo")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map object list filter",
+        () => wpf.RunAsync("Map filter",
+            application => MapSectionChecks.CheckListFilter(application, Folder("map-ui-filter")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("new map for each layout and base, with dialog cancels and a failed create",
+        () => wpf.RunAsync("Map new",
+            application => MapSectionChecks.CheckNewMap(application, Folder("map-ui-new")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("the New Map dialog",
+        () => wpf.RunAsync("New Map dialog", _ => MapSectionChecks.CheckNewMapWindow(),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map import with its cancels and failures",
+        () => wpf.RunAsync("Map import",
+            application => MapSectionChecks.CheckImport(application, Folder("map-ui-import")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map section asks about unsaved changes before any dialog",
+        () => wpf.RunAsync("Map save question",
+            application => MapSectionChecks.CheckSaveQuestion(application, Folder("map-ui-saveq")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("switching between mech, campaign and map projects in both directions",
+        () => wpf.RunAsync("Map switching",
+            application => MapSectionChecks.CheckSwitching(application, Folder("map-ui-switch")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("closing with a map project open",
+        () => wpf.RunAsync("Map closing",
+            application => MapSectionChecks.CheckClosing(application, Folder("map-ui-close")),
+            TimeSpan.FromSeconds(30)));
+    await CheckAsync("map section automation names and minimum-size layout",
+        () => wpf.RunAsync("Map layout",
+            application => MapSectionChecks.CheckAutomationNamesAndMinSize(
+                application, Folder("map-ui-layout")),
+            TimeSpan.FromSeconds(30)));
+    Check("map support metadata matches the real map_support.json and the templates",
+        () => MapSectionChecks.CheckSupportAgainstRealFile());
     Console.WriteLine($"Mod Studio checks: {passed} passed.");
     return 0;
 }

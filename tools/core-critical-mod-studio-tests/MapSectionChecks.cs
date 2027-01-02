@@ -1,0 +1,885 @@
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Text.Json.Nodes;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
+using System.Windows.Controls;
+using System.Windows.Input;
+using CoreCriticalModStudio;
+using CoreCriticalModStudio.Core;
+using CoreCriticalModStudio.Sections;
+
+// Checks the Map section UI, the New Map and Import map flows in MainWindow, section switching
+// and the map support metadata. The window is never shown, so no graphics device is needed.
+internal static class MapSectionChecks
+{
+    private const string SupportJson = """
+        {
+          "schema": "mw3-map-support-v1",
+          "states": {
+            "game": "Works in the game.",
+            "saved": "Saved in the project, not used in game yet."
+          },
+          "fields": {
+            "objects.placement": { "state": "game" },
+            "lighting.time_of_day": { "state": "saved", "issue": 1019 }
+          },
+          "object_limit": null,
+          "objects": {
+            "c1": {
+              "bunker": 3, "city_building": 9, "factory": 1,
+              "repair_station": 4, "turret_srm": 8
+            },
+            "c2": {}, "c3": {}, "c4": {}, "c4b": {}
+          }
+        }
+        """;
+
+    private const string CleanMapJson = """
+        {
+          "format": "MW3_MAP_PACK_V1",
+          "pack_id": "check_map",
+          "pack_title": "Check Map",
+          "author": "Tester",
+          "version": "1.0.0",
+          "description": "A check map",
+          "base_operation": "c1",
+          "terrain": { "biome": "c1", "height_modifications": {} },
+          "objectives": { "primary": [], "secondary": [], "briefing_text": "" },
+          "drop_config": {},
+          "assets": [
+            { "asset_id": "bunker_1", "asset_type": "bunker", "name": "Bunker",
+              "x": -385, "y": 0, "z": -1830, "faction": "enemy" },
+            { "asset_id": "bunker_2", "asset_type": "bunker", "name": "Second Bunker",
+              "x": -300, "y": 0, "z": -1700, "faction": "neutral" },
+            { "asset_id": "turret_srm_1", "asset_type": "turret_srm", "name": "Turret",
+              "x": -400, "y": 0, "z": -1900, "faction": "enemy" }
+          ]
+        }
+        """;
+
+    // A duplicate asset id gives the project opening notes.
+    private const string NotesMapJson = """
+        {
+          "format": "MW3_MAP_PACK_V1",
+          "pack_id": "notes_map",
+          "pack_title": "Notes Map",
+          "author": "Tester",
+          "version": "1.0.0",
+          "description": "",
+          "base_operation": "c1",
+          "assets": [
+            { "asset_id": "bunker_1", "asset_type": "bunker", "name": "Bunker",
+              "x": 0, "y": 0, "z": 0, "faction": "enemy" },
+            { "asset_id": "bunker_1", "asset_type": "bunker", "name": "Clone",
+              "x": 1, "y": 0, "z": 1, "faction": "neutral" }
+          ]
+        }
+        """;
+
+    private const string TrainingMapJson = """
+        {
+          "format": "MW3_MAP_PACK_V1",
+          "pack_id": "training_map",
+          "pack_title": "Training Map",
+          "base_operation": "t1",
+          "assets": []
+        }
+        """;
+
+    public static Task CheckOpen(Application application, string root)
+    {
+        var notesFolder = CreateMapFolder(root, "open-notes", NotesMapJson);
+        var trainingFolder = CreateMapFolder(root, "open-training", TrainingMapJson);
+        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var section = window.MapEditor;
+        section.Layout = MakeLayout(root);
+        try
+        {
+            window.PickFolder = _ => notesFolder;
+            Click(window.OpenMenuItem);
+            Require(window.MapRailItem.IsChecked == true
+                && window.MapEditor.Visibility == Visibility.Visible
+                && section.Project is not null && section.OpenProject is MapProject,
+                "File > Open did not open the map project in the map section.");
+            Require(section.TitleEditor.Text == "Notes Map"
+                && section.PackIdEditor.Text == "notes_map"
+                && section.AuthorEditor.Text == "Tester"
+                && section.VersionEditor.Text == "1.0.0"
+                && section.DescriptionEditor.Text == "",
+                "The map fields did not load from the project.");
+            Require(section.BasePicker.SelectedItem is MapBaseOption option
+                && option.Entry.Id == "c1",
+                "The base operation did not load into the picker.");
+            Require(section.ObjectList.Items.Count == 2, "The object list did not load.");
+            Require(section.Status.Text.Contains("renamed", StringComparison.Ordinal),
+                "The opening notes were not shown in the status line.");
+            Require(section.Details.Text.Contains("renamed", StringComparison.Ordinal),
+                "The opening notes were not shown in Details.");
+            Require(section.HasUnsavedChanges, "Opening renames must make the project dirty.");
+            // Opening renames are not undo steps.
+            Require(!section.UndoButton.IsEnabled && !section.RedoButton.IsEnabled,
+                "Opening renames must not become undo steps.");
+            Require(section.MapViewNotice.Text == "The map view isn't in this version yet.",
+                "The map view placeholder text changed.");
+
+            // A project that already uses an unavailable base still opens and shows it.
+            window.PickFolder = _ => trainingFolder;
+            Click(window.OpenMenuItem);
+            Require(section.Project is not null && section.Project.BaseOperation == "t1",
+                "A project on the training grounds did not open.");
+            Require(section.BasePicker.SelectedItem is MapBaseOption trainingOption
+                && trainingOption.Entry.Id == "t1" && !trainingOption.Entry.Available,
+                "The unavailable base in use was not shown selected.");
+            Require(section.BaseError.Text.Length > 0,
+                "The unavailable base did not show its reason.");
+        }
+        finally { window.Close(); }
+        return Task.CompletedTask;
+    }
+
+    public static async Task CheckFieldEditsAndErrors(Application application, string root)
+    {
+        var folder = CreateMapFolder(root, "fields-map", CleanMapJson);
+        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var section = window.MapEditor;
+        section.Layout = MakeLayout(root);
+        try
+        {
+            await section.UseProjectAsync(MapProject.Open(folder));
+            Require(!section.HasUnsavedChanges, "A clean map project opened dirty.");
+            var project = section.Project!;
+
+            // Every field edits the project through its history.
+            section.TitleEditor.Text = "Renamed Map";
+            Require(project.Title == "Renamed Map" && section.HasUnsavedChanges
+                && project.History.UndoLabel == "Edit title",
+                "The title edit did not record one undo step.");
+            section.PackIdEditor.Text = "renamed_map";
+            Require(project.Id == "renamed_map" && project.History.UndoLabel == "Edit pack id",
+                "The pack ID edit did not record its own step.");
+            section.AuthorEditor.Text = "New Author";
+            Require(project.Author == "New Author" && project.History.UndoLabel == "Edit author",
+                "The author edit did not record its own step.");
+            section.VersionEditor.Text = "2.0.1";
+            Require(project.Version == "2.0.1" && project.History.UndoLabel == "Edit version",
+                "The version edit did not record its own step.");
+            section.DescriptionEditor.Text = "New description";
+            Require(project.Description == "New description"
+                && project.History.UndoLabel == "Edit description",
+                "The description edit did not record its own step.");
+
+            // The error lines follow MapRules while typing.
+            section.PackIdEditor.Text = "BAD ID";
+            Require(section.PackIdError.Text == MapRules.CheckId("BAD ID")
+                && section.PackIdError.Text.Length > 0,
+                "The pack ID error line did not show the rule message.");
+            section.TitleEditor.Text = "a/b";
+            Require(section.TitleError.Text == MapRules.CheckTitle("a/b")
+                && section.TitleError.Text.Length > 0,
+                "The title error line did not show the rule message.");
+            section.AuthorEditor.Text = "bad\nauthor";
+            Require(section.AuthorError.Text == MapRules.CheckAuthor("bad\nauthor"),
+                "The author error line did not show the rule message.");
+            section.VersionEditor.Text = "1.0";
+            Require(section.VersionError.Text == MapRules.CheckVersion("1.0")
+                && section.VersionError.Text.Length > 0,
+                "The version error line did not show the rule message.");
+
+            // An invalid ID or title can be saved, and its error stays visible.
+            Require(section.SaveProject(), "An invalid pack ID or title blocked saving.");
+            Require(!section.HasUnsavedChanges, "Save did not clear the dirty flag.");
+            Require(section.PackIdError.Text.Length > 0 && section.TitleError.Text.Length > 0
+                && section.AuthorError.Text.Length > 0 && section.VersionError.Text.Length > 0,
+                "Saving cleared the rule errors.");
+
+            // Fixing the fields clears the error lines.
+            section.PackIdEditor.Text = "fixed_map";
+            section.TitleEditor.Text = "Fixed Map";
+            section.AuthorEditor.Text = "Author";
+            section.VersionEditor.Text = "1.0.0";
+            Require(section.PackIdError.Text == "" && section.TitleError.Text == ""
+                && section.AuthorError.Text == "" && section.VersionError.Text == "",
+                "Fixing the fields did not clear the error lines.");
+
+            // One field's typing is one step until it loses focus.
+            section.TitleEditor.Text = "T";
+            section.TitleEditor.Text = "Ti";
+            section.TitleEditor.Text = "Tit";
+            Require(project.History.UndoLabel == "Edit title",
+                "Typing in one field did not merge into a single step.");
+            section.UndoStep();
+            Require(project.Title == "Fixed Map",
+                "One undo did not revert the whole typing step.");
+            Require(section.TitleEditor.Text == "Fixed Map",
+                "Undo did not refresh the field editor without a new step.");
+            Require(project.History.CanRedo && project.History.RedoLabel == "Edit title",
+                "Redo was not available after undoing the typing step.");
+
+            // Losing focus ends the step, so the next typing starts a new one.
+            section.TitleEditor.Text = "One";
+            section.TitleEditor.RaiseEvent(new RoutedEventArgs(UIElement.LostFocusEvent));
+            section.TitleEditor.Text = "Two";
+            section.UndoStep();
+            Require(project.Title == "One",
+                "Typing after the field lost focus merged into the earlier step.");
+
+            // Changing the base goes through the project as one undo step.
+            SelectBase(section, "c2");
+            Require(project.BaseOperation == "c2"
+                && project.Document["terrain"]!["biome"]!.GetValue<string>() == "c2"
+                && project.History.UndoLabel == "Set base operation to c2",
+                "The base change did not go through the project as one step.");
+            section.UndoStep();
+            Require(project.BaseOperation == "c1", "Undo did not revert the base change.");
+        }
+        finally { window.Close(); }
+    }
+
+    public static async Task CheckUndoRedo(Application application, string root)
+    {
+        var folder = CreateMapFolder(root, "undo-map", CleanMapJson);
+        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var section = window.MapEditor;
+        section.Layout = MakeLayout(root);
+        try
+        {
+            await section.UseProjectAsync(MapProject.Open(folder));
+            var project = section.Project!;
+
+            // The list follows the project through undo.
+            project.Add(new JsonObject
+            {
+                ["asset_id"] = "bunker_9",
+                ["asset_type"] = "bunker",
+                ["name"] = "Added Bunker",
+                ["x"] = 0,
+                ["y"] = 0,
+                ["z"] = 0
+            }, label: "Add bunker");
+            Require(section.ObjectList.Items.Count == 4,
+                "The object list did not show the added object.");
+            SectionChecks.Click(section.UndoButton);
+            Require(project.Objects.Count == 3 && section.ObjectList.Items.Count == 3,
+                "Undo did not refresh the object list.");
+            SectionChecks.Click(section.RedoButton);
+            Require(project.Objects.Count == 4 && section.ObjectList.Items.Count == 4,
+                "Redo did not refresh the object list.");
+            section.UndoStep();
+
+            // The buttons undo and redo the project step and name it in the tooltip.
+            section.TitleEditor.Text = "Button Title";
+            Require(section.UndoButton.IsEnabled
+                && section.UndoButton.ToolTip is string undoTip
+                && undoTip.Contains("Edit title", StringComparison.Ordinal),
+                "The Undo button did not name its step in the tooltip.");
+            SectionChecks.Click(section.UndoButton);
+            Require(project.Title == "Check Map" && section.TitleEditor.Text == "Check Map"
+                && !section.UndoButton.IsEnabled && section.RedoButton.IsEnabled
+                && section.RedoButton.ToolTip is string redoTip
+                && redoTip.Contains("Edit title", StringComparison.Ordinal),
+                "The Undo button did not undo the step and refresh the field.");
+            SectionChecks.Click(section.RedoButton);
+            Require(project.Title == "Button Title" && section.TitleEditor.Text == "Button Title",
+                "The Redo button did not redo the step.");
+
+            // The Edit menu acts on the map section.
+            Click(window.UndoMenuItem);
+            Require(project.Title == "Check Map", "The Edit > Undo menu item did not undo.");
+            Click(window.RedoMenuItem);
+            Require(project.Title == "Button Title", "The Edit > Redo menu item did not redo.");
+
+            // The keys: Ctrl+Z in a text box undoes the project's step, not the box's text.
+            section.TitleEditor.Text = "Key Title";
+            Require(project.Title == "Key Title", "The key test edit did not apply.");
+            Require(section.HandleShortcut(Key.Z, ModifierKeys.Control),
+                "Ctrl+Z was not handled as a project undo.");
+            Require(project.Title == "Button Title" && section.TitleEditor.Text == "Button Title"
+                && project.History.RedoLabel == "Edit title",
+                "Ctrl+Z in a text box did not undo the project step.");
+            Require(section.HandleShortcut(Key.Y, ModifierKeys.Control),
+                "Ctrl+Y was not handled as a project redo.");
+            Require(project.Title == "Key Title", "Ctrl+Y did not redo the project step.");
+
+            Require(!section.HandleShortcut(Key.Z, ModifierKeys.Control | ModifierKeys.Alt)
+                && project.Title == "Key Title", "AltGr+Z undid a step instead of typing.");
+            project.History.Clear();
+            Require(section.HandleShortcut(Key.Z, ModifierKeys.Control),
+                "Without a step, Ctrl+Z went to the text box.");
+            Require(window.UndoMenuItem.CommandTarget == window
+                && window.RedoMenuItem.CommandTarget == window,
+                "The Edit menu acts on the focused text box.");
+            section.TitleEditor.Text = "Last Title";
+
+            // Undo and Redo are disabled in every other section.
+            SelectRail(window.MechRailItem);
+            Require(!ApplicationCommands.Undo.CanExecute(null, window)
+                && !ApplicationCommands.Redo.CanExecute(null, window),
+                "Undo/Redo stayed enabled outside the map section.");
+            SelectRail(window.MapRailItem);
+            Require(ApplicationCommands.Undo.CanExecute(null, window),
+                "Undo was disabled in the map section with a step to undo.");
+        }
+        finally { window.Close(); }
+    }
+
+    public static async Task CheckListFilter(Application application, string root)
+    {
+        var folder = CreateMapFolder(root, "filter-map", CleanMapJson);
+        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var section = window.MapEditor;
+        section.Layout = MakeLayout(root);
+        try
+        {
+            await section.UseProjectAsync(MapProject.Open(folder));
+            Require(section.ObjectList.Items.Count == 3, "The object list did not load.");
+
+            section.FilterBox.Text = "bunker";
+            Require(section.ObjectList.Items.Count == 2, "Filtering by type failed.");
+            section.FilterBox.Text = "enemy";
+            Require(section.ObjectList.Items.Count == 2, "Filtering by side failed.");
+            section.FilterBox.Text = "turret";
+            Require(section.ObjectList.Items.Count == 1, "Filtering by name fragment failed.");
+            section.FilterBox.Text = "zzz";
+            Require(section.ObjectList.Items.Count == 0, "A filter with no matches did not empty the list.");
+            section.FilterBox.Text = "";
+            Require(section.ObjectList.Items.Count == 3, "Clearing the filter did not restore the list.");
+
+            var row = (MapSection.MapObjectRow)section.ObjectList.Items[0]!;
+            Require(row.Name == "Bunker" && row.Type == "bunker" && row.Side == "enemy",
+                "A row does not show the object's name, type and side.");
+        }
+        finally { window.Close(); }
+    }
+
+    public static Task CheckNewMap(Application application, string root)
+    {
+        var support = MapSupport.Parse(SupportJson);
+        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var section = window.MapEditor;
+        section.Layout = MakeLayout(root);
+        window.LoadMapSupport = _ => support;
+        try
+        {
+            // Open a first map so failures land in the map section and have a project to keep.
+            var firstFolder = CreateMapFolder(root, "new-first", CleanMapJson);
+            window.PickFolder = _ => firstFolder;
+            Click(window.OpenMenuItem);
+            var kept = section.Project;
+            Require(kept is not null && window.MapRailItem.IsChecked == true,
+                "The first map did not open.");
+
+            // New map for each layout on c1: the template's objects at y = 0 around the centre.
+            foreach (var template in MapTemplates.All)
+            {
+                var folder = Path.Combine(root, "new-" + template.Id);
+                window.ShowNewMapDialog = (_, _) =>
+                    new NewMapChoice("Layout Map", "layout_map_" + template.Id, "c1", template);
+                window.PickFolder = _ => folder;
+                Click(window.NewMapMenuItem);
+                Require(window.MapRailItem.IsChecked == true && section.Project is not null
+                    && section.Project.Folder == Path.GetFullPath(folder)
+                    && section.Project.BaseOperation == "c1",
+                    $"New map with layout {template.Id} did not open on c1.");
+                var document = section.Project.Document;
+                Require(document["lighting"] is null
+                    && document["objectives"]!["primary"]!.AsArray().Count == 0
+                    && document["objectives"]!["secondary"]!.AsArray().Count == 0
+                    && document["drop_config"] is JsonObject { Count: 0 },
+                    "A new map must have no lighting, no objectives and an empty drop_config.");
+                var assets = document["assets"]!.AsArray();
+                Require(assets.Count == template.Objects.Count,
+                    $"Layout {template.Id} did not place all of its objects.");
+                for (int i = 0; i < assets.Count; i++)
+                {
+                    var item = template.Objects[i];
+                    var asset = assets[i]!.AsObject();
+                    Require(asset["y"]!.GetValue<double>() == 0.0
+                        && asset["x"]!.GetValue<double>() == -385.0 + item.OffsetX
+                        && asset["z"]!.GetValue<double>() == -1830.0 + item.OffsetZ,
+                        $"Layout {template.Id} object {i} is not at y = 0 around the c1 centre.");
+                }
+                kept = section.Project;
+            }
+
+            // An empty map can start on every base. Layouts need a base with a known centre.
+            foreach (var baseId in new[] { "c2", "c3", "c4", "c4b" })
+            {
+                var folder = Path.Combine(root, "new-blank-" + baseId);
+                window.ShowNewMapDialog = (_, _) =>
+                    new NewMapChoice("Empty Map", "empty_map", baseId, MapTemplates.Blank);
+                window.PickFolder = _ => folder;
+                Click(window.NewMapMenuItem);
+                Require(section.Project!.BaseOperation == baseId
+                    && section.Project.Objects.Count == 0, $"An empty map can't start on {baseId}.");
+                kept = section.Project;
+            }
+            foreach (var baseId in new[] { "c2", "c3", "c4", "c4b", "t1" })
+            {
+                foreach (var template in MapTemplates.All.Where(one => one != MapTemplates.Blank))
+                {
+                    Require(MapTemplates.AvailabilityReason(template, baseId, support) is not null,
+                        $"Layout {template.Id} must not be offered on {baseId}.");
+                }
+                var folder = Path.Combine(root, "new-refused-" + baseId);
+                window.ShowNewMapDialog = (_, _) =>
+                    new NewMapChoice("Refused Map", "refused_map", baseId, MapTemplates.Outpost);
+                window.PickFolder = _ => folder;
+                section.Status.Text = "";
+                Click(window.NewMapMenuItem);
+                Require(section.Status.Text.Length > 0
+                    && ReferenceEquals(section.Project, kept)
+                    && !Directory.Exists(folder),
+                    $"A new map on {baseId} did not fail visibly or replaced the open project.");
+            }
+
+            // Cancelling the New Map dialog changes nothing.
+            window.ShowNewMapDialog = (_, _) => null;
+            // The window shows an exception as a message, so the call itself is counted.
+            int pickerCalls = 0;
+            window.PickFolder = _ => { pickerCalls++; return null; };
+            Click(window.NewMapMenuItem);
+            Require(ReferenceEquals(section.Project, kept) && pickerCalls == 0,
+                "A cancelled dialog replaced the project.");
+
+            // Cancelling the folder picker changes nothing.
+            window.ShowNewMapDialog = (_, _) =>
+                new NewMapChoice("Cancelled Folder", "cancelled_folder", "c1",
+                    MapTemplates.Blank);
+            window.PickFolder = _ => null;
+            Click(window.NewMapMenuItem);
+            Require(ReferenceEquals(section.Project, kept),
+                "A cancelled folder picker replaced the project.");
+
+            // A failed create (non-empty folder) shows the error and keeps the project.
+            var occupied = Path.Combine(root, "new-occupied");
+            Directory.CreateDirectory(occupied);
+            File.WriteAllText(Path.Combine(occupied, "keep.txt"), "keep");
+            window.PickFolder = _ => occupied;
+            section.Status.Text = "";
+            Click(window.NewMapMenuItem);
+            Require(section.Status.Text.Contains("empty folder", StringComparison.Ordinal)
+                && ReferenceEquals(section.Project, kept)
+                && File.ReadAllText(Path.Combine(occupied, "keep.txt")) == "keep",
+                "A failed create did not report the error or touched the occupied folder.");
+        }
+        finally { window.Close(); }
+        return Task.CompletedTask;
+    }
+
+    public static Task CheckImport(Application application, string root)
+    {
+        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var section = window.MapEditor;
+        section.Layout = MakeLayout(root);
+        window.LoadMapSupport = _ => MapSupport.Parse(SupportJson);
+        try
+        {
+            var sourceDir = Path.Combine(root, "import-src");
+            Directory.CreateDirectory(sourceDir);
+            var file = Path.Combine(sourceDir, "loose.json");
+            File.WriteAllText(file, """
+                {"pack_id":"My Pack!","pack_title":"Loose Map","base_operation":"desert",
+                 "assets":[{"asset_id":"a","asset_type":"bunker","x":1,"z":2}]}
+                """);
+
+            var target = Path.Combine(root, "imported-map");
+            window.PickFile = _ => file;
+            window.PickFolder = _ => target;
+            Click(window.ImportMapMenuItem);
+            Require(window.MapRailItem.IsChecked == true && section.Project is not null
+                && section.Project.Folder == Path.GetFullPath(target),
+                "File > Import map did not open the created project.");
+            Require(section.Status.Text.Contains("Map imported", StringComparison.Ordinal),
+                "The import status was not shown.");
+            Require(section.Details.Text.Contains("old name for 'c2'", StringComparison.Ordinal)
+                && section.Details.Text.Contains("not valid", StringComparison.Ordinal),
+                "The import notes were not shown.");
+            Require(section.Project.BaseOperation == "c2" && section.Project.Id == "my_pack",
+                "The import did not apply the base alias and pack id repairs.");
+            Require(File.Exists(Path.Combine(target, "project.json"))
+                && File.Exists(Path.Combine(target, "studio.json")),
+                "The import did not create project.json and studio.json.");
+
+            // Cancelling the file picker changes nothing.
+            var kept = section.Project;
+            window.PickFile = _ => null;
+            Click(window.ImportMapMenuItem);
+            Require(ReferenceEquals(section.Project, kept),
+                "A cancelled file picker replaced the project.");
+
+            // Cancelling the folder picker leaves the open project as it was.
+            window.PickFile = _ => file;
+            window.PickFolder = _ => null;
+            Click(window.ImportMapMenuItem);
+            Require(ReferenceEquals(section.Project, kept),
+                "A cancelled folder picker replaced the project.");
+
+            // A file that cannot be read shows the error and keeps the project.
+            window.PickFile = _ => Path.Combine(sourceDir, "missing.json");
+            section.Status.Text = "";
+            Click(window.ImportMapMenuItem);
+            Require(section.Status.Text.Length > 0 && ReferenceEquals(section.Project, kept),
+                "A failed import did not report an error or replaced the project.");
+        }
+        finally { window.Close(); }
+        return Task.CompletedTask;
+    }
+
+    public static Task CheckSaveQuestion(Application application, string root)
+    {
+        var folder = CreateMapFolder(root, "saveq-map", CleanMapJson);
+        var window = new MainWindow();
+        int questions = 0;
+        var answer = MessageBoxResult.Cancel;
+        window.AskToSaveChanges = () => { questions++; return answer; };
+        var section = window.MapEditor;
+        section.Layout = MakeLayout(root);
+        window.LoadMapSupport = _ => MapSupport.Parse(SupportJson);
+        try
+        {
+            window.PickFolder = _ => folder;
+            Click(window.OpenMenuItem);
+            Require(section.Project is not null, "The map did not open.");
+            section.TitleEditor.Text = "Edited Title";
+            Require(section.HasUnsavedChanges, "Editing did not dirty the map project.");
+
+            int before = questions;
+            // The window shows an exception as a message, so the calls themselves are counted.
+            int laterSteps = 0;
+            window.ShowNewMapDialog = (_, _) => { laterSteps++; return null; };
+            window.PickFolder = _ => { laterSteps++; return null; };
+            Click(window.NewMapMenuItem);
+            Require(questions == before + 1 && section.Project.Title == "Edited Title"
+                && section.TitleEditor.Text == "Edited Title",
+                "Cancelling the save question did not stop the new-map dialog.");
+
+            window.PickFile = _ => { laterSteps++; return null; };
+            Click(window.ImportMapMenuItem);
+            Require(questions == before + 2, "Import did not ask about unsaved changes.");
+            Require(laterSteps == 0, "A dialog opened although the save question was cancelled.");
+
+            window.Close();
+            Require(questions == before + 3 && !section.IsClosed,
+                "Cancelling the save question still closed the window.");
+
+            // Answering No lets the dialog and the next step run.
+            answer = MessageBoxResult.No;
+            var newFolder = Path.Combine(root, "saveq-new");
+            window.ShowNewMapDialog = (_, _) =>
+                new NewMapChoice("Fresh Map", "fresh_map", "c1", MapTemplates.Blank);
+            window.PickFolder = _ => newFolder;
+            Click(window.NewMapMenuItem);
+            Require(section.Project is not null
+                && section.Project.Folder == Path.GetFullPath(newFolder)
+                && !section.HasUnsavedChanges && window.MapRailItem.IsChecked == true,
+                "Answering No did not continue to the new map.");
+        }
+        finally
+        {
+            window.AskToSaveChanges = () => MessageBoxResult.No;
+            window.Close();
+        }
+        Require(section.Project is null, "The closed section kept its project.");
+        return Task.CompletedTask;
+    }
+
+    public static Task CheckNewMapWindow()
+    {
+        var dialog = new NewMapWindow(MapSupport.Parse(SupportJson));
+        dialog.TitleEditor.Text = "Dust Bowl";
+        Require(dialog.PackIdEditor.Text == MapRules.SuggestId("Dust Bowl")
+            && dialog.OkButton.IsEnabled, "The dialog doesn't suggest an ID, or refuses it.");
+        dialog.PackIdEditor.Text = "my_own";
+        dialog.TitleEditor.Text = "Other";
+        Require(dialog.PackIdEditor.Text == "my_own", "The title replaced an ID that was typed.");
+        dialog.PackIdEditor.Text = "";
+        Require(!dialog.OkButton.IsEnabled && dialog.PackIdError.Text.Length > 0,
+            "An empty ID was accepted.");
+        dialog.PackIdEditor.Text = "my_own";
+        foreach (MapBaseOption option in dialog.BasePicker.Items)
+        {
+            dialog.BasePicker.SelectedItem = option;
+            Require(dialog.OkButton.IsEnabled == option.Entry.Available,
+                $"The base {option.Entry.Id} is offered wrongly.");
+        }
+        dialog.Close();
+        return Task.CompletedTask;
+    }
+
+    public static Task CheckSwitching(Application application, string root)
+    {
+        var mechFolder = ViewerChecks.CreateProject(root, "switch-mech", withSources: false, null);
+        var campaignFolder = Path.Combine(root, "switch-camp");
+        CampaignProject.Create(campaignFolder, "switch_camp", "Switch Campaign");
+        var mapFolder = CreateMapFolder(root, "switch-map", CleanMapJson);
+
+        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var mech = window.MechEditor;
+        var map = window.MapEditor;
+        var campaign = window.CampaignEditor;
+        map.Layout = MakeLayout(root);
+        mech.CreateBridge = _ => new BridgeClient("bridge.py",
+            (_, _, _) => Task.FromResult(new JsonObject { ["ok"] = true }));
+        campaign.CreateBridge = _ => new CampaignBridge("bridge.py",
+            (_, _, _) => Task.FromResult(new JsonObject
+            {
+                ["ok"] = true,
+                ["card_keys_supported"] = false,
+                ["packs"] = new JsonArray()
+            }));
+        try
+        {
+            void Open(string folder)
+            {
+                window.PickFolder = _ => folder;
+                Click(window.OpenMenuItem);
+            }
+
+            Open(mechFolder);
+            Require(window.MechRailItem.IsChecked == true && mech.Project is not null
+                && map.Project is null && campaign.Project is null,
+                "The mech project did not open in the mech section.");
+
+            Open(mapFolder);
+            Require(window.MapRailItem.IsChecked == true && map.Project is not null
+                && mech.Project is null && campaign.Project is null
+                && window.Title.StartsWith("switch-map", StringComparison.Ordinal),
+                "Opening a map did not close the mech project and switch to the Map rail.");
+
+            Open(campaignFolder);
+            Require(window.CampaignRailItem.IsChecked == true && campaign.Project is not null
+                && map.Project is null && mech.Project is null,
+                "Opening a campaign did not close the map project and switch to Campaign.");
+
+            Open(mechFolder);
+            Require(window.MechRailItem.IsChecked == true && mech.Project is not null
+                && campaign.Project is null && map.Project is null,
+                "Opening the mech project again did not close the campaign.");
+
+            Open(mapFolder);
+            Require(window.MapRailItem.IsChecked == true && map.Project is not null
+                && mech.Project is null && campaign.Project is null,
+                "Opening the map again did not switch back to the Map rail.");
+        }
+        finally { window.Close(); }
+        return Task.CompletedTask;
+    }
+
+    public static async Task CheckClosing(Application application, string root)
+    {
+        var folder = CreateMapFolder(root, "close-map", CleanMapJson);
+        var window = new MainWindow();
+        int questions = 0;
+        window.AskToSaveChanges = () => { questions++; return MessageBoxResult.Cancel; };
+        var section = window.MapEditor;
+        section.Layout = MakeLayout(root);
+        try
+        {
+            await section.UseProjectAsync(MapProject.Open(folder));
+            section.TitleEditor.Text = "Unsaved";
+            int before = questions;
+            window.Close();
+            Require(questions == before + 1 && !section.IsClosed,
+                "Cancelling the save question on close still shut the section down.");
+            window.AskToSaveChanges = () => MessageBoxResult.No;
+            window.Close();
+            Require(section.IsClosed, "Answering No did not close and shut down the map section.");
+        }
+        finally
+        {
+            window.AskToSaveChanges = () => MessageBoxResult.No;
+            if (!section.IsClosed) window.Close();
+        }
+    }
+
+    public static Task CheckAutomationNamesAndMinSize(Application application, string root)
+    {
+        var folder = CreateMapFolder(root, "layout-map", CleanMapJson);
+        var window = new MainWindow { AskToSaveChanges = () => MessageBoxResult.No };
+        var section = window.MapEditor;
+        section.Layout = MakeLayout(root);
+        try
+        {
+            window.PickFolder = _ => folder;
+            Click(window.OpenMenuItem);
+            Require(section.Project is not null, "The map did not open.");
+
+            foreach (var control in new DependencyObject[]
+            {
+                section.StatusStrip, section.Status, section.Details, section.FilterBox,
+                section.ObjectList, section.MapViewPlaceholder, section.MapViewNotice,
+                section.ProjectPanel, section.FieldsPanel, section.TitleEditor,
+                section.TitleError, section.PackIdEditor, section.PackIdError,
+                section.AuthorEditor, section.AuthorError, section.VersionEditor,
+                section.VersionError, section.DescriptionEditor, section.DescriptionError,
+                section.BasePicker, section.BaseError, section.UndoButton, section.RedoButton
+            })
+            {
+                Require(!string.IsNullOrWhiteSpace(AutomationProperties.GetName(control)),
+                    $"{control} is missing AutomationProperties.Name.");
+            }
+
+            // The window's key bindings: Ctrl+S/O/Z/Y.
+            var bindings = window.InputBindings.OfType<KeyBinding>().ToList();
+            Require(bindings.Any(binding => binding.Key == Key.S
+                    && binding.Modifiers == ModifierKeys.Control
+                    && binding.Command == ApplicationCommands.Save),
+                "Ctrl+S is not bound to Save.");
+            Require(bindings.Any(binding => binding.Key == Key.O
+                    && binding.Modifiers == ModifierKeys.Control
+                    && binding.Command == ApplicationCommands.Open),
+                "Ctrl+O is not bound to Open.");
+            Require(bindings.Any(binding => binding.Key == Key.Z
+                    && binding.Modifiers == ModifierKeys.Control
+                    && binding.Command == ApplicationCommands.Undo),
+                "Ctrl+Z is not bound to Undo.");
+            Require(bindings.Any(binding => binding.Key == Key.Y
+                    && binding.Modifiers == ModifierKeys.Control
+                    && binding.Command == ApplicationCommands.Redo),
+                "Ctrl+Y is not bound to Redo.");
+
+            // Everything fits at the window's minimum size.
+            ViewerChecks.Resize((FrameworkElement)window.Content,
+                new Size(window.MinWidth, window.MinHeight));
+            foreach (var element in new FrameworkElement[]
+            {
+                section.FilterBox, section.ObjectList, section.MapViewPlaceholder,
+                section.ProjectPanel, section.TitleEditor, section.PackIdEditor,
+                section.AuthorEditor, section.VersionEditor, section.DescriptionEditor,
+                section.BasePicker, section.UndoButton, section.RedoButton
+            })
+            {
+                var bounds = element.TransformToAncestor(section)
+                    .TransformBounds(new Rect(element.RenderSize));
+                Require(bounds.Width > 0 && bounds.Height > 0 && bounds.Left >= -0.5
+                    && bounds.Right <= section.ActualWidth + 0.5,
+                    $"{element.Name} does not fit at the window's minimum size.");
+            }
+        }
+        finally { window.Close(); }
+        return Task.CompletedTask;
+    }
+
+    // Checks MapSupport and the templates against the real map_support.json and the c1 fixture.
+    public static void CheckSupportAgainstRealFile([CallerFilePath] string thisFile = "")
+    {
+        var repoRoot = Path.GetFullPath(
+            Path.Combine(Path.GetDirectoryName(thisFile)!, "..", ".."));
+        var supportPath = MapSupport.PathFromToolsRoot(repoRoot);
+        Require(File.Exists(supportPath), "map_support.json is missing: " + supportPath);
+        var support = MapSupport.LoadFile(supportPath);
+        Require(support.States.Count >= 2, "The support states were not read.");
+        var placement = support.Field("objects.placement");
+        Require(placement is { WorksInGame: true }, "objects.placement must work in game.");
+        // Other rows change as more of a map reaches the game, so they aren't fixed here.
+        foreach (var type in new[]
+            { "bunker", "repair_station", "turret_srm", "city_building", "factory" })
+        {
+            Require(support.CanPlaceObject("c1", type), $"c1 must be able to place {type}.");
+        }
+
+        // The layouts are offered only on c1, and only c1 has a centre: the midpoint of the
+        // object positions in the c1 fixture.
+        foreach (var template in MapTemplates.All.Where(one => one != MapTemplates.Blank))
+        {
+            Require(MapTemplates.AvailabilityReason(template, "c1", support) is null,
+                $"Layout {template.Id} must be offered on c1.");
+            foreach (var baseId in new[] { "c2", "c3", "c4", "c4b" })
+            {
+                Require(MapTemplates.AvailabilityReason(template, baseId, support) is not null,
+                    $"Layout {template.Id} must not be offered on {baseId}.");
+            }
+        }
+        var fixturePath = Path.Combine(
+            repoRoot, "tests", "fixtures", "map-pack", "c1-two-map-a", "project.json");
+        var fixture = JsonNode.Parse(File.ReadAllText(fixturePath))!.AsObject();
+        var xs = fixture["assets"]!.AsArray().Select(node => node!["x"]!.GetValue<double>());
+        var zs = fixture["assets"]!.AsArray().Select(node => node!["z"]!.GetValue<double>());
+        var midX = (xs.Min() + xs.Max()) / 2;
+        var midZ = (zs.Min() + zs.Max()) / 2;
+        var centre = MapTemplates.CentreForBase("c1");
+        Require(centre is { } c && c.X == midX && c.Z == midZ,
+            "The c1 centre must be the midpoint of the fixture's object positions.");
+        Require(MapTemplates.CentreForBase("c2") is null
+            && MapTemplates.CentreForBase("t1") is null,
+            "A base without a known centre must get null.");
+
+        // A created document has no lighting, no objectives, an empty drop_config and its
+        // objects at y = 0 around the base centre.
+        var document = MapTemplates.CreateDocument(
+            "real_check", "Real Check", "c1", MapTemplates.Outpost, support);
+        Require(document["lighting"] is null
+            && document["objectives"]!["primary"]!.AsArray().Count == 0
+            && document["objectives"]!["secondary"]!.AsArray().Count == 0
+            && document["objectives"]!["briefing_text"]!.GetValue<string>() == ""
+            && document["drop_config"] is JsonObject { Count: 0 },
+            "A new map must have no lighting, no objectives and an empty drop_config.");
+        var assets = document["assets"]!.AsArray();
+        Require(assets.Count == MapTemplates.Outpost.Objects.Count,
+            "The Outpost object count changed.");
+        for (int i = 0; i < assets.Count; i++)
+        {
+            var item = MapTemplates.Outpost.Objects[i];
+            var asset = assets[i]!.AsObject();
+            Require(asset["y"]!.GetValue<double>() == 0.0
+                && asset["x"]!.GetValue<double>() == midX + item.OffsetX
+                && asset["z"]!.GetValue<double>() == midZ + item.OffsetZ,
+                $"Outpost object {i} is not placed at y = 0 around the c1 centre.");
+        }
+
+        // A base without a known centre refuses layouts with a reason.
+        var error = RequireThrows<InvalidOperationException>(
+            () => MapTemplates.CreateDocument("x", "X", "c2", MapTemplates.Outpost, support),
+            "A base without a known centre accepted a layout.");
+        Require(error.Message.Contains("no known centre", StringComparison.Ordinal),
+            "The refusal must give the reason.");
+    }
+
+    private static ModStudioLayout MakeLayout(string root) =>
+        new(Path.Combine(root, "map-app"), Path.Combine(root, "map-app-tools"),
+            "python.exe", IsInstalled: false);
+
+    private static string CreateMapFolder(string root, string name, string? projectJson = null)
+    {
+        var folder = Path.Combine(root, name);
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(
+            Path.Combine(folder, "project.json"), projectJson ?? CleanMapJson);
+        return folder;
+    }
+
+    private static void SelectBase(MapSection section, string baseId)
+    {
+        var option = section.BasePicker.Items.Cast<MapBaseOption>()
+            .First(candidate => candidate.Entry.Id == baseId);
+        section.BasePicker.SelectedItem = option;
+    }
+
+    private static void SelectRail(RadioButton item)
+    {
+        ISelectionItemProvider provider = new RadioButtonAutomationPeer(item);
+        provider.Select();
+    }
+
+    private static void Click(MenuItem item)
+    {
+        // A real click runs the command itself; raising the event alone doesn't.
+        if (item.Command is RoutedCommand command) command.Execute(null, item.CommandTarget);
+        else item.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new Exception(message);
+    }
+
+    private static T RequireThrows<T>(Action action, string message) where T : Exception
+    {
+        try { action(); }
+        catch (T error) { return error; }
+        throw new Exception(message);
+    }
+}

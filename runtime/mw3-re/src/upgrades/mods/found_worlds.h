@@ -1,4 +1,5 @@
 #pragma once
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <vector>
@@ -10,6 +11,9 @@
 // mount needs for it (world=, ia_world=, a campaign file of its missions) into the mod.txt it makes; the check
 // and INFO say what it found.
 namespace mech3 {
+namespace content_io {
+struct Budget;
+}
 
 struct FoundWorld {
   std::string folder;                       // as the mod spells it
@@ -32,6 +36,10 @@ bool world_name_ok(const std::string& name);
 std::optional<int> mission_file_number(const std::string& file);
 // The scripts interp.zbd's directory names ("c1.gs", "Support\\c1.gw"); empty when it is not one.
 std::vector<std::string> interp_archive_names(const std::string& file);
+// The same names for the content report: the table's bytes come out of the source's text budget before they are
+// read, and a table over content_io::kTextLimit throws content_io::Limit. No script is read. The caller has
+// already refused links (content_io::metadata_path).
+std::vector<std::string> interp_archive_names_bounded(const std::filesystem::path& file, content_io::Budget& budget);
 // One script of interp.zbd as its lines' words (each line's words as the archive keeps them); empty when the
 // archive has no such script (any case) or it does not read inside the file.
 std::vector<std::vector<std::string>> interp_archive_script(const std::string& file, const std::string& name);

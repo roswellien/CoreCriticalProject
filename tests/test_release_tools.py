@@ -360,7 +360,17 @@ class ReleaseToolsTests(unittest.TestCase):
                 manifest = json.loads(builder.MANIFEST.read_text())
                 self.assertEqual(names, set(manifest["files"]) | {"PACKAGE-CONTENTS.json"})
                 self.assertIn("games/mw3/mod-tools/studio_bridge.py", names)
+                self.assertIn("games/mw3/mod-tools/studio_bridge_map.py", names)
                 self.assertIn("games/mw3/mod-tools/studio_bridge_mech.py", names)
+                for expected in (
+                    "games/mw3/mod-tools/editor/core/environment.py",
+                    "games/mw3/mod-tools/editor/core/map_assets.py",
+                    "games/mw3/mod-tools/editor/core/map_cache.py",
+                    "games/mw3/mod-tools/editor/core/map_catalog.py",
+                    "games/mw3/mod-tools/editor/core/map_scenery.py",
+                    "games/mw3/mod-tools/editor/core/map_world.py",
+                ):
+                    self.assertIn(expected, names)
                 self.assertFalse(any(name.startswith(("local/", "MW3/", "reports/", "mods/"))
                                      or name.endswith((".exe", ".dll", ".zbd", "game_assets_3d.json"))
                                      for name in names))
@@ -378,6 +388,77 @@ class ReleaseToolsTests(unittest.TestCase):
         self.assertTrue(schemas)
         bundled = set(json.loads(builder.MANIFEST.read_text())["files"])
         self.assertEqual(schemas - bundled, set())
+
+    def test_packaged_files_run_map_bridge_and_import_export_entry_alone(self):
+        # Copy only the files listed in mod-tools-files.json into an isolated folder so a
+        # missing runtime dependency fails here instead of shipping in an installer.
+        entries = builder.package_entries(ROOT)
+        with tempfile.TemporaryDirectory() as temporary:
+            staged = Path(temporary) / "staged"
+            for relative, content in entries.items():
+                destination = staged / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(content)
+
+            tools_dir = Path(temporary) / "mech3ax"
+            tools_dir.mkdir()
+            (tools_dir / "unzbd.exe").write_bytes(b"authored converter placeholder")
+            missing_install = Path(temporary) / "missing-install"
+            cache_dir = Path(temporary) / "cache"
+            bridge = staged / "games/mw3/mod-tools/studio_bridge.py"
+
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(bridge),
+                    "map-prepare",
+                    "--base",
+                    "c1",
+                    "--game-root",
+                    str(missing_install),
+                    "--mech3ax-dir",
+                    str(tools_dir),
+                    "--cache-dir",
+                    str(cache_dir),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn("Traceback", result.stderr)
+            lines = [line for line in result.stdout.splitlines() if line.strip()]
+            self.assertEqual(len(lines), 1, result.stdout + result.stderr)
+            payload = json.loads(lines[0])
+            self.assertEqual(set(payload), {"ok", "context", "message"})
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["context"], "install")
+
+            import_check = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    (
+                        "import sys; sys.path.insert(0, sys.argv[1]); "
+                        "from editor.core.map_pack import build_mw3pack; "
+                        "from editor.core import map_world; "
+                        "assert callable(build_mw3pack)"
+                    ),
+                    str(staged / "games/mw3/mod-tools"),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(import_check.returncode, 0, import_check.stdout + import_check.stderr)
 
     def test_package_rejects_path_escape_and_duplicates(self):
         with tempfile.TemporaryDirectory() as temporary:
