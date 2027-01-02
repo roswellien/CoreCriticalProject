@@ -4350,6 +4350,71 @@ TEST(mission_end_frees_what_the_next_does_not_need_headless) {
   mech3::options() = mech3::Options{};
 }
 
+// Ours (#1345): an engine for tests without a game copy. The game ends the program when it
+// finds no message DLL, as the original does.
+struct NoMessagesEngine : mech3::GameEngine {
+  using GameEngine::GameEngine;
+  uint32_t message_dll_load(const char*) override { return 1; }
+};
+
+// Ours (#1345): empty authored sound sets exercise mission reset without original game data.
+TEST(mission_base_sound_sets_load_with_map_sets) {
+  SavedMounts keep_mounts;
+  const auto saved_worlds = mech3::mod_worlds();
+  const auto saved_bases = mech3::mod_world_bases();
+  const auto saved_missions = mech3::missions();
+  const auto saved_sound = zsnd::state();
+  const auto saved_options = mech3::options();
+  auto* saved_app = mech3::app_if_any();
+  zutl::mounts() = zutl::Mounts{};
+  zutl::set_write_dir(temp_dir("map_base_sounds"));
+  mech3::mod_worlds() = {"coast"};
+  mech3::mod_world_bases() = {{"coast", 4}};
+  mech3::missions() = mech3::Missions{};
+  zsnd::Set map, map_mission, base, base_mission;
+  map.name = "coast", map_mission.name = "coastm4";
+  base.name = "c4b", base_mission.name = "c4bm4";
+  zsnd::state() = zsnd::State{};
+  int32_t detail = 0;
+  zsnd::state().lod = &detail;
+  zsnd::state().archives_on = 0;
+  zsnd::state().sets = {&map, &map_mission, &base, &base_mission};
+  {
+    mech3::Platform platform;
+    NoMessagesEngine engine(platform, "mech3.exe -nofmv");
+    mech3::Mech3App app(&engine);
+    mech3::set_app(&app);
+    app.set_defaults();
+    mech3::GameEngine::Launch launch;
+    launch.index = 9, launch.number = 4;
+    launch.type = 6;  // No nav waynet is made for this fixture.
+    engine.set_launch(launch);
+    engine.missions_reset(0x6098d0);
+    EXPECT(map.loaded && map_mission.loaded && base.loaded && base_mission.loaded);
+    engine.voice_release("coastm4");
+    engine.voice_release("c4bm4");
+    EXPECT(!map_mission.loaded && !base_mission.loaded);
+    EXPECT(map.loaded && base.loaded);
+    EXPECT(zsnd::unload_set(&base_mission) == 0);
+    zsnd::unload_set("missing");
+    map.loaded = map_mission.loaded = base.loaded = base_mission.loaded = 0;
+    app.no_voices() = 1;
+    engine.missions_reset(0x6098d0);
+    EXPECT(!map.loaded && !map_mission.loaded && !base.loaded && !base_mission.loaded);
+    app.no_voices() = 0;
+    launch.index = 0;
+    engine.set_launch(launch);
+    engine.missions_reset(0x6098d0);
+    EXPECT(!map.loaded && !map_mission.loaded && !base.loaded && !base_mission.loaded);
+  }
+  zsnd::state() = saved_sound;
+  mech3::missions() = saved_missions;
+  mech3::mod_worlds() = saved_worlds;
+  mech3::mod_world_bases() = saved_bases;
+  mech3::options() = saved_options;
+  mech3::set_app(saved_app);
+}
+
 // The nets' begin (0x004d52b0, docs/ai.md The nets' begin and end): every
 // znet object's vt+0x2c in the registry's order. The nav waynet (made by the
 // mission reset 0x00490720) comes before the mcbwaynet, so its begin
