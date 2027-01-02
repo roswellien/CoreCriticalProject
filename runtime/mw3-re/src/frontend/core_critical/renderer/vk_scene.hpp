@@ -319,6 +319,8 @@ class WorldCameraInverse {
 public:
   // Throws for a camera that has no inverse, each time it is asked for.
   const mw34::tiled::Mat34 &of(const mw34::tiled::Mat34 &world_to_camera) {
+    // Bytes, not values: -0 and +0 are equal but can give a different inverse. A missed
+    // match only costs working the inverse out again.
     const bool is_same_camera =
         valid_ && std::memcmp(&camera_, &world_to_camera, sizeof camera_) == 0;
     if (!is_same_camera) {
