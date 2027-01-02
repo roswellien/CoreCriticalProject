@@ -53,6 +53,7 @@ internal static partial class ProjectFileAccess
         public Action<string>? OnDirectoryPinned { get; set; }
         public Action<string>? BeforeLeafOpen { get; set; }
         public Action<string, string>? AfterTempWriteBeforePublish { get; set; }
+        public Action? BeforeTransactionCommit { get; set; }
     }
 
     internal sealed class PinnedDirectory(string fullPath, List<SafeFileHandle> handles) : IDisposable
@@ -248,6 +249,106 @@ internal static partial class ProjectFileAccess
         }
     }
 
+    // The lock is opened without sharing and removed on close, including failed creation.
+    // Opening relative to a pinned parent avoids following a substituted lock-file link.
+    internal static SafeFileHandle AcquireWriterLock(PinnedDirectory folder) =>
+        AcquireLock(folder, ".studio-write.lock");
+
+    /// <summary>
+    /// Keeps every other Studio window from fitting in this project until the handle is closed.
+    /// Saving stays possible: a fit takes minutes, and it saves its own choices on the way.
+    /// </summary>
+    internal static SafeFileHandle AcquireFitLock(string projectFolder)
+    {
+        using var folder = PinDirectory(projectFolder);
+        return AcquireLock(folder, ".studio-fit.lock", inUse:
+            "Another Mod Studio window is already fitting a mech in this project. "
+            + "Wait until it has finished or cancel it there, then open this project again.");
+    }
+
+    private static SafeFileHandle AcquireLock(
+        PinnedDirectory folder, string leaf, string? inUse = null)
+    {
+        var handle = OpenRelativeHandle(folder.Handle, leaf,
+            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+            0, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT
+                | FILE_SYNCHRONOUS_IO_NONALERT | 0x00001000 /* FILE_DELETE_ON_CLOSE */,
+            out int status, FILE_ATTRIBUTE_NORMAL);
+        if (status == STATUS_SHARING_VIOLATION && inUse is not null) throw new IOException(inUse);
+        if (status < 0 || handle is null)
+            throw ExceptionFromNtStatus(status, Path.Combine(folder.FullPath, leaf), false);
+        try
+        {
+            VerifyTransactedTargetHandle(folder, leaf, Path.Combine(folder.FullPath, leaf), handle);
+            return handle;
+        }
+        catch { handle.Dispose(); throw; }
+    }
+
+    internal sealed record DocumentWrite(
+        string Name, byte[] Bytes, JsonFieldWriter? Expected, bool Write = true);
+
+    // Pending metadata must become visible together. A TxF failure leaves every previous
+    // document intact; unsupported filesystems fail visibly instead of using partial writes.
+    internal static void WritePendingTransaction(
+        PinnedDirectory folder, IReadOnlyList<DocumentWrite> writes, FileAccessHooks? hooks = null)
+    {
+        using var transaction = CreateTransaction(
+            IntPtr.Zero, IntPtr.Zero, 0, 0, 0, 0, "CoreCriticalModStudio pending project");
+        if (transaction.IsInvalid)
+            throw ExceptionFromTxFError(Marshal.GetLastWin32Error(), folder.FullPath);
+        bool committed = false;
+        var parents = new List<PinnedDirectory>();
+        var handles = new List<SafeFileHandle>();
+        try
+        {
+            foreach (var write in writes)
+            {
+                var segments = write.Name.Split(Path.DirectorySeparatorChar);
+                foreach (var segment in segments) ValidateLeafName(segment);
+                var parent = folder;
+                if (segments.Length > 1)
+                {
+                    parent = TryPinSubdirectory(folder, segments[..^1], allowMissing: false, hooks)!;
+                    parents.Add(parent);
+                }
+                string leaf = segments[^1];
+                var fullPath = Path.Combine(parent.FullPath, leaf);
+                hooks?.BeforeLeafOpen?.Invoke(fullPath);
+                var handle = CreateFileTransactedW(fullPath,
+                    FILE_READ_DATA | (write.Write ? FILE_WRITE_DATA : 0) | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    FILE_SHARE_READ, IntPtr.Zero,
+                    write.Expected is null ? 1u : OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                    IntPtr.Zero, transaction, IntPtr.Zero, IntPtr.Zero);
+                // Read-only TxF opens do not retain conflict protection after close.
+                // Keep every verified no-write-sharing handle alive through the commit.
+                handles.Add(handle);
+                if (handle.IsInvalid)
+                    throw ExceptionFromTxFError(Marshal.GetLastWin32Error(), fullPath);
+                VerifyTransactedTargetHandle(parent, leaf, fullPath, handle, write.Write);
+                if (write.Expected is not null && !write.Expected.Matches(ReadAllBytes(handle)))
+                    throw new IOException($"{fullPath} changed on disk. Reopen the project before saving.");
+                if (!write.Write) continue;
+                if (!SetFilePointerEx(handle, 0, out _, FILE_BEGIN) || !SetEndOfFile(handle))
+                    throw new IOException(new Win32Exception(Marshal.GetLastWin32Error()).Message);
+                WriteAllBytes(handle, write.Bytes);
+                if (!FlushFileBuffers(handle))
+                    throw new IOException(new Win32Exception(Marshal.GetLastWin32Error()).Message);
+            }
+            hooks?.BeforeTransactionCommit?.Invoke();
+            if (!CommitTransaction(transaction))
+                throw ExceptionFromTxFError(Marshal.GetLastWin32Error(), folder.FullPath);
+            committed = true;
+        }
+        finally
+        {
+            if (!committed) RollbackTransaction(transaction);
+            foreach (var handle in handles) handle.Dispose();
+            foreach (var parent in parents) parent.Dispose();
+        }
+    }
+
     private static void PublishExistingFileTransacted(
         PinnedDirectory pinnedParent, string leafName, string fullPath, byte[] content,
         Func<byte[], bool>? expectedContentMatcher)
@@ -313,14 +414,15 @@ internal static partial class ProjectFileAccess
     }
 
     private static void VerifyTransactedTargetHandle(
-        PinnedDirectory pinnedParent, string leafName, string fullPath, SafeFileHandle targetHandle)
+        PinnedDirectory pinnedParent, string leafName, string fullPath, SafeFileHandle targetHandle,
+        bool requireWritable = true)
     {
         var targetInfo = GetFileInfoByHandle(targetHandle, fullPath);
         if ((targetInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
             throw new IOException($"Refused linked path '{fullPath}'.");
         if ((targetInfo.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
             throw new InvalidDataException($"Expected a JSON file at '{fullPath}', not a directory.");
-        if ((targetInfo.FileAttributes & FILE_ATTRIBUTE_READONLY) != 0)
+        if (requireWritable && (targetInfo.FileAttributes & FILE_ATTRIBUTE_READONLY) != 0)
             throw new UnauthorizedAccessException($"Access to the path '{fullPath}' is denied.");
         if (targetInfo.NumberOfLinks != 1)
             throw new IOException($"Refused hard-linked or unlinked path '{fullPath}'.");

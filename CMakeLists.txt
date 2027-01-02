@@ -183,6 +183,10 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s games/mw3/mod-tools/tests -p "test_mech_*.py" -v)
     set_tests_properties(mech_model_tools PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    add_test(NAME donor_tools
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+            -s games/mw3/mod-tools/tests -p "test_donor_*.py" -v)
+    set_tests_properties(donor_tools PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME skin_builder
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
             -s games/mw3/mod-tools/tests -p test_skin_builder.py -v)

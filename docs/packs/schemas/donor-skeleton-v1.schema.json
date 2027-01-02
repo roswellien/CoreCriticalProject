@@ -1,0 +1,198 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "donor-skeleton-v1.schema.json",
+  "title": "donor-skeleton v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "run",
+    "basis",
+    "joints",
+    "sockets"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "run": {
+      "$ref": "#/$defs/stable_id"
+    },
+    "basis": {
+      "$ref": "#/$defs/donor_basis"
+    },
+    "joints": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/joint"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "sockets": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 1024,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/socket"
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    }
+  },
+  "description": "Joint keys are stable identities. Consumers must reject missing parents, cycles and singular or non-affine matrices.",
+  "$defs": {
+    "stable_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
+    },
+    "donor_basis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "forward",
+        "up",
+        "storage",
+        "vectors",
+        "units"
+      ],
+      "properties": {
+        "forward": {
+          "enum": [
+            "+X",
+            "-Z",
+            "unverified"
+          ]
+        },
+        "up": {
+          "enum": [
+            "+Z",
+            "+Y"
+          ]
+        },
+        "storage": {
+          "const": "row-major"
+        },
+        "vectors": {
+          "const": "column"
+        },
+        "units": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000000000.0
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "forward": { "enum": ["+X", "unverified"] },
+            "up": { "const": "+Y" }
+          }
+        },
+        {
+          "properties": {
+            "forward": {
+              "const": "+X"
+            },
+            "up": {
+              "const": "+Z"
+            }
+          }
+        },
+        {
+          "properties": {
+            "forward": {
+              "const": "-Z"
+            },
+            "up": {
+              "const": "+Y"
+            }
+          }
+        }
+      ]
+    },
+    "joint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "parent",
+        "rest",
+        "inverse_bind"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/stable_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rest": {
+          "$ref": "#/$defs/matrix"
+        },
+        "inverse_bind": {
+          "$ref": "#/$defs/matrix"
+        }
+      }
+    },
+    "matrix": {
+      "type": "array",
+      "minItems": 16,
+      "maxItems": 16,
+      "items": {
+        "type": "number",
+        "minimum": -1000000000000.0,
+        "maximum": 1000000000000.0
+      }
+    },
+    "socket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "joint",
+        "transform",
+        "kind"
+      ],
+      "properties": {
+        "joint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/stable_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "transform": {
+          "$ref": "#/$defs/matrix"
+        },
+        "kind": {
+          "enum": [
+            "weapon",
+            "cockpit-eye",
+            "other"
+          ]
+        }
+      }
+    }
+  }
+}

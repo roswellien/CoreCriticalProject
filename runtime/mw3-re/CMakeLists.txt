@@ -157,6 +157,8 @@ add_library(mw3core STATIC
   src/upgrades/mods/named_overlays.cpp
   src/upgrades/mods/mech_stock_shares.cpp
   src/upgrades/mods/mech_source.cpp
+  src/upgrades/mods/mech_donor_export.cpp
+  src/upgrades/mods/mech_donor_command.cpp
   src/gamez/zsave/zsave.cpp
   src/gamez/zclass/camera.cpp
   src/gamez/zclass/class.cpp
@@ -994,6 +996,7 @@ add_executable(mw3ground_targets tools/analysis/export_ground_targets.cpp)
 target_link_libraries(mw3ground_targets PRIVATE mw3ground_export)
 add_executable(mw3tests
   tests/main.cpp
+  tests/test_donor_gaits.cpp
   tests/test_fixture_source_lifetime.cpp
   tests/test_forget_lock.cpp
   tests/test_model_bound.cpp
@@ -1060,6 +1063,8 @@ add_executable(mw3tests
   tests/test_mods.cpp
   tests/test_mech_stock_shares.cpp
   tests/test_complete_mech.cpp
+  tests/test_mech_donor_export.cpp
+  tests/test_mech_source_inventory.cpp
   src/upgrades/mods/tests/test_pack_library.cpp
   src/upgrades/mods/tests/test_content_report.cpp
   src/upgrades/hud/test_hud_records.cpp

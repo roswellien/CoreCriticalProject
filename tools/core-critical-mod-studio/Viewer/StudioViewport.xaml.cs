@@ -14,8 +14,16 @@ using PerspectiveCamera = HelixToolkit.Wpf.SharpDX.PerspectiveCamera;
 
 namespace CoreCriticalModStudio.Viewer;
 
-/// <summary>Geometry already in the viewer's frame, and the editor item it belongs to.</summary>
-public sealed record ViewerMesh(MeshGeometry3D Geometry, object Item);
+/// <summary>
+/// Geometry already in the viewer's frame, and the editor item it belongs to. Without a colour
+/// of its own it gets the viewer's usual one.
+/// </summary>
+public sealed record ViewerMesh(
+    MeshGeometry3D Geometry, object Item, System.Windows.Media.Color? Color = null);
+
+/// <summary>Turning points, and lines between them, drawn over the meshes that hide them.</summary>
+public sealed record ViewerSkeleton(
+    IReadOnlyList<Vector3> Joints, IReadOnlyList<(Vector3 From, Vector3 To)> Bones);
 
 /// <summary>
 /// The 3D view shared by Studio editors. It owns the graphics resources and the live camera;
@@ -34,6 +42,8 @@ public partial class StudioViewport : UserControl, IDisposable
     private const float LargestCoordinate = 1e15f;
 
     private readonly GroupModel3D meshes = new();
+    private readonly TopMostGroup3D skeleton = new() { IsHitTestVisible = false };
+    private readonly List<(MeshGeometryModel3D Model, ViewerMesh Mesh)> shown = [];
     private readonly PhongMaterial normalMaterial = new()
     {
         DiffuseColor = new Color4(0.55f, 0.65f, 0.73f, 1)
@@ -47,8 +57,11 @@ public partial class StudioViewport : UserControl, IDisposable
     private DefaultEffectsManager? effects;
     private PerspectiveCamera camera;
     private StudioCamera placeholder;
+    private object? selectedItem;
     private Rect3D sceneBounds = Rect3D.Empty;
     private bool fitRequested;
+    // After FrameAlong the scene keeps filling the view until the person moves the camera.
+    private bool keepsFilled;
     // True once the camera shows a restored, fitted or user-chosen view worth saving.
     private bool settled;
     private bool renderingFailed;
@@ -72,6 +85,13 @@ public partial class StudioViewport : UserControl, IDisposable
 
     public PerspectiveCamera Camera => camera;
 
+    internal Viewport3DX? Viewport => viewport;
+
+    // What is on screen. Checks compare these with the editor without a graphics device.
+    internal IReadOnlyList<ViewerMesh> ShownMeshes => shown.Select(item => item.Mesh).ToList();
+    internal ViewerSkeleton? ShownSkeleton { get; private set; }
+    internal object? SelectedItem => selectedItem;
+
     /// <summary>
     /// The view to save, or null while the camera is only a placeholder. Saving a placeholder
     /// would stop the project from being framed the next time it opens.
@@ -79,13 +99,17 @@ public partial class StudioViewport : UserControl, IDisposable
     public StudioCamera? CurrentView =>
         !renderingFailed && (settled || UserMovedCamera()) ? Snapshot(camera) : null;
 
-    public void Start()
+    public void Start() => Start(() => new DefaultEffectsManager());
+
+    // Checks pass a function that returns nothing. The view then has its mouse handlers and
+    // camera, but draws nothing and needs no graphics device.
+    internal void Start(Func<DefaultEffectsManager?> createEffects)
     {
         if (disposed || renderingFailed || viewport is not null) return;
         try
         {
             // Assign each owned object before configuring it, so a failure can release it.
-            effects = new DefaultEffectsManager();
+            effects = createEffects();
             viewport = new Viewport3DX();
             viewport.RenderExceptionOccurred += RenderExceptionOccurred;
             viewport.EffectsManager = effects;
@@ -101,6 +125,7 @@ public partial class StudioViewport : UserControl, IDisposable
             });
             viewport.Items.Add(CreateGrid());
             viewport.Items.Add(meshes);
+            viewport.Items.Add(skeleton);
             ViewportFrame.Child = viewport;
         }
         catch (Exception error) { FailRendering(error); }
@@ -120,6 +145,7 @@ public partial class StudioViewport : UserControl, IDisposable
         placeholder = Snapshot(camera);
         settled = savedView is not null;
         fitRequested = savedView is null;
+        keepsFilled = false;
         if (savedView is not null)
             SetView(ToPoint(savedView.Position), ToVector(savedView.Look), ToVector(savedView.Up));
         if (viewport is not null) viewport.Camera = camera;
@@ -136,7 +162,7 @@ public partial class StudioViewport : UserControl, IDisposable
             var mesh = new MeshGeometryModel3D
             {
                 Geometry = item.Geometry,
-                Material = normalMaterial,
+                Material = MaterialOf(item),
                 Tag = item.Item
             };
             mesh.MouseDown3D += (_, args) =>
@@ -146,6 +172,7 @@ public partial class StudioViewport : UserControl, IDisposable
                     { ChangedButton: MouseButton.Left }) ItemPicked?.Invoke(item.Item);
             };
             meshes.Children.Add(mesh);
+            shown.Add((mesh, item));
         }
         sceneBounds = MeasureBounds(visible);
         FitWhenReady();
@@ -153,8 +180,52 @@ public partial class StudioViewport : UserControl, IDisposable
 
     public void SelectItem(object? selected)
     {
-        foreach (var mesh in meshes.Children.OfType<MeshGeometryModel3D>())
-            mesh.Material = ReferenceEquals(mesh.Tag, selected) ? selectedMaterial : normalMaterial;
+        selectedItem = selected;
+        foreach (var (model, mesh) in shown)
+            model.Material = ReferenceEquals(mesh.Item, selected) ? selectedMaterial : MaterialOf(mesh);
+    }
+
+    /// <summary>Shows these joints over the current scene, or none.</summary>
+    public void ShowSkeleton(ViewerSkeleton? value)
+    {
+        skeleton.Children.Clear();
+        ShownSkeleton = null;
+        if (disposed || renderingFailed || value is null || value.Joints.Count == 0) return;
+        ShownSkeleton = value;
+        var lines = new LineBuilder();
+        foreach (var (from, to) in value.Bones) lines.AddLine(from, to);
+        if (value.Bones.Count > 0)
+            skeleton.Children.Add(new LineGeometryModel3D
+            {
+                Geometry = lines.ToLineGeometry3D(), Color = Colors.White, Thickness = 1.5
+            });
+        skeleton.Children.Add(new PointGeometryModel3D
+        {
+            Geometry = new PointGeometry3D
+            {
+                Positions = new(value.Joints),
+                Indices = new(Enumerable.Range(0, value.Joints.Count))
+            },
+            Color = Colors.White,
+            Size = new Size(8, 8)
+        });
+    }
+
+    /// <summary>
+    /// Fills the view with the scene, looking along a direction in the viewer's frame. It stays
+    /// filled when the scene or the size changes, until the person turns or zooms.
+    /// </summary>
+    public void FrameAlong(Vector3D look)
+    {
+        if (disposed) return;
+        viewport?.StopSpin();
+        SetView(camera.Position, look, basis.Up);
+        // The fit keeps the direction of this placeholder and moves the camera.
+        placeholder = Snapshot(camera);
+        settled = false;
+        fitRequested = true;
+        keepsFilled = true;
+        FitWhenReady();
     }
 
     public void Dispose()
@@ -172,14 +243,20 @@ public partial class StudioViewport : UserControl, IDisposable
     // Meshes and layout can become ready in either order, so both call this.
     private void FitWhenReady()
     {
-        if (disposed || !fitRequested) return;
+        if (disposed || !(fitRequested || keepsFilled)) return;
         if (UserMovedCamera())
         {
+            keepsFilled = false;
             // The user chose a view while waiting; a late fit would snap away from it.
             FinishFraming();
             return;
         }
         if (sceneBounds.IsEmpty || ActualWidth <= 0 || ActualHeight <= 0) return;
+        if (keepsFilled)
+        {
+            FillView();
+            return;
+        }
         // Both Helix's projection and CameraFit use the vertical field of view. ViewerChecks
         // compares the result with Helix's own projection matrix.
         bool fitted = CameraFit.TryFit(sceneBounds, camera.LookDirection, basis.Up,
@@ -188,6 +265,20 @@ public partial class StudioViewport : UserControl, IDisposable
         // Leave the request open when the bounds are unusable, so a later valid load can fit.
         if (!fitted) return;
         SetView(position, look, up);
+        FinishFraming();
+    }
+
+    private void FillView()
+    {
+        var points = shown.Where(item => item.Mesh.Geometry.Positions is not null)
+            .SelectMany(item => item.Mesh.Geometry.Positions!);
+        bool fitted = CameraFit.TryFitOutline(points, camera.LookDirection, basis.Up,
+            camera.FieldOfView, ActualWidth / ActualHeight, camera.NearPlaneDistance,
+            camera.FarPlaneDistance, out var position, out var look);
+        if (!fitted) return;
+        SetView(position, look, basis.Up);
+        // Comparing with this view later shows whether the person has moved the camera.
+        placeholder = Snapshot(camera);
         FinishFraming();
     }
 
@@ -282,9 +373,22 @@ public partial class StudioViewport : UserControl, IDisposable
         return new Vector3((float)point.X, (float)point.Y, (float)point.Z);
     }
 
+    private PhongMaterial MaterialOf(ViewerMesh mesh)
+    {
+        if (mesh.Color is not { } color) return normalMaterial;
+        return new PhongMaterial
+        {
+            DiffuseColor = new Color4(color.R / 255f, color.G / 255f, color.B / 255f, 1)
+        };
+    }
+
     private void ClearScene()
     {
         meshes.Children.Clear();
+        shown.Clear();
+        selectedItem = null;
+        skeleton.Children.Clear();
+        ShownSkeleton = null;
         sceneBounds = Rect3D.Empty;
     }
 

@@ -16,6 +16,19 @@ public sealed class SceneFile
         using var stream = File.OpenRead(path);
         if (stream.Length > MaximumBytes)
             throw new InvalidDataException("The scene exceeds the converter's 512 MiB limit.");
+        return ReadStream(stream);
+    }
+
+    public static SceneFile Read(byte[] bytes)
+    {
+        if (bytes.LongLength > MaximumBytes)
+            throw new InvalidDataException("The scene exceeds the converter's 512 MiB limit.");
+        using var stream = new MemoryStream(bytes, writable: false);
+        return ReadStream(stream);
+    }
+
+    private static SceneFile ReadStream(Stream stream)
+    {
         var scene = JsonSerializer.Deserialize<SceneFile>(stream, new JsonSerializerOptions
         {
             PropertyNameCaseInsensitive = true

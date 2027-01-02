@@ -114,6 +114,11 @@ TEST(complete_mech_stock_burst_keeps_equipment_mass_and_projectile_closure) {
     EXPECT(refusal(services, {"Owner"}) == "undeclared stock service sound/fixture_missing");
     EXPECT(refusal({"weapon/owner", "weapon/pellet", "sound/fixture_missing"}, {"Owner"}) ==
            "stock service outcome differs from declaration sound/fixture_missing");
+    publish("\"Pellet\" (\"U_DESIGNATE_AIRSTRIKE\" (\"Ordinary\")) "
+            "\"Ordinary\" (\"MASS\" (\"sphere\" (1.0 1.0)))");
+    EXPECT(refusal({"weapon/owner", "weapon/pellet", "weapon/ordinary"}, {"Owner"}).empty());
+    publish("\"Pellet\" (\"BURST\" (\"wep\" (\"Owner\")))");
+    EXPECT(refusal(services, {"Owner"}) == "cyclic stock weapon reference: Owner");
 }
 
 TEST(complete_mech_stock_flyout_model_animation_requires_explicit_proven_absence) {

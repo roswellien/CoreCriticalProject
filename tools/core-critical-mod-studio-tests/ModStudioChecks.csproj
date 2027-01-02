@@ -11,5 +11,11 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../core-critical-mod-studio/CoreCriticalModStudio.csproj" />
+    <PackageReference Include="CUE4Parse" Version="[1.2.2]"
+                      ExcludeAssets="compile;runtime" GeneratePathProperty="true" />
+    <Reference Include="CUE4Parse">
+      <HintPath>$(PkgCUE4Parse)/lib/net8.0/CUE4Parse.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
   </ItemGroup>
 </Project>

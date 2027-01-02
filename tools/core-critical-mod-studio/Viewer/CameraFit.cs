@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Numerics;
 using System.Windows.Media;
 using System.Windows.Media.Media3D;
 
@@ -70,6 +72,60 @@ namespace CoreCriticalModStudio.Viewer
                 return false;
             }
 
+            return true;
+        }
+
+        // The outermost points end up this far from the centre, where 1 is the edge of the view.
+        private const double OutlineReach = 0.95;
+
+        /// <summary>
+        /// Moves the camera along a direction until these points just fill the view. This comes
+        /// much closer than TryFit, which keeps every corner of a box around them visible.
+        /// </summary>
+        public static bool TryFitOutline(
+            IEnumerable<Vector3> points, Vector3D forward, Vector3D up, double verticalFovDegrees,
+            double aspect, double nearPlane, double farPlane, out Point3D position, out Vector3D look)
+        {
+            position = new Point3D();
+            look = new Vector3D();
+            forward.Normalize();
+            var right = Vector3D.CrossProduct(forward, up);
+            if (right.Length < 0.0001) return false;
+            right.Normalize();
+            var screenUp = Vector3D.CrossProduct(right, forward);
+
+            // At distance d the view reaches d * slope sideways. A point at (side, depth) is
+            // inside when |side - camera side| <= slope * (depth - camera depth). Its largest and
+            // smallest "side -/+ slope * depth" therefore say how far back the camera must be.
+            double slopeUp = Math.Tan(verticalFovDegrees * Math.PI / 360) * OutlineReach;
+            double slopeRight = slopeUp * aspect;
+            double rightEdge = double.NegativeInfinity, leftEdge = double.NegativeInfinity;
+            double topEdge = double.NegativeInfinity, bottomEdge = double.NegativeInfinity;
+            double nearest = double.PositiveInfinity, farthest = double.NegativeInfinity;
+            foreach (var point in points)
+            {
+                var place = new Vector3D(point.X, point.Y, point.Z);
+                double side = Vector3D.DotProduct(place, right);
+                double height = Vector3D.DotProduct(place, screenUp);
+                double depth = Vector3D.DotProduct(place, forward);
+                rightEdge = Math.Max(rightEdge, side - slopeRight * depth);
+                leftEdge = Math.Max(leftEdge, -side - slopeRight * depth);
+                topEdge = Math.Max(topEdge, height - slopeUp * depth);
+                bottomEdge = Math.Max(bottomEdge, -height - slopeUp * depth);
+                nearest = Math.Min(nearest, depth);
+                farthest = Math.Max(farthest, depth);
+            }
+            double cameraDepth = Math.Min(nearest - nearPlane * 1.001, Math.Min(
+                -(rightEdge + leftEdge) / (2 * slopeRight), -(topEdge + bottomEdge) / (2 * slopeUp)));
+            // Without points the distance stays infinite.
+            if (!double.IsFinite(cameraDepth) || farthest - cameraDepth > farPlane * 0.999)
+                return false;
+
+            var camera = right * ((rightEdge - leftEdge) / 2) + screenUp * ((topEdge - bottomEdge) / 2)
+                + forward * cameraDepth;
+            position = new Point3D(camera.X, camera.Y, camera.Z);
+            // The mouse turns the camera around the end of the look direction: the scene's middle.
+            look = forward * ((nearest + farthest) / 2 - cameraDepth);
             return true;
         }
     }
