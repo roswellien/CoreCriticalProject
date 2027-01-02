@@ -78,14 +78,24 @@ class Inputs:
             self.add(path)
 
     def read(self, path, limit=64*1024*1024):
+        return decode(self.read_bytes(path, limit), limit)
+
+    def read_bytes(self, path, limit=64*1024*1024):
+        """Read a file and compare these very bytes with the hash taken when it was checked."""
         path = self.add(path)
-        require(path.stat().st_size <= limit, f"Input exceeds JSON limit: {path.name}.")
+        require(path.stat().st_size <= limit, f"Input exceeds its size limit: {path.name}.")
         with path.open('rb') as stream:
             data = stream.read(limit + 1)
-        require(len(data) <= limit, f'Input exceeds JSON limit: {path.name}.')
+        require(len(data) <= limit, f'Input exceeds its size limit: {path.name}.')
         require(hashlib.sha256(data).hexdigest() == self.files[str(path)]["sha256"],
                 f"Input changed: {path.name}.")
-        return decode(data, limit)
+        return data
+
+    def copy(self, path, destination):
+        """Copy a file into the prepared source, if it still has the hash taken when it was checked."""
+        path = self.add(path)
+        copy_role(path, destination)
+        require(digest(destination) == self.files[str(path)], f"Input changed: {path.name}.")
 
     def verified(self, root, entry):
         require(isinstance(entry, dict), "Missing recorded preparation input.")
@@ -104,7 +114,11 @@ class Inputs:
         if self.stock is not None:
             require(stock_candidates(self.stock) == self.stock_paths, 'Stock input inventory changed.')
         for path, expected in self.files.items():
-            require(digest(Path(path)) == expected, f"Preparation input changed: {Path(path).name}.")
+            path = Path(path)
+            # Several folders hold files of the same name, so say which one it is.
+            shown = path.relative_to(self.root).as_posix() if path.is_relative_to(self.root) else path.name
+            require(path.is_file(), f"Preparation input is missing: {shown}.")
+            require(digest(path) == expected, f"Preparation input changed: {shown}.")
 
 
 def _project_file(root, name):
@@ -517,7 +531,7 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
         require(gait_report.get('accepted') is True and gait_report.get('complete') is True
                 and set(gait_report['movements']) == set(GAITS), 'donor_gaits.py did not qualify all six movements.')
         require_confirmed_movements(inputs.read(run/'fit-report.json'), run, gait_report)
-        definition = prepare_definition(Path(request['definition']).read_bytes(), loadout, model)
+        definition = prepare_definition(inputs.read_bytes(Path(request['definition'])), loadout, model)
         cap_movement_ranges(definition, gait_report['transitions'])
         unarmed = leave_out_unarmed_loadouts(definition)
         omissions = list(loadout['omissions'])
@@ -537,8 +551,8 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
                     spec = importlib.util.spec_from_file_location('donor_firepoint_writer', marker_path)
                     firepoint = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(firepoint)
-                refs = firepoint.reference_frames(relative(Path(request['conversion']).parent,
-                                                          conversion['lods'][lod]['bwmesh']['path']).read_bytes())
+                fitted_mesh = relative(Path(request['conversion']).parent, conversion['lods'][lod]['bwmesh']['path'])
+                refs = firepoint.reference_frames(inputs.read_bytes(fitted_mesh, 512*1024*1024))
                 hang_firepoints(base, required)
                 base, mounts = firepoint.update_positions(base, positions[lod], refs)
                 if lod == 0:
@@ -582,7 +596,7 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
             files = {}
             for kind, extension, key in (('mesh', 'bwmesh', 'bwmesh'), ('textures', 'bwtex', 'bwtex')):
                 destination = f'visuals/{model}-lod{lod}.{extension}'
-                copy_role(relative(Path(request['conversion']).parent, row[key]['path']), source/'payload'/destination)
+                inputs.copy(relative(Path(request['conversion']).parent, row[key]['path']), source/'payload'/destination)
                 files[kind] = destination
             if normals is not None:
                 require(len(normals['normals']) == 2, 'Normal preparation requires both LOD results.')
@@ -639,11 +653,10 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
                    'Project-authored interoperability tooling and eject primitives are MIT licensed.\n'
                    'The tooling licence does not relicense imported or game-derived content.\n')
         licence += '\nProject-authored interoperability tooling and eject primitives:\n'
-        licence += (TOOLS.parents[2]/'LICENSE').read_text(encoding='utf-8')
+        licence += inputs.read_bytes(TOOLS.parents[2]/'LICENSE').decode('utf-8')
         if request['source'] is not None:
             authored_notice = Path(request['source'])/'payload/LICENSE.txt'
-            require(authored_notice.stat().st_size <= 512*1024, 'Authored licence notice exceeds its limit.')
-            licence += '\nAuthor-supplied notice from the existing source:\n' + authored_notice.read_text(encoding='utf-8')
+            licence += '\nAuthor-supplied notice from the existing source:\n' + inputs.read_bytes(authored_notice, 512*1024).decode('utf-8')
         (source/'payload/LICENSE.txt').write_text(licence, encoding='utf-8', newline='\n')
         file_table(source/'payload', manifest)
         write_json(source/'payload/pack.json', manifest)
@@ -699,6 +712,7 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
             write_json(stage/'development-preparation.json', dict(version=1, engine_mode='development',
                 project_root=str(root), runtime_path=str(runtime), stock_root=str(stock),
                 source_files=inventory(source), input_files=inputs.files))
+        require(cancellation is None or not cancellation.is_set(), 'Preparation was cancelled.')
         local_path(output)
         require(not output.exists(), 'Preparation output appeared while preparing.')
         stage.rename(output)

@@ -10,6 +10,7 @@ import json
 import shutil
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -256,6 +257,65 @@ class PreparationTests(unittest.TestCase):
         self.assertFalse((self.root/'build/prepare-001').exists())
         self.assertFalse(list((self.root/'build').glob('.prepare-*')))
         self.assertEqual(inventory(self.root), before)
+
+    def test_an_input_that_changes_for_a_moment_is_not_used(self):
+        definition = self.root/'stock/definition.json'
+        original = definition.read_bytes()
+
+        def change_then_fit(name):
+            component = self.components(name)
+            if name != 'donor_gaits':
+                return component
+
+            def prepare_gaits(*arguments, **named):
+                report = component.prepare_gaits(*arguments, **named)
+                definition.write_bytes(original.replace(b'50', b'55', 1))
+                return report
+            return types.SimpleNamespace(prepare_gaits=prepare_gaits, __file__=__file__)
+
+        cap_ranges = prepare.cap_movement_ranges
+
+        def put_back_then_cap(*arguments):
+            definition.write_bytes(original)
+            return cap_ranges(*arguments)
+
+        self.assertIn(b'50', original)
+        with patch.object(prepare, 'dependency', side_effect=change_then_fit), \
+                patch.object(prepare, 'native', side_effect=self.native), \
+                patch.object(prepare, 'cap_movement_ranges', side_effect=put_back_then_cap):
+            with self.assertRaisesRegex(ValueError, 'definition.json'):
+                prepare.run_prepare_export(self.request, self.runtime, self.stock)
+        self.assertFalse((self.root/'build/prepare-001').exists())
+
+    def test_only_the_checked_bytes_are_copied_and_a_change_names_its_folder(self):
+        inputs = prepare.Inputs(self.root)
+        mesh = self.root/'build/part.bwmesh'
+        mesh.write_bytes(b'checked')
+        inputs.add(mesh)
+        inputs.copy(mesh, self.root/'build/copy.bwmesh')
+        self.assertEqual((self.root/'build/copy.bwmesh').read_bytes(), b'checked')
+        mesh.write_bytes(b'changed')
+        with self.assertRaises(ValueError):
+            inputs.copy(mesh, self.root/'build/other.bwmesh')
+        with self.assertRaisesRegex(ValueError, 'changed: build/part.bwmesh'):
+            inputs.current()
+        mesh.unlink()
+        with self.assertRaisesRegex(ValueError, 'missing: build/part.bwmesh'):
+            inputs.current()
+
+    def test_cancelling_after_the_last_check_publishes_nothing(self):
+        cancellation = threading.Event()
+
+        def cancel_at_the_end(runtime, mode, source, stock, token):
+            result = self.native(runtime, mode, source, stock, token)
+            if mode == '--check-mech-source':
+                cancellation.set()
+            return result
+        with patch.object(prepare, 'dependency', side_effect=self.components), \
+                patch.object(prepare, 'native', side_effect=cancel_at_the_end):
+            with self.assertRaisesRegex(ValueError, 'cancelled'):
+                prepare.run_prepare_export(self.request, self.runtime, self.stock, cancellation=cancellation)
+        self.assertFalse((self.root/'build/prepare-001').exists())
 
     def test_optional_authored_source_remains_byte_identical(self):
         first = self.run_prepare()

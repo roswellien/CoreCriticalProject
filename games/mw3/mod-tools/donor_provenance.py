@@ -78,6 +78,8 @@ def write_provenance(source, imported, summary, inputs, tools, settings_hash, om
                     f"Provenance can't identify source file {member['container']} for {identity}. Import the mech again.")
             unhashed.add(member["container"])
     # Prefix MW3 identities so they cannot collide with the imported game's banks.
+    require(not any(name.startswith("mw3_") for name in containers),
+            "An imported source file has a name that is reserved for MW3's own files.")
     containers.update({"mw3_" + key: copy.deepcopy(value) for key, value in summary["containers"].items()})
     for identity, item in summary["members"].items():
         member = copy.deepcopy(item)
