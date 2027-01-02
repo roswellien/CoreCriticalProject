@@ -73,7 +73,7 @@ public sealed class ServerListClient
     }
 
     private static bool IsUsable(Entry? entry) =>
-        entry != null && IsId(entry.Id) && ServerText.Clean(entry.Name).Length > 0 &&
+        entry != null && IsId(entry.Id) && entry.Protocol != 0 && ServerText.Clean(entry.Name).Length > 0 &&
         entry.MaxPlayers is >= 1 and <= 64 && entry.Players >= 0 && entry.Players <= entry.MaxPlayers;
 
     /// <summary>An id of the public list, which goes into the path of a request.</summary>
@@ -102,7 +102,7 @@ public sealed class ServerListClient
             return await response.Content.ReadFromJsonAsync<T>(cancellation).ConfigureAwait(false) ??
                 throw new InvalidDataException("The server list returned nothing.");
         }
-        catch (Exception error) when (error is JsonException or NotSupportedException)
+        catch (Exception error) when (error is JsonException or NotSupportedException or InvalidOperationException)
         {
             throw new InvalidDataException("The server list returned something else than a list.", error);
         }

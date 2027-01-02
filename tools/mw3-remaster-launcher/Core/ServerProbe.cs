@@ -79,9 +79,11 @@ public static class ServerProbe
         var players = BinaryPrimitives.ReadUInt32LittleEndian(numbers);
         var maxPlayers = BinaryPrimitives.ReadUInt32LittleEndian(numbers[4..]);
         if (maxPlayers is 0 or > 64 || players > maxPlayers) return null;
+        var protocol = BinaryPrimitives.ReadUInt32LittleEndian(data[5..]);
+        if (protocol == 0) return null;
         var name = ServerText.Clean(Encoding.UTF8.GetString(data.Slice(NameAt, (int)nameLength)));
         return new ServerAnswer(name, (int)players, (int)maxPlayers,
-            BinaryPrimitives.ReadUInt32LittleEndian(data[5..]),
+            protocol,
             BinaryPrimitives.ReadUInt32LittleEndian(numbers[12..]), ping);
     }
 }

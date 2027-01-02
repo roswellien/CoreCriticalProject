@@ -60,7 +60,8 @@ internal static class ServerBrowserChecks
             ("192.0.2.1", "192.0.2.1:27930"), (" Example.COM:27940 ", "example.com:27940"),
             ("192.0.2.1:1", "192.0.2.1:1"), ("", null), (":27930", null), ("192.0.2.1:", null),
             ("192.0.2.1:0", null), ("192.0.2.1:65536", null), ("192.0.2.1:+5", null), ("192.0.2", null),
-            ("::1", null), ("a b", null), ("http://example.com", null), ("192.0.2.256", null), ("-x", null)
+            ("::1", null), ("a b", null), ("http://example.com", null), ("192.0.2.256", null), ("-x", null),
+            (new string('a', 254), null)
         })
             Check(ServerAddress.Normalize(typed) == expected, $"Address '{typed}' became '{ServerAddress.Normalize(typed)}'");
     }
@@ -87,12 +88,12 @@ internal static class ServerBrowserChecks
         Check(Names(new() { Search = "FUL" }) == "Full", "Searching for a name failed");
     }
 
-    private static byte[] Answer(string name, uint players = 2, uint maxPlayers = 8)
+    private static byte[] Answer(string name, uint players = 2, uint maxPlayers = 8, uint protocol = 2)
     {
         var text = Encoding.UTF8.GetBytes(name);
         var data = new byte[15 + text.Length + 24];
         "MW3R!"u8.CopyTo(data);
-        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(5), 2);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(5), protocol);
         BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(9), 27930);
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(11), (uint)text.Length);
         text.CopyTo(data, 15);
@@ -114,6 +115,7 @@ internal static class ServerBrowserChecks
         Check(ServerProbe.Read(longName, 1) == null, "An answer with a wrong length was taken");
         Check(ServerProbe.Read(Answer("x", players: 9), 1) == null, "More players than places were taken");
         Check(ServerProbe.Read(Answer("x", players: 0, maxPlayers: 0), 1) == null, "A server without places was taken");
+        Check(ServerProbe.Read(Answer("x", protocol: 0), 1) == null, "A server without a protocol was taken");
     }
 
     private static void CheckSavedServers()
@@ -132,6 +134,18 @@ internal static class ServerBrowserChecks
             Check(again.Added.Single() is { Key: "192.0.2.1:27930", Value: "Mine" }, "An added server was lost");
             again.Remove("192.0.2.1:27930");
             Check(!new SavedServers(root.FullName).IsFavourite("192.0.2.1:27930"), "A removed server stayed a favourite");
+            // A folder in the way of the new file makes saving fail.
+            var inTheWay = Directory.CreateDirectory(Path.Combine(root.FullName, "servers.json.new"));
+            foreach (var change in new Action[]
+                { () => again.SetFavourite(SecondId, true), () => again.Add("192.0.2.9:1"), () => again.Remove(FirstId) })
+            {
+                var hasFailed = false;
+                try { change(); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { hasFailed = true; }
+                Check(hasFailed && again.IsFavourite(FirstId) && !again.IsFavourite(SecondId) && again.Added.Count == 0,
+                    "A change that wasn't saved stayed");
+            }
+            inTheWay.Delete();
             foreach (var damaged in new[] { "", "{", "null", "[]", """{"favourites":[null],"added":{"no address":"x"}}""" })
             {
                 File.WriteAllText(Path.Combine(root.FullName, "servers.json"), damaged);
@@ -142,15 +156,15 @@ internal static class ServerBrowserChecks
     }
 
     /// <summary>Stands in for the website.</summary>
-    private sealed class FakeSite(Func<HttpRequestMessage, (HttpStatusCode, string)> answer) : HttpMessageHandler
+    private sealed class FakeSite(Func<HttpRequestMessage, (HttpStatusCode, string)> answer,
+        string charset = "utf-8") : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellation)
         {
             var (status, body) = answer(request);
-            return Task.FromResult(new HttpResponseMessage(status)
-            {
-                Content = new StringContent(body, Encoding.UTF8, "application/json")
-            });
+            var content = new StringContent(body, Encoding.UTF8, "application/json");
+            content.Headers.ContentType!.CharSet = charset;
+            return Task.FromResult(new HttpResponseMessage(status) { Content = content });
         }
     }
 
@@ -168,7 +182,8 @@ internal static class ServerBrowserChecks
     private static async Task CheckListAsync()
     {
         var text = ListOf(Entry(FirstId, "One\u202e"), Entry(SecondId, "Two", ping: null), Entry("../x", "Bad id"),
-            Entry(FullId, "\u200b"), Entry(FullId, "Bad count", players: 9), Entry(FirstId, "Twice"), null);
+            Entry(FullId, "\u200b"), Entry(FullId, "Bad count", players: 9), Entry(FirstId, "Twice"),
+            Entry(new string('d', 32), "No protocol", protocol: 0), null);
         var servers = await ClientFor(_ => (HttpStatusCode.OK, text)).GetServersAsync(default);
         Check(servers.Count == 2 && servers[0].Name == "One" && servers[0].EstimatedPing == 45 &&
             servers[0].GameVersion == 0x28 && servers[1].EstimatedPing == null, "The list was read wrongly");
@@ -176,6 +191,8 @@ internal static class ServerBrowserChecks
         foreach (var wrong in new[] { "", "<html>", "null", "{}", """{"format":2,"servers":[]}""" })
             await CheckFailsAsync<InvalidDataException>(() =>
                 ClientFor(_ => (HttpStatusCode.OK, wrong)).GetServersAsync(default), "A wrong list was taken: " + wrong);
+        await CheckFailsAsync<InvalidDataException>(() => new ServerListClient(new HttpClient(new FakeSite(
+            _ => (HttpStatusCode.OK, text), "unknown"))).GetServersAsync(default), "An unknown encoding was taken");
         await CheckFailsAsync<HttpRequestException>(() =>
             ClientFor(_ => (HttpStatusCode.ServiceUnavailable, "{}")).GetServersAsync(default), "An error was taken for a list");
 
@@ -347,6 +364,8 @@ internal static class ServerBrowserChecks
         }
         finally { window.Close(); }
 
+        CheckOtherVersion(Path.Combine(dataRoot, "version"));
+
         // Favourites and added servers are there again, also without the list.
         window = OpenPage(dataRoot, client, _ => null);
         try
@@ -354,6 +373,12 @@ internal static class ServerBrowserChecks
             var list = (ListBox)((ServersPanel)window.FindName("Servers")).FindName("ListServers");
             WaitFor(() => list.Items.Count == 1 && ((ServerRow)list.Items[0]) is { Name: "Friends only", State: "Running" },
                 () => "The added server is gone");
+            hasList = true;
+            ((Button)((ServersPanel)window.FindName("Servers")).FindName("BtnRefresh"))
+                .RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            WaitFor(() => list.Items.Count == 4, () => "The list didn't come back");
+            Check(list.Items.Cast<ServerRow>().Single(row => row.Star.Length > 0).Id == FirstId, "The favourite is lost");
+            hasList = false;
         }
         finally { window.Close(); }
         window = OpenPage(Path.Combine(dataRoot, "other"), client, _ => null);
@@ -366,6 +391,27 @@ internal static class ServerBrowserChecks
         finally { window.Close(); }
         Console.WriteLine("Server page WPF checks passed.");
     }, DispatcherPriority.Normal);
+
+    // The list may be a minute old, so what the server itself says counts.
+    private static void CheckOtherVersion(string dataRoot)
+    {
+        using var server = new FakeServer(Answer("Updated", protocol: 3));
+        var client = ClientFor(request => (HttpStatusCode.OK, request.Method == HttpMethod.Get
+            ? ListOf(Entry(FirstId, "Updated"))
+            : JsonSerializer.Serialize(new { address = "127.0.0.1", port = server.Address.Port })));
+        var window = OpenPage(dataRoot, client, _ => null);
+        try
+        {
+            var panel = (ServersPanel)window.FindName("Servers");
+            var list = (ListBox)panel.FindName("ListServers");
+            var state = (TextBlock)panel.FindName("TxtSelectedState");
+            WaitFor(() => list.Items.Count == 1, () => "The server didn't show");
+            list.SelectedIndex = 0;
+            WaitFor(() => state.Text.StartsWith("It runs another version"), () => "Another version: " + state.Text);
+            Check(!((Button)panel.FindName("BtnJoin")).IsEnabled, "One can join another version");
+        }
+        finally { window.Close(); }
+    }
 
     private static void CheckShowsNoAddress(DependencyObject page, params IPEndPoint[] addresses)
     {

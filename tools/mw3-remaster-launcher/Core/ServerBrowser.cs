@@ -80,12 +80,13 @@ public sealed record ServerFilter
 public static class ServerAddress
 {
     public const int UsualPort = 27930;
+    private const int LongestHostName = 253; // The system refuses longer ones.
 
     /// <summary>Returns it in one spelling, or null if it is no address.</summary>
     public static string? Normalize(string text)
     {
         var parts = text.Trim().ToLowerInvariant().Split(':');
-        if (parts.Length > 2 || Uri.CheckHostName(parts[0]) is not (UriHostNameType.Dns or UriHostNameType.IPv4))
+        if (parts.Length > 2 || parts[0].Length > LongestHostName || Uri.CheckHostName(parts[0]) is not (UriHostNameType.Dns or UriHostNameType.IPv4))
             return null;
         // "1.2.3" would pass as a name, and the system would take it for 1.2.0.3.
         if (parts[0].All(character => char.IsAsciiDigit(character) || character == '.') &&

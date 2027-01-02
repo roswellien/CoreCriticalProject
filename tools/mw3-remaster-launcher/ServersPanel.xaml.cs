@@ -30,6 +30,9 @@ public partial class ServersPanel : UserControl
     private static readonly TimeSpan SelectionSettles = TimeSpan.FromMilliseconds(300);
     private static readonly TimeSpan AddressIsGoodFor = TimeSpan.FromMinutes(5);
 
+    private const string NotReachable =
+        "Not reachable. The server is off, or its network does not let players in.";
+
     private readonly ObservableCollection<ServerRow> _rows = [];
     private readonly DispatcherTimer _refreshTimer;
     private readonly Dictionary<string, (IPEndPoint Address, DateTime FoundAt)> _addresses = [];
@@ -144,7 +147,9 @@ public partial class ServersPanel : UserControl
 
     private async Task AskAddedAsync(CancellationToken cancellation)
     {
-        await Task.WhenAll(_saved!.Added.Keys.ToList().Select(async address =>
+        // The selected one is already being asked, and a server answers only so often.
+        var ids = _saved!.Added.Keys.Where(id => !(_isAsking && id == _selectedId)).ToList();
+        await Task.WhenAll(ids.Select(async address =>
         {
             var answer = await AskAsync(address, cancellation);
             Remember(address, answer);
@@ -168,7 +173,9 @@ public partial class ServersPanel : UserControl
                 IsFavourite = _saved!.IsFavourite(server.Id),
                 MeasuredPing = answer?.Ping,
                 Players = answer?.Players ?? server.Players,
-                MaxPlayers = answer?.MaxPlayers ?? server.MaxPlayers
+                MaxPlayers = answer?.MaxPlayers ?? server.MaxPlayers,
+                Protocol = answer?.Protocol ?? server.Protocol,
+                GameVersion = answer?.GameVersion ?? server.GameVersion
             };
         }
         foreach (var (address, name) in _saved!.Added)
@@ -311,7 +318,8 @@ public partial class ServersPanel : UserControl
                 ? await _client.FindAddressAsync(id, cancellation)
                 : await ServerAddress.ResolveAsync(id, cancellation);
         }
-        catch (SocketException) { return null; } // No such name, or no connection to ask for it.
+        // No such name, or no connection to ask for it.
+        catch (Exception error) when (error is SocketException or ArgumentException) { return null; }
         if (address != null) _addresses[id] = (address, DateTime.UtcNow);
         return address;
     }
@@ -322,7 +330,7 @@ public partial class ServersPanel : UserControl
         _selection = null;
         _selectedState = "";
         _isAsking = false;
-        if (_selectedId is not { } id)
+        if (_visit == null || _selectedId is not { } id)
         {
             ShowSelected();
             return;
@@ -352,7 +360,7 @@ public partial class ServersPanel : UserControl
         _selectedState = (answer, problem) switch
         {
             (_, { Length: > 0 }) => problem,
-            (null, _) => "Not reachable. The server is off, or its network does not let players in.",
+            (null, _) => NotReachable,
             _ => ""
         };
         ShowRows();
@@ -365,7 +373,7 @@ public partial class ServersPanel : UserControl
         BtnFavourite.IsEnabled = server != null;
         BtnFavourite.Content = server?.IsFavourite == true ? "Remove from favourites" : "Add to favourites";
         BtnRemove.Visibility = server?.IsAddedByPlayer == true ? Visibility.Visible : Visibility.Collapsed;
-        BtnJoin.IsEnabled = !_isAsking && server?.MeasuredPing != null && !server.IsFull;
+        BtnJoin.IsEnabled = !_isAsking && server is { MeasuredPing: not null, IsFull: false, IsOtherVersion: false };
         if (server == null)
         {
             TxtSelected.Text = _selectedId == null ? "Select a server" : "This server has left the list";
@@ -374,9 +382,9 @@ public partial class ServersPanel : UserControl
         }
         TxtSelected.Text = server.Name;
         TxtSelectedState.Text = _selectedState.Length > 0 ? _selectedState
+            : server.IsOtherVersion ? "It runs another version of the game. Check for updates."
+            : server.MeasuredPing == null ? NotReachable
             : server.IsFull ? "The server is full."
-            : server.IsOtherVersion
-                ? $"Ping {server.MeasuredPing} ms. It runs another version of the game, so joining may fail. Check for updates."
             : $"Ping {server.MeasuredPing} ms. Ready to join.";
     }
 
@@ -409,7 +417,7 @@ public partial class ServersPanel : UserControl
 
     private async Task AddTypedAsync()
     {
-        if (_saved == null || _visit == null) return;
+        if (_saved == null || _visit is not { } visit) return;
         var address = ServerAddress.Normalize(TxtAddress.Text);
         if (address == null)
         {
@@ -420,7 +428,8 @@ public partial class ServersPanel : UserControl
         TxtAddResult.Text = "Asking the server…";
         try
         {
-            var answer = await AskAsync(address, _visit.Token);
+            var answer = await AskAsync(address, visit.Token);
+            visit.Token.ThrowIfCancellationRequested(); // The player has left the page.
             // Only then does it have a name to show it by.
             if (answer == null)
             {

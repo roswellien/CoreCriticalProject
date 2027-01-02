@@ -10,9 +10,9 @@ public sealed class SavedServers
     private const long MostBytes = 256 * 1024;
     private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private readonly string _path;
-    private readonly HashSet<string> _favourites = new(StringComparer.Ordinal);
+    private HashSet<string> _favourites = new(StringComparer.Ordinal);
     // By address. The name is what the server last said, to know it by while it is off.
-    private readonly SortedDictionary<string, string> _added = new(StringComparer.Ordinal);
+    private SortedDictionary<string, string> _added = new(StringComparer.Ordinal);
 
     public SavedServers(string dataRoot)
     {
@@ -35,10 +35,10 @@ public sealed class SavedServers
 
     public void SetFavourite(string id, bool isFavourite)
     {
-        var isChanged = isFavourite
-            ? _favourites.Count < MostEntries && _favourites.Add(id)
-            : _favourites.Remove(id);
-        if (isChanged) Save();
+        if (isFavourite && _favourites.Count >= MostEntries) return;
+        var favourites = new HashSet<string>(_favourites, StringComparer.Ordinal);
+        var isChanged = isFavourite ? favourites.Add(id) : favourites.Remove(id);
+        if (isChanged) Save(favourites, _added);
     }
 
     /// <summary>Takes an address in the spelling of <see cref="ServerAddress.Normalize"/>.</summary>
@@ -46,22 +46,25 @@ public sealed class SavedServers
     {
         if (_added.TryGetValue(address, out var known) ? known == name || name.Length == 0 : _added.Count >= MostEntries)
             return;
-        _added[address] = name;
-        Save();
+        Save(_favourites, new(_added, StringComparer.Ordinal) { [address] = name });
     }
 
     public void Remove(string address)
     {
-        var wasFavourite = _favourites.Remove(address);
-        if (_added.Remove(address) || wasFavourite) Save();
+        var favourites = new HashSet<string>(_favourites, StringComparer.Ordinal);
+        var added = new SortedDictionary<string, string>(_added, StringComparer.Ordinal);
+        var wasFavourite = favourites.Remove(address);
+        if (added.Remove(address) || wasFavourite) Save(favourites, added);
     }
 
-    private void Save()
+    // What cannot be saved does not count, so that the page never shows more than there will be.
+    private void Save(HashSet<string> favourites, SortedDictionary<string, string> added)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
         var newPath = _path + ".new";
-        File.WriteAllText(newPath, JsonSerializer.Serialize(new Content([.. _favourites], new(_added)), Options));
+        File.WriteAllText(newPath, JsonSerializer.Serialize(new Content([.. favourites], new(added)), Options));
         File.Move(newPath, _path, overwrite: true);
+        (_favourites, _added) = (favourites, added);
     }
 
     private sealed record Content(string?[]? Favourites, Dictionary<string, string>? Added);

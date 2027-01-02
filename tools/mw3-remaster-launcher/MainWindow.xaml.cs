@@ -169,8 +169,7 @@ namespace MW3RemasterLauncher
                 TxtStatusReady.Text = "GAME STATUS: READY";
                 TxtStatusReady.Foreground = (System.Windows.Media.Brush)FindResource("BrushAmber");
                 BorderGameMissingAlert.Visibility = Visibility.Collapsed;
-                BtnLaunchGame.Content = _settingsMgr.Current.EngineMode == "d7vk"
-                    ? "\u25B6  LAUNCH ORIGINAL (D7VK)" : PlayCaption();
+                BtnLaunchGame.Content = LaunchCaption();
                 BtnLaunchGame.IsEnabled = true;
                 try
                 {
@@ -1083,6 +1082,8 @@ namespace MW3RemasterLauncher
                 return "Servers need the standard game. Switch off the content profile first.";
             if (!GameValidator.Validate(_settingsMgr.Current.GamePath).IsValid)
                 return "MechWarrior 3 was not found. Choose its folder first.";
+            // Such as while the original game runs, or if a part of the setup is missing.
+            if (!BtnLaunchGame.IsEnabled) return "The game cannot start at the moment. The dashboard says why.";
             // The dashboard shows how far the start is.
             TabPlay.IsChecked = true;
             _ = LaunchNativeAsync(this, new RoutedEventArgs(), ServersPanel.JoinArguments(server));
@@ -1200,6 +1201,9 @@ namespace MW3RemasterLauncher
             finally { process.Dispose(); }
         }
 
+        private string LaunchCaption() => _settingsMgr.Current.EngineMode == "d7vk"
+            ? "\u25B6  LAUNCH ORIGINAL (D7VK)" : PlayCaption();
+
         private void ResetNativeLaunchControls()
         {
             _nativeSessionActive = false;
@@ -1207,7 +1211,7 @@ namespace MW3RemasterLauncher
             BtnLaunchGame.IsEnabled = true;
             BtnInstallPack.IsEnabled = true;
             ListPacks.IsEnabled = true;
-            BtnLaunchGame.Content = PlayCaption();
+            BtnLaunchGame.Content = LaunchCaption();
         }
 
         private async Task ObserveD7VkCompletionAsync(Process process, CrashReportSessionContext context)

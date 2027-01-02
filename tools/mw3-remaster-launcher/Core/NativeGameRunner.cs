@@ -490,6 +490,7 @@ public sealed class NativeGameRunner
         var launchClock = Stopwatch.StartNew();
         void Log(string line)
         {
+            line = PlaytestDiagnostics.RedactAddressArgument(line);
             lock (logLock)
             {
                 if (!logCreated) pendingLog.Add(line);
