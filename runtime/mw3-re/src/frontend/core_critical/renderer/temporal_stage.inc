@@ -98,6 +98,8 @@ VkPipeline temporal_motion_pipeline_{};
 Buffer temporal_depth_transfer_{};
 VkDeviceSize temporal_object_validity_max_range_{0};
 std::unique_ptr<TemporalObjectRegistry> temporal_object_registry_;
+// Records the ownership and reactive replays while the render thread records the picture.
+RecordingHelper temporal_replay_helper_;
 
 Image temporal_depth_{};
 Image temporal_owner_mask_{};
@@ -212,8 +214,8 @@ int temporal_jitter_role_for_draw(const Scene &s, const Draw &d) const noexcept 
 
 // Detect per-view mixing of jittered world scenes (readback_out = false) and
 // unjittered readback scenes (readback_out = true) before command recording so
-// poisoning never happens mid-recording.
-void check_temporal_jitter_scene_mix(const Scene &s, bool readback_out) noexcept {
+// poisoning never happens mid-recording. Returns which views the scene draws.
+std::array<bool, 2> check_temporal_jitter_scene_mix(const Scene &s, bool readback_out) noexcept {
   std::array<bool, 2> seen_role{false, false};
   for (const auto &d : s.draws) {
     if (!d.count || !d.scissor.extent.width || !d.scissor.extent.height ||
@@ -230,14 +232,15 @@ void check_temporal_jitter_scene_mix(const Scene &s, bool readback_out) noexcept
     if (readback_out) {
       if (state.latched_this_frame) {
         poison_temporal_frame(mw34::temporal::Reset::external_write);
-        return;
+        return {};
       }
       state.unjittered_readback_this_frame = true;
     } else if (state.unjittered_readback_this_frame) {
       poison_temporal_frame(mw34::temporal::Reset::external_write);
-      return;
+      return {};
     }
   }
+  return seen_role;
 }
 
 std::uint32_t jitter_phase_this_frame(unsigned role, std::uint32_t count) const noexcept {
@@ -963,6 +966,44 @@ void ensure_temporal_object_pool(unsigned needed_sets) {
   temporal_slot_.object_pool_capacity = capacity;
 }
 
+// Makes what record_temporal_replay() fills. Only the render thread may allocate memory, so this
+// reserves for every draw and every skinned model, before it is known which ones have a history.
+void reserve_temporal_replay(const Scene &s) {
+  auto &slot = temporal_slot_;
+  if (!slot.replay_commands) {
+    if (!slot.replay_pool) {
+      VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+      pool_info.queueFamilyIndex = family;
+      check(f.vkCreateCommandPool(device, &pool_info, nullptr, &slot.replay_pool),
+            "temporal replay command pool");
+    }
+    VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocation.commandPool = slot.replay_pool;
+    allocation.commandBufferCount = 1;
+    check(f.vkAllocateCommandBuffers(device, &allocation, &slot.replay_commands),
+          "temporal replay commands");
+  }
+  if (!temporal_model_vert_ || !temporal_object_set_layout_ || s.draws.empty())
+    return;
+
+  const std::size_t uniform_count = s.draws.size() + 1; // the last one is the unmoved model's
+  if (uniform_count > 0xffffffffULL / temporal_object_stride_)
+    throw std::runtime_error("Temporal object uniform offsets exceed Vulkan dynamic range");
+  ensure(slot.object_ubo, temporal_object_stride_ * uniform_count,
+         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+
+  // A previous pose is used only when it has as many bones as the current one.
+  std::size_t bone_count = 1;
+  for (const auto &draw : s.draws)
+    if (draw.model && draw.model->skin && !model_skipped_this_frame(draw))
+      bone_count += draw.model->skin->current.size();
+  const VkDeviceSize bone_bytes = bone_count * sizeof(mw34::skinning::Bone);
+  if (skinRange && bone_bytes > skinRange)
+    throw std::runtime_error("Temporal previous skin palettes exceed GPU storage range");
+  ensure(slot.prev_skin, bone_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+}
+
+// Runs on the replay helper; reserve_temporal_replay() made the buffers.
 TemporalObjectPrep prepare_temporal_objects(const Scene &s,
                                             const std::vector<std::uint32_t> &skin_offsets) {
   TemporalObjectPrep prep{};
@@ -1180,13 +1221,6 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
   if (!any_active && !any_unlit_native_gpu)
     return prep;
 
-  const std::size_t ubo_slots = s.draws.size() + (any_unlit_native_gpu ? 1u : 0u);
-  if (ubo_slots > 0xffffffffULL / temporal_object_stride_)
-    throw std::runtime_error("Temporal object uniform offsets exceed Vulkan dynamic range");
-  ensure(temporal_slot_.object_ubo,
-         std::max<VkDeviceSize>(temporal_object_stride_,
-                                temporal_object_stride_ * ubo_slots),
-         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
   for (std::size_t at = 0; at < s.draws.size(); ++at) {
     if (!prep.owner_mode[at])
       continue;
@@ -1204,9 +1238,8 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
   }
 
   const auto prev_skin_bytes = prev_skin_bones.size() * sizeof(mw34::skinning::Bone);
-  if (skinRange && prev_skin_bytes > skinRange)
-    throw std::runtime_error("Temporal previous skin palettes exceed GPU storage range");
-  ensure(temporal_slot_.prev_skin, prev_skin_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+  if (prev_skin_bytes > temporal_slot_.prev_skin.size)
+    throw std::logic_error("Temporal previous skin palettes exceed the space reserved for them");
   std::memcpy(temporal_slot_.prev_skin.mapped, prev_skin_bones.data(), prev_skin_bytes);
 
   ensure_temporal_object_pool(1u + skinned_active);
@@ -1264,14 +1297,15 @@ TemporalObjectPrep prepare_temporal_objects(const Scene &s,
   return prep;
 }
 
-void transition_temporal_owner_targets(bool first_this_frame) {
+void transition_temporal_owner_targets(VkCommandBuffer commands, bool first_this_frame) {
   const VkImageLayout prev_mask_layout =
       first_this_frame ? temporal_owner_mask_layout_ : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   const VkImageLayout prev_pos_layout =
       first_this_frame ? temporal_prev_pos_layout_ : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   const VkImageLayout prev_depth_layout =
       temporal_owner_depth_layout_;
-  barrier(temporal_owner_mask_.image, prev_mask_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+  barrier_in(commands, temporal_owner_mask_.image, prev_mask_layout,
+          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
           prev_mask_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
               ? VK_ACCESS_SHADER_READ_BIT
               : (prev_mask_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
@@ -1284,7 +1318,8 @@ void transition_temporal_owner_targets(bool first_this_frame) {
                      ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
                      : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-  barrier(temporal_prev_pos_.image, prev_pos_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+  barrier_in(commands, temporal_prev_pos_.image, prev_pos_layout,
+          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
           prev_pos_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
               ? VK_ACCESS_SHADER_READ_BIT
               : (prev_pos_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
@@ -1297,7 +1332,7 @@ void transition_temporal_owner_targets(bool first_this_frame) {
                      ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
                      : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-  barrier(temporal_owner_depth_.image, prev_depth_layout,
+  barrier_in(commands, temporal_owner_depth_.image, prev_depth_layout,
           VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
           prev_depth_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
               ? VK_ACCESS_SHADER_READ_BIT
@@ -1339,16 +1374,16 @@ TemporalBarrierSource temporal_reactive_barrier_source() const noexcept {
   return {};
 }
 
-void transition_temporal_reactive_targets() {
+void transition_temporal_reactive_targets(VkCommandBuffer commands) {
   const TemporalBarrierSource source = temporal_reactive_barrier_source();
-  barrier(temporal_reactive_.image, temporal_reactive_layout_,
+  barrier_in(commands, temporal_reactive_.image, temporal_reactive_layout_,
           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, source.access,
           VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
           source.stage, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
           VK_IMAGE_ASPECT_COLOR_BIT);
   temporal_reactive_layout_ = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   // The ownership replay has just written this depth; the effects only test it.
-  barrier(temporal_owner_depth_.image, temporal_owner_depth_layout_,
+  barrier_in(commands, temporal_owner_depth_.image, temporal_owner_depth_layout_,
           VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
@@ -1360,7 +1395,7 @@ void transition_temporal_reactive_targets() {
 
 // Replays the scene's world draws once: for ownership, or (reactive) only the
 // blended ones for their coverage, tested against the finished owner depth.
-void replay_temporal_draws(const Scene &s,
+void replay_temporal_draws(VkCommandBuffer commands, const Scene &s,
                            const std::vector<VkDescriptorSet> &drawSets,
                            const std::vector<VkDescriptorSet> &skin_sets,
                            VkDescriptorSet sunSet,
@@ -1369,36 +1404,36 @@ void replay_temporal_draws(const Scene &s,
                            bool readback_out, bool reactive) {
   const bool first_this_frame = !temporal_mask_initialized_this_frame_;
   if (reactive)
-    transition_temporal_reactive_targets();
+    transition_temporal_reactive_targets(commands);
   else
-    transition_temporal_owner_targets(first_this_frame);
+    transition_temporal_owner_targets(commands, first_this_frame);
 
   VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
   rb.renderPass = reactive ? temporal_reactive_render_pass_ : temporal_mask_render_pass_;
   rb.framebuffer = reactive ? temporal_reactive_framebuffer_ : temporal_mask_framebuffer_;
   rb.renderArea = {{0, 0}, {rw, rh}};
-  f.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+  f.vkCmdBeginRenderPass(commands, &rb, VK_SUBPASS_CONTENTS_INLINE);
 
   if (reactive && first_this_frame) {
     const VkClearAttachment clear{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}};
     const VkClearRect full{{{0, 0}, {rw, rh}}, 0, 1};
-    f.vkCmdClearAttachments(cmd, 1, &clear, 1, &full);
+    f.vkCmdClearAttachments(commands, 1, &clear, 1, &full);
   }
   if (!reactive && first_this_frame && !(leading_full_clear(s) & 2u)) {
     const VkClearAttachment clears[]{{VK_IMAGE_ASPECT_COLOR_BIT, 0, {}},
                                      {VK_IMAGE_ASPECT_COLOR_BIT, 1, {}},
                                      {VK_IMAGE_ASPECT_DEPTH_BIT, 0, {}}};
     const VkClearRect full{{{0, 0}, {rw, rh}}, 0, 1};
-    f.vkCmdClearAttachments(cmd, 3, clears, 1, &full);
+    f.vkCmdClearAttachments(commands, 3, clears, 1, &full);
   }
   std::array<float, 2> current_jitter{0.f, 0.f};
   VkViewport vp{0, 0, float(rw), float(rh), 0, 1};
-  f.vkCmdSetViewport(cmd, 0, 1, &vp);
+  f.vkCmdSetViewport(commands, 0, 1, &vp);
   VkDeviceSize zero = 0;
-  f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
+  f.vkCmdBindVertexBuffers(commands, 0, 1, &vertexBuffer.buffer, &zero);
   VkBuffer boundVertices = vertexBuffer.buffer;
   // Neighbouring draws often share state. Recording it again for each of a few thousand draws
-  // takes the render thread a noticeable part of a frame.
+  // takes a noticeable part of a frame.
   VkPipeline bound_pipeline{};
   VkPipelineLayout bound_layout{};
   VkDescriptorSet bound_material{};
@@ -1420,7 +1455,7 @@ void replay_temporal_draws(const Scene &s,
           for (const auto &r : c.rects)
             rects.push_back({scaled(r), 0, 1});
           if (!rects.empty())
-            f.vkCmdClearAttachments(cmd, 1, &clear, unsigned(rects.size()), rects.data());
+            f.vkCmdClearAttachments(commands, 1, &clear, unsigned(rects.size()), rects.data());
         }
         continue;
       }
@@ -1441,7 +1476,7 @@ void replay_temporal_draws(const Scene &s,
         for (const auto &r : c.rects)
           rects.push_back({scaled(r), 0, 1});
         if (!rects.empty())
-          f.vkCmdClearAttachments(cmd, at_count, at, unsigned(rects.size()), rects.data());
+          f.vkCmdClearAttachments(commands, at_count, at, unsigned(rects.size()), rects.data());
       }
       continue;
     }
@@ -1468,7 +1503,7 @@ void replay_temporal_draws(const Scene &s,
       current_jitter = draw_jitter;
       vp.x = draw_jitter[0];
       vp.y = draw_jitter[1];
-      f.vkCmdSetViewport(cmd, 0, 1, &vp);
+      f.vkCmdSetViewport(commands, 0, 1, &vp);
     }
 
     const bool model = bool(d.model);
@@ -1508,36 +1543,36 @@ void replay_temporal_draws(const Scene &s,
                                                         owner_mode, bool(d.native_alpha),
                                                         reactive_mode);
     if (mask_pipe != bound_pipeline) {
-      f.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_pipe);
+      f.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_pipe);
       bound_pipeline = mask_pipe;
     }
     // A set bound through another layout may not count for this one.
     if (layout != bound_layout || drawSets[o.index] != bound_material) {
-      f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
+      f.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
                                 &drawSets[o.index], 0, nullptr);
       bound_layout = layout;
       bound_material = drawSets[o.index];
     }
     if (object_motion) {
       const std::uint32_t obj_offset = std::uint32_t(o.index * temporal_object_stride_);
-      f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1,
+      f.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1,
                                 &temporal_objects.sets[o.index], 1, &obj_offset);
     } else if (use_temporal_model_vert) {
-      f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1,
+      f.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1,
                                 &temporal_objects.rigid_zero_set, 1,
                                 &temporal_objects.rigid_zero_offset);
     } else if (layout == pipelineLayout) {
-      bind_soft_edge_set();
+      bind_soft_edge_set_in(commands);
     } else if (lit) {
       const auto drawSunSet = skin_sets[o.index] ? skin_sets[o.index] : sunSet;
       const std::uint32_t offset = std::uint32_t(o.index * sunStride);
       // The normal maps of set 2 are left out: this pass's fragment shaders do not light.
-      f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &drawSunSet, 1,
-                                &offset);
+      f.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &drawSunSet,
+                                1, &offset);
     }
     const VkRect2D sc = scaled(d.scissor);
     if (std::memcmp(&sc, &bound_scissor, sizeof sc) != 0) {
-      f.vkCmdSetScissor(cmd, 0, 1, &sc);
+      f.vkCmdSetScissor(commands, 0, 1, &sc);
       bound_scissor = sc;
     }
     const unsigned radial_far = uses_world_range(s, d) ? bridge_config.draw_distance : 0;
@@ -1546,14 +1581,14 @@ void replay_temporal_draws(const Scene &s,
       const auto &b = model_buffers.at(i.geometry->key);
       const bool indexed = !i.geometry->indices.empty();
       if (indexed)
-        f.vkCmdBindIndexBuffer(cmd, b.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
+        f.vkCmdBindIndexBuffer(commands, b.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
       if (i.world) {
         const VkBuffer buffers[2]{b.local.buffer, vertexBuffer.buffer};
         const VkDeviceSize offsets[2]{0, VkDeviceSize(d.first) * 32};
-        f.vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
+        f.vkCmdBindVertexBuffers(commands, 0, 2, buffers, offsets);
         boundVertices = b.local.buffer;
       } else if (boundVertices != b.local.buffer) {
-        f.vkCmdBindVertexBuffers(cmd, 0, 1, &b.local.buffer, &zero);
+        f.vkCmdBindVertexBuffers(commands, 0, 1, &b.local.buffer, &zero);
         boundVertices = b.local.buffer;
       }
       ModelPush mp{};
@@ -1570,24 +1605,24 @@ void replay_temporal_draws(const Scene &s,
         mp.base.factor[2] = float(i.color & 255) / 255.f;
         mp.base.factor[3] = i.gpu_vertices ? i.geometry_near : i.diagnostic_fog_factor;
       }
-      f.vkCmdPushConstants(cmd, layout,
+      f.vkCmdPushConstants(commands, layout,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(ModelPush), &mp);
       if (indexed)
-        f.vkCmdDrawIndexed(cmd, d.count, 1, d.first, 0, 0);
+        f.vkCmdDrawIndexed(commands, d.count, 1, d.first, 0, 0);
       else
-        f.vkCmdDraw(cmd, d.count, 1, i.world ? 0 : d.first, 0);
+        f.vkCmdDraw(commands, d.count, 1, i.world ? 0 : d.first, 0);
     } else {
       if (!fog_is_bound)
-        f.vkCmdBindVertexBuffers(cmd, 2, 1, &fogBuffer.buffer, &zero);
+        f.vkCmdBindVertexBuffers(commands, 2, 1, &fogBuffer.buffer, &zero);
       fog_is_bound = true;
       if (lit) {
         const VkBuffer buffers[2]{vertexBuffer.buffer, normalBuffer.buffer};
         const VkDeviceSize offsets[2]{0, 0};
-        f.vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
+        f.vkCmdBindVertexBuffers(commands, 0, 2, buffers, offsets);
         boundVertices = vertexBuffer.buffer;
       } else if (boundVertices != vertexBuffer.buffer) {
-        f.vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &zero);
+        f.vkCmdBindVertexBuffers(commands, 0, 1, &vertexBuffer.buffer, &zero);
         boundVertices = vertexBuffer.buffer;
       }
       TlPush tl{d.push, {}, {}, {}, {}};
@@ -1610,38 +1645,44 @@ void replay_temporal_draws(const Scene &s,
           tl.base.target[3] = p.near_z / radial_far;
         }
       }
-      f.vkCmdPushConstants(cmd, layout,
+      f.vkCmdPushConstants(commands, layout,
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(tl), &tl);
       if (d.native_alpha) {
           // Replay the same device-local TL lease and fan indices as colour.
           const auto vertex_offset = d.native_alpha->buffer_offset + d.native_alpha_vertex_offset;
           const auto index_offset = d.native_alpha->buffer_offset + d.native_alpha_index_offset;
-          f.vkCmdBindVertexBuffers(cmd, 0, 1, &d.native_alpha->buffer, &vertex_offset);
+          f.vkCmdBindVertexBuffers(commands, 0, 1, &d.native_alpha->buffer, &vertex_offset);
           boundVertices = d.native_alpha->buffer;
-          f.vkCmdBindIndexBuffer(cmd, d.native_alpha->buffer, index_offset,
+          f.vkCmdBindIndexBuffer(commands, d.native_alpha->buffer, index_offset,
                                  VK_INDEX_TYPE_UINT32);
-          f.vkCmdDrawIndexed(cmd, d.count, 1, 0, 0, 0);
+          f.vkCmdDrawIndexed(commands, d.count, 1, 0, 0, 0);
       } else {
-      f.vkCmdDraw(cmd, d.count, 1, d.first, 0);
+      f.vkCmdDraw(commands, d.count, 1, d.first, 0);
       }
     }
   }
-  f.vkCmdEndRenderPass(cmd);
+  f.vkCmdEndRenderPass(commands);
 }
 
-void record_temporal_mask_pass(const Scene &s,
-                               const std::vector<VkDescriptorSet> &drawSets,
-                               const std::vector<VkDescriptorSet> &skin_sets,
-                               VkDescriptorSet sunSet,
-                               const std::vector<unsigned> &visibility_flags,
-                               const TemporalObjectPrep &temporal_objects,
-                               bool readback_out) {
-  if (!bridge_config.temporal_inputs || !temporal_mask_framebuffer_ ||
-      rw != temporal_extent_.width || rh != temporal_extent_.height)
-    return;
+// Matches the scene's objects with their last pose and records both replays. Runs on the replay
+// helper while the render thread records the picture. Until the helper has finished, the render
+// thread leaves alone the scene, the model buffers, the model history and every temporal member
+// this reaches, and this touches nothing else that changes. It may make pipelines: Vulkan lets
+// threads share the pipeline cache, and temporal_mask_pipelines_ is used only here. The commands
+// are left open for the render thread, which adds the GPU timings and ends them.
+void record_temporal_replay(const Scene &s, const std::vector<std::uint32_t> &skin_offsets,
+                            const std::vector<VkDescriptorSet> &drawSets,
+                            const std::vector<VkDescriptorSet> &skin_sets, VkDescriptorSet sunSet,
+                            const std::vector<unsigned> &visibility_flags, bool readback_out) {
+  const auto temporal_objects = prepare_temporal_objects(s, skin_offsets);
+  const VkCommandBuffer commands = temporal_slot_.replay_commands;
+  check(f.vkResetCommandPool(device, temporal_slot_.replay_pool, 0), "reset temporal replay pool");
+  VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  check(f.vkBeginCommandBuffer(commands, &begin), "begin temporal replay");
   for (const bool reactive : {false, true})
-    replay_temporal_draws(s, drawSets, skin_sets, sunSet, visibility_flags,
+    replay_temporal_draws(commands, s, drawSets, skin_sets, sunSet, visibility_flags,
                           temporal_objects, readback_out, reactive);
   // Set after both replays: each clears its own targets on the frame's first scene.
   temporal_mask_initialized_this_frame_ = true;

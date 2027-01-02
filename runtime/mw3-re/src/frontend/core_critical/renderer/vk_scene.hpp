@@ -85,6 +85,7 @@
 #include "platform/sha256.hpp"
 #include "prepared_skinning.hpp"
 #include "prepared_skinning_check_comp.h"
+#include "recording_helper.hpp"
 #include "renderer_bridge_config.hpp"
 #include "resource_timing.hpp"
 #include "shadow_anchor.hpp"
@@ -152,6 +153,7 @@
 #endif
 
 namespace mw34::vkscene {
+using cc_mw3_re::RecordingHelper;
 // Fixture-only failure injection; no launch or runtime setting writes these.
 inline std::atomic<VkResult> native_alpha_pipeline_failure_for_test{VK_SUCCESS};
 inline std::atomic<VkResult> native_alpha_scene_pipeline_failure_for_test{VK_SUCCESS};
@@ -3557,21 +3559,23 @@ private:
     emission_draw_records += s.draws.size();
     emission_payloads += s.emissions.size();
     const auto canopy_prep = prepare_canopy(s);
+    std::array<bool, 2> jittered_roles{};
     if (bridge_config.temporal_inputs && bridge_config.temporal_jitter && temporal_world_open_ &&
         !temporal_frame_poisoned_ && !recording_backdrop && !s.hud && !s.frontend_canvas &&
         !s.guest_surface_write && !target_frontend) {
-      check_temporal_jitter_scene_mix(s, readback_out);
+      jittered_roles = check_temporal_jitter_scene_mix(s, readback_out);
     }
     const bool temporal_world_scene =
         bridge_config.temporal_inputs && temporal_world_open_ && !temporal_frame_poisoned_ &&
         !recording_backdrop && !s.hud && !s.frontend_canvas && !s.guest_surface_write &&
         s.has_depth && !target_frontend;
-    TemporalObjectPrep temporal_objects{};
+    bool records_temporal_replay = false;
     if (temporal_world_scene) {
       const auto internal = internal_world_extent();
-      if (rw == internal.width && rh == internal.height) {
-        if (temporal_targets_ready(internal.width, internal.height))
-          temporal_objects = prepare_temporal_objects(s, skin_offsets);
+      if (rw == internal.width && rh == internal.height &&
+          temporal_targets_ready(internal.width, internal.height)) {
+        reserve_temporal_replay(s);
+        records_temporal_replay = true;
       }
     }
     // Descriptor sets: one per distinct (texture, sampler).
@@ -3763,6 +3767,21 @@ private:
     ++native_alpha_scenes_;
     prepare_native_alpha_batch(s);
     prepare_native_alpha_queries(native_alpha_scene_draws_);
+    // The replay reads what was prepared above and writes only temporal state, so it can be
+    // recorded beside the picture. The variables it refers to outlive `replay_joined`.
+    const RecordingHelper::Joined replay_joined(temporal_replay_helper_);
+    if (records_temporal_replay) {
+      // Both threads ask for the jitter; with it chosen here, they only read it.
+      if (!readback_out) {
+        for (unsigned role = 0; role < 2; ++role)
+          if (jittered_roles[role])
+            latch_temporal_jitter_for_role(role);
+      }
+      temporal_replay_helper_.start([&] {
+        record_temporal_replay(s, skin_offsets, drawSets, skin_sets, sunSet, visibility_flags,
+                               readback_out);
+      });
+    }
     trace::VkFrameTrace::ScopedRecord scene_trace(
         vk_trace_, trace::Stream::Scene, trace::SubmissionKind::Scene);
     check(f.vkResetCommandPool(device, commandPool, 0), "reset command pool");
@@ -4609,9 +4628,6 @@ private:
       }
     }
     f.vkCmdEndRenderPass(cmd);
-    if (temporal_world_scene)
-      record_temporal_mask_pass(s, drawSets, skin_sets, sunSet, visibility_flags,
-                                temporal_objects, readback_out);
     if (!flare_sky_draws.empty())
       record_flare_sky_depth(s, flare_sky_draws, flare_sky_generation,
                              drawSets, drawNormalSets, sunSet, readback_out);
@@ -4660,18 +4676,25 @@ private:
                              0, nullptr);
     }
     in_attachment_layout = !readback_out;
+    temporal_replay_helper_.finish();
+    // The replay follows the picture, whose uploads and GPU-written vertices it draws.
+    const std::array<VkCommandBuffer, 2> scene_commands{cmd, temporal_slot_.replay_commands};
+    // The GPU timings end with the last commands, so that they include the replay.
+    const VkCommandBuffer last_commands = scene_commands[records_temporal_replay ? 1 : 0];
     if (profile_queries)
-      f.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+      f.vkCmdWriteTimestamp(last_commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                             profile_queries, 1);
-    scene_trace.on_before_cmd_end(cmd);
+    scene_trace.on_before_cmd_end(last_commands);
+    if (records_temporal_replay)
+      check(f.vkEndCommandBuffer(last_commands), "end temporal replay");
     const VkResult scene_end_r = f.vkEndCommandBuffer(cmd);
     scene_trace.on_cmd_ended(scene_end_r);
     check(scene_end_r, "end");
     check(f.vkResetFences(device, 1, &fence), "reset fence");
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
+    si.commandBufferCount = records_temporal_replay ? 2 : 1;
+    si.pCommandBuffers = scene_commands.data();
     check(scene_trace.submit([&] { return f.vkQueueSubmit(queue, 1, &si, fence); }),
           "submit");
     if (!recording_backdrop && !reduced_world_active)
@@ -5822,10 +5845,11 @@ private:
     f.vkUpdateDescriptorSets(device, 3, w, 0, nullptr);
   }
   // The unlit shader reads set 1, so every unlit draw needs it bound.
-  void bind_soft_edge_set() {
+  void bind_soft_edge_set() { bind_soft_edge_set_in(cmd); }
+  void bind_soft_edge_set_in(VkCommandBuffer commands) {
     if (!softDepthSet || !softDepthImage.view)
       throw std::runtime_error("Soft sprite edges: unlit draw without its depth copy");
-    f.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 1, 1,
+    f.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 1, 1,
                               &softDepthSet, 0, nullptr);
   }
   Image qualitySource;
@@ -9295,6 +9319,12 @@ private:
                VkAccessFlags src, VkAccessFlags dst, VkPipelineStageFlags ss,
                VkPipelineStageFlags ds, VkImageAspectFlags aspect,
                unsigned base = 0, unsigned levels = 1) {
+    barrier_in(cmd, img, from, to, src, dst, ss, ds, aspect, base, levels);
+  }
+  void barrier_in(VkCommandBuffer commands, VkImage img, VkImageLayout from, VkImageLayout to,
+                  VkAccessFlags src, VkAccessFlags dst, VkPipelineStageFlags ss,
+                  VkPipelineStageFlags ds, VkImageAspectFlags aspect,
+                  unsigned base = 0, unsigned levels = 1) {
     VkImageMemoryBarrier b{};
     b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     b.srcAccessMask = src;
@@ -9304,7 +9334,7 @@ private:
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = img;
     b.subresourceRange = {aspect, base, levels, 0, 1};
-    f.vkCmdPipelineBarrier(cmd, ss, ds, 0, 0, nullptr, 0, nullptr, 1, &b);
+    f.vkCmdPipelineBarrier(commands, ss, ds, 0, 0, nullptr, 0, nullptr, 1, &b);
   }
   // Round both edges independently, then derive the extent. Rounding an extent
   // alone can leave gaps between adjacent guest rectangles at fractional
