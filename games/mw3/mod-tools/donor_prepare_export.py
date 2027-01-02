@@ -308,7 +308,7 @@ def authored_eject(source, model):
         write_json(source/'payload/mod/zbd/anim'/filename, rename(value))
 
 
-def merge_cockpit(stage, source, project, model, run, bases, conversion, definition, registry):
+def merge_cockpit(stage, source, project_root, project, model, run, bases, conversion, definition, registry):
     """Append an explicitly selected own cockpit; absent selection keeps stock HUD."""
     if project.get('cockpit') is None:
         return None
@@ -316,7 +316,7 @@ def merge_cockpit(stage, source, project, model, run, bases, conversion, definit
     section = stage/'cockpit-section.json'
     write_json(section, project['cockpit'])
     request = dict(version=1, run=str(run), bases=bases['output'], conversion=str(conversion),
-                   output=str(stage/'cockpit'), section=str(section))
+                   output=str(stage/'cockpit'), section=str(section), project=str(project_root))
     overlays = source/'payload/mod/zbd/named-overlays.json'
     if overlays.exists():
         request['overlays'] = str(overlays)
@@ -563,7 +563,7 @@ def run_prepare_export(request_path, runtime, stock, *, blender=None, cancellati
         registry = shares(roster, model, project['motion_donor'], omissions, definition)
         effect_overlays = source/'payload/mod/zbd/named-overlays.json'
         effect_overlay_data = decode(effect_overlays.read_bytes()) if effect_overlays.is_file() else None
-        cockpit_visual = merge_cockpit(stage, source, project, model, run, bases,
+        cockpit_visual = merge_cockpit(stage, source, root, project, model, run, bases,
             Path(request['conversion']).parent, definition, registry)
         if cockpit_visual is None:
             name_borrowed_cage(definition, registry)
