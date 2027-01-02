@@ -17,6 +17,7 @@ public partial class GraphicsPreferencesPanel : UserControl
     private bool _supportsWorldRain;
     private bool _supportsCanopyDrops;
     private bool _supportsNightVisibility;
+    private bool _supportsAmmoMultiplier;
     private bool _supportsDaytimeLighting;
     private bool _supportsFsrUpscaling;
     private bool _hasExplicitRuntimeSupport;
@@ -33,6 +34,7 @@ public partial class GraphicsPreferencesPanel : UserControl
     public bool SupportsWorldRain => _supportsWorldRain;
     public bool SupportsCanopyDrops => _supportsCanopyDrops;
     public bool SupportsNightVisibility => _supportsNightVisibility;
+    public bool SupportsAmmoMultiplier => _supportsAmmoMultiplier;
     public bool SupportsDaytimeLighting => _supportsDaytimeLighting;
     public bool SupportsFsrUpscaling => _supportsFsrUpscaling;
 
@@ -203,6 +205,7 @@ public partial class GraphicsPreferencesPanel : UserControl
             ChkDaytimeLighting.IsChecked = settings.DaytimeLighting;
             Select(ComboNightVisibility,
                 settings.NightVisibility is "low" or "medium" or "high" ? settings.NightVisibility : "off");
+            Select(ComboAmmoMultiplier, GraphicsPreferences.SavedAmmoMultiplier(settings));
             ChkShadows.IsChecked = settings.Shadows;
             ChkShadows.IsEnabled = settings.DynamicLighting;
             ChkWaterDetail.IsChecked = settings.WaterDetail;
@@ -238,7 +241,7 @@ public partial class GraphicsPreferencesPanel : UserControl
             ChkCanopyDrops.IsChecked == true, Value(ComboNightVisibility),
             ChkDaytimeLighting.IsChecked == true,
             Value(ComboUpscaler), Value(ComboUpscaleMode), Value(ComboUpscaleSharpness),
-            Value(ComboFsrVersion));
+            Value(ComboFsrVersion), Value(ComboAmmoMultiplier));
         result.Validate();
         return result;
     }
@@ -249,17 +252,20 @@ public partial class GraphicsPreferencesPanel : UserControl
         var rain = runtime?.SupportsWorldRain == true;
         var canopy = runtime?.SupportsCanopyDrops == true;
         var nightVisibility = runtime?.SupportsNightVisibility == true;
+        var ammoMultiplier = runtime?.SupportsAmmoMultiplier == true;
         var daytimeLighting = runtime?.SupportsDaytimeLighting == true;
         var fsrUpscaling = runtime?.SupportsFsrUpscaling == true;
         var changed = explosions != _supportsEnhancedExplosions ||
             rain != _supportsWorldRain || canopy != _supportsCanopyDrops ||
             nightVisibility != _supportsNightVisibility ||
+            ammoMultiplier != _supportsAmmoMultiplier ||
             daytimeLighting != _supportsDaytimeLighting ||
             fsrUpscaling != _supportsFsrUpscaling;
         _supportsEnhancedExplosions = explosions;
         _supportsWorldRain = rain;
         _supportsCanopyDrops = canopy;
         _supportsNightVisibility = nightVisibility;
+        _supportsAmmoMultiplier = ammoMultiplier;
         _supportsDaytimeLighting = daytimeLighting;
         _supportsFsrUpscaling = fsrUpscaling;
         UpdateOptionalEffectsUi();
@@ -271,6 +277,7 @@ public partial class GraphicsPreferencesPanel : UserControl
         if (ChkEnhancedExplosions == null || ChkWorldRain == null || ChkCanopyDrops == null ||
             TxtEnhancedExplosionsStatus == null || TxtWorldRainStatus == null || TxtCanopyDropsStatus == null ||
             ComboNightVisibility == null || TxtNightVisibilityStatus == null ||
+            ComboAmmoMultiplier == null || TxtAmmoMultiplierStatus == null ||
             ChkDaytimeLighting == null || TxtDaytimeLightingStatus == null ||
             ComboUpscaler == null || TxtUpscalerStatus == null || ComboUpscaleMode == null ||
             ComboUpscaleSharpness == null || ComboFsrVersion == null ||
@@ -298,6 +305,11 @@ public partial class GraphicsPreferencesPanel : UserControl
         ComboNightVisibility.IsEnabled = _supportsNightVisibility;
         TxtNightVisibilityStatus.Visibility = _supportsNightVisibility ? Visibility.Collapsed : Visibility.Visible;
         TxtNightVisibilityStatus.Text = _supportsNightVisibility ? "" : unavailableInRuntime;
+
+        ComboAmmoMultiplier.IsEnabled = _supportsAmmoMultiplier;
+        TxtAmmoMultiplierStatus.Visibility = _supportsAmmoMultiplier
+            ? Visibility.Collapsed : Visibility.Visible;
+        TxtAmmoMultiplierStatus.Text = _supportsAmmoMultiplier ? "" : unavailableInRuntime;
 
         ComboUpscaler.IsEnabled = _supportsFsrUpscaling;
         TxtUpscalerStatus.Visibility = _supportsFsrUpscaling
