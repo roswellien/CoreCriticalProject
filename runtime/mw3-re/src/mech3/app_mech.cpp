@@ -10,6 +10,7 @@
 #include "mech3/message_panel.h"
 #include "gamez/zimage/zimg_texture.h"
 #include "mech3/app_mech.h"
+#include "mech3/ammo_multiplier.h"
 #include "mech3/app_vehicle.h"
 #include "mech3/chat_panel.h"
 #include "mech3/cheats.h"
@@ -1285,6 +1286,9 @@ void program_pilot_set_mech(int32_t roster) {
   program_view_attach(*m);  // vt+0x108
   world().player = m, weapon_world().player = m;  // the view's target again
   mech_configure(*m, cfg);  // 0x00414430
+  // Ours (#1446): the rebuild made new, unscaled bins, so in a campaign game
+  // the mech carries the launcher's ammo multiplier again.
+  if (mission_game_type() == 1) apply_ammo_multiplier(*m);
   if (program_view()) {
     program_view_look(2);     // +0x58 vt+0x10
     program_view_set_camera(cam);  // 0x0040ae70
@@ -2212,6 +2216,11 @@ bool program_vehicle_centre(void* vehicle, float out[3]) {
 bool program_mech_configure(void* mech, void* config) {
   return mech && mech_configure(*static_cast<Mech*>(mech), static_cast<Config*>(config));
 }
+// Ours (#1446): the launcher's ammo multiplier on a mech's bins and AMS (a
+// no-op at 1x, and on bins already scaled).
+void program_mech_apply_ammo_multiplier(void* mech) {
+  if (mech) apply_ammo_multiplier(*static_cast<Mech*>(mech));
+}
 int32_t program_mech_roster(const void* mech) { return static_cast<const Mech*>(mech)->pilot->roster; }
 void* program_mech_own_net(void* mech, uint32_t self) {
   return static_cast<ai::AiNet*>(ai::vehicle_net_of(*static_cast<Mech*>(mech), self));
@@ -2358,7 +2367,12 @@ void salvage_weapons(const void* ammo, SalvageMech& v) {
         while (k < bins.size() && bins[k] != x->bin) ++k;
         if (k == bins.size()) {
           bins.push_back(x->bin);
-          v.bins.push_back(x->bin->left());
+          // Ours (#1446): the campaign's stock takes original rounds, so a
+          // scaled bin's left rounds convert back through its loaded pair; an
+          // unscaled bin (loaded_scaled 0, an infinite one's left() -1 too)
+          // passes through unchanged.
+          v.bins.push_back(
+              returned_rounds(x->bin->left(), x->bin->loaded_unscaled, x->bin->loaded_scaled));
         }
         w.bin = static_cast<int32_t>(k);
       }

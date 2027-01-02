@@ -444,7 +444,7 @@ class InstalledPreparationTests(unittest.TestCase):
             ("c1-height-stream", (1,)), ("hd-movie", (1,)),
             ("mech-normal-maps", (1,)), ("missile-exhaust", (1,)),
             ("performance-monitor", (1,)), ("night-visibility", (1,)),
-            ("daytime-lighting", (1,)), ("ui-artwork", (1,)),
+            ("daytime-lighting", (1,)), ("ammo-multiplier", (1,)), ("ui-artwork", (1,)),
         )
         if expect_thor_visual_muzzle:
             expected_caps += (("thor-visual-muzzle", (1,)),)
@@ -622,6 +622,13 @@ class InstalledPreparationTests(unittest.TestCase):
             renderer.write_text(renderer.read_text(encoding="utf-8")
                                 + "bridge_config_.daytime_lighting\n", encoding="utf-8")
             self.assertIn(("daytime-lighting", (1,)), producer._source_capabilities(capable_source))
+            # The ammo multiplier needs the option and its parser call (#1446).
+            main_source.write_text(main_source.read_text(encoding="utf-8")
+                                   + "--cc-ammo-multiplier\n", encoding="utf-8")
+            self.assertNotIn(("ammo-multiplier", (1,)), producer._source_capabilities(capable_source))
+            main_source.write_text(main_source.read_text(encoding="utf-8")
+                                   + "mech3::set_ammo_multiplier(\n", encoding="utf-8")
+            self.assertIn(("ammo-multiplier", (1,)), producer._source_capabilities(capable_source))
 
     def test_fidelityfx_files_must_be_the_reviewed_ones(self):
         import fidelityfx_files

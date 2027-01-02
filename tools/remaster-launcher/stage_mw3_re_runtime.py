@@ -659,6 +659,11 @@ def _source_capabilities(source, *, executable=None, generated_files=()):
             and _file_contains_bytes(renderer_source, b"config.daytime_lighting = ")
             and _file_contains_bytes(renderer_source, b"bridge_config_.daytime_lighting")):
         caps.append(("daytime-lighting", (1,)))
+    # The launcher's Ammo Multiplier setting passes --cc-ammo-multiplier only when the runtime
+    # parses it and hands the value to the mech3 ammo multiplier (#1446).
+    if (_file_contains_bytes(main_source, b"--cc-ammo-multiplier")
+            and _file_contains_bytes(main_source, b"mech3::set_ammo_multiplier(")):
+        caps.append(("ammo-multiplier", (1,)))
     # The launcher's FSR settings pass --cc-upscaler only when the runtime parses it, hands it to
     # the renderer, was built with AMD's SDK and carries AMD's DLLs (#869). The DLL name is in
     # the executable only when the SDK was.

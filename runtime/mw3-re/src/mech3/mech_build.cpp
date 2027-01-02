@@ -542,6 +542,10 @@ bool mech_configure(Mech& m, Config* cfg) {
   for (int32_t& e : m.equipment) e = 0;
   m.set_max_speed(engine_speed(cfg->engine, max_mass(cfg->mech)));  // 0x00433030 with the XL flag
   m.x514 = 0.0f;  // 0x00424290 returns 0
+  // Ours (#1446): configuring builds new, unscaled ammo bins and resets the
+  // AMS's rounds, so the AMS's "already scaled" mark must go too; otherwise a
+  // later apply_ammo_multiplier would skip the AMS and leave it at 1x.
+  if (m.ams) m.ams->rounds_scaled = false;
   h.configure_weapons(m, cfg);
   m.heat_sinks.tech = cfg->sink_tech;
   m.heat_sinks.count = cfg->sinks;

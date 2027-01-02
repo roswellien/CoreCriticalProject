@@ -414,6 +414,8 @@ bool set_mech_skin(void* mech, void* skin);
 // (0x00414430), its roster number, and the player's mech's own net
 // (vt+0xd8, 0x004d70f0) as an ai::AiNet.
 bool program_mech_configure(void* mech, void* config);
+// Ours (#1446): the launcher's ammo multiplier on a mech's ammo bins and AMS.
+void program_mech_apply_ammo_multiplier(void* mech);
 int32_t program_mech_roster(const void* mech);
 void* program_mech_own_net(void* mech, uint32_t self);
 void program_launch_lancemates();  // app_mission.cpp: player.cpp's 0x0049e5e0

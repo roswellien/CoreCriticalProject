@@ -144,6 +144,19 @@ Weather and gameplay do not change, and an arena match's own time of day wins.
 The default is `0`. The launcher's Daytime Lighting setting passes it to
 runtimes that declare the `daytime-lighting` capability.
 
+Add `--cc-ammo-multiplier 0.5|1|1.5|2|3` to scale the ammunition the player's
+mech and the lancemates' mechs start a campaign mission with: each ammo-based
+weapon's rounds and the AMS's rounds from the loadout, times the setting and
+rounded up (at least 1 where the loadout had rounds). Enemy mechs, vehicles and
+turrets keep the original rounds. Campaign missions only: Instant Action,
+Training, multiplayer and dedicated servers are unchanged, and the cheated flag
+is not set. The campaign's ammo stock stays in the original's rounds: a field
+base reload charges the stock the original rounds the scaled rounds cost
+(rounded up), and leftover rounds returned to the stock after a mission convert
+back (rounded down, never more than was loaded). The default is `1`, the
+original game's behaviour. The launcher passes it only to runtimes that declare
+the `ammo-multiplier` capability.
+
 FXAA runs on world color before sharp HUD composition. AF uses generated mip
 levels and anisotropic world samplers; HUD sampling stays at level zero.
 SSAA resolves to the current SDL output dimensions, including readbacks and

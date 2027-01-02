@@ -6,6 +6,7 @@
 
 #include "gamez/zmodel/gmod_cull.h"
 #include "gamez/zutil/zfix.h"
+#include "mech3/ammo_multiplier.h"
 #include "mech3/dedicated_loadout.h"
 #include "mech3/dedicated_mech.h"
 #include "mech3/mech3_interp.h"
@@ -160,6 +161,10 @@ bool launch_player() {
     b.message_box(0xf30, mech_name(index));
     return false;
   }
+  // Ours (#1446): in a campaign game the player's mech carries the launcher's
+  // ammo multiplier. Only type 1 needs the test here: is_dedicated_launch is
+  // only true for type 3, and the spectator launch has already returned above.
+  if (h.game_type(game) == 1) apply_ammo_multiplier(*m);
   // The slot's selected skin of the definition's; a definition without skins
   // reads through null in the exe (every shipped one has them).
   if (const SkinSet* skins = b.dfn(m->pilot->roster)->skins; skins && !is_dedicated_launch) {
