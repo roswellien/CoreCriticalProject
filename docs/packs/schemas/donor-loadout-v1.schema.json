@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "donor-loadout-v1.schema.json",
+  "title": "donor-loadout v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "definition_sha256",
+    "configurations",
+    "equipment",
+    "canned_effects",
+    "omissions"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "definition_sha256": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/sha256"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "configurations": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 256,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "mass": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1000000000000.0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "armor": {
+            "type": "object",
+            "minProperties": 0,
+            "maxProperties": 256,
+            "propertyNames": {
+              "$ref": "#/$defs/stable_id"
+            },
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 536870912
+            },
+            "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+          },
+          "equipment": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 256,
+            "items": {
+              "$ref": "#/$defs/stable_id"
+            },
+            "uniqueItems": true
+          }
+        }
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "equipment": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 4096,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "configuration",
+          "kind",
+          "location",
+          "count",
+          "remove"
+        ],
+        "properties": {
+          "configuration": {
+            "$ref": "#/$defs/stable_id"
+          },
+          "kind": {
+            "$ref": "#/$defs/stable_id"
+          },
+          "location": {
+            "$ref": "#/$defs/stable_id"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 536870912
+          },
+          "remove": {
+            "type": "boolean"
+          }
+        }
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "canned_effects": {
+      "type": "object",
+      "minProperties": 0,
+      "maxProperties": 1024,
+      "propertyNames": {
+        "$ref": "#/$defs/stable_id"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "configuration",
+          "effect",
+          "remove"
+        ],
+        "properties": {
+          "configuration": {
+            "$ref": "#/$defs/stable_id"
+          },
+          "effect": {
+            "$ref": "#/$defs/stable_id"
+          },
+          "remove": {
+            "type": "boolean"
+          }
+        }
+      },
+      "description": "Keys are stable identities; duplicate JSON keys must be rejected before validation."
+    },
+    "omissions": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 2,
+      "items": {
+        "enum": [
+          "narc_visual",
+          "chassis_voice"
+        ]
+      },
+      "uniqueItems": true
+    }
+  },
+  "description": "Edits apply to an immutable decoded definition with matching digest. A null digest is valid only for an empty pending edit set; consumers enforce this cross-field condition.",
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "stable_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
+    }
+  }
+}

@@ -1,0 +1,10 @@
+# Authored P03 MTL fixture
+newmtl hull_steel
+Kd 0.45 0.50 0.55
+Ks 0.20 0.20 0.20
+d 1.0
+
+newmtl turret_paint
+Kd 0.75 0.30 0.15
+Ks 0.10 0.10 0.10
+d 1.0

@@ -11,6 +11,63 @@ using CoreCriticalModStudio.Core;
 using Microsoft.Win32.SafeHandles;
 using MW3RemasterLauncher.Core;
 
+if (args.Contains("__donor_env_1__") || args.Contains("__donor_env_0__"))
+    return DonorFeatureChecks.EnvironmentProbe(args);
+if (args.Contains("--donor-contract-probe")) return await DonorFeatureChecks.ProbeAsync();
+if (args.Length == 2 && args[0] == "--donor-window-probe")
+    return await DonorFeatureChecks.WindowProbeAsync(args[1]);
+if (args.Length == 2 && args[0] == DonorFileImportChecks.ProbeArgument)
+    return await DonorFileImportChecks.ProbeAsync(args[1]);
+if (args.Length == 2 && args[0] == Mw5DonorChecks.ProbeArgument)
+    return await Mw5DonorChecks.ProbeAsync(args[1]);
+if (args.Length == 2 && args[0] == Mw5DonorChecks.RealArgument)
+    return await Mw5DonorChecks.RunRealAsync(args[1]);
+if (args.Contains("--mw5-review-probe"))
+{
+    var folder = Path.Combine(Path.GetTempPath(), "Mw5Review-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        Mw5ReviewChecks.Run();
+        Mw5ReviewChecks.RunEnabledProvider(folder);
+        Console.WriteLine("PASS MW5 review regressions");
+        return 0;
+    }
+    catch (Exception error) { Console.WriteLine(error); return 1; }
+    finally { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); }
+}
+if (args.Contains("--donor-review-check"))
+{
+    int failed = 0;
+    foreach (string name in DonorReviewChecks.Cases)
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "DonorReview-" + Guid.NewGuid().ToString("N"));
+        try { DonorReviewChecks.Run(name, folder); Console.WriteLine("PASS " + name); }
+        catch (Exception error) { failed++; Console.WriteLine($"FAIL {name}: {error.GetType().Name}: {error.Message}"); }
+        finally { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); }
+    }
+    Console.WriteLine($"Donor review checks: {DonorReviewChecks.Cases.Length - failed} passed, {failed} failed.");
+    return failed == 0 ? 0 : 1;
+}
+if (args.Contains("--donor-storage-check"))
+{
+    var name = args[Array.IndexOf(args, "--donor-storage-check") + 1];
+    var folder = Path.Combine(Path.GetTempPath(), "DonorStorage-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        switch (name)
+        {
+            case "storage": DonorProjectChecks.Storage(folder); break;
+            case "refusals": DonorProjectChecks.Refusals(folder); break;
+            case "transactions": DonorProjectChecks.Transactions(folder); break;
+            case "arrays": DonorProjectChecks.Arrays(folder); break;
+            default: throw new ArgumentException("Unknown donor storage check.");
+        }
+        Console.WriteLine("PASS donor storage: " + name);
+        return 0;
+    }
+    finally { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); }
+}
+
 if (args.Contains("--fake-bridge-error"))
 {
     Console.WriteLine("""{"ok":false,"context":"LOD 1, object Torso","message":"bad: geometry"}""");
@@ -41,6 +98,21 @@ try
     Check("project file handles and concurrent creation", () => ProjectFileAccessChecks.Run(Folder("file-access")));
     Check("project storage and directory creation", () => ProjectKindChecks.RunStorage(Folder("project-storage")));
     Check("project kinds and durable JSON edits", () => ProjectKindChecks.Run(Folder("project-kind-checks")));
+    Check("pending donor storage saves and reopens without converter input", () => DonorProjectChecks.Storage(Folder("donor-storage")));
+    foreach (string name in DonorReviewChecks.Cases)
+        Check("donor review regression: " + name, () => DonorReviewChecks.Run(name, Folder("review-" + name)));
+    Check("pending state rejects malformed and contradictory projects", () => DonorProjectChecks.Refusals(Folder("donor-refusals")));
+    Check("pending transactions preserve bytes, conflicts and writer locks", () => DonorProjectChecks.Transactions(Folder("donor-transactions")));
+    Check("array insertions and removals preserve nested bytes, BOM and newlines", () => DonorProjectChecks.Arrays(Folder("donor-arrays")));
+    await CheckAsync("donor guard resolves once and propagates explicit child environments", DonorFeatureChecks.ProcessesAsync);
+    await CheckAsync("New project choices and pending UI block unavailable operations",
+        () => wpf.RunAsync("Pending donor UI", _ => DonorFeatureChecks.WindowAsync(root), TimeSpan.FromSeconds(30)));
+    await CheckAsync("ordinary-file donor import stages immutable runs, previews and reports behind the guard",
+        () => DonorFileImportChecks.RunAsync(Folder("donor-file-import")));
+    Check("MW5 donor install discovery validates layout, links and boundaries",
+        () => Mw5DiscoveryChecks.Run(Folder("mw5-discovery")));
+    await CheckAsync("Mw5DonorChecks validates MW5 pak preflight, neutral GLB, bridge import and UI controls",
+        () => Mw5DonorChecks.RunAsync(Folder("mw5-donor")));
     Check("new project template and non-empty folder refusal", NewProject);
     Check("projects refuse launcher install folders before reading or copying", ProjectInstallLocation);
     await CheckAsync("WPF checked exports, read-only input guards and installation lifecycle", WindowExportLifecycle);
@@ -241,6 +313,10 @@ void ProjectRoundTrip()
         }));
     cases.Add(("array-entry", authored, authored.Replace("[1, 2]", "[1, 3]"),
         project => project.Lod(0)["parts"]!["Torso"]!["visibility"]![1] = 3));
+    cases.Add(("array-growth", authored, authored.Replace("[1, 2]", "[1, 2,3]"),
+        project => project.Lod(0)["parts"]!["Torso"]!["visibility"]!.AsArray().Add(3)));
+    cases.Add(("array-shrink", authored, authored.Replace("[1, 2]", "[ 2]"),
+        project => project.Lod(0)["parts"]!["Torso"]!["visibility"]!.AsArray().RemoveAt(0)));
     cases.Add(("relaxed-string", authored, authored.Replace("\"authored\"", "\"+Y\""),
         project => project.Project["model"] = "+Y"));
     cases.Add(("escaped-name", authored,
@@ -340,8 +416,6 @@ void ProjectRoundTrip()
         ("array-scalar", project => project.Lod(0)["parts"]!["Torso"]!["visibility"] = null),
         ("scalar-object", project => project.Project["model"] = new JsonObject()),
         ("scalar-array", project => project.Project["model"] = new JsonArray()),
-        ("array-growth", project => ((JsonArray)project.Lod(0)["parts"]!["Torso"]!["visibility"]!).Add(3)),
-        ("array-shrink", project => ((JsonArray)project.Lod(0)["parts"]!["Torso"]!["visibility"]!).RemoveAt(0)),
         // A later invalid document must prevent an earlier valid edit being written.
         ("later-document", project => project.Studio["camera"] = new JsonArray())
     })

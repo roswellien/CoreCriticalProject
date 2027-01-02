@@ -69,6 +69,10 @@
                     <TabItem Header="LOD 1" Style="{StaticResource StudioTabItem}" />
                 </TabControl>
                 <WrapPanel DockPanel.Dock="Right" HorizontalAlignment="Right">
+                    <Button x:Name="ImportDonorButton" Content="Import donor…"
+                            Click="ImportDonor" Padding="12,5" Margin="8,0,0,4"
+                            Visibility="Collapsed" IsEnabled="False"
+                            Style="{StaticResource StudioButton}" />
                     <Button x:Name="ImportButton" Content="Import source…"
                             Click="ImportSource" Padding="12,5" Margin="8,0,0,4" IsEnabled="False"
                             Style="{StaticResource StudioButton}" />

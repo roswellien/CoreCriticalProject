@@ -17,13 +17,19 @@ public partial class MainWindow : Window
         InitializeComponent();
         PickFolder = ShowFolderPicker;
         AskToSaveChanges = ShowSaveQuestion;
+        AskNewProject = () =>
+        {
+            var dialog = new NewProjectWindow { Owner = this };
+            return dialog.ShowDialog() == true ? dialog.Options : null;
+        };
         MechEditor.BusyChanged += () => ProjectMenu.IsEnabled = !MechEditor.IsBusy;
         MechEditor.ProjectOpened += ShowProjectTitle;
     }
 
-    // Checks replace these two dialogs, which would otherwise wait for a person.
+    // Checks replace these dialogs, which would otherwise wait for a person.
     internal Func<string, string?> PickFolder { get; set; }
     internal Func<MessageBoxResult> AskToSaveChanges { get; set; }
+    internal Func<NewProjectOptions?> AskNewProject { get; set; }
 
     private void MinimizeWindow(object sender, RoutedEventArgs e) =>
         WindowState = WindowState.Minimized;
@@ -53,9 +59,16 @@ public partial class MainWindow : Window
         MechEditor.StartViewer();
     }
 
-    private async void NewMechProject(object sender, RoutedEventArgs e) =>
-        await ReplaceProjectAsync("Choose an empty folder for the new project",
-            (folder, layout) => MechProject.Create(folder, layout.TemplatePath, layout.InstallRoot));
+    private async void NewMechProject(object sender, RoutedEventArgs e)
+    {
+        if (MechEditor.IsBusy || !ConfirmDiscard()) return;
+        var options = AskNewProject();
+        if (options is null) return;
+        bool opened = await ReplaceProjectAsync("Choose an empty folder for the new project",
+            (folder, layout) => options.Create(folder, layout), askToSave: false);
+        if (opened && options.Choice == NewProjectChoice.ImportDonor && DonorImportFeature.Enabled)
+            await MechEditor.PromptAndImportDonorAsync();
+    }
 
     private async void OpenProject(object sender, RoutedEventArgs e) =>
         await ReplaceProjectAsync("Open a mech project folder",
@@ -63,19 +76,24 @@ public partial class MainWindow : Window
 
     // The current project stays open, with its edits, until its replacement has been read.
     // Changes are offered for saving first because the user may reopen the same folder.
-    private async Task ReplaceProjectAsync(
-        string pickerTitle, Func<string, ModStudioLayout, MechProject> readProject)
+    private async Task<bool> ReplaceProjectAsync(
+        string pickerTitle, Func<string, ModStudioLayout, MechProject> readProject, bool askToSave = true)
     {
-        if (MechEditor.IsBusy || !ConfirmDiscard()) return;
+        if (MechEditor.IsBusy || (askToSave && !ConfirmDiscard())) return false;
         var folder = PickFolder(pickerTitle);
-        if (folder is null) return;
+        if (folder is null) return false;
         try
         {
             MechEditor.Layout ??= ModStudioLayout.Discover(AppContext.BaseDirectory);
             var replacement = readProject(folder, MechEditor.Layout);
             await MechEditor.UseProjectAsync(replacement);
+            return true;
         }
-        catch (Exception error) { MechEditor.ShowError(error); }
+        catch (Exception error)
+        {
+            MechEditor.ShowError(error);
+            return false;
+        }
     }
 
     private void SaveProject(object sender, RoutedEventArgs e) => MechEditor.SaveProject();

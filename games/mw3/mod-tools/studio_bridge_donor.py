@@ -1,0 +1,117 @@
+"""Default-off donor bridge contracts for files and decoded MW5 inventories.
+
+The flag is resolved once from the process environment. Requests and projects cannot
+enable it. Later donor modules extend these fixed sibling entry points.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+FEATURE_ENVIRONMENT = "CORE_CRITICAL_STUDIO_DONOR_IMPORT"
+ENABLED = os.environ.get(FEATURE_ENVIRONMENT) == "1"
+OPERATIONS = ("donor-import", "mw3-read-controller", "donor-fit", "prepare-export")
+MOD_TOOLS_DIR = Path(__file__).resolve().parent
+DONOR_IMPORT_PATH = MOD_TOOLS_DIR / "donor_import.py"
+
+# Result spellings are shared across PRs.
+# In particular, summary is not controller_summary, and preparation returns provenance.
+RESULT_FIELDS = {
+    "donor-import": ("import", "skeleton", "exterior", "cockpit"),
+    "mw3-read-controller": ("definition", "controllers", "motions", "summary"),
+    "donor-fit": ("candidate", "report", "lods", "cockpit"),
+    "prepare-export": ("prepared_source", "report", "inventory", "provenance"),
+}
+
+
+def capabilities() -> dict[str, str]:
+    """Report guarded when disabled, and exact handler availability when enabled."""
+    if not ENABLED:
+        return dict.fromkeys(OPERATIONS, "guarded")
+    return {
+        "donor-import": "available",
+        "mw3-read-controller": "unavailable",
+        "donor-fit": "unavailable",
+        "prepare-export": "unavailable",
+    }
+
+
+def register_commands(subparsers: Any) -> None:
+    """Keep executable selection on the CLI, outside request/project data."""
+    for operation in OPERATIONS:
+        help_text = (
+            "import a local model file or decoded MW5 inventory into an immutable run"
+            if operation == "donor-import"
+            else "donor operation (not available yet)"
+        )
+        parser = subparsers.add_parser(operation, help=help_text)
+        parser.add_argument("--request", type=Path, required=True)
+        if operation in ("mw3-read-controller", "prepare-export"):
+            parser.add_argument("--runtime", type=Path, required=True)
+            parser.add_argument("--install", type=Path, required=True)
+        if operation != "mw3-read-controller":
+            parser.add_argument("--blender", type=Path, default=None)
+        if operation == "donor-import":
+            parser.add_argument("--plain-color", type=str, default=None)
+            parser.add_argument("--uv-generation", type=str, default=None)
+
+
+def _load_fixed_sibling(module_name: str, module_path: Path) -> ModuleType:
+    """Load a sibling donor module by exact path without sys.path search."""
+    if not module_path.is_file():
+        raise RuntimeError(f"missing local sibling {module_path.name}")
+    existing = sys.modules.get(module_name)
+    existing_file = getattr(existing, "__file__", None) if existing is not None else None
+    if existing is not None and existing_file is not None:
+        try:
+            if os.path.samefile(existing_file, module_path):
+                return existing
+        except OSError:
+            pass
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"could not load {module_path.name}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def dispatch(arguments: Any) -> dict[str, Any]:
+    """Fail before opening any request, output directory, runtime or stock archive."""
+    operation = arguments.command
+    if not ENABLED:
+        message = "Donor import is disabled in this bridge process."
+    elif not _absolute_local(arguments.request):
+        message = "--request must name an absolute local JSON file."
+    elif operation in ("mw3-read-controller", "prepare-export") and (
+        not _absolute_local(arguments.runtime) or not _absolute_local(arguments.install)
+    ):
+        message = "--runtime and --install must be absolute machine-setting paths."
+    elif getattr(arguments, "blender", None) is not None and not _absolute_local(arguments.blender):
+        message = "--blender must name an absolute local machine-setting path."
+    elif operation == "donor-import":
+        try:
+            importer = _load_fixed_sibling("donor_import", DONOR_IMPORT_PATH)
+            return importer.run_donor_import(
+                arguments.request,
+                blender=getattr(arguments, "blender", None),
+                plain_color_arg=getattr(arguments, "plain_color", None),
+                uv_generation=getattr(arguments, "uv_generation", None),
+            )
+        except Exception as error:
+            context = getattr(error, "context", operation)
+            detail = getattr(error, "detail", str(error))
+            return {"ok": False, "context": context, "message": detail}
+    else:
+        message = "This donor operation is unavailable in this build. No files were read or written."
+    return {"ok": False, "context": operation, "message": message}
+
+
+def _absolute_local(path: Path) -> bool:
+    return path.is_absolute() and not str(path).replace("\\", "/").startswith("//")
