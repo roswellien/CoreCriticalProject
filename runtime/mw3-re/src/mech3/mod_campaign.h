@@ -22,6 +22,12 @@ struct CampaignMission {
   int32_t bases = -1;    // the field bases (+0xa8) set here, -1 carried on
   std::string op;        // the op= heading it falls under ("" before any)
   int line = 0;          // its line in the file
+  // Ours (#1020): the line's name for next=/branch= to aim at, and their
+  // resolved targets (a later place, 0 end, -1 unset).
+  std::string id;
+  int32_t next = -1;
+  int32_t branch_complete = -1;  // branch=secondary_complete
+  int32_t branch_failed = -1;    // branch=secondary_failed
 };
 
 struct ModCampaign {
@@ -29,14 +35,18 @@ struct ModCampaign {
   std::string file;  // as campaign= gives it, relative to the mod
   std::string id;    // the file's name without .txt: its pilots' folder
   std::string name, stock = "default", movie_start, movie_end;
+  // For the campaign's card in the chooser; "" when the file does not set them.
+  std::string description, picture, author;
   std::vector<CampaignMission> missions;
   std::string error;  // why it cannot be played, "" when it can
 };
 
 // The file's lines: name=, stock=default, movie_start=, movie_end=,
-// op=<heading> [bases=N], mission=<world> <n> [briefing|-] [movie|-]
-// [bases=N]; # a comment. Every line must read (a typo would drop a
-// mission): false with `out->error` naming the first line that does not.
+// description=, picture=, author=, op=<heading> [bases=N],
+// mission=<world> <n> [briefing|-] [movie|-] [bases=N] [id=],
+// next=<id|end> and branch=<condition> <id|end> on the mission above them;
+// # a comment. Every line must read (a typo would drop a mission): false
+// with `out->error` naming the first line that does not.
 bool campaign_parse(const std::string& text, ModCampaign* out);
 
 // campaign=<file> of the mod at `mod_path` (folder name `mod`): the name
@@ -47,6 +57,22 @@ bool campaign_load(const std::string& mod_path, const std::string& mod, const st
 
 // The first mission whose world `known` refuses, null when all are known.
 const CampaignMission* campaign_missing_world(const ModCampaign& c, const std::function<bool(const std::string&)>& known);
+
+// Ours (#1020): the outcome of a won mission's secondary objectives, as the
+// debriefing reads them: none shown, all shown done, or not all done.
+enum class SecondaryOutcome { kNone, kAllDone, kNotAllDone };
+
+// Ours (#1020): the place a won mission at `place` (1-based) goes to with that
+// outcome: a matching branch=, else next=, else the next line; 0 for the
+// campaign's end (`end`, or no later line). `why`, when given, names the rule
+// that chose ("secondary_complete", "secondary_failed", "next",
+// "the next line"). Pure: the tests need no game.
+int32_t campaign_next_place(const ModCampaign& c, int32_t place, SecondaryOutcome outcome, const char** why = nullptr);
+// Ours (#1020): true when the mission at `place` starts its world afresh:
+// unless every mission that can lead to it (by branch, by next, or by
+// following on) is on the same world. With no branch keys, the line above
+// only, as before.
+bool campaign_world_start(const ModCampaign& c, int32_t place);
 
 // The campaigns of the mounted mods, in the mods' order (mods_mount).
 std::vector<ModCampaign>& mod_campaigns();

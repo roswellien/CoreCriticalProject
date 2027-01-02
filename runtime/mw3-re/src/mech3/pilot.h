@@ -10,6 +10,7 @@
 
 #include "gamez/zgame/unported.h"
 #include "mech3/mech_config.h"
+#include "mech3/mod_campaign.h"  // SecondaryOutcome (#1020); this header reads only the standard ones
 
 // The pilot (docs/pilot.md): the player's record at [0x0060861c], one per
 // file in pilots\, and the five games it owns (the campaign saves, Instant
@@ -207,7 +208,9 @@ class CampaignGame : public Game {
   // Ours: next_mission's advance (campaign_advance) to the next mission's
   // operation and number, and the field bases there (3 at an operation's
   // first mission and at Op 4 Mission 4, else carried). True when over.
-  virtual bool advance(int32_t& op, int32_t& m, int32_t& bases) const;
+  // `secondary` (#1020): the won mission's secondary-objective outcome when
+  // the caller has one; the original's campaign does not branch, ignores it.
+  virtual bool advance(int32_t& op, int32_t& m, int32_t& bases, SecondaryOutcome secondary = SecondaryOutcome::kNone) const;
   // Ours: the pilot screen's movie before this game's briefing (inline in
   // pilot_menu: fmv.zrd's "campaign" at Op 1 Mission 1), null for none.
   virtual const char* intro_movie() const { return mission_number() == 1 && operation() == 1 ? "campaign" : nullptr; }
@@ -250,13 +253,21 @@ class ModCampaignGame : public CampaignGame {
   int32_t mission_number() const override;
   int32_t world_index() const override;  // the line's world, -1 when gone
   bool restore() override;           // not at a world's start (the first, or a new world)
-  bool advance(int32_t& op, int32_t& m, int32_t& bases) const override;  // the next line; past the last, over
+  bool advance(int32_t& op, int32_t& m, int32_t& bases, SecondaryOutcome secondary = SecondaryOutcome::kNone) const override;  // the win's choice, else next=, else the next line; past the last, over
   const char* intro_movie() const override;  // movie_start= before the first line
   const char* briefing() const;      // the line's briefing, null for the original's brief_<world><n>
   const char* movie() const;         // the line's movie before its briefing, null for none
-  bool world_start() const;          // the first line, or a world other than the line before's
-  bool last() const;                 // the list's last line
+  bool world_start() const;          // the first line, or one several worlds can lead to
+  // The mission must not go on in the world a won mission left loaded: it starts its world
+  // afresh, or the player kept its old save (b0 is 1 only for a game the win just filed).
+  bool needs_clean_world() const { return world_start() || !b0; }
+  bool last() const;                 // the win chose the end, else the list's last line
   const struct CampaignMission* entry() const;  // its line, null past the list
+  // Ours (#1020): the win's outcome (WinState::enter hands it over
+  // while the mission's objectives are still loaded), so last() and
+  // advance() give the same answer for the one win.
+  void set_win_outcome(SecondaryOutcome outcome);
+  int32_t win_next_ = -1;  // the win's chosen place (0 the campaign's end), -1 none yet
 };
 // The campaign games a pilot makes: a mod campaign's while one is entered
 // (mod_campaign.h, campaign_enter), else the original's.

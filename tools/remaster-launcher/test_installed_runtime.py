@@ -448,7 +448,69 @@ class InstalledPreparationTests(unittest.TestCase):
         )
         if expect_thor_visual_muzzle:
             expected_caps += (("thor-visual-muzzle", (1,)),)
+        # The campaign parser reads the card keys and the report names the capability.
+        expected_caps += (("campaign-card-keys", (1,)),)
+        # The campaign parser reads next=/branch=/id= and the report names the capability (#1020).
+        expected_caps += (("campaign-branches", (1,)),)
         self.assertEqual(repo_caps, expected_caps)
+
+    def test_campaign_card_keys_capability_requires_parser_and_report_text(self):
+        import stage_mw3_re_runtime as producer
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            campaign = source / "runtime/mw3-re/src/mech3/mod_campaign.cpp"
+            report = source / "runtime/mw3-re/src/upgrades/mods/content_report.cpp"
+            campaign.parent.mkdir(parents=True)
+            report.parent.mkdir(parents=True)
+            parser_text = ('upgrades::reference::key_is(key, "description")\n'
+                           'upgrades::reference::key_is(key, "picture")\n'
+                           'upgrades::reference::key_is(key, "author")\n')
+            report_text = '{"capabilities", {{"campaign-card-keys", Json::array({1})}}}'
+            campaign.write_text(parser_text, encoding="utf-8")
+            report.write_text(report_text, encoding="utf-8")
+            self.assertIn(("campaign-card-keys", (1,)), producer._source_capabilities(source))
+            # Absent when the parser lacks any one of the new keys.
+            campaign.write_text(parser_text.replace('key_is(key, "picture")', ""), encoding="utf-8")
+            self.assertNotIn(("campaign-card-keys", (1,)), producer._source_capabilities(source))
+            campaign.write_text(parser_text, encoding="utf-8")
+            # Absent when the content report does not name the capability.
+            report.write_text("{}", encoding="utf-8")
+            self.assertNotIn(("campaign-card-keys", (1,)), producer._source_capabilities(source))
+            report.write_text(report_text, encoding="utf-8")
+            # And absent when either file is missing entirely.
+            campaign.unlink()
+            self.assertNotIn(("campaign-card-keys", (1,)), producer._source_capabilities(source))
+
+    def test_campaign_branches_capability_requires_parser_and_report_text(self):
+        import stage_mw3_re_runtime as producer
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            campaign = source / "runtime/mw3-re/src/mech3/mod_campaign.cpp"
+            report = source / "runtime/mw3-re/src/upgrades/mods/content_report.cpp"
+            campaign.parent.mkdir(parents=True)
+            report.parent.mkdir(parents=True)
+            parser_text = ('upgrades::reference::key_is(key, "next")\n'
+                           'upgrades::reference::key_is(key, "branch")\n'
+                           "take_id(words, &m.id, &why)\n")
+            report_text = '{"capabilities", {{"campaign-branches", Json::array({1})}}}'
+            campaign.write_text(parser_text, encoding="utf-8")
+            report.write_text(report_text, encoding="utf-8")
+            self.assertIn(("campaign-branches", (1,)), producer._source_capabilities(source))
+            # Absent when the parser lacks any one of the branch markers (#1020).
+            for marker in ('key_is(key, "next")', 'key_is(key, "branch")', "take_id(words"):
+                with self.subTest(missing=marker):
+                    campaign.write_text(parser_text.replace(marker, ""), encoding="utf-8")
+                    self.assertNotIn(("campaign-branches", (1,)), producer._source_capabilities(source))
+            campaign.write_text(parser_text, encoding="utf-8")
+            # Absent when the content report does not name the capability.
+            report.write_text("{}", encoding="utf-8")
+            self.assertNotIn(("campaign-branches", (1,)), producer._source_capabilities(source))
+            report.write_text(report_text, encoding="utf-8")
+            # And absent when either file is missing entirely.
+            campaign.unlink()
+            self.assertNotIn(("campaign-branches", (1,)), producer._source_capabilities(source))
 
     def test_thor_visual_muzzle_capability_requires_all_six_source_files(self):
         import stage_mw3_re_runtime as producer

@@ -650,6 +650,9 @@ bool mod_file_is_gameplay(const std::string& rel) {
   auto starts = [&](const char* b) { return name.rfind(b, 0) == 0; };
   if (name == "mod.txt" || name == "strings.txt" || !zutl::mod_may_serve(rel)) return false;
   if (p.rfind("music/", 0) == 0 || p.rfind("video/", 0) == 0) return false;
+  // A campaign card's picture (.rgba) is looks only: it must not change which
+  // saves or multiplayer games match.
+  if (ends(".rgba")) return false;
   if (ends(".png") || ends(".wav") || ends(".ogg") || ends(".txt") || ends(".avi") || ends(".zimg")) return false;
   if (ends(".zbd") && (starts("rimage") || starts("rmechtex") || starts("rtexture") || starts("texture") || starts("mechtex") ||
                        starts("sounds")))
@@ -769,6 +772,8 @@ std::vector<std::string> mod_files(const std::string& path) {
     if (f->is_regular_file(ec)) {
       const std::string rel = lower(fs::relative(f->path(), path, ec).generic_string());
       if (mod_own_file(rel)) continue;
+      // A card picture (.rgba) is not gameplay, so it never makes two mods conflict.
+      if (rel.size() >= 5 && rel.compare(rel.size() - 5, 5, ".rgba") == 0) continue;
       // Stock shares belong to the declaring mech row. Duplicate rows are
       // already reported by rows_taken; independent registries compose.
       if (rel == kStockShareFile) continue;

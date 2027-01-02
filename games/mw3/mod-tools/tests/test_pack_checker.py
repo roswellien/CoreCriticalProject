@@ -566,6 +566,19 @@ class PackCheckerTests(unittest.TestCase):
         self.assertEqual(pack_checker._item_line({"name": "Vintage (Alt)", "kind": "skin"}),
                          "Vintage (Alt), skin")
 
+    def test_report_capabilities_example_is_accepted_and_an_unknown_name_refused(self) -> None:
+        text = (EXAMPLES / "example-content-report-capabilities.json").read_text(encoding="utf-8")
+        report = pack_checker.parse_report(text)
+        self.assertEqual(report["report_version"], "1.10")
+        self.assertEqual(
+            report["capabilities"], {"campaign-card-keys": [1], "campaign-branches": [1]}
+        )
+
+        report["capabilities"]["no-such-capability"] = [1]
+        with self.assertRaises(pack_checker.ReportUnreadableError) as raised:
+            pack_checker.parse_report(json.dumps(report))
+        self.assertIn("unknown field", str(raised.exception))
+
     def test_report_with_an_unknown_major_version_is_refused(self) -> None:
         pack = copy_pack(EXAMPLES / "valid" / "gameplay-only", self.root / "gameplay-only")
         report = make_report("example-gameplay")

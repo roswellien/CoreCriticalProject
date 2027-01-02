@@ -17,7 +17,7 @@ struct ContentReportOptions {
     std::vector<std::string> hud_artwork;
 };
 
-// Contract 3, version 1.4: one deterministic JSON document, with a trailing newline.
+// Contract 3, version 1.9: one deterministic JSON document, with a trailing newline.
 // Reads only; never initializes SDL, mounts content, migrates ticks or writes.
 // Invalid/unreadable library, install or context arguments throw a plain exception.
 std::string content_report(const std::string &install, const std::string &write_dir,

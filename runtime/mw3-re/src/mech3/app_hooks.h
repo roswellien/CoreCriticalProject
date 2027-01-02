@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "mech3/lance_armor.h"
+#include "mech3/mod_campaign.h"  // SecondaryOutcome (#1020); this header reads only the standard ones
 
 #include "gamez/zgame/zgameapp.h"
 
@@ -806,6 +807,14 @@ class Engine : public zgame::AppHooks {
   // 1 and Op 4 Mission 4: a world's start); a mod campaign's by its list.
   virtual bool campaign_ends_at(int32_t op, int32_t mission) { return op == 4 && mission == 6; }
   virtual bool campaign_world_start(int32_t op, int32_t mission) { return mission == 1 || (op == 4 && mission == 4); }
+  // Ours (#1020): the mission that follows a win needs a clean copy of the very world the won mission leaves
+  // loaded (a mod campaign's join of several worlds, or an old save kept); never in the original's campaign.
+  virtual bool campaign_next_reloads_world() { return false; }
+  // Ours (#1020): a won mission's secondary-objective outcome, handed over at
+  // the win while the objectives are still loaded (the Win State, the same
+  // read the debriefing makes), before campaign_ends_at is asked; the
+  // original's campaign does not branch, so the default does nothing.
+  virtual void campaign_win_outcome(SecondaryOutcome outcome) { (void)outcome; }
   // The Load state's start of the briefing's script (inline in 0x00409440:
   // the list +0x11220's playing byte set, its current entry the first).
   virtual void briefing_script_start(Handle s) {

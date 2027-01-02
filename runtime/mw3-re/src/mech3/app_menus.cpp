@@ -848,9 +848,9 @@ bool launch_player();  // 0x00491150 (mech3/mission_launch.h, whose mech headers
 namespace {
 BriefingScreen* briefing_of(const GameEngine& e, Handle s) { return dynamic_cast<BriefingScreen*>(e.screen_of(s)); }
 // The launch's mod campaign game: the chosen pilot's, from the menus (a debug start's is not).
-const ModCampaignGame* mod_game(const GameEngine::Launch& l) {
-  const Pilot* p = l.keep_pilot ? current_pilot() : nullptr;
-  return p ? dynamic_cast<const ModCampaignGame*>(p->current) : nullptr;
+ModCampaignGame* mod_game(const GameEngine::Launch& l) {
+  Pilot* p = l.keep_pilot ? current_pilot() : nullptr;
+  return p ? dynamic_cast<ModCampaignGame*>(p->current) : nullptr;
 }
 }  // namespace
 
@@ -974,6 +974,16 @@ bool GameEngine::campaign_ends_at(int32_t op, int32_t mission) {
 bool GameEngine::campaign_world_start(int32_t op, int32_t mission) {
   const ModCampaignGame* mod = mod_game(launch_);
   return mod ? mod->world_start() : Engine::campaign_world_start(op, mission);
+}
+bool GameEngine::campaign_next_reloads_world() {
+  const ModCampaignGame* mod = mod_game(launch_);
+  return mod && mod->needs_clean_world() && missions().current == mod->world_index();
+}
+// Ours (#1020): the win's secondary-objective outcome, handed to the launch's
+// mod campaign game (the original's campaign does not branch: the Engine's
+// default takes it and does nothing).
+void GameEngine::campaign_win_outcome(SecondaryOutcome outcome) {
+  if (ModCampaignGame* mod = mod_game(launch_)) mod->set_win_outcome(outcome);
 }
 
 void GameEngine::briefing_script_start(Handle s) {

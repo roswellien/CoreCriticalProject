@@ -194,6 +194,8 @@ class GameEngine : public Engine {
   const char* campaign_end_movie() override;  // movie_end= (ours)
   bool campaign_ends_at(int32_t op, int32_t mission) override;      // the list's last line (ours)
   bool campaign_world_start(int32_t op, int32_t mission) override;  // ModCampaignGame::world_start (ours)
+  bool campaign_next_reloads_world() override;                      // ours (#1020)
+  void campaign_win_outcome(SecondaryOutcome outcome) override;      // ModCampaignGame::set_win_outcome (ours, #1020)
   const char* game_text(int32_t slot) override;  // the pilot's game's vt+0x04 .. +0x10
   Handle pilot_campaign(Handle p) override;      // 0x00479440: the launch's game
   void mission_results(uint8_t a, uint8_t b) override;  // 0x0047ae10

@@ -714,7 +714,12 @@ void DebriefScreen::on_button(int32_t id, int32_t a, int32_t b) {
       return;
     }
     if (!e.mission_failed() && no_cheat) {
-      e.mission_cleanup(0);
+      // Ours (#1020): where several worlds lead to the next mission it starts its world afresh, as it does
+      // when resumed from its save, so a world kept from this mission is not carried into it. The same when
+      // the player kept an older save of it: that save is loaded onto a clean world.
+      const bool starts_afresh = e.campaign_next_reloads_world();
+      e.mission_cleanup(starts_afresh ? 1 : 0);
+      if (starts_afresh) e.anim_reset();
     } else {
       e.campaign_reset_lancemates();
       int32_t op = 0, mission = 0;

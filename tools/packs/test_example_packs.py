@@ -214,6 +214,20 @@ class ExamplePacks(unittest.TestCase):
                         })
                 self.assertEqual(source["adds"]["skins"], expected_items)
 
+    def test_example_capabilities_report_matches_its_schema(self) -> None:
+        schema = read_json(SCHEMAS / "content-report-v1.schema.json")
+        report = read_json(EXAMPLES / "example-content-report-capabilities.json")
+        self.assertEqual(report["report_version"], "1.10")
+        self.assertEqual(report["capabilities"], {"campaign-card-keys": [1], "campaign-branches": [1]})
+        self.assertEqual(json_schema_subset.find_violations(report, schema), [])
+
+    def test_capabilities_report_rejects_an_unknown_name(self) -> None:
+        schema = read_json(SCHEMAS / "content-report-v1.schema.json")
+        report = read_json(EXAMPLES / "example-content-report-capabilities.json")
+        report["capabilities"]["no-such-capability"] = [1]
+        violations = json_schema_subset.find_violations(report, schema)
+        self.assertEqual([v.keyword for v in violations], ["additionalProperties"])
+
     def test_skin_lod_report_rejects_invalid_lods(self) -> None:
         schema = read_json(SCHEMAS / "content-report-v1.schema.json")
         for lod in [-1, 2, True, "0", None, 0.0]:

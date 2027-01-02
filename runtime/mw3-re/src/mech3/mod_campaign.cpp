@@ -2,6 +2,7 @@
 #include "mech3/pilot_menu.h"
 
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +14,7 @@
 #include "mech3/pilot.h"
 #include "upgrades/mods/campaign_entries.h"
 #include "upgrades/mods/content_io.h"
+#include "upgrades/mods/pack_manifest.h"
 #include "upgrades/reference/reference.h"
 
 namespace mech3 {
@@ -48,7 +50,65 @@ bool take_bases(std::vector<std::string>& words, int32_t* bases, std::string* wh
   }
   return true;
 }
+// id=<word> on a mission= line, read the way bases= is: the line's name for
+// next=/branch= to aim at. Letters, digits, _ and -, up to 64, never "end"
+// (any case), once in the file (#1020).
+bool take_id(std::vector<std::string>& words, std::string* id, std::string* why) {
+  for (size_t i = 0; i < words.size(); ++i) {
+    if (lower(words[i]).rfind("id=", 0) != 0) continue;
+    const std::string word = words[i], value = word.substr(3);
+    words.erase(words.begin() + static_cast<long>(i));
+    for (const std::string& other : words)
+      if (lower(other).rfind("id=", 0) == 0) return *why = other + ": a second id", false;
+    if (value.empty() || value.size() > 64)
+      return *why = word + ": an id is 1 to 64 letters, digits, _ or -", false;
+    for (char c : value)
+      if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-')
+        return *why = word + ": an id is letters, digits, _ or -", false;
+    if (lower(value) == "end") return *why = word + ": an id is never end", false;
+    *id = value;
+    return true;
+  }
+  return true;
+}
 bool plain_name(const std::string& s) { return !s.empty() && s.find_first_of("/\\. \t") == std::string::npos; }
+// A safe pack-relative path to a .rgba file that has a name before the extension.
+bool picture_path_valid(const std::string& path) {
+  const std::string extension = ".rgba";
+  if (!pack_relative_path_valid(path) || path.size() <= extension.size()) return false;
+  const size_t stem_end = path.size() - extension.size();
+  return path.compare(stem_end, extension.size(), extension) == 0 && path[stem_end - 1] != '/';
+}
+// The card keys (description=, picture=, author=), each at most once: for the
+// campaign's card in the chooser. The texts hold no control character and stay
+// within their byte limits; the picture is a safe pack-relative .rgba file.
+bool take_card_key(const std::string& key, const std::string& value, ModCampaign* out, std::string* why) {
+  std::string* field = key == "description" ? &out->description : key == "picture" ? &out->picture : &out->author;
+  const size_t limit = key == "description" ? 300 : key == "author" ? 80 : 0;
+  if (value.empty()) {
+    *why = "no value";
+    return false;
+  }
+  if (!field->empty()) {
+    *why = "a second " + key + "= line";
+    return false;
+  }
+  if (limit != 0 && value.size() > limit) {
+    *why = key + "= is over " + std::to_string(limit) + " bytes";
+    return false;
+  }
+  for (unsigned char c : value)
+    if (c < 0x20 || c == 0x7f) {
+      *why = "a control character in the value";
+      return false;
+    }
+  if (key == "picture" && !picture_path_valid(value)) {
+    *why = "the picture is a file in the mod ending in .rgba";
+    return false;
+  }
+  *field = value;
+  return true;
+}
 }  // namespace
 
 bool campaign_parse(const std::string& text, ModCampaign* out) {
@@ -56,6 +116,15 @@ bool campaign_parse(const std::string& text, ModCampaign* out) {
   std::string op;
   int n = 0, op_line = 0;  // an op= waiting for its first mission
   int32_t op_bases = -1;
+  int pending = -1;  // the last mission= line's index, for next=/branch= (-1 none yet)
+  struct Target {    // a next=/branch= line, resolved after the whole file is read
+    size_t mission;   // the mission the line belongs to
+    int line;         // its line, for refusals
+    std::string raw;  // the line as written
+    std::string word; // the target id, or "end"
+    int which;        // 0 next=, 1 branch=secondary_complete, 2 branch=secondary_failed
+  };
+  std::vector<Target> targets;
   auto refuse = [&](const std::string& line, const std::string& why) {
     out->error = "line " + std::to_string(n) + ": " + line + ": " + why;
     return false;
@@ -75,6 +144,9 @@ bool campaign_parse(const std::string& text, ModCampaign* out) {
       if (key == "stock" && lower(value) != "default") return refuse(line, "only stock=default (the original's new-campaign stock) for now");
       if (key != "name" && !plain_name(value)) return refuse(line, "a movie is fmv.zrd's name, one word");
       field = key == "stock" ? "default" : value;
+    } else if (upgrades::reference::key_is(key, "description") || upgrades::reference::key_is(key, "picture") || upgrades::reference::key_is(key, "author")) {
+      std::string why;
+      if (!take_card_key(key, value, out, &why)) return refuse(line, why);
     } else if (upgrades::reference::key_is(key, "op")) {
       std::istringstream ws(value);
       std::vector<std::string> words;
@@ -87,6 +159,7 @@ bool campaign_parse(const std::string& text, ModCampaign* out) {
       if (op.empty()) return refuse(line, "an operation needs its heading");
       if (op_line) return out->error = "line " + std::to_string(op_line) + ": an op= with no mission after it", false;
       op_line = n, op_bases = bases;
+      pending = -1;  // an op= heading takes the missions after it; a next=/branch= there has none above it
     } else if (upgrades::reference::key_is(key, "mission")) {
       std::istringstream ws(value);
       std::vector<std::string> words;
@@ -94,7 +167,8 @@ bool campaign_parse(const std::string& text, ModCampaign* out) {
       CampaignMission m;
       std::string why;
       if (!take_bases(words, &m.bases, &why)) return refuse(line, why);
-      if (words.size() < 2 || words.size() > 4) return refuse(line, "mission=<world> <number> [briefing] [movie] [bases=N]");
+      if (!take_id(words, &m.id, &why)) return refuse(line, why);
+      if (words.size() < 2 || words.size() > 4) return refuse(line, "mission=<world> <number> [briefing] [movie] [bases=N] [id=]");
       if (!plain_name(words[0])) return refuse(line, "the world is a folder's name, one word");
       if ((m.number = number(words[1], 1, 99)) < 0) return refuse(line, words[1] + ": the mission's number is 1 to 99 (its m<n> block)");
       for (size_t i = 2; i < words.size(); ++i) {
@@ -108,11 +182,68 @@ bool campaign_parse(const std::string& text, ModCampaign* out) {
       if (op_line && m.bases < 0) m.bases = op_bases;
       op_line = 0;
       if (out->missions.size() >= 99) return refuse(line, "more than 99 missions");
+      for (const CampaignMission& prev : out->missions)
+        if (!m.id.empty() && lower(prev.id) == lower(m.id))
+          return refuse(line, "the id " + m.id + " is already a mission's above");
+      pending = static_cast<int>(out->missions.size());
       out->missions.push_back(m);
+    } else if (upgrades::reference::key_is(key, "next") || upgrades::reference::key_is(key, "branch")) {
+      // next= and branch= belong to the mission= above them; before any
+      // mission (or after an op=, which takes the missions after it) there is
+      // none: refused like every other line that does not read.
+      if (pending < 0)
+        return refuse(line, key == "next" ? "a next= with no mission= above it" : "a branch= with no mission= above it");
+      std::istringstream ws(value);
+      std::vector<std::string> words;
+      for (std::string w; ws >> w;) words.push_back(w);
+      if (key == "next") {
+        if (words.size() != 1) return refuse(line, "next=<id|end>");
+        for (const Target& t : targets)
+          if (t.mission == static_cast<size_t>(pending) && t.which == 0)
+            return refuse(line, "a second next= line for this mission");
+        targets.push_back({static_cast<size_t>(pending), n, line, words[0], 0});
+      } else {
+        if (words.size() != 2) return refuse(line, "branch=<condition> <id|end>");
+        const std::string condition = lower(words[0]);
+        int which = 0;
+        if (condition == "secondary_complete") which = 1;
+        else if (condition == "secondary_failed") which = 2;
+        else return refuse(line, words[0] + ": the condition is secondary_complete or secondary_failed");
+        for (const Target& t : targets)
+          if (t.mission == static_cast<size_t>(pending) && t.which == which)
+            return refuse(line, "a second branch=" + condition + " line for this mission");
+        targets.push_back({static_cast<size_t>(pending), n, line, words[1], which});
+      }
     } else {
-      return refuse(line, "no such key (name, stock, movie_start, movie_end, op, mission)");
+      return refuse(line, "no such key (name, stock, movie_start, movie_end, op, mission, next, branch, description, picture, author)");
     }
   }
+  if (out->error.empty())
+    // The targets resolve only after the whole file is read: a name may be
+    // given below, and a target must be a later mission (the saves are filed
+    // by place, so a loop cannot be held).
+    for (const Target& t : targets) {
+      int32_t place = 0;  // "end"
+      if (lower(t.word) != "end") {
+        int32_t found = 0;
+        for (size_t i = 0; i < out->missions.size(); ++i)
+          if (!out->missions[i].id.empty() && lower(out->missions[i].id) == lower(t.word))
+            found = static_cast<int32_t>(i + 1);
+        if (!found) {
+          out->error = "line " + std::to_string(t.line) + ": " + t.raw + ": no mission has the id " + t.word;
+          return false;
+        }
+        if (found <= static_cast<int32_t>(t.mission) + 1) {
+          out->error = "line " + std::to_string(t.line) + ": " + t.raw + ": the target " + t.word +
+                       " is not a later mission";
+          return false;
+        }
+        place = found;
+      }
+      (t.which == 0 ? out->missions[t.mission].next
+                    : t.which == 1 ? out->missions[t.mission].branch_complete
+                                   : out->missions[t.mission].branch_failed) = place;
+    }
   if (op_line) {
     out->error = "line " + std::to_string(op_line) + ": an op= with no mission after it";
   } else if (out->name.empty()) {
@@ -166,6 +297,49 @@ const CampaignMission* campaign_missing_world(const ModCampaign& c, const std::f
   for (const CampaignMission& m : c.missions)
     if (!known(m.world)) return &m;
   return nullptr;
+}
+
+int32_t campaign_next_place(const ModCampaign& c, int32_t place, SecondaryOutcome outcome, const char** why) {
+  if (place < 1 || static_cast<size_t>(place) > c.missions.size()) {
+    if (why) *why = "no such place";
+    return 0;  // the campaign's end
+  }
+  const CampaignMission& m = c.missions[static_cast<size_t>(place) - 1];
+  // A matching branch= first, else next=, else the next line. A mission with
+  // no secondary objectives shown matches neither branch.
+  int32_t branch = -1;
+  if (outcome == SecondaryOutcome::kAllDone) branch = m.branch_complete;
+  else if (outcome == SecondaryOutcome::kNotAllDone) branch = m.branch_failed;
+  if (branch >= 0) {
+    if (why) *why = outcome == SecondaryOutcome::kAllDone ? "secondary_complete" : "secondary_failed";
+    return branch;
+  }
+  if (m.next >= 0) {
+    if (why) *why = "next";
+    return m.next;
+  }
+  if (place < static_cast<int32_t>(c.missions.size())) {
+    if (why) *why = "the next line";
+    return place + 1;
+  }
+  if (why) *why = "the end";
+  return 0;
+}
+
+bool campaign_world_start(const ModCampaign& c, int32_t place) {
+  if (place < 1 || static_cast<size_t>(place) > c.missions.size() || place == 1) return true;
+  // Every mission that can lead to this one (by branch, by next, or by
+  // following on) on the same world: else it starts its world afresh.
+  const std::string& world = c.missions[static_cast<size_t>(place) - 1].world;
+  const SecondaryOutcome outcomes[3] = {SecondaryOutcome::kNone, SecondaryOutcome::kAllDone, SecondaryOutcome::kNotAllDone};
+  bool any = false, same = true;
+  for (int32_t q = 1; q < place; ++q)
+    for (SecondaryOutcome o : outcomes)
+      if (campaign_next_place(c, q, o) == place) {
+        any = true;
+        same = same && lower(c.missions[static_cast<size_t>(q) - 1].world) == lower(world);
+      }
+  return !any || !same;
 }
 
 std::vector<ModCampaign>& mod_campaigns() {
@@ -283,13 +457,16 @@ const char* ModCampaignGame::name() {
   return text.c_str();
 }
 
-// The list's next line, with its bases= when it sets them (an op= heading's
-// first line takes the heading's), else carried; past the last, over.
-bool ModCampaignGame::advance(int32_t& op, int32_t& m, int32_t& bases) const {
+// Where a won mission goes: the win's outcome (set_win_outcome) when the win
+// gave one, else next=, else the next line; with its bases= when it sets them
+// (an op= heading's first line takes the heading's), else carried; the
+// campaign's end or past the last line, over.
+bool ModCampaignGame::advance(int32_t& op, int32_t& m, int32_t& bases, SecondaryOutcome secondary) const {
   op = 1;
-  m = mission + 1;
-  if (!g_entered || m < 2 || static_cast<size_t>(m) > g_entered->missions.size()) return true;
-  const int32_t b = g_entered->missions[static_cast<size_t>(m) - 1].bases;
+  const int32_t place = g_entered ? (win_next_ >= 0 ? win_next_ : campaign_next_place(*g_entered, mission, secondary)) : 0;
+  m = place > 0 ? place : mission + 1;
+  if (!g_entered || place < 1 || static_cast<size_t>(place) > g_entered->missions.size()) return true;
+  const int32_t b = g_entered->missions[static_cast<size_t>(place) - 1].bases;
   bases = b >= 0 ? b : a8;
   return false;
 }
@@ -309,14 +486,34 @@ const char* ModCampaignGame::movie() const {
 }
 
 // A world's start on the list (the original's Op N Mission 1 and Op 4
-// Mission 4): the first mission and any whose world differs from the one
-// before. 0x004352d0's restore skips it; a replay loads its world afresh.
+// Mission 4): the first mission and any that several worlds can lead to. 0x004352d0's
+// restore skips it; a replay loads its world afresh.
 bool ModCampaignGame::world_start() const {
   const CampaignMission* e = entry();
-  return !e || mission == 1 || lower((e - 1)->world) != lower(e->world);
+  return !e || campaign_world_start(*g_entered, mission);
 }
 
-bool ModCampaignGame::last() const { return g_entered && static_cast<size_t>(mission) == g_entered->missions.size(); }
+bool ModCampaignGame::last() const {
+  if (!g_entered) return false;
+  if (win_next_ >= 0) return win_next_ == 0;  // the win's choice was the end
+  return campaign_next_place(*g_entered, mission, SecondaryOutcome::kNone) == 0;  // as advance() without an outcome
+}
+
+// Ours (#1020): the win's outcome, handed over while the mission's objectives
+// are still loaded (WinState::enter, the same read the debriefing makes), so
+// last() and advance() give the same answer for the one win.
+void ModCampaignGame::set_win_outcome(SecondaryOutcome outcome) {
+  const CampaignMission* e = entry();
+  if (!e) return;  // a mission won again chooses again
+  const char* why = nullptr;
+  win_next_ = campaign_next_place(*g_entered, mission, outcome, &why);
+  const CampaignMission* to = win_next_ >= 1 && static_cast<size_t>(win_next_) <= g_entered->missions.size()
+                                  ? &g_entered->missions[static_cast<size_t>(win_next_) - 1]
+                                  : nullptr;
+  std::printf("mw3: campaign branch: %s -> %s (%s)\n",
+              !e->id.empty() ? e->id.c_str() : ("mission " + std::to_string(mission)).c_str(),
+              to ? (!to->id.empty() ? to->id.c_str() : ("mission " + std::to_string(win_next_)).c_str()) : "end", why);
+}
 
 bool ModCampaignGame::restore() {
   if (b0 || world_start() || !readable()) return false;

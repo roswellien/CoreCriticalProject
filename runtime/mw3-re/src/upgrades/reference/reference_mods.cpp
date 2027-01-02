@@ -60,17 +60,31 @@ File campaign() {
           "ours: `mech3::campaign_parse`",
           "`key=value` lines as mod.txt's (a UTF-8 mark at the start allowed). Unlike mod.txt, an unknown key or a line "
           "without `=` refuses the campaign whole, its line named. `op=` and `mission=` repeat, in play order; every `op=` "
-          "needs a `mission=` after it.",
+          "needs a `mission=` after it. A `mission=` line may carry an `id=` word naming it, and `next=` / `branch=` lines "
+          "belong to the `mission=` above them; their target is a later mission's `id=` or `end`.",
           {
               {"", "name", "text", "required", "once", "The campaign's name on the MODS screen."},
               {"", "stock", "`default`", "default", "only `default` for now", "The mechs and stock a new campaign starts with."},
               {"", "movie_start", "fmv.zrd's name, one word", "none", "once", "Played before the first briefing."},
               {"", "movie_end", "fmv.zrd's name, one word", "none", "once", "Played when the last mission is won."},
+              {"", "description", "text", "none", "once; 300 bytes at most; no control character", "A line about the campaign, for its card in the chooser."},
+              {"", "picture", "a file in the mod ending in .rgba", "none", "once; a safe pack-relative path, lowercase .rgba", "The campaign's card picture in the chooser."},
+              {"", "author", "text", "none", "once; 80 bytes at most; no control character", "The campaign's author, for its card in the chooser."},
               {"", "op", "`<heading> [bases=N]`", "none", "bases 0 to 3", "An operation's heading for the missions after it; "
                                                                            "`bases=` resets the field bases at its first mission."},
-              {"", "mission", "`<world> <number> [briefing] [movie] [bases=N]`", "required (one at least)",
-               "number 1 to 99; 99 lines at most; `-` for no briefing or movie; bases 0 to 3",
-               "A mission: the world's folder and its `m<number>` block, then the briefing and movie by name."},
+              {"", "mission", "`<world> <number> [briefing] [movie] [bases=N] [id=]`", "required (one at least)",
+               "number 1 to 99; 99 lines at most; `-` for no briefing or movie; bases 0 to 3; id letters, digits, `_` and `-`, "
+               "up to 64, once in the file, never `end`",
+               "A mission: the world's folder and its `m<number>` block, then the briefing and movie by name. `id=` names the "
+               "line for `next=` and `branch=` targets."},
+              {"", "next", "`<id>` or `end`", "none", "once a mission; the target a later mission's `id=` word, or `end`",
+               "Where a won mission goes when no `branch=` matches: the target's place, or the campaign's end for `end`; "
+               "without it, the next `mission=` line."},
+              {"", "branch", "`<condition> <id>` or `<condition> end`", "none",
+               "each condition once a mission; `secondary_complete` (at least one secondary objective shown, all done) or "
+               "`secondary_failed` (not all done); the target a later mission's `id=` word, or `end`",
+               "Where a won mission goes when its secondary objectives match the condition; without a matching `branch=`, "
+               "`next=`, else the next `mission=` line."},
           }};
 }
 

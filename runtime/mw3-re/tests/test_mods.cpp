@@ -103,6 +103,13 @@ std::string tmp(const char* name) {
   fs::create_directories(d, ec);
   return d;
 }
+// The pilot module's calls out while a campaign is entered (mods_campaign_branches).
+struct BranchHooks : mech3::PilotHooks {
+  uint32_t unported(const char*, std::initializer_list<zgame::Arg>) override { return 0; }
+  int32_t message_box(int32_t, int32_t, int32_t) override { return 1; }
+  void save_world(const char* path, int32_t) override { std::ofstream(zutl::write_path(path)) << "world"; }
+  bool load_world(const char*, int32_t) override { return true; }
+};
 }  // namespace
 
 TEST(mods_mod_txt) {
@@ -807,9 +814,17 @@ TEST(mods_gameplay_hash_ignores_looks_and_words) {
   EXPECT(a != 0 && b != 0 && a != b);
   EXPECT(mech3::mods_gameplay_hash(wd, {"tex", "world"}) == a);
   EXPECT(mech3::mods_gameplay_hash(wd, {"world", "world2"}) != mech3::mods_gameplay_hash(wd, {"world2", "world"}));
+  // A campaign card's picture (.rgba) is not gameplay: it changes no hash.
+  put(wd + "/mods/plain/mod.txt", "name=Plain\n");
+  put(wd + "/mods/plain/zbd/c1/gamez.zbd", "world");
+  put(wd + "/mods/withcard/mod.txt", "name=With Card\n");
+  put(wd + "/mods/withcard/zbd/c1/gamez.zbd", "world");
+  put(wd + "/mods/withcard/art/card.rgba", "pixels");
+  const uint64_t plain = mech3::mods_gameplay_hash(wd, {"plain"});
+  EXPECT(plain != 0 && mech3::mods_gameplay_hash(wd, {"withcard"}) == plain);
   EXPECT(mech3::mod_file_is_gameplay("zbd/c1/reader.zbd") && mech3::mod_file_is_gameplay("zbd/fmv.zrd") &&
          !mech3::mod_file_is_gameplay("zbd/rtexture.zbd") && !mech3::mod_file_is_gameplay("pilots/x.pil") &&
-         !mech3::mod_file_is_gameplay("video/intro.m1v"));
+         !mech3::mod_file_is_gameplay("video/intro.m1v") && !mech3::mod_file_is_gameplay("art/card.rgba"));
 }
 
 // Mods' mechs (item 1 of the modding cut): mech= rows parsed, added from 20
@@ -1242,8 +1257,10 @@ TEST(mods_list_for_the_launcher) {
   put(wd + "/mods/x/mod.txt", "name=X\nmech=Scout tech=clan mass=25 class=light\nweapon=Rail ammo=yes tech=any\n");
   put(wd + "/mods/x/zbd/A.zbd", "x's");
   put(wd + "/mods/x/zbd/b.zbd", "x's own");
+  put(wd + "/mods/x/art/card.rgba", "x's card");
   put(wd + "/mods/z/mod.txt", "name=Z\n");
   put(wd + "/mods/z/zbd/b.zbd", "z's");
+  put(wd + "/mods/z/art/card.rgba", "z's card");  // a card picture never conflicts
   put(wd + "/mods/broken/zbd/c.zbd", "no mod.txt");
   put(wd + "/mods/pm/mod.txt", "name=P\nfor=pm 1.0\n");
   put(wd + "/mw3.cfg", "install=/somewhere\nmod=y\nmod=x\nwidemenus=1\nmod=gone\n");
@@ -1260,7 +1277,7 @@ TEST(mods_list_for_the_launcher) {
     EXPECT(l[2].info.error == "no mod.txt" && l[3].info.error.find("not MechWarrior 3") != std::string::npos);
     EXPECT(!l[4].on && l[4].shadowed.empty() && l[0].check_errors == -1);  // z is off: nothing shared counted
   }
-  // z on after x: its b.zbd is x's.
+  // z on after x: its b.zbd is x's; both mods' art/card.rgba is not gameplay, so it shadows nothing.
   const std::vector<mech3::ModsListEntry> l2 = mech3::mods_list(wd, {"x", "z"}, true, "");
   EXPECT(l2.size() == 5 && (l2[1].shadowed == std::vector<std::string>{"zbd/b.zbd"}) &&
          (l2[1].conflicts_with == std::vector<std::string>{"x"}) && l2[0].check_errors >= 0 && l2[1].check_errors >= 0);
@@ -2833,6 +2850,7 @@ TEST(mods_campaign_file) {
                                "mission=t1 1\nop=Operation 1 bases=3\nmission=c1 1 brief_c11 c1m1\nmission=mymod_w1 2\n"
                                "op=Operation 2\nmission=c4 4 - c4m4\nmission=c4b 4 bases=2\nmovie_end=c4win\n", &c));
   EXPECT(c.name == "Hard Rain" && c.stock == "default" && c.movie_start == "campaign" && c.movie_end == "c4win" && c.missions.size() == 5);
+  EXPECT(c.description.empty() && c.picture.empty() && c.author.empty());  // no card keys: as before
   if (c.missions.size() == 5) {
     const auto& m = c.missions;
     EXPECT(m[0].world == "t1" && m[0].number == 1 && m[0].op.empty() && m[0].bases == -1 && m[0].line == 5);
@@ -2847,13 +2865,13 @@ TEST(mods_campaign_file) {
     if (ok || r.error != why) std::printf("  campaign error: %s\n", r.error.c_str());
     return !ok && r.error == why;
   };
-  EXPECT(refused("name=X\nmisson=c1 1\n", "line 2: misson=c1 1: no such key (name, stock, movie_start, movie_end, op, mission)"));
+  EXPECT(refused("name=X\nmisson=c1 1\n", "line 2: misson=c1 1: no such key (name, stock, movie_start, movie_end, op, mission, next, branch, description, picture, author)"));
   EXPECT(refused("name=X\nmission c1 1\n", "line 2: mission c1 1: no key=value here"));
-  EXPECT(refused("name=X\nmission=c1\n", "line 2: mission=c1: mission=<world> <number> [briefing] [movie] [bases=N]"));
+  EXPECT(refused("name=X\nmission=c1\n", "line 2: mission=c1: mission=<world> <number> [briefing] [movie] [bases=N] [id=]"));
   EXPECT(refused("name=X\nmission=c1 0\n", "line 2: mission=c1 0: 0: the mission's number is 1 to 99 (its m<n> block)"));
   EXPECT(refused("name=X\nmission=c1 1x\n", "line 2: mission=c1 1x: 1x: the mission's number is 1 to 99 (its m<n> block)"));
   EXPECT(refused("name=X\nmission=../c1 1\n", "line 2: mission=../c1 1: the world is a folder's name, one word"));
-  EXPECT(refused("name=X\nmission=c1 1 a b c\n", "line 2: mission=c1 1 a b c: mission=<world> <number> [briefing] [movie] [bases=N]"));
+  EXPECT(refused("name=X\nmission=c1 1 a b c\n", "line 2: mission=c1 1 a b c: mission=<world> <number> [briefing] [movie] [bases=N] [id=]"));
   EXPECT(refused("name=X\nmission=c1 1 bases=4\n", "line 2: mission=c1 1 bases=4: bases=4: the field bases are 0 to 3"));
   EXPECT(refused("name=X\nop=bases=3\nmission=c1 1\n", "line 2: op=bases=3: an operation needs its heading"));
   EXPECT(refused("name=X\nop=A\nop=B\nmission=c1 1\n", "line 2: an op= with no mission after it"));
@@ -2864,6 +2882,222 @@ TEST(mods_campaign_file) {
   EXPECT(refused("name=X\nmovie_end=c4 win\nmission=c1 1\n", "line 2: movie_end=c4 win: a movie is fmv.zrd's name, one word"));
   EXPECT(refused("mission=c1 1\n", "no name= line"));
   EXPECT(refused("name=X\n# none\n", "no mission= line"));
+  // The card keys (description=, picture=, author=): each accepted and stored, once.
+  mech3::ModCampaign card;
+  EXPECT(mech3::campaign_parse("name=X\ndescription=A short line.\npicture=art/card.rgba\nauthor=Someone\nmission=c1 1\n", &card));
+  EXPECT(card.description == "A short line." && card.picture == "art/card.rgba" && card.author == "Someone");
+  // Exactly at the byte limits: 300 for description, 80 for author.
+  mech3::ModCampaign at_limit;
+  EXPECT(mech3::campaign_parse("name=X\ndescription=" + std::string(300, 'd') + "\nauthor=" + std::string(80, 'a') +
+                                   "\npicture=card.rgba\nmission=c1 1\n", &at_limit));
+  EXPECT(at_limit.description.size() == 300 && at_limit.author.size() == 80 && at_limit.picture == "card.rgba");
+  // Refused with the line number: empty, repeated, over the limit, a control character.
+  auto refused_at = [](const std::string& text, int line, const std::string& why) {
+    mech3::ModCampaign r;
+    const bool ok = mech3::campaign_parse(text, &r);
+    const std::string want = "line " + std::to_string(line) + ": ";
+    if (ok || r.error.rfind(want, 0) != 0 || r.error.find(why) == std::string::npos)
+      std::printf("  campaign error: %s\n", r.error.c_str());
+    return !ok && r.error.rfind(want, 0) == 0 && r.error.find(why) != std::string::npos;
+  };
+  EXPECT(refused_at("name=X\ndescription=\nmission=c1 1\n", 2, "no value"));
+  EXPECT(refused_at("name=X\npicture=\nmission=c1 1\n", 2, "no value"));
+  EXPECT(refused_at("name=X\nauthor=\nmission=c1 1\n", 2, "no value"));
+  EXPECT(refused_at("name=X\ndescription=A\ndescription=B\nmission=c1 1\n", 3, "a second description= line"));
+  EXPECT(refused_at("name=X\npicture=a.rgba\npicture=b.rgba\nmission=c1 1\n", 3, "a second picture= line"));
+  EXPECT(refused_at("name=X\nauthor=A\nauthor=B\nmission=c1 1\n", 3, "a second author= line"));
+  EXPECT(refused_at("name=X\ndescription=" + std::string(301, 'd') + "\nmission=c1 1\n", 2, "over 300 bytes"));
+  EXPECT(refused_at("name=X\nauthor=" + std::string(81, 'a') + "\nmission=c1 1\n", 2, "over 80 bytes"));
+  EXPECT(refused_at("name=X\ndescription=a\tb\nmission=c1 1\n", 2, "control character"));
+  EXPECT(refused_at("name=X\nauthor=a\x7f" "b\nmission=c1 1\n", 2, "control character"));
+  EXPECT(refused_at("name=X\npicture=art/ca\x7f" "rd.rgba\nmission=c1 1\n", 2, "control character"));
+  // A picture that is no safe pack-relative lowercase .rgba file in the mod.
+  for (const char* bad : {"/x.rgba", "C:/x.rgba", "a\\b.rgba", "../x.rgba", "a//b.rgba", "con.rgba", "x.png", "x.RGBA", ".rgba", "art/.rgba"})
+    EXPECT(refused_at(std::string("name=X\npicture=") + bad + "\nmission=c1 1\n", 2, "picture"));
+}
+
+// Ours (#1020): the branch keys — id= on a mission= line, next=/branch= on the
+// mission above them, their targets resolved to later places after the whole
+// file is read — every form and refusal with its line, then the pure choice
+// (campaign_next_place), the world rule (campaign_world_start) and the game's
+// advance/last with and without a win's outcome, over the spec's diamond.
+TEST(mods_campaign_branches) {
+  auto refused = [](const std::string& text, const std::string& why) {
+    mech3::ModCampaign r;
+    const bool ok = mech3::campaign_parse(text, &r);
+    if (ok || r.error != why) std::printf("  campaign error: %s\n", r.error.c_str());
+    return !ok && r.error == why;
+  };
+  // The diamond of the spec: resolved targets (a later place, 0 end, -1 unset).
+  mech3::ModCampaign c;
+  EXPECT(mech3::campaign_parse("name=Diamond\n"
+                               "mission=w1 1 id=recon\n"
+                               "branch=secondary_complete assault\n"
+                               "branch=secondary_failed flank\n"
+                               "mission=w2 1 id=flank\n"
+                               "next=final\n"
+                               "mission=w1 1 id=assault\n"
+                               "mission=w2 1 id=final\n"
+                               "next=end\n", &c));
+  EXPECT(c.error.empty() && c.missions.size() == 4);
+  if (c.missions.size() == 4) {
+    EXPECT(c.missions[0].id == "recon" && c.missions[0].branch_complete == 3 && c.missions[0].branch_failed == 2 &&
+           c.missions[0].next == -1);
+    EXPECT(c.missions[1].id == "flank" && c.missions[1].next == 4 && c.missions[1].branch_complete == -1 &&
+           c.missions[1].branch_failed == -1);
+    EXPECT(c.missions[2].id == "assault" && c.missions[2].next == -1);
+    EXPECT(c.missions[3].id == "final" && c.missions[3].next == 0);  // end
+  }
+  // The pure choice: a matching branch, else next=, else the next line; 0 the end.
+  const char* why = nullptr;
+  EXPECT(mech3::campaign_next_place(c, 1, mech3::SecondaryOutcome::kAllDone, &why) == 3 && std::string(why) == "secondary_complete");
+  EXPECT(mech3::campaign_next_place(c, 1, mech3::SecondaryOutcome::kNotAllDone, &why) == 2 && std::string(why) == "secondary_failed");
+  EXPECT(mech3::campaign_next_place(c, 1, mech3::SecondaryOutcome::kNone, &why) == 2 && std::string(why) == "the next line");
+  EXPECT(mech3::campaign_next_place(c, 2, mech3::SecondaryOutcome::kAllDone, &why) == 4 && std::string(why) == "next");
+  EXPECT(mech3::campaign_next_place(c, 3, mech3::SecondaryOutcome::kNotAllDone, &why) == 4 && std::string(why) == "the next line");
+  EXPECT(mech3::campaign_next_place(c, 4, mech3::SecondaryOutcome::kNone, &why) == 0 && std::string(why) == "next");
+  EXPECT(mech3::campaign_next_place(c, 9, mech3::SecondaryOutcome::kNone, &why) == 0 && std::string(why) == "no such place");
+  // world_start: true unless every mission that can lead here is on the same world.
+  EXPECT(mech3::campaign_world_start(c, 1));
+  EXPECT(mech3::campaign_world_start(c, 2));   // led to from w1 only; it is w2
+  EXPECT(!mech3::campaign_world_start(c, 3));  // led to from w1 only; it is w1
+  EXPECT(mech3::campaign_world_start(c, 4));   // led to from w2 and from w1
+  // A file without the keys plays as before: the next line, 0 past the last;
+  // a world's start the line above only.
+  mech3::ModCampaign plain;
+  EXPECT(mech3::campaign_parse("name=P\nmission=c1 1\nmission=c1 2\nmission=c2 1\n", &plain));
+  EXPECT(mech3::campaign_next_place(plain, 1, mech3::SecondaryOutcome::kAllDone) == 2);
+  EXPECT(mech3::campaign_next_place(plain, 3, mech3::SecondaryOutcome::kNone, &why) == 0 && std::string(why) == "the end");
+  EXPECT(mech3::campaign_world_start(plain, 1) && !mech3::campaign_world_start(plain, 2) &&
+         mech3::campaign_world_start(plain, 3));
+  // id= read the way bases= is, beside it; keys and conditions in any case.
+  mech3::ModCampaign both;
+  EXPECT(mech3::campaign_parse("name=X\nmission=c1 1 bases=2 id=a\nmission=c1 2 id=b\nNEXT=END\n", &both));
+  EXPECT(both.error.empty() && both.missions.size() == 2 && both.missions[0].bases == 2 && both.missions[0].id == "a" &&
+         both.missions[1].next == 0);
+  mech3::ModCampaign to_end;
+  EXPECT(mech3::campaign_parse("name=X\nmission=c1 1 id=a\nbranch=SECONDARY_FAILED end\nmission=c1 2 id=b\n", &to_end));
+  EXPECT(to_end.error.empty() && to_end.missions[0].branch_failed == 0);
+  // Every refusal, with its line.
+  EXPECT(refused("name=X\nmission=c1 1 id=\n", "line 2: mission=c1 1 id=: id=: an id is 1 to 64 letters, digits, _ or -"));
+  EXPECT(refused("name=X\nmission=c1 1 id=" + std::string(65, 'a') + "\n",
+                 "line 2: mission=c1 1 id=" + std::string(65, 'a') + ": id=" + std::string(65, 'a') + ": an id is 1 to 64 letters, digits, _ or -"));
+  EXPECT(refused("name=X\nmission=c1 1 id=a.b\n", "line 2: mission=c1 1 id=a.b: id=a.b: an id is letters, digits, _ or -"));
+  EXPECT(refused("name=X\nmission=c1 1 id=end\n", "line 2: mission=c1 1 id=end: id=end: an id is never end"));
+  EXPECT(refused("name=X\nmission=c1 1 id=END\n", "line 2: mission=c1 1 id=END: id=END: an id is never end"));
+  EXPECT(refused("name=X\nmission=c1 1 id=a id=b\n", "line 2: mission=c1 1 id=a id=b: id=b: a second id"));
+  EXPECT(refused("name=X\nmission=c1 1 id=a\nmission=c2 1 id=A\n",
+                 "line 3: mission=c2 1 id=A: the id A is already a mission's above"));
+  EXPECT(refused("name=X\nnext=b\nmission=c1 1 id=a\nmission=c1 2 id=b\n",
+                 "line 2: next=b: a next= with no mission= above it"));
+  EXPECT(refused("name=X\nbranch=secondary_complete b\nmission=c1 1 id=a\nmission=c1 2 id=b\n",
+                 "line 2: branch=secondary_complete b: a branch= with no mission= above it"));
+  EXPECT(refused("name=X\nmission=c1 1 id=a\nop=Op\nnext=b\nmission=c1 2 id=b\n",
+                 "line 4: next=b: a next= with no mission= above it"));
+  EXPECT(refused("name=X\nmission=c1 1 id=a\nnext=a b\nmission=c1 2 id=b\n", "line 3: next=a b: next=<id|end>"));
+  EXPECT(refused("name=X\nmission=c1 1 id=a\nnext=b\nnext=b\nmission=c1 2 id=b\n",
+                 "line 4: next=b: a second next= line for this mission"));
+  EXPECT(refused("name=X\nmission=c1 1 id=a\nbranch=secondary_complete\nmission=c1 2 id=b\n",
+                 "line 3: branch=secondary_complete: branch=<condition> <id|end>"));
+  EXPECT(refused("name=X\nmission=c1 1 id=a\nbranch=x y z\nmission=c1 2 id=b\n",
+                 "line 3: branch=x y z: branch=<condition> <id|end>"));
+  EXPECT(refused("name=X\nmission=c1 1 id=a\nbranch=on_win b\nmission=c1 2 id=b\n",
+                 "line 3: branch=on_win b: on_win: the condition is secondary_complete or secondary_failed"));
+  EXPECT(refused("name=X\nmission=c1 1 id=a\nbranch=secondary_complete b\nbranch=secondary_complete b\nmission=c1 2 id=b\n",
+                 "line 4: branch=secondary_complete b: a second branch=secondary_complete line for this mission"));
+  EXPECT(refused("name=X\nmission=c1 1 id=a\nnext=zzz\nmission=c1 2 id=b\n",
+                 "line 3: next=zzz: no mission has the id zzz"));
+  EXPECT(refused("name=X\nmission=c1 1 id=a\nnext=a\nmission=c1 2 id=b\n",
+                 "line 3: next=a: the target a is not a later mission"));
+  EXPECT(refused("name=X\nmission=c1 1 id=a\nmission=c1 2 id=b\nbranch=secondary_complete a\n",
+                 "line 4: branch=secondary_complete a: the target a is not a later mission"));
+
+  // The game: with the win's outcome handed over, last() and advance() agree;
+  // without one (a saved game's launch), next= else the next line.
+  zutl::mounts().read.clear();
+  zutl::set_write_dir(tmp("mods_campaign_branches"));
+  BranchHooks hooks;
+  mech3::set_pilot_hooks(&hooks);
+  mech3::ModCampaign in = c;
+  in.mod = "m", in.id = "diamond", in.file = "diamond.txt";
+  std::string enter_why;
+  EXPECT(mech3::campaign_enter(in, &enter_why) && enter_why.empty());
+  auto game_at = [](int32_t place) {
+    return std::unique_ptr<mech3::CampaignGame>(mech3::new_campaign_game(nullptr, 1, place));
+  };
+  {
+    auto g = game_at(1);
+    auto* mg = dynamic_cast<mech3::ModCampaignGame*>(g.get());
+    EXPECT(mg && mg->world_start() && !mg->last());
+    int32_t op = 0, m = 0, bases = 0;
+    EXPECT(mg && !mg->advance(op, m, bases) && op == 1 && m == 2);  // no outcome: the next line
+    mg->set_win_outcome(mech3::SecondaryOutcome::kAllDone);
+    EXPECT(!mg->advance(op, m, bases) && m == 3 && !mg->last());  // the win's choice
+    mg->set_win_outcome(mech3::SecondaryOutcome::kNotAllDone);    // won again: chosen again
+    EXPECT(!mg->advance(op, m, bases) && m == 2);
+  }
+  {
+    auto g = game_at(1);
+    auto* mg = dynamic_cast<mech3::ModCampaignGame*>(g.get());
+    int32_t op = 0, m = 0, bases = 0;
+    mg->set_win_outcome(mech3::SecondaryOutcome::kNotAllDone);
+    EXPECT(mg && !mg->advance(op, m, bases) && m == 2 && !mg->last());
+  }
+  {
+    auto g = game_at(2);  // flank: next=final whatever the outcome
+    auto* mg = dynamic_cast<mech3::ModCampaignGame*>(g.get());
+    int32_t op = 0, m = 0, bases = 0;
+    EXPECT(mg && mg->world_start() && !mg->last() && !mg->advance(op, m, bases) && m == 4);
+    mg->set_win_outcome(mech3::SecondaryOutcome::kAllDone);
+    EXPECT(!mg->advance(op, m, bases) && m == 4);
+  }
+  {
+    auto g = game_at(4);  // next=end: last() and advance() agree without an outcome too
+    auto* mg = dynamic_cast<mech3::ModCampaignGame*>(g.get());
+    int32_t op = 0, m = 0, bases = 0;
+    EXPECT(mg && mg->last() && mg->advance(op, m, bases));
+  }
+  {
+    auto g = game_at(3);  // assault: no keys, the next line; same world as its leader
+    auto* mg = dynamic_cast<mech3::ModCampaignGame*>(g.get());
+    int32_t op = 0, m = 0, bases = 0;
+    EXPECT(mg && !mg->world_start() && !mg->advance(op, m, bases) && m == 4 && !mg->last());
+  }
+  {
+    auto g = game_at(4);  // final: next=end; led to from two worlds
+    auto* mg = dynamic_cast<mech3::ModCampaignGame*>(g.get());
+    int32_t op = 0, m = 0, bases = 0;
+    EXPECT(mg && mg->world_start() && mg->last());  // no outcome: the list's last line
+    EXPECT(mg && mg->advance(op, m, bases) && m == 5);  // over, past the last
+    mg->set_win_outcome(mech3::SecondaryOutcome::kNone);
+    EXPECT(mg->last() && mg->advance(op, m, bases) && m == 5);  // the win's end, the same answer
+  }
+  mech3::campaign_leave();
+  // An end before the list's last line: last() and advance() follow the keys, not the place.
+  mech3::ModCampaign early;
+  EXPECT(mech3::campaign_parse("name=X\nmission=c1 1 id=a\nbranch=secondary_failed end\n"
+                               "mission=c1 2 id=b\nnext=end\nmission=c1 3 id=c\n", &early));
+  early.mod = "m", early.id = "early", early.file = "early.txt";
+  EXPECT(mech3::campaign_enter(early, &enter_why));
+  {
+    auto g = game_at(1);
+    auto* mg = dynamic_cast<mech3::ModCampaignGame*>(g.get());
+    int32_t op = 0, m = 0, bases = 0;
+    mg->set_win_outcome(mech3::SecondaryOutcome::kNotAllDone);
+    EXPECT(mg->last() && mg->advance(op, m, bases));
+    mg->set_win_outcome(mech3::SecondaryOutcome::kAllDone);
+    EXPECT(!mg->last() && !mg->advance(op, m, bases) && m == 2);
+    mg->set_win_outcome(mech3::SecondaryOutcome::kNone);  // no secondary objectives: no branch taken
+    EXPECT(!mg->last() && !mg->advance(op, m, bases) && m == 2);
+  }
+  {
+    auto g = game_at(2);
+    auto* mg = dynamic_cast<mech3::ModCampaignGame*>(g.get());
+    int32_t op = 0, m = 0, bases = 0;
+    EXPECT(mg->last() && mg->advance(op, m, bases));
+  }
+  mech3::campaign_leave();
+  mech3::set_pilot_hooks(nullptr);
 }
 
 // Several campaigns per mod, each its own pilots' folder; one that does not

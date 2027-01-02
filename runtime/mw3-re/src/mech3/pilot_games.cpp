@@ -688,8 +688,9 @@ CampaignGame* CampaignGame::next_mission(bool next_one, bool save) {
 }
 
 // Inline in 0x00434e00: the advance (0x00484870, campaign_advance) and the
-// next game's +0xa8.
-bool CampaignGame::advance(int32_t& op, int32_t& m, int32_t& bases) const {
+// next game's +0xa8. `secondary` (#1020) is a mod campaign's; the original's
+// never branches, so it is ignored here.
+bool CampaignGame::advance(int32_t& op, int32_t& m, int32_t& bases, SecondaryOutcome) const {
   const bool over = campaign_advance(op, m);
   bases = (m == 1 || (op == 4 && m == 4)) ? 3 : a8;
   return over;
