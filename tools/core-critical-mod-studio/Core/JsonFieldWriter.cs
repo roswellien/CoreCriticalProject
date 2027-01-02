@@ -41,6 +41,7 @@ internal sealed class JsonFieldWriter
 
     private readonly byte[] originalBytes;
     private readonly ValueSpan rootSpan;
+    private readonly Dictionary<JsonNode, ValueSpan> editableSpans = new(ReferenceEqualityComparer.Instance);
 
     // Saved baseline model; callers edit a DeepClone() so this snapshot remains immutable.
     public JsonObject Model { get; }
@@ -86,12 +87,27 @@ internal sealed class JsonFieldWriter
         return candidate;
     }
 
-    public JsonObject CreateEditableModel() => Model.DeepClone().AsObject();
+    public JsonObject CreateEditableModel()
+    {
+        var editable = Model.DeepClone().AsObject();
+        RememberEditableSpans(editable, rootSpan);
+        return editable;
+    }
+
+    private void RememberEditableSpans(JsonNode? node, ValueSpan span)
+    {
+        if (node is null) return;
+        editableSpans[node] = span;
+        if (node is JsonArray array)
+            for (int i = 0; i < array.Count; i++) RememberEditableSpans(array[i], span.Items[i]);
+        if (node is JsonObject obj)
+            foreach (var member in span.Members) RememberEditableSpans(obj[member.Name], member.Value);
+    }
 
     /// <summary>
     /// True when <paramref name="replacement"/> can take the place of
     /// <paramref name="existing"/> using only edits <see cref="Prepare"/> supports: no value
-    /// changes between object, array and scalar, and no array changes length.
+    /// changes between object, array and scalar. Arrays may insert and remove items.
     /// </summary>
     public static bool CanReplace(JsonNode? existing, JsonNode? replacement)
     {
@@ -105,16 +121,7 @@ internal sealed class JsonFieldWriter
             }
             return true;
         }
-        if (existing is JsonArray existingArray)
-        {
-            if (replacement is not JsonArray replacementArray
-                || replacementArray.Count != existingArray.Count) return false;
-            for (int i = 0; i < existingArray.Count; i++)
-            {
-                if (!CanReplace(existingArray[i], replacementArray[i])) return false;
-            }
-            return true;
-        }
+        if (existing is JsonArray) return replacement is JsonArray;
         return replacement is not JsonObject and not JsonArray;
     }
 
@@ -142,6 +149,7 @@ internal sealed class JsonFieldWriter
         if (!JsonNode.DeepEquals(candidate.Model, currentModel))
             throw new InvalidDataException("Prepared JSON edit did not match the edited document.");
 
+        candidate.RememberEditableSpans(currentModel, candidate.rootSpan);
         return candidate;
     }
 
@@ -153,8 +161,18 @@ internal sealed class JsonFieldWriter
     {
         ValueKind currentKind = GetNodeKind(current);
         if (currentKind != span.Kind)
+        {
+            // Nullable object fields in fit.json (such as donor_import, stock_summary and
+            // accepted) transition cleanly between null and a JSON object record.
+            if ((saved is null && current is JsonObject)
+                || (saved is JsonObject && current is null))
+            {
+                edits.Add(new ByteEdit(span.Start, span.End, SerializeValue(current)));
+                return;
+            }
             throw new InvalidDataException(
                 $"Changing a JSON {span.Kind} value to {currentKind} is not supported.");
+        }
 
         switch (span.Kind)
         {
@@ -181,12 +199,103 @@ internal sealed class JsonFieldWriter
         ValueSpan span,
         List<ByteEdit> edits)
     {
-        if (current.Count != span.Items.Count)
-            throw new InvalidDataException("Changing JSON array length is not supported.");
-
-        for (int i = 0; i < span.Items.Count; i++)
+        // Track surviving editable nodes by identity, so an insertion before an edited bone
+        // cannot respell the untouched fields of that bone. Resolve identity anchors first;
+        // a new duplicate must never consume a later original ahead of those anchors.
+        // Exact-value matches within each gap also support whole-array clones.
+        var oldIndices = new Dictionary<ValueSpan, int>();
+        var equalItems = new Dictionary<string, Queue<int>>(StringComparer.Ordinal);
+        for (int i = 0; i < saved.Count; i++)
         {
-            CollectEdits(saved[i], current[i], span.Items[i], edits);
+            oldIndices[span.Items[i]] = i;
+            string key = saved[i]?.ToJsonString() ?? "null";
+            if (!equalItems.TryGetValue(key, out var indices))
+                equalItems[key] = indices = new Queue<int>();
+            indices.Enqueue(i);
+        }
+        var anchors = new List<(int Old, int Current)>();
+        int previous = -1;
+        for (int i = 0; i < current.Count; i++)
+        {
+            if (current[i] is { } node && editableSpans.TryGetValue(node, out var itemSpan)
+                && oldIndices.TryGetValue(itemSpan, out int originalIndex) && originalIndex > previous)
+            {
+                anchors.Add((originalIndex, i));
+                previous = originalIndex;
+            }
+        }
+        anchors.Add((saved.Count, current.Count));
+        var matches = new List<(int Old, int Current)>();
+        previous = -1;
+        int nextCurrent = 0;
+        foreach (var anchor in anchors)
+        {
+            for (int i = nextCurrent; i < anchor.Current; i++)
+            {
+                if (!equalItems.TryGetValue(current[i]?.ToJsonString() ?? "null", out var indices)) continue;
+                while (indices.Count > 0 && indices.Peek() <= previous) indices.Dequeue();
+                if (indices.Count == 0 || indices.Peek() >= anchor.Old) continue;
+                previous = indices.Dequeue();
+                matches.Add((previous, i));
+            }
+            matches.Add(anchor);
+            previous = anchor.Old;
+            nextCurrent = anchor.Current + 1;
+        }
+        var survives = new bool[saved.Count];
+        var additions = new List<(int BeforeOld, JsonNode?[] Values)>();
+        int oldStart = 0, currentStart = 0;
+        foreach (var match in matches)
+        {
+            int oldCount = match.Old - oldStart;
+            int newCount = match.Current - currentStart;
+            if (oldCount == newCount)
+            {
+                for (int offset = 0; offset < oldCount; offset++)
+                    PreserveItem(oldStart + offset, currentStart + offset);
+            }
+            else if (newCount > 0)
+            {
+                additions.Add((match.Old, current.Skip(currentStart).Take(newCount).ToArray()));
+            }
+            if (match.Old < saved.Count) PreserveItem(match.Old, match.Current);
+            oldStart = match.Old + 1;
+            currentStart = match.Current + 1;
+        }
+
+        bool laterSurvivor = false;
+        for (int i = saved.Count - 1; i >= 0; i--)
+        {
+            var item = span.Items[i];
+            if (!survives[i]) edits.Add(new ByteEdit(item.Start, item.End, []));
+            if (i < saved.Count - 1 && !(survives[i] && laterSurvivor))
+            {
+                int comma = FindCommaBetween(originalBytes, item.End, span.Items[i + 1].Start);
+                edits.Add(new ByteEdit(comma, comma + 1, []));
+            }
+            laterSurvivor |= survives[i];
+        }
+        foreach (var addition in additions)
+        {
+            bool append = addition.BeforeOld == saved.Count;
+            int position = append ? span.End - 1 : span.Items[addition.BeforeOld].Start;
+            string text = string.Join(",", addition.Values.Select(value =>
+                Encoding.UTF8.GetString(SerializeValue(value))));
+            // A surviving original comma separates the previous original from this group.
+            // Before an anchor the new group supplies its trailing comma; at the end it
+            // supplies a leading comma only when an original value survives.
+            text = append ? (laterSurvivor ? "," : "") + text : text + ",";
+            edits.Add(new ByteEdit(position, position, Encoding.UTF8.GetBytes(text)));
+        }
+
+        void PreserveItem(int oldIndex, int currentIndex)
+        {
+            survives[oldIndex] = true;
+            var item = span.Items[oldIndex];
+            if (GetNodeKind(current[currentIndex]) != item.Kind)
+                edits.Add(new ByteEdit(item.Start, item.End, SerializeValue(current[currentIndex])));
+            else
+                CollectEdits(saved[oldIndex], current[currentIndex], item, edits);
         }
     }
 
@@ -348,13 +457,13 @@ internal sealed class JsonFieldWriter
             if (bytes[i] == (byte)',')
             {
                 if (commaIndex >= 0)
-                    throw new InvalidDataException("Found multiple commas between object members.");
+                    throw new InvalidDataException("Found multiple commas between JSON items.");
                 commaIndex = i;
             }
         }
 
         if (commaIndex < 0)
-            throw new InvalidDataException("Missing comma between object members.");
+            throw new InvalidDataException("Missing comma between JSON items.");
 
         return commaIndex;
     }

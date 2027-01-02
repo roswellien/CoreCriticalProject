@@ -20,22 +20,96 @@ public sealed class BridgeClient
     public static readonly TimeSpan ConvertTimeout = TimeSpan.FromMinutes(12);
 
     private readonly string bridgePath;
+    private readonly Func<LauncherInputs>? resolveDonorInputs;
     private readonly Func<IReadOnlyList<string>, TimeSpan, CancellationToken, Task<JsonObject>> run;
+
+    // Simplifying a mech can need two Blender runs of up to ten minutes each.
+    public static readonly TimeSpan FitTimeout = TimeSpan.FromMinutes(30);
 
     public BridgeClient(ModStudioLayout layout)
     {
         bridgePath = layout.BridgePath;
+        resolveDonorInputs = () => LauncherSettingsSnapshot.Resolve(layout, LauncherPaths.DataRoot);
         var client = new ContentToolClient(layout.PythonExecutable);
         run = (arguments, timeout, cancellation) =>
-            client.RunAsync(arguments, cancellation, timeout);
+            client.RunAsync(arguments, cancellation, timeout, DonorImportFeature.ChildEnvironment);
     }
 
     // The runner seam exercises argument construction and error handling without Python or Blender.
     public BridgeClient(string bridgePath,
-        Func<IReadOnlyList<string>, TimeSpan, CancellationToken, Task<JsonObject>> run)
+        Func<IReadOnlyList<string>, TimeSpan, CancellationToken, Task<JsonObject>> run,
+        Func<LauncherInputs>? resolveDonorInputs = null)
     {
         this.bridgePath = bridgePath;
         this.run = run;
+        this.resolveDonorInputs = resolveDonorInputs;
+    }
+
+    /// <summary>The folder with the bridge and its data, such as the fitting presets.</summary>
+    public string ToolsFolder => Path.GetDirectoryName(Path.GetFullPath(bridgePath))!;
+
+    /// <summary>The game folder and runtime chosen in the launcher's setup.</summary>
+    public LauncherInputs ResolveDonorInputs()
+    {
+        var inputs = resolveDonorInputs?.Invoke();
+        if (string.IsNullOrWhiteSpace(inputs?.RuntimeExecutable) || string.IsNullOrWhiteSpace(inputs.StockRoot))
+            throw new InvalidOperationException("Open launcher setup to select the runtime and stock installation.");
+        return inputs;
+    }
+
+    // Executable and stock paths come exclusively from the launcher settings resolver.
+    // Request JSON can never choose either executable or enable the feature.
+    public Task<JsonObject> ImportDonorAsync(string request, string? blender = null,
+        CancellationToken cancellation = default, string? plainColor = null,
+        string? uvGeneration = null) =>
+        SendDonorAsync("donor-import", request, false, blender, cancellation, plainColor, uvGeneration);
+
+    public Task<JsonObject> ReadControllerAsync(string request,
+        CancellationToken cancellation = default) =>
+        SendDonorAsync("mw3-read-controller", request, true, null, cancellation);
+
+    public Task<JsonObject> FitDonorAsync(string request, string? blender = null,
+        CancellationToken cancellation = default) =>
+        SendDonorAsync("donor-fit", request, false, blender, cancellation);
+
+    public Task<JsonObject> PrepareExportAsync(string request, string? blender = null,
+        CancellationToken cancellation = default) =>
+        SendDonorAsync("prepare-export", request, true, blender, cancellation);
+
+    private Task<JsonObject> SendDonorAsync(string operation, string request,
+        bool needsStock, string? blender, CancellationToken cancellation,
+        string? plainColor = null, string? uvGeneration = null)
+    {
+        DonorImportFeature.RequireEnabled();
+        RequireLocalMachinePath(request, nameof(request));
+        if (!string.IsNullOrWhiteSpace(blender)) RequireLocalMachinePath(blender, nameof(blender));
+        var arguments = new List<string> { "-I", "-B", bridgePath, operation,
+            "--request", Path.GetFullPath(request) };
+        if (needsStock)
+        {
+            var inputs = ResolveDonorInputs();
+            RequireLocalMachinePath(inputs.RuntimeExecutable, nameof(inputs.RuntimeExecutable));
+            RequireLocalMachinePath(inputs.StockRoot, nameof(inputs.StockRoot));
+            arguments.AddRange(["--runtime", Path.GetFullPath(inputs.RuntimeExecutable),
+                "--install", Path.GetFullPath(inputs.StockRoot)]);
+        }
+        if (!string.IsNullOrWhiteSpace(blender)) arguments.AddRange(["--blender", blender]);
+        if (operation == "donor-import")
+        {
+            if (!string.IsNullOrWhiteSpace(plainColor))
+                arguments.AddRange(["--plain-color", plainColor]);
+            if (!string.IsNullOrWhiteSpace(uvGeneration))
+                arguments.AddRange(["--uv-generation", uvGeneration]);
+        }
+        var timeout = operation == "donor-fit" ? FitTimeout : BuildTimeout;
+        return SendPackAsync(arguments, timeout, cancellation);
+    }
+
+    private static void RequireLocalMachinePath(string path, string parameter)
+    {
+        PackLibrary.RequireOrdinaryPath(path);
+        if (!Path.IsPathFullyQualified(path) || Path.GetPathRoot(path)!.StartsWith(@"\\", StringComparison.Ordinal))
+            throw new ArgumentException("Donor machine paths require an absolute local path.", parameter);
     }
 
     public async Task<SourceInspection> InspectAsync(string projectPath, int lod,
@@ -236,6 +310,9 @@ public sealed class BridgeException : IOException
     public string Context { get; }
     public string Detail { get; }
 
+    /// <summary>The joints, parts or faces a fit was refused for; empty for other commands.</summary>
+    public IReadOnlyList<string> Ids { get; private init; } = [];
+
     public BridgeException(string context, string message, Exception? inner = null)
         : base(string.IsNullOrEmpty(context) ? message : $"{context}: {message}", inner)
     {
@@ -253,6 +330,9 @@ public sealed class BridgeException : IOException
             && messageValue.TryGetValue<string>(out var messageText)
             ? messageText
             : "The bridge rejected the request.";
-        return new BridgeException(context, message, inner);
+        var ids = (result["ids"] as JsonArray ?? [])
+            .Select(id => id is JsonValue value && value.TryGetValue<string>(out var text) ? text : null)
+            .OfType<string>().ToList();
+        return new BridgeException(context, message, inner) { Ids = ids };
     }
 }

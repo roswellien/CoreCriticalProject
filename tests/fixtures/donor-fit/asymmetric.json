@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "basis": {"forward":"+X","up":"+Z","storage":"row-major","vectors":"column","units":1},
+  "joints": {
+    "pelvis": {"name":"Pelvis","parent":null,"rest":[1,0,0,0,0,1,0,0,0,0,1,4,0,0,0,1],"inverse_bind":[1,0,0,0,0,1,0,0,0,0,1,-4,0,0,0,1]},
+    "torso": {"name":"Torso_Twist","parent":"pelvis","rest":[0,-1,0,0,1,0,0,0,0,0,1,5,0,0,0,1],"inverse_bind":[0,1,0,0,-1,0,0,0,0,0,1,-5,0,0,0,1]},
+    "left": {"name":"Upperarm_Left","parent":"torso","rest":[1,0,0,0,0,1,0,2,0,0,1,5,0,0,0,1],"inverse_bind":[1,0,0,0,0,1,0,-2,0,0,1,-5,0,0,0,1]},
+    "right": {"name":"Upperarm_Right","parent":"torso","rest":[1,0,0,0,0,1,0,-3,0,0,1,5,0,0,0,1],"inverse_bind":[1,0,0,0,0,1,0,3,0,0,1,-5,0,0,0,1]},
+    "aux": {"name":"Weapon_Weld","parent":"left","rest":[1,0,0,1,0,1,0,2,0,0,1,5,0,0,0,1],"inverse_bind":[1,0,0,-1,0,1,0,-2,0,0,1,-5,0,0,0,1]}
+  },
+  "sockets": {}
+}
