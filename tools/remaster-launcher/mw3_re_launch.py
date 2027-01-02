@@ -39,7 +39,9 @@ _PREVIEW_FIELDS = frozenset({"draw_distance", "fog_distance", "hud", "hud_text",
                              "canopy_drops", "supports_canopy_drops",
                              "performance_monitor", "supports_performance_monitor",
                              "night_visibility", "supports_night_visibility",
-                             "daytime_lighting", "supports_daytime_lighting"})
+                             "daytime_lighting", "supports_daytime_lighting",
+                             "upscaler", "upscale_mode", "upscale_sharpness", "fsr_version",
+                             "supports_fsr_upscaling"})
 _BLAST_SHEET_FILES = (
     "dust_burst.mw3h",
     "fireball_dome.mw3h",
@@ -53,6 +55,11 @@ _MAX_BLAST_SHEETS_DECODED_BYTES = 256 * 1024 * 1024
 _MWFX1_MIN_LIFETIME = struct.unpack("<f", struct.pack("<f", 0.01))[0]
 # The runtime's --cc-night-visibility levels (#1283); keep in step with night_visibility.hpp.
 _PREVIEW_NIGHT_VISIBILITY = ("off", "low", "medium", "high")
+# The runtime's upscaling choices (#869). "upscaler" names which upscaler draws the world, so
+# another one can be added as a further value.
+_PREVIEW_UPSCALERS = ("off", "fsr")
+_PREVIEW_UPSCALE_MODES = ("native", "quality", "balanced", "performance")
+_PREVIEW_FSR_VERSIONS = ("auto", "3")
 # The runtime's --cc-mech-normals levels (#771); keep in step with mech_normal_strength().
 _PREVIEW_MECH_NORMAL_MAPS = ("off", "light", "normal", "strong", "ultra")
 # Keep the planner in step with kViewDistanceOptions; 800 is the original scenery range.
@@ -1151,6 +1158,11 @@ def _preview_choices(preview):
         "supports_night_visibility": False,
         "daytime_lighting": False,
         "supports_daytime_lighting": False,
+        "upscaler": "off",
+        "upscale_mode": "quality",
+        "upscale_sharpness": "auto",
+        "fsr_version": "auto",
+        "supports_fsr_upscaling": False,
     }
     choices.update(preview)
     distance = choices["draw_distance"]
@@ -1176,7 +1188,8 @@ def _preview_choices(preview):
                   "replacement_headlights", "enhanced_explosions", "supports_enhanced_explosions",
                   "world_rain", "supports_world_rain", "canopy_drops", "supports_canopy_drops",
                   "performance_monitor", "supports_performance_monitor",
-                  "supports_night_visibility", "daytime_lighting", "supports_daytime_lighting"):
+                  "supports_night_visibility", "daytime_lighting", "supports_daytime_lighting",
+                  "supports_fsr_upscaling"):
         if type(choices[field]) is not bool:
             raise ValueError(f"Native preview {field} selection must be Boolean")
     if choices["headlights"] and not choices["dynamic_lighting"]:
@@ -1188,6 +1201,17 @@ def _preview_choices(preview):
         raise ValueError("Native daytime lighting requires dynamic lighting")
     if choices["night_visibility"] not in _PREVIEW_NIGHT_VISIBILITY:
         raise ValueError("Native night visibility must be off, low, medium or high")
+    if choices["upscaler"] not in _PREVIEW_UPSCALERS:
+        raise ValueError("Native upscaler must be off or fsr")
+    if choices["upscale_mode"] not in _PREVIEW_UPSCALE_MODES:
+        raise ValueError("Native upscale mode must be native, quality, balanced or performance")
+    sharpness = choices["upscale_sharpness"]
+    # type() rather than isinstance(): Python counts True as the integer 1.
+    sharpness_is_percent = type(sharpness) is int and 0 <= sharpness <= 100
+    if sharpness != "auto" and not sharpness_is_percent:
+        raise ValueError("Native upscale sharpness must be auto or a whole percent from 0 to 100")
+    if choices["fsr_version"] not in _PREVIEW_FSR_VERSIONS:
+        raise ValueError("Native FSR version must be auto or 3")
     missile_exhaust = choices["missile_exhaust"]
     if missile_exhaust is not None and type(missile_exhaust) is not bool:
         raise ValueError("Native preview missile_exhaust selection must be Boolean")
@@ -1739,6 +1763,19 @@ def plan_launch(request):
             skipped_features.append({
                 "feature": "daytime_lighting",
                 "reason": "The installed game version has no Daytime Lighting setting. Update the game.",
+            })
+        # --cc-aa is always passed as well: the game falls back to it at full resolution when
+        # the graphics card or AMD's files cannot run FSR (#869).
+        if preview["supports_fsr_upscaling"]:
+            argv.extend(("--cc-upscaler", preview["upscaler"]))
+            if preview["upscaler"] == "fsr":
+                argv.extend(("--cc-upscale-mode", preview["upscale_mode"],
+                             "--cc-upscale-sharpness", str(preview["upscale_sharpness"]),
+                             "--cc-fsr-version", preview["fsr_version"]))
+        elif preview["upscaler"] != "off":
+            skipped_features.append({
+                "feature": "upscaler",
+                "reason": "The installed game version has no FSR upscaling. Update the game.",
             })
     for asset in request["assets"]:
         argv.extend(("--assets", asset))

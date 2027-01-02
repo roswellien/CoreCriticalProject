@@ -85,6 +85,10 @@ public sealed class Mw3ReRuntimeContract
     /// <summary>The runtime takes <c>--cc-night-visibility LEVEL</c> (#1283).</summary>
     public bool SupportsNightVisibility => Capabilities.TryGetValue("night-visibility", out var versions) &&
         versions.Contains(1);
+    /// <summary>The runtime takes <c>--cc-upscaler off|fsr</c> and FSR's options (#869).</summary>
+    public bool SupportsFsrUpscaling =>
+        Capabilities.TryGetValue("fsr-upscaling", out var versions) &&
+        versions.Contains(1);
     public string? StockEffectCatalogPath => FindDeclaredFile(StockEffectCatalogRelativePath);
 
     /// <summary>

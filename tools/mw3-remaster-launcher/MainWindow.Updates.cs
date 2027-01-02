@@ -138,6 +138,8 @@ public partial class MainWindow
         if (!_updateNotificationsClosed)
         {
             ValidateGamePath();
+            // An update or rollback can change whether the game has FSR, which the summary names.
+            DisplayGraphics.RefreshSelectedRuntimeSupport();
             await RefreshUpdateNotificationAsync();
         }
     }

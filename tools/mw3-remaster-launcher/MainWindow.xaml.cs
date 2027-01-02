@@ -99,6 +99,9 @@ namespace MW3RemasterLauncher
             InitializePackFolderPrompts();
             PhotoGallery.Connect(_dataRoot, ReadPhotoKeys, _photoActions);
             BuildPackManagers();
+            // The game version is read in the background, and the summary names FSR only once it
+            // is known to have it.
+            DisplayGraphics.RuntimeSupportChanged += (_, _) => UpdateSummaryDisplay();
             CmbPackGame.ItemsSource = GameCatalog.Games;
             CmbPackGame.SelectedValue = GameCatalog.Mw3;
             Closed += (_, _) => _packMgr.SuspendContentReport("The launcher was closed.");
@@ -343,6 +346,18 @@ namespace MW3RemasterLauncher
             if (combo.Items.Count > defaultIndex) combo.SelectedIndex = defaultIndex;
         }
 
+        /// <summary>The home page's anti-aliasing and filtering line. FSR replaces the saved
+        /// anti-aliasing, but only on a game version that has it (#869).</summary>
+        public static string ImageQualitySummary(LauncherSettings settings, bool supportsFsr)
+        {
+            var upscaling = GraphicsPreferences.SavedUpscaling(settings);
+            var fsrActive = upscaling.Upscaler == "fsr" && supportsFsr;
+            var antiAliasing = fsrActive
+                ? GraphicsPreferences.FsrDisplayName(upscaling.Mode)
+                : settings.AntiAliasing.ToUpperInvariant() + " AA";
+            return $"{antiAliasing}, {settings.AnisotropicFiltering}x AF";
+        }
+
         private void UpdateSummaryDisplay()
         {
             var s = _settingsMgr.Current;
@@ -387,7 +402,7 @@ namespace MW3RemasterLauncher
                     _ => "Fullscreen Windowed"
                 };
                 TxtSummaryResolution.Text = $"{s.Width}x{s.Height} ({modeLabel})";
-                TxtSummaryAA.Text = $"{s.AntiAliasing.ToUpperInvariant()} AA, {s.AnisotropicFiltering}x AF";
+                TxtSummaryAA.Text = ImageQualitySummary(s, DisplayGraphics.SupportsFsrUpscaling);
                 TxtSummaryDrawDist.Text = $"{s.DrawDistance}m scenery distance";
 
                 var activeCount = _packMgr.Packs.Count(_packMgr.IsPackActive);
@@ -1370,6 +1385,10 @@ namespace MW3RemasterLauncher
                 NightVisibility = settings.NightVisibility,
                 DynamicLighting = settings.DynamicLighting,
                 DaytimeLighting = settings.DaytimeLighting,
+                Upscaler = settings.Upscaler,
+                UpscaleMode = settings.UpscaleMode,
+                UpscaleSharpness = settings.UpscaleSharpness,
+                FsrVersion = settings.FsrVersion,
                 RenderThread = settings.RenderThread,
                 Vsync = settings.Vsync,
                 UpscaledCutscenes = settings.UpscaledCutscenes,
