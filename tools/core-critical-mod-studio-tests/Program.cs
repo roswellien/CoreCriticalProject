@@ -889,6 +889,8 @@ async Task WindowEditorFeedback()
                 && section.ViewportHost.IsHitTestVisible,
                 "The controls stayed disabled after the operation finished.");
 
+            CheckConversionResult(section, folder);
+
             model.Text = "INVALID";
             Require(!section.SaveProject(),
                 "Invalid pending editor values did not stop Save.");
@@ -916,6 +918,50 @@ async Task WindowEditorFeedback()
             window.Close();
         }
     }, TimeSpan.FromSeconds(20));
+}
+
+void CheckConversionResult(CoreCriticalModStudio.Sections.MechSection section, string folder)
+{
+    // The same two sentences that the converter writes after every successful run.
+    // Python isn't needed to read that file, so any program that exists may stand for it here.
+    string converter = File.ReadAllText(Path.Combine(
+        ModStudioLayout.Discover(AppContext.BaseDirectory, () => Environment.ProcessPath).ToolsRoot,
+        "games", "mw3", "mod-tools", "mech_model_converter", "core.py"));
+    var standard = ConversionResultText.StandardNotes;
+    foreach (string note in standard)
+        Require(converter.Contains('"' + note + '"', StringComparison.Ordinal), "The converter no longer writes: " + note);
+
+    var opened = new List<string>();
+    section.OpenFolder = opened.Add;
+    section.ShowConversionResult(folder, [.. standard, "Something real."], ["An old folder stayed."]);
+    string text = section.Details.Text.Replace("\r\n", "\n");
+    int warnings = text.IndexOf("Please check:", StringComparison.Ordinal);
+    int technical = text.IndexOf("Technical details", StringComparison.Ordinal);
+    Require(text.StartsWith("It worked", StringComparison.Ordinal) && section.Status.Text.Contains("Export"),
+        "The result doesn't start with success and the next step.");
+    int realWarning = text.IndexOf("Something real.", StringComparison.Ordinal);
+    int folderWarning = text.IndexOf("An old folder stayed.", StringComparison.Ordinal);
+    Require(warnings > 0 && realWarning > warnings && realWarning < technical
+        && folderWarning > warnings && folderWarning < technical, "A real warning isn't shown as one.");
+    Require(standard.All(note => text.IndexOf(note, StringComparison.Ordinal) > technical),
+        "A technical line isn't below its heading.");
+    Require(section.OpenResultButton.Visibility == System.Windows.Visibility.Visible,
+        "Open folder isn't offered after a conversion.");
+    SectionChecks.Click(section.OpenResultButton);
+    Require(opened.SequenceEqual([folder]), "Open folder opened something else.");
+    section.HasUnsavedChanges = true;
+    Require(section.OpenResultButton.Visibility == System.Windows.Visibility.Collapsed
+        && section.Status.Text == ConversionResultText.Outdated,
+        "After an edit, the old conversion still looked usable.");
+    section.HasUnsavedChanges = false;
+
+    section.ShowConversionResult(folder, standard, []);
+    Require(!section.Details.Text.Contains("Please check:"), "A clean result shows warnings.");
+    section.ShowConversionResult(Path.Combine(folder, "gone"), standard, []);
+    SectionChecks.Click(section.OpenResultButton);
+    Require(opened.Count == 1 && section.Details.Text.Contains("no longer exists")
+        && section.OpenResultButton.Visibility == System.Windows.Visibility.Collapsed,
+        "A missing result folder was opened, or its button stayed.");
 }
 
 async Task WindowMalformedProjectData()
