@@ -109,7 +109,7 @@ For an MW3-RE runtime-only update with no new launcher or installer:
      -SigningMetadata '<external Azure signing metadata>' `
      -Mech3AxArchive '<path to mech3ax-v0.7.0-rc3-windows.zip>' `
      -Mech3AxSource '<path to mech3ax-cbb838fd8b628417abe61dee6132c350a2375f33.zip>' `
-     -Mech3AxNotices '<path to the notices of its built-in libraries>'
+     -Mech3AxNotices 'tools/release/mech3ax-library-notices.html'
    ```
 
    The three Mech3AX files are needed whenever the Mod Studio is included, which is the

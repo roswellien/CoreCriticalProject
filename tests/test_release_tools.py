@@ -543,6 +543,9 @@ class Mech3AxPackageTests(unittest.TestCase):
         self.assertEqual(pins["notice_sha256"],
                          hashlib.sha256(mech3ax.NOTICE.read_bytes()).hexdigest())
         self.assertTrue(all(entry["sha256"] for entry in pins["files"]))
+        library_notices = mech3ax.PINS.with_name("mech3ax-library-notices.html")
+        self.assertEqual(pins["library_notices"]["sha256"],
+                         hashlib.sha256(library_notices.read_bytes()).hexdigest())
 
     def test_release_inputs_are_checked_before_anything_is_signed(self):
         shell = shutil.which("pwsh") or shutil.which("powershell.exe")

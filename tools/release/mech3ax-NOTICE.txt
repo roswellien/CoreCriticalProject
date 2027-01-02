@@ -7,7 +7,7 @@ https://github.com/TerranMechworks/mech3ax. We ship them unchanged, exactly as t
 EUPL-1.2 licence in the LICENSE file beside them. Their source is in the ZIP
 beside them (mech3ax-v0.7.0-rc3-source.zip), together with the notices and
 licences of the Rust libraries built into them
-(mech3ax-v0.7.0-rc3-library-notices.txt).
+(mech3ax-v0.7.0-rc3-library-notices.html).
 
 The licence of Core Critical (MIT, in the project's LICENSE) does not cover
 these programs. The Mech3AX project doesn't endorse Core Critical.

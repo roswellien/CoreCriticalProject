@@ -6,14 +6,14 @@
   "licence": "EUPL-1.2",
   "source_commit": "cbb838fd8b628417abe61dee6132c350a2375f33",
   "archive_folder": "mech3ax-v0.7.0-rc3-x86_64-pc-windows-msvc",
-  "notice_sha256": "7cee20db1478637c3859dd2c10028dfd0e42abd2c1810df992043d20e5713c06",
+  "notice_sha256": "14f8a7f62d0549d4ba0a3347aeabf3fce9cfe4791eceaa1367614fd92233282a",
   "source_zip": {
     "name": "mech3ax-v0.7.0-rc3-source.zip",
     "sha256": "cc3e72744fb3b12ad3440ea89b7ebe9dd3d92f638fcb3d9c2198d312cd1b3829"
   },
   "library_notices": {
-    "name": "mech3ax-v0.7.0-rc3-library-notices.txt",
-    "sha256": null
+    "name": "mech3ax-v0.7.0-rc3-library-notices.html",
+    "sha256": "7e5000ccd1db1f5ac48336132574c2d1b3a156c2e61e7ef10f7ea1d1dbb37f4f"
   },
   "files": [
     {
