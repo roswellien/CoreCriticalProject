@@ -342,6 +342,69 @@ class StartingStatesTests(unittest.TestCase):
         states = starting_states(nodes, [closing("one"), between, closing("two")], 1)
         self.assertEqual(states.hidden, frozenset({4}))
 
+    def test_freed_places_in_the_file_take_no_animation(self) -> None:
+        # The game's files keep deleted nodes: still named, and each naming the next freed
+        # place as its parent. An animation that took one would leave a wreck standing.
+        def freed(name: str, next_place: int) -> dict:
+            return node(name, parents=(next_place,), data="Empty")
+
+        nodes = [
+            world([1, 3]),
+            node("house", children=[2]),
+            node("rubble", parents=(1,)),
+            node("house", children=[4]),
+            node("rubble", parents=(3,)),
+            freed("house", 6),
+            freed("rubble", 7),
+            # The last one names a place behind the end of the file.
+            freed("house", 8),
+        ]
+        closing = [
+            a_definition(
+                "house",
+                anim_name=name,
+                reset_time=-1.0,
+                reset_events=[active_event("rubble", False)],
+            )
+            for name in ("one", "two")
+        ]
+        states = starting_states(nodes, closing, 1)
+        self.assertEqual(states.hidden, frozenset({2, 4}))
+        self.assertEqual(states.uncertain, frozenset())
+
+    def test_a_later_event_that_changes_nothing_leaves_no_doubt(self) -> None:
+        # A lamp's wreck is hidden at the start, and hidden once more when its light goes on.
+        nodes = [world([1]), node("lamp", children=[2]), node("rubble", parents=(1,))]
+        lamp = a_definition(
+            "lamp",
+            activation="OnStartup",
+            reset_time=-1.0,
+            reset_events=[active_event("rubble", False)],
+            sequences=[a_sequence([active_event("rubble", False, start={"time": 5.0})])],
+        )
+        states = starting_states(nodes, [lamp], 1)
+        self.assertEqual(states.hidden, frozenset({2}))
+        self.assertEqual(states.uncertain, frozenset())
+
+    def test_the_search_follows_the_order_a_node_lists_its_children_in(self) -> None:
+        # The second child has the lower number and doesn't come first for that.
+        nodes = [
+            world([2]),
+            node("rubble", parents=(2,)),
+            node("house", children=[3, 1]),
+            node("leg", children=[4], parents=(2,)),
+            node("rubble", parents=(3,)),
+        ]
+        house = a_definition(
+            "house", reset_time=-1.0, reset_events=[active_event("rubble", False)]
+        )
+        self.assertEqual(starting_states(nodes, [house], 1).hidden, frozenset({4}))
+
+    def test_a_freed_place_is_never_drawn(self) -> None:
+        nodes = [world([1]), node("house"), node("old", model_index=0, parents=(1,), data="Empty")]
+        document = original_parts(nodes, [tri_model()], [], no_states())
+        self.assertEqual(document["parts"], [])
+
     def test_only_the_first_node_below_the_root_gets_the_event(self) -> None:
         nodes = [
             world([1]),

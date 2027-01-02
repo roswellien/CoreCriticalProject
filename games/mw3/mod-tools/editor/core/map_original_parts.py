@@ -74,6 +74,16 @@ def _node_flags(node: dict[str, Any]) -> dict[str, Any]:
     return flags if isinstance(flags, dict) else {}
 
 
+def _in_file_order(node: Any, children: list[int]) -> list[int]:
+    """A node's children once each, the ones it lists itself first and in that order.
+
+    The game searches a tree in this order, and only the first hit counts.
+    """
+    own = node.get("child_indices") if isinstance(node, dict) else None
+    listed = [child for child in own if child in children] if isinstance(own, list) else []
+    return list(dict.fromkeys(listed + children))
+
+
 class _NodeTree:
     """Finds nodes the way the game's animations do.
 
@@ -83,13 +93,18 @@ class _NodeTree:
 
     def __init__(self, nodes: list[Any]) -> None:
         self.nodes = nodes
-        self.children = map_scenery._node_children(nodes)
+        self.children = {
+            index: _in_file_order(nodes[index], children)
+            for index, children in map_scenery._node_children(nodes).items()
+        }
         # The game puts each node it loads at the front of its list, so a search of the
         # whole world meets the last one first.
         self.by_name: dict[str, list[int]] = {}
         for index in range(len(nodes) - 1, -1, -1):
             node = nodes[index]
-            if isinstance(node, dict) and isinstance(node.get("name"), str):
+            if not isinstance(node, dict) or map_scenery.is_free_slot(node):
+                continue
+            if isinstance(node.get("name"), str):
                 self.by_name.setdefault(node["name"], []).append(index)
 
     def first_below(self, root: int | None, name: str) -> int | None:
@@ -185,7 +200,8 @@ class _MissionStart:
     """Runs animations as far as they get at once, and keeps which nodes they show.
 
     Whatever can't be settled from the files (a later event, a branch, an animation that
-    waits for the player to be near) changes no state; its nodes go to `uncertain`.
+    waits for the player to be near) changes no state. What it would set goes to `possible`
+    as (node, state).
     """
 
     def __init__(
@@ -193,7 +209,7 @@ class _MissionStart:
         tree: _NodeTree,
         definitions: list[dict[str, Any]],
         active: dict[int, bool],
-        uncertain: set[int],
+        possible: set[tuple[int, bool]],
     ) -> None:
         self.tree = tree
         self.bindings = _bind_definitions(tree, definitions)
@@ -204,7 +220,7 @@ class _MissionStart:
             if isinstance(anim_name, str):
                 self.by_anim_name.setdefault(anim_name, definition)
         self.active = active
-        self.uncertain = uncertain
+        self.possible = possible
         # What already ran in this start, so that animations that call each other end.
         self.already_run: set[tuple[Any, ...]] = set()
 
@@ -305,14 +321,17 @@ class _MissionStart:
 
     def _set_active(self, binding: _Binding, values: dict[str, Any], at_once: bool) -> None:
         target, others = self._find(binding, values.get("node"))
-        self.uncertain.update(others)
-        if target is None:
-            return
         state = values.get("state")
+        if target is None or not isinstance(state, bool):
+            return
+        self.possible.update((other, state) for other in others)
         if not at_once:
-            self.uncertain.add(target)
-        elif isinstance(state, bool):
-            self.active[target] = state
+            self.possible.add((target, state))
+            return
+        if others:
+            # If the game takes another one of them, this node keeps the state it had.
+            self.possible.add((target, self.active.get(target, True)))
+        self.active[target] = state
 
     def _find(self, binding: _Binding, name: Any) -> tuple[int | None, list[int]]:
         """An event's node, and the nodes with its name when the choice isn't certain.
@@ -383,13 +402,13 @@ def starting_states(
     # a. Each node's own active flag is its state before any animation runs.
     active: dict[int, bool] = {}
     for index, node in enumerate(nodes):
-        if not isinstance(node, dict):
+        if not isinstance(node, dict) or map_scenery.is_free_slot(node):
             continue
         flags = _node_flags(node)
         active[index] = bool(flags["active"]) if "active" in flags else True
-    uncertain: set[int] = set()
+    possible: set[tuple[int, bool]] = set()
     tree = _NodeTree(nodes)
-    mission = _MissionStart(tree, definitions, active, uncertain)
+    mission = _MissionStart(tree, definitions, active, possible)
 
     # b. reset_state events of every definition whose reset_time is set (a
     #    negative time counts as set), in definition order.
@@ -420,12 +439,12 @@ def starting_states(
         definitions, f"switch_ia_m{mission_number}", "switch_ia"
     )
     if ia_definition is not None:
-        instant_action = _MissionStart(tree, definitions, after_step_d, uncertain)
+        instant_action = _MissionStart(tree, definitions, after_step_d, possible)
         instant_action.start(ia_definition)
-        for index, value in after_step_d.items():
-            if value != active.get(index):
-                uncertain.add(index)
+        possible.update(after_step_d.items())
 
+    # An event that would set what a node already has leaves nothing open.
+    uncertain = {index for index, state in possible if state != active.get(index)}
     hidden = {index for index, value in active.items() if not value}
     return StartingStates(frozenset(hidden), frozenset(uncertain))
 

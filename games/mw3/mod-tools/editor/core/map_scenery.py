@@ -1474,11 +1474,20 @@ KEEP_SURFACE = 0.0
 _GroundFace = tuple[list[tuple[float, float, float]], float, float, float, float]
 
 
+def is_free_slot(node: Any) -> bool:
+    """Whether a GameZ node is only a freed place in the file, which the game never sees.
+
+    Such a place keeps the name of the deleted node, and its parent field holds the number
+    of the next free place (Node::link in runtime/mw3-re/src/gamez/zclass/cls_zbd.cpp).
+    """
+    return isinstance(node, dict) and node.get("data") == "Empty"
+
+
 def _node_children(nodes: list[Any]) -> dict[int, list[int]]:
     """Each node index's children, from both directions the JSON stores the tree in."""
     children: dict[int, list[int]] = {}
     for index, node in enumerate(nodes):
-        if not isinstance(node, dict):
+        if not isinstance(node, dict) or is_free_slot(node):
             continue
         parents = node.get("parent_indices")
         if isinstance(parents, list):
